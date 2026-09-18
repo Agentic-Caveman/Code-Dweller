@@ -5,12 +5,13 @@ use crate::{
     permissions::PermissionBrokerState,
     secure_keyring,
 };
+use crate::permission_registry as registry;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs::{self, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
@@ -35,29 +36,6 @@ const CHAIN_HEAD_PREFIX: &str = "CodeDweller_ActionLogChainHead_v2_";
 /// the previous anchor; survives restart independently of current chain validity.
 const INCIDENT_PREFIX: &str = "CodeDweller_ActionLogIncident_v2_";
 const GENESIS: &str = "GENESIS";
-
-const PRE_APPROVABLE: &[&str] = &[
-    "action:reversible-local",
-    "action:destructive-local",
-    "action:network-access",
-    "action:read-file",
-    "action:write-file",
-    "action:browser-read",
-    "action:browser-act",
-    "action:debug-read",
-    "action:debug-act",
-];
-
-const HARD_BOUNDARY: &[&str] = &[
-    "action:host-destructive",
-    "action:secret-egress",
-    "action:security-root-mutation",
-    "action:host-persistence",
-    "action:external-irreversible",
-    "action:runtime-bypass",
-    "action:browser-submit",
-    "action:debug-eval",
-];
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -100,6 +78,11 @@ pub struct AutonomousEvaluationInput {
     pub description: String,
     pub target: Option<String>,
     pub mode: Option<AutonomousMode>,
+    /// The session the action belongs to. Its mode governs the decision; an
+    /// action with no owner falls back to the default mode rather than to
+    /// whichever session is displayed (§4.1).
+    #[serde(default)]
+    pub session_id: Option<String>,
     #[serde(default)]
     pub snapshot_available: bool,
     pub snapshot_id: Option<String>,
@@ -134,12 +117,6 @@ pub struct AutonomousSecurityState {
 struct ActionLogEntryView {
     description: Option<String>,
     cancelled: Option<bool>,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, Default)]
-#[serde(rename_all = "camelCase")]
-struct PreApprovalFile {
-    pre_approved: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -239,11 +216,42 @@ impl ChainKeyStore for SystemKeyStore {
     }
 }
 
-#[derive(Debug)]
-struct AutonomousInner {
+/// The three flags that make up a session's permission mode.
+///
+/// §5.1 makes mode session-owned; the action-log chain and tamper state below
+/// stay global, because they are a property of the data root rather than of any
+/// conversation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct AutonomousModes {
     enabled: bool,
     paused: bool,
     fafo: bool,
+}
+
+impl AutonomousModes {
+    /// §5.1 effective posture: FAFO wins, then enabled-and-not-paused, else
+    /// Manual. The single mapping shared by `evaluate_action`'s fallback and
+    /// B1's parent-posture derivation, so the two cannot diverge.
+    fn effective_mode(self) -> AutonomousMode {
+        if self.fafo {
+            AutonomousMode::Fafo
+        } else if self.enabled && !self.paused {
+            AutonomousMode::Autonomous
+        } else {
+            AutonomousMode::Manual
+        }
+    }
+}
+
+#[derive(Debug)]
+struct AutonomousInner {
+    /// Runtime mirror of each session's durable permission mode. A session is
+    /// inserted only from its stored state (create/load) or an explicit session
+    /// mode change; missing sessions are always Ask.
+    modes_by_session: HashMap<String, AutonomousModes>,
+    /// Unscoped posture for callers that genuinely have no session. Settings no
+    /// longer writes this value; its default for new sessions lives in app prefs.
+    unscoped_modes: AutonomousModes,
     head: String,
     entry_count: u64,
     tamper_active: bool,
@@ -254,14 +262,40 @@ struct AutonomousInner {
 impl Default for AutonomousInner {
     fn default() -> Self {
         Self {
-            enabled: false,
-            paused: false,
-            fafo: false,
+            modes_by_session: HashMap::new(),
+            unscoped_modes: AutonomousModes::default(),
             head: GENESIS.to_string(),
             entry_count: 0,
             tamper_active: false,
             tamper_source: None,
             tamper_detail: None,
+        }
+    }
+}
+
+impl AutonomousInner {
+    /// Mutable runtime posture. A missing owned session starts from Ask, never
+    /// from the app-wide new-session default; create/load seed the durable value.
+    #[cfg(test)]
+    fn modes_mut(&mut self, session_id: Option<&str>) -> &mut AutonomousModes {
+        match session_id.filter(|id| !id.is_empty()) {
+            Some(session_id) => self
+                .modes_by_session
+                .entry(session_id.to_string())
+                .or_default(),
+            None => &mut self.unscoped_modes,
+        }
+    }
+
+    /// Read-only posture. Missing/legacy owned sessions fail closed to Ask.
+    fn modes(&self, session_id: Option<&str>) -> AutonomousModes {
+        match session_id.filter(|id| !id.is_empty()) {
+            Some(session_id) => self
+                .modes_by_session
+                .get(session_id)
+                .copied()
+                .unwrap_or_default(),
+            None => self.unscoped_modes,
         }
     }
 }
@@ -304,21 +338,50 @@ impl AutonomousState {
         }
     }
 
-    pub(crate) fn snapshot(&self) -> AutonomousStateSnapshot {
-        let inner = self.inner.lock().unwrap();
+    /// The permission posture for one session. `None` is reserved for callers
+    /// that genuinely have no session; it is not the Settings new-session default.
+    pub(crate) fn snapshot_for(&self, session_id: Option<&str>) -> AutonomousStateSnapshot {
+        let modes = self.inner.lock().unwrap().modes(session_id);
         AutonomousStateSnapshot {
-            enabled: inner.enabled,
-            paused: inner.paused,
-            fafo: inner.fafo,
+            enabled: modes.enabled,
+            paused: modes.paused,
+            fafo: modes.fafo,
         }
     }
 
+    /// B1: the EFFECTIVE posture of one session - the same mapping
+    /// `evaluate_action` applies when the caller does not pin a mode. This is
+    /// what a delegated run derives from its parent session on every turn
+    /// (never copied at spawn), so a posture change reaches already-running
+    /// workers from their next turn.
+    pub(crate) fn effective_mode_for_session(&self, session_id: &str) -> AutonomousMode {
+        let modes = self.inner.lock().unwrap().modes(Some(session_id));
+        modes.effective_mode()
+    }
+
     /// PLAN-GATE-001: true when the user-facing permission mode is "ask" —
-    /// the exact mirror of the frontend `deriveMode` (autonomousModeStore.ts):
-    /// fafo → "fafo", enabled && !paused → "autonomous", otherwise "ask".
-    pub fn permission_mode_is_ask(&self) -> bool {
-        let snapshot = self.snapshot();
+    /// the exact mirror of the frontend `deriveMode` (autonomousModeStore.ts).
+    pub fn permission_mode_is_ask_for_session(&self, session_id: Option<&str>) -> bool {
+        let snapshot = self.snapshot_for(session_id);
         !snapshot.fafo && !(snapshot.enabled && !snapshot.paused)
+    }
+
+    /// Hydrate the runtime mirror from one session's durable permission mode.
+    /// This is an exact seed, not an ongoing link to Settings.
+    pub(crate) fn seed_permission_mode(&self, session_id: &str, permission_mode: &str) {
+        if session_id.trim().is_empty() {
+            return;
+        }
+        let modes = match permission_mode {
+            "autonomous" => AutonomousModes { enabled: true, paused: false, fafo: false },
+            "fafo" => AutonomousModes { enabled: true, paused: false, fafo: true },
+            _ => AutonomousModes::default(),
+        };
+        self.inner
+            .lock()
+            .unwrap()
+            .modes_by_session
+            .insert(session_id.to_string(), modes);
     }
 
     fn security_state(&self) -> AutonomousSecurityState {
@@ -808,30 +871,45 @@ impl AutonomousState {
         app: &AppHandle,
         paths: &CodeDwellerPaths,
         update: AutonomousStateUpdate,
+        session_id: Option<&str>,
     ) -> CommandResult<AutonomousStateSnapshot> {
-        let snapshot = {
-            let mut inner = self.inner.lock().unwrap();
-            if let Some(enabled) = update.enabled {
-                inner.enabled = enabled;
-                if !enabled {
-                    inner.paused = false;
-                    inner.fafo = false;
-                }
+        let mut modes = self.inner.lock().unwrap().modes(session_id);
+        if let Some(enabled) = update.enabled {
+            modes.enabled = enabled;
+            if !enabled {
+                modes.paused = false;
+                modes.fafo = false;
             }
-            if let Some(paused) = update.paused {
-                inner.paused = paused;
+        }
+        if let Some(paused) = update.paused {
+            modes.paused = paused;
+        }
+        if let Some(fafo) = update.fafo {
+            modes.fafo = fafo;
+            if fafo {
+                modes.enabled = true;
+                modes.paused = false;
             }
-            if let Some(fafo) = update.fafo {
-                inner.fafo = fafo;
-                if fafo {
-                    inner.enabled = true;
-                }
-            }
-            AutonomousStateSnapshot {
-                enabled: inner.enabled,
-                paused: inner.paused,
-                fafo: inner.fafo,
-            }
+        }
+        if let Some(session_id) = session_id.filter(|id| !id.is_empty()) {
+            let permission_mode = match modes.effective_mode() {
+                AutonomousMode::Manual => "ask",
+                AutonomousMode::Autonomous => "autonomous",
+                AutonomousMode::Fafo => "fafo",
+            };
+            crate::sessions::set_session_permission_mode(paths, session_id, permission_mode)?;
+            self.inner
+                .lock()
+                .unwrap()
+                .modes_by_session
+                .insert(session_id.to_string(), modes);
+        } else {
+            self.inner.lock().unwrap().unscoped_modes = modes;
+        }
+        let snapshot = AutonomousStateSnapshot {
+            enabled: modes.enabled,
+            paused: modes.paused,
+            fafo: modes.fafo,
         };
         emit_execution_event(
             app,
@@ -839,6 +917,9 @@ impl AutonomousState {
             &ExecutionEvent {
                 event_type: ExecutionEventType::AutonomousStateChanged,
                 payload: json!({
+                    // §4.1 — the event names its owner, so a mode change in one
+                    // session cannot be applied to whichever session is on screen.
+                    "sessionId": session_id,
                     "enabled": snapshot.enabled,
                     "paused": snapshot.paused,
                     "fafo": snapshot.fafo,
@@ -860,14 +941,10 @@ impl AutonomousState {
     ) -> CommandResult<AutonomousEvaluationResult> {
         let action_class = canonical_action_class(&input.action_type);
         let mode = input.mode.unwrap_or_else(|| {
-            let inner = self.inner.lock().unwrap();
-            if inner.fafo {
-                AutonomousMode::Fafo
-            } else if inner.enabled && !inner.paused {
-                AutonomousMode::Autonomous
-            } else {
-                AutonomousMode::Manual
-            }
+            // The evaluated action belongs to a session, so the mode that
+            // governs it is that session's.
+            let modes = self.inner.lock().unwrap().modes(input.session_id.as_deref());
+            modes.effective_mode()
         });
         let preapproved = match preapproved_override {
             Some(value) => value,
@@ -1262,8 +1339,9 @@ impl AutonomousState {
 #[tauri::command]
 pub fn autonomous_get_state(
     state: State<'_, AutonomousState>,
+    session_id: Option<String>,
 ) -> CommandResult<AutonomousStateSnapshot> {
-    Ok(state.snapshot())
+    Ok(state.snapshot_for(session_id.as_deref()))
 }
 
 #[tauri::command]
@@ -1272,8 +1350,9 @@ pub fn autonomous_set_state(
     paths: State<'_, CodeDwellerPaths>,
     state: State<'_, AutonomousState>,
     update: AutonomousStateUpdate,
+    session_id: Option<String>,
 ) -> CommandResult<AutonomousStateSnapshot> {
-    state.update_state(&app, paths.inner(), update)
+    state.update_state(&app, paths.inner(), update, session_id.as_deref())
 }
 
 #[tauri::command]
@@ -1293,13 +1372,10 @@ pub fn autonomous_acknowledge_tamper(
 }
 
 fn read_preapproval(paths: &CodeDwellerPaths) -> CommandResult<HashSet<String>> {
-    let file = fs::read_to_string(preapproval_path(paths))
-        .ok()
-        .and_then(|body| serde_json::from_str::<PreApprovalFile>(&body).ok())
-        .unwrap_or_default();
-    let allowed = PRE_APPROVABLE.iter().copied().collect::<HashSet<_>>();
-    Ok(file
-        .pre_approved
+    let migrated = registry::load_preapprovals(&preapproval_path(paths))
+        .map_err(CommandError::AutonomousFailed)?;
+    let allowed = registry::CAPABILITY_KEYS.iter().copied().collect::<HashSet<_>>();
+    Ok(migrated
         .into_iter()
         .filter(|item| allowed.contains(item.as_str()))
         .collect())
@@ -1342,33 +1418,60 @@ fn normalized_root_identity(root: &Path) -> String {
 }
 
 fn canonical_action_class(action_type: &str) -> String {
-    if action_type.starts_with("action:") {
+    if registry::capability(action_type).is_some() || registry::is_protected_action(action_type) {
         return action_type.to_string();
+    }
+    if let Some(migrated) = registry::migrate_legacy_capability(action_type) {
+        return migrated.to_string();
+    }
+    if let Some(migrated) = registry::migrate_legacy_protected_action(action_type) {
+        return migrated.to_string();
     }
     match action_type {
         "networkAccess" | "tool:network_access" | "tool:fetch" => {
-            "action:network-access".to_string()
+            registry::NETWORK_ACCESS.to_string()
         }
-        "tool:read_file" | "readFile" | "tool:read_around_match" => "action:read-file".to_string(),
-        "tool:write_file" | "writeFile" | "tool:edit_file" => "action:write-file".to_string(),
-        "tool:browser_navigate" | "browserNavigate" => "action:browser-read".to_string(),
+        "tool:read_file" | "readFile" | "tool:read_around_match" => registry::READ.to_string(),
+        "tool:write_file" | "writeFile" | "tool:edit_file" => registry::WRITE.to_string(),
+        "tool:browser_navigate" | "browserNavigate" => registry::BROWSING.to_string(),
         "tool:browser_click" | "tool:browser_fill" | "browserAct" => {
-            "action:browser-act".to_string()
+            registry::BROWSING.to_string()
         }
         "tool:debug_attach"
         | "tool:debug_dom"
         | "tool:debug_console"
         | "tool:debug_network"
         | "tool:debug_screenshot"
-        | "tool:debug_detach" => "action:debug-read".to_string(),
-        "tool:debug_drive" => "action:debug-act".to_string(),
-        "tool:debug_eval" => "action:debug-eval".to_string(),
-        _ => "action:reversible-local".to_string(),
+        | "tool:debug_detach" => registry::BROWSING.to_string(),
+        "tool:debug_drive" => registry::BROWSING.to_string(),
+        "tool:debug_eval" => registry::ARBITRARY_CODE_EVALUATION.to_string(),
+        _ => registry::WRITE.to_string(),
+    }
+}
+
+/// B1 test support: posture seeding and derivation without AppHandle or
+/// keystore I/O (`effective_mode_for_session` and `seed_posture` only touch
+/// the in-memory mode table, so the keystore is never consulted). cfg(test):
+/// compiled only into test builds, visible to orchestration tests.
+#[cfg(test)]
+impl AutonomousState {
+    pub(crate) fn for_posture_tests(paths: &CodeDwellerPaths) -> Self {
+        Self::new(paths, Box::new(SystemKeyStore))
+    }
+
+    /// Drive the same mode table `update_state` writes, minus the event
+    /// emission: (enabled, paused, fafo).
+    pub(crate) fn seed_posture(&self, session_id: &str, enabled: bool, paused: bool, fafo: bool) {
+        let mut inner = self.inner.lock().unwrap();
+        let modes = inner.modes_mut(Some(session_id));
+        modes.enabled = enabled;
+        modes.paused = paused;
+        modes.fafo = fafo;
     }
 }
 
 fn is_hard_boundary(action_class: &str) -> bool {
-    HARD_BOUNDARY.contains(&action_class)
+    crate::protected_boundary::is_hard_boundary_action_class(action_class)
 }
 
 /// Whether the permission broker's persisted authority can currently be trusted.
@@ -1393,7 +1496,7 @@ fn resolve_autonomous_decision(
     mode: AutonomousMode,
     action_class: &str,
     preapproved: &HashSet<String>,
-    snapshot_available: bool,
+    _snapshot_available: bool,
     broker_trusted: bool,
 ) -> (&'static str, bool, bool, &'static str) {
     if hard_boundary {
@@ -1408,8 +1511,6 @@ fn resolve_autonomous_decision(
         ("allow", false, true, "fafo-non-hard")
     } else if !preapproved.contains(action_class) {
         ("prompt", true, false, "autonomous-off-list")
-    } else if action_class == "action:destructive-local" && !snapshot_available {
-        ("prompt", true, false, "snapshot-required")
     } else {
         ("allow", false, true, "autonomous-preapproved")
     }
@@ -1417,14 +1518,7 @@ fn resolve_autonomous_decision(
 
 fn reversibility(action_class: &str) -> &'static str {
     match action_class {
-        "action:reversible-local"
-        | "action:read-file"
-        | "action:write-file"
-        | "action:browser-read"
-        | "action:browser-act"
-        | "action:debug-read"
-        | "action:debug-act" => "snapshot",
-        "action:destructive-local" => "snapshot-required",
+        registry::READ | registry::SEARCH_LIST | registry::WRITE | registry::BROWSING => "snapshot",
         _ if is_hard_boundary(action_class) => "none",
         _ => "none",
     }
@@ -1586,7 +1680,233 @@ mod tests {
         items.iter().map(|item| item.to_string()).collect()
     }
 
+    #[test]
+    fn switching_sessions_reads_each_sessions_seeded_mode() {
+        let paths = temp_paths("permission-switch");
+        let state = AutonomousState::with_store(&paths, MemoryKeyStore::default());
+        state.seed_permission_mode("session-a", "autonomous");
+        state.seed_permission_mode("session-b", "fafo");
+
+        assert_eq!(state.effective_mode_for_session("session-a"), AutonomousMode::Autonomous);
+        assert_eq!(state.effective_mode_for_session("session-b"), AutonomousMode::Fafo);
+        assert_eq!(state.effective_mode_for_session("session-a"), AutonomousMode::Autonomous);
+    }
+
+    #[test]
+    fn missing_session_never_inherits_unscoped_default_authority() {
+        let mut inner = AutonomousInner::default();
+        inner.unscoped_modes = AutonomousModes {
+            enabled: true,
+            paused: false,
+            fafo: true,
+        };
+
+        assert_eq!(inner.modes(Some("legacy-session")), AutonomousModes::default());
+    }
+
+    // Read-only delegated-run inspection must have intentional permission
+    // semantics: `read_agent`/`list_agents` classify as `action:read-agent`,
+    // and that class is a first-class member of the ONE authoritative
+    // pre-approvable set shared by the evaluator and the settings model. It
+    // used to exist in neither duplicate list, so an Autonomous parent with
+    // read-oriented pre-approvals enabled was prompted for a plain read.
+    #[test]
+    fn delegated_run_inspection_auto_allows_when_pre_approved_under_autonomous() {
+        let paths = crate::paths::CodeDwellerPaths::from_roots(
+            std::path::PathBuf::from("C:\\cd-test-readagent\\appdata"),
+            "test".to_string(),
+            std::path::PathBuf::from("C:\\cd-test-readagent\\project"),
+        );
+        let canonical: HashSet<String> = registry::CAPABILITY_KEYS
+            .iter()
+            .map(|item| item.to_string())
+            .collect();
+        for tool in ["read_agent", "list_agents"] {
+            let classified = crate::protected_boundary::classify_action(
+                tool,
+                &std::collections::BTreeMap::new(),
+                &paths,
+            );
+            let expected = if tool == "list_agents" { registry::SEARCH_LIST } else { registry::READ };
+            assert_eq!(classified.action_class, expected);
+            assert!(classified.is_read, "{tool} is read-only");
+            assert!(!classified.protected_boundary);
+            assert!(!classified.hard_deny);
+
+            // The exact Autonomous path the tool gate runs: evaluator with the
+            // user's persisted pre-approval set (which now can contain the
+            // class), broker trusted, no snapshot requirement for a read.
+            let (decision, prompt_required, silent, reason) = resolve_autonomous_decision(
+                is_hard_boundary(&classified.action_class),
+                AutonomousMode::Autonomous,
+                &classified.action_class,
+                &canonical,
+                false,
+                true,
+            );
+            assert_eq!(decision, "allow", "{tool} (reason: {reason})");
+            assert!(!prompt_required, "{tool} must not prompt in Autonomous mode");
+            assert!(silent);
+            assert_eq!(reason, "autonomous-preapproved");
+        }
+    }
+
+    // Drift guard for the old duplicate-list failure mode: the evaluator's
+    // pre-approvable set and the settings model's set are the same shared
+    // constant, so the settings UI can never offer a class the evaluator
+    // silently drops (or vice versa). Knowledge query/write were configurable
+    // but never honored; this pins the converged authority.
+    #[test]
+    fn evaluator_and_settings_authority_are_the_same_set() {
+        assert_eq!(
+            registry::CAPABILITY_KEYS,
+            crate::permissions::settings_pre_approvable_classes()
+        );
+        assert_eq!(crate::permissions::settings_pre_approvable_classes(), registry::CAPABILITY_KEYS);
+        // Hard boundaries stay binding: none of them is ever pre-approvable.
+        for boundary in registry::PROTECTED_ACTION_KEYS {
+            assert!(
+                !registry::CAPABILITY_KEYS.contains(boundary),
+                "{boundary} must never be pre-approvable"
+            );
+        }
+    }
+
+    // WS-PERM architecture test: commands Flint semantically understands must
+    // arrive at the autonomous gate as NORMAL action classes (so autonomous
+    // policy applies to them), and `action:unknown-effect` must remain
+    // deliberately outside the pre-approvable set. This keeps the gate
+    // consuming classifications rather than special-casing Flint.
+    #[test]
+    fn flint_classified_run_commands_follow_normal_autonomous_policy() {
+        let paths = crate::paths::CodeDwellerPaths::from_roots(
+            std::path::PathBuf::from("C:\\cd-test\\appdata"),
+            "test".to_string(),
+            std::path::PathBuf::from("C:\\cd-test\\project"),
+        );
+        let base: HashSet<String> = registry::CAPABILITY_KEYS.iter().map(|item| item.to_string()).collect();
+        for command in [
+            "printf 'a\\nb\\n' | grep -C 1 b",
+            "sed -n '1,10p;20,30p' file.txt",
+            "awk '{ total += $2 } END { print total }' file.txt",
+            "find src -maxdepth 2 -type f",
+            "rustfmt --edition 2021 --check src/foo.rs",
+            "cargo test",
+            "git status",
+            "rm src/foo.rs",
+            "git restore -- src/foo.rs",
+        ] {
+            let mut args = std::collections::BTreeMap::new();
+            args.insert("command".to_string(), serde_json::json!(command));
+            let classified =
+                crate::protected_boundary::classify_action("run_command", &args, &paths);
+            for permission in &classified.required_permissions {
+                let (decision, prompt, _silent, reason) = resolve_autonomous_decision(
+                    is_hard_boundary(permission), AutonomousMode::Autonomous, permission,
+                    &base, false, true,
+                );
+                assert_eq!(decision, "allow", "{command} permission {permission} must be autonomous-eligible (reason: {reason})");
+                assert!(!prompt, "{command}");
+            }
+        }
+        // A genuinely unknown command is never auto-approvable — the point is
+        // to classify understood commands correctly, not to trust unknowns.
+        let (decision, prompt, _silent, reason) = resolve_autonomous_decision(
+            is_hard_boundary(crate::protected_boundary::ACTION_UNKNOWN_EFFECT),
+            AutonomousMode::Autonomous,
+            crate::protected_boundary::ACTION_UNKNOWN_EFFECT,
+            &base,
+            false,
+            true,
+        );
+        assert_eq!(decision, "prompt");
+        assert!(prompt);
+        assert_eq!(reason, "hard-boundary");
+    }
+
     // Trusted broker: a pre-approved autonomous action auto-allows silently.
+    #[test]
+    fn run_and_write_are_independent_compound_autonomous_authorities() {
+        let paths = crate::paths::CodeDwellerPaths::from_roots(
+            std::path::PathBuf::from("C:\\cd-test-run-write\\appdata"),
+            "test".to_string(),
+            std::path::PathBuf::from("C:\\cd-test-run-write\\project"),
+        );
+        let mut args = std::collections::BTreeMap::new();
+        args.insert("command".to_string(), serde_json::json!("cargo test"));
+        let classified = crate::protected_boundary::classify_action("run_command", &args, &paths);
+        assert_eq!(
+            classified.required_permissions,
+            vec![registry::RUN.to_string(), registry::WRITE.to_string()]
+        );
+
+        for (approved, missing) in [
+            (preapproved(&[registry::RUN]), registry::WRITE),
+            (preapproved(&[registry::WRITE]), registry::RUN),
+        ] {
+            let decisions = classified.required_permissions.iter().map(|permission| {
+                (permission.as_str(), resolve_autonomous_decision(
+                    false,
+                    AutonomousMode::Autonomous,
+                    permission,
+                    &approved,
+                    false,
+                    true,
+                ))
+            }).collect::<Vec<_>>();
+            assert!(
+                decisions.iter().any(|(permission, result)| *permission == missing && result.1),
+                "missing {missing} must force a prompt: {decisions:?}"
+            );
+        }
+
+        let all = preapproved(&[registry::RUN, registry::WRITE]);
+        for permission in &classified.required_permissions {
+            let decision = resolve_autonomous_decision(
+                false,
+                AutonomousMode::Autonomous,
+                permission,
+                &all,
+                false,
+                true,
+            );
+            assert_eq!(decision.0, "allow", "{permission}");
+            assert!(!decision.1, "{permission}");
+        }
+    }
+
+    #[test]
+    fn fafo_auto_allows_every_ordinary_run_facet_without_preapproval() {
+        let paths = crate::paths::CodeDwellerPaths::from_roots(
+            std::path::PathBuf::from("C:\\cd-test-fafo-run\\appdata"),
+            "test".to_string(),
+            std::path::PathBuf::from("C:\\cd-test-fafo-run\\project"),
+        );
+        let mut args = std::collections::BTreeMap::new();
+        args.insert("command".to_string(), serde_json::json!("git fetch"));
+        let classified = crate::protected_boundary::classify_action("run_command", &args, &paths);
+        assert_eq!(
+            classified.required_permissions,
+            vec![
+                registry::RUN.to_string(),
+                registry::WRITE.to_string(),
+                registry::NETWORK_ACCESS.to_string(),
+            ]
+        );
+        for permission in &classified.required_permissions {
+            let decision = resolve_autonomous_decision(
+                false,
+                AutonomousMode::Fafo,
+                permission,
+                &preapproved(&[]),
+                false,
+                true,
+            );
+            assert_eq!(decision.0, "allow", "{permission}");
+            assert!(!decision.1, "{permission}");
+            assert_eq!(decision.3, "fafo-non-hard", "{permission}");
+        }
+    }
     #[test]
     fn autonomous_preapproved_allows_when_broker_trusted() {
         let (decision, prompt, silent, reason) = resolve_autonomous_decision(
@@ -1654,7 +1974,7 @@ mod tests {
             let (decision, _, _, reason) = resolve_autonomous_decision(
                 true,
                 AutonomousMode::Fafo,
-                "action:secret-egress",
+                registry::EXTERNAL_IRREVERSIBLE,
                 &preapproved(&[]),
                 false,
                 trusted,
@@ -1682,19 +2002,20 @@ mod tests {
         }
     }
 
-    // Destructive-local still requires a snapshot even with a trusted broker.
+    // Delete is ordinary Write in the user-facing model; protected locations
+    // and OS-destructive actions are enforced by their separate policy layer.
     #[test]
     fn destructive_local_requires_snapshot() {
         let (decision, _, _, reason) = resolve_autonomous_decision(
             false,
             AutonomousMode::Autonomous,
-            "action:destructive-local",
-            &preapproved(&["action:destructive-local"]),
+            registry::WRITE,
+            &preapproved(&[registry::WRITE]),
             false,
             true,
         );
-        assert_eq!(decision, "prompt");
-        assert_eq!(reason, "snapshot-required");
+        assert_eq!(decision, "allow");
+        assert_eq!(reason, "autonomous-preapproved");
     }
 
     // -- action-log chain isolation & recovery -----------------------------
@@ -1811,7 +2132,7 @@ mod tests {
 
     #[test]
     fn distinct_roots_derive_distinct_targets() {
-        let a = paths_for_root(PathBuf::from(r"C:\Users\munii\.codedweller"));
+        let a = paths_for_root(PathBuf::from(r"C:\Users\x\.codedweller"));
         let b = paths_for_root(PathBuf::from(r"E:\.codedweller"));
         assert_ne!(data_root_id(&a), data_root_id(&b));
         assert_ne!(scoped_target_for(&a), scoped_target_for(&b));
@@ -1823,20 +2144,20 @@ mod tests {
     #[test]
     fn equivalent_spellings_derive_the_same_target() {
         let base = data_root_id(&paths_for_root(PathBuf::from(
-            r"C:\Users\munii\.codedweller",
+            r"C:\Users\x\.codedweller",
         )));
         // Forward slashes.
         assert_eq!(
             base,
             data_root_id(&paths_for_root(PathBuf::from(
-                r"C:/Users/munii/.codedweller"
+                r"C:/Users/x/.codedweller"
             )))
         );
         // Trailing separator.
         assert_eq!(
             base,
             data_root_id(&paths_for_root(PathBuf::from(
-                r"C:\Users\munii\.codedweller\"
+                r"C:\Users\x\.codedweller\"
             )))
         );
         // Drive-letter / path case (Windows is case-insensitive).
@@ -1844,7 +2165,7 @@ mod tests {
             assert_eq!(
                 base,
                 data_root_id(&paths_for_root(PathBuf::from(
-                    r"c:\users\munii\.codedweller"
+                    r"c:\users\x\.codedweller"
                 )))
             );
         }
@@ -1854,7 +2175,7 @@ mod tests {
     // raw filesystem path so Credential Manager entries are not path-readable.
     #[test]
     fn raw_path_not_in_scoped_target() {
-        let raw = r"C:\Users\munii\.codedweller";
+        let raw = r"C:\Users\x\.codedweller";
         let paths = paths_for_root(PathBuf::from(raw));
         let target = scoped_target_for(&paths);
         let raw_lower = raw.to_ascii_lowercase().replace('\\', "/");

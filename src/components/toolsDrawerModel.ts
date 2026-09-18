@@ -1,6 +1,8 @@
 export type ToolsDrawerAction =
-  | "taskBoard"
+  | "agents"
   | "viewport"
+  | "browser"
+  | "artifacts"
   | "projectRoot"
   | "console"
   | "sessions"
@@ -18,9 +20,9 @@ export interface ToolsDrawerItem {
 export function buildToolsDrawerItems(shortcutsWired: boolean): ToolsDrawerItem[] {
   return [
     {
-      action: "taskBoard",
-      title: "Task Board",
-      meta: "agentic queue · phases · pulse runs",
+      action: "agents",
+      title: "Subagents",
+      meta: "durable sessions · transcripts · controls",
       keyHint: shortcutsWired ? "Ctrl+B" : null,
       tone: "blue",
     },
@@ -30,6 +32,20 @@ export function buildToolsDrawerItems(shortcutsWired: boolean): ToolsDrawerItem[
       meta: "status · diff · code · terminal · browser · reasoning",
       keyHint: shortcutsWired ? "Ctrl+\\" : null,
       tone: "accent",
+    },
+    {
+      action: "browser",
+      title: "Browser",
+      meta: "tabs · live page · pick elements",
+      keyHint: null,
+      tone: "blue",
+    },
+    {
+      action: "artifacts",
+      title: "Artifacts",
+      meta: "plans · summaries · files the agent wrote",
+      keyHint: null,
+      tone: "gold",
     },
     {
       action: "projectRoot",

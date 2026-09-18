@@ -2,45 +2,70 @@ import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 
 describe("Code Viewport git diff contracts", () => {
-  test("Agent viewport labels planning and failure review states honestly", () => {
+  test("Agent viewport labels run states honestly", () => {
     const source = readFileSync(new URL("../src/components/AgentViewportPanel.tsx", import.meta.url), "utf8");
 
-    expect(source).toContain('needs_planning_review: { label: "Planning Review"');
-    // Spec I2: `failed_pending_review` = automated triage; the user-decision
-    // state is the separate `awaiting_user_review`.
-    expect(source).toContain('failed_pending_review: { label: "Failure Triage"');
-    expect(source).toContain('awaiting_user_review: { label: "Incomplete · Pending User Review"');
-    expect(source).not.toContain('needs_planning_review: { label: "Pending Agent Review"');
-    expect(source).not.toContain('failed_pending_review: { label: "Pending User Review"');
+    expect(source).toContain('ready_for_review: { label: "Ready for review"');
+    expect(source).toContain('waiting_for_parent: { label: "Has a question"');
+    expect(source).toContain('taken_over: { label: "Taken over"');
+    // The serialized status stays `stopped` for compatibility, while the UI
+    // names its new resumable meaning: Paused, distinct from Failed.
+    expect(source).toContain('stopped: { label: "Paused"');
+    expect(source).not.toContain('label: "Failed/Cancelled"');
   });
 
   test("Live Diff tab requests and renders backend git diff bodies", () => {
     const source = readFileSync(new URL("../src/components/AgentViewportPanel.tsx", import.meta.url), "utf8");
+    // The per-line body is rendered by the shared diff view every surface
+    // uses, so the line-type contract lives with that renderer now.
+    const diffViewSource = readFileSync(new URL("../src/components/diff/DiffRowsView.tsx", import.meta.url), "utf8");
 
-    expect(source).toContain("const gitDiff = useCodeModeStore((state) => state.gitDiff);");
-    expect(source).toContain("const loadGitDiff = useCodeModeStore((state) => state.loadGitDiff);");
+    expect(source).toContain("const gitDiff = codeMode((state) => state.gitDiff);");
+    expect(source).toContain("const loadGitDiff = codeMode((state) => state.loadGitDiff);");
     expect(source).toContain("void loadGitDiff(diffScope);");
     expect(source).toContain("buildLiveDiffRenderState({");
     expect(source).toContain('data-live-diff-git-body="true"');
     expect(source).toContain("data-live-diff-git-file={file.path}");
     expect(source).toContain("data-git-metadata-disclosure={file.path}");
     expect(source).toContain("<LiveDiffFileHeader");
-    expect(source).toContain("data-git-diff-line-type={line.type}");
+    expect(source).toContain("<DiffRowsView lines={lines}");
+    expect(diffViewSource).toContain("data-git-diff-line-type={row.kind}");
+    expect(diffViewSource).toContain('data-git-diff-line-type="hunk"');
     expect(source).not.toContain("Do not fake");
+  });
+
+  test("Live Diff restores applied records from the durable Code Mode ledger", () => {
+    const backendSource = readFileSync(new URL("../src-tauri/src/code_mode.rs", import.meta.url), "utf8");
+    const storeSource = readFileSync(new URL("../src/stores/codeModeStore.ts", import.meta.url), "utf8");
+    const viewportSource = readFileSync(new URL("../src/components/AgentViewportPanel.tsx", import.meta.url), "utf8");
+
+    expect(backendSource).toContain("const APPLIED_DIFF_LEDGER_VERSION: u32 = 1;");
+    expect(backendSource).toContain("fn persist_applied_diff_ledger(");
+    expect(backendSource).toContain("fn restore_applied_diffs(");
+    expect(backendSource).toContain("restore_applied_diffs(&paths, &state, &root);");
+    expect(backendSource).toContain("fn replace_file_atomically(");
+    expect(backendSource).not.toContain("fs::remove_dir_all(&dir);");
+    expect(storeSource).toContain("const appliedDiffs = await codeModeAppliedDiffs(sessionId).catch(() => []);");
+    expect(viewportSource).toContain("Applied changes · {visibleApplied.length}");
+    expect(viewportSource).toContain("openAppliedDiffCenterStage(diff.path, liveDiffSessionId, liveDiffCodeMode)");
   });
 
   test("Live Diff and Code panes preserve long lines with horizontal scrolling", () => {
     const viewportSource = readFileSync(new URL("../src/components/AgentViewportPanel.tsx", import.meta.url), "utf8");
-    const codeBlockSource = readFileSync(new URL("../src/components/ui/CodeBlock.tsx", import.meta.url), "utf8");
+    const diffViewSource = readFileSync(new URL("../src/components/diff/DiffRowsView.tsx", import.meta.url), "utf8");
+    const appCssSource = readFileSync(new URL("../src/App.css", import.meta.url), "utf8");
 
     expect(viewportSource).toContain("min-w-full overflow-x-auto py-1");
-    expect(viewportSource).toContain("grid w-max min-w-full grid-cols-[42px_max-content]");
+    // Diff rows carry two real line-number gutters plus a marker column, and
+    // stay `w-max min-w-full` so a long line scrolls rather than wrapping.
+    expect(diffViewSource).toContain("min-w-full overflow-x-auto py-1");
+    expect(diffViewSource).toContain("grid w-max min-w-full grid-cols-[44px_44px_14px_max-content]");
     expect(viewportSource).toContain("grid w-max min-w-full grid-cols-[42px_16px_max-content]");
-    expect(viewportSource).toContain("overflow-x-auto p-3 text-[10.5px]");
+    expect(viewportSource).toContain("overflow-x-auto p-3 text-meta");
     expect(viewportSource).toContain("w-max min-w-full whitespace-pre");
-    expect(codeBlockSource).toContain('overflowX: "auto"');
-    expect(codeBlockSource).toContain('whiteSpace: "pre"');
+    expect(appCssSource).toContain('@source "../node_modules/@streamdown/code/dist/*.js";');
   });
+
 
   test("Code pane refuses unsafe full-file preview reads", () => {
     const backendSource = readFileSync(new URL("../src-tauri/src/code_mode.rs", import.meta.url), "utf8");
@@ -68,7 +93,7 @@ describe("Code Viewport git diff contracts", () => {
     expect(storeSource).toContain("recordObservedRead: (event)");
     expect(storeSource).toContain("activeFilePath: observed.path");
     expect(storeSource).toContain("previewFromObservation(observed)");
-    expect(timelineStoreSource).toContain("useCodeModeStore.getState().recordObservedRead(event);");
+    expect(timelineStoreSource).toContain("findCodeModeStore(eventSessionId ?? null)?.getState().recordObservedRead(event);");
     expect(viewportSource).toContain('data-code-observed-read="true"');
     expect(viewportSource).toContain("lines ${observation.startLine}-${observation.endLine}");
   });
@@ -89,7 +114,7 @@ describe("Code Viewport git diff contracts", () => {
     expect(storeSource).toContain('codeModeEvent === "codeModeGitStatus"');
     expect(storeSource).toContain('codeModeEvent === "codeModeGitBranches"');
     expect(storeSource).toContain("set(gitState)");
-    expect(timelineStoreSource).toContain("useCodeModeStore.getState().recordObservedRead(event);");
+    expect(timelineStoreSource).toContain("findCodeModeStore(eventSessionId ?? null)?.getState().recordObservedRead(event);");
   });
 
   test("Project Root aggregate diff totals come from the full git diff, not the truncated tree", () => {
@@ -141,14 +166,15 @@ describe("unified viewport detached parity contracts", () => {
     expect(source).toContain('{panelId === "viewport" && <AgentViewportPanel panelId="viewport" mode="detached" PanelChrome={PanelChrome} />}');
   });
 
-  test("the viewport hydrates code mode state from the persisted backend root", () => {
+  test("the viewport hydrates code mode state from the visible session root", () => {
     const source = readFileSync(new URL("../src/components/AgentViewportPanel.tsx", import.meta.url), "utf8");
 
     expect(source).toContain("function useCodeViewportWorkspaceHydration(enabled: boolean)");
-    expect(source).toContain("const rootState = await codeModeGetWorkspaceRoot();");
+    expect(source).toContain("const sessionWorkspaceRoot = chatStore((state) => state.workspaceRoot);");
+    expect(source).not.toContain("codeModeGetWorkspaceRoot()");
     expect(source).toContain("await loadWorkspace(resolvedRoot);");
     expect(source).toContain("useCodeViewportWorkspaceHydration(true);");
-    expect(source).toContain("codeViewportHydrationInFlightRoot === resolvedRoot");
+    expect(source).toContain("codeViewportHydrationInFlightRoot.get(sessionId) === resolvedRoot");
   });
 
   test("Live Diff waits for a hydrated workspace root before loading git diff", () => {
@@ -178,7 +204,7 @@ describe("unified viewport detached parity contracts", () => {
     expect(source).toContain("function activityTabForEvent(event: ExecutionEvent): ViewportTabId | null");
     expect(source).toContain("const tab = observationTab(observation);");
     expect(source).toContain('if (tab === "status" && !isMeaningfulStatusObservation(observation)) return null;');
-    expect(source).toContain("if (current.selectedTaskId && !eventTargetsTask(event, current.selectedTaskId)) return;");
+    expect(source).toContain("if (current.selectedTaskId && !eventTargetsRun(event, current.selectedTaskId)) return;");
     expect(source).not.toContain("const tab = eventTab(event);\n      const current = liveRef.current;");
   });
 

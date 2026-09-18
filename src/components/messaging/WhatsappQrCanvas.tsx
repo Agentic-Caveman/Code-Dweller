@@ -10,5 +10,5 @@ export function WhatsappQrCanvas({ payload }: { payload: string }) {
       void QRCode.toCanvas(canvasRef.current, payload, { width: 196, margin: 1 }).catch(() => undefined);
     }
   }, [payload]);
-  return <canvas ref={canvasRef} className="rounded-[8px] bg-white p-1" data-messaging-qr-canvas="true" />;
+  return <canvas ref={canvasRef} className="rounded-panel bg-white p-1" data-messaging-qr-canvas="true" />;
 }

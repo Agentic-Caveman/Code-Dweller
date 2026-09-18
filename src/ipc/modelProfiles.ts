@@ -10,7 +10,7 @@ export interface ModelProfileSaveResult {
   modelId: string;
   profile: ModelProfile;
   profilePath: string;
-  snapshotId: string;
+  snapshotId: string | null;
   atomicWrite: boolean;
   dataRoot: string;
   timestamp: string;

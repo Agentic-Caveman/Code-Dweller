@@ -4,7 +4,6 @@ import { useSessionUiStore } from "../src/stores/sessionUiStore";
 
 const appSource = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8").replace(/\r\n/g, "\n");
 const appCssSource = readFileSync(new URL("../src/App.css", import.meta.url), "utf8").replace(/\r\n/g, "\n");
-const taskBoardStoreSource = readFileSync(new URL("../src/stores/taskBoardStore.ts", import.meta.url), "utf8");
 const sessionUiStoreSource = readFileSync(new URL("../src/stores/sessionUiStore.ts", import.meta.url), "utf8");
 const chatHistoryStoreSource = readFileSync(new URL("../src/stores/chatHistoryStore.ts", import.meta.url), "utf8");
 const modeThemeSource = readFileSync(new URL("../src/lib/modeTheme.ts", import.meta.url), "utf8");
@@ -56,26 +55,27 @@ describe("Phase 0 placeholder convention", () => {
     const inferenceRsSource = readFileSync(new URL("../src-tauri/src/inference.rs", import.meta.url), "utf8");
 
     expect(chatHistoryStoreSource).toContain("status.noThink && status.noThink.kind !== \"none\"");
-    expect(chatHistoryStoreSource).toContain("suppressThinking: noThink && noThinkSupported");
+    // Legacy flag seeds suppression; the composer's per-role reasoning selector
+    // is authoritative on local boolean-thinking models (explicit On/Off).
+    expect(chatHistoryStoreSource).toContain("let suppressThinking = noThink && noThinkSupported;");
+    expect(chatHistoryStoreSource).toContain("localReasoning?.thinkingToggle");
+    expect(chatHistoryStoreSource).toContain("suppressThinking,");
     expect(inferenceTsSource).toContain("suppressThinking?: boolean");
     expect(inferenceTsSource).toContain("NoThinkMechanism");
     expect(inferenceRsSource).toContain("pub suppress_thinking: bool");
-    expect(inferenceRsSource).toContain("fn no_think_mechanism_for_route");
+    expect(inferenceRsSource).toContain("fn no_think_mechanism_for_template");
     expect(inferenceRsSource).toContain('"chat_template_kwargs"');
   });
 
-  test("browser task fixtures are marked as placeholders in their user-facing descriptions", () => {
-    expect(taskBoardStoreSource).toContain("description: `PLACEHOLDER:");
-  });
 });
 
 describe("Phase 1 truth wiring", () => {
-  test("dashboard status is derived from task and streaming state instead of hardcoded copy", () => {
+  test("dashboard status is derived from agent-run and streaming state instead of hardcoded copy", () => {
     expect(appSource).not.toContain("Good evening, ${userName}");
     expect(appSource).not.toContain("4 tasks queued");
-    expect(appSource).toContain("queuedTaskCount");
-    expect(appSource).toContain('task.status === "queued"');
-    expect(appSource).toContain("useTaskBoardStore");
+    expect(appSource).toContain("queuedRunCount");
+    expect(appSource).toContain("isActivelyRunningRun(session.run.status)");
+    expect(appSource).toContain("useAgentRunStore");
     expect(appSource).toContain("isStreaming");
     expect(appSource).toContain("dashboardGreeting");
   });
@@ -107,18 +107,18 @@ describe("Phase 1 truth wiring", () => {
     expect(appSource).toContain("data-open-chat-library");
   });
 
-  test("UI preferences include and wire the two half-backed settings", () => {
-    for (const field of ["agentViewportOpenByDefault", "autoCompactAt75"]) {
+  test("UI preferences keep auto-compact wiring but no longer auto-open panels", () => {
+    for (const field of ["autoCompactAt75"]) {
       expect(bootTsSource).toContain(`${field}: boolean`);
       expect(bootTsSource).toContain(`${field}?: boolean`);
       expect(bootRsSource).toContain(field);
     }
     expect(appSource).toContain("updatePreferences");
-    expect(appSource).toContain("preferences?.agentViewportOpenByDefault");
+    expect(appSource).not.toContain("preferences?.agentViewportOpenByDefault");
     expect(appSource).toContain("preferences?.autoCompactAt75");
     expect(chatHistoryStoreSource).toContain("usePreferencesStore");
     expect(chatHistoryStoreSource).toContain("autoCompactAt75");
-    expect(chatHistoryStoreSource).toContain('runCompact("auto")');
+    expect(chatHistoryStoreSource).toContain('runCompact("auto"');
   });
 
   test("Ctrl+N is a wired Windows shortcut for creating a new session", () => {
@@ -141,11 +141,20 @@ describe("Phase 1 truth wiring", () => {
 
 describe("Phase 2 token system", () => {
   test("global CSS exposes the requested type, color, surface, and radius tokens", () => {
-    expect(appCssSource).toContain("--font-display: 20px");
-    expect(appCssSource).toContain("--font-body: 14px");
-    expect(appCssSource).toContain("--font-ui: 12px");
-    expect(appCssSource).toContain("--font-label: 10.5px");
-    expect(appCssSource).toContain("--text-muted: #7b7871");
+    // The eight-step scale replaced --font-display/body/ui/label. Each step is
+    // a multiple of --ui-scale, which is what makes density resize the whole
+    // interface instead of the four tokens almost nothing used to read.
+    expect(appCssSource).toContain("--text-micro: calc(10px * var(--ui-scale, 1))");
+    expect(appCssSource).toContain("--text-body: calc(14px * var(--ui-scale, 1))");
+    expect(appCssSource).toContain("--text-display: calc(20px * var(--ui-scale, 1))");
+    expect(appCssSource).not.toContain("--font-body: 14px");
+    // The ramp was dimmed off near-white toward the Ayu register. Muted moved
+    // only enough to keep the warm cast consistent — it holds the same 4.3:1
+    // against the base background it always had, so the least legible text in
+    // the app did not get less legible.
+    expect(appCssSource).toContain("--text-primary: #b5b1a9");
+    expect(appCssSource).toContain("--text-secondary: #938f87");
+    expect(appCssSource).toContain("--text-muted: #7f7b73");
     expect(appCssSource).toContain("--status-amber: #d9a53a");
     expect(appCssSource).toContain("--glass-bg-faint: rgba(22, 22, 25, 0.30)");
     expect(appCssSource).toContain("--r-sm: 7px");
@@ -174,7 +183,6 @@ describe("Phase 3 UI primitives", () => {
       ["PanelHeader.tsx", "export function PanelHeader"],
       ["Menu.tsx", "export function Menu"],
       ["SessionCard.tsx", "export function SessionCard"],
-      ["CodeBlock.tsx", "export const CodeBlock = memo("],
       ["tones.ts", "export const toneVar"],
     ] as const;
 
@@ -188,25 +196,26 @@ describe("Phase 3 UI primitives", () => {
   test("App consumes the shared primitive layer for common chrome", () => {
     expect(appSource).toContain('from "./components/ui/Button"');
     expect(appSource).toContain('from "./components/ui/Card"');
-    expect(appSource).toContain('from "./components/ui/CodeBlock"');
+    expect(appSource).toContain('from "./components/chat/ChatMessageMarkdown"');
     expect(appSource).toContain('from "./components/ui/Menu"');
     expect(appSource).toContain('from "./components/ui/PanelHeader"');
     expect(appSource).toContain('from "./components/ui/SessionCard"');
     expect(appSource).toContain('from "./components/ui/tones"');
     expect(appSource).toContain("<Button");
     expect(appSource).toContain("<Card");
-    expect(appSource).toContain("<CodeBlock");
+    expect(appSource).toContain("<ChatMessageMarkdown");
     expect(appSource).toContain("<Menu");
     expect(appSource).toContain("<PanelHeader");
     expect(appSource).toContain("<SessionCard");
   });
 });
 
+
 describe("Phase 4 mode environment", () => {
   test("central mode theme map owns labels, accents, and behavioral descriptions", () => {
     expect(modeThemeSource).toContain("export const modeTheme");
     expect(modeThemeSource).toContain("direct chat");
-    expect(modeThemeSource).toContain("decides per message");
+    expect(modeThemeSource).toContain("workflows for multi-agents");
     expect(modeThemeSource).toContain("repo-aware coding agent");
     expect(modeThemeSource).toContain("accentRgb");
     expect(modeThemeSource).toContain("modeNoticeText");
@@ -220,26 +229,18 @@ describe("Phase 4 mode environment", () => {
     expect(appSource).toContain('"--mode-accent": theme.accentVar');
     expect(appSource).toContain('"--mode-accent-rgb": theme.accentRgb');
     expect(appSource).toContain("linear-gradient(90deg,transparent,rgba(var(--mode-accent-rgb),0.55),transparent)");
-    expect(appSource).toContain("data-mode-topstrip-chip");
     expect(appSource).toContain("rgba(var(--mode-accent-rgb), 0.07)");
   });
 
-  test("mode changes create a visible mode-tinted system notice", () => {
-    expect(chatHistoryStoreSource).toContain("modeNoticeText(nextMode)");
-    expect(appSource).not.toContain("messages.filter((message) => !isModeSwitchNotice(message))");
-    expect(appSource).toContain("data-chat-system-notice");
-    expect(appSource).toContain("text-[var(--mode-accent)]");
-    expect(appSource).toContain("border-[rgba(var(--mode-accent-rgb),0.28)]");
-  });
 });
 
 describe("Phase 5 surface redesigns", () => {
   test("composer controls are grouped and secondary controls live below the composer", () => {
     expect(appSource).toContain('data-composer-cluster="attachments"');
     expect(appSource).toContain('data-composer-cluster="actions"');
-    expect(appSource).toContain("<PermissionsChip />");
-    expect(appSource).toContain("<WorkspaceRootChip root={workspaceRoot} />");
-    expect(appSource).toContain("<ModelPicker />");
+    expect(appSource).toContain("<PermissionsChip compact=");
+    expect(appSource).toContain("<WorkspaceRootChip root={workspaceRoot} compact=");
+    expect(appSource).toContain("<ModelPicker compact=");
     expect(appSource).toContain('data-context-ring="true"');
     expect(appSource).not.toContain(">ctx<");
     expect(appSource).toContain("Current context usage");
@@ -256,11 +257,7 @@ describe("Phase 5 surface redesigns", () => {
     expect(agentViewportSource).toContain("READ ONLY");
   });
 
-  test("task board, dashboard, and execution stream replace raw scaffolding copy", () => {
-    expect(appSource).toContain("PLACEHOLDER — example task");
-    expect(appSource).toContain("queued → running → review → done");
-    expect(appSource).toContain("tasks · live");
-    expect(appSource).toContain("Active tasks render here · PLACEHOLDER");
+  test("the execution stream replaces raw scaffolding copy", () => {
     expect(toolTimelineSource).toContain("DETAIL_LABELS");
     expect(toolTimelineSource).toContain("commandPreview: \"command\"");
     expect(toolTimelineSource).toContain("exitCode: \"exit code\"");
@@ -287,31 +284,39 @@ describe("Phase 6 motion and layout reflow", () => {
     expect(appSource).toContain("<PopMotion");
   });
 
-  test("docked panels exit and chat content reflows around docked panels", () => {
+  test("chat content still reflows to its own insets, with nothing left to dock", () => {
+    // The reflow variables outlive the dock: the composer, the permission
+    // prompt and the workspace pane all size themselves from them. What is gone
+    // is the aside they used to reflow around — panels are workspace surfaces,
+    // so nothing floats over the conversation and no dock animates in or out.
     expect(appSource).toContain("function useChatReflowStyle");
     expect(appSource).toContain("--chat-reflow-left");
     expect(appSource).toContain("--chat-reflow-right");
-    expect(appSource).toContain("<AnimatePresence initial={false}>");
-    expect(appSource).toContain("exit={mode === \"docked\" ? { x: 24, opacity: 0 } : undefined}");
-    expect(appSource).toContain("left-[calc(60px+var(--chat-reflow-left))]");
+    expect(appSource).toContain("const contentLeft = showLeftRail");
+    expect(appSource).toContain("style={{ left: contentLeft }}");
     expect(appSource).toContain("right-[var(--chat-reflow-right)]");
+    expect(appSource).not.toContain("<AnimatePresence initial={false}>");
+    expect(appSource).not.toContain("<DockedPanel");
   });
 
-  test("permission prompt follows the same reflow and width rails as the composer", () => {
-    expect(permissionPromptSource).toContain("left-[calc(60px+var(--chat-reflow-left))]");
+  test("permission prompt is scoped to its own re-entrant chat surface", () => {
+    expect(permissionPromptSource).toContain('closest<HTMLElement>("[data-chat-surface]")');
+    expect(permissionPromptSource).toContain("left-[var(--chat-reflow-left)]");
     expect(permissionPromptSource).toContain("right-[var(--chat-reflow-right)]");
-    expect(permissionPromptSource).toContain("px-[clamp(16px,4vw,96px)]");
+    expect(permissionPromptSource).toContain("px-[clamp(12px,3vw,48px)]");
     expect(permissionPromptSource).toContain("max-w-[760px]");
     expect(permissionPromptSource).toContain("rounded-[var(--r-lg)]");
     expect(permissionPromptSource).toContain("bg-[var(--glass-bg-strong)]");
+    expect(permissionPromptSource).toContain('className="absolute');
+    expect(permissionPromptSource).not.toContain('className="fixed');
     expect(permissionPromptSource).not.toContain("left-[calc(60px+min(18vw,360px))]");
   });
 
   test("plan tasks panel sizes to content and caps at the docked-panel bottom inset", () => {
     expect(planTasksPanelSource).toContain("fixed top-16");
     expect(planTasksPanelSource).toContain("max-h-[calc(100vh-5rem)]");
-    expect(planTasksPanelSource).toContain("overflow-hidden rounded-[18px]");
-    expect(planTasksPanelSource).toContain("min-h-0 flex-1 overflow-y-auto");
+    expect(planTasksPanelSource).toContain("overflow-hidden rounded-overlay");
+    expect(planTasksPanelSource).toContain("min-h-0 flex-1 overflow-y-scroll");
     expect(planTasksPanelSource).not.toContain("fixed bottom-4 top-16");
     expect(planTasksPanelSource).not.toContain("max-h-[calc(100vh-8rem)] overflow-y-auto");
   });

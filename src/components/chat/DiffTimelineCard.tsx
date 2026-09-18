@@ -2,17 +2,20 @@ import { Check, ChevronDown, ChevronRight, Diff, Maximize2, RotateCcw, X } from 
 import { useEffect, useState } from "react";
 import type { DiffCardLifecycle } from "../../lib/toolTimeline";
 import { buildDiffRows } from "../../lib/diffRowsModel";
-import { parseGitDiffLines, type GitDiffLine, type GitDiffLineType } from "../../lib/gitDiffModel";
+import { parseGitDiffLines, type GitDiffLine } from "../../lib/gitDiffModel";
+import { DiffRowsView } from "../diff/DiffRowsView";
 import { codeModeAppliedDiffPreview, type PendingDiff } from "../../ipc/codeMode";
-import { useCodeModeStore } from "../../stores/codeModeStore";
+import { useCodeModeStoreForSurface } from "../../stores/codeModeContext";
+import { useChatHistoryStoreForSurface } from "../../stores/chatHistoryContext";
 import { useCenterStageStore } from "../../stores/centerStageStore";
+import { describeError } from "../../lib/describeError";
 
 // Inline diff rows for the staged-edit preview. Mirrors the Live Diff tab's
 // pending renderer (same buildDiffRows source), scaled down for chat.
 function InlineDiffPreview({ diff }: { diff: PendingDiff }) {
   const rows = buildDiffRows(diff);
   return (
-    <div className="mono min-w-full overflow-x-auto py-1 text-[10px] leading-[1.55]">
+    <div className="mono min-w-full overflow-x-auto py-1 text-meta leading-[1.55]">
       {rows.map((row) => (
         <div
           key={row.key}
@@ -44,26 +47,12 @@ function InlineDiffPreview({ diff }: { diff: PendingDiff }) {
   );
 }
 
-function gitLineClass(type: GitDiffLineType): string {
-  if (type === "add") return "bg-[rgba(61,186,110,0.1)] text-[rgba(155,220,182,0.9)]";
-  if (type === "rem") return "bg-[rgba(217,85,85,0.1)] text-[rgba(232,165,165,0.9)]";
-  if (type === "hunk") return "bg-[rgba(231,229,224,0.09)] text-[var(--mode-accent)]";
-  if (type === "meta") return "text-[var(--text-muted)]";
-  return "text-[var(--text-secondary)]";
-}
-
-// Bounded unified-diff body rendered with the shared git-diff parser. Used by
-// the applied/ledger preview here and by the tool timeline's file-edit rows.
+// Bounded unified-diff body rendered by the shared Pierre-style row renderer
+// (real file line numbers, separated +/- marker, word-level highlighting).
+// Used by the applied/ledger preview here and by the tool timeline's
+// file-edit rows.
 export function GitDiffBody({ lines }: { lines: GitDiffLine[] }) {
-  return (
-    <div className="mono min-w-full overflow-x-auto py-1 text-[10px] leading-[1.55]">
-      {lines.map((line, index) => (
-        <div key={`${index}-${line.text}`} className={`w-max min-w-full whitespace-pre px-3 ${gitLineClass(line.type)}`}>
-          {line.text}
-        </div>
-      ))}
-    </div>
-  );
+  return <DiffRowsView lines={lines} />;
 }
 
 // "Keep" is a UI acknowledgment of an applied ledger edit — the edit stays on
@@ -84,11 +73,16 @@ export function DiffTimelineCard({
 }: {
   item: { id: string; path: string; added: number; removed: number; lifecycle: DiffCardLifecycle };
 }) {
-  const pendingDiffs = useCodeModeStore((state) => state.pendingDiffs);
-  const appliedDiffs = useCodeModeStore((state) => state.appliedDiffs);
-  const acceptDiff = useCodeModeStore((state) => state.acceptDiff);
-  const rejectDiff = useCodeModeStore((state) => state.rejectDiff);
-  const undoAppliedDiff = useCodeModeStore((state) => state.undoAppliedDiff);
+  // This card lives in a session transcript, so its diff state is that
+  // session's — not whichever workspace the app last opened.
+  const codeMode = useCodeModeStoreForSurface();
+  const pendingDiffs = codeMode((state) => state.pendingDiffs);
+  const appliedDiffs = codeMode((state) => state.appliedDiffs);
+  const chatStore = useChatHistoryStoreForSurface();
+  const sessionId = chatStore((state) => state.sessionId);
+  const acceptDiff = codeMode((state) => state.acceptDiff);
+  const rejectDiff = codeMode((state) => state.rejectDiff);
+  const undoAppliedDiff = codeMode((state) => state.undoAppliedDiff);
   const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const [kept, setKept] = useState(() => keptCards.has(item.id));
@@ -112,18 +106,18 @@ export function DiffTimelineCard({
   useEffect(() => {
     if (!open || state !== "applied" || appliedPreview !== null || previewError !== null) return;
     let cancelled = false;
-    void codeModeAppliedDiffPreview(item.path)
+    void codeModeAppliedDiffPreview(item.path, sessionId)
       .then((preview) => {
         if (cancelled) return;
         setAppliedPreview(parseGitDiffLines(preview.diff));
       })
       .catch((error) => {
-        if (!cancelled) setPreviewError(error instanceof Error ? error.message : String(error));
+        if (!cancelled) setPreviewError(describeError(error));
       });
     return () => {
       cancelled = true;
     };
-  }, [open, state, appliedPreview, previewError, item.path]);
+  }, [open, state, appliedPreview, previewError, item.path, sessionId]);
 
   async function run(action: () => Promise<void>) {
     setBusy(true);
@@ -187,7 +181,7 @@ export function DiffTimelineCard({
         state === "staged" ? "A R E" : state === "applied" && !kept ? "K U E" : undefined
       }
       onKeyDown={onKeyDown}
-      className="overflow-hidden rounded-[8px] border border-[rgba(201,168,76,0.28)] bg-[rgba(201,168,76,0.05)] outline-none focus-visible:border-[var(--mode-accent)] focus-visible:ring-1 focus-visible:ring-[var(--mode-accent)]"
+      className="overflow-hidden rounded-panel border border-[rgba(201,168,76,0.28)] bg-[rgba(201,168,76,0.05)] outline-none focus-visible:border-[var(--mode-accent)] focus-visible:ring-1 focus-visible:ring-[var(--mode-accent)]"
     >
       <div className="flex min-w-0 items-center gap-2 px-3 py-2">
         <button
@@ -199,12 +193,12 @@ export function DiffTimelineCard({
         >
           <Chevron size={11} className={`shrink-0 text-[var(--text-muted)] ${expandable ? "" : "opacity-0"}`} />
           <Diff size={12} className="shrink-0 text-[var(--accent-gold)]" />
-          <span className="mono min-w-0 flex-1 truncate text-[11px] font-semibold text-[var(--text-primary)]">
+          <span className="mono min-w-0 flex-1 truncate text-ui font-semibold text-[var(--text-primary)]">
             {item.path}
           </span>
         </button>
-        <span className="mono shrink-0 text-[10px] text-[var(--status-green)]">+{added}</span>
-        <span className="mono shrink-0 text-[10px] text-[var(--status-red)]">-{removed}</span>
+        <span className="mono shrink-0 text-meta text-[var(--status-green)]">+{added}</span>
+        <span className="mono shrink-0 text-meta text-[var(--status-red)]">-{removed}</span>
         {state === "staged" && (
           <div className="flex shrink-0 items-center gap-1">
             <button
@@ -221,7 +215,7 @@ export function DiffTimelineCard({
                     .join("\n"),
                 })
               }
-              className="flex h-5 w-5 shrink-0 items-center justify-center rounded-[5px] border border-transparent text-[var(--text-secondary)] transition hover:border-[var(--glass-border-hi)] hover:text-[var(--mode-accent)]"
+              className="flex h-5 w-5 shrink-0 items-center justify-center rounded-control border border-transparent text-[var(--text-secondary)] transition hover:border-[var(--glass-border-hi)] hover:text-[var(--mode-accent)]"
             >
               <Maximize2 size={9} />
             </button>
@@ -230,7 +224,7 @@ export function DiffTimelineCard({
               data-diff-card-action="accept"
               disabled={busy}
               onClick={() => void run(() => acceptDiff(item.path))}
-              className="mono inline-flex items-center gap-1 rounded-[6px] border border-[rgba(78,201,139,0.34)] bg-[rgba(78,201,139,0.08)] px-2 py-0.5 text-[9px] font-semibold uppercase tracking-[0.3px] text-[var(--status-green)] transition hover:border-[rgba(78,201,139,0.6)] disabled:opacity-45"
+              className="mono inline-flex items-center gap-1 rounded-control border border-[rgba(78,201,139,0.34)] bg-[rgba(78,201,139,0.08)] px-2 py-0.5 text-label font-semibold uppercase tracking-[0.3px] text-[var(--status-green)] transition hover:border-[rgba(78,201,139,0.6)] disabled:opacity-45"
             >
               <Check size={10} /> Accept
             </button>
@@ -239,7 +233,7 @@ export function DiffTimelineCard({
               data-diff-card-action="reject"
               disabled={busy}
               onClick={() => void run(() => rejectDiff(item.path))}
-              className="mono inline-flex items-center gap-1 rounded-[6px] border border-[rgba(217,85,85,0.36)] bg-[rgba(217,85,85,0.08)] px-2 py-0.5 text-[9px] font-semibold uppercase tracking-[0.3px] text-[var(--status-red)] transition hover:border-[rgba(217,85,85,0.6)] disabled:opacity-45"
+              className="mono inline-flex items-center gap-1 rounded-control border border-[rgba(217,85,85,0.36)] bg-[rgba(217,85,85,0.08)] px-2 py-0.5 text-label font-semibold uppercase tracking-[0.3px] text-[var(--status-red)] transition hover:border-[rgba(217,85,85,0.6)] disabled:opacity-45"
             >
               <X size={10} /> Reject
             </button>
@@ -252,7 +246,7 @@ export function DiffTimelineCard({
               data-diff-card-action="keep"
               disabled={busy}
               onClick={keep}
-              className="mono inline-flex items-center gap-1 rounded-[6px] border border-[rgba(78,201,139,0.34)] bg-[rgba(78,201,139,0.08)] px-2 py-0.5 text-[9px] font-semibold uppercase tracking-[0.3px] text-[var(--status-green)] transition hover:border-[rgba(78,201,139,0.6)] disabled:opacity-45"
+              className="mono inline-flex items-center gap-1 rounded-control border border-[rgba(78,201,139,0.34)] bg-[rgba(78,201,139,0.08)] px-2 py-0.5 text-label font-semibold uppercase tracking-[0.3px] text-[var(--status-green)] transition hover:border-[rgba(78,201,139,0.6)] disabled:opacity-45"
             >
               <Check size={10} /> Keep
             </button>
@@ -261,20 +255,20 @@ export function DiffTimelineCard({
               data-diff-card-action="undo"
               disabled={busy}
               onClick={() => void run(() => undoAppliedDiff(item.path))}
-              className="mono inline-flex items-center gap-1 rounded-[6px] border border-[rgba(224,130,48,0.38)] bg-[rgba(224,130,48,0.1)] px-2 py-0.5 text-[9px] font-semibold uppercase tracking-[0.3px] text-[var(--status-amber)] transition hover:border-[rgba(224,130,48,0.6)] disabled:opacity-45"
+              className="mono inline-flex items-center gap-1 rounded-control border border-[rgba(224,130,48,0.38)] bg-[rgba(224,130,48,0.1)] px-2 py-0.5 text-label font-semibold uppercase tracking-[0.3px] text-[var(--status-amber)] transition hover:border-[rgba(224,130,48,0.6)] disabled:opacity-45"
             >
               <RotateCcw size={10} /> Undo
             </button>
           </div>
         )}
         {state === "applied" && kept && (
-          <span className="mono shrink-0 text-[9px] font-semibold uppercase tracking-[0.4px] text-[var(--status-green)]">
+          <span className="mono shrink-0 text-label font-semibold uppercase tracking-[0.4px] text-[var(--status-green)]">
             Kept
           </span>
         )}
         {state === "terminal" && item.lifecycle !== "pending" && item.lifecycle !== "applied" && (
           <span
-            className={`mono shrink-0 text-[9px] font-semibold uppercase tracking-[0.4px] ${TERMINAL_META[item.lifecycle].className}`}
+            className={`mono shrink-0 text-label font-semibold uppercase tracking-[0.4px] ${TERMINAL_META[item.lifecycle].className}`}
           >
             {TERMINAL_META[item.lifecycle].label}
           </span>
@@ -288,11 +282,11 @@ export function DiffTimelineCard({
       {open && state === "applied" && (
         <div data-diff-card-applied-preview="true" className="border-t border-[rgba(201,168,76,0.2)]">
           {previewError ? (
-            <div className="px-3 py-2 text-[10px] text-[var(--status-red)]">Preview unavailable: {previewError}</div>
+            <div className="px-3 py-2 text-meta text-[var(--status-red)]">Preview unavailable: {previewError}</div>
           ) : appliedPreview === null ? (
-            <div className="px-3 py-2 text-[10px] text-[var(--text-muted)]">Loading preview…</div>
+            <div className="px-3 py-2 text-meta text-[var(--text-muted)]">Loading preview…</div>
           ) : appliedPreview.length === 0 ? (
-            <div className="px-3 py-2 text-[10px] text-[var(--text-muted)]">No line-level changes to preview.</div>
+            <div className="px-3 py-2 text-meta text-[var(--text-muted)]">No line-level changes to preview.</div>
           ) : (
             <GitDiffBody lines={appliedPreview} />
           )}

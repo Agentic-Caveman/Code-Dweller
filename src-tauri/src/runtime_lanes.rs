@@ -28,8 +28,10 @@ pub enum RuntimeLane {
     CudaBlackwell,
     CudaModern,
     CudaLegacy,
+    Rocm,
+    Sycl,
+    Vulkan,
     CpuOnly,
-    Wsl2,
 }
 
 impl RuntimeLane {
@@ -38,8 +40,28 @@ impl RuntimeLane {
             Self::CudaBlackwell => "cuda-blackwell",
             Self::CudaModern => "cuda-modern",
             Self::CudaLegacy => "cuda-legacy",
+            Self::Rocm => "rocm",
+            Self::Sycl => "sycl",
+            Self::Vulkan => "vulkan",
             Self::CpuOnly => "cpu-only",
-            Self::Wsl2 => "wsl2",
+        }
+    }
+
+    /// Name of the published runtime artifact this lane installs.
+    ///
+    /// NOT the same as `as_str()`. The three CUDA tiers differ only in which GPU
+    /// architectures they target and all install the *same* CUDA package (built
+    /// for sm 86/89/120/121), and the CPU lane's label is `cpu-only` while its
+    /// artifact is `cpu`. A test asserting `as_str()` against the published paths
+    /// is what surfaced this -- the installer would have requested
+    /// `llama/cuda-blackwell/manifest.json`, which does not exist.
+    pub fn artifact_name(self) -> &'static str {
+        match self {
+            Self::CudaBlackwell | Self::CudaModern | Self::CudaLegacy => "cuda",
+            Self::Rocm => "rocm",
+            Self::Sycl => "sycl",
+            Self::Vulkan => "vulkan",
+            Self::CpuOnly => "cpu",
         }
     }
 
@@ -48,8 +70,10 @@ impl RuntimeLane {
             Self::CudaBlackwell => "llama-server-cuda-blackwell",
             Self::CudaModern => "llama-server-cuda-modern",
             Self::CudaLegacy => "llama-server-cuda-legacy",
+            Self::Rocm => "llama-server-rocm",
+            Self::Sycl => "llama-server-sycl",
+            Self::Vulkan => "llama-server-vulkan",
             Self::CpuOnly => "llama-server-cpu-only",
-            Self::Wsl2 => "llama-server-wsl2",
         }
     }
 
@@ -58,8 +82,10 @@ impl RuntimeLane {
             Self::CudaBlackwell => "llama-server-cuda-blackwell-x86_64-pc-windows-msvc.exe",
             Self::CudaModern => "llama-server-cuda-modern-x86_64-pc-windows-msvc.exe",
             Self::CudaLegacy => "llama-server-cuda-legacy-x86_64-pc-windows-msvc.exe",
+            Self::Rocm => "llama-server-rocm-x86_64-pc-windows-msvc.exe",
+            Self::Sycl => "llama-server-sycl-x86_64-pc-windows-msvc.exe",
+            Self::Vulkan => "llama-server-vulkan-x86_64-pc-windows-msvc.exe",
             Self::CpuOnly => "llama-server-cpu-only-x86_64-pc-windows-msvc.exe",
-            Self::Wsl2 => "llama-server-wsl2-x86_64-pc-windows-msvc.exe",
         }
     }
 }
@@ -76,6 +102,18 @@ pub struct RuntimeGpuInfo {
     pub sm: Option<u32>,
 }
 
+/// A non-NVIDIA display adapter, from the OS rather than a vendor tool.
+/// Deliberately coarse: this answers "is there a GPU here at all", and the
+/// backend probe decides whether it can actually be used.
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct RuntimeOtherGpuInfo {
+    pub name: String,
+    pub vendor: String,
+    pub driver_version: Option<String>,
+    pub vram_total_mb: Option<u64>,
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RuntimeCpuCapabilities {
@@ -89,6 +127,12 @@ pub struct RuntimeCpuCapabilities {
 #[serde(rename_all = "camelCase")]
 pub struct RuntimeDetection {
     pub gpus: Vec<RuntimeGpuInfo>,
+    /// GPUs that are present but not NVIDIA/CUDA -- AMD, Intel, anything else.
+    /// `gpus` above comes from nvidia-smi and is therefore NVIDIA-only, which
+    /// meant a Radeon or Arc card was invisible to lane selection and its owner
+    /// silently fell through to the CPU runtime.
+    #[serde(default)]
+    pub other_gpus: Vec<RuntimeOtherGpuInfo>,
     pub total_vram_mb: u64,
     pub cuda_version: Option<String>,
     pub cuda_major: Option<u32>,
@@ -148,6 +192,76 @@ pub struct RuntimeLaunchResolution {
     pub cuda_visible_devices: Option<String>,
     pub nvidia_smi_status: String,
     pub detected_gpu_count: usize,
+}
+
+/// The lane this machine actually resolves to, as a manifest/label string.
+///
+/// Used by the dependency installer to pick which runtime artifact to download.
+/// It is deliberately the *resolved* lane rather than the preferred one: a
+/// machine whose preferred backend fails its probe must download the backend it
+/// will really run, not the one it wishes it had.
+pub fn resolved_lane_label(app: &AppHandle, paths: &CodeDwellerPaths) -> Option<String> {
+    runtime_lane_state(app.clone(), paths, DEFAULT_MODEL_ESTIMATE_MB)
+        .ok()
+        .map(|state| state.resolved.lane.artifact_name().to_string())
+}
+
+/// Walk the resolution chain, returning the first lane whose runtime is actually
+/// present and usable, plus a diagnostic trail of everything that was rejected.
+///
+/// Probing matters because lane *preference* is derived from hardware detection
+/// (an AMD adapter exists -> prefer ROCm) while lane *usability* depends on the
+/// runtime being installed and the backend loading. Those are different
+/// questions, and conflating them is how a user ends up staring at a dead
+/// preferred lane with no explanation.
+#[cfg(test)]
+pub fn resolve_lane_with_probe(
+    preferred: RuntimeLane,
+    fallbacks: &[RuntimeLane],
+    probe: impl Fn(RuntimeLane) -> Result<(), String>,
+) -> LaneProbeOutcome {
+    let mut trail = Vec::new();
+    for lane in std::iter::once(preferred).chain(fallbacks.iter().copied()) {
+        match probe(lane) {
+            Ok(()) => {
+                return LaneProbeOutcome {
+                    lane,
+                    fell_back: lane != preferred,
+                    trail,
+                }
+            }
+            Err(reason) => trail.push(LaneProbeFailure {
+                lane: lane.as_str().to_string(),
+                reason,
+            }),
+        }
+    }
+    // Nothing probed clean. CPU is the floor: it needs no GPU runtime, so
+    // reporting it with the full trail is more useful than reporting nothing.
+    LaneProbeOutcome {
+        lane: RuntimeLane::CpuOnly,
+        fell_back: preferred != RuntimeLane::CpuOnly,
+        trail,
+    }
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LaneProbeFailure {
+    pub lane: String,
+    pub reason: String,
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LaneProbeOutcome {
+    pub lane: RuntimeLane,
+    pub fell_back: bool,
+    /// Every lane rejected before the chosen one, with why. This is what turns a
+    /// failing AMD machine into a usable bug report instead of "it doesn't work".
+    pub trail: Vec<LaneProbeFailure>,
 }
 
 pub fn initialize_runtime_lane(app: &AppHandle, paths: &CodeDwellerPaths) -> CommandResult<()> {
@@ -253,15 +367,15 @@ fn state_from_detection(
 }
 
 fn resolve_lane(detection: &RuntimeDetection) -> RuntimeLaneResolution {
+    // NOTE: there is no WSL inference lane. One used to exist, but it selected
+    // `llama-server-wsl2-x86_64-pc-windows-msvc.exe` -- a renamed *Windows* PE,
+    // not a Linux build -- so it never ran anything under WSL. Running under WSL
+    // now resolves by GPU exactly like any other host. The WSL bash option in the
+    // Terminal is a separate, real feature and is untouched.
     let wsl_blocked_by_opt_in =
         detection.running_under_wsl && detection.wsl_available && !detection.wsl_opt_in_enabled;
     let (lane, reason) =
-        if detection.running_under_wsl && detection.wsl_available && detection.wsl_opt_in_enabled {
-            (
-                RuntimeLane::Wsl2,
-                "Running under WSL2 and WSL integration is explicitly enabled.".to_string(),
-            )
-        } else if detection
+        if detection
             .gpus
             .iter()
             .any(|gpu| is_blackwell_gpu(gpu) && cuda_at_least(detection, 12, 8))
@@ -284,10 +398,55 @@ fn resolve_lane(detection: &RuntimeDetection) -> RuntimeLaneResolution {
                 RuntimeLane::CudaLegacy,
                 "CUDA-capable GPU detected below the modern CUDA lane.".to_string(),
             )
+        } else if detection
+            .other_gpus
+            .iter()
+            .any(|gpu| gpu_is_amd(gpu))
+        {
+            // AMD: HIP/ROCm is the vendor-native path, Vulkan the fallback under
+            // it. Neither is validated on AMD hardware here -- see the runtime
+            // README. The probe + fallback chain is what makes shipping them
+            // honest rather than reckless.
+            (
+                RuntimeLane::Rocm,
+                format!(
+                    "AMD GPU detected ({}); using the ROCm/HIP runtime.",
+                    amd_or_intel_names(&detection.other_gpus, gpu_is_amd)
+                ),
+            )
+        } else if detection
+            .other_gpus
+            .iter()
+            .any(|gpu| gpu_is_intel(gpu))
+        {
+            (
+                RuntimeLane::Sycl,
+                format!(
+                    "Intel GPU detected ({}); using the SYCL runtime.",
+                    amd_or_intel_names(&detection.other_gpus, gpu_is_intel)
+                ),
+            )
+        } else if !detection.other_gpus.is_empty() {
+            // No usable CUDA GPU, but some other vendor's GPU is present. Vulkan
+            // is the cross-vendor backend, so this is what stops AMD and Intel
+            // owners being dumped onto CPU -- which for a 27B model is close to
+            // not supporting them at all.
+            (
+                RuntimeLane::Vulkan,
+                format!(
+                    "Non-NVIDIA GPU detected ({}); using the cross-vendor Vulkan runtime.",
+                    detection
+                        .other_gpus
+                        .iter()
+                        .map(|gpu| gpu.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+            )
         } else {
             (
                 RuntimeLane::CpuOnly,
-                "No compatible CUDA GPU detected; using bundled CPU runtime.".to_string(),
+                "No compatible GPU detected; using bundled CPU runtime.".to_string(),
             )
         };
 
@@ -295,11 +454,14 @@ fn resolve_lane(detection: &RuntimeDetection) -> RuntimeLaneResolution {
         RuntimeLane::CudaBlackwell => vec![
             RuntimeLane::CudaModern,
             RuntimeLane::CudaLegacy,
+            RuntimeLane::Vulkan,
             RuntimeLane::CpuOnly,
         ],
-        RuntimeLane::CudaModern => vec![RuntimeLane::CudaLegacy, RuntimeLane::CpuOnly],
-        RuntimeLane::CudaLegacy => vec![RuntimeLane::CpuOnly],
-        RuntimeLane::Wsl2 => vec![RuntimeLane::CpuOnly],
+        RuntimeLane::CudaModern => vec![RuntimeLane::CudaLegacy, RuntimeLane::Vulkan, RuntimeLane::CpuOnly],
+        RuntimeLane::CudaLegacy => vec![RuntimeLane::Vulkan, RuntimeLane::CpuOnly],
+        RuntimeLane::Rocm => vec![RuntimeLane::Vulkan, RuntimeLane::CpuOnly],
+        RuntimeLane::Sycl => vec![RuntimeLane::Vulkan, RuntimeLane::CpuOnly],
+        RuntimeLane::Vulkan => vec![RuntimeLane::CpuOnly],
         RuntimeLane::CpuOnly => Vec::new(),
     };
 
@@ -318,6 +480,7 @@ fn resolve_lane(detection: &RuntimeDetection) -> RuntimeLaneResolution {
 
 fn detect_runtime(paths: &CodeDwellerPaths, model_estimate_mb: u64) -> RuntimeDetection {
     let (gpus, cuda_version, nvidia_smi_status) = detect_nvidia();
+    let other_gpus = detect_other_gpus(&gpus);
     let (ffmpeg_available, ffmpeg_path) = detect_ffmpeg(None);
     let wsl_opt_in_enabled = read_wsl_opt_in(paths);
     let wsl_available = detect_wsl_available();
@@ -328,6 +491,7 @@ fn detect_runtime(paths: &CodeDwellerPaths, model_estimate_mb: u64) -> RuntimeDe
         recommended_parallel: recommend_parallel(&gpus, model_estimate_mb),
         total_vram_mb,
         gpus,
+        other_gpus,
         cuda_version,
         cuda_major,
         cuda_minor,
@@ -341,6 +505,107 @@ fn detect_runtime(paths: &CodeDwellerPaths, model_estimate_mb: u64) -> RuntimeDe
         os: env::consts::OS.to_string(),
         detected_at: now(),
     }
+}
+
+/// Enumerate display adapters the OS knows about and keep the ones that are not
+/// already covered by nvidia-smi. Uses WMI via PowerShell rather than a new
+/// dependency, matching the existing habit of shelling out to nvidia-smi.
+///
+/// This intentionally proves only that an adapter *exists*. Whether a backend
+/// can actually run on it is the backend probe's job -- a name string is not
+/// evidence that a driver works.
+fn gpu_is_amd(gpu: &RuntimeOtherGpuInfo) -> bool {
+    let hay = format!("{} {}", gpu.vendor, gpu.name).to_lowercase();
+    hay.contains("amd") || hay.contains("advanced micro devices") || hay.contains("radeon")
+}
+
+fn gpu_is_intel(gpu: &RuntimeOtherGpuInfo) -> bool {
+    let hay = format!("{} {}", gpu.vendor, gpu.name).to_lowercase();
+    hay.contains("intel") || hay.contains("arc(tm)") || hay.contains("iris")
+}
+
+fn amd_or_intel_names(gpus: &[RuntimeOtherGpuInfo], pred: fn(&RuntimeOtherGpuInfo) -> bool) -> String {
+    gpus.iter()
+        .filter(|gpu| pred(gpu))
+        .map(|gpu| gpu.name.as_str())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn detect_other_gpus(nvidia: &[RuntimeGpuInfo]) -> Vec<RuntimeOtherGpuInfo> {
+    let mut command = Command::new("powershell");
+    crate::windows_spawn::mark_no_window(&mut command);
+    let output = command
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "Get-CimInstance Win32_VideoController | Select-Object Name,AdapterCompatibility,DriverVersion,AdapterRAM | ConvertTo-Json -Compress",
+        ])
+        .output();
+
+    let Ok(output) = output else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
+    }
+
+    let text = String::from_utf8_lossy(&output.stdout);
+    let parsed: Value = match serde_json::from_str(text.trim()) {
+        Ok(value) => value,
+        Err(_) => return Vec::new(),
+    };
+    // ConvertTo-Json emits a bare object when there is exactly one adapter.
+    let items: Vec<Value> = match parsed {
+        Value::Array(items) => items,
+        other => vec![other],
+    };
+
+    items
+        .into_iter()
+        .filter_map(|item| {
+            let name = item.get("Name")?.as_str()?.trim().to_string();
+            if name.is_empty() {
+                return None;
+            }
+            let vendor = item
+                .get("AdapterCompatibility")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+
+            // Skip anything nvidia-smi already reported, and skip NVIDIA parts
+            // generally -- those belong to the CUDA lanes, not the Vulkan one.
+            let looks_nvidia = vendor.to_lowercase().contains("nvidia")
+                || name.to_lowercase().contains("nvidia");
+            if looks_nvidia || nvidia.iter().any(|gpu| gpu.name.eq_ignore_ascii_case(&name)) {
+                return None;
+            }
+
+            // Basic display adapters are not GPUs worth routing inference to.
+            let lower = name.to_lowercase();
+            if lower.contains("microsoft basic display") || lower.contains("remote display") {
+                return None;
+            }
+
+            Some(RuntimeOtherGpuInfo {
+                name,
+                vendor,
+                driver_version: item
+                    .get("DriverVersion")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string()),
+                // AdapterRAM is a 32-bit field and lies above 4 GB, so it is a
+                // rough hint only and deliberately not used for fitting.
+                vram_total_mb: item
+                    .get("AdapterRAM")
+                    .and_then(|v| v.as_u64())
+                    .map(|bytes| bytes / (1024 * 1024)),
+            })
+        })
+        .collect()
 }
 
 fn detect_nvidia() -> (Vec<RuntimeGpuInfo>, Option<String>, String) {
@@ -359,20 +624,26 @@ fn detect_nvidia() -> (Vec<RuntimeGpuInfo>, Option<String>, String) {
         );
     };
 
-    let cuda_version = Command::new(&path)
+    let mut cuda_command = Command::new(&path);
+    crate::windows_spawn::mark_no_window(&mut cuda_command);
+    let cuda_version = cuda_command
         .output()
         .ok()
         .and_then(|output| String::from_utf8(output.stdout).ok())
         .and_then(|text| parse_cuda_from_nvidia_smi(&text));
 
-    let output = Command::new(&path)
+    let mut query_command = Command::new(&path);
+    crate::windows_spawn::mark_no_window(&mut query_command);
+    let output = query_command
         .args([
             "--query-gpu=index,name,memory.total,memory.used,compute_cap",
             "--format=csv,noheader,nounits",
         ])
         .output()
         .or_else(|_| {
-            Command::new(&path)
+            let mut fallback = Command::new(&path);
+            crate::windows_spawn::mark_no_window(&mut fallback);
+            fallback
                 .args([
                     "--query-gpu=index,name,memory.total,memory.used",
                     "--format=csv,noheader,nounits",
@@ -544,7 +815,9 @@ fn detect_wsl_available() -> bool {
     if !cfg!(windows) {
         return false;
     }
-    Command::new("C:\\Windows\\System32\\wsl.exe")
+    let mut command = Command::new("C:\\Windows\\System32\\wsl.exe");
+    crate::windows_spawn::mark_no_window(&mut command);
+    command
         .arg("--status")
         .output()
         .map(|output| output.status.success())
@@ -742,4 +1015,108 @@ fn read_json<P: AsRef<Path>>(path: P) -> Option<Value> {
 
 fn now() -> String {
     Local::now().to_rfc3339()
+}
+
+#[cfg(test)]
+mod lane_resolution_tests {
+    use super::*;
+
+    fn amd(name: &str) -> RuntimeOtherGpuInfo {
+        RuntimeOtherGpuInfo { name: name.into(), vendor: "Advanced Micro Devices, Inc.".into(), driver_version: None, vram_total_mb: None }
+    }
+    fn intel(name: &str) -> RuntimeOtherGpuInfo {
+        RuntimeOtherGpuInfo { name: name.into(), vendor: "Intel Corporation".into(), driver_version: None, vram_total_mb: None }
+    }
+    fn other(name: &str) -> RuntimeOtherGpuInfo {
+        RuntimeOtherGpuInfo { name: name.into(), vendor: "Moore Threads".into(), driver_version: None, vram_total_mb: None }
+    }
+
+    fn chain(lane: RuntimeLane) -> Vec<RuntimeLane> {
+        // mirrors compatible_fallbacks in resolve_lane
+        match lane {
+            RuntimeLane::CudaBlackwell => vec![RuntimeLane::CudaModern, RuntimeLane::CudaLegacy, RuntimeLane::Vulkan, RuntimeLane::CpuOnly],
+            RuntimeLane::CudaModern => vec![RuntimeLane::CudaLegacy, RuntimeLane::Vulkan, RuntimeLane::CpuOnly],
+            RuntimeLane::CudaLegacy => vec![RuntimeLane::Vulkan, RuntimeLane::CpuOnly],
+            RuntimeLane::Rocm => vec![RuntimeLane::Vulkan, RuntimeLane::CpuOnly],
+            RuntimeLane::Sycl => vec![RuntimeLane::Vulkan, RuntimeLane::CpuOnly],
+            RuntimeLane::Vulkan => vec![RuntimeLane::CpuOnly],
+            RuntimeLane::CpuOnly => vec![],
+        }
+    }
+
+    #[test]
+    fn amd_prefers_rocm_then_vulkan_then_cpu() {
+        assert!(gpu_is_amd(&amd("AMD Radeon RX 7900 XTX")));
+        assert!(!gpu_is_intel(&amd("AMD Radeon RX 7900 XTX")));
+        // ROCm usable
+        let out = resolve_lane_with_probe(RuntimeLane::Rocm, &chain(RuntimeLane::Rocm), |_| Ok(()));
+        assert_eq!(out.lane, RuntimeLane::Rocm);
+        assert!(!out.fell_back);
+        // ROCm runtime missing -> Vulkan
+        let out = resolve_lane_with_probe(RuntimeLane::Rocm, &chain(RuntimeLane::Rocm), |l| {
+            if l == RuntimeLane::Rocm { Err("hip runtime not installed".into()) } else { Ok(()) }
+        });
+        assert_eq!(out.lane, RuntimeLane::Vulkan);
+        assert!(out.fell_back);
+        assert_eq!(out.trail.len(), 1);
+        assert_eq!(out.trail[0].lane, "rocm");
+        // both GPU backends dead -> CPU, with both failures recorded
+        let out = resolve_lane_with_probe(RuntimeLane::Rocm, &chain(RuntimeLane::Rocm), |l| match l {
+            RuntimeLane::CpuOnly => Ok(()),
+            other => Err(format!("{} unavailable", other.as_str())),
+        });
+        assert_eq!(out.lane, RuntimeLane::CpuOnly);
+        assert_eq!(out.trail.len(), 2);
+    }
+
+    #[test]
+    fn intel_prefers_sycl_then_vulkan_then_cpu() {
+        assert!(gpu_is_intel(&intel("Intel(R) Arc(TM) B580 Graphics")));
+        assert!(!gpu_is_amd(&intel("Intel(R) Arc(TM) B580 Graphics")));
+        let out = resolve_lane_with_probe(RuntimeLane::Sycl, &chain(RuntimeLane::Sycl), |l| {
+            if l == RuntimeLane::Sycl { Err("level-zero driver missing".into()) } else { Ok(()) }
+        });
+        assert_eq!(out.lane, RuntimeLane::Vulkan);
+        assert_eq!(out.trail[0].reason, "level-zero driver missing");
+    }
+
+    #[test]
+    fn nvidia_walks_cuda_tiers_then_vulkan_then_cpu() {
+        let out = resolve_lane_with_probe(RuntimeLane::CudaBlackwell, &chain(RuntimeLane::CudaBlackwell), |l| match l {
+            RuntimeLane::CudaBlackwell | RuntimeLane::CudaModern | RuntimeLane::CudaLegacy =>
+                Err(format!("{} runtime not installed", l.as_str())),
+            _ => Ok(()),
+        });
+        assert_eq!(out.lane, RuntimeLane::Vulkan);
+        assert_eq!(out.trail.len(), 3, "all three CUDA tiers should be tried and recorded");
+
+        // everything dead -> CPU floor
+        let out = resolve_lane_with_probe(RuntimeLane::CudaBlackwell, &chain(RuntimeLane::CudaBlackwell), |_| Err("nope".into()));
+        assert_eq!(out.lane, RuntimeLane::CpuOnly);
+        assert_eq!(out.trail.len(), 5);
+    }
+
+    #[test]
+    fn unknown_vendor_gpu_uses_vulkan() {
+        let gpu = other("Moore Threads MTT S80");
+        assert!(!gpu_is_amd(&gpu) && !gpu_is_intel(&gpu));
+        let out = resolve_lane_with_probe(RuntimeLane::Vulkan, &chain(RuntimeLane::Vulkan), |_| Ok(()));
+        assert_eq!(out.lane, RuntimeLane::Vulkan);
+    }
+
+    #[test]
+    fn lane_labels_match_published_manifest_paths() {
+        // The installer builds https://.../llama/<label>/manifest.json, so these
+        // strings are a wire contract with the published artifacts.
+        assert_eq!(RuntimeLane::Rocm.artifact_name(), "rocm");
+        assert_eq!(RuntimeLane::Sycl.artifact_name(), "sycl");
+        assert_eq!(RuntimeLane::Vulkan.artifact_name(), "vulkan");
+        // the label and the artifact deliberately differ here
+        assert_eq!(RuntimeLane::CpuOnly.as_str(), "cpu-only");
+        assert_eq!(RuntimeLane::CpuOnly.artifact_name(), "cpu");
+        // all three CUDA tiers install the same package
+        assert_eq!(RuntimeLane::CudaBlackwell.artifact_name(), "cuda");
+        assert_eq!(RuntimeLane::CudaModern.artifact_name(), "cuda");
+        assert_eq!(RuntimeLane::CudaLegacy.artifact_name(), "cuda");
+    }
 }

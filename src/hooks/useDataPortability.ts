@@ -9,9 +9,10 @@ import {
   type DataImportCategoryOption,
   type DataImportReport,
 } from "../ipc/dataPortability";
+import { describeError } from "../lib/describeError";
 
 function errorMessage(error: unknown) {
-  return error instanceof Error ? error.message : String(error);
+  return describeError(error);
 }
 
 function defaultsToChoices(options: DataImportCategoryOption[]) {

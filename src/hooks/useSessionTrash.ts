@@ -10,7 +10,8 @@ import {
   type SessionTrashSettings,
   type TrashSessionMetadata,
 } from "../ipc/sessions";
-import { useChatHistoryStore } from "../stores/chatHistoryStore";
+import { invalidateSessionCatalog } from "../stores/sessionCatalog";
+import { describeError } from "../lib/describeError";
 
 const defaultSettings: SessionTrashSettings = {
   autoPurgeEnabled: false,
@@ -18,7 +19,7 @@ const defaultSettings: SessionTrashSettings = {
 };
 
 function errorMessage(error: unknown) {
-  return error instanceof Error ? error.message : String(error);
+  return describeError(error);
 }
 
 export function useSessionTrash() {
@@ -64,9 +65,7 @@ export function useSessionTrash() {
     setLastResult(`Restored ${result.sessionId}`);
     setError(null);
     await refresh();
-    useChatHistoryStore.setState((state) => ({
-      sessionListRefreshToken: state.sessionListRefreshToken + 1,
-    }));
+    invalidateSessionCatalog();
     return result;
   }, [refresh]);
 

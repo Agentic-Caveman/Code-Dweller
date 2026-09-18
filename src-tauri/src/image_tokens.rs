@@ -86,6 +86,7 @@ pub fn tokens_for_image_part(part: &Value, spec: &ImageTokenSpec) -> ImageTokenO
         .get("image_url")
         .and_then(|v| v.get("url"))
         .and_then(Value::as_str)
+        .or_else(|| part.get("image_url").and_then(Value::as_str))
         .or_else(|| part.get("url").and_then(Value::as_str));
     match url {
         Some(url) => tokens_for_data_url(url, spec),
@@ -94,6 +95,18 @@ pub fn tokens_for_image_part(part: &Value, spec: &ImageTokenSpec) -> ImageTokenO
             source: "fallback-no-url",
         },
     }
+}
+
+/// Tokens for a base64 payload that has already been split out of its data URL
+/// — the Anthropic `source: { media_type, data }` block and the Google
+/// `inline_data` part both carry the image that way. Same formula path as
+/// [`tokens_for_data_url`]; the URL grammar stays in one place.
+pub fn tokens_for_base64_image(
+    media_type: &str,
+    data: &str,
+    spec: &ImageTokenSpec,
+) -> ImageTokenOutcome {
+    tokens_for_data_url(&format!("data:{media_type};base64,{data}"), spec)
 }
 
 pub fn tokens_for_data_url(url: &str, spec: &ImageTokenSpec) -> ImageTokenOutcome {
@@ -430,6 +443,15 @@ mod tests {
     fn dimensions_sniff_from_png_data_url() {
         let url = png_data_url(1920, 1080);
         assert_eq!(data_url_dimensions(&url), Some((1920, 1080)));
+    }
+
+    #[test]
+    fn direct_string_image_url_uses_visual_tokens() {
+        let part = serde_json::json!({
+            "type": "input_image",
+            "image_url": png_data_url(1000, 1000),
+        });
+        assert_eq!(tokens_for_image_part(&part, &ImageTokenSpec::Anthropic).tokens, 1296);
     }
 
     #[test]

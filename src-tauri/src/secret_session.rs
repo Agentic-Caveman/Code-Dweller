@@ -63,8 +63,20 @@ pub struct TaintRecord {
 #[serde(tag = "kind", content = "provider", rename_all = "snake_case")]
 pub enum Destination {
     Local,
+    /// A remote provider, named. `Frontier` and `Subscription` used to be
+    /// separate variants that already resolved to the same provider string in
+    /// every consumer — `provider_name` matched them in one arm, and nothing
+    /// branched on which was which.
+    ///
+    /// The distinction was never a security boundary. What the second
+    /// confirmation names, and what the user actually approves, is the provider
+    /// that will receive the plaintext; the transport it rides does not change
+    /// where it lands. A grant is bound to `(session, request, destination)` and
+    /// a single request has exactly one route, so no grant can be widened by
+    /// this: there is no request whose destination was ambiguous between the
+    /// two.
+    #[serde(alias = "subscription")]
     Frontier(String),
-    Subscription(String),
 }
 
 impl Destination {
@@ -74,17 +86,16 @@ impl Destination {
     pub fn provider_name(&self) -> Option<&str> {
         match self {
             Destination::Local => None,
-            Destination::Frontier(name) | Destination::Subscription(name) => Some(name.as_str()),
+            Destination::Frontier(name) => Some(name.as_str()),
         }
     }
     /// Parse the (kind, provider) pair the renderer/gate supplies.
     pub fn from_parts(kind: &str, provider: Option<String>) -> Option<Self> {
         match kind {
             "local" => Some(Destination::Local),
-            "frontier" => Some(Destination::Frontier(
-                provider.unwrap_or_default().to_ascii_lowercase(),
-            )),
-            "subscription" => Some(Destination::Subscription(
+            // The renderer still sends both spellings; they name the same
+            // egress and are accepted as one.
+            "frontier" | "subscription" => Some(Destination::Frontier(
                 provider.unwrap_or_default().to_ascii_lowercase(),
             )),
             _ => None,
@@ -554,6 +565,30 @@ mod tests {
             .unwrap()
             .as_nanos();
         std::env::temp_dir().join(format!("cd-taint-{label}-{unique}.json"))
+    }
+
+    /// Both renderer spellings name the same egress, so a grant approved for a
+    /// provider matches the request that reaches that provider — and neither
+    /// spelling can be mistaken for local, which is the boundary that carries
+    /// the confirmation count.
+    #[test]
+    fn both_remote_spellings_are_one_destination_and_local_is_still_separate() {
+        let by_frontier = Destination::from_parts("frontier", Some("OpenAI".into())).unwrap();
+        let by_subscription =
+            Destination::from_parts("subscription", Some("OpenAI".into())).unwrap();
+        assert_eq!(by_frontier, by_subscription);
+        assert_eq!(by_frontier.provider_name(), Some("openai"));
+        assert!(by_frontier.is_remote() && by_subscription.is_remote());
+
+        let local = Destination::from_parts("local", None).unwrap();
+        assert!(!local.is_remote());
+        assert_ne!(local, by_frontier);
+        assert_eq!(local.provider_name(), None);
+
+        // A different provider is still a different destination — the collapse
+        // merges transports, never providers.
+        let other = Destination::from_parts("subscription", Some("anthropic".into())).unwrap();
+        assert_ne!(other, by_subscription);
     }
 
     #[test]

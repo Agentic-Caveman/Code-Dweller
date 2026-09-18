@@ -1,5 +1,6 @@
 import { invoke as tauriInvoke } from "@tauri-apps/api/core";
 import { useEffect, useRef } from "react";
+import { describeError } from "../lib/describeError";
 
 const PREFIX = "[transition-diag]";
 const TRANSITION_WINDOW_MS = 12000;
@@ -264,7 +265,7 @@ export async function invoke<T>(command: string, args?: Record<string, unknown>)
         invokeId,
         command,
         durationMs: Math.round(now() - startedAt),
-        error: error instanceof Error ? error.message : String(error),
+        error: describeError(error),
       });
     }
     throw error;

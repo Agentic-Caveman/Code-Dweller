@@ -4,11 +4,11 @@ use crate::{
 };
 use chrono::Local;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, HashMap},
     fs::{self, File, OpenOptions},
-    io::Write,
+    io::{BufRead, BufReader, Write},
     sync::{Mutex, OnceLock},
 };
 use tauri::Emitter;
@@ -125,8 +125,63 @@ fn registered_session_for(value: &Value) -> Option<String> {
         .find_map(|id| registry.by_run.get(id).cloned())
 }
 
+
 /// Stamp `sessionId` onto an event value (idempotent: an existing non-empty
 /// stamp is kept). Applied before both disk append and webview emit.
+///
+/// Two sources, in order: the run registry, which knows the session for an
+/// in-flight request; then the task's own durable owner. The second exists
+/// because 167 event payloads name a task and carry no request id at all —
+/// including the failure toasts a reader is most likely to act on. A task id
+/// with no session sends them to a per-session board they have to guess.
+/// Give every event a time and a name of its own.
+///
+/// Neither was stamped anywhere, so 41% of the events on disk have no
+/// timestamp at all — including every `errorOccurred`, every `modelLoaded`,
+/// every `toolEvidenceRecorded`. Runtime Logs renders those rows as `--:--`,
+/// which is not a formatting bug: there is nothing to format.
+///
+/// The identity matters as much. Errors are written to two files — the daily
+/// execution log and `errors.log` — so the index saw each one twice and, with
+/// no `eventId` to key on, minted a synthetic id from the file and line. Two
+/// files, two ids, two rows for one event. `events.event_id` is already a
+/// PRIMARY KEY written with INSERT OR REPLACE, so a real id makes that
+/// collapse on its own.
+///
+/// Both are only filled in when absent: an emitter that already knows its own
+/// time or id keeps it.
+fn stamp_identity(value: &mut Value) {
+    let Some(object) = value.as_object_mut() else {
+        return;
+    };
+    let missing = |object: &serde_json::Map<String, Value>, key: &str| {
+        !object
+            .get(key)
+            .and_then(Value::as_str)
+            .is_some_and(|existing| !existing.trim().is_empty())
+    };
+    if missing(object, "timestamp") {
+        object.insert(
+            "timestamp".to_string(),
+            Value::String(chrono::Local::now().to_rfc3339()),
+        );
+    }
+    if missing(object, "eventId") {
+        object.insert("eventId".to_string(), Value::String(next_event_id()));
+    }
+}
+
+/// A per-process monotonic counter behind the clock, so two events emitted
+/// inside the same millisecond still differ.
+fn next_event_id() -> String {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let ordinal = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!(
+        "evt-{}-{ordinal}",
+        chrono::Local::now().timestamp_nanos_opt().unwrap_or_default()
+    )
+}
+
 fn stamp_session_id(value: &mut Value) {
     let Some(object) = value.as_object_mut() else {
         return;
@@ -139,7 +194,8 @@ fn stamp_session_id(value: &mut Value) {
     if already_stamped {
         return;
     }
-    if let Some(session_id) = registered_session_for(value) {
+    let resolved = registered_session_for(value);
+    if let Some(session_id) = resolved {
         if let Some(object) = value.as_object_mut() {
             object.insert("sessionId".to_string(), Value::String(session_id));
         }
@@ -564,6 +620,7 @@ pub fn emit_runtime_event<R: tauri::Runtime>(
 ) -> CommandResult<()> {
     let mut value = serde_json::to_value(event)
         .map_err(|error| CommandError::SerializationFailed(error.to_string()))?;
+    stamp_identity(&mut value);
     stamp_session_id(&mut value);
     if is_durable_runtime_event(event) {
         append_daily_log_line(paths, &value)?;
@@ -595,13 +652,11 @@ fn is_durable_provenance_event(event: &RuntimeEvent) -> bool {
 }
 
 /// The run id an execution event belongs to, used to key its sequence. Permission
-/// events keep `requestId` as the modal id, so host correlation wins when present;
-/// task-level events fall back to `taskId`.
+/// events keep `requestId` as the modal id, so host correlation wins when present.
 fn execution_event_run_id(payload: &Value) -> Option<&str> {
     payload
         .get("hostRequestId")
         .or_else(|| payload.get("requestId"))
-        .or_else(|| payload.get("taskId"))
         .and_then(Value::as_str)
 }
 
@@ -653,10 +708,10 @@ pub enum ExecutionEventType {
     CompactFired,
     #[serde(rename = "contextPreflightBlocked")]
     ContextPreflightBlocked,
-    #[serde(rename = "deliverableAccepted")]
-    DeliverableAccepted,
-    #[serde(rename = "deliverableRejected")]
-    DeliverableRejected,
+    #[serde(rename = "contextPressureBoundary")]
+    ContextPressureBoundary,
+    #[serde(rename = "contextOverflowRecovered")]
+    ContextOverflowRecovered,
     #[serde(rename = "debugActionPerformed")]
     DebugActionPerformed,
     #[serde(rename = "debugAttached")]
@@ -677,24 +732,50 @@ pub enum ExecutionEventType {
     ErrorOccurred,
     #[serde(rename = "hintTriggered")]
     HintTriggered,
-    #[serde(rename = "intakeCompleted")]
-    IntakeCompleted,
-    #[serde(rename = "intakeFailed")]
-    IntakeFailed,
-    #[serde(rename = "intakeStarted")]
-    IntakeStarted,
-    #[serde(rename = "lockAcquired")]
-    LockAcquired,
-    #[serde(rename = "lockReleased")]
-    LockReleased,
     #[serde(rename = "modelLoaded")]
     ModelLoaded,
     #[serde(rename = "modelPlacement")]
     ModelPlacement,
     #[serde(rename = "modelRequestPrepared")]
     ModelRequestPrepared,
+    /// A provider aborted a response it had already begun streaming. Diagnostic,
+    /// not user-facing: the run's own failure is reported once by the lane that
+    /// owns it, and this carries the provider's error code, type and stream
+    /// event alongside it. Emitting it as `ErrorOccurred` put two toasts on
+    /// screen for one failure.
+    #[serde(rename = "subscriptionResponseAborted")]
+    SubscriptionResponseAborted,
+    #[serde(rename = "subscriptionTransportRetry")]
+    SubscriptionTransportRetry,
+    /// One bounded recovery decision for a subscription stream that broke
+    /// after the response started. Emitted once per interruption decision
+    /// (retrying / recovered / exhausted), never per chunk, so a recovered
+    /// turn leaves a durable trail distinguishing "transport resumed" from
+    /// "turn preserved but failed". Sensitivity: may carry BOUNDED
+    /// model-authored fragments (interruptedPass partial content/reasoning/
+    /// tool-call arguments, secret-redacted before persistence); request
+    /// bodies and auth/transport material are never present.
+    #[serde(rename = "subscriptionStreamRecovery")]
+    SubscriptionStreamRecovery,
+    /// A regenerated model pass re-announced a provider call_id that an
+    /// earlier round of the same turn already reached terminal state for. The
+    /// committed result is authoritative; the duplicate was suppressed at the
+    /// execution boundary and never dispatched. Durable so a post-mortem can
+    /// prove exactly which identities were protected.
+    #[serde(rename = "subscriptionToolCallDuplicateSuppressed")]
+    SubscriptionToolCallDuplicateSuppressed,
+    /// A regenerated pass reused a TERMINAL call_id with DIFFERENT semantics
+    /// (different tool or arguments). Execution is refused and the recorded
+    /// result is never substituted: the pass fails closed. Durable so the
+    /// conflict is auditable — this is an execution-safety boundary.
+    #[serde(rename = "subscriptionToolCallIdentityConflict")]
+    SubscriptionToolCallIdentityConflict,
     #[serde(rename = "modelUnloaded")]
     ModelUnloaded,
+    /// An eject that did not kill the process. Distinct from `ModelUnloaded`
+    /// because the machine state is the opposite one: a server is still running.
+    #[serde(rename = "modelUnloadFailed")]
+    ModelUnloadFailed,
     #[serde(rename = "permissionDenied")]
     PermissionDenied,
     #[serde(rename = "permissionGranted")]
@@ -711,28 +792,12 @@ pub enum ExecutionEventType {
     PersistenceRequested,
     #[serde(rename = "persistenceResolved")]
     PersistenceResolved,
-    #[serde(rename = "phaseComplete")]
-    PhaseComplete,
-    #[serde(rename = "phasePopulated")]
-    PhasePopulated,
-    #[serde(rename = "phaseUnblocked")]
-    PhaseUnblocked,
-    #[serde(rename = "parentReadyForSynthesis")]
-    ParentReadyForSynthesis,
-    #[serde(rename = "finalSynthesisStarted")]
-    FinalSynthesisStarted,
-    #[serde(rename = "finalSynthesisFailed")]
-    FinalSynthesisFailed,
-    #[serde(rename = "finalSynthesisDeduplicated")]
-    FinalSynthesisDeduplicated,
-    #[serde(rename = "parentPendingUserReview")]
-    ParentPendingUserReview,
-    #[serde(rename = "planMaterialized")]
-    PlanMaterialized,
-    #[serde(rename = "planParseError")]
-    PlanParseError,
-    #[serde(rename = "planSurface")]
-    PlanSurface,
+    /// Frontier Cache and Token Accounting Spec v0.2 §19.2 — bounded summary
+    /// of one finalized frontier provider pass, so Runtime Logs shows pass
+    /// records without a bespoke viewer; the full record stays in the
+    /// per-session ledger file.
+    #[serde(rename = "frontierUsageRecorded")]
+    FrontierUsageRecorded,
     #[serde(rename = "pulseDeleted")]
     PulseDeleted,
     #[serde(rename = "pulsePaused")]
@@ -743,8 +808,8 @@ pub enum ExecutionEventType {
     PulseRunFailed,
     #[serde(rename = "pulseScheduled")]
     PulseScheduled,
-    #[serde(rename = "pulseTaskQueued")]
-    PulseTaskQueued,
+    #[serde(rename = "pulseRunDelegated")]
+    PulseRunDelegated,
     #[serde(rename = "pulseTickDeferred")]
     PulseTickDeferred,
     #[serde(rename = "pulseTickSkipped")]
@@ -753,28 +818,8 @@ pub enum ExecutionEventType {
     PulseTickStarted,
     #[serde(rename = "pulseUpdated")]
     PulseUpdated,
-    #[serde(rename = "queueIdleNoEligibleWork")]
-    QueueIdleNoEligibleWork,
-    #[serde(rename = "queuePromotion")]
-    QueuePromotion,
-    #[serde(rename = "queueSkippedBlocked")]
-    QueueSkippedBlocked,
-    #[serde(rename = "queueWake")]
-    QueueWake,
     #[serde(rename = "reasoningStep")]
     ReasoningStep,
-    #[serde(rename = "reviewerBlockerClassified")]
-    ReviewerBlockerClassified,
-    #[serde(rename = "reviewRetryExhausted")]
-    ReviewRetryExhausted,
-    #[serde(rename = "reviewRetryScheduled")]
-    ReviewRetryScheduled,
-    #[serde(rename = "reviewRetryStarted")]
-    ReviewRetryStarted,
-    #[serde(rename = "failureLaneStarted")]
-    FailureLaneStarted,
-    #[serde(rename = "failureLaneDeferredToUser")]
-    FailureLaneDeferredToUser,
     #[serde(rename = "synthesisGateFired")]
     SynthesisGateFired,
     #[serde(rename = "synthesisTurnRejected")]
@@ -802,6 +847,16 @@ pub enum ExecutionEventType {
     PlanTaskGateBlocked,
     #[serde(rename = "implementationSummaryCreated")]
     ImplementationSummaryCreated,
+    #[serde(rename = "planInterrupted")]
+    PlanInterrupted,
+    #[serde(rename = "planResumed")]
+    PlanResumed,
+    #[serde(rename = "planResumeValidated")]
+    PlanResumeValidated,
+    #[serde(rename = "planCompleted")]
+    PlanCompleted,
+    #[serde(rename = "planCancelled")]
+    PlanCancelled,
     #[serde(rename = "securityRecovery")]
     SecurityRecovery,
     #[serde(rename = "securityTamperDetected")]
@@ -810,60 +865,58 @@ pub enum ExecutionEventType {
     SlashRuntimeEvent,
     #[serde(rename = "snapshotCreated")]
     SnapshotCreated,
+    /// One transition in the durable delivery lifecycle: a report queued to a
+    /// session inbox, a lease released at request teardown, a wake scheduled
+    /// or skipped. The `stage` field carries which.
+    #[serde(rename = "runDelivery")]
+    RunDelivery,
     #[serde(rename = "steerInjected")]
     SteerInjected,
+    /// The PostToolBatch Human steering boundary rolled the request's
+    /// Assistant RENDER segment. One inference request may own several
+    /// Assistant render segments: everything streamed or executed after a
+    /// consumed Human course correction belongs to the new segment, while
+    /// `requestId` (request identity) never changes. The payload carries the
+    /// prior and new host message ids plus the transcript message ids of the
+    /// Human items that caused the roll, so the renderer can place the new
+    /// segment after them and rebind its stream/tool correlation.
+    #[serde(rename = "assistantRenderSegmentRollover")]
+    AssistantRenderSegmentRollover,
     #[serde(rename = "steerQueued")]
     SteerQueued,
-    #[serde(rename = "subAgentSpawned")]
-    SubAgentSpawned,
     #[serde(rename = "subscriptionStatusChanged")]
     SubscriptionStatusChanged,
-    #[serde(rename = "subtaskFailedReview")]
-    SubtaskFailedReview,
-    #[serde(rename = "subtaskFailureDecision")]
-    SubtaskFailureDecision,
-    #[serde(rename = "subtaskPendingReview")]
-    SubtaskPendingReview,
-    #[serde(rename = "prerequisiteInserted")]
-    PrerequisiteInserted,
-    #[serde(rename = "retryPreventedNoNewEvidence")]
-    RetryPreventedNoNewEvidence,
-    #[serde(rename = "taskBoardUpdated")]
-    TaskBoardUpdated,
-    #[serde(rename = "taskCancelled")]
-    TaskCancelled,
-    #[serde(rename = "taskCompleted")]
-    TaskCompleted,
-    #[serde(rename = "taskFailed")]
-    TaskFailed,
-    #[serde(rename = "taskQueued")]
-    TaskQueued,
-    #[serde(rename = "taskRequeuedForRework")]
-    TaskRequeuedForRework,
-    #[serde(rename = "taskResumedAfterPrerequisite")]
-    TaskResumedAfterPrerequisite,
-    #[serde(rename = "taskStarted")]
-    TaskStarted,
-    #[serde(rename = "taskStateChanged")]
-    TaskStateChanged,
+    #[serde(rename = "runDelegated")]
+    RunDelegated,
     #[serde(rename = "tokenCount")]
     TokenCount,
+    // Image generation (docs/specs/image-generation.md §6.4). The three
+    // progressive states of one generated image: placeholder at the final
+    // footprint, then whatever partial frames arrive, then the result.
+    #[serde(rename = "imageGenerationStarted")]
+    ImageGenerationStarted,
+    #[serde(rename = "imageGenerationProgressed")]
+    ImageGenerationProgressed,
+    #[serde(rename = "imageGenerationCompleted")]
+    ImageGenerationCompleted,
+    #[serde(rename = "imageGenerationFailed")]
+    ImageGenerationFailed,
     #[serde(rename = "toolCallStarted")]
     ToolCallStarted,
-    #[serde(rename = "toolCriterionCleared")]
-    ToolCriterionCleared,
-    #[serde(rename = "toolCriterionDeclarationFailed")]
-    ToolCriterionDeclarationFailed,
-    #[serde(rename = "toolCriterionDeclared")]
-    ToolCriterionDeclared,
-    #[serde(rename = "toolCriterionResolved")]
-    ToolCriterionResolved,
     #[serde(rename = "toolCriterionSelfCheck")]
     ToolCriterionSelfCheck,
     #[serde(rename = "toolExecuted")]
     ToolExecuted,
     #[serde(rename = "toolInputRepaired")]
     ToolInputRepaired,
+    #[serde(rename = "toolLoopIntervention")]
+    ToolLoopIntervention,
+    /// The orphaned-narration gate fired and a classifier resolved it. A
+    /// `final` verdict here is the signal that the gate is too loose — it is
+    /// the metric to watch, so it is recorded whether or not it led to an
+    /// intervention.
+    #[serde(rename = "orphanedNarrationClassified")]
+    OrphanedNarrationClassified,
     #[serde(rename = "toolExecutionDenied")]
     ToolExecutionDenied,
     #[serde(rename = "toolExecutionResumed")]
@@ -882,8 +935,8 @@ pub enum ExecutionEventType {
     ToolWorkspaceCheckpointed,
     #[serde(rename = "toolWorkspaceCheckpointSkipped")]
     ToolWorkspaceCheckpointSkipped,
-    #[serde(rename = "userRejectedTask")]
-    UserRejectedTask,
+    #[serde(rename = "sessionCompactionRequired")]
+    SessionCompactionRequired,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -908,10 +961,32 @@ pub fn emit_execution_event<R: tauri::Runtime>(
             object.insert("seq".to_string(), Value::from(next_run_seq(&run_id)));
         }
     }
+    stamp_identity(&mut value);
     stamp_session_id(&mut value);
+    if is_plan_lifecycle_event(event.event_type) {
+        stamp_plan_event_envelope(&mut value, event.event_type);
+        let event_seq = allocate_plan_event_seq(paths, event.event_type, &value)?;
+        if let Some(object) = value.as_object_mut() {
+            object.insert("eventSeq".to_string(), Value::from(event_seq));
+        }
+    }
 
     if is_durable_execution_event_value(&value) {
         append_daily_log_line(paths, &value)?;
+    }
+
+    if matches!(
+        event.event_type,
+        ExecutionEventType::ToolCallStarted
+            | ExecutionEventType::PermissionRequested
+            | ExecutionEventType::PermissionGranted
+            | ExecutionEventType::PermissionResolved
+            | ExecutionEventType::PermissionTimedOut
+            | ExecutionEventType::ToolExecutionDenied
+            | ExecutionEventType::ToolExecutionResumed
+            | ExecutionEventType::ToolExecuted
+    ) {
+        crate::sessions::checkpoint_run_tool_event(paths, &value)?;
     }
 
     if event.event_type == ExecutionEventType::ErrorOccurred {
@@ -923,6 +998,157 @@ pub fn emit_execution_event<R: tauri::Runtime>(
     Ok(())
 }
 
+/// Allocate the durable sequence before a plan lifecycle event reaches either
+/// the execution log or the renderer. Keeping this in a small helper makes the
+/// fail-closed contract testable without constructing a Tauri AppHandle.
+fn allocate_plan_event_seq(
+    paths: &CodeDwellerPaths,
+    event_type: ExecutionEventType,
+    value: &Value,
+) -> CommandResult<u64> {
+    let plan_id = value
+        .get("planId")
+        .and_then(Value::as_str)
+        .filter(|plan_id| !plan_id.trim().is_empty())
+        .ok_or_else(|| {
+            CommandError::ExecutionLogWriteFailed(format!(
+                "plan lifecycle event {:?} has no planId",
+                event_type
+            ))
+        })?;
+    crate::plan_gate::next_plan_event_seq(paths, plan_id).map_err(|error| {
+        CommandError::ExecutionLogWriteFailed(format!(
+            "plan event sequence persist failed for {plan_id}: {error}"
+        ))
+    })
+}
+
+/// Every plan event carries a complete, durable envelope even when an older
+/// call site only supplied the event-specific fields. The lifecycle status is
+/// authoritative for the frontend reducer; the fallback here is only for
+/// legacy emitters that predate the envelope.
+fn stamp_plan_event_envelope(value: &mut Value, event_type: ExecutionEventType) {
+    let Some(object) = value.as_object_mut() else {
+        return;
+    };
+    object
+        .entry("emittedAt".to_string())
+        .or_insert_with(|| Value::String(Local::now().to_rfc3339()));
+    if !object.contains_key("runId") {
+        if let Some(run_id) = object
+            .get("hostRequestId")
+            .or_else(|| object.get("requestId"))
+            .and_then(Value::as_str)
+        {
+            object.insert("runId".to_string(), Value::String(run_id.to_string()));
+        }
+    }
+    if !object.contains_key("lifecycleStatus") {
+        let status = match event_type {
+            ExecutionEventType::PlanArtifactCreated => {
+                if object
+                    .get("requiresAcceptance")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                {
+                    "awaiting_acceptance"
+                } else {
+                    "auto_accepted"
+                }
+            }
+            ExecutionEventType::PlanAccepted => {
+                if object.get("auto").and_then(Value::as_bool).unwrap_or(false) {
+                    "auto_accepted"
+                } else {
+                    "accepted"
+                }
+            }
+            ExecutionEventType::PlanRejected => "rejected",
+            ExecutionEventType::PlanRevisionRequested => "awaiting_acceptance",
+            ExecutionEventType::PlanTaskListCreated
+            | ExecutionEventType::PlanTaskUpdated
+            | ExecutionEventType::PlanTaskGateBlocked => "implementing",
+            ExecutionEventType::ImplementationSummaryCreated => "complete",
+            ExecutionEventType::PlanInterrupted => "interrupted",
+            ExecutionEventType::PlanResumed => "implementing",
+            ExecutionEventType::PlanResumeValidated => "implementing",
+            ExecutionEventType::PlanCompleted => "complete",
+            ExecutionEventType::PlanCancelled => "cancelled",
+            _ => return,
+        };
+        object.insert(
+            "lifecycleStatus".to_string(),
+            Value::String(status.to_string()),
+        );
+    }
+}
+
+/// Persist the exact post-policy tool result without emitting it to the UI or
+/// placing it in active model context. The ordinary `toolExecuted` event is a
+/// display projection; this record is the durable recovery substrate used by
+/// `read_tool_output` and later evidence views.
+pub(crate) fn append_durable_tool_evidence(
+    paths: &CodeDwellerPaths,
+    result: &Value,
+    provenance: Value,
+) -> CommandResult<()> {
+    let tool_call_id = result
+        .get("toolCallId")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let tool_name = result
+        .get("toolName")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let recorded_at = Local::now().to_rfc3339();
+    let view_history = result
+        .get("output")
+        .and_then(Value::as_object)
+        .and_then(|output| output.get("evidenceView"))
+        .map(|view| {
+            json!([{
+                "kind": "capture",
+                "viewKind": view.get("viewKind"),
+                "coverage": view.get("coverage"),
+                "source": view.get("source"),
+                "capturedAt": recorded_at,
+            }])
+        })
+        .unwrap_or_else(|| json!([]));
+    let record = json!({
+        "type": "toolEvidenceRecorded",
+        "schemaVersion": 1,
+        "durable": true,
+        "toolCallId": tool_call_id,
+        "toolName": tool_name,
+        "recordedAt": recorded_at,
+        "provenance": provenance,
+        "viewHistory": view_history,
+        "result": result,
+    });
+    append_daily_log_line(paths, &record)
+}
+
+fn is_plan_lifecycle_event(event_type: ExecutionEventType) -> bool {
+    matches!(
+        event_type,
+        ExecutionEventType::PlanArtifactCreated
+            | ExecutionEventType::PlanAccepted
+            | ExecutionEventType::PlanRejected
+            | ExecutionEventType::PlanRevisionRequested
+            | ExecutionEventType::PlanTaskListCreated
+            | ExecutionEventType::PlanTaskUpdated
+            | ExecutionEventType::PlanTaskGateBlocked
+            | ExecutionEventType::ImplementationSummaryCreated
+            | ExecutionEventType::PlanInterrupted
+            | ExecutionEventType::PlanResumed
+            | ExecutionEventType::PlanResumeValidated
+            | ExecutionEventType::PlanCompleted
+            | ExecutionEventType::PlanCancelled
+    )
+}
+
+
 fn is_durable_execution_event_value(value: &Value) -> bool {
     let event_type = value
         .get("type")
@@ -930,7 +1156,18 @@ fn is_durable_execution_event_value(value: &Value) -> bool {
         .or_else(|| value.get("eventType").and_then(Value::as_str));
     !matches!(
         event_type,
-        Some("tokenCount" | "visibleText" | "reasoning" | "reasoningStep")
+        // The two image-generation events that carry base64 frames are display
+        // transport, not evidence: the durable record is the file on disk plus
+        // the tool result naming it. Appending megabytes of base64 per image to
+        // the daily log would bloat it without adding a single recoverable fact.
+        Some(
+            "tokenCount"
+                | "visibleText"
+                | "reasoning"
+                | "reasoningStep"
+                | "imageGenerationProgressed"
+                | "imageGenerationCompleted",
+        )
     )
 }
 
@@ -939,22 +1176,180 @@ fn is_durable_execution_event_value(value: &Value) -> bool {
 /// outside the recent window keep only a lightweight summary plus the
 /// `toolCallId` payload reference, and re-fetch the heavy payloads
 /// (stdout/stderr, diff bodies, command evidence) here when the user expands
-/// an older entry. Scans newest-first, bounded to the most recent log files;
-/// returns `None` when the evidence has aged out of the logs.
+/// an older entry. Scans every retained daily log, newest-first; the returned
+/// model-facing view is bounded by the caller, not by an arbitrary file count.
 #[tauri::command]
 pub fn execution_tool_call_detail(
     paths: tauri::State<'_, CodeDwellerPaths>,
     tool_call_id: String,
 ) -> CommandResult<Option<Value>> {
-    let tool_call_id = tool_call_id.trim().to_string();
-    if tool_call_id.is_empty() || tool_call_id.len() > 200 {
-        return Err(CommandError::SerializationFailed(
-            "invalid tool call id".to_string(),
-        ));
+    match lookup_tool_call_display_evidence(&paths, &tool_call_id)
+        .map_err(|error| CommandError::SerializationFailed(error))?
+    {
+        ToolCallLookup::Found(value) => Ok(Some(value)),
+        _ => Ok(None),
     }
-    const MAX_LOG_FILES: usize = 30;
+}
+
+/// Distinguishes *why* a tool call's recorded evidence is unavailable, per
+/// docs/specs/tool-evidence-provenance-and-continuity.md §6.2: a bare "not
+/// found" must never be indistinguishable, to the model, from "this call
+/// never happened." Each non-`Found` variant is a distinct, in-band-reportable
+/// failure mode.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ToolCallLookup {
+    /// The full `toolExecuted` record was located and returned.
+    Found(Value),
+    /// A `toolCallStarted` record exists for this id but no matching
+    /// `toolExecuted` completion was ever logged — the call started and
+    /// never finished (crash, transport failure, still in flight).
+    Incomplete,
+    /// No record of this id exists anywhere in the retained logs. The
+    /// daily-log backend has no retention index, so it can never claim that a
+    /// missing id definitely existed and aged out — only that it is absent.
+    NotFoundInWindow,
+}
+
+/// Scan of all retained daily execution logs for a `toolCallId`, newest-first.
+/// Shared by the `execution_tool_call_detail` IPC command (UI expand-on-demand)
+/// and the `read_tool_output` model-facing tool (§6.2) so both read the same
+/// durable store rather than maintaining separate lookup paths.
+pub fn lookup_tool_call_evidence(
+    paths: &CodeDwellerPaths,
+    tool_call_id: &str,
+) -> Result<ToolCallLookup, String> {
+    lookup_tool_call_evidence_mode(paths, tool_call_id, true)
+}
+
+/// Display-only compatibility lookup. It intentionally ignores the exact
+/// `toolEvidenceRecorded` line so the UI's existing detail IPC continues to
+/// receive its redacted/capped presentation record rather than raw durable
+/// payloads.
+pub(crate) fn lookup_tool_call_display_evidence(
+    paths: &CodeDwellerPaths,
+    tool_call_id: &str,
+) -> Result<ToolCallLookup, String> {
+    lookup_tool_call_evidence_mode(paths, tool_call_id, false)
+}
+
+/// Enumerate the durable evidence records for one session.  The run Sources
+/// rail consumes this exact store; it does not scrape rendered prose or the
+/// transient execution stream.  One latest record is retained per
+/// `toolCallId`, matching the existing lookup semantics used by expansion.
+pub(crate) fn tool_evidence_for_session(
+    paths: &CodeDwellerPaths,
+    session_id: &str,
+) -> Result<Vec<Value>, String> {
+    tool_evidence_for_session_inner(paths, session_id, None)
+}
+
+/// Enumerate durable tool evidence for one exact request of one session.
+///
+/// Restart/abandon recovery must never attribute an older turn's evidence to
+/// the request currently being retired. Legacy evidence that has no durable
+/// request identity is intentionally excluded here: absence of identity is not
+/// proof that it belongs to this request.
+pub(crate) fn tool_evidence_for_session_request(
+    paths: &CodeDwellerPaths,
+    session_id: &str,
+    request_id: &str,
+) -> Result<Vec<Value>, String> {
+    let request_id = request_id.trim();
+    if request_id.is_empty() {
+        return Err("invalid request id".to_string());
+    }
+    tool_evidence_for_session_inner(paths, session_id, Some(request_id))
+}
+
+fn tool_evidence_for_session_inner(
+    paths: &CodeDwellerPaths,
+    session_id: &str,
+    request_id: Option<&str>,
+) -> Result<Vec<Value>, String> {
+    let session_id = session_id.trim();
+    if session_id.is_empty() {
+        return Err("invalid session id".to_string());
+    }
+    let entries = match fs::read_dir(&paths.logs) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(format!("read logs dir: {error}")),
+    };
+    let mut log_files: Vec<std::path::PathBuf> = entries
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .map(|name| name.starts_with("execution-") && name.ends_with(".log"))
+                .unwrap_or(false)
+        })
+        .collect();
+    log_files.sort();
+    log_files.reverse();
+
+    let mut records = BTreeMap::new();
+    for path in log_files {
+        let Ok(file) = File::open(&path) else {
+            continue;
+        };
+        let lines: Vec<String> = BufReader::new(file).lines().flatten().collect();
+        for line in lines.into_iter().rev() {
+            let Ok(value) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            if value.get("type").and_then(Value::as_str) != Some("toolEvidenceRecorded") {
+                continue;
+            }
+            let belongs = value.get("sessionId").and_then(Value::as_str) == Some(session_id)
+                || value
+                    .get("provenance")
+                    .and_then(|provenance| provenance.get("sessionId"))
+                    .and_then(Value::as_str)
+                    == Some(session_id)
+                || value
+                    .get("result")
+                    .and_then(|result| result.get("sessionId"))
+                    .and_then(Value::as_str)
+                    == Some(session_id);
+            if !belongs {
+                continue;
+            }
+            if let Some(request_id) = request_id {
+                let record_request_id = value
+                    .get("provenance")
+                    .and_then(|provenance| provenance.get("requestId"))
+                    .and_then(Value::as_str)
+                    .or_else(|| value.get("requestId").and_then(Value::as_str))
+                    .or_else(|| {
+                        value
+                            .get("result")
+                            .and_then(|result| result.get("requestId"))
+                            .and_then(Value::as_str)
+                    });
+                if record_request_id != Some(request_id) {
+                    continue;
+                }
+            }
+            let Some(tool_call_id) = value.get("toolCallId").and_then(Value::as_str) else {
+                continue;
+            };
+            records.entry(tool_call_id.to_string()).or_insert(value);
+        }
+    }
+    Ok(records.into_values().collect())
+}
+
+fn lookup_tool_call_evidence_mode(
+    paths: &CodeDwellerPaths,
+    tool_call_id: &str,
+    prefer_exact: bool,
+) -> Result<ToolCallLookup, String> {
+    let tool_call_id = tool_call_id.trim();
+    if tool_call_id.is_empty() || tool_call_id.len() > 200 {
+        return Err("invalid tool call id".to_string());
+    }
     let mut log_files: Vec<std::path::PathBuf> = fs::read_dir(&paths.logs)
-        .map_err(|error| CommandError::SerializationFailed(format!("read logs dir: {error}")))?
+        .map_err(|error| format!("read logs dir: {error}"))?
         .filter_map(|entry| entry.ok().map(|entry| entry.path()))
         .filter(|path| {
             path.file_name()
@@ -964,34 +1359,50 @@ pub fn execution_tool_call_detail(
         })
         .collect();
     // Filenames embed the date (execution-YYYY-MM-DD.log): lexicographic sort
-    // descending is newest-first.
+    // descending is newest-first. Every retained file is searched so evidence
+    // retrieval is not limited by an arbitrary number of days.
     log_files.sort();
     log_files.reverse();
-    for path in log_files.into_iter().take(MAX_LOG_FILES) {
-        let Ok(raw) = fs::read_to_string(&path) else {
+
+    let mut saw_started = false;
+    for path in log_files {
+        let Ok(file) = File::open(&path) else {
             continue;
         };
-        // The last matching toolExecuted line is authoritative for the row
-        // (repair loops can re-execute the same id).
-        let mut found: Option<Value> = None;
-        for line in raw.lines() {
-            if !line.contains(&tool_call_id) {
+        let mut exact_found: Option<Value> = None;
+        let mut display_found: Option<Value> = None;
+        for line in BufReader::new(file).lines().flatten() {
+            if !line.contains(tool_call_id) {
                 continue;
             }
-            let Ok(value) = serde_json::from_str::<Value>(line) else {
+            let Ok(value) = serde_json::from_str::<Value>(&line) else {
                 continue;
             };
-            let is_match = value.get("type").and_then(Value::as_str) == Some("toolExecuted")
-                && value.get("toolCallId").and_then(Value::as_str) == Some(tool_call_id.as_str());
-            if is_match {
-                found = Some(value);
+            let line_id = value.get("toolCallId").and_then(Value::as_str);
+            if line_id != Some(tool_call_id) {
+                continue;
+            }
+            match value.get("type").and_then(Value::as_str) {
+                Some("toolEvidenceRecorded") => exact_found = Some(value),
+                Some("toolExecuted") => display_found = Some(value),
+                Some("toolCallStarted") => saw_started = true,
+                _ => {}
             }
         }
-        if found.is_some() {
-            return Ok(found);
+        if prefer_exact {
+            if let Some(value) = exact_found {
+                return Ok(ToolCallLookup::Found(value));
+            }
+        }
+        if let Some(value) = display_found {
+            return Ok(ToolCallLookup::Found(value));
         }
     }
-    Ok(None)
+    Ok(if saw_started {
+        ToolCallLookup::Incomplete
+    } else {
+        ToolCallLookup::NotFoundInWindow
+    })
 }
 
 pub fn current_daily_log_path(paths: &CodeDwellerPaths) -> std::path::PathBuf {
@@ -1046,7 +1457,7 @@ fn execution_log_writer() -> &'static Mutex<Option<DailyLogWriter>> {
 /// target path changes (date rollover, or a different logs directory). Ordered,
 /// and surfaces open/write/serialize failures as typed `CommandError`s (no
 /// silent drops).
-fn append_daily_log_line(paths: &CodeDwellerPaths, value: &Value) -> CommandResult<()> {
+pub(crate) fn append_daily_log_line(paths: &CodeDwellerPaths, value: &Value) -> CommandResult<()> {
     let target = current_daily_log_path(paths);
     let mut guard = execution_log_writer()
         .lock()
@@ -1069,7 +1480,14 @@ fn append_daily_log_line(paths: &CodeDwellerPaths, value: &Value) -> CommandResu
     let writer = guard
         .as_mut()
         .expect("daily log writer is present after open");
-    let line = serde_json::to_string(value)
+    // The backstop. Three writers reach this funnel without passing an emit
+    // path — tool evidence, artifact manifests, and anything added later — and
+    // a durable record with no time is not evidence of when anything happened.
+    // `stamp_identity` only fills what is missing, so an already-stamped event
+    // arrives here and leaves unchanged.
+    let mut stamped = value.clone();
+    stamp_identity(&mut stamped);
+    let line = serde_json::to_string(&stamped)
         .map_err(|error| CommandError::SerializationFailed(error.to_string()))?;
     writeln!(writer.file, "{line}").map_err(|error| {
         CommandError::ExecutionLogWriteFailed(format!("execution log: {error}"))
@@ -1120,6 +1538,36 @@ mod seq_tests {
             ProvenanceDecision::Normalized,
             ProvenanceSourceComponent::Runtime,
         ))
+    }
+
+    #[test]
+    fn plan_event_sequence_fails_closed_without_plan_identity() {
+        let root = std::env::temp_dir().join(format!("cd-plan-event-seq-{}", Uuid::new_v4()));
+        let paths = CodeDwellerPaths::from_roots(root.clone(), "test".to_string(), root.clone());
+        paths.ensure_directories().unwrap();
+        let error = allocate_plan_event_seq(
+            &paths,
+            ExecutionEventType::PlanArtifactCreated,
+            &json!({ "type": "planArtifactCreated" }),
+        )
+        .expect_err("a lifecycle event without a plan id must not be emitted");
+        assert!(matches!(error, CommandError::ExecutionLogWriteFailed(message) if message.contains("no planId")));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn plan_event_sequence_fails_closed_when_plan_record_is_missing() {
+        let root = std::env::temp_dir().join(format!("cd-plan-event-seq-{}", Uuid::new_v4()));
+        let paths = CodeDwellerPaths::from_roots(root.clone(), "test".to_string(), root.clone());
+        paths.ensure_directories().unwrap();
+        let error = allocate_plan_event_seq(
+            &paths,
+            ExecutionEventType::PlanTaskUpdated,
+            &json!({ "type": "planTaskUpdated", "planId": "missing-plan" }),
+        )
+        .expect_err("sequence persistence must fail before a plan event is emitted");
+        assert!(matches!(error, CommandError::ExecutionLogWriteFailed(message) if message.contains("sequence persist failed")));
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
@@ -1663,22 +2111,17 @@ mod seq_tests {
     }
 
     #[test]
-    fn execution_event_run_id_prefers_host_request_then_request_then_task() {
+    fn execution_event_run_id_prefers_host_request_then_request() {
         assert_eq!(
             execution_event_run_id(&serde_json::json!({
                 "requestId": "permission-1",
-                "hostRequestId": "chat-run-1",
-                "taskId": "t1"
+                "hostRequestId": "chat-run-1"
             })),
             Some("chat-run-1")
         );
         assert_eq!(
-            execution_event_run_id(&serde_json::json!({ "requestId": "r1", "taskId": "t1" })),
+            execution_event_run_id(&serde_json::json!({ "requestId": "r1" })),
             Some("r1")
-        );
-        assert_eq!(
-            execution_event_run_id(&serde_json::json!({ "taskId": "t1" })),
-            Some("t1")
         );
         assert_eq!(execution_event_run_id(&serde_json::json!({ "x": 1 })), None);
     }
@@ -1736,5 +2179,209 @@ mod seq_tests {
 
         let _ = fs::remove_dir_all(&data_root);
         let _ = fs::remove_dir_all(&data_root2);
+    }
+
+    // §6.2 retrieval: `lookup_tool_call_evidence` must distinguish failure
+    // modes rather than collapsing them to a bare miss (spec §6.2 invariant:
+    // "a missing record must never read as a missing operation").
+    fn temp_paths(tag: &str) -> CodeDwellerPaths {
+        let unique = Uuid::new_v4();
+        let data_root = std::env::temp_dir().join(format!("cd-tooloutput-{tag}-{unique}"));
+        fs::create_dir_all(data_root.join("logs")).unwrap();
+        CodeDwellerPaths::from_roots(data_root.clone(), "test".to_string(), data_root.join("project"))
+    }
+
+    #[test]
+    fn lookup_finds_the_last_matching_tool_executed_record() {
+        let paths = temp_paths("found");
+        append_daily_log_line(
+            &paths,
+            &json!({ "type": "toolCallStarted", "toolCallId": "call-1" }),
+        )
+        .unwrap();
+        append_daily_log_line(
+            &paths,
+            &json!({ "type": "toolExecuted", "toolCallId": "call-1", "output": "first" }),
+        )
+        .unwrap();
+        // A repair re-execution of the same id: the later record wins.
+        append_daily_log_line(
+            &paths,
+            &json!({ "type": "toolExecuted", "toolCallId": "call-1", "output": "second" }),
+        )
+        .unwrap();
+
+        let result = lookup_tool_call_evidence(&paths, "call-1").unwrap();
+        match result {
+            ToolCallLookup::Found(value) => {
+                assert_eq!(value["output"], "second");
+            }
+            other => panic!("expected Found, got {other:?}"),
+        }
+        let _ = fs::remove_dir_all(&paths.data_root);
+    }
+
+    #[test]
+    fn lookup_reports_incomplete_when_started_but_never_executed() {
+        let paths = temp_paths("incomplete");
+        append_daily_log_line(
+            &paths,
+            &json!({ "type": "toolCallStarted", "toolCallId": "call-2" }),
+        )
+        .unwrap();
+
+        let result = lookup_tool_call_evidence(&paths, "call-2").unwrap();
+        assert_eq!(result, ToolCallLookup::Incomplete);
+        let _ = fs::remove_dir_all(&paths.data_root);
+    }
+
+    #[test]
+    fn lookup_reports_not_found_in_window_for_a_truly_unknown_id() {
+        let paths = temp_paths("unknown");
+        append_daily_log_line(
+            &paths,
+            &json!({ "type": "toolExecuted", "toolCallId": "call-other" }),
+        )
+        .unwrap();
+
+        let result = lookup_tool_call_evidence(&paths, "call-never-existed").unwrap();
+        assert_eq!(result, ToolCallLookup::NotFoundInWindow);
+        let _ = fs::remove_dir_all(&paths.data_root);
+    }
+
+    #[test]
+    fn lookup_scans_all_retained_daily_logs_without_a_thirty_file_cutoff() {
+        let paths = temp_paths("beyond-thirty-days");
+        for day in 1..=31 {
+            let tool_call_id = if day == 1 { "call-old" } else { "call-other" };
+            let line = serde_json::to_string(&json!({
+                "type": "toolExecuted",
+                "toolCallId": tool_call_id,
+                "output": if day == 1 { "old-output" } else { "other" },
+            }))
+            .unwrap();
+            fs::write(
+                paths.logs.join(format!("execution-2020-01-{day:02}.log")),
+                format!("{line}
+"),
+            )
+            .unwrap();
+        }
+
+        match lookup_tool_call_evidence(&paths, "call-old").unwrap() {
+            ToolCallLookup::Found(value) => assert_eq!(value["output"], "old-output"),
+            other => panic!("expected the oldest retained log to be searched, got {other:?}"),
+        }
+        let _ = fs::remove_dir_all(&paths.data_root);
+    }
+
+    #[test]
+    fn lookup_rejects_empty_or_oversized_ids() {
+        let paths = temp_paths("invalid");
+        assert!(lookup_tool_call_evidence(&paths, "").is_err());
+        assert!(lookup_tool_call_evidence(&paths, &"x".repeat(500)).is_err());
+        let _ = fs::remove_dir_all(&paths.data_root);
+    }
+
+    #[test]
+    fn execution_tool_call_detail_command_shape_matches_lookup() {
+        // The IPC command is a thin Option<Value> wrapper over the shared
+        // lookup so the UI's expand-on-demand path and the model-facing
+        // read_tool_output tool read the exact same durable store.
+        let paths = temp_paths("command-shape");
+        append_daily_log_line(
+            &paths,
+            &json!({ "type": "toolExecuted", "toolCallId": "call-3", "output": "hello" }),
+        )
+        .unwrap();
+        match lookup_tool_call_evidence(&paths, "call-3").unwrap() {
+            ToolCallLookup::Found(value) => assert_eq!(value["output"], "hello"),
+            other => panic!("expected Found, got {other:?}"),
+        }
+        let _ = fs::remove_dir_all(&paths.data_root);
+    }
+
+    #[test]
+    fn session_evidence_lists_only_that_session_and_keeps_latest_call_record() {
+        let paths = temp_paths("session-evidence");
+        append_daily_log_line(
+            &paths,
+            &json!({
+                "type": "toolEvidenceRecorded",
+                "toolCallId": "call-child",
+                "toolName": "read_file",
+                "recordedAt": "2026-08-19T00:00:00Z",
+                "provenance": { "sessionId": "child-1" },
+                "result": { "output": { "evidenceView": { "source": "old.txt" } } }
+            }),
+        )
+        .unwrap();
+        append_daily_log_line(
+            &paths,
+            &json!({
+                "type": "toolEvidenceRecorded",
+                "toolCallId": "call-other",
+                "toolName": "read_file",
+                "provenance": { "sessionId": "other" },
+                "result": { "output": { "path": "other.txt" } }
+            }),
+        )
+        .unwrap();
+        append_daily_log_line(
+            &paths,
+            &json!({
+                "type": "toolEvidenceRecorded",
+                "toolCallId": "call-child",
+                "toolName": "read_file",
+                "recordedAt": "2026-08-19T00:01:00Z",
+                "provenance": { "sessionId": "child-1" },
+                "result": { "output": { "evidenceView": { "source": "new.txt" } } }
+            }),
+        )
+        .unwrap();
+
+        let records = tool_evidence_for_session(&paths, "child-1").unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0]["recordedAt"], "2026-08-19T00:01:00Z");
+        assert_eq!(records[0]["result"]["output"]["evidenceView"]["source"], "new.txt");
+        let _ = fs::remove_dir_all(&paths.data_root);
+    }
+
+    #[test]
+    fn every_event_leaves_with_a_time_and_a_name() {
+        let mut value = serde_json::json!({ "type": "errorOccurred", "message": "boom" });
+        stamp_identity(&mut value);
+        let stamped = value.as_object().unwrap();
+        // A timeline needs a time. 41% of the events already on disk have none,
+        // which is why Runtime Logs renders them as `--:--`.
+        let timestamp = stamped.get("timestamp").and_then(Value::as_str).unwrap();
+        assert!(chrono::DateTime::parse_from_rfc3339(timestamp).is_ok(), "{timestamp}");
+        assert!(stamped.get("eventId").and_then(Value::as_str).unwrap().starts_with("evt-"));
+    }
+
+    #[test]
+    fn an_emitter_that_knows_its_own_time_or_id_keeps_them() {
+        let mut value = serde_json::json!({
+            "type": "planArtifactCreated",
+            "timestamp": "2026-08-19T04:00:00-04:00",
+            "eventId": "plan-42",
+        });
+        stamp_identity(&mut value);
+        assert_eq!(value["timestamp"], "2026-08-19T04:00:00-04:00");
+        assert_eq!(value["eventId"], "plan-42");
+        // Blank is not "already set".
+        let mut blank = serde_json::json!({ "type": "errorOccurred", "timestamp": "  ", "eventId": "" });
+        stamp_identity(&mut blank);
+        assert_ne!(blank["timestamp"], "  ");
+        assert!(blank["eventId"].as_str().unwrap().starts_with("evt-"));
+    }
+
+    #[test]
+    fn two_events_in_the_same_millisecond_are_still_two_events() {
+        // An error written to both the daily log and errors.log is one event
+        // indexed twice; two errors emitted back to back are two. The id has to
+        // tell them apart, and the clock alone does not.
+        let ids: std::collections::HashSet<String> = (0..500).map(|_| next_event_id()).collect();
+        assert_eq!(ids.len(), 500);
     }
 }

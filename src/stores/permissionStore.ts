@@ -3,18 +3,21 @@ import { listenExecutionEvents, type ExecutionEvent } from "../ipc/executionStre
 import {
   permissionGetState,
   permissionRevokeStanding,
+  permissionRevokeSessionStanding,
   permissionRespond,
   type PermissionDecision,
   type PermissionRequestInput,
   type PermissionSecurityState,
   type PermissionStandingEntry,
+  type PermissionSessionStandingEntry,
 } from "../ipc/permissions";
 import type { ToolTargetView } from "../lib/toolTimeline";
-import { hostPersistenceResolve } from "../ipc/hostPersistence";
+import { hostPersistenceListPending, hostPersistenceResolve } from "../ipc/hostPersistence";
 
 export interface PermissionRequestEvent extends ExecutionEvent, PermissionRequestInput {
   type: "permissionRequested";
   requestId: string;
+  sessionId?: string | null;
   permissionId?: string;
   actionClass?: string;
   // SEC-ORIGIN-001: provenance of the request — a user gesture vs an agent path
@@ -25,6 +28,18 @@ export interface PermissionRequestEvent extends ExecutionEvent, PermissionReques
   toolCallId?: string;
   userFacingTitle?: string;
   userFacingRisk?: string;
+  // The concrete action this prompt is asking about ("Read AGENTS.md", "Run
+  // cargo test"), present-tense because the call has not run yet.
+  actionLabel?: string;
+  // What a standing grant on this call would actually cover, from the same
+  // backend projection the Settings list renders. `label` is null when the
+  // boundary has no registry identity. `command`/`cwd` are present only for
+  // command-scoped run_command grants, which do NOT grant the whole capability.
+  standingGrant?: {
+    label?: string | null;
+    command?: string | null;
+    cwd?: string | null;
+  };
   agentIntent?: string;
   agentIntentSource?: string;
   agentIntentText?: string;
@@ -41,7 +56,6 @@ export interface PermissionRequestEvent extends ExecutionEvent, PermissionReques
   reason?: string;
   targetView?: ToolTargetView;
   hostRequestId?: string;
-  taskId?: string;
   hostMessageId?: string;
   suggestionPayload?: {
     suggest: boolean;
@@ -52,6 +66,13 @@ export interface PermissionRequestEvent extends ExecutionEvent, PermissionReques
   // Approve/deny then routes to the broker (`host_persistence_resolve`) rather
   // than the generic permission-decision channel.
   persistenceReview?: boolean;
+  // B2: present only when the prompt belongs to a delegated run session. The
+  // backend stamps the run's display name and its parent (CAVEMAN) session so
+  // the prompt can be surfaced globally and labeled without a second source
+  // of truth. Ownership stays with `sessionId` (the run session) - approvals
+  // resolve against the run session, never the parent.
+  runDisplayName?: string;
+  parentSessionId?: string;
   // SEC-PERSIST-001 (Phase 4): set when an approval of this persistence review
   // failed (broker execution returned ok:false, or the resolve invoke threw).
   // Presence keeps the card on screen with a visible failure instead of letting
@@ -62,12 +83,17 @@ export interface PermissionRequestEvent extends ExecutionEvent, PermissionReques
 
 interface PermissionStore {
   requests: PermissionRequestEvent[];
+  /** Drop everything held for a session the backend no longer has. */
+  forgetSession: (sessionId: string) => void;
+  requestsBySession: Record<string, PermissionRequestEvent[]>;
   security: PermissionSecurityState | null;
   standing: Record<string, PermissionStandingEntry>;
-  initialize: () => Promise<void>;
+  sessionStandingBySession: Record<string, PermissionSessionStandingEntry[]>;
+  initialize: (sessionId?: string | null) => Promise<void>;
   enqueueRequest: (request: PermissionRequestEvent) => void;
   respond: (requestId: string, decision: PermissionDecision, context?: string) => Promise<void>;
   revokeStanding: (actionType: string) => Promise<void>;
+  revokeSessionStanding: (grantKey: string, sessionId: string) => Promise<void>;
   dismiss: (requestId: string) => void;
 }
 
@@ -182,8 +208,11 @@ export function toPersistenceReviewRequest(event: ExecutionEvent): PermissionReq
   return {
     type: "permissionRequested",
     requestId: event.requestId as string,
-    actionType: "action:host-persistence",
-    actionClass: "action:host-persistence",
+    sessionId: typeof event.sessionId === "string" ? event.sessionId : null,
+    hostRequestId: typeof event.hostRequestId === "string" ? event.hostRequestId : undefined,
+    toolCallId: typeof event.toolCallId === "string" ? event.toolCallId : undefined,
+    actionType: "host_persistence",
+    actionClass: "host_persistence",
     description: `Host persistence: ${kindLabel}`,
     userFacingTitle: `Host persistence — ${kindLabel}`,
     userFacingRisk:
@@ -205,16 +234,88 @@ function removeRequest(requests: PermissionRequestEvent[], requestId: string) {
   return requests.filter((request) => request.requestId !== requestId);
 }
 
+const UNSCOPED_PERMISSION_SESSION = "\u0000unscoped";
+const EMPTY_PERMISSION_REQUESTS: PermissionRequestEvent[] = [];
+
+function sessionKey(sessionId: string | null | undefined): string {
+  const normalized = typeof sessionId === "string" ? sessionId.trim() : "";
+  return normalized || UNSCOPED_PERMISSION_SESSION;
+}
+
+function requestSessionId(request: PermissionRequestEvent): string | null {
+  const sessionId = typeof request.sessionId === "string" ? request.sessionId.trim() : "";
+  return sessionId || null;
+}
+
+function removeRequestFromOwnerBucket(
+  buckets: Record<string, PermissionRequestEvent[]>,
+  requestId: string,
+  sessionId: string | null | undefined,
+): Record<string, PermissionRequestEvent[]> {
+  const key = sessionKey(sessionId);
+  return { ...buckets, [key]: removeRequest(buckets[key] ?? [], requestId) };
+}
+
 let subscribedUnlisten: (() => void) | null = null;
 
 export const usePermissionStore = create<PermissionStore>((set, get) => ({
   requests: [],
+  requestsBySession: {},
+
+  forgetSession: (sessionId) =>
+    set((state) => {
+      const requestsBySession = { ...state.requestsBySession };
+      const sessionStandingBySession = { ...state.sessionStandingBySession };
+      delete requestsBySession[sessionId];
+      delete sessionStandingBySession[sessionId];
+      return { requestsBySession, sessionStandingBySession };
+    }),
   security: null,
   standing: {},
+  sessionStandingBySession: {},
 
-  initialize: async () => {
-    const snapshot = await permissionGetState();
-    set({ security: snapshot.security, standing: snapshot.standing });
+  initialize: async (sessionId) => {
+    const ownerSessionId = sessionId?.trim() || null;
+    const snapshot = await permissionGetState(ownerSessionId);
+    // Security posture and standing grants are app-wide policy; the session's
+    // own standing grants are stored under the session that asked for them.
+    set((state) => ({
+      security: snapshot.security,
+      standing: snapshot.standing,
+      sessionStandingBySession: {
+        ...state.sessionStandingBySession,
+        [sessionKey(ownerSessionId)]: snapshot.sessionStanding,
+      },
+    }));
+    if (ownerSessionId) {
+      for (const pending of snapshot.pending) {
+        get().enqueueRequest({
+          type: "permissionRequested",
+          requestId: pending.requestId,
+          sessionId: pending.sessionId ?? ownerSessionId,
+          actionType: pending.actionType,
+          description: pending.description,
+        });
+      }
+      const pendingPersistence = await hostPersistenceListPending(ownerSessionId).catch(() => []);
+      for (const pending of pendingPersistence) {
+        get().enqueueRequest(
+          toPersistenceReviewRequest({
+            type: "persistenceRequested",
+            requestId: pending.requestId,
+            sessionId: pending.sessionId ?? ownerSessionId,
+            kind: pending.kind,
+            kindLabel: pending.kind,
+            name: pending.name,
+            target: pending.command,
+            trigger: pending.trigger,
+            location: pending.location,
+            justification: pending.justification,
+            origin: pending.origin,
+          }),
+        );
+      }
+    }
     if (subscribedUnlisten) return;
     subscribedUnlisten = await listenExecutionEvents((event) => {
       if (isPermissionRequestEvent(event)) {
@@ -229,24 +330,57 @@ export const usePermissionStore = create<PermissionStore>((set, get) => ({
         // Success or denial settles the card; an approved-but-failed execution
         // keeps the card and surfaces the failure so it never looks successful.
         if (isPersistenceResolvedFailure(event)) {
-          set((state) => ({
-            requests: setResolveError(state.requests, event.requestId, describeResolvedEventFailure(event)),
-          }));
+          set((state) => {
+            const key = sessionKey(typeof event.sessionId === "string" ? event.sessionId : null);
+            const next = setResolveError(
+              state.requestsBySession[key] ?? state.requests,
+              event.requestId,
+              describeResolvedEventFailure(event),
+            );
+            return {
+              requestsBySession: { ...state.requestsBySession, [key]: next },
+              requests: false
+                ? next
+                : state.requests,
+            };
+          });
         } else {
-          set((state) => ({ requests: removeRequest(state.requests, event.requestId) }));
+          set((state) => ({
+            requestsBySession: removeRequestFromOwnerBucket(
+              state.requestsBySession,
+              event.requestId,
+              typeof event.sessionId === "string" ? event.sessionId : null,
+            ),
+            requests: removeRequest(state.requests, event.requestId),
+          }));
         }
         return;
       }
       if (isPermissionResolutionEvent(event)) {
-        set((state) => ({ requests: removeRequest(state.requests, event.requestId) }));
+        set((state) => ({
+          requestsBySession: removeRequestFromOwnerBucket(
+            state.requestsBySession,
+            event.requestId,
+            typeof event.sessionId === "string" ? event.sessionId : null,
+          ),
+          requests: removeRequest(state.requests, event.requestId),
+        }));
       }
     });
   },
 
   enqueueRequest: (request) => {
     set((state) => {
-      if (state.requests.some((existing) => existing.requestId === request.requestId)) return state;
-      return { requests: [...state.requests, request] };
+      const key = sessionKey(requestSessionId(request));
+      const current = state.requestsBySession[key] ?? [];
+      if (current.some((existing) => existing.requestId === request.requestId)) return state;
+      const nextRequests = [...current, request];
+      return {
+        requestsBySession: { ...state.requestsBySession, [key]: nextRequests },
+        requests: false
+          ? nextRequests
+          : state.requests,
+      };
     });
   },
 
@@ -255,15 +389,38 @@ export const usePermissionStore = create<PermissionStore>((set, get) => ({
     // (the trusted approval channel that establishes UserApprovedBroker and runs
     // the broker-owned executor), never the generic permission-decision path. Any
     // non-deny choice is an approval.
-    const active = get().requests.find((request) => request.requestId === requestId);
+    const state = get();
+    const active = state.requests.find((request) => request.requestId === requestId)
+      ?? Object.values(state.requestsBySession)
+        .flat()
+        .find((request) => request.requestId === requestId);
+    if (!active) return;
+    const ownerSessionId = requestSessionId(active);
     if (active?.persistenceReview) {
       // Clear any prior failure while this attempt is in flight.
-      set((state) => ({ requests: setResolveError(state.requests, requestId, undefined) }));
+      set((current) => ({
+        requestsBySession: {
+          ...current.requestsBySession,
+          [sessionKey(ownerSessionId)]: setResolveError(
+            current.requestsBySession[sessionKey(ownerSessionId)] ?? [],
+            requestId,
+            undefined,
+          ),
+        },
+        requests: setResolveError(current.requests, requestId, undefined),
+      }));
       try {
-        const result = await hostPersistenceResolve(requestId, decision !== "deny");
+        const result = await hostPersistenceResolve(requestId, decision !== "deny", ownerSessionId);
         if (!result.approved || result.ok) {
           // Denied, or approved-and-executed successfully: the review is settled.
-          set((state) => ({ requests: removeRequest(state.requests, requestId) }));
+          set((current) => ({
+            requestsBySession: removeRequestFromOwnerBucket(
+              current.requestsBySession,
+              requestId,
+              ownerSessionId,
+            ),
+            requests: removeRequest(current.requests, requestId),
+          }));
         } else {
           // Approved but the broker-owned execution failed: keep the card visible
           // with the failure detail; the backend left the request pending so the
@@ -281,22 +438,93 @@ export const usePermissionStore = create<PermissionStore>((set, get) => ({
       }
       return;
     }
-    await permissionRespond({ requestId, decision, context: context || null });
-    set((state) => ({ requests: removeRequest(state.requests, requestId) }));
-    const snapshot = await permissionGetState().catch(() => null);
+    const result = await permissionRespond({
+      requestId,
+      decision,
+      context: context || null,
+      sessionId: ownerSessionId,
+    });
+    if (!result.success) return;
+    set((current) => ({
+      requestsBySession: removeRequestFromOwnerBucket(
+        current.requestsBySession,
+        requestId,
+        ownerSessionId,
+      ),
+      requests: removeRequest(current.requests, requestId),
+    }));
+    const snapshot = await permissionGetState(null).catch(() => null);
     if (snapshot) set({ security: snapshot.security, standing: snapshot.standing });
   },
 
   revokeStanding: async (actionType) => {
     await permissionRevokeStanding(actionType);
-    const snapshot = await permissionGetState().catch(() => null);
+    const snapshot = await permissionGetState(null).catch(() => null);
     if (snapshot) set({ security: snapshot.security, standing: snapshot.standing });
   },
 
-  dismiss: (requestId) => set((state) => ({ requests: removeRequest(state.requests, requestId) })) }));
+  revokeSessionStanding: async (grantKey, sessionId) => {
+    const ownerSessionId = sessionId.trim() || null;
+    if (!ownerSessionId) return;
+    await permissionRevokeSessionStanding(grantKey, ownerSessionId);
+    const snapshot = await permissionGetState(ownerSessionId).catch(() => null);
+    if (!snapshot) return;
+    set((state) => ({
+      security: snapshot.security,
+      standing: snapshot.standing,
+      sessionStandingBySession: {
+        ...state.sessionStandingBySession,
+        [sessionKey(ownerSessionId)]: snapshot.sessionStanding,
+      },
+    }));
+  },
 
-export function ensurePermissionSubscription() {
-  void usePermissionStore.getState().initialize().catch(() => undefined);
+  dismiss: (requestId) => set((state) => {
+    const active = state.requests.find((request) => request.requestId === requestId)
+      ?? Object.values(state.requestsBySession)
+        .flat()
+        .find((request) => request.requestId === requestId);
+    return {
+      requestsBySession: removeRequestFromOwnerBucket(
+        state.requestsBySession,
+        requestId,
+        active ? requestSessionId(active) : null,
+      ),
+      requests: removeRequest(state.requests, requestId),
+    };
+  }) }));
+
+export function ensurePermissionSubscription(sessionId?: string | null) {
+  void usePermissionStore.getState().initialize(sessionId).catch(() => undefined);
+}
+
+export function permissionRequestsForSession(
+  state: Pick<PermissionStore, "requestsBySession">,
+  sessionId: string | null | undefined,
+): PermissionRequestEvent[] {
+  return state.requestsBySession[sessionKey(sessionId)] ?? EMPTY_PERMISSION_REQUESTS;
+}
+
+/**
+ * B2: prompts raised by delegated runs, excluding the on-screen session's own
+ * (those render in context). One entry per pending prompt - the actionable
+ * surface - labeled with the run's display name and routable to its surface.
+ * Derived from the same pending-permission state the in-context prompt uses;
+ * no polling, no second source of truth.
+ */
+export function globalRunPermissionPrompts(
+  state: Pick<PermissionStore, "requestsBySession">,
+  onScreenSessionId: string | null | undefined,
+): PermissionRequestEvent[] {
+  const active = sessionKey(onScreenSessionId);
+  const prompts: PermissionRequestEvent[] = [];
+  for (const [key, requests] of Object.entries(state.requestsBySession)) {
+    if (key === active || key === UNSCOPED_PERMISSION_SESSION) continue;
+    for (const request of requests) {
+      if (request.runDisplayName && request.parentSessionId) prompts.push(request);
+    }
+  }
+  return prompts;
 }
 
 

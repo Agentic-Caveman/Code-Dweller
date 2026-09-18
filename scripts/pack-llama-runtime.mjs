@@ -22,13 +22,58 @@ import { fileURLToPath } from "node:url";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO = join(HERE, "..");
-const SOURCE = join(REPO, "src-tauri", "binaries", "llama", "cuda13");
+// Lane-aware. Each backend is packaged and published separately so a user
+// downloads only the runtime their hardware needs -- the ROCm bundle alone is
+// ~930 MB, so a single combined "llama runtime" would be indefensible.
+//
+//   node scripts/pack-llama-runtime.mjs --lane vulkan [--src <dir>] [version]
+//
+// --src points at an assembled lane directory (upstream bundle + Code Dweller's
+// patched binaries). Defaults to the historical single-lane location for cuda.
+const argv = process.argv.slice(2);
+function argValue(flag) {
+  const i = argv.indexOf(flag);
+  return i >= 0 && argv[i + 1] ? argv[i + 1] : null;
+}
+const LANE = argValue("--lane") || "cuda";
+const VALID_LANES = ["cpu", "vulkan", "rocm", "sycl", "cuda"];
+if (!VALID_LANES.includes(LANE)) {
+  console.error(`Unknown lane "${LANE}". Expected one of: ${VALID_LANES.join(", ")}`);
+  process.exit(1);
+}
+const SOURCE = argValue("--src") || join(REPO, "src-tauri", "binaries", "llama", "cuda13");
 const STAGE = join(REPO, "dist", "llama-runtime");
 const BUCKET = "codedweller-downloads";
 const BASE_URL = "https://dl.agenticcaveman.com";
 
-const version = process.argv[2] || "b9660-patched-1";
-const keyPrefix = `llama/${version}`;
+// The version names the build, so derive it from the build rather than a
+// literal somebody has to remember to change. `b9660-patched-1` was the default
+// here and the string in every `.dep-installed.json` while three different
+// llama-server-impl.dll builds were in circulation — the label survived the
+// thing it labelled, twice.
+// Composite identity over the ENTIRE staged artifact: every file's relative path
+// and hash, sorted by path, hashed together.
+//
+// The previous scheme hashed only llama-server-impl.dll. That is blind to the
+// backend: during the tensor-AllReduce work roughly twenty different
+// ggml-cuda.dll builds were staged -- some deliberately broken -- and every one
+// of them produced the same runtime version, because the anointed file never
+// changed. Any file changing must change the identity.
+function artifactIdentity(files) {
+  const h = createHash("sha256");
+  const rows = files
+    .map((f) => [relative(SOURCE, f).split("\\").join("/"), sha256(f)])
+    .sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+  for (const [rel, hash] of rows) {
+    h.update(rel);
+    h.update("\n");
+    h.update(hash);
+    h.update("\n");
+  }
+  return `${LANE}-${h.digest("hex").slice(0, 12)}`;
+}
+
+const versionArg = argv.filter((a) => !a.startsWith("--") && a !== LANE && a !== SOURCE)[0] || null;
 
 function walk(dir) {
   const out = [];
@@ -44,6 +89,52 @@ function sha256(path) {
   return createHash("sha256").update(readFileSync(path)).digest("hex");
 }
 
+// The staged directory is NOT the authority. Publishing "whatever is in this
+// folder" is how a stale file rides into the bucket unnoticed -- ggml-cpu-x64.dll
+// sat in the bundle long after anything needed it, and nobody could say why.
+// Anything present but not listed here is refused rather than shipped.
+const REQUIRED = [
+  "llama-server-impl.dll",
+  "llama-common.dll",
+  "llama.dll",
+  "ggml-base.dll",
+  "ggml.dll",
+  "mtmd.dll",
+];
+const ALLOWED_PATTERNS = [
+  // Code Dweller binaries
+  /^ggml-(cuda|hip|sycl|vulkan)\.dll$/,
+  /^ggml-cpu(-[a-z0-9]+)?\.dll$/,
+  /^llama-server(-[a-z0-9-]+)?\.exe$/,
+  /^llama-fit-params(-impl)?\.(dll|exe)$/,
+  // CUDA runtime.
+  // libomp140.x86_64.dll is the MSVC OpenMP upstream shipped through b10472;
+  // b10705 replaced it with LLVM's libomp.dll plus its licence file (upstream
+  // #26678, "Use LLVM's OpenMP over MSVC_DEBUG_non_redist on Windows"). Both
+  // names are listed because a lane assembled from either release must package,
+  // and this list is the reason the swap was noticed at all rather than shipped
+  // unexamined.
+  /^(cublas64_13|cublasLt64_13|cudart64_13|libomp140\.x86_64|libomp|vcomp140)\.dll$/,
+  // Licence files that ride along with a vendored runtime. Text, not code, but
+  // they are a redistribution condition -- dropping them is the one packaging
+  // "cleanup" that turns shipping into a licence violation.
+  /^LICENSE-LLVM-OpenMP$/,
+  // Intel oneAPI runtime shipped in upstream's SYCL bundle. These are the
+  // backend's dependencies, not optional extras -- dropping them was how an
+  // earlier allow-list silently broke the SYCL lane.
+  /^(sycl8|sycl-ls|dnnl|libmmd|libiomp5md|libhwloc-15|svml_dispmd|pi_.*|ur_.*)\.(dll|exe)$/,
+  /^mkl_[a-z0-9_.]+\.dll$/,
+  /^(tbb12|tbbmalloc|tbbbind[a-z0-9_]*|tcm|tcmalloc|umf)\.dll$/,
+  /^libsycl-[a-z0-9-]+\.spv$/,
+  // AMD ROCm/HIP runtime shipped in upstream's ROCm bundle.
+  // rocm_kpack.dll is new in b10705's ROCm bundle. Vendor runtimes cannot be
+  // enumerated ahead of time, which is why this list is checked rather than
+  // guessed: shipping a spare DLL costs disk, dropping a needed one costs a
+  // user their GPU on hardware we cannot test.
+  /^(amdhip64|amd_comgr|hiprtc|hipblas|rocblas|hipblaslt|rocsolver|rocm_kpack|msvcp140.*|hsa-runtime64)[a-z0-9_.-]*\.dll$/i,
+  /^rocblas\/.*/,
+];
+
 let files;
 try {
   files = walk(SOURCE);
@@ -52,6 +143,32 @@ try {
   console.error("Make sure the patched CUDA build (incl. the gitignored DLLs) is on disk.");
   process.exit(1);
 }
+
+// Enforce the allowlist before anything is hashed or staged. Refuse loudly on
+// an unexpected file rather than publishing it: an unexplained binary in the
+// bundle is exactly the failure this is here to prevent.
+{
+  const names = files.map((f) => relative(SOURCE, f).split("\\").join("/"));
+  const unexpected = names.filter(
+    (n) => !REQUIRED.includes(n) && !ALLOWED_PATTERNS.some((re) => re.test(n)),
+  );
+  const missing = REQUIRED.filter((n) => !names.includes(n));
+  if (missing.length) {
+    console.error(`Refusing to package: required file(s) absent -> ${missing.join(", ")}`);
+    process.exit(1);
+  }
+  if (unexpected.length) {
+    console.error("Refusing to package: unexpected file(s) in the staging directory:");
+    for (const n of unexpected) console.error(`  ${n}`);
+    console.error("Add them to ALLOWED_PATTERNS if they belong, or remove them.");
+    process.exit(1);
+  }
+}
+
+const version = versionArg || artifactIdentity(files);
+// Keys are namespaced per lane so lanes are published and rolled back
+// independently: llama/<lane>/<artifact-id>/...
+const keyPrefix = `llama/${LANE}/${version}`;
 
 // wrangler `r2 object put` rejects files > 300 MiB, so anything larger is split
 // into <300 MiB chunks; the in-app installer reassembles + verifies them.
@@ -77,7 +194,8 @@ for (const path of files) {
   // dest nests under llama/cuda13/ so the installed component dir mirrors the
   // bundled `binaries/llama/cuda13/` layout the runtime resolver expects. R2
   // keys stay flat, so changing dest only requires re-uploading the manifest.
-  const dest = `llama/cuda13/${rel}`;
+  // Installed layout mirrors the lane: deps/llama-runtime/llama/<lane>/...
+  const dest = `llama/${LANE}/${rel}`;
   if (size <= PART_SIZE) {
     uploads.push({ local: path, key: `${keyPrefix}/${rel}` });
     manifestFiles.push({ url: `${BASE_URL}/${keyPrefix}/${rel}`, sha256: sha256(path), dest });
@@ -100,8 +218,36 @@ for (const path of files) {
   console.log(`Split ${rel} (${(size / 1048576).toFixed(0)} MiB) into ${partCount} parts`);
 }
 
-const manifest = { component: "llama-runtime", version, files: manifestFiles };
-const manifestPath = join(STAGE, "manifest.json");
+// Upstream identity is READ FROM THE ASSEMBLED LANE, not typed here. It used to
+// be the literals "b10472"/"60eeeb608", which meant packing a lane built on any
+// other base stamped it with the wrong upstream and nothing complained -- the
+// same failure mode as the `b9660-patched-1` version label that outlived three
+// different DLLs. assemble-lanes writes <lane>.manifest.json next to the lane
+// directory it produces; that file is the authority, and packing refuses rather
+// than guessing when it is absent.
+const assembledManifest = join(SOURCE, "..", `${LANE}.manifest.json`);
+let upstreamTag, upstreamCommit;
+try {
+  const src = JSON.parse(readFileSync(assembledManifest, "utf8"));
+  ({ upstreamTag, upstreamCommit } = src);
+  if (!upstreamTag || !upstreamCommit) throw new Error("no upstreamTag/upstreamCommit in it");
+} catch (err) {
+  console.error(`Refusing to package: cannot read upstream identity from ${assembledManifest}`);
+  console.error(`  ${err.message}`);
+  console.error("Pack from a directory produced by assemble-lanes-<tag>.ps1, which writes it.");
+  process.exit(1);
+}
+
+const manifest = {
+  component: "llama-runtime",
+  lane: LANE,
+  version,
+  identityScheme: "artifact-v2",
+  upstreamTag,
+  upstreamCommit,
+  files: manifestFiles,
+};
+const manifestPath = join(STAGE, `${LANE}-manifest.json`);
 writeFileSync(manifestPath, JSON.stringify(manifest, null, 2));
 
 const totalMb = (
@@ -116,8 +262,11 @@ for (const { local, key } of uploads) {
   console.log(`bunx wrangler r2 object put ${BUCKET}/${key} --file="${local}" --remote`);
 }
 console.log(
-  `bunx wrangler r2 object put ${BUCKET}/llama/manifest.json --file="${manifestPath}" --remote`,
+  // Per-lane key. A flat llama/manifest.json here would have each lane's
+  // publish overwrite the previous one -- last lane wins, and every per-lane URL
+  // the installer requests 404s.
+  `bunx wrangler r2 object put ${BUCKET}/llama/${LANE}/manifest.json --file="${manifestPath}" --remote`,
 );
 console.log(
-  `\nManifest will be live at: ${BASE_URL}/llama/manifest.json (the URL the app reads)\n`,
+  `\nManifest will be live at: ${BASE_URL}/llama/${LANE}/manifest.json (read by the app when it resolves to the ${LANE} lane)\n`,
 );

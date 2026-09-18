@@ -38,7 +38,7 @@ beforeEach(() => {
 });
 
 describe("PermissionPrompt rich backend fields", () => {
-  test("renders backend title, reason, and target details", () => {
+  test("renders the concrete action and every target detail the backend sent", () => {
     const markup = renderToStaticMarkup(
       createElement(PermissionPromptCard, {
         activeRequest: richRequest,
@@ -46,16 +46,21 @@ describe("PermissionPrompt rich backend fields", () => {
       }),
     );
 
-    expect(markup).toContain("Inspect local project files");
-    expect(markup).toContain("The assistant needs to inspect the chat renderer before editing it.");
+    // The concrete action leads. A payload without `actionLabel` still gets
+    // one, because the target summary is the same sentence.
+    expect(markup).toContain("Read App.tsx");
     expect(markup).toContain("E:\\code_dweller_tauri_dev\\src\\App.tsx");
     expect(markup).toContain("E:\\code_dweller_tauri_dev");
     expect(markup).toContain("Get-Content src\\App.tsx");
     expect(markup).toContain("ToolTimelineBlock");
     expect(markup).not.toContain(">read file<");
+    // The classifier's generic title, and its own reason for classifying, add
+    // nothing over "Read App.tsx" on an ordinary request.
+    expect(markup).not.toContain("Inspect local project files");
+    expect(markup).not.toContain("The assistant needs to inspect the chat renderer before editing it.");
   });
 
-  test("backend fallback reason is app assessment, not agent-authored intent", () => {
+  test("the classifier's reason is never shown in place of an agent explanation", () => {
     const markup = renderToStaticMarkup(
       createElement(PermissionPromptCard, {
         activeRequest: {
@@ -68,7 +73,10 @@ describe("PermissionPrompt rich backend fields", () => {
     );
 
     expect(markup).not.toContain("The agent says this is trying to: command effect could not be classified");
-    expect(markup).toContain("command effect could not be classified");
+    // With no agent reason there is no reason row at all, and classifier prose
+    // is not promoted into the empty slot.
+    expect(markup).not.toContain("command effect could not be classified");
+    expect(markup).not.toContain("data-permission-agent-intent");
   });
 
   test("missing backend-rich fields produce explicit fallback and a diagnostic", () => {
@@ -84,10 +92,15 @@ describe("PermissionPrompt rich backend fields", () => {
     );
 
     expect(view.title).toBe("Missing permission title");
-    expect(view.assessment).toBe("Review the requested action and target before approving.");
-    expect(view.missingFields).toEqual(["userFacingTitle", "userFacingRisk", "reason", "targetView"]);
+    expect(view.targetDetails).toEqual([{ label: "targetView", value: "Missing target details" }]);
+    // Nothing matched a boundary, so there is no warning to render even on a
+    // payload this degraded.
+    expect(view.warning).toBeNull();
+    // `reason` is not listed: the modal no longer renders the classifier's own
+    // reason anywhere, so its absence is not a degraded payload.
+    expect(view.missingFields).toEqual(["userFacingTitle", "userFacingRisk", "targetView"]);
     expect(diagnostics).toEqual([
-      "[permission-prompt] Missing backend-rich permission fields: userFacingTitle, userFacingRisk, reason, targetView",
+      "[permission-prompt] Missing backend-rich permission fields: userFacingTitle, userFacingRisk, targetView",
     ]);
   });
 

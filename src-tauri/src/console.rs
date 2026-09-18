@@ -707,7 +707,9 @@ fn shell_command(shell: ConsoleShell) -> CommandBuilder {
 }
 
 fn wsl_available() -> bool {
-    Command::new("wsl.exe")
+    let mut command = Command::new("wsl.exe");
+    crate::windows_spawn::mark_no_window(&mut command);
+    command
         .arg("--status")
         .output()
         .map(|output| output.status.success())

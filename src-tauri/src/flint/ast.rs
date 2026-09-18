@@ -61,4 +61,6 @@ pub enum RedirectionKind {
     Append,
     WriteBoth,
     StderrToStdout,
+    DuplicateInput,
+    DuplicateOutput,
 }

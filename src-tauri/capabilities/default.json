@@ -2,21 +2,23 @@
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
   "description": "Capability for the main window",
-  "windows": [
+  "webviews": [
     "main",
     "panel-viewport",
-    "panel-task-board",
-    "panel-task-details",
+    "panel-browser",
+    "panel-agent-runs",
     "panel-console"
   ],
   "permissions": [
     "core:default",
     "core:webview:allow-create-webview-window",
+    "core:webview:allow-set-webview-zoom",
     "core:window:allow-create",
     "core:window:allow-close",
     "core:window:allow-set-always-on-top",
     "core:window:allow-set-focus",
     "dialog:default",
+    "notification:default",
     "store:default",
     "opener:default",
     {

@@ -1,5 +1,5 @@
 import { invoke } from "../diagnostics/transitionInstrumentation";
-import type { TaskStatus } from "./taskBoard";
+import type { RunStatus } from "./agentRuns";
 
 export const MESSAGING_COMMANDS = {
   getState: "messaging_get_state",
@@ -155,8 +155,8 @@ export interface MessagingSendResult {
 export interface MessagingTaskResult {
   bridge: MessagingBridgeId;
   account: string;
-  taskId: string;
-  status: TaskStatus;
+  runId: string;
+  status: RunStatus;
   description: string;
   permissionGatePrompted: boolean;
   autonomousGatePrompted: boolean;
@@ -227,8 +227,8 @@ export async function messagingAssignTask(bridge: MessagingBridgeId, account: st
   return postJson<MessagingTaskResult>("/__codedweller/messaging-assign-task", request);
 }
 
-export async function messagingCheckTaskStatus(bridge: MessagingBridgeId, account: string, taskId: string): Promise<MessagingTaskResult> {
-  const request = { bridge, account, taskId };
+export async function messagingCheckTaskStatus(bridge: MessagingBridgeId, account: string, runId: string): Promise<MessagingTaskResult> {
+  const request = { bridge, account, runId };
   if (hasTauriRuntime()) return invoke<MessagingTaskResult>(MESSAGING_COMMANDS.checkTaskStatus, { request });
   return postJson<MessagingTaskResult>("/__codedweller/messaging-task-status", request);
 }
@@ -236,11 +236,11 @@ export async function messagingCheckTaskStatus(bridge: MessagingBridgeId, accoun
 export async function messagingReviewTask(
   bridge: MessagingBridgeId,
   account: string,
-  taskId: string,
+  runId: string,
   decision: MessagingReviewDecision,
   reason?: string,
 ): Promise<MessagingTaskResult> {
-  const request = { bridge, account, taskId, decision, reason };
+  const request = { bridge, account, runId, decision, reason };
   if (hasTauriRuntime()) return invoke<MessagingTaskResult>(MESSAGING_COMMANDS.reviewTask, { request });
   return postJson<MessagingTaskResult>("/__codedweller/messaging-review-task", request);
 }

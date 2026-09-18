@@ -9,9 +9,9 @@
 // bubble content — never reasoning or tool narration — back to the exact
 // originating chat via messaging_send_bridge_reply.
 //
-// Messages are processed strictly one at a time: the chat pipeline allows a
-// process-wide inference runtime is single-turn, so concurrent bridge messages
-// queue behind both each other and any turn the user is running locally.
+// Messages for one bridge conversation are processed in order. Separate bridge
+// conversations have independent queues and may use their own session runtime
+// concurrently; a background bridge turn must not block an unrelated chat.
 
 import { listen } from "@tauri-apps/api/event";
 import {
@@ -23,16 +23,16 @@ import { skillsList, skillsRead } from "../ipc/skills";
 import { slashRecordRuntimeEvent } from "../ipc/slash";
 import { rewriteForSpeech } from "./speechRewrite";
 import {
-  createChatHistoryStore,
-  useChatHistoryStore,
+  openSessionStore,
+  findChatHistoryStore,
   type ChatHistoryStoreHook,
 } from "../stores/chatHistoryStore";
 import { inferenceRebaseTokenCounter } from "../ipc/inference";
 import { useMessagingStore } from "../stores/messagingStore";
-import { usePulseStore } from "../stores/pulseStore";
-import { usePlanArtifactStore } from "../stores/planArtifactStore";
+import { sessionLoopCreate, sessionLoopList, sessionLoopStop } from "../ipc/sessionLoops";
+import { planProjectionForSession, usePlanArtifactStore } from "../stores/planArtifactStore";
 import { usePermissionStore } from "../stores/permissionStore";
-import { deriveMode, useAutonomousModeStore } from "../stores/autonomousModeStore";
+import { deriveMode, useAutonomousModeStore, autonomousSnapshotForSession } from "../stores/autonomousModeStore";
 import {
   dispatchSlashCommand,
   type SlashCommandContext,
@@ -59,11 +59,11 @@ const BRIDGE_LABELS: Record<string, string> = {
 /** How long a bridge message waits for the local turn to finish before we
  * tell the sender the agent is busy. */
 const STREAM_WAIT_TIMEOUT_MS = 5 * 60_000;
+import { focusedChatHistoryStore } from "../stores/surfaceFocusStore";
 const STREAM_POLL_MS = 750;
 
 let routerStarted = false;
-let queue: Promise<void> = Promise.resolve();
-const backgroundSessionStores = new Map<string, ChatHistoryStoreHook>();
+const queuesByConversation = new Map<string, Promise<void>>();
 
 interface RoutedBridgeSession {
   conversationKey: string;
@@ -75,27 +75,25 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-async function waitForIdleChat(): Promise<boolean> {
+async function waitForIdleChat(chatStore: ChatHistoryStoreHook): Promise<boolean> {
   const deadline = Date.now() + STREAM_WAIT_TIMEOUT_MS;
-  while (useChatHistoryStore.getState().isStreaming) {
+  while (chatStore.getState().isStreaming) {
     if (Date.now() >= deadline) return false;
     await sleep(STREAM_POLL_MS);
   }
   return true;
 }
 
+/**
+ * The store for the session this bridge turn belongs to.
+ *
+ * The session registry answers, so a bridge conversation and a surface showing
+ * the same session share one store. The bridge used to keep its own map beside
+ * the registry, which meant a background turn and an on-screen surface could
+ * hold two stores for one session and diverge.
+ */
 async function storeForSession(sessionId: string): Promise<ChatHistoryStoreHook> {
-  const desktop = useChatHistoryStore.getState();
-  if (desktop.sessionId === sessionId) return useChatHistoryStore;
-  let store = backgroundSessionStores.get(sessionId);
-  if (!store) {
-    store = createChatHistoryStore();
-    backgroundSessionStores.set(sessionId, store);
-  }
-  if (store.getState().sessionId !== sessionId) {
-    await store.getState().loadSessionById(sessionId);
-  }
-  return store;
+  return openSessionStore(sessionId);
 }
 
 async function resolveBridgeSession(
@@ -129,27 +127,36 @@ async function resolveBridgeSession(
   return { conversationKey, route, store };
 }
 
-async function restoreDesktopInferenceCounter(): Promise<void> {
-  const desktop = useChatHistoryStore.getState();
-  await inferenceRebaseTokenCounter(desktop.tokenCount, desktop.contextSize).catch((error) => {
+async function restoreDesktopInferenceCounter(store: ChatHistoryStoreHook): Promise<void> {
+  const desktop = store.getState();
+  // §3.6 — restore against the window the desktop session's occupancy was
+  // recorded under, not whichever model the bridge turn happened to load.
+  await inferenceRebaseTokenCounter(
+    desktop.tokenCount,
+    desktop.contextSize,
+    desktop.sessionModel?.contextMax ?? null,
+    desktop.sessionId,
+  ).catch((error) => {
     console.warn("bridge session could not restore desktop inference counter", error);
   });
 }
 
 async function mayInterruptActiveDesktop(payload: MessagingAgentInboundPayload): Promise<boolean> {
-  if (!/^\/interrupt(?:\s|$)/i.test(payload.text.trim())) return false;
+  if (!/^\/(?:interrupt|steer)(?:\s|$)/i.test(payload.text.trim())) return false;
   const route = await ensureBridgeSessionRoute(bridgeConversationKey(payload));
-  const desktopSessionId = useChatHistoryStore.getState().sessionId;
+  // "Is the targeted session live on a surface" — asked of the route's own
+  // session, not of whichever session the app is displaying.
   return Boolean(
-    desktopSessionId &&
-      route.target === "desktop" &&
-      route.attachedSessionId === desktopSessionId,
+    route.target === "desktop" &&
+      route.attachedSessionId &&
+      findChatHistoryStore(route.attachedSessionId),
   );
 }
 
 async function routeInbound(payload: MessagingAgentInboundPayload): Promise<void> {
   const label = BRIDGE_LABELS[payload.bridge] ?? payload.bridge;
-  if (!(await mayInterruptActiveDesktop(payload)) && !(await waitForIdleChat())) {
+  const routed = await resolveBridgeSession(payload);
+  if (!(await mayInterruptActiveDesktop(payload)) && !(await waitForIdleChat(routed.store))) {
     await messagingSendBridgeReply(
       payload.bridge,
       payload.chatId,
@@ -158,7 +165,6 @@ async function routeInbound(payload: MessagingAgentInboundPayload): Promise<void
     ).catch((error) => console.error("bridge busy reply delivery failed", error));
     return;
   }
-  const routed = await resolveBridgeSession(payload);
   try {
     if (payload.text.trim().startsWith("/")) {
       await routeBridgeSlash(payload, routed);
@@ -176,7 +182,10 @@ async function routeInbound(payload: MessagingAgentInboundPayload): Promise<void
   const voiceOut = payload.isVoiceTranscript;
   let spoken = reply;
   if (voiceOut && conversationalVoiceEnabled()) {
-    spoken = (await rewriteForSpeech(reply)) ?? reply;
+    // The rewrite belongs to the session whose answer it is rewriting. Without
+    // that owner the pass registered as an ownerless run and could not be
+    // stopped from the active-runs list.
+    spoken = (await rewriteForSpeech(reply, routed.store.getState().sessionId)) ?? reply;
   }
     try {
       await messagingSendBridgeReply(payload.bridge, payload.chatId, spoken, voiceOut);
@@ -184,8 +193,11 @@ async function routeInbound(payload: MessagingAgentInboundPayload): Promise<void
       console.error("bridge reply delivery failed", error);
     }
   } finally {
-    if (routed.store !== useChatHistoryStore) {
-      await restoreDesktopInferenceCounter();
+    // Only a bridge-owned background store needs the borrowed-from session's
+    // counter restored; a turn that ran in a mounted surface never moved it.
+    const attached = findChatHistoryStore(bridgeRouteSessionId(routed.route) ?? "");
+    if (attached && routed.store !== attached) {
+      await restoreDesktopInferenceCounter(attached);
     }
   }
 }
@@ -227,14 +239,6 @@ function bridgeSlashContext(
 ): SlashCommandContext {
   let currentRoute = routed.route;
   const chatStore = routed.store;
-  const loopPulses = async () => {
-    await usePulseStore.getState().loadSnapshot();
-    return usePulseStore
-      .getState()
-      .pulses.filter((pulse) => pulse.behavior === "custom_task")
-      .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
-  };
-
   const routeResult = async (route: BridgeSessionRoute): Promise<SlashSessionRouteResult> => {
     const sessionId = bridgeRouteSessionId(route);
     const store = await storeForSession(sessionId);
@@ -248,8 +252,12 @@ function bridgeSlashContext(
 
   const setSessionRoute: NonNullable<SlashCommandContext["setSessionRoute"]> = async (target) => {
     if (target === "desktop") {
-      const desktop = useChatHistoryStore.getState();
-      if (!desktop.sessionId) {
+      // "/route desktop" from a bridge means "attach me to the session on
+      // screen", which is a presentation question and the one place this file
+      // legitimately asks it.
+      const desktopStore = focusedChatHistoryStore();
+      const desktop = desktopStore?.getState();
+      if (!desktop?.sessionId) {
         return {
           ok: false,
           target: currentRoute.target,
@@ -290,7 +298,10 @@ function bridgeSlashContext(
     openModelCenter: () => {
       replies.push("/model is only available in the desktop app.");
     },
-    interrupt: () => chatStore.getState().stopActive(),
+    interrupt: (replacementText) =>
+      replacementText
+        ? chatStore.getState().interruptActive(replacementText)
+        : chatStore.getState().stopActive(),
     steer: (text) => chatStore.getState().steerActive(text),
     insertAssistantMessage: (content) => {
       replies.push(content);
@@ -317,69 +328,79 @@ function bridgeSlashContext(
       await chatStore.getState().sendSkillMessage(skill, args);
     },
     createLoop: async ({ intervalCount, intervalUnit, prompt }) => {
-      const now = new Date();
-      const result = await usePulseStore.getState().createPulse({
-        title: `Loop: ${prompt.length > 48 ? `${prompt.slice(0, 47)}...` : prompt}`,
-        behavior: "custom_task",
+      const sessionId = chatStore.getState().sessionId;
+      if (!sessionId) return { ok: false, reason: "No owning session." };
+      const result = await sessionLoopCreate({
+        sessionId,
+        prompt,
         intervalCount,
         intervalUnit,
-        startAtHour: now.getHours(),
-        startAtMinute: now.getMinutes(),
-        missedRunBehavior: "skip",
-        taskDescription: prompt,
-        enabled: true,
       });
       return { ok: result.ok, reason: result.reason };
     },
-    listLoops: async (): Promise<SlashLoopEntry[]> =>
-      (await loopPulses()).map((pulse) => ({
-        id: pulse.id,
-        title: pulse.title,
-        taskDescription: pulse.taskDescription ?? null,
-        intervalCount: pulse.intervalCount,
-        intervalUnit: pulse.intervalUnit,
-        enabled: pulse.enabled,
-        nextRunAt: pulse.nextRunAt,
-      })),
+    listLoops: async (): Promise<SlashLoopEntry[]> => {
+      const sessionId = chatStore.getState().sessionId;
+      if (!sessionId) return [];
+      return (await sessionLoopList(sessionId)).map((loop) => ({
+        id: loop.id,
+        title: loop.prompt,
+        taskDescription: loop.prompt,
+        intervalCount: loop.intervalCount,
+        intervalUnit: loop.intervalUnit,
+        enabled: loop.enabled,
+        nextRunAt: loop.nextRunAt,
+      }));
+    },
     stopLoop: async (target) => {
-      const loops = await loopPulses();
+      const sessionId = chatStore.getState().sessionId;
+      if (!sessionId) return { ok: false, reason: "No owning session." };
+      const loops = await sessionLoopList(sessionId);
       const index = Number.parseInt(target, 10);
       const match =
         Number.isFinite(index) && index >= 1 && index <= loops.length
           ? loops[index - 1]
           : loops.find((pulse) => pulse.id === target);
       if (!match) return { ok: false, reason: "no matching loop" };
-      const result = await usePulseStore.getState().deletePulse(match.id);
+      const result = await sessionLoopStop(sessionId, match.id);
       return { ok: result.ok, reason: result.reason };
     },
     armPlanFirst: () => chatStore.getState().armPlanFirst(),
     getPlanArtifact: () => {
-      const current = usePlanArtifactStore.getState().current;
+      // A bridge conversation is attached to a session; it reports that
+      // session's plan, not whichever plan was last projected.
+      const current = planProjectionForSession(
+        usePlanArtifactStore.getState(),
+        chatStore.getState().sessionId,
+      ).current;
       return current ? { planId: current.planId, status: current.status } : null;
     },
     respondToPlan: async (decision, note) => {
       const store = usePlanArtifactStore.getState();
-      if (decision === "accept") return store.accept();
-      if (decision === "reject") return store.reject(note ?? "");
-      return store.cancel();
+      const planOwner = chatStore.getState().sessionId;
+      if (decision === "accept") return store.accept(planOwner);
+      if (decision === "reject") return store.reject(planOwner, note ?? "");
+      return store.cancel(planOwner);
     },
     getPendingPermissions: async () => {
-      await usePermissionStore.getState().initialize().catch(() => undefined);
+      await usePermissionStore.getState().initialize(chatStore.getState().sessionId).catch(() => undefined);
       return activePermissionRequests(chatStore.getState().sessionId);
     },
     respondToPermission: (requestId, decision, context) =>
       usePermissionStore.getState().respond(requestId, decision, context),
     getPermissionMode: async () => {
+      // The bridge conversation is a session; its mode governs its own turns.
       const store = useAutonomousModeStore.getState();
-      if (!store.loaded) await store.load();
-      return deriveMode(useAutonomousModeStore.getState().snapshot);
+      const owner = routed.store.getState().sessionId;
+      if (!store.loadedSessions[owner ?? " unscoped"]) await store.load(owner);
+      return deriveMode(autonomousSnapshotForSession(useAutonomousModeStore.getState(), owner));
     },
     setPermissionMode: async (mode) => {
       const store = useAutonomousModeStore.getState();
+      const owner = routed.store.getState().sessionId;
       if (mode === "fafo") {
-        await store.setFafo(true);
+        await store.setFafo(true, owner);
       } else {
-        await store.setMode(mode);
+        await store.setMode(mode, owner);
       }
     },
     getInteractionMode: () => chatStore.getState().interactionMode,
@@ -410,7 +431,7 @@ async function runChatTurn(
   try {
     // Never drop into logs only: reuse the active session or create one.
     await store.ensureSession();
-    if (!(await waitForIdleChat())) {
+    if (!(await waitForIdleChat(chatStore))) {
       return `Code Dweller is busy with another task right now — try again in a bit. Your message was received: "${payload.text}"`;
     }
     const marker = payload.isVoiceTranscript ? " (voice note transcript)" : "";
@@ -443,6 +464,12 @@ export async function initBridgeChatRouter(): Promise<void> {
   routerStarted = true;
   await listen<MessagingAgentInboundPayload>(MESSAGING_AGENT_INBOUND_EVENT, (event) => {
     const payload = event.payload;
-    queue = queue.then(() => routeInbound(payload)).catch(() => undefined);
+    const conversationKey = bridgeConversationKey(payload);
+    const previous = queuesByConversation.get(conversationKey) ?? Promise.resolve();
+    const next = previous.then(() => routeInbound(payload)).catch(() => undefined);
+    queuesByConversation.set(conversationKey, next);
+    void next.finally(() => {
+      if (queuesByConversation.get(conversationKey) === next) queuesByConversation.delete(conversationKey);
+    });
   });
 }

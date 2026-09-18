@@ -145,6 +145,14 @@ type DevFrontierConfig = {
   modelCache?: Record<string, DevFrontierModel[]>;
   validationErrors?: Record<string, string | null>;
   featureFlags?: Record<string, boolean>;
+  modelRouting?: Record<string, { order?: string[]; allowFallbacks?: boolean }>;
+};
+
+type DevModelRoutingRequest = {
+  provider?: string;
+  modelId?: string;
+  order?: string[];
+  allowFallbacks?: boolean;
 };
 
 type DevFrontierConnectRequest = {
@@ -157,24 +165,26 @@ type DevFrontierEnabledRequest = {
   enabled?: boolean;
 };
 
+type DevOAuthProvider = {
+  id?: string;
+  label?: string;
+  client_id?: string;
+  device_authorization_endpoint?: string;
+  token_poll_endpoint?: string;
+  token_endpoint?: string;
+  device_redirect_uri?: string;
+  verification_uri?: string;
+  responses_endpoint?: string;
+  default_model?: string;
+  available_models?: Array<{ id: string; label: string; context_window: number }>;
+  default_poll_interval_seconds?: number;
+  default_expires_in_seconds?: number;
+};
+
+// Keyed by provider id — the file holds every subscription provider, not only
+// the default one the dev fixtures used to read.
 type DevOAuthProvidersFile = {
-  providers?: {
-    chatgpt?: {
-      id?: string;
-      label?: string;
-      client_id?: string;
-      device_authorization_endpoint?: string;
-      token_poll_endpoint?: string;
-      token_endpoint?: string;
-      device_redirect_uri?: string;
-      verification_uri?: string;
-      responses_endpoint?: string;
-      default_model?: string;
-      available_models?: Array<{ id: string; label: string; context_window: number }>;
-      default_poll_interval_seconds?: number;
-      default_expires_in_seconds?: number;
-    };
-  };
+  providers?: Record<string, DevOAuthProvider | undefined>;
 };
 
 type DevSubscriptionPendingStatus = {
@@ -197,6 +207,7 @@ type DevPreferences = {
   firstRun: boolean;
   agentViewportOpenByDefault: boolean;
   autoCompactAt75: boolean;
+  autoCompactThreshold: string;
   [key: string]: unknown;
 };
 
@@ -352,10 +363,21 @@ async function readDevSession(sessionId: string): Promise<DevSessionData | null>
 
 async function readDevSessionList() {
   const sessionsDir = path.join(dataRoot, "sessions");
+  const pulseSessionIds = new Set<string>();
+  try {
+    const pulseStore = JSON.parse(await fs.readFile(path.join(dataRoot, "pulse", "pulses.json"), "utf-8")) as {
+      pulses?: Array<{ sessionId?: string }>;
+    };
+    for (const pulse of pulseStore.pulses ?? []) {
+      if (pulse.sessionId) pulseSessionIds.add(pulse.sessionId);
+    }
+  } catch {
+    // No Pulse store is the normal fresh-install case.
+  }
   const entries = await fs.readdir(sessionsDir, { withFileTypes: true }).catch(() => []);
   const sessions = await Promise.all(
     entries
-      .filter((entry) => entry.isFile() && entry.name.endsWith(".json"))
+      .filter((entry) => entry.isFile() && entry.name.endsWith(".json") && !pulseSessionIds.has(entry.name.replace(/\.json$/, "")))
       .map(async (entry) => {
         const sessionId = entry.name.replace(/\.json$/, "");
         const session = await readDevSession(sessionId);
@@ -369,6 +391,15 @@ async function readDevSessionList() {
           title: session.title || "New session",
           tokenCount: session.tokenCount ?? 0,
           contextSize: session.contextSize ?? 0,
+          // Organisation fields the Tauri command returns. Omitting them made every
+          // session look project-less and unpinned in browser dev, so the Projects
+          // tab was always empty and pinning/archiving could not be seen at all —
+          // the surfaces hardest to reason about were the ones dev mode hid.
+          interactionMode: session.interactionMode ?? "caveman",
+          workspaceRoot: session.workspaceRoot ?? null,
+          editPolicy: session.editPolicy ?? null,
+          pinned: session.pinned ?? false,
+          archived: session.archived ?? false,
         };
       }),
   );
@@ -994,6 +1025,7 @@ function defaultDevPreferences(): DevPreferences {
     firstRun: true,
     agentViewportOpenByDefault: true,
     autoCompactAt75: false,
+    autoCompactThreshold: "off",
     chatgptSubscriptionReasoningEffort: "medium",
     xaiSubscriptionReasoningEffort: "medium",
   };
@@ -1001,6 +1033,12 @@ function defaultDevPreferences(): DevPreferences {
 
 async function readDevPreferencesDocument(): Promise<DevPreferences> {
   const existing = await readJsonFile<Record<string, unknown>>(devPreferencesPath());
+  const autoCompactThreshold =
+    typeof existing?.autoCompactThreshold === "string"
+      ? existing.autoCompactThreshold
+      : existing?.autoCompactAt75
+      ? "75"
+      : "off";
   return {
     ...defaultDevPreferences(),
     ...(existing ?? {}),
@@ -1009,7 +1047,8 @@ async function readDevPreferencesDocument(): Promise<DevPreferences> {
     firstRun: typeof existing?.firstRun === "boolean" ? existing.firstRun : true,
     agentViewportOpenByDefault:
       typeof existing?.agentViewportOpenByDefault === "boolean" ? existing.agentViewportOpenByDefault : true,
-    autoCompactAt75: typeof existing?.autoCompactAt75 === "boolean" ? existing.autoCompactAt75 : false,
+    autoCompactAt75: autoCompactThreshold !== "off",
+    autoCompactThreshold,
   };
 }
 
@@ -1029,7 +1068,13 @@ async function updateDevPreferences(request: IncomingMessage) {
   if (typeof patch?.agentViewportOpenByDefault === "boolean") {
     next.agentViewportOpenByDefault = patch.agentViewportOpenByDefault;
   }
-  if (typeof patch?.autoCompactAt75 === "boolean") next.autoCompactAt75 = patch.autoCompactAt75;
+  if (typeof patch?.autoCompactThreshold === "string") {
+    next.autoCompactThreshold = patch.autoCompactThreshold;
+    next.autoCompactAt75 = patch.autoCompactThreshold !== "off";
+  } else if (typeof patch?.autoCompactAt75 === "boolean") {
+    next.autoCompactAt75 = patch.autoCompactAt75;
+    next.autoCompactThreshold = patch.autoCompactAt75 ? "75" : "off";
+  }
   if (typeof patch?.chatgptSubscriptionReasoningEffort === "string") {
     next.chatgptSubscriptionReasoningEffort = patch.chatgptSubscriptionReasoningEffort;
   }
@@ -1367,6 +1412,59 @@ async function readDevExplorerResults(query = "", fitVramOnly = false) {
       .toLowerCase()
       .includes(needle);
   });
+}
+
+// Browser dev has no Rust, so these two stand in for the model-control
+// commands the Explorer needs. Both are passthroughs: the hub's own file list
+// and model card, shaped exactly as the Rust commands shape them. No judgement
+// lives here — grouping the files into choices is `groupRepoFiles`, and one
+// copy of those rules is the point.
+async function readDevGgufFiles(hfRepo: string) {
+  const response = await fetch(`https://huggingface.co/api/models/${hfRepo}`);
+  if (!response.ok) return [];
+  const info = (await response.json()) as { siblings?: Array<{ rfilename?: string; size?: number; lfs?: { size?: number } }> };
+  const raw = (info.siblings ?? [])
+    .filter((sibling) => sibling.rfilename?.toLowerCase().endsWith(".gguf"))
+    .map((sibling) => ({ path: sibling.rfilename as string, size: sibling.size ?? sibling.lfs?.size ?? 0 }));
+  if (raw.some((file) => file.size === 0)) {
+    const tree = await fetch(`https://huggingface.co/api/models/${hfRepo}/tree/main?recursive=true`);
+    if (tree.ok) {
+      const items = (await tree.json()) as Array<{ path?: string; size?: number; lfs?: { size?: number } }>;
+      for (const file of raw) {
+        if (file.size > 0) continue;
+        const match = items.find((item) => item.path === file.path);
+        if (match) file.size = match.size ?? match.lfs?.size ?? 0;
+      }
+    }
+  }
+  return raw.map((file) => ({
+    path: file.path,
+    name: file.path.split("/").pop() ?? file.path,
+    sizeBytes: file.size,
+  }));
+}
+
+async function readDevModelCard(hfRepo: string) {
+  const response = await fetch(`https://huggingface.co/api/models/${hfRepo}`);
+  const info = response.ok ? ((await response.json()) as Record<string, any>) : {};
+  const readmeResponse = await fetch(`https://huggingface.co/${hfRepo}/resolve/main/README.md`);
+  const rawReadme = readmeResponse.ok ? await readmeResponse.text() : null;
+  const readme = rawReadme?.startsWith("---")
+    ? rawReadme.replace(/^---[\s\S]*?\n---\s*/, "")
+    : rawReadme;
+  return {
+    repo: hfRepo,
+    downloads: info.downloads ?? 0,
+    likes: info.likes ?? 0,
+    lastModified: info.lastModified ?? null,
+    license: info.cardData?.license ?? null,
+    pipeline: info.pipeline_tag ?? null,
+    tags: info.tags ?? [],
+    architecture: info.gguf?.architecture ?? null,
+    parameters: info.gguf?.total ?? null,
+    contextLength: info.gguf?.context_length ?? null,
+    readme: readme ? readme.slice(0, 48 * 1024) : null,
+  };
 }
 
 async function readDevDownloads() {
@@ -2402,8 +2500,11 @@ async function readDevOauthProvider() {
   const cached = await readJsonFile<DevOAuthProvidersFile>(path.join(dataRoot, "config", "oauth-providers.json"));
   const bundled = await readJsonFile<DevOAuthProvidersFile>(path.resolve("config", "oauth-providers.json"));
   const source = cached?.providers?.chatgpt ? "data-root" : "bundled";
-  const chatgpt = cached?.providers?.chatgpt ?? bundled?.providers?.chatgpt ?? null;
-  return { chatgpt, source };
+  // The whole map, not just the default: the backend serves any provider named
+  // in this file, and a reader that can only see one of them cannot say whether
+  // the rest are missing or merely unasked for.
+  const providers = (cached?.providers?.chatgpt ? cached.providers : bundled?.providers) ?? {};
+  return { providers, chatgpt: providers.chatgpt ?? null, source };
 }
 
 function devFrontierSampleModel(provider: DevFrontierProviderId): DevFrontierModel {
@@ -2499,6 +2600,75 @@ async function runDevFrontierRefreshModels(request: IncomingMessage) {
   return buildDevFrontierCard(body.provider, config);
 }
 
+// OpenRouter's per-model endpoint listing is public and needs no key, so dev
+// can serve the real thing rather than a fixture — which matters here, because
+// a fixture would have to invent prices and the whole panel exists to compare
+// real ones. Fetched server-side: the browser has no CORS grant for it.
+async function runDevFrontierModelEndpoints(request: IncomingMessage) {
+  const body = await readRequestJson<DevModelRoutingRequest>(request);
+  const modelId = body?.modelId?.trim();
+  if (!modelId) throw new Error("model id required");
+  const config = await readDevFrontierConfig();
+  const saved = config.modelRouting?.[`${body?.provider}/${modelId}`] ?? {};
+  if (body?.provider !== "openrouter") {
+    return { endpoints: [], order: saved.order ?? [], allowFallbacks: saved.allowFallbacks ?? true };
+  }
+  const response = await fetch(`https://openrouter.ai/api/v1/models/${modelId}/endpoints`, {
+    headers: { "HTTP-Referer": "https://codedweller.local", "X-Title": "Code Dweller" },
+  });
+  if (!response.ok) throw new Error(`openrouter returned ${response.status}`);
+  const payload = (await response.json()) as {
+    data?: { endpoints?: Record<string, unknown>[] };
+  };
+  const perMillion = (pricing: Record<string, unknown>, key: string) => {
+    const parsed = Number.parseFloat(String(pricing?.[key] ?? ""));
+    return Number.isFinite(parsed) ? parsed * 1_000_000 : null;
+  };
+  const endpoints = (payload.data?.endpoints ?? [])
+    .filter((raw) => typeof raw.tag === "string")
+    .map((raw) => {
+      const pricing = (raw.pricing ?? {}) as Record<string, unknown>;
+      const discount = Number(pricing.discount);
+      return {
+        tag: String(raw.tag),
+        providerName: String(raw.provider_name ?? raw.tag),
+        contextLength: typeof raw.context_length === "number" ? raw.context_length : null,
+        maxCompletionTokens:
+          typeof raw.max_completion_tokens === "number" ? raw.max_completion_tokens : null,
+        quantization: typeof raw.quantization === "string" ? raw.quantization : null,
+        inputPerMillion: perMillion(pricing, "prompt"),
+        cachedInputPerMillion: perMillion(pricing, "input_cache_read"),
+        outputPerMillion: perMillion(pricing, "completion"),
+        discount: Number.isFinite(discount) && discount > 0 ? discount : null,
+        uptimeLast30m: typeof raw.uptime_last_30m === "number" ? raw.uptime_last_30m : null,
+        supportsImplicitCaching:
+          typeof raw.supports_implicit_caching === "boolean" ? raw.supports_implicit_caching : null,
+      };
+    });
+  const live = new Set(endpoints.map((endpoint) => endpoint.tag));
+  return {
+    endpoints,
+    order: (saved.order ?? []).filter((tag) => live.has(tag)),
+    allowFallbacks: saved.allowFallbacks ?? true,
+  };
+}
+
+async function runDevFrontierSetModelRouting(request: IncomingMessage) {
+  const body = await readRequestJson<DevModelRoutingRequest>(request);
+  const modelId = body?.modelId?.trim();
+  if (!modelId) throw new Error("model id required");
+  const config = await readDevFrontierConfig();
+  const key = `${body?.provider}/${modelId}`;
+  const order = [...new Set((body?.order ?? []).map((tag) => tag.trim()).filter(Boolean))];
+  const allowFallbacks = body?.allowFallbacks ?? true;
+  const routing = { ...(config.modelRouting ?? {}) };
+  if (order.length === 0) delete routing[key];
+  else routing[key] = { order, allowFallbacks };
+  config.modelRouting = routing;
+  await writeDevFrontierConfig(config);
+  return { endpoints: [], order, allowFallbacks };
+}
+
 async function runDevFrontierEnabled(request: IncomingMessage) {
   const body = await readRequestJson<DevFrontierEnabledRequest>(request);
   if (!isDevFrontierProvider(body?.provider) || typeof body.enabled !== "boolean") throw new Error("invalid provider flag");
@@ -2529,9 +2699,13 @@ async function readDevSubscriptionStatus() {
   };
 }
 
-async function readDevSubscriptionModels() {
+// Every provider's list comes from the same oauth config the backend reads, so
+// asking for one and being handed ChatGPT's made every non-default provider
+// look identical to it in browser dev — a fixture answering a question it was
+// not asked.
+async function readDevSubscriptionModels(providerId = "chatgpt") {
   const oauth = await readDevOauthProvider();
-  return oauth.chatgpt?.available_models ?? [];
+  return oauth.providers[providerId]?.available_models ?? [];
 }
 
 async function runDevSubscriptionStartDeviceFlow() {
@@ -2565,9 +2739,38 @@ async function runDevSubscriptionDisconnect() {
   return readDevSubscriptionStatus();
 }
 
+/// Injected into the page when it is served to a plain browser rather than to the
+/// Tauri webview.
+///
+/// Browser dev has no Rust backend, so roughly half of Code Dweller silently does
+/// nothing here: no model can load, Flint cannot run, no tool executes. Every
+/// surface that only *renders* works fine, and real session data is served from the
+/// data root, which makes the dead half look like a broken app rather than an
+/// absent one. Agents sent to verify a UI change have repeatedly tried to load a
+/// model, failed, and concluded the whole environment was unusable.
+///
+/// The banner exists to make the boundary say its own name. It removes itself the
+/// moment `__TAURI_INTERNALS__` is present, so it can never appear in the real app.
+const DEV_BOUNDARY_BANNER = `
+<div id="cd-dev-boundary" style="position:fixed;left:0;right:0;bottom:0;z-index:2147483647;display:flex;gap:.6rem;align-items:center;justify-content:center;padding:.4rem .8rem;background:#1b1a17;border-top:1px solid #c9a84c;color:#e7e5e0;font:600 11px/1.4 ui-monospace,SFMono-Regular,Menlo,monospace;letter-spacing:.3px">
+  <span style="color:#c9a84c">BROWSER DEV</span>
+  <span>UI only — no model runtime, no Flint, no tools, no task board. Session data is real; anything needing the Rust backend does nothing.</span>
+  <button type="button" onclick="this.parentElement.remove()" style="margin-left:.4rem;background:none;border:1px solid #4a4844;border-radius:4px;color:#a8a69e;cursor:pointer;font:inherit;padding:.1rem .4rem">dismiss</button>
+</div>
+<script>
+  if (window.__TAURI_INTERNALS__) document.getElementById('cd-dev-boundary')?.remove();
+</script>`;
+
 function codeDwellerVerificationPlugin() {
   return {
     name: "code-dweller-verification-state",
+    // `ctx.server` is present only while serving, so the banner is never baked
+    // into a production bundle — the runtime guard is a second line of defence,
+    // not the only one.
+    transformIndexHtml(html: string, ctx: { server?: unknown }) {
+      if (!ctx.server) return html;
+      return html.replace("</body>", `${DEV_BOUNDARY_BANNER}</body>`);
+    },
     configureServer(server) {
       server.middlewares.use("/__codedweller/verification-state", async (_request, response) => {
         const verificationPath = path.join(dataRoot, "cache", "verification-state.json");
@@ -2989,6 +3192,20 @@ function codeDwellerVerificationPlugin() {
           sendJson(response, 404, { error: "frontier model refresh unavailable" });
         }
       });
+      server.middlewares.use("/__codedweller/frontier-model-endpoints", async (request, response) => {
+        try {
+          sendJson(response, 200, await runDevFrontierModelEndpoints(request));
+        } catch (error) {
+          sendJson(response, 404, { error: `model endpoints unavailable: ${String(error)}` });
+        }
+      });
+      server.middlewares.use("/__codedweller/frontier-model-routing", async (request, response) => {
+        try {
+          sendJson(response, 200, await runDevFrontierSetModelRouting(request));
+        } catch {
+          sendJson(response, 404, { error: "model routing unavailable" });
+        }
+      });
       server.middlewares.use("/__codedweller/frontier-provider-enabled", async (request, response) => {
         try {
           sendJson(response, 200, await runDevFrontierEnabled(request));
@@ -3298,9 +3515,10 @@ function codeDwellerVerificationPlugin() {
           sendJson(response, 404, { error: "subscription status unavailable" });
         }
       });
-      server.middlewares.use("/__codedweller/subscription-models", async (_request, response) => {
+      server.middlewares.use("/__codedweller/subscription-models", async (request, response) => {
         try {
-          sendJson(response, 200, await readDevSubscriptionModels());
+          const providerId = new URL(request.url ?? "", "http://localhost").searchParams.get("providerId");
+          sendJson(response, 200, await readDevSubscriptionModels(providerId || "chatgpt"));
         } catch {
           sendJson(response, 404, { error: "subscription models unavailable" });
         }
@@ -3639,6 +3857,22 @@ function codeDwellerVerificationPlugin() {
           sendJson(response, 404, { error: "model control explorer unavailable" });
         }
       });
+      server.middlewares.use("/__codedweller/model-control-gguf-files", async (request, response) => {
+        try {
+          const requestUrl = new URL(request.url ?? "", "http://localhost");
+          sendJson(response, 200, await readDevGgufFiles(requestUrl.searchParams.get("hfRepo") ?? ""));
+        } catch {
+          sendJson(response, 404, { error: "gguf file list unavailable" });
+        }
+      });
+      server.middlewares.use("/__codedweller/model-control-model-card", async (request, response) => {
+        try {
+          const requestUrl = new URL(request.url ?? "", "http://localhost");
+          sendJson(response, 200, await readDevModelCard(requestUrl.searchParams.get("hfRepo") ?? ""));
+        } catch {
+          sendJson(response, 404, { error: "model card unavailable" });
+        }
+      });
       server.middlewares.use("/__codedweller/model-control-hf-download", async (request, response) => {
         try {
           sendJson(response, 200, await runDevModelDownloadProbe(request));
@@ -3681,6 +3915,54 @@ function codeDwellerVerificationPlugin() {
 export default defineConfig(async () => ({
   plugins: [react(), tailwindcss(), codeDwellerVerificationPlugin()],
 
+  // Only the application shell is a Vite entry. Generated Cave artifacts may
+  // be opened by the dedicated Browser surface, but scanning every standalone
+  // HTML artifact here turns optional `three` imports into startup warnings
+  // and failed dependency pre-bundling for the chat app.
+  optimizeDeps: {
+    entries: ["index.html"],
+  },
+
+  // Stable vendor boundaries keep the session/chat shell from becoming one
+  // multi-megabyte initial chunk. These packages belong to their own surfaces.
+  build: {
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          const moduleId = id.replaceAll("\\", "/");
+          if (moduleId.includes("/src/components/mcc/") || moduleId.endsWith("/src/components/ModelControlCenter.tsx")) {
+            return "surface-models";
+          }
+          if (moduleId.includes("/src/components/paintings/") || moduleId.endsWith("/src/components/CaveWallView.tsx")) {
+            return "surface-paintings";
+          }
+          if (moduleId.endsWith("/src/components/AgentViewportPanel.tsx") || moduleId.endsWith("/src/components/CenterStageCard.tsx") || moduleId.endsWith("/src/components/ArtifactsTab.tsx") || moduleId.includes("/src/components/ui/VirtualizedLineSurface")) {
+            return "surface-code";
+          }
+          if (moduleId.endsWith("/src/components/BrowserPanePanel.tsx") || moduleId.endsWith("/src/components/BuiltInConsolePanel.tsx")) {
+            return "surface-tools";
+          }
+          if (moduleId.endsWith("/src/components/LogsWorkspace.tsx")) return "surface-logs";
+          if (moduleId.includes("/src/components/messaging/")) return "surface-messaging";
+          if (moduleId.includes("/node_modules/react/") || moduleId.includes("/node_modules/react-dom/")) {
+            return "vendor-react";
+          }
+          if (moduleId.includes("/node_modules/lexical/") || moduleId.includes("/node_modules/@lexical/")) {
+            return "vendor-editor";
+          }
+          if (moduleId.includes("/node_modules/@xterm/xterm/")) return "vendor-terminal";
+          if (moduleId.includes("/node_modules/lucide-react/")) return "vendor-icons";
+          if (moduleId.includes("/node_modules/framer-motion/")) return "vendor-motion";
+          if (moduleId.includes("/node_modules/roughjs/") || moduleId.includes("/node_modules/perfect-freehand/")) {
+            return "vendor-drawing";
+          }
+          if (moduleId.includes("/node_modules/refractor/")) return "vendor-code";
+          return undefined;
+        },
+      },
+    },
+  },
+
   // Vite options tailored for Tauri development and only applied in `tauri dev` or `tauri build`
   //
   // 1. prevent Vite from obscuring rust errors
@@ -3699,7 +3981,12 @@ export default defineConfig(async () => ({
       : undefined,
     watch: {
       // 3. tell Vite to ignore watching `src-tauri`
-      ignored: ["**/src-tauri/**"],
+      // `.superpowers` holds brainstorm scratch output, including standalone
+      // .html files. Vite treats an added .html as a possible entry point and
+      // answers with a full page reload — so a git operation that writes those
+      // files (a checkout, a rebase, a propagation) drops frontend state
+      // mid-session. Nothing in there is part of the app.
+      ignored: ["**/src-tauri/**", "**/.superpowers/**"],
     },
   },
 }));

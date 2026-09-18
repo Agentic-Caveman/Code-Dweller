@@ -6,6 +6,7 @@ import {
   retainSessionEvents,
   tokenCountIdentityKey,
   useViewportSessionEventStore,
+  viewportEventsForSession,
 } from "../src/stores/viewportSessionEventStore";
 
 function evt(
@@ -21,31 +22,21 @@ describe("tokenCountIdentityKey", () => {
       tokenCountIdentityKey({
         requestId: "r1",
         hostMessageId: "h1",
-        taskId: "t1",
       }),
     ).toBe("request:r1");
   });
 
-  test("falls back to hostMessage then task then session", () => {
+  test("falls back to hostMessage then session", () => {
     expect(
       tokenCountIdentityKey({
         requestId: null,
         hostMessageId: "h1",
-        taskId: "t1",
       }),
     ).toBe("hostMessage:h1");
     expect(
       tokenCountIdentityKey({
         requestId: null,
         hostMessageId: null,
-        taskId: "t1",
-      }),
-    ).toBe("task:t1");
-    expect(
-      tokenCountIdentityKey({
-        requestId: null,
-        hostMessageId: null,
-        taskId: null,
       }),
     ).toBe("session");
   });
@@ -107,7 +98,16 @@ describe("retainSessionEvents", () => {
 
 describe("viewportSessionEventStore stress", () => {
   beforeEach(() => {
-    useViewportSessionEventStore.getState().clearSessionEvents();
+    useViewportSessionEventStore.setState({ eventsBySession: {}, subscribed: false });
+  });
+
+  test("keeps viewport events and token snapshots isolated by session", () => {
+    const store = useViewportSessionEventStore.getState();
+    store.ingestEvent(evt("tokenCount", { sessionId: "session-a", requestId: "a", current: 1 }), 1);
+    store.ingestEvent(evt("tokenCount", { sessionId: "session-b", requestId: "b", current: 2 }), 2);
+    expect(viewportEventsForSession(useViewportSessionEventStore.getState(), "session-a").map((event) => event.sessionId)).toEqual(["session-a"]);
+    expect(viewportEventsForSession(useViewportSessionEventStore.getState(), "session-b").map((event) => event.sessionId)).toEqual(["session-b"]);
+    expect(viewportEventsForSession(useViewportSessionEventStore.getState(), "session-a")[0]?.event.current).toBe(1);
   });
 
   test("500+ tokenCount updates mixed with meaningful events retain latest per identity, preserve history, and stay capped", () => {
@@ -150,7 +150,7 @@ describe("viewportSessionEventStore stress", () => {
       }
     }
 
-    const events = useViewportSessionEventStore.getState().events;
+    const events = viewportEventsForSession(useViewportSessionEventStore.getState(), null);
     // Coalescing keeps far fewer than 520 token updates; hard cap still applies.
     expect(events.length).toBeLessThanOrEqual(RING_BUFFER_CAP);
     // Without coalescing this would be 500+ entries of almost pure tokenCount churn.
@@ -190,7 +190,7 @@ describe("viewportSessionEventStore stress", () => {
     for (let i = 0; i < RING_BUFFER_CAP + 25; i++) {
       store.ingestEvent(evt("lifecycle", { phase: `p-${i}`, seq: i }), i);
     }
-    const events = useViewportSessionEventStore.getState().events;
+    const events = viewportEventsForSession(useViewportSessionEventStore.getState(), null);
     expect(events.length).toBe(RING_BUFFER_CAP);
     expect(events[0]?.event.seq).toBe(25);
     expect(events[events.length - 1]?.event.seq).toBe(RING_BUFFER_CAP + 24);

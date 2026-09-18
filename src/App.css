@@ -1,5 +1,91 @@
 @import "./spec-fonts.css";
 @import "tailwindcss";
+@source "../node_modules/streamdown/dist/*.js";
+@source "../node_modules/@streamdown/code/dist/*.js";
+
+/* The UI type scale.
+ *
+ * The interface used to carry 21 distinct hardcoded pixel sizes across ~1,160
+ * class attributes, most of them between 8px and 12px, with half-pixel steps
+ * that no reader could tell apart. There was no way to make the app larger:
+ * the only density option made it smaller still, and it moved four tokens that
+ * almost nothing read.
+ *
+ * Eight steps now, each a multiple of --ui-scale so the whole interface resizes
+ * from one number. Names are app-semantic rather than Tailwind's t-shirt sizes
+ * on purpose: `text-sm` and friends are already used directly in a couple of
+ * dozen places, and quietly redefining them underneath those call sites is the
+ * same silent-collision problem this scale exists to remove.
+ */
+/* `static` because Tailwind otherwise tree-shakes theme variables down to the
+ * ones its generated utilities happen to reference. The scale has to exist as
+ * real custom properties regardless: plain CSS rules read it, and a third-party
+ * component themed through its own variables can be pointed at it. */
+/* Corner radii, named by what they wrap rather than by size.
+ *
+ * The interface carried fifteen distinct radii across ~680 class attributes —
+ * 1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 14, 16, 18, 999 — with 8px and 7px used
+ * 167 and 157 times respectively, which is two radii nobody can tell apart
+ * doing the same job. Five steps now.
+ *
+ * Role names, not t-shirt sizes: `rounded-md` and friends are already used
+ * directly in 45 places, so redefining Tailwind's own scale underneath them
+ * would silently move those. Naming the step after the thing it wraps also
+ * makes the wrong choice visible at the call site — `rounded-overlay` on a
+ * badge reads as a mistake in a way `rounded-lg` never does.
+ */
+@theme static {
+  --radius-hairline: 3px;
+  --radius-control: 6px;
+  --radius-panel: 8px;
+  --radius-surface: 12px;
+  --radius-overlay: 16px;
+}
+
+/* Streamdown's own surfaces are written against shadcn's colour tokens --
+ * `bg-background`, `text-foreground`, `border-border`, `bg-muted` and friends.
+ * This app's palette uses different names entirely (`--bg-base`,
+ * `--text-primary`, `--glass-border`), so those utilities resolved to nothing.
+ *
+ * Mostly that was invisible, because the pieces we restyle sit on our own
+ * backgrounds anyway. It stopped being invisible on the table's expand button:
+ * the fullscreen layer is `fixed inset-0 z-50 flex flex-col bg-background`, and
+ * with no `background` colour defined it rendered as a transparent sheet pinned
+ * over the page with the app showing straight through it.
+ *
+ * Mapping the tokens onto our palette fixes every Streamdown overlay at once --
+ * table fullscreen, mermaid fullscreen, the zoom surfaces -- rather than
+ * patching the one that was noticed. */
+@theme static {
+  --color-background: var(--bg-base);
+  --color-foreground: var(--text-primary);
+  --color-card: var(--bg-elevated);
+  --color-card-foreground: var(--text-primary);
+  --color-popover: var(--bg-elevated);
+  --color-popover-foreground: var(--text-primary);
+  --color-muted: var(--bg-surface);
+  --color-muted-foreground: var(--text-muted);
+  --color-border: var(--glass-border);
+  --color-input: var(--border);
+  --color-ring: var(--mode-accent);
+  --color-primary: var(--mode-accent);
+  --color-primary-foreground: var(--bg-base);
+  --color-secondary: var(--bg-surface);
+  --color-secondary-foreground: var(--text-secondary);
+  --color-accent: var(--bg-hover);
+  --color-accent-foreground: var(--text-primary);
+}
+
+@theme static {
+  --text-micro: calc(10px * var(--ui-scale, 1));
+  --text-label: calc(11px * var(--ui-scale, 1));
+  --text-meta: calc(12px * var(--ui-scale, 1));
+  --text-ui: calc(13px * var(--ui-scale, 1));
+  --text-body: calc(14px * var(--ui-scale, 1));
+  --text-subhead: calc(15px * var(--ui-scale, 1));
+  --text-title: calc(17px * var(--ui-scale, 1));
+  --text-display: calc(20px * var(--ui-scale, 1));
+}
 
 select {
   color-scheme: dark;
@@ -22,9 +108,23 @@ select option {
   --accent-gold: #c9a84c;
   --accent-purple: #9b6bcf;
   --accent-green: #3fae6a;
-  --text-primary: #e7e5e0;
-  --text-secondary: #a6a29a;
-  --text-muted: #7b7871;
+  /* Text ramp, dimmed off near-white toward the Ayu register.
+   *
+   * Primary was #e7e5e0 — 15:1 against the base background, which on a dark
+   * surface reads as glare rather than emphasis. It is now 8.9:1, within a hair
+   * of Ayu Dark's foreground.
+   *
+   * Secondary moved with it. Dropping primary alone would have cut the step
+   * between them from 2.02 to 1.19, which is not a hierarchy anyone could see.
+   *
+   * Muted clears 4.5:1, the readability floor for normal text. It sat at 4.32
+   * for a long time, which made this palette the only one in the app under the
+   * line once the derived themes started being floored — and it carries
+   * timestamps, counts and the quiet labels under things in 462 places. The
+   * warm cast (R>G>B) is preserved throughout, since the accent is orange. */
+  --text-primary: #b5b1a9;
+  --text-secondary: #938f87;
+  --text-muted: #7f7b73;
   --status-green: #3dba6e;
   --status-red: #d95555;
   --status-amber: #d9a53a;
@@ -36,14 +136,13 @@ select option {
   --r-sm: 7px;
   --r-md: 12px;
   --r-lg: 20px;
-  --font-display: 20px;
-  --font-body: 14px;
-  --font-ui: 12px;
-  --font-label: 10.5px;
+  /* --font-display/body/ui/label used to live here. They are gone: the whole
+   * interface now sizes from the @theme scale above, so there is one system
+   * instead of two, and the one that exists is the one the components read. */
   --mode-accent: var(--accent-orange);
   --mode-accent-rgb: 232, 134, 60;
 
-  font-family: Inter, sans-serif;
+  font-family: Geist, sans-serif;
   color: var(--text-primary);
   background: var(--bg-base);
   line-height: normal;
@@ -97,10 +196,30 @@ select option {
   --mode-accent-rgb: 201, 168, 76;
 }
 
+/* Density is one multiplier over the whole scale, and it finally goes both
+ * ways. The old version only subtracted, which meant an interface already
+ * sitting at 8-12px had a control for making it worse and none for making it
+ * readable. */
+:root {
+  --ui-scale: 1;
+}
+
 :root[data-density="compact"] {
-  --font-body: 13px;
-  --font-ui: 11px;
-  --font-label: 9.5px;
+  --ui-scale: 0.9;
+}
+
+/* Stated rather than left to the bare :root default, so the four levels the
+ * settings panel offers all read as one set here. */
+:root[data-density="balanced"] {
+  --ui-scale: 1;
+}
+
+:root[data-density="comfortable"] {
+  --ui-scale: 1.15;
+}
+
+:root[data-density="large"] {
+  --ui-scale: 1.3;
 }
 
 *,
@@ -122,6 +241,7 @@ body {
   background: var(--bg-base);
   line-height: normal;
 }
+
 
 button,
 input {
@@ -190,7 +310,99 @@ button[aria-disabled="true"] {
 }
 
 .mono {
-  font-family: "JetBrains Mono", monospace;
+  font-family: "Geist Mono", monospace;
+}
+
+/* Streamdown ships a chat code block as three nested bordered boxes: an outer
+ * container (rounded-xl, border, p-2), a bordered pill around the header
+ * controls, and the code area itself (rounded-md, border, p-4). Rendered, that
+ * is a box in a box in a box with the padding doubled — the "russian doll".
+ *
+ * A code block is one thing, so it gets one container. The inner two lose their
+ * border, radius and background; the outer keeps them and adopts the app's own
+ * radius token. Nothing is hidden and no control is removed — both header
+ * buttons stay exactly where they were.
+ *
+ * Attribute selectors rather than Streamdown's literal class names because
+ * those are build output and can be renamed by a version bump; `bg-sidebar`
+ * marks the container and `language-*` the code area, which are the two pieces
+ * of structure worth relying on. No !important: Tailwind's utilities live in a
+ * cascade layer, and an unlayered rule outranks a layered one whatever the
+ * specificity says. */
+/* Long unbroken tokens (tool-call IDs, base64, leaked JSON strings) have no
+ * whitespace to wrap at, so `white-space: pre-wrap` alone lets them overflow
+ * the bubble's right border. overflow-wrap inherits to every child, so one
+ * rule here covers paragraphs, code and table cells. */
+.chat-message-markdown {
+  overflow-wrap: anywhere;
+}
+
+.chat-message-markdown [class*="bg-sidebar"] [class*="rounded-"] {
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+}
+
+.chat-message-markdown [class*="bg-sidebar"] {
+  border-radius: var(--radius-surface);
+}
+
+.chat-message-markdown [class*="language-"] {
+  padding: 0;
+}
+
+/* Inline code is sized in `em` at its call site, not here.
+ *
+ * An earlier rule lived at this spot and justified itself with an x-height
+ * difference between the body and mono faces. That reason was wrong: Geist and
+ * Geist Mono are metric-matched, both measuring an x-height of 0.53em. It also
+ * could not fix the real problem, because it was scoped to
+ * `.chat-message-markdown` and the table's fullscreen layer is portaled to
+ * <body>, outside that subtree entirely.
+ *
+ * The actual defect was that inline code carried `text-body`, a FIXED token.
+ * Prose renders at 19.5px so it looked about right there, but Streamdown's
+ * table cells render at 14px, where an 18.2px chip is 30% larger than the text
+ * it sits inside. Sizing from context (`text-[0.94em]`) tracks prose, table
+ * cells and anything else without a rule per surface. */
+
+/* Streamdown's fullscreen layers are edge-to-edge sheets: `fixed inset-0 flex
+ * flex-col bg-background`, content pinned to the top-left corner with nothing
+ * framing it. Next to this app's own overlays -- the read-only file viewer, for
+ * instance -- it reads as a broken page rather than a deliberate surface: a
+ * four-row table sits in the top strip with a screen of emptiness under it.
+ *
+ * Reframed as a centred modal, matching the file viewer: the fixed layer becomes
+ * the dimmed backdrop, and the presentation child becomes the panel, sized to
+ * its content up to a cap so a small table stays small and a large one still
+ * scrolls inside the panel instead of the page.
+ *
+ * Attribute selectors, not Streamdown's utility classes -- those are build
+ * output and a version bump can rename them. `data-streamdown` and the ARIA
+ * dialog role are the contract. Covers `table-fullscreen` and the mermaid
+ * `fullscreen` layer, which are the only two. */
+[data-streamdown="table-fullscreen"],
+[data-streamdown="fullscreen"] {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: clamp(16px, 5vh, 56px);
+  background: rgba(10, 10, 12, 0.72);
+  backdrop-filter: blur(18px);
+}
+
+[data-streamdown="table-fullscreen"] > [role="presentation"],
+[data-streamdown="fullscreen"] > [role="presentation"] {
+  height: auto;
+  max-height: 100%;
+  width: auto;
+  min-width: min(560px, 100%);
+  max-width: min(1180px, 100%);
+  overflow: hidden;
+  border: 1px solid var(--glass-border-hi);
+  border-radius: var(--radius-overlay);
+  background: var(--bg-elevated);
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.55);
 }
 
 @keyframes pulse-soft {
@@ -200,6 +412,18 @@ button[aria-disabled="true"] {
   }
   50% {
     opacity: 0.45;
+  }
+}
+
+/* Generated-image placeholder (image-generation spec §6.3). The placeholder
+   holds the result's exact footprint, so the only thing that should move while
+   it waits is the sheen. */
+@keyframes shimmer {
+  0% {
+    background-position: 200% 0;
+  }
+  100% {
+    background-position: -100% 0;
   }
 }
 

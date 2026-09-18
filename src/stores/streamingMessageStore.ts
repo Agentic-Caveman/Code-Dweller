@@ -1,7 +1,6 @@
 import { create } from "zustand";
 
 type StreamingListener = () => void;
-type ReasoningProgressListener = (messageId: string, snippets: string[]) => void;
 
 export interface StreamTailChunk {
   id: number;
@@ -18,113 +17,129 @@ export interface StreamingMessageProvider {
   subscribe: (listener: StreamingListener) => () => void;
 }
 
+interface StreamRecord {
+  activeContent: string;
+  activeReasoningContent: string;
+  displayedContent: string;
+  displayedReasoningContent: string;
+  stableContent: string;
+  tailContent: string;
+  tailChunks: StreamTailChunk[];
+  nextChunkId: number;
+  visualFramePending: boolean;
+  visualFrameHandle: number | null;
+  flushedContentLength: number;
+  flushedReasoningLength: number;
+  /**
+   * Transport-recovery commit boundary for reasoning. Unlike
+   * `flushedReasoningLength` — which the live reasoning-progress subscriber
+   * advances on every emitted snippet or newline, i.e. presentation-level
+   * consumption of the CURRENT pass — this advances only in
+   * `commitProgressFlush`, the tool-boundary commit of a completed prior
+   * round. Recovery rewinds reasoning to this, never to the presentation
+   * watermark, so reasoning emitted by an abandoned pass cannot survive as
+   * committed state.
+   */
+  committedReasoningLength: number;
+  status: "idle" | "streaming" | "stopped";
+}
+
 interface StreamingMessageStore {
+  /** The stream currently attached to the visible chat view. */
   activeMessageId: string | null;
+  /** Mirrors the active record for existing consumers and diagnostics. */
   content: string;
   reasoningContent: string;
   status: "idle" | "streaming" | "stopped";
-  // High-water mark of `content` already moved into tool-timeline `progress`
-  // items. Everything before it is display/session narration and must NOT enter
-  // model-facing history; everything after it is the curated final answer.
   flushedContentLength: number;
   flushedReasoningLength: number;
   startStream: (messageId: string) => void;
+  /** Attach the visible view to an existing stream without resetting it. */
+  activateStream: (messageId: string) => boolean;
+  hasStream: (messageId: string) => boolean;
+  getStreamSnapshot: (messageId: string) => {
+    content: string;
+    reasoningContent: string;
+    flushedContentLength: number;
+    flushedReasoningLength: number;
+    committedReasoningLength: number;
+  } | null;
   appendContent: (token: string) => void;
   appendReasoning: (token: string) => void;
   notify: (messageId: string, content: string, reasoningContent?: string) => void;
   getProvider: (messageId: string) => StreamingMessageProvider;
-  // Move all not-yet-flushed prose into a returned segment (for a progress
-  // item) and advance the watermark. Returns "" when there is nothing new.
-  commitProgressFlush: () => string;
-  commitReasoningProgressFlush: () => string[];
-  // Content after the last flush = the model-facing curated answer.
-  modelFacingContent: () => string;
-  stopStream: () => void;
-  clearStream: () => void;
+  commitProgressFlush: (messageId?: string) => string;
+  modelFacingContent: (messageId?: string) => string;
+  /**
+   * Mid-stream transport recovery: rewind the stream to the last committed
+   * progress boundary. Everything streamed after the most recent
+   * `commitProgressFlush` belonged to a pass the backend abandoned, so the
+   * uncommitted suffix (content and reasoning) is discarded — but the
+   * committed pre-tool prose, the flush watermarks, and the reasoning-progress
+   * dedup state are all preserved. The regenerated pass then streams into the
+   * rewound record, so `modelFacingContent` contains exactly that answer.
+   */
+  resetToCommittedBoundary: (messageId?: string) => void;
+  stopStream: (messageId?: string) => void;
+  clearStream: (messageId?: string) => void;
 }
 
-let activeContent = "";
-let activeReasoningContent = "";
-let displayedContent = "";
-let displayedReasoningContent = "";
-let stableContent = "";
-let tailContent = "";
-let tailChunks: StreamTailChunk[] = [];
-let nextChunkId = 0;
-let visualFramePending = false;
-let visualFrameHandle: number | null = null;
+const streams = new Map<string, StreamRecord>();
 const listenersByMessage = new Map<string, Set<StreamingListener>>();
-const reasoningProgressListeners = new Set<ReasoningProgressListener>();
 const MAX_RECENT_TAIL_CHUNKS = 8;
-const MAX_REASONING_PROGRESS_ROWS = 24;
-let reasoningProgressSeen = new Set<string>();
-let reasoningProgressRowCount = 0;
 
-function unflushedContent(): string {
-  const { flushedContentLength } = useStreamingMessageStore.getState();
-  return activeContent.slice(flushedContentLength);
+function createRecord(): StreamRecord {
+  return {
+    activeContent: "",
+    activeReasoningContent: "",
+    displayedContent: "",
+    displayedReasoningContent: "",
+    stableContent: "",
+    tailContent: "",
+    tailChunks: [],
+    nextChunkId: 0,
+    visualFramePending: false,
+    visualFrameHandle: null,
+    flushedContentLength: 0,
+    flushedReasoningLength: 0,
+    committedReasoningLength: 0,
+    status: "idle",
+  };
 }
 
-function unflushedReasoning(): string {
-  const { flushedReasoningLength } = useStreamingMessageStore.getState();
-  return activeReasoningContent.slice(flushedReasoningLength);
+function recordFor(messageId: string): StreamRecord | undefined {
+  return streams.get(messageId);
 }
 
-function normalizeReasoningProgress(line: string): string {
-  return line.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+function activeRecord(): [string, StreamRecord] | null {
+  const messageId = useStreamingMessageStore.getState().activeMessageId;
+  if (!messageId) return null;
+  const record = recordFor(messageId);
+  return record ? [messageId, record] : null;
 }
 
-export function safeReasoningProgressSnippets(reasoning: string): string[] {
-  const lines = reasoning
-    .replace(/<\/?think>/gi, "\n")
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter(Boolean)
-    .filter((line) => !/^<\/?think>$/i.test(line))
-    .filter((line) => !/^(thinking|reasoning)\s*:?\s*$/i.test(line));
-  return lines
-    .filter((line) => {
-      if (line.length > 180) return false;
-      if (line.split(/\s+/).length > 18) return false;
-      if (!/[.!?]$/.test(line)) return false;
-      if (/\b(private|hidden|chain[-\s]?of[-\s]?thought|internal reasoning)\b/i.test(line)) return false;
-      return /^(need|inspect|read|search|check|verify|run|look|open|list|find|use)\b/i.test(line);
-    })
-    .map((line) => line.replace(/\s+/g, " ").trim());
+function syncActiveState(messageId: string): void {
+  const record = recordFor(messageId);
+  if (!record || useStreamingMessageStore.getState().activeMessageId !== messageId) return;
+  useStreamingMessageStore.setState({
+    content: record.activeContent,
+    reasoningContent: record.activeReasoningContent,
+    status: record.status,
+    flushedContentLength: record.flushedContentLength,
+    flushedReasoningLength: record.flushedReasoningLength,
+  });
 }
 
-export function interToolProgressFromReasoning(reasoning: string): string {
-  return safeReasoningProgressSnippets(reasoning).slice(-3).join("\n");
-}
-
-function consumeReasoningProgressSnippets(): string[] {
-  const segment = unflushedReasoning();
-  if (!segment) return [];
-  const snippets: string[] = [];
-  for (const snippet of safeReasoningProgressSnippets(segment)) {
-    if (reasoningProgressRowCount >= MAX_REASONING_PROGRESS_ROWS) break;
-    const normalized = normalizeReasoningProgress(snippet);
-    if (!normalized || reasoningProgressSeen.has(normalized)) continue;
-    reasoningProgressSeen.add(normalized);
-    reasoningProgressRowCount += 1;
-    snippets.push(snippet);
+function cancelVisualFrame(record: StreamRecord): void {
+  if (
+    record.visualFramePending &&
+    record.visualFrameHandle !== null &&
+    typeof globalThis.cancelAnimationFrame === "function"
+  ) {
+    globalThis.cancelAnimationFrame(record.visualFrameHandle);
   }
-  if (snippets.length > 0 || segment.includes("\n")) {
-    useStreamingMessageStore.setState({ flushedReasoningLength: activeReasoningContent.length });
-  }
-  return snippets;
-}
-
-function emitReasoningProgress(messageId: string): void {
-  if (reasoningProgressListeners.size === 0) return;
-  const snippets = useStreamingMessageStore.getState().commitReasoningProgressFlush();
-  if (snippets.length === 0) return;
-  for (const listener of [...reasoningProgressListeners]) listener(messageId, snippets);
-}
-
-export function subscribeReasoningProgress(listener: ReasoningProgressListener): () => void {
-  reasoningProgressListeners.add(listener);
-  return () => reasoningProgressListeners.delete(listener);
+  record.visualFramePending = false;
+  record.visualFrameHandle = null;
 }
 
 function emitMessage(messageId: string): void {
@@ -133,129 +148,137 @@ function emitMessage(messageId: string): void {
   for (const listener of [...listeners]) listener();
 }
 
-function cancelVisualFrame(): void {
-  if (
-    visualFramePending &&
-    visualFrameHandle !== null &&
-    typeof globalThis.cancelAnimationFrame === "function"
-  ) {
-    globalThis.cancelAnimationFrame(visualFrameHandle);
-  }
-  visualFramePending = false;
-  visualFrameHandle = null;
+/**
+ * Receives the whole of the current round's reasoning every time it changes,
+ * never a delta. The timeline rewrites its open row from it, so a transport
+ * rewind that shortens the round shortens the row by the same act — there is no
+ * ledger of what was already shown to keep in step.
+ *
+ * `closed` separates the two ways a round can empty. Ending it keeps the row
+ * and stops writing to it; rewinding it takes the row away, because that
+ * thinking never happened as far as the turn is concerned.
+ */
+type ReasoningStreamListener = (
+  messageId: string,
+  roundReasoning: string,
+  closed: boolean,
+) => void;
+
+const reasoningStreamListeners = new Set<ReasoningStreamListener>();
+
+export function subscribeReasoningStream(listener: ReasoningStreamListener): () => void {
+  reasoningStreamListeners.add(listener);
+  return () => reasoningStreamListeners.delete(listener);
 }
 
-function rebuildVisualContent(nextContent: string, animate: boolean): void {
-  const appended = nextContent.startsWith(displayedContent)
-    ? nextContent.slice(displayedContent.length)
+function emitReasoningStream(messageId: string, closed = false): void {
+  if (reasoningStreamListeners.size === 0) return;
+  const record = recordFor(messageId);
+  if (!record) return;
+  const round = record.activeReasoningContent.slice(record.committedReasoningLength);
+  for (const listener of [...reasoningStreamListeners]) listener(messageId, round, closed);
+}
+
+function rebuildVisualContent(record: StreamRecord, nextContent: string, animate: boolean): void {
+  const appended = nextContent.startsWith(record.displayedContent)
+    ? nextContent.slice(record.displayedContent.length)
     : null;
 
   if (appended === null) {
-    stableContent = "";
-    tailContent = nextContent;
-    tailChunks = nextContent
-      ? [{ id: ++nextChunkId, text: nextContent, enter: false }]
+    record.stableContent = "";
+    record.tailContent = nextContent;
+    record.tailChunks = nextContent
+      ? [{ id: ++record.nextChunkId, text: nextContent, enter: false }]
       : [];
-    displayedContent = nextContent;
+    record.displayedContent = nextContent;
     return;
   }
   if (!appended) return;
 
-  tailContent += appended;
-  tailChunks = [
-    ...tailChunks,
-    { id: ++nextChunkId, text: appended, enter: animate },
+  record.tailContent += appended;
+  record.tailChunks = [
+    ...record.tailChunks,
+    { id: ++record.nextChunkId, text: appended, enter: animate },
   ];
-  const boundaryIndex = tailContent.lastIndexOf("\n\n");
+  const boundaryIndex = record.tailContent.lastIndexOf("\n\n");
   if (boundaryIndex !== -1) {
-    stableContent += tailContent.slice(0, boundaryIndex + 2);
-    const remainder = tailContent.slice(boundaryIndex + 2);
-    tailContent = remainder;
-    tailChunks = remainder
-      ? [{ id: ++nextChunkId, text: remainder, enter: false }]
+    record.stableContent += record.tailContent.slice(0, boundaryIndex + 2);
+    const remainder = record.tailContent.slice(boundaryIndex + 2);
+    record.tailContent = remainder;
+    record.tailChunks = remainder
+      ? [{ id: ++record.nextChunkId, text: remainder, enter: false }]
       : [];
-  } else if (tailChunks.length > MAX_RECENT_TAIL_CHUNKS + 1) {
-    const recent = tailChunks.slice(-MAX_RECENT_TAIL_CHUNKS);
-    const settled = tailChunks
+  } else if (record.tailChunks.length > MAX_RECENT_TAIL_CHUNKS + 1) {
+    const recent = record.tailChunks.slice(-MAX_RECENT_TAIL_CHUNKS);
+    const settled = record.tailChunks
       .slice(0, -MAX_RECENT_TAIL_CHUNKS)
       .map((chunk) => chunk.text)
       .join("");
-    tailChunks = [
-      { id: -1, text: settled, enter: false },
-      ...recent,
-    ];
+    record.tailChunks = [{ id: -1, text: settled, enter: false }, ...recent];
   }
-  displayedContent = nextContent;
+  record.displayedContent = nextContent;
 }
 
-function flushVisualState(animate = true): void {
-  const activeMessageId = useStreamingMessageStore.getState().activeMessageId;
-  if (!activeMessageId) return;
-  const nextContent = unflushedContent();
-  const contentChanged = nextContent !== displayedContent;
-  const reasoningChanged = activeReasoningContent !== displayedReasoningContent;
+function flushVisualState(messageId: string, animate = true): void {
+  const record = recordFor(messageId);
+  if (!record) return;
+  const nextContent = record.activeContent.slice(record.flushedContentLength);
+  const contentChanged = nextContent !== record.displayedContent;
+  const reasoningChanged = record.activeReasoningContent !== record.displayedReasoningContent;
   if (!contentChanged && !reasoningChanged) return;
 
-  if (contentChanged) rebuildVisualContent(nextContent, animate);
-  displayedReasoningContent = activeReasoningContent;
-  emitMessage(activeMessageId);
+  if (contentChanged) rebuildVisualContent(record, nextContent, animate);
+  record.displayedReasoningContent = record.activeReasoningContent;
+  syncActiveState(messageId);
+  emitMessage(messageId);
 }
 
-function scheduleVisualFlush(): void {
-  if (visualFramePending) return;
+function scheduleVisualFlush(messageId: string): void {
+  const record = recordFor(messageId);
+  if (!record || record.visualFramePending) return;
   if (typeof globalThis.requestAnimationFrame !== "function") {
-    flushVisualState();
+    flushVisualState(messageId);
     return;
   }
 
-  visualFramePending = true;
-  visualFrameHandle = globalThis.requestAnimationFrame(() => {
-    visualFramePending = false;
-    visualFrameHandle = null;
-    flushVisualState();
+  record.visualFramePending = true;
+  record.visualFrameHandle = globalThis.requestAnimationFrame(() => {
+    record.visualFramePending = false;
+    record.visualFrameHandle = null;
+    flushVisualState(messageId);
   });
-}
-
-function resetVisualState(): void {
-  displayedContent = "";
-  displayedReasoningContent = "";
-  stableContent = "";
-  tailContent = "";
-  tailChunks = [];
-  nextChunkId = 0;
 }
 
 export function notifyStreamingMessage(
   messageId: string,
   content: string,
-  reasoningContent = activeReasoningContent,
+  reasoningContent?: string,
 ): void {
-  const activeMessageId = useStreamingMessageStore.getState().activeMessageId;
-  if (activeMessageId !== messageId) return;
-  const previousReasoningContent = activeReasoningContent;
-  activeContent = content;
-  activeReasoningContent = reasoningContent;
-  scheduleVisualFlush();
-  if (activeReasoningContent !== previousReasoningContent) emitReasoningProgress(messageId);
+  const record = recordFor(messageId);
+  if (!record) return;
+  const previousReasoning = record.activeReasoningContent;
+  record.activeContent = content;
+  record.activeReasoningContent = reasoningContent ?? record.activeReasoningContent;
+  record.status = "streaming";
+  // Straight through to the timeline, not batched with the visual frame: the
+  // row is where this reasoning lives, so it has to grow as the tokens land.
+  if (record.activeReasoningContent !== previousReasoning) emitReasoningStream(messageId);
+  // The mirrored store fields are write-only for rendering: nothing subscribes to
+  // this store with a selector, and every getState() consumer reads the record
+  // through recordFor() instead. So the mirror only has to be correct when
+  // someone looks, not on every token -- let the rAF-batched flush carry it, the
+  // same tick that publishes the visual state. commitProgressFlush and stopStream
+  // sync it directly, so the watermark and terminal states stay exact.
+  scheduleVisualFlush(messageId);
 }
 
 export function getStreamingMessageProvider(messageId: string): StreamingMessageProvider {
   return {
-    getContent: () =>
-      useStreamingMessageStore.getState().activeMessageId === messageId ? displayedContent : "",
-    getStableContent: () =>
-      useStreamingMessageStore.getState().activeMessageId === messageId ? stableContent : "",
-    getTailChunks: () =>
-      useStreamingMessageStore.getState().activeMessageId === messageId ? tailChunks : [],
-    // Reasoning is read live (not via the RAF-lagged display copy): it is plain
-    // text in a collapsible, so it needs no content-animation batching, and the
-    // display copy goes stale whenever the visual frame is cancelled (tool call
-    // with prose) or never scheduled (idle between tool calls). Mirrors the
-    // Electron build, which reads reasoning straight from a ref.
-    getReasoningContent: () =>
-      useStreamingMessageStore.getState().activeMessageId === messageId ? activeReasoningContent : "",
-    getSnapshot: () =>
-      useStreamingMessageStore.getState().activeMessageId === messageId ? displayedContent : "",
+    getContent: () => recordFor(messageId)?.displayedContent ?? "",
+    getStableContent: () => recordFor(messageId)?.stableContent ?? "",
+    getTailChunks: () => recordFor(messageId)?.tailChunks ?? [],
+    getReasoningContent: () => recordFor(messageId)?.activeReasoningContent ?? "",
+    getSnapshot: () => recordFor(messageId)?.displayedContent ?? "",
     subscribe: (listener) => {
       const listeners = listenersByMessage.get(messageId) ?? new Set<StreamingListener>();
       listeners.add(listener);
@@ -276,12 +299,11 @@ export const useStreamingMessageStore = create<StreamingMessageStore>((set, get)
   flushedContentLength: 0,
   flushedReasoningLength: 0,
   startStream: (messageId) => {
-    cancelVisualFrame();
-    activeContent = "";
-    activeReasoningContent = "";
-    reasoningProgressSeen = new Set<string>();
-    reasoningProgressRowCount = 0;
-    resetVisualState();
+    const previous = recordFor(messageId);
+    if (previous) cancelVisualFrame(previous);
+    const record = createRecord();
+    record.status = "streaming";
+    streams.set(messageId, record);
     set({
       activeMessageId: messageId,
       content: "",
@@ -292,57 +314,148 @@ export const useStreamingMessageStore = create<StreamingMessageStore>((set, get)
     });
     emitMessage(messageId);
   },
+  activateStream: (messageId) => {
+    const record = recordFor(messageId);
+    if (!record) return false;
+    set({
+      activeMessageId: messageId,
+      content: record.activeContent,
+      reasoningContent: record.activeReasoningContent,
+      status: record.status,
+      flushedContentLength: record.flushedContentLength,
+      flushedReasoningLength: record.flushedReasoningLength,
+    });
+    emitMessage(messageId);
+    return true;
+  },
+  hasStream: (messageId) => streams.has(messageId),
+  getStreamSnapshot: (messageId) => {
+    const record = recordFor(messageId);
+    if (!record) return null;
+    return {
+      content: record.activeContent,
+      reasoningContent: record.activeReasoningContent,
+      flushedContentLength: record.flushedContentLength,
+      flushedReasoningLength: record.flushedReasoningLength,
+      committedReasoningLength: record.committedReasoningLength,
+    };
+  },
   appendContent: (token) => {
-    const activeMessageId = get().activeMessageId;
-    if (!activeMessageId) return;
-    notifyStreamingMessage(activeMessageId, activeContent + token);
+    const active = activeRecord();
+    if (!active) return;
+    const [messageId, record] = active;
+    notifyStreamingMessage(messageId, record.activeContent + token, record.activeReasoningContent);
   },
   appendReasoning: (token) => {
-    const activeMessageId = get().activeMessageId;
-    if (!activeMessageId) return;
-    notifyStreamingMessage(activeMessageId, activeContent, activeReasoningContent + token);
+    const active = activeRecord();
+    if (!active) return;
+    const [messageId, record] = active;
+    notifyStreamingMessage(messageId, record.activeContent, record.activeReasoningContent + token);
   },
   notify: notifyStreamingMessage,
   getProvider: getStreamingMessageProvider,
-  commitProgressFlush: () => {
-    const { activeMessageId, flushedContentLength } = get();
-    const visibleProse = activeContent.slice(flushedContentLength);
-    const reasoningProse = interToolProgressFromReasoning(unflushedReasoning());
-    if (!visibleProse && !reasoningProse) return "";
-    const prose = visibleProse || reasoningProse;
-    set({
-      flushedContentLength: activeContent.length,
-      flushedReasoningLength: activeReasoningContent.length,
-    });
-    cancelVisualFrame();
-    displayedContent = "";
-    stableContent = "";
-    tailContent = "";
-    tailChunks = [];
-    if (activeMessageId) emitMessage(activeMessageId);
+  commitProgressFlush: (messageId = get().activeMessageId ?? "") => {
+    const record = recordFor(messageId);
+    if (!record) return "";
+    const visibleProse = record.activeContent.slice(record.flushedContentLength);
+    // The tool boundary ends the round. Its reasoning is already on the
+    // timeline — it was written there as it streamed — so nothing is carried
+    // across here; the watermark simply moves past it, and the next token
+    // begins the next round's row.
+    const hadRoundReasoning =
+      record.activeReasoningContent.length > record.committedReasoningLength;
+    record.flushedContentLength = record.activeContent.length;
+    record.flushedReasoningLength = record.activeReasoningContent.length;
+    record.committedReasoningLength = record.activeReasoningContent.length;
+    // The round is over. Its row stays exactly as it was written; the next
+    // token starts a new one.
+    emitReasoningStream(messageId, true);
+    if (!visibleProse && !hadRoundReasoning) return "";
+    const prose = visibleProse;
+    cancelVisualFrame(record);
+    record.displayedContent = "";
+    record.displayedReasoningContent = "";
+    record.stableContent = "";
+    record.tailContent = "";
+    record.tailChunks = [];
+    syncActiveState(messageId);
+    emitMessage(messageId);
     return prose;
   },
-  commitReasoningProgressFlush: consumeReasoningProgressSnippets,
-  modelFacingContent: () => {
-    return unflushedContent();
+  modelFacingContent: (messageId = get().activeMessageId ?? "") => {
+    const record = recordFor(messageId);
+    return record ? record.activeContent.slice(record.flushedContentLength) : "";
   },
-  stopStream: () => {
-    cancelVisualFrame();
-    flushVisualState();
-    set({
-      content: unflushedContent(),
-      reasoningContent: activeReasoningContent,
-      status: "stopped",
-    });
+  resetToCommittedBoundary: (messageId = get().activeMessageId ?? "") => {
+    const record = recordFor(messageId);
+    if (!record) return;
+    cancelVisualFrame(record);
+    // Content: the flushed watermark IS the commit boundary (only
+    // commitProgressFlush advances it), so the committed prefix is exactly
+    // [0, flushedContentLength).
+    record.activeContent = record.activeContent.slice(0, record.flushedContentLength);
+    // Reasoning: flushedReasoningLength is a PRESENTATION watermark — the live
+    // reasoning-progress subscriber advances it on every emitted snippet or
+    // newline from the CURRENT pass. Rewinding to it would preserve abandoned
+    // reasoning as if committed. The true commit boundary is
+    // committedReasoningLength, advanced only at completed tool rounds.
+    record.activeReasoningContent = record.activeReasoningContent.slice(
+      0,
+      record.committedReasoningLength,
+    );
+    record.flushedReasoningLength = Math.min(
+      record.flushedReasoningLength,
+      record.committedReasoningLength,
+    );
+    // Thinking captured for a boundary the abandoned pass never reached must
+    // not surface beside the regenerated pass's tool call.
+    // No rows to retract. An abandoned pass never reaches a round boundary, and
+    // The abandoned pass's row shortens itself. The timeline holds no ledger of
+    // what it already drew — it rewrites the open row from whatever the round
+    // currently holds — so rewinding the round to the commit boundary is the
+    // whole retraction. An empty round removes the row outright. The reasoning
+    // still exists as bounded interruptedPass evidence in the backend's durable
+    // recovery record.
+    // Same visual contract as commitProgressFlush: the surface renders only
+    // the unflushed current-pass segment, which is now empty.
+    record.displayedContent = "";
+    record.displayedReasoningContent = "";
+    record.stableContent = "";
+    record.tailContent = "";
+    record.tailChunks = [];
+    record.status = "streaming";
+    syncActiveState(messageId);
+    emitMessage(messageId);
+    emitReasoningStream(messageId);
   },
-  clearStream: () => {
-    const messageId = get().activeMessageId;
-    cancelVisualFrame();
-    activeContent = "";
-    activeReasoningContent = "";
-    reasoningProgressSeen = new Set<string>();
-    reasoningProgressRowCount = 0;
-    resetVisualState();
+  stopStream: (messageId = get().activeMessageId ?? "") => {
+    const record = recordFor(messageId);
+    if (!record) return;
+    cancelVisualFrame(record);
+    flushVisualState(messageId, false);
+    record.status = "stopped";
+    syncActiveState(messageId);
+  },
+  clearStream: (messageId) => {
+    if (messageId) {
+      const record = recordFor(messageId);
+      if (record) cancelVisualFrame(record);
+      streams.delete(messageId);
+      if (get().activeMessageId === messageId) {
+        set({
+          activeMessageId: null,
+          content: "",
+          reasoningContent: "",
+          status: "idle",
+          flushedContentLength: 0,
+          flushedReasoningLength: 0,
+        });
+      }
+      emitMessage(messageId);
+      return;
+    }
+    for (const record of streams.values()) cancelVisualFrame(record);
+    streams.clear();
     set({
       activeMessageId: null,
       content: "",
@@ -351,7 +464,6 @@ export const useStreamingMessageStore = create<StreamingMessageStore>((set, get)
       flushedContentLength: 0,
       flushedReasoningLength: 0,
     });
-    if (messageId) emitMessage(messageId);
   },
 }));
 
@@ -360,7 +472,7 @@ export const useStreamingMessageStore = create<StreamingMessageStore>((set, get)
  *
  * When prose was flushed into the timeline (`hadFlush`), the curated answer is
  * the post-flush slice only — pre-tool narration lives in `progress` items and
- * must never re-enter model history, even if the post-flush answer is empty.
+ * must not re-enter model history, even if the post-flush answer is empty.
  * When nothing was flushed, fall back to the run content as before.
  */
 export function finalAssistantContent(

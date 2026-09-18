@@ -12,7 +12,8 @@ attribution is shown to users in-app as curated dependency cards
 
 Code Dweller's local model runtime is a patched build of
 [llama.cpp](https://github.com/ggml-org/llama.cpp) by ggml-org and
-contributors (build base: b9660), distributed from Code Dweller's own
+contributors (build base: upstream `master` at `9d57ce4`, 2026-08-14),
+distributed from Code Dweller's own
 download server because the patch has no canonical registry. The patch
 (KV-cache reuse) is published in this repository at
 `src-tauri/patches/llama-kv-cache-reuse.patch`.
@@ -56,6 +57,35 @@ runtime from upstream sources under their respective model licenses.
 The optional headless browser component is
 [chrome-headless-shell](https://github.com/chromium/chromium),
 Copyright 2015 The Chromium Authors, used under the BSD-3-Clause license.
+
+## Brand marks and provider logos
+
+Code Dweller ships brand artwork so that models, publishers and integrations
+are identifiable at a glance. None of it is Code Dweller's own work.
+
+**Inlined marks** (`src/components/mcc/brandMarks.tsx`) — the Integrations tab.
+Monochrome paths, recoloured with each brand's published colour:
+
+- Brave, DuckDuckGo, Google Chrome, WhatsApp, Telegram, Discord — from
+  [simple-icons](https://github.com/simple-icons/simple-icons), CC0-1.0
+- Tavily, OpenAI — from [lobe-icons](https://github.com/lobehub/lobe-icons)
+  (MIT), which still publishes the OpenAI mark that simple-icons removed at
+  the trademark holder's request
+
+**Bundled publisher logos** (`src-tauri/resources/logos/*.png`) — the model
+lists, so brands resolve offline and without a CDN round-trip. From
+[@lobehub/icons-static-png](https://github.com/lobehub/lobe-icons), MIT:
+Anthropic/Claude, Gemma, Google, Grok/xAI, Liquid AI, NVIDIA, OpenAI,
+OpenRouter, Qwen, Z.ai, Zhipu.
+
+**Fetched at runtime** — a publisher not in the bundled set resolves through
+the same lobe-icons CDN, falling back to that publisher's own HuggingFace
+organisation avatar. Both are cached locally as images only; the avatars
+remain the property of the organisations that uploaded them.
+
+All names and logos above are trademarks of their respective owners. They
+appear in Code Dweller to identify the services and models they belong to, and
+do not indicate any affiliation with or endorsement by their owners.
 
 ## Runtime-installed packages (registry-fetched)
 

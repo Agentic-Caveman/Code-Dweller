@@ -14,7 +14,11 @@ export type ChatGptSubscriptionReasoningEffort = ReasoningEffort;
 
 export type AppTheme = "dark" | "light";
 export type AppAccentColor = "orange" | "blue" | "purple" | "green" | "gold";
-export type AppDensity = "compact" | "balanced";
+export type AppDensity = "compact" | "balanced" | "comfortable" | "large";
+export type AutoCompactThreshold = "off" | "75" | "85" | "95";
+// The palette, separate from AppTheme's light/dark mode. Values are the ids in
+// THEME_PRESETS (src/lib/themePresets.ts) and the Rust COLOR_THEMES allowlist.
+export type AppColorTheme = string;
 
 export interface AppPreferences {
   agentName: string;
@@ -22,11 +26,14 @@ export interface AppPreferences {
   firstRun: boolean;
   agentViewportOpenByDefault: boolean;
   autoCompactAt75: boolean;
+  autoCompactThreshold: AutoCompactThreshold;
   cavemanReasoningEffort: ChatGptSubscriptionReasoningEffort;
   subagentReasoningEffort: ChatGptSubscriptionReasoningEffort;
   theme: AppTheme;
   accentColor: AppAccentColor;
   density: AppDensity;
+  colorTheme: AppColorTheme;
+  defaultPermissionMode: "ask" | "autonomous" | "fafo";
 }
 
 export interface PreferencePatch {
@@ -35,11 +42,14 @@ export interface PreferencePatch {
   firstRun?: boolean;
   agentViewportOpenByDefault?: boolean;
   autoCompactAt75?: boolean;
+  autoCompactThreshold?: AutoCompactThreshold;
   cavemanReasoningEffort?: ChatGptSubscriptionReasoningEffort;
   subagentReasoningEffort?: ChatGptSubscriptionReasoningEffort;
   theme?: AppTheme;
   accentColor?: AppAccentColor;
   density?: AppDensity;
+  colorTheme?: AppColorTheme;
+  defaultPermissionMode?: "ask" | "autonomous" | "fafo";
 }
 
 export interface BootContext {

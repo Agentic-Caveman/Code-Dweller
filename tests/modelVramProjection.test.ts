@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { buildVramMeterRows, vramPanelCopy } from "../src/components/modelVramProjection";
 import type { ModelControlState, ModelGpuInfo, ModelLibraryEntry } from "../src/ipc/modelControl";
 import type { ModelProfile, SidecarStatus } from "../src/ipc/sidecar";
+import { resolveKvContext } from "../src/components/modelControlSettings";
 
 const gpu: ModelGpuInfo = {
   index: 0,
@@ -55,6 +56,10 @@ function stateFor(status: Partial<SidecarStatus>): Pick<ModelControlState, "hard
 }
 
 describe("buildVramMeterRows", () => {
+  test("reserved KV projection uses the multiplied total context", () => {
+    const resolved = resolveKvContext({ kvMode: "reserved", contextPerSlot: 4096, parallel: 3 });
+    expect(resolved.totalContext).toBe(12_288);
+  });
   test("withholds selected-model estimate when metadata is unavailable and no placement exists", () => {
     const profile: ModelProfile = {
       nGpuLayers: 48,

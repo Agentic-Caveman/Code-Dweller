@@ -564,23 +564,7 @@ fn add_active_sessions(
     entries: &mut Vec<ZipEntry>,
     counts: &mut BTreeMap<String, usize>,
 ) -> CommandResult<()> {
-    if !paths.sessions.is_dir() {
-        return Ok(());
-    }
-    let mut files = Vec::new();
-    for entry in fs::read_dir(&paths.sessions).map_err(|error| {
-        CommandError::DataPortabilityFailed(format!("read sessions dir: {error}"))
-    })? {
-        let entry = entry.map_err(|error| {
-            CommandError::DataPortabilityFailed(format!("read sessions entry: {error}"))
-        })?;
-        let path = entry.path();
-        if path.is_file() && path.extension().and_then(|ext| ext.to_str()) == Some("json") {
-            files.push(path);
-        }
-    }
-    files.sort();
-    for path in files {
+    for path in crate::sessions::ordinary_session_files(paths)? {
         let name = file_name_string(&path)?;
         add_single_file(
             path,
@@ -818,6 +802,7 @@ fn apply_sessions(
         CommandError::DataPortabilityFailed(format!("create sessions dir: {error}"))
     })?;
     let mut imported = 0;
+    let mut skipped = 0;
     for payload in payloads {
         let mut value = serde_json::from_slice::<Value>(&payload.bytes).map_err(|error| {
             CommandError::DataPortabilityFailed(format!(
@@ -835,8 +820,15 @@ fn apply_sessions(
                     .file_stem()
                     .and_then(|stem| stem.to_str())
                     .unwrap_or("sess-imported")
-                    .to_string()
+                .to_string()
             });
+        if value.get("run").is_some_and(|run| !run.is_null()) {
+            // Subagent sessions are owned by their Main Agent workflow, not by the
+            // ordinary Sessions import surface. Keep them out of generic
+            // exports/imports just as the live session picker keeps them out.
+            skipped += 1;
+            continue;
+        }
         let target_id = if choice == ImportChoice::Add {
             unique_json_id(&paths.sessions, &original_id, "json")
         } else {
@@ -844,6 +836,15 @@ fn apply_sessions(
         };
         if let Value::Object(map) = &mut value {
             map.insert("sessionId".to_string(), Value::String(target_id.clone()));
+            // A workspace assignment references this machine's workspace
+            // records and is owned by the exporting session id; it is never
+            // adopted on import. The session's policy survives, detached from
+            // the exporter's workspace identity, and its assignment is
+            // re-derived from the imported root when the session is resumed.
+            map.remove("workspaceAssignment");
+            if let Some(Value::Object(policy)) = map.get_mut("workspacePolicy") {
+                policy.remove("boundWorkspace");
+            }
         }
         let target = paths.sessions.join(format!("{target_id}.json"));
         assert_under_root(paths, &target)?;
@@ -854,7 +855,7 @@ fn apply_sessions(
         category: "sessions".to_string(),
         choice,
         imported_files: imported,
-        skipped_files: 0,
+        skipped_files: skipped,
         conflicts: Vec::new(),
     })
 }
@@ -1107,18 +1108,15 @@ fn clear_category(paths: &CodeDwellerPaths, category: &str) -> CommandResult<()>
             fs::create_dir_all(&paths.sessions).map_err(|error| {
                 CommandError::DataPortabilityFailed(format!("create sessions dir: {error}"))
             })?;
-            for entry in fs::read_dir(&paths.sessions).map_err(|error| {
-                CommandError::DataPortabilityFailed(format!("read sessions dir: {error}"))
-            })? {
-                let path = entry
-                    .map_err(|error| {
-                        CommandError::DataPortabilityFailed(format!("read session entry: {error}"))
-                    })?
-                    .path();
-                if path.file_name().and_then(|name| name.to_str()) == Some(".trash") {
-                    continue;
-                }
+            for path in crate::sessions::ordinary_session_files(paths)? {
+                let session_id = path
+                    .file_stem()
+                    .and_then(|stem| stem.to_str())
+                    .ok_or_else(|| CommandError::DataPortabilityFailed(
+                        "invalid ordinary session path during overwrite".to_string(),
+                    ))?;
                 remove_path_under_root(paths, &path)?;
+                crate::session_loops::retire_session_loops(paths, session_id)?;
             }
         }
         "knowledge" => replace_dir(paths, &paths.knowledge)?,
@@ -1505,7 +1503,7 @@ fn adjust_json_duplicate_identifier(bytes: &[u8], suffix: &str) -> Vec<u8> {
         return bytes.to_vec();
     };
     if let Value::Object(map) = &mut value {
-        for key in ["id", "sessionId", "taskId"] {
+        for key in ["id", "sessionId"] {
             if let Some(Value::String(id)) = map.get_mut(key) {
                 id.push_str(suffix);
             }
@@ -1683,6 +1681,40 @@ mod tests {
         let paths =
             CodeDwellerPaths::from_roots(data_root.clone(), "test".to_string(), source_root);
         (data_root, paths)
+    }
+
+    #[test]
+    fn clearing_sessions_retires_loop_records_before_same_id_can_be_reimported() {
+        let (data_root, paths) = temp_paths();
+        crate::sessions::ensure_session(&paths, "sess-overwrite", "Before overwrite").unwrap();
+        let timestamp = Local::now().to_rfc3339();
+        fs::write(
+            paths.data_root.join("session-loops.json"),
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "schemaVersion": 1,
+                "loops": [{
+                    "id": "loop-overwrite",
+                    "sessionId": "sess-overwrite",
+                    "prompt": "old owner",
+                    "intervalCount": 1,
+                    "intervalUnit": "minutes",
+                    "intervalSeconds": 60,
+                    "enabled": true,
+                    "nextRunAt": timestamp,
+                    "createdAt": timestamp,
+                    "updatedAt": timestamp
+                }]
+            })).unwrap(),
+        ).unwrap();
+
+        clear_category(&paths, "sessions").unwrap();
+        crate::sessions::ensure_session(&paths, "sess-overwrite", "Replacement").unwrap();
+
+        let loop_store: Value = serde_json::from_slice(
+            &fs::read(paths.data_root.join("session-loops.json")).unwrap(),
+        ).unwrap();
+        assert!(loop_store["loops"].as_array().unwrap().is_empty());
+        let _ = fs::remove_dir_all(&data_root);
     }
 
     // A brand-new import/export target whose parent exists is accepted.

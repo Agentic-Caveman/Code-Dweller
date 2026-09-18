@@ -17,7 +17,9 @@
         "width": 1280,
         "height": 820,
         "minWidth": 960,
-        "minHeight": 640
+        "minHeight": 640,
+        "dragDropEnabled": false,
+        "visible": false
       }
     ],
     "security": {
@@ -28,14 +30,16 @@
     "active": true,
     "targets": "all",
     "externalBin": [],
-    "resources": [
-      "../NOTICE.md",
-      "../THIRD_PARTY_NOTICES.md",
-      "resources/bridge/server.mjs",
-      "resources/bridge/package.json",
-      "resources/bridge/package-lock.json",
-      "resources/bridge/adapters"
-    ],
+    "resources": {
+      "../NOTICE.md": "NOTICE.md",
+      "../THIRD_PARTY_NOTICES.md": "THIRD_PARTY_NOTICES.md",
+      "resources/bridge/server.mjs": "resources/bridge/server.mjs",
+      "resources/bridge/package.json": "resources/bridge/package.json",
+      "resources/bridge/package-lock.json": "resources/bridge/package-lock.json",
+      "resources/bridge/adapters": "resources/bridge/adapters",
+      "target/sherpa-onnx-prebuilt/sherpa-onnx-v1.13.6-win-x64-shared-MT-Release-lib/lib/sherpa-onnx-c-api.dll": "",
+      "target/sherpa-onnx-prebuilt/sherpa-onnx-v1.13.6-win-x64-shared-MT-Release-lib/lib/onnxruntime.dll": ""
+    },
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",

@@ -24,11 +24,12 @@ use serde::{Deserialize, Serialize};
 use std::{fs, path::PathBuf};
 use tauri::State;
 
+use sha2::{Digest, Sha256};
 pub const CAVEMAN_ID: &str = "CAVEMAN";
 
 /// Souls the task pipeline depends on structurally (intake triage and the
-/// reviewer lane). Editable, but never disabled or deleted from the Workshop.
-const STRUCTURAL_SOULS: &[&str] = &["TASK_BOARD_AGENT", "REVIEWER"];
+/// structural lanes). Editable, but never disabled or deleted from the Workshop.
+const STRUCTURAL_SOULS: &[&str] = &[];
 
 fn registry_err(message: String) -> CommandError {
     CommandError::SoulRegistryFailed(message)
@@ -112,6 +113,104 @@ fn load_manifest(paths: &CodeDwellerPaths, id: &str) -> CommandResult<SoulManife
     read_manifest(&path, id).ok_or_else(|| registry_err(format!("unreadable manifest: {id}")))
 }
 
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StrictManifestSnapshot {
+    pub(crate) tools: Vec<String>,
+    pub(crate) fingerprint: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum StrictManifestSnapshotError {
+    Missing { soul_id: String, path: PathBuf },
+    Unreadable { soul_id: String, path: PathBuf },
+}
+
+impl std::fmt::Display for StrictManifestSnapshotError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Missing { soul_id, path } => write!(
+                formatter,
+                "authoritative manifest for {soul_id} is missing: {}",
+                path.display()
+            ),
+            Self::Unreadable { soul_id, path } => write!(
+                formatter,
+                "authoritative manifest for {soul_id} is unreadable: {}",
+                path.display()
+            ),
+        }
+    }
+}
+
+impl std::error::Error for StrictManifestSnapshotError {}
+
+fn manifest_authority_fingerprint(manifest: &SoulManifest) -> String {
+    let mut tags = manifest.tags.clone();
+    tags.sort();
+    tags.dedup();
+    let mut tools = manifest.tools.clone();
+    tools.sort();
+    tools.dedup();
+    let mut seen_tools = manifest.seen_tools.clone();
+    seen_tools.sort();
+    seen_tools.dedup();
+
+    let canonical = serde_json::json!({
+        "id": manifest.id,
+        "displayName": manifest.display_name,
+        "promptFile": manifest.prompt_file,
+        "description": manifest.description,
+        "tags": tags,
+        "tools": tools,
+        "seenTools": seen_tools,
+        "memoryAccess": manifest.memory_access,
+        "enabled": manifest.enabled,
+    });
+    let digest = Sha256::digest(
+        serde_json::to_vec(&canonical).expect("serializing a soul manifest fingerprint cannot fail"),
+    );
+    format!("{digest:x}")
+}
+
+/// Strict, fail-closed view of the user's configured soul authority for leases.
+///
+/// This API never restores the matrix ceiling when the authoritative manifest is
+/// missing or unreadable. The returned tool set is the current matrix/manifest
+/// intersection and is deterministically ordered so it can be persisted in a run
+/// capability lease.
+pub(crate) fn strict_manifest_snapshot(
+    paths: &CodeDwellerPaths,
+    soul_id: &str,
+) -> Result<StrictManifestSnapshot, StrictManifestSnapshotError> {
+    let path = manifest_path(&paths.souls, soul_id);
+    if !path.exists() {
+        return Err(StrictManifestSnapshotError::Missing {
+            soul_id: soul_id.to_string(),
+            path,
+        });
+    }
+    let manifest = read_manifest(&path, soul_id).ok_or_else(|| {
+        StrictManifestSnapshotError::Unreadable {
+            soul_id: soul_id.to_string(),
+            path: path.clone(),
+        }
+    })?;
+
+    let mut tools: Vec<String> = all_permitted_tools(soul_id)
+        .into_iter()
+        .filter(|tool| manifest.tools.iter().any(|configured| configured == tool))
+        .map(str::to_string)
+        .collect();
+    tools.sort();
+    tools.dedup();
+
+    Ok(StrictManifestSnapshot {
+        tools,
+        fingerprint: manifest_authority_fingerprint(&manifest),
+    })
+}
+
 fn permitted_tools_for(manifest: &SoulManifest) -> Vec<String> {
     let from_matrix = all_permitted_tools(&manifest.id);
     if !from_matrix.is_empty() {
@@ -145,7 +244,7 @@ fn caveman_view(paths: &CodeDwellerPaths) -> SoulView {
     SoulView {
         id: CAVEMAN_ID.to_string(),
         display_name: "CAVEMAN.md".to_string(),
-        description: "Canonical soul. Baseline voice, method, and boundaries for the main agent; worker souls inherit its posture.".to_string(),
+        description: "The soul the main agent runs on. Baseline voice, method, and boundaries; worker souls inherit its posture.".to_string(),
         prompt_file: "CAVEMAN.md".to_string(),
         prompt_exists: paths.boot.join("CAVEMAN.md").exists(),
         tags: vec!["canon".to_string()],
@@ -372,6 +471,7 @@ fn create_inner(paths: &CodeDwellerPaths, input: SoulCreateInput) -> CommandResu
         description: input.description.unwrap_or_default(),
         tags: Vec::new(),
         tools: Vec::new(),
+        seen_tools: Vec::new(),
         memory_access: false,
         enabled: true,
     };
@@ -414,7 +514,7 @@ mod tests {
         assert_eq!(views[0].id, CAVEMAN_ID);
         assert!(views[0].canonical);
         let ids: Vec<&str> = views.iter().map(|v| v.id.as_str()).collect();
-        for expected in ["GENERALIST", "RESEARCH", "CODING", "WRITER", "REVIEWER"] {
+        for expected in ["GENERALIST", "RESEARCH", "CODING", "WRITER"] {
             assert!(ids.contains(&expected), "missing {expected} in {ids:?}");
         }
         let _ = fs::remove_dir_all(&paths.data_root);
@@ -428,6 +528,79 @@ mod tests {
         let scribe = views.iter().find(|v| v.id == "SCRIBE").unwrap();
         assert!(scribe.prompt_exists);
         assert!(scribe.enabled);
+        let _ = fs::remove_dir_all(&paths.data_root);
+    }
+
+    #[test]
+    fn strict_manifest_snapshot_fails_closed_with_typed_missing_and_unreadable_errors() {
+        let missing_paths = temp_paths("strict-missing");
+        list_inner(&missing_paths).unwrap();
+        let missing_path = manifest_path(&missing_paths.souls, "CODING");
+        fs::remove_file(&missing_path).unwrap();
+        assert!(matches!(
+            strict_manifest_snapshot(&missing_paths, "CODING"),
+            Err(StrictManifestSnapshotError::Missing { soul_id, path })
+                if soul_id == "CODING" && path == missing_path
+        ));
+        let _ = fs::remove_dir_all(&missing_paths.data_root);
+
+        let unreadable_paths = temp_paths("strict-unreadable");
+        list_inner(&unreadable_paths).unwrap();
+        let unreadable_path = manifest_path(&unreadable_paths.souls, "CODING");
+        fs::write(&unreadable_path, b"{ definitely not valid json").unwrap();
+        assert!(matches!(
+            strict_manifest_snapshot(&unreadable_paths, "CODING"),
+            Err(StrictManifestSnapshotError::Unreadable { soul_id, path })
+                if soul_id == "CODING" && path == unreadable_path
+        ));
+        let _ = fs::remove_dir_all(&unreadable_paths.data_root);
+    }
+
+    #[test]
+    fn strict_manifest_snapshot_fingerprint_is_stable_for_equivalent_tool_order() {
+        let paths = temp_paths("strict-fingerprint");
+        list_inner(&paths).unwrap();
+
+        let first = strict_manifest_snapshot(&paths, "CODING").unwrap();
+        let path = manifest_path(&paths.souls, "CODING");
+        let mut manifest = read_manifest(&path, "CODING").unwrap();
+        manifest.tools.reverse();
+        manifest.seen_tools.reverse();
+        write_manifest(&path, &manifest).unwrap();
+
+        let reordered = strict_manifest_snapshot(&paths, "CODING").unwrap();
+        assert_eq!(first.tools, reordered.tools);
+        assert_eq!(first.fingerprint, reordered.fingerprint);
+
+        manifest.tools.retain(|tool| tool != "edit_file");
+        write_manifest(&path, &manifest).unwrap();
+        let reduced = strict_manifest_snapshot(&paths, "CODING").unwrap();
+        assert!(!reduced.tools.contains(&"edit_file".to_string()));
+        assert_ne!(first.fingerprint, reduced.fingerprint);
+
+        let _ = fs::remove_dir_all(&paths.data_root);
+    }
+
+    /// Every default soul starts with everything its capability entry permits;
+    /// the seeded 14-of-23 shortfall must not come back.
+    #[test]
+    fn every_seeded_soul_starts_with_its_whole_permitted_set() {
+        let paths = temp_paths("seeded");
+        let views = list_inner(&paths).unwrap();
+        for view in views.iter().filter(|view| !view.canonical) {
+            let permitted = all_permitted_tools(&view.id);
+            if permitted.is_empty() {
+                continue;
+            }
+            assert_eq!(
+                view.tools.len(),
+                permitted.len(),
+                "{} seeded with {} of {} permitted tools",
+                view.id,
+                view.tools.len(),
+                permitted.len()
+            );
+        }
         let _ = fs::remove_dir_all(&paths.data_root);
     }
 
@@ -463,36 +636,6 @@ mod tests {
         let _ = fs::remove_dir_all(&paths.data_root);
     }
 
-    #[test]
-    fn structural_souls_cannot_be_disabled() {
-        let paths = temp_paths("structural");
-        list_inner(&paths).unwrap();
-        assert!(save_manifest_inner(
-            &paths,
-            "REVIEWER",
-            SoulManifestPatch {
-                description: None,
-                tags: None,
-                tools: None,
-                memory_access: None,
-                enabled: Some(false),
-            },
-        )
-        .is_err());
-        assert!(save_manifest_inner(
-            &paths,
-            "RESEARCH",
-            SoulManifestPatch {
-                description: None,
-                tags: None,
-                tools: None,
-                memory_access: None,
-                enabled: Some(false),
-            },
-        )
-        .is_ok());
-        let _ = fs::remove_dir_all(&paths.data_root);
-    }
 
     #[test]
     fn create_never_overwrites_existing_markdown() {
@@ -550,6 +693,7 @@ mod tests {
             description: String::new(),
             tags: Vec::new(),
             tools: Vec::new(),
+            seen_tools: Vec::new(),
             memory_access: false,
             enabled: true,
         };

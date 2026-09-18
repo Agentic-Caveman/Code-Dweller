@@ -97,6 +97,9 @@ pub struct PendingToolPermissionMeta {
     /// Inference request id (generation) this tool call belongs to. Used to
     /// resolve every waiter for a generation when it is cancelled/stopped.
     pub request_id: Option<String>,
+    /// Chat session that owns this prompt. `None` is reserved for legacy or
+    /// non-chat callers and never matches a named session.
+    pub session_id: Option<String>,
     pub tool_call_id: String,
     pub tool_name: String,
     pub action_class: String,
@@ -142,11 +145,29 @@ impl PendingToolPermissions {
         receiver
     }
 
-    /// Resolve a pending permission request with a decision. Returns whether a
-    /// matching waiter was found and woken.
+    /// Test-only compatibility helper for the old unscoped registry tests.
+    #[cfg(test)]
     pub fn respond(&self, permission_id: &str, outcome: ToolPermissionOutcome) -> RespondOutcome {
+        self.respond_for_session(permission_id, None, outcome)
+    }
+
+    /// Resolve only when the response carries the exact owner session. A
+    /// missing owner matches only an explicitly unscoped pending entry; it
+    /// never borrows a named chat's prompt.
+    pub fn respond_for_session(
+        &self,
+        permission_id: &str,
+        session_id: Option<&str>,
+        outcome: ToolPermissionOutcome,
+    ) -> RespondOutcome {
         let entry = {
             let mut inner = self.inner.lock().unwrap();
+            let matches = inner
+                .get(permission_id)
+                .is_some_and(|entry| same_session(entry.meta.session_id.as_deref(), session_id));
+            if !matches {
+                return RespondOutcome::Unknown;
+            }
             inner.remove(permission_id)
         };
         match entry {
@@ -162,6 +183,16 @@ impl PendingToolPermissions {
             }
             None => RespondOutcome::Unknown,
         }
+    }
+
+    /// Returns the immutable owner of a pending prompt. `Some(None)` denotes
+    /// an explicitly unscoped prompt; `None` denotes an unknown/stale id.
+    pub fn owner_session_id(&self, permission_id: &str) -> Option<Option<String>> {
+        self.inner
+            .lock()
+            .unwrap()
+            .get(permission_id)
+            .map(|entry| entry.meta.session_id.clone())
     }
 
     /// Resolve every pending waiter tied to a generation request as cancelled.
@@ -204,6 +235,27 @@ impl PendingToolPermissions {
         let inner = self.inner.lock().unwrap();
         inner.len()
     }
+
+    /// Whether any pending prompt belongs to `session_id`. This is the A2
+    /// wake predicate input: a run sitting on an unanswered permission prompt
+    /// is a meaningful event for a parent blocked in `wait_agent`.
+    pub fn has_pending_for_session(&self, session_id: &str) -> bool {
+        let inner = self.inner.lock().unwrap();
+        inner
+            .values()
+            .any(|entry| same_session(entry.meta.session_id.as_deref(), Some(session_id)))
+    }
+}
+
+fn same_session(expected: Option<&str>, requested: Option<&str>) -> bool {
+    match (
+        expected.filter(|value| !value.trim().is_empty()),
+        requested.filter(|value| !value.trim().is_empty()),
+    ) {
+        (Some(expected), Some(requested)) => expected == requested,
+        (None, None) => true,
+        _ => false,
+    }
 }
 
 /// Await a registered waiter, applying the abandoned-prompt timeout. On timeout
@@ -244,11 +296,38 @@ mod tests {
         PendingToolPermissionMeta {
             permission_id: permission_id.to_string(),
             request_id: request_id.map(str::to_string),
+            session_id: None,
             tool_call_id: tool_call_id.to_string(),
             tool_name: "run_command".to_string(),
             action_class: "action:reversible-local".to_string(),
             created_at: "2026-06-07T00:00:00Z".to_string(),
         }
+    }
+
+    #[tokio::test]
+    async fn response_rejects_a_different_session_owner() {
+        let registry = PendingToolPermissions::default();
+        let mut pending = meta("perm-owner", Some("req-owner"), "call-owner");
+        pending.session_id = Some("session-a".to_string());
+        let receiver = registry.register(pending);
+
+        assert_eq!(
+            registry.respond_for_session(
+                "perm-owner",
+                Some("session-b"),
+                ToolPermissionOutcome::simple(ToolPermissionDecision::AllowOnce),
+            ),
+            RespondOutcome::Unknown
+        );
+        assert!(registry.contains("perm-owner"));
+
+        let outcome = registry.respond_for_session(
+            "perm-owner",
+            Some("session-a"),
+            ToolPermissionOutcome::simple(ToolPermissionDecision::AllowOnce),
+        );
+        assert!(matches!(outcome, RespondOutcome::Resolved { .. }));
+        assert_eq!(receiver.await.unwrap().decision, ToolPermissionDecision::AllowOnce);
     }
 
     // Requirement 1: a permission-required tool call does not resolve before a

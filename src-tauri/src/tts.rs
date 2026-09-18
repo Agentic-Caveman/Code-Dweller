@@ -767,26 +767,36 @@ pub(crate) fn parakeet_transcribe(
     if guard.is_none() {
         let files = crate::voice_models::parakeet_files(paths)
             .ok_or_else(|| "Parakeet model files are not installed".to_string())?;
-        let config = sherpa_rs::transducer::TransducerConfig {
-            encoder: files.encoder.to_string_lossy().to_string(),
-            decoder: files.decoder.to_string_lossy().to_string(),
-            joiner: files.joiner.to_string_lossy().to_string(),
-            tokens: files.tokens.to_string_lossy().to_string(),
-            model_type: "nemo_transducer".to_string(),
-            decoding_method: "greedy_search".to_string(),
-            num_threads: 4,
-            sample_rate: 16_000,
-            feature_dim: 80,
+        // `feat_config` already defaults to 16 kHz / 80-dim, which is what the
+        // Parakeet bundle expects, so only the model wiring is spelled out.
+        let mut config = sherpa_onnx::OfflineRecognizerConfig {
+            decoding_method: Some("greedy_search".to_string()),
             ..Default::default()
         };
-        let recognizer = sherpa_rs::transducer::TransducerRecognizer::new(config)
-            .map_err(|error| format!("load Parakeet recognizer: {error}"))?;
+        config.model_config.transducer = sherpa_onnx::OfflineTransducerModelConfig {
+            encoder: Some(files.encoder.to_string_lossy().to_string()),
+            decoder: Some(files.decoder.to_string_lossy().to_string()),
+            joiner: Some(files.joiner.to_string_lossy().to_string()),
+        };
+        config.model_config.tokens = Some(files.tokens.to_string_lossy().to_string());
+        config.model_config.model_type = Some("nemo_transducer".to_string());
+        config.model_config.num_threads = 4;
+        config.model_config.provider = Some("cpu".to_string());
+        let recognizer = sherpa_onnx::OfflineRecognizer::create(&config).ok_or_else(|| {
+            "load Parakeet recognizer: sherpa-onnx rejected the model configuration".to_string()
+        })?;
         *guard = Some(recognizer);
     }
-    Ok(guard
-        .as_mut()
-        .expect("parakeet recognizer present")
-        .transcribe(sample_rate, samples))
+    // Offline recognition is per-utterance: one throwaway stream per call, so
+    // nothing carries over between transcriptions.
+    let recognizer = guard.as_ref().expect("parakeet recognizer present");
+    let stream = recognizer.create_stream();
+    stream.accept_waveform(sample_rate as i32, samples);
+    recognizer.decode(&stream);
+    Ok(stream
+        .get_result()
+        .map(|result| result.text)
+        .unwrap_or_default())
 }
 
 /// Saved voice-clone reference for the OmniVoice sidecar.
@@ -876,11 +886,7 @@ fn import_voice_reference(
 
 fn normalize_reference_audio(source: &Path, dest: &Path) -> CommandResult<()> {
     let mut command = Command::new("ffmpeg");
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    }
+    crate::windows_spawn::mark_no_window(&mut command);
     let output = command
         .args(["-y", "-i"])
         .arg(source)
@@ -1057,11 +1063,7 @@ fn realtime_card(paths: &CodeDwellerPaths, settings: &TtsSettings, group: &str) 
 
 pub(crate) fn ffmpeg_available() -> bool {
     let mut command = Command::new("ffmpeg");
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    }
+    crate::windows_spawn::mark_no_window(&mut command);
     command
         .arg("-version")
         .output()

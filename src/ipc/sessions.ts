@@ -1,7 +1,14 @@
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { invoke } from "../diagnostics/transitionInstrumentation";
+import type { ContextComposition, SessionUsagePayload } from "./inference";
 import type { EditPolicy } from "./codeMode";
 import type { ChatTimelineMessage } from "../stores/chatHistoryStore";
 import type { InteractionMode } from "../stores/chatHistoryStore";
+import type { AgentRun } from "./agentRuns";
+import { migrateSessionRecord, SESSION_SCHEMA_VERSION } from "../lib/sessionMigration";
+
+
+export { SESSION_SCHEMA_VERSION };
 
 export const SESSION_COMMANDS = {
   create: "create_session",
@@ -10,6 +17,8 @@ export const SESSION_COMMANDS = {
   list: "list_sessions",
   listProjects: "list_projects",
   addProject: "add_project",
+  removeProject: "remove_project",
+  reorderProjects: "reorder_projects",
   updateOrganization: "update_session_organization",
   discardEmpty: "discard_empty_session",
   delete: "delete_session",
@@ -21,23 +30,183 @@ export const SESSION_COMMANDS = {
   getTrashSettings: "get_session_trash_settings",
   setTrashSettings: "set_session_trash_settings",
   runTrashAutoPurge: "run_session_trash_auto_purge",
-  inferTitle: "infer_session_title",} as const;
+  inferTitle: "infer_session_title",
+  queueHumanInput: "session_queue_human_input",
+  unreadInput: "session_unread_input",
+  claimHumanInput: "session_claim_human_input_for_request",
+  releaseInputLease: "session_release_input_lease_for_request",
+  redrivePendingDelivery: "session_redrive_pending_delivery",
+  interruptWithInput: "session_interrupt_with_input",
+  workspaceStatus: "session_workspace_status",
+  setWorkspacePolicy: "set_session_workspace_policy",} as const;
+
+/** Where an unread item came from. Authority follows the kind: `agent` and
+ * `workflow` content is identified as non-user and never carries system or
+ * developer authority. */
+export type InputKind = "human" | "agent" | "workflow";
+
+export interface InboxItemSender {
+  sessionId?: string | null;
+  runId?: string | null;
+  agentName?: string | null;
+  soul?: string | null;
+}
+
+/** One durable unread item. `queued_to_request` is NOT delivered — it records
+ * that a live turn intends to feed the item to the model, and is released back
+ * to `pending` if that turn ends without doing so. */
+export interface InboxItem {
+  itemId: string;
+  kind: InputKind;
+  sender: InboxItemSender;
+  priority: "normal" | "now";
+  content: string;
+  /** The transcript message this item corresponds to. Human input is already
+   * rendered at the tail, so the UI must not draw a second bubble for it. */
+  messageId?: string | null;
+  createdAtMs: number;
+  state: {
+    state: "pending" | "queued_to_request" | "consumed";
+    requestId?: string;
+    alreadyInContext?: boolean;
+  };
+}
+
+export interface QueuedInputReceipt {
+  itemId: string;
+  messageId: string;
+  /** The session revision AFTER the park. The backend appends the transcript
+   * bubble in the same write, so a caller that keeps its old revision is stale
+   * from its own action and its next save would be rejected. */
+  revision: number;
+  outcome: "enqueued" | "duplicate";
+  /** Present only when the caller's `expectedRevision` was behind. Adopting
+   * `revision` without these would let a later apparently-current save delete
+   * a message the backend created. */
+  messages?: ChatTimelineMessage[];
+}
+
+/** Park a human message on a busy session. The message is durable from this
+ * moment: it survives the current turn ending, erroring, being cancelled, and
+ * the app restarting. Both the transcript bubble and the unread item are
+ * written together, so a restart can never hold one without the other. */
+export async function queueHumanInput(input: {
+  sessionId: string;
+  content: string;
+  messageId?: string | null;
+  modelContent?: string | null;
+  attachments?: unknown;
+  expectedRevision?: number | null;
+}): Promise<QueuedInputReceipt> {
+  return invoke<QueuedInputReceipt>(SESSION_COMMANDS.queueHumanInput, input);
+}
+
+export const SESSION_INBOX_CHANGED_EVENT = "session-inbox-changed";
+
+/** The durable unread set for this session changed.
+ *
+ * Human successors are renderer-owned, while backend workflow/review consumers
+ * can also retire non-Human items. Re-read the authoritative inbox whenever
+ * either side changes it. */
+export function listenSessionInboxChanged(
+  handler: (payload: { sessionId: string }) => void,
+): Promise<UnlistenFn> {
+  return listen<{ sessionId: string }>(SESSION_INBOX_CHANGED_EVENT, (event) => {
+    handler(event.payload);
+  });
+}
+
+export async function fetchUnreadInput(sessionId: string): Promise<InboxItem[]> {
+  try {
+    return await invoke<InboxItem[]>(SESSION_COMMANDS.unreadInput, { sessionId });
+  } catch {
+    return [];
+  }
+}
+
+export async function claimHumanInputForRequest(
+  sessionId: string,
+  itemId: string,
+  requestId: string,
+): Promise<boolean> {
+  return invoke<boolean>(SESSION_COMMANDS.claimHumanInput, { sessionId, itemId, requestId });
+}
+
+export async function releaseInputLeaseForRequest(
+  sessionId: string,
+  requestId: string,
+): Promise<number> {
+  return invoke<number>(SESSION_COMMANDS.releaseInputLease, { sessionId, requestId });
+}
+
+export async function redrivePendingDelivery(sessionId: string): Promise<void> {
+  return invoke<void>(SESSION_COMMANDS.redrivePendingDelivery, { sessionId });
+}
+
+/** Escalate a still-unread message and stop the turn it is waiting behind.
+ * Returns false when the turn already consumed it — which is the outcome the
+ * user wanted, so callers treat that as success, not failure. */
+export async function interruptWithInput(
+  sessionId: string,
+  itemId: string,
+): Promise<boolean> {
+  return invoke<boolean>(SESSION_COMMANDS.interruptWithInput, { sessionId, itemId });
+}
 
 export interface SessionData {
+  schemaVersion?: number;
   sessionId: string;
+  mainAgentOrdinal?: number | null;
+  mainAgentDisplayName?: string | null;
   createdAt: string;
   updatedAt: string;
   messages: ChatTimelineMessage[];
   tokenCount: number;
   contextSize: number;
   compactBoundaryMessageCount: number;
+  /** The System / Tools / Messages breakdown of the last prepared request,
+   *  and the session's cumulative usage. Persisted because they are measured
+   *  in memory during a turn: without them a reopened session showed a
+   *  correct occupancy headline with nothing underneath explaining it. */
+  contextComposition?: ContextComposition | null;
+  sessionUsage?: SessionUsagePayload | null;
   title: string;
   interactionMode: InteractionMode;
+  permissionMode: "ask" | "autonomous" | "fafo";
   workspaceRoot?: string | null;
+  /** Stable association independent of the selected filesystem root. */
+  projectId?: string | null;
   editPolicy?: EditPolicy | null;
   sessionGoal?: string | null;
   pinned?: boolean;
   archived?: boolean;
+  /** `/plan` armed but not yet consumed. */
+  planFirstArmed?: boolean;
+  /** Monotonic write counter. Legacy session files load as 0. */
+  revision: number;
+  /** §3.6/§6.1 — the model this session's `tokenCount`/`contextSize` were
+   * produced under. Absent when the session has no accounting yet, which is
+   * what keeps the model-change gate from firing on a fresh session. */
+  modelId?: string | null;
+  modelRoute?: string | null;
+  /** The context window `contextSize` is measured against. */
+  modelContextMax?: number | null;
+  /** Custody marker: the run whose taken-over workspace this chat operates in. */
+  activeTakeoverRunId?: string | null;
+  /** Backend-owned four-mode workspace policy envelope (read-only projection).
+   *  Interpret it through `sessionWorkspaceStatus`, never directly: a record
+   *  from a newer schema is carried verbatim and must not be trusted here. */
+  workspacePolicy?: unknown;
+  /** Backend-owned workspace assignment envelope (read-only projection). */
+  workspaceAssignment?: unknown;
+  /** Durable per-session reasoning selections for the two model roles.
+   *  Frontier values use the ReasoningEffort vocabulary; local models store
+   *  their own capability's choices ("on"/"off" or native effort values),
+   *  validated against the active model at display and request time. */
+  cavemanReasoningEffort?: string | null;
+  subagentReasoningEffort?: string | null;
+  /** Versioned per-session panel snapshot retained for restart migration. */
+  panelState?: unknown;
 }
 
 export interface SessionSaveInput {
@@ -46,17 +215,39 @@ export interface SessionSaveInput {
   tokenCount: number;
   contextSize: number;
   compactBoundaryMessageCount: number;
+  /** The System / Tools / Messages breakdown of the last prepared request,
+   *  and the session's cumulative usage. Persisted because they are measured
+   *  in memory during a turn: without them a reopened session showed a
+   *  correct occupancy headline with nothing underneath explaining it. */
+  contextComposition?: ContextComposition | null;
+  sessionUsage?: SessionUsagePayload | null;
   title: string;
   interactionMode: InteractionMode;
   workspaceRoot?: string | null;
+  projectId?: string | null;
   editPolicy?: EditPolicy | null;
   sessionGoal?: string | null;
   pinned?: boolean;
   archived?: boolean;
+  /** `/plan` armed but not yet consumed. */
+  planFirstArmed?: boolean;
+  /** The revision the caller last read. Omit (or `null`) for an unguarded
+   * legacy write; pass a number to have the backend reject the save with
+   * `SESSION_REVISION_CONFLICT` if another writer committed in between. */
+  expectedRevision?: number | null;
+  /** §6.1 — the model that produced the accounting in this save. The backend
+   * only stamps it when the save actually carries accounting, and inherits the
+   * existing stamp otherwise, so a metadata-only write cannot erase it. */
+  modelId?: string | null;
+  modelRoute?: string | null;
+  modelContextMax?: number | null;
+  panelState?: unknown;
 }
 
 export interface SessionMetadata {
   sessionId: string;
+  mainAgentOrdinal?: number | null;
+  mainAgentDisplayName?: string | null;
   createdAt: string;
   updatedAt: string;
   messageCount: number;
@@ -66,9 +257,18 @@ export interface SessionMetadata {
   contextSize: number;
   interactionMode: InteractionMode;
   workspaceRoot?: string | null;
+  projectId?: string | null;
   editPolicy?: EditPolicy | null;
   pinned: boolean;
   archived: boolean;
+  /** Delegated runs are sessions too; list_sessions exposes their authoritative parent/run identity. */
+  run?: AgentRun | null;
+  /** Custody marker: the run whose taken-over workspace this chat operates in. */
+  activeTakeoverRunId?: string | null;
+}
+
+function migrateResponse<T extends object>(value: T): T {
+  return migrateSessionRecord(value as Record<string, unknown>).value as T;
 }
 
 export interface ProjectRecord {
@@ -101,6 +301,7 @@ export interface TrashSessionMetadata {
   contextSize: number;
   interactionMode: InteractionMode;
   workspaceRoot?: string | null;
+  projectId?: string | null;
   editPolicy?: EditPolicy | null;
   sizeBytes: number;
   approximateSize: string;
@@ -175,20 +376,20 @@ export async function inferSessionTitle(
 }
 
 export async function createSession(): Promise<SessionData> {
-  return invoke<SessionData>(SESSION_COMMANDS.create);
+  return migrateResponse(await invoke<SessionData>(SESSION_COMMANDS.create));
 }
 
 export async function loadSession(sessionId: string): Promise<SessionData> {
   try {
-    return await invoke<SessionData>(SESSION_COMMANDS.load, { sessionId });
+    return migrateResponse(await invoke<SessionData>(SESSION_COMMANDS.load, { sessionId }));
   } catch (error) {
     if (hasTauriRuntime()) throw error;
-    return fetchDevSessionJson<SessionData>(`/__codedweller/session/${encodeURIComponent(sessionId)}`);
+    return migrateResponse(await fetchDevSessionJson<SessionData>(`/__codedweller/session/${encodeURIComponent(sessionId)}`));
   }
 }
 
 export async function saveSession(session: SessionSaveInput): Promise<SessionData> {
-  return invoke<SessionData>(SESSION_COMMANDS.save, { session });
+  return migrateResponse(await invoke<SessionData>(SESSION_COMMANDS.save, { session }));
 }
 
 export async function listSessions(): Promise<SessionMetadata[]> {
@@ -211,6 +412,30 @@ export async function listProjects(): Promise<ProjectRecord[]> {
 
 export function addProject(workspaceRoot: string): Promise<ProjectRecord> {
   return invoke<ProjectRecord>(SESSION_COMMANDS.addProject, { workspaceRoot });
+}
+
+export interface RemoveProjectOutcome {
+  workspaceRoot: string;
+  unregistered: boolean;
+  sessionsDetached: number;
+  sessionsTrashed: number;
+}
+
+/// `deleteSessions: false` detaches the project's sessions — they keep every
+/// message and stay in the Recent list. `true` sends them to the trash, where the
+/// existing restore surface can still reach them.
+export function removeProject(
+  workspaceRoot: string,
+  deleteSessions: boolean,
+): Promise<RemoveProjectOutcome> {
+  return invoke<RemoveProjectOutcome>(SESSION_COMMANDS.removeProject, {
+    workspaceRoot,
+    deleteSessions,
+  });
+}
+
+export function reorderProjects(workspaceRoots: string[]): Promise<ProjectRecord[]> {
+  return invoke<ProjectRecord[]>(SESSION_COMMANDS.reorderProjects, { workspaceRoots });
 }
 
 export async function pickProjectRootFolder(): Promise<string | null> {
@@ -238,6 +463,92 @@ export function updateSessionOrganization(
 
 export function discardEmptySession(sessionId: string): Promise<boolean> {
   return invoke<boolean>(SESSION_COMMANDS.discardEmpty, { sessionId });
+}
+
+/** Four-mode effective workspace (plan §11, F1) — backend-owned projections. */
+export type WorkspacePolicyProvenance =
+  | "new_session_compatibility"
+  | "migrated_compatibility"
+  | "user_configured";
+export type WorkspaceStorageOwnership =
+  | "external_user_checkout"
+  | "managed_main_checkout"
+  | "managed_subagent_checkout";
+export type WorkspacePlacement = "main_direct" | "main_isolated" | "shared_parent" | "private_child";
+export type WorkspacePlacementReason =
+  | "session_policy"
+  | "delegation_request"
+  | "shared_default"
+  | "legacy_preserved";
+export type WorkspaceIsolationRequest = "omitted" | "required";
+
+export interface WorkspaceReference {
+  workspaceId: string;
+  incarnation: string;
+}
+
+export interface SessionWorkspacePolicyProjection {
+  isolateMainAgent: boolean;
+  isolateMutatingSubagents: boolean;
+  revision: number;
+  bound: boolean;
+  boundWorkspaceId: string | null;
+  provenance: WorkspacePolicyProvenance;
+}
+
+export interface ResolvedWorkspaceAssignment {
+  ownerSessionId: string;
+  /** Real project association — never derived from the root below. */
+  projectId: string | null;
+  workspace: WorkspaceReference;
+  baseRoot: string;
+  effectiveWorkspace: WorkspaceReference;
+  effectiveRoot: string;
+  storageOwnership: WorkspaceStorageOwnership;
+  sourceAccess: "read_only" | "read_write";
+  placement: WorkspacePlacement;
+  placementReason: WorkspacePlacementReason;
+  isolationRequest: WorkspaceIsolationRequest;
+  assignmentRevision: number;
+  capturedPolicy: { isolateMainAgent: boolean; isolateMutatingSubagents: boolean; revision: number } | null;
+  custodyRunSessionId: string | null;
+}
+
+export interface SessionWorkspaceStatus {
+  sessionId: string;
+  ownerKind: "main_session" | "delegated_run" | "not_applicable";
+  /** `present` | `missing` | `not_applicable` | a refusal code such as `future_schema`. */
+  policyState: string;
+  policy: SessionWorkspacePolicyProjection | null;
+  resolution: "assigned" | "unassigned" | "rootless" | "blocked" | "not_applicable";
+  /** The unassigned reason (e.g. `pre_bind`) or blocked refusal code. */
+  reason: string | null;
+  assignment: ResolvedWorkspaceAssignment | null;
+}
+
+/** Stable reason codes carried by `WorkspaceAssignmentRefused` errors. */
+export const WORKSPACE_REFUSAL_CODES = {
+  policyAlreadyBound: "policy_already_bound",
+  workspaceAlreadyBound: "workspace_already_bound",
+  stalePolicyRevision: "stale_policy_revision",
+} as const;
+
+/** The authoritative workspace policy and assignment of one session. */
+export function sessionWorkspaceStatus(sessionId: string): Promise<SessionWorkspaceStatus> {
+  return invoke<SessionWorkspaceStatus>(SESSION_COMMANDS.workspaceStatus, { sessionId });
+}
+
+/** Change the two isolation flags of an UNBOUND session. The backend refuses
+ * with `policy_already_bound` once the session is bound and with
+ * `stale_policy_revision` when `expectedRevision` is not current; renderer
+ * state must be re-read rather than retried blindly. */
+export function setSessionWorkspacePolicy(input: {
+  sessionId: string;
+  expectedRevision: number;
+  isolateMainAgent: boolean;
+  isolateMutatingSubagents: boolean;
+}): Promise<SessionWorkspaceStatus> {
+  return invoke<SessionWorkspaceStatus>(SESSION_COMMANDS.setWorkspacePolicy, input);
 }
 
 export async function deleteSession(sessionId: string): Promise<DeleteSessionResult> {
@@ -336,4 +647,3 @@ export async function runSessionTrashAutoPurge(): Promise<AutoPurgeSessionTrashR
     });
   }
 }
-

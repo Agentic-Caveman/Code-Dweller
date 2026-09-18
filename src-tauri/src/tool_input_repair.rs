@@ -345,16 +345,25 @@ fn command_primary_purpose_is_file_inspection(command_lower: &str) -> bool {
 }
 
 fn native_alternatives_for_command(command_lower: &str) -> Vec<String> {
+    // These are teaching hints, so advertise them only when they preserve the
+    // requested operation. Composition and richer Flint grep/find semantics
+    // are not faithfully represented by a single native inspection call.
+    if command_uses_shell_composition(command_lower) {
+        return Vec::new();
+    }
+
     let mut tools = Vec::new();
     if starts_with_any_command(
         command_lower,
         &["ls", "dir", "tree", "get-childitem", "gci"],
-    ) || command_lower.contains("find . -maxdepth")
-    {
+    ) {
         tools.push("list_directory".to_string());
     }
-    if starts_with_any_command(command_lower, &["grep", "rg", "select-string", "sls"])
-        || command_lower.contains(" -name ")
+    if (starts_with_any_command(command_lower, &["grep"])
+        && !grep_requests_non_native_semantics(command_lower))
+        || starts_with_any_command(command_lower, &["rg", "select-string", "sls"])
+        || (command_lower.contains(" -name ")
+            && !starts_with_any_command(command_lower, &["find"]))
     {
         tools.push("search_files".to_string());
     }
@@ -372,6 +381,82 @@ fn native_alternatives_for_command(command_lower: &str) -> Vec<String> {
     }
     tools.sort();
     tools.dedup();
+    tools
+}
+
+fn command_uses_shell_composition(command_lower: &str) -> bool {
+    command_lower.contains('|')
+        || command_lower.contains("&&")
+        || command_lower.contains(';')
+        || command_lower.contains("$(")
+        || command_lower.contains(" >")
+        || command_lower.contains("< ")
+}
+
+fn grep_requests_non_native_semantics(command_lower: &str) -> bool {
+    if !starts_with_any_command(command_lower, &["grep"]) {
+        return false;
+    }
+
+    command_lower.split_whitespace().skip(1).any(|token| {
+        let token = token.trim_matches(|character| matches!(character, '\'' | '"'));
+        if let Some(long) = token.strip_prefix("--") {
+            let name = long.split('=').next().unwrap_or(long);
+            return matches!(
+                name,
+                "after-context"
+                    | "before-context"
+                    | "context"
+                    | "include"
+                    | "exclude-dir"
+                    | "only-matching"
+                    | "text"
+                    | "ignore-case"
+                    | "invert-match"
+                    | "count"
+                    | "files-with-matches"
+                    | "no-filename"
+                    | "fixed-strings"
+            );
+        }
+
+        let Some(short) = token.strip_prefix('-') else {
+            return false;
+        };
+        if short.is_empty() || short.starts_with('-') || short.chars().all(|c| c.is_ascii_digit()) {
+            return false;
+        }
+        short
+            .chars()
+            .take_while(|character| !character.is_ascii_digit())
+            .any(|flag| {
+                matches!(
+                    flag,
+                    'a' | 'b' | 'c' | 'f' | 'h' | 'i' | 'l' | 'o' | 'v'
+                )
+            })
+    })
+}
+
+/// Native inspection tools exposed for the one model turn after a blocked shell
+/// call. Unknown inline commands get the small general-purpose read/hash set.
+pub(crate) fn native_retry_tools_for_command(command: Option<&str>) -> Vec<String> {
+    let mut tools = command
+        .map(str::to_ascii_lowercase)
+        .map(|command| native_alternatives_for_command(&command))
+        .unwrap_or_default();
+    if tools.is_empty() {
+        tools = [
+            "read_file",
+            "list_directory",
+            "search_files",
+            "watch_file",
+            "watch_directory",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    }
     tools
 }
 
@@ -1290,6 +1375,48 @@ mod tests {
         assert!(rejection
             .message()
             .contains("The requested run_command was not executed."));
+    }
+
+    #[test]
+    fn grep_native_steer_requires_faithful_semantics() {
+        let basic = validate_run_command_semantics("grep -rn pattern .", "powershell")
+            .expect("PowerShell lane must redirect POSIX grep");
+        assert!(basic
+            .native_tool_alternatives
+            .contains(&"search_files".to_string()));
+
+        for command in [
+            "grep -C 5 pattern file",
+            "grep -B 2 pattern file",
+            "grep -nA3 pattern file",
+            "grep --include='*.rs' -rn pattern .",
+            "grep -o pattern file",
+            "grep -rn pattern . | wc -l",
+        ] {
+            let rejection = validate_run_command_semantics(command, "powershell")
+                .expect("PowerShell lane must redirect POSIX grep");
+            assert!(rejection.expected_correction.contains("\"flint\""));
+            assert!(
+                !rejection
+                    .native_tool_alternatives
+                    .contains(&"search_files".to_string()),
+                "search_files cannot preserve semantics for: {command}"
+            );
+            assert!(
+                validate_run_command_semantics(command, "flint").is_none(),
+                "current Flint must accept: {command}"
+            );
+        }
+    }
+
+    #[test]
+    fn supported_find_expressions_are_kept_in_flint() {
+        let command = "find . -type f -mtime -7 -o -path '*/generated/*' -print";
+        assert!(validate_run_command_semantics(command, "flint").is_none());
+        let rejection = validate_run_command_semantics(command, "powershell")
+            .expect("PowerShell lane must redirect POSIX find");
+        assert!(rejection.expected_correction.contains("\"flint\""));
+        assert!(rejection.native_tool_alternatives.is_empty());
     }
 
     #[test]

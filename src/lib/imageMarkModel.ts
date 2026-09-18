@@ -12,6 +12,7 @@
  */
 
 import type { ImageMark } from "./paintingGeometry";
+import { describeError } from "./describeError";
 
 export type { ImageMark };
 
@@ -241,7 +242,7 @@ export function normalizeImageMarkInput(raw: Record<string, unknown>, options?: 
  * Use at the integration boundary when painting_read_asset fails.
  */
 export function imageMarkAssetError(assetId: string, cause: unknown): ImageMarkError {
-  const detail = cause instanceof Error ? cause.message : String(cause);
+  const detail = describeError(cause);
   if (/invalid painting\/asset id/i.test(detail) || /invalid.*asset/i.test(detail)) {
     return new ImageMarkError(
       "IMAGE_MARK_INVALID_ASSET_ID",

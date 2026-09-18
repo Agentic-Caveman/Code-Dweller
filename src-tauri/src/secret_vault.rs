@@ -442,7 +442,7 @@ impl SecretVault {
     /// Egress DLP: fingerprint ids of any known vaulted secret whose raw value
     /// appears verbatim in `text`, plus a count of handles the scan could NOT
     /// verify. The raw value is matched internally and is NEVER returned — only
-    /// the opaque fingerprint id, safe to log against `action:secret-egress`.
+    /// the opaque fingerprint id, safe to log against `secret_egress`.
     ///
     /// `unverified > 0` means the filter is blind to that many secrets (missing
     /// credential, unreadable store, fingerprint mismatch, or an untrusted

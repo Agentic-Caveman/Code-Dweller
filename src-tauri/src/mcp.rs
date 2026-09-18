@@ -14,9 +14,9 @@
 // Discovered tools are namespaced `mcp__<serverId>__<toolName>` and appended
 // to `tools::registry()` through a process-global cache, so the existing
 // validation / repair / permission pipeline treats them like native tools.
-// Execution routes back here from `run_tool`. Every MCP call classifies as
-// `action:mcp-tool`, which the autonomous gate prompts for unless the user
-// pre-approves it — external servers never inherit silent authority.
+// Execution routes back here from `run_tool`. Permission classification keeps
+// transport and tool authority separate: HTTP contributes Network access; stdio
+// does not. Unknown tool effects remain protected and prompt by default.
 //
 // Runtime remediation: stdio commands are preflighted against a *fresh* PATH
 // (machine + user registry values + process PATH) so a runtime installed
@@ -170,6 +170,31 @@ pub fn split_tool_name(full: &str) -> Option<(&str, &str)> {
     Some((server, tool))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct McpPermissionMetadata {
+    /// Authoritative app-owned transport fact. HTTP is remote; stdio is local.
+    pub(crate) transport_requires_network: bool,
+    /// Standard MCP ToolAnnotations are server-supplied hints, not authority.
+    pub(crate) read_only_hint: Option<bool>,
+    pub(crate) destructive_hint: Option<bool>,
+    pub(crate) open_world_hint: Option<bool>,
+}
+
+fn discovered_permission_metadata(transport: &str, tool: &Value) -> McpPermissionMetadata {
+    let annotations = tool.get("annotations").and_then(Value::as_object);
+    let hint = |name: &str| {
+        annotations
+            .and_then(|value| value.get(name))
+            .and_then(Value::as_bool)
+    };
+    McpPermissionMetadata {
+        transport_requires_network: transport == "http",
+        read_only_hint: hint("readOnlyHint"),
+        destructive_hint: hint("destructiveHint"),
+        open_world_hint: hint("openWorldHint"),
+    }
+}
+
 #[derive(Debug, Clone)]
 struct RegisteredTool {
     full_name: String,
@@ -177,6 +202,7 @@ struct RegisteredTool {
     remote_name: String,
     definition: ToolDefinition,
     raw_schema: Value,
+    permission_metadata: McpPermissionMetadata,
 }
 
 fn tool_cache() -> &'static RwLock<Vec<RegisteredTool>> {
@@ -201,6 +227,17 @@ pub fn raw_input_schema(full_name: &str) -> Option<Value> {
         .iter()
         .find(|tool| tool.full_name == full_name)
         .map(|tool| tool.raw_schema.clone())
+}
+
+/// Permission-relevant discovery metadata for a registered MCP tool.
+/// Transport is app-owned runtime truth. Standard MCP annotations are retained
+/// only as advisory hints so callers can tighten authority, never relax it.
+pub(crate) fn permission_metadata(full_name: &str) -> Option<McpPermissionMetadata> {
+    let cache = tool_cache().read().ok()?;
+    cache
+        .iter()
+        .find(|tool| tool.full_name == full_name)
+        .map(|tool| tool.permission_metadata)
 }
 
 fn replace_server_tools(server_id: &str, tools: Vec<RegisteredTool>) {
@@ -259,6 +296,9 @@ fn flatten_definition(
                 ToolProperty {
                     property_type,
                     description,
+                    items: None,
+                    min_items: None,
+                    max_items: None,
                 },
             );
         }
@@ -400,9 +440,24 @@ fn path_separator() -> char {
 
 /// `where`-style lookup against an explicit PATH string, honoring PATHEXT.
 pub fn find_binary(binary: &str, search_path: &str) -> Option<PathBuf> {
+    find_binary_matching(binary, search_path, |_| true)
+}
+
+/// `where`-style lookup that keeps searching until the caller accepts a
+/// candidate. Flint uses this to skip WindowsApps execution aliases (and any
+/// other existing PATH entry it cannot safely open/hash) rather than letting a
+/// bad first hit hide a usable program later on PATH.
+pub fn find_binary_matching<F>(
+    binary: &str,
+    search_path: &str,
+    mut accept: F,
+) -> Option<PathBuf>
+where
+    F: FnMut(&Path) -> bool,
+{
     let candidate = Path::new(binary);
     if candidate.is_absolute() {
-        return existing_executable(candidate);
+        return existing_executable(candidate).filter(|found| accept(found));
     }
     let extensions: Vec<String> = if cfg!(windows) {
         std::env::var("PATHEXT")
@@ -420,12 +475,14 @@ pub fn find_binary(binary: &str, search_path: &str) -> Option<PathBuf> {
         }
         let base = Path::new(dir).join(binary);
         if let Some(found) = existing_executable(&base) {
-            return Some(found);
+            if accept(&found) {
+                return Some(found);
+            }
         }
         if cfg!(windows) && base.extension().is_none() {
             for ext in &extensions {
                 let with_ext = PathBuf::from(format!("{}{}", base.display(), ext));
-                if with_ext.is_file() {
+                if with_ext.is_file() && accept(&with_ext) {
                     return Some(with_ext);
                 }
             }
@@ -894,11 +951,7 @@ async fn open_stdio_connection(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .kill_on_drop(true);
-    #[cfg(windows)]
-    {
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        command.creation_flags(CREATE_NO_WINDOW);
-    }
+    crate::windows_spawn::mark_tokio_no_window(&mut command);
     let mut child = command
         .spawn()
         .map_err(|error| format!("failed to spawn '{}': {error}", resolved.display()))?;
@@ -1045,6 +1098,7 @@ async fn handshake_and_discover(
                     .get("inputSchema")
                     .cloned()
                     .unwrap_or_else(|| json!({ "type": "object", "properties": {} }));
+                let permission_metadata = discovered_permission_metadata(&config.transport, tool);
                 let full_name = namespaced_tool_name(&config.id, remote_name);
                 let definition =
                     flatten_definition(&full_name, &config.name, description, &raw_schema);
@@ -1054,6 +1108,7 @@ async fn handshake_and_discover(
                     remote_name: remote_name.to_string(),
                     definition,
                     raw_schema,
+                    permission_metadata,
                 });
             }
         }
@@ -1480,6 +1535,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn find_binary_matching_skips_rejected_earlier_path_entries() {
+        let temp = tempfile::tempdir().unwrap();
+        let first = temp.path().join("first");
+        let second = temp.path().join("second");
+        std::fs::create_dir_all(&first).unwrap();
+        std::fs::create_dir_all(&second).unwrap();
+        let file_name = if cfg!(windows) {
+            "flint-candidate.exe"
+        } else {
+            "flint-candidate"
+        };
+        let first_candidate = first.join(file_name);
+        let second_candidate = second.join(file_name);
+        std::fs::write(&first_candidate, b"reject-me").unwrap();
+        std::fs::write(&second_candidate, b"accept-me").unwrap();
+        let search_path = format!(
+            "{}{}{}",
+            first.display(),
+            path_separator(),
+            second.display()
+        );
+
+        let found = find_binary_matching("flint-candidate", &search_path, |candidate| {
+            candidate.starts_with(&second)
+        })
+        .unwrap();
+
+        assert_eq!(found, second_candidate);
+    }
+
+    #[test]
     fn namespacing_round_trips() {
         let full = namespaced_tool_name("filesystem", "read_file");
         assert_eq!(full, "mcp__filesystem__read_file");
@@ -1511,6 +1597,25 @@ mod tests {
         );
         assert!(validate_server_id(&slugify_server_id("weird   name")).is_ok());
         assert!(validate_server_id(&slugify_server_id("!!!")).is_ok());
+    }
+
+    #[test]
+    fn discovered_permission_metadata_distinguishes_transport_and_keeps_annotations_advisory() {
+        let tool = json!({
+            "annotations": {
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "openWorldHint": true
+            }
+        });
+        let http = discovered_permission_metadata("http", &tool);
+        let stdio = discovered_permission_metadata("stdio", &tool);
+
+        assert!(http.transport_requires_network);
+        assert!(!stdio.transport_requires_network);
+        assert_eq!(http.read_only_hint, Some(true));
+        assert_eq!(http.destructive_hint, Some(false));
+        assert_eq!(http.open_world_hint, Some(true));
     }
 
     #[test]

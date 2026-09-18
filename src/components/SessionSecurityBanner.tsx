@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { ShieldAlert, KeyRound, Trash2, RefreshCw } from "lucide-react";
 import { listenExecutionEvents, type ExecutionEvent } from "../ipc/executionStream";
-import { useChatHistoryStore } from "../stores/chatHistoryStore";
+import { useFocusedSessionId } from "../stores/surfaceFocusStore";
 import {
   secretSessionGetState,
   secretRevaultHandle,
@@ -77,7 +77,9 @@ function refreshesOn(event: ExecutionEvent): boolean {
 }
 
 export function SessionSecurityBanner() {
-  const sessionId = useChatHistoryStore((state) => state.sessionId);
+  // App-level banner, rendered outside every surface: it describes the session
+  // on screen. Presentation only.
+  const sessionId = useFocusedSessionId();
   const [view, setView] = useState<SessionSecurityView | null>(null);
 
   const reload = useCallback(async () => {
@@ -117,16 +119,16 @@ export function SessionSecurityBanner() {
     <div
       data-session-security-banner="true"
       data-tainted={view.tainted}
-      className="mx-auto mt-2 w-full max-w-[1280px] rounded-[10px] border border-[rgba(217,160,85,0.4)] bg-[rgba(45,32,10,0.92)] px-4 py-2.5 text-[var(--text-primary)]"
+      className="mx-auto mt-2 w-full max-w-[1280px] rounded-surface border border-[rgba(217,160,85,0.4)] bg-[rgba(45,32,10,0.92)] px-4 py-2.5 text-[var(--text-primary)]"
     >
       {view.tainted ? (
         <div className="flex items-center gap-2">
           <ShieldAlert size={16} className="shrink-0 text-[var(--status-amber,#d9a055)]" />
           <div className="min-w-0">
-            <div className="mono text-[10px] font-semibold uppercase tracking-[1.2px] text-[var(--status-amber,#d9a055)]">
+            <div className="mono text-meta font-semibold uppercase tracking-[1.2px] text-[var(--status-amber,#d9a055)]">
               Context Tainted — Plaintext Secret Exposed
             </div>
-            <div className="text-[12px] text-[var(--text-secondary)]">
+            <div className="text-body text-[var(--text-secondary)]">
               A raw secret was sent to the model in this session. Clears on{" "}
               <span className="mono">/new</span> or a successful <span className="mono">/compact</span>.
             </div>
@@ -176,7 +178,7 @@ function UnresolvedGroup({
   return (
     <div className={separated ? "mt-2 border-t border-[rgba(217,160,85,0.25)] pt-2" : ""}>
       <div className="flex items-center justify-between gap-2">
-        <div className="mono text-[10px] font-semibold uppercase tracking-[1.2px] text-[var(--status-amber,#d9a055)]">
+        <div className="mono text-meta font-semibold uppercase tracking-[1.2px] text-[var(--status-amber,#d9a055)]">
           {meta.title} ({handles.length})
         </div>
         <div className="flex shrink-0 items-center gap-1.5">
@@ -185,7 +187,7 @@ function UnresolvedGroup({
               type="button"
               disabled={busy}
               onClick={() => onChanged()}
-              className="flex h-6 items-center gap-1 rounded-[6px] border border-[rgba(95,168,220,0.4)] bg-[rgba(95,168,220,0.12)] px-2 text-[10px] font-semibold hover:bg-[rgba(95,168,220,0.2)] disabled:opacity-40"
+              className="flex h-6 items-center gap-1 rounded-control border border-[rgba(95,168,220,0.4)] bg-[rgba(95,168,220,0.12)] px-2 text-meta font-semibold hover:bg-[rgba(95,168,220,0.2)] disabled:opacity-40"
             >
               <RefreshCw size={11} />
               Retry
@@ -196,7 +198,7 @@ function UnresolvedGroup({
               type="button"
               disabled={busy}
               onClick={() => void discardAll()}
-              className="flex h-6 items-center gap-1 rounded-[6px] border border-[rgba(217,85,85,0.4)] bg-[rgba(217,85,85,0.12)] px-2 text-[10px] font-semibold hover:bg-[rgba(217,85,85,0.2)] disabled:opacity-40"
+              className="flex h-6 items-center gap-1 rounded-control border border-[rgba(217,85,85,0.4)] bg-[rgba(217,85,85,0.12)] px-2 text-meta font-semibold hover:bg-[rgba(217,85,85,0.2)] disabled:opacity-40"
             >
               <Trash2 size={11} />
               Discard all {handles.length}
@@ -204,7 +206,7 @@ function UnresolvedGroup({
           ) : null}
         </div>
       </div>
-      <div className="mt-0.5 mb-1.5 text-[12px] text-[var(--text-secondary)]">{meta.body}</div>
+      <div className="mt-0.5 mb-1.5 text-body text-[var(--text-secondary)]">{meta.body}</div>
       <div className="flex flex-col gap-1.5">
         {handles.map((handle) => (
           <UnresolvedHandleRow
@@ -264,7 +266,7 @@ function UnresolvedHandleRow({
   return (
     <div className="flex items-center gap-2" data-unresolved-handle={handle.handle}>
       <span
-        className="mono shrink-0 text-[11px] text-[var(--text-secondary)]"
+        className="mono shrink-0 text-ui text-[var(--text-secondary)]"
         title={`vaulted ${formatCreatedAt(handle.createdAt)}`}
       >
         {handle.kind} ({handle.preview})
@@ -277,20 +279,20 @@ function UnresolvedHandleRow({
             disabled={busy}
             placeholder="Re-provide value…"
             onChange={(event) => setValue(event.target.value)}
-            className="min-w-0 flex-1 rounded-[6px] border border-[rgba(255,255,255,0.12)] bg-[rgba(0,0,0,0.3)] px-2 py-1 text-[12px] text-[var(--text-primary)]"
+            className="min-w-0 flex-1 rounded-control border border-[rgba(255,255,255,0.12)] bg-[rgba(0,0,0,0.3)] px-2 py-1 text-body text-[var(--text-primary)]"
           />
           <button
             type="button"
             disabled={busy || !value.trim()}
             onClick={() => void reprovide()}
-            className="flex h-7 shrink-0 items-center gap-1 rounded-[6px] border border-[rgba(95,168,220,0.4)] bg-[rgba(95,168,220,0.12)] px-2 text-[11px] font-semibold hover:bg-[rgba(95,168,220,0.2)] disabled:opacity-40"
+            className="flex h-7 shrink-0 items-center gap-1 rounded-control border border-[rgba(95,168,220,0.4)] bg-[rgba(95,168,220,0.12)] px-2 text-ui font-semibold hover:bg-[rgba(95,168,220,0.2)] disabled:opacity-40"
           >
             <KeyRound size={12} />
             Re-provide
           </button>
         </>
       ) : (
-        <span className="min-w-0 flex-1 text-[11px] text-[var(--text-tertiary,var(--text-secondary))]">
+        <span className="min-w-0 flex-1 text-ui text-[var(--text-tertiary,var(--text-secondary))]">
           vaulted {formatCreatedAt(handle.createdAt)}
         </span>
       )}
@@ -299,7 +301,7 @@ function UnresolvedHandleRow({
           type="button"
           disabled={busy}
           onClick={() => void discard()}
-          className="flex h-7 shrink-0 items-center gap-1 rounded-[6px] border border-[rgba(217,85,85,0.4)] bg-[rgba(217,85,85,0.12)] px-2 text-[11px] font-semibold hover:bg-[rgba(217,85,85,0.2)] disabled:opacity-40"
+          className="flex h-7 shrink-0 items-center gap-1 rounded-control border border-[rgba(217,85,85,0.4)] bg-[rgba(217,85,85,0.12)] px-2 text-ui font-semibold hover:bg-[rgba(217,85,85,0.2)] disabled:opacity-40"
         >
           <Trash2 size={12} />
           Discard

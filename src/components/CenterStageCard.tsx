@@ -1,6 +1,6 @@
 import { useEffect, useMemo } from "react";
 import { X } from "lucide-react";
-import { useCenterStageStore } from "../stores/centerStageStore";
+import { centerStageHeading, useCenterStageStore } from "../stores/centerStageStore";
 import { VirtualizedCode, VirtualizedLineSurface } from "./ui/VirtualizedLineSurface";
 import type { TokenLine } from "../lib/lineTokenModel";
 
@@ -40,6 +40,29 @@ function CenterStageDiff({ diff }: { diff: string }) {
 }
 
 /**
+ * Prose, virtualized. A reasoning stream routinely runs to six figures of
+ * characters, so it goes through the same line surface as code rather than a
+ * plain scrolling div.
+ */
+function CenterStageText({ content }: { content: string }) {
+  const lines = useMemo<TokenLine[]>(
+    () =>
+      content
+        .replace(/\r\n/g, "\n")
+        .split("\n")
+        .map((text) => (text.length > 0 ? [{ text }] : [])),
+    [content],
+  );
+  return (
+    <VirtualizedLineSurface
+      lines={lines}
+      showLineNumbers={false}
+      lineClassName={() => "text-[var(--text-secondary)]"}
+    />
+  );
+}
+
+/**
  * Focused read-only overlay for expanding a file's code or a diff out of the
  * viewport. No tab strip, no persistence — closing it discards all state;
  * reopening re-reads from the payload the caller passed.
@@ -59,6 +82,8 @@ export function CenterStageCard() {
 
   if (!payload) return null;
 
+  const heading = centerStageHeading(payload);
+
   return (
     <div
       data-center-stage-overlay="true"
@@ -69,13 +94,13 @@ export function CenterStageCard() {
         data-center-stage-card="true"
         data-center-stage-kind={payload.kind}
         data-cd-entity="centerStage"
-        data-cd-entity-id={`${payload.kind}:${payload.path}`}
+        data-cd-entity-id={`${payload.kind}:${heading}`}
         onClick={(event) => event.stopPropagation()}
-        className="flex h-[80vh] w-[86vw] max-w-[1100px] flex-col overflow-hidden rounded-[16px] border border-[var(--glass-border-hi)] bg-[rgba(22,22,25,0.92)] shadow-[0_28px_64px_rgba(0,0,0,0.55)]"
+        className="flex h-[80vh] w-[86vw] max-w-[1100px] flex-col overflow-hidden rounded-overlay border border-[var(--glass-border-hi)] bg-[rgba(22,22,25,0.92)] shadow-[0_28px_64px_rgba(0,0,0,0.55)]"
       >
         <div className="flex h-11 shrink-0 items-center gap-2 border-b border-[var(--glass-border)] px-4">
-          <span className="mono truncate text-[11px] font-semibold text-[var(--text-primary)]">{payload.path}</span>
-          <span className="mono ml-2 shrink-0 rounded-[4px] bg-[rgba(231,229,224,0.12)] px-1.5 py-0.5 text-[8.5px] uppercase tracking-[0.5px] text-[var(--mode-accent)]">
+          <span className="mono truncate text-ui font-semibold text-[var(--text-primary)]">{heading}</span>
+          <span className="mono ml-2 shrink-0 rounded-control bg-[rgba(231,229,224,0.12)] px-1.5 py-0.5 text-micro uppercase tracking-[0.5px] text-[var(--mode-accent)]">
             read-only
           </span>
           <button
@@ -83,7 +108,7 @@ export function CenterStageCard() {
             data-center-stage-close="true"
             title="Close (Esc)"
             onClick={close}
-            className="ml-auto flex h-7 w-7 items-center justify-center rounded-[6px] border border-transparent text-[var(--text-secondary)] transition hover:border-[var(--glass-border-hi)] hover:text-[var(--status-red)]"
+            className="ml-auto flex h-7 w-7 items-center justify-center rounded-control border border-transparent text-[var(--text-secondary)] transition hover:border-[var(--glass-border-hi)] hover:text-[var(--status-red)]"
           >
             <X size={14} />
           </button>
@@ -91,8 +116,10 @@ export function CenterStageCard() {
         <div className="min-h-0 flex-1 py-1.5" aria-readonly="true" data-read-only="true">
           {payload.kind === "code" ? (
             <VirtualizedCode code={payload.content} language={payload.language ?? languageFromPath(payload.path)} />
-          ) : (
+          ) : payload.kind === "diff" ? (
             <CenterStageDiff diff={payload.diff} />
+          ) : (
+            <CenterStageText content={payload.content} />
           )}
         </div>
       </div>

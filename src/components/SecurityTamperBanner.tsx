@@ -133,10 +133,10 @@ export function SecurityTamperBanner() {
         <div className="flex min-w-0 items-center gap-3">
           <AlertTriangle size={18} className="shrink-0 text-[var(--status-red)]" />
           <div className="min-w-0">
-            <div className="mono text-[10px] font-semibold uppercase tracking-[1.2px] text-[var(--status-red)]">{title}</div>
-            <div className="truncate text-[12px] font-semibold text-[var(--text-primary)]">{state.detail ?? "Integrity changed."}</div>
+            <div className="mono text-meta font-semibold uppercase tracking-[1.2px] text-[var(--status-red)]">{title}</div>
+            <div className="truncate text-body font-semibold text-[var(--text-primary)]">{state.detail ?? "Integrity changed."}</div>
             {isBroker ? (
-              <div className="mono text-[10px] text-[var(--text-secondary)]">Autonomous authority is suspended until broker recovery is verified and acknowledged.</div>
+              <div className="mono text-meta text-[var(--text-secondary)]">Autonomous authority is suspended until broker recovery is verified and acknowledged.</div>
             ) : null}
           </div>
         </div>
@@ -145,7 +145,7 @@ export function SecurityTamperBanner() {
             type="button"
             data-security-tamper-acknowledge="true"
             onClick={() => void acknowledge()}
-            className="flex h-9 shrink-0 items-center gap-2 rounded-[8px] border border-[rgba(217,85,85,0.48)] bg-[rgba(217,85,85,0.14)] px-3 text-[12px] font-semibold text-[var(--text-primary)] hover:bg-[rgba(217,85,85,0.2)]"
+            className="flex h-9 shrink-0 items-center gap-2 rounded-panel border border-[rgba(217,85,85,0.48)] bg-[rgba(217,85,85,0.14)] px-3 text-body font-semibold text-[var(--text-primary)] hover:bg-[rgba(217,85,85,0.2)]"
           >
             <ShieldCheck size={14} />
             Acknowledge
@@ -153,7 +153,7 @@ export function SecurityTamperBanner() {
         ) : (
           <span
             data-security-tamper-acknowledged="true"
-            className="mono shrink-0 text-[10px] uppercase tracking-[1.2px] text-[var(--text-secondary)]"
+            className="mono shrink-0 text-meta uppercase tracking-[1.2px] text-[var(--text-secondary)]"
           >
             Acknowledged — unresolved
           </span>

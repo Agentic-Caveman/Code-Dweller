@@ -2,5 +2,85 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 fn main() {
+    // F3 elevated provisioning helper: same-binary UAC entry point. When
+    // argv contains `--cdw-elevated-provision <request-path>`, perform ONLY
+    // the allow-listed NetUserAdd from the validated request file and exit
+    // with the helper exit code — never initialize the Tauri runtime here.
+    #[cfg(windows)]
+    {
+        // Collect argv once: the arguments are consumed positionally below
+        // (each helper consumes the argument that follows its flag), and a
+        // `for` loop would move the iterator out from under those reads.
+        let argv: Vec<std::ffi::OsString> = std::env::args_os().collect();
+        let mut index = 1usize;
+        while index < argv.len() {
+            let arg = &argv[index];
+            index += 1;
+            if arg == code_dweller_lib::sandbox_account::ELEVATED_PROVISION_ARG {
+                let request_path = argv
+                    .get(index)
+                    .map(std::path::PathBuf::from);
+                let code = match request_path {
+                    Some(path) => {
+                        code_dweller_lib::sandbox_account::run_elevated_provision_helper(&path)
+                    }
+                    None => {
+                        code_dweller_lib::sandbox_account::ELEVATED_EXIT_BINDING_REFUSED
+                    }
+                };
+                std::process::exit(code as i32);
+            }
+            if arg == code_dweller_lib::sandbox_account::ELEVATED_RESET_ARG {
+                let request_path = argv
+                    .get(index)
+                    .map(std::path::PathBuf::from);
+                let code = match request_path {
+                    Some(path) => {
+                        code_dweller_lib::sandbox_account::run_elevated_reset_helper(&path)
+                    }
+                    None => {
+                        code_dweller_lib::sandbox_account::ELEVATED_EXIT_BINDING_REFUSED
+                    }
+                };
+                std::process::exit(code as i32);
+            }
+            if arg == code_dweller_lib::sandbox_account::ELEVATED_CLEANUP_ARG {
+                let request_path = argv
+                    .get(index)
+                    .map(std::path::PathBuf::from);
+                let code = match request_path {
+                    Some(path) => {
+                        code_dweller_lib::sandbox_account::run_elevated_cleanup_helper(&path)
+                    }
+                    None => {
+                        code_dweller_lib::sandbox_account::ELEVATED_EXIT_BINDING_REFUSED
+                    }
+                };
+                std::process::exit(code as i32);
+            }
+            if arg == "--cdw-runner" {
+                // Remaining argv (12 fields): endpoint nonceHex ownerId
+                // ownerRevision permitId workspaceId incarnation
+                // assignmentRevision hostProcessHandle stdinRead
+                // stdoutWrite stderrWrite.
+                //
+                // ONE pipe connection is retained across the whole
+                // conversation: handshake, host ack, launch request, target
+                // creation, launch result. The runner creates the target
+                // under a restricted token derived from its own
+                // (sandbox-account) logon context — the privilege-free path
+                // required when the ordinary host is non-elevated —
+                // duplicates the target handles INTO the host, and exits
+                // without resuming (the host is the sole resume authority).
+                let rest: Vec<String> = argv
+                    .iter()
+                    .skip(2)
+                    .map(|value| value.to_string_lossy().into_owned())
+                    .collect();
+                let code = code_dweller_lib::runner_ipc::windows_pipe::run_runner(&rest);
+                std::process::exit(code as i32);
+            }
+        }
+    }
     code_dweller_lib::run()
 }

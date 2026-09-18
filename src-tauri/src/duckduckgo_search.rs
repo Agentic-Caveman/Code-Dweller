@@ -19,7 +19,9 @@ pub fn duckduckgo_get_state() -> CommandResult<DuckDuckGoIntegrationState> {
 
 #[tauri::command]
 pub fn duckduckgo_install() -> CommandResult<DuckDuckGoIntegrationState> {
-    let output = Command::new("python")
+    let mut command = Command::new("python");
+    crate::windows_spawn::mark_no_window(&mut command);
+    let output = command
         .args(["-m", "pip", "install", "duckduckgo-search"])
         .output()
         .map_err(|error| {
@@ -66,7 +68,9 @@ fn build_state() -> DuckDuckGoIntegrationState {
 }
 
 fn run_python_import_check() -> Result<(), String> {
-    let output = Command::new("python")
+    let mut command = Command::new("python");
+    crate::windows_spawn::mark_no_window(&mut command);
+    let output = command
         .args(["-c", "from duckduckgo_search import DDGS"])
         .output()
         .map_err(|error| {
@@ -90,7 +94,9 @@ with DDGS() as ddgs:
     results = list(ddgs.text(query, max_results=max_results))
 print(json.dumps({"query": query, "results": results}, ensure_ascii=False))
 "#;
-    let output = Command::new("python")
+    let mut command = Command::new("python");
+    crate::windows_spawn::mark_no_window(&mut command);
+    let output = command
         .args(["-c", script, query, &max_results.to_string()])
         .output()
         .map_err(|error| format!("start python: {error}"))?;

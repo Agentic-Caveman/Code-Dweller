@@ -20,7 +20,6 @@ export interface CompactRunRequest {
   contextMax: number;
   cumulativeInferredTokens: number;
   forceValidationFailures?: number | null;
-  activeTaskId?: string | null;
 }
 
 export interface CompactRunResult {

@@ -1,9 +1,9 @@
 {
-  "version": 4,
+  "version": 5,
   "providers": {
     "chatgpt": {
       "id": "chatgpt",
-      "catalog_version": 1,
+      "catalog_version": 5,
       "label": "ChatGPT Subscription",
       "client_id": "app_EMoamEEZ73f0CkXaXp7hrann",
       "scope": "openid profile email offline_access",
@@ -14,19 +14,21 @@
       "device_redirect_uri": "https://auth.openai.com/deviceauth/callback",
       "verification_uri": "https://auth.openai.com/codex/device",
       "responses_endpoint": "https://chatgpt.com/backend-api/codex/responses",
+      "models_endpoint": "https://chatgpt.com/backend-api/codex/models",
       "default_model": "gpt-5.6-sol",
       "available_models": [
-        { "id": "gpt-5.6-sol", "label": "GPT-5.6 Sol", "context_window": 1047576 },
-        { "id": "gpt-5.6-terra", "label": "GPT-5.6 Terra", "context_window": 1047576 },
-        { "id": "gpt-5.6-luna", "label": "GPT-5.6 Luna", "context_window": 1047576 },
-        { "id": "gpt-5.5", "label": "GPT-5.5", "context_window": 200000 }
+        { "id": "gpt-6-astra", "label": "GPT-6 Astra", "context_window": 272000, "max_context_window": 1000000, "supported_reasoning_efforts": ["low", "medium", "high", "xhigh", "max"], "default_reasoning_effort": "low" },
+        { "id": "gpt-5.6-sol", "label": "GPT-5.6 Sol", "context_window": 272000, "max_context_window": 1000000, "supported_reasoning_efforts": ["low", "medium", "high", "xhigh", "max"], "default_reasoning_effort": "low" },
+        { "id": "gpt-5.6-terra", "label": "GPT-5.6 Terra", "context_window": 272000, "max_context_window": 1000000, "supported_reasoning_efforts": ["low", "medium", "high", "xhigh", "max"], "default_reasoning_effort": "medium" },
+        { "id": "gpt-5.6-luna", "label": "GPT-5.6 Luna", "context_window": 272000, "max_context_window": 1000000, "supported_reasoning_efforts": ["low", "medium", "high", "xhigh", "max"], "default_reasoning_effort": "medium" },
+        { "id": "gpt-5.5", "label": "GPT-5.5", "context_window": 272000, "max_context_window": 1000000, "supported_reasoning_efforts": ["low", "medium", "high", "xhigh"], "default_reasoning_effort": "medium" }
       ],
       "default_poll_interval_seconds": 5,
       "default_expires_in_seconds": 900
     },
     "xai": {
       "id": "xai",
-      "catalog_version": 1,
+      "catalog_version": 2,
       "label": "Grok Subscription",
       "oauth_flow": "pkce_browser_callback",
       "discovery_endpoint": "https://auth.x.ai/.well-known/openid-configuration",
@@ -40,8 +42,10 @@
       "device_redirect_uri": "http://127.0.0.1:56121/callback",
       "verification_uri": "https://auth.x.ai",
       "responses_endpoint": "https://api.x.ai/v1/responses",
-      "default_model": "grok-4.5",
+      "models_endpoint": "https://api.x.ai/v1/models",
+      "default_model": "grok-4.6",
       "available_models": [
+        { "id": "grok-4.6", "label": "Grok 4.6", "context_window": 500000, "supported_reasoning_efforts": ["low", "medium", "high", "xhigh"], "default_reasoning_effort": "high" },
         { "id": "grok-4.5", "label": "Grok 4.5", "context_window": 500000 },
         { "id": "grok-4.3", "label": "Grok 4.3", "context_window": 1000000 },
         { "id": "grok-build", "label": "Grok Build", "context_window": 512000 },
@@ -49,6 +53,33 @@
         { "id": "grok-4.20-0309-reasoning", "label": "Grok 4.20 Reasoning", "context_window": 2000000 },
         { "id": "grok-4.20-0309-non-reasoning", "label": "Grok 4.20 Non-Reasoning", "context_window": 2000000 },
         { "id": "grok-4.20-multi-agent-0309", "label": "Grok 4.20 Multi-Agent", "context_window": 2000000 }
+      ],
+      "default_poll_interval_seconds": 1,
+      "default_expires_in_seconds": 900
+    },
+    "claude-subscription": {
+      "id": "claude-subscription",
+      "catalog_version": 3,
+      "label": "Claude Pro/Max",
+      "oauth_flow": "pkce_browser_callback",
+      "authorization_endpoint": "https://claude.ai/oauth/authorize",
+      "client_id": "9d1c250a-e61b-44d9-88ed-5944d1962f5e",
+      "scope": "org:create_api_key user:profile user:inference user:sessions:claude_code user:mcp_servers user:file_upload",
+      "audience": null,
+      "device_authorization_endpoint": "",
+      "token_poll_endpoint": "",
+      "token_endpoint": "https://platform.claude.com/v1/oauth/token",
+      "device_redirect_uri": "http://localhost:53692/callback",
+      "verification_uri": "https://platform.claude.com/oauth/code/callback",
+      "responses_endpoint": "https://api.anthropic.com/v1/messages",
+      "models_endpoint": "https://api.anthropic.com/v1/models",
+      "default_model": "claude-sonnet-5",
+      "available_models": [
+        { "id": "claude-sonnet-5", "label": "Claude Sonnet 5", "context_window": 1000000, "max_output_tokens": 128000 },
+        { "id": "claude-opus-5", "label": "Claude Opus 5", "context_window": 1000000, "max_output_tokens": 128000 },
+        { "id": "claude-fable-5-1", "label": "Claude Fable 5.1", "context_window": 1000000, "max_output_tokens": 128000, "supported_reasoning_efforts": ["low", "medium", "high", "xhigh", "max"], "default_reasoning_effort": "high" },
+        { "id": "claude-fable-5", "label": "Claude Fable 5", "context_window": 1000000, "max_output_tokens": 128000 },
+        { "id": "claude-haiku-4-5-20251001", "label": "Claude Haiku 4.5", "context_window": 200000, "max_output_tokens": 64000 }
       ],
       "default_poll_interval_seconds": 1,
       "default_expires_in_seconds": 900

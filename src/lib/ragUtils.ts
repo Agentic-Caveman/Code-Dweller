@@ -1,6 +1,7 @@
 import { embeddingEmbedTexts } from "../ipc/embeddings";
 import { getEmbeddingSidecarStatus } from "../ipc/sidecar";
 import type { SmartPasteAttachment, SmartPasteRagState, SmartPasteRagChunk, SmartPasteRetrievedChunk } from "../stores/chatHistoryStore";
+import { describeError } from "./describeError";
 
 export const SMART_PASTE_RAG_TOKEN_THRESHOLD = 9000;
 export const SMART_PASTE_RAG_CHUNK_TOKENS = 1200;
@@ -157,7 +158,7 @@ export async function buildSmartPasteRagState(text: string): Promise<SmartPasteR
       chunkCount: chunks.length,
       embeddingModelId: embeddingStatus.modelId,
       fallbackReason: "embedding-failed",
-      error: error instanceof Error ? error.message : String(error),
+      error: describeError(error),
     };
   }
 }

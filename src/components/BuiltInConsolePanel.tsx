@@ -5,6 +5,7 @@ import { Check, Play, RotateCw, Terminal } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type ReactElement, type ReactNode } from "react";
 import { CONSOLE_OUTPUT_EVENT_NAME, type ConsoleShell } from "../ipc/console";
 import { exitMarkerCommand, shellLabel } from "../lib/consoleCommands";
+import { useCodeModeStoreForSurface } from "../stores/codeModeContext";
 import { useSessionUiStore } from "../stores/sessionUiStore";
 import { Dropdown } from "./ui/Dropdown";
 
@@ -64,6 +65,9 @@ export function BuiltInConsolePanel({
   const submit = useSessionUiStore((state) => state.submitConsole);
   const resize = useSessionUiStore((state) => state.resizeConsole);
   const setPreferences = useSessionUiStore((state) => state.setConsolePreferences);
+  // The console is one backend process; it follows the workspace of the surface
+  // that opened it, which is the surface this panel is rendered inside.
+  const codeMode = useCodeModeStoreForSurface();
 
   useEffect(() => {
     // xterm themes need concrete colors — resolve the current accent variable.
@@ -128,13 +132,13 @@ export function BuiltInConsolePanel({
 
   useEffect(() => {
     let cancelled = false;
-    void load()
+    void load(codeMode)
       .then((nextSnapshot) => {
         if (cancelled) return;
-        if (!nextSnapshot.running) void start().catch(() => undefined);
+        if (!nextSnapshot.running) void start(codeMode).catch(() => undefined);
       })
       .catch(() => {
-        if (!cancelled) void start().catch(() => undefined);
+        if (!cancelled) void start(codeMode).catch(() => undefined);
       });
     return () => {
       cancelled = true;
@@ -203,7 +207,7 @@ export function BuiltInConsolePanel({
     await setPreferences(nextPreferences);
     outputLoadedRef.current = false;
     terminalRef.current?.clear();
-    await start(shell);
+    await start(codeMode, shell);
   }
 
   return (
@@ -225,16 +229,16 @@ export function BuiltInConsolePanel({
           <div className="flex min-w-0 flex-1 items-center gap-2">
             <Terminal size={13} className="shrink-0 text-[var(--mode-accent)]" />
             <div className="min-w-0">
-              <div className="mono truncate text-[10px] font-semibold uppercase tracking-[1px] text-[var(--mode-accent)]">
+              <div className="mono truncate text-meta font-semibold uppercase tracking-[1px] text-[var(--mode-accent)]">
                 {shellLabel(activeShell)}
               </div>
-              <div className="mono truncate text-[10px] text-[var(--text-muted)]">{cwd || "workspace"}</div>
+              <div className="mono truncate text-meta text-[var(--text-muted)]">{cwd || "workspace"}</div>
             </div>
           </div>
           <Dropdown
             value={requestedShell}
             onChange={(value) => void switchShell(value as ConsoleShell).catch(() => undefined)}
-            triggerClassName="h-7 rounded-[7px] px-2 text-[10px] text-[var(--text-secondary)] hover:border-[var(--glass-border-hi)] hover:text-[var(--mode-accent)]"
+            triggerClassName="h-7 rounded-panel px-2 text-meta text-[var(--text-secondary)] hover:border-[var(--glass-border-hi)] hover:text-[var(--mode-accent)]"
             options={[
               { value: "powerShell", label: "PowerShell" },
               { value: "wslBash", label: `WSL bash${wslAvailable ? "" : " (unavailable)"}` },
@@ -246,25 +250,25 @@ export function BuiltInConsolePanel({
             onClick={() => {
               outputLoadedRef.current = false;
               terminalRef.current?.clear();
-              void start(requestedShell).catch(() => undefined);
+              void start(codeMode, requestedShell).catch(() => undefined);
             }}
-            className="flex h-7 w-7 items-center justify-center rounded-[7px] border border-[var(--glass-border)] text-[var(--text-secondary)]"
+            className="flex h-7 w-7 items-center justify-center rounded-panel border border-[var(--glass-border)] text-[var(--text-secondary)]"
           >
             <RotateCw size={13} />
           </button>
           <button
             type="button"
             title={snapshot?.running ? "Stop the console." : "Start the console."}
-            onClick={() => void (snapshot?.running ? stop() : start(requestedShell)).catch(() => undefined)}
-            className="flex h-7 w-7 items-center justify-center rounded-[7px] border border-[var(--glass-border)] text-[var(--text-secondary)]"
+            onClick={() => void (snapshot?.running ? stop() : start(codeMode, requestedShell)).catch(() => undefined)}
+            className="flex h-7 w-7 items-center justify-center rounded-panel border border-[var(--glass-border)] text-[var(--text-secondary)]"
           >
-            {snapshot?.running ? <span className="text-[13px] leading-none">■</span> : <Play size={13} />}
+            {snapshot?.running ? <span className="text-subhead leading-none">■</span> : <Play size={13} />}
           </button>
         </div>
         {fallbackReason && (
           <div
             data-console-fallback="true"
-            className="mono border-b border-[rgba(217,144,58,0.24)] bg-[rgba(217,144,58,0.1)] px-3 py-2 text-[10px] text-[var(--status-amber)]"
+            className="mono border-b border-[rgba(217,144,58,0.24)] bg-[rgba(217,144,58,0.1)] px-3 py-2 text-meta text-[var(--status-amber)]"
           >
             {fallbackReason}
           </div>
@@ -273,10 +277,10 @@ export function BuiltInConsolePanel({
           <div
             ref={containerRef}
             data-console-xterm="true"
-            className="h-full w-full overflow-hidden rounded-[7px] border border-[rgba(231,229,224,0.12)] bg-[#0a0a0c] p-1"
+            className="h-full w-full overflow-hidden rounded-panel border border-[rgba(231,229,224,0.12)] bg-[#0a0a0c] p-1"
           />
         </div>
-        <div className="mono flex h-8 shrink-0 items-center gap-3 border-t border-[var(--glass-border)] px-3 text-[10px] text-[var(--text-secondary)]">
+        <div className="mono flex h-8 shrink-0 items-center gap-3 border-t border-[var(--glass-border)] px-3 text-meta text-[var(--text-secondary)]">
           <span className="inline-flex items-center gap-1.5">
             <Check size={11} className={snapshot?.running ? "text-[var(--status-green)]" : "text-[var(--text-muted)]"} />
             {statusText}

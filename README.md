@@ -132,7 +132,7 @@ Flint is intentionally not a claim of complete Bash compatibility. Its language 
 - Per-command evidence that joins the same timeline as every other native tool
 - Stable agent-facing semantics on a Windows-first host
 
-The current frozen corpus was mined from **370 real `run_command` invocations** representing **316 unique sanitized command previews**. Historical commands are never persisted in the oracle or executed during mining; inert fixtures preserve the observed construct distribution safely.
+The current frozen corpus was mined from **485 real `run_command` invocations** representing **407 unique sanitized command previews**. Historical commands are never persisted in the oracle or executed during mining; inert fixtures preserve the observed construct distribution safely.
 
 See [`src-tauri/flint-oracle/`](src-tauri/flint-oracle/) and [`scripts/flint-mine-corpus.mjs`](scripts/flint-mine-corpus.mjs).
 

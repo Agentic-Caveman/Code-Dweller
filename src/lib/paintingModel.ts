@@ -194,6 +194,18 @@ export interface PaintingSource {
   kind: "overlay" | "caveWall" | "import";
   surface?: string;
   sessionId?: string;
+  /** Page the frame was frozen from, when the surface is the live browser. */
+  url?: string;
+  /**
+   * The element picked in the browser at freeze time. Provenance only — the
+   * painting stays valid evidence on its own, and the element attachment is
+   * independently valid without the painting.
+   */
+  element?: {
+    html: string;
+    selector: string;
+    generation: number;
+  };
 }
 
 export interface Painting {

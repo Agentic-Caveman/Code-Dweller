@@ -30,12 +30,14 @@ export const VirtualizedLineSurface = memo(function VirtualizedLineSurface({
   overscan = 16,
   showLineNumbers = true,
   lineClassName,
+  focusLine,
 }: {
   lines: TokenLine[];
   lineHeight?: number;
   overscan?: number;
   showLineNumbers?: boolean;
   lineClassName?: (index: number) => string | undefined;
+  focusLine?: number | null;
 }) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const [scrollTop, setScrollTop] = useState(0);
@@ -50,6 +52,14 @@ export const VirtualizedLineSurface = memo(function VirtualizedLineSurface({
     return () => observer.disconnect();
   }, []);
 
+  useEffect(() => {
+    const container = containerRef.current;
+    if (!container || !focusLine || focusLine < 1 || focusLine > lines.length) return;
+    const nextScrollTop = Math.max(0, (focusLine - 1) * lineHeight - container.clientHeight / 3);
+    container.scrollTop = nextScrollTop;
+    setScrollTop(nextScrollTop);
+  }, [focusLine, lineHeight, lines.length]);
+
   const gutterChars = showLineNumbers ? Math.max(3, String(lines.length).length) : 0;
   const contentChars = useMemo(() => maxLineLength(lines), [lines]);
   const start = Math.max(0, Math.floor(scrollTop / lineHeight) - overscan);
@@ -63,7 +73,7 @@ export const VirtualizedLineSurface = memo(function VirtualizedLineSurface({
       data-line-count={lines.length}
       data-line-height={lineHeight}
       onScroll={(event) => setScrollTop(event.currentTarget.scrollTop)}
-      className="mono h-full overflow-auto text-[12px] text-[var(--text-primary)]"
+      className="mono h-full overflow-auto text-body text-[var(--text-primary)]"
     >
       <div
         style={{
@@ -78,7 +88,7 @@ export const VirtualizedLineSurface = memo(function VirtualizedLineSurface({
             return (
               <div
                 key={index}
-                className={`whitespace-pre px-3 ${lineClassName?.(index) ?? ""}`}
+                className={`whitespace-pre px-3 ${focusLine === index + 1 ? "bg-[rgba(var(--mode-accent-rgb),0.18)] outline outline-1 outline-[rgba(var(--mode-accent-rgb),0.45)]" : ""} ${lineClassName?.(index) ?? ""}`}
                 style={{ height: lineHeight, lineHeight: `${lineHeight}px` }}
               >
                 {showLineNumbers && (
@@ -108,11 +118,13 @@ export const VirtualizedCode = memo(function VirtualizedCode({
   code,
   language,
   showLineNumbers = true,
+  focusLine,
 }: {
   code: string;
   language: string;
   showLineNumbers?: boolean;
+  focusLine?: number | null;
 }) {
   const lines = useMemo(() => highlightLines(code, language), [code, language]);
-  return <VirtualizedLineSurface lines={lines} showLineNumbers={showLineNumbers} />;
+  return <VirtualizedLineSurface lines={lines} showLineNumbers={showLineNumbers} focusLine={focusLine} />;
 });

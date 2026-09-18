@@ -1,21 +1,59 @@
 use super::{
+    compatibility,
     error::{FlintError, FlintErrorCode},
+    host::{CapabilityRequest, CapabilityRequestKind, FlintHost},
     io::{EffectKind, FlintIo},
+    registry, steer,
 };
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::{collections::BTreeMap, env, path::{Path, PathBuf}};
 
-const BOOTSTRAP_CAPABILITIES: &[&str] = &[
+pub(crate) const INITIAL_CAPABILITIES: &[&str] = &[
     "git", "cargo", "rustc", "bun", "node", "python", "python3", "rg",
 ];
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone)]
 pub struct CapabilityManifest {
     pub version: u32,
     pub commands: BTreeMap<String, Capability>,
-    #[serde(skip)]
+    /// WS-D: user "deny always" decisions, persisted with the user's reason so
+    /// the denial can teach it back.
+    pub denied: BTreeMap<String, DeniedCapability>,
     config_dir: PathBuf,
+    pub(crate) invalid_commands: BTreeMap<String, InvalidCapability>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct InvalidCapability {
+    pub raw: Value,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CapabilityHealth {
+    Ready,
+    Missing,
+    Changed,
+    Invalid,
+}
+
+impl CapabilityHealth {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ready => "ready",
+            Self::Missing => "missing",
+            Self::Changed => "changed",
+            Self::Invalid => "invalid",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct CapabilityHealthReport {
+    pub health: CapabilityHealth,
+    pub detail: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -24,76 +62,165 @@ pub struct Capability {
     pub executable: PathBuf,
     #[serde(default = "default_encoding")]
     pub argument_encoding: String,
+    /// SHA-256 of the exact executable bytes authorized by the grant. The
+    /// pathname alone is not a stable capability identity: it can be replaced
+    /// after resolution and before process creation. Legacy manifests may omit
+    /// this field; they remain readable, but resolving that capability fails
+    /// closed and requires a fresh grant rather than silently trusting a
+    /// digest captured after the fact.
+    #[serde(default)]
+    pub sha256: String,
+    /// Airlock provenance: how this grant entered the manifest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<CapabilityProvenance>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CapabilityProvenance {
+    /// `bootstrap`, `path-grant`, or `winget-grant`.
+    pub method: String,
+    pub granted_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeniedCapability {
+    pub reason: String,
+    pub denied_at: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CapabilityManifestWire {
+    version: u32,
+    commands: BTreeMap<String, Value>,
+    #[serde(default)]
+    denied: BTreeMap<String, DeniedCapability>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CapabilityManifestPersist<'a> {
+    version: u32,
+    commands: BTreeMap<String, Value>,
+    denied: &'a BTreeMap<String, DeniedCapability>,
 }
 
 fn default_encoding() -> String {
     "windows-native".to_string()
 }
 
-impl CapabilityManifest {
-    pub fn load_or_bootstrap(config_dir: &Path, io: &FlintIo) -> Result<Self, FlintError> {
-        io.authorize_path(EffectKind::Write, config_dir);
-        io.create_dir_all(config_dir)?;
-        let path = config_dir.join("flint-capabilities.json");
-        io.authorize_path(EffectKind::Read, &path);
-        let mut manifest = if io.exists(&path).unwrap_or(false) {
-            let body = io.read_to_string(&path)?;
-            serde_json::from_str::<Self>(&body).map_err(|error| {
-                FlintError::runtime(
-                    FlintErrorCode::CapabilityDenied,
-                    format!("invalid Flint capability manifest: {error}"),
-                )
-            })?
-        } else {
-            let commands = BOOTSTRAP_CAPABILITIES
-                .iter()
-                .filter_map(|name| detect_absolute(name, io).map(|path| ((*name).to_string(), Capability {
-                    executable: path,
-                    argument_encoding: default_encoding(),
-                })))
-                .collect();
-            let manifest = Self { version: 1, commands, config_dir: config_dir.to_path_buf() };
-            io.authorize_path(EffectKind::Write, &path);
-            let body = serde_json::to_vec_pretty(&manifest).map_err(|error| {
-                FlintError::runtime(FlintErrorCode::CapabilityDenied, error.to_string())
-            })?;
-            io.write(&path, &body, false)?;
-            manifest
-        };
-        manifest.config_dir = config_dir.to_path_buf();
-        for capability in manifest.commands.values() {
-            if !capability.executable.is_absolute() {
-                return Err(FlintError::runtime(
-                    FlintErrorCode::CapabilityDenied,
-                    "Flint capability paths must be absolute",
-                ));
-            }
-            io.authorize_path(EffectKind::Read, &capability.executable);
-            if !io.exists(&capability.executable)? {
-                return Err(FlintError::runtime(
-                    FlintErrorCode::CapabilityDenied,
-                    format!("manifest executable is missing: {}", capability.executable.display()),
-                ));
-            }
-        }
-        Ok(manifest)
-    }
+fn digest_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
 
-    pub fn resolve(&self, command: &str) -> Result<&Capability, FlintError> {
-        self.commands.get(command).ok_or_else(|| {
+fn digest_for_path(path: &Path) -> Result<String, FlintError> {
+    super::host::sha256_digest(path)
+        .map(|digest| digest_hex(&digest))
+        .map_err(|error| {
             FlintError::runtime(
                 FlintErrorCode::CapabilityDenied,
-                format!("external command is not present in the Flint capability manifest: {command}"),
+                format!("could not verify capability executable {}: {error}", path.display()),
             )
         })
+}
+
+fn capture_capability_digest(path: &Path) -> Result<String, FlintError> {
+    digest_for_path(path)
+}
+
+/// Validate exactly the properties a grant will rely on without persisting
+/// anything. First-run discovery uses this so WindowsApps execution aliases
+/// (and any other PATH entry Flint cannot safely open/hash) are reported as
+/// unavailable instead of being staged as an approval that can never commit.
+#[allow(clippy::result_large_err)]
+pub(crate) fn validate_grant_target(
+    executable: &Path,
+    io: &FlintIo<'_>,
+) -> Result<String, FlintError> {
+    if !executable.is_absolute() {
+        return Err(FlintError::runtime(
+            FlintErrorCode::CapabilityDenied,
+            "capability grants must pin an absolute executable path",
+        ));
     }
 
-    pub fn sanitized_environment(
-        &self,
-        additions: &[(String, String)],
-        io: &FlintIo,
-    ) -> Result<Vec<(String, String)>, FlintError> {
-        let allowed = [
+    io.authorize_path(EffectKind::Read, executable);
+    if !io.exists(executable)? {
+        return Err(FlintError::runtime(
+            FlintErrorCode::CapabilityDenied,
+            format!("grant target does not exist or cannot be opened safely: {}", executable.display()),
+        ));
+    }
+    capture_capability_digest(executable)
+}
+
+fn valid_digest(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+}
+
+fn manifest_path(config_dir: &Path) -> PathBuf {
+    config_dir.join("flint-capabilities.json")
+}
+
+fn capability_request(
+    command: &str,
+    kind: CapabilityRequestKind,
+    approved_path: Option<&Path>,
+    detail: String,
+) -> CapabilityRequest {
+    let known = registry::lookup(command);
+    CapabilityRequest {
+        command: command.to_string(),
+        category: known
+            .map(|entry| entry.category.to_string())
+            .unwrap_or_else(|| "other".to_string()),
+        risk: known
+            .map(|entry| entry.risk.as_str().to_string())
+            .unwrap_or_else(|| "process_execution".to_string()),
+        winget_id: known
+            .and_then(|entry| entry.winget_id)
+            .filter(|id| !id.trim().is_empty())
+            .map(str::to_string),
+        kind,
+        approved_path: approved_path.map(|path| path.to_string_lossy().to_string()),
+        detail,
+    }
+}
+
+/// Construct a New request only when the request carries positive evidence:
+/// either an absolute validated PATH result or real registry acquisition
+/// metadata. Callers must not bypass this constructor for New requests.
+fn new_capability_request(
+    command: &str,
+    approved_path: Option<&Path>,
+    detail: String,
+) -> Option<CapabilityRequest> {
+    // The constructor is the final safety boundary: shell builtins and
+    // recognized-but-unsupported shell forms can never become New requests,
+    // even if a direct caller bypasses normal executor dispatch.
+    if super::builtins::is_builtin(command) || compatibility::classify(command).is_some() {
+        return None;
+    }
+    let has_path_evidence = approved_path.map(Path::is_absolute).unwrap_or(false);
+    let has_acquisition_metadata = registry::lookup(command)
+        .and_then(|entry| entry.winget_id)
+        .map(|id| !id.trim().is_empty())
+        .unwrap_or(false);
+    (has_path_evidence || has_acquisition_metadata)
+        .then(|| capability_request(command, CapabilityRequestKind::New, approved_path, detail))
+}
+
+/// FLINT-ENV-001: the single source of truth for what crosses into a child
+/// process, so the policy can be reported to an agent rather than only
+/// enforced against it. A variable that is absent because it was filtered
+/// looks exactly like one the machine does not have, and that ambiguity cost
+/// two sessions a long hunt for an LLVM that was installed the whole time.
+pub(crate) const ENVIRONMENT_ALLOWLIST: &[&str] = &[
             "SystemRoot", "WINDIR", "TEMP", "TMP", "USERPROFILE", "HOME", "APPDATA",
             "LOCALAPPDATA", "LANG", "LC_ALL", "TERM",
             // Windows toolchain discovery. rustc/cc locate MSVC through
@@ -111,7 +238,479 @@ impl CapabilityManifest {
             "VSINSTALLDIR", "VCINSTALLDIR", "VCToolsInstallDir",
             "WindowsSdkDir", "WindowsSDKVersion", "WindowsSdkVerBinPath",
             "LIB", "INCLUDE", "LIBPATH",
+            // Native-dependency build inputs. A `-sys` crate's build.rs locates
+            // its toolchain through these; without them the build fails inside
+            // a dependency with an error that reads as a broken machine.
+            // `LIBCLANG_PATH` is the one that cost two sessions: bindgen
+            // panics without it, and PATH is replaced below, so its fallback
+            // search finds nothing either. Since the move to the first-party
+            // `sherpa-onnx` bindings (which ship pre-generated bindings), the
+            // only crate still reaching for bindgen is `coreaudio-sys`, so on
+            // Windows this variable is now belt-and-braces rather than load-
+            // bearing. It stays because macOS builds still need it.
+            //
+            // Admission rule for anything added here: the variable must name a
+            // toolchain location or build switch, never a credential, endpoint,
+            // or per-user identity. Prefer adding the specific variable a build
+            // script declares in `cargo:rerun-if-env-changed` over guessing at
+            // a family.
+            "LIBCLANG_PATH", "CC", "CXX", "AR",
+            "CMAKE", "CMAKE_GENERATOR", "CMAKE_TOOLCHAIN_FILE", "CMAKE_BUILD_PARALLEL_LEVEL",
+            "SHERPA_ONNX_ARCHIVE_DIR", "SHERPA_ONNX_LIB_DIR",
         ];
+
+impl CapabilityManifest {
+    pub fn load(config_dir: &Path, io: &FlintIo<'_>) -> Result<Self, FlintError> {
+        let path = manifest_path(config_dir);
+        io.authorize_path(EffectKind::Read, &path);
+        if !io.exists(&path)? {
+            return Ok(Self::empty(config_dir));
+        }
+
+        let body = io.read_to_string(&path)?;
+        let wire = serde_json::from_str::<CapabilityManifestWire>(&body).map_err(|error| {
+            FlintError::runtime(
+                FlintErrorCode::CapabilityDenied,
+                format!("invalid Flint capability manifest: {error}"),
+            )
+        })?;
+        if wire.version != 1 {
+            return Err(FlintError::runtime(
+                FlintErrorCode::CapabilityDenied,
+                format!("unsupported Flint capability manifest version: {}", wire.version),
+            ));
+        }
+
+        let mut commands = BTreeMap::new();
+        let mut invalid_commands = BTreeMap::new();
+        for (command, raw) in wire.commands {
+            match serde_json::from_value::<Capability>(raw.clone()) {
+                Ok(capability) => {
+                    commands.insert(command, capability);
+                }
+                Err(error) => {
+                    invalid_commands.insert(
+                        command,
+                        InvalidCapability {
+                            raw,
+                            detail: format!("invalid capability entry: {error}"),
+                        },
+                    );
+                }
+            }
+        }
+
+        Ok(Self {
+            version: wire.version,
+            commands,
+            denied: wire.denied,
+            config_dir: config_dir.to_path_buf(),
+            invalid_commands,
+        })
+    }
+
+    pub fn initialize(
+        config_dir: &Path,
+        approvals: &[(String, PathBuf, String)],
+        io: &FlintIo<'_>,
+    ) -> Result<Self, FlintError> {
+        let mut manifest = Self::load(config_dir, io)?;
+        for (command, executable, method) in approvals {
+            manifest.insert_grant(command, executable.clone(), method, io)?;
+        }
+        manifest.persist(io)?;
+        Ok(manifest)
+    }
+
+    fn empty(config_dir: &Path) -> Self {
+        Self {
+            version: 1,
+            commands: BTreeMap::new(),
+            denied: BTreeMap::new(),
+            config_dir: config_dir.to_path_buf(),
+            invalid_commands: BTreeMap::new(),
+        }
+    }
+
+    pub fn health(
+        &self,
+        command: &str,
+        host: &dyn FlintHost,
+    ) -> Option<CapabilityHealthReport> {
+        if let Some(invalid) = self.invalid_commands.get(command) {
+            return Some(CapabilityHealthReport {
+                health: CapabilityHealth::Invalid,
+                detail: invalid.detail.clone(),
+            });
+        }
+        self.commands
+            .get(command)
+            .map(|capability| self.health_for(command, capability, host))
+    }
+
+    fn health_for(
+        &self,
+        command: &str,
+        capability: &Capability,
+        host: &dyn FlintHost,
+    ) -> CapabilityHealthReport {
+        if let Err(error) = validate_capability_name(command) {
+            return CapabilityHealthReport {
+                health: CapabilityHealth::Invalid,
+                detail: error.message,
+            };
+        }
+        if self.has_case_collision(command) {
+            return CapabilityHealthReport {
+                health: CapabilityHealth::Invalid,
+                detail: format!("case-insensitive capability collision for {command:?}"),
+            };
+        }
+        if !capability.executable.is_absolute() {
+            return CapabilityHealthReport {
+                health: CapabilityHealth::Invalid,
+                detail: "approved executable path is not absolute".to_string(),
+            };
+        }
+        if !valid_digest(&capability.sha256) {
+            return CapabilityHealthReport {
+                health: CapabilityHealth::Invalid,
+                detail: format!("capability digest missing or invalid for '{command}'"),
+            };
+        }
+        let io = FlintIo::new(host);
+        // Capability health is a brokered read of the exact path the user
+        // approved. A fresh FlintIo has no declared effects, so declare that
+        // narrow read before asking it for metadata; otherwise every healthy
+        // capability is misreported as missing via IoDenied.
+        io.authorize_path(EffectKind::Read, &capability.executable);
+        match io.metadata(&capability.executable) {
+            Ok(metadata) if !metadata.is_file() => {
+                return CapabilityHealthReport {
+                    health: CapabilityHealth::Invalid,
+                    detail: format!(
+                        "approved executable is not a file: {}",
+                        capability.executable.display()
+                    ),
+                };
+            }
+            Ok(_) => {}
+            Err(error) => {
+                return CapabilityHealthReport {
+                    health: CapabilityHealth::Missing,
+                    detail: format!(
+                        "approved executable is unavailable at {}: {error}",
+                        capability.executable.display()
+                    ),
+                };
+            }
+        }
+        match digest_for_path(&capability.executable) {
+            Ok(observed) if observed == capability.sha256 => CapabilityHealthReport {
+                health: CapabilityHealth::Ready,
+                detail: "approved executable identity matches".to_string(),
+            },
+            Ok(_) => CapabilityHealthReport {
+                health: CapabilityHealth::Changed,
+                detail: format!(
+                    "approved executable has changed at {}",
+                    capability.executable.display()
+                ),
+            },
+            Err(error) => CapabilityHealthReport {
+                health: CapabilityHealth::Missing,
+                detail: error.message,
+            },
+        }
+    }
+
+    fn has_case_collision(&self, command: &str) -> bool {
+        self.commands
+            .keys()
+            .chain(self.invalid_commands.keys())
+            .any(|existing| existing != command && existing.eq_ignore_ascii_case(command))
+    }
+
+    /// The pinned executable for a manifested command, if any (for `which`).
+    pub fn executable_for(&self, command: &str, host: &dyn FlintHost) -> Option<&PathBuf> {
+        let capability = self.commands.get(command)?;
+        (self.health_for(command, capability, host).health == CapabilityHealth::Ready)
+            .then_some(&capability.executable)
+    }
+
+    /// WS-C + WS-D: resolve an external command, or produce a denial that
+    /// teaches. Every branch out of here carries a steer (I1/I2) — after this
+    /// build no denial is an unexplained dead end.
+    pub fn resolve(
+        &self,
+        command: &str,
+        host: &dyn FlintHost,
+    ) -> Result<&Capability, FlintError> {
+        // Command heads that are recognized shell syntax must never be
+        // interpreted as external programs, regardless of manifest contents or
+        // PATH state. Parser-level checks cover the first command; this resolver
+        // check covers later pipeline/&&/|| positions and direct callers.
+        if let Some(error) = compatibility::refusal(command, 0) {
+            return Err(error);
+        }
+        if let Some(capability) = self.commands.get(command) {
+            let report = self.health_for(command, capability, host);
+            match report.health {
+                CapabilityHealth::Ready => return Ok(capability),
+                CapabilityHealth::Missing => {
+                    host.capability_request(&capability_request(
+                        command,
+                        CapabilityRequestKind::Missing,
+                        Some(&capability.executable),
+                        report.detail.clone(),
+                    ));
+                    return Err(FlintError::runtime(
+                        FlintErrorCode::CapabilityDenied,
+                        format!(
+                            "approved capability '{command}' is no longer available at {}",
+                            capability.executable.display()
+                        ),
+                    )
+                    .with_steer(steer::grant_steer(command)));
+                }
+                CapabilityHealth::Changed => {
+                    host.capability_request(&capability_request(
+                        command,
+                        CapabilityRequestKind::Changed,
+                        Some(&capability.executable),
+                        report.detail.clone(),
+                    ));
+                    return Err(FlintError::runtime(
+                        FlintErrorCode::CapabilityDenied,
+                        format!(
+                            "approved capability '{command}' changed since approval at {}",
+                            capability.executable.display()
+                        ),
+                    )
+                    .with_steer(steer::grant_steer(command)));
+                }
+                CapabilityHealth::Invalid => {
+                    host.capability_request(&capability_request(
+                        command,
+                        CapabilityRequestKind::Invalid,
+                        Some(&capability.executable),
+                        report.detail.clone(),
+                    ));
+                    return Err(FlintError::runtime(
+                        FlintErrorCode::CapabilityDenied,
+                        format!("approved capability '{command}' is invalid: {}", report.detail),
+                    )
+                    .with_steer(steer::grant_steer(command)));
+                }
+            }
+        }
+        if let Some(invalid) = self.invalid_commands.get(command) {
+            let approved_path = invalid
+                .raw
+                .get("executable")
+                .and_then(Value::as_str)
+                .map(Path::new);
+            host.capability_request(&capability_request(
+                command,
+                CapabilityRequestKind::Invalid,
+                approved_path,
+                invalid.detail.clone(),
+            ));
+            return Err(FlintError::runtime(
+                FlintErrorCode::CapabilityDenied,
+                format!("approved capability '{command}' is invalid: {}", invalid.detail),
+            )
+            .with_steer(steer::grant_steer(command)));
+        }
+        if let Some(denied) = self.denied.get(command) {
+            return Err(FlintError {
+                code: FlintErrorCode::PolicyDenied,
+                message: format!("'{command}' was permanently denied by the user"),
+                io_failure: None,
+                offset: 0,
+                construct: None,
+                retryable: false,
+                steer: Some(
+                    super::error::Steer::new("user_denied")
+                        .use_instead("a different approach")
+                        .note(format!("user's reason: {}", denied.reason)),
+                ),
+            });
+        }
+        if let Some(alias) = steer::alias_steer(command) {
+            return Err(FlintError::runtime(
+                FlintErrorCode::CapabilityDenied,
+                format!(
+                    "external command is not present in the Flint capability manifest: {command}"
+                ),
+            )
+            .with_steer(alias));
+        }
+        validate_capability_name(command)?;
+
+        if let Some(path) = host.find_executable_on_path(command) {
+            if let Some(request) = new_capability_request(
+                command,
+                Some(&path),
+                format!(
+                    "{command} resolves to a validated executable on the effective PATH at {}",
+                    path.display()
+                ),
+            ) {
+                host.capability_request(&request);
+                return Err(FlintError::runtime(
+                    FlintErrorCode::CapabilityDenied,
+                    format!(
+                        "external command is not present in the Flint capability manifest: {command}"
+                    ),
+                )
+                .with_steer(steer::grant_steer(command)));
+            }
+        }
+
+        if registry::lookup(command).is_some() {
+            if let Some(request) = new_capability_request(
+                command,
+                None,
+                format!("{command} is not currently in the Approved Program List"),
+            ) {
+                host.capability_request(&request);
+                return Err(FlintError::runtime(
+                    FlintErrorCode::CapabilityDenied,
+                    format!(
+                        "external command is not present in the Flint capability manifest: {command}"
+                    ),
+                )
+                .with_steer(steer::grant_steer(command)));
+            }
+        }
+
+        Err(FlintError::runtime(
+            FlintErrorCode::ExecutionFailed,
+            format!("unknown or unsupported command: {command}"),
+        )
+        .with_steer(steer::unknown_command_steer(command)))
+    }
+
+    /// WS-D grant: pin an absolute executable path (never a runtime PATH
+    /// lookup), record provenance, persist, and refresh the shim directory.
+    pub fn grant(
+        &mut self,
+        command: &str,
+        executable: PathBuf,
+        method: &str,
+        io: &FlintIo<'_>,
+    ) -> Result<(), FlintError> {
+        self.insert_grant(command, executable, method, io)?;
+        self.persist(io)
+    }
+
+    fn insert_grant(
+        &mut self,
+        command: &str,
+        executable: PathBuf,
+        method: &str,
+        io: &FlintIo<'_>,
+    ) -> Result<(), FlintError> {
+        let key = command.to_ascii_lowercase();
+        for existing in self.commands.keys().chain(self.invalid_commands.keys()) {
+            if existing.to_ascii_lowercase() == key && existing != command {
+                return Err(FlintError::runtime(
+                    FlintErrorCode::CapabilityDenied,
+                    format!("case-insensitive capability collision: {existing:?} and {command:?}"),
+                ));
+            }
+        }
+        validate_capability_name(command)?;
+
+        let sha256 = validate_grant_target(&executable, io)?;
+        self.denied.remove(command);
+        self.invalid_commands.remove(command);
+        self.commands.insert(
+            command.to_string(),
+            Capability {
+                executable,
+                argument_encoding: default_encoding(),
+                sha256,
+                provenance: Some(CapabilityProvenance {
+                    method: method.to_string(),
+                    granted_at: now_stamp(),
+                }),
+            },
+        );
+        Ok(())
+    }
+
+    /// WS-D deny-always: a persisted permanent policy denial carrying the
+    /// user's reason in the steer text.
+    pub fn deny_always(
+        &mut self,
+        command: &str,
+        reason: &str,
+        io: &FlintIo<'_>,
+    ) -> Result<(), FlintError> {
+        self.commands.remove(command);
+        self.invalid_commands.remove(command);
+        self.denied.insert(
+            command.to_string(),
+            DeniedCapability {
+                reason: if reason.trim().is_empty() {
+                    "denied by the user".to_string()
+                } else {
+                    reason.trim().to_string()
+                },
+                denied_at: now_stamp(),
+            },
+        );
+        self.persist(io)
+    }
+
+    fn persist(&self, io: &FlintIo<'_>) -> Result<(), FlintError> {
+        io.authorize_path(EffectKind::Write, &self.config_dir);
+        io.create_dir_all(&self.config_dir)?;
+        let path = manifest_path(&self.config_dir);
+        io.authorize_path(EffectKind::Write, &path);
+        let mut commands = BTreeMap::new();
+        for (command, invalid) in &self.invalid_commands {
+            commands.insert(command.clone(), invalid.raw.clone());
+        }
+        for (command, capability) in &self.commands {
+            commands.insert(
+                command.clone(),
+                serde_json::to_value(capability).map_err(|error| {
+                    FlintError::runtime(FlintErrorCode::CapabilityDenied, error.to_string())
+                })?,
+            );
+        }
+        let persisted = CapabilityManifestPersist {
+            version: self.version,
+            commands,
+            denied: &self.denied,
+        };
+        let body = serde_json::to_vec_pretty(&persisted).map_err(|error| {
+            FlintError::runtime(FlintErrorCode::CapabilityDenied, error.to_string())
+        })?;
+        io.write(&path, &body, false)
+    }
+
+    #[allow(dead_code)]
+    pub fn sanitized_environment(
+
+        &self,
+        additions: &[(String, String)],
+        io: &FlintIo<'_>,
+    ) -> Result<Vec<(String, String)>, FlintError> {
+        let first = self.commands.keys().next().map(|s| s.as_str()).unwrap_or("");
+        self.sanitized_environment_for(first, additions, io)
+    }
+
+    pub fn sanitized_environment_for(
+        &self,
+        root_command: &str,
+        additions: &[(String, String)],
+        io: &FlintIo<'_>,
+    ) -> Result<Vec<(String, String)>, FlintError> {
+        let allowed = ENVIRONMENT_ALLOWLIST;
         let mut values = BTreeMap::new();
         for key in allowed {
             if let Ok(value) = env::var(key) {
@@ -119,9 +718,19 @@ impl CapabilityManifest {
             }
         }
         let shim_dir = self.config_dir.join("flint-bin");
+        super::host::check_reparse_safe(&shim_dir)
+            .map_err(|err| FlintError::runtime(FlintErrorCode::CapabilityDenied, err))?;
         io.authorize_tree(EffectKind::Write, &shim_dir);
         io.create_dir_all(&shim_dir)?;
+        super::host::check_reparse_safe(&shim_dir)
+            .map_err(|err| FlintError::runtime(FlintErrorCode::CapabilityDenied, err))?;
         for (name, capability) in &self.commands {
+            if self.health_for(name, capability, io.host()).health != CapabilityHealth::Ready {
+                #[cfg(windows)]
+                remove_projection_files(&shim_dir, name, io)?;
+                continue;
+            }
+
             #[cfg(windows)]
             {
                 let shim = shim_dir.join(format!("{name}.cmd"));
@@ -130,7 +739,45 @@ impl CapabilityManifest {
                 io.write(&shim, format!("@echo off\r\n\"{target}\" %*\r\n").as_bytes(), false)?;
             }
         }
+
+        #[cfg(windows)]
+        for name in self.invalid_commands.keys() {
+            if validate_capability_name(name).is_ok() {
+                remove_projection_files(&shim_dir, name, io)?;
+            }
+        }
+
+        #[cfg(windows)]
+        if let Some(capability) = self.commands.get(root_command).filter(|capability| {
+            self.health_for(root_command, capability, io.host()).health == CapabilityHealth::Ready
+        }) {
+            let is_exe = capability
+                .executable
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .map_or(false, |ext| ext.eq_ignore_ascii_case("exe"));
+            if is_exe {
+                let destination = shim_dir.join(format!("{root_command}.exe"));
+                let dest_parent = destination
+                    .parent()
+                    .ok_or_else(|| FlintError::runtime(FlintErrorCode::CapabilityDenied, "destination parent missing"))?;
+                if io.host().path_identity(dest_parent) != io.host().path_identity(&shim_dir) {
+                    return Err(FlintError::runtime(
+                        FlintErrorCode::CapabilityDenied,
+                        "projection destination parent does not match shim directory",
+                    ));
+                }
+                io.authorize_path(EffectKind::Write, &destination);
+                io.host()
+                    .project_executable(&capability.executable, &destination)
+                    .map_err(|err| FlintError::runtime(FlintErrorCode::CapabilityDenied, format!("projection failed: {err}")))?;
+            }
+        }
+
         values.insert("PATH".to_string(), shim_dir.to_string_lossy().to_string());
+        // A child that finds a variable missing can now tell the difference
+        // between "this machine lacks it" and "Flint did not pass it on".
+        values.insert("FLINT_ENV_FILTERED".to_string(), "1".to_string());
         for (key, value) in additions {
             if matches!(key.to_ascii_uppercase().as_str(), "HTTP_PROXY" | "HTTPS_PROXY" | "NO_PROXY") {
                 values.insert(key.clone(), value.clone());
@@ -138,40 +785,680 @@ impl CapabilityManifest {
         }
         Ok(values.into_iter().collect())
     }
+
 }
 
-fn detect_absolute(name: &str, io: &FlintIo) -> Option<PathBuf> {
-    let path = env::var_os("PATH")?;
-    let extensions = if cfg!(windows) {
-        vec![".exe", ".cmd", ".bat", ""]
-    } else {
-        vec![""]
-    };
-    for directory in env::split_paths(&path) {
-        for extension in &extensions {
-            let candidate = directory.join(format!("{name}{extension}"));
-            io.authorize_path(EffectKind::Read, &candidate);
-            if io.exists(&candidate).unwrap_or(false) {
-                return io.canonicalize(&candidate).ok().or(Some(candidate));
-            }
+#[cfg(test)]
+pub(crate) fn capability_name_is_safe(command: &str) -> bool {
+    validate_capability_name(command).is_ok()
+}
+
+fn validate_capability_name(command: &str) -> Result<(), FlintError> {
+    let valid_len = (1..=64).contains(&command.len());
+    let valid_chars = command
+        .bytes()
+        .enumerate()
+        .all(|(index, byte)| {
+            byte.is_ascii_lowercase()
+                || byte.is_ascii_digit()
+                || (index > 0 && matches!(byte, b'.' | b'_' | b'+' | b'-'))
+        });
+    let lower = command.to_ascii_lowercase();
+    let stem = lower.split('.').next().unwrap_or_default();
+    let reserved = matches!(stem, "con" | "prn" | "aux" | "nul")
+        || matches!(stem.strip_prefix("com"), Some("1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9"))
+        || matches!(stem.strip_prefix("lpt"), Some("1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9"));
+    let generated_suffix = lower.ends_with(".cmd") || lower.ends_with(".exe");
+    let invalid_ending = command.ends_with('.') || command.ends_with(' ');
+    if !valid_len || !valid_chars || reserved || generated_suffix || invalid_ending {
+        return Err(FlintError::runtime(
+            FlintErrorCode::CapabilityDenied,
+            format!("invalid capability name for Flint projection: {command:?}"),
+        ));
+    }
+    Ok(())
+}
+
+fn now_stamp() -> String {
+    chrono::Utc::now().to_rfc3339()
+}
+
+#[cfg(windows)]
+fn remove_projection_files(
+    shim_dir: &Path,
+    command: &str,
+    io: &FlintIo<'_>,
+) -> Result<(), FlintError> {
+    for extension in ["cmd", "exe"] {
+        let path = shim_dir.join(format!("{command}.{extension}"));
+        io.authorize_path(EffectKind::Read, &path);
+        io.authorize_path(EffectKind::Delete, &path);
+        if io.exists(&path)? {
+            io.remove(&path, false)?;
         }
     }
-    None
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::flint::host::StandaloneHost;
 
     #[test]
     fn sanitized_path_exposes_only_broker_shim_directory() {
         let temp = tempfile::tempdir().unwrap();
-        let io = FlintIo::new();
-        let manifest = CapabilityManifest::load_or_bootstrap(temp.path(), &io).unwrap();
-        assert!(manifest.resolve("definitely-not-manifested").is_err());
+        let host = StandaloneHost::new();
+        let io = FlintIo::new(&host);
+        let manifest = CapabilityManifest::load(temp.path(), &io).unwrap();
+        assert!(manifest.resolve("definitely-not-manifested", &host).is_err());
         let env = manifest.sanitized_environment(&[], &io).unwrap();
         let path = env.iter().find(|(key, _)| key == "PATH").map(|(_, value)| value).unwrap();
         assert_eq!(Path::new(path), temp.path().join("flint-bin"));
         assert!(!path.contains(';'), "PATH must contain only the broker shim directory");
+    }
+
+    #[test]
+    fn native_build_toolchain_variables_reach_the_child() {
+        // Regression: LIBCLANG_PATH was stripped, so every `cargo` run under
+        // Flint died inside a dependency's bindgen step. The shell's own env
+        // probe reads the same stripped environment, so the failure presented
+        // as "this machine has no LLVM" and two sessions looped on it.
+        //
+        // The crate that originally triggered it (sherpa-rs-sys) is gone, but
+        // the stripping bug it exposed is general to every `-sys` crate, so
+        // the guard stays.
+        let temp = tempfile::tempdir().unwrap();
+        let host = StandaloneHost::with_effective_path(Vec::<PathBuf>::new());
+        let io = FlintIo::new(&host);
+        let manifest = CapabilityManifest::load(temp.path(), &io).unwrap();
+
+        std::env::set_var("LIBCLANG_PATH", "C:\\some\\clang\\native");
+        let env = manifest.sanitized_environment(&[], &io).unwrap();
+        std::env::remove_var("LIBCLANG_PATH");
+
+        let value = env
+            .iter()
+            .find(|(key, _)| key == "LIBCLANG_PATH")
+            .map(|(_, value)| value.as_str());
+        assert_eq!(value, Some("C:\\some\\clang\\native"));
+    }
+
+    #[test]
+    fn every_resolve_denial_teaches_and_registry_emits_a_grant_request() {
+        let temp = tempfile::tempdir().unwrap();
+        let host = StandaloneHost::with_effective_path(Vec::<PathBuf>::new());
+        let io = FlintIo::new(&host);
+        let manifest = CapabilityManifest::load(temp.path(), &io).unwrap();
+
+        // Alias steer: package managers name their sanctioned replacement.
+        let npm = manifest.resolve("npm", &host).unwrap_err();
+        assert_eq!(npm.steer.as_ref().unwrap().use_instead.as_deref(), Some("bun"));
+
+        // Registry recognition: denial + a typed capability request.
+        let ffmpeg = manifest.resolve("ffmpeg", &host).unwrap_err();
+        assert_eq!(ffmpeg.steer.as_ref().unwrap().kind, "capability_grant");
+        let requests = host.drain_capability_requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].command, "ffmpeg");
+        assert_eq!(requests[0].kind, CapabilityRequestKind::New);
+        assert_eq!(requests[0].winget_id.as_deref(), Some("Gyan.FFmpeg"));
+
+        // Unknown-but-safe and not present: ordinary command failure, no
+        // capability request, and no capability-grant steer.
+        let unknown = manifest.resolve("no-such-tool-xyz", &host).unwrap_err();
+        assert_eq!(unknown.code, FlintErrorCode::ExecutionFailed);
+        assert_eq!(unknown.steer.as_ref().unwrap().kind, "unknown_command");
+        let requests = host.drain_capability_requests();
+        assert!(requests.is_empty());
+    }
+
+    #[test]
+    fn new_requests_require_path_or_acquisition_evidence() {
+        let temp = tempfile::tempdir().unwrap();
+        let bin_dir = temp.path().join("bin");
+        std::fs::create_dir(&bin_dir).unwrap();
+        let executable = if cfg!(windows) {
+            bin_dir.join("controlled-tool.exe")
+        } else {
+            bin_dir.join("controlled-tool")
+        };
+        std::fs::write(&executable, b"controlled executable fixture").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut permissions = std::fs::metadata(&executable).unwrap().permissions();
+            permissions.set_mode(0o755);
+            std::fs::set_permissions(&executable, permissions).unwrap();
+        }
+
+        let host = StandaloneHost::with_effective_path([bin_dir]);
+        let io = FlintIo::new(&host);
+        let manifest = CapabilityManifest::load(temp.path(), &io).unwrap();
+        let error = manifest.resolve("controlled-tool", &host).unwrap_err();
+        assert_eq!(error.code, FlintErrorCode::CapabilityDenied);
+        assert_eq!(error.steer.as_ref().unwrap().kind, "capability_grant");
+
+        let requests = host.drain_capability_requests();
+        assert_eq!(requests.len(), 1);
+        let request = &requests[0];
+        assert_eq!(request.kind, CapabilityRequestKind::New);
+        assert_eq!(request.command, "controlled-tool");
+        assert_eq!(request.approved_path.as_deref(), Some(executable.to_string_lossy().as_ref()));
+        assert!(Path::new(request.approved_path.as_deref().unwrap()).is_absolute());
+        assert!(request.winget_id.is_none());
+    }
+
+    /// The category regression, driven by the real mined corpus rather than by
+    /// the one token that was reported.
+    ///
+    /// `commandHeadsByUniqueCommand` is the head distribution across 1,027 real
+    /// `run_command` invocations from both data roots. Every one of those heads
+    /// can reach the approval boundary, and under the previous rule every head
+    /// that was not a builtin or a denied alias produced an Approved Program
+    /// Request — including PowerShell cmdlets, DOS verbs and script filenames
+    /// that no PATH approval could ever make runnable.
+    ///
+    /// The PATH here is deliberately EMPTY. That makes PATH evidence impossible
+    /// by construction, so the assertion is machine-independent: on a host with
+    /// nothing installed, the only approval card the entire corpus may produce
+    /// is a registry-backed acquisition offer. A test that read the real PATH
+    /// would pass or fail according to what happens to be installed on it.
+    #[test]
+    fn no_corpus_head_can_request_approval_without_acquisition_evidence() {
+        #[derive(serde::Deserialize)]
+        struct Observed {
+            #[serde(rename = "commandHeadsByUniqueCommand")]
+            command_heads_by_unique_command: std::collections::BTreeMap<String, u64>,
+        }
+        #[derive(serde::Deserialize)]
+        struct Corpus {
+            observed: Observed,
+        }
+
+        let corpus: Corpus =
+            serde_json::from_str(include_str!("../../flint-oracle/corpus-v1.json")).unwrap();
+        let heads = corpus.observed.command_heads_by_unique_command;
+        assert!(
+            heads.contains_key("command") && heads.contains_key("exit"),
+            "the corpus must still carry the reported heads, or this test has stopped covering them"
+        );
+
+        let temp = tempfile::tempdir().unwrap();
+        let host = StandaloneHost::with_effective_path(Vec::<PathBuf>::new());
+        let io = FlintIo::new(&host);
+        let manifest = CapabilityManifest::load(temp.path(), &io).unwrap();
+
+        let mut builtins = 0_usize;
+        let mut unsupported_shell_forms = 0_usize;
+        let mut acquisition_offers = Vec::new();
+        let mut denied_without_request = 0_usize;
+
+        for head in heads.keys() {
+            if super::super::builtins::is_builtin(head) {
+                builtins += 1;
+                continue;
+            }
+            if compatibility::classify(head).is_some() {
+                assert!(
+                    manifest.resolve(head, &host).is_err(),
+                    "{head} is a recognized shell form and must be refused"
+                );
+                assert!(
+                    host.drain_capability_requests().is_empty(),
+                    "{head} is shell syntax and must never reach the Approved Program List"
+                );
+                unsupported_shell_forms += 1;
+                continue;
+            }
+
+            let _ = manifest.resolve(head, &host);
+            let requests = host.drain_capability_requests();
+            if requests.is_empty() {
+                denied_without_request += 1;
+                continue;
+            }
+            for request in requests {
+                assert_eq!(
+                    request.kind,
+                    CapabilityRequestKind::New,
+                    "{head} produced a non-New request against an empty manifest"
+                );
+                let winget = request.winget_id.clone().unwrap_or_default();
+                assert!(
+                    !winget.trim().is_empty(),
+                    "{head} offered approval with neither PATH evidence nor an acquisition route"
+                );
+                acquisition_offers.push(head.clone());
+            }
+        }
+
+        // Printed rather than pinned to an exact number: the corpus is a frozen
+        // artifact but the registry is not, so pinning the tally would turn a
+        // legitimate registry addition into a failing test. The invariant above
+        // is what is actually being asserted.
+        println!(
+            "corpus heads={} builtins={} unsupported_shell_forms={} acquisition_offers={} denied_without_request={} offers={:?}",
+            heads.len(),
+            builtins,
+            unsupported_shell_forms,
+            acquisition_offers.len(),
+            denied_without_request,
+            acquisition_offers,
+        );
+    }
+
+    /// A PATH hit is only evidence if the platform could actually run it.
+    /// The fixture is non-executable for each platform's own reason — no
+    /// PATHEXT extension on Windows, no mode bits on Unix — so both arms
+    /// assert the same invariant rather than one arm asserting nothing.
+    #[test]
+    fn a_non_executable_path_hit_is_not_evidence_for_a_new_request() {
+        let temp = tempfile::tempdir().unwrap();
+        let bin_dir = temp.path().join("bin");
+        std::fs::create_dir(&bin_dir).unwrap();
+        let data_file = bin_dir.join("controlled-data");
+        std::fs::write(&data_file, b"not a program").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut permissions = std::fs::metadata(&data_file).unwrap().permissions();
+            permissions.set_mode(0o644);
+            std::fs::set_permissions(&data_file, permissions).unwrap();
+        }
+
+        let host = StandaloneHost::with_effective_path([bin_dir]);
+        let io = FlintIo::new(&host);
+        let manifest = CapabilityManifest::load(temp.path(), &io).unwrap();
+        let error = manifest.resolve("controlled-data", &host).unwrap_err();
+
+        assert_eq!(error.code, FlintErrorCode::ExecutionFailed);
+        assert_eq!(error.steer.as_ref().unwrap().kind, "unknown_command");
+        assert!(
+            host.drain_capability_requests().is_empty(),
+            "a readable data file on PATH is not an approvable program"
+        );
+    }
+
+    #[test]
+    fn invalid_unknown_commands_are_denied_without_capability_requests() {
+        let temp = tempfile::tempdir().unwrap();
+        let host = StandaloneHost::new();
+        let io = FlintIo::new(&host);
+        let manifest = CapabilityManifest::load(temp.path(), &io).unwrap();
+
+        for command in ["../tool", "tools\\tool", "", "NewTool", "tool.exe", "tool.cmd"] {
+            let error = manifest.resolve(command, &host).unwrap_err();
+            assert_eq!(error.code, FlintErrorCode::CapabilityDenied, "{command:?}");
+            assert!(error.message.contains("invalid capability name"), "{error:?}");
+        }
+        assert!(host.drain_capability_requests().is_empty());
+    }
+
+    #[test]
+    fn grants_pin_absolute_paths_and_deny_always_persists_the_reason() {
+        let temp = tempfile::tempdir().unwrap();
+        let host = StandaloneHost::new();
+        let io = FlintIo::new(&host);
+        let mut manifest = CapabilityManifest::load(temp.path(), &io).unwrap();
+
+        // Relative grant target is refused (no runtime PATH lookups, ever).
+        let error = manifest
+            .grant("probe", PathBuf::from("probe.exe"), "path-grant", &io)
+            .unwrap_err();
+        assert!(error.message.contains("absolute"));
+
+        // A real absolute target pins with provenance and persists.
+        let target = temp.path().join("probe.exe");
+        io.authorize_path(EffectKind::Write, &target);
+        io.write(&target, b"stub", false).unwrap();
+        manifest
+            .grant("probe", target.clone(), "path-grant", &io)
+            .unwrap();
+        let reloaded = CapabilityManifest::load(temp.path(), &io).unwrap();
+        let granted = reloaded.resolve("probe", &host).unwrap();
+        assert_eq!(granted.provenance.as_ref().unwrap().method, "path-grant");
+
+        // Deny-always persists the user's reason into the steer.
+        let mut reloaded = reloaded;
+        reloaded
+            .deny_always("probe", "we use the builtin instead", &io)
+            .unwrap();
+        let denied = CapabilityManifest::load(temp.path(), &io).unwrap();
+        let error = denied.resolve("probe", &host).unwrap_err();
+        assert_eq!(error.code, FlintErrorCode::PolicyDenied);
+        assert!(!error.retryable);
+        assert!(error
+            .steer
+            .unwrap()
+            .note
+            .unwrap()
+            .contains("we use the builtin instead"));
+    }
+
+    #[test]
+    fn c13_grants_pin_digest_and_resolution_rejects_replaced_bytes() {
+        let temp = tempfile::tempdir().unwrap();
+        let host = StandaloneHost::new();
+        let io = FlintIo::new(&host);
+        let mut manifest = CapabilityManifest::load(temp.path(), &io).unwrap();
+        let executable = temp.path().join("fixture.bin");
+        std::fs::write(&executable, b"authorized-bytes").unwrap();
+
+        manifest
+            .grant("fixture", executable.clone(), "path-grant", &io)
+            .unwrap();
+        let granted = manifest.resolve("fixture", &host).unwrap();
+        assert_eq!(granted.sha256.len(), 64);
+        let persisted = std::fs::read_to_string(temp.path().join("flint-capabilities.json"))
+            .unwrap();
+        assert!(persisted.contains("\"sha256\""));
+
+        std::fs::write(&executable, b"replacement-bytes").unwrap();
+        let error = manifest
+            .resolve("fixture", &host)
+            .expect_err("a replacement must invalidate the old capability");
+        assert_eq!(error.code, FlintErrorCode::CapabilityDenied);
+        assert!(error.message.contains("changed since approval"), "{error:?}");
+        let requests = host.drain_capability_requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].kind, CapabilityRequestKind::Changed);
+        let executable_text = executable.to_string_lossy().to_string();
+        assert_eq!(
+            requests[0].approved_path.as_deref(),
+            Some(executable_text.as_str())
+        );
+        let after = std::fs::read_to_string(temp.path().join("flint-capabilities.json")).unwrap();
+        assert_eq!(persisted, after, "digest drift must not rewrite authorization");
+    }
+
+    #[test]
+    fn missing_capability_emits_targeted_repair_request_and_keeps_authorization_history() {
+        let temp = tempfile::tempdir().unwrap();
+        let host = StandaloneHost::new();
+        let io = FlintIo::new(&host);
+        let executable = temp.path().join("missing-tool.bin");
+        std::fs::write(&executable, b"approved").unwrap();
+        let mut manifest = CapabilityManifest::load(temp.path(), &io).unwrap();
+        manifest
+            .grant("git", executable.clone(), "path-grant", &io)
+            .unwrap();
+        let persisted = std::fs::read_to_string(temp.path().join("flint-capabilities.json")).unwrap();
+
+        std::fs::remove_file(&executable).unwrap();
+        let error = manifest.resolve("git", &host).unwrap_err();
+        assert_eq!(error.code, FlintErrorCode::CapabilityDenied);
+        assert!(error.message.contains("no longer available"), "{error:?}");
+        let requests = host.drain_capability_requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].kind, CapabilityRequestKind::Missing);
+        let executable_text = executable.to_string_lossy().to_string();
+        assert_eq!(requests[0].approved_path.as_deref(), Some(executable_text.as_str()));
+        assert_eq!(
+            persisted,
+            std::fs::read_to_string(temp.path().join("flint-capabilities.json")).unwrap(),
+            "missing executables must remain remembered, not silently deleted"
+        );
+    }
+
+    #[test]
+    fn explicit_reauthorization_captures_new_digest_and_restores_resolution() {
+        let temp = tempfile::tempdir().unwrap();
+        let host = StandaloneHost::new();
+        let io = FlintIo::new(&host);
+        let executable = temp.path().join("upgrade.bin");
+        std::fs::write(&executable, b"version-one").unwrap();
+        let mut manifest = CapabilityManifest::load(temp.path(), &io).unwrap();
+        manifest
+            .grant("git", executable.clone(), "path-grant", &io)
+            .unwrap();
+        let old_digest = manifest.commands["git"].sha256.clone();
+
+        std::fs::write(&executable, b"version-two").unwrap();
+        manifest.resolve("git", &host).unwrap_err();
+        assert_eq!(host.drain_capability_requests()[0].kind, CapabilityRequestKind::Changed);
+        assert_eq!(manifest.commands["git"].sha256, old_digest);
+
+        manifest
+            .grant("git", executable.clone(), "path-grant", &io)
+            .unwrap();
+        let new_digest = manifest.commands["git"].sha256.clone();
+        assert_ne!(new_digest, old_digest);
+        let reloaded = CapabilityManifest::load(temp.path(), &io).unwrap();
+        assert_eq!(reloaded.commands["git"].sha256, new_digest);
+        assert_eq!(
+            reloaded.health("git", &host).unwrap().health,
+            CapabilityHealth::Ready
+        );
+        assert_eq!(reloaded.resolve("git", &host).unwrap().executable, executable);
+    }
+
+    #[test]
+    fn malformed_entry_is_quarantined_while_grant_regrant_and_deny_remain_usable() {
+        let temp = tempfile::tempdir().unwrap();
+        let body = serde_json::json!({
+            "version": 1,
+            "commands": {
+                "python": {
+                    "executable": 17,
+                    "argumentEncoding": "windows-native",
+                    "sha256": "not-a-digest"
+                }
+            },
+            "denied": {}
+        });
+        std::fs::write(
+            temp.path().join("flint-capabilities.json"),
+            serde_json::to_vec_pretty(&body).unwrap(),
+        )
+        .unwrap();
+        let host = StandaloneHost::new();
+        let io = FlintIo::new(&host);
+        let mut manifest = CapabilityManifest::load(temp.path(), &io).unwrap();
+        assert_eq!(
+            manifest.health("python", &host).unwrap().health,
+            CapabilityHealth::Invalid
+        );
+
+        let healthy = std::env::current_exe().unwrap();
+        manifest
+            .grant("git", healthy.clone(), "path-grant", &io)
+            .unwrap();
+        let reloaded = CapabilityManifest::load(temp.path(), &io).unwrap();
+        assert_eq!(reloaded.resolve("git", &host).unwrap().executable, healthy);
+        assert_eq!(
+            reloaded.health("python", &host).unwrap().health,
+            CapabilityHealth::Invalid,
+            "unrelated administration must preserve quarantined history"
+        );
+
+        let mut reloaded = reloaded;
+        reloaded
+            .grant("python", std::env::current_exe().unwrap(), "path-grant", &io)
+            .unwrap();
+        assert_eq!(
+            reloaded.health("python", &host).unwrap().health,
+            CapabilityHealth::Ready
+        );
+        reloaded
+            .deny_always("python", "not approved anymore", &io)
+            .unwrap();
+        let denied = CapabilityManifest::load(temp.path(), &io).unwrap();
+        assert!(!denied.commands.contains_key("python"));
+        assert!(!denied.invalid_commands.contains_key("python"));
+        assert_eq!(denied.denied["python"].reason, "not approved anymore");
+    }
+
+    #[test]
+    fn first_run_initialization_is_explicit_and_hashes_only_selected_programs() {
+        let temp = tempfile::tempdir().unwrap();
+        let config = temp.path().join("config");
+        let host = StandaloneHost::new();
+        let io = FlintIo::new(&host);
+        let loaded = CapabilityManifest::load(&config, &io).unwrap();
+        assert!(loaded.commands.is_empty());
+        assert!(!config.exists(), "read-only load must not create first-run state");
+
+        let executable = std::env::current_exe().unwrap();
+        let initialized = CapabilityManifest::initialize(
+            &config,
+            &[(
+                "git".to_string(),
+                executable.clone(),
+                "first-run-manual".to_string(),
+            )],
+            &io,
+        )
+        .unwrap();
+        assert!(config.join("flint-capabilities.json").is_file());
+        assert_eq!(initialized.commands.len(), 1);
+        assert_eq!(initialized.commands["git"].sha256.len(), 64);
+        assert_eq!(
+            initialized.commands["git"].provenance.as_ref().unwrap().method,
+            "first-run-manual"
+        );
+        assert_eq!(initialized.resolve("git", &host).unwrap().executable, executable);
+    }
+
+    #[test]
+    fn c13_legacy_manifest_requires_regrant_before_external_resolution() {
+        let temp = tempfile::tempdir().unwrap();
+        let host = StandaloneHost::new();
+        let io = FlintIo::new(&host);
+        let executable = temp.path().join("legacy.bin");
+        std::fs::write(&executable, b"legacy-bytes").unwrap();
+        let manifest = serde_json::json!({
+            "version": 1,
+            "commands": {
+                "legacy": {
+                    "executable": executable,
+                    "argumentEncoding": "windows-native"
+                }
+            },
+            "denied": {}
+        });
+        std::fs::write(
+            temp.path().join("flint-capabilities.json"),
+            serde_json::to_vec_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        let loaded = CapabilityManifest::load(temp.path(), &io).unwrap();
+        let error = loaded
+            .resolve("legacy", &host)
+            .expect_err("a legacy capability without a pinned digest must not run");
+        assert_eq!(error.code, FlintErrorCode::CapabilityDenied);
+        assert!(error.message.contains("regrant") || error.message.contains("invalid"));
+    }
+
+    #[test]
+    fn manifest_load_isolates_projection_unsafe_command_names() {
+        for command in [
+            "../bun",
+            r"tools\bun",
+            "bun.exe",
+            "bun.cmd",
+            "con",
+            "LPT1.txt",
+            "trailing.",
+            "trailing ",
+            "",
+            "éxec",
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let target = std::env::current_exe().unwrap();
+            let body = serde_json::json!({
+                "version": 1,
+                "commands": {
+                    (command): {
+                        "executable": target,
+                        "argumentEncoding": "windows-native"
+                    }
+                },
+                "denied": {}
+            });
+            use std::{fs as disk};
+            disk::write(
+                temp.path().join("flint-capabilities.json"),
+                serde_json::to_vec_pretty(&body).unwrap(),
+            )
+            .unwrap();
+
+
+            let host = StandaloneHost::new();
+            let io = FlintIo::new(&host);
+            let loaded = CapabilityManifest::load(temp.path(), &io).unwrap();
+            let report = loaded
+                .health(command, &host)
+                .expect("invalid entry remains visible");
+            assert_eq!(report.health, CapabilityHealth::Invalid, "{command:?}");
+            assert!(report.detail.contains("invalid capability name"), "{report:?}");
+        }
+    }
+
+    #[test]
+    fn grant_rejects_case_insensitive_capability_collisions() {
+        let temp = tempfile::tempdir().unwrap();
+        let host = StandaloneHost::new();
+        let io = FlintIo::new(&host);
+        let target = std::env::current_exe().unwrap();
+        let mut manifest = CapabilityManifest::load(temp.path(), &io).unwrap();
+
+        manifest.grant("fixture", target.clone(), "test", &io).unwrap();
+        let error = manifest.grant("FIXTURE", target, "test", &io).unwrap_err();
+
+        assert_eq!(error.code, FlintErrorCode::CapabilityDenied);
+        assert!(error.message.contains("case-insensitive"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn sanitized_environment_projects_only_the_current_native_root() {
+        let temp = tempfile::tempdir().unwrap();
+        let host = StandaloneHost::new();
+        let io = FlintIo::new(&host);
+        let target = std::env::current_exe().unwrap();
+        let mut manifest = CapabilityManifest::load(temp.path(), &io).unwrap();
+        manifest.grant("root-runtime", target.clone(), "test", &io).unwrap();
+        manifest.grant("unrelated-runtime", target, "test", &io).unwrap();
+
+        let env = manifest
+            .sanitized_environment_for("root-runtime", &[], &io)
+            .unwrap();
+        let shim_dir = temp.path().join("flint-bin");
+        let path = env.iter().find(|(key, _)| key == "PATH").unwrap().1.clone();
+
+        assert_eq!(Path::new(&path), shim_dir);
+        assert!(shim_dir.join("root-runtime.exe").is_file());
+        assert!(!shim_dir.join("unrelated-runtime.exe").exists());
+        assert!(shim_dir.join("root-runtime.cmd").is_file());
+        assert!(shim_dir.join("unrelated-runtime.cmd").is_file());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn sanitized_environment_rejects_pre_existing_junction_flint_bin_without_writing_shims() {
+        use std::{fs as disk};
+        let temp = tempfile::tempdir().unwrap();
+        let target_dir = temp.path().join("target-dir");
+        let shim_dir = temp.path().join("flint-bin");
+        disk::create_dir_all(&target_dir).unwrap();
+
+        if let Ok(()) = std::os::windows::fs::symlink_dir(&target_dir, &shim_dir) {
+            let host = StandaloneHost::new();
+            let io = FlintIo::new(&host);
+            let target = std::env::current_exe().unwrap();
+            let mut manifest = CapabilityManifest::load(temp.path(), &io).unwrap();
+            manifest.grant("root-runtime", target, "test", &io).unwrap();
+
+            let err = manifest
+                .sanitized_environment_for("root-runtime", &[], &io)
+                .unwrap_err();
+
+            assert_eq!(err.code, FlintErrorCode::CapabilityDenied);
+            assert!(err.message.contains("reparse"), "{err:?}");
+            assert!(!target_dir.join("root-runtime.cmd").exists());
+            assert!(!target_dir.join("root-runtime.exe").exists());
+        }
     }
 }

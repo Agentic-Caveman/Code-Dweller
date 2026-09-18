@@ -24,8 +24,10 @@ export const modeTheme: Record<InteractionMode, ModeTheme> = {
   agentic: {
     label: "Agentic Caveman",
     noticeLabel: "AGENTIC CAVEMAN",
-    description: "decides per message: reply, or plan + execute as a task",
-    openedDetail: "agentic viewport + task board opened",
+    description: "workflows for multi-agents and long tool loops",
+    // Delegated Subagent sessions use the Workspace surface; no obsolete task
+    // panel opens itself any more.
+    openedDetail: "multi-agent surface ready",
     accentVar: "var(--accent-blue)",
     accentRgb: "79, 157, 217",
     tone: "blue",

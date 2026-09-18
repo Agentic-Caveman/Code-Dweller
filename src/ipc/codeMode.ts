@@ -2,6 +2,7 @@ import { invoke } from "../diagnostics/transitionInstrumentation";
 
 export const CODE_MODE_COMMANDS = {
   setWorkspaceRoot: "set_workspace_root",
+  clearWorkspaceRoot: "clear_workspace_root",
   getWorkspaceRoot: "get_workspace_root",
   workspaceTree: "workspace_tree",
   getEditPolicy: "get_edit_policy",
@@ -79,6 +80,8 @@ export interface AppliedDiffPreview {
   path: string;
   diff: string;
   truncated: boolean;
+  /** The file is gone from disk — not a failed preview. */
+  missing: boolean;
 }
 
 export interface PendingDiffPreviewRow {
@@ -127,10 +130,35 @@ export type GitDiffScopeInput =
   | { kind: "folder"; path: string }
   | { kind: "all" };
 
+export interface WorkspaceGitDiffFile {
+  path: string;
+  oldPath?: string | null;
+  newPath?: string | null;
+  status: string;
+  addedLines: number;
+  removedLines: number;
+  sizeBytes?: number | null;
+  diffBytes?: number | null;
+  identity?: {
+    sha256: string;
+    byteLength: number;
+    modifiedAt?: string | null;
+  } | null;
+  summary: string;
+  bodyOmitted: boolean;
+  contentAvailable: boolean;
+  contentComplete: boolean;
+}
+
 export interface WorkspaceGitDiff {
   scopeKind: "file" | "folder" | "all";
   path?: string | null;
   diff: string;
+  fileIndex?: WorkspaceGitDiffFile[];
+  totalBytes?: number | null;
+  returnedBytes?: number;
+  nextCursor?: string | null;
+  complete?: boolean;
 }
 
 export interface WorkspaceGitStatus {
@@ -152,36 +180,56 @@ export interface WorkspaceGitBranches {
 
 
 
-export async function codeModeSetWorkspaceRoot(path: string): Promise<WorkspaceRootState> {
-  return invoke<WorkspaceRootState>(CODE_MODE_COMMANDS.setWorkspaceRoot, { path });
+function sessionScope(sessionId?: string | null): { sessionId: string | null } {
+  return { sessionId: sessionId ?? null };
 }
 
-export async function codeModeGetWorkspaceRoot(): Promise<WorkspaceRootState> {
-  return invoke<WorkspaceRootState>(CODE_MODE_COMMANDS.getWorkspaceRoot);
+export async function codeModeSetWorkspaceRoot(
+  path: string,
+  sessionId?: string | null,
+): Promise<WorkspaceRootState> {
+  return invoke<WorkspaceRootState>(CODE_MODE_COMMANDS.setWorkspaceRoot, {
+    path,
+    sessionId: sessionId ?? null,
+  });
+}
+/** Return the picker to "select root". The backend copy has to be cleared too:
+ *  clearing only the frontend store left every backend consumer answering with
+ *  the previous folder while the picker read empty. */
+export function codeModeClearWorkspaceRoot(sessionId?: string | null): Promise<WorkspaceRootState> {
+  return invoke<WorkspaceRootState>(CODE_MODE_COMMANDS.clearWorkspaceRoot, sessionScope(sessionId));
 }
 
-export async function codeModeWorkspaceTree(): Promise<WorkspaceTree> {
-  return invoke<WorkspaceTree>(CODE_MODE_COMMANDS.workspaceTree);
+
+export async function codeModeGetWorkspaceRoot(sessionId?: string | null): Promise<WorkspaceRootState> {
+  return invoke<WorkspaceRootState>(CODE_MODE_COMMANDS.getWorkspaceRoot, sessionScope(sessionId));
 }
 
-export async function codeModeGetEditPolicy(): Promise<EditPolicy> {
-  return invoke<EditPolicy>(CODE_MODE_COMMANDS.getEditPolicy);
+export async function codeModeWorkspaceTree(sessionId?: string | null): Promise<WorkspaceTree> {
+  return invoke<WorkspaceTree>(CODE_MODE_COMMANDS.workspaceTree, sessionScope(sessionId));
 }
 
-export async function codeModeSetEditPolicy(policy: EditPolicy): Promise<EditPolicy> {
-  return invoke<EditPolicy>(CODE_MODE_COMMANDS.setEditPolicy, { policy });
+export async function codeModeGetEditPolicy(sessionId?: string | null): Promise<EditPolicy> {
+  return invoke<EditPolicy>(CODE_MODE_COMMANDS.getEditPolicy, sessionScope(sessionId));
 }
 
-export async function codeModePendingDiffs(): Promise<PendingDiff[]> {
-  return invoke<PendingDiff[]>(CODE_MODE_COMMANDS.pendingDiffs);
+export async function codeModeSetEditPolicy(
+  policy: EditPolicy,
+  sessionId?: string | null,
+): Promise<EditPolicy> {
+  return invoke<EditPolicy>(CODE_MODE_COMMANDS.setEditPolicy, { policy, ...sessionScope(sessionId) });
 }
 
-export async function codeModeAppliedDiffs(): Promise<AppliedDiff[]> {
-  return invoke<AppliedDiff[]>(CODE_MODE_COMMANDS.appliedDiffs);
+export async function codeModePendingDiffs(sessionId?: string | null): Promise<PendingDiff[]> {
+  return invoke<PendingDiff[]>(CODE_MODE_COMMANDS.pendingDiffs, sessionScope(sessionId));
 }
 
-export async function codeModeReadWorkspaceFile(path: string): Promise<WorkspaceFileContent> {
-  return invoke<WorkspaceFileContent>(CODE_MODE_COMMANDS.readWorkspaceFile, { path });
+export async function codeModeAppliedDiffs(sessionId?: string | null): Promise<AppliedDiff[]> {
+  return invoke<AppliedDiff[]>(CODE_MODE_COMMANDS.appliedDiffs, sessionScope(sessionId));
+}
+
+export async function codeModeReadWorkspaceFile(path: string, sessionId?: string | null): Promise<WorkspaceFileContent> {
+  return invoke<WorkspaceFileContent>(CODE_MODE_COMMANDS.readWorkspaceFile, { path, ...sessionScope(sessionId) });
 }
 
 /**
@@ -194,58 +242,74 @@ export async function codeModeReadOutputArtifact(path: string): Promise<Workspac
   return invoke<WorkspaceFileContent>(CODE_MODE_COMMANDS.readOutputArtifact, { path });
 }
 
-export async function codeModeRegisterPendingDiff(path: string, newContent: string): Promise<PendingDiff> {
-  return invoke<PendingDiff>(CODE_MODE_COMMANDS.registerPendingDiff, { input: { path, newContent } });
+export async function codeModeRegisterPendingDiff(
+  path: string,
+  newContent: string,
+  sessionId?: string | null,
+): Promise<PendingDiff> {
+  return invoke<PendingDiff>(CODE_MODE_COMMANDS.registerPendingDiff, {
+    input: { path, newContent },
+    ...sessionScope(sessionId),
+  });
 }
 
-export async function codeModeAcceptDiff(path: string): Promise<ApplyDiffResult> {
-  return invoke<ApplyDiffResult>(CODE_MODE_COMMANDS.acceptDiff, { path });
+export async function codeModeAcceptDiff(path: string, sessionId?: string | null): Promise<ApplyDiffResult> {
+  return invoke<ApplyDiffResult>(CODE_MODE_COMMANDS.acceptDiff, { path, ...sessionScope(sessionId) });
 }
 
-export async function codeModeAcceptAllDiffs(): Promise<AcceptAllDiffsResult> {
-  return invoke<AcceptAllDiffsResult>(CODE_MODE_COMMANDS.acceptAllDiffs);
+export async function codeModeAcceptAllDiffs(sessionId?: string | null): Promise<AcceptAllDiffsResult> {
+  return invoke<AcceptAllDiffsResult>(CODE_MODE_COMMANDS.acceptAllDiffs, sessionScope(sessionId));
 }
 
-export async function codeModeRejectDiff(path: string): Promise<WorkspaceTree> {
-  return invoke<WorkspaceTree>(CODE_MODE_COMMANDS.rejectDiff, { path });
+export async function codeModeRejectDiff(path: string, sessionId?: string | null): Promise<WorkspaceTree> {
+  return invoke<WorkspaceTree>(CODE_MODE_COMMANDS.rejectDiff, { path, ...sessionScope(sessionId) });
 }
 
-export async function codeModeAppliedDiffPreview(path: string): Promise<AppliedDiffPreview> {
-  return invoke<AppliedDiffPreview>(CODE_MODE_COMMANDS.appliedDiffPreview, { path });
+export async function codeModeAppliedDiffPreview(path: string, sessionId?: string | null): Promise<AppliedDiffPreview> {
+  return invoke<AppliedDiffPreview>(CODE_MODE_COMMANDS.appliedDiffPreview, { path, ...sessionScope(sessionId) });
 }
 
-export async function codeModeUndoAppliedDiff(path: string): Promise<WorkspaceTree> {
-  return invoke<WorkspaceTree>(CODE_MODE_COMMANDS.undoAppliedDiff, { path });
+export async function codeModeUndoAppliedDiff(path: string, sessionId?: string | null): Promise<WorkspaceTree> {
+  return invoke<WorkspaceTree>(CODE_MODE_COMMANDS.undoAppliedDiff, { path, ...sessionScope(sessionId) });
 }
 
-export async function codeModeUndoAllAppliedDiffs(): Promise<WorkspaceTree> {
-  return invoke<WorkspaceTree>(CODE_MODE_COMMANDS.undoAllAppliedDiffs);
+export async function codeModeUndoAllAppliedDiffs(sessionId?: string | null): Promise<WorkspaceTree> {
+  return invoke<WorkspaceTree>(CODE_MODE_COMMANDS.undoAllAppliedDiffs, sessionScope(sessionId));
 }
 
-export async function codeModeWorkspaceGitDiff(scope: GitDiffScopeInput): Promise<WorkspaceGitDiff> {
-  return invoke<WorkspaceGitDiff>(CODE_MODE_COMMANDS.workspaceGitDiff, { scope });
+export async function codeModeWorkspaceGitDiff(
+  scope: GitDiffScopeInput,
+  options: { maxBytes?: number; cursor?: string | null } = {},
+  sessionId?: string | null,
+): Promise<WorkspaceGitDiff> {
+  return invoke<WorkspaceGitDiff>(CODE_MODE_COMMANDS.workspaceGitDiff, {
+    scope,
+    ...(options.maxBytes === undefined ? {} : { maxBytes: options.maxBytes }),
+    ...(options.cursor ? { cursor: options.cursor } : {}),
+    ...sessionScope(sessionId),
+  });
 }
 
-export async function codeModeWorkspaceAbsolutePath(path: string): Promise<string> {
-  return invoke<string>(CODE_MODE_COMMANDS.workspaceAbsolutePath, { path });
+export async function codeModeWorkspaceAbsolutePath(path: string, sessionId?: string | null): Promise<string> {
+  return invoke<string>(CODE_MODE_COMMANDS.workspaceAbsolutePath, { path, ...sessionScope(sessionId) });
 }
 
-export async function codeModeRevealWorkspacePath(path: string): Promise<void> {
-  return invoke<void>(CODE_MODE_COMMANDS.revealWorkspacePath, { path });
+export async function codeModeRevealWorkspacePath(path: string, sessionId?: string | null): Promise<void> {
+  return invoke<void>(CODE_MODE_COMMANDS.revealWorkspacePath, { path, ...sessionScope(sessionId) });
 }
 
-export async function codeModeWorkspaceGitStatus(): Promise<WorkspaceGitStatus> {
-  return invoke<WorkspaceGitStatus>(CODE_MODE_COMMANDS.workspaceGitStatus);
+export async function codeModeWorkspaceGitStatus(sessionId?: string | null): Promise<WorkspaceGitStatus> {
+  return invoke<WorkspaceGitStatus>(CODE_MODE_COMMANDS.workspaceGitStatus, sessionScope(sessionId));
 }
 
-export async function codeModeWorkspaceGitBranches(): Promise<WorkspaceGitBranches> {
-  return invoke<WorkspaceGitBranches>(CODE_MODE_COMMANDS.workspaceGitBranches);
+export async function codeModeWorkspaceGitBranches(sessionId?: string | null): Promise<WorkspaceGitBranches> {
+  return invoke<WorkspaceGitBranches>(CODE_MODE_COMMANDS.workspaceGitBranches, sessionScope(sessionId));
 }
 
-export async function codeModeWorkspaceGitCheckoutBranch(branchName: string): Promise<WorkspaceGitStatus> {
-  return invoke<WorkspaceGitStatus>(CODE_MODE_COMMANDS.workspaceGitCheckoutBranch, { branchName });
+export async function codeModeWorkspaceGitCheckoutBranch(branchName: string, sessionId?: string | null): Promise<WorkspaceGitStatus> {
+  return invoke<WorkspaceGitStatus>(CODE_MODE_COMMANDS.workspaceGitCheckoutBranch, { branchName, ...sessionScope(sessionId) });
 }
 
-export async function codeModeWorkspaceGitCreateAndCheckoutBranch(branchName: string): Promise<WorkspaceGitStatus> {
-  return invoke<WorkspaceGitStatus>(CODE_MODE_COMMANDS.workspaceGitCreateAndCheckoutBranch, { branchName });
+export async function codeModeWorkspaceGitCreateAndCheckoutBranch(branchName: string, sessionId?: string | null): Promise<WorkspaceGitStatus> {
+  return invoke<WorkspaceGitStatus>(CODE_MODE_COMMANDS.workspaceGitCreateAndCheckoutBranch, { branchName, ...sessionScope(sessionId) });
 }

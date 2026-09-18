@@ -5,7 +5,7 @@
 // when a painting would arrive at a blind model with nothing useful in it.
 // ---------------------------------------------------------------------------
 
-import { describe, expect, test } from "bun:test";
+import { describe, expect, test } from "vitest";
 import {
   appendToLastUserPayloadMessage,
   attachmentModelContext,
@@ -42,6 +42,18 @@ function userMessage(attachments: SmartPasteAttachment[]): ChatTimelineMessage {
     createdAt: 0,
   };
 }
+
+const assetRef = {
+  schemaVersion: 1,
+  assetId: "asset-1",
+  sessionId: "session-1",
+  sha256: "a".repeat(64),
+  byteLength: 6,
+  mimeType: "image/png",
+  width: 1920,
+  height: 1080,
+  source: "painting",
+} as const;
 
 describe("vision-gated image parts", () => {
   test("painting attachment emits image_url when the route supports vision", () => {
@@ -83,6 +95,33 @@ describe("vision-gated image parts", () => {
     const screenshot = paintingAttachment({ kind: "image", filename: "shot.png", text: "" });
     expect(attachmentModelContext(screenshot, 0, false)).toContain("cannot see images");
     expect(attachmentModelContext(screenshot, 0, true)).toContain("attached as an image");
+  });
+
+  test("a referenced vision attachment emits an image part only when hydrated", () => {
+    const hydrated = toModelHistory([
+      userMessage([paintingAttachment({ imageAsset: assetRef, imageBase64: "AAAA" })]),
+    ], true);
+    const unavailable = toModelHistory([
+      userMessage([paintingAttachment({ imageAsset: assetRef, imageBase64: undefined, imageAssetStatus: "unavailable" })]),
+    ], true);
+    expect(Array.isArray(hydrated[0].content)).toBe(true);
+    expect((hydrated[0].content as ModelContentPart[]).some((part) => part.type === "image_url")).toBe(true);
+    expect(JSON.stringify(unavailable[0].content)).not.toContain("AAAA");
+    expect(String(unavailable[0].content)).toContain("unavailable");
+  });
+
+  test("text-only history never includes a referenced image's bytes", () => {
+    const history = toModelHistory([
+      userMessage([paintingAttachment({ kind: "image", text: "", imageAsset: assetRef, imageBase64: "AAAA" })]),
+    ], false);
+    expect(JSON.stringify(history)).not.toContain("AAAA");
+    expect(String(history[0].content)).toContain("cannot see images");
+  });
+
+  test("a referenced painting still triggers the existing text-only safety gate", () => {
+    expect(paintingBlockedForTextOnlyRoute([
+      paintingAttachment({ imageBase64: undefined, imageAsset: assetRef, hasUsefulAnchors: false }),
+    ], false)).toBe(true);
   });
 });
 

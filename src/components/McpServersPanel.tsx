@@ -19,6 +19,7 @@ import {
 import { consoleStart, consoleStateSnapshot, consoleSubmitCommand } from "../ipc/console";
 import { toneAlpha, toneVar, type Tone } from "./ui/tones";
 import { Dropdown } from "./ui/Dropdown";
+import { describeError } from "../lib/describeError";
 
 function SmallButton({
   children,
@@ -38,7 +39,7 @@ function SmallButton({
       type="button"
       disabled={disabled}
       onClick={onClick}
-      className="rounded-[7px] border px-3 py-1.5 text-[11px] font-semibold transition disabled:cursor-not-allowed disabled:opacity-50"
+      className="rounded-panel border px-3 py-1.5 text-ui font-semibold transition disabled:cursor-not-allowed disabled:opacity-50"
       style={{
         borderColor: toneAlpha(tone, 0.34),
         color: filled ? "var(--bg-base)" : toneVar[tone],
@@ -124,10 +125,10 @@ function PreflightCard({
   return (
     <div
       data-mcp-preflight={report.found ? "ok" : "missing"}
-      className="mt-2 rounded-[8px] border p-2.5 text-[11.5px] leading-5"
+      className="mt-2 rounded-panel border p-2.5 text-ui leading-5"
       style={{ borderColor: toneAlpha(tone, 0.34), background: toneAlpha(tone, 0.06), color: "var(--text-secondary)" }}
     >
-      <span className="mono text-[10px] font-semibold uppercase tracking-[1px]" style={{ color: toneVar[tone] }}>
+      <span className="mono text-meta font-semibold uppercase tracking-[1px]" style={{ color: toneVar[tone] }}>
         {report.found ? "Runtime found" : "Runtime missing"}
       </span>
       <p className="m-0 mt-1">{report.note}</p>
@@ -136,7 +137,7 @@ function PreflightCard({
           <SmallButton tone="amber" filled disabled={installBusy} onClick={() => onInstall(report.install as McpInstallSuggestion)}>
             {installBusy ? "Installing in console..." : report.install.label}
           </SmallButton>
-          <span className="mono text-[10px] text-[var(--text-muted)]">runs visibly in the built-in console</span>
+          <span className="mono text-meta text-[var(--text-muted)]">runs visibly in the built-in console</span>
         </div>
       )}
     </div>
@@ -191,7 +192,7 @@ export function McpServersSection() {
     try {
       setServers(await action());
     } catch (actionError) {
-      setError(actionError instanceof Error ? actionError.message : String(actionError));
+      setError(describeError(actionError));
     } finally {
       setBusyId(null);
     }
@@ -223,7 +224,7 @@ export function McpServersSection() {
           );
         }
       } catch (installError) {
-        setError(installError instanceof Error ? installError.message : String(installError));
+        setError(describeError(installError));
       } finally {
         setInstallBusy(false);
       }
@@ -249,7 +250,7 @@ export function McpServersSection() {
       setFormPreflight(null);
       setFormOpen(false);
     } catch (saveError) {
-      setError(saveError instanceof Error ? saveError.message : String(saveError));
+      setError(describeError(saveError));
     }
   }, [form]);
 
@@ -274,12 +275,12 @@ export function McpServersSection() {
   }, [form]);
 
   const inputClass =
-    "w-full rounded-[7px] border border-[var(--border)] bg-[rgba(14,14,16,0.6)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent)]";
+    "w-full rounded-panel border border-[var(--border)] bg-[rgba(14,14,16,0.6)] px-2.5 py-1.5 text-body text-[var(--text-primary)] outline-none focus:border-[var(--accent)]";
 
   return (
     <div className="flex min-w-0 flex-col gap-3" data-mcp-section>
       <div className="flex items-center justify-between">
-        <span className="mono text-[10px] font-semibold uppercase tracking-[1.3px]" style={{ color: toneVar.accent }}>
+        <span className="mono text-meta font-semibold uppercase tracking-[1.3px]" style={{ color: toneVar.accent }}>
           MCP Servers
         </span>
         <SmallButton
@@ -294,12 +295,12 @@ export function McpServersSection() {
         </SmallButton>
       </div>
       {error && (
-        <div className="text-[11.5px] font-semibold text-[var(--status-amber)]" data-mcp-error>
+        <div className="text-ui font-semibold text-[var(--status-amber)]" data-mcp-error>
           {error}
         </div>
       )}
       {formOpen && (
-        <article className="rounded-[11px] border border-[var(--glass-border)] bg-[rgba(22,22,25,0.42)] p-4" data-mcp-form>
+        <article className="rounded-surface border border-[var(--glass-border)] bg-[rgba(22,22,25,0.42)] p-4" data-mcp-form>
           <div className="grid grid-cols-[minmax(0,1fr)_130px] gap-2">
             <input
               className={inputClass}
@@ -309,7 +310,7 @@ export function McpServersSection() {
             />
             <Dropdown
               className="w-full"
-              triggerClassName="text-[12px]"
+              triggerClassName="text-body"
               value={form.transport}
               onChange={(value) => setForm((prev) => ({ ...prev, transport: value as McpTransport }))}
               options={[
@@ -359,7 +360,7 @@ export function McpServersSection() {
       )}
       {servers.length === 0 && !formOpen ? (
         <div
-          className="rounded-[8px] border border-[var(--border)] bg-[rgba(22,22,25,0.5)] p-4 text-[12px] font-semibold text-[var(--text-secondary)]"
+          className="rounded-panel border border-[var(--border)] bg-[rgba(22,22,25,0.5)] p-4 text-body font-semibold text-[var(--text-secondary)]"
           data-mcp-empty-state
         >
           No MCP servers configured. Add one to give the model extra tools — servers run as local processes or remote
@@ -374,28 +375,28 @@ export function McpServersSection() {
               key={snapshot.config.id}
               data-mcp-server={snapshot.config.id}
               data-mcp-status={snapshot.status}
-              className="rounded-[11px] border border-[var(--glass-border)] bg-[rgba(22,22,25,0.42)] p-4"
+              className="rounded-surface border border-[var(--glass-border)] bg-[rgba(22,22,25,0.42)] p-4"
             >
               <div className="flex items-start gap-3">
                 <div
-                  className="flex h-10 w-10 shrink-0 items-center justify-center rounded-[8px] border"
+                  className="flex h-10 w-10 shrink-0 items-center justify-center rounded-panel border"
                   style={{ borderColor: toneAlpha(tone, 0.42), background: toneAlpha(tone, 0.12), color: toneVar[tone] }}
                 >
                   <Plug size={15} />
                 </div>
                 <div className="min-w-0 flex-1">
-                  <h3 className="m-0 truncate text-[13px] font-semibold text-[var(--text-primary)]">{snapshot.config.name}</h3>
-                  <div className="mono mt-1 text-[10px]" style={{ color: toneVar[tone] }}>
+                  <h3 className="m-0 truncate text-subhead font-semibold text-[var(--text-primary)]">{snapshot.config.name}</h3>
+                  <div className="mono mt-1 text-meta" style={{ color: toneVar[tone] }}>
                     {statusLabel(snapshot)} · {snapshot.config.transport}
                     {snapshot.serverInfo ? ` · ${snapshot.serverInfo}` : ""}
                   </div>
-                  <p className="m-0 mt-2 truncate text-[11.5px] leading-5 text-[var(--text-secondary)] mono">
+                  <p className="m-0 mt-2 truncate text-ui leading-5 text-[var(--text-secondary)] mono">
                     {snapshot.config.transport === "stdio"
                       ? [snapshot.config.command, ...snapshot.config.args].filter(Boolean).join(" ")
                       : snapshot.config.url}
                   </p>
                   {snapshot.error && (
-                    <p className="m-0 mt-1 text-[11.5px] leading-5 text-[var(--status-amber)]" data-mcp-server-error>
+                    <p className="m-0 mt-1 text-ui leading-5 text-[var(--status-amber)]" data-mcp-server-error>
                       {snapshot.error}
                     </p>
                   )}
@@ -418,13 +419,13 @@ export function McpServersSection() {
                         <span
                           key={tool.fullName}
                           title={tool.description}
-                          className="mono rounded-[6px] border border-[var(--border)] px-2 py-1 text-[10px] text-[var(--text-secondary)]"
+                          className="mono rounded-control border border-[var(--border)] px-2 py-1 text-meta text-[var(--text-secondary)]"
                         >
                           {tool.name}
                         </span>
                       ))}
                       {snapshot.tools.length > 8 && (
-                        <span className="mono px-1 py-1 text-[10px] text-[var(--text-muted)]">
+                        <span className="mono px-1 py-1 text-meta text-[var(--text-muted)]">
                           +{snapshot.tools.length - 8} more
                         </span>
                       )}

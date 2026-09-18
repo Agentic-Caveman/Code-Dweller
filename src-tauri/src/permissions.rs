@@ -9,6 +9,7 @@ use crate::{
         PendingToolPermissions, RespondOutcome, ToolPermissionDecision, ToolPermissionOutcome,
     },
 };
+use crate::permission_registry::{self as registry, PermissionDefinition};
 use chrono::{Local, Utc};
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
@@ -19,7 +20,7 @@ use std::{
     fs::{self, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{LazyLock, Mutex},
 };
 use tauri::{AppHandle, State};
 use uuid::Uuid;
@@ -30,30 +31,72 @@ const BROKER_KEY_TARGET: &str = "CodeDweller_PermissionBrokerKey";
 const SEQUENCE_TARGET: &str = "CodeDweller_PermissionStoreSequence";
 const FIELD_SEP: &str = "\0";
 
-const PRE_APPROVABLE: &[&str] = &[
-    "action:reversible-local",
-    "action:destructive-local",
-    "action:network-access",
-    "action:read-file",
-    "action:write-file",
-    "action:knowledge-query",
-    "action:knowledge-write",
-    "action:browser-read",
-    "action:browser-act",
-    "action:debug-read",
-    "action:debug-act",
-];
+/// Monotonic in-process revision for permission authority that is not fully
+/// represented by the signed on-disk permission file (notably session-scoped
+/// standing grants). The key is the Code Dweller data root so independent app
+/// instances/tests cannot invalidate one another's queued execution permits.
+static EXECUTION_PERMISSION_REVISIONS: LazyLock<Mutex<HashMap<String, u64>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+static EXECUTION_PERMISSION_LAUNCH_BARRIER: LazyLock<Mutex<()>> =
+    LazyLock::new(|| Mutex::new(()));
 
-const HARD_BOUNDARY: &[&str] = &[
-    "action:host-destructive",
-    "action:secret-egress",
-    "action:security-root-mutation",
-    "action:host-persistence",
-    "action:external-irreversible",
-    "action:runtime-bypass",
-    "action:browser-submit",
-    "action:debug-eval",
-];
+/// Held only across the final current-authority proof and target resume.
+/// Every mutation that can invalidate an execution permission snapshot takes
+/// the same barrier before changing authority, closing the last check-to-use
+/// window without serializing the lifetime of the spawned process.
+pub(crate) struct ExecutionPermissionLaunchGuard {
+    _guard: std::sync::MutexGuard<'static, ()>,
+}
+
+pub(crate) fn acquire_execution_permission_launch_guard(
+) -> Result<ExecutionPermissionLaunchGuard, String> {
+    EXECUTION_PERMISSION_LAUNCH_BARRIER
+        .lock()
+        .map(|guard| ExecutionPermissionLaunchGuard { _guard: guard })
+        .map_err(|_| "execution permission launch barrier is poisoned".to_string())
+}
+
+fn execution_permission_revision_key(paths: &CodeDwellerPaths) -> String {
+    let normalized = paths
+        .data_root
+        .to_string_lossy()
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_string();
+    if cfg!(windows) {
+        normalized.to_ascii_lowercase()
+    } else {
+        normalized
+    }
+}
+
+pub(crate) fn execution_permission_revision(paths: &CodeDwellerPaths) -> u64 {
+    EXECUTION_PERMISSION_REVISIONS
+        .lock()
+        .ok()
+        .and_then(|revisions| {
+            revisions
+                .get(&execution_permission_revision_key(paths))
+                .copied()
+        })
+        .unwrap_or(0)
+}
+
+fn bump_execution_permission_revision_unlocked(paths: &CodeDwellerPaths) {
+    if let Ok(mut revisions) = EXECUTION_PERMISSION_REVISIONS.lock() {
+        let revision = revisions
+            .entry(execution_permission_revision_key(paths))
+            .or_insert(0);
+        *revision = revision.saturating_add(1);
+    }
+}
+
+#[cfg(test)]
+fn bump_execution_permission_revision(paths: &CodeDwellerPaths) {
+    if let Ok(_guard) = EXECUTION_PERMISSION_LAUNCH_BARRIER.lock() {
+        bump_execution_permission_revision_unlocked(paths);
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -82,6 +125,7 @@ impl IntegrityStatus {
     /// Stable machine reason the autonomous lifecycle must stay suspended, or
     /// `None` when trusted (lifecycle may proceed). Both the queue-wake gate and
     /// the inference-start micro-gate consume this so they cannot disagree.
+    #[cfg(test)]
     pub(crate) fn lifecycle_reason(&self) -> Option<&'static str> {
         match self {
             IntegrityStatus::Trusted => None,
@@ -105,6 +149,10 @@ pub struct PermissionRespondInput {
     pub request_id: String,
     pub decision: PermissionResponseDecision,
     pub context: Option<String>,
+    /// Exact chat owner of the prompt. `None` is only valid for explicitly
+    /// unscoped broker requests such as messaging-bridge checks.
+    #[serde(default)]
+    pub session_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
@@ -156,14 +204,22 @@ pub struct PermissionSecurityState {
 pub struct PermissionStateSnapshot {
     pub security: PermissionSecurityState,
     pub standing: BTreeMap<String, PlainStanding>,
-    pub session_standing: Vec<String>,
+    pub session_standing: Vec<SessionStandingPermissionView>,
     pub pending: Vec<PendingPermissionView>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionStandingPermissionView {
+    pub grant_key: String,
+    pub display: StandingPermissionDisplay,
 }
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PendingPermissionView {
     pub request_id: String,
+    pub session_id: Option<String>,
     pub action_type: String,
     pub description: String,
     pub suggestion_shown: bool,
@@ -171,9 +227,73 @@ pub struct PendingPermissionView {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct StandingPermissionDisplay {
+    pub label: String,
+    pub command: Option<String>,
+    pub cwd: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PlainStanding {
     pub scope: String,
     pub granted_at: String,
+    pub display: StandingPermissionDisplay,
+}
+
+/// The canonical registry definition a grant key names, or `None` when the key
+/// has no registry identity.
+///
+/// A protected grant scope is built as `protected:{matched_boundary}` — the
+/// classifier's hyphenated slug (`external-irreversible`), not a registry key
+/// (`external_irreversible`). Resolving the slug through the policy layer's own
+/// mapping is what keeps a real `git push` grant from displaying as an unnamed
+/// "Standing permission". Boundaries with no registry category (for example
+/// `unresolved-execution-effects`) legitimately resolve to `None`.
+pub(crate) fn grant_key_definition(grant_key: &str) -> Option<&'static registry::PermissionDefinition> {
+    let scope_key = grant_key.split("|cwd:").next().unwrap_or(grant_key);
+    let key = scope_key.strip_prefix("protected:").unwrap_or(scope_key);
+    registry::capability(key)
+        .or_else(|| registry::protected(key))
+        .or_else(|| crate::protected_policy::builtin_key_for(key).and_then(registry::protected))
+}
+
+/// Canonical registry-backed display for a grant key. The permission modal and
+/// the Settings list both render from this one projection so the reusable
+/// capability vocabulary cannot drift between them.
+pub(crate) fn standing_display_projection(grant_key: &str) -> StandingPermissionDisplay {
+    let (cwd, command) = grant_key
+        .split_once("|cwd:")
+        .and_then(|(_, rest)| {
+            rest.split_once("|cmd:")
+                .map(|(cwd, command)| (Some(cwd), Some(command)))
+        })
+        .unwrap_or((None, None));
+    let label = grant_key_definition(grant_key)
+        .map(|definition| definition.label)
+        .unwrap_or("Standing permission")
+        .to_string();
+    let cwd = cwd
+        .filter(|value| !value.is_empty())
+        .map(|value| {
+            if value.len() >= 2
+                && value.as_bytes()[1] == b':'
+                && value.as_bytes()[0].is_ascii_lowercase()
+            {
+                format!("{}{}", (value.as_bytes()[0] as char).to_ascii_uppercase(), &value[1..])
+            } else {
+                value.to_string()
+            }
+        });
+    let command = command
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+
+    StandingPermissionDisplay {
+        label,
+        command,
+        cwd,
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -195,17 +315,11 @@ struct PersistedPermissionsFile {
     counts_hmac: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, Default)]
-#[serde(rename_all = "camelCase")]
-struct PreApprovalFile {
-    pre_approved: Vec<String>,
-}
-
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PreApprovalState {
-    pub pre_approvable: Vec<String>,
-    pub hard_boundary: Vec<String>,
+    pub pre_approvable: Vec<PermissionDefinition>,
+    pub protected_actions: Vec<PermissionDefinition>,
     pub pre_approved: Vec<String>,
 }
 
@@ -224,6 +338,24 @@ struct PendingPermission {
     session_id: Option<String>,
     description: String,
     suggestion_shown: bool,
+}
+
+fn normalized_session_id(session_id: Option<&str>) -> Option<String> {
+    session_id
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
+
+fn same_session(expected: Option<&str>, requested: Option<&str>) -> bool {
+    match (
+        normalized_session_id(expected),
+        normalized_session_id(requested),
+    ) {
+        (Some(expected), Some(requested)) => expected == requested,
+        (None, None) => true,
+        _ => false,
+    }
 }
 
 #[derive(Debug)]
@@ -428,7 +560,31 @@ impl PermissionBrokerState {
             self.persist_standing_change(paths, BTreeMap::new(), parsed.allow_counts)?;
             return Ok(());
         }
-        let _ = self.read_verified_file(paths)?;
+        let verified = self.read_verified_file(paths)?;
+        let mut migrated = BTreeMap::new();
+        let mut changed = false;
+        for (grant_key, entry) in &verified.standing {
+            let next_key = if let Some(key) = registry::migrate_legacy_standing(grant_key) {
+                Some(key.to_string())
+            } else if let Some((legacy, suffix)) = grant_key.split_once("|cwd:") {
+                registry::migrate_legacy_standing(legacy)
+                    .map(|key| format!("{key}|cwd:{suffix}"))
+            } else {
+                // Old broad standing grants cannot be safely merged. They are
+                // deliberately discarded instead of widening authority.
+                None
+            };
+            match next_key {
+                Some(key) => {
+                    changed |= key != *grant_key;
+                    migrated.insert(key, entry.granted_at.clone());
+                }
+                None => changed = true,
+            }
+        }
+        if changed {
+            self.persist_standing_change(paths, migrated, BTreeMap::new())?;
+        }
         Ok(())
     }
 
@@ -549,7 +705,11 @@ impl PermissionBrokerState {
         self.integrity_status()
     }
 
-    fn snapshot(&self, paths: &CodeDwellerPaths) -> CommandResult<PermissionStateSnapshot> {
+    fn snapshot(
+        &self,
+        paths: &CodeDwellerPaths,
+        session_id: Option<&str>,
+    ) -> CommandResult<PermissionStateSnapshot> {
         let security = self.security_state();
         let standing = if security.mode == BrokerMode::Healthy && !security.tamper_active {
             self.read_permissions(paths)?.standing
@@ -557,18 +717,26 @@ impl PermissionBrokerState {
             BTreeMap::new()
         };
         let inner = self.inner.lock().unwrap();
-        let mut session_standing = inner
-            .session_standing
-            .values()
+        let session_bucket = normalized_session_id(session_id);
+        let mut session_standing = session_bucket
+            .as_deref()
+            .and_then(|id| inner.session_standing.get(id))
+            .into_iter()
             .flat_map(|keys| keys.iter().cloned())
+            .map(|grant_key| SessionStandingPermissionView {
+                display: standing_display_projection(&grant_key),
+                grant_key,
+            })
             .collect::<Vec<_>>();
-        session_standing.sort();
-        session_standing.dedup();
+        session_standing.sort_by(|left, right| left.grant_key.cmp(&right.grant_key));
+        session_standing.dedup_by(|left, right| left.grant_key == right.grant_key);
         let mut pending = inner
             .pending
             .iter()
+            .filter(|(_, request)| same_session(request.session_id.as_deref(), session_bucket.as_deref()))
             .map(|(request_id, request)| PendingPermissionView {
                 request_id: request_id.clone(),
+                session_id: request.session_id.clone(),
                 action_type: request.action_type.clone(),
                 description: request.description.clone(),
                 suggestion_shown: request.suggestion_shown,
@@ -676,16 +844,25 @@ impl PermissionBrokerState {
     ) -> CommandResult<PermissionRespondResult> {
         let pending = {
             let mut inner = self.inner.lock().unwrap();
+            let Some(candidate) = inner.pending.get(&input.request_id) else {
+                return Ok(PermissionRespondResult {
+                    success: false,
+                    degraded: false,
+                    reason: Some("unknown-request".to_string()),
+                    decision: None,
+                });
+            };
+            if !same_session(candidate.session_id.as_deref(), input.session_id.as_deref()) {
+                return Ok(PermissionRespondResult {
+                    success: false,
+                    degraded: false,
+                    reason: Some("owner-mismatch".to_string()),
+                    decision: None,
+                });
+            }
             inner.pending.remove(&input.request_id)
         };
-        let Some(pending) = pending else {
-            return Ok(PermissionRespondResult {
-                success: false,
-                degraded: false,
-                reason: Some("unknown-request".to_string()),
-                decision: None,
-            });
-        };
+        let pending = pending.expect("pending permission was checked under the lock");
 
         if input.decision == PermissionResponseDecision::Standing
             && self.security_state().mode != BrokerMode::Healthy
@@ -696,6 +873,7 @@ impl PermissionBrokerState {
                 ExecutionEventType::PermissionGranted,
                 json!({
                     "requestId": input.request_id,
+                    "sessionId": pending.session_id,
                     "actionType": pending.action_type,
                     "decision": "allow",
                     "standing": false,
@@ -724,6 +902,7 @@ impl PermissionBrokerState {
                     ExecutionEventType::PermissionGranted,
                     json!({
                         "requestId": input.request_id,
+                        "sessionId": pending.session_id,
                         "actionType": pending.action_type,
                         "decision": "standing",
                         "standing": true,
@@ -749,6 +928,7 @@ impl PermissionBrokerState {
                     ExecutionEventType::PermissionGranted,
                     json!({
                         "requestId": input.request_id,
+                        "sessionId": pending.session_id,
                         "actionType": pending.action_type,
                         "decision": "session",
                         "standing": true,
@@ -773,6 +953,7 @@ impl PermissionBrokerState {
                     ExecutionEventType::PermissionGranted,
                     json!({
                         "requestId": input.request_id,
+                        "sessionId": pending.session_id,
                         "actionType": pending.action_type,
                         "decision": "allow",
                         "standing": false,
@@ -795,6 +976,7 @@ impl PermissionBrokerState {
                     ExecutionEventType::PermissionDenied,
                     json!({
                         "requestId": input.request_id,
+                        "sessionId": pending.session_id,
                         "actionType": pending.action_type,
                         "context": input.context.as_deref().unwrap_or(""),
                     }),
@@ -851,12 +1033,18 @@ impl PermissionBrokerState {
         session_id: Option<&str>,
     ) -> CommandResult<()> {
         if matches!(scope, PermissionStandingScope::Session) {
+            let _launch_guard = acquire_execution_permission_launch_guard()
+                .map_err(CommandError::PermissionFailed)?;
             let mut inner = self.inner.lock().unwrap();
-            inner
+            let changed = inner
                 .session_standing
                 .entry(session_id.unwrap_or("").to_string())
                 .or_default()
                 .insert(grant_key.to_string());
+            drop(inner);
+            if changed {
+                bump_execution_permission_revision_unlocked(paths);
+            }
             return Ok(());
         }
         if self.security_state().mode != BrokerMode::Healthy {
@@ -871,19 +1059,44 @@ impl PermissionBrokerState {
         self.persist_standing_change(paths, next, current.allow_counts)
     }
 
+    fn revoke_session_standing(
+        &self,
+        paths: &CodeDwellerPaths,
+        grant_key: &str,
+        session_id: Option<&str>,
+    ) -> bool {
+        let Some(session_id) = normalized_session_id(session_id) else {
+            return false;
+        };
+        let Ok(_launch_guard) = acquire_execution_permission_launch_guard() else {
+            return false;
+        };
+        let mut inner = self.inner.lock().unwrap();
+        let removed = inner
+            .session_standing
+            .get_mut(&session_id)
+            .map(|keys| keys.remove(grant_key))
+            .unwrap_or(false);
+        if inner
+            .session_standing
+            .get(&session_id)
+            .is_some_and(HashSet::is_empty)
+        {
+            inner.session_standing.remove(&session_id);
+        }
+        drop(inner);
+        if removed {
+            bump_execution_permission_revision_unlocked(paths);
+        }
+        removed
+    }
+
     fn revoke_standing(
         &self,
         app: &AppHandle,
         paths: &CodeDwellerPaths,
         action_type: &str,
     ) -> CommandResult<PermissionRespondResult> {
-        {
-            let mut inner = self.inner.lock().unwrap();
-            // Drop the key from every session bucket as well as the persistent store.
-            for keys in inner.session_standing.values_mut() {
-                keys.remove(action_type);
-            }
-        }
         if self.security_state().mode == BrokerMode::Healthy {
             let current = self.read_verified_file(paths)?;
             let mut next = BTreeMap::new();
@@ -915,11 +1128,13 @@ impl PermissionBrokerState {
                 .standing
                 .into_iter()
                 .map(|(action, entry)| {
+                    let display = standing_display_projection(&action);
                     (
                         action,
                         PlainStanding {
                             scope: "persistent".to_string(),
                             granted_at: entry.granted_at,
+                            display,
                         },
                     )
                 })
@@ -1019,12 +1234,17 @@ impl PermissionBrokerState {
         reason_code: &str,
         detail: &str,
     ) -> CommandResult<()> {
+        let _launch_guard = acquire_execution_permission_launch_guard()
+            .map_err(CommandError::PermissionFailed)?;
         let (key, next_sequence) = {
             let mut inner = self.inner.lock().unwrap();
             if inner.tamper_active {
                 return Ok(());
             }
             inner.session_standing.clear();
+            // Any recovery attempt invalidates queued execution permission
+            // snapshots before the broker can clear/rebuild authority.
+            bump_execution_permission_revision_unlocked(paths);
             let Some(key) = inner.key.clone() else {
                 enter_degraded(
                     &mut inner,
@@ -1090,6 +1310,8 @@ impl PermissionBrokerState {
         &self,
         paths: &CodeDwellerPaths,
     ) -> CommandResult<PermissionSecurityState> {
+        let _launch_guard = acquire_execution_permission_launch_guard()
+            .map_err(CommandError::PermissionFailed)?;
         let (reason, tamper_cleared) = {
             let verify_target = {
                 let inner = self.inner.lock().unwrap();
@@ -1139,6 +1361,7 @@ impl PermissionBrokerState {
             )
         };
         if tamper_cleared {
+            bump_execution_permission_revision_unlocked(paths);
             append_json_line(
                 &current_daily_log_path(paths),
                 &json!({
@@ -1176,6 +1399,8 @@ impl PermissionBrokerState {
         standing: BTreeMap<String, String>,
         allow_counts: BTreeMap<String, u32>,
     ) -> CommandResult<()> {
+        let _launch_guard = acquire_execution_permission_launch_guard()
+            .map_err(CommandError::PermissionFailed)?;
         let (key, current_sequence) = {
             let inner = self.inner.lock().unwrap();
             if inner.mode != BrokerMode::Healthy || inner.tamper_active {
@@ -1216,7 +1441,9 @@ impl PermissionBrokerState {
             )),
         };
         write_permissions_file(paths, &file)?;
-        self.commit_sequence(next_sequence)
+        self.commit_sequence(next_sequence)?;
+        bump_execution_permission_revision_unlocked(paths);
+        Ok(())
     }
 
     fn persist_allow_counts_only(
@@ -1308,12 +1535,13 @@ pub fn permission_get_state(
     app: AppHandle,
     paths: State<'_, CodeDwellerPaths>,
     broker: State<'_, PermissionBrokerState>,
+    session_id: Option<String>,
 ) -> CommandResult<PermissionStateSnapshot> {
     // Re-verify on every state query so a restart (or a store tampered while the
     // app runs) deterministically re-detects the incident and pushes it to the
     // banner. This is the mount-time path the frontend relies on for redisplay.
     let _ = broker.verify_and_notify(&app, paths.inner());
-    broker.snapshot(paths.inner())
+    broker.snapshot(paths.inner(), session_id.as_deref())
 }
 
 #[tauri::command]
@@ -1324,6 +1552,16 @@ pub fn permission_respond(
     pending_tools: State<'_, PendingToolPermissions>,
     response: PermissionRespondInput,
 ) -> CommandResult<PermissionRespondResult> {
+    if let Some(owner) = pending_tools.owner_session_id(&response.request_id) {
+        if !same_session(owner.as_deref(), response.session_id.as_deref()) {
+            return Ok(PermissionRespondResult {
+                success: false,
+                degraded: false,
+                reason: Some("owner-mismatch".to_string()),
+                decision: None,
+            });
+        }
+    }
     let broker_result = if pending_tools.contains(&response.request_id) {
         Some(broker.respond_permission(&app, paths.inner(), response.clone())?)
     } else {
@@ -1381,7 +1619,11 @@ fn resolve_pending_tool_permission(
             .as_ref()
             .and_then(|result| result.reason.clone()),
     };
-    match pending_tools.respond(&response.request_id, outcome) {
+    match pending_tools.respond_for_session(
+        &response.request_id,
+        response.session_id.as_deref(),
+        outcome,
+    ) {
         RespondOutcome::Resolved {
             tool_call_id: _,
             outcome,
@@ -1428,6 +1670,35 @@ pub fn permission_revoke_standing(
 }
 
 #[tauri::command]
+pub fn permission_revoke_session_standing(
+    app: AppHandle,
+    paths: State<'_, CodeDwellerPaths>,
+    broker: State<'_, PermissionBrokerState>,
+    grant_key: String,
+    session_id: String,
+) -> CommandResult<PermissionRespondResult> {
+    let removed = broker.revoke_session_standing(paths.inner(), &grant_key, Some(&session_id));
+    if removed {
+        emit_permission_event(
+            &app,
+            paths.inner(),
+            ExecutionEventType::PermissionStandingRevoked,
+            json!({
+                "actionType": grant_key,
+                "scope": "session",
+                "sessionId": session_id,
+            }),
+        )?;
+    }
+    Ok(PermissionRespondResult {
+        success: removed,
+        degraded: false,
+        reason: if removed { None } else { Some("session-standing-not-found".to_string()) },
+        decision: None,
+    })
+}
+
+#[tauri::command]
 pub fn permission_acknowledge_tamper(
     paths: State<'_, CodeDwellerPaths>,
     broker: State<'_, PermissionBrokerState>,
@@ -1451,50 +1722,43 @@ pub fn autonomous_get_pre_approval(
     read_preapproval(paths.inner())
 }
 
+/// The pre-approvable classes the settings model exposes, derived from the
+/// single shared authority in `protected_boundary.rs`. Exposed so the drift
+/// guard can prove the autonomous evaluator and this settings model answer
+/// from ONE set rather than two diverged copies.
+#[cfg(test)]
+pub(crate) fn settings_pre_approvable_classes() -> &'static [&'static str] {
+    registry::CAPABILITY_KEYS
+}
+
 #[tauri::command]
 pub fn autonomous_set_pre_approval(
     paths: State<'_, CodeDwellerPaths>,
     pre_approved: Vec<String>,
 ) -> CommandResult<PreApprovalState> {
-    let allowed = PRE_APPROVABLE.iter().copied().collect::<HashSet<_>>();
-    let mut next = pre_approved
-        .into_iter()
-        .filter(|item| allowed.contains(item.as_str()))
-        .collect::<Vec<_>>();
+    let allowed = registry::CAPABILITY_KEYS.iter().copied().collect::<HashSet<_>>();
+    let mut next = registry::migrate_preapprovals(pre_approved)
+        .into_iter().filter(|item| allowed.contains(item.as_str())).collect::<Vec<_>>();
     next.sort();
     next.dedup();
-    let path = preapproval_path(paths.inner());
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|error| {
-            CommandError::PermissionFailed(format!("create preapproval dir: {error}"))
-        })?;
-    }
-    fs::write(
-        &path,
-        serde_json::to_vec_pretty(&PreApprovalFile { pre_approved: next }).map_err(|error| {
-            CommandError::PermissionFailed(format!("serialize preapproval: {error}"))
-        })?,
-    )
-    .map_err(|error| CommandError::PermissionFailed(format!("write preapproval: {error}")))?;
+    registry::save_preapprovals(&preapproval_path(paths.inner()), &next)
+        .map_err(CommandError::PermissionFailed)?;
     read_preapproval(paths.inner())
 }
 
 fn read_preapproval(paths: &CodeDwellerPaths) -> CommandResult<PreApprovalState> {
-    let file = fs::read_to_string(preapproval_path(paths))
-        .ok()
-        .and_then(|body| serde_json::from_str::<PreApprovalFile>(&body).ok())
-        .unwrap_or_default();
-    let allowed = PRE_APPROVABLE.iter().copied().collect::<HashSet<_>>();
-    let mut pre_approved = file
-        .pre_approved
+    let migrated = registry::load_preapprovals(&preapproval_path(paths))
+        .map_err(CommandError::PermissionFailed)?;
+    let allowed = registry::CAPABILITY_KEYS.iter().copied().collect::<HashSet<_>>();
+    let mut pre_approved = migrated
         .into_iter()
         .filter(|item| allowed.contains(item.as_str()))
         .collect::<Vec<_>>();
     pre_approved.sort();
     pre_approved.dedup();
     Ok(PreApprovalState {
-        pre_approvable: PRE_APPROVABLE.iter().map(|item| item.to_string()).collect(),
-        hard_boundary: HARD_BOUNDARY.iter().map(|item| item.to_string()).collect(),
+        pre_approvable: registry::CAPABILITIES.to_vec(),
+        protected_actions: registry::PROTECTED_ACTIONS.to_vec(),
         pre_approved,
     })
 }
@@ -1795,7 +2059,7 @@ impl PermissionBrokerState {
     /// keyring and any `AppHandle`. With `app == None`, integrity detection still
     /// flips the in-memory state and records reason codes; only the live event
     /// emission is skipped.
-    fn for_test(mode: BrokerMode, key: Option<&str>, sequence: u64) -> Self {
+    pub(crate) fn for_test(mode: BrokerMode, key: Option<&str>, sequence: u64) -> Self {
         let inner = PermissionInner {
             mode,
             key: key.map(|value| value.to_string()),
@@ -1814,6 +2078,36 @@ impl PermissionBrokerState {
 
     fn reason_for_test(&self) -> Option<String> {
         self.inner.lock().unwrap().tamper_reason.clone()
+    }
+
+    pub(crate) fn grant_session_standing_for_test(
+        &self,
+        paths: &CodeDwellerPaths,
+        grant_key: &str,
+        session_id: &str,
+    ) {
+        let _launch_guard = acquire_execution_permission_launch_guard()
+            .expect("test permission launch barrier must be available");
+        let changed = self.inner
+            .lock()
+            .unwrap()
+            .session_standing
+            .entry(session_id.to_string())
+            .or_default()
+            .insert(grant_key.to_string());
+        if changed {
+            bump_execution_permission_revision_unlocked(paths);
+        }
+    }
+
+
+    pub(crate) fn revoke_session_standing_for_test(
+        &self,
+        paths: &CodeDwellerPaths,
+        grant_key: &str,
+        session_id: &str,
+    ) -> bool {
+        self.revoke_session_standing(paths, grant_key, Some(session_id))
     }
 }
 
@@ -1858,6 +2152,157 @@ mod tests {
     }
 
     const KEY: &str = "test-broker-key-0123456789abcdef";
+
+    #[test]
+    fn execution_permission_mutation_waits_for_pre_resume_launch_barrier() {
+        let paths = temp_paths();
+        let initial = execution_permission_revision(&paths);
+        let launch_guard = acquire_execution_permission_launch_guard()
+            .expect("pre-resume launch barrier must be available");
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let thread_paths = paths.clone();
+        let worker = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            bump_execution_permission_revision(&thread_paths);
+            done_tx.send(()).unwrap();
+        });
+        started_rx.recv().unwrap();
+        assert!(
+            done_rx
+                .recv_timeout(std::time::Duration::from_millis(50))
+                .is_err(),
+            "permission mutation must not cross the final pre-resume barrier"
+        );
+        assert_eq!(
+            execution_permission_revision(&paths),
+            initial,
+            "revision must remain unchanged while the target-resume barrier is held"
+        );
+        drop(launch_guard);
+        done_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("permission mutation must continue after target resume releases the barrier");
+        worker.join().unwrap();
+        assert_eq!(execution_permission_revision(&paths), initial + 1);
+    }
+
+    #[test]
+    fn standing_display_uses_registry_label_for_capability() {
+        let display = standing_display_projection(registry::READ);
+
+        assert_eq!(display.label, "Read local files");
+        assert_eq!(display.command, None);
+        assert_eq!(display.cwd, None);
+    }
+
+    // The grant scope production builds is `protected:{matched_boundary}` — the
+    // classifier's hyphenated slug, not the snake_case registry key. A test
+    // that spells the registry key into the scope proves nothing about a real
+    // `git push` grant, which is how this displayed as an unnamed "Standing
+    // permission" while the suite was green.
+    #[test]
+    fn production_shaped_protected_grant_keys_resolve_to_registry_labels() {
+        for (boundary, expected) in [
+            ("external-irreversible", "External irreversible actions"),
+            ("host-persistence", "Host persistence"),
+            ("os-destructive", "OS-destructive operations"),
+            ("unknown-command", "Unknown / opaque execution"),
+            ("arbitrary-code-evaluation", "Arbitrary code evaluation"),
+            ("app-config-authority", "Code Dweller configuration"),
+            ("app-boot", "Souls & boot files"),
+            ("app-soul", "Souls & boot files"),
+            ("app-session", "Sessions & audit history"),
+            ("app-log", "Sessions & audit history"),
+            ("secret-vault", "Credentials & secrets"),
+        ] {
+            let bare = format!("protected:{boundary}");
+            assert_eq!(
+                standing_display_projection(&bare).label,
+                expected,
+                "bare boundary {boundary}"
+            );
+
+            let command_scoped = format!(r"protected:{boundary}|cwd:e:\repo|cmd:git push");
+            let display = standing_display_projection(&command_scoped);
+            assert_eq!(display.label, expected, "command-scoped boundary {boundary}");
+            assert_eq!(display.command.as_deref(), Some("git push"));
+            assert_eq!(display.cwd.as_deref(), Some(r"E:\repo"));
+        }
+    }
+
+    // A protected boundary with no registry category has no canonical name to
+    // show. It must degrade to the unnamed fallback rather than borrow an
+    // unrelated label, and `grant_key_definition` must say so with `None` so
+    // the modal can drop the name from its copy instead of inventing one.
+    #[test]
+    fn a_boundary_outside_the_registry_has_no_canonical_identity() {
+        let key = r"protected:unresolved-execution-effects|cwd:e:\repo|cmd:python script.py";
+
+        assert!(grant_key_definition(key).is_none());
+        assert_eq!(standing_display_projection(key).label, "Standing permission");
+        assert_eq!(
+            standing_display_projection(key).command.as_deref(),
+            Some("python script.py")
+        );
+    }
+
+    #[test]
+    fn command_scoped_git_push_display_exposes_command_cwd_without_raw_key() {
+        let raw = r"protected:external_irreversible|cwd:e:\code_dweller_tauri_dev|cmd:git push";
+        let display = standing_display_projection(raw);
+
+        assert_eq!(display.label, "External irreversible actions");
+        assert_eq!(display.command.as_deref(), Some("git push"));
+        assert_eq!(display.cwd.as_deref(), Some(r"E:\code_dweller_tauri_dev"));
+        let visible = serde_json::to_string(&display).unwrap();
+        assert!(!visible.contains(raw));
+    }
+
+    #[test]
+    fn similarly_prefixed_command_grants_remain_independent_in_display_projection() {
+        let push = r"protected:external_irreversible|cwd:e:\repo|cmd:git push";
+        let push_main = r"protected:external_irreversible|cwd:e:\repo|cmd:git push origin main";
+        let file = signed_file(
+            KEY,
+            7,
+            &[
+                (push, "2026-08-29T00:00:00Z"),
+                (push_main, "2026-08-29T00:00:01Z"),
+            ],
+        );
+        let paths = temp_paths();
+        write_permissions_file(&paths, &file).unwrap();
+        let broker = PermissionBrokerState::for_test(BrokerMode::Healthy, Some(KEY), 7);
+
+        let permissions = broker.read_permissions(&paths).unwrap();
+        assert_eq!(permissions.standing.len(), 2);
+        assert_eq!(
+            permissions.standing.get(push).unwrap().display.command.as_deref(),
+            Some("git push")
+        );
+        assert_eq!(
+            permissions.standing.get(push_main).unwrap().display.command.as_deref(),
+            Some("git push origin main")
+        );
+    }
+
+    #[test]
+    fn standing_display_projection_does_not_mutate_signed_grant_or_matching() {
+        let raw = r"protected:external_irreversible|cwd:e:\repo|cmd:git push";
+        let other = r"protected:external_irreversible|cwd:e:\repo|cmd:git push origin main";
+        let file = signed_file(KEY, 8, &[(raw, "2026-08-29T00:00:00Z")]);
+        let paths = temp_paths();
+        write_permissions_file(&paths, &file).unwrap();
+        let before = fs::read(permissions_path(&paths)).unwrap();
+        let broker = PermissionBrokerState::for_test(BrokerMode::Healthy, Some(KEY), 8);
+
+        let _ = broker.read_permissions(&paths).unwrap();
+
+        assert_eq!(fs::read(permissions_path(&paths)).unwrap(), before);
+        assert!(broker.check_standing(&paths, raw, None).unwrap().is_some());
+        assert!(broker.check_standing(&paths, other, None).unwrap().is_none());
+    }
 
     // Detection: a valid signed store loads and the broker reports trusted.
     #[test]
@@ -2027,6 +2472,34 @@ mod tests {
     // never satisfies the check for a different command (or the same command in a
     // different cwd). Regression guard for `date` riding on a `git status` grant.
     #[test]
+    fn session_grant_revoke_removes_only_exact_grant_from_exact_session() {
+        let paths = temp_paths();
+        let key = r"protected:external_irreversible|cwd:e:\repo|cmd:git push";
+        let other = r"protected:external_irreversible|cwd:e:\repo|cmd:git push origin main";
+        let file = signed_file(KEY, 1, &[(key, "2026-08-29T00:00:00Z")]);
+        write_permissions_file(&paths, &file).unwrap();
+        let broker = PermissionBrokerState::for_test(BrokerMode::Healthy, Some(KEY), 1);
+        for session in ["chat-A", "chat-B"] {
+            broker
+                .set_standing(&paths, key, PermissionStandingScope::Session, Some(session))
+                .unwrap();
+        }
+        broker
+            .set_standing(&paths, other, PermissionStandingScope::Session, Some("chat-A"))
+            .unwrap();
+
+        assert!(broker.revoke_session_standing(&paths, key, Some("chat-A")));
+
+        let chat_a = broker.snapshot(&paths, Some("chat-A")).unwrap();
+        let chat_b = broker.snapshot(&paths, Some("chat-B")).unwrap();
+        assert_eq!(chat_a.session_standing.len(), 1);
+        assert_eq!(chat_a.session_standing[0].grant_key, other);
+        assert_eq!(chat_b.session_standing.len(), 1);
+        assert_eq!(chat_b.session_standing[0].grant_key, key);
+        assert!(broker.read_permissions(&paths).unwrap().standing.contains_key(key));
+    }
+
+    #[test]
     fn command_scoped_grant_key_does_not_authorize_other_commands() {
         let paths = temp_paths();
         let broker = PermissionBrokerState::for_test(BrokerMode::Healthy, Some(KEY), 0);
@@ -2098,12 +2571,18 @@ mod tests {
         write_permissions_file(&paths, &file).unwrap();
         let broker = PermissionBrokerState::for_test(BrokerMode::Healthy, Some(KEY), 2);
         let _ = broker.read_verified_file(&paths).unwrap();
+        let before_ack_revision = execution_permission_revision(&paths);
 
         let state = broker.acknowledge_tamper(&paths).unwrap();
         assert!(state.acknowledged);
         assert!(!state.tamper_active);
         assert!(!state.degraded);
         assert!(broker.integrity_status().is_trusted());
+        assert_eq!(
+            execution_permission_revision(&paths),
+            before_ack_revision + 1,
+            "restoring broker trust must invalidate queued execution permission snapshots",
+        );
         assert!(matches!(
             broker
                 .check_standing(&paths, "action:network-access", None)

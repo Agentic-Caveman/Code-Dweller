@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState } from "react";
 import { Check, Code2, FileText, FolderOpen, Globe, ListPlus, Loader2, MonitorPlay, RotateCcw, X } from "lucide-react";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
-import { usePlanArtifactStore } from "../stores/planArtifactStore";
-import { useCodeModeStore } from "../stores/codeModeStore";
+import { planProjectionForSession, usePlanArtifactStore } from "../stores/planArtifactStore";
+import { useChatHistoryStoreForSurface } from "../stores/chatHistoryContext";
+import { useCodeModeStoreForSurface } from "../stores/codeModeContext";
 import { codeModeReadOutputArtifact } from "../ipc/codeMode";
 import { artifactOpenExternal, artifactPreviewOpen } from "../ipc/artifactPreview";
 import {
@@ -11,6 +12,7 @@ import {
   type DeliverableArtifact,
 } from "../lib/deliverableArtifacts";
 import { MarkdownView } from "./ui/MarkdownView";
+import { PlanResumeSelector, resumablePlanCandidates, type PlanResumeCandidate } from "./PlanResumeSelector";
 
 // PLAN-GATE-001: Artifacts tab. The plan, the work summary, and each produced
 // deliverable each render as an inner tab so the panel isn't one long scroll —
@@ -33,6 +35,26 @@ const STATUS_BADGES: Record<string, { label: string; className: string }> = {
     label: "AUTO-ACCEPTED",
     className: "border-[rgba(94,186,125,0.4)] bg-[rgba(94,186,125,0.12)] text-[var(--accent-green,#5eba7d)]",
   },
+  verifying_resume: {
+    label: "VERIFYING WORKSPACE",
+    className: "border-[rgba(79,157,217,0.5)] bg-[rgba(79,157,217,0.14)] text-[var(--accent-blue,#4f9dd9)]",
+  },
+  implementing: {
+    label: "IMPLEMENTING",
+    className: "border-[rgba(232,134,60,0.5)] bg-[rgba(232,134,60,0.14)] text-[var(--accent-orange,#e8863c)]",
+  },
+  interrupted: {
+    label: "INTERRUPTED",
+    className: "border-[rgba(217,83,79,0.4)] bg-[rgba(217,83,79,0.12)] text-[var(--accent-red,#d9534f)]",
+  },
+  complete: {
+    label: "COMPLETE",
+    className: "border-[rgba(94,186,125,0.4)] bg-[rgba(94,186,125,0.12)] text-[var(--accent-green,#5eba7d)]",
+  },
+  cancelled: {
+    label: "CANCELLED",
+    className: "border-[var(--glass-border)] bg-[rgba(255,255,255,0.04)] text-[var(--text-secondary)]",
+  },
   rejected: {
     label: "REJECTED — REVISING",
     className: "border-[rgba(217,83,79,0.4)] bg-[rgba(217,83,79,0.12)] text-[var(--accent-red,#d9534f)]",
@@ -45,8 +67,9 @@ const MARKDOWN_EXTS = new Set(["md", "markdown"]);
  *  preview of its content (best-effort — reveal always works even if the
  *  backend read is denied). */
 export function DeliverableCard({ artifact }: { artifact: DeliverableArtifact }) {
-  const selectFile = useCodeModeStore((state) => state.selectFile);
-  const requestCodeTabFocus = useCodeModeStore((state) => state.requestCodeTabFocus);
+  const codeMode = useCodeModeStoreForSurface();
+  const selectFile = codeMode((state) => state.selectFile);
+  const requestCodeTabFocus = codeMode((state) => state.requestCodeTabFocus);
   const displayable = isDisplayableDeliverable(artifact);
   const [content, setContent] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -97,7 +120,7 @@ export function DeliverableCard({ artifact }: { artifact: DeliverableArtifact })
         <span className="min-w-0 truncate text-xs font-semibold text-[var(--text-primary)]" title={artifact.path}>
           {artifact.filename}
         </span>
-        <span className="rounded border border-[var(--glass-border)] px-1.5 py-0.5 text-[9px] uppercase tracking-wider text-[var(--text-secondary)]">
+        <span className="rounded border border-[var(--glass-border)] px-1.5 py-0.5 text-label uppercase tracking-wider text-[var(--text-secondary)]">
           {artifact.ext || "file"}
         </span>
         <div className="ml-auto flex shrink-0 gap-1.5">
@@ -108,7 +131,7 @@ export function DeliverableCard({ artifact }: { artifact: DeliverableArtifact })
                 onClick={openPreviewWindow}
                 title="Render in the sandboxed preview window"
                 data-testid="deliverable-preview-window"
-                className="flex items-center gap-1 rounded-md border border-[var(--glass-border)] px-2 py-1 text-[10px] text-[var(--text-secondary)] hover:border-[var(--glass-border-hi)] hover:text-[var(--mode-accent)]"
+                className="flex items-center gap-1 rounded-md border border-[var(--glass-border)] px-2 py-1 text-meta text-[var(--text-secondary)] hover:border-[var(--glass-border-hi)] hover:text-[var(--mode-accent)]"
               >
                 <MonitorPlay size={12} /> Preview
               </button>
@@ -117,7 +140,7 @@ export function DeliverableCard({ artifact }: { artifact: DeliverableArtifact })
                 onClick={openInBrowser}
                 title="Open in your default browser"
                 data-testid="deliverable-open-browser"
-                className="flex items-center gap-1 rounded-md border border-[var(--glass-border)] px-2 py-1 text-[10px] text-[var(--text-secondary)] hover:border-[var(--glass-border-hi)] hover:text-[var(--mode-accent)]"
+                className="flex items-center gap-1 rounded-md border border-[var(--glass-border)] px-2 py-1 text-meta text-[var(--text-secondary)] hover:border-[var(--glass-border-hi)] hover:text-[var(--mode-accent)]"
               >
                 <Globe size={12} /> Browser
               </button>
@@ -129,7 +152,7 @@ export function DeliverableCard({ artifact }: { artifact: DeliverableArtifact })
               onClick={openInEditor}
               title="Open in the Code viewer"
               data-testid="deliverable-open"
-              className="flex items-center gap-1 rounded-md border border-[var(--glass-border)] px-2 py-1 text-[10px] text-[var(--text-secondary)] hover:border-[var(--glass-border-hi)] hover:text-[var(--mode-accent)]"
+              className="flex items-center gap-1 rounded-md border border-[var(--glass-border)] px-2 py-1 text-meta text-[var(--text-secondary)] hover:border-[var(--glass-border-hi)] hover:text-[var(--mode-accent)]"
             >
               <Code2 size={12} /> Open
             </button>
@@ -139,7 +162,7 @@ export function DeliverableCard({ artifact }: { artifact: DeliverableArtifact })
             onClick={reveal}
             title="Reveal in file explorer"
             data-testid="deliverable-reveal"
-            className="flex items-center gap-1 rounded-md border border-[var(--glass-border)] px-2 py-1 text-[10px] text-[var(--text-secondary)] hover:border-[var(--glass-border-hi)] hover:text-[var(--mode-accent)]"
+            className="flex items-center gap-1 rounded-md border border-[var(--glass-border)] px-2 py-1 text-meta text-[var(--text-secondary)] hover:border-[var(--glass-border-hi)] hover:text-[var(--mode-accent)]"
           >
             <FolderOpen size={12} /> Reveal
           </button>
@@ -156,7 +179,7 @@ export function DeliverableCard({ artifact }: { artifact: DeliverableArtifact })
           MARKDOWN_EXTS.has(artifact.ext) ? (
             <MarkdownView markdown={content} />
           ) : (
-            <pre className="max-h-[420px] overflow-auto rounded-md bg-[rgba(12,12,14,0.5)] p-3 text-[11px] leading-[1.5] text-[var(--text-primary)]">
+            <pre className="max-h-[420px] overflow-auto rounded-md bg-[rgba(12,12,14,0.5)] p-3 text-ui leading-[1.5] text-[var(--text-primary)]">
               {content}
             </pre>
           )
@@ -180,20 +203,30 @@ interface ArtifactTabItem {
 }
 
 export function ArtifactsTab() {
-  const current = usePlanArtifactStore((state) => state.current);
-  const summary = usePlanArtifactStore((state) => state.summary);
-  const deliverables = usePlanArtifactStore((state) => state.deliverables);
-  const closedKeys = usePlanArtifactStore((state) => state.closedArtifactKeys);
-  const activeKey = usePlanArtifactStore((state) => state.activeArtifactKey);
+  // This panel renders inside one session's surface, so it projects that
+  // session's plan rather than whichever session moved the cursor last.
+  const activeSessionId = useChatHistoryStoreForSurface()((state) => state.sessionId);
+  const projection = usePlanArtifactStore((state) => planProjectionForSession(state, activeSessionId));
+  const current = projection.current;
+  const summary = projection.summary;
+  const deliverables = projection.deliverables;
+  // Tabs belong to this session: closing one in A used to close it in B.
+  const closedKeys = projection.closedArtifactKeys;
+  const activeKey = projection.activeArtifactKey;
   const setActiveArtifact = usePlanArtifactStore((state) => state.setActiveArtifact);
   const closeArtifact = usePlanArtifactStore((state) => state.closeArtifact);
   const reopenArtifact = usePlanArtifactStore((state) => state.reopenArtifact);
   const accept = usePlanArtifactStore((state) => state.accept);
   const reject = usePlanArtifactStore((state) => state.reject);
   const cancel = usePlanArtifactStore((state) => state.cancel);
+  const projections = usePlanArtifactStore((state) => state.projections);
+  const selectPlan = usePlanArtifactStore((state) => state.selectPlan);
+  const resumePlan = useChatHistoryStoreForSurface()((state) => state.resumePlan);
+  const resumeError = useChatHistoryStoreForSurface()((state) => state.lastError);
 
   const [noteOpen, setNoteOpen] = useState(false);
   const [note, setNote] = useState("");
+  const [resuming, setResuming] = useState(false);
   const [reopenOpen, setReopenOpen] = useState(false);
   const reopenRef = useRef<HTMLDivElement | null>(null);
 
@@ -214,6 +247,16 @@ export function ArtifactsTab() {
     allTabs.push({ key: `file:${artifact.path}`, kind: "deliverable", label: artifact.filename, deliverable: artifact });
   }
 
+  // An interrupted plan looks awaiting on disk but has no parked gate to
+  // resolve — its Accept/Reject bar would resolve nothing. It gets Resume.
+  // All resume entry points use the same session-bound candidates and the
+  // chat-store's duplicate-click/backend-checkpoint lock.
+  const resumeCandidates = resumablePlanCandidates(projections, activeSessionId);
+  const selectedResumeCandidate: PlanResumeCandidate | null =
+    resumeCandidates.find(
+      (candidate) => candidate.plan.planId === current?.planId && candidate.plan.revision === current?.revision,
+    ) ?? (resumeCandidates.length === 1 ? resumeCandidates[0] : null);
+  const interrupted = current?.status === "interrupted";
   const awaiting = current?.status === "awaiting_acceptance";
 
   if (allTabs.length === 0) {
@@ -248,7 +291,7 @@ export function ArtifactsTab() {
               key={tab.key}
               data-testid={`artifact-tab-${tab.key}`}
               data-active={isActive}
-              className={`group flex shrink-0 items-center gap-1 rounded-md border px-2 py-1 text-[11px] ${
+              className={`group flex shrink-0 items-center gap-1 rounded-md border px-2 py-1 text-ui ${
                 isActive
                   ? "border-[rgba(var(--mode-accent-rgb),0.5)] bg-[rgba(var(--mode-accent-rgb),0.12)] text-[var(--text-primary)]"
                   : "border-transparent text-[var(--text-secondary)] hover:border-[var(--glass-border)] hover:text-[var(--text-primary)]"
@@ -256,7 +299,7 @@ export function ArtifactsTab() {
             >
               <button
                 type="button"
-                onClick={() => setActiveArtifact(tab.key)}
+                onClick={() => setActiveArtifact(activeSessionId, tab.key)}
                 className="flex items-center gap-1.5"
               >
                 <FileText size={12} className={isActive ? "text-[var(--mode-accent)]" : ""} />
@@ -267,7 +310,7 @@ export function ArtifactsTab() {
               {closeable ? (
                 <button
                   type="button"
-                  onClick={() => closeArtifact(tab.key)}
+                  onClick={() => closeArtifact(activeSessionId, tab.key)}
                   aria-label={`Close ${tab.label} tab`}
                   data-testid="artifact-tab-close"
                   className="rounded p-0.5 text-[var(--text-muted)] opacity-0 transition group-hover:opacity-100 hover:bg-[rgba(231,229,224,0.1)] hover:text-[var(--text-primary)]"
@@ -285,13 +328,13 @@ export function ArtifactsTab() {
               onClick={() => setReopenOpen((open) => !open)}
               title="Reopen a closed artifact"
               data-testid="artifact-reopen"
-              className="flex items-center gap-1 rounded-md border border-[var(--glass-border)] px-1.5 py-1 text-[10px] text-[var(--text-secondary)] hover:border-[var(--glass-border-hi)] hover:text-[var(--mode-accent)]"
+              className="flex items-center gap-1 rounded-md border border-[var(--glass-border)] px-1.5 py-1 text-meta text-[var(--text-secondary)] hover:border-[var(--glass-border-hi)] hover:text-[var(--mode-accent)]"
             >
               <ListPlus size={12} /> {closedTabs.length}
             </button>
             {reopenOpen ? (
               <div className="absolute right-0 top-full z-10 mt-1 w-[220px] rounded-md border border-[var(--glass-border)] bg-[rgba(20,20,23,0.96)] p-1 shadow-2xl backdrop-blur">
-                <div className="px-2 py-1 text-[9px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+                <div className="px-2 py-1 text-label font-semibold uppercase tracking-wider text-[var(--text-muted)]">
                   Closed artifacts
                 </div>
                 {closedTabs.map((tab) => (
@@ -299,10 +342,10 @@ export function ArtifactsTab() {
                     key={tab.key}
                     type="button"
                     onClick={() => {
-                      reopenArtifact(tab.key);
+                      reopenArtifact(activeSessionId, tab.key);
                       setReopenOpen(false);
                     }}
-                    className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-[11px] text-[var(--text-secondary)] hover:bg-[rgba(231,229,224,0.06)] hover:text-[var(--text-primary)]"
+                    className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-ui text-[var(--text-secondary)] hover:bg-[rgba(231,229,224,0.06)] hover:text-[var(--text-primary)]"
                   >
                     <FileText size={12} className="shrink-0" />
                     <span className="truncate" title={tab.label}>
@@ -321,7 +364,7 @@ export function ArtifactsTab() {
           <div className="flex h-full flex-col items-center justify-center gap-1.5 text-center text-[var(--text-secondary)]">
             <ListPlus size={22} strokeWidth={1.5} />
             <div className="text-xs">All artifacts are closed.</div>
-            <div className="text-[11px] opacity-75">Reopen any of them from the list button above.</div>
+            <div className="text-ui opacity-75">Reopen any of them from the list button above.</div>
           </div>
         ) : null}
         {activeTab?.kind === "plan" && current ? (
@@ -332,12 +375,16 @@ export function ArtifactsTab() {
                 Implementation Plan
               </span>
               {current.revision > 1 ? (
-                <span className="rounded border border-[var(--glass-border)] px-1.5 py-0.5 text-[10px] text-[var(--text-secondary)]">
+                <span className="rounded border border-[var(--glass-border)] px-1.5 py-0.5 text-meta text-[var(--text-secondary)]">
                   REV {current.revision}
                 </span>
               ) : null}
-              {badge ? (
-                <span className={`ml-auto rounded border px-2 py-0.5 text-[10px] font-semibold ${badge.className}`}>
+              {interrupted ? (
+                <span className="ml-auto rounded border border-[rgba(217,83,79,0.4)] bg-[rgba(217,83,79,0.12)] px-2 py-0.5 text-meta font-semibold text-[var(--accent-red,#d9534f)]">
+                  INTERRUPTED
+                </span>
+              ) : badge ? (
+                <span className={`ml-auto rounded border px-2 py-0.5 text-meta font-semibold ${badge.className}`}>
                   {badge.label}
                 </span>
               ) : null}
@@ -363,6 +410,20 @@ export function ArtifactsTab() {
         ) : null}
       </div>
 
+      <PlanResumeSelector
+        candidates={resumeCandidates}
+        selected={selectedResumeCandidate}
+        onSelect={(candidate) => selectPlan(activeSessionId, candidate.plan.planId, candidate.plan.revision)}
+        onResume={() => {
+          if (!selectedResumeCandidate) return;
+          selectPlan(activeSessionId, selectedResumeCandidate.plan.planId, selectedResumeCandidate.plan.revision);
+          setResuming(true);
+          void resumePlan(selectedResumeCandidate.plan.planId).finally(() => setResuming(false));
+        }}
+        resuming={resuming}
+        resumeError={resumeError}
+      />
+
       {awaiting ? (
         <div
           className="border-t border-[var(--glass-border)] bg-[rgba(16,16,18,0.85)] p-3 backdrop-blur"
@@ -376,7 +437,7 @@ export function ArtifactsTab() {
                 onChange={(event) => setNote(event.target.value)}
                 onKeyDown={(event) => {
                   if (event.key === "Enter" && note.trim()) {
-                    void reject(note.trim());
+                    void reject(activeSessionId, note.trim());
                     setNoteOpen(false);
                     setNote("");
                   }
@@ -390,7 +451,7 @@ export function ArtifactsTab() {
                 type="button"
                 disabled={!note.trim()}
                 onClick={() => {
-                  void reject(note.trim());
+                  void reject(activeSessionId, note.trim());
                   setNoteOpen(false);
                   setNote("");
                 }}
@@ -407,7 +468,7 @@ export function ArtifactsTab() {
             <div className="ml-auto flex gap-2">
               <button
                 type="button"
-                onClick={() => void cancel()}
+                onClick={() => void cancel(activeSessionId)}
                 className="flex items-center gap-1.5 rounded-md border border-[var(--glass-border)] px-3 py-1.5 text-xs text-[var(--text-secondary)] hover:bg-[rgba(231,229,224,0.06)]"
                 data-testid="plan-cancel"
               >
@@ -423,7 +484,7 @@ export function ArtifactsTab() {
               </button>
               <button
                 type="button"
-                onClick={() => void accept()}
+                onClick={() => void accept(activeSessionId)}
                 className="flex items-center gap-1.5 rounded-md border border-[rgba(94,186,125,0.45)] bg-[rgba(94,186,125,0.14)] px-3 py-1.5 text-xs font-semibold text-[var(--accent-green,#5eba7d)] hover:bg-[rgba(94,186,125,0.22)]"
                 data-testid="plan-accept"
               >

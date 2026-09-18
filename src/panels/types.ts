@@ -1,14 +1,27 @@
-import { Code2, Eye, Folder, Grid2X2, Terminal, type LucideIcon } from "lucide-react";
+import { Eye, FileText, Folder, Globe, Grid2X2, Terminal, type LucideIcon } from "lucide-react";
 
-export const PANEL_IDS = ["viewport", "taskBoard", "taskDetails", "console", "projectRoot"] as const;
+export const PANEL_IDS = ["viewport", "browser", "artifacts", "agents", "console", "projectRoot"] as const;
 export const MAX_DOCKED_PANEL_WIDTH = 640;
 export const DEFAULT_VIEWPORT_DOCKED_WIDTH = 488;
 
 export type PanelId = (typeof PANEL_IDS)[number];
 export type PanelMode = "closed" | "docked" | "detached";
 
-export function maxDockedPanelWidth(_panelId: PanelId): number {
-  return MAX_DOCKED_PANEL_WIDTH;
+/** Left edge every docked panel must leave for the chat column. */
+const MIN_CHAT_COLUMN = 420;
+
+/**
+ * The 640 ceiling exists so a docked panel cannot reach a centred modal. The
+ * browser is the exception: it is a page, and a page cropped to 640 is not
+ * usable at the widths people actually browse. It may take the window instead,
+ * which is safe because the pane stands down whenever a full-screen surface
+ * claims suppression.
+ */
+export function maxDockedPanelWidth(panelId: PanelId): number {
+  if (panelId !== "browser") return MAX_DOCKED_PANEL_WIDTH;
+  const available =
+    typeof window === "undefined" ? MAX_DOCKED_PANEL_WIDTH : window.innerWidth - MIN_CHAT_COLUMN;
+  return Math.max(MAX_DOCKED_PANEL_WIDTH, Math.round(available));
 }
 
 export interface PanelBounds {
@@ -52,30 +65,45 @@ export const PANEL_CONFIG: Record<PanelId, PanelConfig> = {
     icon: Eye,
     tone: "accent",
     defaultBounds: { x: 980, y: 120, width: 760, height: 560 } },
-  taskBoard: {
-    id: "taskBoard",
-    label: "panel-task-board",
-    route: "taskBoard",
-    title: "Task Board - Code Dweller",
-    chromeTitle: "Task Board",
+  browser: {
+    id: "browser",
+    label: "panel-browser",
+    route: "browser",
+    title: "Browser - Code Dweller",
+    chromeTitle: "Browser",
+    // A browser opens at a width you can actually read a page in, not at the
+    // viewport panel's column width.
+    width: 760,
+    minWidth: 360,
+    minHeight: 240,
+    icon: Globe,
+    tone: "blue",
+    defaultBounds: { x: 900, y: 120, width: 900, height: 700 } },
+  artifacts: {
+    id: "artifacts",
+    label: "panel-artifacts",
+    route: "artifacts",
+    title: "Artifacts - Code Dweller",
+    chromeTitle: "Artifacts",
+    // Wide enough to read a document in without being a second viewport.
+    width: 520,
+    minWidth: 380,
+    minHeight: 280,
+    icon: FileText,
+    tone: "gold",
+    defaultBounds: { x: 940, y: 130, width: 720, height: 640 } },
+  agents: {
+    id: "agents",
+    label: "panel-agent-runs",
+    route: "agents",
+    title: "Subagents - Code Dweller",
+    chromeTitle: "Subagents",
     width: 288,
     minWidth: 288,
     minHeight: 300,
     icon: Grid2X2,
     tone: "blue",
     defaultBounds: { x: 1040, y: 140, width: 440, height: 620 } },
-  taskDetails: {
-    id: "taskDetails",
-    label: "panel-task-details",
-    route: "taskDetails",
-    title: "Task Details - Code Dweller",
-    chromeTitle: "Task Details",
-    width: 360,
-    minWidth: 360,
-    minHeight: 420,
-    icon: Code2,
-    tone: "gold",
-    defaultBounds: { x: 1120, y: 180, width: 560, height: 520 } },
   console: {
     id: "console",
     label: "panel-console",

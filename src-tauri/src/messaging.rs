@@ -17,9 +17,7 @@ use crate::{
         PermissionResponseDecision,
     },
     secure_keyring,
-    task_board::{
-        self, ActivationPolicy, TaskBoardState, TaskBoardTask, TaskIntakeStatus, TaskStatus,
-    },
+    sessions::RunStatus,
     voice_runtime::VoiceRuntime,
 };
 use chrono::Local;
@@ -142,6 +140,20 @@ impl MessagingBridgeId {
     }
 }
 
+fn bridge_home_session_id(bridge: MessagingBridgeId) -> String {
+    format!("sess-bridge-{}", bridge.as_str())
+}
+
+pub(crate) fn owns_session_id(session_id: &str) -> bool {
+    [
+        MessagingBridgeId::Whatsapp,
+        MessagingBridgeId::Telegram,
+        MessagingBridgeId::Discord,
+    ]
+    .into_iter()
+    .any(|bridge| bridge_home_session_id(bridge) == session_id)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PendingPairing {
@@ -190,7 +202,7 @@ fn default_dm_policy() -> String {
 struct MessagingConfig {
     bridges: Vec<MessagingBridgeConfig>,
     proactive_notifications: Vec<MessagingNotification>,
-    last_task_id: Option<String>,
+    last_run_id: Option<String>,
     updated_at: String,
     /// When set, the renderer rewrites voice-note replies into conversational
     /// speech (no markdown, code summarized) before synthesis. Falls back to
@@ -371,7 +383,7 @@ pub struct MessagingAssignTaskRequest {
 pub struct MessagingTaskStatusRequest {
     pub bridge: MessagingBridgeId,
     pub account: String,
-    pub task_id: String,
+    pub run_id: String,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
@@ -386,7 +398,7 @@ pub enum MessagingReviewDecision {
 pub struct MessagingReviewTaskRequest {
     pub bridge: MessagingBridgeId,
     pub account: String,
-    pub task_id: String,
+    pub run_id: String,
     pub decision: MessagingReviewDecision,
     pub reason: Option<String>,
 }
@@ -396,8 +408,8 @@ pub struct MessagingReviewTaskRequest {
 pub struct MessagingTaskResult {
     pub bridge: MessagingBridgeId,
     pub account: String,
-    pub task_id: String,
-    pub status: TaskStatus,
+    pub run_id: String,
+    pub status: RunStatus,
     pub description: String,
     pub permission_gate_prompted: bool,
     pub autonomous_gate_prompted: bool,
@@ -678,10 +690,9 @@ pub fn messaging_check_task_status(
 }
 
 #[tauri::command]
-pub fn messaging_review_task(
+pub async fn messaging_review_task(
     app: AppHandle,
     paths: State<'_, CodeDwellerPaths>,
-    task_state: State<'_, TaskBoardState>,
     permission_broker: State<'_, PermissionBrokerState>,
     autonomous_state: State<'_, AutonomousState>,
     request: MessagingReviewTaskRequest,
@@ -689,11 +700,11 @@ pub fn messaging_review_task(
     review_task_inner(
         &app,
         paths.inner(),
-        task_state.inner(),
         permission_broker.inner(),
         autonomous_state.inner(),
         request,
     )
+    .await
 }
 
 #[tauri::command]
@@ -862,7 +873,7 @@ fn install_bridge_inner(app: &AppHandle, paths: &CodeDwellerPaths) -> CommandRes
     }
 
     let version = read_bridge_version(&target).unwrap_or_else(|| "0.0.0".to_string());
-    crate::deps_install::write_installed_marker(paths, BRIDGE_COMPONENT_ID, &version)?;
+    crate::deps_install::write_installed_marker(paths, BRIDGE_COMPONENT_ID, &version, None)?;
 
     let mut ready = DepInstallProgress::new(BRIDGE_COMPONENT_ID, "ready");
     ready.message = Some("Messaging bridge installed. Connect an account to begin.".to_string());
@@ -979,12 +990,7 @@ fn copy_dir_recursive(from: &std::path::Path, to: &std::path::Path) -> CommandRe
 
 fn hidden_command(program: &str) -> Command {
     let mut command = Command::new(program);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        command.creation_flags(CREATE_NO_WINDOW);
-    }
+    crate::windows_spawn::mark_no_window(&mut command);
     command
 }
 
@@ -1503,25 +1509,22 @@ fn process_inbound(
         .map(|_| body["assign ".len()..].trim().to_string())
         .filter(|description| !description.is_empty())
     {
-        let task = create_bridge_task(app, paths, bridge_id, &description)?;
+        let run_id = create_bridge_run(app, paths, bridge_id, &description)?;
         let mut config = load_config(paths)?;
-        config.last_task_id = Some(task.task_id.clone());
+        config.last_run_id = Some(run_id.clone());
         save_config(paths, &mut config)?;
-        format!("Task {} queued: {}", task.task_id, task.description)
-    } else if let Some(task_id) = lower
+        format!("Delegated {run_id}: {description}")
+    } else if let Some(run_id) = lower
         .strip_prefix("status ")
         .map(|_| body["status ".len()..].trim().to_string())
-        .filter(|task_id| !task_id.is_empty())
+        .filter(|run_id| !run_id.is_empty())
     {
-        match task_board::read_tasks(paths)?
-            .into_iter()
-            .find(|task| task.task_id == task_id)
-        {
-            Some(task) => format!(
-                "Task {}: {:?} — {}",
-                task.task_id, task.status, task.description
+        match crate::sessions::read_agent_run(paths, &run_id)? {
+            Some(run) => format!(
+                "{}: {:?} — {}",
+                run.display_name, run.status, run.objective
             ),
-            None => format!("Task not found: {task_id}"),
+            None => format!("Run not found: {run_id}"),
         }
     } else {
         // Agent path: temporary ack now, real answer when the chat turn ends.
@@ -1723,7 +1726,7 @@ fn messaging_state(
         sidecar: sidecar_snapshot(runtime),
         bridges,
         proactive_notifications: config.proactive_notifications,
-        task_count: task_board::read_tasks(paths)?.len(),
+        task_count: crate::sessions::live_agent_run_count(paths)?,
         conversational_voice_replies: config.conversational_voice_replies,
         timestamp: now(),
     })
@@ -1928,16 +1931,16 @@ fn assign_task_inner(
     request: MessagingAssignTaskRequest,
 ) -> CommandResult<MessagingTaskResult> {
     ensure_bridge_sender(paths, request.bridge, &request.account)?;
-    let task = create_bridge_task(app, paths, request.bridge, &request.description)?;
+    let run_id = create_bridge_run(app, paths, request.bridge, &request.description)?;
     let mut config = load_config(paths)?;
-    config.last_task_id = Some(task.task_id.clone());
+    config.last_run_id = Some(run_id.clone());
     save_config(paths, &mut config)?;
     Ok(MessagingTaskResult {
         bridge: request.bridge,
         account: request.account,
-        task_id: task.task_id,
-        status: task.status,
-        description: task.description,
+        run_id,
+        status: RunStatus::Working,
+        description: request.description,
         permission_gate_prompted: false,
         autonomous_gate_prompted: false,
         accepted: true,
@@ -1949,28 +1952,24 @@ fn task_status_inner(
     request: MessagingTaskStatusRequest,
 ) -> CommandResult<MessagingTaskResult> {
     ensure_bridge_sender(paths, request.bridge, &request.account)?;
-    let task = task_board::read_tasks(paths)?
-        .into_iter()
-        .find(|task| task.task_id == request.task_id)
-        .ok_or_else(|| {
-            CommandError::MessagingFailed(format!("task not found: {}", request.task_id))
-        })?;
+    let run = crate::sessions::read_agent_run(paths, &request.run_id)?.ok_or_else(|| {
+        CommandError::MessagingFailed(format!("run not found: {}", request.run_id))
+    })?;
     Ok(MessagingTaskResult {
         bridge: request.bridge,
         account: request.account,
-        task_id: task.task_id,
-        status: task.status,
-        description: task.description,
+        run_id: request.run_id,
+        status: run.status,
+        description: run.objective,
         permission_gate_prompted: false,
         autonomous_gate_prompted: false,
         accepted: true,
     })
 }
 
-fn review_task_inner(
+async fn review_task_inner(
     app: &AppHandle,
     paths: &CodeDwellerPaths,
-    _task_state: &TaskBoardState,
     permission_broker: &PermissionBrokerState,
     autonomous_state: &AutonomousState,
     request: MessagingReviewTaskRequest,
@@ -1984,7 +1983,7 @@ fn review_task_inner(
             action_type: action_type.clone(),
             description: format!(
                 "{} wants to {:?} task {} from a messaging bridge.",
-                request.account, request.decision, request.task_id
+                request.account, request.decision, request.run_id
             ),
         },
     )?;
@@ -1996,16 +1995,19 @@ fn review_task_inner(
             request_id: permission.request_id,
             decision: PermissionResponseDecision::Allow,
             context: Some("messaging bridge phone review".to_string()),
+            session_id: None,
         },
     )?;
     let autonomous = autonomous_state.evaluate_action(
         app,
         paths,
         AutonomousEvaluationInput {
-            action_type: "action:reversible-local".to_string(),
-            description: format!("Phone review for task {}", request.task_id),
-            target: Some(request.task_id.clone()),
+            action_type: crate::permission_registry::WRITE.to_string(),
+            description: format!("Phone review for task {}", request.run_id),
+            target: Some(request.run_id.clone()),
             mode: Some(AutonomousMode::Manual),
+            // Mode is pinned to Manual here, so this only names the owner.
+            session_id: None,
             snapshot_available: false,
             snapshot_id: None,
         },
@@ -2021,44 +2023,51 @@ fn review_task_inner(
     }
 
     {
-        let tasks = task_board::read_tasks(paths)?;
-        let task = tasks
-            .iter()
-            .find(|task| task.task_id == request.task_id)
-            .ok_or_else(|| {
-                CommandError::MessagingFailed(format!("task not found: {}", request.task_id))
-            })?;
-        if task.status != TaskStatus::PendingUserReview {
+        let run = crate::sessions::read_agent_run(paths, &request.run_id)?.ok_or_else(|| {
+            CommandError::MessagingFailed(format!("run not found: {}", request.run_id))
+        })?;
+        if run.status != RunStatus::ReadyForReview {
             return Err(CommandError::MessagingFailed(format!(
-                "task is not pending user review: {}",
-                request.task_id
+                "run is not ready for review: {}",
+                request.run_id
             )));
         }
     }
-    // Same inner paths the board UI uses: a phone verdict and a card verdict
-    // must produce identical machine behavior (rework requeue on reject,
-    // rejection history, phase recompute, pulse finalization, executor wake).
+    // Same paths the run pane uses, so a phone verdict and an in-app verdict
+    // produce identical behaviour: accept ends the run, reject sends it back
+    // into its own conversation as the next correction round.
     let next = match request.decision {
-        MessagingReviewDecision::Verify => task_board::set_task_status_inner(
-            app,
-            paths,
-            &request.task_id,
-            TaskStatus::Completed,
-            Some("phone-verified".to_string()),
-        )?,
+        MessagingReviewDecision::Verify => {
+            let next = crate::sessions::set_run_status(paths, &request.run_id, RunStatus::Completed)?;
+            crate::agent_runs::emit_agent_runs_changed(app, &next.parent_session_id);
+            next
+        }
         MessagingReviewDecision::Reject => {
             let reason = request
                 .reason
                 .unwrap_or_else(|| "Rejected from phone bridge.".to_string());
-            task_board::reject_task_inner(app, paths, &request.task_id, &reason)?
+            crate::agent_runs::message_run(
+                app,
+                &request.run_id,
+                &reason,
+                true,
+                crate::session_inbox::InputKind::Human,
+                None,
+                None,
+                None,
+                None,
+            ).await?;
+            crate::sessions::read_agent_run(paths, &request.run_id)?.ok_or_else(|| {
+                CommandError::MessagingFailed(format!("run not found: {}", request.run_id))
+            })?
         }
     };
     Ok(MessagingTaskResult {
         bridge: request.bridge,
         account: request.account,
-        task_id: next.task_id,
+        run_id: request.run_id,
         status: next.status,
-        description: next.description,
+        description: next.objective,
         permission_gate_prompted: permission_prompted,
         autonomous_gate_prompted: autonomous.prompt_required,
         accepted: true,
@@ -2120,55 +2129,59 @@ fn send_proactive_notification_inner(
     })
 }
 
-fn create_bridge_task(
+/// A bridge message delegates a run rather than queueing a board task.
+///
+/// Each bridge owns one session so inbound work from a phone accumulates
+/// somewhere readable instead of scattering across per-message sessions.
+fn create_bridge_run(
     app: &AppHandle,
     paths: &CodeDwellerPaths,
     bridge: MessagingBridgeId,
     description: &str,
-) -> CommandResult<TaskBoardTask> {
-    let task_id = format!(
-        "bridge-{}-{}",
-        bridge.as_str(),
-        Local::now().format("%Y%m%d%H%M%S%3f")
-    );
-    let task = TaskBoardTask {
-        id: task_id.clone(),
-        task_id: task_id.clone(),
-        description: description.trim().to_string(),
-        status: TaskStatus::Queued,
-        created: now(),
-        source: format!("bridge:{}", bridge.as_str()),
-        host_message_id: None,
-        locked_at: None,
-        assigned_agent: None,
-        priority: Some("normal".to_string()),
-        error: None,
-        task_type: Some("bridge".to_string()),
-        intake_status: Some(TaskIntakeStatus::NotRequired),
-        activation_policy: Some(ActivationPolicy::ResumeWhenFree),
-        completion_criteria: None,
-        context_injections: Vec::new(),
-        has_unread_activity: Some(true),
-        agent_summary: None,
-        reviewer_notes: None,
-        rejection_history: Vec::new(),
-        phase_registry: None,
-        agentic: None,
-        state_history: Vec::new(),
-        waiting_for_prerequisite: None,
-        last_evidence_fingerprint: None,
-        blocker_type: None,
-        review_retry: None,
-    };
-    crate::task_board_store::TaskBoardStore::open(paths)?.create_task(&task)?;
-    task_board::emit_task_event(
+) -> CommandResult<String> {
+    let session_id = bridge_home_session_id(bridge);
+    crate::sessions::ensure_session(paths, &session_id, &format!("{} bridge", bridge.as_str()))?;
+    let (soul_id, profile, requirements) = bridge_run_authority_policy();
+    // A bridge delegation has no model-authored isolation field: it follows
+    // the session's captured placement policy (omission, plan §4.5).
+    let run_id = crate::agent_runs::spawn_run(
+        app,
+        &session_id,
+        soul_id,
+        description.trim(),
+        profile,
+        &requirements,
+        None,
+    )?;
+    crate::execution_stream::emit_execution_event(
         app,
         paths,
-        ExecutionEventType::TaskQueued,
-        json!({ "taskId": task_id, "source": bridge.as_str() }),
+        &crate::execution_stream::ExecutionEvent {
+            event_type: ExecutionEventType::RunDelegated,
+            payload: json!({ "runId": run_id, "source": bridge.as_str(), "sessionId": session_id }),
+        },
     )?;
-    task_board::emit_board_updated(app, paths)?;
-    Ok(task)
+    Ok(run_id)
+}
+
+/// `assign` is a host-owned compatibility surface: unlike `delegate_agent`, it
+/// has no model-authored profile/requirements fields to preflight. Keep its
+/// authority explicit and stable instead of treating omission as `full`.
+fn bridge_run_authority_policy() -> (&'static str, &'static str, Vec<String>) {
+    (
+        "GENERALIST",
+        "execute",
+        [
+            "project_read",
+            "project_search",
+            "source_write",
+            "command_execute",
+            "validation_execute",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect(),
+    )
 }
 
 fn bridge_card(
@@ -2337,7 +2350,7 @@ fn default_config() -> MessagingConfig {
         .map(default_bridge)
         .collect(),
         proactive_notifications: Vec::new(),
-        last_task_id: None,
+        last_run_id: None,
         updated_at: now(),
         conversational_voice_replies: default_conversational_voice(),
     }
@@ -2459,4 +2472,42 @@ fn whatsapp_auth_path(paths: &CodeDwellerPaths) -> PathBuf {
 
 fn now() -> String {
     Local::now().to_rfc3339()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::bridge_run_authority_policy;
+    use crate::soul_capability_matrix::{
+        all_permitted_tools, attenuate_tools_for_profile, derive_semantic_authority,
+        DelegationProfile, SemanticAuthority,
+    };
+
+    #[test]
+    fn bridge_assignment_uses_explicit_supported_execution_authority() {
+        let (soul_id, profile_name, requirements) = bridge_run_authority_policy();
+
+        assert_eq!(soul_id, "GENERALIST");
+        assert_eq!(profile_name, "execute");
+        assert_ne!(profile_name, "full");
+        assert!(!requirements.is_empty());
+
+        let profile = DelegationProfile::parse(profile_name).expect("bridge profile is canonical");
+        let matrix_tools = all_permitted_tools(soul_id)
+            .into_iter()
+            .map(str::to_string)
+            .collect::<Vec<_>>();
+        let granted = attenuate_tools_for_profile(soul_id, &matrix_tools, profile)
+            .expect("bridge policy stays beneath the GENERALIST matrix");
+        let authority = derive_semantic_authority(soul_id, &granted)
+            .expect("bridge policy uses audited semantic effects");
+
+        for requirement in requirements {
+            let semantic = SemanticAuthority::parse(&requirement)
+                .unwrap_or_else(|| panic!("unknown bridge requirement: {requirement}"));
+            assert!(
+                authority.contains(semantic),
+                "bridge requirement {requirement} is not granted by {soul_id}/{profile_name}"
+            );
+        }
+    }
 }

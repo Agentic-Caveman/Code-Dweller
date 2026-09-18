@@ -77,7 +77,7 @@ export function HintEngine() {
           data-hint-highlight="true"
           data-hint-id={activeHint.id}
           data-hint-target-selector={activeHint.targetSelector}
-          className="pointer-events-none fixed z-[85] rounded-[12px] border border-[rgba(var(--mode-accent-rgb),0.78)] shadow-[0_0_0_2px_rgba(var(--mode-accent-rgb),0.16),0_0_30px_rgba(var(--mode-accent-rgb),0.42)]"
+          className="pointer-events-none fixed z-[85] rounded-surface border border-[rgba(var(--mode-accent-rgb),0.78)] shadow-[0_0_0_2px_rgba(var(--mode-accent-rgb),0.16),0_0_30px_rgba(var(--mode-accent-rgb),0.42)]"
           style={{
             left: rect.left,
             top: rect.top,
@@ -97,19 +97,19 @@ export function HintEngine() {
         animate={{ y: 0, opacity: 1 }}
         exit={{ y: 18, opacity: 0 }}
         transition={{ duration: 0.18, ease: "easeOut" }}
-        className="fixed bottom-5 right-5 z-[90] w-[min(360px,calc(100vw-32px))] rounded-[10px] border border-[rgba(var(--mode-accent-rgb),0.36)] bg-[rgba(20,20,23,0.95)] p-4 shadow-[0_18px_52px_rgba(0,0,0,0.44),0_0_0_1px_rgba(231,229,224,0.09)] backdrop-blur-[22px]"
+        className="fixed bottom-5 right-5 z-[90] w-[min(360px,calc(100vw-32px))] rounded-surface border border-[rgba(var(--mode-accent-rgb),0.36)] bg-[rgba(20,20,23,0.95)] p-4 shadow-[0_18px_52px_rgba(0,0,0,0.44),0_0_0_1px_rgba(231,229,224,0.09)] backdrop-blur-[22px]"
       >
         <div className="flex items-start gap-3">
           <div className="min-w-0 flex-1">
-            <div className="text-[13px] font-semibold text-[var(--text-primary)]">{activeHint.title}</div>
-            <div className="mt-2 text-[11.5px] leading-5 text-[var(--text-secondary)]">{activeHint.body}</div>
+            <div className="text-subhead font-semibold text-[var(--text-primary)]">{activeHint.title}</div>
+            <div className="mt-2 text-ui leading-5 text-[var(--text-secondary)]">{activeHint.body}</div>
           </div>
           <button
             type="button"
             title="Dismiss hint"
             data-hint-dismiss
             onClick={() => void dismissActive("manual").catch(() => undefined)}
-            className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[7px] border border-transparent text-[var(--text-muted)] transition hover:border-[var(--glass-border)] hover:text-[var(--mode-accent)]"
+            className="flex h-7 w-7 shrink-0 items-center justify-center rounded-panel border border-transparent text-[var(--text-muted)] transition hover:border-[var(--glass-border)] hover:text-[var(--mode-accent)]"
           >
             <X size={14} />
           </button>
@@ -118,7 +118,7 @@ export function HintEngine() {
           type="button"
           data-hint-disable-all
           onClick={() => void disableAll().catch(() => undefined)}
-          className="mt-3 border-0 bg-transparent p-0 text-[11px] font-semibold text-[var(--accent-gold)] hover:text-[var(--text-primary)]"
+          className="mt-3 border-0 bg-transparent p-0 text-ui font-semibold text-[var(--accent-gold)] hover:text-[var(--text-primary)]"
         >
           Don&apos;t show hints
         </button>

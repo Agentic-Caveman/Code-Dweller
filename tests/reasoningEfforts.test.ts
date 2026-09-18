@@ -11,18 +11,27 @@ import {
 // reasoning_efforts_for_model). These contracts pin the per-model sets so a
 // drift between the picker and what the backend sends fails loudly.
 describe("reasoningEffortsForModel", () => {
+  test("GPT-6 Astra starts at low and supports through max", () => {
+    expect(reasoningEffortsForModel("gpt-6-astra")).toEqual(["low", "medium", "high", "xhigh", "max"]);
+    expect(defaultReasoningEffortForModel("gpt-6-astra")).toBe("low");
+  });
   test("gpt-5.6 family exposes the full documented set including none and max", () => {
     for (const id of ["gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna"]) {
       expect(reasoningEffortsForModel(id)).toEqual(["none", "low", "medium", "high", "xhigh", "max"]);
     }
   });
 
-  test("gpt-5.5 has no none/max/minimal", () => {
-    expect(reasoningEffortsForModel("gpt-5.5")).toEqual(["low", "medium", "high", "xhigh"]);
+  test("gpt-5.5 API supports none through Extra High but no max/minimal", () => {
+    expect(reasoningEffortsForModel("gpt-5.5")).toEqual(["none", "low", "medium", "high", "xhigh"]);
   });
 
   test("grok-4.5 cannot disable reasoning and has no xhigh", () => {
     expect(reasoningEffortsForModel("grok-4.5")).toEqual(["low", "medium", "high"]);
+  });
+
+  test("grok-4.6 adds xhigh while keeping high as default", () => {
+    expect(reasoningEffortsForModel("grok-4.6")).toEqual(["low", "medium", "high", "xhigh"]);
+    expect(defaultReasoningEffortForModel("grok-4.6")).toBe("high");
   });
 
   test("grok multi-agent exposes xhigh (agent-count scaling)", () => {
@@ -42,7 +51,7 @@ describe("reasoningEffortsForModel", () => {
   });
 
   test("anthropic flagships expose effort through xhigh/max; older tiers narrow", () => {
-    for (const id of ["claude-fable-5", "claude-opus-4-8", "claude-sonnet-5"]) {
+    for (const id of ["claude-fable-5", "claude-fable-5-1", "claude-opus-4-8", "claude-sonnet-5"]) {
       expect(reasoningEffortsForModel(id)).toEqual(["low", "medium", "high", "xhigh", "max"]);
     }
     expect(reasoningEffortsForModel("claude-sonnet-4-6")).toEqual(["low", "medium", "high", "max"]);
@@ -85,6 +94,10 @@ describe("reasoningEffortsForRoute", () => {
     expect(reasoningEffortsForRoute("frontier", "google", "gemini-3.5-flash")).toContain("minimal");
     expect(reasoningEffortsForRoute("local", "", "qwen3.gguf")).toEqual([]);
   });
+
+  test("subscription routes prefer account catalog reasoning and ignore Codex ultra orchestration", () => {
+    expect(reasoningEffortsForRoute("subscription", "chatgpt", "future-model", ["low", "high", "ultra"])).toEqual(["low", "high"]);
+  });
 });
 
 describe("displayReasoningEffort", () => {
@@ -101,5 +114,9 @@ describe("displayReasoningEffort", () => {
     expect(displayReasoningEffort(efforts, "max", "grok-4.5")).toBe("high");
     expect(defaultReasoningEffortForModel("grok-4.5")).toBe("high");
     expect(defaultReasoningEffortForModel("gpt-5.6-sol")).toBe("medium");
+  });
+
+  test("uses a live catalog default when the static model table does not know the model", () => {
+    expect(displayReasoningEffort(["low", "high"], undefined, "future-model", "high")).toBe("high");
   });
 });

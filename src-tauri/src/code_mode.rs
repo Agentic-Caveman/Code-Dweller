@@ -2,6 +2,7 @@ use crate::{
     commands::{CommandError, CommandResult},
     execution_stream::{emit_execution_event, ExecutionEvent, ExecutionEventType},
     paths::CodeDwellerPaths,
+    tool_semantics::line_diff_counts,
 };
 use chrono::Local;
 use serde::{Deserialize, Serialize};
@@ -10,11 +11,14 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashMap},
     fs,
+    io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
     sync::Mutex,
 };
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
+#[cfg(test)]
+use std::collections::HashSet;
 
 const CONFIG_FILE: &str = "code-mode.json";
 const MAX_TREE_FILES: usize = 600;
@@ -22,11 +26,17 @@ const MAX_WORKSPACE_PREVIEW_BYTES: u64 = 1_000_000;
 const TREE_CHANGED_EVENT: &str = "codeModeTreeChanged";
 const WATCH_DEBOUNCE_MS: u64 = 300;
 const DEFAULT_TREE_SKIP: &[&str] = &[".git", "node_modules", "target", "dist"];
+const APPLIED_DIFF_LEDGER_VERSION: u32 = 1;
 
 #[derive(Default)]
 pub struct CodeModeState {
     workspace_root: Mutex<Option<PathBuf>>,
+    // The picker is a session projection. Keep the last value for each
+    // session so switching sessions never makes a rootless session inherit the
+    // folder that happened to be selected in another chat.
+    workspace_roots: Mutex<HashMap<String, Option<PathBuf>>>,
     edit_policy: Mutex<EditPolicy>,
+    edit_policies: Mutex<HashMap<String, EditPolicy>>,
     pending_diffs: Mutex<BTreeMap<String, PendingDiff>>,
     applied_diffs: Mutex<Vec<AppliedDiff>>,
     chunked_write_buffers: Mutex<BTreeMap<String, String>>,
@@ -117,7 +127,7 @@ pub struct PendingDiff {
     pub turn_id: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct AppliedDiff {
     pub path: String,
@@ -131,6 +141,30 @@ pub struct AppliedDiff {
     pub before_hash: String,
     #[serde(default)]
     pub after_hash: String,
+}
+
+/// Durable Code Mode history. AppliedDiff remains the frontend-facing record;
+/// the workspace identity lives beside it so one app-data ledger can safely
+/// hold edits from multiple projects.
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct AppliedDiffLedger {
+    #[serde(default = "applied_diff_ledger_version")]
+    version: u32,
+    #[serde(default)]
+    records: Vec<PersistedAppliedDiff>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PersistedAppliedDiff {
+    workspace_root: String,
+    #[serde(flatten)]
+    diff: AppliedDiff,
+}
+
+fn applied_diff_ledger_version() -> u32 {
+    APPLIED_DIFF_LEDGER_VERSION
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -154,6 +188,12 @@ pub struct AppliedDiffPreview {
     path: String,
     diff: String,
     truncated: bool,
+    /// The file this change was applied to is gone from disk.
+    ///
+    /// A deleted file is not a broken preview. Reporting it as one gave the row
+    /// a red git error and left Keep and Undo both offered, when neither can
+    /// act: there is nothing to keep and nothing to revert to.
+    missing: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -182,12 +222,41 @@ pub enum GitDiffScope {
     All,
 }
 
+pub const DEFAULT_GIT_DIFF_PAGE_BYTES: usize = 64 * 1024;
+const MAX_GIT_DIFF_PAGE_BYTES: usize = 64 * 1024;
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceGitDiffFile {
+    pub path: String,
+    pub old_path: Option<String>,
+    pub new_path: Option<String>,
+    pub status: String,
+    pub added_lines: u64,
+    pub removed_lines: u64,
+    pub size_bytes: Option<u64>,
+    pub diff_bytes: Option<u64>,
+    pub identity: Option<crate::tool_evidence::EvidenceSourceIdentity>,
+    pub summary: String,
+    pub body_omitted: bool,
+    pub content_available: bool,
+    pub content_complete: bool,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkspaceGitDiff {
-    scope_kind: String,
-    path: Option<String>,
-    diff: String,
+    pub(crate) scope_kind: String,
+    pub(crate) path: Option<String>,
+    pub(crate) diff: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) file_index: Vec<WorkspaceGitDiffFile>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) total_bytes: Option<u64>,
+    pub(crate) returned_bytes: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) next_cursor: Option<String>,
+    pub(crate) complete: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -217,11 +286,32 @@ pub fn set_workspace_root(
     paths: State<'_, CodeDwellerPaths>,
     state: State<'_, CodeModeState>,
     path: String,
+    session_id: Option<String>,
 ) -> CommandResult<WorkspaceRootState> {
     let root = canonical_existing_dir(&path)?;
+    if let Some(session_id) = session_id.as_deref().filter(|id| !id.trim().is_empty()) {
+        // F1 (plan §2.2): a picker selection is an explicit backend root
+        // command. A bound session either re-projects its already-
+        // authoritative root or is refused with `workspace_already_bound`
+        // before the picker cache moves, so routing never disagrees with the
+        // durable assignment.
+        crate::sessions::apply_session_root_command(&paths, session_id, Some(&root.to_string_lossy()))?;
+    }
+    // Recorded for diagnostics only. It is deliberately never read back as a
+    // root: the file is written when a folder is picked and never cleared, so
+    // reading it resurrected a folder into a picker showing "select root".
     write_workspace_config(&paths, &root)?;
-    *state.workspace_root.lock().unwrap() = Some(root.clone());
-    ensure_watcher(&app, &state, &root);
+    if let Some(session_id) = session_id.as_deref().filter(|id| !id.trim().is_empty()) {
+        state
+            .workspace_roots
+            .lock()
+            .unwrap()
+            .insert(session_id.to_string(), Some(root.clone()));
+    } else {
+        *state.workspace_root.lock().unwrap() = Some(root.clone());
+    }
+    restore_applied_diffs(&paths, &state, &root);
+    ensure_watcher(&app, &state, &root, session_id.as_deref());
     Ok(WorkspaceRootState {
         root: Some(root.to_string_lossy().to_string()),
         persisted: true,
@@ -233,7 +323,28 @@ pub fn set_workspace_root(
 /// watcher is already running for the same root; restarts (drops the old
 /// debouncer, which stops its watch thread) when the root differs. Debounced
 /// ~300ms so a burst of writes collapses into one `codeModeTreeChanged`.
-fn ensure_watcher(app: &AppHandle, state: &CodeModeState, root: &Path) {
+/// Whether a changed path is one the viewport could ever render, i.e. whether
+/// it lies outside every `DEFAULT_TREE_SKIP` directory.
+///
+/// Matched on path *components* relative to the watched root, not on substrings:
+/// a project legitimately named `.../target-audience/src` must not be silenced
+/// because its name starts with a skip entry, and the root's own path may
+/// contain a skip name (a workspace under `.../node_modules/pkg` is unusual but
+/// is the user's choice) without muting the entire watch.
+fn watched_path_is_visible(root: &Path, path: &Path) -> bool {
+    let relative = path.strip_prefix(root).unwrap_or(path);
+    !relative.components().any(|component| {
+        matches!(component, std::path::Component::Normal(name)
+            if DEFAULT_TREE_SKIP.iter().any(|skip| name.eq_ignore_ascii_case(skip)))
+    })
+}
+
+fn ensure_watcher(
+    app: &AppHandle,
+    state: &CodeModeState,
+    root: &Path,
+    session_id: Option<&str>,
+) {
     {
         let watched = state.watched_root.lock().unwrap();
         if watched.as_deref() == Some(root) {
@@ -242,15 +353,35 @@ fn ensure_watcher(app: &AppHandle, state: &CodeModeState, root: &Path) {
     }
     use notify_debouncer_mini::{new_debouncer, notify::RecursiveMode};
     let app_for_watcher = app.clone();
+    let watch_root = root.to_path_buf();
+    let watch_session_id = session_id.map(str::to_string);
     let result = new_debouncer(
         std::time::Duration::from_millis(WATCH_DEBOUNCE_MS),
         move |events: notify_debouncer_mini::DebounceEventResult| {
-            if events.is_ok() {
-                let _ = app_for_watcher.emit(
-                    TREE_CHANGED_EVENT,
-                    json!({ "timestamp": Local::now().to_rfc3339() }),
-                );
+            let Ok(events) = events else {
+                return;
+            };
+            // `DEFAULT_TREE_SKIP` governed only the tree WALK, so the watcher
+            // still fired on everything underneath it. A build writing into
+            // `target/`, an npm install, or any git operation touching `.git/`
+            // therefore produced a continuous stream of `codeModeTreeChanged`,
+            // each one costing the frontend a full tree + diff + status
+            // refresh for directories it will never display. Skipping them
+            // here — the notification is only worth sending for paths the
+            // viewport can actually show.
+            if !events
+                .iter()
+                .any(|event| watched_path_is_visible(&watch_root, &event.path))
+            {
+                return;
             }
+            let _ = app_for_watcher.emit(
+                TREE_CHANGED_EVENT,
+                json!({
+                    "timestamp": Local::now().to_rfc3339(),
+                    "sessionId": watch_session_id,
+                }),
+            );
         },
     );
     let mut debouncer = match result {
@@ -272,10 +403,76 @@ fn ensure_watcher(app: &AppHandle, state: &CodeModeState, root: &Path) {
 pub fn get_workspace_root(
     paths: State<'_, CodeDwellerPaths>,
     state: State<'_, CodeModeState>,
+    session_id: Option<String>,
 ) -> CommandResult<WorkspaceRootState> {
-    let root = current_root(&paths, &state)?;
+    // Display truth, not operating truth: a picker showing "select root" has to
+    // be able to report nothing. Answering with the operating fallback here is
+    // what would put the source root in the picker as though the user had
+    // chosen it.
     Ok(WorkspaceRootState {
-        root: root.map(|path| path.to_string_lossy().to_string()),
+        root: chosen_root_for_session(paths.inner(), &state, session_id.as_deref())
+            .map(|path| path.to_string_lossy().to_string()),
+        persisted: true,
+        dialog_available: false,
+    })
+}
+
+/// Host-controlled workspace override for one session (takeover custody).
+///
+/// When a parent chat takes over a run's isolated workspace, routing must be
+/// unambiguous regardless of what the picker showed before: the host stamps
+/// the override here and removes/restores it when custody returns. The model
+/// never chooses this path; the host does.
+pub(crate) fn set_session_root_override(
+    state: &CodeModeState,
+    session_id: &str,
+    root: Option<PathBuf>,
+) {
+    state
+        .workspace_roots
+        .lock()
+        .unwrap()
+        .insert(session_id.to_string(), root);
+}
+
+/// Point the picker at a folder without going through the Tauri command layer.
+/// Test seam for the boot context, which renders "the user has selected a
+/// project root" from this and must not render it from anything else.
+#[cfg(test)]
+pub(crate) fn set_chosen_root_for_test(state: &CodeModeState, root: Option<PathBuf>) {
+    *state.workspace_root.lock().unwrap() = root;
+}
+
+/// Return the picker to "select root" — a new session starts here.
+///
+/// The backend copy has to be cleared too. Clearing only the frontend store
+/// left this holding the previous folder, so the picker read empty while every
+/// backend consumer still answered with the old project.
+#[tauri::command]
+pub fn clear_workspace_root(
+    paths: State<'_, CodeDwellerPaths>,
+    state: State<'_, CodeModeState>,
+    session_id: Option<String>,
+) -> CommandResult<WorkspaceRootState> {
+    if let Some(session_id) = session_id.as_deref().filter(|id| !id.trim().is_empty()) {
+        // F1 (plan §2.2): clearing a bound session's root is refused with
+        // `workspace_already_bound` (a refusal leaves the assignment and the
+        // picker cache untouched); an unbound session's picker reset stays
+        // ordinary pre-bind routing.
+        crate::sessions::apply_session_root_command(&paths, session_id, None)?;
+        state.workspace_roots.lock().unwrap().insert(session_id.to_string(), None);
+    } else {
+        *state.workspace_root.lock().unwrap() = None;
+    }
+    // A session-scoped picker change must not erase another session's durable
+    // Code Mode history. The unscoped command is retained for legacy callers
+    // and is the only path allowed to clear the process-wide compatibility
+    // projection.
+    if session_id.is_none() {
+        state.applied_diffs.lock().unwrap().clear();
+    }
+    Ok(WorkspaceRootState {
+        root: None,
         persisted: true,
         dialog_available: false,
     })
@@ -286,9 +483,10 @@ pub fn workspace_tree(
     app: AppHandle,
     paths: State<'_, CodeDwellerPaths>,
     state: State<'_, CodeModeState>,
+    session_id: Option<String>,
 ) -> CommandResult<WorkspaceTree> {
-    let root = require_root(&paths, &state)?;
-    ensure_watcher(&app, &state, &root);
+    let root = require_root(&paths, &state, session_id.as_deref())?;
+    ensure_watcher(&app, &state, &root, session_id.as_deref());
     build_tree(&root, &state.pending_diffs.lock().unwrap())
 }
 
@@ -299,8 +497,9 @@ pub fn workspace_absolute_path(
     paths: State<'_, CodeDwellerPaths>,
     state: State<'_, CodeModeState>,
     path: String,
+    session_id: Option<String>,
 ) -> CommandResult<String> {
-    let root = require_root(&paths, &state)?;
+    let root = require_root(&paths, &state, session_id.as_deref())?;
     let target = path_inside_root(&root, &path)?;
     Ok(target.to_string_lossy().to_string())
 }
@@ -312,8 +511,9 @@ pub fn reveal_workspace_path(
     paths: State<'_, CodeDwellerPaths>,
     state: State<'_, CodeModeState>,
     path: String,
+    session_id: Option<String>,
 ) -> CommandResult<()> {
-    let root = require_root(&paths, &state)?;
+    let root = require_root(&paths, &state, session_id.as_deref())?;
     let target = path_inside_root(&root, &path)?;
     #[cfg(target_os = "windows")]
     {
@@ -342,16 +542,24 @@ pub fn reveal_workspace_path(
 }
 
 #[tauri::command]
-pub fn get_edit_policy(state: State<'_, CodeModeState>) -> CommandResult<EditPolicy> {
-    Ok(*state.edit_policy.lock().unwrap())
+pub fn get_edit_policy(
+    state: State<'_, CodeModeState>,
+    session_id: Option<String>,
+) -> CommandResult<EditPolicy> {
+    Ok(current_edit_policy_for_session(&state, session_id.as_deref()))
 }
 
 #[tauri::command]
 pub fn set_edit_policy(
     state: State<'_, CodeModeState>,
     policy: EditPolicy,
+    session_id: Option<String>,
 ) -> CommandResult<EditPolicy> {
-    *state.edit_policy.lock().unwrap() = policy;
+    if let Some(session_id) = session_id.as_deref().filter(|id| !id.trim().is_empty()) {
+        state.edit_policies.lock().unwrap().insert(session_id.to_string(), policy);
+    } else {
+        *state.edit_policy.lock().unwrap() = policy;
+    }
     Ok(policy)
 }
 
@@ -359,6 +567,7 @@ pub fn set_edit_policy(
 pub fn pending_diffs(
     _paths: State<'_, CodeDwellerPaths>,
     state: State<'_, CodeModeState>,
+    _session_id: Option<String>,
 ) -> CommandResult<Vec<PendingDiff>> {
     Ok(state
         .pending_diffs
@@ -373,9 +582,11 @@ pub fn pending_diffs(
 pub fn applied_diffs(
     paths: State<'_, CodeDwellerPaths>,
     state: State<'_, CodeModeState>,
+    session_id: Option<String>,
 ) -> CommandResult<Vec<AppliedDiff>> {
+    let root = require_root(&paths, &state, session_id.as_deref())?;
+    restore_applied_diffs(&paths, &state, &root);
     let records = state.applied_diffs.lock().unwrap().clone();
-    let root = require_root(&paths, &state)?;
     Ok(aggregate_applied_diffs(&root, &records))
 }
 
@@ -428,13 +639,19 @@ pub fn read_workspace_file(
     paths: State<'_, CodeDwellerPaths>,
     state: State<'_, CodeModeState>,
     path: String,
+    session_id: Option<String>,
 ) -> CommandResult<WorkspaceFileContent> {
-    let root = require_root(&paths, &state)?;
+    let root = require_root(&paths, &state, session_id.as_deref())?;
     let target = path_inside_root(&root, &path)?;
     let relative = normalize_relative(&root, &target);
     let metadata = fs::metadata(&target).map_err(|error| {
         CommandError::ToolFailed(format!("read workspace file metadata: {error}"))
     })?;
+    if metadata.is_dir() {
+        return Err(CommandError::ToolFailed(format!(
+            "workspace path is a directory: {relative}"
+        )));
+    }
     if metadata.len() > MAX_WORKSPACE_PREVIEW_BYTES {
         return Ok(WorkspaceFileContent {
             path: relative,
@@ -544,8 +761,9 @@ pub fn register_pending_diff(
     paths: State<'_, CodeDwellerPaths>,
     state: State<'_, CodeModeState>,
     input: RegisterPendingDiffInput,
+    session_id: Option<String>,
 ) -> CommandResult<PendingDiff> {
-    let root = require_root(&paths, &state)?;
+    let root = require_root(&paths, &state, session_id.as_deref())?;
     let target = path_inside_root(&root, &input.path)?;
     // Manual (frontend-driven) registration carries no assistant turn context.
     register_pending_diff_for_target(
@@ -557,10 +775,6 @@ pub fn register_pending_diff(
         input.new_content,
         None,
     )
-}
-
-pub(crate) fn current_edit_policy(state: &CodeModeState) -> EditPolicy {
-    *state.edit_policy.lock().unwrap()
 }
 
 pub(crate) fn register_pending_diff_for_target(
@@ -643,14 +857,106 @@ pub(crate) fn pending_diff_for_target(
     state.pending_diffs.lock().unwrap().get(&relative).cloned()
 }
 
+fn code_mode_mutation_lease(
+    paths: &CodeDwellerPaths,
+    session_id: Option<&str>,
+    root: &Path,
+) -> CommandResult<crate::worker_workspace::WorkspaceMutationLease> {
+    if let Some(session_id) = session_id.filter(|id| !id.trim().is_empty()) {
+        match crate::worker_workspace::workspace_mutation_domain_for_session_without_fallback(
+            paths,
+            session_id,
+        )
+        .map_err(CommandError::ToolFailed)?
+        {
+            Some(domain) => {
+                return Ok(
+                    crate::worker_workspace::acquire_workspace_mutation_lease_for_domain(&domain),
+                );
+            }
+            None => {}
+        }
+    }
+    Ok(crate::worker_workspace::acquire_workspace_mutation_lease_for_checkout(
+        &root.to_string_lossy(),
+    ))
+}
+
+struct CodeModeSourceMutationEpoch {
+    assigned: Option<crate::workspace_assignment::WorkspaceSourceMutationEpoch>,
+    root: Option<crate::workspace_assignment::RootSourceMutationEpoch>,
+}
+
+impl CodeModeSourceMutationEpoch {
+    fn close(&mut self) -> CommandResult<()> {
+        if let Some(epoch) = self.assigned.as_mut() {
+            epoch.close().map_err(|error| {
+                CommandError::ToolFailed(format!(
+                    "close Code Mode workspace mutation epoch: {error:?}"
+                ))
+            })?;
+        }
+        if let Some(epoch) = self.root.as_mut() {
+            epoch.close().map_err(|error| {
+                CommandError::ToolFailed(format!(
+                    "close Code Mode workspace mutation epoch: {error:?}"
+                ))
+            })?;
+        }
+        Ok(())
+    }
+}
+
+fn begin_code_mode_source_mutation(
+    paths: &CodeDwellerPaths,
+    session_id: Option<&str>,
+    root: &Path,
+) -> CommandResult<CodeModeSourceMutationEpoch> {
+    if let Some(session_id) = session_id.filter(|id| !id.trim().is_empty()) {
+        match crate::workspace_assignment::resolve_execution_assignment(paths, session_id) {
+            Ok(_) => {
+                let assigned = crate::workspace_assignment::begin_source_mutation_epoch_for_owner(
+                    paths,
+                    session_id,
+                )
+                .map_err(|error| CommandError::ToolFailed(format!(
+                    "begin Code Mode workspace mutation epoch: {error:?}"
+                )))?;
+                return Ok(CodeModeSourceMutationEpoch {
+                    assigned: Some(assigned),
+                    root: None,
+                });
+            }
+            Err(crate::workspace_assignment::WorkspaceAssignmentError::UnassignedOwner { .. }) => {}
+            Err(error) => {
+                return Err(CommandError::ToolFailed(format!(
+                    "resolve Code Mode workspace mutation authority: {error:?}"
+                )));
+            }
+        }
+    }
+    let root_epoch = crate::workspace_assignment::begin_source_mutation_epoch_for_root(
+        paths,
+        &root.to_string_lossy(),
+    )
+    .map_err(|error| CommandError::ToolFailed(format!(
+        "begin Code Mode workspace mutation epoch: {error:?}"
+    )))?;
+    Ok(CodeModeSourceMutationEpoch {
+        assigned: None,
+        root: root_epoch,
+    })
+}
+
 #[tauri::command]
 pub fn accept_diff(
     app: AppHandle,
     paths: State<'_, CodeDwellerPaths>,
     state: State<'_, CodeModeState>,
     path: String,
+    session_id: Option<String>,
 ) -> CommandResult<ApplyDiffResult> {
-    let root = require_root(&paths, &state)?;
+    let root = require_root(&paths, &state, session_id.as_deref())?;
     let diff = state
         .pending_diffs
         .lock()
@@ -658,7 +964,11 @@ pub fn accept_diff(
         .get(&path)
         .cloned()
         .ok_or_else(|| CommandError::ToolFailed(format!("pending diff not found: {path}")))?;
+    let _mutation_lease = code_mode_mutation_lease(&paths, session_id.as_deref(), &root)?;
+    let mut source_mutation_epoch =
+        begin_code_mode_source_mutation(&paths, session_id.as_deref(), &root)?;
     let result = apply_diff(&app, &paths, &state, &root, diff)?;
+    source_mutation_epoch.close()?;
     state.pending_diffs.lock().unwrap().remove(&path);
     Ok(result)
 }
@@ -668,8 +978,9 @@ pub fn accept_all_diffs(
     app: AppHandle,
     paths: State<'_, CodeDwellerPaths>,
     state: State<'_, CodeModeState>,
+    session_id: Option<String>,
 ) -> CommandResult<AcceptAllDiffsResult> {
-    let root = require_root(&paths, &state)?;
+    let root = require_root(&paths, &state, session_id.as_deref())?;
     let diffs = {
         state
             .pending_diffs
@@ -679,11 +990,21 @@ pub fn accept_all_diffs(
             .cloned()
             .collect::<Vec<_>>()
     };
+    let (_mutation_lease, mut source_mutation_epoch) = if diffs.is_empty() {
+        (None, None)
+    } else {
+        let lease = code_mode_mutation_lease(&paths, session_id.as_deref(), &root)?;
+        let epoch = begin_code_mode_source_mutation(&paths, session_id.as_deref(), &root)?;
+        (Some(lease), Some(epoch))
+    };
     let mut applied = Vec::new();
     for diff in diffs {
         let path = diff.path.clone();
         applied.push(apply_diff(&app, &paths, &state, &root, diff)?);
         state.pending_diffs.lock().unwrap().remove(&path);
+    }
+    if let Some(epoch) = source_mutation_epoch.as_mut() {
+        epoch.close()?;
     }
     let tree = build_tree(&root, &state.pending_diffs.lock().unwrap())?;
     Ok(AcceptAllDiffsResult { applied, tree })
@@ -695,8 +1016,9 @@ pub fn reject_diff(
     paths: State<'_, CodeDwellerPaths>,
     state: State<'_, CodeModeState>,
     path: String,
+    session_id: Option<String>,
 ) -> CommandResult<WorkspaceTree> {
-    let root = require_root(&paths, &state)?;
+    let root = require_root(&paths, &state, session_id.as_deref())?;
     let removed = state.pending_diffs.lock().unwrap().remove(&path);
     let turn_id = removed.and_then(|diff| diff.turn_id);
     emit_code_mode_event(
@@ -715,8 +1037,10 @@ pub fn applied_diff_preview(
     paths: State<'_, CodeDwellerPaths>,
     state: State<'_, CodeModeState>,
     path: String,
+    session_id: Option<String>,
 ) -> CommandResult<AppliedDiffPreview> {
-    let root = require_root(&paths, &state)?;
+    let root = require_root(&paths, &state, session_id.as_deref())?;
+    restore_applied_diffs(&paths, &state, &root);
     // Earliest record for the path: the preview is the cumulative session
     // diff (session baseline → current file), not just the last rewrite.
     let applied = state
@@ -728,7 +1052,16 @@ pub fn applied_diff_preview(
         .cloned()
         .ok_or_else(|| CommandError::ToolFailed(format!("applied diff not found: {path}")))?;
     let target = path_inside_root(&root, &applied.path)?;
-    let raw = git_no_index_diff(Path::new(&applied.snapshot_path), &target);
+    if !target.exists() {
+        return Ok(AppliedDiffPreview {
+            path: applied.path,
+            diff: String::new(),
+            truncated: false,
+            missing: true,
+        });
+    }
+    let raw = git_no_index_diff(Path::new(&applied.snapshot_path), &target)
+        .map_err(|error| CommandError::GitFailed(format!("diff preview: {error}")))?;
     let truncated = raw.chars().count() > MAX_APPLIED_PREVIEW_CHARS;
     let diff = if truncated {
         raw.chars()
@@ -741,21 +1074,68 @@ pub fn applied_diff_preview(
         path: applied.path,
         diff,
         truncated,
+        missing: false,
     })
 }
 
 /// `git diff --no-index` between two files. It exits non-zero when the files
-/// differ (the normal case), so the status is intentionally ignored and only
-/// stdout is captured.
-fn git_no_index_diff(old: &Path, new: &Path) -> String {
-    Command::new("git")
+/// differ (the normal case), so the status alone cannot distinguish success
+/// from failure — but "exit non-zero with empty stdout and something on
+/// stderr" can, and must: swallowing that into `String::new()` made a git that
+/// could not open the file render in the UI as a file with no changes.
+///
+/// Both operands are stripped of the `\?\` prefix. `git` cannot open a
+/// verbatim path, and every project-scoped root carries one.
+fn git_no_index_diff(old: &Path, new: &Path) -> Result<String, String> {
+    let old = strip_verbatim(old);
+    let new = strip_verbatim(new);
+    let mut command = Command::new("git");
+    crate::windows_spawn::mark_no_window(&mut command);
+    let output = command
         .args(["diff", "--no-index", "--"])
-        .arg(old)
-        .arg(new)
+        .arg(&old)
+        .arg(&new)
         .output()
-        .ok()
-        .map(|output| String::from_utf8_lossy(&output.stdout).to_string())
-        .unwrap_or_default()
+        .map_err(|error| format!("failed to run git: {error}"))?;
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    if !stdout.is_empty() || output.status.success() {
+        return Ok(stdout);
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    if stderr.is_empty() {
+        return Ok(stdout);
+    }
+    Err(stderr)
+}
+
+/// Builds the legacy no-index addition diff from a project root for full-diff
+/// regression oracles. Production Live Diff pages use the bounded spool path.
+#[cfg(test)]
+fn git_no_index_diff_in_root(root: &Path, relative: &str) -> Result<String, String> {
+    let mut command = Command::new("git");
+    crate::windows_spawn::mark_no_window(&mut command);
+    let output = command
+        .arg("-C")
+        .arg(strip_verbatim(root))
+        .args(["diff", "--no-index", "--no-color", "--", "/dev/null"])
+        .arg(relative)
+        .output()
+        .map_err(|error| format!("failed to run git: {error}"))?;
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    if !stdout.is_empty() || output.status.success() {
+        return Ok(stdout);
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    if stderr.is_empty() {
+        return Ok(stdout);
+    }
+    Err(stderr)
+}
+
+/// Paths leaving for an external process shed the Windows verbatim prefix. See
+/// [`crate::paths::strip_windows_verbatim_prefix`].
+fn strip_verbatim(path: &Path) -> PathBuf {
+    crate::paths::strip_windows_verbatim_prefix(path.to_path_buf())
 }
 
 #[tauri::command]
@@ -764,9 +1144,14 @@ pub fn undo_applied_diff(
     paths: State<'_, CodeDwellerPaths>,
     state: State<'_, CodeModeState>,
     path: String,
+    session_id: Option<String>,
 ) -> CommandResult<WorkspaceTree> {
-    let root = require_root(&paths, &state)?;
+    let root = require_root(&paths, &state, session_id.as_deref())?;
+    let _mutation_lease = code_mode_mutation_lease(&paths, session_id.as_deref(), &root)?;
+    let mut source_mutation_epoch =
+        begin_code_mode_source_mutation(&paths, session_id.as_deref(), &root)?;
     undo_applied_diff_inner(&app, &paths, &state, &root, &path)?;
+    source_mutation_epoch.close()?;
     build_tree(&root, &state.pending_diffs.lock().unwrap())
 }
 
@@ -775,8 +1160,10 @@ pub fn undo_all_applied_diffs(
     app: AppHandle,
     paths: State<'_, CodeDwellerPaths>,
     state: State<'_, CodeModeState>,
+    session_id: Option<String>,
 ) -> CommandResult<WorkspaceTree> {
-    let root = require_root(&paths, &state)?;
+    let root = require_root(&paths, &state, session_id.as_deref())?;
+    restore_applied_diffs(&paths, &state, &root);
     // One undo per file: undo_applied_diff_inner restores the session baseline
     // and drops every record for the path, so duplicate paths would error.
     let mut seen = std::collections::HashSet::new();
@@ -789,8 +1176,18 @@ pub fn undo_all_applied_diffs(
         .map(|diff| diff.path.clone())
         .filter(|path| seen.insert(path.clone()))
         .collect::<Vec<_>>();
+    let (_mutation_lease, mut source_mutation_epoch) = if paths_to_undo.is_empty() {
+        (None, None)
+    } else {
+        let lease = code_mode_mutation_lease(&paths, session_id.as_deref(), &root)?;
+        let epoch = begin_code_mode_source_mutation(&paths, session_id.as_deref(), &root)?;
+        (Some(lease), Some(epoch))
+    };
     for path in paths_to_undo {
         undo_applied_diff_inner(&app, &paths, &state, &root, &path)?;
+    }
+    if let Some(epoch) = source_mutation_epoch.as_mut() {
+        epoch.close()?;
     }
     build_tree(&root, &state.pending_diffs.lock().unwrap())
 }
@@ -800,17 +1197,27 @@ pub fn workspace_git_diff(
     paths: State<'_, CodeDwellerPaths>,
     state: State<'_, CodeModeState>,
     scope: GitDiffScope,
+    max_bytes: Option<u64>,
+    cursor: Option<String>,
+    session_id: Option<String>,
 ) -> CommandResult<WorkspaceGitDiff> {
-    let root = require_root(&paths, &state)?;
-    git_diff_for_scope(&root, &scope)
+    let root = require_root(&paths, &state, session_id.as_deref())?;
+    git_diff_page_for_scope(
+        &root,
+        &scope,
+        max_bytes.map(|value| value as usize),
+        cursor.as_deref(),
+        &[],
+    )
 }
 
 #[tauri::command]
 pub fn workspace_git_status(
     paths: State<'_, CodeDwellerPaths>,
     state: State<'_, CodeModeState>,
+    session_id: Option<String>,
 ) -> CommandResult<WorkspaceGitStatus> {
-    let root = require_root(&paths, &state)?;
+    let root = require_root(&paths, &state, session_id.as_deref())?;
     git_status_for_root(&root)
 }
 
@@ -818,8 +1225,9 @@ pub fn workspace_git_status(
 pub fn workspace_git_branches(
     paths: State<'_, CodeDwellerPaths>,
     state: State<'_, CodeModeState>,
+    session_id: Option<String>,
 ) -> CommandResult<WorkspaceGitBranches> {
-    let root = require_root(&paths, &state)?;
+    let root = require_root(&paths, &state, session_id.as_deref())?;
     git_branches_for_root(&root)
 }
 
@@ -828,11 +1236,23 @@ pub fn workspace_git_checkout_branch(
     paths: State<'_, CodeDwellerPaths>,
     state: State<'_, CodeModeState>,
     branch_name: String,
+    session_id: Option<String>,
 ) -> CommandResult<WorkspaceGitStatus> {
-    let root = require_root(&paths, &state)?;
+    let root = require_root(&paths, &state, session_id.as_deref())?;
+    let _mutation_lease = code_mode_mutation_lease(&paths, session_id.as_deref(), &root)?;
+    let mut source_mutation_epoch =
+        begin_code_mode_source_mutation(&paths, session_id.as_deref(), &root)?;
     let status = checkout_branch_at(&root, &branch_name)?;
-    crate::tool_loop::invalidate_validation_after_mutation(&paths, &root, "workspace_git_checkout_branch")
-        .map_err(|error| CommandError::ToolFailed(error.to_string()))?;
+    source_mutation_epoch.close()?;
+    if let Err(error) = crate::tool_loop::invalidate_validation_after_mutation(&paths, &root, "workspace_git_checkout_branch") {
+        // The mutation already committed: the command must not report
+        // failure. Mark validation stale/unknown so no later pass can
+        // claim the pre-mutation evidence is still current.
+        crate::tool_loop::mark_validation_stale_after_bookkeeping_failure(
+            &paths, &root, "workspace_git_checkout_branch",
+            &error,
+        );
+    }
     Ok(status)
 }
 
@@ -841,31 +1261,216 @@ pub fn workspace_git_create_and_checkout_branch(
     paths: State<'_, CodeDwellerPaths>,
     state: State<'_, CodeModeState>,
     branch_name: String,
+    session_id: Option<String>,
 ) -> CommandResult<WorkspaceGitStatus> {
-    let root = require_root(&paths, &state)?;
+    let root = require_root(&paths, &state, session_id.as_deref())?;
+    let _mutation_lease = code_mode_mutation_lease(&paths, session_id.as_deref(), &root)?;
+    let mut source_mutation_epoch =
+        begin_code_mode_source_mutation(&paths, session_id.as_deref(), &root)?;
     let status = create_and_checkout_branch_at(&root, &branch_name)?;
-    crate::tool_loop::invalidate_validation_after_mutation(&paths, &root, "workspace_git_create_and_checkout_branch")
-        .map_err(|error| CommandError::ToolFailed(error.to_string()))?;
+    source_mutation_epoch.close()?;
+    if let Err(error) = crate::tool_loop::invalidate_validation_after_mutation(&paths, &root, "workspace_git_create_and_checkout_branch") {
+        // The mutation already committed: the command must not report
+        // failure. Mark validation stale/unknown so no later pass can
+        // claim the pre-mutation evidence is still current.
+        crate::tool_loop::mark_validation_stale_after_bookkeeping_failure(
+            &paths, &root, "workspace_git_create_and_checkout_branch",
+            &error,
+        );
+    }
     Ok(status)
+}
+
+/// The folder the user picked, or `None` when the picker shows "select root".
+///
+/// Display truth. `None` is a real, expected state — it is what a brand-new
+/// session shows — so this must never invent a value to fill it. The config
+/// file is deliberately NOT consulted: it is written when a folder is picked
+/// and never cleared, so reading it here resurrected the last folder into a
+/// picker the user had just been shown as empty.
+pub(crate) fn chosen_root(state: &CodeModeState) -> Option<PathBuf> {
+    state.workspace_root.lock().unwrap().clone()
+}
+
+/// The selected root for one session. A session with no selected root is a
+/// real `None` value; it must never fall back to another session's picker.
+/// The per-process map is only a short-lived cache for a just-picked value;
+/// persisted sessions remain the durable authority after a restart.
+pub(crate) fn chosen_root_for_session(
+    paths: &CodeDwellerPaths,
+    state: &CodeModeState,
+    session_id: Option<&str>,
+) -> Option<PathBuf> {
+    let Some(session_id) = session_id.filter(|id| !id.trim().is_empty()) else {
+        return chosen_root(state);
+    };
+    // Display truth follows the authoritative assignment. Untrustworthy
+    // assignment state still displays the recorded selection, while every
+    // operating resolver below refuses it with the typed reason.
+    resolve_session_root(paths, state, session_id)
+        .unwrap_or_else(|_| legacy_chosen_root_for_session(paths, state, session_id))
+}
+
+/// Authoritative root precedence (plan §11, F1): owner → assignment →
+/// workspace record → effective root. An assigned session routes through its
+/// assignment ahead of the picker cache and persisted root; a session without
+/// one keeps the legacy selection chain, including explicit rootless
+/// behaviour. `Err` is untrustworthy assignment state and is never replaced by
+/// the picker, the persisted root, or a fallback root.
+fn resolve_session_root(
+    paths: &CodeDwellerPaths,
+    state: &CodeModeState,
+    session_id: &str,
+) -> CommandResult<Option<PathBuf>> {
+    let legacy = legacy_chosen_root_for_session(paths, state, session_id);
+    let legacy_text = legacy.as_ref().map(|root| root.to_string_lossy().to_string());
+    match crate::workspace_assignment::resolve_effective_workspace(paths, session_id, legacy_text.as_deref())? {
+        crate::workspace_assignment::EffectiveWorkspace::Assigned(resolved) => {
+            Ok(Some(assigned_root_path(&resolved.effective_root)))
+        }
+        _ => Ok(legacy),
+    }
+}
+
+/// Present an assigned root the way the legacy chain presents a selected
+/// one: canonical when the directory exists, as recorded otherwise.
+fn assigned_root_path(root: &str) -> PathBuf {
+    let path = PathBuf::from(root);
+    path.canonicalize().unwrap_or(path)
+}
+
+/// The pre-assignment selection chain for one session: its picker cache, the
+/// unscoped picker for incognito chats, else the persisted session root.
+fn legacy_chosen_root_for_session(
+    paths: &CodeDwellerPaths,
+    state: &CodeModeState,
+    session_id: &str,
+) -> Option<PathBuf> {
+    if let Some(root) = state.workspace_roots.lock().unwrap().get(session_id) {
+        return root.clone();
+    }
+    // An incognito chat is a live session — it owns its requests and can be
+    // cancelled like any other — but it has no session file to hold a root, so
+    // the lookup above and the persisted read below both come back empty. It
+    // ran against the picker before it was given a runtime id, and it must keep
+    // doing so: the id exists to fix ownership, not to move the workspace.
+    //
+    // This is deliberately not the general fallback. A newly created session
+    // starts rootless on purpose and must never inherit another session's
+    // picker; only ids minted for incognito behave like the unscoped caller.
+    if is_incognito_session_id(session_id) {
+        return chosen_root(state);
+    }
+    persisted_session_root(paths, session_id)
+}
+
+/// The persisted session root in legacy canonical form, read through the
+/// cached, transcript-free workspace projection: root routing runs on every
+/// Code Mode operation and must not decode a whole conversation each time.
+fn persisted_session_root(paths: &CodeDwellerPaths, session_id: &str) -> Option<PathBuf> {
+    crate::sessions::read_session_workspace_state(paths, session_id)
+        .ok()
+        .flatten()
+        .and_then(|session| session.workspace_root)
+        .and_then(|root| crate::sessions::canonical_session_root(&root))
+}
+
+/// Mirrors `src/lib/incognitoSession.ts`. Incognito runtime ids are minted
+/// `incognito-N` and never correspond to a file on disk.
+pub(crate) fn is_incognito_session_id(session_id: &str) -> bool {
+    session_id
+        .strip_prefix("incognito-")
+        .is_some_and(|suffix| !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// The workspace to operate in for one session. Fallible since F1: an
+/// untrustworthy assignment is a typed refusal, never the source-root
+/// fallback, which remains only for genuinely rootless selection.
+pub(crate) fn workspace_root_for_session(
+    paths: &CodeDwellerPaths,
+    state: &CodeModeState,
+    session_id: Option<&str>,
+) -> CommandResult<PathBuf> {
+    let root = match session_id.filter(|id| !id.trim().is_empty()) {
+        Some(session_id) => resolve_session_root(paths, state, session_id)?,
+        None => chosen_root(state),
+    };
+    Ok(root.unwrap_or_else(|| paths.source_root.clone()))
+}
+
+pub(crate) fn current_edit_policy_for_session(
+    state: &CodeModeState,
+    session_id: Option<&str>,
+) -> EditPolicy {
+    session_id
+        .filter(|id| !id.trim().is_empty())
+        .and_then(|id| state.edit_policies.lock().unwrap().get(id).copied())
+        .unwrap_or_else(|| *state.edit_policy.lock().unwrap())
+}
+
+/// The workspace to actually operate in.
+///
+/// The rule, in one place: **the folder shown in the Project Root picker under
+/// the composer IS the workspace. When the picker shows "select root", the
+/// app's own source root is the workspace.** Always resolves, in every mode,
+/// and never fails.
+///
+/// Keep this distinct from `chosen_root`: that one answers "what is displayed"
+/// and may be `None`; this one answers "where does work happen" and may not.
+/// Collapsing them is what produced the split behaviour — plan intake refused
+/// to start over a missing value while the tools silently used the source root
+/// for the same condition.
+/// Is a folder actually shown in the picker for this session? Distinguishes
+/// "the user chose this workspace" from "we fell back to the source root",
+/// which callers need when the wording they show the user depends on it.
+///
+/// The session-blind variant is gone: its last caller was the Flint host, which
+/// resolved a script's workspace globally and so recorded one session's edits
+/// against whichever project another session had picked.
+pub(crate) fn app_has_chosen_root_for_session(
+    app: &AppHandle,
+    paths: &CodeDwellerPaths,
+    session_id: Option<&str>,
+) -> bool {
+    app.try_state::<CodeModeState>()
+        .is_some_and(|state| chosen_root_for_session(paths, &state, session_id).is_some())
+}
+
+pub(crate) fn active_workspace_root(
+    app: &AppHandle,
+    paths: &CodeDwellerPaths,
+    session_id: Option<&str>,
+) -> CommandResult<PathBuf> {
+    if let Some(state) = app.try_state::<CodeModeState>() {
+        return workspace_root_for_session(paths, &state, session_id);
+    }
+    let Some(session_id) = session_id.filter(|id| !id.trim().is_empty()) else {
+        return Ok(paths.source_root.clone());
+    };
+    let legacy = persisted_session_root(paths, session_id);
+    let legacy_text = legacy.as_ref().map(|root| root.to_string_lossy().to_string());
+    match crate::workspace_assignment::resolve_effective_workspace(paths, session_id, legacy_text.as_deref())? {
+        crate::workspace_assignment::EffectiveWorkspace::Assigned(resolved) => {
+            Ok(assigned_root_path(&resolved.effective_root))
+        }
+        _ => Ok(legacy.unwrap_or_else(|| paths.source_root.clone())),
+    }
 }
 
 pub(crate) fn current_root(
     paths: &CodeDwellerPaths,
     state: &CodeModeState,
+    session_id: Option<&str>,
 ) -> CommandResult<Option<PathBuf>> {
-    if let Some(root) = state.workspace_root.lock().unwrap().clone() {
-        return Ok(Some(root));
-    }
-    let root = read_workspace_config(paths)?;
-    let root = root.or_else(|| Some(paths.source_root.clone()));
-    if let Some(root) = &root {
-        *state.workspace_root.lock().unwrap() = Some(root.clone());
-    }
-    Ok(root)
+    Ok(Some(workspace_root_for_session(paths, state, session_id)?))
 }
 
-fn require_root(paths: &CodeDwellerPaths, state: &CodeModeState) -> CommandResult<PathBuf> {
-    current_root(paths, state)?
+fn require_root(
+    paths: &CodeDwellerPaths,
+    state: &CodeModeState,
+    session_id: Option<&str>,
+) -> CommandResult<PathBuf> {
+    current_root(paths, state, session_id)?
         .ok_or_else(|| CommandError::ToolFailed("workspace root not selected".to_string()))
 }
 
@@ -931,21 +1536,6 @@ fn normalize_relative(root: &Path, path: &Path) -> String {
         .unwrap_or(&path)
         .to_string_lossy()
         .replace('\\', "/")
-}
-
-fn read_workspace_config(paths: &CodeDwellerPaths) -> CommandResult<Option<PathBuf>> {
-    let path = paths.config.join(CONFIG_FILE);
-    if !path.is_file() {
-        return Ok(None);
-    }
-    let raw = fs::read_to_string(&path)
-        .map_err(|error| CommandError::ToolFailed(format!("read code mode config: {error}")))?;
-    let value: serde_json::Value = serde_json::from_str(&raw)
-        .map_err(|error| CommandError::ToolFailed(format!("parse code mode config: {error}")))?;
-    Ok(value
-        .get("workspaceRoot")
-        .and_then(serde_json::Value::as_str)
-        .and_then(|path| canonical_existing_dir(path).ok()))
 }
 
 fn write_workspace_config(paths: &CodeDwellerPaths, root: &Path) -> CommandResult<()> {
@@ -1093,7 +1683,17 @@ fn collect_files(
             modified: !is_untracked && (git_diff.0 > 0 || git_diff.1 > 0),
         });
     }
-    files.sort_by(|left, right| left.path.cmp(&right.path));
+    // Changed files (git diff or pending) must survive the render-slice cap.
+    // Directory aggregates are computed over the full walk, so a changed file
+    // dropped by truncation leaves its folder showing a +/- count that reveals
+    // no children when expanded. Order changed files first, then alphabetical,
+    // so the cap only ever sheds unchanged files.
+    let is_changed = |file: &WorkspaceFileEntry| file.pending || file.added > 0 || file.removed > 0;
+    files.sort_by(|left, right| {
+        is_changed(right)
+            .cmp(&is_changed(left))
+            .then_with(|| left.path.cmp(&right.path))
+    });
     let total_files = files.len();
     files.truncate(MAX_TREE_FILES);
     (files, total_files)
@@ -1102,7 +1702,7 @@ fn collect_files(
 /// Untracked file paths (root-relative, `/`-separated) via
 /// `git status --porcelain`. Never fabricates line counts for these — the
 /// tree only surfaces the boolean `untracked` marker.
-fn git_untracked_paths(root: &Path) -> std::collections::HashSet<String> {
+pub(crate) fn git_untracked_paths(root: &Path) -> std::collections::HashSet<String> {
     let Some(stdout) = run_git(root, &["status", "--porcelain", "--untracked-files=all"]) else {
         return std::collections::HashSet::new();
     };
@@ -1146,15 +1746,7 @@ fn git_diff_stats(root: &Path) -> BTreeMap<String, (u32, u32)> {
 fn diff_counts(old_content: &str, new_content: &str) -> (u32, u32) {
     let old_lines = old_content.lines().collect::<Vec<_>>();
     let new_lines = new_content.lines().collect::<Vec<_>>();
-    let shared = old_lines
-        .iter()
-        .zip(new_lines.iter())
-        .filter(|(left, right)| left == right)
-        .count();
-    (
-        new_lines.len().saturating_sub(shared) as u32,
-        old_lines.len().saturating_sub(shared) as u32,
-    )
+    line_diff_counts(&old_lines, &new_lines)
 }
 
 fn apply_diff(
@@ -1193,6 +1785,9 @@ pub(crate) fn apply_workspace_edit(
     new_content: String,
     turn_id: Option<String>,
 ) -> CommandResult<AppliedDiff> {
+    // The first write after a restart must not append to an empty in-memory
+    // list and replace the durable workspace history with only that record.
+    restore_applied_diffs(paths, state, root);
     let relative = normalize_relative(root, target);
     let existed = target.exists();
     let old_bytes = fs::read(target).unwrap_or_default();
@@ -1213,14 +1808,17 @@ pub(crate) fn apply_workspace_edit(
         target,
         new_content.as_bytes().to_vec(),
         expected.as_ref(),
-        !existed,
     )
     .map_err(|error| CommandError::ToolFailed(error.to_string()))?;
-    crate::tool_loop::invalidate_validation_after_mutation(paths, root, "code_mode_apply_workspace_edit")
-        .map_err(|error| CommandError::ToolFailed(error.to_string()))?;
-    // Spec §7.5: a verified task whose deliverable scope covers this file is
-    // no longer verified once the file changes.
-    let _ = crate::task_board::reopen_completed_tasks_touching(app, paths, target);
+    if let Err(error) = crate::tool_loop::invalidate_validation_after_mutation(paths, root, "code_mode_apply_workspace_edit") {
+        // The mutation already committed: the command must not report
+        // failure. Mark validation stale/unknown so no later pass can
+        // claim the pre-mutation evidence is still current.
+        crate::tool_loop::mark_validation_stale_after_bookkeeping_failure(
+            paths, root, "code_mode_apply_workspace_edit",
+            &error,
+        );
+    }
     let applied = AppliedDiff {
         path: relative.clone(),
         snapshot_path: snapshot_path.to_string_lossy().to_string(),
@@ -1232,7 +1830,10 @@ pub(crate) fn apply_workspace_edit(
         before_hash,
         after_hash,
     };
-    state.applied_diffs.lock().unwrap().push(applied.clone());
+    let mut records = state.applied_diffs.lock().unwrap();
+    records.push(applied.clone());
+    persist_applied_diff_ledger(&paths, root, &records)?;
+    drop(records);
     emit_code_mode_event(
         app,
         paths,
@@ -1253,6 +1854,124 @@ pub(crate) fn apply_workspace_edit(
     Ok(applied)
 }
 
+/// Outcome of a scoped revert: what went back, and what was deliberately left
+/// alone. `skipped` is never silent — the caller surfaces it.
+#[cfg(test)]
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ScopedUndoResult {
+    pub reverted: Vec<String>,
+    /// Paths the scope edited whose ORIGINAL contents were established by an
+    /// earlier writer. Undo restores a path's first snapshot, so taking one of
+    /// these back also unwinds that earlier edit. Offered, not withheld: which
+    /// of those edits still matters is the user's call, not this function's.
+    pub shared_baseline: Vec<String>,
+}
+
+/// Undo the workspace edits made by a specific set of turns (task IDs), leaving
+/// every other edit in the ledger untouched.
+///
+/// Undo restores a path's EARLIEST snapshot — its session baseline — not the
+/// individual write being named. That is what makes a rerun clean when the run
+/// touched the same file across several phases, and it is also why a path whose
+/// first edit belongs to someone else is SKIPPED rather than reverted: taking it
+/// back to baseline would destroy work this scope never did.
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) fn undo_applied_diffs_for_turns(
+    app: &AppHandle,
+    paths: &CodeDwellerPaths,
+    state: &CodeModeState,
+    root: &Path,
+    turn_ids: &HashSet<String>,
+    // Exactly the paths the caller chose. A path not in this list is left alone
+    // even when the scope owns it — the choice is the user's, not this
+    // function's.
+    chosen: &HashSet<String>,
+) -> CommandResult<ScopedUndoResult> {
+    if turn_ids.is_empty() || chosen.is_empty() {
+        return Ok(ScopedUndoResult::default());
+    }
+    let plan = applied_diff_selection_for_turns(paths, state, root, turn_ids);
+    let mut result = ScopedUndoResult { reverted: Vec::new(), shared_baseline: plan.shared_baseline.clone() };
+    // Anything the scope touched may be taken back when the caller asked for
+    // it — including a shared baseline, whose consequence the dialog states.
+    for path in plan.reverted.into_iter().chain(plan.shared_baseline) {
+        if !chosen.contains(&path) {
+            continue;
+        }
+        undo_applied_diff_inner(app, paths, state, root, &path)?;
+        result.reverted.push(path);
+    }
+    Ok(result)
+}
+
+/// The same selection, computed without touching anything, so the choice can be
+/// shown before it is made rather than reported after.
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) fn applied_diff_selection_for_turns(
+    paths: &CodeDwellerPaths,
+    state: &CodeModeState,
+    root: &Path,
+    turn_ids: &HashSet<String>,
+) -> ScopedUndoResult {
+    if turn_ids.is_empty() {
+        return ScopedUndoResult::default();
+    }
+    restore_applied_diffs(paths, state, root);
+    let records = state.applied_diffs.lock().unwrap();
+    let plan = scoped_undo_selection(&records, turn_ids);
+    ScopedUndoResult { reverted: plan.to_undo, shared_baseline: plan.shared_baseline }
+}
+
+#[cfg(test)]
+struct ScopedUndoSelection {
+    to_undo: Vec<String>,
+    shared_baseline: Vec<String>,
+}
+
+/// Decide which paths a scoped revert may touch. Pure so the rule that keeps it
+/// from destroying unrelated work is testable without a workspace.
+#[cfg(test)]
+fn scoped_undo_selection(
+    records: &[AppliedDiff],
+    turn_ids: &HashSet<String>,
+) -> ScopedUndoSelection {
+    let mut seen = HashSet::new();
+    let mut selection = ScopedUndoSelection { to_undo: Vec::new(), shared_baseline: Vec::new() };
+    for record in records {
+        if !record
+            .turn_id
+            .as_deref()
+            .is_some_and(|turn| turn_ids.contains(turn))
+        {
+            continue;
+        }
+        if !seen.insert(record.path.clone()) {
+            continue;
+        }
+        // Undo restores a path's EARLIEST snapshot. When the scope owns that
+        // baseline the revert is exactly this run's work. When an earlier
+        // writer owns it, taking the path back unwinds that writer's edit too —
+        // which is often precisely what a rerun wants (the earlier writer is
+        // usually the previous run of this same plan) and occasionally not.
+        // Both lists are returned so the caller can say which is which.
+        let owns_baseline = records
+            .iter()
+            .find(|earliest| earliest.path == record.path)
+            .and_then(|earliest| earliest.turn_id.as_deref())
+            .is_some_and(|turn| turn_ids.contains(turn));
+        if owns_baseline {
+            selection.to_undo.push(record.path.clone());
+        } else {
+            selection.shared_baseline.push(record.path.clone());
+        }
+    }
+    selection
+}
+
 fn undo_applied_diff_inner(
     app: &AppHandle,
     paths: &CodeDwellerPaths,
@@ -1260,6 +1979,7 @@ fn undo_applied_diff_inner(
     root: &Path,
     path: &str,
 ) -> CommandResult<AppliedDiff> {
+    restore_applied_diffs(paths, state, root);
     // Undo restores the session baseline: the EARLIEST snapshot for the path.
     // The conflict check uses the LATEST record — the current bytes must still
     // match the last recorded write or an external edit would be destroyed.
@@ -1297,7 +2017,6 @@ fn undo_applied_diff_inner(
             &target,
             snapshot_bytes,
             Some(&expected),
-            false,
         )
         .map_err(|error| CommandError::ToolFailed(error.to_string()))?;
     } else if target.exists() {
@@ -1305,13 +2024,27 @@ fn undo_applied_diff_inner(
             CommandError::ToolFailed(format!("remove new file on undo: {error}"))
         })?;
     }
-    crate::tool_loop::invalidate_validation_after_mutation(paths, root, "code_mode_undo_workspace_edit")
-        .map_err(|error| CommandError::ToolFailed(error.to_string()))?;
+    if let Err(error) = crate::tool_loop::invalidate_validation_after_mutation(paths, root, "code_mode_undo_workspace_edit") {
+        // The mutation already committed: the command must not report
+        // failure. Mark validation stale/unknown so no later pass can
+        // claim the pre-mutation evidence is still current.
+        crate::tool_loop::mark_validation_stale_after_bookkeeping_failure(
+            paths, root, "code_mode_undo_workspace_edit",
+            &error,
+        );
+    }
     // The file is back at its session baseline — every apply record for the
     // path is now history, not just the one whose snapshot was restored.
     let mut records = state.applied_diffs.lock().unwrap();
+    let remaining = records
+        .iter()
+        .filter(|record| record.path != applied.path)
+        .cloned()
+        .collect::<Vec<_>>();
+    persist_applied_diff_ledger(&paths, root, &remaining)?;
     records.retain(|record| record.path != applied.path);
     drop(records);
+    purge_orphaned_snapshots(&paths);
     emit_code_mode_event(
         app,
         paths,
@@ -1334,6 +2067,189 @@ fn content_hash(bytes: &[u8]) -> String {
 
 fn applied_undo_conflicts(applied: &AppliedDiff, current_bytes: &[u8]) -> bool {
     !applied.after_hash.is_empty() && content_hash(current_bytes) != applied.after_hash
+}
+
+fn applied_diff_ledger_path(paths: &CodeDwellerPaths) -> PathBuf {
+    paths.cache.join("code-mode").join("applied-diffs.json")
+}
+
+fn workspace_identity(root: &Path) -> String {
+    crate::path_safety::normalize(&strip_extended_prefix(root).to_string_lossy())
+}
+
+fn read_applied_diff_ledger(paths: &CodeDwellerPaths) -> Result<AppliedDiffLedger, String> {
+    let path = applied_diff_ledger_path(paths);
+    if !path.is_file() {
+        return Ok(AppliedDiffLedger {
+            version: APPLIED_DIFF_LEDGER_VERSION,
+            records: Vec::new(),
+        });
+    }
+    let bytes = fs::read(&path).map_err(|error| format!("read applied diff ledger: {error}"))?;
+    let ledger = serde_json::from_slice::<AppliedDiffLedger>(&bytes)
+        .map_err(|error| format!("parse applied diff ledger: {error}"))?;
+    if ledger.version != APPLIED_DIFF_LEDGER_VERSION {
+        return Err(format!(
+            "unsupported applied diff ledger version {}",
+            ledger.version
+        ));
+    }
+    Ok(ledger)
+}
+
+fn is_valid_persisted_applied_diff(
+    paths: &CodeDwellerPaths,
+    root: &Path,
+    record: &AppliedDiff,
+) -> bool {
+    if path_inside_root(root, &record.path).is_err() {
+        return false;
+    }
+    let snapshot_root = paths.snapshots.join("code-mode");
+    let snapshot = strip_extended_prefix(Path::new(&record.snapshot_path));
+    snapshot.is_file()
+        && crate::path_safety::is_within(
+            &crate::path_safety::normalize(&snapshot.to_string_lossy()),
+            &crate::path_safety::normalize(&snapshot_root.to_string_lossy()),
+        )
+}
+
+/// Load only records for the active workspace. Invalid records are ignored so
+/// a damaged or manually edited ledger cannot make Code Mode unusable.
+fn load_applied_diff_ledger(
+    paths: &CodeDwellerPaths,
+    root: &Path,
+) -> CommandResult<Vec<AppliedDiff>> {
+    let ledger = read_applied_diff_ledger(paths)
+        .map_err(|error| CommandError::ToolFailed(error.to_string()))?;
+    let identity = workspace_identity(root);
+    Ok(ledger
+        .records
+        .into_iter()
+        .filter(|record| record.workspace_root == identity)
+        .filter(|record| is_valid_persisted_applied_diff(paths, root, &record.diff))
+        .map(|record| record.diff)
+        .collect())
+}
+
+/// Replace the active workspace's records while preserving history belonging
+/// to every other workspace in the shared app-data ledger.
+fn persist_applied_diff_ledger(
+    paths: &CodeDwellerPaths,
+    root: &Path,
+    records: &[AppliedDiff],
+) -> CommandResult<()> {
+    let mut ledger = read_applied_diff_ledger(paths)
+        .map_err(|error| CommandError::ToolFailed(error.to_string()))?;
+    let identity = workspace_identity(root);
+    ledger
+        .records
+        .retain(|record| record.workspace_root != identity);
+    ledger.records.extend(records.iter().cloned().map(|diff| PersistedAppliedDiff {
+        workspace_root: identity.clone(),
+        diff,
+    }));
+
+    let path = applied_diff_ledger_path(paths);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|error| CommandError::ToolFailed(format!("create applied diff ledger: {error}")))?;
+    }
+    let bytes = serde_json::to_vec_pretty(&ledger)
+        .map_err(|error| CommandError::ToolFailed(format!("serialize applied diff ledger: {error}")))?;
+    let temp = path.with_extension(format!("json.tmp-{}", uuid::Uuid::new_v4()));
+    {
+        let mut file = fs::File::create(&temp)
+            .map_err(|error| CommandError::ToolFailed(format!("write applied diff ledger: {error}")))?;
+        file.write_all(&bytes)
+            .and_then(|_| file.sync_all())
+            .map_err(|error| CommandError::ToolFailed(format!("write applied diff ledger: {error}")))?;
+    }
+    replace_file_atomically(&temp, &path).map_err(|error| {
+        let _ = fs::remove_file(&temp);
+        CommandError::ToolFailed(format!("commit applied diff ledger: {error}"))
+    })
+}
+
+fn restore_applied_diffs(paths: &CodeDwellerPaths, state: &CodeModeState, root: &Path) {
+    let mut applied_diffs = state.applied_diffs.lock().unwrap();
+    if let Ok(records) = load_applied_diff_ledger(paths, root) {
+        *applied_diffs = records;
+    }
+}
+
+/// Remove only Code Mode snapshot directories that are no longer referenced by
+/// the durable ledger. A malformed ledger is left untouched for recovery.
+pub fn purge_orphaned_snapshots(paths: &CodeDwellerPaths) {
+    let dir = paths.snapshots.join("code-mode");
+    // A missing ledger may represent a legacy session or an interrupted write.
+    // Without a durable index we cannot prove a snapshot is orphaned, so keep
+    // it for recovery instead of destroying the only undo source at startup.
+    if !applied_diff_ledger_path(paths).is_file() {
+        return;
+    }
+    let Ok(ledger) = read_applied_diff_ledger(paths) else {
+        return;
+    };
+    let live = ledger
+        .records
+        .iter()
+        .map(|record| strip_extended_prefix(Path::new(&record.diff.snapshot_path)))
+        .filter_map(|path| {
+            path.parent()
+                .map(|parent| crate::path_safety::normalize(&parent.to_string_lossy()))
+        })
+        .collect::<std::collections::HashSet<_>>();
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let identity = crate::path_safety::normalize(&path.to_string_lossy());
+        if path.is_dir() && !live.contains(&identity) {
+            let _ = fs::remove_dir_all(path);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn replace_file_atomically(source: &Path, target: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn MoveFileExW(existing: *const u16, new_name: *const u16, flags: u32) -> i32;
+    }
+
+    const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+    const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+    let source = source
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect::<Vec<_>>();
+    let target = target
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect::<Vec<_>>();
+    let replaced = unsafe {
+        MoveFileExW(
+            source.as_ptr(),
+            target.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if replaced == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(not(windows))]
+fn replace_file_atomically(source: &Path, target: &Path) -> io::Result<()> {
+    fs::rename(source, target)
 }
 
 fn write_content_snapshot(
@@ -1385,9 +2301,11 @@ pub(crate) fn emit_code_mode_event(
 }
 
 fn run_git(root: &Path, args: &[&str]) -> Option<String> {
-    Command::new("git")
+    let mut command = Command::new("git");
+    crate::windows_spawn::mark_no_window(&mut command);
+    command
         .arg("-C")
-        .arg(root)
+        .arg(strip_verbatim(root))
         .args(args)
         .output()
         .ok()
@@ -1398,9 +2316,11 @@ fn run_git(root: &Path, args: &[&str]) -> Option<String> {
 /// Like `run_git` but keeps git's stderr so failures (dirty checkout, bad
 /// refs, ...) can be surfaced to the user instead of swallowed.
 fn run_git_checked(root: &Path, args: &[&str]) -> Result<String, String> {
-    let output = Command::new("git")
+    let mut command = Command::new("git");
+    crate::windows_spawn::mark_no_window(&mut command);
+    let output = command
         .arg("-C")
-        .arg(root)
+        .arg(strip_verbatim(root))
         .args(args)
         .output()
         .map_err(|error| format!("failed to run git: {error}"))?;
@@ -1421,10 +2341,243 @@ fn run_git_checked(root: &Path, args: &[&str]) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diff_counts_uses_shared_line_semantics_for_shifted_large_file() {
+        let old: String = (0..1000).map(|i| format!("line {i}\n")).collect();
+        let new = old.replacen("line 4\n", "inserted\nline 4\n", 1);
+        assert_eq!(diff_counts(&old, &new), (1, 0));
+    }
+
+    /// Paths handed to another process shed the Windows verbatim prefix.
+    /// `canonicalize` always produces it, every picked project root is
+    /// canonicalized, and `git` cannot open such a path — as `-C <dir>`
+    /// ("cannot change to") or as a positional operand ("Could not access").
+    /// The applied-diff preview swallowed the resulting error into an empty
+    /// string, so a 276-line new file rendered as "no line-level changes".
+    #[test]
+    #[cfg(windows)]
+    fn paths_leaving_for_git_shed_the_verbatim_prefix() {
+        let plain = r"E:\flint_standalone\the_cave\audit.md";
+        let verbatim = format!(r"\\?\{plain}");
+        assert_eq!(
+            strip_verbatim(Path::new(&verbatim)),
+            PathBuf::from(plain),
+            "git receives a path it can open"
+        );
+
+        // A path with no prefix is already usable and must survive untouched.
+        let root = PathBuf::from(r"E:\code_dweller_tauri_dev");
+        assert_eq!(strip_verbatim(&root), root);
+    }
+
+    /// The applied-diff preview reconstructs its body with `git diff
+    /// --no-index` between the session snapshot and the file on disk. Both are
+    /// positional operands git has to open, and a picked project root makes the
+    /// target `\\?\`-prefixed. This is the call that actually failed:
+    /// git wrote "Could not access" to stderr and nothing to stdout, and the
+    /// old code ignored both status and stderr, so a 276-line new file rendered
+    /// as "No line-level changes to preview".
+    #[test]
+    fn no_index_preview_reads_a_verbatim_target_and_reports_real_failures() {
+        let dir = temp_dir("no-index-preview");
+        let before = dir.join("before");
+        fs::write(&before, "").unwrap();
+        let after = dir.join("after.md");
+        fs::write(&after, "alpha
+beta
+").unwrap();
+
+        // `temp_dir` canonicalizes, so these are already in the form a picked
+        // root produces — the exact shape that broke the preview.
+        let diff = git_no_index_diff(&before, &after).expect("git must reach both operands");
+        assert!(diff.contains("+alpha"), "empty preview for a real change: {diff:?}");
+        assert!(diff.contains("+beta"));
+
+        // A genuinely absent operand is an error, never a silent empty diff:
+        // "git could not read this" and "this file has no changes" must not
+        // arrive at the UI as the same value.
+        let missing = dir.join("does_not_exist.md");
+        assert!(git_no_index_diff(&before, &missing).is_err());
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// End-to-end over a real repository: the "All changes" scope must return
+    /// a tracked file's diff from a root in the canonical `\\?\` form that
+    /// `canonicalize` produces and every picked project root carries. `git`
+    /// cannot chdir to that form, so an un-stripped root turned every scope
+    /// into a hard git error. There was no coverage over `run_git_checked`
+    /// at all, so neither the break nor the repair was visible in the suite.
+    #[test]
+    fn all_changes_scope_reads_a_repo_through_a_canonicalized_root() {
+        let root = temp_repo("git-diff-scope");
+        write(&root, "src/app.ts", "line one
+line two
+line three
+");
+
+        let diff = git_diff_for_scope(&root, &GitDiffScope::All)
+            .expect("canonicalized root must reach git");
+        assert!(
+            diff.diff.contains("+line three"),
+            "tracked modification missing from the All scope: {:?}",
+            diff.diff
+        );
+
+        // Untracked files must be represented as additions so a project whose
+        // only change is a new file still has a reviewable All-scope diff.
+        write(&root, "brand_new.md", "fresh
+");
+        let after = git_diff_for_scope(&root, &GitDiffScope::All).expect("still reachable");
+        assert!(after.diff.contains("brand_new.md"));
+        assert!(after.diff.contains("+fresh"));
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn bounded_all_diff_indexes_large_untracked_files_without_body() {
+        let root = temp_repo("git-diff-bounded-index");
+        let source = "x".repeat(1_000_000);
+        write(&root, "large.json", &source);
+
+        let result = git_diff_page_for_scope(
+            &root,
+            &GitDiffScope::All,
+            Some(16_384),
+            None,
+            &[],
+        )
+        .expect("bounded diff index");
+
+        let entry = result
+            .file_index
+            .iter()
+            .find(|entry| entry.path == "large.json")
+            .expect("large file index entry");
+        assert!(entry.body_omitted);
+        assert_eq!(entry.status, "added");
+        assert_eq!(entry.size_bytes, Some(1_000_000));
+        assert_eq!(entry.added_lines, 1);
+        assert!(entry.identity.as_ref().is_some_and(|identity| {
+            identity.byte_length == 1_000_000 && !identity.sha256.is_empty()
+        }));
+        assert!(!entry.summary.is_empty());
+        assert!(!result.diff.contains(&source));
+        assert!(!result.complete);
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn bounded_file_diff_pages_reassemble_to_the_exact_full_diff() {
+        let root = temp_repo("git-diff-bounded-pages");
+        let source = (0..2_000)
+            .map(|index| format!("const line_{index} = '{}';", char::from_u32(0x1f980).unwrap()))
+            .collect::<Vec<_>>()
+            .join("\n");
+        write(&root, "src/app.ts", &source);
+
+        let mut cursor = None;
+        let mut pages = Vec::new();
+        let total_bytes;
+        loop {
+            let page = git_diff_page_for_scope(
+                &root,
+                &GitDiffScope::File {
+                    path: "src/app.ts".to_string(),
+                },
+                Some(257),
+                cursor.as_deref(),
+                &[],
+            )
+            .expect("bounded diff page");
+            assert!(page.diff.len() <= 257);
+            assert_eq!(page.returned_bytes, page.diff.as_bytes().len() as u64);
+            pages.push(page.diff.clone());
+            cursor = page.next_cursor.clone();
+            if cursor.is_none() {
+                total_bytes = page.total_bytes;
+                break;
+            }
+            assert!(!page.complete);
+        }
+
+        let full = git_diff_for_scope(
+            &root,
+            &GitDiffScope::File {
+                path: "src/app.ts".to_string(),
+            },
+        )
+        .expect("full diff for comparison");
+        assert_eq!(pages.concat(), full.diff);
+        assert_eq!(total_bytes, Some(full.diff.as_bytes().len() as u64));
+
+        let _ = fs::remove_dir_all(root);
+    }
+
     use crate::paths::CodeDwellerPaths;
     use std::sync::Mutex;
 
     static CURRENT_ROOT_LOCK: Mutex<()> = Mutex::new(());
+
+    // The watcher fires on every write under the root, but `DEFAULT_TREE_SKIP`
+    // governed only the tree walk — so build output and git internals cost a
+    // full tree + diff + status refresh for directories the viewport will
+    // never render. These pin which paths are worth waking the frontend for.
+    #[test]
+    fn watched_paths_inside_skipped_directories_are_not_visible() {
+        let root = Path::new("E:\\project");
+        for skipped in [
+            "E:\\project\\target\\debug\\build.exe",
+            "E:\\project\\src-tauri\\target\\debug\\deps\\x.rlib",
+            "E:\\project\\.git\\refs\\heads\\main",
+            "E:\\project\\node_modules\\pkg\\index.js",
+            "E:\\project\\dist\\bundle.js",
+        ] {
+            assert!(
+                !watched_path_is_visible(root, Path::new(skipped)),
+                "{skipped} should not wake the viewport"
+            );
+        }
+    }
+
+    #[test]
+    fn watched_source_paths_stay_visible() {
+        let root = Path::new("E:\\project");
+        for visible in [
+            "E:\\project\\src\\App.tsx",
+            "E:\\project\\src-tauri\\src\\code_mode.rs",
+            "E:\\project\\Cargo.toml",
+            // Matched on whole components, so a directory merely PREFIXED with
+            // a skip name is still real source and must not be silenced.
+            "E:\\project\\target-audience\\src\\main.rs",
+            "E:\\project\\distribution\\notes.md",
+        ] {
+            assert!(
+                watched_path_is_visible(root, Path::new(visible)),
+                "{visible} should wake the viewport"
+            );
+        }
+    }
+
+    #[test]
+    fn a_skip_name_in_the_root_itself_does_not_mute_the_whole_watch() {
+        // The root's own path is stripped before matching: choosing a
+        // workspace that happens to live under a skip-named directory is
+        // unusual, but it is the user's choice and must not silence every
+        // event in it.
+        let root = Path::new("E:\\stuff\\node_modules\\my-package");
+        assert!(watched_path_is_visible(
+            root,
+            Path::new("E:\\stuff\\node_modules\\my-package\\src\\index.ts")
+        ));
+        assert!(!watched_path_is_visible(
+            root,
+            Path::new("E:\\stuff\\node_modules\\my-package\\target\\out.bin")
+        ));
+    }
 
     fn normalized(path: &Path) -> String {
         path.canonicalize()
@@ -1479,6 +2632,25 @@ mod tests {
     }
 
     #[test]
+    fn all_scope_diff_excludes_generated_artifact_paths() {
+        let root = temp_repo("artifact-diff-filter");
+        write(&root, "metadata-offline.json", &"x".repeat(1_000_000));
+
+        let unfiltered = git_diff_for_scope(&root, &GitDiffScope::All).unwrap();
+        assert!(unfiltered.diff.contains("metadata-offline.json"));
+
+        let filtered = git_diff_for_scope_excluding_paths(
+            &root,
+            &GitDiffScope::All,
+            &["metadata-offline.json".to_string()],
+        )
+        .unwrap();
+        assert!(!filtered.diff.contains("metadata-offline.json"));
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn current_root_defaults_to_paths_source_root_when_no_config_exists() {
         let _guard = CURRENT_ROOT_LOCK.lock().unwrap();
         let data_root = temp_dir("workspace-config-data");
@@ -1490,7 +2662,7 @@ mod tests {
         );
         let state = CodeModeState::default();
 
-        let resolved = current_root(&paths, &state)
+        let resolved = current_root(&paths, &state, None)
             .unwrap()
             .expect("source root fallback");
 
@@ -1498,6 +2670,148 @@ mod tests {
 
         let _ = fs::remove_dir_all(data_root);
         let _ = fs::remove_dir_all(source_root);
+    }
+
+    #[test]
+    fn session_root_lookup_does_not_inherit_another_sessions_picker() {
+        let data_root = temp_dir("workspace-session-root-data");
+        let source_root = temp_dir("workspace-session-root-source");
+        let root_a = temp_dir("workspace-session-root-a");
+        let paths = CodeDwellerPaths::from_roots(
+            data_root.clone(),
+            "test".to_string(),
+            source_root.clone(),
+        );
+        let state = CodeModeState::default();
+        state
+            .workspace_roots
+            .lock()
+            .unwrap()
+            .insert("session-a".to_string(), Some(root_a.clone()));
+        state
+            .workspace_roots
+            .lock()
+            .unwrap()
+            .insert("session-b".to_string(), None);
+
+        assert_eq!(chosen_root_for_session(&paths, &state, Some("session-a")), Some(root_a.clone()));
+        assert_eq!(chosen_root_for_session(&paths, &state, Some("session-b")), None);
+        assert_eq!(
+            workspace_root_for_session(&paths, &state, Some("session-b")).unwrap(),
+            source_root
+        );
+
+        let _ = fs::remove_dir_all(data_root);
+        let _ = fs::remove_dir_all(source_root);
+        let _ = fs::remove_dir_all(root_a);
+    }
+
+    /// An incognito chat is a live session with a runtime id, but it has no
+    /// session file to hold a root. It worked against the picker before it was
+    /// given that id and must keep doing so — the id exists to fix ownership,
+    /// not to move the workspace out from under the user.
+    #[test]
+    fn an_incognito_session_keeps_the_picker_root() {
+        let data_root = temp_dir("workspace-incognito-data");
+        let source_root = temp_dir("workspace-incognito-source");
+        let picked = temp_dir("workspace-incognito-picked");
+        let paths = CodeDwellerPaths::from_roots(
+            data_root.clone(),
+            "test".to_string(),
+            source_root.clone(),
+        );
+        let state = CodeModeState::default();
+        *state.workspace_root.lock().unwrap() = Some(picked.clone());
+
+        // Unscoped and incognito agree, because they are the same user at the
+        // same picker.
+        assert_eq!(chosen_root_for_session(&paths, &state, None), Some(picked.clone()));
+        assert_eq!(
+            chosen_root_for_session(&paths, &state, Some("incognito-1")),
+            Some(picked.clone())
+        );
+        assert_eq!(
+            chosen_root_for_session(&paths, &state, Some("incognito-12")),
+            Some(picked.clone())
+        );
+
+        // A named session with no root of its own still does NOT inherit it.
+        assert_eq!(chosen_root_for_session(&paths, &state, Some("sess-new")), None);
+
+        // An explicit incognito root still wins over the picker.
+        state
+            .workspace_roots
+            .lock()
+            .unwrap()
+            .insert("incognito-1".to_string(), None);
+        assert_eq!(chosen_root_for_session(&paths, &state, Some("incognito-1")), None);
+
+        let _ = fs::remove_dir_all(data_root);
+        let _ = fs::remove_dir_all(source_root);
+        let _ = fs::remove_dir_all(picked);
+    }
+
+    #[test]
+    fn only_generated_incognito_ids_are_treated_as_incognito() {
+        assert!(is_incognito_session_id("incognito-1"));
+        assert!(is_incognito_session_id("incognito-4096"));
+        // Near-misses must not borrow the picker: a real session id that merely
+        // starts with the word is still a real session.
+        assert!(!is_incognito_session_id("incognito-"));
+        assert!(!is_incognito_session_id("incognito-a"));
+        assert!(!is_incognito_session_id("incognito-1a"));
+        assert!(!is_incognito_session_id("sess-incognito-1"));
+        assert!(!is_incognito_session_id("sess-1786240458008440100"));
+    }
+
+    #[test]
+    fn scoped_revert_touches_only_paths_whose_baseline_the_scope_owns() {
+        let record = |path: &str, turn: &str| AppliedDiff {
+            path: path.to_string(),
+            snapshot_path: format!("snapshot-{path}-{turn}"),
+            added: 1,
+            removed: 0,
+            turn_id: Some(turn.to_string()),
+            applied_at: "2026-08-03T00:00:00Z".to_string(),
+            existed: true,
+            before_hash: String::new(),
+            after_hash: String::new(),
+        };
+        // run.ts: created by the run and edited twice more by it — revertable
+        //         outright, and listed once, not once per write.
+        // shared.ts: an earlier turn established the baseline, so taking it back
+        //         unwinds that turn's edit too. Reported separately so the
+        //         caller can say so, not withheld.
+        // other.ts: outside the scope entirely — not considered at all.
+        let records = vec![
+            record("shared.ts", "task-earlier"),
+            record("run.ts", "task-a"),
+            record("run.ts", "task-b"),
+            record("shared.ts", "task-b"),
+            record("other.ts", "task-elsewhere"),
+            record("run.ts", "task-a"),
+        ];
+        let scope = HashSet::from(["task-a".to_string(), "task-b".to_string()]);
+        let selection = scoped_undo_selection(&records, &scope);
+        assert_eq!(selection.to_undo, vec!["run.ts".to_string()]);
+        assert_eq!(selection.shared_baseline, vec!["shared.ts".to_string()]);
+    }
+
+    #[test]
+    fn scoped_revert_with_an_empty_scope_selects_nothing() {
+        let records = vec![AppliedDiff {
+            path: "run.ts".to_string(),
+            snapshot_path: "snapshot".to_string(),
+            added: 1,
+            removed: 0,
+            turn_id: Some("task-a".to_string()),
+            applied_at: "2026-08-03T00:00:00Z".to_string(),
+            existed: false,
+            before_hash: String::new(),
+            after_hash: String::new(),
+        }];
+        let selection = scoped_undo_selection(&records, &HashSet::new());
+        assert!(selection.to_undo.is_empty() && selection.shared_baseline.is_empty());
     }
 
     #[test]
@@ -1517,6 +2831,174 @@ mod tests {
 
         assert!(!applied_undo_conflicts(&applied, expected));
         assert!(applied_undo_conflicts(&applied, b"user changed this later\n"));
+    }
+
+    #[test]
+    fn applied_diff_ledger_survives_restart_and_is_workspace_scoped() {
+        let data_root = temp_dir("applied-ledger-data");
+        let workspace_root = temp_dir("applied-ledger-workspace");
+        let other_workspace_root = temp_dir("applied-ledger-other-workspace");
+        let paths = CodeDwellerPaths::from_roots(
+            data_root.clone(),
+            "test".to_string(),
+            workspace_root.clone(),
+        );
+        let snapshot = paths
+            .snapshots
+            .join("code-mode")
+            .join("record-1")
+            .join("before");
+        fs::create_dir_all(snapshot.parent().unwrap()).unwrap();
+        fs::write(&snapshot, b"before\n").unwrap();
+        let record = AppliedDiff {
+            path: "new.md".to_string(),
+            snapshot_path: snapshot.to_string_lossy().to_string(),
+            added: 1,
+            removed: 0,
+            turn_id: Some("task-persisted".to_string()),
+            applied_at: "2026-07-31T11:31:11Z".to_string(),
+            existed: false,
+            before_hash: content_hash(b""),
+            after_hash: content_hash(b"created\n"),
+        };
+
+        persist_applied_diff_ledger(&paths, &workspace_root, &[record.clone()]).unwrap();
+
+        let reloaded = load_applied_diff_ledger(&paths, &workspace_root).unwrap();
+        assert_eq!(reloaded, vec![record]);
+        assert!(!applied_undo_conflicts(&reloaded[0], b"created\n"));
+        assert!(applied_undo_conflicts(&reloaded[0], b"edited after restart\n"));
+        assert!(load_applied_diff_ledger(&paths, &other_workspace_root)
+            .unwrap()
+            .is_empty());
+
+        let _ = fs::remove_dir_all(data_root);
+        let _ = fs::remove_dir_all(workspace_root);
+        let _ = fs::remove_dir_all(other_workspace_root);
+    }
+
+    #[test]
+    fn applied_diff_ledger_keeps_records_for_other_workspaces_when_updated() {
+        let data_root = temp_dir("applied-ledger-multi-data");
+        let first_workspace = temp_dir("applied-ledger-first-workspace");
+        let second_workspace = temp_dir("applied-ledger-second-workspace");
+        let paths = CodeDwellerPaths::from_roots(
+            data_root.clone(),
+            "test".to_string(),
+            first_workspace.clone(),
+        );
+        let first_snapshot = paths
+            .snapshots
+            .join("code-mode")
+            .join("first")
+            .join("before");
+        let second_snapshot = paths
+            .snapshots
+            .join("code-mode")
+            .join("second")
+            .join("before");
+        fs::create_dir_all(first_snapshot.parent().unwrap()).unwrap();
+        fs::create_dir_all(second_snapshot.parent().unwrap()).unwrap();
+        fs::write(&first_snapshot, b"first\n").unwrap();
+        fs::write(&second_snapshot, b"second\n").unwrap();
+        let record = |path: &str, snapshot: &Path| AppliedDiff {
+            path: path.to_string(),
+            snapshot_path: snapshot.to_string_lossy().to_string(),
+            added: 1,
+            removed: 0,
+            turn_id: None,
+            applied_at: "2026-07-31T11:31:11Z".to_string(),
+            existed: true,
+            before_hash: content_hash(b"before\n"),
+            after_hash: content_hash(b"after\n"),
+        };
+        let first_record = record("first.md", &first_snapshot);
+        let second_record = record("second.md", &second_snapshot);
+
+        persist_applied_diff_ledger(&paths, &first_workspace, &[first_record.clone()]).unwrap();
+        persist_applied_diff_ledger(&paths, &second_workspace, &[second_record.clone()]).unwrap();
+
+        assert_eq!(
+            load_applied_diff_ledger(&paths, &first_workspace).unwrap(),
+            vec![first_record]
+        );
+        assert_eq!(
+            load_applied_diff_ledger(&paths, &second_workspace).unwrap(),
+            vec![second_record]
+        );
+
+        let _ = fs::remove_dir_all(data_root);
+        let _ = fs::remove_dir_all(first_workspace);
+        let _ = fs::remove_dir_all(second_workspace);
+    }
+
+    #[test]
+    fn snapshot_cleanup_preserves_referenced_records_and_removes_orphans() {
+        let data_root = temp_dir("applied-ledger-cleanup-data");
+        let workspace_root = temp_dir("applied-ledger-cleanup-workspace");
+        let paths = CodeDwellerPaths::from_roots(
+            data_root.clone(),
+            "test".to_string(),
+            workspace_root.clone(),
+        );
+        let live_snapshot = paths
+            .snapshots
+            .join("code-mode")
+            .join("live")
+            .join("before");
+        let orphan_snapshot = paths
+            .snapshots
+            .join("code-mode")
+            .join("orphan")
+            .join("before");
+        for snapshot in [&live_snapshot, &orphan_snapshot] {
+            fs::create_dir_all(snapshot.parent().unwrap()).unwrap();
+            fs::write(snapshot, b"before\n").unwrap();
+        }
+        let record = AppliedDiff {
+            path: "file.md".to_string(),
+            snapshot_path: live_snapshot.to_string_lossy().to_string(),
+            added: 1,
+            removed: 0,
+            turn_id: None,
+            applied_at: "2026-07-31T11:31:11Z".to_string(),
+            existed: true,
+            before_hash: content_hash(b"before\n"),
+            after_hash: content_hash(b"after\n"),
+        };
+        persist_applied_diff_ledger(&paths, &workspace_root, &[record]).unwrap();
+
+        purge_orphaned_snapshots(&paths);
+
+        assert!(live_snapshot.is_file());
+        assert!(!orphan_snapshot.parent().unwrap().exists());
+
+        let _ = fs::remove_dir_all(data_root);
+        let _ = fs::remove_dir_all(workspace_root);
+    }
+
+    #[test]
+    fn snapshot_cleanup_preserves_snapshots_when_the_ledger_is_missing() {
+        let data_root = temp_dir("applied-ledger-missing-data");
+        let workspace_root = temp_dir("applied-ledger-missing-workspace");
+        let paths = CodeDwellerPaths::from_roots(
+            data_root.clone(),
+            "test".to_string(),
+            workspace_root.clone(),
+        );
+        let snapshot = paths
+            .snapshots
+            .join("code-mode")
+            .join("legacy")
+            .join("before");
+        fs::create_dir_all(snapshot.parent().unwrap()).unwrap();
+        fs::write(&snapshot, b"legacy before\n").unwrap();
+
+        purge_orphaned_snapshots(&paths);
+
+        assert!(snapshot.is_file());
+        let _ = fs::remove_dir_all(data_root);
+        let _ = fs::remove_dir_all(workspace_root);
     }
 
     #[test]
@@ -1904,9 +3386,510 @@ fn validate_scope_path(root: &Path, raw: &str) -> CommandResult<String> {
     Ok(normalized)
 }
 
+#[derive(Debug, Clone)]
+struct GitDiffFileDescriptor {
+    path: String,
+    old_path: Option<String>,
+    new_path: Option<String>,
+    status: String,
+    added_lines: u64,
+    removed_lines: u64,
+    size_bytes: Option<u64>,
+    identity: Option<crate::tool_evidence::EvidenceSourceIdentity>,
+    untracked: bool,
+}
+
+struct MaterializedGitDiff {
+    file: tempfile::NamedTempFile,
+    total_bytes: u64,
+}
+
+struct GitDiffPage {
+    content: String,
+    returned_bytes: u64,
+    total_bytes: u64,
+    complete: bool,
+    next_cursor: Option<String>,
+}
+
+pub(crate) fn git_diff_page_for_scope(
+    root: &Path,
+    scope: &GitDiffScope,
+    max_bytes: Option<usize>,
+    cursor: Option<&str>,
+    excluded_paths: &[String],
+) -> CommandResult<WorkspaceGitDiff> {
+    ensure_git_repo(root)?;
+    let max_bytes = max_bytes
+        .unwrap_or(DEFAULT_GIT_DIFF_PAGE_BYTES)
+        .min(MAX_GIT_DIFF_PAGE_BYTES);
+    if max_bytes == 0 {
+        return Err(CommandError::ToolFailed(
+            "git_diff maxBytes must be greater than zero".to_string(),
+        ));
+    }
+    if cursor.is_some() && !matches!(scope, GitDiffScope::File { .. }) {
+        return Err(CommandError::ToolFailed(
+            "git_diff cursor continuation requires scopeKind=file".to_string(),
+        ));
+    }
+
+    let (scope_kind, path) = match scope {
+        GitDiffScope::File { path } => ("file", Some(validate_scope_path(root, path)?)),
+        GitDiffScope::Folder { path } => ("folder", Some(validate_scope_path(root, path)?)),
+        GitDiffScope::All => ("all", None),
+    };
+    let descriptors = git_diff_file_descriptors(root, path.as_deref(), excluded_paths)
+        .map_err(CommandError::GitFailed)?;
+
+    if matches!(scope, GitDiffScope::File { .. }) {
+        let Some(descriptor) = descriptors.first() else {
+            return Ok(WorkspaceGitDiff {
+                scope_kind: scope_kind.to_string(),
+                path,
+                diff: String::new(),
+                file_index: Vec::new(),
+                total_bytes: Some(0),
+                returned_bytes: 0,
+                next_cursor: None,
+                complete: true,
+            });
+        };
+        let materialized = materialize_git_diff(root, descriptor)
+            .map_err(|error| CommandError::GitFailed(format!("diff page: {error}")))?;
+        let page = read_git_diff_page(materialized, cursor, max_bytes)
+            .map_err(|error| CommandError::GitFailed(format!("diff page: {error}")))?;
+        let entry = workspace_git_diff_file(
+            descriptor,
+            Some(page.total_bytes),
+            false,
+            true,
+            page.complete,
+        );
+        return Ok(WorkspaceGitDiff {
+            scope_kind: scope_kind.to_string(),
+            path,
+            diff: page.content,
+            file_index: vec![entry],
+            total_bytes: Some(page.total_bytes),
+            returned_bytes: page.returned_bytes,
+            next_cursor: page.next_cursor,
+            complete: page.complete,
+        });
+    }
+
+    // The all/folder view is an index plus complete bodies for files small
+    // enough to fit in this response. A large file is never sent through the
+    // full aggregate diff path; the UI can request it by file and page it.
+    let mut aggregate = String::new();
+    let mut remaining = max_bytes;
+    let mut file_index = Vec::with_capacity(descriptors.len());
+    let mut total_known = true;
+    let mut complete = true;
+
+    for descriptor in descriptors {
+        let too_large_to_inline = descriptor
+            .size_bytes
+            .is_some_and(|size| size > max_bytes as u64);
+        if too_large_to_inline || remaining == 0 {
+            file_index.push(workspace_git_diff_file(
+                &descriptor,
+                None,
+                true,
+                false,
+                false,
+            ));
+            complete = false;
+            total_known = false;
+            continue;
+        }
+
+        let materialized = materialize_git_diff(root, &descriptor)
+            .map_err(|error| CommandError::GitFailed(format!("diff index: {error}")))?;
+        let total_file_bytes = materialized.total_bytes;
+        if total_file_bytes as usize > remaining {
+            file_index.push(workspace_git_diff_file(
+                &descriptor,
+                Some(total_file_bytes),
+                true,
+                false,
+                false,
+            ));
+            complete = false;
+            total_known = false;
+            continue;
+        }
+        let page = read_git_diff_page(materialized, None, remaining)
+            .map_err(|error| CommandError::GitFailed(format!("diff index: {error}")))?;
+        if !aggregate.is_empty() && !aggregate.ends_with('\n') {
+            aggregate.push('\n');
+        }
+        aggregate.push_str(&page.content);
+        remaining = remaining.saturating_sub(page.content.as_bytes().len());
+        file_index.push(workspace_git_diff_file(
+            &descriptor,
+            Some(page.total_bytes),
+            false,
+            true,
+            true,
+        ));
+    }
+
+    let aggregate_bytes = aggregate.as_bytes().len() as u64;
+    Ok(WorkspaceGitDiff {
+        scope_kind: scope_kind.to_string(),
+        path,
+        returned_bytes: aggregate_bytes,
+        diff: aggregate,
+        file_index,
+        total_bytes: total_known.then_some(aggregate_bytes),
+        next_cursor: None,
+        complete,
+    })
+}
+
+fn git_diff_file_descriptors(
+    root: &Path,
+    path: Option<&str>,
+    excluded_paths: &[String],
+) -> Result<Vec<GitDiffFileDescriptor>, String> {
+    let mut name_status_args = vec!["diff", "HEAD", "--name-status", "-z", "--"];
+    if let Some(path) = path {
+        name_status_args.push(path);
+    }
+    let name_status = run_git_checked(root, &name_status_args)?;
+    let mut descriptors = parse_git_name_status(&name_status);
+
+    let mut numstat_args = vec!["diff", "HEAD", "--numstat", "--no-renames", "-z", "--"];
+    if let Some(path) = path {
+        numstat_args.push(path);
+    }
+    let stats = parse_git_numstat(&run_git_checked(root, &numstat_args)?);
+    for descriptor in &mut descriptors {
+        if let Some((added, removed)) = stats.get(&descriptor.path) {
+            descriptor.added_lines = *added;
+            descriptor.removed_lines = *removed;
+        }
+        let existing_path = descriptor
+            .new_path
+            .iter()
+            .chain(descriptor.old_path.iter())
+            .map(|candidate| root.join(candidate))
+            .find(|candidate| candidate.is_file());
+        descriptor.size_bytes = existing_path
+            .as_ref()
+            .and_then(|candidate| fs::metadata(candidate).ok())
+            .map(|metadata| metadata.len());
+        descriptor.identity = existing_path
+            .as_deref()
+            .and_then(identity_for_diff_path);
+    }
+
+    let untracked = git_untracked_paths_for_scope(root, path)?;
+    for untracked_path in untracked {
+        if excluded_paths
+            .iter()
+            .any(|excluded| excluded.replace('\\', "/") == untracked_path)
+            || descriptors.iter().any(|entry| entry.path == untracked_path)
+        {
+            continue;
+        }
+        let absolute = root.join(&untracked_path);
+        let size_bytes = fs::metadata(&absolute).ok().map(|metadata| metadata.len());
+        let added_lines = count_file_lines(&absolute).unwrap_or(0);
+        let identity = identity_for_diff_path(&absolute);
+        descriptors.push(GitDiffFileDescriptor {
+            path: untracked_path.clone(),
+            old_path: None,
+            new_path: Some(untracked_path),
+            status: "added".to_string(),
+            added_lines,
+            removed_lines: 0,
+            size_bytes: identity
+                .as_ref()
+                .map(|value| value.byte_length)
+                .or(size_bytes),
+            identity,
+            untracked: true,
+        });
+    }
+    descriptors.retain(|entry| {
+        !excluded_paths
+            .iter()
+            .any(|excluded| excluded.replace('\\', "/") == entry.path)
+    });
+    Ok(descriptors)
+}
+
+fn parse_git_name_status(raw: &str) -> Vec<GitDiffFileDescriptor> {
+    let mut records = raw.split('\0').filter(|record| !record.is_empty());
+    let mut descriptors = Vec::new();
+    while let Some(record) = records.next() {
+        // `git diff --name-status -z` terminates the status and path with
+        // NULs, while the non-NUL form keeps them on one tab-delimited line.
+        let (status_code, first_path) = if let Some((status, path)) = record.split_once('\t') {
+            (status, path.replace('\\', "/"))
+        } else {
+            (
+                record,
+                records.next().unwrap_or_default().replace('\\', "/"),
+            )
+        };
+        if first_path.is_empty() {
+            continue;
+        }
+        let is_rename_or_copy = status_code.starts_with('R') || status_code.starts_with('C');
+        let second_path = is_rename_or_copy
+            .then(|| records.next().unwrap_or_default().replace('\\', "/"));
+        let path = second_path.as_deref().unwrap_or(&first_path).to_string();
+        descriptors.push(GitDiffFileDescriptor {
+            path,
+            old_path: is_rename_or_copy.then_some(first_path.clone()),
+            new_path: Some(second_path.unwrap_or(first_path)),
+            status: match status_code.chars().next().unwrap_or('M') {
+                'A' => "added",
+                'D' => "deleted",
+                'R' => "renamed",
+                'C' => "copied",
+                _ => "modified",
+            }
+            .to_string(),
+            added_lines: 0,
+            removed_lines: 0,
+            size_bytes: None,
+            identity: None,
+            untracked: false,
+        });
+    }
+    descriptors
+}
+
+fn parse_git_numstat(raw: &str) -> HashMap<String, (u64, u64)> {
+    raw.split('\0')
+        .filter_map(|record| {
+            let fields = record.split('\t').collect::<Vec<_>>();
+            if fields.len() != 3 || fields[2].is_empty() {
+                return None;
+            }
+            let added = fields[0].parse::<u64>().unwrap_or(0);
+            let removed = fields[1].parse::<u64>().unwrap_or(0);
+            Some((fields[2].replace('\\', "/"), (added, removed)))
+        })
+        .collect()
+}
+
+fn count_file_lines(path: &Path) -> Option<u64> {
+    let mut file = fs::File::open(path).ok()?;
+    let mut buffer = [0u8; 16 * 1024];
+    let mut lines = 0u64;
+    let mut bytes = 0u64;
+    let mut last_byte = None;
+    loop {
+        let read = file.read(&mut buffer).ok()?;
+        if read == 0 {
+            break;
+        }
+        lines = lines.saturating_add(buffer[..read].iter().filter(|byte| **byte == b'\n').count() as u64);
+        bytes = bytes.saturating_add(read as u64);
+        last_byte = Some(buffer[read - 1]);
+    }
+    if bytes > 0 && last_byte != Some(b'\n') {
+        lines = lines.saturating_add(1);
+    }
+    Some(lines)
+}
+
+fn identity_for_diff_path(path: &Path) -> Option<crate::tool_evidence::EvidenceSourceIdentity> {
+    let metadata = fs::metadata(path).ok()?;
+    let mut file = fs::File::open(path).ok()?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 16 * 1024];
+    let mut byte_length = 0u64;
+    loop {
+        let read = file.read(&mut buffer).ok()?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+        byte_length = byte_length.saturating_add(read as u64);
+    }
+    Some(crate::tool_evidence::EvidenceSourceIdentity {
+        sha256: format!("{:x}", hasher.finalize()),
+        byte_length,
+        modified_at: metadata
+            .modified()
+            .ok()
+            .map(|value| chrono::DateTime::<chrono::Utc>::from(value).to_rfc3339()),
+    })
+}
+
+fn workspace_git_diff_file(
+    descriptor: &GitDiffFileDescriptor,
+    diff_bytes: Option<u64>,
+    body_omitted: bool,
+    content_available: bool,
+    content_complete: bool,
+) -> WorkspaceGitDiffFile {
+    let size = descriptor
+        .size_bytes
+        .map(|value| format!("{value} bytes"))
+        .unwrap_or_else(|| "size unavailable".to_string());
+    WorkspaceGitDiffFile {
+        path: descriptor.path.clone(),
+        old_path: descriptor.old_path.clone(),
+        new_path: descriptor.new_path.clone(),
+        status: descriptor.status.clone(),
+        added_lines: descriptor.added_lines,
+        removed_lines: descriptor.removed_lines,
+        size_bytes: descriptor.size_bytes,
+        diff_bytes,
+        identity: descriptor.identity.clone(),
+        summary: format!(
+            "{} file: {size}; +{} -{} lines. Exact diff text is available through file-scoped bounded pages.",
+            descriptor.status, descriptor.added_lines, descriptor.removed_lines
+        ),
+        body_omitted,
+        content_available,
+        content_complete,
+    }
+}
+
+fn materialize_git_diff(root: &Path, descriptor: &GitDiffFileDescriptor) -> Result<MaterializedGitDiff, String> {
+    let mut command = Command::new("git");
+    crate::windows_spawn::mark_no_window(&mut command);
+    command.arg("-C").arg(strip_verbatim(root)).arg("diff");
+    if descriptor.untracked {
+        command.args(["--no-index", "--no-color", "--", "/dev/null"]);
+        command.arg(&descriptor.path);
+    } else {
+        command.args(["HEAD", "--no-color", "--"]);
+        command.arg(&descriptor.path);
+    }
+    let mut child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| format!("failed to run git: {error}"))?;
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "git diff did not expose stdout".to_string())?;
+    let mut output = tempfile::NamedTempFile::new().map_err(|error| format!("create diff page: {error}"))?;
+    let mut buffer = [0u8; 16 * 1024];
+    let mut total_bytes = 0u64;
+    loop {
+        let read = stdout
+            .read(&mut buffer)
+            .map_err(|error| format!("read git diff: {error}"))?;
+        if read == 0 {
+            break;
+        }
+        output
+            .write_all(&buffer[..read])
+            .map_err(|error| format!("write diff page: {error}"))?;
+        total_bytes = total_bytes.saturating_add(read as u64);
+    }
+    let mut stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| "git diff did not expose stderr".to_string())?;
+    let mut stderr_text = String::new();
+    stderr
+        .read_to_string(&mut stderr_text)
+        .map_err(|error| format!("read git diff error: {error}"))?;
+    let status = child
+        .wait()
+        .map_err(|error| format!("wait for git diff: {error}"))?;
+    let allowed_nonzero = descriptor.untracked && status.code() == Some(1);
+    if !status.success() && !allowed_nonzero {
+        return Err(if stderr_text.trim().is_empty() {
+            format!("git diff failed with status {}", status)
+        } else {
+            stderr_text.trim().to_string()
+        });
+    }
+    output
+        .as_file_mut()
+        .flush()
+        .map_err(|error| format!("flush diff page: {error}"))?;
+    Ok(MaterializedGitDiff {
+        file: output,
+        total_bytes,
+    })
+}
+
+fn read_git_diff_page(
+    mut materialized: MaterializedGitDiff,
+    cursor: Option<&str>,
+    max_bytes: usize,
+) -> Result<GitDiffPage, String> {
+    let start_byte = cursor
+        .unwrap_or("0")
+        .parse::<u64>()
+        .map_err(|_| "git_diff cursor must be a byte offset returned by the tool".to_string())?;
+    if start_byte > materialized.total_bytes {
+        return Err(format!(
+            "git_diff cursor {start_byte} is past the diff size {}",
+            materialized.total_bytes
+        ));
+    }
+    materialized
+        .file
+        .as_file_mut()
+        .seek(SeekFrom::Start(start_byte))
+        .map_err(|error| format!("seek diff page: {error}"))?;
+    let bytes_remaining = materialized.total_bytes.saturating_sub(start_byte);
+    let read_limit = bytes_remaining.min(max_bytes.saturating_add(4) as u64) as usize;
+    let mut buffer = vec![0u8; read_limit];
+    let read = materialized
+        .file
+        .as_file_mut()
+        .read(&mut buffer)
+        .map_err(|error| format!("read diff page: {error}"))?;
+    let mut returned_bytes = read.min(max_bytes);
+    loop {
+        match std::str::from_utf8(&buffer[..returned_bytes]) {
+            Ok(_) => break,
+            Err(error) if error.error_len().is_none() && returned_bytes > 0 => {
+                returned_bytes -= 1;
+            }
+            Err(_) => return Err("git diff page contained invalid UTF-8".to_string()),
+        }
+    }
+    if read > 0 && returned_bytes == 0 {
+        return Err(
+            "git_diff maxBytes is too small to return the next UTF-8 diff character".to_string(),
+        );
+    }
+    let end_byte = start_byte.saturating_add(returned_bytes as u64);
+    let has_more = end_byte < materialized.total_bytes;
+    Ok(GitDiffPage {
+        content: std::str::from_utf8(&buffer[..returned_bytes])
+            .map_err(|_| "git diff page contained invalid UTF-8".to_string())?
+            .to_string(),
+        returned_bytes: returned_bytes as u64,
+        total_bytes: materialized.total_bytes,
+        complete: !has_more,
+        next_cursor: has_more.then(|| end_byte.to_string()),
+    })
+}
+
+/// Full-diff oracle retained for regression comparisons. Production callers
+/// use `git_diff_page_for_scope` so a large repository diff is never assembled
+/// into an in-memory model/UI response.
+#[cfg(test)]
 pub(crate) fn git_diff_for_scope(
     root: &Path,
     scope: &GitDiffScope,
+) -> CommandResult<WorkspaceGitDiff> {
+    git_diff_for_scope_excluding_paths(root, scope, &[])
+}
+
+#[cfg(test)]
+pub(crate) fn git_diff_for_scope_excluding_paths(
+    root: &Path,
+    scope: &GitDiffScope,
+    excluded_paths: &[String],
 ) -> CommandResult<WorkspaceGitDiff> {
     ensure_git_repo(root)?;
     let (scope_kind, path) = match scope {
@@ -1914,16 +3897,57 @@ pub(crate) fn git_diff_for_scope(
         GitDiffScope::Folder { path } => ("folder", Some(validate_scope_path(root, path)?)),
         GitDiffScope::All => ("all", None),
     };
-    let mut args = vec!["diff", "--no-color", "--"];
+    let mut args = vec!["diff", "HEAD", "--no-color", "--"];
     if let Some(path) = path.as_deref() {
         args.push(path);
     }
-    let diff = run_git_checked(root, &args).map_err(CommandError::GitFailed)?;
+    let mut diff = run_git_checked(root, &args).map_err(CommandError::GitFailed)?;
+    for untracked_path in git_untracked_paths_for_scope(root, path.as_deref())
+        .map_err(CommandError::GitFailed)?
+    {
+        if excluded_paths
+            .iter()
+            .any(|excluded| excluded.replace('\\', "/") == untracked_path)
+        {
+            continue;
+        }
+        let untracked_diff = git_no_index_diff_in_root(root, &untracked_path)
+            .map_err(|error| CommandError::GitFailed(format!("untracked diff: {error}")))?;
+        if untracked_diff.is_empty() {
+            continue;
+        }
+        if !diff.is_empty() && !diff.ends_with('\n') {
+            diff.push('\n');
+        }
+        diff.push_str(&untracked_diff);
+    }
+    let diff_bytes = diff.as_bytes().len() as u64;
     Ok(WorkspaceGitDiff {
         scope_kind: scope_kind.to_string(),
         path,
         diff,
+        file_index: Vec::new(),
+        total_bytes: Some(diff_bytes),
+        returned_bytes: diff_bytes,
+        next_cursor: None,
+        complete: true,
     })
+}
+
+/// Returns root-relative, non-ignored files that Git has not begun tracking,
+/// optionally limited to one file or folder scope. NUL delimiters keep spaces
+/// and other valid path characters intact.
+fn git_untracked_paths_for_scope(root: &Path, path: Option<&str>) -> Result<Vec<String>, String> {
+    let mut args = vec!["ls-files", "--others", "--exclude-standard", "-z", "--"];
+    if let Some(path) = path {
+        args.push(path);
+    }
+    let stdout = run_git_checked(root, &args)?;
+    Ok(stdout
+        .split('\0')
+        .filter(|path| !path.is_empty())
+        .map(|path| path.replace('\\', "/"))
+        .collect())
 }
 
 pub(crate) fn git_status_for_root(root: &Path) -> CommandResult<WorkspaceGitStatus> {

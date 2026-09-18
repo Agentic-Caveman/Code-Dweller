@@ -155,12 +155,7 @@ fn torch_version(paths: &CodeDwellerPaths) -> Option<String> {
 
 fn hidden_command(program: PathBuf) -> Command {
     let mut command = Command::new(program);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        command.creation_flags(CREATE_NO_WINDOW);
-    }
+    crate::windows_spawn::mark_no_window(&mut command);
     command
 }
 
@@ -462,7 +457,7 @@ fn detected_omnivoice_gpus() -> Vec<OmniVoiceGpuInfo> {
     .find(|path| path.is_file()) else {
         return Vec::new();
     };
-    let Ok(output) = Command::new(path)
+    let Ok(output) = hidden_command(path)
         .args([
             "--query-gpu=name,compute_cap",
             "--format=csv,noheader,nounits",

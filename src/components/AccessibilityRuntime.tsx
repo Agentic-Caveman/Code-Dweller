@@ -1,9 +1,15 @@
-import { useEffect, useRef, useState } from "react";
-import { useChatHistoryStore } from "../stores/chatHistoryStore";
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { focusedSessionId, useFocusedSessionId } from "../stores/surfaceFocusStore";
+import { findChatHistoryStore, subscribeToChatHistoryRegistry } from "../stores/chatHistoryStore";
+
+/** Stable empty list so an unfocused app root does not resubscribe. */
+const EMPTY_MESSAGES: never[] = [];
+const readEmptyMessages = () => EMPTY_MESSAGES;
 import { isPanelId, PANEL_IDS, type PanelId, type PanelMode } from "../panels/types";
 import { useSessionUiStore } from "../stores/sessionUiStore";
-import { usePermissionStore } from "../stores/permissionStore";
-import { useTaskBoardStore } from "../stores/taskBoardStore";
+import { persistPanelSessionState } from "../panels/panelController";
+import { permissionRequestsForSession, usePermissionStore } from "../stores/permissionStore";
+import { agentRunsFor, useAgentRunStore } from "../stores/agentRunStore";
 
 const INTERACTIVE_SELECTOR =
   'button, a[href], input, textarea, select, [role="button"], [role="menuitem"], [role="menuitemradio"], [tabindex]:not([tabindex="-1"])';
@@ -97,15 +103,56 @@ function ensureInteractiveMetadata() {
   }
 }
 
+/** Subscribe to one session's messages, including a store registered later. */
+export function subscribeToSessionMessages(sessionId: string | null, onChange: () => void): () => void {
+  let currentStore = findChatHistoryStore(sessionId);
+  let unsubscribeStore = currentStore?.subscribe(onChange) ?? (() => undefined);
+  const unsubscribeRegistry = subscribeToChatHistoryRegistry(() => {
+    const nextStore = findChatHistoryStore(sessionId);
+    if (nextStore === currentStore) return;
+
+    unsubscribeStore();
+    currentStore = nextStore;
+    unsubscribeStore = currentStore?.subscribe(onChange) ?? (() => undefined);
+    onChange();
+  });
+
+  return () => {
+    unsubscribeStore();
+    unsubscribeRegistry();
+  };
+}
+
 export function AccessibilityRuntime() {
   const [politeMessage, setPoliteMessage] = useState("");
   const [assertiveMessage, setAssertiveMessage] = useState("");
-  const tasksSignature = useTaskBoardStore((store) => store.tasks.map((task) => `${task.taskId}:${task.status}`).join("|"));
+  // App-level announcer: it sits outside every surface, so it announces the
+  // session the user is looking at. Presentation, not ownership — it only reads.
+  const announcedSessionId = useFocusedSessionId();
+  const tasksSignature = useAgentRunStore((store) =>
+    agentRunsFor(store, announcedSessionId)
+      .map((session) => `${session.sessionId}:${session.run.status}`)
+      .join("|"),
+  );
   const panelModesSignature = useSessionUiStore((store) =>
     PANEL_IDS.map((panelId) => `${panelId}:${store.panels[panelId].mode}`).join("|"),
   );
-  const activePermission = usePermissionStore((store) => store.requests[0] ?? null);
-  const messages = useChatHistoryStore((store) => store.messages);
+  // The visible prompt UI reads `requestsBySession`; the flat `requests` list
+  // is inert after the migration, so announcing from it announced nothing.
+  const activePermission = usePermissionStore(
+    (store) => permissionRequestsForSession(store, announcedSessionId)[0] ?? null,
+  );
+  const messages = useSyncExternalStore(
+    useCallback(
+      (onChange) => subscribeToSessionMessages(announcedSessionId, onChange),
+      [announcedSessionId],
+    ),
+    useCallback(
+      () => findChatHistoryStore(announcedSessionId)?.getState().messages ?? EMPTY_MESSAGES,
+      [announcedSessionId],
+    ),
+    readEmptyMessages,
+  );
   const previousTasks = useRef(tasksSignature);
   const previousPanelModes = useRef<Record<PanelId, PanelMode> | null>(null);
   const previousMessageStatuses = useRef<Record<string, string>>({});
@@ -222,6 +269,10 @@ export function AccessibilityRuntime() {
         if (isPanelId(panelId)) {
           event.preventDefault();
           useSessionUiStore.getState().setPanelMode(panelId, "closed");
+          // Closing a panel persists against the session whose panel it is —
+          // the focused surface, which is the one whose chrome is on screen.
+          const ownerSessionId = focusedSessionId();
+          if (ownerSessionId) void persistPanelSessionState(ownerSessionId);
           const returnTarget =
             panelReturnFocus.current ?? document.querySelector<HTMLElement>(`[data-panel-header-button='${panelId}']`);
           window.setTimeout(() => returnTarget?.focus(), 0);

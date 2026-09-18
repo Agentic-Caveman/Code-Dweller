@@ -80,6 +80,9 @@ function messagingState(label = "WhatsApp") {
 
 function subscriptionStatus(connected = false) {
   return {
+    // The store keys every cache entry by the status's own providerId, so a
+    // fixture that omits it caches under `undefined` and defeats stale-time.
+    providerId: "chatgpt",
     chunk: "T-19",
     dataRoot: "test",
     connected,
@@ -223,7 +226,61 @@ describe("MCC refresh caching", () => {
     ]);
 
     expect(calls["/__codedweller/subscription-status"]).toBe(1);
-    expect(calls["/__codedweller/subscription-models"]).toBe(1);
+    // The provider travels with the request. Without it the fixture answered
+    // every provider with the default's models, so a second provider looked
+    // like a duplicate of the first instead of being missing.
+    expect(calls["/__codedweller/subscription-models?providerId=chatgpt"]).toBe(1);
+
+    // A different provider is a different fetch, not a cache hit on the first.
+    await useSubscriptionStore.getState().refreshModels({ force: true, providerId: "xai" });
+    expect(calls["/__codedweller/subscription-models?providerId=xai"]).toBe(1);
+  });
+
+  test("a failed subscription refresh never returns another provider's models", async () => {
+    useSubscriptionStore.setState({
+      models: [{ id: "gpt-account-model", label: "GPT Account Model", context_window: 1000000 }],
+      modelsByProvider: {
+        chatgpt: [{ id: "gpt-account-model", label: "GPT Account Model", context_window: 1000000 }],
+        xai: [],
+      },
+    });
+    globalThis.fetch = async (input) => {
+      if (String(input).includes("providerId=xai")) return new Response("nope", { status: 500 });
+      return jsonResponse([]);
+    };
+
+    const models = await useSubscriptionStore.getState().refreshModels({ force: true, providerId: "xai" });
+    expect(models).toEqual([]);
+    expect(models.some((model) => model.id === "gpt-account-model")).toBe(false);
+  });
+
+  test("the Frontier panel fetches a list for every connected subscription", () => {
+    // The card's count comes from the status; the list behind it comes from a
+    // separate call that used to be made only at connect time.
+    const source = readFileSync(mccSourcePath, "utf8");
+    expect(source).toContain("SUBSCRIPTION_CATALOG_PROVIDERS");
+    expect(source).toContain("refreshModelsForProvider({ providerId })");
+  });
+
+  test("both catalog writers describe the same providers", () => {
+    // The composer and the MCC each wrote the shared catalog store from a
+    // provider list spelled out in their own file. Identical lists do not
+    // disagree until one of them gains a provider — then the catalog gained and
+    // lost it depending on which component rendered last, which is what made a
+    // model impossible to select while it was visibly listed.
+    const mcc = readFileSync(mccSourcePath, "utf8");
+    const app = readFileSync(resolve(root, "src/App.tsx"), "utf8");
+
+    for (const source of [mcc, app]) {
+      expect(source).toContain("subscriptionCatalogSources(subscriptionState)");
+      // Neither may re-spell the providers the shared list already names.
+      expect(source).not.toContain('xai: { label: "Grok Subscription"');
+      expect(source).not.toContain('chatgpt: { label: "ChatGPT Subscription"');
+    }
+
+    // And the composer renders the shared catalog rather than a second one.
+    expect(app).toContain("const catalog = useModelCatalogStore((state) => state.catalog)");
+    expect(app).not.toContain("buildCanonicalCatalog");
   });
 
   test("provider feature flag UI is removed from Frontier cards", () => {

@@ -17,6 +17,7 @@ import {
 
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { listenExecutionEvents, type ExecutionEvent } from "../ipc/executionStream";
+import type { CodeModeStoreHook } from "./codeModeStore";
 import {
   CONSOLE_OUTPUT_EVENT_NAME,
   consoleGetPreferences,
@@ -32,7 +33,7 @@ import {
   type ConsoleShell,
   type ConsoleStateSnapshot } from "../ipc/console";
 import { consoleCdCommand, exitMarkerCommand } from "../lib/consoleCommands";
-import { maxDockedPanelWidth, PANEL_CONFIG, type PanelBounds, type PanelId, type PanelMode, type PanelRuntimeState } from "../panels/types";
+import { maxDockedPanelWidth, PANEL_CONFIG, PANEL_IDS, type PanelBounds, type PanelId, type PanelMode, type PanelRuntimeState } from "../panels/types";
 
 interface ConsoleOutputEvent {
   sessionId: string;
@@ -82,9 +83,8 @@ async function ensureConsoleSubscriptions(load: () => Promise<ConsoleStateSnapsh
   }
 }
 
-async function currentCodeWorkspaceRoot(): Promise<string | undefined> {
-  const { useCodeModeStore } = await import("./codeModeStore");
-  return useCodeModeStore.getState().workspaceRoot ?? undefined;
+function currentCodeWorkspaceRoot(codeMode: CodeModeStoreHook): string | undefined {
+  return codeMode.getState().workspaceRoot ?? undefined;
 }
 
 function updateConsoleSnapshotCwd(cwd: string) {
@@ -109,15 +109,12 @@ async function softCdConsoleToWorkspaceRoot(root: string) {
   updateConsoleSnapshotCwd(root);
 }
 
-function ensureConsoleWorkspaceSubscription() {
-  if (consoleWorkspaceUnsubscribe) return;
-  void import("./codeModeStore").then(({ useCodeModeStore }) => {
-    if (consoleWorkspaceUnsubscribe) return;
-    consoleWorkspaceUnsubscribe = useCodeModeStore.subscribe((state, previous) => {
-      if (state.workspaceRoot === previous.workspaceRoot || !state.workspaceRoot) return;
-      void softCdConsoleToWorkspaceRoot(state.workspaceRoot).catch((error: unknown) => {
-        useSessionUiStore.setState({ consoleError: errorText(error) });
-      });
+function ensureConsoleWorkspaceSubscription(codeMode: CodeModeStoreHook) {
+  if (consoleWorkspaceUnsubscribe) consoleWorkspaceUnsubscribe();
+  consoleWorkspaceUnsubscribe = codeMode.subscribe((state, previous) => {
+    if (state.workspaceRoot === previous.workspaceRoot || !state.workspaceRoot) return;
+    void softCdConsoleToWorkspaceRoot(state.workspaceRoot).catch((error: unknown) => {
+      useSessionUiStore.setState({ consoleError: errorText(error) });
     });
   });
 }
@@ -137,21 +134,11 @@ export interface ActiveHint extends HintDefinition {
 }
 
 const HINT_DEFINITIONS: Record<HintId, HintDefinition> = {
-  task_board_opened: {
-    id: "task_board_opened",
-    title: "Add tasks where the board already lives",
-    body: "Start with the input here; the board will keep the work tied to live execution state.",
-    targetSelector: "[data-task-add-input]" },
   model_loaded: {
     id: "model_loaded",
     title: "Tune offload after loading",
     body: "This slider is where you trade speed, VRAM, and stability after a local model is ready.",
     targetSelector: "[data-layer-offload-slider], [data-offload-slider]" },
-  task_completed: {
-    id: "task_completed",
-    title: "Review before it disappears",
-    body: "Completed work pauses here so you can inspect activity, accept the result, or send it back.",
-    targetSelector: "[data-task-status='pending_user_review'], [data-task-activity-modal], [data-task-activity-button]" },
   context_compact: {
     id: "context_compact",
     title: "Compact before the window gets tight",
@@ -202,6 +189,9 @@ function errorText(error: unknown) {
   return String(error);
 }
 
+/** Panels with a docked resize edge; see `PanelChrome`. */
+const RESIZABLE_DOCKED_PANELS = new Set<PanelId>(["viewport", "agents", "browser", "artifacts"]);
+
 export function clampPanelWidth(panelId: PanelId, width: number): number {
   const minWidth = PANEL_CONFIG[panelId].minWidth;
   return Math.min(maxDockedPanelWidth(panelId), Math.max(minWidth, Math.round(width)));
@@ -215,8 +205,6 @@ function percentFromEvent(event: ExecutionEvent): number {
 
 function hintForExecutionEvent(event: ExecutionEvent): HintId | null {
   if (event.type === "modelLoaded") return "model_loaded";
-  if (event.type === "taskCompleted") return "task_completed";
-  if (event.type === "taskStateChanged" && event.status === "completed") return "task_completed";
   if (event.type === "compactFired") return "context_compact";
   if (event.type === "tokenCount" && percentFromEvent(event) >= 70) return "context_compact";
   return null;
@@ -229,14 +217,19 @@ const createInitialPanels = (): Record<PanelId, PanelRuntimeState> => ({
     bounds: PANEL_CONFIG.viewport.defaultBounds,
     alwaysOnTop: false,
     persisted: false },
-  taskBoard: {
+  browser: {
     mode: "closed",
-    bounds: PANEL_CONFIG.taskBoard.defaultBounds,
+    bounds: PANEL_CONFIG.browser.defaultBounds,
     alwaysOnTop: false,
     persisted: false },
-  taskDetails: {
+  artifacts: {
     mode: "closed",
-    bounds: PANEL_CONFIG.taskDetails.defaultBounds,
+    bounds: PANEL_CONFIG.artifacts.defaultBounds,
+    alwaysOnTop: false,
+    persisted: false },
+  agents: {
+    mode: "closed",
+    bounds: PANEL_CONFIG.agents.defaultBounds,
     alwaysOnTop: false,
     persisted: false },
   console: {
@@ -250,11 +243,75 @@ const createInitialPanels = (): Record<PanelId, PanelRuntimeState> => ({
     alwaysOnTop: false,
     persisted: false } });
 
+export interface SessionUiSnapshot {
+  panels: Record<PanelId, PanelRuntimeState>;
+  dockOrder: PanelId[];
+  planDagOpen: boolean;
+  openDrawer: "chat" | "tools" | null;
+  noThink: boolean;
+  incognito: boolean;
+}
+
+export type PersistedSessionPanelState = Pick<SessionUiSnapshot, "panels" | "dockOrder" | "planDagOpen">;
+
+function clonePanels(panels: Record<PanelId, PanelRuntimeState>): Record<PanelId, PanelRuntimeState> {
+  return Object.fromEntries(
+    Object.entries(panels).map(([panelId, panel]) => [panelId, {
+      ...panel,
+      bounds: { ...panel.bounds },
+    }]),
+  ) as Record<PanelId, PanelRuntimeState>;
+}
+
+function freshSessionUiSnapshot(): SessionUiSnapshot {
+  return {
+    panels: createInitialPanels(),
+    dockOrder: [],
+    planDagOpen: false,
+    openDrawer: null,
+    noThink: false,
+    incognito: false,
+  };
+}
+
+function sessionUiKey(sessionId: string | null): string {
+  return sessionId?.trim() || "\u0000unscoped";
+}
+
+function snapshotFromState(state: Pick<SessionUiStore, "panels" | "dockOrder" | "planDagOpen" | "openDrawer" | "noThink" | "incognito">): SessionUiSnapshot {
+  return {
+    panels: clonePanels(state.panels),
+    dockOrder: [...state.dockOrder],
+    planDagOpen: state.planDagOpen,
+    openDrawer: state.openDrawer,
+    noThink: state.noThink,
+    incognito: state.incognito,
+  };
+}
+
 interface SessionUiStore {
+  /**
+   * PRESENTATION ONLY: the surface whose UI snapshot is currently projected
+   * into the flat fields below. Driven by `surfaceFocusStore`, never by a
+   * session load. Panel modes, drawers and widths for every session live in
+   * `sessionStates`; read another session's with `sessionUiSnapshotForSession`.
+   */
+  activeSessionId: string | null;
+  /** Drop everything held for a session the backend no longer has. */
+  forgetSession: (sessionId: string) => void;
+  sessionStates: Record<string, SessionUiSnapshot>;
+  setActiveSessionId: (sessionId: string | null) => void;
+  setPanelModeForSession: (sessionId: string, panelId: PanelId, mode: PanelMode) => void;
+  setPanelBoundsForSession: (sessionId: string, panelId: PanelId, bounds: PanelBounds, persisted: boolean) => void;
+  setPanelAlwaysOnTopForSession: (sessionId: string, panelId: PanelId, alwaysOnTop: boolean) => void;
+  setPanelWidthForSession: (sessionId: string, panelId: PanelId, width: number) => void;
+  hydratePanelStateForSession: (sessionId: string, snapshot: PersistedSessionPanelState) => void;
+  setPlanDagOpenForSession: (sessionId: string, open: boolean) => void;
   panels: Record<PanelId, PanelRuntimeState>;
   // Chronological docked-open order; the most recently opened panel docks
   // closest to the right edge. Panels leave the list when closed/detached.
   dockOrder: PanelId[];
+  planDagOpen: boolean;
   openDrawer: "chat" | "tools" | null;
   noThink: boolean;
   incognito: boolean;
@@ -263,9 +320,11 @@ interface SessionUiStore {
   setPanelWidth: (panelId: PanelId, width: number) => void;
   panelDockWidth: (panelId: PanelId) => number;
   setPanelAlwaysOnTop: (panelId: PanelId, alwaysOnTop: boolean) => void;
+  setPlanDagOpen: (open: boolean) => void;
   setOpenDrawer: (drawer: "chat" | "tools" | null) => void;
   toggleOpenDrawer: (drawer: "chat" | "tools") => void;
   toggleNoThink: () => void;
+  toggleNoThinkForSession: (sessionId: string | null) => void;
   toggleIncognito: () => void;
 
   // Console State
@@ -275,8 +334,8 @@ interface SessionUiStore {
   consoleLoading: boolean;
   consoleError: string | null;
   consoleOutputVersion: number;
-  loadConsole: () => Promise<ConsoleStateSnapshot>;
-  startConsole: (shell?: ConsoleShell) => Promise<ConsoleStateSnapshot>;
+  loadConsole: (codeMode: CodeModeStoreHook) => Promise<ConsoleStateSnapshot>;
+  startConsole: (codeMode: CodeModeStoreHook, shell?: ConsoleShell) => Promise<ConsoleStateSnapshot>;
   stopConsole: () => Promise<ConsoleStateSnapshot>;
   writeConsole: (data: string) => Promise<void>;
   submitConsole: (command: string) => Promise<ConsoleCommandRecord>;
@@ -317,11 +376,201 @@ interface SessionUiStore {
 export const useSessionUiStore = instrumentSessionUiStoreSetState(create<SessionUiStore>((set, get) => {
   const instrumentedSet = instrumentSessionUiSet<SessionUiStore>(set);
   return {
+  activeSessionId: null,
+  sessionStates: {},
+
+  forgetSession: (sessionId: string) =>
+    instrumentedSet((state) => {
+      const sessionStates = { ...state.sessionStates };
+      delete sessionStates[sessionUiKey(sessionId)];
+      return {
+        sessionStates,
+        // The projection cannot go on describing a session that is gone.
+        ...(state.activeSessionId === sessionId
+          ? { activeSessionId: null, ...freshSessionUiSnapshot() }
+          : {}),
+      };
+    }),
   panels: createInitialPanels(),
   dockOrder: [],
+  planDagOpen: false,
   openDrawer: null,
   noThink: false,
   incognito: false,
+  setActiveSessionId: (sessionId) =>
+    instrumentedSet((state) => {
+      const normalized = sessionId?.trim() || null;
+      if (state.activeSessionId === normalized) return state;
+      const sessionStates = { ...state.sessionStates };
+      sessionStates[sessionUiKey(state.activeSessionId)] = snapshotFromState(state);
+      const next = sessionStates[sessionUiKey(normalized)] ?? freshSessionUiSnapshot();
+      return {
+        activeSessionId: normalized,
+        sessionStates,
+        panels: clonePanels(next.panels),
+        dockOrder: [...next.dockOrder],
+        planDagOpen: next.planDagOpen,
+        openDrawer: next.openDrawer,
+        noThink: next.noThink,
+        incognito: next.incognito,
+      };
+    }),
+  setPanelModeForSession: (sessionId, panelId, mode) =>
+    instrumentedSet((state) => {
+      const normalized = sessionId.trim();
+      if (!normalized) return state;
+      if (state.activeSessionId === normalized) {
+        const panel = state.panels[panelId];
+        const panels = {
+          ...state.panels,
+          [panelId]: { ...panel, mode, alwaysOnTop: mode === "detached" ? panel.alwaysOnTop : false },
+        };
+        const dockOrder = mode === "docked"
+          ? state.dockOrder.includes(panelId) ? state.dockOrder : [...state.dockOrder, panelId]
+          : state.dockOrder.filter((id) => id !== panelId);
+        return { panels, dockOrder };
+      }
+      const key = sessionUiKey(normalized);
+      const current = state.sessionStates[key] ?? freshSessionUiSnapshot();
+      const panel = current.panels[panelId];
+      const panels = {
+        ...current.panels,
+        [panelId]: { ...panel, mode, alwaysOnTop: mode === "detached" ? panel.alwaysOnTop : false },
+      };
+      const dockOrder = mode === "docked"
+        ? current.dockOrder.includes(panelId) ? current.dockOrder : [...current.dockOrder, panelId]
+        : current.dockOrder.filter((id) => id !== panelId);
+      return {
+        sessionStates: {
+          ...state.sessionStates,
+          [key]: { ...current, panels, dockOrder },
+        },
+      };
+    }),
+  setPanelBoundsForSession: (sessionId, panelId, bounds, persisted) =>
+    instrumentedSet((state) => {
+      const normalized = sessionId.trim();
+      if (!normalized) return state;
+      if (state.activeSessionId === normalized) {
+        return {
+          panels: {
+            ...state.panels,
+            [panelId]: { ...state.panels[panelId], bounds: { ...bounds }, persisted },
+          },
+        };
+      }
+      const key = sessionUiKey(normalized);
+      const current = state.sessionStates[key] ?? freshSessionUiSnapshot();
+      return {
+        sessionStates: {
+          ...state.sessionStates,
+          [key]: {
+            ...current,
+            panels: {
+              ...current.panels,
+              [panelId]: { ...current.panels[panelId], bounds: { ...bounds }, persisted },
+            },
+          },
+        },
+      };
+    }),
+  setPanelWidthForSession: (sessionId, panelId, width) =>
+    instrumentedSet((state) => {
+      const normalized = sessionId.trim();
+      if (!normalized) return state;
+      const nextWidth = clampPanelWidth(panelId, width);
+      const update = (snapshot: SessionUiSnapshot): SessionUiSnapshot => ({
+        ...snapshot,
+        panels: {
+          ...snapshot.panels,
+          [panelId]: {
+            ...snapshot.panels[panelId],
+            bounds: { ...snapshot.panels[panelId].bounds, width: nextWidth },
+            persisted: true,
+          },
+        },
+      });
+      if (state.activeSessionId === normalized) {
+        const next = update(snapshotFromState(state));
+        return { panels: next.panels };
+      }
+      const key = sessionUiKey(normalized);
+      const current = state.sessionStates[key] ?? freshSessionUiSnapshot();
+      return { sessionStates: { ...state.sessionStates, [key]: update(current) } };
+    }),
+  hydratePanelStateForSession: (sessionId, snapshot) =>
+    instrumentedSet((state) => {
+      const normalized = sessionId.trim();
+      if (!normalized) return state;
+      const apply = (current: SessionUiSnapshot): SessionUiSnapshot => {
+        const panels = clonePanels(current.panels);
+        for (const panelId of PANEL_IDS) {
+          const persisted = snapshot.panels[panelId];
+          if (!persisted) continue;
+          panels[panelId] = {
+            ...panels[panelId],
+            mode: persisted.mode,
+            bounds: { ...persisted.bounds },
+            alwaysOnTop: persisted.alwaysOnTop,
+            persisted: true,
+          };
+        }
+        const dockOrder = [...new Set(snapshot.dockOrder.filter((panelId) => PANEL_IDS.includes(panelId)))]
+          .filter((panelId) => panels[panelId].mode === "docked");
+        for (const panelId of PANEL_IDS) {
+          if (panels[panelId].mode === "docked" && !dockOrder.includes(panelId)) dockOrder.push(panelId);
+        }
+        return { ...current, panels, dockOrder, planDagOpen: snapshot.planDagOpen === true };
+      };
+      if (state.activeSessionId === normalized) {
+        const next = apply(snapshotFromState(state));
+        return { panels: next.panels, dockOrder: next.dockOrder, planDagOpen: next.planDagOpen };
+      }
+      const key = sessionUiKey(normalized);
+      const current = state.sessionStates[key] ?? freshSessionUiSnapshot();
+      return { sessionStates: { ...state.sessionStates, [key]: apply(current) } };
+    }),
+  setPanelAlwaysOnTopForSession: (sessionId, panelId, alwaysOnTop) =>
+    instrumentedSet((state) => {
+      const normalized = sessionId.trim();
+      if (!normalized) return state;
+      if (state.activeSessionId === normalized) {
+        return {
+          panels: {
+            ...state.panels,
+            [panelId]: { ...state.panels[panelId], alwaysOnTop },
+          },
+        };
+      }
+      const key = sessionUiKey(normalized);
+      const current = state.sessionStates[key] ?? freshSessionUiSnapshot();
+      return {
+        sessionStates: {
+          ...state.sessionStates,
+          [key]: {
+            ...current,
+            panels: {
+              ...current.panels,
+              [panelId]: { ...current.panels[panelId], alwaysOnTop },
+            },
+          },
+        },
+      };
+    }),
+  setPlanDagOpenForSession: (sessionId, open) =>
+    instrumentedSet((state) => {
+      const normalized = sessionId.trim();
+      if (!normalized) return state;
+      if (state.activeSessionId === normalized) return { planDagOpen: open };
+      const key = sessionUiKey(normalized);
+      const current = state.sessionStates[key] ?? freshSessionUiSnapshot();
+      return {
+        sessionStates: {
+          ...state.sessionStates,
+          [key]: { ...current, planDagOpen: open },
+        },
+      };
+    }),
   setPanelMode: (panelId, mode) =>
     instrumentedSet((state) => {
       const panels = {
@@ -344,6 +593,9 @@ export const useSessionUiStore = instrumentSessionUiStoreSetState(create<Session
         ...state.panels,
         [panelId]: { ...state.panels[panelId], bounds, persisted } } })),
   setPanelWidth: (panelId, width) => {
+    // No owner here: this is the pre-session projection. A panel belonging to a
+    // real session is resized through `setPanelWidthForSession` by the surface
+    // that owns it, which is what PanelChrome now calls.
     const nextWidth = clampPanelWidth(panelId, width);
     instrumentedSet((state) => ({
       panels: {
@@ -355,10 +607,10 @@ export const useSessionUiStore = instrumentSessionUiStoreSetState(create<Session
   },
   panelDockWidth: (panelId) => {
     const panel = get().panels[panelId];
-    if (panelId === "viewport") {
-      return panel.persisted ? clampPanelWidth(panelId, panel.bounds.width) : PANEL_CONFIG[panelId].width;
-    }
-    if (panelId === "taskBoard" && panel.persisted) {
+    // Only the panels that carry a drag edge read their width back from the
+    // store. For the rest, `bounds.width` is the detached window's size and has
+    // nothing to say about how wide they dock.
+    if (RESIZABLE_DOCKED_PANELS.has(panelId) && panel.persisted) {
       return clampPanelWidth(panelId, panel.bounds.width);
     }
     return PANEL_CONFIG[panelId].width;
@@ -368,10 +620,24 @@ export const useSessionUiStore = instrumentSessionUiStoreSetState(create<Session
       panels: {
         ...state.panels,
         [panelId]: { ...state.panels[panelId], alwaysOnTop } } })),
+  setPlanDagOpen: (open) => instrumentedSet({ planDagOpen: open }),
   setOpenDrawer: (drawer) => instrumentedSet({ openDrawer: drawer }),
   toggleOpenDrawer: (drawer) =>
     instrumentedSet((state) => ({ openDrawer: state.openDrawer === drawer ? null : drawer })),
   toggleNoThink: () => instrumentedSet((state) => ({ noThink: !state.noThink })),
+  toggleNoThinkForSession: (sessionId) =>
+    instrumentedSet((state) => {
+      const normalized = sessionId?.trim() || null;
+      if (state.activeSessionId === normalized) return { noThink: !state.noThink };
+      const key = sessionUiKey(normalized);
+      const current = state.sessionStates[key] ?? freshSessionUiSnapshot();
+      return {
+        sessionStates: {
+          ...state.sessionStates,
+          [key]: { ...current, noThink: !current.noThink },
+        },
+      };
+    }),
   toggleIncognito: () => instrumentedSet((state) => ({ incognito: !state.incognito })),
 
   browserState: null,
@@ -403,13 +669,13 @@ export const useSessionUiStore = instrumentSessionUiStoreSetState(create<Session
   consoleLoading: false,
   consoleError: null,
   consoleOutputVersion: 0,
-  loadConsole: async () => {
+  loadConsole: async (codeMode) => {
     instrumentedSet({ consoleLoading: true, consoleError: null });
     try {
       const [snapshot, preferences] = await Promise.all([consoleStateSnapshot(), consoleGetPreferences()]);
       instrumentedSet({ consoleSnapshot: snapshot, consolePreferences: preferences, consoleLoaded: true, consoleLoading: false, consoleError: null });
-      await ensureConsoleSubscriptions(get().loadConsole, () => undefined);
-      ensureConsoleWorkspaceSubscription();
+      await ensureConsoleSubscriptions(() => get().loadConsole(codeMode), () => undefined);
+      ensureConsoleWorkspaceSubscription(codeMode);
       return snapshot;
     } catch (error) {
       const message = error instanceof Error ? error.message : "console unavailable";
@@ -417,14 +683,14 @@ export const useSessionUiStore = instrumentSessionUiStoreSetState(create<Session
       throw error;
     }
   },
-  startConsole: async (shell) => {
+  startConsole: async (codeMode, shell) => {
     instrumentedSet({ consoleLoading: true, consoleError: null });
     try {
-      const cwd = await currentCodeWorkspaceRoot();
+      const cwd = currentCodeWorkspaceRoot(codeMode);
       const snapshot = await consoleStart({ shell, cwd, cols: 100, rows: 28 });
       instrumentedSet({ consoleSnapshot: snapshot, consoleLoaded: true, consoleLoading: false, consoleError: null });
-      await ensureConsoleSubscriptions(get().loadConsole, () => undefined);
-      ensureConsoleWorkspaceSubscription();
+      await ensureConsoleSubscriptions(() => get().loadConsole(codeMode), () => undefined);
+      ensureConsoleWorkspaceSubscription(codeMode);
       return snapshot;
     } catch (error) {
       const message = error instanceof Error ? error.message : "console start failed";
@@ -545,6 +811,16 @@ export const useSessionUiStore = instrumentSessionUiStoreSetState(create<Session
   toggleHelpMode: () => instrumentedSet((state) => ({ helpMode: !state.helpMode })),
   setHelpMode: (enabled) => instrumentedSet({ helpMode: enabled }) };
 }));
+
+export function sessionUiSnapshotForSession(
+  state: Pick<SessionUiStore, "activeSessionId" | "sessionStates" | "panels" | "dockOrder" | "planDagOpen" | "openDrawer" | "noThink" | "incognito">,
+  sessionId: string | null,
+): SessionUiSnapshot {
+  const normalized = sessionId?.trim() || null;
+  return state.activeSessionId === normalized
+    ? snapshotFromState(state)
+    : state.sessionStates[sessionUiKey(normalized)] ?? freshSessionUiSnapshot();
+}
 
 
 let hintExecutionUnlisten: (() => void) | null = null;

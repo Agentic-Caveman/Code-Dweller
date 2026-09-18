@@ -156,6 +156,21 @@ describe("streamingMessageStore provider", () => {
     store.clearStream();
   });
 
+  test("keeps each message stream when another session starts streaming", () => {
+    const store = useStreamingMessageStore.getState();
+    store.clearStream();
+    store.startStream("assistant-session-a");
+    store.appendContent("history from session A");
+
+    store.startStream("assistant-session-b");
+    store.appendContent("live answer from session B");
+
+    expect(getStreamingMessageProvider("assistant-session-a").getContent()).toBe("history from session A");
+    expect(getStreamingMessageProvider("assistant-session-b").getContent()).toBe("live answer from session B");
+
+    store.clearStream();
+  });
+
   test("provider exposes only unflushed content after a progress flush", () => {
     const store = useStreamingMessageStore.getState();
     store.clearStream();

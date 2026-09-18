@@ -1,39 +1,57 @@
-mod agent_subprocess;
-mod agentic_evidence;
+pub mod agent_subprocess;
 mod artifact_preview;
-mod agentic_plan;
-mod agentic_planner;
-mod agentic_runtime;
-mod agentic_types;
-mod plan_review;
+mod ask_user;
+mod agent_runs;
+mod sanitize;
+pub mod sandbox_account;
+pub mod runner_ipc;
+mod runtime_facade;
+mod worker_workspace;
+mod worker_results;
+mod worker_filesystem;
+mod worker_execution;
+mod worker_environment;
+mod workspace_assignment;
+mod windows_spawn;
 mod assistant_output_markup;
 mod autonomous;
+mod automation_turn;
 mod boot;
 mod bootstrap;
 mod brave_search;
 mod browser_controller;
+mod browser_pane;
+mod chatgpt_image_probe;
 mod code_mode;
 mod commands;
 mod compact;
+mod compaction_plan;
 mod console;
 mod data_portability;
 mod deps_install;
 mod duckduckgo_search;
 mod embeddings;
 mod execution_stream;
-mod external_read_grants;
 mod frontier;
+mod frontier_usage;
 mod flint;
+mod flint_host;
 mod generation_config;
 mod gguf;
+mod goalkeeper;
 mod hints;
 mod host_persistence;
 mod http_client;
+mod image_generation;
+mod session_image_assets;
 mod image_tokens;
+mod local_probes;
+mod local_server_pool;
 mod logs_index;
 mod reasoning_template;
 
 mod assistant_finalizer;
+mod background_commands;
 #[cfg(windows)]
 mod dpapi_vault_store;
 mod inference;
@@ -42,20 +60,23 @@ mod mcp;
 mod messaging;
 mod model_control;
 mod model_profiles;
+mod model_releases;
+mod model_windows;
 mod omnivoice_sidecar;
+mod orphaned_narration;
 mod paintings;
 mod paintings_capture;
 mod parser_profiles;
-mod path_resolution;
 mod path_safety;
 mod paths;
 mod permissions;
+mod path_authority;
+mod permission_registry;
 mod plan_gate;
 mod protected_boundary;
 mod protected_policy;
 mod pulse;
 mod realtime_voice;
-mod reviewer_lane;
 mod router_redirect;
 mod runtime_lanes;
 mod secret_egress;
@@ -63,7 +84,17 @@ mod secret_sanitizer;
 mod secret_session;
 mod secret_vault;
 mod secure_keyring;
+mod session_identity;
+mod session_attention;
+mod run_evidence;
+mod run_signals;
+mod session_runtime;
+mod session_migrations;
+#[allow(dead_code)]
+mod inter_session_protocol;
 mod sessions;
+mod session_inbox;
+mod session_loops;
 mod sidecar;
 mod skills;
 mod slash;
@@ -72,26 +103,62 @@ mod soul_capability_matrix;
 mod soul_defaults;
 mod soul_registry;
 mod stream_normalizer;
-mod sub_agents;
+#[cfg(test)]
+mod structured_output;
 mod subscription;
-mod task_board;
-mod task_board_store;
-mod task_watchdog;
-mod task_executor;
-mod task_intake;
 mod tavily;
+mod unified_ledger;
 mod tool_call_pipeline;
 mod tool_input_repair;
 mod tool_loop;
 mod tool_permission_gate;
 mod tool_retrieval_redundancy;
 mod tool_segment_anchors;
+mod tool_evidence;
 mod tool_semantics;
 mod tool_timeline;
 mod tools;
+mod turn_performance;
 mod tts;
 mod voice_models;
 mod voice_runtime;
+/// Narrow maintenance surface for the F3 legacy-launch disposition CLI. Only
+/// the two historical pre-invariant launching records can travel this path,
+/// and only through the typed, evidence-preserving function it re-exports.
+pub mod maintenance {
+    pub use crate::paths::CodeDwellerPaths;
+    pub use crate::worker_execution::probe_legacy_launch;
+    pub use crate::worker_execution::recover_all_execution_owners_after_restart;
+    pub use crate::worker_execution::RestartOwnershipDecision;
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct LegacyDispositionResult {
+        pub revision: u32,
+        pub state: String,
+    }
+
+    pub fn disposition_legacy_pre_invariant_launch(
+        paths: &CodeDwellerPaths,
+        owner_id: &str,
+        expected_revision: u32,
+        evidence: &str,
+    ) -> Result<LegacyDispositionResult, String> {
+        let finalized = crate::worker_execution::disposition_legacy_pre_invariant_launch(
+            paths,
+            owner_id,
+            expected_revision,
+            evidence,
+        )?;
+        Ok(LegacyDispositionResult {
+            revision: finalized.revision,
+            state: crate::worker_execution::state_label(&finalized.state),
+        })
+    }
+}
+#[allow(dead_code)]
+#[allow(dead_code)]
+#[allow(dead_code)]
+#[allow(dead_code)]
 
 use tauri::Manager;
 
@@ -101,25 +168,28 @@ pub fn run() {
         .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_store::Builder::new().build())
         .plugin(tauri_plugin_opener::init())
         .manage(sidecar::LlamaSidecarState::default())
         .manage(sidecar::EmbeddingSidecarState::default())
         .manage(inference::InferenceState::default())
-        .manage(agentic_runtime::AgenticRuntimeState::default())
-        .manage(task_board::TaskBoardState::default())
-        .manage(external_read_grants::GrantRegistry::default())
-        .manage(task_executor::TaskExecutorState::default())
+        .manage(background_commands::BackgroundCommandState::default())
+        .manage(session_runtime::SessionRuntimeRegistry::default())
         .manage(pulse::PulseState::default())
+        .manage(session_loops::SessionLoopState::default())
         .manage(tools::ToolRuntimeState::default())
         .manage(host_persistence::HostPersistenceState::default())
         .manage(tool_permission_gate::PendingToolPermissions::default())
+        .manage(run_signals::RunSignalHub::default())
         .manage(plan_gate::PendingPlanDecisions::default())
         .manage(plan_gate::PlanTaskRegistry::default())
         .manage(tts::TtsRuntimeState::default())
         .manage(voice_runtime::VoiceRuntime::default())
         .manage(messaging::MessagingRuntimeState::default())
         .manage(browser_controller::BrowserControllerState::default())
+        .manage(browser_pane::local_content::LocalContentState::default())
+        .manage(browser_pane::agent::AgentRefs::default())
         .manage(console::ConsoleState::default())
         .manage(code_mode::CodeModeState::default())
         .manage(model_control::ModelDownloadManager::default())
@@ -129,6 +199,10 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::ping,
+            commands::additional_writable_locations_list,
+            commands::additional_writable_locations_add,
+            commands::additional_writable_locations_remove,
+            ask_user::respond_ask_user,
             commands::panel_get_runtime_paths,
             artifact_preview::artifact_preview_open,
             artifact_preview::artifact_open_external,
@@ -159,8 +233,10 @@ pub fn run() {
             parser_profiles::parser_profiles_set_enabled,
             parser_profiles::parser_profiles_reset,
             sidecar::load_model,
+            sidecar::reload_model,
             sidecar::cancel_model_load,
             sidecar::unload_model,
+            sidecar::eject_server,
             sidecar::sidecar_get_status,
             sidecar::plan_fit_print,
             sidecar::load_embedding_model,
@@ -169,20 +245,41 @@ pub fn run() {
             embeddings::embedding_embed_texts,
             inference::inference_generate,
             inference::inference_cancel,
-            inference::inference_steer,
+            inference::inference_active_runs,
+            inference::inference_cancel_all,
             inference::inference_get_status,
+            inference::inference_resolve_context_pressure,
+            chatgpt_image_probe::probe_chatgpt_subscription_image_generation,
+            image_generation::generated_image_data,
+            image_generation::image_generation_availability,
+            session_image_assets::session_image_asset_save,
+            session_image_assets::session_image_asset_read,
+            session_image_assets::session_image_asset_delete,
+            session_attention::session_attention_list,
+            session_attention::session_attention_list_many,
+            session_attention::session_attention_read,
             inference::inference_activate_subscription_model,
             inference::inference_activate_frontier_model,
             inference::inference_clear_route,
+            inference::inference_unbind_session_model,
+            inference::inference_set_session_reasoning_effort,
+            inference::inference_restore_session_bindings,
             inference::inference_rebase_token_counter,
+            inference::inference_model_change_preflight,
+            inference::inference_forget_session_accounting,
             inference::infer_session_title,
+            tool_segment_anchors::segment_anchors_for_session,
             frontier::frontier_refresh_provider_models,
+            frontier::frontier_list_model_endpoints,
+            frontier::frontier_set_model_routing,
             model_control::model_control_get_state,
             model_control::model_control_search_huggingface,
             model_control::model_control_list_gguf_files,
+            model_control::model_control_model_card,
             model_control::model_control_get_logo,
             model_control::model_control_delete_model,
             model_control::model_download_start,
+            model_control::model_download_list,
             model_control::model_download_pause,
             model_control::model_download_resume,
             model_control::model_download_cancel,
@@ -199,6 +296,7 @@ pub fn run() {
             tts::tts_transcribe,
             tts::tts_install_engine,
             deps_install::dependency_state,
+            deps_install::check_dependency_update,
             deps_install::install_dependency,
             deps_install::uninstall_dependency,
             deps_install::dependency_attributions,
@@ -249,7 +347,9 @@ pub fn run() {
             permissions::permission_respond,
             plan_gate::plan_respond,
             plan_gate::plan_pending,
+            plan_gate::plans_for_session,
             permissions::permission_revoke_standing,
+            permissions::permission_revoke_session_standing,
             permissions::permission_acknowledge_tamper,
             permissions::autonomous_get_pre_approval,
             permissions::autonomous_set_pre_approval,
@@ -269,6 +369,11 @@ pub fn run() {
             secret_session::secret_confirm_plaintext_grant,
             secret_session::secret_revault_handle,
             secret_session::secret_discard_handle,
+            flint_host::flint_capability_scan,
+            flint_host::flint_capability_initialize,
+            flint_host::flint_capability_grant,
+            flint_host::flint_capability_deny_always,
+            flint_host::flint_capability_list,
             tools::tools_registry_list,
             tools::tools_collect_calls,
             tools::tools_execute_call,
@@ -279,10 +384,37 @@ pub fn run() {
             sessions::create_session,
             sessions::load_session,
             sessions::save_session,
+            session_inbox::session_queue_human_input,
+            session_inbox::session_unread_input,
+            session_inbox::session_claim_human_input_for_request,
+            session_inbox::session_release_input_lease_for_request,
+            session_inbox::session_redrive_pending_delivery,
+            session_inbox::session_interrupt_with_input,
             sessions::list_sessions,
+            sessions::list_agent_runs,
+            agent_runs::agent_run_message,
+            agent_runs::agent_run_accept,
+            agent_runs::agent_run_stop,
+            agent_runs::agent_run_takeover,
+            agent_runs::agent_run_complete_takeover,
+            agent_runs::agent_run_discard_takeover,
+            agent_runs::agent_run_context,
+            agent_runs::session_workspace_context,
+            agent_runs::agent_run_detail,
+            agent_runs::agent_run_retry_cleanup,
+            agent_runs::agent_run_disposition_fallout,
+            agent_runs::agent_run_materialize_retained,
+            agent_runs::agent_run_validate,
+            worker_environment::worker_environment_plan,
+            worker_environment::worker_environment_prepare,
+            worker_environment::worker_environment_cancel,
             sessions::list_projects,
             sessions::add_project,
+            sessions::remove_project,
+            sessions::reorder_projects,
             sessions::update_session_organization,
+            workspace_assignment::session_workspace_status,
+            workspace_assignment::set_session_workspace_policy,
             sessions::discard_empty_session,
             sessions::delete_session,
             sessions::delete_all_sessions,
@@ -305,30 +437,6 @@ pub fn run() {
             slash::slash_compact,
             slash::slash_record_runtime_event,
             compact::compact_run,
-            task_board::task_board_snapshot,
-            task_board::task_board_get_observations,
-            task_board::task_board_create_task,
-            task_board::task_board_start_task,
-            task_board::task_board_set_status,
-            task_board::task_board_cancel,
-            task_board::task_board_retry_interrupted,
-            task_board::task_board_submit_interrupted_result,
-            task_board::task_board_verify_task,
-            task_board::task_board_reject_task,
-            task_board::task_board_grant_external_read,
-            task_board::task_board_deny_external_read,
-            task_board::task_board_external_read_grant_history,
-            task_board::task_board_issue_binding,
-            task_board::task_board_remove_task,
-            agentic_planner::agentic_plan_request,
-            agentic_planner::agentic_plan_intake,
-            plan_review::plan_review_list,
-            plan_review::plan_review_save_draft,
-            plan_review::plan_review_revert,
-            plan_review::plan_review_cancel,
-            plan_review::plan_review_accept,
-            agentic_planner::plan_review_request_changes,
-            reviewer_lane::task_board_failure_decision,
             pulse::pulse_snapshot,
             pulse::pulse_list_behaviors,
             pulse::pulse_list,
@@ -339,7 +447,29 @@ pub fn run() {
             pulse::pulse_delete,
             pulse::pulse_run_now,
             pulse::pulse_run_due,
+            session_loops::session_loop_create,
+            session_loops::session_loop_list,
+            session_loops::session_loop_stop,
             browser_controller::browser_state_snapshot,
+            browser_pane::browser_pane_open,
+            browser_pane::browser_pane_set_bounds,
+            browser_pane::browser_pane_state,
+            browser_pane::browser_pane_navigate,
+            browser_pane::browser_pane_new_tab,
+            browser_pane::browser_pane_select_tab,
+            browser_pane::browser_pane_close_tab,
+            browser_pane::browser_pane_history,
+            browser_pane::browser_pane_mouse,
+            browser_pane::browser_pane_focus,
+            browser_pane::browser_pane_snapshot,
+            browser_pane::browser_pane_capture,
+            browser_pane::browser_pane_set_visible,
+            browser_pane::browser_pane_eval,
+            browser_pane::browser_pane_close,
+            browser_pane::picker::browser_pane_set_picker,
+            browser_pane::browser_pane_open_local,
+            browser_pane::ink::browser_pane_set_ink,
+            browser_pane::menu::browser_pane_context_menu,
             console::console_get_preferences,
             console::console_set_preferences,
             console::console_state_snapshot,
@@ -350,6 +480,7 @@ pub fn run() {
             console::console_stop,
             code_mode::set_workspace_root,
             code_mode::get_workspace_root,
+            code_mode::clear_workspace_root,
             code_mode::workspace_tree,
             code_mode::get_edit_policy,
             code_mode::set_edit_policy,
@@ -371,7 +502,6 @@ pub fn run() {
             code_mode::workspace_git_create_and_checkout_branch,
             code_mode::workspace_absolute_path,
             code_mode::reveal_workspace_path,
-            sub_agents::sub_agent_snapshot,
             soul_registry::soul_registry_list,
             soul_registry::soul_registry_read_prompt,
             soul_registry::soul_registry_save_prompt,
@@ -388,13 +518,67 @@ pub fn run() {
             skills::skills_list,
             skills::skills_read,
             skills::skills_create,
+            sandbox_account::sandbox_execution_status,
+            sandbox_account::sandbox_execution_provision,
+            sandbox_account::sandbox_execution_refresh,
         ])
         .setup(|app| {
+            // The main window starts hidden so the webview's white default page
+            // never reaches the screen. The frontend shows it after its first
+            // paint; this is the fallback for a frontend that never gets there.
+            {
+                let handle = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+                    if let Some(window) = handle.get_webview_window("main") {
+                        if !window.is_visible().unwrap_or(true) {
+                            let _ = window.show();
+                        }
+                    }
+                });
+            }
             let paths = paths::CodeDwellerPaths::resolve(app.handle())?;
             paths.bootstrap()?;
+            // Additional writable locations: load the backend-owned store into
+            // the in-memory mirror so the path gate honors user-added
+            // locations from the first call of the session onward.
+            path_authority::load_additional_roots(&paths);
+            plan_gate::reconcile_stale_plan_runs(&paths, &paths.source_root).map_err(|error| {
+                std::io::Error::other(format!("reconcile stale plan runs: {error}"))
+            })?;
             tool_loop::recover_incomplete_transactions(&paths).map_err(|error| {
                 std::io::Error::other(format!("recover staged file transactions: {error}"))
             })?;
+            // Worker subsystem reconciliation, in contract order: durable
+            // execution-owner evidence is reconciled FIRST (finalized exited,
+            // quarantined ambiguous, converged never-launched) — before any
+            // destructive workspace cleanup/recovery. If owner reconciliation
+            // fails, the workspace pass is deferred entirely to the next
+            // successful boot pass: unsettled ownership evidence never
+            // authorizes destruction. Otherwise lost worker checkouts are
+            // rebuilt from their durable internal refs, misassociated metadata
+            // is quarantined, and workspaces whose run session is gone are
+            // released. Startup is never blocked either way.
+            worker_workspace::recover_all_workers(&paths);
+            // F3 startup reconciliation (design §12): validate the durable
+            // sandbox-account record against the live account WITHOUT
+            // mutating anything, then reap stale runtime facades. The result
+            // is stored as managed state for the Repair Execution Setup UX:
+            // healthy → backend available; repairable/blocked → execution
+            // refuses with a typed repair state. Normal read-only startup is
+            // NEVER blocked: every outcome here is best-effort and the
+            // launch gate re-proves authority per launch regardless.
+            let sandbox_state = crate::sandbox_account::SandboxStartupState::reconcile(&paths);
+            app.manage(sandbox_state);
+            // Unread-input reconciliation: leases naming request ids from the
+            // process that just died are returned to the pool, so a message
+            // parked at the instant of a crash is delivered rather than
+            // stranded. Best-effort, like every other boot recovery here.
+            session_inbox::recover_all(&paths);
+            // Keep durable Code Mode snapshots that are still referenced by the
+            // applied-diff ledger, and sweep only unreachable snapshot dirs.
+            // Best-effort so stale app-data can never block startup.
+            code_mode::purge_orphaned_snapshots(&paths);
             bootstrap::run_first_run_bootstrap(app.handle(), &paths).map_err(|error| {
                 std::io::Error::other(format!("first-run bootstrap: {error:?}"))
             })?;
@@ -427,20 +611,49 @@ pub fn run() {
             app.manage(secret_vault);
             app.manage(egress_state);
             app.manage(secret_session_state);
-            task_board_store::TaskBoardStore::open(&paths)
-                .and_then(|store| {
-                    store.mark_interrupted_runs()?;
-                    store.repair_orphaned_children().map(|_| ())
-                })
-                .map_err(|error| {
-                    std::io::Error::other(format!("recover interrupted task attempts: {error:?}"))
-                })?;
             app.manage(paths);
-            task_watchdog::start(app.handle());
+            // Reconciliation runs off the setup thread so the window can draw,
+            // but delegated turns must not race that scanner. Arm the run gate
+            // synchronously before any post-setup caller can start a fresh
+            // worker request; the boot-redrive thread clears it after all stale
+            // run/capability lifecycles have been classified.
+            agent_runs::begin_boot_run_reconciliation();
             mcp::startup(app.handle());
             messaging::resume_on_boot(app.handle());
             pulse::start_scheduler(app.handle());
-            reviewer_lane::start_reviewer_recovery_sweep(app.handle());
+            session_loops::start_scheduler(app.handle());
+            // Delivery re-drive runs HERE, not up with the other recoveries.
+            //
+            // Releasing a lease only makes an item deliverable; something has
+            // to create the turn that delivers it. But the wake it schedules
+            // resolves `CodeDwellerPaths`, `SubscriptionState` and
+            // `AutonomousState` from managed state, and none of those exist
+            // that early in setup — the spawned task simply found nothing and
+            // returned, and nothing rescheduled it. Running it after every
+            // dependency is managed is what makes the re-drive real.
+            //
+            // It runs on its own thread rather than inline, because it reads
+            // every session file and `setup()` is the thread that draws the
+            // window. Recovering a parked message is not a prerequisite for
+            // showing the app, and holding the window hostage to a disk scan
+            // that grows with the session corpus is how a full directory read
+            // became minutes of blank screen. The spawn point still satisfies
+            // the ordering above: every `manage` call it depends on has
+            // already run by the time the thread starts.
+            {
+                let handle = app.handle().clone();
+                if std::thread::Builder::new()
+                    .name("boot-redrive".into())
+                    .spawn(move || agent_runs::redrive_pending_deliveries(&handle))
+                    .is_err()
+                {
+                    // A failed thread spawn must not leave delegated work
+                    // permanently gated. No reconciliation ran, so callers
+                    // will see the original durable states and ordinary
+                    // backend guards still apply.
+                    agent_runs::finish_boot_run_reconciliation();
+                }
+            }
             // Wire the voice runtime so its playback watcher can emit
             // `tts-playback-finished` when the speaker actually falls silent.
             app.state::<voice_runtime::VoiceRuntime>()
@@ -458,6 +671,9 @@ pub fn run() {
                 sidecar::terminate_sidecars_on_exit(app_handle);
                 console::terminate_console_on_exit(app_handle);
                 browser_controller::terminate_browser_on_exit(app_handle);
+                app_handle
+                    .state::<background_commands::BackgroundCommandState>()
+                    .cancel_all();
                 omnivoice_sidecar::shutdown();
                 app_handle
                     .state::<messaging::MessagingRuntimeState>()

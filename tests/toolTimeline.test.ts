@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import {
   applyRawEvent,
   countToolRows,
@@ -8,17 +8,21 @@ import {
   progressItems,
   type ToolTimeline,
   type ToolTimelineHost,
+  type ToolTimelineItem,
 } from "../src/lib/toolTimeline";
 import type { ExecutionEvent } from "../src/ipc/executionStream";
 import {
   serializeSessionMessages,
   restoreSessionMessage,
+  hydratePersistedAnchorRows,
   toModelHistory,
   buildPayloadMessages,
-  useChatHistoryStore,
+  chatHistoryStoreForSessionId,
+  resetChatHistoryRegistryForTests,
   type ChatTimelineMessage,
 } from "../src/stores/chatHistoryStore";
 import { useStreamingMessageStore, finalAssistantContent } from "../src/stores/streamingMessageStore";
+import { useSessionRuntimeStore } from "../src/stores/sessionRuntimeStore";
 import {
   ingestExecutionEvent,
   resetToolTimelineAssemblerState,
@@ -29,6 +33,40 @@ const CHAT_HOST: ToolTimelineHost = {
   source: "chat",
   requestId: "chat-req-1",
 };
+
+const TEST_SESSION_ID = "tool-timeline-test-session";
+let chatStore: ReturnType<typeof chatHistoryStoreForSessionId>;
+
+function activateRuntime(requestId: string, streamingMessageId: string): void {
+  chatStore.setState({
+    sessionId: TEST_SESSION_ID,
+    liveRuns: {
+      [TEST_SESSION_ID]: {
+        sessionId: TEST_SESSION_ID,
+        requestId,
+        assistantMessageId: streamingMessageId,
+      },
+    },
+  });
+  useSessionRuntimeStore.getState().applyEvent({
+    sessionId: TEST_SESSION_ID,
+    requestId,
+    status: "streaming",
+    streamingMessageId,
+  });
+}
+
+beforeEach(() => {
+  resetChatHistoryRegistryForTests();
+  chatStore = chatHistoryStoreForSessionId(TEST_SESSION_ID);
+  chatStore.setState({ sessionId: TEST_SESSION_ID });
+  useSessionRuntimeStore.setState({ displayedSessionId: null, bySession: {} });
+});
+
+afterEach(() => {
+  useStreamingMessageStore.getState().clearStream();
+  resetChatHistoryRegistryForTests();
+});
 
 function startedPending(toolCallId: string, toolName: string, target: Record<string, unknown>): ExecutionEvent {
   return {
@@ -134,6 +172,66 @@ describe("direct-chat single tool row", () => {
     expect(row.correlation.hostMessageId).toBe("assistant-1");
     // one group, one tool
     expect(timeline.items).toHaveLength(1);
+  });
+
+  test("duplicate sequenced lifecycle events preserve timeline identity", () => {
+    const started = { ...startedRunning("call-identity", "read_file", { summary: "Read file" }), seq: 7 };
+    const first = applyRawEvent(createTimeline(CHAT_HOST), started);
+    const duplicate = applyRawEvent(first, started);
+
+    expect(duplicate).toBe(first);
+  });
+
+  test("a post-steer tool event binds to the rolled Assistant segment, not the request's original bubble", () => {
+    chatStore.setState({
+      sessionId: TEST_SESSION_ID,
+      messages: [
+        {
+          id: "assistant-a1",
+          role: "assistant",
+          content: "Before steer.",
+          status: "ready",
+          requestId: "chat-req-1",
+          createdAt: 1,
+        },
+        {
+          id: "user-b",
+          role: "user",
+          content: "Use the other file.",
+          status: "ready",
+          createdAt: 2,
+        },
+        {
+          id: "assistant-a2",
+          role: "assistant",
+          content: "",
+          status: "streaming",
+          requestId: "chat-req-1",
+          createdAt: 3,
+        },
+      ],
+    });
+    activateRuntime("chat-req-1", "assistant-a2");
+
+    ingestExecutionEvent({
+      type: "toolCallStarted",
+      toolCallId: "call-after-steer",
+      toolName: "read_file",
+      status: "running",
+      requestId: "chat-req-1",
+      sessionId: TEST_SESSION_ID,
+      hostMessageId: "assistant-a2",
+      targetView: { summary: "Read the corrected file" },
+      timestamp: "2026-09-05T00:00:00Z",
+    });
+
+    const messages = chatStore.getState().messages;
+    const a1 = messages.find((message) => message.id === "assistant-a1");
+    const a2 = messages.find((message) => message.id === "assistant-a2");
+    expect(a1?.toolTimeline?.items.length ?? 0).toBe(0);
+    expect(a2?.toolTimeline?.items.length).toBe(1);
+    expect(findToolCall(a2!.toolTimeline!, "call-after-steer")?.correlation.hostMessageId)
+      .toBe("assistant-a2");
   });
 });
 
@@ -402,19 +500,20 @@ describe("tool workspace checkpoints", () => {
 
   test("live checkpoint attaches only to matching active request host", () => {
     resetToolTimelineAssemblerState();
-    useChatHistoryStore.setState({
+    chatStore.setState({
       activeRequestId: "chat-req-1",
       activeAssistantMessageId: "assistant-1",
       messages: [{ id: "assistant-1", role: "assistant", content: "", status: "streaming", createdAt: 1 }],
       interactionMode: "caveman",
     });
+    activateRuntime("chat-req-1", "assistant-1");
 
     ingestExecutionEvent(checkpoint());
-    let message = useChatHistoryStore.getState().messages[0];
+    let message = chatStore.getState().messages[0];
     expect(message.toolTimeline?.items.some((item) => item.kind === "checkpoint")).toBe(true);
 
     ingestExecutionEvent(checkpoint({ requestId: "newer-req", checkpointId: "twc-late" }));
-    message = useChatHistoryStore.getState().messages[0];
+    message = chatStore.getState().messages[0];
     expect(message.toolTimeline?.items.filter((item) => item.kind === "checkpoint")).toHaveLength(1);
   });
 });
@@ -422,7 +521,7 @@ describe("tool workspace checkpoints", () => {
 describe("answer_started run status", () => {
   test("marks the active assistant message without creating timeline rows", () => {
     resetToolTimelineAssemblerState();
-    useChatHistoryStore.setState({
+    chatStore.setState({
       activeRequestId: "answer-req-1",
       activeAssistantMessageId: "assistant-answer-1",
       messages: [
@@ -437,13 +536,14 @@ describe("answer_started run status", () => {
       ],
       interactionMode: "caveman",
     });
+    activateRuntime("answer-req-1", "assistant-answer-1");
 
     ingestExecutionEvent({
       eventType: "runStatusChanged",
       requestId: "answer-req-1",
       payload: { status: "streaming_model" },
     });
-    expect(useChatHistoryStore.getState().messages[0].answerStarted).toBe(false);
+    expect(chatStore.getState().messages[0].answerStarted).toBe(false);
 
     ingestExecutionEvent({
       eventType: "runStatusChanged",
@@ -451,7 +551,7 @@ describe("answer_started run status", () => {
       payload: { status: "answer_started" },
     });
 
-    const message = useChatHistoryStore.getState().messages[0];
+    const message = chatStore.getState().messages[0];
     expect(message.answerStarted).toBe(true);
     expect(message.toolTimeline).toBeUndefined();
   });
@@ -484,6 +584,201 @@ describe("session persistence round-trip", () => {
     expect(restored.toolTimeline).toEqual(message.toolTimeline);
     expect(countToolRows(restored.toolTimeline!, "call-7")).toBe(1);
   });
+
+  // The Rust persistence boundary (src-tauri/src/tool_timeline.rs) accepts
+  // exactly these kinds — this list is pinned there by
+  // `every_supported_kind_round_trips_in_one_timeline`. The two sides must
+  // never drift: a kind the frontend persists but Rust does not know is
+  // silently dropped on save with a "dropped malformed timeline item" warning.
+  test("every frontend-persistable item kind survives save → JSON → restore", () => {
+    const timeline: ToolTimeline = {
+      schemaVersion: 1,
+      host: CHAT_HOST,
+      items: [
+        { kind: "progress", id: "p1", content: "Working." },
+        {
+          kind: "toolGroup",
+          id: "g1",
+          title: "Tool work",
+          tools: [
+            {
+              toolCallId: "call-1",
+              toolName: "read_file",
+              status: "success",
+              target: { summary: "Read main.ts" },
+              correlation: { toolCallId: "call-1" },
+            },
+          ],
+        },
+        {
+          kind: "checkpoint",
+          id: "checkpoint-1",
+          checkpoint: { checkpointId: "twc-1", collapsedPairs: 2, retainedPairs: 1 },
+        },
+        {
+          kind: "compactionRequired",
+          id: "compaction-1",
+          compaction: {
+            sessionId: "sess-child-1",
+            requestId: "req-1",
+            committedBaselineTokens: 210_000,
+            liveWorkspaceTokens: 40_200,
+            projectedTokens: 244_000,
+            triggerThreshold: 200_000,
+            reclaimedPairs: 3,
+            projectedTokensAfterReclaim: 221_000,
+          },
+        },
+        {
+          kind: "anchor",
+          id: "anchor-1",
+          anchor: { segmentIndex: 2, status: "recorded", anchorId: "anchor-abc" },
+        },
+        {
+          kind: "artifactLink",
+          id: "artifact-link-1",
+          artifactType: "implementation_plan",
+          label: "Implement paste modal",
+          planId: "plan-1",
+        },
+        {
+          kind: "diffCard",
+          id: "diff-1",
+          path: "src/main.ts",
+          added: 12,
+          removed: 3,
+          lifecycle: "applied",
+        },
+        {
+          kind: "imageCard",
+          id: "img-1",
+          status: "ready",
+          providerId: "openai-images",
+          path: "img-1.png",
+          imageBase64: "a very large frame",
+          partial: true,
+        },
+      ],
+    };
+    const message: ChatTimelineMessage = {
+      id: "assistant-all-kinds",
+      role: "assistant",
+      content: "done",
+      status: "ready",
+      createdAt: 1,
+      toolTimeline: timeline,
+    };
+
+    // Save path (stripTimelineImageFrames runs inside serializeSessionMessages).
+    const [serialized] = serializeSessionMessages([message]);
+    // The wire is JSON, as the Rust layer persists it. EVERY kind crosses the
+    // Rust persistence boundary — this exact list is pinned on the Rust side
+    // by `every_supported_kind_round_trips_in_one_timeline` — so nothing is
+    // quarantined on save with a "dropped malformed timeline item" warning.
+    const persistedKinds = serialized.toolTimeline!.items.map((item) => item.kind);
+    expect(persistedKinds).toEqual([
+      "progress",
+      "toolGroup",
+      "checkpoint",
+      "compactionRequired",
+      "anchor",
+      "artifactLink",
+      "diffCard",
+      "imageCard",
+    ]);
+    // The wire is JSON, as the Rust layer persists it.
+    const overWire = JSON.parse(JSON.stringify(serialized)) as ChatTimelineMessage;
+    // Load path (normalizeToolTimeline runs inside restoreSessionMessage).
+    const restored = restoreSessionMessage(overWire);
+
+    // Anchor rows come back through the durable anchor store
+    // (hydratePersistedAnchorRows), not the timeline JSON — the load path
+    // leaves them to that subsystem, which re-upserts the row by stable
+    // anchor id/segment.
+    expect(restored.toolTimeline!.items.map((item) => item.kind)).toEqual([
+      "progress",
+      "toolGroup",
+      "checkpoint",
+      "compactionRequired",
+      "artifactLink",
+      "diffCard",
+      "imageCard",
+    ]);
+    // Nothing else was quarantined: every surviving item kept its identity.
+    expect(restored.toolTimeline!.items.map((item) => item.id)).toEqual([
+      "p1",
+      "g1",
+      "checkpoint-1",
+      "compaction-1",
+      "artifact-link-1",
+      "diff-1",
+      "img-1",
+    ]);
+    // The image card kept its identity and path; the frame never reached the
+    // session file, and the partial marker settled.
+    const imageCard = restored.toolTimeline!.items.find(
+      (item): item is Extract<ToolTimelineItem, { kind: "imageCard" }> => item.kind === "imageCard",
+    );
+    expect(imageCard?.path).toBe("img-1.png");
+    expect(imageCard?.imageBase64).toBeUndefined();
+    expect(imageCard?.partial).toBe(false);
+
+    // The anchor row survives reload through its own durable rehydration.
+    const hydrated = hydratePersistedAnchorRows(
+      [{ ...restored, requestId: "req-1" }],
+      [{
+        anchorId: "anchor-abc",
+        sessionId: TEST_SESSION_ID,
+        requestId: "req-1",
+        runId: "run-1",
+        route: "chat",
+        createdAt: "2026-01-01T00:00:00Z",
+        segmentIndex: 2,
+        toolCallCount: 9,
+        evidenceRefCount: 4,
+        contextPressureAtCreation: 80,
+        triggerReason: "context_pressure",
+        validationStatus: "validated",
+      }],
+      TEST_SESSION_ID,
+    );
+    const anchorRow = hydrated[0].toolTimeline!.items.find((item) => item.kind === "anchor");
+    expect(anchorRow && anchorRow.kind === "anchor" && anchorRow.anchor.anchorId).toBe("anchor-abc");
+  });
+
+  test("persists the owner request id and hydrates durable anchors without cross-session rows", () => {
+    const message: ChatTimelineMessage = {
+      id: "assistant-anchor",
+      role: "assistant",
+      content: "done",
+      status: "ready",
+      requestId: "request-anchor",
+      createdAt: 1,
+    };
+    const [serialized] = serializeSessionMessages([message]);
+    expect(serialized.requestId).toBe("request-anchor");
+    const record = {
+      anchorId: "anchor-1",
+      sessionId: "session-anchor",
+      requestId: "request-anchor",
+      runId: "request-anchor",
+      route: "local",
+      createdAt: "2026-08-08T00:00:00Z",
+      segmentIndex: 1,
+      toolCallCount: 1,
+      evidenceRefCount: 1,
+      contextPressureAtCreation: 82,
+      triggerReason: "call_count",
+      validationStatus: "valid",
+    };
+    const restored = restoreSessionMessage(JSON.parse(JSON.stringify(serialized)) as ChatTimelineMessage);
+    const hydrated = hydratePersistedAnchorRows(
+      [restored],
+      [record, { ...record, anchorId: "anchor-other", sessionId: "session-other", segmentIndex: 2 }],
+      "session-anchor",
+    );
+    expect(hydrated[0].toolTimeline?.items.filter((item) => item.kind === "anchor")).toHaveLength(1);
+  });
 });
 
 // --- live path: pre-tool prose leaves model-facing content -----------------
@@ -492,7 +787,7 @@ describe("live assembler moves pre-tool prose OUT of model-facing content", () =
   function setupHost(hostId: string): void {
     resetToolTimelineAssemblerState();
     useStreamingMessageStore.getState().clearStream();
-    useChatHistoryStore.setState({
+    chatStore.setState({
       messages: [{ id: hostId, role: "assistant", content: "", status: "streaming", createdAt: 1 }],
       interactionMode: "caveman",
     });
@@ -504,7 +799,7 @@ describe("live assembler moves pre-tool prose OUT of model-facing content", () =
     const streaming = useStreamingMessageStore.getState();
     const hadFlush = streaming.flushedContentLength > 0;
     const content = finalAssistantContent(streaming.modelFacingContent(), hadFlush, runContent);
-    useChatHistoryStore.setState((state) => ({
+    chatStore.setState((state) => ({
       messages: state.messages.map((message) =>
         message.id === hostId ? { ...message, content, status: "ready" } : message,
       ),
@@ -512,7 +807,7 @@ describe("live assembler moves pre-tool prose OUT of model-facing content", () =
   }
 
   function hostMessage(hostId: string): ChatTimelineMessage {
-    return useChatHistoryStore.getState().messages.find((message) => message.id === hostId)!;
+    return chatStore.getState().messages.find((message) => message.id === hostId)!;
   }
 
   test("prose -> toolCallStarted: prose is in progress, NOT in message.content / payload", () => {
@@ -596,12 +891,13 @@ describe("live assembler moves pre-tool prose OUT of model-facing content", () =
     const history = JSON.stringify(toModelHistory([finalized]));
     expect(history).toContain(answer);
     expect(history).not.toContain(prose);
-    // tool target / output / runtime / exit code never reach model history
-    expect(history).not.toContain("powershell");
-    expect(history).not.toContain("a.ts b.ts c.ts");
-    expect(history).not.toContain("ls");
+    // Tool target and output DO reach model history now, as a bounded evidence
+    // record — the prose narration above still does not. Raw structure stays out:
+    // the model gets a rendered line, never the serialized timeline field names.
+    expect(history).toContain("a.ts b.ts c.ts");
     expect(history).not.toContain("exitCode");
-    // ...but they are present on the tool row
+    expect(history).not.toContain("toolCallId");
+    // ...and they are present on the tool row
     expect(findToolCall(timeline, "live-call-2")!.output?.stdout).toBe("a.ts b.ts c.ts");
     expect(findToolCall(timeline, "live-call-2")!.runtime).toBe("powershell");
   });
@@ -633,29 +929,66 @@ describe("live assembler moves pre-tool prose OUT of model-facing content", () =
     expect(JSON.stringify(toModelHistory([finalized]))).not.toContain(prose);
   });
 
-  test("safe reasoning progress streams into multiple Task Work narration rows without a tool event", () => {
+  test("reasoning lands in one row that grows, not a row per sentence", () => {
     const hostId = "assistant-live-reasoning";
     setupHost(hostId);
     const streaming = useStreamingMessageStore.getState();
     streaming.startStream(hostId);
 
     streaming.appendReasoning("Read the renderer tests first.\n");
-    streaming.appendReasoning("Read the renderer tests first.\n");
+    const opened = hostMessage(hostId).toolTimeline!.items;
+    expect(opened.map((item) => item.kind)).toEqual(["reasoning"]);
+    const rowId = opened[0].id;
+
     streaming.appendReasoning("Check the store subscription next.\n");
-    streaming.appendReasoning("<think>private chain of thought with hidden details</think>\n");
-    streaming.appendReasoning("Thinking:\n");
     streaming.appendReasoning(
-      "Verify this line is far too long to be a compact action-facing update because it keeps elaborating on hidden intermediate reasoning instead of a concise task step.\n",
+      "This line is long and discursive, which the old narration-mining filter would have dropped outright.\n",
     );
 
-    const timeline = hostMessage(hostId).toolTimeline!;
-    expect(progressItems(timeline).map((item) => item.content)).toEqual([
-      "Read the renderer tests first.",
-      "Check the store subscription next.",
-    ]);
-    expect(JSON.stringify(timeline)).not.toContain("private chain of thought");
-    expect(JSON.stringify(timeline)).not.toContain("Thinking:");
-    expect(JSON.stringify(timeline)).not.toContain("far too long");
+    // One round is one row. It is rewritten as the tokens land, so the thinking
+    // appears where it will stay instead of being staged and moved later.
+    const items = hostMessage(hostId).toolTimeline!.items;
+    expect(items).toHaveLength(1);
+    expect(items[0].id).toBe(rowId);
+    expect(items[0]).toMatchObject({
+      kind: "reasoning",
+      content:
+        "Read the renderer tests first.\nCheck the store subscription next.\n"
+        + "This line is long and discursive, which the old narration-mining filter would have dropped outright.",
+    });
+  });
+
+  test("a round's reasoning is placed whole, ahead of the narration and the call it led to", () => {
+    const hostId = "assistant-round-reasoning";
+    setupHost(hostId);
+    const streaming = useStreamingMessageStore.getState();
+    streaming.startStream(hostId);
+
+    // Long, discursive, mid-sentence — the shape real reasoning actually has,
+    // and the shape the old narration-mining filter threw away entirely.
+    const reasoning =
+      "So bun is installed on PATH. I should run the bun tests first to get a "
+      + "baseline before starting, otherwise I cannot tell which failures I caused.";
+    streaming.appendReasoning(`${reasoning}\n`);
+    streaming.appendContent("Let me get a baseline by running the bun tests.");
+
+    ingestExecutionEvent({
+      type: "toolCallStarted",
+      toolCallId: "call-baseline",
+      toolName: "run_command",
+      status: "pending",
+      requestId: "round-req-1",
+      hostMessageId: hostId,
+      targetView: { path: "E:\\src", summary: "bun test tests" },
+    });
+
+    const items = hostMessage(hostId).toolTimeline!.items;
+    expect(items.map((item) => item.kind)).toEqual(["reasoning", "progress", "toolGroup"]);
+    expect(items[0]).toMatchObject({ kind: "reasoning", content: reasoning });
+    expect(items[1]).toMatchObject({
+      kind: "progress",
+      content: "Let me get a baseline by running the bun tests.",
+    });
   });
 });
 
@@ -682,19 +1015,29 @@ describe("model-facing payload excludes timeline artifacts", () => {
   };
   const user: ChatTimelineMessage = { id: "u1", role: "user", content: "do the thing", status: "ready", createdAt: 0 };
 
-  test("toModelHistory emits only role+content; no timeline/reasoning/tool I/O", () => {
+  // Tool *evidence* is now deliberately replayed into model history: a bounded
+  // record of which tools ran, against what, and what came back. Withholding it
+  // was what let a model contradict its own verified findings across turns —
+  // it saw its prose conclusion with none of the evidence behind it.
+  //
+  // The rest of the exclusion stands unchanged: no timeline structure, no
+  // reasoning, no narration prose, and still exactly { role, content }. Secret
+  // egress is not governed here — `apply_secret_policy` (inference.rs) vaults or
+  // redacts every detected secret in the whole message array before any provider
+  // sees it, and that gate is what this replay relies on.
+  test("toModelHistory emits only role+content; no timeline/reasoning/narration", () => {
     const history = toModelHistory([user, assistant]);
     const serialized = JSON.stringify(history);
     expect(serialized).not.toContain("toolTimeline");
     expect(serialized).not.toContain("SECRET_REASONING");
     expect(serialized).not.toContain("PROSE_NARRATION");
-    expect(serialized).not.toContain("RAW_TOOL_IO");
-    expect(serialized).not.toContain("PROGRESS_NARRATION_LEAK");
     // each message is exactly { role, content }
     for (const entry of history) {
       expect(Object.keys(entry).sort()).toEqual(["content", "role"]);
     }
-    expect(history[history.length - 1].content).toBe("The visible answer.");
+    const last = history[history.length - 1].content as string;
+    expect(last).toContain("The visible answer.");
+    expect(last).toContain("RAW_TOOL_IO");
   });
 
   test("buildPayloadMessages (system + history) likewise excludes artifacts", () => {
@@ -702,7 +1045,7 @@ describe("model-facing payload excludes timeline artifacts", () => {
     const serialized = JSON.stringify(payload);
     expect(serialized).not.toContain("toolTimeline");
     expect(serialized).not.toContain("SECRET_REASONING");
-    expect(serialized).not.toContain("RAW_TOOL_IO");
+    expect(serialized).not.toContain("PROSE_NARRATION");
     for (const entry of payload) {
       expect(Object.keys(entry).sort()).toEqual(["content", "role"]);
     }
@@ -715,16 +1058,17 @@ describe("planArtifactCreated collapse at gate-time", () => {
   function setupHost(hostId: string): void {
     resetToolTimelineAssemblerState();
     useStreamingMessageStore.getState().clearStream();
-    useChatHistoryStore.setState({
+    chatStore.setState({
       activeRequestId: "plan-req-1",
       activeAssistantMessageId: hostId,
       messages: [{ id: hostId, role: "assistant", content: "", status: "streaming", createdAt: 1 }],
       interactionMode: "agentic",
     });
+    activateRuntime("plan-req-1", hostId);
   }
 
   function hostMessage(hostId: string): ChatTimelineMessage {
-    return useChatHistoryStore.getState().messages.find((message) => message.id === hostId)!;
+    return chatStore.getState().messages.find((message) => message.id === hostId)!;
   }
 
   test("streaming path: exact prose match collapses to artifact link and clears model-facing content", () => {
@@ -766,7 +1110,7 @@ describe("planArtifactCreated collapse at gate-time", () => {
     const planMarkdown = "# Implementation Plan\n\nHere are some very long details to ensure the length is well over 40 characters so it matches.";
     
     // Finalize the message with the plan markdown
-    useChatHistoryStore.setState((state) => ({
+    chatStore.setState((state) => ({
       messages: state.messages.map((message) =>
         message.id === hostId ? { ...message, content: planMarkdown, status: "ready" } : message,
       ),
@@ -884,5 +1228,82 @@ describe("timeline retention bounds", () => {
     expect(untouched).toBe(timeline);
     const liveRow = findToolCall(timeline, "call-live")!;
     expect(summarizeToolCallDetail(liveRow)).toBe(liveRow);
+  });
+});
+
+describe("WS8 anchor rows", () => {
+  const gateFired = (extra: Record<string, unknown> = {}): ExecutionEvent => ({
+    type: "synthesisGateFired",
+    requestId: "chat-req-1",
+    hostMessageId: "assistant-1",
+    segmentIndex: 1,
+    triggerReason: "call_count",
+    toolCallsExecuted: 25,
+    ...extra,
+  });
+  const anchorCreated = (extra: Record<string, unknown> = {}): ExecutionEvent => ({
+    type: "segmentAnchorCreated",
+    requestId: "chat-req-1",
+    hostMessageId: "assistant-1",
+    anchorId: "anchor-1",
+    segmentIndex: 1,
+    triggerReason: "call_count",
+    toolCallCount: 25,
+    evidenceRefCount: 7,
+    validationStatus: "accepted",
+    contextPressureAtCreation: 62,
+    ...extra,
+  });
+
+  test("the gate opens one row and the anchor settles it in place", () => {
+    // Previously the only trace of a synthesis was its raw JSON streaming into
+    // the message body; the events were emitted but nothing rendered them.
+    let timeline = createTimeline(CHAT_HOST);
+    timeline = applyRawEvent(timeline, gateFired());
+    const running = timeline.items.filter((item) => item.kind === "anchor");
+    expect(running).toHaveLength(1);
+    if (running[0].kind !== "anchor") throw new Error("expected anchor");
+    expect(running[0].anchor.status).toBe("running");
+    expect(running[0].anchor.segmentIndex).toBe(1);
+
+    timeline = applyRawEvent(timeline, anchorCreated());
+    const settled = timeline.items.filter((item) => item.kind === "anchor");
+    expect(settled).toHaveLength(1);
+    if (settled[0].kind !== "anchor") throw new Error("expected anchor");
+    expect(settled[0].anchor.status).toBe("recorded");
+    expect(settled[0].anchor.evidenceRefCount).toBe(7);
+    expect(settled[0].anchor.contextPressureAtCreation).toBe(62);
+  });
+
+  test("a rejection closes the open row instead of appending a second one", () => {
+    let timeline = createTimeline(CHAT_HOST);
+    timeline = applyRawEvent(timeline, gateFired());
+    timeline = applyRawEvent(timeline, {
+      type: "synthesisTurnRejected",
+      requestId: "chat-req-1",
+      hostMessageId: "assistant-1",
+      reason: "missing_findings",
+      phase: "first_attempt",
+    });
+
+    const rows = timeline.items.filter((item) => item.kind === "anchor");
+    expect(rows).toHaveLength(1);
+    if (rows[0].kind !== "anchor") throw new Error("expected anchor");
+    expect(rows[0].anchor.status).toBe("rejected");
+    expect(rows[0].anchor.rejectedReason).toBe("missing_findings");
+    // The segment index came from the opening event; rejection carries none.
+    expect(rows[0].anchor.segmentIndex).toBe(1);
+  });
+
+  test("separate segments get separate rows", () => {
+    let timeline = createTimeline(CHAT_HOST);
+    timeline = applyRawEvent(timeline, gateFired({ segmentIndex: 1 }));
+    timeline = applyRawEvent(timeline, anchorCreated({ segmentIndex: 1 }));
+    timeline = applyRawEvent(timeline, gateFired({ segmentIndex: 2 }));
+    timeline = applyRawEvent(timeline, anchorCreated({ segmentIndex: 2, anchorId: "anchor-2" }));
+
+    const rows = timeline.items.filter((item) => item.kind === "anchor");
+    expect(rows).toHaveLength(2);
+    expect(rows.map((row) => (row.kind === "anchor" ? row.anchor.segmentIndex : 0))).toEqual([1, 2]);
   });
 });

@@ -667,17 +667,24 @@ fn ingest_file_from(
                     }
                 }
                 Err(error) => {
-                    tx.execute(
-                        "INSERT OR REPLACE INTO warnings(warning_id, message, log_file, line_number)
-                         VALUES(?1, ?2, ?3, ?4)",
-                        params![
-                            format!("logs-warning-{file_ref}-{line_number}"),
-                            format!("malformed JSONL line skipped: {error}"),
-                            file_ref,
-                            line_number as i64
-                        ],
-                    )
-                    .map_err(db_error("record ingest warning"))?;
+                    // Execution logs written before the JSONL migration use:
+                    // [timestamp] [event] [component] {payload}
+                    // They are an intentionally unsupported legacy format, not
+                    // corrupt JSONL, so exclude them without polluting index
+                    // health warnings shown by the Runtime Logs UI.
+                    if !is_legacy_execution_log_line(trimmed) {
+                        tx.execute(
+                            "INSERT OR REPLACE INTO warnings(warning_id, message, log_file, line_number)
+                             VALUES(?1, ?2, ?3, ?4)",
+                            params![
+                                format!("logs-warning-{file_ref}-{line_number}"),
+                                format!("malformed JSONL line skipped: {error}"),
+                                file_ref,
+                                line_number as i64
+                            ],
+                        )
+                        .map_err(db_error("record ingest warning"))?;
+                    }
                 }
             }
         }
@@ -685,6 +692,23 @@ fn ingest_file_from(
     }
     tx.commit().map_err(db_error("commit ingest transaction"))?;
     Ok((byte_offset, line_number))
+}
+
+fn is_legacy_execution_log_line(line: &str) -> bool {
+    let Some(after_timestamp) = line.strip_prefix('[').and_then(|line| line.split_once("] [")) else {
+        return false;
+    };
+    let Some(after_event) = after_timestamp.1.split_once("] [") else {
+        return false;
+    };
+    let Some(after_component) = after_event.1.split_once("] ") else {
+        return false;
+    };
+
+    !after_timestamp.0.is_empty()
+        && !after_event.0.is_empty()
+        && !after_component.0.is_empty()
+        && after_component.1.trim_start().starts_with('{')
 }
 
 fn insert_event(tx: &rusqlite::Transaction<'_>, record: &LogEventRecord) -> CommandResult<()> {
@@ -762,20 +786,15 @@ fn storage_category(event_type: &str) -> &'static str {
         || lower.starts_with("finalsynthesis")
     {
         "model_reasoning"
-    } else if lower.starts_with("plan")
-        || lower.starts_with("task")
-        || lower.starts_with("queue")
-        || lower.starts_with("intake")
-        || lower.starts_with("review")
-        || lower.starts_with("failurelane")
-        || lower.starts_with("subtask")
-        || lower.starts_with("subagent")
-        || lower.starts_with("phase")
+    } else if lower == "rundelegated"
+        || lower.starts_with("plan")
         || lower.starts_with("benchmark")
         || lower.starts_with("autonomous")
-        || lower.starts_with("parentpending")
-        || lower.starts_with("agentic")
     {
+        // Delegated runs and Code Mode plans. Matched exactly rather than by a
+        // "run" prefix, which would swallow runtime events like
+        // runStatusChanged. The board/queue/intake/review prefixes went with
+        // the events that carried them.
         "planner"
     } else {
         "runtime"
@@ -828,7 +847,7 @@ fn category_predicate(category: &str) -> Option<&'static str> {
         "permissions" => Some("category = 'permissions'"),
         "errors" => Some("severity = 'error'"),
         "model_reasoning" | "model_inference" => Some("category = 'model_reasoning'"),
-        "planner_task_board" | "planner" => Some("category = 'planner'"),
+        "planner" => Some("category = 'planner'"),
         _ => None,
     }
 }
@@ -2129,9 +2148,9 @@ fn activity_timeline_lines(
     if tool_event_count > 0 {
         lines.push(format!("Tool events: {tool_event_count} raw events"));
     }
-    if lines.is_empty() {
-        lines.push("No related timeline records were found.".to_string());
-    }
+    // An empty list stays empty. "No related timeline records were found" is a
+    // sentence that fills a panel with the fact that there is nothing to say,
+    // and the reader has to read it to discover that.
     lines
 }
 
@@ -2139,15 +2158,17 @@ fn activity_technical_lines(activity: &RuntimeActivityItem) -> Vec<String> {
     let mut lines = vec![
         format!("Activity id: {}", activity.id),
         format!("Kind: {:?}", activity.kind),
-        format!(
-            "Status: {}",
-            activity.status.as_deref().unwrap_or("not recorded")
-        ),
-        format!("Raw events: {}", activity.raw_event_refs.len()),
     ];
     if let Some(runtime) = &activity.runtime {
-        lines.insert(2, format!("Runtime: {runtime}"));
+        lines.push(format!("Runtime: {runtime}"));
     }
+    // Only when there is one. This printed "Status: not recorded" directly
+    // beside a badge reading "Recorded", which is the panel disagreeing with
+    // itself about the same field.
+    if let Some(status) = &activity.status {
+        lines.push(format!("Status: {status}"));
+    }
+    lines.push(format!("Raw events: {}", activity.raw_event_refs.len()));
     lines
 }
 
@@ -2625,6 +2646,63 @@ mod tests {
     }
 
     #[test]
+    fn one_error_written_to_two_files_is_one_row() {
+        // Every `errorOccurred` is durable, so it lands in the daily execution
+        // log AND in errors.log. With no eventId the index minted a synthetic
+        // one from the file and line, so the same error arrived twice under two
+        // ids — the duplicated row the Runtime Logs timeline showed. The events
+        // table already keys on event_id with INSERT OR REPLACE; a real id is
+        // the whole fix.
+        let paths = temp_paths("double-write");
+        let error = json!({
+            "type": "errorOccurred",
+            "eventId": "evt-1755577600000000000-7",
+            "timestamp": "2026-08-19T04:06:40-04:00",
+            "sessionId": "sess-1",
+            "requestId": "chat-1",
+            "code": "MODEL_LOAD_FAILED",
+            "message": "llama-server did not become ready",
+        });
+        write_jsonl(&paths.logs.join("execution-2026-08-19.log"), &[error.clone()]);
+        write_jsonl(&paths.logs.join("errors.log"), &[error]);
+
+        rebuild_logs_index_for_paths(&paths).unwrap();
+        let results = query_logs_index_for_paths(&paths, LogsQuery::default()).unwrap();
+        assert_eq!(results.events.len(), 1, "one error, one row");
+        assert_eq!(results.events[0].event_id, "evt-1755577600000000000-7");
+        assert_eq!(
+            results.events[0].timestamp.as_deref(),
+            Some("2026-08-19T04:06:40-04:00"),
+        );
+    }
+
+    #[test]
+    fn two_crashes_that_read_alike_stay_two_rows() {
+        // The trap on the other side: 56 llama-server crashes in one file, each
+        // a separate process, differing only in the pid inside the message. An
+        // index that collapsed them by content would report one blip and hide
+        // 55 real crashes. Distinct ids keep them distinct.
+        let paths = temp_paths("distinct-crashes");
+        let crash = |id: &str, pid: u32| {
+            json!({
+                "type": "errorOccurred",
+                "eventId": id,
+                "timestamp": "2026-08-19T04:06:40-04:00",
+                "code": "MODEL_LOAD_FAILED",
+                "message": format!("llama-server exited unexpectedly (pid={pid})"),
+            })
+        };
+        write_jsonl(
+            &paths.logs.join("errors.log"),
+            &[crash("evt-a", 21052), crash("evt-b", 21331), crash("evt-c", 21874)],
+        );
+
+        rebuild_logs_index_for_paths(&paths).unwrap();
+        let results = query_logs_index_for_paths(&paths, LogsQuery::default()).unwrap();
+        assert_eq!(results.events.len(), 3);
+    }
+
+    #[test]
     fn query_ingests_incrementally_without_manual_rebuild() {
         let paths = temp_paths("incremental");
         let log = paths.logs.join("execution-2026-06-26.log");
@@ -2747,6 +2825,29 @@ mod tests {
         assert_eq!(report.warning_count, 1);
         assert_eq!(results.warnings.len(), 1);
         assert!(results.warnings[0].message.contains("malformed"));
+    }
+
+    #[test]
+    fn index_rebuild_silently_excludes_legacy_execution_log_lines() {
+        let paths = temp_paths("legacy-excluded");
+        let path = paths.logs.join("execution-2026-06-04.log");
+        fs::write(
+            &path,
+            format!(
+                "[2026-06-04T21:33:49.698-04:00] [securityTamperDetected] [ExecutionStream] {{\"legacy\":true}}\n{}\n",
+                sample_runtime_event("event-a", "ToolResult")
+            ),
+        )
+        .unwrap();
+
+        let report = rebuild_logs_index_for_paths(&paths).unwrap();
+        let results = query_logs_index_for_paths(&paths, LogsQuery::default()).unwrap();
+
+        assert_eq!(report.indexed_records, 1);
+        assert_eq!(report.warning_count, 0);
+        assert!(results.warnings.is_empty());
+        assert_eq!(results.events.len(), 1);
+        assert_eq!(results.events[0].event_id, "event-a");
     }
 
     #[test]
@@ -2980,9 +3081,9 @@ mod tests {
     #[test]
     fn tool_activity_groups_related_raw_tool_events_into_one_readable_item() {
         let paths = temp_paths("tool-activity");
-        let criterion = json!({
-            "eventId": "event-criterion",
-            "eventType": "ToolCriterionDeclared",
+        let tool_start = json!({
+            "eventId": "event-start",
+            "eventType": "ToolCallStarted",
             "timestamp": "2026-06-26T12:00:00Z",
             "requestId": "request-a",
             "runId": "run-a",
@@ -3019,7 +3120,7 @@ mod tests {
         });
         write_jsonl(
             &paths.logs.join("execution-2026-06-26.log"),
-            &[criterion, resumed, result],
+            &[tool_start, resumed, result],
         );
         rebuild_logs_index_for_paths(&paths).unwrap();
 
@@ -3471,10 +3572,22 @@ mod tests {
         assert_eq!(results.events[0].event_type, "ToolResult");
     }
 
+    /// Manual timing probe. Point it at a real data root with
+    /// `CODE_DWELLER_PROBE_ROOT=<path>`; it defaults to `~/.codedweller` on the
+    /// machine running it and does nothing when that root is absent. Set
+    /// `CODE_DWELLER_PROBE_SESSION` to time a specific session's tools query.
     #[test]
-    #[ignore = "manual probe against the local production data root"]
+    #[ignore = "manual probe against a local production data root"]
     fn real_data_probe() {
-        let root = std::path::PathBuf::from("C:/Users/munii/.codedweller");
+        let root = match std::env::var("CODE_DWELLER_PROBE_ROOT") {
+            Ok(value) if !value.trim().is_empty() => std::path::PathBuf::from(value.trim()),
+            _ => match std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
+                Ok(home) if !home.trim().is_empty() => {
+                    std::path::PathBuf::from(home.trim()).join(".codedweller")
+                }
+                _ => return,
+            },
+        };
         if !root.exists() {
             return;
         }
@@ -3490,24 +3603,26 @@ mod tests {
             report.warning_count
         );
 
-        let start = std::time::Instant::now();
-        let response = list_session_activity_for_paths(
-            &paths,
-            LogsActivityQuery {
-                session_id: Some("sess-1783144413046032300".to_string()),
-                category: Some("tools".to_string()),
-                ..LogsActivityQuery::default()
-            },
-        )
-        .unwrap();
-        eprintln!(
-            "session tools query: {} items (count {}) in {:?}",
-            response.items.len(),
-            response.count,
-            start.elapsed()
-        );
-        for item in response.items.iter().take(5) {
-            eprintln!("  - {} | {} | {:?}", item.title, item.summary, item.status);
+        if let Ok(session_id) = std::env::var("CODE_DWELLER_PROBE_SESSION") {
+            let start = std::time::Instant::now();
+            let response = list_session_activity_for_paths(
+                &paths,
+                LogsActivityQuery {
+                    session_id: Some(session_id),
+                    category: Some("tools".to_string()),
+                    ..LogsActivityQuery::default()
+                },
+            )
+            .unwrap();
+            eprintln!(
+                "session tools query: {} items (count {}) in {:?}",
+                response.items.len(),
+                response.count,
+                start.elapsed()
+            );
+            for item in response.items.iter().take(5) {
+                eprintln!("  - {} | {} | {:?}", item.title, item.summary, item.status);
+            }
         }
 
         let start = std::time::Instant::now();
@@ -3538,7 +3653,7 @@ mod tests {
     fn category_mapping_is_typed_not_substring_based() {
         // A planner event whose *summary text* mentions tools must not land in
         // the tools category — the event name decides.
-        assert_eq!(storage_category("taskBoardUpdated"), "planner");
+        assert_eq!(storage_category("runDelegated"), "planner");
         assert_eq!(storage_category("toolCallStarted"), "tools");
         assert_eq!(storage_category("permissionGranted"), "permissions");
         assert_eq!(storage_category("modelRequestPrepared"), "model_reasoning");
@@ -3546,10 +3661,6 @@ mod tests {
         assert_eq!(storage_category("errorOccurred"), "errors");
         assert_eq!(storage_category("runStatusChanged"), "runtime");
         assert_eq!(storage_category("browserNavigated"), "tools");
-        assert_eq!(
-            storage_severity("toolCriterionDeclarationFailed", None, None),
-            "error"
-        );
         assert_eq!(
             storage_severity("toolResult", Some("failed"), None),
             "error"

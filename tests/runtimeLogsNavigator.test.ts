@@ -125,7 +125,7 @@ describe("Runtime Logs navigator model", () => {
   test("category mapping exposes user-facing buckets separate from raw event types", () => {
     expect(categoryForEvent(event({ status: "failed" }))).toBe("Errors");
     expect(categoryForEvent(event({ eventType: "permissionRequested", status: "pending" }))).toBe("Permissions");
-    expect(categoryForEvent(event({ eventType: "planSurfaceUpdated", status: "ok" }))).toBe("Planner / Task Board");
+    expect(categoryForEvent(event({ eventType: "planSurfaceUpdated", status: "ok" }))).toBe("Planning / Subagents");
   });
 
   test("Flint command activity is presented in plain language", () => {

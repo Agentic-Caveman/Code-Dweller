@@ -1,14 +1,17 @@
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { invoke } from "../diagnostics/transitionInstrumentation";
-import type { ModelProfile, SidecarStatus } from "./sidecar";
+import type { ActiveInferenceRun, ModelProfile, SidecarStatus } from "./sidecar";
 
 export const MODEL_CONTROL_COMMANDS = {
   getState: "model_control_get_state",
+  ejectServer: "eject_server",
   searchHuggingFace: "model_control_search_huggingface",
   listGgufFiles: "model_control_list_gguf_files",
+  modelCard: "model_control_model_card",
   getLogo: "model_control_get_logo",
   deleteModel: "model_control_delete_model",
   downloadStart: "model_download_start",
+  downloadList: "model_download_list",
   downloadPause: "model_download_pause",
   downloadResume: "model_download_resume",
   downloadCancel: "model_download_cancel",
@@ -16,6 +19,8 @@ export const MODEL_CONTROL_COMMANDS = {
 } as const;
 
 export const MODEL_DOWNLOAD_PROGRESS_EVENT = "model-download:progress";
+
+export type ModelRole = "llm" | "mmproj" | "draft" | "embedding";
 
 export interface ModelLibraryEntry {
   id: string;
@@ -26,6 +31,27 @@ export interface ModelLibraryEntry {
   lastModified: string;
   quant: string;
   family: string;
+  /**
+   * What the file actually is, decided from its GGUF header rather than its
+   * name. Only `llm` belongs in a model list; the rest have their own
+   * selectors.
+   */
+  role: ModelRole;
+  /** Readable name, from the GGUF header where the converter wrote one. */
+  displayName: string;
+  /** `general.size_label` — "27B", "35B-A3B". */
+  paramsLabel: string | null;
+  /** Publisher, from the header or the download folder. */
+  organization: string | null;
+  /** `general.architecture` — what the model was built from. */
+  architecture: string | null;
+  /**
+   * The model's self-declared identity from the converter-written header:
+   * readable `general.name`, and `general.basename`. Branding uses their
+   * presence to tell a model that is its own thing from an anonymous copy.
+   */
+  generalName?: string | null;
+  generalBasename?: string | null;
   isMmproj: boolean;
   isEmbeddingCandidate: boolean;
   layerCount: number;
@@ -55,8 +81,20 @@ export interface RuntimeCpuCapabilities {
   avx512f: boolean;
 }
 
+/** A GPU that is present but not NVIDIA — AMD, Intel, anything else. Detected
+ *  separately because `gpus` comes from nvidia-smi and is NVIDIA-only. */
+export interface RuntimeOtherGpuInfo {
+  name: string;
+  vendor: string;
+  driverVersion?: string | null;
+  vramTotalMb?: number | null;
+}
+
 export interface RuntimeDetection {
   gpus: RuntimeGpuInfo[];
+  /** The backend has always sent this; it was missing from this interface, so
+   *  every surface that listed GPUs silently listed only the NVIDIA ones. */
+  otherGpus?: RuntimeOtherGpuInfo[];
   totalVramMb: number;
   cudaVersion?: string | null;
   cudaMajor?: number | null;
@@ -118,11 +156,33 @@ export interface ExplorerQuant {
   recommended: boolean;
 }
 
-export interface ExplorerGgufFile {
+/**
+ * One `.gguf` in a repo, as the hub lists it.
+ *
+ * Turning this list into the choices a person has — shards collapsed,
+ * projectors marked, quants read off the names — is `groupRepoFiles` in
+ * `explorerViews.ts`, which is the only copy of those rules.
+ */
+export interface ExplorerRepoFile {
   path: string;
   name: string;
   sizeBytes: number;
-  quantization: string;
+}
+
+/** What the repo says about itself, for the detail pane. */
+export interface ModelCardInfo {
+  repo: string;
+  downloads: number;
+  likes: number;
+  lastModified?: string | null;
+  license?: string | null;
+  pipeline?: string | null;
+  tags: string[];
+  /** Read out of the GGUF header by the hub — not guessed from the name. */
+  architecture?: string | null;
+  parameters?: number | null;
+  contextLength?: number | null;
+  readme?: string | null;
 }
 
 export interface HuggingFaceExplorerResult {
@@ -144,6 +204,9 @@ export interface HuggingFaceExplorerResult {
   fitsDetectedVram: boolean;
   source: string;
   quantizations: ExplorerQuant[];
+  downloads: number;
+  likes: number;
+  updatedAt?: string | null;
 }
 
 export type ModelDownloadStatus =
@@ -207,10 +270,47 @@ export interface ModelControlState {
   runtime: RuntimeLaneState;
   inferenceStatus: SidecarStatus;
   embeddingStatus: SidecarStatus;
+  localServers: LocalServerStatus[];
   measuredPlacements: Record<string, MeasuredModelPlacement[]>;
   explorerResults: HuggingFaceExplorerResult[];
   downloads: ModelDownloadProgress[];
   timestamp: string;
+}
+
+export interface LocalServerOwner {
+  requestId: string;
+  sessionId?: string | null;
+  requiredContext: number;
+}
+
+export interface LocalServerStatus {
+  serverId: string;
+  modelId: string;
+  endpoint: string;
+  healthy: boolean;
+  loaded: boolean;
+  healthReady: boolean;
+  pid?: number | null;
+  activeOwners: LocalServerOwner[];
+  availableVramMiB?: number | null;
+  orphanPid?: number | null;
+  unloadFailed: boolean;
+}
+
+export interface ServerEjectResult {
+  serverId: string;
+  modelId: string;
+  pid?: number | null;
+  killed: boolean;
+  orphanProcessRunning: boolean;
+  busy: boolean;
+  activeOwners: LocalServerOwner[];
+  affectedSessionIds: string[];
+  poolRetired: boolean;
+  availableVramMiB?: number | null;
+  unloadFailed: boolean;
+  orphanPid?: number | null;
+  activeRuns: ActiveInferenceRun[];
 }
 
 
@@ -236,6 +336,10 @@ export async function getModelControlState(pollNvidia?: boolean): Promise<ModelC
   }
 }
 
+export async function ejectServer(serverId: string, force = false): Promise<ServerEjectResult> {
+  return invoke<ServerEjectResult>(MODEL_CONTROL_COMMANDS.ejectServer, { serverId, force });
+}
+
 export async function searchHuggingFaceModels(query: string, fitVramOnly: boolean): Promise<HuggingFaceExplorerResult[]> {
   try {
     return await invoke<HuggingFaceExplorerResult[]>(MODEL_CONTROL_COMMANDS.searchHuggingFace, {
@@ -249,12 +353,27 @@ export async function searchHuggingFaceModels(query: string, fitVramOnly: boolea
   }
 }
 
-export async function listGgufFiles(hfRepo: string): Promise<ExplorerGgufFile[]> {
+export async function listGgufFiles(hfRepo: string): Promise<ExplorerRepoFile[]> {
   try {
-    return await invoke<ExplorerGgufFile[]>(MODEL_CONTROL_COMMANDS.listGgufFiles, { hfRepo });
+    return await invoke<ExplorerRepoFile[]>(MODEL_CONTROL_COMMANDS.listGgufFiles, { hfRepo });
   } catch (error) {
     if (hasTauriRuntime()) throw error;
-    return [];
+    const params = new URLSearchParams({ hfRepo });
+    return fetchDevModelControlJson<ExplorerRepoFile[]>(
+      `/__codedweller/model-control-gguf-files?${params.toString()}`,
+    );
+  }
+}
+
+export async function getModelCard(hfRepo: string): Promise<ModelCardInfo> {
+  try {
+    return await invoke<ModelCardInfo>(MODEL_CONTROL_COMMANDS.modelCard, { hfRepo });
+  } catch (error) {
+    if (hasTauriRuntime()) throw error;
+    const params = new URLSearchParams({ hfRepo });
+    return fetchDevModelControlJson<ModelCardInfo>(
+      `/__codedweller/model-control-model-card?${params.toString()}`,
+    );
   }
 }
 
@@ -286,6 +405,12 @@ export async function deleteLocalModel(
 
 export async function startModelDownload(request: ModelDownloadRequest): Promise<ModelDownloadProgress> {
   return invoke<ModelDownloadProgress>(MODEL_CONTROL_COMMANDS.downloadStart, { request });
+}
+
+/** Downloads that survived a restart, rebuilt from the manifest and the
+ *  `.part` files still on disk. Returns them paused and resumable. */
+export async function listModelDownloads(): Promise<ModelDownloadProgress[]> {
+  return invoke<ModelDownloadProgress[]>(MODEL_CONTROL_COMMANDS.downloadList);
 }
 
 export async function pauseModelDownload(downloadId: string): Promise<void> {
@@ -320,7 +445,10 @@ export async function planFitPrint(modelId: string, profile: ModelProfile): Prom
 export function defaultModelProfile(): ModelProfile {
   return {
     nGpuLayers: 0,
+    gpuLayersMode: "manual",
     tensorSplit: null,
+    splitMode: "layer",
+    mainGpu: 0,
     ctxSize: 4096,
     flashAttention: true,
     cacheTypeK: "f16",
@@ -330,6 +458,14 @@ export function defaultModelProfile(): ModelProfile {
     mmap: true,
     mlock: false,
     parallel: 4,
+    kvMode: "unified",
+    fit: true,
+    fitTarget: 1024,
+    cachePrompt: true,
+    cacheReuse: 0,
+    cacheRam: 8192,
+    warmup: false,
+    perf: false,
     embeddingMode: false,
     specType: "disabled",
     specDraftNMax: 2,

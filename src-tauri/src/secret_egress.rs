@@ -21,7 +21,7 @@
 //!     `['localhost', '127.0.0.1']`), i.e. agent egress is confined to loopback.
 //!   * any session — block a request whose inspectable material contains the
 //!     verbatim value of a vaulted secret; the block is a typed failure naming
-//!     `action:secret-egress` and never echoes the secret.
+//!     `secret_egress` and never echoes the secret.
 
 use crate::secret_vault::SecretVault;
 use std::sync::{
@@ -37,9 +37,9 @@ const INSPECT_CAP: usize = 1024 * 1024;
 const HEAD_CAP: usize = 32 * 1024;
 
 const FORBIDDEN_HTTP: &[u8] =
-    b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\naction:secret-egress blocked by Code Dweller egress policy";
+    b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\nsecret_egress blocked by Code Dweller egress policy";
 const UNINSPECTABLE_HTTP: &[u8] =
-    b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\naction:secret-egress uninspectable plaintext HTTP body blocked by Code Dweller egress policy";
+    b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\nsecret_egress uninspectable plaintext HTTP body blocked by Code Dweller egress policy";
 const FORBIDDEN_CONNECT: &[u8] = b"HTTP/1.1 403 Forbidden\r\n\r\n";
 
 /// Default tainted-session allowlist — loopback only (Electron parity).
@@ -166,7 +166,7 @@ pub fn hostname_allowed(host: &str, tainted: bool, allowlist: &[String]) -> bool
 }
 
 /// Evaluate an egress request. Fingerprint matches block in any session and take
-/// precedence so the typed reason is always `action:secret-egress` when a known
+/// precedence so the typed reason is always `secret_egress` when a known
 /// secret is present.
 pub fn evaluate(
     host: &str,
@@ -790,7 +790,7 @@ mod tests {
         let response = read_response(&mut client).await;
         assert!(response.contains("403"), "response: {response}");
         assert!(
-            response.contains("action:secret-egress"),
+            response.contains("secret_egress"),
             "response: {response}"
         );
         assert!(!response.contains(secret), "403 echoed the secret");

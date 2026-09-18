@@ -1,6 +1,11 @@
 import { slashCompact } from "../ipc/slash";
+import {
+  imageGenerationAvailability,
+  type ImageGenerationAvailability,
+} from "../ipc/imageGeneration";
 import type { CompactRunResult } from "../ipc/compact";
 import { FAFO_CONFIRMATION_TTL_MS, fafoWarningText } from "./fafoWarning";
+import { describeError } from "./describeError";
 
 export type SlashCommandName = string;
 export type SlashTransport = "desktop" | "bridge";
@@ -52,13 +57,6 @@ export interface SlashCommandDefinition {
   hidden?: boolean;
 }
 
-/**
- * AGENTIC-PLAN-ENTRY-001: file stem of the seeded agentic planning skill
- * (bootstrap.rs seeds skills/agentic-planning-skill.md). Invoking it is a
- * planning request, not a context attachment — it must enter the same
- * planning pipeline the automatic promoter uses.
- */
-export const AGENTIC_PLANNING_SKILL_ID = "agentic-planning-skill";
 
 export interface SlashSkillEntry {
   /** File stem: the stable /skill invocation key. */
@@ -106,7 +104,16 @@ export interface SlashSessionRouteResult {
 
 export interface SlashPlanArtifact {
   planId: string;
-  status: "awaiting_acceptance" | "accepted" | "auto_accepted" | "rejected";
+  status:
+    | "awaiting_acceptance"
+    | "accepted"
+    | "auto_accepted"
+    | "verifying_resume"
+    | "implementing"
+    | "interrupted"
+    | "complete"
+    | "rejected"
+    | "cancelled";
 }
 
 export interface SlashPermissionRequest {
@@ -147,7 +154,7 @@ export interface SlashCommandContext {
 
   startNewSession: () => Promise<void>;
   openModelCenter: () => void;
-  interrupt: () => Promise<boolean>;
+  interrupt: (replacementText?: string) => Promise<boolean>;
   /** Inject text into the running turn without stopping it. */
   steer: (text: string) => Promise<boolean>;
   insertAssistantMessage: (content: string) => string;
@@ -158,7 +165,16 @@ export interface SlashCommandContext {
 
   listSkills: () => Promise<SlashSkillEntry[]>;
   readSkill: (id: string) => Promise<{ id: string; name: string; content: string }>;
-  sendSkill: (skill: { id: string; name: string; content: string }, args: string) => Promise<void>;
+  sendSkill: (
+    skill: { id: string; name: string; content: string },
+    args: string,
+    visible?: string,
+  ) => Promise<void>;
+  /** The draft exactly as the user wrote it, when a command was found inside a
+   *  sentence rather than at the start. The command still receives clean
+   *  arguments, but the transcript keeps the sentence whole — lifting the token
+   *  out of the middle of a line rewrote what the user said. */
+  visibleMessage?: string;
 
   createLoop: (input: SlashLoopCreateInput) => Promise<SlashMutationResult>;
   listLoops: () => Promise<SlashLoopEntry[]>;
@@ -192,6 +208,12 @@ export interface SlashDispatchResult {
   keepInput: boolean;
   commandName?: string;
   compactTriggered?: boolean;
+  /**
+   * Some commands are local controls with an inline model request. The
+   * composer dispatches the command first, then forwards this exact payload
+   * through the normal send path so the request is never swallowed.
+   */
+  forwardMessage?: string;
 }
 
 function meta(
@@ -279,7 +301,7 @@ export const SLASH_COMMANDS: SlashCommandDefinition[] = [
   {
     name: "goal-set",
     displayName: "goal [objective]",
-    description: "Set an objective that rides every turn (/goal clear to remove)",
+    description: "Set an objective the agent cannot end a turn without meeting (/goal clear to remove)",
     fillInput: "/goal ",
     hidden: true,
     metadata: meta("goal-set", {
@@ -373,6 +395,26 @@ export const SLASH_COMMANDS: SlashCommandDefinition[] = [
     }),
   },
   {
+    name: "image",
+    displayName: "image [prompt]",
+    // image-generation spec §5: the disclosure is part of the affordance. A
+    // user reasoning "I am running a local model" would otherwise get this
+    // wrong, and a prompt is content — it can carry anything they were relying
+    // on staying on their machine.
+    description: "Generate an image (sends the prompt to ChatGPT; needs a connected subscription)",
+    fillInput: "/image ",
+    metadata: meta("image", {
+      argumentShape: "required-text",
+      transports: desktopAndBridge,
+      sideEffectClass: "prompt-expand",
+      modelTurn: "always",
+      sessionScope: "none",
+      authRequirement: "bridge-sender",
+      uiRequirement: "composer",
+      replyShape: "assistant-markdown",
+    }),
+  },
+  {
     name: "model",
     description: "Open Model Control Center",
     metadata: meta("model", {
@@ -390,7 +432,7 @@ export const SLASH_COMMANDS: SlashCommandDefinition[] = [
     name: "plan",
     description: "Plan-first: write a plan for review before implementing (next message)",
     metadata: meta("plan", {
-      argumentShape: "none",
+      argumentShape: "optional-text",
       transports: desktopAndBridge,
       sideEffectClass: "plan",
       modelTurn: "never",
@@ -528,7 +570,7 @@ export const SLASH_COMMANDS: SlashCommandDefinition[] = [
   },
   {
     name: "interrupt",
-    description: "Steer the active run with a mid-task message (bare /interrupt stops it)",
+    description: "Hard-cancel the active run; optional text starts a replacement turn",
     metadata: meta("interrupt", {
       argumentShape: "optional-text",
       transports: desktopAndBridge,
@@ -541,13 +583,9 @@ export const SLASH_COMMANDS: SlashCommandDefinition[] = [
     }),
   },
   {
-    name: "interrupt-steer",
-    displayName: "interrupt [message]",
-    description: "Inject a message into the running generation without stopping it",
-    fillInput: "/interrupt ",
-    hidden: true,
-    metadata: meta("interrupt-steer", {
-      aliases: ["interrupt"],
+    name: "steer",
+    description: "Queue guidance for the running generation without stopping it",
+    metadata: meta("steer", {
       argumentShape: "optional-text",
       transports: desktopAndBridge,
       sideEffectClass: "stateful",
@@ -599,6 +637,26 @@ export function filterSlashCommands(
   });
 }
 
+/** COMPOSER-DRAFT-001: resolve a persisted staged-command name (built-in,
+ *  alias, or dynamic skill entry) back to its definition. Returns null when the
+ *  name no longer exists so a restored draft degrades to plain text. */
+export function resolveSlashCommand(
+  name: string,
+  extra: SlashCommandDefinition[] = [],
+): SlashCommandDefinition | null {
+  const normalized = name.trim().replace(/^\//, "").toLowerCase();
+  if (!normalized) return null;
+  const builtin = COMMAND_BY_NAME.get(normalized);
+  if (builtin) return builtin;
+  return (
+    extra.find(
+      (command) =>
+        command.name.toLowerCase() === normalized ||
+        command.metadata.aliases.some((alias) => alias.toLowerCase() === normalized),
+    ) ?? null
+  );
+}
+
 export function skillSlashCommandDefinitions(skills: SlashSkillEntry[]): SlashCommandDefinition[] {
   return skills
     .filter((skill) => skill.origin !== "sandbox")
@@ -631,6 +689,114 @@ export function parseSlashInput(input: string): { name: string; args: string[] }
   };
 }
 
+export interface ActiveSlashToken {
+  tokenStart: number;
+  tokenEnd: number;
+  query: string;
+  followsWhitespace: boolean;
+}
+
+/**
+ * Return the slash command token immediately surrounding the caret. A slash
+ * is a command opener only at the beginning of the draft or after whitespace;
+ * punctuation and ordinary word characters remain ordinary prose.
+ */
+export function extractActiveSlashToken(draft: string, caret: number): ActiveSlashToken | null {
+  const boundedCaret = Math.max(0, Math.min(caret, draft.length));
+  const beforeCaret = draft.slice(0, boundedCaret);
+  const slashStart = beforeCaret.search(/(?:^|\s)\/[^\s]*$/);
+  if (slashStart < 0) return null;
+  const tokenStart = beforeCaret[slashStart] === "/" ? slashStart : slashStart + 1;
+  if (tokenStart > 0 && !/\s/.test(draft[tokenStart - 1] ?? "")) return null;
+  const tokenEndMatch = /\S*/.exec(draft.slice(tokenStart));
+  const tokenEnd = tokenStart + (tokenEndMatch?.[0].length ?? 0);
+  const token = draft.slice(tokenStart, tokenEnd);
+  if (!token.startsWith("/")) return null;
+  return {
+    tokenStart,
+    tokenEnd,
+    query: draft.slice(tokenStart + 1, boundedCaret),
+    followsWhitespace: tokenStart === 0 || /\s/.test(draft[tokenStart - 1] ?? ""),
+  };
+}
+
+/** A slash command found somewhere inside a draft, with the message that
+ *  remains once the command token itself is lifted out. */
+export interface EmbeddedSlashCommand {
+  command: SlashCommandDefinition;
+  tokenStart: number;
+  tokenEnd: number;
+  /** The token exactly as typed, e.g. `/some-skill`. */
+  token: string;
+  /** Everything the user wrote apart from the token — the command's arguments. */
+  rest: string;
+}
+
+/** Every `/word` in a draft that opens at the start or after whitespace.
+ *  Punctuation-adjacent slashes (paths, URLs, dates) are not command openers. */
+export function slashTokenSpans(draft: string): Array<{ start: number; end: number; name: string }> {
+  const spans: Array<{ start: number; end: number; name: string }> = [];
+  const pattern = /(^|\s)(\/[^\s]+)/g;
+  let match: RegExpExecArray | null;
+  while ((match = pattern.exec(draft)) !== null) {
+    const start = match.index + match[1].length;
+    spans.push({ start, end: start + match[2].length, name: match[2].slice(1) });
+  }
+  return spans;
+}
+
+/**
+ * Find the command a draft is invoking, wherever the user put it.
+ *
+ * A slash command is a command because of what it is, not where it sits. The
+ * previous rule only dispatched a draft that *began* with `/`, so a command
+ * written mid-sentence autocompleted, looked accepted, and then went to the
+ * model as ordinary prose — the request silently became a description of
+ * itself. The first token that resolves to a real command wins; unknown
+ * tokens stay prose.
+ */
+export function findEmbeddedSlashCommands(
+  draft: string,
+  extra: SlashCommandDefinition[] = [],
+): EmbeddedSlashCommand[] {
+  const resolved = slashTokenSpans(draft)
+    .map((span) => ({ span, command: resolveSlashCommand(span.name, extra) }))
+    .filter((entry): entry is { span: { start: number; end: number; name: string }; command: SlashCommandDefinition } =>
+      entry.command !== null,
+    );
+  if (resolved.length === 0) return [];
+  // Each command owns the prose that follows it, up to the next command. Any
+  // text written before the first command belongs to that first command —
+  // "check the repo then /some-skill ship it" is one request, not a
+  // stray fragment plus a bare command.
+  const lead = draft.slice(0, resolved[0].span.start);
+  return resolved.map(({ span, command }, index) => {
+    const next = resolved[index + 1]?.span.start ?? draft.length;
+    const following = draft.slice(span.end, next);
+    const rest = `${index === 0 ? lead : ""} ${following}`.replace(/\s+/g, " ").trim();
+    return { command, tokenStart: span.start, tokenEnd: span.end, token: draft.slice(span.start, span.end), rest };
+  });
+}
+
+/** The slash token the caret sits at the end of, if any. Backspace uses this
+ *  to remove a command as one unit rather than a letter at a time. */
+export function slashTokenEndingAt(draft: string, caret: number): { start: number; end: number } | null {
+  return slashTokenSpans(draft).find((span) => span.end === caret) ?? null;
+}
+
+export function replaceActiveSlashToken(
+  draft: string,
+  caret: number,
+  replacement: string,
+): { draft: string; caret: number } {
+  const token = extractActiveSlashToken(draft, caret);
+  if (!token) return { draft, caret: Math.max(0, Math.min(caret, draft.length)) };
+  return {
+    draft: `${draft.slice(0, token.tokenStart)}${replacement}${draft.slice(token.tokenEnd)}`,
+    caret: token.tokenStart + replacement.length,
+  };
+}
+
 export function slashHelpText(transport: SlashTransport = "desktop"): string {
   const commands = SLASH_COMMANDS.filter((command) => !command.hidden && command.metadata.transports.includes(transport))
     .map((command) => `**/${command.name}** - ${command.description}`)
@@ -652,7 +818,7 @@ export function parseLoopInterval(token: string): {
 }
 
 function errorText(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
+  return describeError(error);
 }
 
 function commandFor(name: string): SlashCommandDefinition | undefined {
@@ -755,41 +921,22 @@ async function handleSkills(args: string[], context: SlashCommandContext): Promi
   return done;
 }
 
-async function runSkill(match: SlashSkillEntry, rest: string, context: SlashCommandContext): Promise<void> {
-  // AGENTIC-PLAN-ENTRY-001: the agentic planning skill is privileged — its
-  // invocation enters the authoritative planning pipeline (sendSkillMessage
-  // routes it into the hidden plan stream + backend intake), so it needs a
-  // request to plan and a mode whose Task Board can receive the plan.
-  if (match.id === AGENTIC_PLANNING_SKILL_ID) {
-    if (!rest.trim()) {
-      reply(
-        context,
-        "Describe the work to plan: `/agentic-planning <request>`. The agentic planner drafts the execution plan onto the Task Board for you.",
-      );
-      await emitSlashEvent(context, "refused", {
-        command: match.id,
-        canonicalCommand: "skill",
-        reason: "agentic planning requires a request",
-      });
-      return;
-    }
-    const mode = await Promise.resolve(context.getInteractionMode?.() ?? null);
-    if (mode === "caveman") {
-      reply(
-        context,
-        "Agentic planning runs in Agentic Caveman or Code Dweller mode. Switch with `/mode agentic` or `/mode code`, or use `/plan` for the plan-first review workflow.",
-      );
-      await emitSlashEvent(context, "refused", {
-        command: match.id,
-        canonicalCommand: "skill",
-        reason: "agentic planning unavailable in caveman mode",
-      });
-      return;
-    }
+/**
+ * Runs a skill. Returns `true` when the invocation was **refused** (nothing was
+ * sent) so the caller can keep the user's composer input instead of clearing
+ * it — a refusal must never swallow the prompt the user typed. Returns `false`
+ * once the skill has actually been dispatched.
+ */
+async function runSkill(match: SlashSkillEntry, rest: string, context: SlashCommandContext): Promise<boolean> {
+  let body: Awaited<ReturnType<SlashCommandContext["readSkill"]>>;
+  try {
+    body = await context.readSkill(match.id);
+  } catch (error) {
+    reply(context, `Could not read **${match.id}**: ${errorText(error)}`);
+    return true;
   }
   try {
-    const body = await context.readSkill(match.id);
-    await context.sendSkill({ id: body.id, name: body.name, content: body.content }, rest);
+    await context.sendSkill({ id: body.id, name: body.name, content: body.content }, rest, context.visibleMessage);
     bridgeReply(context, `Running skill **${body.name}**.`);
     await emitSlashEvent(context, "state_changed", {
       command: match.id,
@@ -797,9 +944,77 @@ async function runSkill(match: SlashSkillEntry, rest: string, context: SlashComm
       outcome: "skill_invoked",
       metadata: { skillId: match.id },
     });
+    return false;
   } catch (error) {
     reply(context, `Could not run **${match.id}**: ${errorText(error)}`);
+    // sendSkill owns persistence of the submitted user turn. Once dispatch
+    // starts, restoring the composer duplicates a message already in chat.
+    return false;
   }
+}
+
+/**
+ * `/image` is a thin wrapper: it invokes the same `create_image` tool the model
+ * would call on its own (image-generation spec §6.2), so there is one code path
+ * and one permission gate whether the request arrives as prose or as a command.
+ *
+ * §5 is why availability is checked *first*. With no ChatGPT subscription
+ * connected the command must be unavailable with the reason given — not
+ * silently absent, and not a runtime failure after the user has already
+ * committed to the request.
+ */
+async function handleImage(
+  args: string[],
+  context: SlashCommandContext,
+): Promise<SlashDispatchResult> {
+  const done: SlashDispatchResult = { handled: true, keepInput: false, commandName: "image" };
+  const prompt = args.join(" ").trim();
+  if (!prompt) {
+    reply(context, "Describe the image: `/image a lighthouse in fog`.");
+    return { ...done, keepInput: true };
+  }
+  let availability: ImageGenerationAvailability;
+  try {
+    availability = await imageGenerationAvailability();
+  } catch (error) {
+    reply(context, `Could not check image generation availability: ${errorText(error)}`);
+    return { ...done, keepInput: true };
+  }
+  if (!availability.available) {
+    reply(context, `**Image generation is unavailable.** ${availability.reason ?? availability.disclosure}`);
+    await emitSlashEvent(context, "refused", {
+      command: "image",
+      canonicalCommand: "image",
+      reason: availability.reason ?? "provider not connected",
+    });
+    return { ...done, keepInput: true };
+  }
+  try {
+    await context.sendSkill(
+      {
+        id: "image",
+        name: "Generate image",
+        content: [
+          "The user asked for an image. Call the `create_image` tool with their request as the prompt.",
+          "",
+          availability.disclosure,
+          "",
+          "Do not describe an image instead of generating one, and do not ask for clarification unless the request is genuinely unusable. After the tool returns, the image is already displayed to the user — say what you generated rather than restating the prompt.",
+        ].join("\n"),
+      },
+      prompt,
+    );
+  } catch (error) {
+    reply(context, `Could not start image generation: ${errorText(error)}`);
+    return done;
+  }
+  await emitSlashEvent(context, "state_changed", {
+    command: "image",
+    canonicalCommand: "image",
+    outcome: "image_requested",
+    metadata: { providerId: availability.providerId },
+  });
+  return done;
 }
 
 async function handleSkill(args: string[], context: SlashCommandContext): Promise<SlashDispatchResult> {
@@ -828,8 +1043,8 @@ async function handleSkill(args: string[], context: SlashCommandContext): Promis
     reply(context, `**${match.id}** is a sandbox skill; promote it to \`skills/\` first.`);
     return done;
   }
-  await runSkill(match, rest, context);
-  return done;
+  const refused = await runSkill(match, rest, context);
+  return { ...done, keepInput: refused };
 }
 
 async function handleLoop(args: string[], context: SlashCommandContext): Promise<SlashDispatchResult> {
@@ -891,7 +1106,7 @@ async function handleLoop(args: string[], context: SlashCommandContext): Promise
     reply(
       context,
       result.ok
-        ? `**Loop created** - every ${interval.intervalCount} ${interval.intervalUnit}: ${prompt}\n\nManage it in Cave Workshop -> Pulses, or list with \`/loop\`.`
+        ? `**Loop created** - every ${interval.intervalCount} ${interval.intervalUnit}: ${prompt}\n\nList or stop loops in this session with \`/loop\`.`
         : `Could not create loop: ${result.reason ?? "unknown error"}.`,
     );
     await emitSlashEvent(context, "state_changed", { command: "loop", canonicalCommand: "loop", outcome: result.ok ? "loop_created" : "loop_create_failed" });
@@ -1237,11 +1452,27 @@ async function dispatchParsedCommand(
         compactTriggered: result.compactFired,
       };
     }
+    case "image":
+      return handleImage(parsed.args, context);
     case "model":
       context.openModelCenter();
       return { handled: true, keepInput: false, commandName: "model" };
     case "plan":
       context.armPlanFirst();
+      const inlineRequest = parsed.args.join(" ").trim();
+      if (inlineRequest) {
+        await emitSlashEvent(context, "state_changed", {
+          command: "plan",
+          canonicalCommand: "plan",
+          outcome: "plan_first_inline_forwarded",
+        });
+        return {
+          handled: true,
+          keepInput: false,
+          commandName: "plan",
+          forwardMessage: inlineRequest,
+        };
+      }
       reply(
         context,
         "**Plan-first armed.** Your next message runs the plan workflow: I write an implementation plan to the Artifacts tab for your review before touching anything.",
@@ -1263,19 +1494,34 @@ async function dispatchParsedCommand(
     case "interrupt": {
       const text = parsed.args.join(" ").trim();
       if (text) {
-        const steered = await context.steer(text);
-        if (!steered) {
-          reply(context, "Nothing is running to steer. Send it as a normal message instead.");
+        const interrupted = await context.interrupt(text);
+        if (!interrupted) {
+          reply(context, "Nothing is running to interrupt. Send it as a normal message instead.");
           return { handled: true, keepInput: true, commandName: "interrupt" };
         }
-        bridgeReply(context, "Steered the active generation.");
-        await emitSlashEvent(context, "state_changed", { command: "interrupt", canonicalCommand: "interrupt", outcome: "steered" });
+        reply(context, "Interrupted active generation and started the replacement turn.");
+        await emitSlashEvent(context, "state_changed", { command: "interrupt", canonicalCommand: "interrupt", outcome: "interrupted_replacement_started" });
         return { handled: true, keepInput: false, commandName: "interrupt" };
       }
       const stopped = await context.interrupt();
       reply(context, stopped ? "Interrupted active generation." : "No active generation to interrupt.");
       await emitSlashEvent(context, "state_changed", { command: "interrupt", canonicalCommand: "interrupt", outcome: stopped ? "interrupted" : "no_active_generation" });
       return { handled: true, keepInput: false, commandName: "interrupt" };
+    }
+    case "steer": {
+      const text = parsed.args.join(" ").trim();
+      if (!text) {
+        reply(context, "Use `/steer <message>` to queue guidance for the active generation.");
+        return { handled: true, keepInput: false, commandName: "steer" };
+      }
+      const steered = await context.steer(text);
+      if (!steered) {
+        reply(context, "Nothing is running to steer. Send it as a normal message instead.");
+        return { handled: true, keepInput: true, commandName: "steer" };
+      }
+      bridgeReply(context, "Queued guidance for the active generation.");
+      await emitSlashEvent(context, "state_changed", { command: "steer", canonicalCommand: "steer", outcome: "steered" });
+      return { handled: true, keepInput: false, commandName: "steer" };
     }
     default:
       break;
@@ -1293,8 +1539,8 @@ async function dispatchParsedCommand(
       (skill.id.toLowerCase() === parsed.name || skillCommandName(skill.id) === parsed.name),
   );
   if (!match) return { handled: false, keepInput: false };
-  await runSkill(match, parsed.args.join(" "), context);
-  return { handled: true, keepInput: false, commandName: match.id };
+  const refused = await runSkill(match, parsed.args.join(" "), context);
+  return { handled: true, keepInput: refused, commandName: match.id };
 }
 
 export async function dispatchSlashCommand(

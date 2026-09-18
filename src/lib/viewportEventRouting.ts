@@ -6,12 +6,12 @@ export type ViewportTabId =
   | "code"
   | "terminal"
   | "browser"
-  | "reasoning"
-  | "artifacts";
+  | "reasoning";
 
-// PLAN-GATE-001 lifecycle events routed to the Artifacts tab. Exact names —
-// the agentic planner has its own plan* events (planMaterialized, planSurface,
-// planParseError) that stay on the status tab.
+// PLAN-GATE-001 lifecycle events. The artifacts themselves live in their own
+// panel now, so these land on Status: the viewport still reports that something
+// happened, and the panel holds the thing that happened. These are Code Mode
+// plan events; the agentic planner that had its own plan* events is gone.
 const ARTIFACT_EVENT_TYPES = new Set([
   "planartifactcreated",
   "planaccepted",
@@ -21,6 +21,11 @@ const ARTIFACT_EVENT_TYPES = new Set([
   "plantaskupdated",
   "plantaskgateblocked",
   "implementationsummarycreated",
+  "planinterrupted",
+  "planresumed",
+  "planresumevalidated",
+  "plancompleted",
+  "plancancelled",
 ]);
 
 export type ObservationRecord = Record<string, unknown>;
@@ -48,7 +53,7 @@ export function eventTab(event: ExecutionEvent): ViewportTabId {
   // Exact match first so a generic tool event can never masquerade as terminal.
   if (isAgentRunCommand(event)) return "terminal";
   const type = String(event.type ?? "").toLowerCase();
-  if (ARTIFACT_EVENT_TYPES.has(type)) return "artifacts";
+  if (ARTIFACT_EVENT_TYPES.has(type)) return "status";
   if (type.includes("browser") || type.includes("debug")) return "browser";
   if (type.includes("reason")) return "reasoning";
   if (type.includes("diff")) return "live_diff";

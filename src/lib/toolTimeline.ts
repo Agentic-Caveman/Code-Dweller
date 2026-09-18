@@ -13,11 +13,12 @@
 //     tool row; they never become progress narration.
 //
 // Correlation to a host chat bubble is by backend-owned `hostMessageId`; the
-// live store (toolTimelineStore) uses `requestId`/`taskId`/`toolCallId` only as
+// live store (toolTimelineStore) uses `requestId`/`toolCallId` only as
 // lookup keys, never to infer the host.
 // ---------------------------------------------------------------------------
 
 import type { ExecutionEvent } from "../ipc/executionStream";
+import type { PersistedSegmentAnchor } from "../ipc/segmentAnchors";
 
 export const TOOL_TIMELINE_SCHEMA_VERSION = 1;
 
@@ -65,7 +66,6 @@ export type ToolTimelineSource = "chat" | "agentic" | "code";
 export interface ToolCorrelation {
   toolCallId: string;
   requestId?: string;
-  taskId?: string;
   hostMessageId?: string;
 }
 
@@ -73,7 +73,6 @@ export interface ToolTimelineHost {
   messageId: string;
   source: ToolTimelineSource;
   requestId?: string;
-  taskId?: string;
 }
 
 export interface ToolTargetView {
@@ -173,6 +172,31 @@ export interface ToolCall {
   lastEventSeq?: number;
 }
 
+/** A WS8 periodic-synthesis anchor, as a timeline row.
+ *
+ *  The anchor's own content is a JSON record the model writes for the anchor
+ *  chain, not prose for the reader — it reached the transcript only because a
+ *  synthesis pass streams like any other pass. The backend already emits a full
+ *  lifecycle for it (`synthesisGateFired` → `segmentAnchorCreated` /
+ *  `synthesisTurnRejected`), so the row reports what happened and the record
+ *  stays where it belongs: in context for the model and in the execution log. */
+export interface SegmentAnchor {
+  segmentIndex: number;
+  status: "running" | "recorded" | "rejected";
+  anchorId?: string;
+  /** Why the gate fired — call count or context pressure. */
+  triggerReason?: string;
+  toolCallCount?: number;
+  evidenceRefCount?: number;
+  validationStatus?: string;
+  contextPressureAtCreation?: number;
+  toolCallCompaction?: "append" | "replace";
+  replacedToolCallCount?: number;
+  /** Set only on rejection, so a failed synthesis is legible rather than silent. */
+  rejectedReason?: string;
+  rejectedPhase?: string;
+}
+
 export interface ToolWorkspaceCheckpoint {
   checkpointId: string;
   supersededCheckpointId?: string;
@@ -193,6 +217,21 @@ export interface ToolWorkspaceCheckpoint {
   internal?: boolean;
 }
 
+/** A local turn whose committed baseline is already over the safe input
+ * threshold. Transient tool pairs may have been reclaimed once, but the
+ * session still needs compaction at the next turn boundary. */
+export interface SessionCompactionRequired {
+  sessionId?: string;
+  requestId?: string;
+  committedBaselineTokens: number;
+  liveWorkspaceTokens: number;
+  projectedTokens: number;
+  triggerThreshold: number;
+  reclaimedPairs: number;
+  projectedTokensAfterReclaim: number;
+  message?: string;
+}
+
 // Lifecycle of an inline diff card, driven by the backend code-mode events
 // (codeModePendingDiff / codeModeDiffApplied / codeModeDiffUndone /
 // codeModeDiffRejected). The card component derives its live actions from the
@@ -208,20 +247,65 @@ const DIFF_CARD_LIFECYCLES: ReadonlySet<DiffCardLifecycle> = new Set([
 ]);
 
 // A compact, clickable reference to an artifact rendered elsewhere (the
-// Viewport → Artifacts tab). Replaces dumping a full artifact blob (e.g. the
-// accepted implementation plan markdown) into Task Work as progress prose.
-export type ArtifactLinkType = "implementation_plan";
+// Viewport → Artifacts tab, or the workflow DAG review surface). Replaces
+// dumping a full artifact blob (e.g. the accepted implementation plan
+// markdown) into Task Work as progress prose.
+export type ArtifactLinkType = "implementation_plan" | "workflow_plan";
+
+// Generic inline-chat artifact descriptor shared by slash-plan and agentic
+// workflow plans. The two systems share chat placement and interaction only:
+// their stores, formats, and destination views stay separate.
+export type ArtifactLinkDescriptor =
+  | { artifactType: "implementation_plan"; label: string; planId?: string }
+  | {
+      artifactType: "workflow_plan";
+      label: string;
+      workflowId: string;
+      revisionId: string;
+      status: string;
+      phaseCount: number;
+      taskCount: number;
+    };
+
+export type ArtifactTarget =
+  | { kind: "implementation_plan"; planId?: string }
+  | { kind: "workflow_plan"; workflowId: string; revisionId: string };
+
+/** Pure routing: which destination a chat artifact opens. */
+export function artifactTarget(descriptor: ArtifactLinkDescriptor): ArtifactTarget {
+  if (descriptor.artifactType === "workflow_plan") {
+    return {
+      kind: "workflow_plan",
+      workflowId: descriptor.workflowId,
+      revisionId: descriptor.revisionId,
+    };
+  }
+  return { kind: "implementation_plan", planId: descriptor.planId };
+}
 
 export type ToolTimelineItem =
   | { kind: "progress"; id: string; content: string }
+  /** Reasoning emitted between tool rounds. Structurally identical to
+   *  `progress` and deliberately a separate kind: both used to be `progress`,
+   *  so the renderer could not tell the model's narration from its thinking and
+   *  gave both the reasoning lane's accent rule — the loudest treatment in the
+   *  turn applied to the most ordinary text in it. */
+  | { kind: "reasoning"; id: string; content: string }
   | { kind: "toolGroup"; id: string; title: string; tools: ToolCall[] }
   | { kind: "checkpoint"; id: string; checkpoint: ToolWorkspaceCheckpoint }
+  | { kind: "compactionRequired"; id: string; compaction: SessionCompactionRequired }
+  | { kind: "anchor"; id: string; anchor: SegmentAnchor }
   | {
       kind: "artifactLink";
       id: string;
       artifactType: ArtifactLinkType;
       label: string;
       planId?: string;
+      workflowId?: string;
+      revisionId?: string;
+      status?: string;
+      phaseCount?: number;
+      taskCount?: number;
     }
   | {
       kind: "diffCard";
@@ -230,7 +314,39 @@ export type ToolTimelineItem =
       added: number;
       removed: number;
       lifecycle: DiffCardLifecycle;
-    };
+    }
+  | ImageCardItem;
+
+/** A generated image, from placeholder to result (image-generation spec §6.3,
+ *  §6.4). `imageBase64` is live display transport only — it is stripped before
+ *  the timeline is persisted, and rehydrated from `path` on reopen, so a
+ *  session file never carries megabytes of image per turn. */
+export interface ImageCardItem {
+  kind: "imageCard";
+  id: string;
+  status: ImageCardStatus;
+  providerId: string;
+  prompt?: string;
+  path?: string;
+  mimeType?: string;
+  width?: number;
+  height?: number;
+  byteLength?: number;
+  modelId?: string;
+  imageBase64?: string;
+  /** True while `imageBase64` holds a progressive frame rather than the result. */
+  partial?: boolean;
+  error?: string;
+  classification?: string;
+}
+
+export type ImageCardStatus = "generating" | "ready" | "failed";
+
+const IMAGE_CARD_STATUSES: ReadonlySet<string> = new Set([
+  "generating",
+  "ready",
+  "failed",
+]);
 
 export interface ToolTimeline {
   schemaVersion: number;
@@ -246,13 +362,35 @@ export function normalizeToolTimeline(timeline: unknown): ToolTimeline | undefin
   for (const item of candidate.items as unknown[]) {
     if (!item || typeof item !== "object") continue;
     const entry = item as ToolTimelineItem;
-    if (entry.kind === "progress" || entry.kind === "checkpoint") {
+    if (
+      entry.kind === "progress" ||
+      entry.kind === "reasoning" ||
+      entry.kind === "checkpoint" ||
+      entry.kind === "compactionRequired"
+    ) {
       items.push(entry);
       continue;
     }
     if (entry.kind === "artifactLink") {
-      if (typeof entry.label === "string" && entry.label && entry.artifactType === "implementation_plan") {
+      const validLabel = typeof entry.label === "string" && entry.label;
+      if (validLabel && entry.artifactType === "implementation_plan") {
         items.push(entry);
+      } else if (
+        validLabel &&
+        entry.artifactType === "workflow_plan" &&
+        typeof entry.workflowId === "string" && entry.workflowId &&
+        typeof entry.revisionId === "string" && entry.revisionId
+      ) {
+        items.push(entry);
+      }
+      continue;
+    }
+    if (entry.kind === "imageCard") {
+      // A restored card keeps its identity and its path; the bytes come back
+      // from disk, never from the session file.
+      if (typeof entry.id === "string" && entry.id && IMAGE_CARD_STATUSES.has(entry.status)) {
+        const { imageBase64: _dropped, ...rest } = entry;
+        items.push({ ...rest, partial: false });
       }
       continue;
     }
@@ -355,6 +493,18 @@ type NormalizedToolEventBody =
       timestamp?: string;
     }
   | {
+      kind: "compactionRequired";
+      compaction: SessionCompactionRequired;
+      correlation: ToolCorrelation;
+      timestamp?: string;
+    }
+  | {
+      kind: "anchor";
+      anchor: SegmentAnchor;
+      correlation: ToolCorrelation;
+      timestamp?: string;
+    }
+  | {
       kind: "started";
       toolCallId: string;
       toolName: string;
@@ -402,10 +552,24 @@ type NormalizedToolEventBody =
 
 // Every normalized event carries the backend per-run `seq` (TIMELINE-ORDER-001).
 export type NormalizedToolEvent = NormalizedToolEventBody & { seq?: number };
-type NormalizedToolLifecycleEvent = Exclude<NormalizedToolEvent, { kind: "checkpoint" }>;
+/** Events that address a tool row by `toolCallId`. Checkpoints and anchors are
+ *  standalone rows with no tool call behind them, so they are excluded here and
+ *  handled before this type is ever reached. */
+type NormalizedToolLifecycleEvent = Exclude<
+  NormalizedToolEvent,
+  { kind: "checkpoint" } | { kind: "compactionRequired" } | { kind: "anchor" }
+>;
 
 function str(value: unknown): string | undefined {
   return typeof value === "string" && value.length > 0 ? value : undefined;
+}
+
+export function capTimelineText(value: string | undefined, maxLength = 500): string | undefined {
+  if (!value) return undefined;
+  if (value.length <= maxLength) {
+    return value;
+  }
+  return `${value.slice(0, maxLength - 1)}…`;
 }
 
 export function eventSequence(event: Pick<ExecutionEvent, "seq" | "sequence">): number | undefined {
@@ -492,7 +656,6 @@ function correlationFrom(event: ExecutionEvent, toolCallId: string): ToolCorrela
   return {
     toolCallId,
     requestId: str(event.hostRequestId) ?? str(event.requestId),
-    taskId: str(event.taskId),
     hostMessageId: str(event.hostMessageId),
   };
 }
@@ -505,6 +668,67 @@ export function normalizeExecutionEvent(event: ExecutionEvent): NormalizedToolEv
   const seq = eventSequence(event);
   const withSeq = (body: NormalizedToolEventBody): NormalizedToolEvent => ({ ...body, seq });
   const timestamp = str(event.timestamp);
+  // WS8 anchor lifecycle. Three events, one row: the gate firing opens it, and
+  // either outcome closes it. Without this the only trace a user had was the
+  // synthesis JSON landing in the message body.
+  if (type === "synthesisGateFired") {
+    const segmentIndex = typeof event.segmentIndex === "number" ? event.segmentIndex : 0;
+    if (!segmentIndex) return null;
+    return withSeq({
+      kind: "anchor",
+      anchor: {
+        segmentIndex,
+        status: "running",
+        triggerReason: str(event.triggerReason),
+        toolCallCount: typeof event.toolCallsExecuted === "number" ? event.toolCallsExecuted : undefined,
+      },
+      correlation: correlationFrom(event, `anchor-${segmentIndex}`),
+      timestamp,
+    });
+  }
+  if (type === "segmentAnchorCreated") {
+    const segmentIndex = typeof event.segmentIndex === "number" ? event.segmentIndex : 0;
+    if (!segmentIndex) return null;
+    return withSeq({
+      kind: "anchor",
+      anchor: {
+        segmentIndex,
+        status: "recorded",
+        anchorId: str(event.anchorId),
+        triggerReason: str(event.triggerReason),
+        toolCallCount: typeof event.toolCallCount === "number" ? event.toolCallCount : undefined,
+        evidenceRefCount: typeof event.evidenceRefCount === "number" ? event.evidenceRefCount : undefined,
+        validationStatus: str(event.validationStatus),
+        contextPressureAtCreation:
+          typeof event.contextPressureAtCreation === "number" ? event.contextPressureAtCreation : undefined,
+        toolCallCompaction:
+          event.toolCallCompaction === "replace" || event.toolCallCompaction === "append"
+            ? event.toolCallCompaction
+            : undefined,
+        replacedToolCallCount:
+          typeof event.replacedToolCallCount === "number" ? event.replacedToolCallCount : undefined,
+      },
+      correlation: correlationFrom(event, `anchor-${segmentIndex}`),
+      timestamp,
+    });
+  }
+  if (type === "synthesisTurnRejected") {
+    const segmentIndex = typeof event.segmentIndex === "number" ? event.segmentIndex : 0;
+    return withSeq({
+      kind: "anchor",
+      anchor: {
+        // New backend events carry the segment so a rejection can settle the
+        // correct row even when another session has a live anchor at the same
+        // time. Keep the zero-index fallback for legacy traces only.
+        segmentIndex,
+        status: "rejected",
+        rejectedReason: capTimelineText(str(event.reason), 500),
+        rejectedPhase: str(event.phase),
+      },
+      correlation: correlationFrom(event, segmentIndex ? `anchor-${segmentIndex}` : "anchor-rejected"),
+      timestamp,
+    });
+  }
   if (type === "toolWorkspaceCheckpointed") {
     const checkpointId = str(event.checkpointId);
     if (!checkpointId) return null;
@@ -530,6 +754,37 @@ export function normalizeExecutionEvent(event: ExecutionEvent): NormalizedToolEv
         internal: event.internal === true,
       },
       correlation: correlationFrom(event, checkpointId),
+      timestamp,
+    });
+  }
+  if (type === "sessionCompactionRequired") {
+    const committedBaselineTokens =
+      typeof event.committedBaselineTokens === "number" ? event.committedBaselineTokens : 0;
+    const liveWorkspaceTokens =
+      typeof event.liveWorkspaceTokens === "number" ? event.liveWorkspaceTokens : 0;
+    const projectedTokens = typeof event.projectedTokens === "number" ? event.projectedTokens : 0;
+    const triggerThreshold =
+      typeof event.triggerThreshold === "number" ? event.triggerThreshold : 0;
+    const reclaimedPairs = typeof event.reclaimedPairs === "number" ? event.reclaimedPairs : 0;
+    const projectedTokensAfterReclaim =
+      typeof event.projectedTokensAfterReclaim === "number"
+        ? event.projectedTokensAfterReclaim
+        : projectedTokens;
+    if (triggerThreshold <= 0) return null;
+    return withSeq({
+      kind: "compactionRequired",
+      compaction: {
+        sessionId: str(event.sessionId),
+        requestId: str(event.requestId),
+        committedBaselineTokens,
+        liveWorkspaceTokens,
+        projectedTokens,
+        triggerThreshold,
+        reclaimedPairs,
+        projectedTokensAfterReclaim,
+        message: capTimelineText(str(event.message), 500),
+      },
+      correlation: correlationFrom(event, "session-compaction-required"),
       timestamp,
     });
   }
@@ -569,6 +824,12 @@ export function normalizeExecutionEvent(event: ExecutionEvent): NormalizedToolEv
       });
     }
     case "toolExecutionResumed":
+      return withSeq({ kind: "resumed", toolCallId, correlation, timestamp });
+    // A session/standing grant clears the call without ever prompting, so it
+    // emits neither permissionRequested nor permissionResolved. Treat it as the
+    // resume it is — otherwise the row sits at `pending` until it finishes and
+    // the badge reports permission history instead of run state.
+    case "permissionGranted":
       return withSeq({ kind: "resumed", toolCallId, correlation, timestamp });
     case "permissionResolved":
       return withSeq({
@@ -638,6 +899,20 @@ function findToolIndex(
 /** Append a non-empty prose segment as a `progress` item. Tool I/O is never
  *  routed here — only model-generated prose. */
 export function flushProgress(timeline: ToolTimeline, prose: string): ToolTimeline {
+  return appendProse(timeline, prose, "progress");
+}
+
+/** The same, for reasoning emitted between tool rounds. Separate from
+ *  `flushProgress` only so the renderer can tell thinking from narration. */
+export function flushReasoning(timeline: ToolTimeline, reasoning: string): ToolTimeline {
+  return appendProse(timeline, reasoning, "reasoning");
+}
+
+function appendProse(
+  timeline: ToolTimeline,
+  prose: string,
+  kind: "progress" | "reasoning",
+): ToolTimeline {
   let content = prose.trim();
   if (!content) return timeline;
   if (content.length > TIMELINE_STRING_CAPS.progressChars) {
@@ -645,27 +920,39 @@ export function flushProgress(timeline: ToolTimeline, prose: string): ToolTimeli
   }
   return {
     ...timeline,
-    items: [...timeline.items, { kind: "progress", id: makeId("progress"), content }],
+    items: [...timeline.items, { kind, id: makeId(kind), content }],
   };
+}
+
+/** Remove prose items by their exact inserted ids (mid-stream transport
+ *  recovery rollback). The ids are the identity the live reasoning-progress
+ *  subscriber reported when the abandoned pass's rows were created, so only
+ *  those rows are removed — a previously committed row with identical text is
+ *  never touched. Both prose kinds are candidates: the subscriber that reports
+ *  these ids writes `reasoning` rows, so matching `progress` alone would leave
+ *  an abandoned pass's thinking on screen. Tool groups, checkpoints and cards
+ *  are never touched. */
+export function removeProgressItemsById(timeline: ToolTimeline, ids: string[]): ToolTimeline {
+  const dropped = new Set(ids.filter(Boolean));
+  if (dropped.size === 0) return timeline;
+  const items = timeline.items.filter(
+    (item) => !((item.kind === "progress" || item.kind === "reasoning") && dropped.has(item.id)),
+  );
+  if (items.length === timeline.items.length) return timeline;
+  return { ...timeline, items };
 }
 
 /** Append a compact artifact-reference item (e.g. the accepted implementation
  *  plan) instead of persisting the full artifact blob as progress prose. */
 export function appendArtifactLink(
   timeline: ToolTimeline,
-  ref: { artifactType: ArtifactLinkType; label: string; planId?: string },
+  ref: ArtifactLinkDescriptor,
 ): ToolTimeline {
   return {
     ...timeline,
     items: [
       ...timeline.items,
-      {
-        kind: "artifactLink",
-        id: makeId("artifact-link"),
-        artifactType: ref.artifactType,
-        label: ref.label,
-        planId: ref.planId,
-      },
+      { kind: "artifactLink", id: makeId("artifact-link"), ...ref },
     ],
   };
 }
@@ -742,11 +1029,12 @@ function createRowFromEvent(event: NormalizedToolLifecycleEvent): ToolCall {
 }
 
 function mergeRow(row: ToolCall, event: NormalizedToolLifecycleEvent): ToolCall {
-  // Stale-event guard (TIMELINE-ORDER-001): a lower-seq event arriving after a
-  // higher-seq one must not mutate the row. This protects a terminal state
+  // Stale-event guard (TIMELINE-ORDER-001): a lower/equal-seq event arriving
+  // after a higher-seq one (or a duplicate at the same sequence) must not
+  // mutate the row. This protects a terminal state
   // (denied/cancelled/success/failed) from being overwritten by a late earlier
   // event — including a stale authoritative `toolExecuted`.
-  if (event.seq !== undefined && row.lastEventSeq !== undefined && event.seq < row.lastEventSeq) {
+  if (event.seq !== undefined && row.lastEventSeq !== undefined && event.seq <= row.lastEventSeq) {
     return row;
   }
   const candidate = statusForEvent(event);
@@ -781,7 +1069,7 @@ function appendToolRow(timeline: ToolTimeline, row: ToolCall): ToolTimeline {
     const tools = [...last.tools, row];
     items[items.length - 1] = { ...last, tools, title: groupTitle(tools) };
   } else {
-    items.push({ kind: "toolGroup", id: makeId("group"), title: groupTitle([row]), tools: [row] });
+    items.push({ kind: "toolGroup", id: `group-${row.toolCallId}`, title: groupTitle([row]), tools: [row] });
   }
   return { ...timeline, items };
 }
@@ -791,13 +1079,20 @@ function mutateTool(
   toolCallId: string,
   updater: (row: ToolCall) => ToolCall,
 ): ToolTimeline {
+  let changed = false;
   const items = timeline.items.map((item) => {
     if (item.kind !== "toolGroup") return item;
     if (!item.tools.some((tool) => tool.toolCallId === toolCallId)) return item;
-    const tools = item.tools.map((tool) => (tool.toolCallId === toolCallId ? updater(tool) : tool));
+    const tools = item.tools.map((tool) => {
+      if (tool.toolCallId !== toolCallId) return tool;
+      const next = updater(tool);
+      if (next !== tool) changed = true;
+      return next;
+    });
+    if (!changed) return item;
     return { ...item, tools, title: groupTitle(tools) };
   });
-  return { ...timeline, items };
+  return changed ? { ...timeline, items } : timeline;
 }
 
 /** Apply one normalized event to the timeline.
@@ -807,11 +1102,62 @@ function mutateTool(
  *  - Existing `toolCallId`: mutate that one row in place — never append, never
  *    flush prose (tool lifecycle, not narration).
  */
+/**
+ * Write the round's thinking into its row as it streams.
+ *
+ * The row is opened by the first reasoning token and rewritten in place on
+ * every one after it, so the thinking appears where it will stay rather than
+ * being staged somewhere else and moved once the round ends. `content` is
+ * always the whole of the current round's reasoning, which is what makes this
+ * safe to call repeatedly — and what lets a transport rewind shorten or remove
+ * the row simply by passing less.
+ */
+export function upsertOpenReasoning(
+  timeline: ToolTimeline,
+  rowId: string,
+  content: string,
+): ToolTimeline {
+  const trimmed = content.trim();
+  const index = timeline.items.findIndex((item) => item.id === rowId);
+  if (!trimmed) {
+    if (index === -1) return timeline;
+    const items = [...timeline.items];
+    items.splice(index, 1);
+    return { ...timeline, items };
+  }
+  const capped =
+    trimmed.length > TIMELINE_STRING_CAPS.progressChars
+      ? `${trimmed.slice(0, TIMELINE_STRING_CAPS.progressChars).trimEnd()} …`
+      : trimmed;
+  if (index === -1) {
+    return { ...timeline, items: [...timeline.items, { kind: "reasoning", id: rowId, content: capped }] };
+  }
+  const existing = timeline.items[index];
+  if (existing.kind !== "reasoning" || existing.content === capped) return timeline;
+  const items = [...timeline.items];
+  items[index] = { kind: "reasoning", id: rowId, content: capped };
+  return { ...timeline, items };
+}
+
 export function applyToolEvent(
   timeline: ToolTimeline,
   event: NormalizedToolEvent,
   pendingProse = "",
 ): ToolTimeline {
+  if (event.kind === "compactionRequired") {
+    const flushed = flushProgress(timeline, pendingProse);
+    return {
+      ...flushed,
+      items: [
+        ...flushed.items,
+        {
+          kind: "compactionRequired",
+          id: makeId("session-compaction-required"),
+          compaction: event.compaction,
+        },
+      ],
+    };
+  }
   if (event.kind === "checkpoint") {
     const flushed = flushProgress(timeline, pendingProse);
     return {
@@ -820,6 +1166,55 @@ export function applyToolEvent(
         ...flushed.items,
         { kind: "checkpoint", id: makeId("checkpoint"), checkpoint: event.checkpoint },
       ],
+    };
+  }
+  if (event.kind === "anchor") {
+    const flushed = flushProgress(timeline, pendingProse);
+    // One row per anchor across its whole lifecycle: the gate opens it as
+    // `running` and the outcome settles it in place. Persisted records and
+    // late live events also upsert by stable anchor id/segment, so hydration
+    // can safely replay a record that was already rendered before navigation.
+    const anchorIndex = [...flushed.items]
+      .map((item, index) => ({ item, index }))
+      .reverse()
+      .find(
+        ({ item }) =>
+          item.kind === "anchor" &&
+          ((Boolean(event.anchor.anchorId) && item.anchor.anchorId === event.anchor.anchorId) ||
+            (event.anchor.segmentIndex > 0 && item.anchor.segmentIndex === event.anchor.segmentIndex) ||
+            (event.anchor.segmentIndex === 0 && item.anchor.status === "running")),
+      )?.index;
+
+    if (anchorIndex !== undefined) {
+      const existing = flushed.items[anchorIndex];
+      const merged: SegmentAnchor =
+        existing.kind === "anchor"
+          ? {
+              ...existing.anchor,
+              ...event.anchor,
+              // The opening event knows the segment; a legacy rejection does
+              // not. A terminal recorded event always wins over an earlier
+              // rejection/repair row, never the other way around.
+              segmentIndex: event.anchor.segmentIndex || existing.anchor.segmentIndex,
+              status:
+                existing.anchor.status === "recorded" && event.anchor.status !== "recorded"
+                  ? "recorded"
+                  : event.anchor.status,
+              ...(event.anchor.status === "recorded"
+                ? { rejectedReason: undefined, rejectedPhase: undefined }
+                : {}),
+            }
+          : event.anchor;
+      const items = [...flushed.items];
+      items[anchorIndex] = { kind: "anchor", id: items[anchorIndex].id, anchor: merged };
+      return { ...flushed, items };
+    }
+    const stableId = event.anchor.anchorId
+      ? `anchor-${event.anchor.anchorId}`
+      : makeId("anchor");
+    return {
+      ...flushed,
+      items: [...flushed.items, { kind: "anchor", id: stableId, anchor: event.anchor }],
     };
   }
   const located = findToolIndex(timeline, event.toolCallId);
@@ -839,6 +1234,70 @@ export function applyRawEvent(
   const normalized = normalizeExecutionEvent(event);
   if (!normalized) return timeline;
   return applyToolEvent(timeline, normalized, pendingProse);
+}
+
+/** Convert one durable Rust anchor into the same normalized lifecycle shape as
+ * the live `segmentAnchorCreated` event. Keeping this conversion pure lets
+ * session reopen/restart hydrate through the normal reducer, which is what
+ * gives live + persisted delivery one dedupe rule. */
+export function persistedAnchorToEvent(
+  record: PersistedSegmentAnchor,
+): NormalizedToolEvent | null {
+  if (
+    !record.sessionId ||
+    !record.anchorId ||
+    !record.requestId ||
+    !record.runId ||
+    !record.route ||
+    !record.createdAt ||
+    !Number.isFinite(record.segmentIndex) ||
+    record.segmentIndex <= 0
+  ) {
+    return null;
+  }
+  return {
+    kind: "anchor",
+    anchor: {
+      segmentIndex: record.segmentIndex,
+      status: "recorded",
+      anchorId: record.anchorId,
+      triggerReason: record.triggerReason || undefined,
+      toolCallCount: typeof record.toolCallCount === "number" ? record.toolCallCount : undefined,
+      evidenceRefCount:
+        typeof record.evidenceRefCount === "number" ? record.evidenceRefCount : undefined,
+      validationStatus: record.validationStatus || undefined,
+      contextPressureAtCreation:
+        typeof record.contextPressureAtCreation === "number"
+          ? record.contextPressureAtCreation
+          : undefined,
+    },
+    correlation: {
+      toolCallId: `anchor-${record.segmentIndex}`,
+      requestId: record.requestId,
+    },
+    timestamp: record.createdAt,
+  };
+}
+
+/** Merge durable anchors for one session into a message timeline. Records
+ * from another session are ignored even if a caller accidentally supplies
+ * them; the owner boundary is checked again at this pure layer. */
+export function hydratePersistedAnchors(
+  timeline: ToolTimeline,
+  records: readonly PersistedSegmentAnchor[],
+  sessionId: string,
+): ToolTimeline {
+  return records
+    .filter((record) => record.sessionId === sessionId)
+    .sort((left, right) =>
+      left.segmentIndex - right.segmentIndex ||
+      left.createdAt.localeCompare(right.createdAt) ||
+      left.anchorId.localeCompare(right.anchorId),
+    )
+    .reduce((next, record) => {
+      const event = persistedAnchorToEvent(record);
+      return event ? applyToolEvent(next, event) : next;
+    }, timeline);
 }
 
 /** Look up a single tool row by id (helper for callers/tests). */
@@ -945,6 +1404,132 @@ export function applyDiffCardEvent(timeline: ToolTimeline, event: DiffCardEvent)
         lifecycle: event.lifecycle,
       },
     ],
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Generated-image cards — fed by the backend image-generation lifecycle
+// (image-generation spec §6.4). Four events, one card, keyed by `imageId`:
+// started (placeholder at the final footprint), progressed (a partial frame),
+// completed (the result), failed. Like diff cards these are not part of the
+// tool lifecycle, so they get their own decoder and reducer.
+// ---------------------------------------------------------------------------
+
+export interface ImageCardEvent {
+  imageId: string;
+  status: ImageCardStatus;
+  providerId: string;
+  hostMessageId?: string;
+  prompt?: string;
+  path?: string;
+  mimeType?: string;
+  width?: number;
+  height?: number;
+  byteLength?: number;
+  modelId?: string;
+  imageBase64?: string;
+  partial?: boolean;
+  error?: string;
+  classification?: string;
+}
+
+const IMAGE_EVENT_STATUS: Record<string, ImageCardStatus> = {
+  imageGenerationStarted: "generating",
+  imageGenerationProgressed: "generating",
+  imageGenerationCompleted: "ready",
+  imageGenerationFailed: "failed",
+};
+
+export function normalizeImageCardEvent(event: ExecutionEvent): ImageCardEvent | null {
+  const type = str(event.type);
+  if (!type) return null;
+  const status = IMAGE_EVENT_STATUS[type];
+  if (!status) return null;
+  const imageId = str(event.imageId);
+  if (!imageId) return null;
+  return {
+    imageId,
+    status,
+    providerId: str(event.providerId) ?? "chatgpt",
+    hostMessageId: str(event.hostMessageId),
+    prompt: str(event.prompt),
+    path: str(event.path),
+    mimeType: str(event.mimeType),
+    width: num(event.width),
+    height: num(event.height),
+    byteLength: num(event.byteLength),
+    modelId: str(event.modelId),
+    imageBase64: str(event.imageBase64),
+    partial: type === "imageGenerationProgressed",
+    error: str(event.providerMessage),
+    classification: str(event.classification),
+  };
+}
+
+/** Upsert one image card keyed by `imageId`. A late progressive frame can never
+ *  overwrite a completed image — the backend stream enforces final-over-partial
+ *  precedence, and so does this reducer, because the two are ordered by
+ *  different clocks. */
+export function applyImageCardEvent(
+  timeline: ToolTimeline,
+  event: ImageCardEvent,
+): ToolTimeline {
+  const index = timeline.items.findIndex(
+    (item) => item.kind === "imageCard" && item.id === event.imageId,
+  );
+  const incoming: Partial<ImageCardItem> = {
+    status: event.status,
+    providerId: event.providerId,
+    prompt: event.prompt,
+    path: event.path,
+    mimeType: event.mimeType,
+    width: event.width,
+    height: event.height,
+    byteLength: event.byteLength,
+    modelId: event.modelId,
+    imageBase64: event.imageBase64,
+    partial: event.partial,
+    error: event.error,
+    classification: event.classification,
+  };
+  // Drop undefined so a later event never erases a field an earlier one set
+  // (the completed event carries no `classification`, the partial frames carry
+  // no `path`).
+  for (const key of Object.keys(incoming) as (keyof ImageCardItem)[]) {
+    if (incoming[key] === undefined) delete incoming[key];
+  }
+  if (index >= 0) {
+    const existing = timeline.items[index];
+    if (existing.kind !== "imageCard") return timeline;
+    if (existing.status === "ready" && event.partial) return timeline;
+    const items = timeline.items.slice();
+    items[index] = { ...existing, ...incoming } as ImageCardItem;
+    return { ...timeline, items };
+  }
+  return {
+    ...timeline,
+    items: [
+      ...timeline.items,
+      { kind: "imageCard", id: event.imageId, status: event.status, providerId: event.providerId, ...incoming } as ImageCardItem,
+    ],
+  };
+}
+
+/** Strip live image frames before persistence. The durable record of a
+ *  generated image is the file on disk plus the path on the card; carrying the
+ *  base64 into the session file would multiply its size by the image. */
+export function stripTimelineImageFrames(timeline?: ToolTimeline): ToolTimeline | undefined {
+  if (!timeline) return timeline;
+  if (!timeline.items.some((item) => item.kind === "imageCard" && item.imageBase64)) {
+    return timeline;
+  }
+  return {
+    ...timeline,
+    items: timeline.items.map((item) => {
+      if (item.kind !== "imageCard" || !item.imageBase64) return item;
+      const { imageBase64: _dropped, ...rest } = item;
+      return { ...rest, partial: false };
+    }),
   };
 }
 
@@ -1082,10 +1667,19 @@ export function pruneTimelineForRetention(
   let changed = false;
   const items = timeline.items.map((item, index) => {
     if (index >= boundary) return item;
-    if (item.kind === "progress") {
+    if (item.kind === "progress" || item.kind === "reasoning") {
       if (item.content.length <= TIMELINE_STRING_CAPS.prunedProgressChars) return item;
       changed = true;
       return { ...item, content: `${item.content.slice(0, TIMELINE_STRING_CAPS.prunedProgressChars).trimEnd()} …` };
+    }
+    // A generated image outside the recent window drops its frame: half a
+    // megabyte of base64 per image is exactly the unbounded retention this
+    // window exists to prevent, and the card rehydrates from `path` on demand.
+    if (item.kind === "imageCard") {
+      if (!item.imageBase64) return item;
+      changed = true;
+      const { imageBase64: _dropped, ...rest } = item;
+      return { ...rest, partial: false };
     }
     if (item.kind !== "toolGroup") return item;
     let toolsChanged = false;

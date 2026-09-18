@@ -22,10 +22,13 @@ const DISPLAYABLE_EXTS = new Set([
   "sh", "bash", "sql", "svg", "vue", "svelte",
 ]);
 
-// Absolute Windows (X:\...) or POSIX (/...) paths ending in a file extension.
+// Absolute Windows (X:\... or X:/...) or POSIX (/...) paths ending in a file
+// extension. Windows accepts either separator: models write `E:/project/x.md`
+// as readily as `E:\project\x.md`, and a parser that only knew one of them saw
+// half the paths in an answer as ordinary prose.
 // Path segments exclude whitespace and the shell/markdown delimiters that would
 // never appear inside a real path, so backtick/paren wrapping is stripped.
-const WINDOWS_PATH = /[A-Za-z]:\\(?:[^\\/\s<>"|?*`)\]]+[\\/])*[^\\/\s<>"|?*`)\]]+\.[A-Za-z0-9]+/g;
+const WINDOWS_PATH = /[A-Za-z]:[\\/](?:[^\\/\s<>"|?*`)\]]+[\\/])*[^\\/\s<>"|?*`)\]]+\.[A-Za-z0-9]+/g;
 const POSIX_PATH = /(?:^|[\s(`["'])(\/(?:[^/\s<>"|?*`)\]]+\/)*[^/\s<>"|?*`)\]]+\.[A-Za-z0-9]+)/g;
 
 function basename(path: string): string {
@@ -37,6 +40,37 @@ function extOf(path: string): string {
   const name = basename(path);
   const dot = name.lastIndexOf(".");
   return dot >= 0 ? name.slice(dot + 1).toLowerCase() : "";
+}
+
+/**
+ * One file, one identity, however the path was written.
+ *
+ * `E:\project\report.md` and `E:/project/report.md` are the same file, and the
+ * two arrive from different places: the write tool reports the OS form, while
+ * the model's prose uses whichever separator it felt like. Comparing the raw
+ * strings makes a file the agent just created look like one it only mentioned.
+ *
+ * Drive-letter paths fold case too, because Windows does.
+ */
+export function pathIdentity(path: string): string {
+  const normalized = path.trim().replace(/[\\/]+/g, "/");
+  return /^[A-Za-z]:\//.test(normalized) ? normalized.toLowerCase() : normalized;
+}
+
+/**
+ * A deliverable from a path the app already knows about — a tool's own report
+ * of what it wrote, rather than a path scraped out of prose.
+ *
+ * Nothing to recognise here: the write happened, and the file exists. Returns
+ * nothing only for a path with no extension, which cannot be displayed or
+ * named sensibly.
+ */
+export function deliverableFromPath(path: string): DeliverableArtifact | null {
+  const trimmed = path.trim();
+  if (!trimmed) return null;
+  const ext = extOf(trimmed);
+  if (!ext) return null;
+  return { path: trimmed, filename: basename(trimmed), ext };
 }
 
 /** True when the file can be previewed inline (vs. reveal-only). */
@@ -64,10 +98,12 @@ export function parseDeliverables(markdown: string | null | undefined, limit = 6
 
   const push = (raw: string) => {
     const path = raw.trim().replace(/[.,;:]+$/, "");
-    if (!path || seen.has(path)) return;
+    if (!path) return;
+    const identity = pathIdentity(path);
+    if (seen.has(identity)) return;
     const ext = extOf(path);
     if (!ext) return;
-    seen.add(path);
+    seen.add(identity);
     out.push({ path, filename: basename(path), ext });
   };
 

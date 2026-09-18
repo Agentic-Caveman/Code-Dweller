@@ -33,17 +33,29 @@ function hasTauriRuntime() {
   return Boolean((globalThis as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__);
 }
 
-export async function autonomousGetState(): Promise<AutonomousStateSnapshot> {
+export async function autonomousGetState(
+  sessionId?: string | null,
+): Promise<AutonomousStateSnapshot> {
   try {
-    return await invoke<AutonomousStateSnapshot>(AUTONOMOUS_COMMANDS.getState);
+    return await invoke<AutonomousStateSnapshot>(AUTONOMOUS_COMMANDS.getState, {
+      sessionId: sessionId ?? undefined,
+    });
   } catch (error) {
     if (hasTauriRuntime()) throw error;
     return { enabled: true, paused: false, fafo: false };
   }
 }
 
-export async function autonomousSetState(update: AutonomousStateUpdate): Promise<AutonomousStateSnapshot> {
-  const next = await invoke<AutonomousStateSnapshot>(AUTONOMOUS_COMMANDS.setState, { update });
+export async function autonomousSetState(
+  update: AutonomousStateUpdate,
+  // The session whose mode this is (§5.1). Omitted sets the default a new
+  // session is seeded with, not every open session's mode.
+  sessionId?: string | null,
+): Promise<AutonomousStateSnapshot> {
+  const next = await invoke<AutonomousStateSnapshot>(AUTONOMOUS_COMMANDS.setState, {
+    update,
+    sessionId: sessionId ?? undefined,
+  });
   if (next.enabled || next.fafo) {
     void useSessionUiStore.getState().triggerHint("autonomous_enabled", "surface:autonomous-state");
   }

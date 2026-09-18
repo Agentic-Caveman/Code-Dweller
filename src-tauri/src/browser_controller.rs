@@ -2,11 +2,10 @@ use crate::{
     commands::{CommandError, CommandResult},
     execution_stream::{emit_execution_event, ExecutionEvent, ExecutionEventType},
     paths::CodeDwellerPaths,
-    tools::ToolExecutionMetadata,
 };
 use base64::{engine::general_purpose, Engine as _};
 use chromiumoxide::{
-    browser::{Browser, BrowserConfig},
+    browser::Browser,
     cdp::{
         browser_protocol::{
             input::{DispatchKeyEventParams, DispatchKeyEventType},
@@ -24,21 +23,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, HashMap},
-    fs::{self, OpenOptions},
-    io::Write,
-    path::PathBuf,
     sync::{Arc, Mutex},
     time::Duration,
 };
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, State};
 use tokio::{sync::Mutex as AsyncMutex, task::JoinHandle};
 
-#[cfg(target_os = "windows")]
-const BUNDLED_BROWSER_FILE: &str =
-    "binaries/chrome-headless-shell-win64/chromium-headless-shell-x86_64-pc-windows-msvc.exe";
-#[cfg(not(target_os = "windows"))]
-const BUNDLED_BROWSER_FILE: &str = "binaries/chrome-headless-shell-win64/chromium-headless-shell";
-const BROWSER_TASK_AGENT: &str = "BROWSER";
 const DEBUG_TASK_AGENT: &str = "DEBUG_BRIDGE";
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -85,14 +75,6 @@ impl Default for BrowserViewportState {
     }
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct BrowserSearchResult {
-    pub title: String,
-    pub url: String,
-    pub snippet: String,
-}
-
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DebugConsoleEntry {
@@ -112,17 +94,8 @@ pub struct DebugNetworkEntry {
 
 #[derive(Debug, Default)]
 pub struct BrowserControllerState {
-    session: AsyncMutex<Option<BrowserSession>>,
     debug_session: AsyncMutex<Option<DebugBridgeSession>>,
     viewport: Mutex<BrowserViewportState>,
-}
-
-#[derive(Debug)]
-struct BrowserSession {
-    browser: Browser,
-    page: Page,
-    generation: u64,
-    refs: BTreeMap<String, BrowserSnapshotElement>,
 }
 
 #[derive(Debug)]
@@ -159,536 +132,16 @@ pub fn browser_state_snapshot(
     Ok(state.snapshot())
 }
 
-/// SEC-BROWSER-SCHEME: the agent's web browser is authorized for *web browsing*,
-/// which is a distinct grant from local-file access. `browser_navigate` therefore
-/// refuses any explicit non-web URL scheme. This shrinks the blast radius of the
-/// prompt-injection that any unmonitored web-surfing agent is inherently subject
-/// to: a page (or an injected instruction) cannot pivot the browser into
-/// `file://` (arbitrary local read), `data:`/`javascript:` (in-page code), or
-/// other privileged schemes. Legitimate local reads have their own authorized
-/// path via the `read_file` tools; rendered-artifact previews use the dedicated
-/// `artifactpreview://` protocol, not this browser. `http`/`https`/`about:` and
-/// bare host[:port] navigations are allowed.
-fn ensure_web_navigation_scheme(url: &str) -> Result<(), String> {
-    let trimmed = url.trim();
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("about:")
-    {
-        return Ok(());
-    }
-    // Look for an explicit `scheme:` prefix. A URL scheme is ALPHA followed by
-    // ALPHA / DIGIT / "+" / "-" / ".". We deliberately treat `host:port` (a colon
-    // followed by a digit) as NOT a scheme so bare `example.com:8080` and
-    // `localhost:3000` navigations still resolve as web pages.
-    if let Some(colon) = trimmed.find(':') {
-        let scheme = &trimmed[..colon];
-        let after = trimmed[colon + 1..].chars().next();
-        let looks_like_scheme = scheme.len() > 1
-            && scheme.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
-            && scheme
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
-            && !matches!(after, Some(c) if c.is_ascii_digit());
-        if looks_like_scheme {
-            let scheme_lower = scheme.to_ascii_lowercase();
-            return Err(format!(
-                "BROWSER_NAVIGATE_SCHEME_REFUSED: '{scheme_lower}:' URLs are not allowed. \
-                 browser_navigate opens web pages over http:// and https:// only. To read a \
-                 local file use the read_file tool; file://, data:, javascript:, and other \
-                 non-web schemes are refused here."
-            ));
-        }
-    }
-    Ok(())
-}
+// SEC-BROWSER-SCHEME lived here as `ensure_web_navigation_scheme`, guarding the
+// headless `browser_navigate` against being pivoted into `file://`, `data:` or
+// `javascript:` by an injected instruction. The control did not go away with
+// that code — it moved and got stronger. `browser_pane::agent` puts every
+// agent navigation through `trust::resolve_address` + `trust::navigation_allowed`,
+// the same boundary the user's own address bar answers to, and refuses local
+// files outright in favour of the separately-authorized `browser_open_local`.
+// Leaving the old function here with no caller would have advertised a
+// protection that nothing invoked.
 
-pub(crate) async fn execute_browser_tool(
-    app: &AppHandle,
-    paths: &CodeDwellerPaths,
-    state: &BrowserControllerState,
-    tool_name: &str,
-    args: &BTreeMap<String, Value>,
-    metadata: &ToolExecutionMetadata,
-) -> Result<Value, String> {
-    match tool_name {
-        "browser_navigate" => {
-            let url = string_arg(args, "url")?;
-            ensure_web_navigation_scheme(&url)?;
-            let mut guard = ensure_session(app, paths, state).await?;
-            let session = session_mut(&mut guard)?;
-            session
-                .page
-                .goto(url.clone())
-                .await
-                .map_err(browser_error)?;
-            session.generation = session.generation.saturating_add(1);
-            session.refs.clear();
-            let title = session.page.get_title().await.map_err(browser_error)?;
-            let current_url = session
-                .page
-                .url()
-                .await
-                .map_err(browser_error)?
-                .unwrap_or(url);
-            emit_browser_event(
-                app,
-                paths,
-                ExecutionEventType::BrowserNavigated,
-                json!({
-                    "tool": "browser_navigate",
-                    "url": current_url,
-                    "title": title,
-                    "taskId": metadata.task_id,
-                    "agentId": BROWSER_TASK_AGENT,
-                    "timestamp": Local::now().to_rfc3339(),
-                }),
-            )
-            .map_err(|error| format!("{error:?}"))?;
-            capture_screenshot(app, paths, state, session, "navigation", metadata).await?;
-            append_browser_observation(
-                paths,
-                metadata,
-                "browser_navigate",
-                json!({ "url": current_url, "title": title, "actionClass": "action:browser-read" }),
-            )
-            .map_err(|error| format!("{error:?}"))?;
-            Ok(browser_data(json!({
-                "title": title,
-                "url": current_url,
-                "agentId": BROWSER_TASK_AGENT,
-            })))
-        }
-        "browser_scrape" => {
-            let selector = string_arg(args, "selector")?;
-            let mut guard = ensure_session(app, paths, state).await?;
-            let session = session_mut(&mut guard)?;
-            let expression = format!(
-                "(() => {{
-                    const el = document.querySelector({});
-                    return el ? el.innerText || el.textContent || '' : '';
-                }})()",
-                js_value(&selector)
-            );
-            let text: String = session
-                .page
-                .evaluate_expression(expression)
-                .await
-                .map_err(browser_error)?
-                .into_value()
-                .map_err(browser_error)?;
-            append_browser_observation(
-                paths,
-                metadata,
-                "browser_scrape",
-                json!({ "selector": selector, "bytes": text.len(), "actionClass": "action:browser-read" }),
-            )
-            .map_err(|error| format!("{error:?}"))?;
-            emit_browser_event(
-                app,
-                paths,
-                ExecutionEventType::BrowserScraped,
-                json!({
-                    "tool": "browser_scrape",
-                    "selector": selector,
-                    "bytes": text.len(),
-                    "taskId": metadata.task_id,
-                    "timestamp": Local::now().to_rfc3339(),
-                }),
-            )
-            .map_err(|error| format!("{error:?}"))?;
-            Ok(browser_data(json!({ "selector": selector, "text": text })))
-        }
-        "browser_search" => {
-            let query = string_arg(args, "query")?;
-            let url = format!("https://duckduckgo.com/html/?q={}", percent_encode(&query));
-            let mut guard = ensure_session(app, paths, state).await?;
-            let session = session_mut(&mut guard)?;
-            session
-                .page
-                .goto(url.clone())
-                .await
-                .map_err(browser_error)?;
-            session.generation = session.generation.saturating_add(1);
-            session.refs.clear();
-            capture_screenshot(app, paths, state, session, "search", metadata).await?;
-            let results = extract_search_results(&session.page).await?;
-            append_browser_observation(
-                paths,
-                metadata,
-                "browser_search",
-                json!({ "query": query, "resultCount": results.len(), "actionClass": "action:browser-read" }),
-            )
-            .map_err(|error| format!("{error:?}"))?;
-            emit_browser_event(
-                app,
-                paths,
-                ExecutionEventType::BrowserSearchCompleted,
-                json!({
-                    "tool": "browser_search",
-                    "query": query,
-                    "resultCount": results.len(),
-                    "taskId": metadata.task_id,
-                    "timestamp": Local::now().to_rfc3339(),
-                }),
-            )
-            .map_err(|error| format!("{error:?}"))?;
-            Ok(browser_data(json!({ "query": query, "results": results })))
-        }
-        "browser_screenshot" => {
-            let mut guard = ensure_session(app, paths, state).await?;
-            let session = session_mut(&mut guard)?;
-            let png_base64 =
-                capture_screenshot(app, paths, state, session, "manual", metadata).await?;
-            append_browser_observation(
-                paths,
-                metadata,
-                "browser_screenshot",
-                json!({ "bytes": png_base64.len(), "actionClass": "action:browser-read" }),
-            )
-            .map_err(|error| format!("{error:?}"))?;
-            Ok(browser_data(json!({ "pngBase64": png_base64 })))
-        }
-        "browser_snapshot" => {
-            let mut guard = ensure_session(app, paths, state).await?;
-            let session = session_mut(&mut guard)?;
-            let elements = snapshot_elements(&session.page).await?;
-            session.refs = elements
-                .iter()
-                .map(|element| (element.ref_id.clone(), element.clone()))
-                .collect();
-            append_browser_observation(
-                paths,
-                metadata,
-                "browser_snapshot",
-                json!({ "refCount": elements.len(), "generation": session.generation, "actionClass": "action:browser-read" }),
-            )
-            .map_err(|error| format!("{error:?}"))?;
-            emit_browser_event(
-                app,
-                paths,
-                ExecutionEventType::BrowserSnapshotCaptured,
-                json!({
-                    "tool": "browser_snapshot",
-                    "refCount": elements.len(),
-                    "generation": session.generation,
-                    "taskId": metadata.task_id,
-                    "timestamp": Local::now().to_rfc3339(),
-                }),
-            )
-            .map_err(|error| format!("{error:?}"))?;
-            Ok(browser_data(
-                json!({ "generation": session.generation, "elements": elements }),
-            ))
-        }
-        "browser_eval" => {
-            let expression = string_arg(args, "expression")?;
-            let mut guard = ensure_session(app, paths, state).await?;
-            let session = session_mut(&mut guard)?;
-            let result: Value = session
-                .page
-                .evaluate_expression(expression)
-                .await
-                .map_err(browser_error)?
-                .into_value()
-                .map_err(browser_error)?;
-            append_browser_observation(
-                paths,
-                metadata,
-                "browser_eval",
-                json!({ "resultType": result_type(&result), "actionClass": "action:debug-eval" }),
-            )
-            .map_err(|error| format!("{error:?}"))?;
-            emit_browser_event(
-                app,
-                paths,
-                ExecutionEventType::DebugEvalExecuted,
-                json!({
-                    "tool": "browser_eval",
-                    "resultType": result_type(&result),
-                    "taskId": metadata.task_id,
-                    "timestamp": Local::now().to_rfc3339(),
-                }),
-            )
-            .map_err(|error| format!("{error:?}"))?;
-            Ok(browser_data(json!({ "result": result })))
-        }
-        "browser_click" => {
-            let ref_id = string_arg(args, "ref")?;
-            let mut guard = ensure_session(app, paths, state).await?;
-            let session = session_mut(&mut guard)?;
-            let target = resolve_ref(session, &ref_id)?;
-            let expression = format!(
-                "(() => {{
-                    const el = document.querySelector({});
-                    if (!el) return {{ ok: false, reason: 'missing' }};
-                    el.scrollIntoView({{ block: 'center', inline: 'center' }});
-                    el.click();
-                    return {{ ok: true, value: el.textContent || el.value || '' }};
-                }})()",
-                js_value(&target.selector)
-            );
-            let result: Value = session
-                .page
-                .evaluate_expression(expression)
-                .await
-                .map_err(browser_error)?
-                .into_value()
-                .map_err(browser_error)?;
-            if !result.get("ok").and_then(Value::as_bool).unwrap_or(false) {
-                return Err("BROWSER_CLICK_FAILED: target missing".to_string());
-            }
-            capture_screenshot(app, paths, state, session, "click", metadata).await?;
-            append_browser_observation(
-                paths,
-                metadata,
-                "browser_click",
-                json!({ "ref": target.ref_id, "role": target.role, "name": target.name, "actionClass": browser_action_class(args) }),
-            )
-            .map_err(|error| format!("{error:?}"))?;
-            emit_browser_action(app, paths, metadata, "browser_click", &target)
-                .map_err(|error| format!("{error:?}"))?;
-            Ok(browser_data(
-                json!({ "clicked": true, "ref": target.ref_id }),
-            ))
-        }
-        "browser_fill" => {
-            let ref_id = string_arg(args, "ref")?;
-            let text = string_arg(args, "text")?;
-            let mut guard = ensure_session(app, paths, state).await?;
-            let session = session_mut(&mut guard)?;
-            let target = resolve_ref(session, &ref_id)?;
-            if target.credential {
-                append_browser_observation(
-                    paths,
-                    metadata,
-                    "browser_fill",
-                    json!({ "ref": target.ref_id, "role": target.role, "name": target.name, "refused": true, "reason": "credential-field", "actionClass": "action:browser-act" }),
-                )
-                .map_err(|error| format!("{error:?}"))?;
-                emit_browser_event(
-                    app,
-                    paths,
-                    ExecutionEventType::BrowserActionBlocked,
-                    json!({
-                        "tool": "browser_fill",
-                        "ref": target.ref_id,
-                        "role": target.role,
-                        "name": target.name,
-                        "reason": "credential-field",
-                        "taskId": metadata.task_id,
-                        "timestamp": Local::now().to_rfc3339(),
-                    }),
-                )
-                .map_err(|error| format!("{error:?}"))?;
-                return Err(
-                    "BROWSER_CREDENTIAL_FIELD_REFUSED: browser_fill never enters credential fields"
-                        .to_string(),
-                );
-            }
-            let expression = format!(
-                "(() => {{
-                    const el = document.querySelector({});
-                    if (!el) return {{ ok: false, value: '' }};
-                    el.focus();
-                    el.value = {};
-                    el.dispatchEvent(new Event('input', {{ bubbles: true }}));
-                    el.dispatchEvent(new Event('change', {{ bubbles: true }}));
-                    return {{ ok: true, value: el.value }};
-                }})()",
-                js_value(&target.selector),
-                js_value(&text)
-            );
-            let result: Value = session
-                .page
-                .evaluate_expression(expression)
-                .await
-                .map_err(browser_error)?
-                .into_value()
-                .map_err(browser_error)?;
-            if !result.get("ok").and_then(Value::as_bool).unwrap_or(false) {
-                return Err("BROWSER_FILL_FAILED: target missing".to_string());
-            }
-            capture_screenshot(app, paths, state, session, "fill", metadata).await?;
-            append_browser_observation(
-                paths,
-                metadata,
-                "browser_fill",
-                json!({ "ref": target.ref_id, "role": target.role, "name": target.name, "textRedacted": true, "actionClass": "action:browser-act" }),
-            )
-            .map_err(|error| format!("{error:?}"))?;
-            emit_browser_action(app, paths, metadata, "browser_fill", &target)
-                .map_err(|error| format!("{error:?}"))?;
-            Ok(browser_data(
-                json!({ "filled": true, "ref": target.ref_id, "textRedacted": true }),
-            ))
-        }
-        "browser_select" => {
-            let ref_id = string_arg(args, "ref")?;
-            let value = string_arg(args, "value")?;
-            let mut guard = ensure_session(app, paths, state).await?;
-            let session = session_mut(&mut guard)?;
-            let target = resolve_ref(session, &ref_id)?;
-            let expression = format!(
-                "(() => {{
-                    const el = document.querySelector({});
-                    if (!el) return {{ ok: false, value: '' }};
-                    el.value = {};
-                    el.dispatchEvent(new Event('input', {{ bubbles: true }}));
-                    el.dispatchEvent(new Event('change', {{ bubbles: true }}));
-                    return {{ ok: true, value: el.value }};
-                }})()",
-                js_value(&target.selector),
-                js_value(&value)
-            );
-            let result: Value = session
-                .page
-                .evaluate_expression(expression)
-                .await
-                .map_err(browser_error)?
-                .into_value()
-                .map_err(browser_error)?;
-            if result.get("value").and_then(Value::as_str) != Some(value.as_str()) {
-                return Err("BROWSER_SELECT_FAILED: value not selected".to_string());
-            }
-            capture_screenshot(app, paths, state, session, "select", metadata).await?;
-            append_browser_observation(
-                paths,
-                metadata,
-                "browser_select",
-                json!({ "ref": target.ref_id, "role": target.role, "name": target.name, "value": value, "actionClass": "action:browser-act" }),
-            )
-            .map_err(|error| format!("{error:?}"))?;
-            emit_browser_action(app, paths, metadata, "browser_select", &target)
-                .map_err(|error| format!("{error:?}"))?;
-            Ok(browser_data(
-                json!({ "selected": true, "ref": target.ref_id, "value": value }),
-            ))
-        }
-        "browser_scroll" => {
-            let delta = args
-                .get("delta")
-                .and_then(Value::as_f64)
-                .unwrap_or(420.0)
-                .round() as i64;
-            let ref_id = args
-                .get("ref")
-                .and_then(Value::as_str)
-                .map(ToString::to_string);
-            let mut guard = ensure_session(app, paths, state).await?;
-            let session = session_mut(&mut guard)?;
-            let target = match ref_id {
-                Some(ref_id) => Some(resolve_ref(session, &ref_id)?),
-                None => None,
-            };
-            let expression = if let Some(target) = &target {
-                format!(
-                    "(() => {{
-                        const el = document.querySelector({});
-                        if (!el) return {{ ok: false, scrollY: window.scrollY }};
-                        el.scrollBy(0, {});
-                        return {{ ok: true, scrollY: window.scrollY }};
-                    }})()",
-                    js_value(&target.selector),
-                    delta
-                )
-            } else {
-                format!(
-                    "(() => {{ window.scrollBy(0, {}); return {{ ok: true, scrollY: window.scrollY }}; }})()",
-                    delta
-                )
-            };
-            let result: Value = session
-                .page
-                .evaluate_expression(expression)
-                .await
-                .map_err(browser_error)?
-                .into_value()
-                .map_err(browser_error)?;
-            if !result.get("ok").and_then(Value::as_bool).unwrap_or(false) {
-                return Err("BROWSER_SCROLL_FAILED".to_string());
-            }
-            capture_screenshot(app, paths, state, session, "scroll", metadata).await?;
-            let target_payload = target.as_ref().map(
-                |target| json!({ "ref": target.ref_id, "role": target.role, "name": target.name }),
-            );
-            append_browser_observation(
-                paths,
-                metadata,
-                "browser_scroll",
-                json!({ "delta": delta, "target": target_payload, "actionClass": "action:browser-act" }),
-            )
-            .map_err(|error| format!("{error:?}"))?;
-            emit_browser_event(
-                app,
-                paths,
-                ExecutionEventType::BrowserActionPerformed,
-                json!({
-                    "tool": "browser_scroll",
-                    "delta": delta,
-                    "target": target_payload,
-                    "taskId": metadata.task_id,
-                    "timestamp": Local::now().to_rfc3339(),
-                }),
-            )
-            .map_err(|error| format!("{error:?}"))?;
-            Ok(browser_data(json!({ "scrolled": true, "delta": delta })))
-        }
-        "browser_press_key" => {
-            let key = string_arg(args, "key")?;
-            let mut guard = ensure_session(app, paths, state).await?;
-            let session = session_mut(&mut guard)?;
-            dispatch_key(&session.page, &key).await?;
-            capture_screenshot(app, paths, state, session, "press-key", metadata).await?;
-            append_browser_observation(
-                paths,
-                metadata,
-                "browser_press_key",
-                json!({ "key": key, "actionClass": "action:browser-act" }),
-            )
-            .map_err(|error| format!("{error:?}"))?;
-            emit_browser_event(
-                app,
-                paths,
-                ExecutionEventType::BrowserActionPerformed,
-                json!({
-                    "tool": "browser_press_key",
-                    "key": key,
-                    "taskId": metadata.task_id,
-                    "timestamp": Local::now().to_rfc3339(),
-                }),
-            )
-            .map_err(|error| format!("{error:?}"))?;
-            Ok(browser_data(json!({ "pressed": true, "key": key })))
-        }
-        "browser_wait_for" => {
-            let condition = string_arg(args, "condition")?;
-            let mut guard = ensure_session(app, paths, state).await?;
-            let session = session_mut(&mut guard)?;
-            if let Some(selector) = condition.strip_prefix("selector:") {
-                session
-                    .page
-                    .find_element(selector.trim())
-                    .await
-                    .map_err(browser_error)?;
-            } else if condition == "network-idle" || condition == "load" {
-                tokio::time::sleep(Duration::from_millis(250)).await;
-            } else {
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
-            append_browser_observation(
-                paths,
-                metadata,
-                "browser_wait_for",
-                json!({ "condition": condition, "actionClass": "action:browser-act" }),
-            )
-            .map_err(|error| format!("{error:?}"))?;
-            Ok(browser_data(
-                json!({ "waited": true, "condition": condition }),
-            ))
-        }
-        _ => Err(format!("No browser executor implemented for {tool_name}")),
-    }
-}
 
 pub(crate) async fn execute_debug_tool(
     app: &AppHandle,
@@ -696,7 +149,6 @@ pub(crate) async fn execute_debug_tool(
     state: &BrowserControllerState,
     tool_name: &str,
     args: &BTreeMap<String, Value>,
-    metadata: &ToolExecutionMetadata,
 ) -> Result<Value, String> {
     match tool_name {
         "debug_attach" => {
@@ -723,17 +175,9 @@ pub(crate) async fn execute_debug_tool(
                     "endpoint": endpoint,
                     "url": url,
                     "title": title,
-                    "taskId": metadata.task_id,
                     "agentId": DEBUG_TASK_AGENT,
                     "timestamp": Local::now().to_rfc3339(),
                 }),
-            )
-            .map_err(|error| format!("{error:?}"))?;
-            append_debug_observation(
-                paths,
-                metadata,
-                "debug_attach",
-                json!({ "endpoint": endpoint, "url": url, "title": title, "actionClass": "action:debug-read" }),
             )
             .map_err(|error| format!("{error:?}"))?;
             Ok(debug_data(
@@ -773,13 +217,6 @@ pub(crate) async fn execute_debug_tool(
                 .iter()
                 .map(|element| (element.ref_id.clone(), element.clone()))
                 .collect();
-            append_debug_observation(
-                paths,
-                metadata,
-                "debug_dom",
-                json!({ "selector": selector, "refCount": elements.len(), "actionClass": "action:debug-read" }),
-            )
-            .map_err(|error| format!("{error:?}"))?;
             emit_browser_event(
                 app,
                 paths,
@@ -788,7 +225,6 @@ pub(crate) async fn execute_debug_tool(
                     "tool": "debug_dom",
                     "selector": selector,
                     "refCount": elements.len(),
-                    "taskId": metadata.task_id,
                     "timestamp": Local::now().to_rfc3339(),
                 }),
             )
@@ -806,13 +242,6 @@ pub(crate) async fn execute_debug_tool(
             let guard = state.debug_session.lock().await;
             let session = debug_session_ref(&guard)?;
             let entries = session.console.lock().await.clone();
-            append_debug_observation(
-                paths,
-                metadata,
-                "debug_console",
-                json!({ "count": entries.len(), "actionClass": "action:debug-read" }),
-            )
-            .map_err(|error| format!("{error:?}"))?;
             emit_browser_event(
                 app,
                 paths,
@@ -820,7 +249,6 @@ pub(crate) async fn execute_debug_tool(
                 json!({
                     "tool": "debug_console",
                     "count": entries.len(),
-                    "taskId": metadata.task_id,
                     "timestamp": Local::now().to_rfc3339(),
                 }),
             )
@@ -831,13 +259,6 @@ pub(crate) async fn execute_debug_tool(
             let guard = state.debug_session.lock().await;
             let session = debug_session_ref(&guard)?;
             let entries = session.network.lock().await.clone();
-            append_debug_observation(
-                paths,
-                metadata,
-                "debug_network",
-                json!({ "count": entries.len(), "actionClass": "action:debug-read" }),
-            )
-            .map_err(|error| format!("{error:?}"))?;
             emit_browser_event(
                 app,
                 paths,
@@ -845,7 +266,6 @@ pub(crate) async fn execute_debug_tool(
                 json!({
                     "tool": "debug_network",
                     "count": entries.len(),
-                    "taskId": metadata.task_id,
                     "timestamp": Local::now().to_rfc3339(),
                 }),
             )
@@ -856,14 +276,7 @@ pub(crate) async fn execute_debug_tool(
             let mut guard = state.debug_session.lock().await;
             let session = debug_session_mut(&mut guard)?;
             let png_base64 =
-                capture_debug_screenshot(app, paths, state, session, "debug", metadata).await?;
-            append_debug_observation(
-                paths,
-                metadata,
-                "debug_screenshot",
-                json!({ "bytes": png_base64.len(), "actionClass": "action:debug-read" }),
-            )
-            .map_err(|error| format!("{error:?}"))?;
+                capture_debug_screenshot(app, paths, state, session, "debug").await?;
             Ok(debug_data(json!({ "pngBase64": png_base64 })))
         }
         "debug_eval" => {
@@ -877,13 +290,6 @@ pub(crate) async fn execute_debug_tool(
                 .map_err(browser_error)?
                 .into_value()
                 .map_err(browser_error)?;
-            append_debug_observation(
-                paths,
-                metadata,
-                "debug_eval",
-                json!({ "resultType": result_type(&result), "actionClass": "action:debug-eval" }),
-            )
-            .map_err(|error| format!("{error:?}"))?;
             emit_browser_event(
                 app,
                 paths,
@@ -891,7 +297,6 @@ pub(crate) async fn execute_debug_tool(
                 json!({
                     "tool": "debug_eval",
                     "resultType": result_type(&result),
-                    "taskId": metadata.task_id,
                     "timestamp": Local::now().to_rfc3339(),
                 }),
             )
@@ -953,20 +358,115 @@ pub(crate) async fn execute_debug_tool(
                         return Err("DEBUG_DRIVE_FILL_FAILED: target missing".to_string());
                     }
                 }
+                // `select`, `scroll` and `hover` were advertised in the schema —
+                // under a line reading "No other values are accepted" — while the
+                // implementation rejected all three. Three of five documented
+                // actions returned DEBUG_DRIVE_ACTION_UNSUPPORTED.
+                "select" => {
+                    let value = string_arg(args, "value")?;
+                    let expression = format!(
+                        "(() => {{
+                            const el = document.querySelector({});
+                            if (!el) return {{ ok: false, reason: 'missing' }};
+                            const wanted = {};
+                            if (!Array.from(el.options ?? []).some((option) => option.value === wanted)) {{
+                                return {{ ok: false, reason: 'no-such-option' }};
+                            }}
+                            el.value = wanted;
+                            el.dispatchEvent(new Event('input', {{ bubbles: true }}));
+                            el.dispatchEvent(new Event('change', {{ bubbles: true }}));
+                            return {{ ok: true }};
+                        }})()",
+                        js_value(&target.selector),
+                        js_value(&value)
+                    );
+                    let result: Value = session
+                        .page
+                        .evaluate_expression(expression)
+                        .await
+                        .map_err(browser_error)?
+                        .into_value()
+                        .map_err(browser_error)?;
+                    if !result.get("ok").and_then(Value::as_bool).unwrap_or(false) {
+                        // The two failures are worth telling apart: a missing
+                        // element is a stale ref, a missing option is a wrong value.
+                        return Err(match result.get("reason").and_then(Value::as_str) {
+                            Some("no-such-option") => {
+                                format!("DEBUG_DRIVE_SELECT_FAILED: no option with value {value}")
+                            }
+                            _ => "DEBUG_DRIVE_SELECT_FAILED: target missing".to_string(),
+                        });
+                    }
+                }
+                "scroll" => {
+                    let delta = args
+                        .get("delta")
+                        .and_then(Value::as_f64)
+                        .ok_or_else(|| "debug_drive scroll requires a numeric `delta`".to_string())?;
+                    let expression = format!(
+                        "(() => {{
+                            const el = document.querySelector({});
+                            if (!el) return {{ ok: false, reason: 'missing' }};
+                            el.scrollBy({{ top: {delta}, behavior: 'instant' }});
+                            return {{ ok: true }};
+                        }})()",
+                        js_value(&target.selector)
+                    );
+                    let result: Value = session
+                        .page
+                        .evaluate_expression(expression)
+                        .await
+                        .map_err(browser_error)?
+                        .into_value()
+                        .map_err(browser_error)?;
+                    if !result.get("ok").and_then(Value::as_bool).unwrap_or(false) {
+                        return Err("DEBUG_DRIVE_SCROLL_FAILED: target missing".to_string());
+                    }
+                }
+                "hover" => {
+                    // Pointer events before mouse events, and both, because
+                    // libraries listen for one or the other and CSS :hover reacts
+                    // to neither — the element is centred first so a hover-driven
+                    // menu opens where it can be seen.
+                    let expression = format!(
+                        "(() => {{
+                            const el = document.querySelector({});
+                            if (!el) return {{ ok: false, reason: 'missing' }};
+                            el.scrollIntoView({{ block: 'center', inline: 'center' }});
+                            const box = el.getBoundingClientRect();
+                            const init = {{ bubbles: true, cancelable: true, clientX: box.x + box.width / 2, clientY: box.y + box.height / 2 }};
+                            for (const type of ['pointerover', 'pointerenter', 'pointermove']) {{
+                                el.dispatchEvent(new PointerEvent(type, init));
+                            }}
+                            for (const type of ['mouseover', 'mouseenter', 'mousemove']) {{
+                                el.dispatchEvent(new MouseEvent(type, init));
+                            }}
+                            return {{ ok: true }};
+                        }})()",
+                        js_value(&target.selector)
+                    );
+                    let result: Value = session
+                        .page
+                        .evaluate_expression(expression)
+                        .await
+                        .map_err(browser_error)?
+                        .into_value()
+                        .map_err(browser_error)?;
+                    if !result.get("ok").and_then(Value::as_bool).unwrap_or(false) {
+                        return Err("DEBUG_DRIVE_HOVER_FAILED: target missing".to_string());
+                    }
+                }
                 "key" => {
                     let key = string_arg(args, "key")?;
                     dispatch_key(&session.page, &key).await?;
                 }
-                _ => return Err("DEBUG_DRIVE_ACTION_UNSUPPORTED".to_string()),
+                other => {
+                    return Err(format!(
+                        "DEBUG_DRIVE_ACTION_UNSUPPORTED: {other}; expected click, fill, select, scroll, hover, or key"
+                    ))
+                }
             }
-            capture_debug_screenshot(app, paths, state, session, "debug-drive", metadata).await?;
-            append_debug_observation(
-                paths,
-                metadata,
-                "debug_drive",
-                json!({ "action": action, "ref": target.ref_id, "role": target.role, "name": target.name, "actionClass": "action:debug-act" }),
-            )
-            .map_err(|error| format!("{error:?}"))?;
+            capture_debug_screenshot(app, paths, state, session, "debug-drive").await?;
             emit_browser_event(
                 app,
                 paths,
@@ -977,7 +477,6 @@ pub(crate) async fn execute_debug_tool(
                     "ref": target.ref_id,
                     "role": target.role,
                     "name": target.name,
-                    "taskId": metadata.task_id,
                     "timestamp": Local::now().to_rfc3339(),
                 }),
             )
@@ -997,16 +496,8 @@ pub(crate) async fn execute_debug_tool(
                 json!({
                     "tool": "debug_detach",
                     "wasAttached": was_attached,
-                    "taskId": metadata.task_id,
                     "timestamp": Local::now().to_rfc3339(),
                 }),
-            )
-            .map_err(|error| format!("{error:?}"))?;
-            append_debug_observation(
-                paths,
-                metadata,
-                "debug_detach",
-                json!({ "wasAttached": was_attached, "actionClass": "action:debug-read" }),
             )
             .map_err(|error| format!("{error:?}"))?;
             Ok(debug_data(
@@ -1019,59 +510,6 @@ pub(crate) async fn execute_debug_tool(
     }
 }
 
-async fn ensure_session<'a>(
-    app: &AppHandle,
-    paths: &CodeDwellerPaths,
-    state: &'a BrowserControllerState,
-) -> Result<tokio::sync::MutexGuard<'a, Option<BrowserSession>>, String> {
-    let mut guard = state.session.lock().await;
-    if guard.is_some() {
-        return Ok(guard);
-    }
-
-    let browser_path = bundled_browser_path(app).map_err(|error| format!("{error:?}"))?;
-    let user_data_dir = paths.cache.join("browser-controller-profile");
-    fs::create_dir_all(&user_data_dir)
-        .map_err(|error| format!("create browser profile: {error}"))?;
-    let config = BrowserConfig::builder()
-        .chrome_executable(&browser_path)
-        .user_data_dir(&user_data_dir)
-        .no_sandbox()
-        .window_size(1280, 820)
-        .arg("--disable-gpu")
-        .arg("--disable-dev-shm-usage")
-        .arg("--no-first-run")
-        .arg("--no-default-browser-check")
-        .arg("--disable-background-networking")
-        .launch_timeout(Duration::from_secs(20))
-        .request_timeout(Duration::from_secs(20))
-        .build()
-        .map_err(|error| format!("browser config: {error}"))?;
-    let (browser, mut handler) = Browser::launch(config).await.map_err(browser_error)?;
-    tokio::spawn(async move {
-        while let Some(event) = handler.next().await {
-            if event.is_err() {
-                break;
-            }
-        }
-    });
-    let page = browser
-        .new_page("about:blank")
-        .await
-        .map_err(browser_error)?;
-    state.update_viewport(|viewport| {
-        viewport.status = "running".to_string();
-        viewport.last_event = Some("browserStarted".to_string());
-        viewport.last_error = None;
-    });
-    *guard = Some(BrowserSession {
-        browser,
-        page,
-        generation: 0,
-        refs: BTreeMap::new(),
-    });
-    Ok(guard)
-}
 
 async fn connect_debug_session(endpoint: &str) -> Result<DebugBridgeSession, String> {
     let (mut browser, mut handler) = Browser::connect(endpoint.to_string())
@@ -1173,63 +611,6 @@ async fn select_debug_page(pages: Vec<Page>) -> Result<Page, String> {
     Err("DEBUG_ATTACH_NO_TARGET_PAGE".to_string())
 }
 
-async fn capture_screenshot(
-    app: &AppHandle,
-    paths: &CodeDwellerPaths,
-    state: &BrowserControllerState,
-    session: &mut BrowserSession,
-    reason: &str,
-    metadata: &ToolExecutionMetadata,
-) -> Result<String, String> {
-    let bytes = session
-        .page
-        .screenshot(ScreenshotParams::builder().full_page(false).build())
-        .await
-        .map_err(browser_error)?;
-    let png_base64 = general_purpose::STANDARD.encode(&bytes);
-    let title = session.page.get_title().await.map_err(browser_error)?;
-    let url = session
-        .page
-        .url()
-        .await
-        .map_err(browser_error)?
-        .unwrap_or_default();
-    state.update_viewport(|viewport| {
-        viewport.status = "running".to_string();
-        viewport.url = Some(url.clone());
-        viewport.title = title.clone();
-        viewport.screenshot_base64 = Some(png_base64.clone());
-        viewport.screenshot_count = viewport.screenshot_count.saturating_add(1);
-        if reason != "manual" && reason != "navigation" && reason != "search" {
-            viewport.action_count = viewport.action_count.saturating_add(1);
-        }
-        viewport.generation = session.generation;
-        viewport.last_event = Some(format!("screenshot:{reason}"));
-        viewport.last_error = None;
-    });
-    emit_browser_event(
-        app,
-        paths,
-        ExecutionEventType::BrowserScreenshotCaptured,
-        json!({
-            "reason": reason,
-            "url": url,
-            "title": title,
-            "pngBase64": png_base64,
-            "taskId": metadata.task_id,
-            "timestamp": Local::now().to_rfc3339(),
-        }),
-    )
-    .map_err(|error| format!("{error:?}"))?;
-    append_browser_observation(
-        paths,
-        metadata,
-        "browser_screenshot_stream",
-        json!({ "reason": reason, "url": url, "title": title, "pngBase64": png_base64 }),
-    )
-    .map_err(|error| format!("{error:?}"))?;
-    Ok(png_base64)
-}
 
 async fn capture_debug_screenshot(
     app: &AppHandle,
@@ -1237,7 +618,6 @@ async fn capture_debug_screenshot(
     state: &BrowserControllerState,
     session: &mut DebugBridgeSession,
     reason: &str,
-    metadata: &ToolExecutionMetadata,
 ) -> Result<String, String> {
     let bytes = session
         .page
@@ -1274,28 +654,13 @@ async fn capture_debug_screenshot(
             "url": url,
             "title": title,
             "pngBase64": png_base64,
-            "taskId": metadata.task_id,
             "timestamp": Local::now().to_rfc3339(),
         }),
-    )
-    .map_err(|error| format!("{error:?}"))?;
-    append_debug_observation(
-        paths,
-        metadata,
-        "debug_screenshot_stream",
-        json!({ "reason": reason, "url": url, "title": title, "pngBase64": png_base64 }),
     )
     .map_err(|error| format!("{error:?}"))?;
     Ok(png_base64)
 }
 
-fn session_mut<'a>(
-    guard: &'a mut tokio::sync::MutexGuard<'_, Option<BrowserSession>>,
-) -> Result<&'a mut BrowserSession, String> {
-    guard
-        .as_mut()
-        .ok_or_else(|| "BROWSER_NOT_STARTED".to_string())
-}
 
 fn debug_session_mut<'a>(
     guard: &'a mut tokio::sync::MutexGuard<'_, Option<DebugBridgeSession>>,
@@ -1313,8 +678,11 @@ fn debug_session_ref<'a>(
         .ok_or_else(|| "DEBUG_BRIDGE_NOT_ATTACHED".to_string())
 }
 
-async fn snapshot_elements(page: &Page) -> Result<Vec<BrowserSnapshotElement>, String> {
-    let script = r#"
+/// The element model both browsing lanes share: refId, role, accessible
+/// name, selector, and the credential / submit-like flags. Lives here as a
+/// single source of truth so the live WebView2 surface and its element picker
+/// cannot drift from the CDP lane's notion of what an element is.
+pub(crate) const SNAPSHOT_ELEMENTS_SCRIPT: &str = r#"
     (() => {
       const selectorFor = (el) => {
         if (el.id) return `#${CSS.escape(el.id)}`;
@@ -1382,6 +750,9 @@ async fn snapshot_elements(page: &Page) -> Result<Vec<BrowserSnapshotElement>, S
         });
     })()
     "#;
+
+async fn snapshot_elements(page: &Page) -> Result<Vec<BrowserSnapshotElement>, String> {
+    let script = SNAPSHOT_ELEMENTS_SCRIPT;
     page.evaluate_expression(script)
         .await
         .map_err(browser_error)?
@@ -1389,40 +760,7 @@ async fn snapshot_elements(page: &Page) -> Result<Vec<BrowserSnapshotElement>, S
         .map_err(browser_error)
 }
 
-async fn extract_search_results(page: &Page) -> Result<Vec<BrowserSearchResult>, String> {
-    let script = r#"
-    (() => {
-      const rows = Array.from(document.querySelectorAll('.result, article, li, .web-result')).slice(0, 5);
-      const mapped = rows.map((row) => {
-        const a = row.querySelector('a[href]');
-        const title = (a?.innerText || a?.textContent || '').trim();
-        const url = a?.href || '';
-        const snippetNode = row.querySelector('.result__snippet, .snippet, p') || row;
-        const snippet = (snippetNode?.innerText || snippetNode?.textContent || '').trim().replace(/\s+/g, ' ').slice(0, 240);
-        return { title, url, snippet };
-      }).filter((item) => item.title && item.url);
-      if (mapped.length) return mapped;
-      return Array.from(document.querySelectorAll('a[href]')).slice(0, 5).map((a) => ({
-        title: (a.innerText || a.textContent || '').trim() || a.href,
-        url: a.href,
-        snippet: ''
-      })).filter((item) => item.url.startsWith('http'));
-    })()
-    "#;
-    page.evaluate_expression(script)
-        .await
-        .map_err(browser_error)?
-        .into_value()
-        .map_err(browser_error)
-}
 
-fn resolve_ref(session: &BrowserSession, ref_id: &str) -> Result<BrowserSnapshotElement, String> {
-    session
-        .refs
-        .get(ref_id)
-        .cloned()
-        .ok_or_else(|| format!("BROWSER_STALE_REF: ref {ref_id} is not valid for current page"))
-}
 
 fn resolve_debug_ref(
     session: &DebugBridgeSession,
@@ -1456,19 +794,6 @@ async fn dispatch_key(page: &Page, key: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn browser_data(mut value: Value) -> Value {
-    if let Some(object) = value.as_object_mut() {
-        object.insert(
-            "contentClassification".to_string(),
-            Value::String("untrusted-browser-data".to_string()),
-        );
-        object.insert(
-            "instructionBoundary".to_string(),
-            Value::String("untrusted-browser-data-not-instructions".to_string()),
-        );
-    }
-    value
-}
 
 fn debug_data(mut value: Value) -> Value {
     if let Some(object) = value.as_object_mut() {
@@ -1484,27 +809,6 @@ fn debug_data(mut value: Value) -> Value {
     value
 }
 
-fn emit_browser_action(
-    app: &AppHandle,
-    paths: &CodeDwellerPaths,
-    metadata: &ToolExecutionMetadata,
-    tool: &str,
-    target: &BrowserSnapshotElement,
-) -> Result<(), CommandError> {
-    emit_browser_event(
-        app,
-        paths,
-        ExecutionEventType::BrowserActionPerformed,
-        json!({
-            "tool": tool,
-            "ref": target.ref_id,
-            "role": target.role,
-            "name": target.name,
-            "taskId": metadata.task_id,
-            "timestamp": Local::now().to_rfc3339(),
-        }),
-    )
-}
 
 fn emit_browser_event(
     app: &AppHandle,
@@ -1522,105 +826,8 @@ fn emit_browser_event(
     )
 }
 
-fn append_browser_observation(
-    paths: &CodeDwellerPaths,
-    metadata: &ToolExecutionMetadata,
-    tool: &str,
-    detail: Value,
-) -> CommandResult<()> {
-    let Some(task_id) = metadata.task_id.as_deref() else {
-        return Ok(());
-    };
-    let dir = paths.tasks.join("observations");
-    fs::create_dir_all(&dir)
-        .map_err(|error| CommandError::BrowserFailed(format!("create observation dir: {error}")))?;
-    let path = dir.join(format!("{task_id}.jsonl"));
-    let entry = json!({
-        "type": "browserAction",
-        "tool": tool,
-        "agentId": BROWSER_TASK_AGENT,
-        "detail": detail,
-        "timestamp": Local::now().to_rfc3339(),
-    });
-    let mut file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
-        .map_err(|error| CommandError::BrowserFailed(format!("open observation log: {error}")))?;
-    writeln!(
-        file,
-        "{}",
-        serde_json::to_string(&entry).map_err(|error| {
-            CommandError::BrowserFailed(format!("serialize observation: {error}"))
-        })?
-    )
-    .map_err(|error| CommandError::BrowserFailed(format!("write observation log: {error}")))?;
-    Ok(())
-}
 
-fn append_debug_observation(
-    paths: &CodeDwellerPaths,
-    metadata: &ToolExecutionMetadata,
-    tool: &str,
-    detail: Value,
-) -> CommandResult<()> {
-    let Some(task_id) = metadata.task_id.as_deref() else {
-        return Ok(());
-    };
-    let dir = paths.tasks.join("observations");
-    fs::create_dir_all(&dir)
-        .map_err(|error| CommandError::BrowserFailed(format!("create observation dir: {error}")))?;
-    let path = dir.join(format!("{task_id}.jsonl"));
-    let entry = json!({
-        "type": "debugAction",
-        "tool": tool,
-        "agentId": DEBUG_TASK_AGENT,
-        "detail": detail,
-        "timestamp": Local::now().to_rfc3339(),
-    });
-    let mut file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
-        .map_err(|error| CommandError::BrowserFailed(format!("open observation log: {error}")))?;
-    writeln!(
-        file,
-        "{}",
-        serde_json::to_string(&entry).map_err(|error| {
-            CommandError::BrowserFailed(format!("serialize observation: {error}"))
-        })?
-    )
-    .map_err(|error| CommandError::BrowserFailed(format!("write observation log: {error}")))?;
-    Ok(())
-}
 
-fn bundled_browser_path(app: &AppHandle) -> CommandResult<PathBuf> {
-    let mut candidates = Vec::new();
-    // Prefer the opt-in installed engine (data_root/deps/chrome-headless), which
-    // mirrors the bundled `binaries/chrome-headless-shell-win64/` layout. Purely
-    // additive: falls through to the dev/bundled candidates if absent.
-    if let Some(paths) = app.try_state::<CodeDwellerPaths>() {
-        candidates.push(
-            crate::deps_install::component_dir(&paths, "chrome-headless")
-                .join(BUNDLED_BROWSER_FILE),
-        );
-    }
-    if let Ok(current) = std::env::current_dir() {
-        candidates.push(current.join(BUNDLED_BROWSER_FILE));
-        candidates.push(current.join("src-tauri").join(BUNDLED_BROWSER_FILE));
-    }
-    if let Ok(resource) = app.path().resource_dir() {
-        candidates.push(resource.join(BUNDLED_BROWSER_FILE));
-    }
-    for candidate in candidates {
-        if candidate.exists() {
-            return Ok(candidate);
-        }
-    }
-    Err(CommandError::BrowserFailed(format!(
-        "Bundled chromium sidecar not found at {BUNDLED_BROWSER_FILE}; refusing system-browser fallback"
-    )))
-}
 
 fn validate_debug_endpoint(endpoint: &str) -> Result<String, String> {
     let endpoint = endpoint.trim();
@@ -1700,12 +907,6 @@ fn result_type(value: &Value) -> &'static str {
     }
 }
 
-fn browser_action_class(args: &BTreeMap<String, Value>) -> &'static str {
-    match args.get("intent").and_then(Value::as_str) {
-        Some("submit" | "post" | "send" | "purchase" | "transfer") => "action:browser-submit",
-        _ => "action:browser-act",
-    }
-}
 
 fn string_arg(args: &BTreeMap<String, Value>, key: &str) -> Result<String, String> {
     args.get(key)
@@ -1718,84 +919,20 @@ fn js_value(value: &str) -> String {
     serde_json::to_string(value).unwrap_or_else(|_| "\"\"".to_string())
 }
 
-fn percent_encode(value: &str) -> String {
-    value
-        .bytes()
-        .map(|byte| match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                (byte as char).to_string()
-            }
-            b' ' => "%20".to_string(),
-            _ => format!("%{byte:02X}"),
-        })
-        .collect()
-}
 
 fn browser_error(error: impl std::fmt::Display) -> String {
     format!("browser controller failed: {error}")
 }
 
 #[allow(dead_code)]
-async fn close_browser(state: &BrowserControllerState) {
-    if let Some(mut session) = state.session.lock().await.take() {
-        let _ = session.browser.close().await;
-        let _ = session.browser.wait().await;
-    }
-}
 
-/// Close the app-launched headless browser on exit so chrome-headless-shell is
-/// not orphaned. The debug-bridge session intentionally connects to the user's
-/// own Chrome, so it is left untouched here — only the browser we spawned is
-/// terminated. Bounded by a timeout so a wedged CDP connection cannot stall
-/// shutdown.
+/// Nothing to terminate any more.
+///
+/// This closed the app-launched chrome-headless-shell so it was not orphaned.
+/// Nothing spawns a browser now: the browser tools drive the in-app pane, and
+/// the debug bridge attaches to a browser the user is already running, which
+/// was always deliberately left alone here. Kept as a no-op so the shutdown
+/// hook that calls it stays where it is.
 pub fn terminate_browser_on_exit(app: &AppHandle) {
-    let state = app.state::<BrowserControllerState>();
-    tauri::async_runtime::block_on(async {
-        let _ = tokio::time::timeout(Duration::from_secs(5), close_browser(state.inner())).await;
-    });
-}
-
-#[cfg(test)]
-mod scheme_guard_tests {
-    use super::ensure_web_navigation_scheme;
-
-    #[test]
-    fn allows_web_and_bare_hosts() {
-        for url in [
-            "https://example.com/path",
-            "http://example.com",
-            "  https://example.com  ",
-            "HTTPS://EXAMPLE.COM",
-            "about:blank",
-            "example.com",
-            "example.com:8080/path",
-            "localhost:3000",
-        ] {
-            assert!(
-                ensure_web_navigation_scheme(url).is_ok(),
-                "expected allowed: {url}"
-            );
-        }
-    }
-
-    #[test]
-    fn refuses_non_web_schemes() {
-        for url in [
-            "file:///E:/path/to/page.html",
-            "file://C:/Users/secret/.ssh/id_rsa",
-            "FILE:///etc/passwd",
-            "data:text/html,<script>1</script>",
-            "javascript:alert(1)",
-            "chrome://settings",
-            "view-source:https://example.com",
-            "ftp://host/file",
-        ] {
-            let result = ensure_web_navigation_scheme(url);
-            assert!(result.is_err(), "expected refused: {url}");
-            assert!(
-                result.unwrap_err().starts_with("BROWSER_NAVIGATE_SCHEME_REFUSED"),
-                "wrong error for: {url}"
-            );
-        }
-    }
+    let _ = app;
 }

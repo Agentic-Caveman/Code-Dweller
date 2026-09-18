@@ -15,7 +15,7 @@
 
 #![allow(dead_code)] // Wired up in later steps (events, persistence, rendering).
 
-use crate::agentic_evidence::sanitize_content;
+use crate::sanitize::sanitize_content;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -97,8 +97,6 @@ pub struct ToolCorrelation {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub task_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_message_id: Option<String>,
 }
 
@@ -110,8 +108,6 @@ pub struct ToolTimelineHost {
     pub source: ToolTimelineSource,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub task_id: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -291,6 +287,192 @@ pub enum ToolTimelineItem {
         id: String,
         checkpoint: ToolWorkspaceCheckpoint,
     },
+    /// A local turn whose committed baseline is already over the safe input
+    /// threshold. Mirrors the frontend `SessionCompactionRequired`
+    /// (src/lib/toolTimeline.ts). Display/session artifact only.
+    #[serde(rename_all = "camelCase")]
+    CompactionRequired {
+        id: String,
+        compaction: SessionCompactionRequired,
+    },
+    /// WS8 periodic-synthesis anchor row. Mirrors the frontend `SegmentAnchor`.
+    #[serde(rename_all = "camelCase")]
+    Anchor { id: String, anchor: SegmentAnchor },
+    /// A compact, clickable reference to an artifact rendered elsewhere (the
+    /// Viewport → Artifacts tab, or the workflow DAG review surface). Mirrors
+    /// the frontend's flat artifactLink item.
+    #[serde(rename_all = "camelCase")]
+    ArtifactLink {
+        id: String,
+        artifact_type: ArtifactLinkType,
+        label: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        plan_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workflow_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        revision_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        status: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        phase_count: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        task_count: Option<u32>,
+    },
+    /// Inline code-mode diff card with its terminal-state lifecycle fallback.
+    #[serde(rename_all = "camelCase")]
+    DiffCard {
+        id: String,
+        path: String,
+        added: u32,
+        removed: u32,
+        lifecycle: DiffCardLifecycle,
+    },
+    /// A generated image, from placeholder to result. The card carries
+    /// identity and a pointer to the durable file — never image bytes:
+    /// `imageBase64` is live display transport only, and a frame that reaches
+    /// this boundary is dropped here rather than persisted into a session
+    /// file (matching the frontend load normalizer).
+    #[serde(rename_all = "camelCase")]
+    ImageCard(ImageCard),
+}
+
+/// A local turn whose committed baseline is already over the safe input
+/// threshold. Transient tool pairs may have been reclaimed once, but the
+/// session still needs compaction at the next turn boundary. Field-for-field
+/// mirror of the frontend `SessionCompactionRequired`, which itself mirrors
+/// the `sessionCompactionRequired` event payload (inference.rs). Field types
+/// follow the producing backend (`ToolWorkspacePressureEscalation`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionCompactionRequired {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+    pub committed_baseline_tokens: u32,
+    pub live_workspace_tokens: u32,
+    pub projected_tokens: u32,
+    pub trigger_threshold: u32,
+    pub reclaimed_pairs: u32,
+    pub projected_tokens_after_reclaim: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+/// Lifecycle of a WS8 synthesis anchor row.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SegmentAnchorStatus {
+    #[default]
+    Running,
+    Recorded,
+    Rejected,
+}
+
+/// How the anchor's tool calls fold into context: appended to, or replacing
+/// the segment's prior tool workspace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SegmentAnchorToolCallCompaction {
+    Append,
+    Replace,
+}
+
+/// Field-for-field mirror of the frontend `SegmentAnchor`
+/// (src/lib/toolTimeline.ts), which mirrors the anchor lifecycle event payload
+/// (`tool_segment_anchors.rs::anchor_event_payload`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SegmentAnchor {
+    pub segment_index: u32,
+    pub status: SegmentAnchorStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor_id: Option<String>,
+    /// Why the gate fired — call count or context pressure.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_ref_count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub validation_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_pressure_at_creation: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_compaction: Option<SegmentAnchorToolCallCompaction>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaced_tool_call_count: Option<u32>,
+    /// Set only on rejection, so a failed synthesis is legible rather than
+    /// silent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rejected_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rejected_phase: Option<String>,
+}
+
+/// Which destination surface an artifactLink opens. Values are the frontend's
+/// snake_case strings (`implementation_plan`, `workflow_plan`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArtifactLinkType {
+    ImplementationPlan,
+    WorkflowPlan,
+}
+
+/// Terminal-state fallback lifecycle of an inline diff card, driven by the
+/// backend code-mode events (codeModePendingDiff / codeModeDiffApplied /
+/// codeModeDiffUndone / codeModeDiffRejected).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiffCardLifecycle {
+    Pending,
+    Applied,
+    Undone,
+    Rejected,
+}
+
+/// A generated-image card. Field-for-field mirror of the frontend
+/// `ImageCardItem` minus `imageBase64`: the frame is live display transport
+/// only and must never persist (see [`ToolTimelineItem::ImageCard`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ImageCard {
+    pub id: String,
+    pub status: ImageCardStatus,
+    pub provider_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub byte_length: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+    /// True while the live card held a progressive frame rather than the
+    /// result; persistence always settles it to false/absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partial: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub classification: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImageCardStatus {
+    #[default]
+    Generating,
+    Ready,
+    Failed,
 }
 
 // ---------------------------------------------------------------------------
@@ -431,6 +613,70 @@ pub fn validate_timeline(timeline: &ToolTimeline) -> Result<(), ToolTimelineErro
                 if id.trim().is_empty() {
                     return Err(ToolTimelineError::Malformed(format!(
                         "items[{index}].id (checkpoint) must not be empty"
+                    )));
+                }
+            }
+            ToolTimelineItem::CompactionRequired { id, .. } => {
+                if id.trim().is_empty() {
+                    return Err(ToolTimelineError::Malformed(format!(
+                        "items[{index}].id (compactionRequired) must not be empty"
+                    )));
+                }
+            }
+            ToolTimelineItem::Anchor { id, .. } => {
+                if id.trim().is_empty() {
+                    return Err(ToolTimelineError::Malformed(format!(
+                        "items[{index}].id (anchor) must not be empty"
+                    )));
+                }
+            }
+            ToolTimelineItem::ArtifactLink {
+                id,
+                label,
+                artifact_type,
+                workflow_id,
+                revision_id,
+                ..
+            } => {
+                if id.trim().is_empty() {
+                    return Err(ToolTimelineError::Malformed(format!(
+                        "items[{index}].id (artifactLink) must not be empty"
+                    )));
+                }
+                if label.trim().is_empty() {
+                    return Err(ToolTimelineError::Malformed(format!(
+                        "items[{index}] artifactLink must have a label"
+                    )));
+                }
+                // Mirrors the frontend normalize rule: a workflow-plan link is
+                // only routable with its workflow and revision ids.
+                if *artifact_type == ArtifactLinkType::WorkflowPlan {
+                    let missing = |value: &Option<String>| {
+                        value.as_deref().map(str::trim).unwrap_or("").is_empty()
+                    };
+                    if missing(workflow_id) || missing(revision_id) {
+                        return Err(ToolTimelineError::Malformed(format!(
+                            "items[{index}] workflow_plan artifactLink requires workflowId and revisionId"
+                        )));
+                    }
+                }
+            }
+            ToolTimelineItem::DiffCard { id, path, .. } => {
+                if id.trim().is_empty() {
+                    return Err(ToolTimelineError::Malformed(format!(
+                        "items[{index}].id (diffCard) must not be empty"
+                    )));
+                }
+                if path.trim().is_empty() {
+                    return Err(ToolTimelineError::Malformed(format!(
+                        "items[{index}] diffCard must have a path"
+                    )));
+                }
+            }
+            ToolTimelineItem::ImageCard(card) => {
+                if card.id.trim().is_empty() {
+                    return Err(ToolTimelineError::Malformed(format!(
+                        "items[{index}] imageCard must have an id"
                     )));
                 }
             }
@@ -711,6 +957,44 @@ fn build_target_view_inner(tool_name: &str, args: &BTreeMap<String, Value>) -> T
                 ..Default::default()
             }
         }
+        // `context_search` carries its work inside a `queries` array, so the
+        // unknown-tool fallback (string args only) renders a bare "Used
+        // context_search" with no pattern and no path — the row cannot be read
+        // back as evidence of what was searched. Summarize the batch instead.
+        "context_search" => {
+            let queries = args.get("queries").and_then(Value::as_array);
+            let entries: Vec<&serde_json::Map<String, Value>> = queries
+                .map(|list| list.iter().filter_map(Value::as_object).collect())
+                .unwrap_or_default();
+            let first_str = |object: &serde_json::Map<String, Value>, key: &str| {
+                object.get(key).and_then(Value::as_str).map(str::to_string)
+            };
+            // A query without an explicit path searches the working root; the
+            // tool defaults it to "." and the label must say so, not go blank.
+            let query = entries
+                .first()
+                .and_then(|object| first_str(object, "pattern"))
+                .map(|value| redact_and_cap(&value, MAX_QUERY_CHARS, true));
+            let path = entries
+                .first()
+                .and_then(|object| first_str(object, "path"))
+                .or_else(|| entries.first().map(|_| ".".to_string()))
+                .map(|value| redact_and_cap(&value, MAX_PATH_CHARS, true));
+            let summary = match (&query, &path, entries.len()) {
+                (Some(q), Some(p), 1) => format!("Searched \"{q}\" in {p}"),
+                (Some(q), None, 1) => format!("Searched \"{q}\""),
+                (Some(q), Some(p), n) => format!("Searched \"{q}\" in {p} (+{} more)", n - 1),
+                (Some(q), None, n) => format!("Searched \"{q}\" (+{} more)", n - 1),
+                (None, _, 0) => "Context search".to_string(),
+                (None, _, n) => format!("Context search ({n} patterns)"),
+            };
+            ToolTargetView {
+                query,
+                path,
+                summary: cap_chars(&summary, MAX_SUMMARY_CHARS),
+                ..Default::default()
+            }
+        }
         "http_request" | "fetch" | "web_request" => {
             let url = first_str_arg(args, &["url", "uri", "endpoint"])
                 .map(|value| redact_and_cap(&value, MAX_URL_CHARS, true));
@@ -802,6 +1086,25 @@ fn simple_target(summary: &str) -> ToolTargetView {
     }
 }
 
+/// Present-tense action label for a *pending* permission prompt.
+///
+/// `build_target_view` writes summaries for the timeline, where the call has
+/// already happened ("Ran cargo test"). A permission prompt asks about a call
+/// that has not run yet, so the same summary has to read in the present tense
+/// ("Run cargo test"). Only two verbs in the summary vocabulary are past tense;
+/// every other summary is already present tense or a noun phrase, so this
+/// normalizes tense rather than introducing a second label vocabulary.
+pub fn permission_action_label(target: &ToolTargetView) -> String {
+    const PAST_TO_PRESENT: &[(&str, &str)] = &[("Ran ", "Run "), ("Searched ", "Search ")];
+    let summary = target.summary.trim();
+    for (past, present) in PAST_TO_PRESENT {
+        if let Some(rest) = summary.strip_prefix(past) {
+            return format!("{present}{rest}");
+        }
+    }
+    summary.to_string()
+}
+
 /// Redacted, capped `key=value` preview of an unknown tool's string args.
 /// `agentIntent` is excluded — it has its own structured field and detail row.
 fn compact_arg_preview(args: &BTreeMap<String, Value>) -> String {
@@ -839,6 +1142,41 @@ mod tests {
             .collect()
     }
 
+    #[test]
+    fn permission_action_label_reads_a_pending_call_in_the_present_tense() {
+        let ran = build_target_view("run_command", &args(&[("command", json!("cargo test"))]));
+        assert_eq!(ran.summary, "Ran cargo test");
+        assert_eq!(permission_action_label(&ran), "Run cargo test");
+
+        let searched = build_target_view(
+            "search_files",
+            &args(&[("query", json!("todo")), ("path", json!("E:/project"))]),
+        );
+        assert_eq!(searched.summary, "Searched \"todo\" in E:/project");
+        assert_eq!(permission_action_label(&searched), "Search \"todo\" in E:/project");
+
+        let bare = build_target_view("run_command", &BTreeMap::new());
+        assert_eq!(permission_action_label(&bare), "Run command");
+    }
+
+    #[test]
+    fn permission_action_label_leaves_present_tense_summaries_alone() {
+        for (tool, call_args, expected) in [
+            (
+                "read_file",
+                args(&[("path", json!("C:/Users/munii/.codex/AGENTS.md"))]),
+                "Read AGENTS.md",
+            ),
+            ("write_file", args(&[("path", json!("E:/project/notes.md"))]), "Write notes.md"),
+            ("edit_file", args(&[("path", json!("E:/project/notes.md"))]), "Edit notes.md"),
+            ("list_directory", args(&[("path", json!("E:/project"))]), "List E:/project"),
+            ("browser_scrape", BTreeMap::new(), "Read page content"),
+        ] {
+            let target = build_target_view(tool, &call_args);
+            assert_eq!(permission_action_label(&target), expected, "tool {tool}");
+        }
+    }
+
     fn valid_timeline() -> ToolTimeline {
         ToolTimeline {
             schema_version: TOOL_TIMELINE_SCHEMA_VERSION,
@@ -846,7 +1184,6 @@ mod tests {
                 message_id: "assistant-1".to_string(),
                 source: ToolTimelineSource::Chat,
                 request_id: Some("chat-req-1".to_string()),
-                task_id: None,
             },
             items: vec![
                 ToolTimelineItem::Progress {
@@ -867,7 +1204,6 @@ mod tests {
                         correlation: ToolCorrelation {
                             tool_call_id: "call-1".to_string(),
                             request_id: Some("chat-req-1".to_string()),
-                            task_id: None,
                             host_message_id: Some("assistant-1".to_string()),
                         },
                         runtime: None,
@@ -1116,6 +1452,473 @@ mod tests {
         assert!(parsed.is_some());
     }
 
+    // --- Schema contract: every frontend-persistable item kind roundtrips ----
+    // The frontend union (src/lib/toolTimeline.ts) also persists
+    // compactionRequired / anchor / artifactLink / diffCard / imageCard rows.
+    // These tests use the exact JSON shapes the frontend save path emits
+    // (serializeSessionMessages -> save_session -> deserialize_tool_timeline).
+
+    fn timeline_with_items(items: Value) -> Value {
+        json!({
+            "schemaVersion": 1,
+            "host": { "messageId": "m1", "source": "chat" },
+            "items": items,
+        })
+    }
+
+    #[test]
+    fn progress_item_round_trips() {
+        let parsed = timeline_from_json(&timeline_with_items(json!([
+            { "kind": "progress", "id": "p1", "content": "Reading the graph." }
+        ])))
+        .expect("progress parses");
+        assert_eq!(parsed.items.len(), 1);
+        match &parsed.items[0] {
+            ToolTimelineItem::Progress { id, content } => {
+                assert_eq!(id, "p1");
+                assert_eq!(content, "Reading the graph.");
+            }
+            other => panic!("expected progress, got {other:?}"),
+        }
+        assert_eq!(timeline_from_json(&serde_json::to_value(&parsed).unwrap()).unwrap(), parsed);
+    }
+
+    #[test]
+    fn tool_group_item_round_trips() {
+        let parsed = timeline_from_json(&timeline_with_items(json!([
+            {
+                "kind": "toolGroup",
+                "id": "g1",
+                "title": "Read 1 file",
+                "tools": [{
+                    "toolCallId": "c1",
+                    "toolName": "read_file",
+                    "status": "success",
+                    "target": { "summary": "Read main.rs" },
+                    "correlation": { "toolCallId": "c1" }
+                }]
+            }
+        ])))
+        .expect("toolGroup parses");
+        match &parsed.items[0] {
+            ToolTimelineItem::ToolGroup { id, title, tools } => {
+                assert_eq!(id, "g1");
+                assert_eq!(title, "Read 1 file");
+                assert_eq!(tools[0].tool_call_id, "c1");
+            }
+            other => panic!("expected toolGroup, got {other:?}"),
+        }
+        assert_eq!(timeline_from_json(&serde_json::to_value(&parsed).unwrap()).unwrap(), parsed);
+    }
+
+    #[test]
+    fn compaction_required_item_round_trips() {
+        // Exactly the payload emit_session_compaction_required broadcasts and
+        // the frontend persists inside the timeline row.
+        let parsed = timeline_from_json(&timeline_with_items(json!([
+            {
+                "kind": "compactionRequired",
+                "id": "session-compaction-required-1",
+                "compaction": {
+                    "sessionId": "sess-child-1",
+                    "requestId": "req-1",
+                    "committedBaselineTokens": 210000,
+                    "liveWorkspaceTokens": 40200,
+                    "projectedTokens": 244000,
+                    "triggerThreshold": 200000,
+                    "reclaimedPairs": 3,
+                    "projectedTokensAfterReclaim": 221000,
+                    "message": "This session baseline is over its safe context threshold."
+                }
+            }
+        ])))
+        .expect("compactionRequired parses");
+        match &parsed.items[0] {
+            ToolTimelineItem::CompactionRequired { id, compaction } => {
+                assert_eq!(id, "session-compaction-required-1");
+                assert_eq!(compaction.committed_baseline_tokens, 210000);
+                assert_eq!(compaction.live_workspace_tokens, 40200);
+                assert_eq!(compaction.projected_tokens, 244000);
+                assert_eq!(compaction.trigger_threshold, 200000);
+                assert_eq!(compaction.reclaimed_pairs, 3);
+                assert_eq!(compaction.projected_tokens_after_reclaim, 221000);
+                assert_eq!(compaction.session_id.as_deref(), Some("sess-child-1"));
+                assert_eq!(compaction.request_id.as_deref(), Some("req-1"));
+                assert!(compaction.message.as_deref().unwrap().contains("threshold"));
+            }
+            other => panic!("expected compactionRequired, got {other:?}"),
+        }
+        // Round-trips back to JSON and reparses identically (no field loss).
+        assert_eq!(timeline_from_json(&serde_json::to_value(&parsed).unwrap()).unwrap(), parsed);
+    }
+
+    #[test]
+    fn anchor_item_round_trips() {
+        // Exactly the WS8 anchor row shape the frontend assembler builds from
+        // the synthesisGateFired / segmentAnchorCreated lifecycle.
+        let parsed = timeline_from_json(&timeline_with_items(json!([
+            {
+                "kind": "anchor",
+                "id": "anchor-abc",
+                "anchor": {
+                    "segmentIndex": 2,
+                    "status": "recorded",
+                    "anchorId": "anchor-abc",
+                    "triggerReason": "context_pressure",
+                    "toolCallCount": 9,
+                    "evidenceRefCount": 4,
+                    "validationStatus": "validated",
+                    "contextPressureAtCreation": 80,
+                    "toolCallCompaction": "replace",
+                    "replacedToolCallCount": 9
+                }
+            }
+        ])))
+        .expect("anchor parses");
+        match &parsed.items[0] {
+            ToolTimelineItem::Anchor { id, anchor } => {
+                assert_eq!(id, "anchor-abc");
+                assert_eq!(anchor.segment_index, 2);
+                assert_eq!(anchor.status, SegmentAnchorStatus::Recorded);
+                assert_eq!(anchor.anchor_id.as_deref(), Some("anchor-abc"));
+                assert_eq!(anchor.trigger_reason.as_deref(), Some("context_pressure"));
+                assert_eq!(anchor.tool_call_count, Some(9));
+                assert_eq!(anchor.evidence_ref_count, Some(4));
+                assert_eq!(anchor.validation_status.as_deref(), Some("validated"));
+                assert_eq!(anchor.context_pressure_at_creation, Some(80));
+                assert_eq!(
+                    anchor.tool_call_compaction,
+                    Some(SegmentAnchorToolCallCompaction::Replace)
+                );
+                assert_eq!(anchor.replaced_tool_call_count, Some(9));
+            }
+            other => panic!("expected anchor, got {other:?}"),
+        }
+        assert_eq!(timeline_from_json(&serde_json::to_value(&parsed).unwrap()).unwrap(), parsed);
+    }
+
+    #[test]
+    fn artifact_link_items_round_trip() {
+        let parsed = timeline_from_json(&timeline_with_items(json!([
+            {
+                "kind": "artifactLink",
+                "id": "artifact-link-1",
+                "artifactType": "implementation_plan",
+                "label": "Implement paste modal",
+                "planId": "plan-1"
+            },
+            {
+                "kind": "artifactLink",
+                "id": "artifact-link-2",
+                "artifactType": "workflow_plan",
+                "label": "Ship the workflow",
+                "workflowId": "wf-1",
+                "revisionId": "rev-2",
+                "status": "implementing",
+                "phaseCount": 4,
+                "taskCount": 11
+            }
+        ])))
+        .expect("artifactLink parses");
+        match &parsed.items[0] {
+            ToolTimelineItem::ArtifactLink {
+                id,
+                artifact_type,
+                label,
+                plan_id,
+                workflow_id,
+                revision_id,
+                ..
+            } => {
+                assert_eq!(id, "artifact-link-1");
+                assert_eq!(*artifact_type, ArtifactLinkType::ImplementationPlan);
+                assert_eq!(label, "Implement paste modal");
+                assert_eq!(plan_id.as_deref(), Some("plan-1"));
+                assert!(workflow_id.is_none());
+                assert!(revision_id.is_none());
+            }
+            other => panic!("expected artifactLink, got {other:?}"),
+        }
+        match &parsed.items[1] {
+            ToolTimelineItem::ArtifactLink {
+                artifact_type,
+                workflow_id,
+                revision_id,
+                status,
+                phase_count,
+                task_count,
+                ..
+            } => {
+                assert_eq!(*artifact_type, ArtifactLinkType::WorkflowPlan);
+                assert_eq!(workflow_id.as_deref(), Some("wf-1"));
+                assert_eq!(revision_id.as_deref(), Some("rev-2"));
+                assert_eq!(status.as_deref(), Some("implementing"));
+                assert_eq!(*phase_count, Some(4));
+                assert_eq!(*task_count, Some(11));
+            }
+            other => panic!("expected artifactLink, got {other:?}"),
+        }
+        assert_eq!(timeline_from_json(&serde_json::to_value(&parsed).unwrap()).unwrap(), parsed);
+    }
+
+    #[test]
+    fn diff_card_item_round_trips() {
+        let parsed = timeline_from_json(&timeline_with_items(json!([
+            {
+                "kind": "diffCard",
+                "id": "diff-1",
+                "path": "src/main.rs",
+                "added": 12,
+                "removed": 3,
+                "lifecycle": "applied"
+            }
+        ])))
+        .expect("diffCard parses");
+        match &parsed.items[0] {
+            ToolTimelineItem::DiffCard {
+                id,
+                path,
+                added,
+                removed,
+                lifecycle,
+            } => {
+                assert_eq!(id, "diff-1");
+                assert_eq!(path, "src/main.rs");
+                assert_eq!(*added, 12);
+                assert_eq!(*removed, 3);
+                assert_eq!(*lifecycle, DiffCardLifecycle::Applied);
+            }
+            other => panic!("expected diffCard, got {other:?}"),
+        }
+        assert_eq!(timeline_from_json(&serde_json::to_value(&parsed).unwrap()).unwrap(), parsed);
+    }
+
+    #[test]
+    fn image_card_item_round_trips_without_image_frames() {
+        // The persisted card carries identity + path only: the frontend strips
+        // imageBase64 before save (stripTimelineImageFrames), and the durable
+        // record is the file on disk. A stray frame must never reach the
+        // session file through the Rust boundary either.
+        let with_frame = timeline_with_items(json!([
+            {
+                "kind": "imageCard",
+                "id": "img-1",
+                "status": "ready",
+                "providerId": "openai-images",
+                "prompt": "a lighthouse",
+                "path": "img-1.png",
+                "mimeType": "image/png",
+                "width": 1024,
+                "height": 768,
+                "byteLength": 524288,
+                "modelId": "gpt-image-1",
+                "imageBase64": "c3Vycm90ZWQgZnJhbWU=",
+                "partial": false
+            }
+        ]));
+        let parsed = timeline_from_json(&with_frame).expect("imageCard parses");
+        match &parsed.items[0] {
+            ToolTimelineItem::ImageCard(card) => {
+                assert_eq!(card.id, "img-1");
+                assert_eq!(card.status, ImageCardStatus::Ready);
+                assert_eq!(card.provider_id, "openai-images");
+                assert_eq!(card.prompt.as_deref(), Some("a lighthouse"));
+                assert_eq!(card.path.as_deref(), Some("img-1.png"));
+                assert_eq!(card.mime_type.as_deref(), Some("image/png"));
+                assert_eq!(card.width, Some(1024));
+                assert_eq!(card.height, Some(768));
+                assert_eq!(card.byte_length, Some(524288));
+                assert_eq!(card.model_id.as_deref(), Some("gpt-image-1"));
+                assert_eq!(card.partial, Some(false));
+            }
+            other => panic!("expected imageCard, got {other:?}"),
+        }
+        // The frame never re-serializes: the round-tripped card is identity
+        // plus pointer, exactly what a session file may carry.
+        let reserialized = serde_json::to_value(&parsed).unwrap();
+        assert!(reserialized["items"][0].get("imageBase64").is_none());
+        assert_eq!(timeline_from_json(&reserialized).unwrap(), parsed);
+    }
+
+    #[test]
+    fn every_supported_kind_round_trips_in_one_timeline() {
+        let timeline = json!({
+            "schemaVersion": 1,
+            "host": { "messageId": "m1", "source": "chat" },
+            "items": [
+                { "kind": "progress", "id": "p1", "content": "Working." },
+                {
+                    "kind": "toolGroup",
+                    "id": "g1",
+                    "title": "Tool work",
+                    "tools": [{
+                        "toolCallId": "c1",
+                        "toolName": "read_file",
+                        "status": "success",
+                        "target": { "summary": "Read main.rs" },
+                        "correlation": { "toolCallId": "c1" }
+                    }]
+                },
+                {
+                    "kind": "checkpoint",
+                    "id": "checkpoint-1",
+                    "checkpoint": { "checkpointId": "twc-1", "collapsedPairs": 2, "retainedPairs": 1 }
+                },
+                {
+                    "kind": "compactionRequired",
+                    "id": "compaction-1",
+                    "compaction": {
+                        "committedBaselineTokens": 210000,
+                        "liveWorkspaceTokens": 40200,
+                        "projectedTokens": 244000,
+                        "triggerThreshold": 200000,
+                        "reclaimedPairs": 3,
+                        "projectedTokensAfterReclaim": 221000
+                    }
+                },
+                {
+                    "kind": "anchor",
+                    "id": "anchor-1",
+                    "anchor": { "segmentIndex": 1, "status": "running" }
+                },
+                {
+                    "kind": "artifactLink",
+                    "id": "artifact-link-1",
+                    "artifactType": "implementation_plan",
+                    "label": "Plan",
+                    "planId": "plan-1"
+                },
+                {
+                    "kind": "diffCard",
+                    "id": "diff-1",
+                    "path": "src/lib.rs",
+                    "added": 1,
+                    "removed": 0,
+                    "lifecycle": "pending"
+                },
+                {
+                    "kind": "imageCard",
+                    "id": "img-1",
+                    "status": "generating",
+                    "providerId": "openai-images"
+                }
+            ]
+        });
+        let parsed = timeline_from_json(&timeline).expect("all eight kinds parse");
+        assert_eq!(parsed.items.len(), 8);
+        // Every kind survives the Rust persistence boundary intact.
+        let reserialized = serde_json::to_value(&parsed).unwrap();
+        let reparsed = timeline_from_json(&reserialized).expect("re-parse");
+        assert_eq!(parsed, reparsed);
+        let kinds: Vec<String> = reparsed
+            .items
+            .iter()
+            .map(|item| serde_json::to_value(item).unwrap()["kind"]
+                .as_str()
+                .unwrap()
+                .to_string())
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![
+                "progress",
+                "toolGroup",
+                "checkpoint",
+                "compactionRequired",
+                "anchor",
+                "artifactLink",
+                "diffCard",
+                "imageCard",
+            ]
+        );
+    }
+
+    // --- New variants keep validation: malformed stays malformed -------------
+
+    #[test]
+    fn compaction_required_with_empty_id_is_malformed() {
+        let bad = timeline_with_items(json!([
+            { "kind": "compactionRequired", "id": "", "compaction": {
+                "committedBaselineTokens": 1, "liveWorkspaceTokens": 1,
+                "projectedTokens": 1, "triggerThreshold": 1,
+                "reclaimedPairs": 0, "projectedTokensAfterReclaim": 1 } }
+        ]));
+        assert!(matches!(
+            timeline_from_json(&bad).unwrap_err(),
+            ToolTimelineError::Malformed(_)
+        ));
+    }
+
+    #[test]
+    fn artifact_link_missing_label_is_malformed() {
+        // Mirrors the frontend normalize rule: a label is required.
+        let bad = timeline_with_items(json!([
+            { "kind": "artifactLink", "id": "a1", "artifactType": "implementation_plan" }
+        ]));
+        assert!(matches!(
+            timeline_from_json(&bad).unwrap_err(),
+            ToolTimelineError::Malformed(_)
+        ));
+    }
+
+    #[test]
+    fn workflow_plan_artifact_link_requires_workflow_and_revision() {
+        let bad = timeline_with_items(json!([
+            {
+                "kind": "artifactLink",
+                "id": "a1",
+                "artifactType": "workflow_plan",
+                "label": "Ship it"
+            }
+        ]));
+        assert!(matches!(
+            timeline_from_json(&bad).unwrap_err(),
+            ToolTimelineError::Malformed(_)
+        ));
+    }
+
+    #[test]
+    fn diff_card_with_empty_path_is_malformed() {
+        let bad = timeline_with_items(json!([
+            { "kind": "diffCard", "id": "d1", "path": "", "added": 1, "removed": 0, "lifecycle": "applied" }
+        ]));
+        assert!(matches!(
+            timeline_from_json(&bad).unwrap_err(),
+            ToolTimelineError::Malformed(_)
+        ));
+    }
+
+    #[test]
+    fn invalid_lifecycle_and_anchor_status_values_are_rejected() {
+        let bad_lifecycle = timeline_with_items(json!([
+            { "kind": "diffCard", "id": "d1", "path": "a.rs", "added": 1, "removed": 0, "lifecycle": "exploded" }
+        ]));
+        assert!(matches!(
+            timeline_from_json(&bad_lifecycle).unwrap_err(),
+            ToolTimelineError::Malformed(_)
+        ));
+        let bad_status = timeline_with_items(json!([
+            { "kind": "anchor", "id": "a1", "anchor": { "segmentIndex": 1, "status": "replayed" } }
+        ]));
+        assert!(matches!(
+            timeline_from_json(&bad_status).unwrap_err(),
+            ToolTimelineError::Malformed(_)
+        ));
+    }
+
+    #[test]
+    fn unknown_kind_is_still_quarantined_as_malformed() {
+        // Validation must keep rejecting genuinely malformed kinds — the fix
+        // widens the contract to the real frontend schema, not to anything.
+        let bad = timeline_with_items(json!([
+            { "kind": "hologram", "id": "h1" }
+        ]));
+        assert!(matches!(
+            timeline_from_json(&bad).unwrap_err(),
+            ToolTimelineError::Malformed(_)
+        ));
+    }
+
     #[test]
     fn checkpoint_item_with_empty_id_is_malformed() {
         let bad = json!({
@@ -1254,6 +2057,48 @@ mod tests {
         assert_eq!(view.summary, "Read main.ts");
         assert!(view.command_preview.is_none());
         assert!(view.query.is_none());
+    }
+
+    #[test]
+    fn context_search_target_view_names_the_pattern_and_the_default_root() {
+        // Regression: the unknown-tool fallback previews string args only, so a
+        // `queries` array rendered as a bare "Used context_search" — the row could
+        // not be read back as evidence of what was searched.
+        let view = build_target_view(
+            "context_search",
+            &args(&[
+                ("agentIntent", json!("find the paste modal")),
+                (
+                    "queries",
+                    json!([
+                        {"pattern": "PasteModal", "contextLines": 5},
+                        {"pattern": "smartPaste", "path": "src"},
+                    ]),
+                ),
+            ]),
+        );
+        // No explicit path on the first query: the tool defaults it to the
+        // working root, and the label must say so rather than go blank.
+        assert_eq!(view.path.as_deref(), Some("."));
+        assert_eq!(view.query.as_deref(), Some("PasteModal"));
+        assert_eq!(view.summary, "Searched \"PasteModal\" in . (+1 more)");
+        // Intent stays a detail row, never the headline.
+        assert_eq!(view.agent_intent.as_deref(), Some("find the paste modal"));
+    }
+
+    #[test]
+    fn context_search_single_query_reads_like_a_file_search() {
+        let view = build_target_view(
+            "context_search",
+            &args(&[(
+                "queries",
+                json!([{"pattern": "SMART_PASTE_THRESHOLD", "path": "src/stores"}]),
+            )]),
+        );
+        assert_eq!(
+            view.summary,
+            "Searched \"SMART_PASTE_THRESHOLD\" in src/stores"
+        );
     }
 
     #[test]

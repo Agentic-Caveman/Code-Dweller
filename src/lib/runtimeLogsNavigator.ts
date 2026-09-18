@@ -24,7 +24,8 @@ export type LogPresetKey =
   | "tool_repairs"
   | "runtime_normalization"
   | "finalization_decisions"
-  | "compaction_events";
+  | "compaction_events"
+  | "frontier_usage";
 export type LogSeverity = "error" | "warning" | "info";
 
 export const LOG_PRESET_QUERIES: Record<LogPresetKey, { label: string; eventTypeFilter: string }> = {
@@ -32,6 +33,7 @@ export const LOG_PRESET_QUERIES: Record<LogPresetKey, { label: string; eventType
   runtime_normalization: { label: "Runtime Normalization", eventTypeFilter: "runtimeNormalized" },
   finalization_decisions: { label: "Finalization Decisions", eventTypeFilter: "assistantFinalized" },
   compaction_events: { label: "Compaction Events", eventTypeFilter: "compact" },
+  frontier_usage: { label: "Frontier Usage", eventTypeFilter: "frontierUsageRecorded" },
 };
 
 export interface RuntimeLogsFilters {
@@ -170,8 +172,8 @@ export function categoryForEvent(event: LogEventRecord): string {
   const haystack = `${event.eventType} ${event.source ?? ""} ${event.summary}`.toLowerCase();
   if (haystack.includes("permission")) return "Permissions";
   if (haystack.includes("model") || haystack.includes("inference") || haystack.includes("llama")) return "Model / inference";
-  if (haystack.includes("plan") || haystack.includes("planner") || haystack.includes("taskboard") || haystack.includes("task board")) {
-    return "Planner / Task Board";
+  if (haystack.includes("plan") || haystack.includes("planner") || haystack.includes("agent run") || haystack.includes("delegat")) {
+    return "Planning / Subagents";
   }
   if (isErrorEvent(event)) return "Errors";
   if (haystack.includes("tool")) return "Tool calls";

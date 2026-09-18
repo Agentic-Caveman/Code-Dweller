@@ -1,6 +1,6 @@
 import type { ModelControlState, ModelGpuInfo, ModelLibraryEntry } from "../ipc/modelControl";
 import type { ModelProfile } from "../ipc/sidecar";
-import { modelKvCostPerTokenBytes, BYTES_PER_MIB } from "./vramModel";
+import { modelKvCostPerTokenBytes, BYTES_PER_MIB, resolveKvContext } from "./vramModel";
 
 type VramState = Pick<ModelControlState, "hardware" | "inferenceStatus"> | null | undefined;
 
@@ -79,7 +79,7 @@ export function isComponentizedPlacement(placement: VramPlacement | null | undef
 
 export function buildVramMeterRows(
   model: ModelLibraryEntry | null,
-  profile: Pick<ModelProfile, "nGpuLayers" | "ctxSize" | "cacheTypeK" | "cacheTypeV" | "batchSize" | "ubatchSize" | "tensorSplit">,
+  profile: Pick<ModelProfile, "nGpuLayers" | "gpuLayersMode" | "ctxSize" | "cacheTypeK" | "cacheTypeV" | "batchSize" | "ubatchSize" | "tensorSplit" | "kvMode" | "contextPerSlot" | "parallel" | "parallelSlots">,
   state: VramState,
   placement?: VramPlacement | null,
 ): VramMeterRow[] {
@@ -89,10 +89,18 @@ export function buildVramMeterRows(
 
   // Resolve dynamic context variables
   const totalLayers = model?.layerCount || 1;
-  const gpuLayers = Math.max(0, Math.min(Number(profile.nGpuLayers ?? 0), totalLayers));
+  const gpuLayers = profile.gpuLayersMode === undefined || profile.gpuLayersMode === "manual"
+    ? Math.max(0, Math.min(Number(profile.nGpuLayers ?? 0), totalLayers))
+    : totalLayers;
   const offloadFraction = gpuLayers / totalLayers;
 
-  const sliderCtx = Number(profile.ctxSize ?? model?.contextLength ?? 4096);
+  let sliderCtx = Number(profile.ctxSize ?? model?.contextLength ?? 4096);
+  try {
+    sliderCtx = resolveKvContext(profile).totalContext;
+  } catch {
+    // Backend validation owns the final rejection; keep the panel renderable
+    // while a user is correcting an invalid field.
+  }
   const cacheTypeK = profile.cacheTypeK ?? "f16";
   const cacheTypeV = profile.cacheTypeV ?? "f16";
 

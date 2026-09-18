@@ -1,4 +1,4 @@
-import { create } from "zustand";
+import { create, type StoreApi, type UseBoundStore } from "zustand";
 import { invoke } from "../diagnostics/transitionInstrumentation";
 import type { DiffScope } from "../lib/workspaceTreeModel";
 import {
@@ -13,6 +13,7 @@ import {
   codeModeRejectDiff,
   codeModeSetEditPolicy,
   codeModeSetWorkspaceRoot,
+  codeModeClearWorkspaceRoot,
   codeModeUndoAllAppliedDiffs,
   codeModeUndoAppliedDiff,
   codeModeWorkspaceGitBranches,
@@ -23,6 +24,7 @@ import {
   codeModeWorkspaceTree,
   type AppliedDiff,
   type EditPolicy,
+  type GitDiffScopeInput,
   type PendingDiff,
   type WorkspaceGitBranches,
   type WorkspaceGitDiff,
@@ -33,19 +35,19 @@ import {
 import type { ExecutionEvent } from "../ipc/executionStream";
 import { gitDiffScopeForSelection } from "../lib/gitDiffModel";
 import { performBranchAction } from "../lib/gitBranchModel";
-import { useChatHistoryStore } from "./chatHistoryStore";
+import { parseSourceReference } from "../lib/sourceReference";
+import { findChatHistoryStore } from "./chatHistoryStore";
 import { listen } from "@tauri-apps/api/event";
 
 const TREE_CHANGED_EVENT = "codeModeTreeChanged";
 const TREE_CHANGED_REFRESH_DEBOUNCE_MS = 200;
 let treeChangedSubscribed = false;
-let treeChangedRefreshTimer: ReturnType<typeof setTimeout> | null = null;
-let gitDiffRequestSequence = 0;
+const treeChangedRefreshTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
-function gitDiffMatchesScope(gitDiff: WorkspaceGitDiff | null, scope: DiffScope): boolean {
+function gitDiffMatchesRequest(gitDiff: WorkspaceGitDiff | null, request: GitDiffScopeInput): boolean {
   if (!gitDiff) return false;
-  if (!scope) return gitDiff.scopeKind === "all";
-  return gitDiff.scopeKind === scope.kind && gitDiff.path === scope.path;
+  if (request.kind === "all") return gitDiff.scopeKind === "all";
+  return gitDiff.scopeKind === request.kind && gitDiff.path === request.path;
 }
 
 // External writes (agent tools, editors outside the app) fire the backend
@@ -55,12 +57,17 @@ function gitDiffMatchesScope(gitDiff: WorkspaceGitDiff | null, scope: DiffScope)
 function ensureTreeChangedSubscription() {
   if (treeChangedSubscribed) return;
   treeChangedSubscribed = true;
-  void listen(TREE_CHANGED_EVENT, () => {
-    if (treeChangedRefreshTimer) clearTimeout(treeChangedRefreshTimer);
-    treeChangedRefreshTimer = setTimeout(() => {
-      treeChangedRefreshTimer = null;
-      void useCodeModeStore.getState().refresh().catch(() => undefined);
-    }, TREE_CHANGED_REFRESH_DEBOUNCE_MS);
+  void listen<{ sessionId?: string | null }>(TREE_CHANGED_EVENT, (event) => {
+    const eventSessionId = event.payload?.sessionId ?? null;
+    // An unstamped event cannot be attributed, and guessing an owner is the bug
+    // this migration removes. A stamped event goes to that session or nowhere.
+    if (!eventSessionId) return;
+    const existing = treeChangedRefreshTimers.get(eventSessionId);
+    if (existing) clearTimeout(existing);
+    treeChangedRefreshTimers.set(eventSessionId, setTimeout(() => {
+      treeChangedRefreshTimers.delete(eventSessionId);
+      void findCodeModeStore(eventSessionId)?.getState().refresh().catch(() => undefined);
+    }, TREE_CHANGED_REFRESH_DEBOUNCE_MS));
   }).catch(() => {
     treeChangedSubscribed = false;
   });
@@ -80,6 +87,8 @@ export interface ObservedFileRead {
 }
 
 interface CodeModeStore {
+  /** The session this instance belongs to. Set by the owning surface. */
+  sessionId: string | null;
   workspaceRoot: string | null;
   dialogAvailable: boolean;
   tree: WorkspaceTree | null;
@@ -92,6 +101,8 @@ interface CodeModeStore {
   activeFileObservation: ObservedFileRead | null;
   observedReads: Record<string, ObservedFileRead>;
   diffScope: DiffScope;
+  /** Monotonic per instance: only this session's later request supersedes it. */
+  gitDiffRequestSequence: number;
   gitDiff: WorkspaceGitDiff | null;
   gitDiffLoading: boolean;
   gitDiffError: string | null;
@@ -107,8 +118,12 @@ interface CodeModeStore {
   // Bumped to ask the unified viewport to focus its Code tab (file select nav).
   codeTabFocusNonce: number;
   requestCodeTabFocus: () => void;
+  // Optional source-citation line to reveal after the Code tab opens.
+  codeFocusLine: number | null;
+  requestCodeLineFocus: (line: number | null) => void;
   setDiffScope: (scope: DiffScope) => void;
   loadGitDiff: (scope?: DiffScope) => Promise<void>;
+  loadGitDiffPage: (scope: GitDiffScopeInput, cursor?: string | null) => Promise<void>;
   refreshGitStatus: () => Promise<void>;
   refreshGitBranches: () => Promise<void>;
   checkoutBranch: (branchName: string) => Promise<void>;
@@ -118,6 +133,8 @@ interface CodeModeStore {
   setWorkspaceRoot: (path: string, options?: { persistSession?: boolean }) => Promise<void>;
   setEditPolicy: (policy: EditPolicy, options?: { persistSession?: boolean }) => Promise<void>;
   refresh: () => Promise<void>;
+  /** Re-read this session's applied-diff ledger from the backend. */
+  refreshAppliedDiffs: () => Promise<void>;
   selectFile: (path: string) => Promise<void>;
   recordObservedRead: (event: ExecutionEvent) => void;
   registerPendingDiff: (path: string, newContent: string) => Promise<PendingDiff>;
@@ -262,7 +279,106 @@ function previewFromObservation(read: ObservedFileRead): WorkspaceFileContent {
   };
 }
 
-export const useCodeModeStore = create<CodeModeStore>((set, get) => ({
+export type CodeModeStoreHook = UseBoundStore<StoreApi<CodeModeStore>>;
+
+const codeModeStoresBySession = new Map<string, CodeModeStoreHook>();
+
+/**
+ * The Code Mode state owned by this session, or null when no surface owns it.
+ *
+ * Total, for the same reason the chat lookup is: an event for a session that is
+ * not open must be ignored, never applied to whichever surface is visible.
+ */
+export function findCodeModeStore(sessionId: string | null): CodeModeStoreHook | null {
+  const normalized = sessionId?.trim();
+  return normalized ? codeModeStoresBySession.get(normalized) ?? null : null;
+}
+
+/**
+ * The Code Mode store for this session, created once and kept.
+ *
+ * Owned by the session, not by the surface showing it: two surfaces displaying
+ * one session share this store, and a surface re-pointed from A to B renders
+ * B's store while A's workspace, tree and diff ledger stay intact.
+ */
+export function codeModeStoreForSessionId(sessionId: string): CodeModeStoreHook {
+  const normalized = sessionId.trim();
+  const existing = codeModeStoresBySession.get(normalized);
+  if (existing) return existing;
+  const store = createCodeModeStore(normalized);
+  codeModeStoresBySession.set(normalized, store);
+  return store;
+}
+
+/**
+ * Bind the temporary Code Mode runtime from a blank chat to the session that
+ * that same chat just created. This is deliberately not used for navigation:
+ * opening an existing session must resolve that session's own Code Mode store
+ * instead of copying blank-surface state over it.
+ */
+export async function adoptBlankCodeModeStore(
+  store: CodeModeStoreHook,
+  sessionId: string,
+): Promise<void> {
+  const normalized = sessionId.trim();
+  if (!normalized) throw new Error("cannot adopt a blank Code Mode store without a session id");
+
+  const currentOwner = store.getState().sessionId;
+  if (currentOwner && currentOwner !== normalized) {
+    throw new Error(
+      `Code Mode store for session ${currentOwner} cannot be adopted by ${normalized}`,
+    );
+  }
+  const existing = codeModeStoresBySession.get(normalized);
+  if (existing && existing !== store) {
+    throw new Error(`session ${normalized} already has a different Code Mode store`);
+  }
+  const owner = findChatHistoryStore(normalized);
+  if (!owner) {
+    throw new Error(`cannot adopt Code Mode state for unregistered session ${normalized}`);
+  }
+
+  const draft = store.getState();
+  const workspaceRoot = draft.workspaceRoot;
+  const editPolicy = draft.editPolicy;
+  store.setState({ sessionId: normalized });
+  codeModeStoresBySession.set(normalized, store);
+
+  if (workspaceRoot && owner.getState().workspaceRoot !== workspaceRoot) {
+    await store.getState().setWorkspaceRoot(workspaceRoot);
+  }
+  if (owner.getState().editPolicy !== editPolicy) {
+    await store.getState().setEditPolicy(editPolicy);
+  }
+}
+
+/** Drop a deleted session's Code Mode state and registration. */
+export function forgetCodeModeSession(sessionId: string): void {
+  const normalized = sessionId.trim();
+  if (normalized) codeModeStoresBySession.delete(normalized);
+}
+
+/** Session ids with live Code Mode stores. Used only by all-session teardown. */
+export function registeredCodeModeSessionIds(): string[] {
+  return [...codeModeStoresBySession.keys()];
+}
+
+/**
+ * One Code Mode runtime per session surface.
+ *
+ * Every field here — workspace root, tree, pending and applied diffs, git state,
+ * observed reads — describes one session's workspace and is read by components
+ * rendered inside that session's surface. Nothing needs to ask about a session
+ * other than its own, so this is an instance per surface rather than a
+ * `bySession` map inside a store that would still have to work out who is
+ * asking. That question is what `activeWorkspaceSessionId` used to answer by
+ * reading the global chat store, and it no longer gets asked.
+ */
+export function createCodeModeStore(initialSessionId: string | null = null): CodeModeStoreHook {
+  let store!: CodeModeStoreHook;
+  store = create<CodeModeStore>((set, get) => ({
+  sessionId: initialSessionId,
+  gitDiffRequestSequence: 0,
   workspaceRoot: null,
   dialogAvailable: false,
   tree: null,
@@ -286,9 +402,13 @@ export const useCodeModeStore = create<CodeModeStore>((set, get) => ({
   lastError: null,
   liveDiffFocusNonce: 0,
   codeTabFocusNonce: 0,
+  codeFocusLine: null,
 
   requestLiveDiffFocus: () => set((state) => ({ liveDiffFocusNonce: state.liveDiffFocusNonce + 1 })),
   requestCodeTabFocus: () => set((state) => ({ codeTabFocusNonce: state.codeTabFocusNonce + 1 })),
+  requestCodeLineFocus: (line) => set({
+    codeFocusLine: typeof line === "number" && Number.isFinite(line) && line > 0 ? Math.floor(line) : null,
+  }),
 
   setDiffScope: (scope) => {
     set({ diffScope: scope });
@@ -296,32 +416,46 @@ export const useCodeModeStore = create<CodeModeStore>((set, get) => ({
   },
 
   loadGitDiff: async (scope = get().diffScope) => {
+    await get().loadGitDiffPage(gitDiffScopeForSelection(scope));
+  },
+
+  loadGitDiffPage: async (request, cursor = null) => {
+    const sessionId = get().sessionId;
     if (!get().workspaceRoot) {
-      gitDiffRequestSequence += 1;
-      set({ gitDiff: null, gitDiffLoading: false, gitDiffError: null });
+      set((state) => ({
+        gitDiffRequestSequence: state.gitDiffRequestSequence + 1,
+        gitDiff: null,
+        gitDiffLoading: false,
+        gitDiffError: null,
+      }));
       return;
     }
-    const requestSequence = ++gitDiffRequestSequence;
+    const requestSequence = get().gitDiffRequestSequence + 1;
+    set({ gitDiffRequestSequence: requestSequence });
     const workspaceRoot = get().workspaceRoot;
-    const previous = gitDiffMatchesScope(get().gitDiff, scope) ? get().gitDiff : null;
+    const previous = gitDiffMatchesRequest(get().gitDiff, request) ? get().gitDiff : null;
     set({ gitDiff: previous, gitDiffLoading: true, gitDiffError: null });
     try {
-      const gitDiff = await codeModeWorkspaceGitDiff(gitDiffScopeForSelection(scope));
-      if (requestSequence !== gitDiffRequestSequence || get().workspaceRoot !== workspaceRoot) return;
+      const gitDiff = await codeModeWorkspaceGitDiff(request, { cursor }, sessionId);
+      if (requestSequence !== get().gitDiffRequestSequence || get().workspaceRoot !== workspaceRoot || get().sessionId !== sessionId) return;
       set({ gitDiff, gitDiffLoading: false, gitDiffError: null });
     } catch (error) {
-      if (requestSequence !== gitDiffRequestSequence || get().workspaceRoot !== workspaceRoot) return;
+      if (requestSequence !== get().gitDiffRequestSequence || get().workspaceRoot !== workspaceRoot || get().sessionId !== sessionId) return;
       set({ gitDiff: previous, gitDiffLoading: false, gitDiffError: errorText(error) });
     }
   },
 
   refreshGitStatus: async () => {
+    const sessionId = get().sessionId;
     if (!get().workspaceRoot) {
       set({ gitStatus: null, gitBranchError: null });
       return;
     }
     try {
-      const gitStatus = await codeModeWorkspaceGitStatus();
+      const gitStatus = await codeModeWorkspaceGitStatus(sessionId);
+      if (get().sessionId !== sessionId) {
+        return;
+      }
       set({ gitStatus, gitBranchError: null });
     } catch (error) {
       set({ gitStatus: null, gitBranchError: errorText(error) });
@@ -329,13 +463,15 @@ export const useCodeModeStore = create<CodeModeStore>((set, get) => ({
   },
 
   refreshGitBranches: async () => {
+    const sessionId = get().sessionId;
     if (!get().workspaceRoot) {
       set({ gitBranches: null, gitBranchLoading: false, gitBranchError: null });
       return;
     }
     set({ gitBranchLoading: true, gitBranchError: null });
     try {
-      const gitBranches = await codeModeWorkspaceGitBranches();
+      const gitBranches = await codeModeWorkspaceGitBranches(sessionId);
+      if (get().sessionId !== sessionId) return;
       set({ gitBranches, gitBranchLoading: false, gitBranchError: null });
     } catch (error) {
       set({ gitBranches: null, gitBranchLoading: false, gitBranchError: errorText(error) });
@@ -343,11 +479,12 @@ export const useCodeModeStore = create<CodeModeStore>((set, get) => ({
   },
 
   checkoutBranch: async (branchName) => {
+    const sessionId = get().sessionId;
     set({ gitBranchLoading: true, gitBranchError: null });
     const result = await performBranchAction(
       {
-        checkoutBranch: codeModeWorkspaceGitCheckoutBranch,
-        createAndCheckoutBranch: codeModeWorkspaceGitCreateAndCheckoutBranch,
+        checkoutBranch: (branch) => codeModeWorkspaceGitCheckoutBranch(branch, sessionId),
+        createAndCheckoutBranch: (branch) => codeModeWorkspaceGitCreateAndCheckoutBranch(branch, sessionId),
       },
       "checkout",
       branchName,
@@ -367,11 +504,12 @@ export const useCodeModeStore = create<CodeModeStore>((set, get) => ({
   },
 
   createAndCheckoutBranch: async (branchName) => {
+    const sessionId = get().sessionId;
     set({ gitBranchLoading: true, gitBranchError: null });
     const result = await performBranchAction(
       {
-        checkoutBranch: codeModeWorkspaceGitCheckoutBranch,
-        createAndCheckoutBranch: codeModeWorkspaceGitCreateAndCheckoutBranch,
+        checkoutBranch: (branch) => codeModeWorkspaceGitCheckoutBranch(branch, sessionId),
+        createAndCheckoutBranch: (branch) => codeModeWorkspaceGitCreateAndCheckoutBranch(branch, sessionId),
       },
       "create",
       branchName,
@@ -391,9 +529,20 @@ export const useCodeModeStore = create<CodeModeStore>((set, get) => ({
   },
 
   loadWorkspace: async (preferredRoot) => {
+    const sessionId = get().sessionId;
+    const sessionEditPolicy = findChatHistoryStore(sessionId)?.getState().editPolicy ?? "ledger";
     set({ loading: true, lastError: null });
     try {
       if (preferredRoot === null) {
+        // Clear the backend copy too, or the picker reads empty while tools,
+        // planning and the coordinator all still answer with the old folder.
+        if (hasTauriRuntime()) {
+          await codeModeClearWorkspaceRoot(sessionId).catch(() => undefined);
+        }
+        if (get().sessionId !== sessionId) {
+          set({ loading: false });
+          return;
+        }
         set({
           workspaceRoot: null,
           tree: null,
@@ -419,20 +568,25 @@ export const useCodeModeStore = create<CodeModeStore>((set, get) => ({
       }
       if (preferredRoot && hasTauriRuntime()) {
         await get().setWorkspaceRoot(preferredRoot, { persistSession: false });
-        await get().setEditPolicy(useChatHistoryStore.getState().editPolicy, { persistSession: false });
+        await get().setEditPolicy(sessionEditPolicy, { persistSession: false });
         set({ loading: false, lastError: null });
         return;
       }
-      const rootState = await codeModeGetWorkspaceRoot();
-      const sessionEditPolicy = useChatHistoryStore.getState().editPolicy;
-      const editPolicy = await codeModeSetEditPolicy(sessionEditPolicy).catch(() =>
-        codeModeGetEditPolicy().catch(() => sessionEditPolicy),
+      const rootState = await codeModeGetWorkspaceRoot(sessionId);
+      if (get().sessionId !== sessionId) {
+        set({ loading: false });
+        return;
+      }
+      const editPolicy = await codeModeSetEditPolicy(sessionEditPolicy, sessionId).catch(() =>
+        codeModeGetEditPolicy(sessionId).catch(() => sessionEditPolicy),
       );
       const workspaceRoot = rootState.root ?? null;
       set({
         workspaceRoot,
         editPolicy,
         dialogAvailable: rootState.dialogAvailable });
+      // The session record is the owner of a selected project. Never copy a
+      // process-global backend root back into a rootless session here.
       if (!workspaceRoot) {
         // No root selected is a normal empty state, not an error: the panel
         // renders its own "select a project root" copy.
@@ -480,9 +634,14 @@ export const useCodeModeStore = create<CodeModeStore>((set, get) => ({
   },
 
   setWorkspaceRoot: async (path, options = {}) => {
+    const sessionId = get().sessionId;
     set({ loading: true, lastError: null });
     try {
-      const rootState = await codeModeSetWorkspaceRoot(path);
+      const rootState = await codeModeSetWorkspaceRoot(path, sessionId);
+      if (get().sessionId !== sessionId) {
+        set({ loading: false });
+        return;
+      }
       const workspaceRoot = rootState.root ?? null;
       set({
         workspaceRoot,
@@ -499,8 +658,9 @@ export const useCodeModeStore = create<CodeModeStore>((set, get) => ({
         activeFileObservation: null,
         observedReads: {},
         appliedDiffs: [] });
-      if (options.persistSession !== false) {
-        await useChatHistoryStore.getState().setWorkspaceRootForSession(workspaceRoot, { persist: true });
+      const owner = findChatHistoryStore(sessionId);
+      if (options.persistSession !== false && get().sessionId === sessionId && owner) {
+        await owner.getState().setWorkspaceRootForSession(workspaceRoot, { persist: true });
       }
       ensureTreeChangedSubscription();
       await get().refresh();
@@ -512,17 +672,38 @@ export const useCodeModeStore = create<CodeModeStore>((set, get) => ({
   },
 
   setEditPolicy: async (policy, options = {}) => {
-    const editPolicy = await codeModeSetEditPolicy(policy);
+    const sessionId = get().sessionId;
+    const editPolicy = await codeModeSetEditPolicy(policy, sessionId);
+    if (get().sessionId !== sessionId) return;
     set({ editPolicy });
-    if (options.persistSession !== false) {
-      await useChatHistoryStore.getState().setEditPolicyForSession(editPolicy, { persist: true });
+    const owner = findChatHistoryStore(sessionId);
+    if (options.persistSession !== false && get().sessionId === sessionId && owner) {
+      await owner.getState().setEditPolicyForSession(editPolicy, { persist: true });
+    }
+  },
+
+  refreshAppliedDiffs: async () => {
+    const sessionId = get().sessionId;
+    // The applied-diff ledger is session-scoped on the backend and does not
+    // depend on a chosen project root: an unset picker still resolves the
+    // source root. Only the session identity gates the fetch here.
+    if (!sessionId) return;
+    try {
+      const appliedDiffs = await codeModeAppliedDiffs(sessionId);
+      // A late response must not overwrite a surface that has moved on.
+      if (get().sessionId !== sessionId) return;
+      set({ appliedDiffs });
+    } catch {
+      // Leave the last known ledger in place; the watcher reconciles later.
     }
   },
 
   refresh: async () => {
-    const tree = await codeModeWorkspaceTree();
-    const pendingDiffs = await codeModePendingDiffs();
-    const appliedDiffs = await codeModeAppliedDiffs().catch(() => []);
+    const sessionId = get().sessionId;
+    const tree = await codeModeWorkspaceTree(sessionId);
+    const pendingDiffs = await codeModePendingDiffs(sessionId);
+    const appliedDiffs = await codeModeAppliedDiffs(sessionId).catch(() => []);
+    if (get().sessionId !== sessionId) return;
     const activeFilePath = activeFileOrFirst(tree, pendingDiffs, get().activeFilePath);
     const activeFileStillPresent = activeFilePath === get().activeFilePath;
     set({
@@ -543,38 +724,53 @@ export const useCodeModeStore = create<CodeModeStore>((set, get) => ({
   },
 
   selectFile: async (path) => {
-    const observed = get().observedReads[path];
+    const cleanPath = parseSourceReference(path)?.path ?? path;
+    const observed = get().observedReads[cleanPath];
     if (observed) {
       set({
         activeFilePath: observed.path,
         activeFileContent: observed.content,
         activeFilePreview: previewFromObservation(observed),
         activeFileObservation: observed,
+        codeFocusLine: null,
         lastError: null,
       });
       return;
     }
     try {
-      const file = await codeModeReadWorkspaceFile(path);
-      set({ activeFilePath: file.path, activeFileContent: file.content, activeFilePreview: file, activeFileObservation: null, lastError: null });
+      const file = await codeModeReadWorkspaceFile(cleanPath, get().sessionId);
+      set({ activeFilePath: file.path, activeFileContent: file.content, activeFilePreview: file, activeFileObservation: null, codeFocusLine: null, lastError: null });
     } catch (error) {
-      const pending = get().pendingDiffs.find((diff) => diff.path === path);
+      const pending = get().pendingDiffs.find((diff) => diff.path === cleanPath);
       set({
-        activeFilePath: path,
+        activeFilePath: cleanPath,
         activeFileContent: pending?.oldContent ?? "",
         activeFilePreview: null,
         activeFileObservation: null,
+        codeFocusLine: null,
         lastError: pending ? null : errorText(error) });
     }
   },
 
   recordObservedRead: (event) => {
+    const sessionId = get().sessionId;
+    if (event.sessionId && event.sessionId !== sessionId) return;
     const observed = recordFromExecutionEvent(event, get().workspaceRoot);
     const gitState = gitStateFromCodeModeEvent(event);
     if (!observed && !gitState) return;
     if (gitState) set(gitState);
     if (!observed) return;
     set((state) => {
+      const previous = state.observedReads[observed.path];
+      if (
+        previous &&
+        previous.content === observed.content &&
+        previous.startLine === observed.startLine &&
+        previous.endLine === observed.endLine &&
+        previous.toolCallId === observed.toolCallId
+      ) {
+        return {};
+      }
       const observedReads = { ...state.observedReads, [observed.path]: observed };
       return {
         observedReads,
@@ -588,24 +784,27 @@ export const useCodeModeStore = create<CodeModeStore>((set, get) => ({
   },
 
   registerPendingDiff: async (path, newContent) => {
-    const diff = await codeModeRegisterPendingDiff(path, newContent);
+    const sessionId = get().sessionId;
+    const diff = await codeModeRegisterPendingDiff(path, newContent, sessionId);
     await get().refresh();
     return diff;
   },
 
   acceptDiff: async (path) => {
-    const result = await codeModeAcceptDiff(path);
-    const pendingDiffs = await codeModePendingDiffs();
-    const appliedDiffs = await codeModeAppliedDiffs().catch(() => []);
+    const sessionId = get().sessionId;
+    const result = await codeModeAcceptDiff(path, sessionId);
+    const pendingDiffs = await codeModePendingDiffs(sessionId);
+    const appliedDiffs = await codeModeAppliedDiffs(sessionId).catch(() => []);
     set({ tree: result.tree, pendingDiffs, appliedDiffs, activeFilePath: path, lastError: null });
     await get().selectFile(path);
     await get().loadGitDiff();
   },
 
   acceptAllDiffs: async () => {
-    const result = await codeModeAcceptAllDiffs();
-    const pendingDiffs = await codeModePendingDiffs();
-    const appliedDiffs = await codeModeAppliedDiffs().catch(() => []);
+    const sessionId = get().sessionId;
+    const result = await codeModeAcceptAllDiffs(sessionId);
+    const pendingDiffs = await codeModePendingDiffs(sessionId);
+    const appliedDiffs = await codeModeAppliedDiffs(sessionId).catch(() => []);
     const activeFilePath = firstFile(result.tree, pendingDiffs);
     set({ tree: result.tree, pendingDiffs, appliedDiffs, activeFilePath, activeFilePreview: null, activeFileObservation: null, lastError: null });
     if (activeFilePath) await get().selectFile(activeFilePath);
@@ -613,9 +812,10 @@ export const useCodeModeStore = create<CodeModeStore>((set, get) => ({
   },
 
   rejectDiff: async (path) => {
-    const tree = await codeModeRejectDiff(path);
-    const pendingDiffs = await codeModePendingDiffs();
-    const appliedDiffs = await codeModeAppliedDiffs().catch(() => []);
+    const sessionId = get().sessionId;
+    const tree = await codeModeRejectDiff(path, sessionId);
+    const pendingDiffs = await codeModePendingDiffs(sessionId);
+    const appliedDiffs = await codeModeAppliedDiffs(sessionId).catch(() => []);
     const activeFilePath = firstFile(tree, pendingDiffs);
     set({ tree, pendingDiffs, appliedDiffs, activeFilePath, activeFilePreview: null, activeFileObservation: null, lastError: null });
     if (activeFilePath) await get().selectFile(activeFilePath);
@@ -632,18 +832,20 @@ export const useCodeModeStore = create<CodeModeStore>((set, get) => ({
   },
 
   undoAppliedDiff: async (path) => {
-    const tree = await codeModeUndoAppliedDiff(path);
-    const appliedDiffs = await codeModeAppliedDiffs().catch(() => []);
-    const pendingDiffs = await codeModePendingDiffs();
+    const sessionId = get().sessionId;
+    const tree = await codeModeUndoAppliedDiff(path, sessionId);
+    const appliedDiffs = await codeModeAppliedDiffs(sessionId).catch(() => []);
+    const pendingDiffs = await codeModePendingDiffs(sessionId);
     set({ tree, pendingDiffs, appliedDiffs, activeFilePath: path, activeFilePreview: null, activeFileObservation: null, lastError: null });
     await get().selectFile(path);
     await get().loadGitDiff();
   },
 
   undoAllAppliedDiffs: async () => {
-    const tree = await codeModeUndoAllAppliedDiffs();
-    const appliedDiffs = await codeModeAppliedDiffs().catch(() => []);
-    const pendingDiffs = await codeModePendingDiffs();
+    const sessionId = get().sessionId;
+    const tree = await codeModeUndoAllAppliedDiffs(sessionId);
+    const appliedDiffs = await codeModeAppliedDiffs(sessionId).catch(() => []);
+    const pendingDiffs = await codeModePendingDiffs(sessionId);
     const activeFilePath = firstFile(tree, pendingDiffs);
     set({ tree, pendingDiffs, appliedDiffs, activeFilePath, activeFilePreview: null, activeFileObservation: null, lastError: null });
     if (activeFilePath) await get().selectFile(activeFilePath);
@@ -662,4 +864,7 @@ export const useCodeModeStore = create<CodeModeStore>((set, get) => ({
       await get().undoAppliedDiff(path);
     }
   },
-}));
+  }));
+  if (initialSessionId) codeModeStoresBySession.set(initialSessionId, store);
+  return store;
+}
