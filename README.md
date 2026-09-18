@@ -134,8 +134,6 @@ Flint is intentionally not a claim of complete Bash compatibility. Its language 
 
 The current frozen corpus was mined from **485 real `run_command` invocations** representing **407 unique sanitized command previews**. Historical commands are never persisted in the oracle or executed during mining; inert fixtures preserve the observed construct distribution safely.
 
-See [`src-tauri/flint-oracle/`](src-tauri/flint-oracle/) and [`scripts/flint-mine-corpus.mjs`](scripts/flint-mine-corpus.mjs).
-
 ## Architecture
 
 ```mermaid
@@ -210,7 +208,6 @@ cargo test
 ├── src/                         React desktop UI, stores, IPC, and view models
 ├── src-tauri/src/               Rust runtime, security boundaries, tools, and agents
 │   └── flint/                   First-party agent shell
-├── src-tauri/flint-oracle/      Frozen corpus metadata and differential fixtures
 ├── tests/                       Bun contract and regression tests
 ├── docs/                        Specs, repair maps, and engineering audits
 ├── the_cave/                    Deep design documents and product reasoning
