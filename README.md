@@ -209,9 +209,9 @@ cargo test
 ├── src-tauri/src/               Rust runtime, security boundaries, tools, and agents
 │   └── flint/                   First-party agent shell
 ├── tests/                       Bun contract and regression tests
-├── docs/                        Specs, repair maps, and engineering audits
-├── the_cave/                    Deep design documents and product reasoning
-├── public/readme/          Current product and identity assets for GitHub
+├── the_cave/                    Agent artifact workspace, created in the
+│                                project root the first time the app runs
+├── public/readme/               Current product and identity assets for GitHub
 └── scripts/                     Repository maintenance and corpus tooling
 ```
 
