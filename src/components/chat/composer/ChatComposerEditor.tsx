@@ -22,6 +22,8 @@ import {
   type PasteCommandType,
 } from "lexical";
 import { SlashCommandNode } from "./SlashCommandNode";
+import { AgentMentionNode } from "./AgentMentionNode";
+import type { MentionAgent } from "../../../lib/agentMentions";
 import { ComposerSyncPlugin } from "./ComposerSyncPlugin";
 import { ComposerSlashEntityPlugin } from "./ComposerSlashEntityPlugin";
 import { getPlainTextSelectionInfo } from "./composerSelection";
@@ -58,6 +60,7 @@ export interface ChatComposerEditorProps {
   value: string;
   placeholder: string;
   slashCommands: SlashCommandDefinition[];
+  mentionAgents?: MentionAgent[];
   onChange(
     text: string,
     selection: {
@@ -115,6 +118,7 @@ export const ChatComposerEditor = forwardRef<
     value,
     placeholder,
     slashCommands,
+    mentionAgents,
     onChange,
     onKeyDown,
     onPaste,
@@ -172,7 +176,7 @@ export const ChatComposerEditor = forwardRef<
 
   const initialConfig = useMemo(() => ({
     namespace: "ChatComposerEditor",
-    nodes: [SlashCommandNode],
+    nodes: [SlashCommandNode, AgentMentionNode],
     onError(error: Error) {
       console.error("Lexical Composer error:", error);
     },
@@ -212,7 +216,7 @@ export const ChatComposerEditor = forwardRef<
           targetCaret={targetCaret}
           onClearTargetCaret={clearTargetCaret}
         />
-        <ComposerSlashEntityPlugin commands={slashCommands} />
+        <ComposerSlashEntityPlugin commands={slashCommands} agents={mentionAgents} />
         <ImperativeBridgePlugin onMount={handleMountEditor} />
       </div>
     </LexicalComposer>

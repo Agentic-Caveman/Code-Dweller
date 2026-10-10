@@ -1,5 +1,6 @@
 import { invoke } from "../diagnostics/transitionInstrumentation";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { recordUiEventActivity } from "../diagnostics/uiLagFlightRecorder";
 import type { InteractionMode } from "../stores/chatHistoryStore";
 import type { ActiveInferenceRun } from "./sidecar";
 
@@ -50,18 +51,22 @@ export interface GenerateParams {
   repeatPenalty?: number;
   presencePenalty?: number;
   stop?: string[];
-  /** WS8 continuity-anchor tier (settings-mirrored field; the backend snapshots
-   *  the persisted setting itself at run start rather than reading this wire
-   *  value, so this exists only so the Model Control Center UI can bind it
-   *  the same way it binds the other generation-config fields). */
+  /** Legacy continuity tier retained for generation-config compatibility. */
   continuityTier?: import("../ipc/generationConfig").ContinuityTier;
-  /** §6.4 "Keep full tool transcript" (settings-mirrored, same as
-   *  `continuityTier` above: the backend snapshots the persisted setting
-   *  itself at run start, so this exists only for the Model Control Center's
-   *  binding). */
+  /** Local transcript-retention setting mirrored from generation config. */
   keepFullToolTranscript?: boolean;
-  /** Experimental Â§4 continuity replace mode, mirrored from generation config. */
+  /** Local same-turn tool-call compaction setting. */
   toolCallCompaction?: boolean;
+  localPeriodicSynthesis?: boolean;
+  localPeriodicContextEnabled?: boolean;
+  localPeriodicContextPercent?: number;
+  localPeriodicToolCallsEnabled?: boolean;
+  localPeriodicToolCalls?: number;
+  /** Frontier-only continuity controls. These are settings mirrors for MCC;
+   *  the backend snapshots the persisted GenerationConfig at run start. */
+  frontierKeepFullToolTranscript?: boolean;
+  frontierPeriodicSynthesis?: boolean;
+  frontierToolCallCompaction?: boolean;
   suppressThinking?: boolean;
   enableTools?: boolean;
   allowedTools?: string[];
@@ -735,15 +740,19 @@ export async function inferenceRebaseTokenCounter(
 export async function listenInferenceTokens(
   handler: (payload: InferenceTokenPayload) => void,
 ): Promise<UnlistenFn> {
-  return listen<InferenceTokenPayload>(INFERENCE_EVENTS.token, (event) => handler(event.payload));
+  return listen<InferenceTokenPayload>(INFERENCE_EVENTS.token, (event) => {
+    recordUiEventActivity("inferenceToken");
+    handler(event.payload);
+  });
 }
 
 export async function listenInferenceTimings(
   handler: (payload: InferenceTimingsPayload) => void,
 ): Promise<UnlistenFn> {
-  return listen<InferenceTimingsPayload>(INFERENCE_EVENTS.timings, (event) =>
-    handler(event.payload),
-  );
+  return listen<InferenceTimingsPayload>(INFERENCE_EVENTS.timings, (event) => {
+    recordUiEventActivity("inferenceTimings");
+    handler(event.payload);
+  });
 }
 
 export async function listenInferenceDone(
@@ -761,7 +770,10 @@ export async function listenInferenceErrors(
 export async function listenTokenCount(
   handler: (payload: TokenCountPayload) => void,
 ): Promise<UnlistenFn> {
-  return listen<TokenCountPayload>(INFERENCE_EVENTS.tokenCount, (event) => handler(event.payload));
+  return listen<TokenCountPayload>(INFERENCE_EVENTS.tokenCount, (event) => {
+    recordUiEventActivity("tokenCount");
+    handler(event.payload);
+  });
 }
 
 /** Frontier Cache and Token Accounting Spec v0.2 §19.2 — fires once per

@@ -20,6 +20,14 @@ pub struct SteerRow {
 /// Commands that have a first-party builtin or sanctioned replacement.
 /// Consulted before the airlock registry so a coverage question never turns
 /// into a grant card when a builtin already answers it.
+///
+/// C15 — these are **unconditional compatibility classifications**: the
+/// destination is a Flint-owned path (a builtin, or "run the command directly"
+/// because `run_command` already is the shell). Nothing here is a mere
+/// preference, so nothing here is overridable by user or project intent.
+///
+/// Preference steers live in [`PREFERENCE_STEERS`] instead, because they make a
+/// weaker claim and must be bypassable.
 pub const ALIAS_STEERS: &[SteerRow] = &[
     SteerRow {
         commands: &["curl", "wget", "httpie", "http"],
@@ -29,35 +37,7 @@ pub const ALIAS_STEERS: &[SteerRow] = &[
         note: "curl and wget are accepted directly for their common flags; the fetch builtin is the full first-party HTTP surface (or browser_navigate for rendered pages)",
     },
     SteerRow {
-        commands: &["apt-get", "apt", "brew", "winget", "choco", "scoop"],
-        kind: "capability_grant",
-        use_instead: "the capability airlock",
-        example: None,
-        note: "Flint never installs software itself; invoke the tool you need and a grant card lets the user resolve or install it",
-    },
-    SteerRow {
-        commands: &["npx", "bunx"],
-        kind: "builtin_alias",
-        use_instead: "bun x",
-        example: Some("bun x <package> [args]"),
-        note: "bun is the manifested JavaScript runtime",
-    },
-    SteerRow {
-        commands: &["npm", "pnpm", "yarn"],
-        kind: "builtin_alias",
-        use_instead: "bun",
-        example: Some("bun install"),
-        note: "bun is the manifested JavaScript package manager",
-    },
-    SteerRow {
-        commands: &["pip", "pip3"],
-        kind: "builtin_alias",
-        use_instead: "python -m pip",
-        example: Some("python -m pip install <package>"),
-        note: "python is manifested; module invocation avoids PATH-dependent pip shims",
-    },
-    SteerRow {
-        commands: &["powershell", "pwsh", "cmd", "cmd.exe"],
+        commands: &["cmd", "cmd.exe"],
         kind: "builtin_alias",
         use_instead: "POSIX syntax in run_command",
         example: Some("ls -a | grep pattern"),
@@ -69,6 +49,51 @@ pub const ALIAS_STEERS: &[SteerRow] = &[
         use_instead: "the command directly",
         example: Some("printf '%s\\n' hello | grep hello"),
         note: "run_command already is the shell; drop the sh/bash -c wrapper and run the inner command",
+    },
+];
+
+/// C15 — preference steers: "no trusted reason to choose this noncanonical
+/// tool, so use the canonical one."
+///
+/// These rows make a deliberately WEAKER claim than [`ALIAS_STEERS`]. They do
+/// not say the command is unsupported or unavailable — `npm`, `pnpm`, `yarn`,
+/// `npx`, `bunx`, `pip` and `pip3` are ordinary external capabilities that a
+/// user may legitimately grant, and every one of them can be reached when a
+/// validated executable exists on the effective PATH
+/// (`mcp::effective_path()`) or the user grants it. A prior C15 revision
+/// removed these rows on the false premise that `bun`/`python` were unreachable
+/// for lacking a builtin or static registry entry; production contradicts that
+/// (`manifest::INITIAL_CAPABILITIES` seeds `bun`, `node`, `python`, `python3`,
+/// and `CodeDwellerFlintHost::find_executable_on_path` resolves real
+/// executables). They are restored here as *conditional* rows: see
+/// [`preference_steer`], which consults the trusted [`PreferenceContext`] and
+/// falls through to ordinary capability classification whenever the user or the
+/// project genuinely needs the original tool.
+///
+/// The steer never grants or invents the destination. `bun` and `python` reach
+/// the normal capability path — a real grant, or `CapabilityRequired` when a
+/// validated executable exists — the moment the agent actually runs them.
+pub const PREFERENCE_STEERS: &[SteerRow] = &[
+    SteerRow {
+        commands: &["npx", "bunx"],
+        kind: "preference",
+        use_instead: "bun x",
+        example: Some("bun x <package> [args]"),
+        note: "bun is the canonical JavaScript runtime here; say so if this project or this turn must use npx or bunx",
+    },
+    SteerRow {
+        commands: &["npm", "pnpm", "yarn"],
+        kind: "preference",
+        use_instead: "bun",
+        example: Some("bun install"),
+        note: "bun is the canonical JavaScript package manager here; say so if this project or this turn must use npm, pnpm or yarn",
+    },
+    SteerRow {
+        commands: &["pip", "pip3"],
+        kind: "preference",
+        use_instead: "python -m pip",
+        example: Some("python -m pip install <package>"),
+        note: "module invocation avoids PATH-dependent pip shims; say so if this project or this turn must use the pip shim directly",
     },
 ];
 
@@ -104,13 +129,6 @@ pub const POLICY_STEERS: &[SteerRow] = &[
         note: "Flint is batch-only; there is no job control. ps and kill see only Flint's own children",
     },
     SteerRow {
-        commands: &["eval"],
-        kind: "policy",
-        use_instead: "the expanded command directly",
-        example: None,
-        note: "dynamic re-parsing is permanently denied; write the final command",
-    },
-    SteerRow {
         commands: &["schtasks"],
         kind: "policy",
         use_instead: "the host scheduled-task broker",
@@ -134,9 +152,65 @@ fn to_steer(row: &SteerRow) -> Steer {
 }
 
 /// Steer for a command denied at the capability manifest because a sanctioned
-/// alternative already exists.
+/// alternative already exists. Unconditional: the destination is a Flint-owned
+/// path, so no user or project preference can make the original form correct.
 pub fn alias_steer(command: &str) -> Option<Steer> {
     lookup(ALIAS_STEERS, command).map(to_steer)
+}
+
+/// C15 — the preference-aware steer, or `None` when the steer must not apply.
+///
+/// Returns `None` (so the command falls through to ordinary capability
+/// classification) whenever trusted evidence says this tool is what the user
+/// or the project actually wants:
+///
+/// 1. the real latest user message named it explicitly, or
+/// 2. the authoritative working root carries unambiguous project evidence for
+///    its family.
+///
+/// A capability grant is deliberately NOT such evidence. "npm is granted" answers
+/// *may npm run*, not *should the agent be choosing npm here*, so a global
+/// grant alone leaves the canonical preference in force.
+pub fn preference_steer(
+    command: &str,
+    preferences: &crate::flint::preference::PreferenceContext,
+) -> Option<Steer> {
+    let row = lookup(PREFERENCE_STEERS, command)?;
+    if preferences.bypasses_preference(command) {
+        return None;
+    }
+    let mut steer = to_steer(row);
+    // The steer still applies — this is a different tool from the one the user
+    // asked for — but say why, so a user who deliberately chose another tool is
+    // not silently overridden. The steer remains a preference, never a denial.
+    if let Some(requested) = preferences.user_tool() {
+        let same_tool = crate::flint::preference::PackageTool::from_command(command)
+            .map(|tool| tool == requested)
+            .unwrap_or(false);
+        if !same_tool {
+            steer = steer.note(format!(
+                "the canonical tool here is {}, but this turn explicitly asked for {}",
+                row.use_instead,
+                requested.as_str()
+            ));
+        }
+    }
+    Some(steer)
+}
+
+/// C15: the executable a preference row's destination actually names — the
+/// first word of `use_instead` (`bun x` -> `bun`, `python -m pip` -> `python`).
+///
+/// This is the command whose reachability decides whether the steer may be
+/// emitted at all: a preference that points at an unrunnable tool is a dead end.
+pub fn preference_destination_head(command: &str) -> Option<&'static str> {
+    let row = lookup(PREFERENCE_STEERS, command)?;
+    Some(
+        row.use_instead
+            .split_whitespace()
+            .next()
+            .unwrap_or(row.use_instead),
+    )
 }
 
 /// Steer for a command that is a deliberate, permanent policy denial.
@@ -146,7 +220,7 @@ pub fn policy_steer(command: &str) -> Option<Steer> {
 
 /// Steer for a registry-recognized command awaiting a user grant (§8 airlock).
 pub fn grant_steer(command: &str) -> Steer {
-    Steer::new("capability_grant")
+    Steer::new("request_capability")
         .use_instead(format!("a user grant for '{command}' (pin an absolute executable)"))
         .note(format!(
             "ask the user to grant '{command}' — the grant pins an absolute executable and never performs PATH execution"
@@ -193,17 +267,7 @@ mod tests {
                     &["curl", "wget", "httpie", "http"] as &[&str],
                     "fetch"
                 ),
-                (
-                    &["apt-get", "apt", "brew", "winget", "choco", "scoop"] as &[&str],
-                    "the capability airlock"
-                ),
-                (&["npx", "bunx"] as &[&str], "bun x"),
-                (&["npm", "pnpm", "yarn"] as &[&str], "bun"),
-                (&["pip", "pip3"] as &[&str], "python -m pip"),
-                (
-                    &["powershell", "pwsh", "cmd", "cmd.exe"] as &[&str],
-                    "POSIX syntax in run_command"
-                ),
+                (&["cmd", "cmd.exe"] as &[&str], "POSIX syntax in run_command"),
                 (
                     &["sh", "bash", "zsh", "dash"] as &[&str],
                     "the command directly"
@@ -218,20 +282,124 @@ mod tests {
                 &["dd"] as &[&str],
                 &["mount", "umount", "mkfs", "fdisk", "diskpart"] as &[&str],
                 &["fg", "bg", "jobs", "disown", "nohup", "screen", "tmux"] as &[&str],
-                &["eval"] as &[&str],
                 &["schtasks"] as &[&str],
             ]
         );
+        let preference: Vec<(&[&str], &str)> = PREFERENCE_STEERS
+            .iter()
+            .map(|row| (row.commands, row.use_instead))
+            .collect();
+        assert_eq!(
+            preference,
+            vec![
+                (&["npx", "bunx"] as &[&str], "bun x"),
+                (&["npm", "pnpm", "yarn"] as &[&str], "bun"),
+                (&["pip", "pip3"] as &[&str], "python -m pip"),
+            ]
+        );
+        // The two tables must never overlap: a command that is an unconditional
+        // compatibility form must not also be a preference row, or the bypass
+        // could silently re-enable a destination that is not Flint-owned.
+        for alias_row in ALIAS_STEERS {
+            for command in alias_row.commands {
+                assert!(
+                    lookup(PREFERENCE_STEERS, command).is_none(),
+                    "{command} is both an alias and a preference row"
+                );
+            }
+        }
+    }
+
+    /// C15: an UNCONDITIONAL alias steer must name a Flint-owned destination —
+    /// a builtin, or prose meaning "rewrite the script". A destination that is
+    /// merely another external tool belongs in `PREFERENCE_STEERS` instead,
+    /// because it cannot be asserted unconditionally.
+    #[test]
+    fn every_unconditional_alias_destination_is_flint_owned() {
+        for row in ALIAS_STEERS {
+            let destination = row.use_instead;
+            let looks_like_a_command = destination
+                .chars()
+                .all(|character| character.is_ascii_alphanumeric() || "_-.".contains(character));
+            if looks_like_a_command {
+                assert!(
+                    super::super::builtins::is_builtin(destination),
+                    "unconditional alias destination '{destination}' is neither a builtin nor prose"
+                );
+            }
+        }
+    }
+
+    /// C15: the package-manager and pip families are PREFERENCE steers, not
+    /// unconditional aliases. They are restored deliberately — `bun`, `node` and
+    /// `python` are genuine Code Dweller capabilities (`INITIAL_CAPABILITIES`
+    /// seeds them; `find_executable_on_path` resolves real executables on
+    /// `mcp::effective_path()`), so the earlier removal on an "unreachable"
+    /// premise was wrong.
+    #[test]
+    fn package_managers_are_preference_steers_not_aliases() {
+        use crate::flint::preference::PreferenceContext;
+        let none = PreferenceContext::none();
+        for command in ["npm", "pnpm", "yarn", "npx", "bunx", "pip", "pip3"] {
+            assert!(
+                alias_steer(command).is_none(),
+                "{command} must not be an unconditional alias"
+            );
+            let steer = preference_steer(command, &none)
+                .unwrap_or_else(|| panic!("{command} must keep its canonical preference"));
+            assert_eq!(steer.kind, "preference", "{command}");
+            assert!(steer.use_instead.is_some(), "{command}");
+        }
+        // The destinations themselves are never steered: they are what the
+        // agent should reach for.
+        for command in ["bun", "python", "node"] {
+            assert!(alias_steer(command).is_none(), "{command}");
+            assert!(preference_steer(command, &none).is_none(), "{command}");
+        }
+    }
+
+    /// C15: the preference steer is bypassed exactly when trusted evidence says
+    /// the original tool is the one that belongs here, and never otherwise.
+    #[test]
+    fn preference_steer_yields_to_user_and_project_intent() {
+        use crate::flint::preference::{PackageTool, PreferenceContext};
+
+        // No evidence: canonical preference stands for the whole family.
+        let none = PreferenceContext::none();
+        for command in ["npm", "pnpm", "yarn", "npx", "bunx", "pip", "pip3"] {
+            assert!(preference_steer(command, &none).is_some(), "{command}");
+        }
+
+        // Explicit user request: only that family is exempt.
+        let user = PreferenceContext::with_user_tool(PackageTool::Npm);
+        assert!(preference_steer("npm", &user).is_none());
+        assert!(preference_steer("npx", &user).is_none(), "npx is the npm runner");
+        for command in ["pnpm", "yarn", "bunx", "pip"] {
+            assert!(
+                preference_steer(command, &user).is_some(),
+                "{command} is not what the user asked for"
+            );
+        }
     }
 
     #[test]
     fn every_row_renders_a_teaching_line() {
+        use crate::flint::preference::PreferenceContext;
+        let none = PreferenceContext::none();
         for row in ALIAS_STEERS.iter().chain(POLICY_STEERS.iter()) {
             for command in row.commands {
                 let steer = alias_steer(command).or_else(|| policy_steer(command)).unwrap();
                 let rendered = steer.render();
                 assert!(rendered.starts_with("steer: "), "{command}: {rendered}");
                 assert!(steer.use_instead.is_some(), "{command} must name an alternative");
+            }
+        }
+        for row in PREFERENCE_STEERS {
+            for command in row.commands {
+                let steer =
+                    preference_steer(command, &none).expect("preference must teach");
+                assert!(steer.render().starts_with("steer: "), "{command}");
+                assert!(steer.use_instead.is_some(), "{command}");
             }
         }
     }
@@ -247,11 +415,15 @@ mod tests {
         );
     }
 
+    /// C15: the shell-host wrapper family is a genuine Flint-owned redirect —
+    /// `run_command` is already the shell, so the destination ("the command
+    /// directly") is a real supported path on both sides.
     #[test]
-    fn bunx_steers_to_the_same_sanctioned_bun_x_path_as_npx() {
-        let steer = alias_steer("bunx").expect("bunx must be a first-party alias");
-        assert_eq!(steer.kind, "builtin_alias");
-        assert_eq!(steer.use_instead.as_deref(), Some("bun x"));
-        assert_eq!(steer.example.as_deref(), Some("bun x <package> [args]"));
+    fn shell_host_wrappers_steer_to_a_path_flint_actually_takes() {
+        for command in ["sh", "bash", "zsh", "dash", "cmd", "cmd.exe"] {
+            let steer = alias_steer(command).expect("shell host must be a Flint-owned alias");
+            assert_eq!(steer.kind, "builtin_alias", "{command}");
+            assert!(steer.example.is_some(), "{command} must include a runnable example");
+        }
     }
 }

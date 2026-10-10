@@ -271,7 +271,8 @@ describe("ToolTimelineBlock rendering", () => {
 
   test("row headlines use one concise action label and details do not duplicate status", () => {
     const source = readFileSync(new URL("../src/components/chat/ToolTimelineBlock.tsx", import.meta.url), "utf8");
-    expect(source).toContain("const summary = tool.target.summary || toolTitle(tool.toolName)");
+    // One headline: the backend summary (or tool title), projected by mode.
+    expect(source).toContain("const summary = presentToolTitle(tool, tool.target.summary || toolTitle(tool.toolName), context)");
     expect(source).not.toContain('maybeEntry("Result", STATUS_META[tool.status].label)');
   });
 

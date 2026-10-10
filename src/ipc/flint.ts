@@ -13,7 +13,18 @@ export type FlintCapabilityRequest = {
   kind: "new" | "missing" | "changed" | "invalid";
   approvedPath?: string | null;
   detail: string;
+  requestId?: string;
+  sessionId?: string | null;
+  candidatePath?: string | null;
+  candidateSha256?: string | null;
 };
+
+export async function flintCapabilityResolveReviewed(request: FlintCapabilityRequest, action: "approve" | "deny" | "dismiss", note?: string): Promise<boolean> {
+  return invoke("flint_capability_resolve_reviewed", {
+    requestId: request.requestId, candidatePath: request.candidatePath ?? null,
+    candidateSha256: request.candidateSha256 ?? null, action, note: note ?? null,
+  });
+}
 
 export type FlintCapabilityGrantReport = {
   command: string;
@@ -34,6 +45,9 @@ export type FlintCapabilityEntry = {
 export type FlintCapabilityScanEntry = {
   command: string;
   executable: string | null;
+  // Optional at the renderer boundary so a dev HMR transition from an older
+  // backend response cannot crash First Run. Current Rust always supplies it.
+  candidates?: string[];
 };
 
 export type FlintCapabilityApproval = {
@@ -55,11 +69,13 @@ export async function flintCapabilityGrant(
   command: string,
   method: "path-grant" | "winget-grant" = "path-grant",
   executable?: string | null,
+  requestId?: string,
 ): Promise<FlintCapabilityGrantReport> {
   return invoke<FlintCapabilityGrantReport>("flint_capability_grant", {
     command,
     method,
     executable: executable ?? null,
+    requestId: requestId ?? null,
   });
 }
 
@@ -73,6 +89,10 @@ export async function flintCapabilityInitialize(approvals: FlintCapabilityApprov
 
 export async function flintCapabilityDenyAlways(command: string, reason: string): Promise<void> {
   await invoke("flint_capability_deny_always", { command, reason });
+}
+
+export async function flintCapabilityDismiss(command: string): Promise<void> {
+  await invoke("flint_capability_dismiss", { command });
 }
 
 export async function flintCapabilityList(): Promise<FlintCapabilityEntry[]> {

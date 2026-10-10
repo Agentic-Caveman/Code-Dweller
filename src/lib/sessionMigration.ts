@@ -31,6 +31,43 @@ function moveKey(record: Record<string, unknown>, from: string, to: string): boo
   return true;
 }
 
+function migrateRetiredViewportPanel(record: Record<string, unknown>): boolean {
+  const migratePanelEnvelope = (candidate: unknown): boolean => {
+    if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) return false;
+    const envelope = candidate as Record<string, unknown>;
+    let changed = false;
+
+    // Older records used panelState.viewport directly; newer records wrap the
+    // panel map under panelState.panels. Accept both so retiring the viewport
+    // does not silently throw away a user's open Code surface.
+    const panelMapCandidate =
+      envelope.panels && typeof envelope.panels === "object" && !Array.isArray(envelope.panels)
+        ? envelope.panels
+        : envelope;
+    const panels = panelMapCandidate as Record<string, unknown>;
+    if (panels.viewport !== undefined) {
+      if (panels.files === undefined) panels.files = panels.viewport;
+      delete panels.viewport;
+      changed = true;
+    }
+
+    if (Array.isArray(envelope.dockOrder)) {
+      const next: unknown[] = [];
+      for (const panelId of envelope.dockOrder) {
+        const mapped = panelId === "viewport" ? "files" : panelId;
+        if (!next.includes(mapped)) next.push(mapped);
+      }
+      if (JSON.stringify(next) !== JSON.stringify(envelope.dockOrder)) {
+        envelope.dockOrder = next;
+        changed = true;
+      }
+    }
+    return changed;
+  };
+
+  return migratePanelEnvelope(record.panelState) || migratePanelEnvelope(record.panels);
+}
+
 export function migrateSessionRecord(input: Record<string, unknown>): SessionMigrationResult {
   if (!input || typeof input !== "object" || Array.isArray(input)) {
     throw new Error("Session record must be an object");
@@ -47,6 +84,7 @@ export function migrateSessionRecord(input: Record<string, unknown>): SessionMig
     value.permissionMode = permissionMode;
     changed = true;
   }
+  changed = migrateRetiredViewportPanel(value) || changed;
   if (version === SESSION_SCHEMA_VERSION) return { value, changed };
   for (const [from, to] of [
     ["session_id", "sessionId"],
@@ -103,6 +141,9 @@ export function migrateSessionRecord(input: Record<string, unknown>): SessionMig
     delete value.panels;
     changed = true;
   }
+  // panel_state is renamed above, so run the retirement again after all
+  // legacy envelopes have converged on panelState.
+  changed = migrateRetiredViewportPanel(value) || changed;
 
   // These were renderer/runtime snapshots, not durable conversation state.
   // Keeping them makes a restarted session look active and can block a new

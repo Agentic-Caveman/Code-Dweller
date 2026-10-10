@@ -15,8 +15,7 @@ export function ChatArtifactLink({ descriptor }: { descriptor: ArtifactLinkDescr
   const chatStore = useChatHistoryStoreForSurface();
   const sessionId = chatStore(uiModelActionSessionId);
   const open = () => {
-    // Dock/open the viewport (no-op if already docked), then ask it to switch
-    // to the Artifacts tab and surface the current implementation plan.
+    // Open Artifacts, then ask it to surface the current implementation plan.
     if (sessionId) void openPanelDocked("artifacts", sessionId);
     focusArtifact(sessionId);
   };

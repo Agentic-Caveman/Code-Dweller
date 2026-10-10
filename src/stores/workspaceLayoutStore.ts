@@ -79,6 +79,7 @@ export function isWorkstationPanelRoutingId(surfaceId: string): boolean {
   return surfaceId.startsWith(WORKSTATION_PANEL_ROUTING_PREFIX);
 }
 let nodeOrdinal = 0;
+const WORKSPACE_SPLIT_MIN_RATIO = 0.2;
 
 function nodeId(prefix: "tabs" | "split"): string {
   nodeOrdinal += 1;
@@ -199,6 +200,52 @@ function splitGroup(
   });
 }
 
+/**
+ * The workstation's proportions. Layout geometry is computed on a unit
+ * square, but the screen is wide: a half-width column is taller than it is
+ * wide, and placement has to know that to split along the long side.
+ */
+export const WORKSTATION_ASPECT = 16 / 9;
+
+/**
+ * Where a brand-new surface goes: into a space of its own, tiled into the
+ * layout by splitting the largest existing rectangle along its longer side.
+ *
+ * Derived from current geometry, so there is no fixed layout and no cap on
+ * the number of spaces — only usable size limits it, as it already does for
+ * dragging. On equal areas the later rectangle splits, which keeps the space
+ * the user started in largest. Combining surfaces into tabs stays a user
+ * gesture (a centre drop); nothing joins an existing tab group on its own.
+ */
+export function placeNewWorkspaceSurface(
+  node: WorkspaceLayoutNode,
+  surface: WorkspaceSurface,
+  aspect = WORKSTATION_ASPECT,
+): WorkspaceLayoutNode {
+  const area = (rect: WorkspaceRect) => rect.width * rect.height;
+  const { groups } = workspaceLayoutGeometry(node);
+  const target = groups.reduce((largest, candidate) =>
+    area(candidate.rect) >= area(largest.rect) ? candidate : largest);
+  // Project Root is a narrow navigator, not a peer editing canvas. It opens as
+  // a column at the minimum width users can reach by dragging the divider.
+  const navigator = surface.kind === "projectRoot";
+  const axis: WorkspaceSplit["axis"] = navigator || target.rect.width * aspect >= target.rect.height ? "row" : "column";
+  return mapNode(node, (candidate) => candidate.type === "tabs" && candidate.id === target.group.id
+    ? {
+        type: "split",
+        id: nodeId("split"),
+        axis,
+        ratio: navigator ? 1 - WORKSPACE_SPLIT_MIN_RATIO : 0.5,
+        first: candidate,
+        second: createWorkspaceTabGroup([surface]),
+      }
+    : candidate);
+}
+
+/**
+ * Open a surface: focus it where it already is, never duplicate it, and give
+ * a brand-new one a space of its own.
+ */
 export function openWorkspaceSurface(
   node: WorkspaceLayoutNode,
   surface: WorkspaceSurface,
@@ -206,17 +253,24 @@ export function openWorkspaceSurface(
   if (workspaceSurfaces(node).some((candidate) => candidate.id === surface.id)) {
     return activateWorkspaceSurface(node, surface.id);
   }
-  const groups = workspaceGroups(node);
-  const secondary = groups.find((group) => !group.tabs.some((tab) => tab.kind === "main"));
-  if (secondary) return addToGroup(node, secondary.id, surface);
-  return {
-    type: "split",
-    id: nodeId("split"),
-    axis: "row",
-    ratio: 0.5,
-    first: node,
-    second: createWorkspaceTabGroup([surface]),
-  };
+  return placeNewWorkspaceSurface(node, surface);
+}
+
+/**
+ * Reset's own placement policy: every surface in a balanced space of its own,
+ * Main surfaces first. Deliberately not "replay openWorkspaceSurface", so a
+ * change to how new surfaces open cannot silently change what reset means.
+ */
+export function balancedWorkspaceLayout(surfaces: WorkspaceSurface[]): WorkspaceLayoutNode {
+  const ordered = [
+    ...surfaces.filter((surface) => surface.kind === "main"),
+    ...surfaces.filter((surface) => surface.kind !== "main"),
+  ];
+  const [first, ...rest] = ordered.length > 0 ? ordered : [MAIN_WORKSPACE_SURFACE];
+  return rest.reduce<WorkspaceLayoutNode>(
+    (layout, surface) => placeNewWorkspaceSurface(layout, surface),
+    createWorkspaceTabGroup([first]),
+  );
 }
 
 export function closeWorkspaceSurface(
@@ -252,7 +306,7 @@ export function resizeWorkspaceSplit(
   splitId: string,
   ratio: number,
 ): WorkspaceLayoutNode {
-  const clamped = Math.max(0.2, Math.min(0.8, ratio));
+  const clamped = Math.max(WORKSPACE_SPLIT_MIN_RATIO, Math.min(1 - WORKSPACE_SPLIT_MIN_RATIO, ratio));
   return mapNode(node, (candidate) => candidate.type === "split" && candidate.id === splitId
     ? { ...candidate, ratio: clamped }
     : candidate);
@@ -409,8 +463,7 @@ export const useWorkspaceLayoutStore = create<WorkspaceLayoutStore>((set) => ({
   resizeSplit: (sessionId, splitId, ratio) => updateSessionLayout(set, sessionId, (layout) => resizeWorkspaceSplit(layout, splitId, ratio)),
   resetLayout: (sessionId) => updateSessionLayout(set, sessionId, (layout) => {
     if (sessionId !== WORKSTATION_LAYOUT_ID) return defaultWorkspaceLayout();
-    const surfaces = workspaceSurfaces(layout);
-    return surfaces.slice(1).reduce(openWorkspaceSurface, createWorkspaceTabGroup([surfaces[0] ?? MAIN_WORKSPACE_SURFACE]));
+    return balancedWorkspaceLayout(workspaceSurfaces(layout));
   }),
   setRestorePolicy: (restorePolicy) => {
     try {

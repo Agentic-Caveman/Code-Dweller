@@ -30,6 +30,7 @@ const APP_DATA_DIRS: &[&str] = &[
     "skills/sandbox",
     "snapshots",
     "logs",
+    "logs/request-captures",
     "config",
     "config/souls",
     "voices",
@@ -72,6 +73,8 @@ struct BootEvent<'a> {
     event: &'a str,
     data_root: &'a str,
     data_root_source: &'a str,
+    build_commit: &'static str,
+    build_id: &'static str,
     timestamp: String,
 }
 
@@ -173,6 +176,8 @@ impl CodeDwellerPaths {
             event: "boot",
             data_root: data_root.as_ref(),
             data_root_source: &self.source,
+            build_commit: env!("CODE_DWELLER_BUILD_COMMIT"),
+            build_id: env!("CODE_DWELLER_BUILD_ID"),
             timestamp: now.to_rfc3339(),
         };
         writeln!(file, "{}", serde_json::to_string(&event)?)?;

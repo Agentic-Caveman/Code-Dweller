@@ -4,13 +4,13 @@ import { buildCanonicalCatalog } from "../models/modelCatalog";
 import { subscriptionCatalogSources } from "../models/subscriptionCatalogSources";
 
 const mocks = vi.hoisted(() => ({
-  status: vi.fn(), models: vi.fn(), disconnect: vi.fn(), listen: vi.fn(),
+  status: vi.fn(), models: vi.fn(), disconnect: vi.fn(), start: vi.fn(), listen: vi.fn(),
 }));
 vi.mock("../ipc/subscription", () => ({
   getSubscriptionStatus: mocks.status,
   listSubscriptionModels: mocks.models,
   disconnectSubscription: mocks.disconnect,
-  startSubscriptionDeviceFlow: vi.fn(),
+  startSubscriptionDeviceFlow: mocks.start,
   cancelSubscriptionDeviceFlow: vi.fn(),
   completeSubscriptionManualCode: vi.fn(),
 }));
@@ -128,4 +128,34 @@ test("persists only per-provider connection flags, never pending OAuth details",
   await store.getState().disconnect();
   expect(store.getState().models).toEqual([]);
   expect(JSON.parse(storage.get("cd_subscription_connections")!).chatgpt).toBe(false);
+});
+
+test("pending Claude OAuth does not refresh models with the stale credential", async () => {
+  vi.useFakeTimers();
+  try {
+    const pendingClaude: SubscriptionStatus = {
+      ...status(false, "claude-subscription"),
+      pendingAuth: true,
+      needsReauth: false,
+      pending: {
+        userCode: "Browser OAuth",
+        verificationUri: "https://claude.ai/oauth/authorize",
+        verificationUriComplete: "https://claude.ai/oauth/authorize?state=test",
+        expiresAt: new Date(Date.now() + 60_000).toISOString(),
+        manualExchange: {
+          tokenEndpoint: "https://platform.claude.com/v1/oauth/token",
+          redirectUri: "http://localhost:53692/callback",
+          codeVerifier: "verifier",
+        },
+      },
+    };
+    mocks.start.mockResolvedValue(pendingClaude);
+    const { useSubscriptionStore: store } = await import("./subscriptionStore");
+    await store.getState().startDeviceFlow("claude-subscription");
+    expect(mocks.models).not.toHaveBeenCalled();
+    expect(store.getState().statusesByProvider["claude-subscription"]?.pendingAuth).toBe(true);
+  } finally {
+    vi.clearAllTimers();
+    vi.useRealTimers();
+  }
 });

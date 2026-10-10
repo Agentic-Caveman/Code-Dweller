@@ -74,6 +74,26 @@ describe("DeliverableCard preview affordances", () => {
     expect(markup).toContain("Open in your default browser");
   });
 
+  test("html opens in the internal Browser in every presentation; the system browser is Code's escape hatch", () => {
+    for (const presentation of ["simple", "workflow", "full"] as const) {
+      const markup = renderToStaticMarkup(
+        createElement(
+          CodeModeStoreProvider,
+          { store: createCodeModeStore(null) },
+          createElement(DeliverableCard, { artifact: artifact("html"), presentation }),
+        ),
+      );
+      expect(markup).toContain('data-testid="deliverable-open-internal-browser"');
+      expect(markup).toContain("Open in Browser");
+      expect(markup).toContain('data-testid="deliverable-open"');
+      if (presentation === "full") expect(markup).toContain('data-testid="deliverable-open-browser"');
+      else expect(markup).not.toContain('data-testid="deliverable-open-browser"');
+      // Caveman reads the result, not its file type.
+      if (presentation === "simple") expect(markup).not.toContain(">html<");
+      else expect(markup).toContain(">html<");
+    }
+  });
+
   test("non-html deliverables do not offer rendered preview", () => {
     for (const ext of ["md", "txt", "rs"]) {
       const markup = renderCard(artifact(ext));

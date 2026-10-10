@@ -9,24 +9,22 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fs,
     io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::Mutex,
+    sync::{Arc, Mutex},
 };
 use tauri::{AppHandle, Emitter, Manager, State};
-#[cfg(test)]
-use std::collections::HashSet;
 
 const CONFIG_FILE: &str = "code-mode.json";
-const MAX_TREE_FILES: usize = 600;
 const MAX_WORKSPACE_PREVIEW_BYTES: u64 = 1_000_000;
 const TREE_CHANGED_EVENT: &str = "codeModeTreeChanged";
 const WATCH_DEBOUNCE_MS: u64 = 300;
 const DEFAULT_TREE_SKIP: &[&str] = &[".git", "node_modules", "target", "dist"];
-const APPLIED_DIFF_LEDGER_VERSION: u32 = 1;
+const APPLIED_DIFF_LEDGER_VERSION: u32 = 2;
+const APPLIED_DIFF_UNSCOPED_STATE_KEY: &str = "<legacy-unscoped>";
 
 #[derive(Default)]
 pub struct CodeModeState {
@@ -38,15 +36,22 @@ pub struct CodeModeState {
     edit_policy: Mutex<EditPolicy>,
     edit_policies: Mutex<HashMap<String, EditPolicy>>,
     pending_diffs: Mutex<BTreeMap<String, PendingDiff>>,
-    applied_diffs: Mutex<Vec<AppliedDiff>>,
+    // Applied history is owned by the chat session that produced it. Two
+    // sessions may intentionally point at the same checkout, so a single
+    // process-wide Vec would let one session's restore overwrite another's
+    // projection even if the durable ledger were correctly scoped.
+    applied_diffs: Mutex<HashMap<String, Vec<AppliedDiff>>>,
     chunked_write_buffers: Mutex<BTreeMap<String, String>>,
-    // The active filesystem watcher, and the root it is currently watching.
-    // Re-armed only when the watched root changes so a repeated
-    // `workspace_tree` call from the same root never spawns a second watcher.
+    // One OS watcher can watch many project roots. Sessions subscribe to roots
+    // independently so two chats on the same checkout both refresh, while the
+    // checkout itself is watched exactly once.
     watcher: Mutex<
         Option<notify_debouncer_mini::Debouncer<notify_debouncer_mini::notify::RecommendedWatcher>>,
     >,
-    watched_root: Mutex<Option<PathBuf>>,
+    watched_roots: Mutex<HashSet<PathBuf>>,
+    // root -> (renderer/session consumer id -> owning session id)
+    watch_subscriptions: Arc<Mutex<HashMap<PathBuf, HashMap<String, String>>>>,
+    watch_consumer_roots: Mutex<HashMap<String, PathBuf>>,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
@@ -89,9 +94,29 @@ pub struct WorkspaceTree {
     files: Vec<WorkspaceFileEntry>,
     aggregate_added: u32,
     aggregate_removed: u32,
-    truncated: bool,
-    limit: usize,
-    total_files: usize,
+    directory_stats: Vec<WorkspaceDirectoryStat>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceDirectoryEntry {
+    name: String,
+    path: String,
+    is_directory: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceDirectoryListing {
+    path: String,
+    entries: Vec<WorkspaceDirectoryEntry>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceFileSearchResult {
+    query: String,
+    files: Vec<WorkspaceFileEntry>,
     directory_stats: Vec<WorkspaceDirectoryStat>,
 }
 
@@ -125,6 +150,10 @@ pub struct PendingDiff {
     // resulting AppliedDiff to the originating turn (turn-restore correctness).
     #[serde(default)]
     pub turn_id: Option<String>,
+    /// Prepared, immutable evidence for a staged write.  It is promoted only
+    /// when the user accepts the pending diff.
+    #[serde(skip)]
+    pub(crate) evidence: Option<crate::turn_edits::PreparedEvidenceOperation>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
@@ -135,6 +164,15 @@ pub struct AppliedDiff {
     pub added: u32,
     pub removed: u32,
     pub turn_id: Option<String>,
+    /// Canonical assistant message id when this record was produced by the
+    /// durable turn-evidence path.  Legacy path-ledger records leave it absent;
+    /// they are never promoted into turn undo authority.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
     pub applied_at: String,
     pub existed: bool,
     #[serde(default)]
@@ -158,6 +196,12 @@ struct AppliedDiffLedger {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct PersistedAppliedDiff {
+    /// Backend ownership key. This is deliberately separate from the
+    /// frontend-facing `AppliedDiff.session_id`: legacy v1 records did not
+    /// have an authoritative owner field, and flattening both under the same
+    /// JSON name would make migration ambiguous.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    owner_session_id: Option<String>,
     workspace_root: String,
     #[serde(flatten)]
     diff: AppliedDiff,
@@ -247,6 +291,7 @@ pub struct WorkspaceGitDiffFile {
 #[serde(rename_all = "camelCase")]
 pub struct WorkspaceGitDiff {
     pub(crate) scope_kind: String,
+    pub(crate) head_oid: String,
     pub(crate) path: Option<String>,
     pub(crate) diff: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -270,6 +315,12 @@ pub struct WorkspaceGitStatus {
     untracked_count: u32,
     ahead: Option<i64>,
     behind: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    added_lines: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    removed_lines: Option<u64>,
+    #[serde(skip)]
+    head_oid: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -280,9 +331,66 @@ pub struct WorkspaceGitBranches {
     remote: Vec<String>,
 }
 
-#[tauri::command]
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceGitActionFile {
+    path: String,
+    staged: bool,
+    unstaged: bool,
+    added_lines: u64,
+    removed_lines: u64,
+    staged_added_lines: u64,
+    staged_removed_lines: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceGitPushTargetView {
+    remote: String,
+    branch: String,
+    url: String,
+    tracking_branch: Option<String>,
+    github_repository: Option<String>,
+    default_branch: Option<String>,
+    can_push: bool,
+    can_push_after_commit: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceGitActionState {
+    status: WorkspaceGitStatus,
+    files: Vec<WorkspaceGitActionFile>,
+    excluded_count: u32,
+    excluded_files: Vec<WorkspaceGitActionFile>,
+    can_commit: bool,
+    can_push: bool,
+    can_push_after_commit: bool,
+    push_targets: Vec<WorkspaceGitPushTargetView>,
+    push_remote: Option<String>,
+    push_target: Option<String>,
+    tracking_branch: Option<String>,
+    github_cli_available: bool,
+    github_repository: Option<String>,
+    pr_base_branch: Option<String>,
+    pr_blocked_reason: Option<String>,
+    blocked_reason: Option<String>,
+    commit_blocked_reason: Option<String>,
+    push_blocked_reason: Option<String>,
+    revision: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceGitPrResult {
+    url: String,
+    repository: String,
+    base_branch: String,
+    head_branch: String,
+}
+
+#[tauri::command(async)]
 pub fn set_workspace_root(
-    app: AppHandle,
     paths: State<'_, CodeDwellerPaths>,
     state: State<'_, CodeModeState>,
     path: String,
@@ -310,8 +418,7 @@ pub fn set_workspace_root(
     } else {
         *state.workspace_root.lock().unwrap() = Some(root.clone());
     }
-    restore_applied_diffs(&paths, &state, &root);
-    ensure_watcher(&app, &state, &root, session_id.as_deref());
+    restore_applied_diffs(&paths, &state, &root, session_id.as_deref());
     Ok(WorkspaceRootState {
         root: Some(root.to_string_lossy().to_string()),
         persisted: true,
@@ -319,12 +426,8 @@ pub fn set_workspace_root(
     })
 }
 
-/// (Re)arms the workspace filesystem watcher for `root`. A no-op when a
-/// watcher is already running for the same root; restarts (drops the old
-/// debouncer, which stops its watch thread) when the root differs. Debounced
-/// ~300ms so a burst of writes collapses into one `codeModeTreeChanged`.
-/// Whether a changed path is one the viewport could ever render, i.e. whether
-/// it lies outside every `DEFAULT_TREE_SKIP` directory.
+/// Whether a changed path belongs to source the workspace surfaces can render,
+/// i.e. whether it lies outside every `DEFAULT_TREE_SKIP` directory.
 ///
 /// Matched on path *components* relative to the watched root, not on substrings:
 /// a project legitimately named `.../target-audience/src` must not be silenced
@@ -339,67 +442,224 @@ fn watched_path_is_visible(root: &Path, path: &Path) -> bool {
     })
 }
 
+fn watch_sessions_for_changed_paths(
+    subscriptions: &HashMap<PathBuf, HashMap<String, String>>,
+    changed_paths: &[PathBuf],
+) -> HashSet<String> {
+    let mut sessions = HashSet::new();
+    for (watched_root, root_sessions) in subscriptions {
+        if changed_paths.iter().any(|path| {
+            path.starts_with(watched_root) && watched_path_is_visible(watched_root, path)
+        }) {
+            sessions.extend(root_sessions.values().cloned());
+        }
+    }
+    sessions
+}
+
 fn ensure_watcher(
     app: &AppHandle,
     state: &CodeModeState,
     root: &Path,
-    session_id: Option<&str>,
-) {
+    session_id: &str,
+    consumer_id: &str,
+) -> CommandResult<()> {
+    use notify_debouncer_mini::{
+        new_debouncer,
+        notify::RecursiveMode,
+    };
+
+    let session_id = session_id.trim();
+    let consumer_id = consumer_id.trim();
+    if session_id.is_empty() || consumer_id.is_empty() {
+        return Err(CommandError::InvalidInput(
+            "workspace watch requires sessionId and consumerId".to_string(),
+        ));
+    }
+    let root = root.to_path_buf();
+
+    if let Some(old_root) = state
+        .watch_consumer_roots
+        .lock()
+        .unwrap()
+        .get(consumer_id)
+        .cloned()
+        .filter(|old_root| old_root != &root)
     {
-        let watched = state.watched_root.lock().unwrap();
-        if watched.as_deref() == Some(root) {
-            return;
+        release_watch_consumer(state, consumer_id)?;
+        debug_assert_ne!(old_root, root);
+    }
+
+    let mut watcher_guard = state.watcher.lock().unwrap();
+    if watcher_guard.is_none() {
+        let app_for_watcher = app.clone();
+        let subscriptions = Arc::clone(&state.watch_subscriptions);
+        let debouncer = new_debouncer(
+            std::time::Duration::from_millis(WATCH_DEBOUNCE_MS),
+            move |events: notify_debouncer_mini::DebounceEventResult| {
+                let Ok(events) = events else {
+                    return;
+                };
+                let subscribers = subscriptions.lock().unwrap();
+                let changed_paths = events
+                    .iter()
+                    .map(|event| event.path.clone())
+                    .collect::<Vec<_>>();
+                let sessions = watch_sessions_for_changed_paths(&subscribers, &changed_paths);
+                drop(subscribers);
+                let timestamp = Local::now().to_rfc3339();
+                for session_id in sessions {
+                    let _ = app_for_watcher.emit(
+                        TREE_CHANGED_EVENT,
+                        json!({
+                            "timestamp": timestamp,
+                            "sessionId": session_id,
+                        }),
+                    );
+                }
+            },
+        )
+        .map_err(|error| {
+            CommandError::ToolFailed(format!("create workspace filesystem watcher: {error}"))
+        })?;
+        *watcher_guard = Some(debouncer);
+    }
+
+    {
+        let mut watched_roots = state.watched_roots.lock().unwrap();
+        if !watched_roots.contains(&root) {
+            let watcher = watcher_guard.as_mut().ok_or_else(|| {
+                CommandError::ToolFailed("workspace filesystem watcher unavailable".to_string())
+            })?;
+            watcher
+                .watcher()
+                .watch(&root, RecursiveMode::Recursive)
+                .map_err(|error| {
+                    CommandError::ToolFailed(format!(
+                        "watch workspace {}: {error}",
+                        root.display()
+                    ))
+                })?;
+            watched_roots.insert(root.clone());
         }
     }
-    use notify_debouncer_mini::{new_debouncer, notify::RecursiveMode};
-    let app_for_watcher = app.clone();
-    let watch_root = root.to_path_buf();
-    let watch_session_id = session_id.map(str::to_string);
-    let result = new_debouncer(
-        std::time::Duration::from_millis(WATCH_DEBOUNCE_MS),
-        move |events: notify_debouncer_mini::DebounceEventResult| {
-            let Ok(events) = events else {
-                return;
-            };
-            // `DEFAULT_TREE_SKIP` governed only the tree WALK, so the watcher
-            // still fired on everything underneath it. A build writing into
-            // `target/`, an npm install, or any git operation touching `.git/`
-            // therefore produced a continuous stream of `codeModeTreeChanged`,
-            // each one costing the frontend a full tree + diff + status
-            // refresh for directories it will never display. Skipping them
-            // here — the notification is only worth sending for paths the
-            // viewport can actually show.
-            if !events
-                .iter()
-                .any(|event| watched_path_is_visible(&watch_root, &event.path))
-            {
-                return;
-            }
-            let _ = app_for_watcher.emit(
-                TREE_CHANGED_EVENT,
-                json!({
-                    "timestamp": Local::now().to_rfc3339(),
-                    "sessionId": watch_session_id,
-                }),
-            );
-        },
-    );
-    let mut debouncer = match result {
-        Ok(debouncer) => debouncer,
-        Err(_) => return,
-    };
-    if debouncer
-        .watcher()
-        .watch(root, RecursiveMode::Recursive)
-        .is_err()
-    {
-        return;
+    // Keep the watcher lock through subscription publication. Acquire/release
+    // use the same outer lock so a concurrent release cannot unwatch the root
+    // in the gap between watch() succeeding and this consumer becoming visible.
+    state
+        .watch_subscriptions
+        .lock()
+        .unwrap()
+        .entry(root.clone())
+        .or_default()
+        .insert(consumer_id.to_string(), session_id.to_string());
+    state
+        .watch_consumer_roots
+        .lock()
+        .unwrap()
+        .insert(consumer_id.to_string(), root);
+    drop(watcher_guard);
+    Ok(())
+}
+
+fn release_watch_consumer(
+    state: &CodeModeState,
+    consumer_id: &str,
+) -> CommandResult<()> {
+    let consumer_id = consumer_id.trim();
+    if consumer_id.is_empty() {
+        return Ok(());
     }
-    *state.watcher.lock().unwrap() = Some(debouncer);
-    *state.watched_root.lock().unwrap() = Some(root.to_path_buf());
+    let Some(root) = state
+        .watch_consumer_roots
+        .lock()
+        .unwrap()
+        .get(consumer_id)
+        .cloned()
+    else {
+        return Ok(());
+    };
+
+    // Serialize against acquire publishing a new consumer for this root.
+    let mut watcher_guard = state.watcher.lock().unwrap();
+    let last_consumer = state
+        .watch_subscriptions
+        .lock()
+        .unwrap()
+        .get(&root)
+        .is_some_and(|consumers| consumers.len() == 1 && consumers.contains_key(consumer_id));
+
+    if last_consumer && state.watched_roots.lock().unwrap().contains(&root) {
+        let watcher = watcher_guard.as_mut().ok_or_else(|| {
+            CommandError::ToolFailed("workspace filesystem watcher unavailable during release".to_string())
+        })?;
+        watcher.watcher().unwatch(&root).map_err(|error| {
+            CommandError::ToolFailed(format!("unwatch workspace {}: {error}", root.display()))
+        })?;
+        state.watched_roots.lock().unwrap().remove(&root);
+    }
+
+    {
+        let mut subscriptions = state.watch_subscriptions.lock().unwrap();
+        if let Some(consumers) = subscriptions.get_mut(&root) {
+            consumers.remove(consumer_id);
+            if consumers.is_empty() {
+                subscriptions.remove(&root);
+            }
+        }
+    }
+    state
+        .watch_consumer_roots
+        .lock()
+        .unwrap()
+        .remove(consumer_id);
+    drop(watcher_guard);
+    Ok(())
 }
 
 #[tauri::command]
+pub fn release_workspace_watch(
+    state: State<'_, CodeModeState>,
+    session_id: String,
+    consumer_id: Option<String>,
+) -> CommandResult<()> {
+    let session_id = session_id.trim();
+    if session_id.is_empty() {
+        return Ok(());
+    }
+
+    if let Some(consumer_id) = consumer_id.as_deref().map(str::trim).filter(|id| !id.is_empty()) {
+        let belongs_to_session = state
+            .watch_subscriptions
+            .lock()
+            .unwrap()
+            .values()
+            .any(|consumers| consumers.get(consumer_id).is_some_and(|owner| owner == session_id));
+        if belongs_to_session {
+            release_watch_consumer(&state, consumer_id)?;
+        }
+        return Ok(());
+    }
+
+    // Session teardown removes every renderer consumer for that session.
+    let consumers = state
+        .watch_subscriptions
+        .lock()
+        .unwrap()
+        .values()
+        .flat_map(|root_consumers| {
+            root_consumers
+                .iter()
+                .filter_map(|(consumer_id, owner)| (owner == session_id).then_some(consumer_id.clone()))
+        })
+        .collect::<HashSet<_>>();
+    for consumer_id in consumers {
+        release_watch_consumer(&state, &consumer_id)?;
+    }
+    Ok(())
+}
+
+#[tauri::command(async)]
 pub fn get_workspace_root(
     paths: State<'_, CodeDwellerPaths>,
     state: State<'_, CodeModeState>,
@@ -468,9 +728,11 @@ pub fn clear_workspace_root(
     // Code Mode history. The unscoped command is retained for legacy callers
     // and is the only path allowed to clear the process-wide compatibility
     // projection.
-    if session_id.is_none() {
-        state.applied_diffs.lock().unwrap().clear();
-    }
+    state
+        .applied_diffs
+        .lock()
+        .unwrap()
+        .remove(&applied_diff_state_key(session_id.as_deref()));
     Ok(WorkspaceRootState {
         root: None,
         persisted: true,
@@ -478,16 +740,84 @@ pub fn clear_workspace_root(
     })
 }
 
+/// Explicitly choose the historical no-project behavior. The picker stays
+/// visually distinct from "select project", while the first Main turn binds
+/// this session to Code Dweller's `the_cave` artifact workspace so relative
+/// writes and shell commands cannot spill into the app/source root.
 #[tauri::command]
+pub fn select_just_chatting(
+    paths: State<'_, CodeDwellerPaths>,
+    state: State<'_, CodeModeState>,
+    session_id: String,
+) -> CommandResult<WorkspaceRootState> {
+    crate::sessions::select_session_just_chatting(&paths, &session_id)?;
+    state
+        .workspace_roots
+        .lock()
+        .unwrap()
+        .insert(session_id.clone(), None);
+    state
+        .applied_diffs
+        .lock()
+        .unwrap()
+        .remove(&applied_diff_state_key(Some(&session_id)));
+    Ok(WorkspaceRootState {
+        root: None,
+        persisted: true,
+        dialog_available: false,
+    })
+}
+
+#[tauri::command(async)]
 pub fn workspace_tree(
-    app: AppHandle,
     paths: State<'_, CodeDwellerPaths>,
     state: State<'_, CodeModeState>,
     session_id: Option<String>,
 ) -> CommandResult<WorkspaceTree> {
-    let root = require_root(&paths, &state, session_id.as_deref())?;
-    ensure_watcher(&app, &state, &root, session_id.as_deref());
+    let root = read_only_root(&paths, &state, session_id.as_deref())?;
     build_tree(&root, &state.pending_diffs.lock().unwrap())
+}
+
+#[tauri::command(async)]
+pub fn acquire_workspace_watch(
+    app: AppHandle,
+    paths: State<'_, CodeDwellerPaths>,
+    state: State<'_, CodeModeState>,
+    session_id: String,
+    consumer_id: String,
+) -> CommandResult<()> {
+    let session_id = session_id.trim();
+    let consumer_id = consumer_id.trim();
+    if session_id.is_empty() || consumer_id.is_empty() {
+        return Err(CommandError::InvalidInput(
+            "workspace watch requires sessionId and consumerId".to_string(),
+        ));
+    }
+    let root = read_only_root(&paths, &state, Some(session_id))?;
+    ensure_watcher(&app, &state, &root, session_id, consumer_id)
+}
+
+#[tauri::command(async)]
+pub fn workspace_directory(
+    paths: State<'_, CodeDwellerPaths>,
+    state: State<'_, CodeModeState>,
+    path: Option<String>,
+    session_id: Option<String>,
+) -> CommandResult<WorkspaceDirectoryListing> {
+    let root = read_only_root(&paths, &state, session_id.as_deref())?;
+    let relative = path.unwrap_or_default();
+    build_directory_listing(&root, &relative)
+}
+
+#[tauri::command(async)]
+pub fn workspace_file_search(
+    paths: State<'_, CodeDwellerPaths>,
+    state: State<'_, CodeModeState>,
+    query: String,
+    session_id: Option<String>,
+) -> CommandResult<WorkspaceFileSearchResult> {
+    let root = read_only_root(&paths, &state, session_id.as_deref())?;
+    search_workspace_files(&root, &query, &state.pending_diffs.lock().unwrap())
 }
 
 /// Absolute, workspace-contained path for a root-relative path. Used by the
@@ -499,7 +829,7 @@ pub fn workspace_absolute_path(
     path: String,
     session_id: Option<String>,
 ) -> CommandResult<String> {
-    let root = require_root(&paths, &state, session_id.as_deref())?;
+    let root = read_only_root(&paths, &state, session_id.as_deref())?;
     let target = path_inside_root(&root, &path)?;
     Ok(target.to_string_lossy().to_string())
 }
@@ -513,7 +843,7 @@ pub fn reveal_workspace_path(
     path: String,
     session_id: Option<String>,
 ) -> CommandResult<()> {
-    let root = require_root(&paths, &state, session_id.as_deref())?;
+    let root = read_only_root(&paths, &state, session_id.as_deref())?;
     let target = path_inside_root(&root, &path)?;
     #[cfg(target_os = "windows")]
     {
@@ -563,7 +893,7 @@ pub fn set_edit_policy(
     Ok(policy)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn pending_diffs(
     _paths: State<'_, CodeDwellerPaths>,
     state: State<'_, CodeModeState>,
@@ -578,16 +908,63 @@ pub fn pending_diffs(
         .collect())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn applied_diffs(
     paths: State<'_, CodeDwellerPaths>,
     state: State<'_, CodeModeState>,
     session_id: Option<String>,
 ) -> CommandResult<Vec<AppliedDiff>> {
-    let root = require_root(&paths, &state, session_id.as_deref())?;
-    restore_applied_diffs(&paths, &state, &root);
-    let records = state.applied_diffs.lock().unwrap().clone();
+    let root = read_only_root(&paths, &state, session_id.as_deref())?;
+    restore_applied_diffs(&paths, &state, &root, session_id.as_deref());
+    let records = applied_diff_records_for_session(&state, session_id.as_deref());
     Ok(aggregate_applied_diffs(&root, &records))
+}
+
+/// Retire an applied-diff record without touching the workspace file.
+///
+/// "Keep" / "Dismiss" in Live Diff mean the user has acknowledged the
+/// already-applied result. That decision is durable bookkeeping, not temporary
+/// renderer state: remove every historical apply record for the path from the
+/// workspace-scoped ledger, then clean up snapshots no longer referenced by
+/// any workspace.
+#[tauri::command]
+pub fn acknowledge_applied_diff(
+    paths: State<'_, CodeDwellerPaths>,
+    state: State<'_, CodeModeState>,
+    path: String,
+    session_id: Option<String>,
+) -> CommandResult<Vec<AppliedDiff>> {
+    let root = read_only_root(&paths, &state, session_id.as_deref())?;
+    acknowledge_applied_diff_inner(&paths, &state, &root, &path, session_id.as_deref())
+}
+
+fn acknowledge_applied_diff_inner(
+    paths: &CodeDwellerPaths,
+    state: &CodeModeState,
+    root: &Path,
+    path: &str,
+    session_id: Option<&str>,
+) -> CommandResult<Vec<AppliedDiff>> {
+    path_inside_root(&root, &path)?;
+    restore_applied_diffs(paths, state, root, session_id);
+
+    let key = applied_diff_state_key(session_id);
+    let mut by_session = state.applied_diffs.lock().unwrap();
+    let records = by_session.entry(key).or_default();
+    if !records.iter().any(|record| record.path == path) {
+        return Ok(aggregate_applied_diffs(root, &records));
+    }
+    let remaining = records
+        .iter()
+        .filter(|record| record.path != path)
+        .cloned()
+        .collect::<Vec<_>>();
+    persist_applied_diff_ledger(paths, root, session_id, &remaining)?;
+    *records = remaining;
+    let visible = aggregate_applied_diffs(root, &records);
+    drop(by_session);
+    purge_orphaned_snapshots(paths);
+    Ok(visible)
 }
 
 /// Collapse per-apply records into one entry per file. Line counts are the
@@ -625,6 +1002,9 @@ fn aggregate_applied_diffs(root: &Path, records: &[AppliedDiff]) -> Vec<AppliedD
                 added,
                 removed,
                 turn_id: last.turn_id.clone(),
+                evidence_id: last.evidence_id.clone(),
+                request_id: last.request_id.clone(),
+                session_id: last.session_id.clone(),
                 applied_at: last.applied_at.clone(),
                 existed: first.existed,
                 before_hash: first.before_hash.clone(),
@@ -634,14 +1014,14 @@ fn aggregate_applied_diffs(root: &Path, records: &[AppliedDiff]) -> Vec<AppliedD
         .collect()
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn read_workspace_file(
     paths: State<'_, CodeDwellerPaths>,
     state: State<'_, CodeModeState>,
     path: String,
     session_id: Option<String>,
 ) -> CommandResult<WorkspaceFileContent> {
-    let root = require_root(&paths, &state, session_id.as_deref())?;
+    let root = read_only_root(&paths, &state, session_id.as_deref())?;
     let target = path_inside_root(&root, &path)?;
     let relative = normalize_relative(&root, &target);
     let metadata = fs::metadata(&target).map_err(|error| {
@@ -660,7 +1040,7 @@ pub fn read_workspace_file(
             too_large: true,
             size_bytes: metadata.len(),
             limit_bytes: MAX_WORKSPACE_PREVIEW_BYTES,
-            message: Some("File too large for full Code Viewport preview. Showing only content the agent actually reads.".to_string()),
+            message: Some("File too large for full Code preview. Showing only content the agent actually reads.".to_string()),
         });
     }
     let content = fs::read_to_string(&target)
@@ -687,7 +1067,7 @@ pub fn read_workspace_file(
 /// Reads stay confined to those two app-owned output roots. Arbitrary absolute
 /// paths are rejected, so this widens the preview to the run's own output
 /// without opening a general "read any file" surface.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn read_output_artifact(
     paths: State<'_, CodeDwellerPaths>,
     path: String,
@@ -786,9 +1166,110 @@ pub(crate) fn register_pending_diff_for_target(
     new_content: String,
     turn_id: Option<String>,
 ) -> CommandResult<PendingDiff> {
-    let old_content = fs::read_to_string(&target).unwrap_or_default();
+    register_pending_diff_for_target_with_evidence(
+        app,
+        paths,
+        state,
+        root,
+        target,
+        new_content,
+        None,
+        turn_id,
+        "code_mode_staging",
+    )
+}
+
+pub(crate) fn register_pending_diff_for_target_with_evidence(
+    app: &AppHandle,
+    paths: &CodeDwellerPaths,
+    state: &CodeModeState,
+    root: &Path,
+    target: &Path,
+    new_content: String,
+    evidence_context: Option<&crate::turn_edits::TurnEditContext>,
+    legacy_turn_id: Option<String>,
+    tool_name: &str,
+) -> CommandResult<PendingDiff> {
+    let old_bytes = match fs::read(&target) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
+        Err(error) => {
+            return Err(CommandError::ToolFailed(format!(
+                "read staged edit base: {error}"
+            )))
+        }
+    };
+    register_pending_diff_from_exact_base_with_evidence(
+        app,
+        paths,
+        state,
+        root,
+        target,
+        old_bytes,
+        new_content,
+        evidence_context,
+        legacy_turn_id,
+        tool_name,
+    )
+}
+
+/// Stage a diff from bytes that were already validated by a higher-level
+/// mutation planner (for example an atomic multi-file `apply_patch`). The
+/// evidence preparation revalidates those exact bytes against the live target,
+/// so a stale batch cannot silently stage content derived from an older base.
+pub(crate) fn register_pending_diff_from_exact_base_with_evidence(
+    app: &AppHandle,
+    paths: &CodeDwellerPaths,
+    state: &CodeModeState,
+    root: &Path,
+    target: &Path,
+    old_bytes: Vec<u8>,
+    new_content: String,
+    evidence_context: Option<&crate::turn_edits::TurnEditContext>,
+    legacy_turn_id: Option<String>,
+    tool_name: &str,
+) -> CommandResult<PendingDiff> {
+    let old_content = String::from_utf8_lossy(&old_bytes).to_string();
     let (added, removed) = diff_counts(&old_content, &new_content);
     let relative = normalize_relative(root, target);
+    let prepared_evidence = evidence_context
+        .map(|context| {
+            crate::turn_edits::prepare_operation(
+                paths,
+                context,
+                root,
+                &relative,
+                &old_bytes,
+                new_content.as_bytes(),
+                target.exists(),
+                true,
+                tool_name,
+                added,
+                removed,
+            )
+            .map_err(CommandError::ToolFailed)
+        })
+        .transpose()?;
+    let previous = state.pending_diffs.lock().unwrap().remove(&relative);
+    if let Some(previous_pending) = previous.as_ref() {
+        if let Some(previous_evidence) = previous_pending.evidence.as_ref() {
+            if let Err(error) = crate::turn_edits::abort_operation(
+                paths,
+                previous_evidence,
+                "superseded staged diff",
+            ) {
+                state
+                    .pending_diffs
+                    .lock()
+                    .unwrap()
+                    .insert(relative.clone(), previous_pending.clone());
+                return Err(CommandError::ToolFailed(error));
+            }
+        }
+    }
+    let canonical_turn_id = evidence_context
+        .map(|context| context.assistant_message_id.clone())
+        .or_else(|| legacy_turn_id.clone());
     let diff = PendingDiff {
         path: relative.clone(),
         old_content,
@@ -796,24 +1277,33 @@ pub(crate) fn register_pending_diff_for_target(
         added,
         removed,
         registered_at: Local::now().to_rfc3339(),
-        turn_id: turn_id.clone(),
+        turn_id: canonical_turn_id.clone(),
+        evidence: prepared_evidence.clone(),
     };
     state
         .pending_diffs
         .lock()
         .unwrap()
         .insert(relative.clone(), diff.clone());
-    emit_code_mode_event(
+    emit_code_mode_event_with_provenance(
         &app,
         &paths,
         "codeModePendingDiff",
         json!({
-            "path": relative,
+            "path": relative.clone(),
             "added": added,
             "removed": removed,
-            "turnId": turn_id,
-            "hostMessageId": turn_id,
+            "turnId": canonical_turn_id.clone(),
+            "hostMessageId": canonical_turn_id.clone(),
+            "evidenceId": prepared_evidence.as_ref().map(|prepared| prepared.evidence_id.clone()),
+            "coverage": prepared_evidence.as_ref().map(|_| "tracked"),
+            "sessionId": evidence_context.map(|context| context.session_id.clone()),
+            "requestId": evidence_context.and_then(|context| context.request_id.clone()),
         }),
+        evidence_context.map(|context| context.session_id.as_str()),
+        evidence_context.and_then(|context| context.request_id.as_deref()),
+        evidence_context.map(|context| context.assistant_message_id.as_str()),
+        prepared_evidence.as_ref().map(|prepared| prepared.evidence_id.as_str()),
     )?;
     Ok(diff)
 }
@@ -857,7 +1347,7 @@ pub(crate) fn pending_diff_for_target(
     state.pending_diffs.lock().unwrap().get(&relative).cloned()
 }
 
-fn code_mode_mutation_lease(
+pub(crate) fn code_mode_mutation_lease(
     paths: &CodeDwellerPaths,
     session_id: Option<&str>,
     root: &Path,
@@ -882,13 +1372,13 @@ fn code_mode_mutation_lease(
     ))
 }
 
-struct CodeModeSourceMutationEpoch {
+pub(crate) struct CodeModeSourceMutationEpoch {
     assigned: Option<crate::workspace_assignment::WorkspaceSourceMutationEpoch>,
     root: Option<crate::workspace_assignment::RootSourceMutationEpoch>,
 }
 
 impl CodeModeSourceMutationEpoch {
-    fn close(&mut self) -> CommandResult<()> {
+    pub(crate) fn close(&mut self) -> CommandResult<()> {
         if let Some(epoch) = self.assigned.as_mut() {
             epoch.close().map_err(|error| {
                 CommandError::ToolFailed(format!(
@@ -907,7 +1397,7 @@ impl CodeModeSourceMutationEpoch {
     }
 }
 
-fn begin_code_mode_source_mutation(
+pub(crate) fn begin_code_mode_source_mutation(
     paths: &CodeDwellerPaths,
     session_id: Option<&str>,
     root: &Path,
@@ -967,7 +1457,14 @@ pub fn accept_diff(
     let _mutation_lease = code_mode_mutation_lease(&paths, session_id.as_deref(), &root)?;
     let mut source_mutation_epoch =
         begin_code_mode_source_mutation(&paths, session_id.as_deref(), &root)?;
-    let result = apply_diff(&app, &paths, &state, &root, diff)?;
+    let result = apply_diff(
+        &app,
+        &paths,
+        &state,
+        &root,
+        diff,
+        session_id.as_deref(),
+    )?;
     source_mutation_epoch.close()?;
     state.pending_diffs.lock().unwrap().remove(&path);
     Ok(result)
@@ -1000,7 +1497,14 @@ pub fn accept_all_diffs(
     let mut applied = Vec::new();
     for diff in diffs {
         let path = diff.path.clone();
-        applied.push(apply_diff(&app, &paths, &state, &root, diff)?);
+        applied.push(apply_diff(
+            &app,
+            &paths,
+            &state,
+            &root,
+            diff,
+            session_id.as_deref(),
+        )?);
         state.pending_diffs.lock().unwrap().remove(&path);
     }
     if let Some(epoch) = source_mutation_epoch.as_mut() {
@@ -1019,34 +1523,66 @@ pub fn reject_diff(
     session_id: Option<String>,
 ) -> CommandResult<WorkspaceTree> {
     let root = require_root(&paths, &state, session_id.as_deref())?;
+    let _mutation_lease = code_mode_mutation_lease(&paths, session_id.as_deref(), &root)?;
+    // Rejecting a pending diff only removes in-memory staging/evidence; it
+    // never applies a source edit and must not invalidate queued permits.
     let removed = state.pending_diffs.lock().unwrap().remove(&path);
-    let turn_id = removed.and_then(|diff| diff.turn_id);
-    emit_code_mode_event(
+    let turn_id = removed.as_ref().and_then(|diff| diff.turn_id.clone());
+    let request_id = removed
+        .as_ref()
+        .and_then(|diff| diff.evidence.as_ref())
+        .and_then(|prepared| prepared.request_id.clone());
+    let evidence_session_id = removed
+        .as_ref()
+        .and_then(|diff| diff.evidence.as_ref())
+        .map(|prepared| prepared.session_id.clone());
+    let evidence_id = removed
+        .as_ref()
+        .and_then(|diff| diff.evidence.as_ref())
+        .map(|prepared| prepared.evidence_id.clone());
+    if let Some(prepared) = removed.as_ref().and_then(|diff| diff.evidence.as_ref()) {
+        if let Err(error) =
+            crate::turn_edits::abort_operation(&paths, prepared, "staged diff rejected")
+        {
+            if let Some(pending) = removed.clone() {
+                state.pending_diffs.lock().unwrap().insert(path.clone(), pending);
+            }
+            return Err(CommandError::ToolFailed(error));
+        }
+    }
+    emit_code_mode_event_with_provenance(
         &app,
         &paths,
         "codeModeDiffRejected",
-        json!({ "path": path, "turnId": turn_id, "hostMessageId": turn_id }),
+        json!({
+            "path": path,
+            "turnId": turn_id.clone(),
+            "hostMessageId": turn_id.clone(),
+            "evidenceId": evidence_id.clone(),
+            "requestId": request_id.clone(),
+        }),
+        evidence_session_id.as_deref().or(session_id.as_deref()),
+        request_id.as_deref(),
+        turn_id.as_deref(),
+        evidence_id.as_deref(),
     )?;
     build_tree(&root, &state.pending_diffs.lock().unwrap())
 }
 
 const MAX_APPLIED_PREVIEW_CHARS: usize = 40_000;
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn applied_diff_preview(
     paths: State<'_, CodeDwellerPaths>,
     state: State<'_, CodeModeState>,
     path: String,
     session_id: Option<String>,
 ) -> CommandResult<AppliedDiffPreview> {
-    let root = require_root(&paths, &state, session_id.as_deref())?;
-    restore_applied_diffs(&paths, &state, &root);
+    let root = read_only_root(&paths, &state, session_id.as_deref())?;
+    restore_applied_diffs(&paths, &state, &root, session_id.as_deref());
     // Earliest record for the path: the preview is the cumulative session
     // diff (session baseline → current file), not just the last rewrite.
-    let applied = state
-        .applied_diffs
-        .lock()
-        .unwrap()
+    let applied = applied_diff_records_for_session(&state, session_id.as_deref())
         .iter()
         .find(|diff| diff.path == path)
         .cloned()
@@ -1089,10 +1625,9 @@ pub fn applied_diff_preview(
 fn git_no_index_diff(old: &Path, new: &Path) -> Result<String, String> {
     let old = strip_verbatim(old);
     let new = strip_verbatim(new);
-    let mut command = Command::new("git");
-    crate::windows_spawn::mark_no_window(&mut command);
+    let mut command = crate::host_git::standalone_command()?;
     let output = command
-        .args(["diff", "--no-index", "--"])
+        .args(["diff", "--no-ext-diff", "--no-textconv", "--no-index", "--"])
         .arg(&old)
         .arg(&new)
         .output()
@@ -1150,7 +1685,14 @@ pub fn undo_applied_diff(
     let _mutation_lease = code_mode_mutation_lease(&paths, session_id.as_deref(), &root)?;
     let mut source_mutation_epoch =
         begin_code_mode_source_mutation(&paths, session_id.as_deref(), &root)?;
-    undo_applied_diff_inner(&app, &paths, &state, &root, &path)?;
+    undo_applied_diff_inner(
+        &app,
+        &paths,
+        &state,
+        &root,
+        &path,
+        session_id.as_deref(),
+    )?;
     source_mutation_epoch.close()?;
     build_tree(&root, &state.pending_diffs.lock().unwrap())
 }
@@ -1163,14 +1705,10 @@ pub fn undo_all_applied_diffs(
     session_id: Option<String>,
 ) -> CommandResult<WorkspaceTree> {
     let root = require_root(&paths, &state, session_id.as_deref())?;
-    restore_applied_diffs(&paths, &state, &root);
-    // One undo per file: undo_applied_diff_inner restores the session baseline
-    // and drops every record for the path, so duplicate paths would error.
+    restore_applied_diffs(&paths, &state, &root, session_id.as_deref());
     let mut seen = std::collections::HashSet::new();
-    let paths_to_undo = state
-        .applied_diffs
-        .lock()
-        .unwrap()
+    let session_records = applied_diff_records_for_session(&state, session_id.as_deref());
+    let paths_to_undo = session_records
         .iter()
         .rev()
         .map(|diff| diff.path.clone())
@@ -1183,8 +1721,18 @@ pub fn undo_all_applied_diffs(
         let epoch = begin_code_mode_source_mutation(&paths, session_id.as_deref(), &root)?;
         (Some(lease), Some(epoch))
     };
+    if !paths_to_undo.is_empty() {
+        ensure_paths_are_safe_to_undo(&session_records, &paths_to_undo)?;
+    }
     for path in paths_to_undo {
-        undo_applied_diff_inner(&app, &paths, &state, &root, &path)?;
+        undo_applied_diff_inner(
+            &app,
+            &paths,
+            &state,
+            &root,
+            &path,
+            session_id.as_deref(),
+        )?;
     }
     if let Some(epoch) = source_mutation_epoch.as_mut() {
         epoch.close()?;
@@ -1192,7 +1740,7 @@ pub fn undo_all_applied_diffs(
     build_tree(&root, &state.pending_diffs.lock().unwrap())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn workspace_git_diff(
     paths: State<'_, CodeDwellerPaths>,
     state: State<'_, CodeModeState>,
@@ -1201,7 +1749,7 @@ pub fn workspace_git_diff(
     cursor: Option<String>,
     session_id: Option<String>,
 ) -> CommandResult<WorkspaceGitDiff> {
-    let root = require_root(&paths, &state, session_id.as_deref())?;
+    let root = read_only_root(&paths, &state, session_id.as_deref())?;
     git_diff_page_for_scope(
         &root,
         &scope,
@@ -1211,23 +1759,337 @@ pub fn workspace_git_diff(
     )
 }
 
+#[tauri::command(async)]
+pub fn workspace_git_action_state(
+    paths: State<'_, CodeDwellerPaths>,
+    state: State<'_, CodeModeState>,
+    session_id: String,
+) -> CommandResult<WorkspaceGitActionState> {
+    if session_id.trim().is_empty() {
+        return Err(CommandError::ToolFailed("session id is required".to_string()));
+    }
+    let root = read_only_root(&paths, &state, Some(&session_id))?;
+    git_action_state_for_session(&paths, &session_id, &root)
+}
+
 #[tauri::command]
+pub async fn workspace_git_commit(
+    app: AppHandle,
+    paths: State<'_, CodeDwellerPaths>,
+    state: State<'_, CodeModeState>,
+    session_id: String,
+    message: String,
+    include_unstaged: bool,
+    expected_revision: String,
+) -> CommandResult<WorkspaceGitStatus> {
+    if session_id.trim().is_empty() {
+        return Err(CommandError::ToolFailed("session id is required".to_string()));
+    }
+    let root = require_root(&paths, &state, Some(&session_id))?;
+    crate::tools::authorize_workspace_git_action(&app, paths.inner(), &root, &session_id, "git commit", false).await?;
+    if require_root(&paths, &state, Some(&session_id))? != root {
+        return Err(CommandError::GitFailed("The session workspace changed during Git review. Reopen the dialog.".to_string()));
+    }
+
+    let _mutation_lease = code_mode_mutation_lease(&paths, Some(&session_id), &root)?;
+    let mut source_mutation_epoch = begin_code_mode_source_mutation(&paths, Some(&session_id), &root)?;
+    let status = git_commit_for_session(
+        &paths,
+        &session_id,
+        &root,
+        &message,
+        include_unstaged,
+        &expected_revision,
+    )?;
+    source_mutation_epoch.close()?;
+    if let Err(error) = crate::tool_loop::invalidate_validation_after_mutation(&paths, &root, "workspace_git_commit") {
+        crate::tool_loop::mark_validation_stale_after_bookkeeping_failure(
+            &paths, &root, "workspace_git_commit", &error,
+        );
+    }
+    Ok(status)
+}
+
+#[tauri::command]
+pub async fn workspace_git_push(
+    app: AppHandle,
+    paths: State<'_, CodeDwellerPaths>,
+    state: State<'_, CodeModeState>,
+    session_id: String,
+    expected_revision: String,
+    remote: Option<String>,
+) -> CommandResult<WorkspaceGitStatus> {
+    if session_id.trim().is_empty() {
+        return Err(CommandError::ToolFailed("session id is required".to_string()));
+    }
+    let root = require_root(&paths, &state, Some(&session_id))?;
+    let before_permission = git_action_state_for_session(&paths, &session_id, &root)?;
+    ensure_git_action_revision(&before_permission, &expected_revision)?;
+
+    let requested_remote = remote
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let target = if let Some(remote) = requested_remote {
+        git_push_target_for_remote(&root, &before_permission.status, remote)?
+            .ok_or_else(|| {
+                CommandError::GitFailed(format!(
+                    "Hosted push remote '{remote}' is no longer available. Refresh the dialog."
+                ))
+            })?
+    } else {
+        let (target, reason) =
+            direct_ui_push_target_for_root(&root, &before_permission.status)?;
+        target.ok_or_else(|| {
+            CommandError::GitFailed(
+                reason
+                    .or_else(|| before_permission.push_blocked_reason.clone())
+                    .unwrap_or_else(|| "No hosted push destination is selected.".to_string()),
+            )
+        })?
+    };
+    if git_remote_transport(&target.url).is_none() {
+        return Err(CommandError::GitFailed(
+            "Commit/Push/PR excludes local/file remotes. Choose a hosted HTTP(S) or SSH remote."
+                .to_string(),
+        ));
+    }
+    let (can_push, _) = git_push_availability(&root, &target)?;
+    if !can_push {
+        return Err(CommandError::GitFailed(
+            "The reviewed branch has nothing to push to the selected destination.".to_string(),
+        ));
+    }
+
+    let source = target.source_oid.as_deref().ok_or_else(|| {
+        CommandError::GitFailed("There is no commit to push.".to_string())
+    })?;
+    let command = format!(
+        "git push --porcelain -- {} {}:refs/heads/{}",
+        target.remote, source, target.branch
+    );
+    crate::tools::authorize_workspace_git_action(
+        &app,
+        paths.inner(),
+        &root,
+        &session_id,
+        &command,
+        true,
+    )
+    .await?;
+
+    if require_root(&paths, &state, Some(&session_id))? != root {
+        return Err(CommandError::GitFailed(
+            "The session workspace changed during Git review. Reopen the dialog.".to_string(),
+        ));
+    }
+
+    let _mutation_lease = code_mode_mutation_lease(&paths, Some(&session_id), &root)?;
+    let mut source_mutation_epoch =
+        begin_code_mode_source_mutation(&paths, Some(&session_id), &root)?;
+    let current = git_action_state_for_session(&paths, &session_id, &root)?;
+    ensure_git_action_revision(&current, &expected_revision)?;
+    let current_target =
+        git_push_target_for_remote(&root, &current.status, &target.remote)?.ok_or_else(|| {
+            CommandError::GitFailed(
+                "Git push target changed; refresh the repository state and retry".to_string(),
+            )
+        })?;
+    if current_target != target || !git_push_availability(&root, &current_target)?.0 {
+        return Err(CommandError::GitFailed(
+            "Git push target changed; refresh the repository state and retry".to_string(),
+        ));
+    }
+
+    git_push_for_target(&root, &target)?;
+    let status = git_status_for_root(&root)?;
+    source_mutation_epoch.close()?;
+    if let Err(error) = crate::tool_loop::invalidate_validation_after_mutation(
+        &paths,
+        &root,
+        "workspace_git_push",
+    ) {
+        crate::tool_loop::mark_validation_stale_after_bookkeeping_failure(
+            &paths,
+            &root,
+            "workspace_git_push",
+            &error,
+        );
+    }
+    Ok(status)
+}
+
+#[tauri::command]
+pub async fn workspace_git_create_pr(
+    app: AppHandle,
+    paths: State<'_, CodeDwellerPaths>,
+    state: State<'_, CodeModeState>,
+    session_id: String,
+    remote: String,
+    base_branch: String,
+    title: String,
+    expected_revision: String,
+) -> CommandResult<WorkspaceGitPrResult> {
+    if session_id.trim().is_empty() {
+        return Err(CommandError::ToolFailed("session id is required".to_string()));
+    }
+    let remote = remote.trim();
+    if remote.is_empty() {
+        return Err(CommandError::GitFailed(
+            "A hosted GitHub remote is required to create a PR.".to_string(),
+        ));
+    }
+    let base_branch = base_branch.trim();
+    validate_branch_name(base_branch)?;
+    let title = title.trim();
+    if title.is_empty()
+        || title.contains(char::from(0))
+        || title.contains(char::from(13))
+        || title.contains(char::from(10))
+    {
+        return Err(CommandError::GitFailed(
+            "PR title must be one non-empty line.".to_string(),
+        ));
+    }
+
+    let root = require_root(&paths, &state, Some(&session_id))?;
+    let reviewed = git_action_state_for_session(&paths, &session_id, &root)?;
+    ensure_git_action_revision(&reviewed, &expected_revision)?;
+    let target = git_push_target_for_remote(&root, &reviewed.status, remote)?
+        .ok_or_else(|| {
+            CommandError::GitFailed(
+                "The selected GitHub remote changed. Refresh the dialog.".to_string(),
+            )
+        })?;
+    let repository = github_repository_from_url(&target.url).ok_or_else(|| {
+        CommandError::GitFailed(
+            "Create PR currently requires a github.com remote.".to_string(),
+        )
+    })?;
+    if target.source_branch == base_branch {
+        return Err(CommandError::GitFailed(format!(
+            "Cannot create a PR from {base_branch} into itself. Create or select a feature branch first."
+        )));
+    }
+    let source_oid = target.source_oid.as_deref().ok_or_else(|| {
+        CommandError::GitFailed("There is no reviewed commit for the PR head.".to_string())
+    })?;
+
+    let reviewed_title = serde_json::to_string(title)
+        .map_err(|error| CommandError::GitFailed(error.to_string()))?;
+    let permission_command = format!(
+        "gh pr create --repo {repository} --base {base_branch} --head {} --title {reviewed_title}",
+        target.source_branch
+    );
+    crate::tools::authorize_workspace_git_action(
+        &app,
+        paths.inner(),
+        &root,
+        &session_id,
+        &permission_command,
+        true,
+    )
+    .await?;
+
+    if require_root(&paths, &state, Some(&session_id))? != root {
+        return Err(CommandError::GitFailed(
+            "The session workspace changed during PR review. Reopen the dialog.".to_string(),
+        ));
+    }
+    let current = git_action_state_for_session(&paths, &session_id, &root)?;
+    ensure_git_action_revision(&current, &expected_revision)?;
+    let current_target = git_push_target_for_remote(&root, &current.status, remote)?
+        .ok_or_else(|| {
+            CommandError::GitFailed(
+                "The selected GitHub remote changed. Refresh the dialog.".to_string(),
+            )
+        })?;
+    if current_target != target {
+        return Err(CommandError::GitFailed(
+            "The reviewed PR head or remote changed. Refresh the dialog.".to_string(),
+        ));
+    }
+    let remote_oid = git_remote_branch_oid(&root, &current_target)?;
+    if remote_oid.as_deref() != Some(source_oid) {
+        return Err(CommandError::GitFailed(
+            "The reviewed branch is not published at the selected remote commit. Push it before creating the PR."
+                .to_string(),
+        ));
+    }
+    if !github_cli_authenticated(&root) {
+        return Err(CommandError::GitFailed(
+            "GitHub CLI authentication changed during review. Sign in again and retry."
+                .to_string(),
+        ));
+    }
+
+    let mut command = github_cli_command(&root)?;
+    // PR creation is fully specified by explicit GitHub arguments and the
+    // branch has already been proven published at the reviewed OID. Do not
+    // let gh inspect repository-selected Git behavior while performing the
+    // external commit.
+    command.current_dir(std::env::temp_dir()).args([
+        "pr",
+        "create",
+        "--repo",
+        &repository,
+        "--base",
+        base_branch,
+        "--head",
+        &target.source_branch,
+        "--title",
+        title,
+        "--body",
+        "",
+    ]);
+    let output = command
+        .output()
+        .map_err(|error| CommandError::GitFailed(error.to_string()))?;
+    if !output.status.success() {
+        let detail = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(CommandError::GitFailed(if detail.is_empty() {
+            "GitHub CLI did not create the pull request.".to_string()
+        } else {
+            detail
+        }));
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let url = stdout
+        .lines()
+        .map(str::trim)
+        .find(|line| line.starts_with("https://github.com/"))
+        .ok_or_else(|| {
+            CommandError::GitFailed(
+                "GitHub CLI reported success but returned no pull-request URL.".to_string(),
+            )
+        })?
+        .to_string();
+
+    Ok(WorkspaceGitPrResult {
+        url,
+        repository,
+        base_branch: base_branch.to_string(),
+        head_branch: target.source_branch,
+    })
+}
+
+#[tauri::command(async)]
 pub fn workspace_git_status(
     paths: State<'_, CodeDwellerPaths>,
     state: State<'_, CodeModeState>,
     session_id: Option<String>,
 ) -> CommandResult<WorkspaceGitStatus> {
-    let root = require_root(&paths, &state, session_id.as_deref())?;
+    let root = read_only_root(&paths, &state, session_id.as_deref())?;
     git_status_for_root(&root)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn workspace_git_branches(
     paths: State<'_, CodeDwellerPaths>,
     state: State<'_, CodeModeState>,
     session_id: Option<String>,
 ) -> CommandResult<WorkspaceGitBranches> {
-    let root = require_root(&paths, &state, session_id.as_deref())?;
+    let root = read_only_root(&paths, &state, session_id.as_deref())?;
     git_branches_for_root(&root)
 }
 
@@ -1395,7 +2257,18 @@ pub(crate) fn workspace_root_for_session(
         Some(session_id) => resolve_session_root(paths, state, session_id)?,
         None => chosen_root(state),
     };
-    Ok(root.unwrap_or_else(|| paths.source_root.clone()))
+    if let Some(root) = root {
+        return Ok(root);
+    }
+    if let Some(session_id) = session_id.filter(|id| !id.trim().is_empty()) {
+        if matches!(
+            crate::sessions::session_workspace_selection(paths, session_id),
+            Ok(crate::sessions::WorkspaceSelection::JustChatting)
+        ) {
+            return Ok(paths.the_cave.clone());
+        }
+    }
+    Ok(paths.source_root.clone())
 }
 
 pub(crate) fn current_edit_policy_for_session(
@@ -1436,6 +2309,28 @@ pub(crate) fn app_has_chosen_root_for_session(
         .is_some_and(|state| chosen_root_for_session(paths, &state, session_id).is_some())
 }
 
+/// Whether this session has an explicit user-selected workspace whose
+/// mutations belong in the transcript. A normal project has a picker root;
+/// Just Chatting deliberately has no project root but explicitly selects the
+/// app-owned `the_cave` workspace.
+pub(crate) fn app_has_recording_workspace_for_session(
+    app: &AppHandle,
+    paths: &CodeDwellerPaths,
+    session_id: Option<&str>,
+) -> bool {
+    if app_has_chosen_root_for_session(app, paths, session_id) {
+        return true;
+    }
+    session_id
+        .filter(|id| !id.trim().is_empty())
+        .is_some_and(|session_id| {
+            matches!(
+                crate::sessions::session_workspace_selection(paths, session_id),
+                Ok(crate::sessions::WorkspaceSelection::JustChatting)
+            )
+        })
+}
+
 pub(crate) fn active_workspace_root(
     app: &AppHandle,
     paths: &CodeDwellerPaths,
@@ -1453,7 +2348,16 @@ pub(crate) fn active_workspace_root(
         crate::workspace_assignment::EffectiveWorkspace::Assigned(resolved) => {
             Ok(assigned_root_path(&resolved.effective_root))
         }
-        _ => Ok(legacy.unwrap_or_else(|| paths.source_root.clone())),
+        _ => {
+            if matches!(
+                crate::sessions::session_workspace_selection(paths, session_id),
+                Ok(crate::sessions::WorkspaceSelection::JustChatting)
+            ) {
+                Ok(paths.the_cave.clone())
+            } else {
+                Ok(legacy.unwrap_or_else(|| paths.source_root.clone()))
+            }
+        }
     }
 }
 
@@ -1465,11 +2369,80 @@ pub(crate) fn current_root(
     Ok(Some(workspace_root_for_session(paths, state, session_id)?))
 }
 
+/// Resolve the workspace shown to the user without binding the session's
+/// workspace epoch. Project Root browsing, file preview, and Git inspection
+/// are presentation/read-only operations; opening the UI must never count as
+/// "work started" and freeze the user's project/isolation choices.
+fn read_only_root(
+    paths: &CodeDwellerPaths,
+    state: &CodeModeState,
+    session_id: Option<&str>,
+) -> CommandResult<PathBuf> {
+    let Some(session_id) = session_id.filter(|id| !id.trim().is_empty()) else {
+        return workspace_root_for_session(paths, state, None);
+    };
+    let legacy = legacy_chosen_root_for_session(paths, state, session_id);
+    let legacy_text = legacy.as_ref().map(|root| root.to_string_lossy().to_string());
+    match crate::workspace_assignment::resolve_effective_workspace(
+        paths,
+        session_id,
+        legacy_text.as_deref(),
+    ) {
+        Ok(crate::workspace_assignment::EffectiveWorkspace::Assigned(resolved)) => {
+            Ok(assigned_root_path(&resolved.effective_root))
+        }
+        Ok(_) => Ok(legacy.unwrap_or_else(|| paths.source_root.clone())),
+        Err(error @ crate::workspace_assignment::WorkspaceAssignmentError::MainIsolationUnavailable { .. }) => {
+            let status = crate::workspace_assignment::workspace_status_for_session(paths, session_id)?;
+            if status.policy.as_ref().is_some_and(|policy| !policy.bound) {
+                Ok(legacy.unwrap_or_else(|| paths.source_root.clone()))
+            } else {
+                Err(error.into())
+            }
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+pub(crate) fn ensure_main_workspace_bound_for_operation(
+    paths: &CodeDwellerPaths,
+    state: &CodeModeState,
+    session_id: &str,
+) -> CommandResult<()> {
+    let Some(project_root) = legacy_chosen_root_for_session(paths, state, session_id) else {
+        return Ok(());
+    };
+    match crate::workspace_assignment::resolve_effective_workspace(
+        paths,
+        session_id,
+        Some(&project_root.to_string_lossy()),
+    ) {
+        Ok(crate::workspace_assignment::EffectiveWorkspace::Unassigned(
+            crate::workspace_assignment::UnassignedReason::PreBind
+            | crate::workspace_assignment::UnassignedReason::LegacyUnreconciled,
+        ))
+        | Err(crate::workspace_assignment::WorkspaceAssignmentError::MainIsolationUnavailable { .. }) => {
+            crate::workspace_assignment::bind_session_for_project_operation(
+                paths,
+                session_id,
+                Some(&project_root.to_string_lossy()),
+                crate::workspace_assignment::ProjectOperation::MainTurn,
+            )?;
+            Ok(())
+        }
+        Ok(_) => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
 fn require_root(
     paths: &CodeDwellerPaths,
     state: &CodeModeState,
     session_id: Option<&str>,
 ) -> CommandResult<PathBuf> {
+    if let Some(session_id) = session_id.filter(|id| !id.trim().is_empty()) {
+        ensure_main_workspace_bound_for_operation(paths, state, session_id)?;
+    }
     current_root(paths, state, session_id)?
         .ok_or_else(|| CommandError::ToolFailed("workspace root not selected".to_string()))
 }
@@ -1529,7 +2502,7 @@ fn strip_extended_prefix(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
-fn normalize_relative(root: &Path, path: &Path) -> String {
+pub(crate) fn normalize_relative(root: &Path, path: &Path) -> String {
     let root = strip_extended_prefix(root);
     let path = strip_extended_prefix(path);
     path.strip_prefix(&root)
@@ -1553,11 +2526,10 @@ fn build_tree(
     root: &Path,
     pending: &BTreeMap<String, PendingDiff>,
 ) -> CommandResult<WorkspaceTree> {
-    let git_stats = git_diff_stats(root);
-    let untracked = git_untracked_paths(root);
-    let (files, total_files) = collect_files(root, pending, &git_stats, &untracked);
-    let truncated = total_files > files.len();
-    let branch = git_branch(root);
+    let git_stats = git_diff_stats(root).map_err(CommandError::GitFailed)?;
+    let untracked = git_untracked_paths(root).map_err(CommandError::GitFailed)?;
+    let files = collect_status_files(pending, &git_stats, &untracked);
+    let branch = git_branch(root).map_err(CommandError::GitFailed)?;
     let (aggregate_added, aggregate_removed) = aggregate_diff_counts(&git_stats, pending);
     let directory_stats = aggregate_directory_stats(&git_stats, pending);
     Ok(WorkspaceTree {
@@ -1566,9 +2538,6 @@ fn build_tree(
         files,
         aggregate_added,
         aggregate_removed,
-        truncated,
-        limit: MAX_TREE_FILES,
-        total_files,
         directory_stats,
     })
 }
@@ -1626,87 +2595,220 @@ fn aggregate_diff_counts(
     (git_added + pending_added, git_removed + pending_removed)
 }
 
-/// `.gitignore`-aware tree walk (via the `ignore` crate's `WalkBuilder`,
-/// same walker `ripgrep` uses). Directories that are never useful in a code
-/// viewport (`.git`, `node_modules`, `target`, `dist`) are always skipped,
-/// even outside a `.gitignore` rule; everything else defers to gitignore
-/// rules. Aggregation happens over the complete walk; only the returned render
-/// list is capped after stable sorting.
-fn collect_files(
-    root: &Path,
+fn tree_directory_is_skipped(name: &std::ffi::OsStr) -> bool {
+    let name = name.to_string_lossy();
+    DEFAULT_TREE_SKIP
+        .iter()
+        .any(|skip| name.eq_ignore_ascii_case(skip))
+}
+
+fn workspace_file_entry(
+    relative: String,
     pending: &BTreeMap<String, PendingDiff>,
     git_stats: &BTreeMap<String, (u32, u32)>,
     untracked: &std::collections::HashSet<String>,
-) -> (Vec<WorkspaceFileEntry>, usize) {
-    let mut files = Vec::new();
+) -> WorkspaceFileEntry {
+    let pending_diff = pending.get(&relative);
+    let git_diff = git_stats.get(&relative).copied().unwrap_or((0, 0));
+    let has_git_diff = git_stats.contains_key(&relative);
+    let is_untracked = untracked.contains(&relative);
+    WorkspaceFileEntry {
+        path: relative,
+        added: if has_git_diff {
+            git_diff.0
+        } else {
+            pending_diff.map(|diff| diff.added).unwrap_or(0)
+        },
+        removed: if has_git_diff {
+            git_diff.1
+        } else {
+            pending_diff.map(|diff| diff.removed).unwrap_or(0)
+        },
+        pending: pending_diff.is_some(),
+        untracked: is_untracked,
+        modified: !is_untracked && (git_diff.0 > 0 || git_diff.1 > 0),
+    }
+}
+
+fn build_directory_listing(
+    root: &Path,
+    relative: &str,
+) -> CommandResult<WorkspaceDirectoryListing> {
+    let relative = relative.trim().replace('\\', "/");
+    let target = if relative.is_empty() {
+        root.to_path_buf()
+    } else {
+        path_inside_root(root, &relative)?
+    };
+    let canonical_target = target
+        .canonicalize()
+        .map_err(|error| CommandError::ToolFailed(format!("resolve workspace directory: {error}")))?;
+    if !crate::path_safety::is_within(
+        &crate::path_safety::normalize(&canonical_target.to_string_lossy()),
+        &crate::path_safety::normalize(&root.to_string_lossy()),
+    ) {
+        return Err(CommandError::ToolFailed(
+            "workspace directory resolves outside workspace root".to_string(),
+        ));
+    }
+    if !canonical_target.is_dir() {
+        return Err(CommandError::ToolFailed(format!(
+            "workspace path is not a directory: {relative}"
+        )));
+    }
+
+    let mut entries = Vec::new();
+    let read_dir = fs::read_dir(&canonical_target)
+        .map_err(|error| CommandError::ToolFailed(format!("list workspace directory: {error}")))?;
+    for entry in read_dir {
+        let Ok(entry) = entry else { continue };
+        let file_type = match entry.file_type() {
+            Ok(file_type) => file_type,
+            Err(_) => continue,
+        };
+        let is_directory = if file_type.is_dir() {
+            true
+        } else if file_type.is_symlink() {
+            entry.metadata().map(|metadata| metadata.is_dir()).unwrap_or(false)
+        } else {
+            false
+        };
+        // Project Root means the actual project root. Nothing is hidden here:
+        // we do not know which directories a given project considers
+        // important, and a browser that silently omits `node_modules`,
+        // `target` or `dist` is lying about what is on disk. The listing is
+        // lazy, so showing them costs a directory read the user asked for.
+        if !is_directory && !file_type.is_file() && !file_type.is_symlink() {
+            continue;
+        }
+        let entry_path = entry.path();
+        let entry_relative = normalize_relative(root, &entry_path);
+        if entry_relative.is_empty() {
+            continue;
+        }
+        if is_directory {
+            entries.push(WorkspaceDirectoryEntry {
+                name: entry.file_name().to_string_lossy().to_string(),
+                path: entry_relative,
+                is_directory: true,
+            });
+        } else {
+            entries.push(WorkspaceDirectoryEntry {
+                name: entry.file_name().to_string_lossy().to_string(),
+                path: entry_relative,
+                is_directory: false,
+            });
+        }
+    }
+    entries.sort_by(|left, right| {
+        right
+            .is_directory
+            .cmp(&left.is_directory)
+            .then_with(|| left.name.to_lowercase().cmp(&right.name.to_lowercase()))
+            .then_with(|| left.name.cmp(&right.name))
+    });
+    Ok(WorkspaceDirectoryListing {
+        path: relative,
+        entries,
+    })
+}
+
+fn search_workspace_files(
+    root: &Path,
+    query: &str,
+    pending: &BTreeMap<String, PendingDiff>,
+) -> CommandResult<WorkspaceFileSearchResult> {
+    let query = query.trim().to_string();
+    if query.is_empty() {
+        return Ok(WorkspaceFileSearchResult {
+            query,
+            files: Vec::new(),
+            directory_stats: Vec::new(),
+        });
+    }
+    let needle = query.to_lowercase();
+    let git_stats = git_diff_stats(root).map_err(CommandError::GitFailed)?;
+    let untracked = git_untracked_paths(root).map_err(CommandError::GitFailed)?;
     let walker = ignore::WalkBuilder::new(root)
         .hidden(false)
-        .git_ignore(true)
-        .git_global(true)
-        .git_exclude(true)
+        .ignore(false)
+        .git_ignore(false)
+        .git_global(false)
+        .git_exclude(false)
         .filter_entry(|entry| {
             entry.file_type().is_some_and(|ft| !ft.is_dir())
-                || !DEFAULT_TREE_SKIP.contains(&entry.file_name().to_string_lossy().as_ref())
+                || !tree_directory_is_skipped(entry.file_name())
         })
         .build();
+    let mut files = Vec::new();
     for entry in walker {
         let Ok(entry) = entry else { continue };
         let Some(file_type) = entry.file_type() else {
             continue;
         };
-        if file_type.is_dir() {
+        if !file_type.is_file() {
             continue;
         }
-        let path = entry.path();
-        let relative = normalize_relative(root, path);
-        if relative.is_empty() {
+        let relative = normalize_relative(root, entry.path());
+        if relative.is_empty() || !relative.to_lowercase().contains(&needle) {
             continue;
         }
-        let pending_diff = pending.get(&relative);
-        let git_diff = git_stats.get(&relative).copied().unwrap_or((0, 0));
-        let has_git_diff = git_stats.contains_key(&relative);
-        let is_untracked = untracked.contains(&relative);
-        files.push(WorkspaceFileEntry {
-            path: relative,
-            added: if has_git_diff {
-                git_diff.0
-            } else {
-                pending_diff.map(|diff| diff.added).unwrap_or(0)
-            },
-            removed: if has_git_diff {
-                git_diff.1
-            } else {
-                pending_diff.map(|diff| diff.removed).unwrap_or(0)
-            },
-            pending: pending_diff.is_some(),
-            untracked: is_untracked,
-            modified: !is_untracked && (git_diff.0 > 0 || git_diff.1 > 0),
-        });
+        files.push(workspace_file_entry(relative, pending, &git_stats, &untracked));
     }
-    // Changed files (git diff or pending) must survive the render-slice cap.
-    // Directory aggregates are computed over the full walk, so a changed file
-    // dropped by truncation leaves its folder showing a +/- count that reveals
-    // no children when expanded. Order changed files first, then alphabetical,
-    // so the cap only ever sheds unchanged files.
-    let is_changed = |file: &WorkspaceFileEntry| file.pending || file.added > 0 || file.removed > 0;
+    files.sort_by(|left, right| left.path.cmp(&right.path));
+    let mut matched_pending = BTreeMap::new();
+    let mut matched_git = BTreeMap::new();
+    for file in &files {
+        if let Some(diff) = pending.get(&file.path) {
+            matched_pending.insert(file.path.clone(), diff.clone());
+        }
+        if let Some(stat) = git_stats.get(&file.path) {
+            matched_git.insert(file.path.clone(), *stat);
+        }
+    }
+    let directory_stats = aggregate_directory_stats(&matched_git, &matched_pending);
+    Ok(WorkspaceFileSearchResult {
+        query,
+        files,
+        directory_stats,
+    })
+}
+
+/// Code Mode state carries only files with source-control or staged-diff
+/// significance. Filesystem browsing is served lazily by `workspace_directory`
+/// instead of serializing an arbitrary flat slice of the repository on every
+/// refresh.
+fn collect_status_files(
+    pending: &BTreeMap<String, PendingDiff>,
+    git_stats: &BTreeMap<String, (u32, u32)>,
+    untracked: &std::collections::HashSet<String>,
+) -> Vec<WorkspaceFileEntry> {
+    let mut paths = BTreeSet::new();
+    paths.extend(pending.keys().cloned());
+    paths.extend(git_stats.keys().cloned());
+    paths.extend(untracked.iter().cloned());
+    let mut files = paths
+        .into_iter()
+        .map(|path| workspace_file_entry(path, pending, git_stats, untracked))
+        .collect::<Vec<_>>();
     files.sort_by(|left, right| {
-        is_changed(right)
-            .cmp(&is_changed(left))
+        let left_changed = left.pending || left.added > 0 || left.removed > 0;
+        let right_changed = right.pending || right.added > 0 || right.removed > 0;
+        right_changed
+            .cmp(&left_changed)
             .then_with(|| left.path.cmp(&right.path))
     });
-    let total_files = files.len();
-    files.truncate(MAX_TREE_FILES);
-    (files, total_files)
+    files
 }
 
 /// Untracked file paths (root-relative, `/`-separated) via
 /// `git status --porcelain`. Never fabricates line counts for these — the
 /// tree only surfaces the boolean `untracked` marker.
-pub(crate) fn git_untracked_paths(root: &Path) -> std::collections::HashSet<String> {
-    let Some(stdout) = run_git(root, &["status", "--porcelain", "--untracked-files=all"]) else {
-        return std::collections::HashSet::new();
+pub(crate) fn git_untracked_paths(root: &Path) -> Result<std::collections::HashSet<String>, String> {
+    let Some(stdout) = run_git(root, &["status", "--porcelain", "--untracked-files=all"])? else {
+        return Ok(std::collections::HashSet::new());
     };
-    stdout
+    Ok(stdout
         .lines()
         .filter_map(|line| {
             if !line.starts_with("??") {
@@ -1715,19 +2817,19 @@ pub(crate) fn git_untracked_paths(root: &Path) -> std::collections::HashSet<Stri
             let path = line.get(3..)?.trim();
             Some(path.replace('\\', "/"))
         })
-        .collect()
+        .collect())
 }
 
-fn git_branch(root: &Path) -> String {
-    run_git(root, &["rev-parse", "--abbrev-ref", "HEAD"])
+fn git_branch(root: &Path) -> Result<String, String> {
+    Ok(run_git(root, &["rev-parse", "--abbrev-ref", "HEAD"])?
         .map(|stdout| stdout.trim().to_string())
         .filter(|branch| !branch.is_empty())
-        .unwrap_or_else(|| "no-git".to_string())
+        .unwrap_or_else(|| "no-git".to_string()))
 }
 
-fn git_diff_stats(root: &Path) -> BTreeMap<String, (u32, u32)> {
-    let Some(stdout) = run_git(root, &["diff", "HEAD", "--numstat", "--"]) else {
-        return BTreeMap::new();
+fn git_diff_stats(root: &Path) -> Result<BTreeMap<String, (u32, u32)>, String> {
+    let Some(stdout) = run_git(root, &["diff", "--no-ext-diff", "--no-textconv", "HEAD", "--numstat", "--"])? else {
+        return Ok(BTreeMap::new());
     };
     let mut stats = BTreeMap::new();
     for line in stdout.lines() {
@@ -1740,7 +2842,7 @@ fn git_diff_stats(root: &Path) -> BTreeMap<String, (u32, u32)> {
         let path = parts[2].replace('\\', "/");
         stats.insert(path, (added, removed));
     }
-    stats
+    Ok(stats)
 }
 
 fn diff_counts(old_content: &str, new_content: &str) -> (u32, u32) {
@@ -1755,18 +2857,54 @@ fn apply_diff(
     state: &CodeModeState,
     root: &Path,
     diff: PendingDiff,
+    session_id: Option<&str>,
 ) -> CommandResult<ApplyDiffResult> {
     let target = path_inside_root(root, &diff.path)?;
     // Preserve the stored provenance from when the diff was staged, so a staged
     // edit accepted later still restores with its originating turn.
     let turn_id = diff.turn_id.clone();
-    let applied =
-        apply_workspace_edit(app, paths, state, root, &target, diff.new_content, turn_id)?;
-    emit_code_mode_event(
+    let prepared_evidence = diff.evidence.clone();
+    let applied = if let Some(prepared) = prepared_evidence.as_ref() {
+        apply_workspace_edit_with_prepared_evidence(
+            app,
+            paths,
+            state,
+            root,
+            &target,
+            diff.new_content.clone(),
+            prepared,
+            session_id,
+        )?
+    } else {
+        apply_workspace_edit(
+            app,
+            paths,
+            state,
+            root,
+            &target,
+            diff.new_content.clone(),
+            turn_id,
+            session_id,
+        )?
+    };
+    emit_code_mode_event_with_provenance(
         app,
         paths,
         "codeModeDiffAccepted",
-        json!({ "path": applied.path, "snapshotPath": applied.snapshot_path }),
+        json!({
+            "path": applied.path.clone(),
+            "snapshotPath": applied.snapshot_path.clone(),
+            "evidenceId": applied.evidence_id.clone(),
+            "coverage": applied.evidence_id.as_ref().map(|_| "tracked"),
+            "turnId": applied.turn_id.clone(),
+            "hostMessageId": applied.turn_id.clone(),
+            "sessionId": applied.session_id.clone(),
+            "requestId": applied.request_id.clone(),
+        }),
+        applied.session_id.as_deref(),
+        applied.request_id.as_deref(),
+        applied.turn_id.as_deref(),
+        applied.evidence_id.as_deref(),
     )?;
     Ok(ApplyDiffResult {
         path: applied.path,
@@ -1784,17 +2922,220 @@ pub(crate) fn apply_workspace_edit(
     target: &Path,
     new_content: String,
     turn_id: Option<String>,
+    session_id: Option<&str>,
 ) -> CommandResult<AppliedDiff> {
+    apply_workspace_edit_with_evidence(
+        app,
+        paths,
+        state,
+        root,
+        target,
+        new_content,
+        turn_id,
+        None,
+        "legacy_code_mode",
+        session_id,
+    )
+}
+
+/// Apply a Code Mode edit with a turn-evidence preparation barrier when the
+/// caller has a real assistant-message identity.  The legacy wrapper above is
+/// intentionally retained for path-ledger/maintenance callers; it never turns
+/// a path-ledger record into turn undo evidence.
+pub(crate) fn apply_workspace_edit_with_evidence(
+    app: &AppHandle,
+    paths: &CodeDwellerPaths,
+    state: &CodeModeState,
+    root: &Path,
+    target: &Path,
+    new_content: String,
+    turn_id: Option<String>,
+    evidence_context: Option<&crate::turn_edits::TurnEditContext>,
+    tool_name: &str,
+    owner_session_id: Option<&str>,
+) -> CommandResult<AppliedDiff> {
+    apply_workspace_edit_internal(
+        app,
+        paths,
+        state,
+        root,
+        target,
+        new_content,
+        turn_id,
+        evidence_context,
+        tool_name,
+        None,
+        owner_session_id,
+    )
+}
+
+/// Record a workspace edit that was committed by an external atomic mutation
+/// engine after exact turn evidence was prepared/finalized there. This keeps
+/// the Code Mode applied-diff ledger and lifecycle events identical to the
+/// single-file edit path without re-writing the file a second time.
+pub(crate) fn record_committed_workspace_edit_with_evidence(
+    app: &AppHandle,
+    paths: &CodeDwellerPaths,
+    state: &CodeModeState,
+    root: &Path,
+    target: &Path,
+    before: &[u8],
+    after: &[u8],
+    _operation_added: u32,
+    _operation_removed: u32,
+    evidence_context: Option<&crate::turn_edits::TurnEditContext>,
+    prepared: &crate::turn_edits::PreparedEvidenceOperation,
+) -> CommandResult<AppliedDiff> {
+    let request_id = evidence_context
+        .and_then(|context| context.request_id.clone())
+        .or_else(|| prepared.request_id.clone());
+    let session_id = resolve_applied_diff_owner_session(
+        None,
+        evidence_context.map(|context| context.session_id.as_str()),
+        Some(prepared.session_id.as_str()),
+    )?;
+    restore_applied_diffs(paths, state, root, session_id.as_deref());
+    let relative = normalize_relative(root, target);
+    let snapshot_path = write_content_snapshot(paths, &relative, before)?;
+    let before_hash = content_hash(before);
+    let after_hash = content_hash(after);
+    let canonical_turn_id = evidence_context
+        .map(|context| context.assistant_message_id.clone())
+        .or_else(|| Some(prepared.assistant_message_id.clone()));
+    // `added`/`removed` describe this one patch operation. Live Diff and the
+    // transcript need the turn's surviving delta for the file instead: first
+    // committed before -> latest committed after. The evidence record already
+    // owns exactly that baseline, so publish its net counts after finalization.
+    let (added, removed) = crate::turn_edits::turn_path_net_counts(
+        paths,
+        &prepared.evidence_id,
+        &relative,
+    )
+    .map_err(CommandError::ToolFailed)?;
+    let applied = AppliedDiff {
+        path: relative.clone(),
+        snapshot_path: snapshot_path.to_string_lossy().to_string(),
+        added,
+        removed,
+        turn_id: canonical_turn_id.clone(),
+        evidence_id: Some(prepared.evidence_id.clone()),
+        request_id: request_id.clone(),
+        session_id: session_id.clone(),
+        applied_at: Local::now().to_rfc3339(),
+        existed: prepared.before.existed,
+        before_hash,
+        after_hash,
+    };
+    let key = applied_diff_state_key(session_id.as_deref());
+    let mut by_session = state.applied_diffs.lock().unwrap();
+    let records = by_session.entry(key).or_default();
+    records.push(applied.clone());
+    persist_applied_diff_ledger(paths, root, session_id.as_deref(), records)?;
+    drop(by_session);
+    emit_code_mode_event_with_provenance(
+        app,
+        paths,
+        "codeModeDiffApplied",
+        json!({
+            "path": relative,
+            "snapshotPath": applied.snapshot_path.clone(),
+            "added": added,
+            "removed": removed,
+            "turnId": applied.turn_id.clone(),
+            "hostMessageId": applied.turn_id.clone(),
+            "evidenceId": applied.evidence_id.clone(),
+            "coverage": "tracked",
+            "sessionId": applied.session_id.clone(),
+            "requestId": applied.request_id.clone(),
+            "appliedAt": applied.applied_at.clone(),
+            "existed": applied.existed,
+            "beforeHash": applied.before_hash.clone(),
+            "afterHash": applied.after_hash.clone(),
+        }),
+        applied.session_id.as_deref(),
+        applied.request_id.as_deref(),
+        applied.turn_id.as_deref(),
+        applied.evidence_id.as_deref(),
+    )?;
+    Ok(applied)
+}
+
+fn apply_workspace_edit_internal(
+    app: &AppHandle,
+    paths: &CodeDwellerPaths,
+    state: &CodeModeState,
+    root: &Path,
+    target: &Path,
+    new_content: String,
+    turn_id: Option<String>,
+    evidence_context: Option<&crate::turn_edits::TurnEditContext>,
+    tool_name: &str,
+    prepared_override: Option<&crate::turn_edits::PreparedEvidenceOperation>,
+    owner_session_id: Option<&str>,
+) -> CommandResult<AppliedDiff> {
+    let session_id = resolve_applied_diff_owner_session(
+        owner_session_id,
+        evidence_context.map(|context| context.session_id.as_str()),
+        prepared_override.map(|prepared| prepared.session_id.as_str()),
+    )?;
     // The first write after a restart must not append to an empty in-memory
     // list and replace the durable workspace history with only that record.
-    restore_applied_diffs(paths, state, root);
+    restore_applied_diffs(paths, state, root, session_id.as_deref());
     let relative = normalize_relative(root, target);
     let existed = target.exists();
-    let old_bytes = fs::read(target).unwrap_or_default();
+    let old_bytes = match fs::read(target) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
+        Err(error) => {
+            return Err(CommandError::ToolFailed(format!(
+                "read workspace edit base: {error}"
+            )))
+        }
+    };
     let before_hash = content_hash(&old_bytes);
     let after_hash = content_hash(new_content.as_bytes());
     let old_content = String::from_utf8_lossy(&old_bytes);
     let (added, removed) = diff_counts(&old_content, &new_content);
+    // Evidence preparation is a hard pre-mutation barrier.  If the private
+    // blob/index cannot be written, the underlying Code Mode write is not run.
+    if let Some(prepared) = prepared_override {
+        let before_matches = prepared.before.existed == existed
+            && (!existed || (prepared.before.sha256 == before_hash
+                && prepared.before.byte_length == old_bytes.len() as u64));
+        if !before_matches {
+            crate::turn_edits::abort_operation(
+                paths,
+                prepared,
+                "staged evidence base changed before acceptance",
+            )
+            .map_err(CommandError::ToolFailed)?;
+            return Err(CommandError::ToolFailed(
+                "staged edit base changed; refusing to overwrite newer bytes".to_string(),
+            ));
+        }
+    }
+    let prepared_evidence = if let Some(prepared) = prepared_override {
+        Some(prepared.clone())
+    } else {
+        evidence_context
+            .map(|context| {
+                crate::turn_edits::prepare_operation(
+                    paths,
+                    context,
+                    root,
+                    &relative,
+                    &old_bytes,
+                    new_content.as_bytes(),
+                    existed,
+                    true,
+                    tool_name,
+                    added,
+                    removed,
+                )
+                .map_err(CommandError::ToolFailed)
+            })
+            .transpose()?
+    };
     let snapshot_path = write_content_snapshot(paths, &relative, &old_bytes)?;
     let expected = if existed {
         Some(crate::tool_loop::file_identity(target)
@@ -1810,6 +3151,10 @@ pub(crate) fn apply_workspace_edit(
         expected.as_ref(),
     )
     .map_err(|error| CommandError::ToolFailed(error.to_string()))?;
+    if let Some(prepared) = prepared_evidence.as_ref() {
+        crate::turn_edits::finalize_operation(paths, prepared, new_content.as_bytes())
+            .map_err(CommandError::ToolFailed)?;
+    }
     if let Err(error) = crate::tool_loop::invalidate_validation_after_mutation(paths, root, "code_mode_apply_workspace_edit") {
         // The mutation already committed: the command must not report
         // failure. Mark validation stale/unknown so no later pass can
@@ -1819,39 +3164,115 @@ pub(crate) fn apply_workspace_edit(
             &error,
         );
     }
+    let evidence_id = prepared_evidence.as_ref().map(|prepared| prepared.evidence_id.clone());
+    let request_id = evidence_context
+        .and_then(|context| context.request_id.clone())
+        .or_else(|| prepared_evidence.as_ref().and_then(|prepared| prepared.request_id.clone()));
+    let canonical_turn_id = evidence_context
+        .map(|context| context.assistant_message_id.clone())
+        .or_else(|| prepared_evidence.as_ref().map(|prepared| prepared.assistant_message_id.clone()))
+        .or(turn_id);
+    let (added, removed) = if let Some(prepared) = prepared_evidence.as_ref() {
+        crate::turn_edits::turn_path_net_counts(paths, &prepared.evidence_id, &relative)
+            .map_err(CommandError::ToolFailed)?
+    } else {
+        (added, removed)
+    };
     let applied = AppliedDiff {
         path: relative.clone(),
         snapshot_path: snapshot_path.to_string_lossy().to_string(),
         added,
         removed,
-        turn_id,
+        turn_id: canonical_turn_id.clone(),
+        evidence_id: evidence_id.clone(),
+        request_id: request_id.clone(),
+        session_id: session_id.clone(),
         applied_at: Local::now().to_rfc3339(),
         existed,
         before_hash,
         after_hash,
     };
-    let mut records = state.applied_diffs.lock().unwrap();
+    let key = applied_diff_state_key(session_id.as_deref());
+    let mut by_session = state.applied_diffs.lock().unwrap();
+    let records = by_session.entry(key).or_default();
     records.push(applied.clone());
-    persist_applied_diff_ledger(&paths, root, &records)?;
-    drop(records);
-    emit_code_mode_event(
+    persist_applied_diff_ledger(paths, root, session_id.as_deref(), records)?;
+    drop(by_session);
+    emit_code_mode_event_with_provenance(
         app,
         paths,
         "codeModeDiffApplied",
         json!({
             "path": relative,
-            "snapshotPath": applied.snapshot_path,
+            "snapshotPath": applied.snapshot_path.clone(),
             "added": added,
             "removed": removed,
-            "turnId": applied.turn_id,
-            "hostMessageId": applied.turn_id,
-            "appliedAt": applied.applied_at,
+            "turnId": applied.turn_id.clone(),
+            "hostMessageId": applied.turn_id.clone(),
+            "evidenceId": applied.evidence_id.clone(),
+            "coverage": applied.evidence_id.as_ref().map(|_| "tracked"),
+            "sessionId": applied.session_id.clone(),
+            "requestId": applied.request_id.clone(),
+            "appliedAt": applied.applied_at.clone(),
             "existed": applied.existed,
-            "beforeHash": applied.before_hash,
-            "afterHash": applied.after_hash,
+            "beforeHash": applied.before_hash.clone(),
+            "afterHash": applied.after_hash.clone(),
         }),
+        applied.session_id.as_deref(),
+        applied.request_id.as_deref(),
+        applied.turn_id.as_deref(),
+        applied.evidence_id.as_deref(),
     )?;
     Ok(applied)
+}
+
+/// Commit a staged edit using the operation that was already prepared when the
+/// pending card was created.  No second operation is appended to the turn.
+pub(crate) fn apply_workspace_edit_with_prepared_evidence(
+    app: &AppHandle,
+    paths: &CodeDwellerPaths,
+    state: &CodeModeState,
+    root: &Path,
+    target: &Path,
+    new_content: String,
+    prepared: &crate::turn_edits::PreparedEvidenceOperation,
+    owner_session_id: Option<&str>,
+) -> CommandResult<AppliedDiff> {
+    apply_workspace_edit_internal(
+        app,
+        paths,
+        state,
+        root,
+        target,
+        new_content,
+        Some(prepared.assistant_message_id.clone()),
+        None,
+        "code_mode_staging",
+        Some(prepared),
+        owner_session_id,
+    )
+}
+
+/// Reconcile the path-ledger projection after an exact-turn Undo. The ledger
+/// is not the undo authority, but leaving its rows behind would make the UI
+/// claim that already-undone bytes are still pending/applied.
+pub(crate) fn reconcile_applied_diff_ledger_after_turn_undo(
+    paths: &CodeDwellerPaths,
+    state: &CodeModeState,
+    root: &Path,
+    session_id: &str,
+    evidence_id: &str,
+    turn_paths: &[String],
+) -> CommandResult<()> {
+    if turn_paths.is_empty() {
+        return Ok(());
+    }
+    restore_applied_diffs(paths, state, root, Some(session_id));
+    let key = applied_diff_state_key(Some(session_id));
+    let mut by_session = state.applied_diffs.lock().unwrap();
+    let records = by_session.entry(key).or_default();
+    records.retain(|record| record.evidence_id.as_deref() != Some(evidence_id));
+    persist_applied_diff_ledger(paths, root, Some(session_id), records)
 }
 
 /// Outcome of a scoped revert: what went back, and what was deliberately left
@@ -1901,7 +3322,7 @@ pub(crate) fn undo_applied_diffs_for_turns(
         if !chosen.contains(&path) {
             continue;
         }
-        undo_applied_diff_inner(app, paths, state, root, &path)?;
+        undo_applied_diff_inner(app, paths, state, root, &path, None)?;
         result.reverted.push(path);
     }
     Ok(result)
@@ -1920,8 +3341,8 @@ pub(crate) fn applied_diff_selection_for_turns(
     if turn_ids.is_empty() {
         return ScopedUndoResult::default();
     }
-    restore_applied_diffs(paths, state, root);
-    let records = state.applied_diffs.lock().unwrap();
+    restore_applied_diffs(paths, state, root, None);
+    let records = applied_diff_records_for_session(state, None);
     let plan = scoped_undo_selection(&records, turn_ids);
     ScopedUndoResult { reverted: plan.to_undo, shared_baseline: plan.shared_baseline }
 }
@@ -1972,35 +3393,48 @@ fn scoped_undo_selection(
     selection
 }
 
+fn safe_applied_diff_for_path_undo<'a>(
+    records: &'a [AppliedDiff],
+    path: &str,
+) -> CommandResult<&'a AppliedDiff> {
+    let mut matching = records.iter().filter(|diff| diff.path == path);
+    let first = matching
+        .next()
+        .ok_or_else(|| CommandError::ToolFailed(format!("applied diff not found: {path}")))?;
+    if matching.next().is_some() {
+        return Err(CommandError::ToolFailed(format!(
+            "refusing path-wide undo for {path}: multiple historical edits exist; exact-turn undo is required"
+        )));
+    }
+    Ok(first)
+}
+
+fn ensure_paths_are_safe_to_undo(
+    records: &[AppliedDiff],
+    paths: &[String],
+) -> CommandResult<()> {
+    for path in paths {
+        safe_applied_diff_for_path_undo(records, path)?;
+    }
+    Ok(())
+}
+
 fn undo_applied_diff_inner(
     app: &AppHandle,
     paths: &CodeDwellerPaths,
     state: &CodeModeState,
     root: &Path,
     path: &str,
+    session_id: Option<&str>,
 ) -> CommandResult<AppliedDiff> {
-    restore_applied_diffs(paths, state, root);
-    // Undo restores the session baseline: the EARLIEST snapshot for the path.
-    // The conflict check uses the LATEST record — the current bytes must still
-    // match the last recorded write or an external edit would be destroyed.
-    let (applied, latest) = {
-        let records = state.applied_diffs.lock().unwrap();
-        let earliest = records
-            .iter()
-            .find(|diff| diff.path == path)
-            .cloned()
-            .ok_or_else(|| CommandError::ToolFailed(format!("applied diff not found: {path}")))?;
-        let latest = records
-            .iter()
-            .rev()
-            .find(|diff| diff.path == path)
-            .cloned()
-            .expect("earliest record implies at least one match");
-        (earliest, latest)
+    restore_applied_diffs(paths, state, root, session_id);
+    let applied = {
+        let records = applied_diff_records_for_session(state, session_id);
+        safe_applied_diff_for_path_undo(&records, path)?.clone()
     };
     let target = path_inside_root(root, &applied.path)?;
     let current_bytes = fs::read(&target).unwrap_or_default();
-    if applied_undo_conflicts(&latest, &current_bytes) {
+    if applied_undo_conflicts(&applied, &current_bytes) {
         return Err(CommandError::ToolFailed(format!(
             "refusing to undo {} because it changed after the recorded write",
             applied.path
@@ -2035,15 +3469,17 @@ fn undo_applied_diff_inner(
     }
     // The file is back at its session baseline — every apply record for the
     // path is now history, not just the one whose snapshot was restored.
-    let mut records = state.applied_diffs.lock().unwrap();
+    let key = applied_diff_state_key(session_id);
+    let mut by_session = state.applied_diffs.lock().unwrap();
+    let records = by_session.entry(key).or_default();
     let remaining = records
         .iter()
         .filter(|record| record.path != applied.path)
         .cloned()
         .collect::<Vec<_>>();
-    persist_applied_diff_ledger(&paths, root, &remaining)?;
-    records.retain(|record| record.path != applied.path);
-    drop(records);
+    persist_applied_diff_ledger(paths, root, session_id, &remaining)?;
+    *records = remaining;
+    drop(by_session);
     purge_orphaned_snapshots(&paths);
     emit_code_mode_event(
         app,
@@ -2077,6 +3513,56 @@ fn workspace_identity(root: &Path) -> String {
     crate::path_safety::normalize(&strip_extended_prefix(root).to_string_lossy())
 }
 
+fn normalized_applied_diff_session_id(session_id: Option<&str>) -> Option<String> {
+    session_id
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
+
+fn resolve_applied_diff_owner_session(
+    explicit_session_id: Option<&str>,
+    evidence_session_id: Option<&str>,
+    prepared_session_id: Option<&str>,
+) -> CommandResult<Option<String>> {
+    let candidates = [
+        normalized_applied_diff_session_id(explicit_session_id),
+        normalized_applied_diff_session_id(evidence_session_id),
+        normalized_applied_diff_session_id(prepared_session_id),
+    ];
+    let owner = candidates.iter().flatten().next().cloned();
+    if let Some(owner) = owner.as_deref() {
+        if candidates
+            .iter()
+            .flatten()
+            .any(|candidate| candidate != owner)
+        {
+            return Err(CommandError::ToolFailed(
+                "applied diff session ownership mismatch".to_string(),
+            ));
+        }
+    }
+    Ok(owner)
+}
+
+fn applied_diff_state_key(session_id: Option<&str>) -> String {
+    normalized_applied_diff_session_id(session_id)
+        .unwrap_or_else(|| APPLIED_DIFF_UNSCOPED_STATE_KEY.to_string())
+}
+
+fn applied_diff_records_for_session(
+    state: &CodeModeState,
+    session_id: Option<&str>,
+) -> Vec<AppliedDiff> {
+    state
+        .applied_diffs
+        .lock()
+        .unwrap()
+        .get(&applied_diff_state_key(session_id))
+        .cloned()
+        .unwrap_or_default()
+}
+
 fn read_applied_diff_ledger(paths: &CodeDwellerPaths) -> Result<AppliedDiffLedger, String> {
     let path = applied_diff_ledger_path(paths);
     if !path.is_file() {
@@ -2086,13 +3572,26 @@ fn read_applied_diff_ledger(paths: &CodeDwellerPaths) -> Result<AppliedDiffLedge
         });
     }
     let bytes = fs::read(&path).map_err(|error| format!("read applied diff ledger: {error}"))?;
-    let ledger = serde_json::from_slice::<AppliedDiffLedger>(&bytes)
+    let mut ledger = serde_json::from_slice::<AppliedDiffLedger>(&bytes)
         .map_err(|error| format!("parse applied diff ledger: {error}"))?;
-    if ledger.version != APPLIED_DIFF_LEDGER_VERSION {
-        return Err(format!(
-            "unsupported applied diff ledger version {}",
-            ledger.version
-        ));
+    match ledger.version {
+        APPLIED_DIFF_LEDGER_VERSION => {}
+        1 => {
+            // v1 keyed only by workspace path. Recover ownership only when the
+            // historical AppliedDiff itself carried a real session id; truly
+            // unscoped legacy records stay unscoped and are never attributed
+            // to whichever new session happens to open that workspace next.
+            for record in &mut ledger.records {
+                if record.owner_session_id.is_none() {
+                    record.owner_session_id =
+                        normalized_applied_diff_session_id(record.diff.session_id.as_deref());
+                }
+            }
+            ledger.version = APPLIED_DIFF_LEDGER_VERSION;
+        }
+        other => {
+            return Err(format!("unsupported applied diff ledger version {other}"));
+        }
     }
     Ok(ledger)
 }
@@ -2119,14 +3618,17 @@ fn is_valid_persisted_applied_diff(
 fn load_applied_diff_ledger(
     paths: &CodeDwellerPaths,
     root: &Path,
+    session_id: Option<&str>,
 ) -> CommandResult<Vec<AppliedDiff>> {
     let ledger = read_applied_diff_ledger(paths)
         .map_err(|error| CommandError::ToolFailed(error.to_string()))?;
     let identity = workspace_identity(root);
+    let owner_session_id = normalized_applied_diff_session_id(session_id);
     Ok(ledger
         .records
         .into_iter()
         .filter(|record| record.workspace_root == identity)
+        .filter(|record| record.owner_session_id == owner_session_id)
         .filter(|record| is_valid_persisted_applied_diff(paths, root, &record.diff))
         .map(|record| record.diff)
         .collect())
@@ -2137,17 +3639,33 @@ fn load_applied_diff_ledger(
 fn persist_applied_diff_ledger(
     paths: &CodeDwellerPaths,
     root: &Path,
+    session_id: Option<&str>,
     records: &[AppliedDiff],
 ) -> CommandResult<()> {
     let mut ledger = read_applied_diff_ledger(paths)
         .map_err(|error| CommandError::ToolFailed(error.to_string()))?;
     let identity = workspace_identity(root);
-    ledger
-        .records
-        .retain(|record| record.workspace_root != identity);
-    ledger.records.extend(records.iter().cloned().map(|diff| PersistedAppliedDiff {
-        workspace_root: identity.clone(),
-        diff,
+    let owner_session_id = normalized_applied_diff_session_id(session_id);
+    for record in records {
+        let record_session_id = normalized_applied_diff_session_id(record.session_id.as_deref());
+        if record_session_id.is_some() && record_session_id != owner_session_id {
+            return Err(CommandError::ToolFailed(
+                "refusing to persist applied diff under a different session owner".to_string(),
+            ));
+        }
+    }
+    ledger.records.retain(|record| {
+        record.workspace_root != identity || record.owner_session_id != owner_session_id
+    });
+    ledger.records.extend(records.iter().cloned().map(|mut diff| {
+        if diff.session_id.is_none() {
+            diff.session_id = owner_session_id.clone();
+        }
+        PersistedAppliedDiff {
+            owner_session_id: owner_session_id.clone(),
+            workspace_root: identity.clone(),
+            diff,
+        }
     }));
 
     let path = applied_diff_ledger_path(paths);
@@ -2171,11 +3689,55 @@ fn persist_applied_diff_ledger(
     })
 }
 
-fn restore_applied_diffs(paths: &CodeDwellerPaths, state: &CodeModeState, root: &Path) {
-    let mut applied_diffs = state.applied_diffs.lock().unwrap();
-    if let Ok(records) = load_applied_diff_ledger(paths, root) {
-        *applied_diffs = records;
+fn restore_applied_diffs(
+    paths: &CodeDwellerPaths,
+    state: &CodeModeState,
+    root: &Path,
+    session_id: Option<&str>,
+) {
+    let Ok(records) = load_applied_diff_ledger(paths, root, session_id) else {
+        return;
+    };
+
+    // A path whose first apply created the file started from an absent
+    // baseline. If that path is absent again now, the workspace is already
+    // back at that baseline and the applied-diff record has nothing left to
+    // review or undo. Retire every record for that path durably so old
+    // "created, later deleted" entries cannot resurrect on every restart.
+    let mut first_seen = std::collections::HashSet::new();
+    let mut already_at_baseline = std::collections::HashSet::new();
+    for record in &records {
+        if !first_seen.insert(record.path.clone()) || record.existed {
+            continue;
+        }
+        if let Ok(target) = path_inside_root(root, &record.path) {
+            if !target.exists() {
+                already_at_baseline.insert(record.path.clone());
+            }
+        }
     }
+
+    let records = if already_at_baseline.is_empty() {
+        records
+    } else {
+        let reconciled = records
+            .iter()
+            .filter(|record| !already_at_baseline.contains(&record.path))
+            .cloned()
+            .collect::<Vec<_>>();
+        if persist_applied_diff_ledger(paths, root, session_id, &reconciled).is_ok() {
+            purge_orphaned_snapshots(paths);
+            reconciled
+        } else {
+            records
+        }
+    };
+
+    state
+        .applied_diffs
+        .lock()
+        .unwrap()
+        .insert(applied_diff_state_key(session_id), records);
 }
 
 /// Remove only Code Mode snapshot directories that are no longer referenced by
@@ -2286,41 +3848,85 @@ pub(crate) fn emit_code_mode_event(
     event_type: &str,
     payload: serde_json::Value,
 ) -> CommandResult<()> {
+    emit_code_mode_event_with_provenance(
+        app,
+        paths,
+        event_type,
+        payload,
+        None,
+        None,
+        None,
+        None,
+    )
+}
+
+/// Code Mode lifecycle events carry the same correlation identities as the
+/// tool event.  The nested payload is retained for the existing frontend
+/// decoder, while the outer fields make the durable log self-describing and
+/// prevent a request registry lookup from being the only source of ownership.
+pub(crate) fn emit_code_mode_event_with_provenance(
+    app: &AppHandle,
+    paths: &CodeDwellerPaths,
+    event_type: &str,
+    mut payload: serde_json::Value,
+    session_id: Option<&str>,
+    request_id: Option<&str>,
+    host_message_id: Option<&str>,
+    evidence_id: Option<&str>,
+) -> CommandResult<()> {
+    // A later tracked file operation must not upgrade a turn that also
+    // contains delegated/shell effects into a promise of complete Undo.
+    if let Some(evidence_id) = evidence_id {
+        if payload.get("coverage").is_some() {
+            payload["coverage"] = json!(crate::turn_edits::evidence_coverage(paths, evidence_id));
+        }
+    }
+    let mut envelope = json!({
+        "codeModeEvent": event_type,
+        "payload": payload,
+        "timestamp": Local::now().to_rfc3339()
+    });
+    if let Some(object) = envelope.as_object_mut() {
+        if let Some(value) = session_id {
+            object.insert("sessionId".to_string(), serde_json::Value::String(value.to_string()));
+        }
+        if let Some(value) = request_id {
+            object.insert("requestId".to_string(), serde_json::Value::String(value.to_string()));
+        }
+        if let Some(value) = host_message_id {
+            object.insert("hostMessageId".to_string(), serde_json::Value::String(value.to_string()));
+        }
+        if let Some(value) = evidence_id {
+            object.insert("evidenceId".to_string(), serde_json::Value::String(value.to_string()));
+        }
+    }
     emit_execution_event(
         app,
         paths,
         &ExecutionEvent {
             event_type: ExecutionEventType::CodeWritten,
-            payload: json!({
-                "codeModeEvent": event_type,
-                "payload": payload,
-                "timestamp": Local::now().to_rfc3339()
-            }),
+            payload: envelope,
         },
     )
 }
 
-fn run_git(root: &Path, args: &[&str]) -> Option<String> {
-    let mut command = Command::new("git");
-    crate::windows_spawn::mark_no_window(&mut command);
-    command
-        .arg("-C")
-        .arg(strip_verbatim(root))
+fn run_git(root: &Path, args: &[&str]) -> Result<Option<String>, String> {
+    let mut command = crate::host_git::command(root)?;
+    command.env("GIT_OPTIONAL_LOCKS", "0");
+    Ok(command
         .args(args)
         .output()
         .ok()
         .filter(|output| output.status.success())
-        .map(|output| String::from_utf8_lossy(&output.stdout).to_string())
+        .map(|output| String::from_utf8_lossy(&output.stdout).to_string()))
 }
 
 /// Like `run_git` but keeps git's stderr so failures (dirty checkout, bad
 /// refs, ...) can be surfaced to the user instead of swallowed.
 fn run_git_checked(root: &Path, args: &[&str]) -> Result<String, String> {
-    let mut command = Command::new("git");
-    crate::windows_spawn::mark_no_window(&mut command);
+    let mut command = crate::host_git::command(root)?;
+    command.env("GIT_OPTIONAL_LOCKS", "0");
     let output = command
-        .arg("-C")
-        .arg(strip_verbatim(root))
         .args(args)
         .output()
         .map_err(|error| format!("failed to run git: {error}"))?;
@@ -2347,6 +3953,45 @@ mod tests {
         let old: String = (0..1000).map(|i| format!("line {i}\n")).collect();
         let new = old.replacen("line 4\n", "inserted\nline 4\n", 1);
         assert_eq!(diff_counts(&old, &new), (1, 0));
+    }
+
+    #[test]
+    fn live_diff_applied_row_reports_net_surviving_changes_not_operation_counts() {
+        let root = temp_dir("live-diff-net-counts");
+        let relative = "src/app.ts";
+        let target = root.join(relative);
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        let snapshot = root.join("turn-start.snapshot");
+        let original = b"const a = 0;\nconst b = 0;\nconst c = 0;\n";
+        let same_line_again = b"const a = 2;\nconst b = 0;\nconst c = 0;\n";
+        let different_line_too = b"const a = 2;\nconst b = 1;\nconst c = 0;\n";
+        fs::write(&snapshot, original).unwrap();
+        fs::write(&target, same_line_again).unwrap();
+
+        let record = |applied_at: &str, added: u32, removed: u32| AppliedDiff {
+            path: relative.to_string(),
+            snapshot_path: snapshot.to_string_lossy().to_string(),
+            added,
+            removed,
+            turn_id: Some("assistant-turn".to_string()),
+            evidence_id: Some("evidence-turn".to_string()),
+            request_id: None,
+            session_id: Some("session-a".to_string()),
+            applied_at: applied_at.to_string(),
+            existed: true,
+            before_hash: content_hash(original),
+            after_hash: content_hash(same_line_again),
+        };
+        // Deliberately nonsensical per-operation counts: the rendered board
+        // must ignore them and diff the turn/session baseline against disk.
+        let records = vec![record("1", 100, 100), record("2", 20, 20)];
+        let visible = aggregate_applied_diffs(&root, &records);
+        assert_eq!((visible[0].added, visible[0].removed), (1, 1));
+
+        fs::write(&target, different_line_too).unwrap();
+        let visible = aggregate_applied_diffs(&root, &records);
+        assert_eq!((visible[0].added, visible[0].removed), (2, 2));
+        let _ = fs::remove_dir_all(root);
     }
 
     /// Paths handed to another process shed the Windows verbatim prefix.
@@ -2471,7 +4116,131 @@ line three
     }
 
     #[test]
-    fn bounded_file_diff_pages_reassemble_to_the_exact_full_diff() {
+    fn bounded_diff_reports_changed_head_with_unchanged_working_file() {
+        let root = temp_repo("git-diff-head-identity");
+        write(&root, "readme.md", "current\n");
+        let before = git_diff_page_for_scope(&root, &GitDiffScope::All, None, None, &[]).unwrap();
+        write(&root, "readme.md", "alternate\n");
+        git(&root, &["add", "readme.md"]);
+        git(&root, &["commit", "-m", "new baseline"]);
+        write(&root, "readme.md", "current\n");
+        let after = git_diff_page_for_scope(&root, &GitDiffScope::All, None, None, &[]).unwrap();
+        let body = git_diff_page_for_scope(&root, &GitDiffScope::File { path: "readme.md".to_string() }, None, None, &[]).unwrap();
+        assert_ne!(before.head_oid, after.head_oid);
+        assert_eq!(after.head_oid, body.head_oid);
+        assert_eq!(before.file_index[0].identity.as_ref().unwrap().sha256, after.file_index[0].identity.as_ref().unwrap().sha256);
+        assert_eq!(before.file_index[0].added_lines, after.file_index[0].added_lines);
+        assert_eq!(before.file_index[0].removed_lines, after.file_index[0].removed_lines);
+        assert!(before.diff.contains("-hello"));
+        assert!(body.diff.contains("-alternate"));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn bounded_diff_reports_initial_baseline_without_a_commit() {
+        let root = temp_dir("git-diff-initial-identity");
+        git(&root, &["init", "--initial-branch=main"]);
+        write(&root, "new.txt", "fresh\n");
+        git(&root, &["add", "new.txt"]);
+        let diff = git_diff_page_for_scope(&root, &GitDiffScope::All, None, None, &[]).unwrap();
+        assert_eq!(diff.head_oid, "(initial)");
+        assert!(diff.diff.contains("+fresh"));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn bounded_diff_rejects_mutation_between_identity_capture_and_materialization() {
+        let root = temp_repo("git-diff-identity-race");
+        for scope_path in [None, Some("readme.md")] {
+            write(&root, "readme.md", "captured version\n");
+            let (head_oid, descriptors) = git_diff_file_descriptors(&root, scope_path, &[], true).unwrap();
+            let descriptor = descriptors.iter().find(|file| file.path == "readme.md").unwrap();
+            assert!(descriptor.identity.is_some());
+            // Force the race deterministically, after indexing and before Git reads the body.
+            write(&root, "readme.md", "changed version\n");
+            match materialize_git_diff(&root, descriptor, &head_oid) {
+                Err(error) => {
+                    assert!(error.contains("file changed while reading diff"), "{error}");
+                    assert!(error.contains("refresh/retry"), "{error}");
+                    assert!(error.contains("readme.md"), "{error}");
+                }
+                Ok(_) => panic!("diff body was returned with a stale source identity"),
+            }
+        }
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn bounded_diff_rejects_deleted_file_recreation_after_identity_capture() {
+        let root = temp_repo("git-diff-deleted-identity-race");
+        for scope_path in [None, Some("readme.md")] {
+            fs::remove_file(root.join("readme.md")).unwrap();
+            let (head_oid, descriptors) = git_diff_file_descriptors(&root, scope_path, &[], true).unwrap();
+            let descriptor = descriptors.iter().find(|file| file.path == "readme.md").unwrap();
+            assert_eq!(descriptor.status, "deleted");
+            assert!(descriptor.identity.is_none());
+            assert!(materialize_git_diff(&root, descriptor, &head_oid).is_ok());
+            write(&root, "readme.md", "hello\n");
+            let error = materialize_git_diff(&root, descriptor, &head_oid).err()
+                .expect("a recreated file cannot return a body labelled as deleted");
+            assert!(error.contains("file changed while reading diff"), "{error}");
+        }
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// The `+`/`-`/context lines of a diff, in order, with the structural
+    /// scaffolding (file preamble, hunk headers, no-newline notes) removed.
+    /// Two diffs of the same change agree on this sequence however they were
+    /// paged, which is the property that matters: every source line is carried
+    /// exactly once, in order.
+    fn diff_source_lines(diff: &str) -> Vec<String> {
+        diff.lines()
+            .filter(|line| {
+                !line.starts_with("diff --git ")
+                    && !line.starts_with("index ")
+                    && !line.starts_with("--- ")
+                    && !line.starts_with("+++ ")
+                    && !line.starts_with("@@")
+                    && !line.starts_with('\\')
+                    && !line.starts_with("new file")
+                    && !line.starts_with("deleted file")
+                    && !line.starts_with("old mode")
+                    && !line.starts_with("new mode")
+            })
+            .map(|line| line.to_string())
+            .collect()
+    }
+
+    /// Walks every page of one file's diff at the given page size.
+    fn page_file_diff(root: &Path, path: &str, max_bytes: usize) -> Vec<String> {
+        let mut cursor = None;
+        let mut pages = Vec::new();
+        loop {
+            let page = git_diff_page_for_scope(
+                root,
+                &GitDiffScope::File {
+                    path: path.to_string(),
+                },
+                Some(max_bytes),
+                cursor.as_deref(),
+                &[],
+            )
+            .expect("bounded diff page");
+            assert_eq!(page.returned_bytes, page.diff.as_bytes().len() as u64);
+            pages.push(page.diff.clone());
+            cursor = page.next_cursor.clone();
+            if cursor.is_none() {
+                assert!(page.complete);
+                break;
+            }
+            assert!(!page.complete);
+            assert!(pages.len() < 10_000, "diff paging did not terminate");
+        }
+        pages
+    }
+
+    #[test]
+    fn bounded_file_diff_pages_carry_every_source_line_exactly_once() {
         let root = temp_repo("git-diff-bounded-pages");
         let source = (0..2_000)
             .map(|index| format!("const line_{index} = '{}';", char::from_u32(0x1f980).unwrap()))
@@ -2479,30 +4248,8 @@ line three
             .join("\n");
         write(&root, "src/app.ts", &source);
 
-        let mut cursor = None;
-        let mut pages = Vec::new();
-        let total_bytes;
-        loop {
-            let page = git_diff_page_for_scope(
-                &root,
-                &GitDiffScope::File {
-                    path: "src/app.ts".to_string(),
-                },
-                Some(257),
-                cursor.as_deref(),
-                &[],
-            )
-            .expect("bounded diff page");
-            assert!(page.diff.len() <= 257);
-            assert_eq!(page.returned_bytes, page.diff.as_bytes().len() as u64);
-            pages.push(page.diff.clone());
-            cursor = page.next_cursor.clone();
-            if cursor.is_none() {
-                total_bytes = page.total_bytes;
-                break;
-            }
-            assert!(!page.complete);
-        }
+        let pages = page_file_diff(&root, "src/app.ts", 257);
+        assert!(pages.len() > 1, "a 2000-line diff must page");
 
         let full = git_diff_for_scope(
             &root,
@@ -2511,8 +4258,288 @@ line three
             },
         )
         .expect("full diff for comparison");
-        assert_eq!(pages.concat(), full.diff);
-        assert_eq!(total_bytes, Some(full.diff.as_bytes().len() as u64));
+        assert_eq!(
+            pages.iter().flat_map(|page| diff_source_lines(page)).collect::<Vec<_>>(),
+            diff_source_lines(&full.diff),
+        );
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn every_continuation_page_is_independently_renderable() {
+        let root = temp_repo("git-diff-page-validity");
+        let source = (0..400)
+            .map(|index| format!("line {index}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        write(&root, "src/app.ts", &source);
+        git(&root, &["add", "."]);
+        git(&root, &["commit", "-m", "base"]);
+        // Small edits separated by context, so page boundaries have somewhere
+        // legal to fall: one unbroken replacement is carried whole by design.
+        let edited = (0..400)
+            .map(|index| {
+                if index % 4 == 0 {
+                    format!("line {index} edited")
+                } else {
+                    format!("line {index}")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        write(&root, "src/app.ts", &edited);
+
+        let pages = page_file_diff(&root, "src/app.ts", 300);
+        assert!(pages.len() > 2, "expected several pages, got {}", pages.len());
+
+        for (index, page) in pages.iter().enumerate() {
+            // Every page names its file and opens a hunk before any body line:
+            // a fragment that began mid-hunk would render as content without a
+            // position, which is what byte-offset paging used to hand over.
+            assert!(
+                page.contains("diff --git "),
+                "page {index} does not name its file:\n{page}"
+            );
+            // `--- a/x` and `+++ b/x` also open with -/+, so a body line is
+            // one that is not part of the file preamble.
+            let first_body = page
+                .lines()
+                .position(|line| {
+                    matches!(line.as_bytes().first(), Some(b'+' | b'-' | b' '))
+                        && !line.starts_with("--- ")
+                        && !line.starts_with("+++ ")
+                })
+                .expect("page has body lines");
+            let header = page
+                .lines()
+                .position(|line| line.starts_with("@@"))
+                .expect("page opens a hunk");
+            assert!(
+                header < first_body,
+                "page {index} carries body lines before any hunk header:\n{page}"
+            );
+            // The hunk range must describe exactly the lines that follow it.
+            let declared = page
+                .lines()
+                .filter(|line| line.starts_with("@@"))
+                .count();
+            assert!(declared >= 1, "page {index} declares no hunk");
+        }
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// A page boundary must not fall between a replacement's deletions and
+    /// the additions that replace them.
+    ///
+    /// If it does, every source line is still carried exactly once — so
+    /// reconstruction passes — but the continuation opens a fresh hunk, so the
+    /// block model reads one replacement as a pure deletion followed by a pure
+    /// insertion. Side-by-side alignment and word-level old↔new pairing are
+    /// both computed per change block, and both then come out wrong.
+    #[test]
+    fn a_page_never_splits_a_replacement_block() {
+        let root = temp_repo("git-diff-page-replacement");
+        // Long lines so a small budget lands inside the replacement rather
+        // than tidily between blocks.
+        let filler = "y".repeat(120);
+        let original = (0..60)
+            .map(|index| format!("line {index} {filler}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        write(&root, "src/app.ts", &original);
+        git(&root, &["add", "."]);
+        git(&root, &["commit", "-m", "base"]);
+        // Rewrite every line: one enormous replacement run.
+        let rewritten = (0..60)
+            .map(|index| format!("LINE {index} {filler}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        write(&root, "src/app.ts", &rewritten);
+
+        for budget in [200usize, 512, 1024, 4096] {
+            let pages = page_file_diff(&root, "src/app.ts", budget);
+            for (index, page) in pages.iter().enumerate() {
+                let body: Vec<&str> = page
+                    .lines()
+                    .filter(|line| {
+                        !line.starts_with("diff --git ")
+                            && !line.starts_with("index ")
+                            && !line.starts_with("--- ")
+                            && !line.starts_with("+++ ")
+                            && !line.starts_with("@@")
+                    })
+                    .collect();
+                let deletions = body.iter().filter(|line| line.starts_with('-')).count();
+                let additions = body.iter().filter(|line| line.starts_with('+')).count();
+                // A page that carries deletions but no additions (or the
+                // reverse) has cut a replacement in half — unless it is the
+                // only page, where the diff genuinely is one-sided.
+                if pages.len() > 1 && deletions > 0 {
+                    assert!(
+                        additions > 0,
+                        "budget {budget} page {index} carries deletions with no additions:\n{page}"
+                    );
+                }
+                if pages.len() > 1 && additions > 0 {
+                    assert!(
+                        deletions > 0,
+                        "budget {budget} page {index} carries additions with no deletions:\n{page}"
+                    );
+                }
+            }
+
+            // …and the lines are still all there, in order.
+            let full = git_diff_for_scope(
+                &root,
+                &GitDiffScope::File {
+                    path: "src/app.ts".to_string(),
+                },
+            )
+            .expect("full diff");
+            assert_eq!(
+                pages.iter().flat_map(|page| diff_source_lines(page)).collect::<Vec<_>>(),
+                diff_source_lines(&full.diff),
+                "budget {budget} lost or duplicated a line",
+            );
+        }
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// `max_bytes` is a target, not a hard bound: whole lines and whole
+    /// replacements outrank it. This pins the overshoot to those two reasons
+    /// rather than letting it drift.
+    #[test]
+    fn a_page_budget_is_a_target_that_only_structure_may_exceed() {
+        assert_eq!(choose_page_cut("a\nb\nc\n", 4, true), Some(4));
+        // One line longer than the budget still comes back whole.
+        assert_eq!(choose_page_cut("aaaaaaaaaa\nb\n", 3, true), Some(11));
+        // A cut that would land inside a replacement rewinds to its start.
+        let block = " ctx\n-old a\n-old b\n+new a\n+new b\n ctx\n";
+        let cut = choose_page_cut(block, 14, true).expect("a cut");
+        assert_eq!(&block[..cut], " ctx\n", "the replacement moved to the next page");
+        // When the replacement alone outgrows the budget it is carried whole.
+        let whole = choose_page_cut("-old a\n-old b\n+new a\n+new b\n ctx\n", 8, true).expect("a cut");
+        assert_eq!(whole, "-old a\n-old b\n+new a\n+new b\n".len());
+    }
+
+    #[test]
+    fn a_page_never_splits_a_source_line() {
+        let root = temp_repo("git-diff-page-long-line");
+        let long = "x".repeat(4_000);
+        write(&root, "src/app.ts", &format!("head\n{long}\ntail\n"));
+
+        // A page budget far smaller than the line still returns whole lines.
+        let pages = page_file_diff(&root, "src/app.ts", 256);
+        let body: Vec<String> = pages.iter().flat_map(|page| diff_source_lines(page)).collect();
+        assert!(
+            body.iter().any(|line| line == &format!("+{long}")),
+            "the long line came back split"
+        );
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn unicode_survives_a_page_boundary() {
+        let root = temp_repo("git-diff-page-unicode");
+        let source = (0..300)
+            .map(|index| format!("const emoji_{index} = '🦀🌍é字';"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        write(&root, "src/app.ts", &source);
+
+        let pages = page_file_diff(&root, "src/app.ts", 211);
+        let body: Vec<String> = pages.iter().flat_map(|page| diff_source_lines(page)).collect();
+        let added: Vec<&String> = body.iter().filter(|line| line.starts_with('+')).collect();
+        assert_eq!(added.len(), 300);
+        for line in added {
+            assert!(line.contains("🦀🌍é字"), "a multi-byte line was truncated: {line}");
+        }
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn the_no_newline_marker_stays_with_its_file() {
+        let root = temp_repo("git-diff-page-no-newline");
+        write(&root, "src/app.ts", "alpha\nbeta\nno trailing newline");
+
+        let pages = page_file_diff(&root, "src/app.ts", 64 * 1024);
+        let joined = pages.concat();
+        assert!(
+            joined.contains("\\ No newline at end of file"),
+            "the no-newline note was dropped:\n{joined}"
+        );
+        // It is a note about the line above, never counted as a source line.
+        assert!(diff_source_lines(&joined)
+            .iter()
+            .all(|line| !line.contains("No newline at end of file")));
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_cursor_from_a_stale_worktree_is_refused() {
+        let root = temp_repo("git-diff-page-stale-cursor");
+        let source = (0..400)
+            .map(|index| format!("line {index}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        write(&root, "src/app.ts", &source);
+
+        let first = git_diff_page_for_scope(
+            &root,
+            &GitDiffScope::File {
+                path: "src/app.ts".to_string(),
+            },
+            Some(300),
+            None,
+            &[],
+        )
+        .expect("first page");
+        let cursor = first.next_cursor.expect("a diff this size must continue");
+
+        // The user keeps typing between page requests. Resuming at the old
+        // byte offset would splice two different files together.
+        write(&root, "src/app.ts", "totally different content\n");
+        let error = git_diff_page_for_scope(
+            &root,
+            &GitDiffScope::File {
+                path: "src/app.ts".to_string(),
+            },
+            Some(300),
+            Some(&cursor),
+            &[],
+        )
+        .expect_err("a stale cursor must be refused");
+        assert!(
+            format!("{error:?}").contains("changed since"),
+            "unexpected error: {error:?}"
+        );
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_forged_cursor_is_refused() {
+        let root = temp_repo("git-diff-page-bad-cursor");
+        write(&root, "src/app.ts", "alpha\nbeta\n");
+
+        for forged in ["0", "1024", "v1:deadbeef:0:1:1", "garbage"] {
+            let result = git_diff_page_for_scope(
+                &root,
+                &GitDiffScope::File {
+                    path: "src/app.ts".to_string(),
+                },
+                Some(300),
+                Some(forged),
+                &[],
+            );
+            assert!(result.is_err(), "cursor {forged:?} was accepted");
+        }
 
         let _ = fs::remove_dir_all(root);
     }
@@ -2524,7 +4551,7 @@ line three
 
     // The watcher fires on every write under the root, but `DEFAULT_TREE_SKIP`
     // governed only the tree walk — so build output and git internals cost a
-    // full tree + diff + status refresh for directories the viewport will
+    // full tree + diff + status refresh for directories the workspace surfaces
     // never render. These pin which paths are worth waking the frontend for.
     #[test]
     fn watched_paths_inside_skipped_directories_are_not_visible() {
@@ -2538,7 +4565,7 @@ line three
         ] {
             assert!(
                 !watched_path_is_visible(root, Path::new(skipped)),
-                "{skipped} should not wake the viewport"
+                "{skipped} should not wake workspace surfaces"
             );
         }
     }
@@ -2557,7 +4584,7 @@ line three
         ] {
             assert!(
                 watched_path_is_visible(root, Path::new(visible)),
-                "{visible} should wake the viewport"
+                "{visible} should wake workspace surfaces"
             );
         }
     }
@@ -2579,6 +4606,94 @@ line three
         ));
     }
 
+    #[test]
+    fn one_changed_root_wakes_every_subscribed_session_once() {
+        let root = PathBuf::from("E:\\project");
+        let subscriptions = HashMap::from([(
+            root.clone(),
+            HashMap::from([
+                ("renderer-a:sess-main".to_string(), "sess-main".to_string()),
+                ("renderer-b:sess-main".to_string(), "sess-main".to_string()),
+                ("renderer-a:sess-worker".to_string(), "sess-worker".to_string()),
+            ]),
+        )]);
+
+        let sessions = watch_sessions_for_changed_paths(
+            &subscriptions,
+            &[
+                root.join("src").join("App.tsx"),
+                root.join("src").join("App.tsx"),
+                root.join("target").join("debug").join("ignored.obj"),
+            ],
+        );
+
+        assert_eq!(
+            sessions,
+            HashSet::from(["sess-main".to_string(), "sess-worker".to_string()])
+        );
+    }
+
+    #[test]
+    fn unrelated_or_skipped_changes_do_not_wake_subscribers() {
+        let root = PathBuf::from("E:\\project");
+        let subscriptions = HashMap::from([(
+            root.clone(),
+            HashMap::from([(
+                "renderer-a:sess-main".to_string(),
+                "sess-main".to_string(),
+            )]),
+        )]);
+
+        assert!(watch_sessions_for_changed_paths(
+            &subscriptions,
+            &[PathBuf::from("E:\\other\\src\\App.tsx")]
+        )
+        .is_empty());
+        assert!(watch_sessions_for_changed_paths(
+            &subscriptions,
+            &[root.join("target").join("debug").join("ignored.obj")]
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn releasing_one_renderer_consumer_keeps_another_renderer_for_the_same_session() {
+        let root = PathBuf::from("E:\\project");
+        let state = CodeModeState::default();
+        state.watch_subscriptions.lock().unwrap().insert(
+            root.clone(),
+            HashMap::from([
+                ("renderer-a:sess-main".to_string(), "sess-main".to_string()),
+                ("renderer-b:sess-main".to_string(), "sess-main".to_string()),
+            ]),
+        );
+        state.watch_consumer_roots.lock().unwrap().extend([
+            ("renderer-a:sess-main".to_string(), root.clone()),
+            ("renderer-b:sess-main".to_string(), root.clone()),
+        ]);
+
+        release_watch_consumer(&state, "renderer-a:sess-main").unwrap();
+
+        let subscriptions = state.watch_subscriptions.lock().unwrap();
+        let remaining = subscriptions.get(&root).expect("root stays subscribed");
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(
+            remaining.get("renderer-b:sess-main").map(String::as_str),
+            Some("sess-main")
+        );
+        drop(subscriptions);
+        assert!(!state
+            .watch_consumer_roots
+            .lock()
+            .unwrap()
+            .contains_key("renderer-a:sess-main"));
+        assert!(state
+            .watch_consumer_roots
+            .lock()
+            .unwrap()
+            .contains_key("renderer-b:sess-main"));
+    }
+
     fn normalized(path: &Path) -> String {
         path.canonicalize()
             .unwrap_or_else(|_| path.to_path_buf())
@@ -2596,8 +4711,23 @@ line three
     }
 
     fn git(root: &Path, args: &[&str]) {
-        run_git_checked(root, args)
-            .unwrap_or_else(|error| panic!("git {args:?} failed in test setup: {error}"));
+        let mut command = Command::new("git");
+        crate::windows_spawn::mark_no_window(&mut command);
+        let output = command
+            .arg("-c")
+            .arg("maintenance.auto=0")
+            .arg("-c")
+            .arg("gc.auto=0")
+            .arg("-C")
+            .arg(strip_verbatim(root))
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?} failed in test setup: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 
     fn write(root: &Path, relative: &str, content: &str) {
@@ -2629,6 +4759,218 @@ line three
         git(&root, &["add", "."]);
         git(&root, &["commit", "-m", "initial"]);
         root
+    }
+
+    #[test]
+    fn workspace_git_inspection_does_not_run_repository_fsmonitor() {
+        let root = temp_repo("host-git-fsmonitor");
+        let marker = root.join("fsmonitor-fired.txt");
+        let script = root.join("fsmonitor");
+        let marker_for_shell = strip_verbatim(&marker).to_string_lossy().replace('\\', "/");
+        fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nif [ \"$GCM_INTERACTIVE\" = \"Never\" ] && [ \"$GIT_CONFIG_NOSYSTEM\" = \"1\" ]; then printf fired > \"{marker_for_shell}\"; fi\nprintf /\n"
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let script_for_git = strip_verbatim(&script).to_string_lossy().replace('\\', "/");
+        let mut config = fs::OpenOptions::new().append(true).open(root.join(".git/config")).unwrap();
+        std::io::Write::write_all(&mut config, format!("\n[core]\nfsmonitor = {script_for_git}\n").as_bytes()).unwrap();
+        drop(config);
+
+        let selected = root.join("src");
+        assert!(!marker.exists(), "fixture setup executed repository fsmonitor");
+        let mut command = crate::host_git::command(&selected)
+            .expect("host Git forces repository fsmonitor off");
+        command.args(["config", "--get", "core.fsmonitor"]);
+        let output = command.output().unwrap();
+        assert!(
+            output.status.success(),
+            "forced fsmonitor lookup failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "false");
+        assert!(!marker.exists(), "host Git preflight executed repository fsmonitor");
+
+        ensure_git_repo(&selected).unwrap();
+        run_git_checked(&selected, &["status", "--porcelain=v2", "--branch"]).unwrap();
+        git_status_for_root(&selected).unwrap();
+        git_diff_stats(&selected).unwrap();
+        git_untracked_paths(&selected).unwrap();
+        git_branch(&selected).unwrap();
+        build_tree(&selected, &BTreeMap::new()).unwrap();
+        assert!(!marker.exists(), "checked Git status executed repository fsmonitor");
+        assert!(!marker.exists(), "Code tree refresh executed repository fsmonitor");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn host_git_keeps_repository_fsmonitor_false_for_true_and_false_values() {
+        for (index, value) in ["true", "false"].into_iter().enumerate() {
+            let root = temp_repo(&format!("host-git-fsmonitor-value-{index}"));
+            git(&root, &["config", "core.fsmonitor", value]);
+            let mut command = crate::host_git::command(&root).unwrap();
+            command.args(["config", "--get", "core.fsmonitor"]);
+            let output = command.output().unwrap();
+            assert!(output.status.success());
+            assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "false");
+            git_status_for_root(&root).unwrap();
+            let _ = fs::remove_dir_all(root);
+        }
+    }
+
+    #[test]
+    fn host_git_accepts_linked_worktree_when_worktree_config_is_enabled_but_file_is_absent() {
+        let root = temp_repo("host-git-linked-no-worktree-config");
+        git(&root, &["config", "extensions.worktreeConfig", "true"]);
+
+        let linked = temp_dir("host-git-linked-checkout");
+        fs::remove_dir_all(&linked).unwrap();
+        let linked_arg = strip_verbatim(&linked).to_string_lossy().into_owned();
+        git(&root, &["worktree", "add", "-b", "linked-test", &linked_arg]);
+
+        let gitdir_pointer = fs::read_to_string(linked.join(".git")).unwrap();
+        let gitdir = gitdir_pointer
+            .strip_prefix("gitdir:")
+            .expect("linked worktree .git must be a gitdir pointer")
+            .trim();
+        let gitdir = PathBuf::from(gitdir);
+        assert!(
+            !gitdir.join("config.worktree").exists(),
+            "fixture must prove the valid Git state where worktreeConfig is enabled but this worktree has no config.worktree"
+        );
+
+        let mut command = crate::host_git::command(&linked)
+            .expect("missing optional config.worktree must not make a valid linked worktree unsafe");
+        command.args(["status", "--porcelain=v2", "--branch"]);
+        let output = command.output().unwrap();
+        assert!(
+            output.status.success(),
+            "guarded Git status failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        drop(command);
+        git_status_for_root(&linked).unwrap();
+
+        git(&root, &["worktree", "remove", "--force", &linked_arg]);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn host_git_still_validates_worktree_config_when_the_optional_file_exists() {
+        let root = temp_repo("host-git-linked-worktree-config");
+        git(&root, &["config", "extensions.worktreeConfig", "true"]);
+
+        let linked = temp_dir("host-git-linked-config-checkout");
+        fs::remove_dir_all(&linked).unwrap();
+        let linked_arg = strip_verbatim(&linked).to_string_lossy().into_owned();
+        git(&root, &["worktree", "add", "-b", "linked-config-test", &linked_arg]);
+        let hooks = linked.join("hooks");
+        fs::create_dir_all(&hooks).unwrap();
+        git(
+            &linked,
+            &[
+                "config",
+                "--worktree",
+                "core.hooksPath",
+                &hooks.to_string_lossy(),
+            ],
+        );
+
+        let error = match crate::host_git::command(&linked) {
+            Ok(_) => panic!("unsafe worktree config must remain refused"),
+            Err(error) => error,
+        };
+        assert!(error.contains("core.hookspath") && error.contains("unsafe"), "{error}");
+
+        git(&root, &["worktree", "remove", "--force", &linked_arg]);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn host_git_still_rejects_repository_hooks_path() {
+        let root = temp_repo("host-git-hooks-path");
+        let hooks = root.join("hooks");
+        fs::create_dir_all(&hooks).unwrap();
+        git(&root, &["config", "core.hooksPath", &hooks.to_string_lossy()]);
+        let error = match crate::host_git::command(&root) {
+            Ok(_) => panic!("repository hooks path must remain refused"),
+            Err(error) => error,
+        };
+        assert!(error.contains("core.hookspath") && error.contains("unsafe"), "{error}");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn workspace_git_inspection_still_works_for_safe_repository() {
+        let root = temp_repo("host-git-safe");
+        let selected = root.join("src");
+        ensure_git_repo(&selected).unwrap();
+        git_status_for_root(&selected).unwrap();
+        git_diff_stats(&selected).unwrap();
+        git_untracked_paths(&selected).unwrap();
+        git_branch(&selected).unwrap();
+        build_tree(&selected, &BTreeMap::new()).unwrap();
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn lazy_project_browser_shows_every_directory_in_the_project_root() {
+        let root = temp_repo("lazy-project-browser");
+        write(&root, ".gitignore", "the_cave/\n");
+        write(&root, "the_cave/report.md", "model output\n");
+        write(&root, "node_modules/pkg/index.js", "generated\n");
+        let pending = BTreeMap::new();
+
+        let root_listing = build_directory_listing(&root, "").unwrap();
+        assert!(
+            root_listing
+                .entries
+                .iter()
+                .any(|entry| entry.is_directory && entry.path == "the_cave"),
+            "gitignore must not hide a real project directory from Project Root"
+        );
+        // Project Root shows the project root. We do not know which
+        // directories a given project considers important, and a browser that
+        // quietly omits some of them misrepresents the filesystem.
+        assert!(
+            root_listing
+                .entries
+                .iter()
+                .any(|entry| entry.is_directory && entry.path == "node_modules"),
+            "Project Root must not hide directories from the user"
+        );
+
+        let cave_listing = build_directory_listing(&root, "the_cave").unwrap();
+        assert!(
+            cave_listing
+                .entries
+                .iter()
+                .any(|entry| !entry.is_directory && entry.path == "the_cave/report.md")
+        );
+
+        let search = search_workspace_files(&root, "the_cave", &pending).unwrap();
+        assert!(search.files.iter().any(|file| file.path == "the_cave/report.md"));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn lazy_project_browser_has_no_global_600_file_cutoff() {
+        let root = temp_dir("lazy-project-browser-no-cap");
+        for index in 0..650 {
+            write(&root, &format!("file-{index:03}.txt"), "x\n");
+        }
+        let listing = build_directory_listing(&root, "").unwrap();
+        assert_eq!(listing.entries.len(), 650);
+        assert_eq!(listing.entries.first().unwrap().path, "file-000.txt");
+        assert_eq!(listing.entries.last().unwrap().path, "file-649.txt");
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
@@ -2670,6 +5012,62 @@ line three
 
         let _ = fs::remove_dir_all(data_root);
         let _ = fs::remove_dir_all(source_root);
+    }
+
+    #[test]
+    fn read_only_project_root_resolution_does_not_bind_session() {
+        let data_root = temp_dir("workspace-read-only-data");
+        let source_root = temp_dir("workspace-read-only-source");
+        let project_root = temp_dir("workspace-read-only-project");
+        let paths = CodeDwellerPaths::from_roots(
+            data_root.clone(),
+            "test".to_string(),
+            source_root.clone(),
+        );
+        paths.ensure_directories().unwrap();
+        let session_id = "sess-read-only-project-root";
+        crate::sessions::ensure_session(&paths, session_id, "Main").unwrap();
+        crate::sessions::set_session_workspace_root_raw(
+            &paths,
+            session_id,
+            Some(project_root.to_string_lossy().to_string()),
+        )
+        .unwrap();
+        let policy = crate::workspace_assignment::workspace_status_for_session(&paths, session_id)
+            .unwrap()
+            .policy
+            .unwrap();
+        crate::workspace_assignment::update_session_workspace_policy(
+            &paths,
+            session_id,
+            policy.revision,
+            true,
+            policy.isolate_mutating_subagents,
+        )
+        .unwrap();
+        let state = CodeModeState::default();
+        state
+            .workspace_roots
+            .lock()
+            .unwrap()
+            .insert(session_id.to_string(), Some(project_root.clone()));
+
+        let before = crate::workspace_assignment::workspace_status_for_session(&paths, session_id)
+            .unwrap();
+        assert!(!before.policy.as_ref().unwrap().bound);
+        assert!(before.assignment.is_none());
+
+        let resolved = read_only_root(&paths, &state, Some(session_id)).unwrap();
+        assert_eq!(normalized(&resolved), normalized(&project_root));
+
+        let after = crate::workspace_assignment::workspace_status_for_session(&paths, session_id)
+            .unwrap();
+        assert!(!after.policy.as_ref().unwrap().bound);
+        assert!(after.assignment.is_none());
+
+        let _ = fs::remove_dir_all(data_root);
+        let _ = fs::remove_dir_all(source_root);
+        let _ = fs::remove_dir_all(project_root);
     }
 
     #[test]
@@ -2772,6 +5170,9 @@ line three
             added: 1,
             removed: 0,
             turn_id: Some(turn.to_string()),
+            evidence_id: None,
+            request_id: None,
+            session_id: None,
             applied_at: "2026-08-03T00:00:00Z".to_string(),
             existed: true,
             before_hash: String::new(),
@@ -2805,6 +5206,9 @@ line three
             added: 1,
             removed: 0,
             turn_id: Some("task-a".to_string()),
+            evidence_id: None,
+            request_id: None,
+            session_id: None,
             applied_at: "2026-08-03T00:00:00Z".to_string(),
             existed: false,
             before_hash: String::new(),
@@ -2823,6 +5227,9 @@ line three
             added: 1,
             removed: 1,
             turn_id: Some("task-1".to_string()),
+            evidence_id: None,
+            request_id: None,
+            session_id: None,
             applied_at: "2026-07-13T00:00:00Z".to_string(),
             existed: true,
             before_hash: content_hash(b"before\n"),
@@ -2831,6 +5238,44 @@ line three
 
         assert!(!applied_undo_conflicts(&applied, expected));
         assert!(applied_undo_conflicts(&applied, b"user changed this later\n"));
+    }
+
+    #[test]
+    fn path_wide_undo_refuses_later_edits_to_the_same_file() {
+        let record = |turn: &str, before: &[u8], after: &[u8]| AppliedDiff {
+            path: "file.ts".to_string(),
+            snapshot_path: format!("snapshot-{turn}"),
+            added: 1,
+            removed: 1,
+            turn_id: Some(turn.to_string()),
+            evidence_id: None,
+            request_id: None,
+            session_id: None,
+            applied_at: "2026-09-25T00:00:00Z".to_string(),
+            existed: true,
+            before_hash: content_hash(before),
+            after_hash: content_hash(after),
+        };
+        let records = vec![
+            record("turn-a", b"v1", b"v2"),
+            record("turn-b", b"v2", b"v3"),
+        ];
+
+        assert!(!applied_undo_conflicts(&records[1], b"v3"));
+        let error = safe_applied_diff_for_path_undo(&records, "file.ts")
+            .expect_err("path-wide Undo must not choose one record from ambiguous history");
+        assert!(format!("{error:?}").contains("exact-turn undo is required"));
+        let mut records_with_other = records;
+        let other = AppliedDiff {
+            path: "other.ts".to_string(),
+            ..records_with_other[0].clone()
+        };
+        records_with_other.push(other);
+        assert!(ensure_paths_are_safe_to_undo(
+            &records_with_other,
+            &["other.ts".to_string(), "file.ts".to_string()]
+        )
+        .is_err());
     }
 
     #[test]
@@ -2856,25 +5301,333 @@ line three
             added: 1,
             removed: 0,
             turn_id: Some("task-persisted".to_string()),
+            evidence_id: None,
+            request_id: None,
+            session_id: None,
             applied_at: "2026-07-31T11:31:11Z".to_string(),
             existed: false,
             before_hash: content_hash(b""),
             after_hash: content_hash(b"created\n"),
         };
 
-        persist_applied_diff_ledger(&paths, &workspace_root, &[record.clone()]).unwrap();
+        persist_applied_diff_ledger(&paths, &workspace_root, None, &[record.clone()]).unwrap();
 
-        let reloaded = load_applied_diff_ledger(&paths, &workspace_root).unwrap();
+        let reloaded = load_applied_diff_ledger(&paths, &workspace_root, None).unwrap();
         assert_eq!(reloaded, vec![record]);
         assert!(!applied_undo_conflicts(&reloaded[0], b"created\n"));
         assert!(applied_undo_conflicts(&reloaded[0], b"edited after restart\n"));
-        assert!(load_applied_diff_ledger(&paths, &other_workspace_root)
+        assert_eq!(
+            crate::turn_edits::undo_evidence(&paths, "session-a", "legacy-path-record")
+                .unwrap()
+                .status,
+            crate::turn_edits::TurnUndoStatus::NotFound,
+            "legacy path-ledger records are not turn evidence"
+        );
+        assert!(load_applied_diff_ledger(&paths, &other_workspace_root, None)
             .unwrap()
             .is_empty());
 
         let _ = fs::remove_dir_all(data_root);
         let _ = fs::remove_dir_all(workspace_root);
         let _ = fs::remove_dir_all(other_workspace_root);
+    }
+
+    #[test]
+    fn applied_diff_ledger_isolated_by_session_even_in_same_workspace() {
+        let data_root = temp_dir("applied-ledger-session-data");
+        let workspace_root = temp_dir("applied-ledger-session-workspace");
+        let paths = CodeDwellerPaths::from_roots(
+            data_root.clone(),
+            "test".to_string(),
+            workspace_root.clone(),
+        );
+        let snapshot_a = paths
+            .snapshots
+            .join("code-mode")
+            .join("session-a")
+            .join("before");
+        let snapshot_b = paths
+            .snapshots
+            .join("code-mode")
+            .join("session-b")
+            .join("before");
+        for snapshot in [&snapshot_a, &snapshot_b] {
+            fs::create_dir_all(snapshot.parent().unwrap()).unwrap();
+            fs::write(snapshot, b"before\n").unwrap();
+        }
+        let record = |path: &str, snapshot: &Path, session: &str| AppliedDiff {
+            path: path.to_string(),
+            snapshot_path: snapshot.to_string_lossy().to_string(),
+            added: 1,
+            removed: 0,
+            turn_id: None,
+            evidence_id: None,
+            request_id: None,
+            session_id: Some(session.to_string()),
+            applied_at: "2026-10-03T00:00:00Z".to_string(),
+            existed: true,
+            before_hash: content_hash(b"before\n"),
+            after_hash: content_hash(b"after\n"),
+        };
+        let record_a = record("a.md", &snapshot_a, "session-a");
+        let record_b = record("b.md", &snapshot_b, "session-b");
+
+        persist_applied_diff_ledger(
+            &paths,
+            &workspace_root,
+            Some("session-a"),
+            &[record_a.clone()],
+        )
+        .unwrap();
+        persist_applied_diff_ledger(
+            &paths,
+            &workspace_root,
+            Some("session-b"),
+            &[record_b.clone()],
+        )
+        .unwrap();
+
+        assert_eq!(
+            load_applied_diff_ledger(&paths, &workspace_root, Some("session-a")).unwrap(),
+            vec![record_a.clone()]
+        );
+        assert_eq!(
+            load_applied_diff_ledger(&paths, &workspace_root, Some("session-b")).unwrap(),
+            vec![record_b.clone()]
+        );
+        assert!(load_applied_diff_ledger(&paths, &workspace_root, Some("session-new"))
+            .unwrap()
+            .is_empty());
+
+        let state = CodeModeState::default();
+        restore_applied_diffs(&paths, &state, &workspace_root, Some("session-a"));
+        restore_applied_diffs(&paths, &state, &workspace_root, Some("session-b"));
+        assert_eq!(applied_diff_records_for_session(&state, Some("session-a")), vec![record_a]);
+        assert_eq!(
+            applied_diff_records_for_session(&state, Some("session-b")),
+            vec![record_b.clone()]
+        );
+        assert!(applied_diff_records_for_session(&state, Some("session-new")).is_empty());
+
+        let acknowledged = acknowledge_applied_diff_inner(
+            &paths,
+            &state,
+            &workspace_root,
+            "a.md",
+            Some("session-a"),
+        )
+        .unwrap();
+        assert!(acknowledged.is_empty());
+        assert!(load_applied_diff_ledger(&paths, &workspace_root, Some("session-a"))
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            load_applied_diff_ledger(&paths, &workspace_root, Some("session-b")).unwrap(),
+            vec![record_b]
+        );
+        assert!(!snapshot_a.parent().unwrap().exists());
+        assert!(snapshot_b.is_file());
+
+        let _ = fs::remove_dir_all(data_root);
+        let _ = fs::remove_dir_all(workspace_root);
+    }
+
+    #[test]
+    fn legacy_workspace_only_ledger_never_rehydrates_into_a_new_session() {
+        let data_root = temp_dir("applied-ledger-v1-data");
+        let workspace_root = temp_dir("applied-ledger-v1-workspace");
+        let paths = CodeDwellerPaths::from_roots(
+            data_root.clone(),
+            "test".to_string(),
+            workspace_root.clone(),
+        );
+        let owned_snapshot = paths
+            .snapshots
+            .join("code-mode")
+            .join("legacy-owned")
+            .join("before");
+        let unscoped_snapshot = paths
+            .snapshots
+            .join("code-mode")
+            .join("legacy-unscoped")
+            .join("before");
+        for snapshot in [&owned_snapshot, &unscoped_snapshot] {
+            fs::create_dir_all(snapshot.parent().unwrap()).unwrap();
+            fs::write(snapshot, b"before\n").unwrap();
+        }
+        let owned = AppliedDiff {
+            path: "owned.md".to_string(),
+            snapshot_path: owned_snapshot.to_string_lossy().to_string(),
+            added: 1,
+            removed: 0,
+            turn_id: None,
+            evidence_id: None,
+            request_id: None,
+            session_id: Some("session-old".to_string()),
+            applied_at: "2026-10-02T00:00:00Z".to_string(),
+            existed: true,
+            before_hash: content_hash(b"before\n"),
+            after_hash: content_hash(b"after\n"),
+        };
+        let unscoped = AppliedDiff {
+            path: "legacy.md".to_string(),
+            snapshot_path: unscoped_snapshot.to_string_lossy().to_string(),
+            session_id: None,
+            ..owned.clone()
+        };
+        let ledger_path = applied_diff_ledger_path(&paths);
+        fs::create_dir_all(ledger_path.parent().unwrap()).unwrap();
+        let legacy = AppliedDiffLedger {
+            version: 1,
+            records: vec![
+                PersistedAppliedDiff {
+                    owner_session_id: None,
+                    workspace_root: workspace_identity(&workspace_root),
+                    diff: owned.clone(),
+                },
+                PersistedAppliedDiff {
+                    owner_session_id: None,
+                    workspace_root: workspace_identity(&workspace_root),
+                    diff: unscoped.clone(),
+                },
+            ],
+        };
+        fs::write(&ledger_path, serde_json::to_vec_pretty(&legacy).unwrap()).unwrap();
+
+        assert_eq!(
+            load_applied_diff_ledger(&paths, &workspace_root, Some("session-old")).unwrap(),
+            vec![owned]
+        );
+        assert!(load_applied_diff_ledger(&paths, &workspace_root, Some("session-new"))
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            load_applied_diff_ledger(&paths, &workspace_root, None).unwrap(),
+            vec![unscoped]
+        );
+
+        let migrated = read_applied_diff_ledger(&paths).unwrap();
+        assert_eq!(migrated.version, APPLIED_DIFF_LEDGER_VERSION);
+        assert_eq!(migrated.records[0].owner_session_id.as_deref(), Some("session-old"));
+        assert!(migrated.records[1].owner_session_id.is_none());
+
+        let _ = fs::remove_dir_all(data_root);
+        let _ = fs::remove_dir_all(workspace_root);
+    }
+
+    #[test]
+    fn staged_applied_diff_cannot_cross_session_ownership() {
+        assert!(resolve_applied_diff_owner_session(
+            Some("session-new"),
+            None,
+            Some("session-old"),
+        )
+        .is_err());
+        assert_eq!(
+            resolve_applied_diff_owner_session(
+                Some("session-a"),
+                Some("session-a"),
+                Some("session-a"),
+            )
+            .unwrap()
+            .as_deref(),
+            Some("session-a")
+        );
+    }
+
+    #[test]
+    fn acknowledging_applied_diff_is_durable_and_does_not_touch_the_workspace_file() {
+        let data_root = temp_dir("applied-ledger-ack-data");
+        let workspace_root = temp_dir("applied-ledger-ack-workspace");
+        let paths = CodeDwellerPaths::from_roots(
+            data_root.clone(),
+            "test".to_string(),
+            workspace_root.clone(),
+        );
+        let snapshot = paths
+            .snapshots
+            .join("code-mode")
+            .join("ack-record")
+            .join("before");
+        fs::create_dir_all(snapshot.parent().unwrap()).unwrap();
+        fs::write(&snapshot, b"before\n").unwrap();
+        fs::write(workspace_root.join("kept.html"), b"after\n").unwrap();
+        let record = AppliedDiff {
+            path: "kept.html".to_string(),
+            snapshot_path: snapshot.to_string_lossy().to_string(),
+            added: 10,
+            removed: 0,
+            turn_id: Some("turn-ack".to_string()),
+            evidence_id: None,
+            request_id: None,
+            session_id: None,
+            applied_at: "2026-10-02T00:00:00Z".to_string(),
+            existed: true,
+            before_hash: content_hash(b"before\n"),
+            after_hash: content_hash(b"after\n"),
+        };
+        persist_applied_diff_ledger(&paths, &workspace_root, None, &[record]).unwrap();
+
+        let state = CodeModeState::default();
+        let acknowledged = acknowledge_applied_diff_inner(
+            &paths,
+            &state,
+            &workspace_root,
+            "kept.html",
+            None,
+        )
+        .unwrap();
+
+        assert!(acknowledged.is_empty());
+        assert!(load_applied_diff_ledger(&paths, &workspace_root, None).unwrap().is_empty());
+        assert_eq!(fs::read(workspace_root.join("kept.html")).unwrap(), b"after\n");
+        assert!(!snapshot.parent().unwrap().exists(), "orphaned undo snapshot should be purged");
+
+        let _ = fs::remove_dir_all(data_root);
+        let _ = fs::remove_dir_all(workspace_root);
+    }
+
+    #[test]
+    fn restart_reconciliation_retires_created_file_that_is_already_absent() {
+        let data_root = temp_dir("applied-ledger-missing-created-data");
+        let workspace_root = temp_dir("applied-ledger-missing-created-workspace");
+        let paths = CodeDwellerPaths::from_roots(
+            data_root.clone(),
+            "test".to_string(),
+            workspace_root.clone(),
+        );
+        let snapshot = paths
+            .snapshots
+            .join("code-mode")
+            .join("missing-created")
+            .join("before");
+        fs::create_dir_all(snapshot.parent().unwrap()).unwrap();
+        fs::write(&snapshot, b"").unwrap();
+        let record = AppliedDiff {
+            path: "stillness-engine.html".to_string(),
+            snapshot_path: snapshot.to_string_lossy().to_string(),
+            added: 159,
+            removed: 0,
+            turn_id: Some("turn-created".to_string()),
+            evidence_id: None,
+            request_id: None,
+            session_id: None,
+            applied_at: "2026-09-24T12:41:08Z".to_string(),
+            existed: false,
+            before_hash: content_hash(b""),
+            after_hash: content_hash(b"created\n"),
+        };
+        persist_applied_diff_ledger(&paths, &workspace_root, None, &[record]).unwrap();
+
+        let state = CodeModeState::default();
+        restore_applied_diffs(&paths, &state, &workspace_root, None);
+
+        assert!(applied_diff_records_for_session(&state, None).is_empty());
+        assert!(load_applied_diff_ledger(&paths, &workspace_root, None).unwrap().is_empty());
+        assert!(!snapshot.parent().unwrap().exists());
+
+        let _ = fs::remove_dir_all(data_root);
+        let _ = fs::remove_dir_all(workspace_root);
     }
 
     #[test]
@@ -2907,6 +5660,9 @@ line three
             added: 1,
             removed: 0,
             turn_id: None,
+            evidence_id: None,
+            request_id: None,
+            session_id: None,
             applied_at: "2026-07-31T11:31:11Z".to_string(),
             existed: true,
             before_hash: content_hash(b"before\n"),
@@ -2915,15 +5671,15 @@ line three
         let first_record = record("first.md", &first_snapshot);
         let second_record = record("second.md", &second_snapshot);
 
-        persist_applied_diff_ledger(&paths, &first_workspace, &[first_record.clone()]).unwrap();
-        persist_applied_diff_ledger(&paths, &second_workspace, &[second_record.clone()]).unwrap();
+        persist_applied_diff_ledger(&paths, &first_workspace, None, &[first_record.clone()]).unwrap();
+        persist_applied_diff_ledger(&paths, &second_workspace, None, &[second_record.clone()]).unwrap();
 
         assert_eq!(
-            load_applied_diff_ledger(&paths, &first_workspace).unwrap(),
+            load_applied_diff_ledger(&paths, &first_workspace, None).unwrap(),
             vec![first_record]
         );
         assert_eq!(
-            load_applied_diff_ledger(&paths, &second_workspace).unwrap(),
+            load_applied_diff_ledger(&paths, &second_workspace, None).unwrap(),
             vec![second_record]
         );
 
@@ -2961,12 +5717,15 @@ line three
             added: 1,
             removed: 0,
             turn_id: None,
+            evidence_id: None,
+            request_id: None,
+            session_id: None,
             applied_at: "2026-07-31T11:31:11Z".to_string(),
             existed: true,
             before_hash: content_hash(b"before\n"),
             after_hash: content_hash(b"after\n"),
         };
-        persist_applied_diff_ledger(&paths, &workspace_root, &[record]).unwrap();
+        persist_applied_diff_ledger(&paths, &workspace_root, None, &[record]).unwrap();
 
         purge_orphaned_snapshots(&paths);
 
@@ -3018,6 +5777,7 @@ line three
                 removed: 0,
                 registered_at: "2026-07-13T00:00:00Z".to_string(),
                 turn_id: None,
+                evidence: None,
             },
         )]);
 
@@ -3327,18 +6087,515 @@ line three
             );
         }
     }
+
+    #[test]
+    fn git_action_state_is_read_only_and_separates_index_from_worktree() {
+        let root = temp_repo("git-action-state");
+        write(&root, "src/app.ts", "staged one\n");
+        git(&root, &["add", "src/app.ts"]);
+        write(&root, "src/app.ts", "working one\nworking two\n");
+        write(&root, "readme.md", "hello changed\n");
+        write(&root, "brand-new.txt", "untracked\n");
+        let head_before = git_output(&root, &["rev-parse", "HEAD"]);
+        let index_before = git_output(&root, &["ls-files", "--stage"]);
+        let cached_before = git_output(&root, &["diff", "--cached", "--binary"]);
+        let worktree_before = git_output(&root, &["diff", "--binary"]);
+
+        let state = git_action_state_for_root(&root).unwrap();
+
+        let app = state.files.iter().find(|file| file.path == "src/app.ts").unwrap();
+        assert!(app.staged && app.unstaged);
+        assert_eq!((app.staged_added_lines, app.staged_removed_lines), (1, 2));
+        let untracked = state.files.iter().find(|file| file.path == "brand-new.txt").unwrap();
+        assert!(!untracked.staged && untracked.unstaged);
+        assert_eq!(state.status.added_lines, Some(4));
+        assert_eq!(state.status.removed_lines, Some(3));
+        assert_eq!(git_output(&root, &["rev-parse", "HEAD"]), head_before);
+        assert_eq!(git_output(&root, &["ls-files", "--stage"]), index_before);
+        assert_eq!(git_output(&root, &["diff", "--cached", "--binary"]), cached_before);
+        assert_eq!(git_output(&root, &["diff", "--binary"]), worktree_before);
+    }
+
+    #[test]
+    fn git_action_state_supports_the_first_commit_without_writing_on_read() {
+        let root = temp_dir("git-first-commit");
+        git(&root, &["init", "--initial-branch=main"]);
+        git(&root, &["config", "user.name", "Test"]);
+        git(&root, &["config", "user.email", "test@example.com"]);
+        git(&root, &["config", "commit.gpgsign", "false"]);
+        write(&root, "first.txt", "one\ntwo\n");
+        let state = git_action_state_for_root(&root).unwrap();
+        assert_eq!(state.status.current_branch, "main");
+        assert_eq!(state.status.added_lines, Some(2));
+        assert!(state.can_commit && !state.can_push);
+        assert!(!root.join(".git/index").exists());
+        git_commit_for_root(&root, "first commit", true, &state.revision).unwrap();
+        assert_eq!(git_output(&root, &["show", "HEAD:first.txt"]), "one\ntwo\n");
+        assert!(git_action_state_for_root(&root).unwrap().files.is_empty());
+    }
+
+    #[test]
+    fn git_commit_respects_an_existing_index_lock_without_modifying_it() {
+        let root = temp_repo("git-foreign-lock");
+        write(&root, "readme.md", "change\n");
+        let state = git_action_state_for_root(&root).unwrap();
+        let index = fs::read(root.join(".git/index")).unwrap();
+        let head = git_output(&root, &["rev-parse", "HEAD"]);
+        fs::write(root.join(".git/index.lock"), "other Git operation").unwrap();
+        assert!(git_commit_for_root(&root, "do not interrupt Git", true, &state.revision).is_err());
+        assert_eq!(fs::read(root.join(".git/index")).unwrap(), index);
+        assert_eq!(fs::read_to_string(root.join(".git/index.lock")).unwrap(), "other Git operation");
+        assert_eq!(git_output(&root, &["rev-parse", "HEAD"]), head);
+    }
+
+    #[test]
+    fn direct_git_push_refuses_local_filesystem_remotes() {
+        let root = temp_repo("git-local-push");
+        let remote = temp_dir("git-local-remote");
+        git(&remote, &["init", "--bare"]);
+        git(&root, &["remote", "add", "origin", strip_verbatim(&remote).to_str().unwrap()]);
+        let state = git_action_state_for_root(&root).unwrap();
+        assert!(state.can_push);
+        let target = git_push_target_for_root(&root, &state.status).unwrap().unwrap();
+        assert!(git_push_for_target(&root, &target).is_err());
+        assert!(
+            !git_result(&remote, &["rev-parse", "refs/heads/main"])
+                .status
+                .success(),
+            "direct UI must not turn a local filesystem remote into an unmediated write"
+        );
+    }
+
+    #[test]
+    fn commit_push_pr_filters_local_remotes_and_auto_selects_one_hosted_remote() {
+        let root = temp_repo("git-hosted-target");
+        let local = temp_dir("git-hosted-target-local");
+        git(&local, &["init", "--bare"]);
+        git(
+            &root,
+            &[
+                "remote",
+                "add",
+                "controller",
+                strip_verbatim(&local).to_str().unwrap(),
+            ],
+        );
+        git(
+            &root,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/example/code-dweller.git",
+            ],
+        );
+
+        let status = git_status_core_for_root(&root).unwrap();
+        let targets = git_network_push_targets_for_root(&root, &status).unwrap();
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].remote, "origin");
+        assert_eq!(
+            github_repository_from_url(&targets[0].url).as_deref(),
+            Some("example/code-dweller")
+        );
+
+        let (selected, reason) = direct_ui_push_target_for_root(&root, &status).unwrap();
+        assert_eq!(selected.as_ref().map(|target| target.remote.as_str()), Some("origin"));
+        assert!(reason.is_none());
+
+        let state = git_action_state_for_scope(&root, None, true).unwrap();
+        assert_eq!(state.push_targets.len(), 1);
+        assert_eq!(state.push_remote.as_deref(), Some("origin"));
+        assert_eq!(state.github_repository.as_deref(), Some("example/code-dweller"));
+    }
+
+    #[test]
+    fn commit_push_pr_requires_choice_when_multiple_hosted_remotes_exist() {
+        let root = temp_repo("git-multiple-hosted-targets");
+        for (remote, url) in [
+            ("origin", "https://github.com/example/upstream.git"),
+            ("fork", "git@github.com:example/fork.git"),
+        ] {
+            git(&root, &["remote", "add", remote, url]);
+        }
+
+        let status = git_status_core_for_root(&root).unwrap();
+        let (selected, reason) = direct_ui_push_target_for_root(&root, &status).unwrap();
+        assert!(selected.is_none());
+        assert!(reason.unwrap().contains("Multiple hosted push remotes"));
+
+        let state = git_action_state_for_scope(&root, None, true).unwrap();
+        assert_eq!(state.push_targets.len(), 2);
+        assert!(state.push_remote.is_none());
+        assert!(state.push_blocked_reason.unwrap().contains("Multiple hosted push remotes"));
+    }
+
+    #[test]
+    fn hosted_remote_detection_accepts_github_https_and_ssh_but_not_local_paths() {
+        assert_eq!(git_remote_transport("https://github.com/o/r.git"), Some("https"));
+        assert_eq!(git_remote_transport("ssh://git@github.com/o/r.git"), Some("ssh"));
+        assert_eq!(git_remote_transport("git@github.com:o/r.git"), Some("ssh"));
+        assert_eq!(git_remote_transport(r"E:\controller"), None);
+        assert_eq!(git_remote_transport("file:///E:/controller"), None);
+        assert_eq!(
+            github_repository_from_url("git@github.com:OpenAI/example.git").as_deref(),
+            Some("OpenAI/example")
+        );
+        assert_eq!(
+            github_repository_from_url("https://github.com/OpenAI/example/").as_deref(),
+            Some("OpenAI/example")
+        );
+    }
+
+    #[test]
+    fn git_push_refuses_unsafe_or_changed_remote_configuration() {
+        let root = temp_repo("git-push-target-change");
+        let remote = temp_dir("git-push-target-remote");
+        git(&remote, &["init", "--bare"]);
+        git(&root, &["remote", "add", "origin", strip_verbatim(&remote).to_str().unwrap()]);
+        let before = git_action_state_for_root(&root).unwrap();
+        let target = git_push_target_for_root(&root, &before.status).unwrap().unwrap();
+        git(&root, &["remote", "set-url", "origin", "unknown-helper::remote"]);
+        let after = git_action_state_for_root(&root).unwrap();
+        assert!(!after.can_push);
+        assert!(after.push_remote.is_none());
+        assert!(ensure_git_action_revision(&after, &before.revision).is_err());
+        assert!(git_push_for_target(&root, &target).is_err());
+        assert!(!git_result(&remote, &["rev-parse", "refs/heads/main"]).status.success());
+    }
+
+    #[test]
+    fn git_push_honors_publishing_remote_overrides_without_changing_upstream_config() {
+        let root = temp_repo("git-publishing-remote");
+        let upstream = temp_dir("git-publishing-upstream");
+        let fork = temp_dir("git-publishing-fork");
+        git(&upstream, &["init", "--bare"]);
+        git(&fork, &["init", "--bare"]);
+        git(&root, &["remote", "add", "origin", strip_verbatim(&upstream).to_str().unwrap()]);
+        git(&root, &["remote", "add", "fork", strip_verbatim(&fork).to_str().unwrap()]);
+        git(&root, &["push", "--set-upstream", "origin", "main"]);
+        git(&root, &["config", "remote.pushDefault", "fork"]);
+        let state = git_action_state_for_root(&root).unwrap();
+        assert_eq!(state.push_target.as_deref(), Some("fork/main"));
+        assert!(state.can_push);
+        let config = fs::read(root.join(".git/config")).unwrap();
+        let target = git_push_target_for_root(&root, &state.status).unwrap().unwrap();
+        assert!(git_push_for_target(&root, &target).is_err());
+        assert_eq!(fs::read(root.join(".git/config")).unwrap(), config);
+        git(&root, &["config", "branch.main.pushRemote", "origin"]);
+        let state = git_action_state_for_root(&root).unwrap();
+        assert_eq!(state.push_target.as_deref(), Some("origin/main"));
+        assert!(!state.can_push);
+        assert!(state.can_push_after_commit);
+    }
+
+    #[test]
+    fn git_push_rejects_a_commit_that_changed_after_review_and_remote_helpers() {
+        let root = temp_repo("git-push-review");
+        let remote = temp_dir("git-push-review-remote");
+        git(&remote, &["init", "--bare"]);
+        git(&root, &["remote", "add", "origin", strip_verbatim(&remote).to_str().unwrap()]);
+        let before = git_action_state_for_root(&root).unwrap();
+        let target = git_push_target_for_root(&root, &before.status).unwrap().unwrap();
+        git(&root, &["commit", "--allow-empty", "-m", "later commit"]);
+        assert!(git_push_for_target(&root, &target).is_err());
+        assert!(!git_result(&remote, &["rev-parse", "refs/heads/main"]).status.success());
+        git(&root, &["config", "remote.origin.vcs", "ssh"]);
+        assert!(git_action_state_for_root(&root).is_err());
+    }
+
+    #[test]
+    fn git_commit_defaults_to_index_then_can_include_worktree_and_untracked_files() {
+        let root = temp_repo("git-action-commit");
+        write(&root, "src/app.ts", "staged one\nstaged two\n");
+        git(&root, &["add", "src/app.ts"]);
+        write(&root, "src/app.ts", "working one\nworking two\nworking three\n");
+        write(&root, "readme.md", "working readme\n");
+        write(&root, "brand-new.txt", "new content\n");
+
+        let staged_state = git_action_state_for_root(&root).unwrap();
+        git_commit_for_root(&root, "staged only", false, &staged_state.revision).unwrap();
+        assert_eq!(git_output(&root, &["show", "HEAD:src/app.ts"]), "staged one\nstaged two\n");
+        assert_eq!(git_output(&root, &["status", "--porcelain"]), " M readme.md\n M src/app.ts\n?? brand-new.txt\n");
+
+        let all_state = git_action_state_for_root(&root).unwrap();
+        git_commit_for_root(&root, "include worktree", true, &all_state.revision).unwrap();
+        assert_eq!(git_output(&root, &["show", "HEAD:src/app.ts"]), "working one\nworking two\nworking three\n");
+        assert_eq!(git_output(&root, &["show", "HEAD:readme.md"]), "working readme\n");
+        assert_eq!(git_output(&root, &["show", "HEAD:brand-new.txt"]), "new content\n");
+        assert!(git_action_state_for_root(&root).unwrap().files.is_empty());
+    }
+
+    #[test]
+    fn git_commit_preserves_signing_and_clean_filter_requirements() {
+        let root = temp_repo("git-commit-requirements");
+        write(&root, "readme.md", "changed\n");
+        git(&root, &["config", "commit.gpgsign", "true"]);
+        let signed = git_action_state_for_root(&root).unwrap();
+        assert!(!signed.can_commit);
+        assert!(git_commit_for_root(&root, "must remain signed", true, &signed.revision).is_err());
+        git(&root, &["config", "commit.gpgsign", "false"]);
+        write(&root, ".gitattributes", "readme.md filter=custom\n");
+        let state = git_action_state_for_root(&root).unwrap();
+        let head = git_output(&root, &["rev-parse", "HEAD"]);
+        let index = fs::read(root.join(".git/index")).unwrap();
+        assert!(git_commit_for_root(&root, "do not bypass a clean filter", true, &state.revision).is_err());
+        assert_eq!(git_output(&root, &["rev-parse", "HEAD"]), head);
+        assert_eq!(fs::read(root.join(".git/index")).unwrap(), index);
+        assert!(!root.join(".git/index.lock").exists());
+    }
+
+    #[test]
+    fn git_live_totals_count_a_staged_rename_as_a_rename() {
+        let root = temp_repo("git-rename-totals");
+        git(&root, &["mv", "src/app.ts", "src/renamed.ts"]);
+        let state = git_action_state_for_root(&root).unwrap();
+        assert_eq!((state.status.added_lines, state.status.removed_lines), (Some(0), Some(0)));
+        assert_eq!(state.files[0].path, "src/renamed.ts");
+        assert_eq!((state.files[0].staged_added_lines, state.files[0].staged_removed_lines), (0, 0));
+    }
+
+    #[test]
+    fn git_live_totals_do_not_count_binary_newlines_as_added_text() {
+        let root = temp_repo("git-binary-totals");
+        fs::write(root.join("new.bin"), [0, 10, 10, 10]).unwrap();
+        let state = git_action_state_for_root(&root).unwrap();
+        assert_eq!(state.status.added_lines, Some(0));
+        assert!(state.files.iter().any(|file| file.path == "new.bin"));
+    }
+
+    #[test]
+    fn git_commit_rejects_empty_message_stale_revision_and_conflicts() {
+        let root = temp_repo("git-action-reject");
+        write(&root, "readme.md", "changed\n");
+        let state = git_action_state_for_root(&root).unwrap();
+        let head = git_output(&root, &["rev-parse", "HEAD"]);
+        assert!(git_commit_for_root(&root, " \n", true, &state.revision).is_err());
+        write(&root, "readme.md", "changed again\n");
+        assert!(git_commit_for_root(&root, "stale", true, &state.revision).is_err());
+        assert_eq!(git_output(&root, &["rev-parse", "HEAD"]), head);
+
+        git(&root, &["branch", "other"]);
+        write(&root, "readme.md", "main version\n");
+        git(&root, &["add", "readme.md"]);
+        git(&root, &["commit", "-m", "main change"]);
+        git(&root, &["checkout", "other"]);
+        write(&root, "readme.md", "other version\n");
+        git(&root, &["add", "readme.md"]);
+        git(&root, &["commit", "-m", "other change"]);
+        git(&root, &["checkout", "main"]);
+        assert!(!git_result(&root, &["merge", "other"]).status.success());
+
+        let conflicted = git_action_state_for_root(&root).unwrap();
+        assert!(!conflicted.can_commit);
+        assert!(conflicted.blocked_reason.is_some());
+        assert!(git_commit_for_root(&root, "conflict", true, &conflicted.revision).is_err());
+    }
+
+    #[test]
+    fn git_action_state_blocks_repository_subdirectories_and_resolves_push_upstream() {
+        let root = temp_repo("git-action-push");
+        let subdir_state = git_action_state_for_root(&root.join("src")).unwrap();
+        assert!(!subdir_state.can_commit && !subdir_state.can_push);
+        assert!(subdir_state.blocked_reason.is_some());
+
+        let remote = temp_dir("git-action-bare-remote");
+        git(&remote, &["init", "--bare"]);
+        let remote_text = strip_verbatim(&remote).to_string_lossy().to_string();
+        git(&root, &["remote", "add", "origin", &remote_text]);
+        git(&root, &["push", "--set-upstream", "origin", "main"]);
+        write(&root, "readme.md", "ahead\n");
+        git(&root, &["add", "readme.md"]);
+        git(&root, &["commit", "-m", "ahead"]);
+
+        let state = git_action_state_for_root(&root).unwrap();
+        assert!(state.can_push);
+        assert_eq!(state.push_remote.as_deref(), Some("origin"));
+        assert_eq!(state.tracking_branch.as_deref(), Some("origin/main"));
+        assert_eq!(state.status.ahead, Some(1));
+    }
+
+    fn session_git_paths(root: &Path, label: &str, session_id: &str) -> CodeDwellerPaths {
+        let data_root = temp_dir(&format!("{label}-data"));
+        let paths = CodeDwellerPaths::from_roots(
+            data_root,
+            "test".to_string(),
+            root.to_path_buf(),
+        );
+        paths.ensure_directories().unwrap();
+        crate::sessions::ensure_session(&paths, session_id, "Main").unwrap();
+        paths
+    }
+
+    fn record_session_code_write(paths: &CodeDwellerPaths, session_id: &str, path: &str) {
+        let event = serde_json::json!({
+            "type": "codeWritten",
+            "sessionId": session_id,
+            "codeModeEvent": "codeModeDiffApplied",
+            "payload": { "path": path }
+        });
+        fs::write(
+            paths.logs.join("execution-session-scope.log"),
+            format!("{}\n", event),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn session_git_commit_keeps_unrelated_staged_changes_out_and_staged() {
+        let root = temp_repo("git-session-staged-scope");
+        let session_id = "sess-git-staged-scope";
+        let paths = session_git_paths(&root, "git-session-staged-scope", session_id);
+        write(&root, "readme.md", "owned change\n");
+        write(&root, "src/util.ts", "unrelated staged\n");
+        git(&root, &["add", "readme.md", "src/util.ts"]);
+        record_session_code_write(&paths, session_id, "readme.md");
+
+        let state = git_action_state_for_session(&paths, session_id, &root).unwrap();
+        assert_eq!(
+            state.files.iter().map(|file| file.path.as_str()).collect::<Vec<_>>(),
+            vec!["readme.md"]
+        );
+        assert_eq!(state.excluded_count, 1);
+        assert!(state.can_commit);
+
+        git_commit_for_session(
+            &paths,
+            session_id,
+            &root,
+            "commit owned staged change",
+            false,
+            &state.revision,
+        )
+        .unwrap();
+
+        assert_eq!(
+            git_output(&root, &["show", "HEAD:readme.md"]),
+            "owned change\n"
+        );
+        assert_eq!(
+            git_output(&root, &["show", "HEAD:src/util.ts"]),
+            "util one\n"
+        );
+        assert_eq!(
+            git_output(&root, &["diff", "--cached", "--name-only"]),
+            "src/util.ts\n"
+        );
+    }
+
+    #[test]
+    fn session_git_commit_including_unstaged_never_adds_unrelated_worktree_changes() {
+        let root = temp_repo("git-session-worktree-scope");
+        let session_id = "sess-git-worktree-scope";
+        let paths = session_git_paths(&root, "git-session-worktree-scope", session_id);
+        write(&root, "readme.md", "owned unstaged\n");
+        write(&root, "src/util.ts", "unrelated unstaged\n");
+        record_session_code_write(&paths, session_id, "readme.md");
+
+        let state = git_action_state_for_session(&paths, session_id, &root).unwrap();
+        assert_eq!(state.files.len(), 1);
+        assert_eq!(state.excluded_count, 1);
+        git_commit_for_session(
+            &paths,
+            session_id,
+            &root,
+            "commit owned worktree change",
+            true,
+            &state.revision,
+        )
+        .unwrap();
+
+        assert_eq!(
+            git_output(&root, &["show", "HEAD:readme.md"]),
+            "owned unstaged\n"
+        );
+        assert_eq!(
+            git_output(&root, &["show", "HEAD:src/util.ts"]),
+            "util one\n"
+        );
+        assert_eq!(
+            git_output(&root, &["diff", "--name-only"]),
+            "src/util.ts\n"
+        );
+    }
+
+    #[test]
+    fn direct_ui_push_excludes_local_remotes_but_accepts_hosted_ssh() {
+        let root = temp_repo("git-session-push-transport");
+        let session_id = "sess-git-push-transport";
+        let paths = session_git_paths(&root, "git-session-push-transport", session_id);
+        let remote = temp_dir("git-session-push-local");
+        git(&remote, &["init", "--bare"]);
+        git(
+            &root,
+            &["remote", "add", "origin", strip_verbatim(&remote).to_str().unwrap()],
+        );
+
+        let local = git_action_state_for_session(&paths, session_id, &root).unwrap();
+        assert!(!local.can_push);
+        assert!(local
+            .push_blocked_reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("Local/file remotes are excluded")));
+
+        git(&root, &["remote", "set-url", "origin", "ssh://example.invalid/repo.git"]);
+        let ssh = git_action_state_for_session(&paths, session_id, &root).unwrap();
+        assert!(ssh.can_push);
+        assert_eq!(ssh.push_remote.as_deref(), Some("origin"));
+        assert_eq!(ssh.push_target.as_deref(), Some("origin/main"));
+    }
+
+    #[test]
+    fn direct_user_ui_git_push_obeys_protected_policy_denial() {
+        let root = temp_repo("git-action-policy");
+        let data_root = temp_dir("git-action-policy-data");
+        let paths = CodeDwellerPaths::from_roots(data_root.clone(), "test".to_string(), root.clone());
+        let mut config = crate::protected_policy::ProtectedPolicyConfig::default();
+        config.builtins.insert(
+            crate::permission_registry::EXTERNAL_IRREVERSIBLE.to_string(),
+            crate::protected_policy::ProtectedPolicy::AlwaysDeny,
+        );
+
+        let (classified, routing) = crate::tools::workspace_git_push_action_route(
+            &paths,
+            &root,
+            "origin",
+            "main",
+            &config,
+            crate::autonomous::AutonomousMode::Manual,
+            crate::protected_policy::PolicyDecision::Prompt,
+        );
+
+        assert_eq!(classified.action_class, crate::permission_registry::EXTERNAL_IRREVERSIBLE);
+        assert!(classified.required_permissions.contains(&crate::permission_registry::RUN.to_string()));
+        assert!(classified.required_permissions.contains(&crate::permission_registry::NETWORK_ACCESS.to_string()));
+        assert_eq!(routing.origin, "user-ui");
+        assert!(matches!(routing.policy_decision, crate::protected_policy::PolicyDecision::Deny));
+    }
+
+    fn git_result(root: &Path, args: &[&str]) -> std::process::Output {
+        let mut command = Command::new("git");
+        crate::windows_spawn::mark_no_window(&mut command);
+        command.arg("-C").arg(strip_verbatim(root)).args(args).output().unwrap()
+    }
+
+    fn git_output(root: &Path, args: &[&str]) -> String {
+        let output = git_result(root, args);
+        assert!(output.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&output.stderr));
+        String::from_utf8_lossy(&output.stdout).to_string()
+    }
 }
 
 fn ensure_git_repo(root: &Path) -> CommandResult<()> {
-    let inside = run_git_checked(root, &["rev-parse", "--is-inside-work-tree"])
-        .map(|stdout| stdout.trim() == "true")
-        .unwrap_or(false);
-    if inside {
-        Ok(())
-    } else {
-        Err(CommandError::GitFailed(
+    match run_git_checked(root, &["rev-parse", "--is-inside-work-tree"]) {
+        Ok(output) if output.trim() == "true" => Ok(()),
+        Ok(_) => Err(CommandError::GitFailed(
             "The selected project root is not a git repository.".to_string(),
-        ))
+        )),
+        Err(error) if error.starts_with("not a Git worktree:") => Err(CommandError::GitFailed(
+            "The selected project root is not a git repository.".to_string(),
+        )),
+        Err(error) => Err(CommandError::GitFailed(error)),
     }
 }
 
@@ -3439,13 +6696,14 @@ pub(crate) fn git_diff_page_for_scope(
         GitDiffScope::Folder { path } => ("folder", Some(validate_scope_path(root, path)?)),
         GitDiffScope::All => ("all", None),
     };
-    let descriptors = git_diff_file_descriptors(root, path.as_deref(), excluded_paths)
+    let (head_oid, descriptors) = git_diff_file_descriptors(root, path.as_deref(), excluded_paths, true)
         .map_err(CommandError::GitFailed)?;
 
     if matches!(scope, GitDiffScope::File { .. }) {
         let Some(descriptor) = descriptors.first() else {
             return Ok(WorkspaceGitDiff {
                 scope_kind: scope_kind.to_string(),
+                head_oid,
                 path,
                 diff: String::new(),
                 file_index: Vec::new(),
@@ -3455,7 +6713,7 @@ pub(crate) fn git_diff_page_for_scope(
                 complete: true,
             });
         };
-        let materialized = materialize_git_diff(root, descriptor)
+        let materialized = materialize_git_diff(root, descriptor, &head_oid)
             .map_err(|error| CommandError::GitFailed(format!("diff page: {error}")))?;
         let page = read_git_diff_page(materialized, cursor, max_bytes)
             .map_err(|error| CommandError::GitFailed(format!("diff page: {error}")))?;
@@ -3468,6 +6726,7 @@ pub(crate) fn git_diff_page_for_scope(
         );
         return Ok(WorkspaceGitDiff {
             scope_kind: scope_kind.to_string(),
+            head_oid,
             path,
             diff: page.content,
             file_index: vec![entry],
@@ -3504,7 +6763,7 @@ pub(crate) fn git_diff_page_for_scope(
             continue;
         }
 
-        let materialized = materialize_git_diff(root, &descriptor)
+        let materialized = materialize_git_diff(root, &descriptor, &head_oid)
             .map_err(|error| CommandError::GitFailed(format!("diff index: {error}")))?;
         let total_file_bytes = materialized.total_bytes;
         if total_file_bytes as usize > remaining {
@@ -3538,6 +6797,7 @@ pub(crate) fn git_diff_page_for_scope(
     let aggregate_bytes = aggregate.as_bytes().len() as u64;
     Ok(WorkspaceGitDiff {
         scope_kind: scope_kind.to_string(),
+        head_oid,
         path,
         returned_bytes: aggregate_bytes,
         diff: aggregate,
@@ -3552,19 +6812,31 @@ fn git_diff_file_descriptors(
     root: &Path,
     path: Option<&str>,
     excluded_paths: &[String],
-) -> Result<Vec<GitDiffFileDescriptor>, String> {
-    let mut name_status_args = vec!["diff", "HEAD", "--name-status", "-z", "--"];
+    include_identity: bool,
+) -> Result<(String, Vec<GitDiffFileDescriptor>), String> {
+    let status = run_git_checked(root, &["status", "--porcelain=v2", "--branch"])?;
+    let head_oid = status.lines()
+        .find_map(|line| line.strip_prefix("# branch.oid "))
+        .ok_or_else(|| "Git did not report the diff baseline revision".to_string())?
+        .to_string();
+    let initial = head_oid == "(initial)";
+    let mut name_status_args = vec!["diff", head_oid.as_str(), "--name-status", "-z", "--"];
     if let Some(path) = path {
         name_status_args.push(path);
     }
-    let name_status = run_git_checked(root, &name_status_args)?;
+    let name_status = if initial {
+        let mut args = vec!["ls-files", "--cached", "-z", "--"];
+        if let Some(path) = path { args.push(path); }
+        run_git_checked(root, &args)?.split('\0').filter(|path| !path.is_empty() && root.join(path).is_file())
+            .map(|path| format!("A\0{path}\0")).collect::<String>()
+    } else { run_git_checked(root, &name_status_args)? };
     let mut descriptors = parse_git_name_status(&name_status);
 
-    let mut numstat_args = vec!["diff", "HEAD", "--numstat", "--no-renames", "-z", "--"];
+    let mut numstat_args = vec!["diff", head_oid.as_str(), "--numstat", "-z", "--"];
     if let Some(path) = path {
         numstat_args.push(path);
     }
-    let stats = parse_git_numstat(&run_git_checked(root, &numstat_args)?);
+    let stats = if initial { HashMap::new() } else { parse_git_numstat(&run_git_checked(root, &numstat_args)?) };
     for descriptor in &mut descriptors {
         if let Some((added, removed)) = stats.get(&descriptor.path) {
             descriptor.added_lines = *added;
@@ -3580,9 +6852,17 @@ fn git_diff_file_descriptors(
             .as_ref()
             .and_then(|candidate| fs::metadata(candidate).ok())
             .map(|metadata| metadata.len());
-        descriptor.identity = existing_path
-            .as_deref()
-            .and_then(identity_for_diff_path);
+        // Only a diff body/cache needs a content fingerprint. Status totals
+        // must not hash every changed file again just to display +/- counts.
+        if include_identity {
+            descriptor.identity = existing_path.as_deref().and_then(identity_for_diff_path);
+        }
+        if initial {
+            // The initial working tree has the empty tree as its baseline.
+            descriptor.untracked = true;
+            descriptor.added_lines = count_file_lines(&root.join(&descriptor.path))
+                .ok_or_else(|| format!("Cannot read diff line counts for {}", descriptor.path))?;
+        }
     }
 
     let untracked = git_untracked_paths_for_scope(root, path)?;
@@ -3597,7 +6877,7 @@ fn git_diff_file_descriptors(
         let absolute = root.join(&untracked_path);
         let size_bytes = fs::metadata(&absolute).ok().map(|metadata| metadata.len());
         let added_lines = count_file_lines(&absolute).unwrap_or(0);
-        let identity = identity_for_diff_path(&absolute);
+        let identity = if include_identity { identity_for_diff_path(&absolute) } else { None };
         descriptors.push(GitDiffFileDescriptor {
             path: untracked_path.clone(),
             old_path: None,
@@ -3618,7 +6898,7 @@ fn git_diff_file_descriptors(
             .iter()
             .any(|excluded| excluded.replace('\\', "/") == entry.path)
     });
-    Ok(descriptors)
+    Ok((head_oid, descriptors))
 }
 
 fn parse_git_name_status(raw: &str) -> Vec<GitDiffFileDescriptor> {
@@ -3665,17 +6945,22 @@ fn parse_git_name_status(raw: &str) -> Vec<GitDiffFileDescriptor> {
 }
 
 fn parse_git_numstat(raw: &str) -> HashMap<String, (u64, u64)> {
-    raw.split('\0')
-        .filter_map(|record| {
-            let fields = record.split('\t').collect::<Vec<_>>();
-            if fields.len() != 3 || fields[2].is_empty() {
-                return None;
-            }
-            let added = fields[0].parse::<u64>().unwrap_or(0);
-            let removed = fields[1].parse::<u64>().unwrap_or(0);
-            Some((fields[2].replace('\\', "/"), (added, removed)))
-        })
-        .collect()
+    let mut records = raw.split('\0').filter(|record| !record.is_empty());
+    let mut stats = HashMap::new();
+    while let Some(record) = records.next() {
+        let fields = record.splitn(3, '\t').collect::<Vec<_>>();
+        if fields.len() != 3 { continue; }
+        let path = if fields[2].is_empty() {
+            // With -z, renamed files carry the old and new paths after the counts.
+            records.next();
+            let Some(path) = records.next() else { continue; };
+            path
+        } else { fields[2] };
+        let added = fields[0].parse::<u64>().unwrap_or(0);
+        let removed = fields[1].parse::<u64>().unwrap_or(0);
+        stats.insert(path.replace('\\', "/"), (added, removed));
+    }
+    stats
 }
 
 fn count_file_lines(path: &Path) -> Option<u64> {
@@ -3688,6 +6973,9 @@ fn count_file_lines(path: &Path) -> Option<u64> {
         let read = file.read(&mut buffer).ok()?;
         if read == 0 {
             break;
+        }
+        if bytes == 0 && buffer[..read.min(8000)].contains(&0) {
+            return Some(0);
         }
         lines = lines.saturating_add(buffer[..read].iter().filter(|byte| **byte == b'\n').count() as u64);
         bytes = bytes.saturating_add(read as u64);
@@ -3754,15 +7042,14 @@ fn workspace_git_diff_file(
     }
 }
 
-fn materialize_git_diff(root: &Path, descriptor: &GitDiffFileDescriptor) -> Result<MaterializedGitDiff, String> {
-    let mut command = Command::new("git");
-    crate::windows_spawn::mark_no_window(&mut command);
-    command.arg("-C").arg(strip_verbatim(root)).arg("diff");
+fn materialize_git_diff(root: &Path, descriptor: &GitDiffFileDescriptor, head_oid: &str) -> Result<MaterializedGitDiff, String> {
+    let mut command = crate::host_git::command(root)?;
+    command.args(["diff", "--no-ext-diff", "--no-textconv"]);
     if descriptor.untracked {
         command.args(["--no-index", "--no-color", "--", "/dev/null"]);
         command.arg(&descriptor.path);
     } else {
-        command.args(["HEAD", "--no-color", "--"]);
+        command.args([head_oid, "--no-color", "--"]);
         command.arg(&descriptor.path);
     }
     let mut child = command
@@ -3800,6 +7087,13 @@ fn materialize_git_diff(root: &Path, descriptor: &GitDiffFileDescriptor) -> Resu
     let status = child
         .wait()
         .map_err(|error| format!("wait for git diff: {error}"))?;
+    let current_identity = identity_for_diff_path(&root.join(&descriptor.path));
+    if current_identity != descriptor.identity {
+        return Err(format!(
+            "file changed while reading diff for {}; refresh/retry",
+            descriptor.path,
+        ));
+    }
     let allowed_nonzero = descriptor.untracked && status.code() == Some(1);
     if !status.success() && !allowed_nonzero {
         return Err(if stderr_text.trim().is_empty() {
@@ -3818,59 +7112,387 @@ fn materialize_git_diff(root: &Path, descriptor: &GitDiffFileDescriptor) -> Resu
     })
 }
 
+/// Where a continuation resumes, and against which worktree state.
+///
+/// Opaque to the frontend: it is produced and consumed here only. It carries
+/// the line numbers at the resume point so a continuation can state its own
+/// `@@` range without rescanning the diff from the start, and a snapshot id so
+/// a page taken against one worktree state cannot be stitched onto a page
+/// taken against another.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct GitDiffPageCursor {
+    snapshot: String,
+    offset: u64,
+    old_line: u64,
+    new_line: u64,
+}
+
+impl GitDiffPageCursor {
+    fn encode(&self) -> String {
+        format!(
+            "v1:{}:{}:{}:{}",
+            self.snapshot, self.offset, self.old_line, self.new_line
+        )
+    }
+
+    fn decode(raw: &str) -> Result<Self, String> {
+        let mut parts = raw.split(':');
+        let version = parts.next().unwrap_or_default();
+        if version != "v1" {
+            return Err("git_diff cursor is not a continuation token from this tool".to_string());
+        }
+        let snapshot = parts
+            .next()
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| "git_diff cursor is missing its snapshot".to_string())?
+            .to_string();
+        let mut number = |field: &str| -> Result<u64, String> {
+            parts
+                .next()
+                .and_then(|value| value.parse::<u64>().ok())
+                .ok_or_else(|| format!("git_diff cursor is missing {field}"))
+        };
+        let offset = number("its offset")?;
+        let old_line = number("its old line")?;
+        let new_line = number("its new line")?;
+        Ok(Self {
+            snapshot,
+            offset,
+            old_line,
+            new_line,
+        })
+    }
+}
+
+/// How many old-file and new-file lines a body fragment consumes. Context
+/// counts on both sides, `-` only on the old side, `+` only on the new side,
+/// and git's `\ No newline…` note is a remark about the line above rather than
+/// a line of either file.
+fn git_diff_body_line_counts(body: &str) -> (u64, u64) {
+    let mut old_lines = 0u64;
+    let mut new_lines = 0u64;
+    for line in body.lines() {
+        match line.as_bytes().first() {
+            Some(b'+') => new_lines += 1,
+            Some(b'-') => old_lines += 1,
+            Some(b'\\') => {}
+            _ => {
+                old_lines += 1;
+                new_lines += 1;
+            }
+        }
+    }
+    (old_lines, new_lines)
+}
+
+/// Advances old/new line counters across a body fragment, and reports the
+/// numbers a `@@` header establishes so a resume point stays anchored to the
+/// file's real line numbers rather than to a byte offset.
+fn git_diff_advance_line_numbers(body: &str, old_line: &mut u64, new_line: &mut u64) {
+    for line in body.lines() {
+        if let Some(range) = parse_hunk_header_starts(line) {
+            *old_line = range.0;
+            *new_line = range.1;
+            continue;
+        }
+        match line.as_bytes().first() {
+            Some(b'+') => *new_line += 1,
+            Some(b'-') => *old_line += 1,
+            Some(b'\\') => {}
+            _ => {
+                *old_line += 1;
+                *new_line += 1;
+            }
+        }
+    }
+}
+
+/// `@@ -a,b +c,d @@` → the two starts.
+fn parse_hunk_header_starts(line: &str) -> Option<(u64, u64)> {
+    let rest = line.strip_prefix("@@ -")?;
+    let (old, rest) = rest.split_once(" +")?;
+    let (new, _) = rest.split_once(" @@")?;
+    let start = |value: &str| value.split(',').next()?.parse::<u64>().ok();
+    Some((start(old)?, start(new)?))
+}
+
+/// Is this body line part of a replacement run?
+fn is_change_line(line: &str) -> bool {
+    matches!(line.as_bytes().first(), Some(b'+' | b'-'))
+        && !line.starts_with("+++ ")
+        && !line.starts_with("--- ")
+}
+
+/// Does this line leave a replacement run open?
+///
+/// `\ No newline at end of file` sits between the deletions and the additions
+/// whenever both sides lack a trailing newline — a whole-file rewrite, which
+/// is the commonest large replacement there is. It is a note about the line
+/// above, not a boundary, so treating it as one cut exactly where a
+/// replacement must not be cut.
+fn continues_change_run(line: &str) -> bool {
+    is_change_line(line) || line.starts_with('\\')
+}
+
+/// Byte offset of every line start in `text`, ending with `text.len()`.
+fn line_starts(text: &str) -> Vec<usize> {
+    let mut starts = vec![0usize];
+    for (index, byte) in text.bytes().enumerate() {
+        if byte == b'\n' {
+            starts.push(index + 1);
+        }
+    }
+    if starts.last().copied() != Some(text.len()) {
+        starts.push(text.len());
+    }
+    starts
+}
+
+/// Where a page should end, or `None` when the decision needs more bytes.
+///
+/// Three rules, in order of authority:
+///
+/// 1. Never split a line: half a line is not renderable.
+/// 2. Never split a replacement. A page that ends between a run of `-` lines
+///    and the `+` lines replacing them turns one replacement into a pure
+///    deletion followed by a pure insertion, because the continuation opens a
+///    fresh hunk. Every source line still appears exactly once, so a
+///    reconstruction test cannot see it — but side-by-side alignment and
+///    word-level old↔new pairing are both computed per change block, and both
+///    come out wrong. The change block, not the line, is the atomic unit.
+/// 3. Otherwise fit `max_bytes`.
+///
+/// Rules 1 and 2 outrank rule 3, so `max_bytes` is a target rather than a hard
+/// bound: a page always carries at least one whole line, and never less than a
+/// whole replacement, however large either is.
+fn choose_page_cut(text: &str, max_bytes: usize, at_eof: bool) -> Option<usize> {
+    if text.is_empty() {
+        // Nothing buffered yet is not the same as nothing left to read.
+        return at_eof.then_some(0);
+    }
+    let starts = line_starts(text);
+    let line_at = |index: usize| -> &str {
+        match starts.iter().position(|start| *start == index).and_then(|slot| starts.get(slot + 1)) {
+            Some(end) => &text[index..*end],
+            None => &text[index..],
+        }
+    };
+
+    // Rules 1 and 3: the most whole lines that fit, or one whole line when
+    // even that overruns the budget.
+    let mut cut = 0usize;
+    for start in starts.iter().skip(1) {
+        if cut > 0 && *start > max_bytes {
+            break;
+        }
+        cut = *start;
+        if *start >= max_bytes {
+            break;
+        }
+    }
+    if cut == 0 {
+        return at_eof.then_some(text.len());
+    }
+    if cut == text.len() {
+        // Cutting at the buffer's end leaves nothing to test rule 2 against.
+        return at_eof.then_some(cut);
+    }
+
+    // Rule 2: does a replacement straddle this cut?
+    if !is_change_line(line_at(cut)) {
+        return Some(cut);
+    }
+    let preceding: Vec<usize> = starts.iter().copied().take_while(|start| *start < cut).collect();
+    let block_start = preceding
+        .into_iter()
+        .rev()
+        .take_while(|start| continues_change_run(line_at(*start)))
+        .last();
+    match block_start {
+        // The run starts before this cut: hand the whole replacement over.
+        Some(start) if start > 0 => Some(start),
+        // The run starts exactly here, so the cut is already outside it.
+        None => Some(cut),
+        // The run starts at the page's first line and outgrows the budget.
+        // Carry it whole rather than break the pairing: the renderer needs all
+        // of a replacement to pair any of it.
+        Some(_) => {
+            for start in starts.iter().copied().filter(|start| *start >= cut) {
+                if start == text.len() {
+                    return at_eof.then_some(text.len());
+                }
+                if !continues_change_run(line_at(start)) {
+                    return Some(start);
+                }
+            }
+            at_eof.then_some(text.len())
+        }
+    }
+}
+
+/// Hashes the diff without holding it in memory.
+fn hash_diff_stream(file: &mut std::fs::File) -> Result<String, String> {
+    file.seek(SeekFrom::Start(0))
+        .map_err(|error| format!("seek diff page: {error}"))?;
+    let mut hasher = Sha256::new();
+    let mut chunk = vec![0u8; 64 * 1024];
+    loop {
+        let read = file
+            .read(&mut chunk)
+            .map_err(|error| format!("read diff page: {error}"))?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&chunk[..read]);
+    }
+    Ok(format!("{:x}", hasher.finalize())[..16].to_string())
+}
+
+/// Reads the `diff --git`/`index`/`---`/`+++` preamble from a bounded prefix.
+fn read_diff_preamble(file: &mut std::fs::File) -> Result<String, String> {
+    file.seek(SeekFrom::Start(0))
+        .map_err(|error| format!("seek diff preamble: {error}"))?;
+    // A file header is a handful of short lines; past this is body.
+    let mut prefix = vec![0u8; 8 * 1024];
+    let read = file
+        .read(&mut prefix)
+        .map_err(|error| format!("read diff preamble: {error}"))?;
+    prefix.truncate(read);
+    let text = String::from_utf8_lossy(&prefix);
+    let mut preamble = String::new();
+    for line in text.split_inclusive('\n') {
+        // A line without its newline means the prefix cut mid-header; stop
+        // rather than emit half of one.
+        if line.starts_with("@@") || !line.ends_with('\n') {
+            break;
+        }
+        preamble.push_str(line);
+    }
+    Ok(preamble)
+}
+
+/// Reads one structurally valid page of a single file's diff.
+///
+/// Byte-offset paging that only avoided splitting UTF-8 characters was not a
+/// rendering contract: it could split a patch line, a hunk, or a file header
+/// away from its body, and the frontend then parsed the fragment as though it
+/// were a diff. Every page this returns is independently renderable — it ends
+/// on a line boundary and outside any replacement, and a continuation
+/// re-states the file preamble and opens a hunk whose ranges describe exactly
+/// the lines it carries.
+///
+/// Memory is bounded by the page rather than the diff: the snapshot is hashed
+/// as a stream and only the page's own bytes are held. Time is still linear in
+/// the diff per page — both this hash and the `git diff` the caller re-runs
+/// for every page. Bounding that needs a materialization cache keyed by
+/// snapshot, which this does not have.
 fn read_git_diff_page(
     mut materialized: MaterializedGitDiff,
     cursor: Option<&str>,
     max_bytes: usize,
 ) -> Result<GitDiffPage, String> {
-    let start_byte = cursor
-        .unwrap_or("0")
-        .parse::<u64>()
-        .map_err(|_| "git_diff cursor must be a byte offset returned by the tool".to_string())?;
-    if start_byte > materialized.total_bytes {
-        return Err(format!(
-            "git_diff cursor {start_byte} is past the diff size {}",
-            materialized.total_bytes
-        ));
-    }
+    let total_bytes = materialized.total_bytes;
+    let snapshot = hash_diff_stream(materialized.file.as_file_mut())?;
+    let preamble = read_diff_preamble(materialized.file.as_file_mut())?;
+
+    let resume = match cursor {
+        None => None,
+        Some(raw) => {
+            let decoded = GitDiffPageCursor::decode(raw)?;
+            if decoded.snapshot != snapshot {
+                return Err(
+                    "the file changed since this diff page was requested; reload the diff"
+                        .to_string(),
+                );
+            }
+            if decoded.offset > total_bytes {
+                return Err(format!(
+                    "git_diff cursor {} is past the diff size {total_bytes}",
+                    decoded.offset
+                ));
+            }
+            Some(decoded)
+        }
+    };
+
+    let start_byte = resume.as_ref().map(|value| value.offset).unwrap_or(0);
     materialized
         .file
         .as_file_mut()
         .seek(SeekFrom::Start(start_byte))
         .map_err(|error| format!("seek diff page: {error}"))?;
-    let bytes_remaining = materialized.total_bytes.saturating_sub(start_byte);
-    let read_limit = bytes_remaining.min(max_bytes.saturating_add(4) as u64) as usize;
-    let mut buffer = vec![0u8; read_limit];
-    let read = materialized
-        .file
-        .as_file_mut()
-        .read(&mut buffer)
-        .map_err(|error| format!("read diff page: {error}"))?;
-    let mut returned_bytes = read.min(max_bytes);
-    loop {
-        match std::str::from_utf8(&buffer[..returned_bytes]) {
-            Ok(_) => break,
-            Err(error) if error.error_len().is_none() && returned_bytes > 0 => {
-                returned_bytes -= 1;
-            }
-            Err(_) => return Err("git diff page contained invalid UTF-8".to_string()),
+
+    // Read forward only until the cut is decidable, so a page holds its own
+    // bytes plus at most one oversized line or replacement — never the diff.
+    let mut buffer: Vec<u8> = Vec::new();
+    let mut chunk = vec![0u8; 32 * 1024];
+    let mut at_eof = false;
+    let body = loop {
+        // A chunk boundary can land inside a multi-byte character. The cut is
+        // always at a newline, so trimming the partial tail is safe; the next
+        // pass re-reads it.
+        let text = match std::str::from_utf8(&buffer) {
+            Ok(text) => text,
+            Err(error) => std::str::from_utf8(&buffer[..error.valid_up_to()])
+                .map_err(|_| "git diff page contained invalid UTF-8".to_string())?,
+        };
+        if let Some(cut) = choose_page_cut(text, max_bytes, at_eof) {
+            break text[..cut].to_string();
+        }
+        let read = materialized
+            .file
+            .as_file_mut()
+            .read(&mut chunk)
+            .map_err(|error| format!("read diff page: {error}"))?;
+        if read == 0 {
+            at_eof = true;
+        } else {
+            buffer.extend_from_slice(&chunk[..read]);
+        }
+    };
+
+    if body.is_empty() && start_byte < total_bytes {
+        return Err("git_diff could not advance past the next diff line".to_string());
+    }
+
+    let mut content = String::new();
+    if let Some(resume) = resume.as_ref() {
+        // Rebuild enough structure for the fragment to stand alone: the file
+        // preamble, then a hunk header for the lines this page actually holds
+        // — unless the page happens to begin on a header already.
+        content.push_str(&preamble);
+        let opens_with_header = body.starts_with("@@") || body.starts_with("diff --git ");
+        if !opens_with_header {
+            let (old_count, new_count) = git_diff_body_line_counts(&body);
+            content.push_str(&format!(
+                "@@ -{},{} +{},{} @@\n",
+                resume.old_line, old_count, resume.new_line, new_count
+            ));
         }
     }
-    if read > 0 && returned_bytes == 0 {
-        return Err(
-            "git_diff maxBytes is too small to return the next UTF-8 diff character".to_string(),
-        );
-    }
-    let end_byte = start_byte.saturating_add(returned_bytes as u64);
-    let has_more = end_byte < materialized.total_bytes;
+    content.push_str(&body);
+
+    let end_byte = start_byte.saturating_add(body.as_bytes().len() as u64);
+    let has_more = end_byte < total_bytes;
+    let next_cursor = has_more.then(|| {
+        let mut old_line = resume.as_ref().map(|value| value.old_line).unwrap_or(1);
+        let mut new_line = resume.as_ref().map(|value| value.new_line).unwrap_or(1);
+        git_diff_advance_line_numbers(&body, &mut old_line, &mut new_line);
+        GitDiffPageCursor {
+            snapshot: snapshot.clone(),
+            offset: end_byte,
+            old_line,
+            new_line,
+        }
+        .encode()
+    });
+
     Ok(GitDiffPage {
-        content: std::str::from_utf8(&buffer[..returned_bytes])
-            .map_err(|_| "git diff page contained invalid UTF-8".to_string())?
-            .to_string(),
-        returned_bytes: returned_bytes as u64,
-        total_bytes: materialized.total_bytes,
+        returned_bytes: content.as_bytes().len() as u64,
+        content,
+        total_bytes,
         complete: !has_more,
-        next_cursor: has_more.then(|| end_byte.to_string()),
+        next_cursor,
     })
 }
 
@@ -3897,7 +7519,8 @@ pub(crate) fn git_diff_for_scope_excluding_paths(
         GitDiffScope::Folder { path } => ("folder", Some(validate_scope_path(root, path)?)),
         GitDiffScope::All => ("all", None),
     };
-    let mut args = vec!["diff", "HEAD", "--no-color", "--"];
+    let head_oid = run_git_checked(root, &["rev-parse", "HEAD"]).map_err(CommandError::GitFailed)?.trim().to_string();
+    let mut args = vec!["diff", head_oid.as_str(), "--no-color", "--"];
     if let Some(path) = path.as_deref() {
         args.push(path);
     }
@@ -3924,6 +7547,7 @@ pub(crate) fn git_diff_for_scope_excluding_paths(
     let diff_bytes = diff.as_bytes().len() as u64;
     Ok(WorkspaceGitDiff {
         scope_kind: scope_kind.to_string(),
+        head_oid,
         path,
         diff,
         file_index: Vec::new(),
@@ -3950,7 +7574,7 @@ fn git_untracked_paths_for_scope(root: &Path, path: Option<&str>) -> Result<Vec<
         .collect())
 }
 
-pub(crate) fn git_status_for_root(root: &Path) -> CommandResult<WorkspaceGitStatus> {
+fn git_status_core_for_root(root: &Path) -> CommandResult<WorkspaceGitStatus> {
     ensure_git_repo(root)?;
     let raw = run_git_checked(root, &["status", "--porcelain=v2", "--branch"])
         .map_err(CommandError::GitFailed)?;
@@ -3961,11 +7585,15 @@ pub(crate) fn git_status_for_root(root: &Path) -> CommandResult<WorkspaceGitStat
     let mut untracked_count = 0u32;
     let mut ahead = None;
     let mut behind = None;
+    let mut head_oid = None;
     for line in raw.lines() {
-        if let Some(head) = line.strip_prefix("# branch.head ") {
+        if let Some(oid) = line.strip_prefix("# branch.oid ") {
+            if oid != "(initial)" { head_oid = Some(oid.to_string()); }
+        } else if let Some(head) = line.strip_prefix("# branch.head ") {
             if head == "(detached)" {
                 detached = true;
                 current_branch = run_git(root, &["rev-parse", "--short", "HEAD"])
+                    .map_err(CommandError::GitFailed)?
                     .map(|stdout| format!("detached @ {}", stdout.trim()))
                     .unwrap_or_else(|| "detached".to_string());
             } else {
@@ -4004,7 +7632,1225 @@ pub(crate) fn git_status_for_root(root: &Path) -> CommandResult<WorkspaceGitStat
         untracked_count,
         ahead,
         behind,
+        added_lines: None,
+        removed_lines: None,
+        head_oid,
     })
+}
+
+pub(crate) fn git_status_for_root(root: &Path) -> CommandResult<WorkspaceGitStatus> {
+    let mut status = git_status_core_for_root(root)?;
+    let (_, files) = git_diff_file_descriptors(root, None, &[], false).map_err(CommandError::GitFailed)?;
+    status.added_lines = Some(files.iter().map(|file| file.added_lines).sum());
+    status.removed_lines = Some(files.iter().map(|file| file.removed_lines).sum());
+    Ok(status)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct GitPushTarget {
+    remote: String,
+    source_branch: String,
+    source_oid: Option<String>,
+    branch: String,
+    tracking_branch: Option<String>,
+    url: String,
+}
+
+fn git_remote_transport(url: &str) -> Option<&'static str> {
+    if url.starts_with("https://") {
+        return Some("https");
+    }
+    if url.starts_with("http://") {
+        return Some("http");
+    }
+    if url.starts_with("ssh://") {
+        return Some("ssh");
+    }
+    // Git's SCP-like SSH spelling: git@host:owner/repo.git. Reject anything
+    // path-like before the colon so Windows drive paths never masquerade as
+    // network remotes.
+    if let Some((host, path)) = url.split_once(':') {
+        if !host.is_empty()
+            && !path.is_empty()
+            && !host.contains('/')
+            && !host.contains(char::from(92))
+            && host.contains('@')
+            && !url.contains("::")
+        {
+            return Some("ssh");
+        }
+    }
+    None
+}
+
+fn github_repository_from_url(url: &str) -> Option<String> {
+    let path = if let Some(rest) = url.strip_prefix("https://github.com/") {
+        rest
+    } else if let Some(rest) = url.strip_prefix("http://github.com/") {
+        rest
+    } else if let Some(rest) = url.strip_prefix("ssh://git@github.com/") {
+        rest
+    } else if let Some(rest) = url.strip_prefix("git@github.com:") {
+        rest
+    } else {
+        return None;
+    };
+    let path = path.trim_end_matches('/').trim_end_matches(".git");
+    let mut parts = path.split('/');
+    let owner = parts.next()?.trim();
+    let repo = parts.next()?.trim();
+    if owner.is_empty() || repo.is_empty() || parts.next().is_some() {
+        return None;
+    }
+    Some(format!("{owner}/{repo}"))
+}
+
+fn github_cli_binary(root: &Path) -> Option<PathBuf> {
+    let search_path = crate::mcp::effective_path();
+    crate::mcp::find_binary_matching("gh", &search_path, |path| {
+        let Ok(canonical) = path.canonicalize() else {
+            return false;
+        };
+        canonical.is_file() && !crate::path_safety::contains(root, &canonical)
+    })
+    .and_then(|path| path.canonicalize().ok())
+}
+
+fn github_cli_command(root: &Path) -> CommandResult<Command> {
+    let binary = github_cli_binary(root).ok_or_else(|| {
+        CommandError::GitFailed(
+            "GitHub CLI (gh) is not installed or is not available on PATH.".to_string(),
+        )
+    })?;
+    let mut command = Command::new(binary);
+    command.env_clear();
+    for key in [
+        "PATH",
+        "SystemRoot",
+        "WINDIR",
+        "TEMP",
+        "TMP",
+        "TMPDIR",
+        "USERPROFILE",
+        "HOME",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "NO_PROXY",
+    ] {
+        if let Some(value) = std::env::var_os(key) {
+            command.env(key, value);
+        }
+    }
+    command
+        .env("GH_PROMPT_DISABLED", "1")
+        .env("GH_PAGER", "cat")
+        .env("NO_COLOR", "1");
+    crate::windows_spawn::mark_no_window(&mut command);
+    Ok(command)
+}
+
+fn github_cli_authenticated(root: &Path) -> bool {
+    let Ok(mut command) = github_cli_command(root) else {
+        return false;
+    };
+    command
+        .args(["auth", "status", "--hostname", "github.com"])
+        .output()
+        .is_ok_and(|output| output.status.success())
+}
+
+fn git_remote_names(root: &Path) -> CommandResult<Vec<String>> {
+    let remotes = run_git_checked(root, &["remote"]).map_err(CommandError::GitFailed)?;
+    Ok(remotes
+        .lines()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .collect())
+}
+
+fn git_push_target_for_remote(
+    root: &Path,
+    status: &WorkspaceGitStatus,
+    remote: &str,
+) -> CommandResult<Option<GitPushTarget>> {
+    if status.detached || status.current_branch.is_empty() {
+        return Ok(None);
+    }
+    let names = git_remote_names(root)?;
+    if !names.iter().any(|name| name == remote) {
+        return Ok(None);
+    }
+    let urls = run_git_checked(root, &["remote", "get-url", "--push", "--all", remote])
+        .map_err(CommandError::GitFailed)?;
+    let urls = urls
+        .lines()
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+        .collect::<Vec<_>>();
+    if urls.len() != 1 {
+        return Ok(None);
+    }
+    let url = urls[0];
+    let safe_url = !(url.contains("::") && !url.contains("://"))
+        && !url.contains(char::from(10))
+        && !url.contains(char::from(13))
+        && !url.starts_with('-')
+        && (!url.contains("://")
+            || ["https://", "http://", "ssh://", "git://", "file://"]
+                .iter()
+                .any(|prefix| url.starts_with(prefix)));
+    if !safe_url {
+        return Ok(None);
+    }
+
+    let upstream = git_config_value(root, &format!("branch.{}.remote", status.current_branch))?;
+    let merge_ref = git_config_value(root, &format!("branch.{}.merge", status.current_branch))?;
+    let branch = if upstream.as_deref() == Some(remote) {
+        merge_ref
+            .as_deref()
+            .and_then(|reference| reference.strip_prefix("refs/heads/"))
+            .unwrap_or(&status.current_branch)
+            .to_string()
+    } else {
+        status.current_branch.clone()
+    };
+    validate_branch_name(&branch)?;
+    let tracking_branch = if upstream.as_deref() == Some(remote) {
+        merge_ref
+            .as_deref()
+            .and_then(|reference| reference.strip_prefix("refs/heads/"))
+            .map(|branch| format!("{remote}/{branch}"))
+    } else {
+        None
+    };
+    Ok(Some(GitPushTarget {
+        remote: remote.to_string(),
+        source_branch: status.current_branch.clone(),
+        source_oid: status.head_oid.clone(),
+        branch,
+        tracking_branch,
+        url: url.to_string(),
+    }))
+}
+
+fn git_network_push_targets_for_root(
+    root: &Path,
+    status: &WorkspaceGitStatus,
+) -> CommandResult<Vec<GitPushTarget>> {
+    let mut targets = Vec::new();
+    for remote in git_remote_names(root)? {
+        let Some(target) = git_push_target_for_remote(root, status, &remote)? else {
+            continue;
+        };
+        if git_remote_transport(&target.url).is_some() {
+            targets.push(target);
+        }
+    }
+    Ok(targets)
+}
+
+fn git_default_branch_for_remote(root: &Path, remote: &str) -> CommandResult<Option<String>> {
+    if let Ok(symbolic) = run_git_checked(
+        root,
+        &[
+            "symbolic-ref",
+            "--quiet",
+            "--short",
+            &format!("refs/remotes/{remote}/HEAD"),
+        ],
+    ) {
+        let symbolic = symbolic.trim();
+        if let Some(branch) = symbolic.strip_prefix(&format!("{remote}/")) {
+            if validate_branch_name(branch).is_ok() {
+                return Ok(Some(branch.to_string()));
+            }
+        }
+    }
+    for branch in ["main", "master"] {
+        let remote_ref = format!("refs/remotes/{remote}/{branch}");
+        let remote_exists =
+            run_git_checked(root, &["show-ref", "--verify", "--quiet", &remote_ref]).is_ok();
+        if remote_exists {
+            return Ok(Some(branch.to_string()));
+        }
+    }
+    Ok(None)
+}
+
+fn git_config_value(root: &Path, key: &str) -> CommandResult<Option<String>> {
+    git_config_value_in_scope(root, key, None)
+}
+
+fn git_config_value_in_scope(root: &Path, key: &str, scope: Option<&str>) -> CommandResult<Option<String>> {
+    let mut command = crate::host_git::command(root).map_err(CommandError::GitFailed)?;
+    command.arg("config");
+    if let Some(scope) = scope { command.arg(scope); }
+    let output = command.args(["--get", key])
+        .output().map_err(|error| CommandError::GitFailed(error.to_string()))?;
+    match output.status.code() {
+        Some(0) => Ok(Some(String::from_utf8_lossy(&output.stdout).trim().to_string())),
+        Some(1) => Ok(None),
+        _ => Err(CommandError::GitFailed(String::from_utf8_lossy(&output.stderr).trim().to_string())),
+    }
+}
+
+fn git_identity_value(root: &Path, key: &str) -> CommandResult<Option<String>> {
+    let local = if key == "commit.gpgsign" {
+        git_config_value_in_scope(root, key, Some("--worktree"))?
+            .or(git_config_value_in_scope(root, key, Some("--local"))?)
+    } else { git_config_value(root, key)? };
+    if let Some(value) = local { return Ok(Some(value)); }
+    // Read identity scalars only; global hooks, helpers and includes stay disabled for execution.
+    let mut command = crate::host_git::standalone_command().map_err(CommandError::GitFailed)?;
+    command.env_remove("GIT_CONFIG_GLOBAL");
+    let output = command.args(["config", "--global", "--no-includes", "--get", key]).output()
+        .map_err(|error| CommandError::GitFailed(error.to_string()))?;
+    match output.status.code() {
+        Some(0) => Ok(Some(String::from_utf8_lossy(&output.stdout).trim().to_string())),
+        Some(1) => Ok(None),
+        _ => Err(CommandError::GitFailed(String::from_utf8_lossy(&output.stderr).trim().to_string())),
+    }
+}
+
+fn git_commit_identity(root: &Path) -> CommandResult<Option<(String, String)>> {
+    match (git_identity_value(root, "user.name")?, git_identity_value(root, "user.email")?) {
+        (Some(name), Some(email)) if !name.is_empty() && !email.is_empty()
+            && !name.contains(['\0', '\r', '\n']) && !email.contains(['\0', '\r', '\n']) => Ok(Some((name, email))),
+        _ => Ok(None),
+    }
+}
+
+fn git_push_target_for_root(root: &Path, status: &WorkspaceGitStatus) -> CommandResult<Option<GitPushTarget>> {
+    if status.detached || status.current_branch.is_empty() { return Ok(None); }
+    let upstream = git_config_value(root, &format!("branch.{}.remote", status.current_branch))?;
+    let configured = git_config_value(root, &format!("branch.{}.pushRemote", status.current_branch))?
+        .or(git_config_value(root, "remote.pushDefault")?).or(upstream.clone());
+    let merge_ref = git_config_value(root, &format!("branch.{}.merge", status.current_branch))?;
+    let remotes = run_git_checked(root, &["remote"]).map_err(CommandError::GitFailed)?;
+    let names = remotes.lines().filter(|name| !name.is_empty()).collect::<Vec<_>>();
+    let remote = match configured {
+        Some(remote) if names.contains(&remote.as_str()) => remote,
+        Some(_) => return Ok(None),
+        None if names.len() == 1 => names[0].to_string(),
+        None => return Ok(None),
+    };
+    let urls = run_git_checked(root, &["remote", "get-url", "--push", "--all", &remote]).map_err(CommandError::GitFailed)?;
+    let urls = urls.lines().collect::<Vec<_>>();
+    if urls.len() != 1 { return Ok(None); }
+    let url = urls[0];
+    // A repository may name a transport helper. Direct Git UI never executes one.
+    let safe_url = !(url.contains("::") && !url.contains("://")) && !url.contains(['\n', '\r']) && !url.starts_with('-')
+        && (!url.contains("://") || ["https://", "http://", "ssh://", "git://", "file://"].iter().any(|prefix| url.starts_with(prefix)));
+    if !safe_url { return Ok(None); }
+    let branch = match merge_ref.as_deref().filter(|_| upstream.as_deref() == Some(remote.as_str())) {
+        Some(reference) => match reference.strip_prefix("refs/heads/") {
+            Some(branch) => branch.to_string(),
+            None => return Ok(None),
+        },
+        None => status.current_branch.clone(),
+    };
+    validate_branch_name(&branch)?;
+    let tracking_branch = match (upstream, merge_ref) {
+        (Some(remote), Some(reference)) => reference.strip_prefix("refs/heads/").map(|branch| format!("{remote}/{branch}")),
+        _ => None,
+    };
+    Ok(Some(GitPushTarget { remote, source_branch: status.current_branch.clone(), source_oid: status.head_oid.clone(), branch, tracking_branch, url: url.to_string() }))
+}
+
+fn git_push_availability(root: &Path, target: &GitPushTarget) -> CommandResult<(bool, bool)> {
+    let remote_ref = format!("refs/remotes/{}/{}", target.remote, target.branch);
+    let raw = run_git_checked(root, &["for-each-ref", "--format=%(objectname)", &remote_ref]).map_err(CommandError::GitFailed)?;
+    let cached = raw.trim();
+    if cached.is_empty() { return Ok((target.source_oid.is_some(), true)); }
+    let Some(head) = target.source_oid.as_deref() else { return Ok((false, false)); };
+    if cached == head { return Ok((false, true)); }
+    let output = crate::host_git::command(root).map_err(CommandError::GitFailed)?
+        .args(["merge-base", "--is-ancestor", cached, head]).output()
+        .map_err(|error| CommandError::GitFailed(error.to_string()))?;
+    match output.status.code() {
+        Some(0) => Ok((true, true)),
+        Some(1) => Ok((false, false)),
+        _ => Err(CommandError::GitFailed(String::from_utf8_lossy(&output.stderr).trim().to_string())),
+    }
+}
+
+fn git_remote_branch_oid(root: &Path, target: &GitPushTarget) -> CommandResult<Option<String>> {
+    let Some(transport) = git_remote_transport(&target.url) else {
+        return Ok(None);
+    };
+    let allowed_protocol = match transport {
+        "http" => "http",
+        "https" => "https",
+        "ssh" => "ssh",
+        _ => return Ok(None),
+    };
+    let mut command = crate::host_git::command(root).map_err(CommandError::GitFailed)?;
+    command.env("GIT_ALLOW_PROTOCOL", allowed_protocol);
+    let reference = format!("refs/heads/{}", target.branch);
+    let output = command
+        .args(["ls-remote", "--heads", "--", &target.remote, &reference])
+        .output()
+        .map_err(|error| CommandError::GitFailed(error.to_string()))?;
+    if !output.status.success() {
+        return Err(CommandError::GitFailed(
+            String::from_utf8_lossy(&output.stderr).trim().to_string(),
+        ));
+    }
+    let line = String::from_utf8_lossy(&output.stdout);
+    let oid = line
+        .lines()
+        .filter_map(|line| line.split_whitespace().next())
+        .find(|value| !value.is_empty())
+        .map(str::to_string);
+    Ok(oid)
+}
+
+fn session_commit_scope(
+    paths: &CodeDwellerPaths,
+    session_id: &str,
+    root: &Path,
+) -> CommandResult<BTreeSet<String>> {
+    let mut session_ids = BTreeSet::from([session_id.to_string()]);
+    let mut completed_runs = Vec::new();
+    let mut queue = vec![session_id.to_string()];
+
+    while let Some(parent) = queue.pop() {
+        for (run_id, run) in crate::sessions::agent_runs_for_parent(paths, &parent)? {
+            // A live/reviewable worker is not yet part of the parent's commit
+            // authority. Only a completed child can contribute source to the
+            // parent's explicit Git action.
+            if run.status != crate::sessions::RunStatus::Completed {
+                continue;
+            }
+            if session_ids.insert(run_id.clone()) {
+                queue.push(run_id.clone());
+                completed_runs.push((run_id, run));
+            }
+        }
+    }
+
+    let mut scope = crate::execution_stream::code_written_paths_for_sessions(paths, &session_ids)
+        .map_err(CommandError::ToolFailed)?;
+
+    // Private workers wrote in W, so their CodeWritten paths are still useful
+    // but their immutable Git result is the stronger proof of exactly what was
+    // accepted into this parent workspace. Add both sides of renames.
+    let root_identity = crate::path_safety::normalize(&root.to_string_lossy());
+    for (run_id, run) in completed_runs {
+        let Some(revision) = run.review_result_revision.or(run.takeover_result_revision) else {
+            continue;
+        };
+        let Ok(result) = crate::worker_results::WorkerResultStore::load(paths, &run_id, revision) else {
+            continue;
+        };
+        let Ok(disposition) = crate::worker_results::WorkerResultStore::load_disposition(
+            paths,
+            &run_id,
+            revision,
+        ) else {
+            continue;
+        };
+        if disposition.review != crate::worker_results::WorkerResultReviewDisposition::Accepted {
+            continue;
+        }
+        let Ok(source_disposition) =
+            crate::worker_results::WorkerResultStore::source_disposition_checked(&result)
+        else {
+            continue;
+        };
+        let target_root = match source_disposition {
+            crate::worker_results::WorkerResultSourceDisposition::PendingPrivateIntegration
+                if disposition.git == crate::worker_results::WorkerResultPortionDisposition::Accepted =>
+            {
+                result
+                    .target
+                    .integration_target
+                    .as_ref()
+                    .map(|target| target.effective_root.as_str())
+            }
+            crate::worker_results::WorkerResultSourceDisposition::AlreadyInEffectiveWorkspace => {
+                Some(result.target.effective_workspace_root.as_str())
+            }
+            _ => None,
+        };
+        if target_root
+            .map(crate::path_safety::normalize)
+            .as_deref()
+            != Some(root_identity.as_str())
+        {
+            continue;
+        }
+        let Some(delta) = result.git_source_delta.as_ref() else {
+            continue;
+        };
+        let raw = match run_git_checked(
+            root,
+            &[
+                "diff",
+                "--name-status",
+                "-z",
+                &delta.baseline_tree_oid,
+                &delta.candidate_tree_oid,
+                "--",
+            ],
+        ) {
+            Ok(raw) => raw,
+            Err(_) => continue,
+        };
+        for file in parse_git_name_status(&raw) {
+            scope.insert(file.path.replace('\\', "/"));
+            if let Some(old_path) = file.old_path {
+                scope.insert(old_path.replace('\\', "/"));
+            }
+            if let Some(new_path) = file.new_path {
+                scope.insert(new_path.replace('\\', "/"));
+            }
+        }
+    }
+
+    Ok(scope)
+}
+
+fn direct_ui_push_target_for_root(
+    root: &Path,
+    status: &WorkspaceGitStatus,
+) -> CommandResult<(Option<GitPushTarget>, Option<String>)> {
+    if let Some(configured) = git_push_target_for_root(root, status)? {
+        if git_remote_transport(&configured.url).is_some() {
+            return Ok((Some(configured), None));
+        }
+    }
+
+    let targets = git_network_push_targets_for_root(root, status)?;
+    match targets.as_slice() {
+        [target] => Ok((Some(target.clone()), None)),
+        [] => {
+            let remotes = git_remote_names(root)?;
+            let reason = if remotes.is_empty() {
+                "No hosted push remote is configured for this repository."
+            } else {
+                "No hosted push remote is configured. Local/file remotes are excluded from Commit/Push/PR; use Propagate for Code Dweller build propagation or add a hosted Git remote."
+            };
+            Ok((None, Some(reason.to_string())))
+        }
+        _ => Ok((
+            None,
+            Some(
+                "Multiple hosted push remotes are available. Choose the destination for this push."
+                    .to_string(),
+            ),
+        )),
+    }
+}
+
+fn git_action_state_for_scope(
+    root: &Path,
+    scope: Option<&BTreeSet<String>>,
+    direct_ui: bool,
+) -> CommandResult<WorkspaceGitActionState> {
+    let status = git_status_for_root(root)?;
+    let (_, descriptors) =
+        git_diff_file_descriptors(root, None, &[], true).map_err(CommandError::GitFailed)?;
+    let cached = parse_git_numstat(
+        &run_git_checked(root, &["diff", "--cached", "--numstat", "-z", "--"])
+            .map_err(CommandError::GitFailed)?,
+    );
+    let raw = run_git_checked(root, &["status", "--porcelain=v1", "-z", "--untracked-files=all"])
+        .map_err(CommandError::GitFailed)?;
+    let mut parts = raw.split('\0').filter(|part| !part.is_empty());
+    let mut flags = BTreeMap::<String, (bool, bool)>::new();
+    let mut conflicts = false;
+    while let Some(record) = parts.next() {
+        let bytes = record.as_bytes();
+        if bytes.len() < 4 {
+            return Err(CommandError::GitFailed(
+                "unrecognized Git status record".to_string(),
+            ));
+        }
+        let x = bytes[0];
+        let y = bytes[1];
+        conflicts |= x == b'U'
+            || y == b'U'
+            || (x == b'A' && y == b'A')
+            || (x == b'D' && y == b'D');
+        let path = record[3..].replace('\\', "/");
+        flags.insert(path, (x != b' ' && x != b'?', y != b' ' || x == b'?'));
+        if x == b'R' || x == b'C' || y == b'R' || y == b'C' {
+            parts.next();
+        }
+    }
+    let totals = descriptors
+        .iter()
+        .map(|file| {
+            (
+                file.path.replace('\\', "/"),
+                (file.added_lines, file.removed_lines),
+            )
+        })
+        .collect::<HashMap<_, _>>();
+    let all_files = flags
+        .into_iter()
+        .map(|(path, (staged, unstaged))| {
+            let (added_lines, removed_lines) =
+                totals.get(&path).copied().unwrap_or((0, 0));
+            let (staged_added_lines, staged_removed_lines) =
+                cached.get(&path).copied().unwrap_or((0, 0));
+            WorkspaceGitActionFile {
+                path,
+                staged,
+                unstaged,
+                added_lines,
+                removed_lines,
+                staged_added_lines,
+                staged_removed_lines,
+            }
+        })
+        .collect::<Vec<_>>();
+    let files = match scope {
+        Some(scope) => all_files
+            .iter()
+            .filter(|file| scope.contains(&file.path))
+            .cloned()
+            .collect::<Vec<_>>(),
+        None => all_files.clone(),
+    };
+    let excluded_files = match scope {
+        Some(scope) => all_files
+            .iter()
+            .filter(|file| !scope.contains(&file.path))
+            .cloned()
+            .collect::<Vec<_>>(),
+        None => Vec::new(),
+    };
+    let excluded_count = excluded_files.len() as u32;
+
+    let repo_root = crate::host_git::repository_root(root).map_err(CommandError::GitFailed)?;
+    let scope_valid = root
+        .canonicalize()
+        .map_err(|error| CommandError::GitFailed(error.to_string()))?
+        == repo_root;
+    let identity = git_commit_identity(root)?.is_some();
+    let signing = git_identity_value(root, "commit.gpgsign")?
+        .is_some_and(|value| value == "true" || value == "yes" || value == "1");
+    let operation = [
+        "MERGE_HEAD",
+        "CHERRY_PICK_HEAD",
+        "REVERT_HEAD",
+        "rebase-merge",
+        "rebase-apply",
+    ]
+    .iter()
+    .map(|name| {
+        run_git_checked(root, &["rev-parse", "--git-path", name])
+            .map(|value| root.join(value.trim()).exists())
+    })
+    .collect::<Result<Vec<_>, _>>()
+    .map_err(CommandError::GitFailed)?
+    .into_iter()
+    .any(|exists| exists);
+
+    let raw_target = if scope_valid && !conflicts && !operation {
+        git_push_target_for_root(root, &status)?
+    } else {
+        None
+    };
+    let network_targets = if direct_ui && scope_valid && !conflicts && !operation {
+        git_network_push_targets_for_root(root, &status)?
+    } else {
+        Vec::new()
+    };
+    let target = if direct_ui {
+        raw_target
+            .clone()
+            .filter(|target| git_remote_transport(&target.url).is_some())
+            .or_else(|| (network_targets.len() == 1).then(|| network_targets[0].clone()))
+    } else {
+        raw_target.clone()
+    };
+    let transport_reason = if direct_ui && target.is_none() {
+        if network_targets.len() > 1 {
+            Some("Multiple hosted push remotes are available. Choose the destination for this push.".to_string())
+        } else if network_targets.is_empty() {
+            let remote_count = git_remote_names(root)?.len();
+            if remote_count > 0 {
+                Some(
+                    "No hosted push remote is configured. Local/file remotes are excluded from Commit/Push/PR; use Propagate for Code Dweller build propagation or add a hosted Git remote."
+                        .to_string(),
+                )
+            } else {
+                Some("No hosted push remote is configured for this repository.".to_string())
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let push_target_candidates = if direct_ui {
+        network_targets.clone()
+    } else {
+        raw_target.clone().into_iter().collect()
+    };
+    let mut push_targets = Vec::new();
+    for candidate in &push_target_candidates {
+        let (candidate_can_push, candidate_can_push_after_commit) =
+            git_push_availability(root, candidate)?;
+        push_targets.push(WorkspaceGitPushTargetView {
+            remote: candidate.remote.clone(),
+            branch: candidate.branch.clone(),
+            url: candidate.url.clone(),
+            tracking_branch: candidate.tracking_branch.clone(),
+            github_repository: github_repository_from_url(&candidate.url),
+            default_branch: git_default_branch_for_remote(root, &candidate.remote)?,
+            can_push: candidate_can_push,
+            can_push_after_commit: candidate_can_push_after_commit,
+        });
+    }
+    let (can_push, can_push_after_commit) = match &target {
+        Some(target) => git_push_availability(root, target)?,
+        None => (false, false),
+    };
+    let github_cli_available = github_cli_binary(root).is_some();
+    let github_repository = target
+        .as_ref()
+        .and_then(|target| github_repository_from_url(&target.url));
+    let pr_base_branch = match target.as_ref() {
+        Some(target) if github_repository.is_some() => {
+            git_default_branch_for_remote(root, &target.remote)?
+        }
+        _ => None,
+    };
+
+    let repository_reason = if !scope_valid {
+        Some("Select the repository root to commit or push its full change scope.".to_string())
+    } else if conflicts || operation {
+        Some(
+            "Finish the merge, rebase, or conflict resolution before committing or pushing."
+                .to_string(),
+        )
+    } else {
+        None
+    };
+    let commit_blocked_reason = repository_reason.clone().or_else(|| {
+        if !identity {
+            Some("Configure your Git name and email before committing.".to_string())
+        } else if signing {
+            Some(
+                "Signing is enabled. Use your Git client for signed commits.".to_string(),
+            )
+        } else if files.is_empty() && excluded_count > 0 {
+            Some(
+                "No current changes are owned by this session. Other workspace changes were left out of the commit scope."
+                    .to_string(),
+            )
+        } else if files.is_empty() {
+            Some("There are no session-owned changes to commit.".to_string())
+        } else {
+            None
+        }
+    });
+    let push_blocked_reason = repository_reason
+        .clone()
+        .or(transport_reason)
+        .or_else(|| {
+            if target.is_none() {
+                Some("Choose a hosted push destination.".to_string())
+            } else if !can_push_after_commit {
+                Some("Update this branch from its push destination before pushing.".to_string())
+            } else if !can_push {
+                Some("The current branch has nothing to push.".to_string())
+            } else {
+                None
+            }
+        });
+    let pr_blocked_reason = repository_reason.clone().or_else(|| {
+        if target.is_none() {
+            Some("Choose a hosted GitHub push destination before creating a PR.".to_string())
+        } else if github_repository.is_none() {
+            Some("Create PR currently requires a GitHub remote.".to_string())
+        } else if !github_cli_available {
+            Some("Install GitHub CLI (gh) and sign in with gh auth login to create PRs from Code Dweller.".to_string())
+        } else if pr_base_branch.is_none() {
+            Some("Code Dweller could not determine the GitHub base branch. Fetch the remote default branch or configure its remote HEAD.".to_string())
+        } else {
+            None
+        }
+    });
+
+    let can_commit = scope_valid
+        && identity
+        && !signing
+        && !conflicts
+        && !operation
+        && files.iter().any(|file| file.staged || file.unstaged);
+    let raw_status =
+        run_git_checked(root, &["status", "--porcelain=v2", "--branch", "-z"])
+            .map_err(CommandError::GitFailed)?;
+    let mut revision = Sha256::new();
+    revision.update(root.to_string_lossy().as_bytes());
+    revision.update(raw_status.as_bytes());
+    for args in [
+        vec!["rev-parse", "--git-dir"],
+        vec!["ls-files", "--stage", "-z"],
+    ] {
+        revision.update(run_git_checked(root, &args).map_err(CommandError::GitFailed)?.as_bytes());
+    }
+    for descriptor in &descriptors {
+        revision.update(descriptor.path.as_bytes());
+        if let Some(identity) = &descriptor.identity {
+            revision.update(identity.sha256.as_bytes());
+        }
+    }
+    if let Some(scope) = scope {
+        for path in scope {
+            revision.update(path.as_bytes());
+            revision.update([0]);
+        }
+    }
+    revision.update(format!("{target:?}").as_bytes());
+    revision.update(format!("{raw_target:?}").as_bytes());
+    revision.update(format!("{push_target_candidates:?}").as_bytes());
+
+    Ok(WorkspaceGitActionState {
+        status,
+        files,
+        excluded_count,
+        excluded_files,
+        can_commit,
+        can_push,
+        can_push_after_commit,
+        push_targets,
+        push_remote: target.as_ref().map(|target| target.remote.clone()),
+        push_target: target
+            .as_ref()
+            .map(|target| format!("{}/{}", target.remote, target.branch)),
+        tracking_branch: target
+            .as_ref()
+            .and_then(|target| target.tracking_branch.clone()),
+        github_cli_available,
+        github_repository,
+        pr_base_branch,
+        pr_blocked_reason,
+        blocked_reason: commit_blocked_reason
+            .clone()
+            .or_else(|| push_blocked_reason.clone()),
+        commit_blocked_reason,
+        push_blocked_reason,
+        revision: format!("{:x}", revision.finalize()),
+    })
+}
+
+#[cfg(test)]
+fn git_action_state_for_root(root: &Path) -> CommandResult<WorkspaceGitActionState> {
+    git_action_state_for_scope(root, None, false)
+}
+
+fn git_action_state_for_session(
+    paths: &CodeDwellerPaths,
+    session_id: &str,
+    root: &Path,
+) -> CommandResult<WorkspaceGitActionState> {
+    let scope = session_commit_scope(paths, session_id, root)?;
+    git_action_state_for_scope(root, Some(&scope), true)
+}
+
+fn ensure_git_action_revision(state: &WorkspaceGitActionState, expected: &str) -> CommandResult<()> {
+    if expected.is_empty() || expected != state.revision {
+        return Err(CommandError::GitFailed("Git state changed since review. Refresh the dialog and review the changes again.".to_string()));
+    }
+    Ok(())
+}
+
+fn run_git_with_env_input(
+    root: &Path,
+    args: &[&str],
+    env: &[(&str, std::ffi::OsString)],
+    input: &[u8],
+) -> Result<String, String> {
+    let mut command = crate::host_git::command(root)?;
+    command.args(args);
+    crate::host_git::apply_extra_env(&mut command, env)?;
+    command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = command
+        .spawn()
+        .map_err(|error| format!("failed to run git: {error}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(input)
+            .map_err(|error| format!("write git stdin: {error}"))?;
+    }
+    let output = child
+        .wait_with_output()
+        .map_err(|error| format!("wait for git: {error}"))?;
+    if output.status.success() {
+        Ok(String::from_utf8_lossy(&output.stdout).to_string())
+    } else {
+        Err(String::from_utf8_lossy(&output.stderr).trim().to_string())
+    }
+}
+
+fn literal_git_pathspec(path: &str) -> String {
+    format!(":(literal){path}")
+}
+
+fn git_commit_for_session(
+    paths: &CodeDwellerPaths,
+    session_id: &str,
+    root: &Path,
+    message: &str,
+    include_unstaged: bool,
+    expected: &str,
+) -> CommandResult<WorkspaceGitStatus> {
+    const MAX_COMMIT_SCOPE_PATHS: usize = 256;
+
+    if message.trim().is_empty() || message.contains('\0') {
+        return Err(CommandError::GitFailed(
+            "A commit message is required.".to_string(),
+        ));
+    }
+
+    let state = git_action_state_for_session(paths, session_id, root)?;
+    ensure_git_action_revision(&state, expected)?;
+    if !state.can_commit {
+        return Err(CommandError::GitFailed(
+            state
+                .commit_blocked_reason
+                .unwrap_or_else(|| "No session-owned changes are available to commit.".to_string()),
+        ));
+    }
+
+    let scope = session_commit_scope(paths, session_id, root)?;
+    if scope.is_empty() {
+        return Err(CommandError::GitFailed(
+            "No session-owned changes are available to commit.".to_string(),
+        ));
+    }
+    if scope.len() > MAX_COMMIT_SCOPE_PATHS {
+        return Err(CommandError::GitFailed(format!(
+            "This session changed more than {MAX_COMMIT_SCOPE_PATHS} paths. Use your Git client to review and commit that unusually large scope."
+        )));
+    }
+    for path in &scope {
+        path_inside_root(root, path)?;
+    }
+    let pathspecs = scope
+        .iter()
+        .map(|path| literal_git_pathspec(path))
+        .collect::<Vec<_>>();
+
+    let index_text =
+        run_git_checked(root, &["rev-parse", "--git-path", "index"]).map_err(CommandError::GitFailed)?;
+    let index = root.join(index_text.trim());
+    let lock = index.with_file_name("index.lock");
+    let mut lock_file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&lock)
+        .map_err(|error| CommandError::GitFailed(format!("Cannot lock the Git index: {error}")))?;
+
+    let result = (|| {
+        let current = git_action_state_for_session(paths, session_id, root)?;
+        ensure_git_action_revision(&current, expected)?;
+
+        let index_parent = index
+            .parent()
+            .ok_or_else(|| CommandError::GitFailed("Git index has no directory".to_string()))?;
+        let temporary =
+            tempfile::tempdir_in(index_parent).map_err(|error| CommandError::GitFailed(error.to_string()))?;
+        let commit_index = temporary.path().join("commit-index");
+        let publish_index = temporary.path().join("publish-index");
+        let commit_env = crate::worker_workspace::temp_index_env(&commit_index);
+        let publish_env = crate::worker_workspace::temp_index_env(&publish_index);
+
+        let head_exists = current.status.head_oid.is_some();
+        if head_exists {
+            crate::worker_workspace::git_with_env(root, &["read-tree", "HEAD"], &commit_env)
+                .map_err(CommandError::GitFailed)?;
+        } else {
+            crate::worker_workspace::git_with_env(root, &["read-tree", "--empty"], &commit_env)
+                .map_err(CommandError::GitFailed)?;
+        }
+
+        if include_unstaged {
+            let mut attr_args = vec![
+                "check-attr".to_string(),
+                "-z".to_string(),
+                "filter".to_string(),
+                "--".to_string(),
+            ];
+            attr_args.extend(current.files.iter().map(|file| file.path.clone()));
+            let refs = attr_args.iter().map(String::as_str).collect::<Vec<_>>();
+            let attributes = run_git_checked(root, &refs).map_err(CommandError::GitFailed)?;
+            let fields = attributes
+                .split('\0')
+                .filter(|field| !field.is_empty())
+                .collect::<Vec<_>>();
+            if fields
+                .chunks_exact(3)
+                .any(|record| record[2] != "unspecified" && record[2] != "unset")
+            {
+                return Err(CommandError::GitFailed(
+                    "Git clean filters require your Git client. Stage those files there, then commit staged changes here."
+                        .to_string(),
+                ));
+            }
+            let mut args = vec!["add".to_string(), "-A".to_string(), "--".to_string()];
+            args.extend(pathspecs.iter().cloned());
+            let refs = args.iter().map(String::as_str).collect::<Vec<_>>();
+            crate::worker_workspace::git_with_env(root, &refs, &commit_env)
+                .map_err(CommandError::GitFailed)?;
+        } else {
+            let mut ls_args =
+                vec!["ls-files".to_string(), "--stage".to_string(), "-z".to_string(), "--".to_string()];
+            ls_args.extend(pathspecs.iter().cloned());
+            let refs = ls_args.iter().map(String::as_str).collect::<Vec<_>>();
+            let staged_entries = run_git_checked(root, &refs).map_err(CommandError::GitFailed)?;
+            if !staged_entries.is_empty() {
+                run_git_with_env_input(
+                    root,
+                    &["update-index", "-z", "--index-info"],
+                    &commit_env,
+                    staged_entries.as_bytes(),
+                )
+                .map_err(CommandError::GitFailed)?;
+            }
+
+            let mut deleted_args = vec![
+                "diff".to_string(),
+                "--cached".to_string(),
+                "--name-only".to_string(),
+                "-z".to_string(),
+                "--diff-filter=D".to_string(),
+                "--".to_string(),
+            ];
+            deleted_args.extend(pathspecs.iter().cloned());
+            let refs = deleted_args.iter().map(String::as_str).collect::<Vec<_>>();
+            let deleted = run_git_checked(root, &refs).map_err(CommandError::GitFailed)?;
+            let deleted_paths = deleted
+                .split('\0')
+                .filter(|path| !path.is_empty())
+                .map(literal_git_pathspec)
+                .collect::<Vec<_>>();
+            if !deleted_paths.is_empty() {
+                let mut args = vec![
+                    "update-index".to_string(),
+                    "--force-remove".to_string(),
+                    "--".to_string(),
+                ];
+                args.extend(deleted_paths);
+                let refs = args.iter().map(String::as_str).collect::<Vec<_>>();
+                crate::worker_workspace::git_with_env(root, &refs, &commit_env)
+                    .map_err(CommandError::GitFailed)?;
+            }
+        }
+
+        let staged_check = crate::worker_workspace::git_with_env(
+            root,
+            &["diff", "--cached", "--name-only"],
+            &commit_env,
+        )
+        .map_err(CommandError::GitFailed)?;
+        if staged_check.trim().is_empty() {
+            return Err(CommandError::GitFailed(
+                "No session-owned changes are selected for this commit.".to_string(),
+            ));
+        }
+
+        let (name, email) = git_commit_identity(root)?
+            .ok_or_else(|| CommandError::GitFailed("Git commit identity is unavailable.".to_string()))?;
+        let mut commit_identity_env = commit_env.clone();
+        commit_identity_env.extend([
+            ("GIT_AUTHOR_NAME", name.clone().into()),
+            ("GIT_COMMITTER_NAME", name.into()),
+            ("GIT_AUTHOR_EMAIL", email.clone().into()),
+            ("GIT_COMMITTER_EMAIL", email.into()),
+        ]);
+        crate::worker_workspace::git_with_env(
+            root,
+            &["commit", "-m", message.trim()],
+            &commit_identity_env,
+        )
+        .map_err(CommandError::GitFailed)?;
+
+        // Rebuild the real index from its pre-commit bytes, then reset only the
+        // paths included in this commit to the new HEAD. Unrelated staged work
+        // remains byte-for-byte represented in the published index.
+        match fs::copy(&index, &publish_index) {
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                crate::worker_workspace::git_with_env(root, &["read-tree", "--empty"], &publish_env)
+                    .map_err(CommandError::GitFailed)?;
+            }
+            Err(error) => {
+                return Err(CommandError::GitFailed(format!(
+                    "Commit succeeded, but the Git index could not be snapshotted: {error}"
+                )))
+            }
+        }
+        let mut reset_args = vec![
+            "reset".to_string(),
+            "-q".to_string(),
+            "HEAD".to_string(),
+            "--".to_string(),
+        ];
+        reset_args.extend(pathspecs.iter().cloned());
+        let refs = reset_args.iter().map(String::as_str).collect::<Vec<_>>();
+        crate::worker_workspace::git_with_env(root, &refs, &publish_env)
+            .map_err(|error| {
+                CommandError::GitFailed(format!(
+                    "Commit succeeded, but its paths could not be reconciled in the Git index: {error}"
+                ))
+            })?;
+
+        let bytes = fs::read(&publish_index).map_err(|error| {
+            CommandError::GitFailed(format!(
+                "Commit succeeded, but its reconciled Git index could not be read: {error}"
+            ))
+        })?;
+        lock_file
+            .write_all(&bytes)
+            .and_then(|_| lock_file.sync_all())
+            .map_err(|error| {
+                CommandError::GitFailed(format!(
+                    "Commit succeeded, but its Git index could not be saved: {error}"
+                ))
+            })?;
+        Ok(())
+    })();
+
+    drop(lock_file);
+    let result = match result {
+        Ok(()) => replace_file_atomically(&lock, &index).map_err(|error| {
+            CommandError::GitFailed(format!(
+                "Commit succeeded, but updating the Git index failed: {error}"
+            ))
+        }),
+        Err(error) => {
+            let _ = fs::remove_file(&lock);
+            Err(error)
+        }
+    };
+    result.and_then(|_| git_status_for_root(root))
+}
+
+#[cfg(test)]
+fn git_commit_for_root(root: &Path, message: &str, include_unstaged: bool, expected: &str) -> CommandResult<WorkspaceGitStatus> {
+    if message.trim().is_empty() || message.contains('\0') { return Err(CommandError::GitFailed("A commit message is required.".to_string())); }
+    let state = git_action_state_for_root(root)?;
+    ensure_git_action_revision(&state, expected)?;
+    if !state.can_commit || !state.files.iter().any(|file| file.staged || include_unstaged && file.unstaged) {
+        return Err(CommandError::GitFailed(state.blocked_reason.unwrap_or_else(|| "No selected changes to commit.".to_string())));
+    }
+    let index_text = run_git_checked(root, &["rev-parse", "--git-path", "index"]).map_err(CommandError::GitFailed)?;
+    let index = root.join(index_text.trim());
+    let lock = index.with_file_name("index.lock");
+    let mut lock_file = fs::OpenOptions::new().write(true).create_new(true).open(&lock)
+        .map_err(|error| CommandError::GitFailed(format!("Cannot lock the Git index: {error}")))?;
+    let mut published = false;
+    let result = (|| {
+        let current = git_action_state_for_root(root)?;
+        ensure_git_action_revision(&current, expected)?;
+        let temporary = tempfile::tempdir_in(index.parent().ok_or_else(|| CommandError::GitFailed("Git index has no directory".to_string()))?)
+            .map_err(|error| CommandError::GitFailed(error.to_string()))?;
+        let staged_index = temporary.path().join("index");
+        let mut env = crate::worker_workspace::temp_index_env(&staged_index);
+        let (name, email) = git_commit_identity(root)?.ok_or_else(|| CommandError::GitFailed("Git commit identity is unavailable.".to_string()))?;
+        env.extend([
+            ("GIT_AUTHOR_NAME", name.clone().into()), ("GIT_COMMITTER_NAME", name.into()),
+            ("GIT_AUTHOR_EMAIL", email.clone().into()), ("GIT_COMMITTER_EMAIL", email.into()),
+        ]);
+        match fs::copy(&index, &staged_index) {
+            Ok(_) => {},
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                crate::worker_workspace::git_with_env(root, &["read-tree", "--empty"], &env).map_err(CommandError::GitFailed)?;
+            },
+            Err(error) => return Err(CommandError::GitFailed(format!("Cannot snapshot the Git index: {error}"))),
+        }
+        if include_unstaged {
+            let mut args = vec!["check-attr", "-z", "filter", "--"];
+            args.extend(current.files.iter().map(|file| file.path.as_str()));
+            let attributes = run_git_checked(root, &args).map_err(CommandError::GitFailed)?;
+            let fields = attributes.split('\0').filter(|field| !field.is_empty()).collect::<Vec<_>>();
+            if fields.chunks_exact(3).any(|record| record[2] != "unspecified" && record[2] != "unset") {
+                return Err(CommandError::GitFailed("Git clean filters require your Git client. Stage those files there, then commit staged changes here.".to_string()));
+            }
+            crate::worker_workspace::git_with_env(root, &["add", "-A", "--", "."], &env).map_err(CommandError::GitFailed)?;
+        }
+        ensure_git_action_revision(&git_action_state_for_root(root)?, expected)?;
+        crate::worker_workspace::git_with_env(root, &["commit", "-m", message.trim()], &env).map_err(CommandError::GitFailed)?;
+        if include_unstaged {
+            let bytes = fs::read(&staged_index).map_err(|error| CommandError::GitFailed(format!("Commit succeeded, but its index could not be read: {error}")))?;
+            lock_file.write_all(&bytes).and_then(|_| lock_file.sync_all())
+                .map_err(|error| CommandError::GitFailed(format!("Commit succeeded, but its index could not be saved: {error}")))?;
+        }
+        Ok(())
+    })();
+    drop(lock_file);
+    let result = match result {
+        Ok(()) if include_unstaged => {
+            let publish = replace_file_atomically(&lock, &index)
+                .map_err(|error| CommandError::GitFailed(format!("Commit succeeded, but updating the index failed: {error}")));
+            published = publish.is_ok();
+            publish
+        },
+        Ok(()) => Ok(()),
+        Err(error) => Err(error),
+    };
+    if !published { let _ = fs::remove_file(&lock); }
+    result.and_then(|_| git_status_for_root(root))
+}
+
+fn git_push_for_target(root: &Path, target: &GitPushTarget) -> CommandResult<()> {
+    let mut command = crate::host_git::command(root).map_err(CommandError::GitFailed)?;
+    // Keep the guarded repository configuration handles alive while proving
+    // that the exact reviewed remote URL/branch still resolves identically.
+    if git_push_target_for_remote(root, &git_status_core_for_root(root)?, &target.remote)?
+        .as_ref()
+        != Some(target)
+    {
+        return Err(CommandError::GitFailed(
+            "The reviewed push target changed.".to_string(),
+        ));
+    }
+    let Some(transport) = git_remote_transport(&target.url) else {
+        return Err(CommandError::GitFailed(
+            "Commit/Push/PR only pushes to hosted HTTP(S) or SSH remotes. Local/file remotes belong to Propagate or another explicit local Git workflow."
+                .to_string(),
+        ));
+    };
+    let allowed_protocols = match transport {
+        "http" => "http",
+        "https" => "https",
+        "ssh" => "ssh",
+        _ => {
+            return Err(CommandError::GitFailed(
+                "Unsupported hosted Git transport.".to_string(),
+            ));
+        }
+    };
+    command.env("GIT_ALLOW_PROTOCOL", allowed_protocols);
+    command.arg("push");
+    let source = target.source_oid.as_deref().ok_or_else(|| {
+        CommandError::GitFailed("There is no reviewed commit to push.".to_string())
+    })?;
+    command.args([
+        "--porcelain",
+        "--",
+        &target.remote,
+        &format!("{source}:refs/heads/{}", target.branch),
+    ]);
+    let output = command
+        .output()
+        .map_err(|error| CommandError::GitFailed(error.to_string()))?;
+    if !output.status.success() {
+        return Err(CommandError::GitFailed(
+            String::from_utf8_lossy(&output.stderr).trim().to_string(),
+        ));
+    }
+    Ok(())
 }
 
 pub(crate) fn git_branches_for_root(root: &Path) -> CommandResult<WorkspaceGitBranches> {
@@ -4025,13 +8871,14 @@ pub(crate) fn git_branches_for_root(root: &Path) -> CommandResult<WorkspaceGitBr
         root,
         &["for-each-ref", "--format=%(refname:short)", "refs/remotes"],
     )
-    .unwrap_or_default()
+    .map_err(CommandError::GitFailed)?
     .lines()
     .map(str::trim)
     .filter(|line| !line.is_empty() && !line.ends_with("/HEAD"))
     .map(String::from)
     .collect::<Vec<_>>();
     let current = run_git(root, &["rev-parse", "--abbrev-ref", "HEAD"])
+        .map_err(CommandError::GitFailed)?
         .map(|stdout| stdout.trim().to_string())
         .filter(|branch| !branch.is_empty() && branch != "HEAD");
     Ok(WorkspaceGitBranches {

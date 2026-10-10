@@ -1,3 +1,5 @@
+import { useDismissableOverlay } from "../../lib/useDismissableOverlay";
+
 /** Which agents a loaded model answers for. */
 export type ModelActivationRole = "caveman" | "subagent" | "both";
 
@@ -36,10 +38,12 @@ export function ModelRoleDialog({
   onChoose: (role: ModelActivationRole) => void;
   onCancel: () => void;
 }) {
+  const overlayRef = useDismissableOverlay<HTMLDivElement>(true, onCancel);
+
   return (
     <div
+      ref={overlayRef}
       className="fixed inset-0 z-[120] flex items-center justify-center bg-[rgba(0,0,0,0.55)] backdrop-blur-[2px]"
-      onClick={onCancel}
       data-model-role-dialog={modelName}
     >
       <div
@@ -48,7 +52,6 @@ export function ModelRoleDialog({
         aria-labelledby="model-role-title"
         style={{ width: 420, maxWidth: "calc(100vw - 32px)" }}
         className="rounded-surface border border-[var(--glass-border-hi)] bg-[var(--bg-base)] p-6 shadow-[0_24px_80px_rgba(0,0,0,0.45)]"
-        onClick={(event) => event.stopPropagation()}
       >
         <div id="model-role-title" className="mb-1 text-title font-bold text-[var(--text-primary)]">
           Activate model for

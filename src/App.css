@@ -176,6 +176,31 @@ select option {
   color: var(--text-primary);
 }
 
+/*
+ * Diff/evidence cards need to read as one durable surface, not as transparent
+ * black laid over whichever chat color happens to sit behind them. Build the
+ * surface entirely from the active theme's own background ramp so custom
+ * themes inherit the same depth without inheriting a hard-coded hue.
+ */
+.change-summary-card {
+  background: color-mix(in srgb, var(--bg-elevated) 82%, var(--bg-surface) 18%);
+  box-shadow:
+    inset 0 1px 0 color-mix(in srgb, var(--border-active) 22%, transparent),
+    0 8px 24px color-mix(in srgb, var(--bg-base) 48%, transparent);
+}
+
+.change-summary-card-overflow {
+  background: color-mix(in srgb, var(--bg-surface) 78%, var(--bg-elevated) 22%);
+}
+
+.change-summary-file-row {
+  background: color-mix(in srgb, var(--bg-base) 34%, transparent);
+}
+
+.change-summary-file-row:hover {
+  background: color-mix(in srgb, var(--bg-hover) 42%, transparent);
+}
+
 :root[data-accent="blue"] {
   --mode-accent: var(--accent-blue);
   --mode-accent-rgb: 79, 157, 217;
@@ -478,6 +503,14 @@ button[aria-disabled="true"] {
 .chat-timeline-scroll {
   -webkit-mask-image: linear-gradient(to bottom, transparent 0%, black 32px);
   mask-image: linear-gradient(to bottom, transparent 0%, black 32px);
+}
+
+/* Preserve search, selection and disclosure state while skipping offscreen
+   layout and paint. Measured heights are remembered by the browser; a live
+   response always uses its real size for send-time anchoring and following. */
+.chat-timeline-message:not([data-chat-message-status="streaming"]) {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 240px;
 }
 
 .chat-stream-chunk--enter {

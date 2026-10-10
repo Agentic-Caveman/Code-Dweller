@@ -5,13 +5,16 @@ import {
   useFlintCapabilityStore,
 } from "../stores/flintCapabilityStore";
 import {
+  flintCapabilityDismiss,
   flintCapabilityDenyAlways,
   flintCapabilityGrant,
+  flintCapabilityResolveReviewed,
   flintWingetConsoleCommand,
   type FlintCapabilityRequest,
 } from "../ipc/flint";
-import { consoleStart, consoleStateSnapshot, consoleSubmitCommand } from "../ipc/console";
+import { consoleStart, consoleStateSnapshot, consoleSubmitCommand, consoleWrite } from "../ipc/console";
 import { describeError } from "../lib/describeError";
+import { exitMarkerCommand } from "../lib/consoleCommands";
 
 /** Poll the built-in console for the exit of a submitted command (same
  *  machinery as the MCP runtime remediation). */
@@ -34,11 +37,16 @@ export function flintCapabilityRequestPresentation(request: FlintCapabilityReque
   message: string;
   approveLabel: string;
 } {
+  const legacyFingerprintMigration =
+    request.kind === "invalid"
+    && request.detail.includes("predates executable fingerprinting");
   const message =
     request.kind === "missing"
       ? `The previously approved ${request.command} program is no longer available.`
       : request.kind === "changed"
         ? `${request.command} has changed since it was approved.`
+        : legacyFingerprintMigration
+          ? `${request.command} needs a one-time approval upgrade. Its saved path predates executable fingerprinting; approving it pins the current SHA-256. You will not be asked again unless that executable identity changes.`
         : request.kind === "invalid"
           ? `The saved ${request.command} approval can no longer be used safely.`
           : `${request.command} is not currently in the Approved Program List.`;
@@ -47,6 +55,8 @@ export function flintCapabilityRequestPresentation(request: FlintCapabilityReque
       ? "Approve this version"
       : request.kind === "missing"
         ? "Find replacement"
+        : legacyFingerprintMigration
+          ? "Upgrade approval"
         : request.kind === "invalid"
           ? "Re-approve program"
           : "Approve from PATH";
@@ -75,9 +85,9 @@ function FlintGrantCardBody({
   onSettled,
 }: {
   request: FlintCapabilityRequest;
-  onSettled: (command: string) => void;
+  onSettled: (request: FlintCapabilityRequest) => void;
 }) {
-  const [busy, setBusy] = useState<null | "path" | "winget" | "deny">(null);
+  const [busy, setBusy] = useState<null | "path" | "winget" | "deny" | "dismiss">(null);
   const [status, setStatus] = useState<string | null>(null);
   const [denyOpen, setDenyOpen] = useState(false);
   const [denyReason, setDenyReason] = useState("");
@@ -86,9 +96,15 @@ function FlintGrantCardBody({
     method: "path-grant" | "winget-grant",
     executable?: string | null,
   ) => {
-    const report = await flintCapabilityGrant(request.command, method, executable);
+    if (request.requestId && request.candidatePath && request.candidateSha256 && method === "path-grant") {
+      const resolved = await flintCapabilityResolveReviewed(request, "approve");
+      if (resolved) onSettled(request);
+      else setStatus("This request has already closed. Refresh pending requests if needed.");
+      return;
+    }
+    const report = await flintCapabilityGrant(request.command, method, executable, request.requestId);
     if (report.granted) {
-      onSettled(request.command);
+      onSettled(request);
     } else {
       setStatus(report.detail);
     }
@@ -114,10 +130,14 @@ function FlintGrantCardBody({
     setBusy("winget");
     setStatus("Installing via winget in the built-in console…");
     try {
-      await consoleStart();
+      const consoleState = await consoleStart();
+      const command = flintWingetConsoleCommand(request.wingetId);
       const record = await consoleSubmitCommand({
-        command: flintWingetConsoleCommand(request.wingetId),
+        command,
       });
+      const submitKey = consoleState.shell === "wslBash" ? "\n" : "\r";
+      await consoleWrite({ data: `${command}${submitKey}` });
+      await consoleWrite({ data: exitMarkerCommand(consoleState.shell) });
       const exitCode = await waitForConsoleExit(record.id);
       if (exitCode === 0) {
         await resolveFromPath("winget-grant", null);
@@ -141,8 +161,23 @@ function FlintGrantCardBody({
     setBusy("deny");
     setStatus(null);
     try {
-      await flintCapabilityDenyAlways(request.command, denyReason.trim());
-      onSettled(request.command);
+      if (request.requestId) await flintCapabilityResolveReviewed(request, "deny", denyReason.trim());
+      else await flintCapabilityDenyAlways(request.command, denyReason.trim());
+      onSettled(request);
+    } catch (error) {
+      setStatus(describeError(error));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleDismiss = async () => {
+    setBusy("dismiss");
+    setStatus(null);
+    try {
+      if (request.requestId) await flintCapabilityResolveReviewed(request, "dismiss");
+      else await flintCapabilityDismiss(request.command);
+      onSettled(request);
     } catch (error) {
       setStatus(describeError(error));
     } finally {
@@ -189,6 +224,13 @@ function FlintGrantCardBody({
             <p className="m-0 break-all text-ui text-[var(--text-secondary)]" data-flint-grant-approved-path>
               <span className="font-semibold text-[var(--text-primary)]">Approved location:</span>{" "}
               <span className="mono">{request.approvedPath}</span>
+            </p>
+          )}
+          {request.candidatePath && request.candidateSha256 && (
+            <p className="m-0 break-all text-ui text-[var(--text-secondary)]" data-flint-reviewed-candidate>
+              <span className="font-semibold text-[var(--text-primary)]">Version being reviewed:</span>{" "}
+              <span className="mono">{request.candidatePath}</span><br />
+              <span className="mono text-meta">SHA-256: {request.candidateSha256}</span>
             </p>
           )}
           <p className="m-0 text-ui text-[var(--text-muted)]">
@@ -263,10 +305,10 @@ function FlintGrantCardBody({
             type="button"
             data-flint-grant-dismiss
             disabled={busy !== null}
-            onClick={() => onSettled(request.command)}
+            onClick={() => void handleDismiss()}
             className="rounded-panel border border-[var(--border)] bg-[rgba(28,28,32,0.42)] px-4 py-2 text-body font-semibold text-[var(--text-secondary)] disabled:opacity-60"
           >
-            Not now
+            {busy === "dismiss" ? "Closing…" : "Not now"}
           </button>
         </div>
       </section>

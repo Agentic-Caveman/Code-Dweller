@@ -46,7 +46,7 @@ import {
 import { useModelControlStore } from "../../stores/modelControlStore";
 import { localLogoKey } from "../../models/modelCatalog";
 import { ProviderLogo } from "../model/ProviderLogo";
-import type { HuggingFaceExplorerResult, ModelDownloadProgress } from "../../ipc/modelControl";
+import type { HuggingFaceExplorerResult, ModelDownloadProgress, ModelGpuInfo } from "../../ipc/modelControl";
 
 /**
  * The Explorer.
@@ -59,13 +59,16 @@ import type { HuggingFaceExplorerResult, ModelDownloadProgress } from "../../ipc
  * happen if you ran it on this machine.
  *
  * So: a list you can scan, and a pane that answers those questions for the one
- * you picked. The choice of quantisation is one control, organised by what the
- * GPU can actually hold, and the repo's own card carries the rest.
+ * you picked. The choice of quantisation is one control, organised by a per-GPU
+ * weight estimate, while the repo's own card carries the rest.
  */
 export function ExplorerSection() {
   const query = useModelControlStore((store) => store.explorerQuery);
   const fitVramOnly = useModelControlStore((store) => store.fitVramOnly);
   const results = useModelControlStore((store) => store.explorerResults);
+  const nextCursor = useModelControlStore((store) => store.explorerNextCursor);
+  const searchLoading = useModelControlStore((store) => store.explorerSearchLoading);
+  const searchError = useModelControlStore((store) => store.explorerSearchError);
   const sort = useModelControlStore((store) => store.explorerSort);
   const setSort = useModelControlStore((store) => store.setExplorerSort);
   const selectedId = useModelControlStore((store) => store.selectedExplorerId);
@@ -74,6 +77,15 @@ export function ExplorerSection() {
   const initDownloadProgress = useModelControlStore((store) => store.initDownloadProgress);
   const downloads = useModelControlStore((store) => store.downloads);
   const totalVramMb = useModelControlStore((store) => store.state?.hardware.totalVramMb ?? 0);
+  const gpus = useModelControlStore((store) => store.state?.hardware.gpus ?? EMPTY_GPUS);
+  const tensorSplit = useModelControlStore((store) =>
+    Array.isArray(store.profile.tensorSplit) ? store.profile.tensorSplit : null,
+  );
+  const runtimeReserveMiB = useModelControlStore((store) =>
+    Math.max(2048, Number.isFinite(Number(store.profile.fitTarget))
+      ? Number(store.profile.fitTarget)
+      : 1024),
+  );
   const [draft, setDraft] = useState(query);
 
   useEffect(() => {
@@ -127,14 +139,14 @@ export function ExplorerSection() {
           type="button"
           data-fit-vram-filter={fitVramOnly}
           onClick={() => void searchExplorer(draft, !fitVramOnly)}
-          title={`Detected VRAM · ${formatMb(totalVramMb)}`}
+          title={`Approximate model-size filter. Per-file, per-GPU weight estimates appear after opening a repository. Detected total VRAM: ${formatMb(totalVramMb)}.`}
           className={`h-10 rounded-surface border px-3 text-body font-semibold transition ${
             fitVramOnly
               ? "border-[rgba(var(--mode-accent-rgb),0.4)] bg-[rgba(231,229,224,0.12)] text-[var(--mode-accent)]"
               : "border-[var(--border)] bg-[rgba(22,22,25,0.6)] text-[var(--text-secondary)]"
           }`}
         >
-          Fits {formatMb(totalVramMb)}
+          Estimate ≤ {formatMb(totalVramMb)}
         </button>
       </div>
 
@@ -145,7 +157,7 @@ export function ExplorerSection() {
               {query.trim() ? `Results for "${query.trim()}"` : "Our picks"}
             </SectionLabel>
             <span data-hf-result-count={ordered.length} className="mono text-label text-[var(--text-muted)]">
-              {ordered.length}
+              {ordered.length}{nextCursor ? "+" : ""}
             </span>
           </div>
           <div className="min-h-0 flex-1 overflow-y-auto pr-1" data-hf-result-list>
@@ -158,10 +170,30 @@ export function ExplorerSection() {
                   onSelect={() => selectModel(model.id)}
                 />
               ))}
-              {ordered.length === 0 && (
+              {ordered.length === 0 && searchLoading && (
+                <p className="m-0 px-2 py-6 text-center text-ui text-[var(--text-muted)]">Searching Hugging Face…</p>
+              )}
+              {ordered.length === 0 && !searchLoading && !searchError && (
                 <p className="m-0 px-2 py-6 text-center text-ui text-[var(--text-muted)]">
                   No GGUF repositories matched.
                 </p>
+              )}
+              {searchError && (
+                <div className="flex flex-col items-center gap-2 px-2 py-4 text-center text-ui text-[var(--status-red)]" role="alert">
+                  <span>{searchError}</span>
+                  <SmallButton tone="amber" onClick={() => void searchExplorer(query, fitVramOnly, Boolean(nextCursor))}>
+                    Retry
+                  </SmallButton>
+                </div>
+              )}
+              {nextCursor && !searchError && (
+                <SmallButton
+                  tone="amber"
+                  disabled={searchLoading}
+                  onClick={() => void searchExplorer(query, fitVramOnly, true)}
+                >
+                  {searchLoading ? "Loading more…" : "Load more results"}
+                </SmallButton>
               )}
             </div>
           </div>
@@ -170,13 +202,19 @@ export function ExplorerSection() {
 
         <div className="min-h-0 overflow-y-auto rounded-surface border border-[var(--border)] bg-[rgba(22,22,25,0.5)]">
           {selected ? (
-            <ModelDetail key={selected.id} model={selected} totalVramMb={totalVramMb} />
+            <ModelDetail
+              key={selected.id}
+              model={selected}
+              gpus={gpus}
+              tensorSplit={tensorSplit}
+              runtimeReserveMiB={runtimeReserveMiB}
+            />
           ) : (
             <div className="flex h-full flex-col items-center justify-center gap-2 p-8 text-center">
               <SectionLabel tone="muted">Nothing selected</SectionLabel>
               <p className="m-0 max-w-[420px] text-ui text-[var(--text-muted)]">
-                Pick a repository to see what it is, what it needs, and which quantisation
-                this machine can hold.
+                Pick a repository to see what it is, what it needs, and the per-GPU estimate
+                for each quantisation.
               </p>
             </div>
           )}
@@ -192,14 +230,17 @@ export function ExplorerSection() {
  * shows Unsloth here, next to the repository metadata where that belongs.
  */
 function RepoLogo({ model, size = 28 }: { model: HuggingFaceExplorerResult; size?: number }) {
-  const logoKey = `${model.hfOrg}:${model.provider}:${model.family}`;
+  // This icon belongs to the repository uploader. Passing model family or
+  // provider would override ggml-org's avatar with Xiaomi's MiMo brand,
+  // making the repository attribution visually misleading.
+  const logoKey = `repo:${model.hfOrg || model.provider}`;
   const logo = useModelControlStore((store) => store.logos[logoKey]);
   const loadLogo = useModelControlStore((store) => store.loadLogo);
   const [failed, setFailed] = useState(false);
 
   useEffect(() => {
-    void loadLogo(logoKey, model.hfOrg || model.provider, model.provider, model.family);
-  }, [loadLogo, logoKey, model.hfOrg, model.provider, model.family]);
+    void loadLogo(logoKey, model.hfOrg || model.provider);
+  }, [loadLogo, logoKey, model.hfOrg, model.provider]);
 
   const style = { width: size, height: size };
   return logo && !failed ? (
@@ -323,10 +364,14 @@ function ResultRow({
 
 function ModelDetail({
   model,
-  totalVramMb,
+  gpus,
+  tensorSplit,
+  runtimeReserveMiB,
 }: {
   model: HuggingFaceExplorerResult;
-  totalVramMb: number;
+  gpus: ModelGpuInfo[];
+  tensorSplit: number[] | null;
+  runtimeReserveMiB: number;
 }) {
   const rawFiles = useModelControlStore((store) => store.explorerFiles[model.id]);
   const filesLoading = useModelControlStore((store) => Boolean(store.explorerFileLoading[model.id]));
@@ -347,13 +392,25 @@ function ModelDetail({
   }, [loadGgufFiles, loadModelCard, model.id, model.hfRepo]);
 
   const files = useMemo(() => groupRepoFiles(rawFiles ?? []), [rawFiles]);
-  const choices = useMemo(() => quantChoices(files, totalVramMb), [files, totalVramMb]);
   const projector = useMemo(() => projectorFor(files), [files]);
+  const choices = useMemo(
+    () => quantChoices(
+      files,
+      gpus,
+      tensorSplit,
+      model.vision ? projector?.sizeBytes ?? 0 : 0,
+      runtimeReserveMiB,
+    ),
+    [files, gpus, model.vision, projector, runtimeReserveMiB, tensorSplit],
+  );
 
   // Default to the best quant this machine can hold, not the first file listed.
   useEffect(() => {
     if (choices.length === 0 || selectedPath) return;
-    const recommended = choices.find((choice) => choice.recommended) ?? choices[choices.length - 1];
+    const recommended = choices.find((choice) => choice.recommended)
+      ?? choices.find((choice) => choice.file.quantization !== "GGUF" && choice.verdict === "partial")
+      ?? choices.find((choice) => choice.file.quantization !== "GGUF")
+      ?? choices[0];
     setSelectedPath(recommended.file.path);
   }, [choices, selectedPath]);
 
@@ -410,7 +467,7 @@ function ModelDetail({
         {params && <Badge tone="blue">{params}</Badge>}
         {card?.architecture && <Badge tone="muted">{card.architecture}</Badge>}
         {context && <Badge tone="muted">{context} ctx</Badge>}
-        <Badge tone="gold">GGUF</Badge>
+        <Badge tone="gold">{files.some((file) => file.role === "weights") ? "GGUF" : "Repository"}</Badge>
         {card?.license && !UNSAID_LICENSES.has(card.license.toLowerCase()) && (
           <Badge tone="muted">{card.license}</Badge>
         )}
@@ -454,8 +511,8 @@ function ModelDetail({
                 triggerClassName="h-9 rounded-panel px-2.5 text-ui"
                 options={choices.map(({ file, verdict, recommended }) => ({
                   value: file.path,
-                  label: `${quantLabel(file)} · ${formatBytes(file.sizeBytes)}${
-                    recommended ? " · recommended" : verdict === "over" ? " · too large" : ""
+                  label: `${quantLabel(file, model.hfRepo)} · ${formatBytes(file.sizeBytes)}${
+                    recommended ? " · best estimate" : verdict === "over" ? " · too large" : ""
                   }`,
                 }))}
               />
@@ -494,6 +551,11 @@ function ModelDetail({
                   <span className="mono text-label text-[var(--text-muted)]">
                     + {projector.name} ({formatBytes(projector.sizeBytes)}) — the vision encoder,
                     without which the model cannot see
+                  </span>
+                )}
+                {choice.verdict !== "over" && choice.verdict !== "unverified" && (
+                  <span className="mono text-label text-[var(--text-muted)]">
+                    Estimate reserves {formatMb(runtimeReserveMiB)} per GPU; context and runtime allocations can still change fit.
                   </span>
                 )}
               </div>
@@ -539,9 +601,15 @@ function ModelDetail({
 const UNSAID_LICENSES = new Set(["other", "unknown", "unlicense-unknown"]);
 
 /** `UD-IQ2_M` and `IQ2_M` sit side by side in the same repo at the same size. */
-function quantLabel(file: ExplorerGgufFile): string {
-  return file.dynamic ? `${file.quantization} (dynamic)` : file.quantization;
+function quantLabel(file: ExplorerGgufFile, repo: string): string {
+  const quant = file.quantization === "GGUF" ? `Unclassified GGUF · ${file.name}` : file.quantization;
+  const dynamic = file.dynamic ? `${quant} (dynamic)` : quant;
+  return /(?:^|[-_.])mtp(?:[-_.]|$)/i.test(`${repo}/${file.name}`)
+    ? `${dynamic} · includes MTP`
+    : dynamic;
 }
+
+const EMPTY_GPUS: ModelGpuInfo[] = [];
 
 function formatEta(seconds?: number | null) {
   if (seconds == null || !Number.isFinite(seconds) || seconds <= 0) return null;

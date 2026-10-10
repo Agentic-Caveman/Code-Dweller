@@ -67,20 +67,16 @@ describe("verbatim transcript replay", () => {
 });
 
 describe("the verbatim replay gate", () => {
-  test("a frontier model keeps its transcript over either access path", () => {
-    // The route string is an access path, not a model class. Gating on the
-    // api-key spelling alone gave one model two behaviours depending on how it
-    // was paid for — the same split the backend removed from
-    // `preserve_full_transcript`.
-    expect(shouldKeepFullToolTranscriptForRoute("frontier", false)).toBe(true);
-    expect(shouldKeepFullToolTranscriptForRoute("subscription", false)).toBe(true);
+  test("a frontier model uses the same Frontier preference over either access path", () => {
+    expect(shouldKeepFullToolTranscriptForRoute("frontier", false, false)).toBe(false);
+    expect(shouldKeepFullToolTranscriptForRoute("subscription", false, false)).toBe(false);
+    expect(shouldKeepFullToolTranscriptForRoute("frontier", false, true)).toBe(true);
+    expect(shouldKeepFullToolTranscriptForRoute("subscription", false, true)).toBe(true);
   });
 
   test("local still answers to the preference alone", () => {
-    // The checkbox remains a local-route policy: it is what turns replay on
-    // there, and it must not be able to turn the frontier contract off.
-    expect(shouldKeepFullToolTranscriptForRoute("local", false)).toBe(false);
-    expect(shouldKeepFullToolTranscriptForRoute("local", true)).toBe(true);
-    expect(shouldKeepFullToolTranscriptForRoute(null, false)).toBe(false);
+    expect(shouldKeepFullToolTranscriptForRoute("local", false, true)).toBe(false);
+    expect(shouldKeepFullToolTranscriptForRoute("local", true, false)).toBe(true);
+    expect(shouldKeepFullToolTranscriptForRoute(null, false, true)).toBe(false);
   });
 });

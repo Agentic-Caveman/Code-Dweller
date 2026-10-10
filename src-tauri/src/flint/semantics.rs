@@ -1593,9 +1593,162 @@ fn external_command_semantics(
             true
         }
         "bun" => bun_semantics(args, sem),
+        "gh" => gh_semantics(args, sem),
         "node" => node_semantics(name, args, cwd, sem),
         "python" | "python3" => python_semantics(name, args, cwd, sem),
+        "rtk" => rtk_semantics(args, cwd, sem),
         _ => false,
+    }
+}
+
+fn gh_semantics(args: &[String], sem: &mut CommandSemantics) -> bool {
+    if is_help_request(args) {
+        sem.local_read = true;
+        return true;
+    }
+    let Some(family) = first_subcommand(args) else {
+        sem.local_read = true;
+        return true;
+    };
+    if family != "pr" {
+        return false;
+    }
+    let family_index = args
+        .iter()
+        .position(|arg| arg == "pr")
+        .unwrap_or(0);
+    let tail = &args[family_index.saturating_add(1)..];
+    if is_help_request(tail) {
+        sem.local_read = true;
+        return true;
+    }
+    let Some(action) = first_subcommand(tail) else {
+        sem.network = true;
+        sem.remote_read = true;
+        return true;
+    };
+    match action.as_str() {
+        "list" | "view" | "status" | "checks" | "diff" => {
+            sem.network = true;
+            sem.remote_read = true;
+            sem.remote_search = true;
+            true
+        }
+        "create" | "close" | "merge" | "reopen" | "edit" | "comment" | "review" => {
+            sem.network = true;
+            sem.external_irreversible = true;
+            true
+        }
+        _ => false,
+    }
+}
+
+fn rtk_semantics(args: &[String], cwd: &Path, sem: &mut CommandSemantics) -> bool {
+    // RTK is an output-filtering wrapper, not the effect owner. Classify the
+    // command it wraps instead of turning every `rtk cargo ...` / `rtk git ...`
+    // invocation into an opaque shell command merely because the outer binary
+    // is not a Flint builtin.
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "-v" | "-vv" | "-vvv" | "--ultra-compact" | "--skip-env" => index += 1,
+            _ => break,
+        }
+    }
+    let Some(subcommand) = args.get(index).map(|value| value.to_ascii_lowercase()) else {
+        sem.completeness = Completeness::Opaque;
+        return true;
+    };
+    let nested = &args[index + 1..];
+    match subcommand.as_str() {
+        "--version" | "-v" | "--help" | "-h" | "help" => true,
+        "cargo" => cargo_semantics(nested, cwd, sem),
+        "git" => git_semantics(nested, cwd, sem),
+        "bun" => bun_semantics(nested, sem),
+        "node" => node_semantics("node", nested, cwd, sem),
+        "python" | "python3" => python_semantics(subcommand.as_str(), nested, cwd, sem),
+        "rustfmt" => rustfmt_semantics(nested, cwd, sem),
+        "rustc" => {
+            sem.write = true;
+            true
+        }
+        "read" => {
+            sem.local_read = true;
+            true
+        }
+        "pytest" | "tsc" | "mypy" | "lint" => {
+            // These repo-standard RTK lanes execute project tooling and may
+            // write caches/build outputs. Conservative Write is still far more
+            // truthful than classifying the wrapper itself as unknown.
+            sem.write = true;
+            true
+        }
+        "prettier" => {
+            if nested.iter().any(|arg| matches!(arg.as_str(), "--check" | "-c")) {
+                sem.local_read = true;
+            } else {
+                sem.write = true;
+            }
+            true
+        }
+        "ruff" => {
+            if nested.iter().any(|arg| matches!(arg.as_str(), "--check" | "--no-fix"))
+                && !nested.iter().any(|arg| matches!(arg.as_str(), "--fix" | "--unsafe-fixes"))
+            {
+                sem.local_read = true;
+            } else {
+                sem.write = true;
+            }
+            true
+        }
+        "pip" | "pnpm" | "npm" => {
+            let operation = first_subcommand(nested);
+            match operation.as_deref() {
+                Some("list" | "ls" | "show" | "freeze" | "why") => sem.local_read = true,
+                Some("view" | "info" | "search") => {
+                    sem.network = true;
+                    sem.remote_read = true;
+                }
+                Some("run" | "test" | "exec" | "x" | "build") => sem.write = true,
+                Some("install" | "i" | "add" | "remove" | "rm" | "uninstall" | "update" | "up") => {
+                    sem.write = true;
+                    sem.network = true;
+                }
+                Some("publish") => {
+                    sem.write = true;
+                    sem.network = true;
+                    sem.external_irreversible = !is_dry_run(nested, false);
+                }
+                _ => {
+                    sem.completeness = Completeness::Opaque;
+                    return true;
+                }
+            }
+            true
+        }
+        "ls" | "tree" | "find" | "grep" | "rg" | "diff" => {
+            sem.local_read = true;
+            sem.local_search = true;
+            true
+        }
+        // These RTK commands execute the remaining argv and only change how
+        // its output is filtered/tracked. Preserve the child's exact semantic
+        // envelope. An unknown child therefore stays Opaque.
+        "proxy" | "test" | "err" | "summary" => {
+            if nested.is_empty() {
+                sem.completeness = Completeness::Opaque;
+            } else {
+                sem.absorb(analyze_argv_semantics(nested, cwd));
+            }
+            true
+        }
+        // `rtk run` explicitly crosses into a shell (`sh -c`). Treating its
+        // string payload as argv would erase shell expansion/redirection, so it
+        // deliberately remains opaque.
+        _ => {
+            sem.completeness = Completeness::Opaque;
+            true
+        }
     }
 }
 
@@ -1642,11 +1795,12 @@ fn indexed_subcommand(
     None
 }
 
-fn git_subcommand(args: &[String]) -> Option<(usize, String)> {
+pub(crate) fn git_subcommand(args: &[String]) -> Option<(usize, String)> {
     indexed_subcommand(
         args,
         &[
             "-c",
+            "-C",
             "--git-dir",
             "--work-tree",
             "--namespace",
@@ -1727,6 +1881,40 @@ fn resolve_operands(sem: &mut CommandSemantics, cwd: &Path, operands: &[String])
     }
 }
 
+/// Reuse Flint's Git classifier to decide whether a command is safe for an
+/// explicitly read-only repository. Unknown, mutating, network, and output-
+/// file forms do not receive that authority.
+pub(crate) fn git_read_only_invocation(args: &[String], cwd: &Path) -> bool {
+    let mut sem = CommandSemantics::default();
+    if !git_semantics(args, cwd, &mut sem)
+        || !sem.local_read
+        || sem.write
+        || sem.delete
+        || sem.network
+        || sem.host_persistence
+        || sem.os_destructive
+        || sem.external_irreversible
+        || sem.arbitrary_code_evaluation
+        || sem.residual_effects
+    {
+        return false;
+    }
+
+    let Some((sub_index, sub)) = git_subcommand(args) else {
+        return false;
+    };
+    let tail = &args[sub_index + 1..];
+    // A read-only root grants repository inspection, not arbitrary config
+    // files, no-index filesystem searches, or filter execution.
+    if sub == "config"
+        || (sub == "grep" && tail.iter().any(|arg| arg == "--no-index"))
+        || (sub == "cat-file" && tail.iter().any(|arg| matches!(arg.as_str(), "--filters" | "--textconv")))
+    {
+        return false;
+    }
+    true
+}
+
 fn git_semantics(args: &[String], cwd: &Path, sem: &mut CommandSemantics) -> bool {
     if is_help_request(args) {
         sem.local_read = true;
@@ -1742,13 +1930,31 @@ fn git_semantics(args: &[String], cwd: &Path, sem: &mut CommandSemantics) -> boo
         sem.local_read = true;
         return true;
     }
+    if tail.iter().take_while(|arg| arg.as_str() != "--").any(|arg| {
+        arg == "--output" || arg.starts_with("--output=") || arg == "-o" || arg.starts_with("-o")
+    }) {
+        sem.write = true;
+        return true;
+    }
     match sub.as_str() {
         // Inspection: reads the repository and working tree.
-        "status" | "diff" | "log" | "show" | "blame" | "ls-files" | "shortlog" | "reflog"
+        "status" | "diff" | "log" | "show" | "blame" | "ls-files" | "shortlog"
         | "cat-file" | "describe" | "rev-parse" | "grep" | "help" | "version" | "whatchanged"
-        | "diff-tree" | "show-branch" | "var" | "count-objects" | "fsck" | "merge-base" => {
+        | "diff-tree" | "show-branch" | "var" | "count-objects" | "merge-base" | "ls-tree" => {
             sem.local_read = true;
             sem.local_search = true;
+            true
+        }
+        "reflog" => {
+            let inner = first_subcommand(tail);
+            sem.local_read = inner.is_none() || matches!(inner.as_deref(), Some("show") | Some("list"));
+            sem.local_search = sem.local_read;
+            true
+        }
+        "fsck" => {
+            sem.local_read = !tail.iter().any(|arg| arg == "--lost-found");
+            sem.local_search = sem.local_read;
+            sem.write = !sem.local_read;
             true
         }
         "ls-remote" => {
@@ -1771,9 +1977,22 @@ fn git_semantics(args: &[String], cwd: &Path, sem: &mut CommandSemantics) -> boo
             true
         }
         "branch" => {
-            sem.local_read = !tail
-                .iter()
-                .any(|arg| matches!(arg.as_str(), "-d" | "-D" | "-m" | "-M" | "-c" | "-C"));
+            let mutating = tail.iter().any(|arg| {
+                matches!(
+                    arg.as_str(),
+                    "-d" | "-D" | "-m" | "-M" | "-c" | "-C" | "-f"
+                        | "--delete" | "--move" | "--copy" | "--force"
+                )
+            });
+            let list = tail.is_empty()
+                || tail.iter().any(|arg| {
+                    matches!(
+                        arg.as_str(),
+                        "-a" | "--all" | "-r" | "--remotes" | "-l" | "--list"
+                            | "--show-current"
+                    )
+                });
+            sem.local_read = list && !mutating;
             true
         }
         "tag" => {
@@ -1783,7 +2002,7 @@ fn git_semantics(args: &[String], cwd: &Path, sem: &mut CommandSemantics) -> boo
         }
         "stash" => {
             let inner = first_subcommand(tail);
-            sem.local_read = inner.is_none() || matches!(inner.as_deref(), Some("list") | Some("show"));
+            sem.local_read = matches!(inner.as_deref(), Some("list") | Some("show"));
             true
         }
         "worktree" => {
@@ -2220,6 +2439,96 @@ mod tests {
     }
 
     #[test]
+    fn git_inspection_classification_covers_read_only_roots_and_mutations() {
+        for command in [
+            "git log",
+            "git show HEAD",
+            "git rev-parse HEAD",
+            "git status",
+            "git diff",
+            "git branch --show-current",
+            "git ls-files",
+            "git ls-tree HEAD",
+            "git cat-file -p HEAD",
+        ] {
+            let sem = analyze(command);
+            assert!(sem.local_read, "{command} must be classified as a local read");
+            assert!(!sem.write && !sem.delete && !sem.network, "{command}");
+            let args = command
+                .strip_prefix("git ")
+                .unwrap()
+                .split_whitespace()
+                .map(str::to_string)
+                .collect::<Vec<_>>();
+            assert!(
+                git_read_only_invocation(&args, Path::new(r"E:\tracked")),
+                "{command} must be allowed for a tracked read-only repository"
+            );
+        }
+
+        for command in [
+            "git checkout main",
+            "git switch main",
+            "git reset --hard",
+            "git clean -fd",
+            "git add .",
+            "git commit -m change",
+            "git branch should-not-exist",
+            "git branch -f should-not-exist HEAD",
+            "git merge topic",
+            "git rebase main",
+            "git stash",
+            "git stash pop",
+            "git worktree add ../other main",
+            "git config user.name value",
+            "git push",
+            "git reflog expire --all",
+            "git diff --output=outside.patch",
+        ] {
+            let sem = analyze(command);
+            assert!(!sem.local_read, "{command} must not qualify as read-only Git");
+            let args = command
+                .strip_prefix("git ")
+                .unwrap()
+                .split_whitespace()
+                .map(str::to_string)
+                .collect::<Vec<_>>();
+            assert!(
+                !git_read_only_invocation(&args, Path::new(r"E:\tracked")),
+                "{command} must be denied for a tracked read-only repository"
+            );
+        }
+
+        let cwd = Path::new(r"E:\primary");
+        let tracked_log = vec![
+            "-C".to_string(),
+            r"E:\tracked-repo".to_string(),
+            "log".to_string(),
+        ];
+        assert!(git_read_only_invocation(&tracked_log, cwd));
+        assert!(!git_read_only_invocation(
+            &["-C".to_string(), r"E:\tracked-repo".to_string(), "reset".to_string()],
+            cwd,
+        ));
+        assert!(!git_read_only_invocation(
+            &["config".to_string(), "--get".to_string(), "user.name".to_string()],
+            cwd,
+        ));
+        assert!(!git_read_only_invocation(
+            &["grep".to_string(), "--no-index".to_string(), "secret".to_string(), "C:/".to_string()],
+            cwd,
+        ));
+        assert!(!git_read_only_invocation(
+            &["cat-file".to_string(), "--filters".to_string(), "-p".to_string(), "HEAD".to_string()],
+            cwd,
+        ));
+        assert!(!git_read_only_invocation(
+            &["diff".to_string(), "--output=outside.patch".to_string()],
+            cwd,
+        ));
+    }
+
+    #[test]
     fn git_restore_is_workspace_mutation_with_targets() {
         let sem = analyze("git restore -- src/foo.rs");
         assert!(sem.write);
@@ -2260,6 +2569,60 @@ mod tests {
     }
 
     #[test]
+    fn rtk_specialized_wrappers_inherit_child_semantics() {
+        let version = analyze("rtk --version");
+        assert_eq!(version.completeness, Completeness::Understood);
+        assert!(!version.mutates());
+
+        let cargo = analyze("rtk cargo test --manifest-path src-tauri/Cargo.toml knowledge");
+        assert_eq!(cargo.completeness, Completeness::Understood);
+        assert!(cargo.local_process);
+        assert!(cargo.mutates());
+
+        let git = analyze("rtk git diff --check");
+        assert_eq!(git.completeness, Completeness::Understood);
+        assert!(git.local_process);
+        assert!(!git.mutates());
+
+        let search = analyze("rtk rg -n knowledge src-tauri/src");
+        assert_eq!(search.completeness, Completeness::Understood);
+        assert!(search.local_read);
+        assert!(search.local_search);
+        assert!(!search.mutates());
+
+        let bun = analyze("rtk bun run build");
+        assert_eq!(bun.completeness, Completeness::Understood);
+        assert!(bun.local_process);
+        assert!(bun.mutates());
+
+        for command in [
+            "rtk pytest tests/",
+            "rtk tsc",
+            "rtk lint",
+            "rtk mypy",
+            "rtk prettier --check .",
+            "rtk ruff check .",
+            "rtk npm run build",
+            "rtk pnpm install",
+            "rtk pip list",
+        ] {
+            assert_ne!(analyze(command).completeness, Completeness::Opaque, "{command}");
+        }
+    }
+
+    #[test]
+    fn rtk_proxy_inherits_known_child_and_preserves_unknown_child() {
+        let known = analyze("rtk proxy cargo test --manifest-path src-tauri/Cargo.toml knowledge");
+        assert_eq!(known.completeness, Completeness::Understood);
+        assert!(known.local_process);
+        assert!(known.mutates());
+
+        let unknown = analyze("rtk proxy mystery-program --flag");
+        assert_eq!(unknown.completeness, Completeness::Opaque);
+        assert!(!unknown.execution_recognized || unknown.local_process);
+    }
+
+    #[test]
     fn modeled_external_runs_are_recognized_without_residual_effects() {
         for command in ["cargo test", "git status", "git fetch"] {
             let sem = analyze(command);
@@ -2272,6 +2635,21 @@ mod tests {
         let fetch = analyze("git fetch");
         assert!(fetch.write);
         assert!(fetch.network);
+    }
+
+    #[test]
+    fn github_pr_create_is_modeled_as_an_external_irreversible_network_action() {
+        let create = analyze("gh pr create --repo owner/repo --base main --head feature --title fix");
+        assert_eq!(create.completeness, Completeness::Understood);
+        assert!(create.network);
+        assert!(create.external_irreversible);
+        assert!(!create.residual_effects);
+
+        let view = analyze("gh pr view 42 --repo owner/repo");
+        assert_eq!(view.completeness, Completeness::Understood);
+        assert!(view.network);
+        assert!(view.remote_read);
+        assert!(!view.external_irreversible);
     }
 
     #[test]

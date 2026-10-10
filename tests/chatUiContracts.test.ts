@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { contextRingMetrics } from "../src/components/chat/contextMetrics";
 import { modelVisibleContextTokens, resolveContextProjection } from "../src/components/chat/contextOccupancy";
 import type { TokenCountPayload } from "../src/ipc/inference";
-import { buildToolsDrawerItems } from "../src/components/toolsDrawerModel";
+import { buildWorkstationMenuItems } from "../src/components/workstationMenuModel";
 import { createChatHistoryStore } from "../src/stores/chatHistoryStore";
 import { useSessionUiStore } from "../src/stores/sessionUiStore";
 import {
@@ -97,53 +97,21 @@ describe("the one occupancy meter (canonical: no second working-request row)", (
   });
 });
 
-describe("buildToolsDrawerItems", () => {
-  test("lists the unified viewport in the required Tools menu order", () => {
-    const items = buildToolsDrawerItems(false);
+describe("buildWorkstationMenuItems", () => {
+  test("carries the destinations the Tools drawer gave up, and no duplicate Browser", () => {
+    const items = buildWorkstationMenuItems(true);
 
-    // Browser and Artifacts were pulled out of the viewport into panels of
-    // their own; they sit next to it rather than inside it.
     expect(items.map((item) => item.title)).toEqual([
-      "Subagents",
-      "Viewport",
-      "Browser",
+      "New session panel",
       "Artifacts",
       "Project Root",
       "Terminal",
       "Cave Painting",
-      "Sessions",
     ]);
-    expect(items.find((item) => item.title === "Browser")?.action).toBe("browser");
-    expect(items.find((item) => item.title === "Artifacts")?.action).toBe("artifacts");
-    expect(items.find((item) => item.title === "Terminal")?.meta).toBe("shell · project workspace");
-    expect(items.find((item) => item.title === "Project Root")?.action).toBe("projectRoot");
-    expect(items.find((item) => item.title === "Viewport")?.action).toBe("viewport");
-    expect(items.find((item) => item.title === "Viewport")?.meta).toBe("status · diff · code · terminal · browser · reasoning");
-    expect(items.filter((item) => item.title !== "Cave Painting").every((item) => item.keyHint === null)).toBe(true);
+    // Browser already has a dedicated top-right control.
+    expect(items.map((item) => item.action)).not.toContain("browser");
     expect(items.find((item) => item.title === "Cave Painting")?.keyHint).toBe("Ctrl+Alt+P");
-  });
-
-  test("there is a single unified viewport action, not two identities", () => {
-    const actions = buildToolsDrawerItems(false).map((item) => item.action);
-    expect(actions).toContain("viewport");
-    expect(actions).not.toContain("agentViewport");
-    expect(actions).not.toContain("codeViewport");
-  });
-
-  test("keeps readable shortcut labels only when shortcuts are wired", () => {
-    const items = buildToolsDrawerItems(true);
-
-    expect(items.map((item) => item.keyHint)).toEqual([
-      "Ctrl+B",
-      "Ctrl+\\",
-      // Browser and Artifacts have no shortcut of their own yet.
-      null,
-      null,
-      null,
-      "Ctrl+`",
-      "Ctrl+Alt+P",
-      "Ctrl+Shift+S",
-    ]);
+    expect(buildWorkstationMenuItems(false).find((item) => item.title === "Terminal")?.keyHint).toBe(null);
   });
 });
 
@@ -194,8 +162,11 @@ describe("chat transcript mode invariants", () => {
     // fixed two-column Dual Session branch must not come back: the compact
     // control creates another normal session surface instead.
     expect(appSource).toContain("function SessionWorkspaceLayout");
-    expect(appSource).toContain("function NewSessionPanelControl");
-    expect(appSource).toContain("data-new-session-panel");
+    // The bare "+" became an overflow menu; adding a session panel is one of
+    // its items rather than the only thing the control could do.
+    expect(appSource).toContain("function WorkstationMenuControl");
+    expect(appSource).toContain("data-workstation-menu-action");
+    expect(appSource).toContain("data-workstation-menu-toggle");
     expect(appSource).toContain("createSessionInWorkstation()");
     expect(appSource).not.toContain("function DualSessionLayout");
     expect(appSource).not.toContain("data-dual-session");
@@ -282,16 +253,17 @@ describe("chat transcript mode invariants", () => {
     const previousResponseIndex = bubbleSource.indexOf("data-chat-previous-response");
     const actionErrorIndex = bubbleSource.indexOf("{actionError &&");
     const metricsIndex = bubbleSource.indexOf("<ChatTurnMetrics message={message} />");
-    const restoreButtonIndex = bubbleSource.indexOf("<TurnRestoreButton");
 
     expect(bubbleStart).toBeGreaterThanOrEqual(0);
     expect(bubbleEnd).toBeGreaterThan(bubbleStart);
-    for (const markerIndex of [previousResponseIndex, actionErrorIndex, metricsIndex, restoreButtonIndex]) {
+    for (const markerIndex of [previousResponseIndex, actionErrorIndex, metricsIndex]) {
       expect(markerIndex).toBeGreaterThanOrEqual(0);
     }
     expect(actionErrorIndex).toBeGreaterThan(previousResponseIndex);
     expect(actionErrorIndex).toBeLessThan(metricsIndex);
-    expect(metricsIndex).toBeLessThan(restoreButtonIndex);
+    // The misleading whole-turn Restore control was deliberately removed.
+    // Exact-turn Undo now lives on evidence-bound diff cards, never here.
+    expect(bubbleSource).not.toContain("<TurnRestoreButton");
   });
 });
 
@@ -305,6 +277,19 @@ describe("workstation session entry points", () => {
     expect(appSource).toContain("onOpenWorkstation={() => void handleOpenWorkstation(session.sessionId)}");
     expect(sessionCardSource).toContain("data-session-open-workstation");
     expect(sessionCardSource).toContain("Open in Workstation");
+  });
+
+  test("the session library owns one trash hook so destructive actions refresh the visible trash list", () => {
+    const appSource = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
+    const start = appSource.indexOf("function SessionsView");
+    const end = appSource.indexOf("function SessionFilterPill", start);
+    const sessionsViewSource = appSource.slice(start, end);
+
+    expect(sessionsViewSource.match(/useSessionTrash\(\)/g)?.length).toBe(1);
+    expect(sessionsViewSource).toContain("trashedSessions,");
+    expect(sessionsViewSource).toContain("refresh: refreshTrash,");
+    expect(sessionsViewSource).toContain("emptyTrash,");
+    expect(sessionsViewSource).toContain("setOpenError(describeError(error));");
   });
 });
 

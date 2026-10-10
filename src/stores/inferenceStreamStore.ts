@@ -105,6 +105,10 @@ interface InferenceStreamStore {
     requestId: string,
     options: AttachedStreamOptions,
   ) => Promise<InferenceStreamRun>;
+  /** Remove only this renderer's attachment to a backend-owned delegated run.
+   * The backend run remains live and its runtime truth stays owned by the
+   * AgentRun roster; reopening can attach fresh callbacks to the current host. */
+  detachAttachedStream: (sessionId: string, requestId: string) => void;
   retireAttachedStream: (sessionId: string, requestId: string) => void;
   cancelActive: (sessionId: string) => Promise<boolean>;
   /** Rebind a live request's Assistant render-segment identity after the
@@ -438,12 +442,33 @@ export const useInferenceStreamStore = create<InferenceStreamStore>((set, get) =
         options.onError?.(payload, run);
         retire();
       });
+      if (!isCurrent()) {
+        await tokenUnlisten();
+        await doneUnlisten();
+        await errorUnlisten();
+        return run;
+      }
       unlistenersByRequest.set(requestId, [tokenUnlisten, doneUnlisten, errorUnlisten]);
       return run;
     } catch (error) {
       retire();
       throw error;
     }
+  },
+  detachAttachedStream: (sessionIdValue, requestIdValue) => {
+    const sessionId = sessionIdValue.trim();
+    const requestId = requestIdValue.trim();
+    if (!sessionId || !requestId) return;
+    if (get().runsBySession[sessionId]?.requestId !== requestId) return;
+    set((state) => {
+      if (state.runsBySession[sessionId]?.requestId !== requestId) return state;
+      const runsBySession = { ...state.runsBySession };
+      delete runsBySession[sessionId];
+      return { runsBySession };
+    });
+    // Deliberately do NOT mark SessionRuntime idle: this is a view detach from
+    // backend-owned work, not retirement of the delegated request itself.
+    void clearRunUnlisteners(requestId);
   },
   retireAttachedStream: (sessionIdValue, requestIdValue) => {
     const sessionId = sessionIdValue.trim();

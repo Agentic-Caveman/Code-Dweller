@@ -35,6 +35,7 @@ const CHAIN_HEAD_PREFIX: &str = "CodeDweller_ActionLogChainHead_v2_";
 /// single authoritative recovery/acknowledgement state plus preserved evidence of
 /// the previous anchor; survives restart independently of current chain validity.
 const INCIDENT_PREFIX: &str = "CodeDweller_ActionLogIncident_v2_";
+const ROOT_MIGRATION_PREFIX: &str = "CodeDweller_ActionLogRootMigration_v1_";
 const GENESIS: &str = "GENESIS";
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
@@ -149,6 +150,9 @@ struct ValidationState {
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 enum IncidentStage {
+    /// An integrity invariant could not be read or proved. Preserve history and
+    /// require successful authoritative verification before acknowledgement.
+    VerificationRequired,
     /// Incident recorded; the suspect active log has not yet been quarantined.
     Detected,
     /// Suspect log renamed to its quarantine name; fresh chain not yet created.
@@ -183,6 +187,8 @@ struct ActionLogIncident {
     detected_at: String,
     root_id: String,
     reason_code: String,
+    #[serde(default)]
+    verification_error: Option<String>,
     /// `true` when the suspect chain was internally invalid; `false` when it was
     /// internally valid but disagreed with its root-scoped anchor.
     internally_invalid: bool,
@@ -193,6 +199,25 @@ struct ActionLogIncident {
     quarantine_hash: Option<String>,
     stage: IncidentStage,
     status: IncidentStatus,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActionLogRecoveryOptions {
+    incident_id: String,
+    recovery_required: bool,
+}
+
+/// Protected migration intent permits crash recovery; completion prevents an
+/// old source anchor from being replayed after destination authority is lost.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ActionLogRootMigration {
+    root_id: String,
+    previous_root_id: String,
+    anchor: ChainHeadState,
+    previous_incident: Option<ActionLogIncident>,
+    completed: bool,
 }
 
 /// Abstraction over the credential store backing the chain head and incident
@@ -429,6 +454,190 @@ impl AutonomousState {
             })
     }
 
+    /// Adopt a moved log only when its entire history matches the previous
+    /// root's protected anchor. Existing destination authority is never replaced,
+    /// and the previous root's credentials and evidence remain untouched.
+    fn migrate_chain_head_from_root(
+        &self,
+        paths: &CodeDwellerPaths,
+        previous_root: &Path,
+    ) -> CommandResult<bool> {
+        if !previous_root.is_absolute() || !paths.data_root.is_absolute() {
+            return Err(CommandError::AutonomousFailed(
+                "action-log migration requires absolute data-root paths".to_string(),
+            ));
+        }
+        if normalized_root_identity(previous_root) == normalized_root_identity(&paths.data_root) {
+            return Ok(false);
+        }
+        let destination_anchor = self.read_chain_head(&self.head_target).map_err(|error| {
+            CommandError::AutonomousFailed(format!("read destination action-log anchor: {error}"))
+        })?;
+        let previous = CodeDwellerPaths::for_data_root(previous_root.to_path_buf());
+        let previous_id = data_root_id(&previous);
+        let migration_target = format!("{ROOT_MIGRATION_PREFIX}{}", self.root_id);
+        let raw = self.keystore.get(&migration_target).map_err(|error| {
+            CommandError::AutonomousFailed(format!("read action-log root migration: {error}"))
+        })?;
+        let existing: Option<ActionLogRootMigration> = raw.as_deref().map(serde_json::from_str)
+            .transpose().map_err(|error| {
+                CommandError::AutonomousFailed(format!("parse action-log root migration: {error}"))
+            })?;
+        if existing.as_ref().is_some_and(|migration|
+            migration.root_id != self.root_id
+                || (destination_anchor.is_none() && migration.previous_root_id != previous_id))
+        {
+            return Err(CommandError::AutonomousFailed(
+                "action-log migration record belongs to different data roots".to_string(),
+            ));
+        }
+        let persist_migration = |migration: &ActionLogRootMigration| -> CommandResult<()> {
+            let body = serde_json::to_string(migration).map_err(|error| {
+                CommandError::AutonomousFailed(format!("serialize action-log migration: {error}"))
+            })?;
+            self.keystore.set(&migration_target, &body).map_err(|error| {
+                CommandError::AutonomousFailed(format!("persist action-log migration: {error}"))
+            })
+        };
+        if destination_anchor.is_some() {
+            if let Some(mut migration) = existing.filter(|migration| !migration.completed) {
+                self.sync_head_from_fresh_chain(paths)?;
+                migration.completed = true;
+                persist_migration(&migration)?;
+            }
+            return Ok(false);
+        }
+        if existing.as_ref().is_some_and(|migration| migration.completed) {
+            return Err(CommandError::AutonomousFailed(
+                "previously migrated data root has lost its protected anchor; refusing to replay the old migration".to_string(),
+            ));
+        }
+        let new_migration = existing.is_none();
+        let mut migration = if let Some(migration) = existing {
+            migration
+        } else {
+            let previous_target = format!("{CHAIN_HEAD_PREFIX}{previous_id}");
+            let Some(anchor) = self.read_chain_head(&previous_target).map_err(|error| {
+                CommandError::AutonomousFailed(format!("read previous data-root action-log anchor: {error}"))
+            })? else {
+                return Ok(false);
+            };
+            let target = format!("{INCIDENT_PREFIX}{previous_id}");
+            let raw = self.keystore.get(&target).map_err(|error| {
+                CommandError::AutonomousFailed(format!("read previous action-log incident: {error}"))
+            })?;
+            let previous_incident = raw.as_deref().map(serde_json::from_str).transpose()
+                .map_err(|error| {
+                    CommandError::AutonomousFailed(format!("parse previous action-log incident: {error}"))
+                })?;
+            ActionLogRootMigration {
+                root_id: self.root_id.clone(), previous_root_id: previous_id.clone(),
+                anchor, previous_incident, completed: false,
+            }
+        };
+        let lines = read_chained_lines(&action_log_path(paths))?;
+        let validation = validate_lines_against_head(&lines, Some(&migration.anchor));
+        if !validation.valid
+            || validation.entry_count != lines.len() as u64
+            || !validate_lines_against_head(&lines, None).valid
+        {
+            return Err(CommandError::AutonomousFailed(
+                "moved action log does not exactly match the previous data-root protected anchor; migration refused".to_string(),
+            ));
+        }
+        // Preserve an unresolved source incident as well as its chain anchor.
+        // Persist it first so a failed head write cannot discard that obligation.
+        let destination_incident = self.read_incident().map_err(|error| {
+            CommandError::AutonomousFailed(format!("read destination action-log incident: {error}"))
+        })?;
+        if let Some(incident) = migration.previous_incident.as_ref() {
+            if incident.root_id != previous_id {
+                return Err(CommandError::AutonomousFailed(
+                    "previous action-log incident belongs to another data root".to_string(),
+                ));
+            }
+            if incident.status == IncidentStatus::Unresolved && destination_incident.as_ref()
+                .is_some_and(|current| current.incident_id != incident.incident_id)
+            {
+                return Err(CommandError::AutonomousFailed(
+                    "data roots have different unresolved incidents; complete previous-root recovery before migration".to_string(),
+                ));
+            }
+        }
+        // Record intent before either credential write. A failed write can resume
+        // from this protected snapshot without trusting a newly changed source.
+        if new_migration {
+            persist_migration(&migration)?;
+        }
+        if destination_incident.is_none() {
+            if let Some(mut incident) = migration.previous_incident.clone() {
+                incident.root_id = self.root_id.clone();
+                self.persist_incident(&incident)?;
+            }
+        }
+        self.write_chain_head(&self.head_target, &migration.anchor).map_err(|error| {
+            CommandError::AutonomousFailed(format!("migrate verified action-log anchor: {error}"))
+        })?;
+        self.sync_head_from_fresh_chain(paths)?;
+        migration.completed = true;
+        persist_migration(&migration)?;
+        Ok(true)
+    }
+
+    /// Turn an integrity-verification failure into a durable unresolved
+    /// obligation. A failed authoritative read is never treated as absence.
+    fn record_integrity_failure(
+        &self,
+        error: CommandError,
+        allow_migration: bool,
+    ) -> CommandError {
+        let detail = format!("Action-log integrity verification failed: {error:?}");
+        self.set_tamper_state("action-log", &detail);
+        let recorded = (|| -> CommandResult<()> {
+            let previous = self.read_incident().map_err(|error| {
+                CommandError::AutonomousFailed(format!("read action-log incident: {error}"))
+            })?;
+            if previous
+                .as_ref()
+                .is_some_and(|incident| incident.status == IncidentStatus::Unresolved)
+            {
+                return Ok(());
+            }
+
+            let (old_head, old_entry_count, old_target) =
+                match self.read_chain_head(&self.head_target) {
+                    Ok(Some(head)) => (head.head, head.entry_count, self.head_target.clone()),
+                    Ok(None) if allow_migration && previous.is_none() => {
+                        ("UNAVAILABLE".to_string(), 0, CHAIN_HEAD_TARGET_LEGACY.to_string())
+                    }
+                    Ok(None) | Err(_) => ("UNAVAILABLE".to_string(), 0, self.head_target.clone()),
+                };
+
+            self.persist_incident(&ActionLogIncident {
+                incident_id: Uuid::new_v4().to_string(),
+                detected_at: Utc::now().to_rfc3339(),
+                root_id: self.root_id.clone(),
+                reason_code: "action-log-verification-required".to_string(),
+                verification_error: Some(detail.clone()),
+                internally_invalid: false,
+                old_head,
+                old_entry_count,
+                old_target,
+                quarantine_file: String::new(),
+                quarantine_hash: None,
+                stage: IncidentStage::VerificationRequired,
+                status: IncidentStatus::Unresolved,
+            })
+        })();
+
+        match recorded {
+            Ok(()) => error,
+            Err(record_error) => CommandError::AutonomousFailed(format!(
+                "{detail}; durable incident could not be recorded: {record_error:?}"
+            )),
+        }
+    }
+
     // -- initialization / detection -----------------------------------------
 
     fn initialize_chain(
@@ -436,8 +645,24 @@ impl AutonomousState {
         app: Option<&AppHandle>,
         paths: &CodeDwellerPaths,
     ) -> CommandResult<()> {
+        self.initialize_chain_inner(app, paths)
+            .map_err(|error| self.record_integrity_failure(error, false))
+    }
+
+    fn initialize_chain_inner(
+        &self,
+        app: Option<&AppHandle>,
+        paths: &CodeDwellerPaths,
+    ) -> CommandResult<()> {
         fs::create_dir_all(&paths.logs)
             .map_err(|error| CommandError::AutonomousFailed(format!("create logs dir: {error}")))?;
+
+        // Fixed-root builds previously kept their data in the source workspace.
+        // Moving that directory must move verified root-scoped authority too.
+        // Other builds require an explicit source root through maintenance.
+        if paths.source == "controller-hardcoded" {
+            self.migrate_chain_head_from_root(paths, &paths.source_root.join(".codedweller"))?;
+        }
 
         // 1) A durable incident takes precedence over chain re-detection. An
         //    unresolved one is resumed to completion (idempotently) and re-raises
@@ -446,9 +671,9 @@ impl AutonomousState {
         let incident = self.read_incident().map_err(|error| {
             CommandError::AutonomousFailed(format!("read action-log incident: {error}"))
         })?;
-        if let Some(incident) = incident {
+        if let Some(incident) = incident.as_ref() {
             if incident.status == IncidentStatus::Unresolved {
-                return self.drive_recovery(app, paths, incident);
+                return self.drive_recovery(app, paths, incident.clone());
             }
         }
 
@@ -457,6 +682,20 @@ impl AutonomousState {
         let scoped = self.read_chain_head(&self.head_target).map_err(|error| {
             CommandError::AutonomousFailed(format!("read action-log chain head: {error}"))
         })?;
+
+        if let Some(genesis) = unresolved_recovery_genesis(&lines, scoped.as_ref()) {
+            if validate_lines_against_head(&lines, None).valid {
+                let reconciled = self.reconcile_recovery_genesis(genesis)?;
+                self.persist_incident(&reconciled)?;
+                return self.drive_recovery(app, paths, reconciled);
+            }
+        }
+
+        if scoped.is_none() && incident.is_some() {
+            return Err(CommandError::AutonomousFailed(
+                "previously established scoped action-log anchor is missing".to_string(),
+            ));
+        }
 
         match scoped {
             Some(scoped) => {
@@ -486,6 +725,55 @@ impl AutonomousState {
         }
     }
 
+    fn reconcile_recovery_genesis(&self, genesis: &Value) -> CommandResult<ActionLogIncident> {
+        let field = |name: &str| -> CommandResult<String> {
+            string_field(genesis, name).ok_or_else(|| {
+                CommandError::AutonomousFailed(format!(
+                    "recovery genesis missing {name}"
+                ))
+            })
+        };
+        let incident_id = field("incidentId")?;
+        Uuid::parse_str(&incident_id).map_err(|error| {
+            CommandError::AutonomousFailed(format!("invalid recovery incident ID: {error}"))
+        })?;
+        let quarantine_file = field("quarantineFile")?;
+        if !quarantine_file.starts_with("action-log-quarantine-")
+            || Path::new(&quarantine_file)
+                .file_name()
+                .and_then(|name| name.to_str())
+                != Some(quarantine_file.as_str())
+        {
+            return Err(CommandError::AutonomousFailed(
+                "invalid recovery quarantine name".to_string(),
+            ));
+        }
+        let old_entry_count = genesis
+            .get("previousEntryCount")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| {
+                CommandError::AutonomousFailed(
+                    "recovery genesis missing previousEntryCount".to_string(),
+                )
+            })?;
+
+        Ok(ActionLogIncident {
+            incident_id,
+            detected_at: field("timestamp")?,
+            root_id: self.root_id.clone(),
+            reason_code: "action-log-incident-missing".to_string(),
+            verification_error: None,
+            internally_invalid: false,
+            old_head: field("previousHead")?,
+            old_entry_count,
+            old_target: self.head_target.clone(),
+            quarantine_file,
+            quarantine_hash: None,
+            stage: IncidentStage::VerificationRequired,
+            status: IncidentStatus::Unresolved,
+        })
+    }
+
     /// No root-scoped anchor exists yet. Distinguish a genuinely broken chain
     /// (case A) from the migration window (cases 1–3). A mismatch against the
     /// shared legacy key is NOT treated as malicious tampering because that key
@@ -496,6 +784,23 @@ impl AutonomousState {
         paths: &CodeDwellerPaths,
         lines: &[ChainedLine],
     ) -> CommandResult<()> {
+        let allow_migration = !history_requires_scoped_anchor(lines);
+        self.migrate_or_initialize_inner(app, paths, lines)
+            .map_err(|error| self.record_integrity_failure(error, allow_migration))
+    }
+
+    fn migrate_or_initialize_inner(
+        &self,
+        app: Option<&AppHandle>,
+        paths: &CodeDwellerPaths,
+        lines: &[ChainedLine],
+    ) -> CommandResult<()> {
+        if history_requires_scoped_anchor(lines) {
+            return Err(CommandError::AutonomousFailed(
+                "scoped action-log history has lost its authoritative anchor".to_string(),
+            ));
+        }
+
         let internal = validate_lines_against_head(lines, None);
 
         // Internally invalid log with no scoped anchor -> genuine tamper recovery.
@@ -509,10 +814,11 @@ impl AutonomousState {
         }
 
         // Internally valid (possibly empty). Consider one-time legacy migration.
-        let legacy = self
-            .read_chain_head(CHAIN_HEAD_TARGET_LEGACY)
-            .ok()
-            .flatten();
+        let legacy = self.read_chain_head(CHAIN_HEAD_TARGET_LEGACY).map_err(|error| {
+            CommandError::AutonomousFailed(format!(
+                "read legacy action-log chain head: {error}"
+            ))
+        })?;
         let legacy_matches = legacy
             .as_ref()
             .map(|legacy| validate_lines_against_head(lines, Some(legacy)).valid)
@@ -652,6 +958,7 @@ impl AutonomousState {
             detected_at: Utc::now().to_rfc3339(),
             root_id: self.root_id.clone(),
             reason_code: reason_code.to_string(),
+            verification_error: None,
             internally_invalid,
             old_head: old_anchor.head.clone(),
             old_entry_count: old_anchor.entry_count,
@@ -678,6 +985,21 @@ impl AutonomousState {
     ) -> CommandResult<()> {
         loop {
             match incident.stage {
+                IncidentStage::VerificationRequired => {
+                    return self.raise_tamper(
+                        app,
+                        paths,
+                        "action-log",
+                        &format!(
+                            "Action-log integrity incident {} requires verification before acknowledgement. {}",
+                            incident.incident_id,
+                            incident
+                                .verification_error
+                                .as_deref()
+                                .unwrap_or(&incident.reason_code)
+                        ),
+                    );
+                }
                 IncidentStage::Detected => {
                     self.quarantine_active_log(paths, &mut incident)?;
                     incident.stage = IncidentStage::Quarantined;
@@ -689,6 +1011,9 @@ impl AutonomousState {
                     self.persist_incident(&incident)?;
                 }
                 IncidentStage::FreshChain => {
+                    // A restart has no trusted in-memory head yet; adopt the
+                    // already-written recovery genesis before committing it.
+                    self.establish_fresh_chain(paths, &incident)?;
                     let (head, count) = {
                         let inner = self.inner.lock().unwrap();
                         (inner.head.clone(), inner.entry_count)
@@ -760,13 +1085,24 @@ impl AutonomousState {
         }
         // else: no active log to quarantine (e.g. it was deleted). Nothing to move.
 
-        // Best-effort evidence hash of the quarantined bytes (no secrets).
-        if incident.quarantine_hash.is_none() && quarantine.exists() {
-            if let Ok(bytes) = fs::read(&quarantine) {
-                let mut hasher = Sha256::new();
-                hasher.update(&bytes);
-                incident.quarantine_hash = Some(hex_encode(&hasher.finalize()));
+        // An explicitly approved recovery pins the exact suspect bytes BEFORE
+        // any rename. Never establish a trusted replacement chain if another
+        // actor swapped or modified those bytes between verification and move.
+        if quarantine.exists() {
+            let bytes = fs::read(&quarantine).map_err(|error| {
+                CommandError::AutonomousFailed(format!("verify quarantined action log: {error}"))
+            })?;
+            let hash = hex_encode(&Sha256::digest(&bytes));
+            if incident.quarantine_hash.as_ref().is_some_and(|expected| expected != &hash) {
+                return Err(CommandError::AutonomousFailed(
+                    "quarantined action-log evidence differs from its pre-recovery digest; refusing fresh chain".to_string(),
+                ));
             }
+            incident.quarantine_hash = Some(hash);
+        } else if incident.quarantine_hash.is_some() {
+            return Err(CommandError::AutonomousFailed(
+                "pinned action-log evidence is missing; refusing fresh chain".to_string(),
+            ));
         }
         Ok(())
     }
@@ -836,13 +1172,23 @@ impl AutonomousState {
     /// against the scoped anchor. Used after resuming recovery in a fresh process.
     fn sync_head_from_fresh_chain(&self, paths: &CodeDwellerPaths) -> CommandResult<()> {
         let lines = read_chained_lines(&action_log_path(paths))?;
-        let scoped = self.read_chain_head(&self.head_target).ok().flatten();
-        let validation = validate_lines_against_head(&lines, scoped.as_ref());
-        if validation.valid {
-            let mut inner = self.inner.lock().unwrap();
-            inner.head = validation.head;
-            inner.entry_count = validation.entry_count;
+        let scoped = self.read_chain_head(&self.head_target).map_err(|error| {
+            CommandError::AutonomousFailed(format!("read action-log chain head: {error}"))
+        })?;
+        let Some(scoped) = scoped else {
+            return Err(CommandError::AutonomousFailed(
+                "scoped action-log chain head is missing".to_string(),
+            ));
+        };
+        let validation = validate_lines_against_head(&lines, Some(&scoped));
+        if !validation.valid || validation.entry_count != lines.len() as u64 {
+            return Err(CommandError::AutonomousFailed(
+                "fresh action-log chain failed verification".to_string(),
+            ));
         }
+        let mut inner = self.inner.lock().unwrap();
+        inner.head = validation.head;
+        inner.entry_count = validation.entry_count;
         Ok(())
     }
 
@@ -1213,6 +1559,88 @@ impl AutonomousState {
         inner.tamper_detail = None;
     }
 
+    fn recovery_options(&self) -> CommandResult<ActionLogRecoveryOptions> {
+        let incident = self.read_incident()
+            .map_err(|error| CommandError::AutonomousFailed(format!("read action-log incident: {error}")))?
+            .ok_or_else(|| CommandError::AutonomousFailed("no action-log integrity incident exists".to_string()))?;
+        if incident.status != IncidentStatus::Unresolved {
+            return Err(CommandError::AutonomousFailed("action-log incident is already acknowledged".to_string()));
+        }
+        Ok(ActionLogRecoveryOptions {
+            incident_id: incident.incident_id,
+            recovery_required: incident.stage == IncidentStage::VerificationRequired,
+        })
+    }
+
+    /// Explicitly resume a verification-only incident through the existing
+    /// crash-resumable evidence-quarantine and fresh-genesis recovery machinery.
+    /// The verified route proves the complete prefix against the protected
+    /// root-scoped anchor; the user-authorized route retains the suspect bytes
+    /// without making any claim that their contents are authentic.
+    fn resolve_verification_incident(
+        &self,
+        app: Option<&AppHandle>,
+        paths: &CodeDwellerPaths,
+        expected_incident_id: &str,
+        allow_unverified: bool,
+    ) -> CommandResult<AutonomousSecurityState> {
+        let mut incident = self.read_incident()
+            .map_err(|error| CommandError::AutonomousFailed(format!("read action-log incident: {error}")))?
+            .ok_or_else(|| CommandError::AutonomousFailed("no action-log integrity incident exists".to_string()))?;
+        if incident.incident_id != expected_incident_id || incident.status != IncidentStatus::Unresolved {
+            return Err(CommandError::AutonomousFailed("action-log incident changed; reload recovery options".to_string()));
+        }
+        if incident.stage != IncidentStage::VerificationRequired {
+            return Err(CommandError::AutonomousFailed(
+                "action-log incident is already recovering; complete recovery before acknowledging".to_string(),
+            ));
+        }
+        let suspect = match fs::read(action_log_path(paths)) {
+            Ok(bytes) => Some(bytes),
+            Err(error) if allow_unverified && error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(CommandError::AutonomousFailed(format!("read suspect action log: {error}"))),
+        };
+        if !allow_unverified {
+            let raw = suspect.as_deref().ok_or_else(|| {
+                CommandError::AutonomousFailed("suspect action log is missing; verified recovery refused".to_string())
+            })?;
+            let prefix = verified_nul_tail_prefix(raw)?;
+            let scoped = self.read_chain_head(&self.head_target)
+                .map_err(|error| CommandError::AutonomousFailed(format!("read protected log anchor: {error}")))?
+                .ok_or_else(|| CommandError::AutonomousFailed("protected log anchor unavailable; verified recovery refused".to_string()))?;
+            let validated = validate_lines_against_head(&prefix, Some(&scoped));
+            if !validated.valid || validated.entry_count != prefix.len() as u64
+                || scoped.entry_count != prefix.len() as u64
+            {
+                return Err(CommandError::AutonomousFailed(
+                    "valid log prefix does not exactly match the protected anchor; verified recovery refused".to_string(),
+                ));
+            }
+            incident.old_head = scoped.head;
+            incident.old_entry_count = scoped.entry_count;
+            incident.old_target = self.head_target.clone();
+            incident.reason_code = "action-log-verified-prefix-nul-tail".to_string();
+        } else {
+            incident.reason_code = "action-log-user-authorized-unverified-rollover".to_string();
+        }
+        // Bind the user decision to the bytes inspected at this instant. The
+        // quarantining step rehashes the moved file and refuses a raced edit.
+        incident.quarantine_hash = suspect.as_deref().map(|bytes| hex_encode(&Sha256::digest(bytes)));
+        let parsed_id = Uuid::parse_str(&incident.incident_id).map_err(|_| {
+            CommandError::AutonomousFailed("action-log incident ID is invalid; refusing recovery".to_string())
+        })?;
+        let canonical_id = parsed_id.to_string();
+        incident.quarantine_file = format!(
+            "action-log-quarantine-{}-{}.jsonl",
+            Utc::now().format("%Y-%m-%dT%H-%M-%S%.3fZ"),
+            &canonical_id[..8],
+        );
+        incident.stage = IncidentStage::Detected;
+        self.persist_incident(&incident)?;
+        self.drive_recovery(app, paths, incident)?;
+        Ok(self.security_state())
+    }
+
     fn acknowledge_tamper(
         &self,
         app: &AppHandle,
@@ -1231,13 +1659,37 @@ impl AutonomousState {
         app: Option<&AppHandle>,
         paths: &CodeDwellerPaths,
     ) -> CommandResult<AutonomousSecurityState> {
+        self.acknowledge_tamper_inner(app, paths)
+            .map_err(|error| self.record_integrity_failure(error, false))
+    }
+
+    fn acknowledge_tamper_inner(
+        &self,
+        app: Option<&AppHandle>,
+        paths: &CodeDwellerPaths,
+    ) -> CommandResult<AutonomousSecurityState> {
+        // An active warning without an incident must first prove the current
+        // chain and scoped authority; it may not fall through to migration.
+        if self.security_state().tamper_active
+            && self
+                .read_incident()
+                .map_err(|error| {
+                    CommandError::AutonomousFailed(format!(
+                        "read action-log incident: {error}"
+                    ))
+                })?
+                .is_none()
+        {
+            self.sync_head_from_fresh_chain(paths)?;
+        }
+
+        // Revalidate even an acknowledged/missing incident so a new failure or
+        // orphaned recovery genesis cannot be cleared by an old acknowledgement.
+        self.initialize_chain(app, paths)?;
         let incident = self.read_incident().map_err(|error| {
             CommandError::AutonomousFailed(format!("read action-log incident: {error}"))
         })?;
         let Some(mut incident) = incident else {
-            // No durable incident: acknowledging is a safe no-op. Clear any stale
-            // in-memory banner (e.g. an init-failure flag) without claiming a
-            // recovery that never happened.
             self.clear_tamper_state();
             return Ok(self.security_state());
         };
@@ -1248,9 +1700,18 @@ impl AutonomousState {
             return Ok(self.security_state());
         }
 
-        // Recovery must be complete before acknowledgement. Resume it if a crash
-        // left it partial; if it still cannot finish, do not acknowledge.
-        if incident.stage != IncidentStage::Recovered {
+        // Recovery must be complete before acknowledgement. Verification-only
+        // incidents may resume a legitimate first migration, but never recreate
+        // a lost scoped anchor from ordinary history.
+        if incident.stage == IncidentStage::VerificationRequired {
+            let scoped = self.read_chain_head(&self.head_target).map_err(|error| {
+                CommandError::AutonomousFailed(format!("read action-log chain head: {error}"))
+            })?;
+            if scoped.is_none() && incident.old_target == CHAIN_HEAD_TARGET_LEGACY {
+                let lines = read_chained_lines(&action_log_path(paths))?;
+                self.migrate_or_initialize(app, paths, &lines)?;
+            }
+        } else if incident.stage != IncidentStage::Recovered {
             self.drive_recovery(app, paths, incident.clone())?;
             incident = self
                 .read_incident()
@@ -1274,11 +1735,29 @@ impl AutonomousState {
         let scoped = self.read_chain_head(&self.head_target).map_err(|error| {
             CommandError::AutonomousFailed(format!("read action-log chain head: {error}"))
         })?;
-        let validation = validate_lines_against_head(&lines, scoped.as_ref());
-        if scoped.is_none() || !validation.valid {
+        let Some(scoped) = scoped else {
+            return Err(CommandError::AutonomousFailed(
+                "fresh action-log chain head is missing; not acknowledging".to_string(),
+            ));
+        };
+        let validation = validate_lines_against_head(&lines, Some(&scoped));
+        if !validation.valid
+            || validation.entry_count != lines.len() as u64
+            || !validate_lines_against_head(&lines, None).valid
+        {
             return Err(CommandError::AutonomousFailed(
                 "fresh action-log chain failed verification; not acknowledging".to_string(),
             ));
+        }
+
+        if let Some(genesis) = unresolved_recovery_genesis(&lines, Some(&scoped)) {
+            if genesis.get("incidentId").and_then(Value::as_str)
+                != Some(incident.incident_id.as_str())
+            {
+                return Err(CommandError::AutonomousFailed(
+                    "unresolved recovery genesis belongs to another incident".to_string(),
+                ));
+            }
         }
 
         // Confirm the quarantine evidence; note its loss explicitly but do not
@@ -1313,6 +1792,7 @@ impl AutonomousState {
         )?;
 
         // Only now mark the incident acknowledged and lower the banner.
+        incident.stage = IncidentStage::Recovered;
         incident.status = IncidentStatus::Acknowledged;
         self.persist_incident(&incident)?;
         self.clear_tamper_state();
@@ -1334,6 +1814,23 @@ impl AutonomousState {
         }
         Ok(self.security_state())
     }
+}
+
+/// Verify an explicitly relocated action log against its previous protected
+/// anchor, migrate its integrity state, and perform the requested acknowledgement.
+/// This maintenance path does not start Tauri or read/write the previous log.
+pub fn repair_action_log_data_root(
+    previous_root: &Path,
+    data_root: &Path,
+) -> Result<AutonomousSecurityState, String> {
+    let paths = CodeDwellerPaths::for_data_root(data_root.to_path_buf());
+    let state = AutonomousState::new(&paths, Box::new(SystemKeyStore));
+    let result = (|| {
+        state.migrate_chain_head_from_root(&paths, previous_root)?;
+        state.sync_head_from_fresh_chain(&paths)?;
+        state.acknowledge_tamper_core(None, &paths)
+    })();
+    result.map_err(|error| format!("{:?}", state.record_integrity_failure(error, false)))
 }
 
 #[tauri::command]
@@ -1369,6 +1866,26 @@ pub fn autonomous_acknowledge_tamper(
     state: State<'_, AutonomousState>,
 ) -> CommandResult<AutonomousSecurityState> {
     state.acknowledge_tamper(&app, paths.inner())
+}
+
+#[tauri::command]
+pub fn autonomous_get_action_log_recovery_options(
+    state: State<'_, AutonomousState>,
+) -> CommandResult<ActionLogRecoveryOptions> {
+    state.recovery_options()
+}
+
+#[tauri::command]
+pub fn autonomous_resolve_action_log_incident(
+    app: AppHandle,
+    paths: State<'_, CodeDwellerPaths>,
+    state: State<'_, AutonomousState>,
+    expected_incident_id: String,
+    allow_unverified: bool,
+) -> CommandResult<AutonomousSecurityState> {
+    state.resolve_verification_incident(
+        Some(&app), paths.inner(), &expected_incident_id, allow_unverified,
+    )
 }
 
 fn read_preapproval(paths: &CodeDwellerPaths) -> CommandResult<HashSet<String>> {
@@ -1535,13 +2052,42 @@ fn read_chained_lines(path: &Path) -> CommandResult<Vec<ChainedLine>> {
         }
     };
     body.lines()
-        .filter(|line| !line.trim().is_empty())
-        .map(|line| {
+        .enumerate()
+        .filter(|(_, line)| !line.trim().is_empty())
+        .map(|(index, line)| {
             serde_json::from_str::<ChainedLine>(line).map_err(|error| {
-                CommandError::AutonomousFailed(format!("parse action log line: {error}"))
+                CommandError::AutonomousFailed(format!("parse action log line {}: {error}", index + 1))
             })
         })
         .collect()
+}
+
+/// A recoverable interrupted write is strictly a complete JSONL chain followed
+/// by one or more NUL bytes beginning at the next line boundary. Even this
+/// shape cannot be trusted without the separate protected-anchor check.
+fn verified_nul_tail_prefix(raw: &[u8]) -> CommandResult<Vec<ChainedLine>> {
+    let cut = raw.iter().position(|byte| *byte == 0)
+        .ok_or_else(|| CommandError::AutonomousFailed("no NUL-damaged tail to recover".to_string()))?;
+    if cut == 0 || raw[cut - 1] != b'\n' || raw[cut..].iter().any(|byte| *byte != 0) {
+        return Err(CommandError::AutonomousFailed(
+            "damaged action-log tail is not exclusively NUL bytes after a complete line".to_string(),
+        ));
+    }
+    let content = std::str::from_utf8(&raw[..cut])
+        .map_err(|error| CommandError::AutonomousFailed(format!("valid-prefix UTF-8 error: {error}")))?;
+    let mut lines = Vec::new();
+    for (index, line) in content.lines().enumerate() {
+        if line.is_empty() {
+            return Err(CommandError::AutonomousFailed(format!("blank action-log prefix line {}", index + 1)));
+        }
+        lines.push(serde_json::from_str::<ChainedLine>(line).map_err(|error| {
+            CommandError::AutonomousFailed(format!("parse action-log prefix line {}: {error}", index + 1))
+        })?);
+    }
+    if !validate_lines_against_head(&lines, None).valid {
+        return Err(CommandError::AutonomousFailed("action-log prefix chain is invalid".to_string()));
+    }
+    Ok(lines)
 }
 
 fn validate_lines_against_head(
@@ -1580,6 +2126,67 @@ fn validate_lines_against_head(
         entry_count: count,
         valid: committed_valid,
     }
+}
+
+/// These entries prove that the root-scoped implementation has already managed
+/// this log. If its scoped anchor later disappears, ordinary migration is no
+/// longer a safe interpretation.
+fn history_requires_scoped_anchor(lines: &[ChainedLine]) -> bool {
+    lines.iter().any(|line| {
+        matches!(
+            line.entry.get("actionType").and_then(Value::as_str),
+            Some(
+                "security:action-log:legacy-migration"
+                    | "security:action-log:legacy-collision"
+                    | "security:action-log:scoped-bootstrap"
+                    | "security:action-log:recovery-genesis"
+                    | "security:action-log:incident-acknowledged"
+            )
+        )
+    })
+}
+
+/// A recovery genesis remains unresolved until a committed acknowledgement
+/// names the same incident. A missing/invalid anchor therefore cannot make it
+/// disappear merely because the active chain is internally valid.
+fn unresolved_recovery_genesis<'a>(
+    lines: &'a [ChainedLine],
+    committed: Option<&ChainHeadState>,
+) -> Option<&'a Value> {
+    let genesis = &lines.first()?.entry;
+    if genesis.get("actionType").and_then(Value::as_str)
+        != Some("security:action-log:recovery-genesis")
+    {
+        return None;
+    }
+
+    if let (Some(incident_id), Some(committed)) = (
+        genesis.get("incidentId").and_then(Value::as_str),
+        committed,
+    ) {
+        if validate_lines_against_head(lines, Some(committed)).valid {
+            let prefix = format!(
+                "User acknowledged action-log integrity incident {incident_id} ("
+            );
+            if lines
+                .iter()
+                .take(committed.entry_count as usize)
+                .any(|line| {
+                    line.entry.get("actionType").and_then(Value::as_str)
+                        == Some("security:action-log:incident-acknowledged")
+                        && line
+                            .entry
+                            .get("description")
+                            .and_then(Value::as_str)
+                            .is_some_and(|detail| detail.starts_with(&prefix))
+                })
+            {
+                return None;
+            }
+        }
+    }
+
+    Some(genesis)
 }
 
 fn append_chained_line(path: &Path, line: &ChainedLine) -> CommandResult<()> {
@@ -1666,6 +2273,13 @@ fn filter_by_replacer_keys(value: &Value, keys: &[String]) -> Value {
     }
 }
 
+fn string_field(value: &Value, key: &str) -> Option<String> {
+    value
+        .get(key)
+        .and_then(Value::as_str)
+        .map(ToString::to_string)
+}
+
 fn hex_encode(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
@@ -1678,6 +2292,146 @@ mod tests {
 
     fn preapproved(items: &[&str]) -> HashSet<String> {
         items.iter().map(|item| item.to_string()).collect()
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn preapproval_consumers_reject_corruption_and_keep_valid_settings_working() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tauri::Listener;
+
+        let paths = temp_paths("preapproval-corruption");
+        let path = preapproval_path(&paths);
+        let mut context = tauri::generate_context!();
+        context.config_mut().app.windows.clear();
+        let app = tauri::Builder::default()
+            .any_thread()
+            .manage(paths.clone())
+            .build(context)
+            .unwrap();
+        let event_count = Arc::new(AtomicUsize::new(0));
+        let observed = Arc::clone(&event_count);
+        let _listener = app.listen(crate::execution_stream::EXECUTION_EVENT_NAME, move |_| {
+            observed.fetch_add(1, Ordering::SeqCst);
+        });
+        let state = AutonomousState::with_store(&paths, MemoryKeyStore::default());
+        let log_path = action_log_path(&paths);
+        let assert_consumers_reject = |stage: &str| {
+            for mode in [
+                AutonomousMode::Autonomous,
+                AutonomousMode::Fafo,
+                AutonomousMode::Manual,
+            ] {
+                let result = state.evaluate_action(
+                    app.handle(),
+                    &paths,
+                    AutonomousEvaluationInput {
+                        action_type: registry::WRITE.to_string(),
+                        description: "test persisted preapproval failure".to_string(),
+                        target: None,
+                        mode: Some(mode),
+                        session_id: None,
+                        snapshot_available: false,
+                        snapshot_id: None,
+                    },
+                    None,
+                    true,
+                    true,
+                );
+                assert!(matches!(
+                    result,
+                    Err(CommandError::AutonomousFailed(error))
+                        if error.starts_with(stage)
+                ));
+            }
+            assert!(matches!(
+                crate::permissions::autonomous_get_pre_approval(
+                    app.state::<CodeDwellerPaths>()
+                ),
+                Err(CommandError::PermissionFailed(error)) if error.starts_with(stage)
+            ));
+            assert!(matches!(
+                crate::permissions::autonomous_set_pre_approval(
+                    app.state::<CodeDwellerPaths>(),
+                    vec![registry::READ.to_string()],
+                ),
+                Err(CommandError::PermissionFailed(error)) if error.starts_with(stage)
+            ));
+            assert_eq!(event_count.load(Ordering::SeqCst), 0);
+            assert!(!log_path.exists());
+            assert!(!path.with_extension("json.tmp").exists());
+        };
+
+        let corrupt = b"{malformed preapproval";
+        fs::write(&path, corrupt).unwrap();
+        assert_consumers_reject("parse preapproval:");
+        assert_eq!(fs::read(&path).unwrap(), corrupt);
+
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        let evidence = path.join("evidence");
+        fs::write(&evidence, b"preserve unreadable state").unwrap();
+        assert_consumers_reject("read preapproval:");
+        assert_eq!(fs::read(&evidence).unwrap(), b"preserve unreadable state");
+        fs::remove_file(&evidence).unwrap();
+        fs::remove_dir(&path).unwrap();
+
+        let missing = crate::permissions::autonomous_get_pre_approval(
+            app.state::<CodeDwellerPaths>(),
+        )
+        .unwrap();
+        assert!(missing.pre_approved.is_empty());
+        assert!(!path.exists());
+        let created = crate::permissions::autonomous_set_pre_approval(
+            app.state::<CodeDwellerPaths>(),
+            vec![registry::READ.to_string()],
+        )
+        .unwrap();
+        assert_eq!(created.pre_approved, vec![registry::READ.to_string()]);
+
+        let updated = crate::permissions::autonomous_set_pre_approval(
+            app.state::<CodeDwellerPaths>(),
+            vec![
+                registry::WRITE.to_string(),
+                registry::WRITE.to_string(),
+                "unsupported".to_string(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(updated.pre_approved, vec![registry::WRITE.to_string()]);
+        assert_eq!(
+            crate::permissions::autonomous_get_pre_approval(
+                app.state::<CodeDwellerPaths>()
+            )
+            .unwrap()
+            .pre_approved,
+            vec![registry::WRITE.to_string()]
+        );
+
+        fs::write(
+            &path,
+            br#"{"preApproved":["action:read-file","action:read-agent"]}"#,
+        )
+        .unwrap();
+        let legacy_set = crate::permissions::autonomous_set_pre_approval(
+            app.state::<CodeDwellerPaths>(),
+            vec!["action:read-file".to_string(), "action:read-agent".to_string()],
+        )
+        .unwrap();
+        assert_eq!(legacy_set.pre_approved, vec![registry::READ.to_string()]);
+
+        fs::write(
+            &path,
+            br#"{"preApproved":["action:reversible-local","action:destructive-local","action:write-file","action:knowledge-write"]}"#,
+        )
+        .unwrap();
+        let migrated = crate::permissions::autonomous_get_pre_approval(
+            app.state::<CodeDwellerPaths>(),
+        )
+        .unwrap();
+        assert_eq!(migrated.pre_approved, vec![registry::WRITE.to_string()]);
+        let stored: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(stored, serde_json::json!({"preApproved": ["write"]}));
     }
 
     #[test]
@@ -2719,6 +3473,7 @@ mod tests {
             detected_at: Utc::now().to_rfc3339(),
             root_id: data_root_id(&paths),
             reason_code: "action-log-external-mismatch".to_string(),
+            verification_error: None,
             internally_invalid: false,
             old_head: scoped.head.clone(),
             old_entry_count: scoped.entry_count,
@@ -2871,6 +3626,106 @@ mod tests {
     }
 
     #[test]
+    fn verified_nul_tail_recovery_preserves_evidence_and_requires_acknowledgement() {
+        let store = MemoryKeyStore::default();
+        let paths = temp_paths("nul-crash-tail");
+        let original = AutonomousState::with_store(&paths, store.clone());
+        original.append_for_test(&paths, "tool:write_file").unwrap();
+        original.append_for_test(&paths, "tool:read_file").unwrap();
+        let mut damaged_bytes = fs::read(action_log_path(&paths)).unwrap();
+        damaged_bytes.extend_from_slice(&[0; 1024]);
+        fs::write(action_log_path(&paths), &damaged_bytes).unwrap();
+
+        let restart = AutonomousState::with_store(&paths, store.clone());
+        assert!(restart.init_for_test(&paths).is_err());
+        let options = restart.recovery_options().unwrap();
+        assert!(options.recovery_required);
+        assert!(restart.acknowledge_tamper_core(None, &paths).is_err());
+        let after_recovery = restart.resolve_verification_incident(
+            None, &paths, &options.incident_id, false,
+        ).unwrap();
+        assert!(after_recovery.tamper_active, "recovery is not acknowledgement");
+        assert_eq!(quarantine_files(&paths).len(), 1);
+        assert_eq!(
+            fs::read(paths.logs.join(&quarantine_files(&paths)[0])).unwrap(),
+            damaged_bytes,
+        );
+        assert_eq!(restart.incident_for_test().unwrap().reason_code, "action-log-verified-prefix-nul-tail");
+        assert_eq!(active_line_count(&paths), 1);
+        restart.acknowledge_tamper_core(None, &paths).unwrap();
+        assert!(!restart.tamper_active_for_test());
+        let after_restart = AutonomousState::with_store(&paths, store.clone());
+        after_restart.init_for_test(&paths).unwrap();
+        assert!(!after_restart.tamper_active_for_test());
+        assert_eq!(quarantine_files(&paths).len(), 1);
+    }
+
+    #[test]
+    fn recovery_requires_matching_incident_and_protected_prefix_or_explicit_unverified_choice() {
+        let store = MemoryKeyStore::default();
+        let paths = temp_paths("unverified-manual");
+        let original = AutonomousState::with_store(&paths, store.clone());
+        original.append_for_test(&paths, "tool:write_file").unwrap();
+        let mut damaged_bytes = fs::read(action_log_path(&paths)).unwrap();
+        damaged_bytes.extend_from_slice(&[0; 16]);
+        fs::write(action_log_path(&paths), &damaged_bytes).unwrap();
+        let old_head = original.scoped_head_for_test().unwrap();
+        store.raw_set(&scoped_target_for(&paths), &serde_json::to_string(&ChainHeadState {
+            head: "f".repeat(64), ..old_head
+        }).unwrap());
+
+        let restart = AutonomousState::with_store(&paths, store.clone());
+        assert!(restart.init_for_test(&paths).is_err());
+        let options = restart.recovery_options().unwrap();
+        assert!(restart.resolve_verification_incident(None, &paths, "other-incident", true).is_err());
+        assert!(restart.resolve_verification_incident(None, &paths, &options.incident_id, false).is_err());
+        assert_eq!(fs::read(action_log_path(&paths)).unwrap(), damaged_bytes);
+        assert!(quarantine_files(&paths).is_empty());
+        assert_eq!(restart.incident_for_test().unwrap().stage, IncidentStage::VerificationRequired);
+
+        restart.resolve_verification_incident(None, &paths, &options.incident_id, true).unwrap();
+        assert_eq!(restart.incident_for_test().unwrap().reason_code, "action-log-user-authorized-unverified-rollover");
+        assert_eq!(fs::read(paths.logs.join(&quarantine_files(&paths)[0])).unwrap(), damaged_bytes);
+        assert!(restart.resolve_verification_incident(None, &paths, &options.incident_id, true).is_err());
+        restart.acknowledge_tamper_core(None, &paths).unwrap();
+        assert!(!restart.tamper_active_for_test());
+    }
+
+    #[test]
+    fn verified_nul_tail_rejects_nonzero_trailing_data_and_midline_damage() {
+        assert!(verified_nul_tail_prefix(b"{}\n\0tamper").is_err());
+        assert!(verified_nul_tail_prefix(b"{}\0\0").is_err());
+        assert!(verified_nul_tail_prefix(b"{}\n").is_err());
+    }
+
+    #[test]
+    fn pinned_recovery_evidence_refuses_a_file_changed_before_quarantine() {
+        let store = MemoryKeyStore::default();
+        let paths = temp_paths("pinned-quarantine");
+        let original = AutonomousState::with_store(&paths, store.clone());
+        original.append_for_test(&paths, "tool:read_file").unwrap();
+        let mut damaged = fs::read(action_log_path(&paths)).unwrap();
+        damaged.extend_from_slice(&[0; 8]);
+        fs::write(action_log_path(&paths), &damaged).unwrap();
+
+        let restart = AutonomousState::with_store(&paths, store.clone());
+        assert!(restart.init_for_test(&paths).is_err());
+        let mut incident = restart.incident_for_test().unwrap();
+        incident.stage = IncidentStage::Detected;
+        incident.quarantine_file = format!("action-log-quarantine-{}.jsonl", incident.incident_id);
+        incident.quarantine_hash = Some(hex_encode(&Sha256::digest(&damaged)));
+        restart.persist_incident(&incident).unwrap();
+        damaged.push(0);
+        fs::write(action_log_path(&paths), &damaged).unwrap();
+
+        let error = restart.drive_recovery(None, &paths, incident).unwrap_err();
+        assert!(format!("{error:?}").contains("differs from its pre-recovery digest"));
+        assert_eq!(fs::read(paths.logs.join(&quarantine_files(&paths)[0])).unwrap(), damaged);
+        assert_eq!(restart.incident_for_test().unwrap().stage, IncidentStage::Detected);
+        assert_eq!(restart.incident_for_test().unwrap().status, IncidentStatus::Unresolved);
+    }
+
+    #[test]
     fn normal_append_and_restart_validates() {
         let store = MemoryKeyStore::default();
         let paths = temp_paths("normal");
@@ -2906,6 +3761,25 @@ mod tests {
             if target == self.fail_target.as_str() {
                 return Err(format!("injected CM failure for target {target}"));
             }
+            self.inner.set(target, value)
+        }
+    }
+
+    #[derive(Debug, Clone)]
+    struct FailOnGetKeyStore {
+        inner: MemoryKeyStore,
+        fail_target: String,
+    }
+
+    impl ChainKeyStore for FailOnGetKeyStore {
+        fn get(&self, target: &str) -> Result<Option<String>, String> {
+            if target == self.fail_target {
+                return Err(format!("injected credential read failure for {target}"));
+            }
+            self.inner.get(target)
+        }
+
+        fn set(&self, target: &str, value: &str) -> Result<(), String> {
             self.inner.set(target, value)
         }
     }
@@ -2967,6 +3841,382 @@ mod tests {
             Some(old_anchor.as_str()),
             "prior anchor must not be overwritten on CM commit failure",
         );
+    }
+
+    #[test]
+    fn scoped_head_read_error_is_durable_and_not_missing() {
+        let store = MemoryKeyStore::default();
+        let paths = temp_paths("scoped-read-error");
+        let state = AutonomousState::with_store(&paths, store.clone());
+        state.append_for_test(&paths, "tool:write_file").unwrap();
+        let target = state.head_target.clone();
+
+        let failing = AutonomousState::new(
+            &paths,
+            Box::new(FailOnGetKeyStore {
+                inner: store.clone(),
+                fail_target: target,
+            }),
+        );
+        assert!(failing.init_for_test(&paths).is_err());
+        let incident = failing
+            .incident_for_test()
+            .expect("head read failure must create a durable incident");
+
+        let restart = AutonomousState::with_store(&paths, store.clone());
+        restart.init_for_test(&paths).unwrap();
+        assert!(restart.tamper_active_for_test());
+        assert_eq!(
+            restart.incident_for_test().unwrap().incident_id,
+            incident.incident_id
+        );
+        restart.acknowledge_tamper_core(None, &paths).unwrap();
+        assert!(!restart.tamper_active_for_test());
+    }
+
+    #[test]
+    fn legacy_head_read_error_is_not_missing() {
+        let store = MemoryKeyStore::default();
+        let paths = temp_paths("legacy-read-error");
+        seed_legacy_from_scoped(&store, &paths, 2);
+        let active_before = fs::read(action_log_path(&paths)).unwrap();
+
+        let failing = AutonomousState::new(
+            &paths,
+            Box::new(FailOnGetKeyStore {
+                inner: store.clone(),
+                fail_target: CHAIN_HEAD_TARGET_LEGACY.to_string(),
+            }),
+        );
+        assert!(failing.init_for_test(&paths).is_err());
+        assert!(failing.incident_for_test().is_some());
+        assert!(store.raw_get(&scoped_target_for(&paths)).is_none());
+        assert_eq!(fs::read(action_log_path(&paths)).unwrap(), active_before);
+
+        let restart = AutonomousState::with_store(&paths, store.clone());
+        restart.init_for_test(&paths).unwrap();
+        assert!(restart.tamper_active_for_test());
+        restart.acknowledge_tamper_core(None, &paths).unwrap();
+        assert!(store.raw_get(&scoped_target_for(&paths)).is_some());
+        assert!(!restart.tamper_active_for_test());
+    }
+
+    #[test]
+    fn initialization_integrity_failure_survives_restart_until_repaired() {
+        let store = MemoryKeyStore::default();
+        let paths = temp_paths("malformed-init");
+        let state = AutonomousState::with_store(&paths, store.clone());
+        state.append_for_test(&paths, "tool:write_file").unwrap();
+        let valid_bytes = fs::read(action_log_path(&paths)).unwrap();
+        fs::write(action_log_path(&paths), b"{malformed\n").unwrap();
+
+        let failing = AutonomousState::with_store(&paths, store.clone());
+        assert!(failing.init_for_test(&paths).is_err());
+        let incident = failing
+            .incident_for_test()
+            .expect("malformed log must create a durable incident");
+
+        let restart = AutonomousState::with_store(&paths, store.clone());
+        restart.init_for_test(&paths).unwrap();
+        assert!(restart.tamper_active_for_test());
+        assert_eq!(
+            restart.incident_for_test().unwrap().incident_id,
+            incident.incident_id
+        );
+        assert!(restart.acknowledge_tamper_core(None, &paths).is_err());
+        assert!(restart.tamper_active_for_test());
+
+        fs::write(action_log_path(&paths), valid_bytes).unwrap();
+        restart.acknowledge_tamper_core(None, &paths).unwrap();
+        assert!(!restart.tamper_active_for_test());
+    }
+
+    #[test]
+    fn acknowledgement_without_incident_cannot_clear_active_warning() {
+        let store = MemoryKeyStore::default();
+        let paths = temp_paths("ack-no-incident");
+        write_valid_chain(&paths, 1);
+        let state = AutonomousState::with_store(&paths, store.clone());
+        state.set_tamper_state("action-log", "initialization failed");
+
+        assert!(state.acknowledge_tamper_core(None, &paths).is_err());
+        assert!(state.tamper_active_for_test());
+        assert!(state.incident_for_test().is_some());
+    }
+
+    #[test]
+    fn orphaned_recovery_genesis_rehydrates_incident_without_requarantine() {
+        let store = MemoryKeyStore::default();
+        let paths = temp_paths("orphaned-genesis");
+        let state = AutonomousState::with_store(&paths, store.clone());
+        state.append_for_test(&paths, "tool:write_file").unwrap();
+        corrupt_first_entry(&paths);
+        state.init_for_test(&paths).unwrap();
+        let incident = state.incident_for_test().unwrap();
+        let active_bytes = fs::read(action_log_path(&paths)).unwrap();
+        store.raw_remove(&state.incident_target);
+
+        let restart = AutonomousState::with_store(&paths, store.clone());
+        restart.init_for_test(&paths).unwrap();
+        assert!(restart.tamper_active_for_test());
+        assert_eq!(
+            restart.incident_for_test().unwrap().incident_id,
+            incident.incident_id
+        );
+        assert_eq!(fs::read(action_log_path(&paths)).unwrap(), active_bytes);
+        assert_eq!(quarantine_files(&paths).len(), 1);
+    }
+
+    #[test]
+    fn relocated_data_root_can_acknowledge_against_the_previous_protected_anchor() {
+        let store = MemoryKeyStore::default();
+        let base = temp_paths("relocated-root");
+        let workspace = base.data_root.join("workspace");
+        let previous = CodeDwellerPaths::for_data_root(workspace.join(".codedweller"));
+        let moved = CodeDwellerPaths::from_roots(
+            base.data_root.join("moved-data"),
+            "controller-hardcoded".to_string(),
+            workspace,
+        );
+        let original = AutonomousState::with_store(&previous, store.clone());
+        original.append_for_test(&previous, "tool:write_file").unwrap();
+        corrupt_first_entry(&previous);
+        original.init_for_test(&previous).unwrap();
+        original.acknowledge_tamper_core(None, &previous).unwrap();
+        // The original incident was already acknowledged; the copied log still
+        // contains its recovery genesis, as in the experimental data-root move.
+        store.raw_remove(&original.incident_target);
+        let old_anchor = store.raw_get(&original.head_target).unwrap();
+        let old_log = fs::read(action_log_path(&previous)).unwrap();
+        fs::create_dir_all(&moved.logs).unwrap();
+        fs::write(action_log_path(&moved), &old_log).unwrap();
+        for file in quarantine_files(&previous) {
+            fs::copy(previous.logs.join(&file), moved.logs.join(&file)).unwrap();
+        }
+
+        let state = AutonomousState::with_store(&moved, store.clone());
+        // Model the verification-required record created by the broken build.
+        let lines = read_chained_lines(&action_log_path(&moved)).unwrap();
+        let pending = state.reconcile_recovery_genesis(&lines[0].entry).unwrap();
+        state.persist_incident(&pending).unwrap();
+        state.init_for_test(&moved).unwrap();
+        assert!(state.tamper_active_for_test());
+        let result = state.acknowledge_tamper_core(None, &moved).unwrap();
+        assert!(!result.tamper_active);
+        assert_eq!(store.raw_get(&original.head_target).unwrap(), old_anchor);
+        assert_eq!(fs::read(action_log_path(&previous)).unwrap(), old_log);
+        assert_eq!(quarantine_files(&moved), quarantine_files(&previous));
+        let restarted = AutonomousState::with_store(&moved, store);
+        restarted.init_for_test(&moved).unwrap();
+        assert!(!restarted.tamper_active_for_test());
+    }
+
+    fn relocation_fixture(label: &str) -> (MemoryKeyStore, CodeDwellerPaths, CodeDwellerPaths) {
+        let store = MemoryKeyStore::default();
+        let base = temp_paths(label);
+        let workspace = base.data_root.join("workspace");
+        let previous = CodeDwellerPaths::for_data_root(workspace.join(".codedweller"));
+        write_valid_chain(&previous, 1);
+        AutonomousState::with_store(&previous, store.clone()).init_for_test(&previous).unwrap();
+        let moved = CodeDwellerPaths::from_roots(
+            base.data_root.join("moved"), "controller-hardcoded".to_string(), workspace,
+        );
+        fs::create_dir_all(&moved.logs).unwrap();
+        fs::copy(action_log_path(&previous), action_log_path(&moved)).unwrap();
+        (store, previous, moved)
+    }
+
+    #[test]
+    fn relocation_rejects_changed_or_truncated_history_without_reanchoring() {
+        for truncated in [false, true] {
+            let (store, previous, moved) = relocation_fixture("relocation-mismatch");
+            let state = AutonomousState::with_store(&moved, store.clone());
+            let old_anchor = store.raw_get(&scoped_target_for(&previous)).unwrap();
+            if truncated {
+                let lines = read_chained_lines(&action_log_path(&moved)).unwrap();
+                write_chained_lines(&action_log_path(&moved), &lines[..1]).unwrap();
+            } else {
+                corrupt_first_entry(&moved);
+            }
+            let evidence = fs::read(action_log_path(&moved)).unwrap();
+            assert!(state.migrate_chain_head_from_root(&moved, &previous.data_root).is_err());
+            assert!(store.raw_get(&state.head_target).is_none());
+            assert_eq!(store.raw_get(&scoped_target_for(&previous)).unwrap(), old_anchor);
+            assert_eq!(fs::read(action_log_path(&moved)).unwrap(), evidence);
+            assert!(quarantine_files(&moved).is_empty());
+        }
+    }
+
+    #[test]
+    fn relocation_rejects_valid_but_uncommitted_trailing_history() {
+        let (store, previous, moved) = relocation_fixture("relocation-trailing");
+        let target = scoped_target_for(&previous);
+        let anchor = store.raw_get(&target).unwrap();
+        let source = AutonomousState::with_store(&previous, store.clone());
+        source.init_for_test(&previous).unwrap();
+        source.append_for_test(&previous, "tool:write_file").unwrap();
+        store.raw_set(&target, &anchor);
+        fs::copy(action_log_path(&previous), action_log_path(&moved)).unwrap();
+        let state = AutonomousState::with_store(&moved, store.clone());
+        assert!(state.migrate_chain_head_from_root(&moved, &previous.data_root).is_err());
+        assert!(store.raw_get(&state.head_target).is_none());
+    }
+
+    #[test]
+    fn relocation_does_not_recreate_missing_previous_authority() {
+        let (store, previous, moved) = relocation_fixture("relocation-missing");
+        store.raw_remove(&scoped_target_for(&previous));
+        let state = AutonomousState::with_store(&moved, store.clone());
+        assert!(state.init_for_test(&moved).is_err());
+        assert!(state.tamper_active_for_test());
+        assert!(store.raw_get(&state.head_target).is_none());
+    }
+
+    #[test]
+    fn relocation_preserves_an_existing_destination_anchor() {
+        let (store, previous, moved) = relocation_fixture("relocation-existing");
+        let state = AutonomousState::with_store(&moved, store.clone());
+        state.write_chain_head(&state.head_target, &ChainHeadState {
+            head: "different-protected-history".to_string(), offset: 1, entry_count: 1,
+        }).unwrap();
+        let anchor = store.raw_get(&state.head_target).unwrap();
+        assert!(!state.migrate_chain_head_from_root(&moved, &previous.data_root).unwrap());
+        assert_eq!(store.raw_get(&state.head_target).unwrap(), anchor);
+    }
+
+    #[test]
+    fn completed_relocation_cannot_rebootstrap_a_rolled_back_log() {
+        let (store, previous, moved) = relocation_fixture("relocation-replay");
+        let state = AutonomousState::with_store(&moved, store.clone());
+        assert!(state.migrate_chain_head_from_root(&moved, &previous.data_root).unwrap());
+        state.append_for_test(&moved, "tool:write_file").unwrap();
+        store.raw_remove(&state.head_target);
+        fs::copy(action_log_path(&previous), action_log_path(&moved)).unwrap();
+        assert!(state.migrate_chain_head_from_root(&moved, &previous.data_root).is_err());
+        assert!(store.raw_get(&state.head_target).is_none());
+    }
+
+    #[test]
+    fn interrupted_relocation_resumes_from_its_protected_migration_record() {
+        let (store, previous, moved) = relocation_fixture("relocation-resume");
+        let failing = AutonomousState::new(&moved, Box::new(FailOnSetKeyStore {
+            inner: store.clone(), fail_target: scoped_target_for(&moved),
+        }));
+        assert!(failing.migrate_chain_head_from_root(&moved, &previous.data_root).is_err());
+        store.raw_remove(&scoped_target_for(&previous));
+        let restarted = AutonomousState::with_store(&moved, store.clone());
+        assert!(restarted.migrate_chain_head_from_root(&moved, &previous.data_root).unwrap());
+        restarted.sync_head_from_fresh_chain(&moved).unwrap();
+    }
+
+    #[test]
+    fn relocation_preserves_unresolved_source_incident() {
+        let (store, previous, moved) = relocation_fixture("relocation-incident");
+        let original = AutonomousState::with_store(&previous, store.clone());
+        corrupt_first_entry(&previous);
+        original.init_for_test(&previous).unwrap();
+        let source_incident = original.incident_for_test().unwrap();
+        let source_record = store.raw_get(&original.incident_target).unwrap();
+        fs::copy(action_log_path(&previous), action_log_path(&moved)).unwrap();
+        let state = AutonomousState::with_store(&moved, store.clone());
+        state.init_for_test(&moved).unwrap();
+        let incident = state.incident_for_test().unwrap();
+        assert_eq!(incident.incident_id, source_incident.incident_id);
+        assert_eq!(incident.root_id, state.root_id);
+        assert_eq!(incident.status, IncidentStatus::Unresolved);
+        assert!(state.tamper_active_for_test());
+        assert_eq!(store.raw_get(&original.incident_target).unwrap(), source_record);
+    }
+
+    #[test]
+    fn relocation_propagates_previous_read_and_destination_write_failures() {
+        for read_failure in [false, true] {
+            let (store, previous, moved) = relocation_fixture("relocation-keystore-failure");
+            let state = AutonomousState::new(&moved, if read_failure {
+                Box::new(FailOnGetKeyStore { inner: store.clone(), fail_target: scoped_target_for(&previous) })
+            } else {
+                Box::new(FailOnSetKeyStore { inner: store.clone(), fail_target: scoped_target_for(&moved) })
+            });
+            assert!(state.migrate_chain_head_from_root(&moved, &previous.data_root).is_err());
+            assert!(store.raw_get(&state.head_target).is_none());
+            assert!(store.raw_get(&scoped_target_for(&previous)).is_some());
+        }
+    }
+
+    #[test]
+    fn relocation_refuses_malformed_source_incident_before_committing_anchor() {
+        let (store, previous, moved) = relocation_fixture("relocation-bad-incident");
+        let source = AutonomousState::with_store(&previous, store.clone());
+        store.raw_set(&source.incident_target, "{malformed");
+        let state = AutonomousState::with_store(&moved, store.clone());
+        assert!(state.migrate_chain_head_from_root(&moved, &previous.data_root).is_err());
+        assert!(store.raw_get(&state.head_target).is_none());
+    }
+
+    #[test]
+    fn relocation_is_not_guessed_for_other_data_root_configurations() {
+        let (store, _, mut moved) = relocation_fixture("relocation-explicit-origin");
+        moved.source = "env:CODE_DWELLER_APP_DATA_ROOT".to_string();
+        let state = AutonomousState::with_store(&moved, store.clone());
+        assert!(state.init_for_test(&moved).is_err());
+        assert!(store.raw_get(&state.head_target).is_none());
+    }
+
+    #[test]
+    fn verified_relocated_root_remains_valid_when_source_workspace_changes() {
+        let (store, previous, mut moved) = relocation_fixture("relocation-workspace-change");
+        let state = AutonomousState::with_store(&moved, store);
+        state.migrate_chain_head_from_root(&moved, &previous.data_root).unwrap();
+        moved.source_root = moved.data_root.join("another-project");
+        state.init_for_test(&moved).unwrap();
+        assert!(!state.tamper_active_for_test());
+    }
+
+    #[test]
+    fn managed_history_with_missing_scoped_anchor_does_not_bootstrap() {
+        let store = MemoryKeyStore::default();
+        let paths = temp_paths("lost-scoped");
+        write_valid_chain(&paths, 1);
+        let state = AutonomousState::with_store(&paths, store.clone());
+        state.init_for_test(&paths).unwrap();
+        let active_bytes = fs::read(action_log_path(&paths)).unwrap();
+        store.raw_remove(&state.head_target);
+
+        let restart = AutonomousState::with_store(&paths, store.clone());
+        assert!(restart.init_for_test(&paths).is_err());
+        assert!(restart.tamper_active_for_test());
+        assert!(restart.incident_for_test().is_some());
+        assert!(store.raw_get(&restart.head_target).is_none());
+        assert_eq!(fs::read(action_log_path(&paths)).unwrap(), active_bytes);
+    }
+
+    #[test]
+    fn fresh_chain_sync_propagates_scoped_read_error() {
+        let store = MemoryKeyStore::default();
+        let paths = temp_paths("sync-read-error");
+        let state = AutonomousState::with_store(&paths, store.clone());
+        state.append_for_test(&paths, "tool:write_file").unwrap();
+
+        let failing = AutonomousState::new(
+            &paths,
+            Box::new(FailOnGetKeyStore {
+                inner: store,
+                fail_target: state.head_target.clone(),
+            }),
+        );
+        assert!(failing.sync_head_from_fresh_chain(&paths).is_err());
+    }
+
+    #[test]
+    fn crash_resume_after_fresh_chain_before_head_commit() {
+        run_crash_resume(IncidentStage::FreshChain, |state, paths, incident| {
+            fs::rename(
+                action_log_path(paths),
+                paths.logs.join(&incident.quarantine_file),
+            )
+            .unwrap();
+            state.establish_fresh_chain(paths, incident).unwrap();
+        });
     }
 
     // When the quarantine already exists alongside a fresh active log (the
@@ -3046,5 +4296,64 @@ mod tests {
             );
         }
         write_chained_lines(&path, &lines).unwrap();
+    }
+    // Containment bypass must be an ordinary protected permission: every
+    // existing authority source applies to it, exactly like any other action.
+    #[test]
+    fn uncontained_execution_follows_normal_autonomous_policy() {
+        // Explicit allowlist/preapproval: no prompt.
+        let pre = resolve_autonomous_decision(
+            is_hard_boundary(registry::UNCONTAINED_EXECUTION),
+            AutonomousMode::Autonomous,
+            registry::UNCONTAINED_EXECUTION,
+            &preapproved(&[registry::UNCONTAINED_EXECUTION]),
+            false,
+            true,
+        );
+        assert_eq!(pre.0, "allow");
+        assert!(!pre.1, "an allowlisted containment bypass must not prompt");
+        assert_eq!(pre.3, "autonomous-preapproved");
+
+        // FAFO semantics apply too.
+        let fafo = resolve_autonomous_decision(
+            is_hard_boundary(registry::UNCONTAINED_EXECUTION),
+            AutonomousMode::Fafo,
+            registry::UNCONTAINED_EXECUTION,
+            &preapproved(&[]),
+            false,
+            true,
+        );
+        assert_eq!(fafo.0, "allow");
+        assert!(!fafo.1);
+        assert_eq!(fafo.3, "fafo-non-hard");
+
+        // Nothing granted: it prompts instead of being silently allowed.
+        let manual = resolve_autonomous_decision(
+            is_hard_boundary(registry::UNCONTAINED_EXECUTION),
+            AutonomousMode::Autonomous,
+            registry::UNCONTAINED_EXECUTION,
+            &preapproved(&[]),
+            false,
+            true,
+        );
+        assert_eq!(manual.0, "prompt");
+        assert!(manual.1);
+    }
+
+    #[test]
+    fn uncontained_execution_is_never_silently_allowed_without_authority() {
+        // With no preapproval and no FAFO the containment bypass must reach the
+        // user. Denial then stops the action; approval lets it run on the host.
+        let decision = resolve_autonomous_decision(
+            false,
+            AutonomousMode::Autonomous,
+            registry::UNCONTAINED_EXECUTION,
+            &preapproved(&[]),
+            false,
+            true,
+        );
+        assert_eq!(decision.0, "prompt");
+        assert!(decision.1);
+        assert_eq!(decision.3, "autonomous-off-list");
     }
 }

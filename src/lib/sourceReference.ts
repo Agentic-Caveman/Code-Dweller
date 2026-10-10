@@ -62,12 +62,13 @@ function stripCitationBase(value: string): string {
 /** Parse only citations that can navigate to a real file or web page. */
 export function parseSourceReference(href: string | null | undefined): SourceReference | null {
   if (!href?.trim()) return null;
-  const decoded = stripCitationBase(decodeHref(href.trim().replace(/^<|>$/g, "")));
+  const decoded = decodeHref(stripCitationBase(href.trim().replace(/^<|>$/g, "")));
   if (/^https?:\/\//i.test(decoded)) return { url: decoded };
 
   const withoutFileScheme = decoded.replace(/^file:\/\//i, "");
   const location = lineSuffix(withoutFileScheme);
   const path = location.path.trim();
+  if (/^[a-z][a-z0-9+.-]*:/i.test(path) && !/^[a-z]:[\\/]/i.test(path)) return null;
   if (!path || /[\u0000-\u001f]/.test(path) || path.startsWith("#")) return null;
   const basename = path.split(/[\\/]/).pop() ?? path;
   const looksLikeFilename = /\.[A-Za-z0-9_-]+$/.test(basename) || /^(Makefile|Dockerfile|LICENSE|README)$/i.test(basename);

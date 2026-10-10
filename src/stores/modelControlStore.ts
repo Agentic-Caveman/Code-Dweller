@@ -24,6 +24,8 @@ import {
   type ServerEjectResult,
 } from "../ipc/modelControl";
 import type { ExplorerSort } from "../components/mcc/explorerViews";
+
+export type ModelControlTab = "Local" | "Explorer" | "Frontier" | "Integrations" | "Parser";
 import { loadModelProfile, saveModelProfile } from "../ipc/modelProfiles";
 import {
   getSidecarStatus,
@@ -40,12 +42,17 @@ import { inferenceActiveRuns, inferenceCancel, inferenceCancelAll } from "../ipc
 import { resolveKvContext } from "../components/modelControlSettings";
 
 interface ModelControlStore {
+  activeTab: ModelControlTab;
+  setActiveTab: (tab: ModelControlTab) => void;
   state: ModelControlState | null;
   selectedModelId: string | null;
   profile: ModelProfile;
   explorerQuery: string;
   fitVramOnly: boolean;
   explorerResults: HuggingFaceExplorerResult[];
+  explorerNextCursor: string | null;
+  explorerSearchLoading: boolean;
+  explorerSearchError: string | null;
   /** The repo file lists as the hub gave them; grouped for display by
    *  `groupRepoFiles`. */
   explorerFiles: Record<string, ExplorerRepoFile[]>;
@@ -85,7 +92,7 @@ interface ModelControlStore {
   stopRun: (requestId: string, sessionId: string | null) => Promise<void>;
   stopAllRuns: () => Promise<void>;
   selectEmbeddingModel: (modelId: string | null) => Promise<SidecarStatus | null>;
-  searchExplorer: (query?: string, fitVramOnly?: boolean) => Promise<HuggingFaceExplorerResult[]>;
+  searchExplorer: (query?: string, fitVramOnly?: boolean, append?: boolean) => Promise<HuggingFaceExplorerResult[]>;
   loadGgufFiles: (modelId: string, hfRepo: string) => Promise<void>;
   loadModelCard: (hfRepo: string) => Promise<void>;
   selectExplorerModel: (modelId: string | null) => void;
@@ -207,6 +214,7 @@ function scheduleAutoPersist(): void {
 // Guards a single app-lifetime subscription to the download-progress event so
 // re-mounting the Explorer tab does not stack duplicate listeners.
 let downloadListenerStarted = false;
+let explorerSearchRequestId = 0;
 
 const LAST_SELECTED_MODEL_KEY = "cd.mcc.lastSelectedModel";
 
@@ -252,12 +260,17 @@ function pickDefaultModel(state: ModelControlState): string | null {
 }
 
 export const useModelControlStore = create<ModelControlStore>((set, get) => ({
+  activeTab: "Local",
+  setActiveTab: (activeTab) => set({ activeTab }),
   state: null,
   selectedModelId: null,
   profile: defaultModelProfile(),
   explorerQuery: "",
   fitVramOnly: false,
   explorerResults: [],
+  explorerNextCursor: null,
+  explorerSearchLoading: false,
+  explorerSearchError: null,
   explorerFiles: {},
   explorerFileLoading: {},
   explorerFileErrors: {},
@@ -332,34 +345,15 @@ export const useModelControlStore = create<ModelControlStore>((set, get) => ({
     }
     try {
       const launchProfile = profileForLaunch(get().profile, gpuCount);
-      const loadedStatus = get().state?.inferenceStatus;
-      const sameLoadedModel = Boolean(
-        loadedStatus?.loaded &&
-        loadedStatus.modelId.replace(/\\/g, "/") === selected.replace(/\\/g, "/"),
+      // "Load" means make these weights resident and bind this session to
+      // them. The backend reuses an already-resident server or allocates a new
+      // local-N server; it never ejects another resident model. Restarting an
+      // existing server is reserved for the explicit Reload action below.
+      const status = await loadModel(
+        selected,
+        launchProfile,
+        sessionId ?? null,
       );
-      let status: SidecarStatus;
-      if (sameLoadedModel) {
-        const disposition = await reloadModel(
-          selected,
-          launchProfile,
-          "afterCompletion",
-          "primary",
-          sessionId ?? null,
-        );
-        if (!disposition.reloaded || !disposition.status) {
-          const affected = disposition.affectedRuns.map((run) => run.requestId).join(", ");
-          throw new Error(
-            `Model reload is waiting for active requests${affected ? `: ${affected}` : "."} Choose cancel affected and reload to interrupt them.`,
-          );
-        }
-        status = disposition.status;
-      } else {
-        status = await loadModel(
-          selected,
-          launchProfile,
-          sessionId ?? null,
-        );
-      }
       set({ statusMessage: "Model loaded", error: null });
       return status;
     } catch (loadError) {
@@ -429,7 +423,19 @@ export const useModelControlStore = create<ModelControlStore>((set, get) => ({
     if (!selected) throw new Error("No model selected.");
     try {
       const gpuCount = detectedGpuCount(get().state);
-      const disposition = await reloadModel(selected, profileForLaunch(get().profile, gpuCount), policy, "primary", sessionId);
+      const normalizedSelected = selected.replace(/\\/g, "/");
+      const resident = get().state?.localServers.find(
+        (server) =>
+          server.loaded &&
+          server.modelId.replace(/\\/g, "/") === normalizedSelected,
+      );
+      const disposition = await reloadModel(
+        selected,
+        profileForLaunch(get().profile, gpuCount),
+        policy,
+        resident?.serverId ?? "primary",
+        sessionId,
+      );
       if (!disposition.reloaded || !disposition.status) {
         const affected = disposition.affectedRuns.map((run) => run.requestId).join(", ");
         throw new Error(
@@ -517,10 +523,44 @@ export const useModelControlStore = create<ModelControlStore>((set, get) => ({
     return status;
   },
 
-  searchExplorer: async (query = get().explorerQuery, fitVramOnly = get().fitVramOnly) => {
-    const results = await searchHuggingFaceModels(query, fitVramOnly);
-    set({ explorerQuery: query, fitVramOnly, explorerResults: results, error: null });
-    return results;
+  searchExplorer: async (query = get().explorerQuery, fitVramOnly = get().fitVramOnly, append = false) => {
+    const current = get();
+    const cursor = append ? current.explorerNextCursor : null;
+    if (append && (!cursor || current.explorerSearchLoading)) return current.explorerResults;
+    const requestId = ++explorerSearchRequestId;
+    set(append
+      ? { explorerSearchLoading: true, explorerSearchError: null }
+      : {
+          explorerQuery: query,
+          fitVramOnly,
+          explorerResults: [],
+          explorerNextCursor: null,
+          explorerSearchLoading: true,
+          explorerSearchError: null,
+          error: null,
+        });
+    try {
+      const page = await searchHuggingFaceModels(query, fitVramOnly, cursor);
+      if (requestId !== explorerSearchRequestId) return get().explorerResults;
+      const results = append
+        ? [...new Map([...get().explorerResults, ...page.results].map((model) => [model.id, model])).values()]
+        : page.results;
+      set({
+        explorerResults: results,
+        explorerNextCursor: page.nextCursor,
+        explorerSearchLoading: false,
+        explorerSearchError: null,
+      });
+      return results;
+    } catch (error) {
+      if (requestId === explorerSearchRequestId) {
+        set({
+          explorerSearchLoading: false,
+          explorerSearchError: error instanceof Error ? error.message : "Could not load Hugging Face results.",
+        });
+      }
+      return get().explorerResults;
+    }
   },
 
   loadGgufFiles: async (modelId, hfRepo) => {

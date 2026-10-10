@@ -1,9 +1,14 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { useModelControlStore } from "../../stores/modelControlStore";
+import clineLogo from "../../assets/cline.svg";
 
 const LOGO_ORG: Record<string, string> = {
   openai: "openai",
   chatgpt: "openai",
+  cline: "cline",
+  "cline-pass": "cline",
+  clinepass: "cline",
+  "cline pass": "cline",
   anthropic: "anthropic",
   "claude-subscription": "anthropic",
   xai: "xai",
@@ -37,9 +42,11 @@ export function ProviderLogo({ logoKey, providerLabel, size = "sm", fallbackText
   const isLocal = providerLabel === "Local" || logoKey === "local";
   const org = LOGO_ORG[logoKey] ?? (isLocal ? "local" : logoKey);
   const cacheKey = isLocal ? `local:${logoKey}` : `frontier:${org}`;
-  const logo = logos[cacheKey];
+  const logo = org === "cline" ? clineLogo : logos[cacheKey];
 
   useEffect(() => {
+    setFailed(false);
+    if (org === "cline") return;
     if (isLocal && logoKey === "local") return;
     // A local model's key is a brand or a publisher, and both resolve as an
     // organisation — the publisher's avatar is the fallback that gives coverage

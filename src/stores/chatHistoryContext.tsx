@@ -39,3 +39,17 @@ export function useChatHistoryStoreForSurface(): ChatHistoryStoreHook {
   }
   return store;
 }
+
+/**
+ * The surface's store when there is one, otherwise null.
+ *
+ * For a presentational card that *offers* something session-scoped — a button
+ * that opens that session's diff — rather than reading session state to render
+ * itself. Such a card must still render where no surface owns it (a snapshot
+ * test, a preview), and it should offer nothing there rather than throw. This
+ * is not a way around the owner rule: anything that reads or writes session
+ * state still uses `useChatHistoryStoreForSurface`.
+ */
+export function useOptionalChatHistoryStore(): ChatHistoryStoreHook | null {
+  return useContext(ChatHistoryStoreContext) ?? null;
+}

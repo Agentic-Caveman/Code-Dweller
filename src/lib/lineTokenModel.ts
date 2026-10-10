@@ -8,6 +8,12 @@ refractor.register(tsx);
 export interface LineToken {
   text: string;
   className?: string;
+  /**
+   * A literal colour, used by tokens that came from the shared Shiki
+   * highlighter rather than from refractor's class names. Takes precedence
+   * over `className` so one surface can render either source.
+   */
+  color?: string;
 }
 
 export type TokenLine = LineToken[];

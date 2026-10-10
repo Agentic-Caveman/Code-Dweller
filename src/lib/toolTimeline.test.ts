@@ -6,10 +6,73 @@ import {
   flushProgress,
   flushReasoning,
   hydratePersistedAnchors,
+  isTerminalStatus,
+  normalizeToolCallStatus,
   normalizeExecutionEvent,
+  pruneTimelineForRetention,
   removeProgressItemsById,
+  upsertOpenReasoning,
+  withoutReasoning,
   type ToolTimeline,
 } from "./toolTimeline";
+
+describe("lost tool execution status", () => {
+  it("keeps a lost terminal event distinct from failure", () => {
+    const status = normalizeToolCallStatus("lost");
+    expect(status).toBe("lost");
+    expect(status && isTerminalStatus(status)).toBe(true);
+
+    const event = normalizeExecutionEvent({
+      type: "toolExecuted",
+      toolCallId: "lost-call",
+      status: "failed",
+      ok: false,
+      background: true,
+      output: { status: "lost" },
+    });
+    expect(event?.kind).toBe("executed");
+    if (event?.kind === "executed") expect(event.status).toBe("lost");
+  });
+
+  it("keeps a background launch live until the runtime snapshot is terminal", () => {
+    const event = normalizeExecutionEvent({
+      type: "toolExecuted",
+      toolCallId: "background-call",
+      status: "success",
+      ok: true,
+      background: true,
+      output: { status: "running", stdout: "still working" },
+    });
+    expect(event?.kind).toBe("executed");
+    if (event?.kind === "executed") expect(event.status).toBe("running");
+  });
+
+  it("terminates an output inspection while the inspected job keeps running", () => {
+    const event = normalizeExecutionEvent({
+      type: "toolExecuted", toolName: "read_command_job", toolCallId: "read-job",
+      status: "success", ok: true, background: true, output: { status: "running" },
+    });
+    expect(event?.kind).toBe("executed");
+    if (event?.kind === "executed") expect(event.status).toBe("success");
+  });
+});
+
+describe("reasoning suppression", () => {
+  it("drops only the reasoning rows and keeps narration in place", () => {
+    let timeline = createTimeline({ messageId: "m1", source: "chat" });
+    timeline = flushReasoning(timeline, "I should read the file first.");
+    timeline = flushProgress(timeline, "Let me read the file.");
+    timeline = flushReasoning(timeline, "Now compare the two.");
+    timeline = flushProgress(timeline, "Comparing them now.");
+
+    const shown = withoutReasoning(timeline);
+    expect(shown.items.map((item) => item.kind)).toEqual(["progress", "progress"]);
+    // Presentation only: the stored timeline still has its reasoning.
+    expect(timeline.items.filter((item) => item.kind === "reasoning")).toHaveLength(2);
+    // Nothing to hide returns the same timeline, so renders stay stable.
+    expect(withoutReasoning(shown)).toBe(shown);
+  });
+});
 
 describe("inter-round prose kinds", () => {
   it("keeps narration and reasoning as separate kinds", () => {
@@ -32,6 +95,22 @@ describe("inter-round prose kinds", () => {
     const ids = timeline.items.map((item) => item.id);
 
     expect(removeProgressItemsById(timeline, ids).items).toHaveLength(0);
+  });
+
+  it("never truncates reasoning at ingestion, live updates, or retention pruning", () => {
+    const reasoning = "R".repeat(25_000);
+    let timeline = createTimeline({ messageId: "m-long", source: "chat" });
+    timeline = flushReasoning(timeline, reasoning);
+    timeline = upsertOpenReasoning(timeline, "reasoning-live", reasoning);
+
+    const reasoningRows = timeline.items.filter((item) => item.kind === "reasoning");
+    expect(reasoningRows).toHaveLength(2);
+    expect(reasoningRows[0].kind === "reasoning" && reasoningRows[0].content).toBe(reasoning);
+    expect(reasoningRows[1].kind === "reasoning" && reasoningRows[1].content).toBe(reasoning);
+
+    const pruned = pruneTimelineForRetention(timeline, 1);
+    const prunedReasoning = pruned.items.filter((item) => item.kind === "reasoning");
+    expect(prunedReasoning[0].kind === "reasoning" && prunedReasoning[0].content).toBe(reasoning);
   });
 });
 

@@ -245,10 +245,19 @@ impl ProcessTreeGuard {
         &mut self,
         process: windows_sys::Win32::Foundation::HANDLE,
     ) -> io::Result<()> {
-        use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
+        use windows_sys::Win32::System::JobObjects::{AssignProcessToJobObject, IsProcessInJob};
 
         if unsafe { AssignProcessToJobObject(self.handle, process) } == 0 {
             return Err(io::Error::last_os_error());
+        }
+        let mut in_job = 0;
+        if unsafe { IsProcessInJob(process, self.handle, &mut in_job) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if in_job == 0 {
+            return Err(io::Error::other(
+                "assigned process is not a member of the execution-owner Job",
+            ));
         }
         self.armed = true;
         Ok(())
@@ -491,6 +500,204 @@ mod tests {
     use super::*;
 
     #[cfg(windows)]
+    #[test]
+    fn f3_063_named_job_assignment_proves_exact_membership_while_process_is_suspended() {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::JobObjects::IsProcessInJob;
+
+        let identity = format!(
+            "f3-063-runtime-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let mut command = std::process::Command::new("cmd.exe");
+        command.args(["/d", "/c", "exit", "0"]);
+        ProcessTreeGuard::configure_std_command(
+            &mut command,
+            crate::windows_spawn::no_window_creation_flags(),
+        );
+        let mut child = command.spawn().expect("spawn suspended target");
+        let process = child.as_raw_handle() as windows_sys::Win32::Foundation::HANDLE;
+        let mut guard = ProcessTreeGuard::create_named_job(&identity).expect("create owner Job");
+
+        guard
+            .assign_process(process)
+            .expect("assign and prove exact Job membership");
+
+        let mut in_job = 0;
+        assert_ne!(
+            unsafe { IsProcessInJob(process, guard.raw_job_handle(), &mut in_job) },
+            0,
+            "IsProcessInJob must succeed for the exact process/Job pair"
+        );
+        assert_ne!(
+            in_job, 0,
+            "the still-suspended target must be a member of the exact owner Job"
+        );
+
+        guard.terminate_with_code(124).expect("terminate suspended target");
+        child.wait().expect("reap suspended target");
+    }
+
+    /// F3-068 live crash-invariant proof. The production owner Job is a named,
+    /// kill-on-close Job. Build a real three-level process tree, prove every
+    /// member is inside that exact Job, then close the host's sole Job handle
+    /// without calling TerminateJobObject. The kernel must terminate runner,
+    /// target, and descendant solely because JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    /// is load-bearing.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "F3-068 live kill-on-close crash invariant — explicit opt-in only"]
+    fn f3_068_closing_host_job_handle_kills_runner_target_and_descendant() {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0, WAIT_TIMEOUT};
+        use windows_sys::Win32::Storage::FileSystem::SYNCHRONIZE;
+        use windows_sys::Win32::System::JobObjects::IsProcessInJob;
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let runner_pid_file = temp.path().join("runner.pid");
+        let target_pid_file = temp.path().join("target.pid");
+        let descendant_pid_file = temp.path().join("descendant.pid");
+        let runner_script = temp.path().join("runner.ps1");
+        let target_script = temp.path().join("target.ps1");
+        let descendant_script = temp.path().join("descendant.ps1");
+        let quote = |path: &std::path::Path| path.to_string_lossy().replace('\'', "''");
+
+        std::fs::write(
+            &descendant_script,
+            format!(
+                "Set-Content -LiteralPath '{}' -Value $PID\nwhile ($true) {{ Start-Sleep -Seconds 1 }}\n",
+                quote(&descendant_pid_file),
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            &target_script,
+            format!(
+                "Set-Content -LiteralPath '{}' -Value $PID\n$null = Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-File','{}') -PassThru -WindowStyle Hidden\nwhile ($true) {{ Start-Sleep -Seconds 1 }}\n",
+                quote(&target_pid_file),
+                quote(&descendant_script),
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            &runner_script,
+            format!(
+                "Set-Content -LiteralPath '{}' -Value $PID\n$null = Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-File','{}') -PassThru -WindowStyle Hidden\nwhile ($true) {{ Start-Sleep -Seconds 1 }}\n",
+                quote(&runner_pid_file),
+                quote(&target_script),
+            ),
+        )
+        .unwrap();
+
+        let identity = format!(
+            "f3-068-runtime-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let mut command = std::process::Command::new("powershell.exe");
+        command
+            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+            .arg(&runner_script)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        ProcessTreeGuard::configure_std_command(
+            &mut command,
+            crate::windows_spawn::no_window_creation_flags(),
+        );
+        let mut runner = command.spawn().expect("spawn suspended F3-068 runner");
+        let runner_process = runner.as_raw_handle() as windows_sys::Win32::Foundation::HANDLE;
+        let mut guard = ProcessTreeGuard::create_named_job(&identity).expect("create F3-068 owner Job");
+        guard
+            .assign_process(runner_process)
+            .expect("assign suspended runner to owner Job");
+        resume_suspended_process(runner.id()).expect("resume assigned F3-068 runner");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while (!runner_pid_file.exists()
+            || !target_pid_file.exists()
+            || !descendant_pid_file.exists())
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        for path in [&runner_pid_file, &target_pid_file, &descendant_pid_file] {
+            assert!(path.exists(), "F3-068 process tree did not become ready: {}", path.display());
+        }
+        let read_pid = |path: &std::path::Path| -> u32 {
+            std::fs::read_to_string(path)
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap()
+        };
+        let runner_pid = read_pid(&runner_pid_file);
+        let target_pid = read_pid(&target_pid_file);
+        let descendant_pid = read_pid(&descendant_pid_file);
+        assert_eq!(runner_pid, runner.id(), "runner PID marker must name the assigned process");
+
+        let open_member = |pid: u32| unsafe {
+            OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, 0, pid)
+        };
+        let target_process = open_member(target_pid);
+        let descendant_process = open_member(descendant_pid);
+        assert!(!target_process.is_null(), "open F3-068 target process");
+        assert!(!descendant_process.is_null(), "open F3-068 descendant process");
+
+        for (label, process) in [
+            ("runner", runner_process),
+            ("target", target_process),
+            ("descendant", descendant_process),
+        ] {
+            let mut in_job = 0;
+            assert_ne!(
+                unsafe { IsProcessInJob(process, guard.raw_job_handle(), &mut in_job) },
+                0,
+                "IsProcessInJob must succeed for F3-068 {label}"
+            );
+            assert_ne!(in_job, 0, "F3-068 {label} must be inside the exact owner Job");
+            assert_eq!(
+                unsafe { WaitForSingleObject(process, 0) },
+                WAIT_TIMEOUT,
+                "F3-068 {label} must be live before the host Job handle closes"
+            );
+        }
+
+        // Disable ProcessTreeGuard's explicit TerminateJobObject-on-Drop path.
+        // The only action below is CloseHandle on the host's sole Job handle;
+        // KILL_ON_JOB_CLOSE itself must be what tears down the tree.
+        guard.armed = false;
+        drop(guard);
+
+        for (label, process) in [
+            ("runner", runner_process),
+            ("target", target_process),
+            ("descendant", descendant_process),
+        ] {
+            assert_eq!(
+                unsafe { WaitForSingleObject(process, 10_000) },
+                WAIT_OBJECT_0,
+                "F3-068 {label} survived closure of the host's only Job handle"
+            );
+        }
+        runner.wait().expect("reap F3-068 runner");
+        unsafe {
+            CloseHandle(target_process);
+            CloseHandle(descendant_process);
+        }
+    }
+
+    #[cfg(windows)]
     #[tokio::test]
     async fn c16_tokio_launch_assigns_job_before_immediate_descendant_runs() {
         let temp = tempfile::tempdir().unwrap();
@@ -537,7 +744,12 @@ mod tests {
         let mut child = command.spawn().unwrap();
         let mut guard = ProcessTreeGuard::assign_tokio(&child).unwrap();
 
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        // PowerShell startup can exceed five seconds when the full Rust suite
+        // is concurrently exercising other process-heavy tests. The sentinel
+        // still proves the immediate descendant actually ran; give that
+        // readiness handshake enough bounded headroom to avoid scheduler-load
+        // false negatives.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
         while !started.exists() && std::time::Instant::now() < deadline {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }

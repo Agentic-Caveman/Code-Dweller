@@ -196,6 +196,11 @@ pub struct CompactRunResult {
     fallback_installed: bool,
     continuation_payload: String,
     continuation_injection_order_correct: bool,
+    /// First retained raw-tail message in the compactor's expanded input.
+    /// Native tool transcript entries use `<timeline-id>:native:<n>`; the
+    /// frontend maps that back to the owning timeline message so the same
+    /// compaction boundary remains authoritative on the next user turn.
+    raw_tail_start_message_id: Option<String>,
     system_notice: String,
     estimated_context_after: u32,
     cumulative_inferred_tokens_before: u32,
@@ -1109,6 +1114,7 @@ fn run_compact_inner(
         fallback_installed: fallback_used,
         continuation_injection_order_correct: continuation_order_is_correct(&payload),
         continuation_payload: payload,
+        raw_tail_start_message_id: tail.start_message_id.clone(),
         system_notice: if fallback_used {
             "Compact checkpoint installed with deterministic fallback.".to_string()
         } else {

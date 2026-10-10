@@ -28,7 +28,7 @@
 //! * Relational defaults (read-range only) are applied transparently with a
 //!   model-readable note — never silently, never error-styled.
 
-use crate::tools::{matches_json_type, ToolDefinition};
+use crate::tools::{matches_json_type, ToolArrayItems, ToolDefinition, ToolProperty};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -60,6 +60,9 @@ const SENSITIVE_FIELDS: &[&str] = &[
     "content",
     "old_string",
     "new_string",
+    "oldText",
+    "newText",
+    "patches",
     "command",
     "body",
     "expression",
@@ -73,6 +76,9 @@ pub enum RepairKind {
     OmitOptionalNull,
     ParseJsonArrayString,
     WrapBareStringAsArray,
+    WrapSingleObjectAsArray,
+    UnwrapRedundantArrayWrapper,
+    RenameKnownAlias,
     UnwrapSingletonPlaceholderObject,
     UnwrapDegenerateMarkdownPathLink,
     RelationalDefault,
@@ -561,16 +567,39 @@ pub fn collect_issues(
 ) -> Vec<ValidationIssue> {
     let schema = &definition.input_schema;
     let mut issues = Vec::new();
+    collect_object_issues(
+        args,
+        &schema.properties,
+        &schema.required,
+        "",
+        &mut issues,
+    );
+    issues
+}
 
-    for required in &schema.required {
-        if !args.contains_key(required) {
-            let expected = schema
-                .properties
-                .get(required)
+fn child_path(parent: &str, child: &str) -> String {
+    if parent.is_empty() {
+        child.to_string()
+    } else {
+        format!("{parent}.{child}")
+    }
+}
+
+fn collect_object_issues(
+    object: &BTreeMap<String, Value>,
+    properties: &BTreeMap<String, ToolProperty>,
+    required: &[String],
+    parent_path: &str,
+    issues: &mut Vec<ValidationIssue>,
+) {
+    for required_name in required {
+        if !object.contains_key(required_name) {
+            let expected = properties
+                .get(required_name)
                 .map(|property| property.property_type.clone())
                 .unwrap_or_else(|| "value".to_string());
             issues.push(ValidationIssue {
-                path: required.clone(),
+                path: child_path(parent_path, required_name),
                 kind: IssueKind::MissingRequired,
                 expected,
                 actual: "(absent)".to_string(),
@@ -578,36 +607,105 @@ pub fn collect_issues(
         }
     }
 
-    for (key, value) in args {
-        let Some(property) = schema.properties.get(key) else {
+    for (key, value) in object {
+        let Some(property) = properties.get(key) else {
             continue;
         };
-        if !matches_json_type(value, &property.property_type) {
-            issues.push(ValidationIssue {
-                path: key.clone(),
-                kind: IssueKind::TypeMismatch,
-                expected: property.property_type.clone(),
-                actual: json_type_name(value).to_string(),
-            });
-            continue;
-        }
-        // A type-valid string in a path field can still be malformed if it
-        // carries a leaked markdown auto-link. That is a path-only concern.
-        if is_path_field(key) {
-            if let Value::String(text) = value {
-                if unwrap_degenerate_markdown_path_link(text).is_some() {
-                    issues.push(ValidationIssue {
-                        path: key.clone(),
-                        kind: IssueKind::DegenerateMarkdownPath,
-                        expected: "plain path".to_string(),
-                        actual: "markdown auto-link".to_string(),
-                    });
-                }
+        collect_property_issues(value, property, &child_path(parent_path, key), key, issues);
+    }
+}
+
+fn collect_json_object_issues(
+    object: &serde_json::Map<String, Value>,
+    properties: &BTreeMap<String, ToolProperty>,
+    required: &[String],
+    parent_path: &str,
+    issues: &mut Vec<ValidationIssue>,
+) {
+    let mapped = object
+        .iter()
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect::<BTreeMap<_, _>>();
+    collect_object_issues(&mapped, properties, required, parent_path, issues);
+}
+
+fn collect_property_issues(
+    value: &Value,
+    property: &ToolProperty,
+    path: &str,
+    field_name: &str,
+    issues: &mut Vec<ValidationIssue>,
+) {
+    if !matches_json_type(value, &property.property_type) {
+        issues.push(ValidationIssue {
+            path: path.to_string(),
+            kind: IssueKind::TypeMismatch,
+            expected: property.property_type.clone(),
+            actual: json_type_name(value).to_string(),
+        });
+        return;
+    }
+
+    if is_path_field(field_name) {
+        if let Value::String(text) = value {
+            if unwrap_degenerate_markdown_path_link(text).is_some() {
+                issues.push(ValidationIssue {
+                    path: path.to_string(),
+                    kind: IssueKind::DegenerateMarkdownPath,
+                    expected: "plain path".to_string(),
+                    actual: "markdown auto-link".to_string(),
+                });
             }
         }
     }
 
-    issues
+    if let (Value::Object(object), Some(properties)) = (value, property.properties.as_ref()) {
+        collect_json_object_issues(
+            object,
+            properties,
+            property.required.as_deref().unwrap_or(&[]),
+            path,
+            issues,
+        );
+    }
+
+    if let (Value::Array(values), Some(items)) = (value, property.items.as_ref()) {
+        for (index, item) in values.iter().enumerate() {
+            collect_array_item_issues(item, items, &format!("{path}[{index}]"), issues);
+        }
+    }
+}
+
+fn collect_array_item_issues(
+    value: &Value,
+    schema: &ToolArrayItems,
+    path: &str,
+    issues: &mut Vec<ValidationIssue>,
+) {
+    if !matches_json_type(value, &schema.property_type) {
+        issues.push(ValidationIssue {
+            path: path.to_string(),
+            kind: IssueKind::TypeMismatch,
+            expected: schema.property_type.clone(),
+            actual: json_type_name(value).to_string(),
+        });
+        return;
+    }
+
+    if let (Value::Object(object), Some(properties)) = (value, schema.properties.as_ref()) {
+        collect_json_object_issues(
+            object,
+            properties,
+            schema.required.as_deref().unwrap_or(&[]),
+            path,
+            issues,
+        );
+    }
+    if let (Value::Array(values), Some(items)) = (value, schema.items.as_deref()) {
+        for (index, item) in values.iter().enumerate() {
+            collect_array_item_issues(item, items, &format!("{path}[{index}]"), issues);
+        }
+    }
 }
 
 /// Repair a single tool call's arguments in place following the strict
@@ -646,8 +744,26 @@ pub fn repair_tool_call(
         });
     }
 
-    // Invalid: repair only at validator-reported issue paths, in required order.
-    apply_shape_repairs(&issues_before, args, definition, &mut repairs);
+    // A structural correction can expose the next nested validator issue
+    // (patches object -> array -> hunks object -> array -> missing oldText).
+    // Iterate a small bounded number of times, revalidating between each pass;
+    // every mutation still requires a validator-reported issue from that pass.
+    let mut current_issues = issues_before.clone();
+    for _ in 0..6 {
+        let repair_count_before = repairs.len();
+        if tool_name == "apply_patch" {
+            apply_apply_patch_repairs(&current_issues, args, &mut repairs);
+        }
+        apply_shape_repairs(&current_issues, args, definition, &mut repairs);
+        if repairs.len() == repair_count_before {
+            break;
+        }
+        current_issues = collect_issues(args, definition);
+        if current_issues.is_empty() {
+            break;
+        }
+    }
+
     // Relational defaults can resolve a missing-required range bound.
     apply_relational_defaults(tool_name, args, &mut repairs, &mut notes);
 
@@ -660,13 +776,125 @@ pub fn repair_tool_call(
             original_args_summary,
             final_args_summary: summarize_args(args),
             validation_errors_before,
-            // Re-validation passed: no validation errors remain.
             validation_errors_after: Vec::new(),
             notes,
         })
     } else {
         RepairOutcome::Unrepairable {
             issues: issues_after,
+        }
+    }
+}
+
+fn issue_at(issues: &[ValidationIssue], path: &str, kind: IssueKind) -> bool {
+    issues
+        .iter()
+        .any(|issue| issue.path == path && issue.kind == kind)
+}
+
+/// Deterministic repairs for the nested apply_patch contract. These are all
+/// lossless shape corrections: no path or edit content is ever invented.
+fn apply_apply_patch_repairs(
+    issues: &[ValidationIssue],
+    args: &mut BTreeMap<String, Value>,
+    repairs: &mut Vec<ToolInputRepair>,
+) {
+    if issue_at(issues, "patches", IssueKind::TypeMismatch) {
+        if let Some(Value::Object(object)) = args.get("patches").cloned() {
+            if object.len() == 1 {
+                if let Some(Value::Array(inner)) = object.get("patches") {
+                    let final_value = Value::Array(inner.clone());
+                    args.insert("patches".to_string(), final_value);
+                    repairs.push(ToolInputRepair {
+                        path: "patches".to_string(),
+                        repair_kind: RepairKind::UnwrapRedundantArrayWrapper,
+                        reason:
+                            "Removed a redundant patches wrapper around the patches array."
+                                .to_string(),
+                        original_value_summary: "<object omitted>".to_string(),
+                        final_value_summary: "<array omitted>".to_string(),
+                    });
+                } else if object.contains_key("path") || object.contains_key("hunks") {
+                    args.insert(
+                        "patches".to_string(),
+                        Value::Array(vec![Value::Object(object)]),
+                    );
+                    repairs.push(ToolInputRepair {
+                        path: "patches".to_string(),
+                        repair_kind: RepairKind::WrapSingleObjectAsArray,
+                        reason: "A single file patch object was supplied where the schema requires an array; wrapped it as one array item.".to_string(),
+                        original_value_summary: "<object omitted>".to_string(),
+                        final_value_summary: "<array omitted>".to_string(),
+                    });
+                }
+            } else if object.contains_key("path") || object.contains_key("hunks") {
+                args.insert(
+                    "patches".to_string(),
+                    Value::Array(vec![Value::Object(object)]),
+                );
+                repairs.push(ToolInputRepair {
+                    path: "patches".to_string(),
+                    repair_kind: RepairKind::WrapSingleObjectAsArray,
+                    reason: "A single file patch object was supplied where the schema requires an array; wrapped it as one array item.".to_string(),
+                    original_value_summary: "<object omitted>".to_string(),
+                    final_value_summary: "<array omitted>".to_string(),
+                });
+            }
+        }
+    }
+
+    let Some(Value::Array(patches)) = args.get_mut("patches") else {
+        return;
+    };
+    for (patch_index, patch) in patches.iter_mut().enumerate() {
+        let Value::Object(patch_object) = patch else {
+            continue;
+        };
+        let hunks_path = format!("patches[{patch_index}].hunks");
+        if issue_at(issues, &hunks_path, IssueKind::TypeMismatch) {
+            if let Some(Value::Object(hunk)) = patch_object.get("hunks").cloned() {
+                patch_object.insert(
+                    "hunks".to_string(),
+                    Value::Array(vec![Value::Object(hunk)]),
+                );
+                repairs.push(ToolInputRepair {
+                    path: hunks_path,
+                    repair_kind: RepairKind::WrapSingleObjectAsArray,
+                    reason: "A single hunk object was supplied where the schema requires an array; wrapped it as one array item.".to_string(),
+                    original_value_summary: "<object omitted>".to_string(),
+                    final_value_summary: "<array omitted>".to_string(),
+                });
+            }
+        }
+
+        let Some(Value::Array(hunks)) = patch_object.get_mut("hunks") else {
+            continue;
+        };
+        for (hunk_index, hunk) in hunks.iter_mut().enumerate() {
+            let Value::Object(hunk_object) = hunk else {
+                continue;
+            };
+            for (alias, canonical) in [("old_string", "oldText"), ("new_string", "newText")] {
+                let canonical_path =
+                    format!("patches[{patch_index}].hunks[{hunk_index}].{canonical}");
+                if !issue_at(issues, &canonical_path, IssueKind::MissingRequired)
+                    || hunk_object.contains_key(canonical)
+                {
+                    continue;
+                }
+                if let Some(value) = hunk_object.remove(alias) {
+                    hunk_object.insert(canonical.to_string(), value);
+                    repairs.push(ToolInputRepair {
+                        path: canonical_path,
+                        repair_kind: RepairKind::RenameKnownAlias,
+                        reason: format!(
+                            "Renamed the known apply_patch field alias {alias} to {canonical}."
+                        ),
+                        original_value_summary: "<string omitted>".to_string(),
+                        final_value_summary: "<string omitted>".to_string(),
+                    });
+                }
+            }
         }
     }
 }
@@ -1290,15 +1518,92 @@ mod tests {
             ("path", json!("a.rs")),
             ("old_string", json!("[\"x\"]")),
             ("new_string", json!("[notes.md](http://notes.md)")),
-            (
-                "expectedBase",
-                json!({ "sha256": "fixture", "byteLength": 1 }),
-            ),
+            ("baseToken", json!("base:fixture")),
         ]);
         let before = input.clone();
         let outcome = repair_tool_call("edit_file", &mut input, &definition("edit_file"));
         assert!(matches!(outcome, RepairOutcome::Valid));
         assert_eq!(input, before, "edit_file old/new strings must be untouched");
+    }
+
+    #[test]
+    fn apply_patch_repairs_single_patch_and_known_hunk_aliases() {
+        let mut input = args(&[(
+            "patches",
+            json!({
+                "path": "src/a.rs",
+                "baseToken": "base:fixture",
+                "hunks": {
+                    "old_string": "before",
+                    "new_string": "after"
+                }
+            }),
+        )]);
+
+        let outcome = repair_tool_call("apply_patch", &mut input, &definition("apply_patch"));
+        let RepairOutcome::Repaired(report) = outcome else {
+            panic!("expected repaired apply_patch");
+        };
+        assert_eq!(input["patches"][0]["path"], "src/a.rs");
+        assert_eq!(input["patches"][0]["baseToken"], "base:fixture");
+        assert_eq!(input["patches"][0]["hunks"][0]["oldText"], "before");
+        assert_eq!(input["patches"][0]["hunks"][0]["newText"], "after");
+        assert!(report
+            .repairs
+            .iter()
+            .any(|repair| repair.repair_kind == RepairKind::WrapSingleObjectAsArray));
+        assert!(report
+            .repairs
+            .iter()
+            .any(|repair| repair.repair_kind == RepairKind::RenameKnownAlias));
+    }
+
+    #[test]
+    fn apply_patch_unwraps_redundant_patches_wrapper() {
+        let mut input = args(&[(
+            "patches",
+            json!({
+                "patches": [{
+                    "path": "src/a.rs",
+                    "baseToken": "base:fixture",
+                    "hunks": [{ "oldText": "before", "newText": "after" }]
+                }]
+            }),
+        )]);
+
+        let outcome = repair_tool_call("apply_patch", &mut input, &definition("apply_patch"));
+        let RepairOutcome::Repaired(report) = outcome else {
+            panic!("expected redundant wrapper repair");
+        };
+        assert_eq!(input["patches"][0]["path"], "src/a.rs");
+        assert!(report
+            .repairs
+            .iter()
+            .any(|repair| repair.repair_kind == RepairKind::UnwrapRedundantArrayWrapper));
+    }
+
+    #[test]
+    fn apply_patch_missing_edit_content_is_not_invented() {
+        let mut input = args(&[(
+            "patches",
+            json!([{
+                "path": "src/a.rs",
+                "baseToken": "base:fixture",
+                "hunks": [{ "newText": "after" }]
+            }]),
+        )]);
+
+        let outcome = repair_tool_call("apply_patch", &mut input, &definition("apply_patch"));
+        let RepairOutcome::Unrepairable { issues } = outcome else {
+            panic!("missing oldText must stay unrepairable");
+        };
+        assert!(issues.iter().any(|issue| {
+            issue.path == "patches[0].hunks[0].oldText"
+                && issue.kind == IssueKind::MissingRequired
+        }));
+        assert!(input["patches"][0]["hunks"][0].get("oldText").is_none());
+        let message = model_readable_failure("apply_patch", &issues);
+        assert!(message.contains("patches[0].hunks[0].oldText"));
     }
 
     #[test]

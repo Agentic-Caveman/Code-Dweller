@@ -77,6 +77,37 @@ describe("a repo's files are not a repo's choices", () => {
     expect(files[0].role).toBe("weights");
   });
 
+  test("speculative drafters and tokenizer-only GGUFs are not model weight choices", () => {
+    const files = groupRepoFiles([
+      repoFile("MiMo-V2.6-Flash-RL-Q2_K-00001-of-00002.gguf", 10 * GB),
+      repoFile("MiMo-V2.6-Flash-RL-Q2_K-00002-of-00002.gguf", 120 * GB),
+      repoFile("mtp-MiMo-V2.6-Flash-RL-Q4_0.gguf", 2 * GB),
+      repoFile("dflash-MiMo-V2.6-Flash-RL-Q8_0.gguf", 1 * GB),
+      repoFile("imatrix-Qwen3.8-Flash-Next.gguf", 13.6 * 1024 * 1024),
+      repoFile("mmproj-MiMo-V2.6-Flash-RL-Q8_0.gguf", 0.5 * GB),
+      repoFile("Kimi-K3-tokenizer.gguf", 0.006 * GB),
+    ]);
+    expect(files.filter((file) => file.role === "weights")).toHaveLength(1);
+    expect(files.filter((file) => file.role === "auxiliary")).toHaveLength(4);
+    expect(files.filter((file) => file.role === "projector")).toHaveLength(1);
+    const choices = quantChoices(files, 300 * 1024);
+    expect(choices).toHaveLength(1);
+    expect(choices[0].file.parts).toHaveLength(2);
+    expect(choices[0].file.sizeBytes).toBe(130 * GB);
+  });
+
+  test("full DavidAU Qwen3.6 Fable Fusion MTP quantizations remain downloadable weights", () => {
+    const prefix = "Qwen3.6-27B-Fable-Fus-711-UnHeretic-NM-DAU-NEO-MAX-NEO";
+    const files = groupRepoFiles([
+      repoFile(`${prefix}-MTP-Q4_K_M.gguf`, 17.23 * GB),
+      repoFile(`${prefix}-Q4_K_M.gguf`, 16.81 * GB),
+      repoFile("mtp-draft-Q8_0.gguf", 1.5 * GB),
+    ]);
+    expect(files.filter((file) => file.role === "weights")).toHaveLength(2);
+    expect(files.filter((file) => file.role === "auxiliary")).toHaveLength(1);
+    expect(quantChoices(files, 32 * 1024)).toHaveLength(2);
+  });
+
   test("a split quantisation is one choice the size of all its parts", () => {
     const files = groupRepoFiles([
       repoFile("Q8_0/Model-Q8_0-00002-of-00003.gguf", 30 * GB),

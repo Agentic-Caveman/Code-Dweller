@@ -47,11 +47,35 @@ pub struct DeclaredWindow {
 /// the caller's configured value rather than being pinned.
 const OPENAI_API: &[(&str, DeclaredWindow)] = &[
     (
+        "gpt-6.1-sol",
+        DeclaredWindow {
+            tokens: 1_050_000,
+            source: "OpenAI GPT-6.1 Sol API model documentation",
+            checked: "2026-09-29",
+        },
+    ),
+    (
         "gpt-6-astra",
         DeclaredWindow {
             tokens: 1_050_000,
             source: "OpenAI GPT-6 Astra API model documentation",
             checked: "2026-09-05",
+        },
+    ),
+    (
+        "gpt-6-sol",
+        DeclaredWindow {
+            tokens: 1_050_000,
+            source: "OpenAI GPT-6 Sol API model documentation",
+            checked: "2026-09-23",
+        },
+    ),
+    (
+        "gpt-6-luna",
+        DeclaredWindow {
+            tokens: 1_050_000,
+            source: "OpenAI GPT-6 Luna API model documentation",
+            checked: "2026-09-23",
         },
     ),
     (
@@ -92,7 +116,10 @@ const OPENAI_API: &[(&str, DeclaredWindow)] = &[
 /// Keep that capability separate from the context-window table so callers can
 /// never accidentally reserve the entire context as generation output.
 const OPENAI_API_MAX_OUTPUT: &[(&str, u32)] = &[
+    ("gpt-6.1-sol", 128_000),
     ("gpt-6-astra", 128_000),
+    ("gpt-6-sol", 128_000),
+    ("gpt-6-luna", 128_000),
     ("gpt-5.6-sol", 128_000),
     ("gpt-5.6-terra", 128_000),
     ("gpt-5.6-luna", 128_000),
@@ -413,7 +440,15 @@ mod tests {
 
     #[test]
     fn current_openai_api_models_have_distinct_context_and_output_declarations() {
-        for model_id in ["gpt-6-astra", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna", "gpt-5.5"] {
+        for model_id in [
+            "gpt-6-astra",
+            "gpt-6-sol",
+            "gpt-6-luna",
+            "gpt-5.6-sol",
+            "gpt-5.6-terra",
+            "gpt-5.6-luna",
+            "gpt-5.5",
+        ] {
             assert_eq!(
                 effective_window(AccessPath::ApiKey, "openai", model_id, 1),
                 1_050_000,

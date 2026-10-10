@@ -8,6 +8,16 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 
 const host = process.env.TAURI_DEV_HOST;
 const dataRoot = process.env.CODE_DWELLER_APP_DATA_ROOT || path.join(os.homedir(), ".codedweller");
+const sourceRoot = process.env.CODE_DWELLER_SOURCE_ROOT;
+const inRepoWatchIgnore = (target: string | undefined) => {
+  if (!target) return null;
+  const relative = path.relative(process.cwd(), path.resolve(target)).replaceAll("\\", "/");
+  if (!relative || relative.startsWith("../") || path.isAbsolute(relative)) return null;
+  return `**/${relative}/**`;
+};
+const runtimeWatchIgnores = [dataRoot, sourceRoot]
+  .map(inRepoWatchIgnore)
+  .filter((entry): entry is string => Boolean(entry));
 const verificationFilter = new Set(
   String(process.env.VITE_CODE_DWELLER_VERIFICATION_FILTER || "")
     .split(",")
@@ -205,7 +215,6 @@ type DevPreferences = {
   agentName: string;
   userName: string;
   firstRun: boolean;
-  agentViewportOpenByDefault: boolean;
   autoCompactAt75: boolean;
   autoCompactThreshold: string;
   [key: string]: unknown;
@@ -1023,7 +1032,6 @@ function defaultDevPreferences(): DevPreferences {
     agentName: "Agent",
     userName: "User",
     firstRun: true,
-    agentViewportOpenByDefault: true,
     autoCompactAt75: false,
     autoCompactThreshold: "off",
     chatgptSubscriptionReasoningEffort: "medium",
@@ -1045,8 +1053,6 @@ async function readDevPreferencesDocument(): Promise<DevPreferences> {
     agentName: String(existing?.agentName || "Agent"),
     userName: String(existing?.userName || "User"),
     firstRun: typeof existing?.firstRun === "boolean" ? existing.firstRun : true,
-    agentViewportOpenByDefault:
-      typeof existing?.agentViewportOpenByDefault === "boolean" ? existing.agentViewportOpenByDefault : true,
     autoCompactAt75: autoCompactThreshold !== "off",
     autoCompactThreshold,
   };
@@ -1065,9 +1071,6 @@ async function updateDevPreferences(request: IncomingMessage) {
   if (typeof patch?.agentName === "string") next.agentName = patch.agentName.trim() || "Agent";
   if (typeof patch?.userName === "string") next.userName = patch.userName.trim() || "User";
   if (typeof patch?.firstRun === "boolean") next.firstRun = patch.firstRun;
-  if (typeof patch?.agentViewportOpenByDefault === "boolean") {
-    next.agentViewportOpenByDefault = patch.agentViewportOpenByDefault;
-  }
   if (typeof patch?.autoCompactThreshold === "string") {
     next.autoCompactThreshold = patch.autoCompactThreshold;
     next.autoCompactAt75 = patch.autoCompactThreshold !== "off";
@@ -1399,12 +1402,12 @@ function devExplorerFallbackResults(): DevHuggingFaceExplorerResult[] {
   ];
 }
 
-async function readDevExplorerResults(query = "", fitVramOnly = false) {
+async function readDevExplorerResults(query = "", fitVramOnly = false, cursor: string | null = null) {
   const cached = await readJsonFile<{ results?: DevHuggingFaceExplorerResult[] }>(
     path.join(dataRoot, "cache", "model-control-explorer-state.json"),
   );
   const needle = query.trim().toLowerCase();
-  return (cached?.results?.length ? cached.results : devExplorerFallbackResults()).filter((result) => {
+  const filtered = (cached?.results?.length ? cached.results : devExplorerFallbackResults()).filter((result) => {
     if (fitVramOnly && !result.fitsDetectedVram) return false;
     if (!needle) return true;
     return [result.name, result.family, result.provider, result.hfRepo, result.filename, result.description]
@@ -1412,6 +1415,9 @@ async function readDevExplorerResults(query = "", fitVramOnly = false) {
       .toLowerCase()
       .includes(needle);
   });
+  const start = cursor && /^\d+$/.test(cursor) ? Number(cursor) : 0;
+  const end = Math.min(start + 20, filtered.length);
+  return { results: filtered.slice(start, end), nextCursor: end < filtered.length ? String(end) : null };
 }
 
 // Browser dev has no Rust, so these two stand in for the model-control
@@ -1520,7 +1526,6 @@ function devRuntimeLaneState() {
       laneLabel: "cpu-only",
       sidecarName: "llama-server-cpu-only",
       binaryFile: "llama-server-cpu-only-x86_64-pc-windows-msvc.exe",
-      externalBin: "binaries/llama-server-cpu-only",
       reason: "Browser dev fallback uses CPU runtime.",
       compatibleFallbacks: [],
       wslBlockedByOptIn: false,
@@ -2425,6 +2430,9 @@ async function readDevModelControlState() {
       recommendedParallel: runtime.recommendedParallel,
     },
     runtime,
+    runtimeBuildSignature: `${runtime.signature}:${runtime.resolved.lane}`,
+    measuredPlacements: {},
+    loadFailures: {},
     inferenceStatus: devSidecarStatus(probe?.activeModelId),
     embeddingStatus: devSidecarStatus(null),
     explorerResults: await readDevExplorerResults(),
@@ -3403,20 +3411,6 @@ function codeDwellerVerificationPlugin() {
           response.end(JSON.stringify({ error: "console verification state unavailable" }));
         }
       });
-      server.middlewares.use("/__codedweller/viewport-verification-state", async (_request, response) => {
-        const verificationPath = path.join(dataRoot, "cache", "viewport-verification-state.json");
-        try {
-          const body = await fs.readFile(verificationPath, "utf-8");
-          response.statusCode = 200;
-          response.setHeader("content-type", "application/json; charset=utf-8");
-          response.setHeader("cache-control", "no-store");
-          response.end(body);
-        } catch {
-          response.statusCode = 404;
-          response.setHeader("content-type", "application/json; charset=utf-8");
-          response.end(JSON.stringify({ error: "viewport verification state unavailable" }));
-        }
-      });
       server.middlewares.use("/__codedweller/code-mode-verification-state", async (_request, response) => {
         const verificationPath = path.join(dataRoot, "cache", "code-mode-verification-state.json");
         try {
@@ -3852,7 +3846,7 @@ function codeDwellerVerificationPlugin() {
           const requestUrl = new URL(request.url ?? "", "http://localhost");
           const query = requestUrl.searchParams.get("query") ?? "";
           const fitVramOnly = requestUrl.searchParams.get("fitVramOnly") === "true";
-          sendJson(response, 200, await readDevExplorerResults(query, fitVramOnly));
+          sendJson(response, 200, await readDevExplorerResults(query, fitVramOnly, requestUrl.searchParams.get("cursor")));
         } catch {
           sendJson(response, 404, { error: "model control explorer unavailable" });
         }
@@ -3936,7 +3930,7 @@ export default defineConfig(async () => ({
           if (moduleId.includes("/src/components/paintings/") || moduleId.endsWith("/src/components/CaveWallView.tsx")) {
             return "surface-paintings";
           }
-          if (moduleId.endsWith("/src/components/AgentViewportPanel.tsx") || moduleId.endsWith("/src/components/CenterStageCard.tsx") || moduleId.endsWith("/src/components/ArtifactsTab.tsx") || moduleId.includes("/src/components/ui/VirtualizedLineSurface")) {
+          if (moduleId.endsWith("/src/components/CodePanel.tsx") || moduleId.endsWith("/src/components/LiveDiffPanel.tsx") || moduleId.endsWith("/src/components/CenterStageCard.tsx") || moduleId.endsWith("/src/components/ArtifactsTab.tsx") || moduleId.includes("/src/components/ui/VirtualizedLineSurface")) {
             return "surface-code";
           }
           if (moduleId.endsWith("/src/components/BrowserPanePanel.tsx") || moduleId.endsWith("/src/components/BuiltInConsolePanel.tsx")) {
@@ -3986,7 +3980,11 @@ export default defineConfig(async () => ({
       // answers with a full page reload — so a git operation that writes those
       // files (a checkout, a rebase, a propagation) drops frontend state
       // mid-session. Nothing in there is part of the app.
-      ignored: ["**/src-tauri/**", "**/.superpowers/**"],
+      // Dev verification can intentionally place explicitly configured
+      // mutable app/source roots inside this repository.
+      // Those files are runtime state, not frontend source; watching them
+      // causes full-page reloads that tear down in-flight Tauri callbacks.
+      ignored: ["**/src-tauri/**", "**/.superpowers/**", "**/.codedweller/**", ...runtimeWatchIgnores],
     },
   },
 }));

@@ -1,8 +1,10 @@
-import { useEffect, useMemo } from "react";
+import { useMemo } from "react";
 import { X } from "lucide-react";
+import { useDismissableOverlay } from "../lib/useDismissableOverlay";
 import { centerStageHeading, useCenterStageStore } from "../stores/centerStageStore";
 import { VirtualizedCode, VirtualizedLineSurface } from "./ui/VirtualizedLineSurface";
 import type { TokenLine } from "../lib/lineTokenModel";
+import { PatchView, isPatchTooLargeToRender } from "./diff/PatchView";
 
 function languageFromPath(path: string): string {
   const ext = path.split(".").pop()?.toLowerCase();
@@ -36,7 +38,12 @@ function CenterStageDiff({ diff }: { diff: string }) {
     () => rawLines.map((text) => (text.length > 0 ? [{ text }] : [])),
     [rawLines],
   );
-  return <VirtualizedLineSurface lines={lines} showLineNumbers={false} lineClassName={(index) => diffLineClass(rawLines[index] ?? "")} />;
+  // Rendered rows are not virtualized, so an unusually large patch keeps the
+  // plain virtualized surface rather than building a row per line.
+  if (isPatchTooLargeToRender(diff)) {
+    return <VirtualizedLineSurface lines={lines} showLineNumbers={false} lineClassName={(index) => diffLineClass(rawLines[index] ?? "")} />;
+  }
+  return <PatchView patch={diff} />;
 }
 
 /**
@@ -71,14 +78,7 @@ export function CenterStageCard() {
   const payload = useCenterStageStore((state) => state.payload);
   const close = useCenterStageStore((state) => state.closeCenterStage);
 
-  useEffect(() => {
-    if (!payload) return;
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") close();
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [payload, close]);
+  const overlayRef = useDismissableOverlay<HTMLDivElement>(Boolean(payload), close);
 
   if (!payload) return null;
 
@@ -86,16 +86,15 @@ export function CenterStageCard() {
 
   return (
     <div
+      ref={overlayRef}
       data-center-stage-overlay="true"
       className="fixed inset-0 z-[200] flex items-center justify-center bg-[rgba(11,11,13,0.62)] backdrop-blur-sm"
-      onClick={close}
     >
       <div
         data-center-stage-card="true"
         data-center-stage-kind={payload.kind}
         data-cd-entity="centerStage"
         data-cd-entity-id={`${payload.kind}:${heading}`}
-        onClick={(event) => event.stopPropagation()}
         className="flex h-[80vh] w-[86vw] max-w-[1100px] flex-col overflow-hidden rounded-overlay border border-[var(--glass-border-hi)] bg-[rgba(22,22,25,0.92)] shadow-[0_28px_64px_rgba(0,0,0,0.55)]"
       >
         <div className="flex h-11 shrink-0 items-center gap-2 border-b border-[var(--glass-border)] px-4">

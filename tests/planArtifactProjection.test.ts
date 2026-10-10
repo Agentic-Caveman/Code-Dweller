@@ -13,7 +13,6 @@ function reduceEvents(events: ExecutionEvent[]): PlanArtifactSlice {
     tasks: [],
     summary: null,
     deliverables: [],
-    tasksPanelVisible: false,
     artifactFocusNonce: 0,
   };
   for (const next of events) {
@@ -331,7 +330,6 @@ describe("CAVEMAN plan provenance and lifecycle projection", () => {
       tasks: [{ id: `${planId}-task`, label, status: "pending" }],
       summary: null,
       deliverables: [],
-      tasksPanelVisible: true,
       artifactFocusNonce: 0,
     });
     const a = projection("session-a", "plan-a", "Session A");

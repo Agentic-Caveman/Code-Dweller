@@ -558,6 +558,162 @@ pub async fn tts_transcribe(
     })
 }
 
+const MCP_STT_MAX_SECONDS: usize = 180;
+const MCP_STT_SAMPLE_RATE: u32 = 16_000;
+
+fn resample_mcp_audio(mono: &[f32], from_rate: u32) -> Result<Vec<f32>, String> {
+    if from_rate == 0 || from_rate > 192_000 {
+        return Err("MCP audio has an invalid sample rate".into());
+    }
+    if mono.is_empty() {
+        return Err("MCP audio contains no samples".into());
+    }
+    if mono.len() > from_rate as usize * MCP_STT_MAX_SECONDS {
+        return Err("MCP audio exceeds the three-minute transcription limit".into());
+    }
+    if from_rate == MCP_STT_SAMPLE_RATE {
+        return Ok(mono.to_vec());
+    }
+    let length = mono.len() as u64 * MCP_STT_SAMPLE_RATE as u64 / from_rate as u64;
+    let mut output = Vec::with_capacity(length as usize);
+    for i in 0..length as usize {
+        let pos = i as f64 * from_rate as f64 / MCP_STT_SAMPLE_RATE as f64;
+        let index = (pos as usize).min(mono.len() - 1);
+        let next = (index + 1).min(mono.len() - 1);
+        let fraction = (pos - index as f64) as f32;
+        output.push(mono[index] * (1.0 - fraction) + mono[next] * fraction);
+    }
+    Ok(output)
+}
+
+fn decode_mcp_wav(audio: &[u8]) -> Result<Vec<f32>, String> {
+    use rodio::Source;
+    let decoder = rodio::Decoder::new(std::io::Cursor::new(audio.to_vec()))
+        .map_err(|error| format!("WAV decoder rejected audio: {error}"))?;
+    let rate = decoder.sample_rate();
+    let channels = decoder.channels() as usize;
+    if channels == 0 || channels > 8 || rate == 0 || rate > 192_000 {
+        return Err("MCP WAV has unsupported audio channel count or rate".into());
+    }
+    let limit = rate as usize * MCP_STT_MAX_SECONDS * channels;
+    let samples: Vec<f32> = decoder.take(limit + 1)
+        .map(|sample| sample as f32 / 32768.0).collect();
+    if samples.len() > limit {
+        return Err("MCP audio exceeds the three-minute transcription limit".into());
+    }
+    let mono: Vec<f32> = samples.chunks_exact(channels)
+        .map(|frame| frame.iter().sum::<f32>() / channels as f32)
+        .collect();
+    resample_mcp_audio(&mono, rate)
+}
+
+fn decode_mcp_compressed_audio(mime: &str, audio: &[u8]) -> Result<Vec<f32>, String> {
+    use std::time::{Duration, Instant};
+    if !ffmpeg_available() {
+        return Err(format!("ffmpeg is required to decode MCP {mime} audio"));
+    }
+    let suffix = match mime {
+        "audio/mpeg" | "audio/mp3" => ".mp3",
+        "audio/ogg" => ".ogg",
+        "audio/webm" => ".webm",
+        "audio/flac" => ".flac",
+        "audio/mp4" | "audio/x-m4a" => ".m4a",
+        "audio/aac" => ".aac",
+        _ => ".wav",
+    };
+    let temp = tempfile::tempdir().map_err(|error| format!("audio conversion workspace: {error}"))?;
+    let input = temp.path().join(format!("input{suffix}"));
+    let output = temp.path().join("mono-16k.f32le");
+    std::fs::write(&input, audio).map_err(|error| format!("write temporary audio: {error}"))?;
+    let mut command = Command::new("ffmpeg");
+    crate::windows_spawn::mark_no_window(&mut command);
+    let mut child = command.args(["-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-i"])
+        .arg(&input)
+        .args(["-t", "181", "-ac", "1", "-ar", "16000", "-f", "f32le"])
+        .arg(&output)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn().map_err(|error| format!("launch ffmpeg decoder: {error}"))?;
+    let started = Instant::now();
+    // Decode one second beyond the max to reject long recordings rather than
+    // silently transcribing a clipped recording as if it were complete.
+    let max_bytes = (MCP_STT_MAX_SECONDS + 1) * MCP_STT_SAMPLE_RATE as usize * 4;
+    loop {
+        if let Some(status) = child.try_wait().map_err(|error| format!("ffmpeg status: {error}"))? {
+            if !status.success() {
+                return Err(format!("ffmpeg could not decode MCP {mime} audio"));
+            }
+            break;
+        }
+        if started.elapsed() > Duration::from_secs(45)
+            || std::fs::metadata(&output).is_ok_and(|metadata| metadata.len() > max_bytes as u64)
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("MCP audio decoding exceeded the duration, size, or execution limit".into());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let pcm = std::fs::read(&output).map_err(|error| format!("read decoded MCP audio: {error}"))?;
+    if pcm.len() > max_bytes || pcm.len() % 4 != 0 {
+        return Err("MCP audio decoded to an invalid or oversized sample stream".into());
+    }
+    let samples: Vec<f32> = pcm.chunks_exact(4)
+        .map(|bytes| f32::from_le_bytes(bytes.try_into().unwrap())).collect();
+    if samples.len() > MCP_STT_MAX_SECONDS * MCP_STT_SAMPLE_RATE as usize {
+        return Err("MCP audio exceeds the three-minute transcription limit".into());
+    }
+    if samples.is_empty() {
+        return Err("MCP audio contains no speech samples".into());
+    }
+    Ok(samples)
+}
+
+/// Decode standard MCP audio containers and use the STT provider selected in
+/// Integrations. The model only receives text, never audio bytes or secrets.
+pub(crate) async fn transcribe_mcp_audio(
+    app: AppHandle, mime: String, bytes: Vec<u8>,
+) -> Result<(String, String), String> {
+    use tauri::Manager;
+    let paths = app.state::<CodeDwellerPaths>().inner().clone();
+    let settings = load_settings(&paths).map_err(|error| format!("{error:?}"))?;
+    match settings.selected_stt_engine {
+        SttEngineId::GptRealtime2 if !crate::realtime_voice::key_present() =>
+            return Err("selected cloud STT provider is not connected".into()),
+        SttEngineId::Parakeet if crate::voice_models::parakeet_files(&paths).is_none()
+            || !crate::voice_sidecar::is_installed(&paths) =>
+            return Err("selected local STT provider is not installed".into()),
+        _ => {}
+    }
+    let samples = tauri::async_runtime::spawn_blocking(move || {
+        if matches!(mime.as_str(), "audio/wav" | "audio/wave" | "audio/x-wav") {
+            decode_mcp_wav(&bytes).or_else(|error| {
+                if error.contains("three-minute") {
+                    Err(error)
+                } else {
+                    decode_mcp_compressed_audio(&mime, &bytes)
+                }
+            })
+        } else {
+            decode_mcp_compressed_audio(&mime, &bytes)
+        }
+    }).await.map_err(|error| format!("MCP audio decode task: {error}"))??;
+    let engine = settings.selected_stt_engine;
+    tauri::async_runtime::spawn_blocking(move || {
+        match engine {
+            SttEngineId::GptRealtime2 =>
+                crate::realtime_voice::transcribe(MCP_STT_SAMPLE_RATE, &samples)
+                    .map(|text| ("gpt-realtime-2".to_string(), text.trim().to_string())),
+            _ => {
+                let runtime = app.state::<VoiceRuntime>();
+                parakeet_transcribe(runtime.inner(), &paths, MCP_STT_SAMPLE_RATE, &samples)
+                    .map(|text| ("parakeet".to_string(), text.trim().to_string()))
+            }
+        }
+    }).await.map_err(|error| format!("MCP transcription task: {error}"))?
+}
+
 /// Fire-and-forget install; progress streams over `voice-install:progress`.
 #[tauri::command]
 pub fn tts_install_engine(
@@ -755,48 +911,14 @@ fn enqueue_session_chunks(
 }
 
 pub(crate) fn parakeet_transcribe(
-    runtime: &VoiceRuntime,
+    _runtime: &VoiceRuntime,
     paths: &CodeDwellerPaths,
     sample_rate: u32,
     samples: &[f32],
 ) -> Result<String, String> {
-    let mut guard = runtime
-        .parakeet
-        .lock()
-        .map_err(|_| "parakeet slot poisoned".to_string())?;
-    if guard.is_none() {
-        let files = crate::voice_models::parakeet_files(paths)
-            .ok_or_else(|| "Parakeet model files are not installed".to_string())?;
-        // `feat_config` already defaults to 16 kHz / 80-dim, which is what the
-        // Parakeet bundle expects, so only the model wiring is spelled out.
-        let mut config = sherpa_onnx::OfflineRecognizerConfig {
-            decoding_method: Some("greedy_search".to_string()),
-            ..Default::default()
-        };
-        config.model_config.transducer = sherpa_onnx::OfflineTransducerModelConfig {
-            encoder: Some(files.encoder.to_string_lossy().to_string()),
-            decoder: Some(files.decoder.to_string_lossy().to_string()),
-            joiner: Some(files.joiner.to_string_lossy().to_string()),
-        };
-        config.model_config.tokens = Some(files.tokens.to_string_lossy().to_string());
-        config.model_config.model_type = Some("nemo_transducer".to_string());
-        config.model_config.num_threads = 4;
-        config.model_config.provider = Some("cpu".to_string());
-        let recognizer = sherpa_onnx::OfflineRecognizer::create(&config).ok_or_else(|| {
-            "load Parakeet recognizer: sherpa-onnx rejected the model configuration".to_string()
-        })?;
-        *guard = Some(recognizer);
-    }
-    // Offline recognition is per-utterance: one throwaway stream per call, so
-    // nothing carries over between transcriptions.
-    let recognizer = guard.as_ref().expect("parakeet recognizer present");
-    let stream = recognizer.create_stream();
-    stream.accept_waveform(sample_rate as i32, samples);
-    recognizer.decode(&stream);
-    Ok(stream
-        .get_result()
-        .map(|result| result.text)
-        .unwrap_or_default())
+    let files = crate::voice_models::parakeet_files(paths)
+        .ok_or_else(|| "Parakeet model files are not installed".to_string())?;
+    crate::voice_sidecar::transcribe(paths, &files, sample_rate, samples)
 }
 
 /// Saved voice-clone reference for the OmniVoice sidecar.
@@ -965,7 +1087,8 @@ fn local_card(
     group: &str,
 ) -> TtsProviderCard {
     let kind = crate::voice_models::VoiceModelKind::from_engine_id(id).expect("known engine id");
-    let installed = crate::voice_models::is_installed(paths, kind);
+    let installed = crate::voice_sidecar::is_installed(paths)
+        && crate::voice_models::is_installed(paths, kind);
     let selected = match group {
         "stt" => settings.selected_stt_engine == SttEngineId::Parakeet && id == "parakeet",
         _ => settings.selected_tts_engine == TtsEngineId::Kokoro && id == "kokoro",
@@ -1192,6 +1315,42 @@ fn now() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mcp_wav_decodes_to_stt_mono_pcm_at_16khz() {
+        let frames = 1600u32;
+        let mut wav = b"RIFF".to_vec();
+        wav.extend_from_slice(&(36 + frames * 2).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&16_000u32.to_le_bytes());
+        wav.extend_from_slice(&32_000u32.to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&(frames * 2).to_le_bytes());
+        for i in 0..frames {
+            wav.extend_from_slice(&(if i % 2 == 0 { 16_384i16 } else { -16_384i16 }).to_le_bytes());
+        }
+        let audio = decode_mcp_wav(&wav).unwrap();
+        assert_eq!(audio.len(), frames as usize);
+        assert!((audio[0] - 0.5).abs() < 0.01);
+        assert!((audio[1] + 0.5).abs() < 0.01);
+        assert!(decode_mcp_wav(b"not-a-wav").is_err());
+    }
+
+    #[test]
+    fn mcp_stt_resampling_limits_duration_and_rejects_invalid_rates() {
+        let mono = vec![0.25; 48_000];
+        let output = resample_mcp_audio(&mono, 48_000).unwrap();
+        assert_eq!(output.len(), 16_000);
+        assert!((output[12] - 0.25).abs() < 0.001);
+        assert!(resample_mcp_audio(&mono, 0).is_err());
+        assert!(resample_mcp_audio(&mono, 200_000).is_err());
+        assert!(resample_mcp_audio(&vec![0.0; 16_000 * 181], 16_000).is_err());
+    }
 
     #[test]
     fn legacy_settings_migrate_to_defaults() {

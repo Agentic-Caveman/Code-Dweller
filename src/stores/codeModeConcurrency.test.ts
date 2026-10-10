@@ -87,13 +87,14 @@ describe("concurrent Code Mode git diffs stay independent", () => {
     a.setState({ workspaceRoot: "E:/super" });
 
     const first = a.getState().loadGitDiffPage({ kind: "all" });
-    resolvers.delete("gd-super"); // strand the first reply
+    const finishFirst = resolvers.get("gd-super")!;
     const second = a.getState().loadGitDiffPage({ kind: "all" });
     expect(a.getState().gitDiffRequestSequence).toBe(2);
 
     completeFor("gd-super", "all");
     await second;
-    void first;
+    finishFirst({ scopeKind: "all", path: null, files: ["obsolete.ts"], diff: "", fileIndex: [], complete: true });
+    await first;
 
     expect(a.getState().gitDiff?.files).toEqual(["gd-super.ts"]);
   });

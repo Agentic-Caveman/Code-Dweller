@@ -1,14 +1,13 @@
 use crate::{
     commands::{CommandError, CommandResult},
     paths::CodeDwellerPaths,
-    snapshot,
     tool_timeline::{timeline_from_optional_json, validate_timeline, ToolTimeline},
 };
 use chrono::{Duration as ChronoDuration, Local};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{json, Value};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs::{self, File},
     io::Write,
     path::{Path, PathBuf},
@@ -17,20 +16,135 @@ use std::{
 };
 use tauri::{AppHandle, Manager, State};
 
-const DESTRUCTIVE_SNAPSHOT_TRIGGER: &str = "pre-action:destructive-local";
 const PROJECT_REGISTRY_VERSION: u32 = 1;
 
 static PROJECT_REGISTRY_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static MAIN_AGENT_IDENTITY_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static SESSION_WRITE_LOCKS: OnceLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> = OnceLock::new();
+// A writer's session mutex protects against other WRITERS, but ordinary
+// read_session_file() callers do not take it. On Windows, MoveFileExW with
+// REPLACE_EXISTING can return ERROR_ACCESS_DENIED (5) while a reader holds the
+// destination open, even with FILE_SHARE_DELETE. Coordinate only the short
+// filesystem read/replacement windows; NEVER hold this gate during JSON
+// migration or while calling a session mutation, which already holds the
+// independent SESSION_WRITE_LOCKS mutex.
+#[cfg(windows)]
+static SESSION_FILE_IO_LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<std::sync::RwLock<()>>>>> =
+    OnceLock::new();
+static RUN_PARENT_INDEXES: OnceLock<Mutex<HashMap<PathBuf, RunParentIndex>>> = OnceLock::new();
 
 struct LiveRunTurn {
     session_id: String,
     message: PersistedMessage,
+    insert_after_message_ids: Vec<String>,
+    pending_render_roll: Option<PendingRenderRoll>,
     last_write: std::time::Instant,
     committed_content: usize,
     committed_reasoning: usize,
     committed_items: usize,
+}
+
+#[cfg(all(test, windows))]
+mod session_replace_read_gate_tests {
+    use super::*;
+    use std::sync::{mpsc, Arc};
+    use std::time::Duration;
+
+    #[test]
+    fn session_replace_waits_for_an_open_reader_without_error_five() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = CodeDwellerPaths::from_roots(
+            root.path().join("data"),
+            "session-reader-gate-test".to_string(),
+            root.path().join("source"),
+        );
+        paths.ensure_directories().unwrap();
+        let session_id = "sess-read-replace-gate";
+        ensure_session(&paths, session_id, "Before").unwrap();
+        let target = session_path(&paths, session_id).unwrap();
+        let mut session = read_session_file(&target).unwrap();
+        session.title = "After".to_string();
+        let revision = session.revision;
+
+        // Model the exact File::open/read lifetime held by session readers.
+        // Without the shared gate, MoveFileExW returns ERROR_ACCESS_DENIED (5).
+        let gate = session_file_io_lock(&target).unwrap();
+        let reader_guard = gate.read().unwrap();
+        let open_reader = File::open(&target).unwrap();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let writer_paths = paths.clone();
+        let writer = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            let result = write_session_atomic(&writer_paths, &mut session);
+            done_tx.send(result).unwrap();
+        });
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(
+            done_rx.recv_timeout(Duration::from_millis(80)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ), "a session replacement must wait until its reader closes");
+
+        drop(open_reader);
+        drop(reader_guard);
+        done_rx.recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
+        writer.join().unwrap();
+
+        let persisted = read_session_file(&target).unwrap();
+        assert_eq!(persisted.title, "After");
+        assert_eq!(persisted.revision, revision + 1);
+    }
+
+    #[test]
+    fn concurrent_session_reads_and_replacements_keep_every_revision_decodable() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = CodeDwellerPaths::from_roots(
+            root.path().join("data"),
+            "session-read-stress".to_string(),
+            root.path().join("source"),
+        );
+        paths.ensure_directories().unwrap();
+        let id = "sess-read-stress";
+        ensure_session(&paths, id, "Initial").unwrap();
+        let target = session_path(&paths, id).unwrap();
+        let initial_revision = read_session_file(&target).unwrap().revision;
+        let writers_finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut readers = Vec::new();
+        for _ in 0..4 {
+            let target = target.clone();
+            let writers_finished = writers_finished.clone();
+            readers.push(std::thread::spawn(move || {
+                while !writers_finished.load(std::sync::atomic::Ordering::Acquire) {
+                    let session = read_session_file(&target).expect("concurrent read must be decodable");
+                    assert!(!session.title.is_empty());
+                    std::thread::yield_now();
+                }
+            }));
+        }
+        for ordinal in 0..40 {
+            let mut data = read_session_file(&target).unwrap();
+            data.title = format!("Revision {ordinal}");
+            write_session_atomic(&paths, &mut data).unwrap();
+        }
+        writers_finished.store(true, std::sync::atomic::Ordering::Release);
+        for reader in readers {
+            reader.join().unwrap();
+        }
+        let final_session = read_session_file(&target).unwrap();
+        assert_eq!(final_session.title, "Revision 39");
+        assert_eq!(final_session.revision, initial_revision + 40);
+    }
+}
+
+#[derive(Clone)]
+struct PendingRenderRoll {
+    prior_message: PersistedMessage,
+    prior_insert_after_message_ids: Vec<String>,
+    prior_last_write: std::time::Instant,
+    prior_committed_content: usize,
+    prior_committed_reasoning: usize,
+    prior_committed_items: usize,
+    segment_id: String,
 }
 
 static LIVE_RUN_TURNS: OnceLock<Mutex<HashMap<String, LiveRunTurn>>> = OnceLock::new();
@@ -53,7 +167,11 @@ pub(crate) fn register_live_run_turn(session_id: &str, request_id: &str, message
         items: Vec::new(),
     });
     LIVE_RUN_TURNS.get_or_init(Default::default).lock().unwrap().insert(request_id.to_string(), LiveRunTurn {
-        session_id: session_id.to_string(), message, last_write: std::time::Instant::now(),
+        session_id: session_id.to_string(),
+        message,
+        insert_after_message_ids: Vec::new(),
+        pending_render_roll: None,
+        last_write: std::time::Instant::now(),
         committed_content: 0, committed_reasoning: 0, committed_items: 0,
     });
 }
@@ -62,8 +180,15 @@ fn write_live_run_turn(paths: &CodeDwellerPaths, request_id: &str, turn: &mut Li
     let lock = session_write_lock(&turn.session_id)?;
     let _guard = lock.lock().map_err(|error| CommandError::SessionFailed(error.to_string()))?;
     let mut session = read_session_file(&session_path(paths, &turn.session_id)?)?;
-    if !session.run.as_ref().is_some_and(|run| run.active_request_id.as_deref() == Some(request_id)) {
+    if !session
+        .run
+        .as_ref()
+        .is_some_and(|run| run.active_request_id.as_deref() == Some(request_id))
+    {
         return Ok(()); // retired requests cannot overwrite a successor or change lifecycle
+    }
+    if let Some(run) = session.run.as_mut() {
+        run.active_assistant_message_id = Some(turn.message.id.clone());
     }
     if let Some(message) = session.messages.iter_mut().find(|message| message.id == turn.message.id) {
         let created_at = message.created_at.clone();
@@ -71,8 +196,178 @@ fn write_live_run_turn(paths: &CodeDwellerPaths, request_id: &str, turn: &mut Li
         message.created_at = created_at;
         write_session_atomic(paths, &mut session)?;
         turn.last_write = std::time::Instant::now();
+    } else {
+        let insert_at = turn
+            .insert_after_message_ids
+            .iter()
+            .filter_map(|message_id| {
+                session
+                    .messages
+                    .iter()
+                    .position(|message| message.id == *message_id)
+            })
+            .max()
+            .map(|index| index + 1)
+            .unwrap_or(session.messages.len());
+        session.messages.insert(insert_at, turn.message.clone());
+        write_session_atomic(paths, &mut session)?;
+        turn.last_write = std::time::Instant::now();
     }
     Ok(())
+}
+
+pub(crate) fn checkpoint_run_render_segment_roll(
+    paths: &CodeDwellerPaths,
+    request_id: &str,
+    prior_message_id: &str,
+    segment_id: &str,
+    insert_after_message_ids: &[String],
+) -> CommandResult<()> {
+    let mut turns = LIVE_RUN_TURNS.get_or_init(Default::default).lock().unwrap();
+    let Some(turn) = turns.get_mut(request_id) else {
+        // Main-agent requests do not register delegated live turns here.
+        return Ok(());
+    };
+    if turn.message.id != prior_message_id {
+        return Err(CommandError::SessionFailed(format!(
+            "render segment roll for request {request_id} expected live host {}, got {prior_message_id}",
+            turn.message.id
+        )));
+    }
+    if turn.pending_render_roll.is_some() {
+        return Err(CommandError::SessionFailed(format!(
+            "render segment roll for request {request_id} started before the prior visible-input boundary was consumed"
+        )));
+    }
+
+    // The prior segment is durable before the request is allowed to continue.
+    write_live_run_turn(paths, request_id, turn)?;
+    let pending_roll = PendingRenderRoll {
+        prior_message: turn.message.clone(),
+        prior_insert_after_message_ids: turn.insert_after_message_ids.clone(),
+        prior_last_write: turn.last_write,
+        prior_committed_content: turn.committed_content,
+        prior_committed_reasoning: turn.committed_reasoning,
+        prior_committed_items: turn.committed_items,
+        segment_id: segment_id.to_string(),
+    };
+
+    let mut message = PersistedMessage::agent_turn(segment_id, "assistant", "");
+    message.status = Some("streaming".to_string());
+    message.request_id = Some(request_id.to_string());
+    message.tool_timeline = Some(crate::tool_timeline::ToolTimeline {
+        schema_version: crate::tool_timeline::TOOL_TIMELINE_SCHEMA_VERSION,
+        host: crate::tool_timeline::ToolTimelineHost {
+            message_id: segment_id.to_string(),
+            source: crate::tool_timeline::ToolTimelineSource::Chat,
+            request_id: Some(request_id.to_string()),
+        },
+        items: Vec::new(),
+    });
+    turn.message = message;
+    turn.insert_after_message_ids = insert_after_message_ids.to_vec();
+    turn.last_write = std::time::Instant::now();
+    turn.committed_content = 0;
+    turn.committed_reasoning = 0;
+    turn.committed_items = 0;
+
+    // Persist the empty shell at the chronology boundary itself. Subsequent
+    // tokens/tool rows can therefore target the new host immediately, and a
+    // restart cannot collapse A1 -> visible input -> A2 back into one message.
+    if let Err(error) = write_live_run_turn(paths, request_id, turn) {
+        // Keep the in-memory checkpoint aligned with the host identity the
+        // caller will restore on failure. Otherwise a failed A2 persistence
+        // leaves LIVE_RUN_TURNS pointing at A2 while inference correctly rolls
+        // back to A1, and the next checkpoint cannot recover.
+        turn.message = pending_roll.prior_message;
+        turn.insert_after_message_ids = pending_roll.prior_insert_after_message_ids;
+        turn.last_write = pending_roll.prior_last_write;
+        turn.committed_content = pending_roll.prior_committed_content;
+        turn.committed_reasoning = pending_roll.prior_committed_reasoning;
+        turn.committed_items = pending_roll.prior_committed_items;
+        return Err(error);
+    }
+    turn.pending_render_roll = Some(pending_roll);
+    Ok(())
+}
+
+pub(crate) fn commit_run_render_segment_roll(request_id: &str) {
+    if let Some(turn) = LIVE_RUN_TURNS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap()
+        .get_mut(request_id)
+    {
+        turn.pending_render_roll = None;
+    }
+}
+
+pub(crate) fn rollback_pending_run_render_segment_roll(
+    paths: &CodeDwellerPaths,
+    request_id: &str,
+) -> CommandResult<()> {
+    let mut turns = LIVE_RUN_TURNS.get_or_init(Default::default).lock().unwrap();
+    let Some(turn) = turns.get_mut(request_id) else {
+        return Ok(());
+    };
+    let Some(pending) = turn.pending_render_roll.clone() else {
+        return Ok(());
+    };
+
+    let lock = session_write_lock(&turn.session_id)?;
+    let _guard = lock
+        .lock()
+        .map_err(|error| CommandError::SessionFailed(format!("lock render-roll rollback: {error}")))?;
+    let mut session = read_session_file(&session_path(paths, &turn.session_id)?)?;
+    if !session
+        .run
+        .as_ref()
+        .is_some_and(|run| run.active_request_id.as_deref() == Some(request_id))
+    {
+        return Ok(());
+    }
+    session.messages.retain(|message| message.id != pending.segment_id);
+    if let Some(existing) = session
+        .messages
+        .iter_mut()
+        .find(|message| message.id == pending.prior_message.id)
+    {
+        let created_at = existing.created_at.clone();
+        *existing = pending.prior_message.clone();
+        existing.created_at = created_at;
+    } else {
+        session.messages.push(pending.prior_message.clone());
+    }
+    if let Some(run) = session.run.as_mut() {
+        run.active_assistant_message_id = Some(pending.prior_message.id.clone());
+    }
+    write_session_atomic(paths, &mut session)?;
+
+    turn.message = pending.prior_message;
+    turn.insert_after_message_ids = pending.prior_insert_after_message_ids;
+    turn.last_write = pending.prior_last_write;
+    turn.committed_content = pending.prior_committed_content;
+    turn.committed_reasoning = pending.prior_committed_reasoning;
+    turn.committed_items = pending.prior_committed_items;
+    turn.pending_render_roll = None;
+    Ok(())
+}
+
+pub(crate) fn live_run_turn_completion_snapshot(
+    request_id: &str,
+) -> Option<(String, String, Option<String>)> {
+    LIVE_RUN_TURNS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap()
+        .get(request_id)
+        .map(|turn| {
+            (
+                turn.message.id.clone(),
+                turn.message.content.clone(),
+                turn.message.reasoning_content.clone(),
+            )
+        })
 }
 
 pub(crate) fn checkpoint_run_token(paths: &CodeDwellerPaths, request_id: &str, kind: &str, token: &str) -> CommandResult<()> {
@@ -107,13 +402,101 @@ pub(crate) fn checkpoint_run_token(paths: &CodeDwellerPaths, request_id: &str, k
 
 /// Persist each tool lifecycle change immediately, before publishing it to UI.
 pub(crate) fn checkpoint_run_tool_event(paths: &CodeDwellerPaths, value: &Value) -> CommandResult<()> {
-    use crate::tool_timeline::{PermissionDetail, ToolCall, ToolCallStatus, ToolTimelineItem};
+    use crate::tool_timeline::{
+        DiffCardLifecycle, PermissionDetail, ToolCall, ToolCallStatus, ToolTimelineItem,
+    };
     let Some(request_id) = value.get("hostRequestId").or_else(|| value.get("requestId")).and_then(Value::as_str) else { return Ok(()); };
     let mut turns = LIVE_RUN_TURNS.get_or_init(Default::default).lock().unwrap();
     let Some(turn) = turns.get_mut(request_id) else { return Ok(()); };
-    let Some(id) = value.get("toolCallId").and_then(Value::as_str) else { return Ok(()); };
     let event_type = value.get("type").and_then(Value::as_str).unwrap_or_default();
     let timeline = turn.message.tool_timeline.as_mut().unwrap();
+
+    // Code-mode mutation events are first-class turn evidence, not transient
+    // renderer state. Delegated runs can finish long after the live event was
+    // painted; if the card is not checkpointed here, reopening the completed
+    // worker shows no diff even though the execution log proves edits happened.
+    if event_type == "codeWritten" {
+        let code_mode_event = value
+            .get("codeModeEvent")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let lifecycle = match code_mode_event {
+            "codeModePendingDiff" => Some(DiffCardLifecycle::Pending),
+            "codeModeDiffApplied" => Some(DiffCardLifecycle::Applied),
+            "codeModeDiffUndone" => Some(DiffCardLifecycle::Undone),
+            "codeModeDiffRejected" => Some(DiffCardLifecycle::Rejected),
+            _ => None,
+        };
+        let payload = value.get("payload").and_then(Value::as_object);
+        let path = payload
+            .and_then(|payload| payload.get("path"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|path| !path.is_empty());
+        if let (Some(lifecycle), Some(path)) = (lifecycle, path) {
+            let added = payload
+                .and_then(|payload| payload.get("added"))
+                .and_then(Value::as_u64)
+                .map(|value| value.min(u32::MAX as u64) as u32);
+            let removed = payload
+                .and_then(|payload| payload.get("removed"))
+                .and_then(Value::as_u64)
+                .map(|value| value.min(u32::MAX as u64) as u32);
+            let evidence_id = value
+                .get("evidenceId")
+                .or_else(|| payload.and_then(|payload| payload.get("evidenceId")))
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let coverage = payload
+                .and_then(|payload| payload.get("coverage"))
+                .and_then(Value::as_str)
+                .map(str::to_string);
+
+            let existing = timeline.items.iter_mut().find(|item| {
+                matches!(item, ToolTimelineItem::DiffCard { path: existing_path, .. } if existing_path == path)
+            });
+            if let Some(ToolTimelineItem::DiffCard {
+                added: existing_added,
+                removed: existing_removed,
+                lifecycle: existing_lifecycle,
+                evidence_id: existing_evidence_id,
+                coverage: existing_coverage,
+                ..
+            }) = existing
+            {
+                if let Some(added) = added {
+                    *existing_added = added;
+                }
+                if let Some(removed) = removed {
+                    *existing_removed = removed;
+                }
+                *existing_lifecycle = lifecycle;
+                if evidence_id.is_some() {
+                    *existing_evidence_id = evidence_id;
+                }
+                if coverage.is_some() {
+                    *existing_coverage = coverage;
+                }
+            } else {
+                timeline.items.push(ToolTimelineItem::DiffCard {
+                    id: format!("{request_id}:diff:{}", timeline.items.len()),
+                    path: path.to_string(),
+                    added: added.unwrap_or(0),
+                    removed: removed.unwrap_or(0),
+                    lifecycle,
+                    evidence_id,
+                    coverage,
+                });
+            }
+            turn.committed_content = turn.message.content.len();
+            turn.committed_reasoning = turn.message.reasoning_content.as_ref().map_or(0, String::len);
+            turn.committed_items = timeline.items.len();
+            return write_live_run_turn(paths, request_id, turn);
+        }
+        return Ok(());
+    }
+
+    let Some(id) = value.get("toolCallId").and_then(Value::as_str) else { return Ok(()); };
     let existing = timeline.items.iter_mut().find_map(|item| match item {
         ToolTimelineItem::ToolGroup { tools, .. } => tools.iter_mut().find(|row| row.tool_call_id == id),
         _ => None,
@@ -274,6 +657,16 @@ pub(crate) const PARTIAL_MODEL_OUTPUT_RECORD_KIND: &str = "partial_model_output"
 /// output; excluded from model-facing history.
 pub(crate) const HOST_RECOVERED_RECORD_KIND: &str = "host_recovered_evidence";
 
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct PersistedProvisionalContent {
+    kind: String,
+    version: u32,
+    text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    request_id: Option<String>,
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PersistedMessage {
@@ -297,6 +690,16 @@ pub struct PersistedMessage {
     stopped: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     created_at: Option<u64>,
+    /// Durable request identity for the exact assistant render segment. One
+    /// request can own several segments, so this is correlation evidence, not
+    /// the turn's display identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    request_id: Option<String>,
+    /// Interruption text is recovery UI, not authored prose. Persisting the
+    /// marker keeps that distinction across a restart; it is valid only while
+    /// `content` still equals `provisional_content.text`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    provisional_content: Option<PersistedProvisionalContent>,
     // Typed, versioned tool-call timeline (display/session artifact only — never
     // part of model-facing history). Deserialized through the Step 1 validator
     // so malformed/unsupported timelines are quarantined to `None` with a
@@ -308,6 +711,11 @@ pub struct PersistedMessage {
         deserialize_with = "deserialize_tool_timeline"
     )]
     tool_timeline: Option<ToolTimeline>,
+    /// Bounded, session-owned file creation evidence attached to a completed
+    /// assistant message. This remains when its older tool rows are compacted;
+    /// an ordinary session reload may restore its Artifacts presentation.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    produced_artifact_paths: Vec<String>,
     /// Delivered workflow artifact (plan link, repair-exhausted or failed
     /// terminal panel). Held only in memory until now, so a terminal panel
     /// vanished on reload — exactly when the user most needs it.
@@ -386,6 +794,10 @@ impl PersistedMessage {
     /// a session that is not currently loaded in the renderer.  Keeping this
     /// constructor here prevents sibling modules from reaching into the
     /// persistence fields and gives every owner-delivery path the same shape.
+    /// Test-only since run evidence stopped being published as its own
+    /// assistant turn. Production evidence is stored against its report by
+    /// `store_run_report_evidence` instead.
+    #[cfg(test)]
     pub(crate) fn workflow_assistant(
         id: impl Into<String>,
         content: impl Into<String>,
@@ -403,7 +815,10 @@ impl PersistedMessage {
             status: Some("ready".to_string()),
             stopped: None,
             created_at: Some(created_at),
+            request_id: None,
+            provisional_content: None,
             tool_timeline: None,
+            produced_artifact_paths: Vec::new(),
             workflow_artifact: artifact,
             plan_intake: None,
             native_tool_transcript: None,
@@ -443,7 +858,10 @@ impl PersistedMessage {
                     .map(|elapsed| elapsed.as_millis() as u64)
                     .unwrap_or_default(),
             ),
+            request_id: None,
+            provisional_content: None,
             tool_timeline: None,
+            produced_artifact_paths: Vec::new(),
             workflow_artifact: None,
             plan_intake: None,
             native_tool_transcript: None,
@@ -486,6 +904,21 @@ impl PersistedMessage {
     #[cfg(test)]
     pub(crate) fn created_at(&self) -> Option<u64> {
         self.created_at
+    }
+
+    pub(crate) fn with_request_id(mut self, request_id: Option<String>) -> Self {
+        self.request_id = request_id.filter(|value| !value.trim().is_empty());
+        self
+    }
+
+    /// True only for the exact durable recovery placeholder. A message whose
+    /// content moved on keeps no authority to suppress a real final answer.
+    pub(crate) fn carries_provisional_content(&self) -> bool {
+        self.provisional_content.as_ref().is_some_and(|provisional| {
+            provisional.kind == "toolTimelineDigest"
+                && provisional.version == 1
+                && provisional.text == self.content
+        })
     }
 
     /// A user turn authored by the host rather than relayed from the renderer.
@@ -803,6 +1236,16 @@ pub(crate) struct AgentRunDelivery {
     pub pending_payloads: std::collections::HashMap<String, String>,
     #[serde(default)]
     pub review_blocked_report_ids: Vec<String>,
+    /// Exact per-file diffs for a report, kept for the UI card, the detailed
+    /// run view and audit.
+    ///
+    /// This used to be published as its own assistant message in the parent
+    /// thread, which put a second Caveman turn full of provenance prose under
+    /// every answer and repeated evidence the run report already carried.
+    /// Durable storage and timeline rendering are different jobs: the evidence
+    /// lives here, and the timeline attaches it to the answer that reports it.
+    #[serde(default)]
+    pub report_evidence: std::collections::HashMap<String, serde_json::Value>,
 }
 
 /// A run's lifecycle. Deliberately small: there is no attempt, no retry state,
@@ -909,6 +1352,12 @@ pub struct SessionData {
     permission_mode: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     workspace_root: Option<String>,
+    /// User-facing workspace choice. `None` exists only on legacy records;
+    /// those retain the pre-picker behavior (root => project, no root =>
+    /// Just Chatting). New sessions are explicitly `unselected` until the
+    /// user chooses a project or Just Chatting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    workspace_selection: Option<WorkspaceSelection>,
     /// Stable association independent of the currently selected filesystem root.
     /// Legacy sessions without a root remain private (`None`); rooted sessions
     /// receive one during the explicit load/save migration.
@@ -1050,6 +1499,8 @@ pub struct SessionSaveInput {
     #[serde(default)]
     workspace_root: Option<String>,
     #[serde(default)]
+    workspace_selection: Option<WorkspaceSelection>,
+    #[serde(default)]
     project_id: Option<String>,
     #[serde(default = "default_edit_policy")]
     edit_policy: String,
@@ -1076,6 +1527,14 @@ pub struct SessionSaveInput {
     /// that have no revision to state).
     #[serde(default)]
     expected_revision: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum WorkspaceSelection {
+    Unselected,
+    JustChatting,
+    Project,
 }
 
 /// Ephemeral, never-persisted roster view of a delegated run (P9.1): the
@@ -1229,7 +1688,6 @@ pub struct RestoreTrashSessionResult {
 pub struct PermanentDeleteSessionResult {
     trash_id: String,
     deleted: bool,
-    snapshot_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1237,7 +1695,6 @@ pub struct PermanentDeleteSessionResult {
 pub struct EmptySessionTrashResult {
     deleted_count: usize,
     trash_ids: Vec<String>,
-    snapshot_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1246,7 +1703,6 @@ pub struct AutoPurgeSessionTrashResult {
     settings: SessionTrashSettings,
     purged_count: usize,
     trash_ids: Vec<String>,
-    snapshot_id: Option<String>,
 }
 
 /// An empty, unsaved session. Shared by `/new` and by run spawning so a run
@@ -1276,6 +1732,7 @@ fn blank_session() -> SessionData {
         interaction_mode: default_interaction_mode(),
         permission_mode: default_session_permission_mode(),
         workspace_root: None,
+        workspace_selection: Some(WorkspaceSelection::Unselected),
         project_id: None,
         edit_policy: default_edit_policy(),
         session_goal: None,
@@ -1300,8 +1757,8 @@ fn blank_session() -> SessionData {
         agent_run_delivery: None,
         inbox: None,
         active_takeover_run_id: None,
-        // F1: every new ordinary session is created with the explicit
-        // compatibility policy (Main OFF / Subagents ON, unbound).
+        // Every new ordinary session is created with explicit no-isolation
+        // defaults (Main OFF / Subagents OFF, unbound).
         workspace_policy: Some(crate::workspace_assignment::new_session_policy_value()),
         workspace_assignment: None,
     }
@@ -1387,6 +1844,7 @@ pub(crate) fn create_run_session_with_authority(
         .map(|binding| binding.target.project_id.clone())
         .unwrap_or_else(|| parent.project_id.clone());
     session.edit_policy = parent.edit_policy.clone();
+    session.interaction_mode = normalize_interaction_mode(&parent.interaction_mode);
     session.context_size = 0;
     session.token_count = 0;
     session.model_id = parent.model_id.clone();
@@ -1509,7 +1967,8 @@ pub(crate) fn mark_run_working(
         .iter()
         .any(|message| message.id == assistant_message_id)
     {
-        let mut shell = PersistedMessage::agent_turn(assistant_message_id, "assistant", "");
+        let mut shell = PersistedMessage::agent_turn(assistant_message_id, "assistant", "")
+            .with_request_id(Some(request_id.to_string()));
         shell.status = Some("streaming".to_string());
         session.messages.push(shell);
     }
@@ -1652,7 +2111,7 @@ pub(crate) fn commit_restart_interrupted_run_turn(
 /// transition reconciler owns those records end to end, and a parallel
 /// mutation of the same run would race its authority decisions.
 pub(crate) fn interrupted_turn_recovery_candidates(paths: &CodeDwellerPaths) -> Vec<(String, AgentRun)> {
-    scan_sessions(paths)
+    scan_recent_sessions(paths)
         .into_iter()
         .filter_map(|scanned| {
             let run = scanned.run?;
@@ -1665,6 +2124,17 @@ pub(crate) fn interrupted_turn_recovery_candidates(paths: &CodeDwellerPaths) -> 
                     RunStatus::Working | RunStatus::Correcting | RunStatus::WaitingCapacity
                 )
         })
+        .collect()
+}
+
+/// Durable run records considered by cross-file takeover reconciliation before
+/// interrupted-turn recovery. A private workspace already frozen as
+/// `TakenOver` is the transaction marker; boot must inspect its run/parent
+/// session records before deciding that an apparently Working request died.
+pub(crate) fn takeover_recovery_candidates(paths: &CodeDwellerPaths) -> Vec<(String, AgentRun)> {
+    scan_recent_sessions(paths)
+        .into_iter()
+        .filter_map(|scanned| scanned.run.map(|run| (scanned.session_id, run)))
         .collect()
 }
 
@@ -1688,6 +2158,26 @@ pub(crate) fn append_run_message(
     message: PersistedMessage,
 ) -> CommandResult<()> {
     append_owned_assistant_message(paths, session_id, message).map(|_| ())
+}
+
+/// Test-only: persist a provisional recovery digest in the exact shape the
+/// renderer checkpoint lane writes, so handoff/report consumers can be
+/// exercised against the real persisted record instead of a stand-in.
+#[cfg(test)]
+pub(crate) fn append_provisional_recovery_digest_for_test(
+    paths: &CodeDwellerPaths,
+    session_id: &str,
+    message_id: &str,
+    digest: &str,
+) -> CommandResult<()> {
+    let mut message = PersistedMessage::agent_turn(message_id, "assistant", digest);
+    message.provisional_content = Some(PersistedProvisionalContent {
+        kind: "toolTimelineDigest".to_string(),
+        version: 1,
+        text: digest.to_string(),
+        request_id: None,
+    });
+    append_run_message(paths, session_id, message)
 }
 
 pub(crate) struct RunSessionAccounting {
@@ -1769,6 +2259,8 @@ pub(crate) fn complete_run_turn(
         }
     }
     quarantine_invalid_message_timelines(std::slice::from_mut(&mut message));
+    message.request_id = Some(request_id.to_string());
+    message.provisional_content = None;
     // E2: the committed run turn carries its rebuilt tool timeline (rows with
     // the executor's file-edit semantics), so a reloaded run pane replays
     // tools and diffs instead of only the final prose.
@@ -1784,10 +2276,18 @@ pub(crate) fn complete_run_turn(
         .position(|existing| existing.id == message.id)
     {
         let existing = &session.messages[index];
-        if existing.tool_timeline.as_ref().is_some_and(|timeline| !timeline.items.is_empty()) {
+        // A registered live run is already checkpointing each render segment
+        // independently. Preserve that segment's timeline even when it is
+        // intentionally empty; rebuilding every request-wide tool row onto A2
+        // would duplicate A1's pre-roll tools after visible injected input.
+        if existing.tool_timeline.is_some() {
             message.tool_timeline = existing.tool_timeline.clone();
         }
-        if !existing.content.is_empty() { message.content = existing.content.clone(); }
+        // A provisional checkpoint is recovery text, not streamed prose. Only
+        // real assistant content outranks the final answer being committed now.
+        if !existing.content.is_empty() && !existing.carries_provisional_content() {
+            message.content = existing.content.clone();
+        }
         if existing.reasoning_content.as_ref().is_some_and(|text| !text.is_empty()) {
             message.reasoning_content = existing.reasoning_content.clone();
         }
@@ -1818,6 +2318,173 @@ pub(crate) fn complete_run_turn(
     run.last_activity_at = Local::now().to_rfc3339();
     run.finished_at = None;
     session.updated_at = run.last_activity_at.clone();
+    write_session_atomic(paths, &mut session)?;
+    Ok(true)
+}
+
+/// Restart-only repair for the narrow crash window where the immutable Worker
+/// Result was durably published, but the session-file completion transaction
+/// did not yet bind that result to `ReadyForReview`.
+///
+/// This is deliberately stricter than ordinary result discovery: the result
+/// must name the exact interrupted request AND assistant shell, plus the same
+/// capability lease and bound target. A newer/different request can therefore
+/// never inherit an earlier request's result merely because it shares the same
+/// correction round or workspace.
+pub(crate) fn commit_restart_published_run_result(
+    paths: &CodeDwellerPaths,
+    session_id: &str,
+    expected_request_id: &str,
+    review_result_revision: u32,
+) -> CommandResult<bool> {
+    let session_lock = session_write_lock(session_id)?;
+    let _session_guard = session_lock.lock().map_err(|error| {
+        CommandError::SessionFailed(format!(
+            "lock restart-published Worker Result commit: {error}"
+        ))
+    })?;
+    let path = session_path(paths, session_id)?;
+    let mut session = read_session_file(&path)?;
+
+    let (assistant_message_id, lease_revision, target, correction_round) = {
+        let run = session.run.as_ref().ok_or_else(|| {
+            CommandError::SessionFailed(format!("not a delegated run: {session_id}"))
+        })?;
+        if !matches!(run.status, RunStatus::Working | RunStatus::Correcting)
+            || run.active_request_id.as_deref() != Some(expected_request_id)
+        {
+            return Ok(false);
+        }
+        let Some(lease) = run.capability_lease.as_ref() else {
+            // Legacy runs predate immutable Worker Results and therefore cannot
+            // truthfully enter this recovery path.
+            return Ok(false);
+        };
+        let Some(target) = run.target_binding.clone() else {
+            return Ok(false);
+        };
+        (
+            run.active_assistant_message_id.clone(),
+            lease.revision,
+            target,
+            run.correction_round,
+        )
+    };
+
+    if correction_round.checked_add(1) != Some(review_result_revision) {
+        return Ok(false);
+    }
+    let Some(assistant_message_id) = assistant_message_id else {
+        return Ok(false);
+    };
+    let result = crate::worker_results::WorkerResultStore::load(
+        paths,
+        session_id,
+        review_result_revision,
+    )
+    .map_err(|error| {
+        CommandError::SessionFailed(format!(
+            "load published Worker Result {review_result_revision} during restart repair for run {session_id}: {error}"
+        ))
+    })?;
+    if result.capability_lease_revision != lease_revision {
+        return Ok(false);
+    }
+    if result.target.effective_workspace_root != target.effective_workspace_root
+        || result.target.repository_root != target.repository_root
+        || result.target.selected_relative_scope != target.selected_relative_scope
+        || result.target.project_id != target.project_id
+    {
+        return Ok(false);
+    }
+    let request_evidence = format!("request:{expected_request_id}");
+    let assistant_evidence = format!("assistant:{assistant_message_id}");
+    if !result
+        .evidence_references
+        .iter()
+        .any(|value| value == &request_evidence)
+        || !result
+            .evidence_references
+            .iter()
+            .any(|value| value == &assistant_evidence)
+    {
+        return Ok(false);
+    }
+
+    let tool_timeline = crate::run_evidence::timeline_for_request(
+        paths,
+        session_id,
+        expected_request_id,
+        &assistant_message_id,
+    );
+    if let Some(index) = session
+        .messages
+        .iter()
+        .position(|message| message.id == assistant_message_id)
+    {
+        let has_checkpointed_model_output = {
+            let message = &session.messages[index];
+            !message.content.trim().is_empty()
+                || message
+                    .reasoning_content
+                    .as_ref()
+                    .is_some_and(|reasoning| !reasoning.trim().is_empty())
+                || message.native_tool_transcript.is_some()
+        };
+        if has_checkpointed_model_output {
+            let message = &mut session.messages[index];
+            message.request_id = Some(expected_request_id.to_string());
+            message.provisional_content = None;
+            message.status = None;
+            message.stopped = None;
+            if message.tool_timeline.is_none() {
+                message.tool_timeline = tool_timeline;
+            }
+            quarantine_invalid_message_timelines(std::slice::from_mut(message));
+        } else {
+            let mut recovered = PersistedMessage::host_recovered_record(
+                assistant_message_id.clone(),
+                format!(
+                    "Worker Result {review_result_revision} was durably published before the application restarted. The final model summary was not durably available; review the immutable Worker Result and its evidence."
+                ),
+                "HOST-RECOVERED COMPLETION — synthesized by the host from the durably published Worker Result after restart; not worker-authored prose.",
+            );
+            recovered.request_id = Some(expected_request_id.to_string());
+            recovered.tool_timeline = tool_timeline;
+            quarantine_invalid_message_timelines(std::slice::from_mut(&mut recovered));
+            session.messages[index] = recovered;
+        }
+    } else {
+        let mut recovered = PersistedMessage::host_recovered_record(
+            assistant_message_id.clone(),
+            format!(
+                "Worker Result {review_result_revision} was durably published before the application restarted. The final model summary was not durably available; review the immutable Worker Result and its evidence."
+            ),
+            "HOST-RECOVERED COMPLETION — synthesized by the host from the durably published Worker Result after restart; not worker-authored prose.",
+        );
+        recovered.request_id = Some(expected_request_id.to_string());
+        recovered.tool_timeline = tool_timeline;
+        quarantine_invalid_message_timelines(std::slice::from_mut(&mut recovered));
+        session.messages.push(recovered);
+    }
+
+    let now = Local::now().to_rfc3339();
+    let run = session.run.as_mut().expect("run verified above");
+    // Re-check after result I/O while the same session lock remains held. This
+    // is redundant against in-process writers but documents the CAS identity
+    // this transaction protects.
+    if !matches!(run.status, RunStatus::Working | RunStatus::Correcting)
+        || run.active_request_id.as_deref() != Some(expected_request_id)
+    {
+        return Ok(false);
+    }
+    run.status = RunStatus::ReadyForReview;
+    run.review_result_revision = Some(review_result_revision);
+    run.active_request_id = None;
+    run.active_assistant_message_id = None;
+    run.last_activity_at = now.clone();
+    run.finished_at = None;
+    session.updated_at = now;
     write_session_atomic(paths, &mut session)?;
     Ok(true)
 }
@@ -2102,6 +2769,11 @@ pub(crate) fn run_host_recovered_records(
 /// The most recent host-recovered evidence summary, composed with its provenance
 /// note. Used as the takeover/stop handoff fallback when no model-authored
 /// summary exists.
+///
+/// A recovery digest (see `carries_provisional_content`) is display text for a
+/// checkpointed turn, never an answer: it is excluded here exactly as it is
+/// excluded from `run_last_assistant_message` and model-facing history, so a
+/// handoff can never present host display prose as the worker's answer.
 pub(crate) fn run_last_recovered_summary(
     paths: &CodeDwellerPaths,
     run_session_id: &str,
@@ -2111,7 +2783,10 @@ pub(crate) fn run_last_recovered_summary(
         .messages
         .iter()
         .rev()
-        .find(|message| message.record_kind.as_deref() == Some(HOST_RECOVERED_RECORD_KIND))
+        .find(|message| {
+            message.record_kind.as_deref() == Some(HOST_RECOVERED_RECORD_KIND)
+                && !message.carries_provisional_content()
+        })
         .map(|message| {
             let note = message.record_note.as_deref().unwrap_or("Host-recovered evidence");
             format!("[{note}]\n{summary}", summary = message.content)
@@ -2121,6 +2796,41 @@ pub(crate) fn run_last_recovered_summary(
 /// Persist one Subagent completion into its Main Agent's durable outbox. The report
 /// and the pending marker share one session lock, so a crash cannot leave a
 /// visible report with no retry signal (or a retry signal with no report).
+/// Stores a report's exact-diff evidence beside the report itself.
+///
+/// Kept separate from the visible timeline on purpose: the evidence is durable
+/// and retrievable, but it is not a conversational turn.
+pub(crate) fn store_run_report_evidence(
+    paths: &CodeDwellerPaths,
+    parent_session_id: &str,
+    report_id: &str,
+    artifact: serde_json::Value,
+) -> CommandResult<()> {
+    let session_lock = session_write_lock(parent_session_id)?;
+    let _session_guard = session_lock
+        .lock()
+        .map_err(|error| CommandError::SessionFailed(format!("lock run evidence: {error}")))?;
+    let path = session_path(paths, parent_session_id)?;
+    let mut session = read_session_file(&path)?;
+    let delivery = session.agent_run_delivery.get_or_insert_with(Default::default);
+    delivery.report_evidence.insert(report_id.to_string(), artifact);
+    write_session_side_channel(paths, &mut session)?;
+    Ok(())
+}
+
+/// Reads back a report's stored evidence artifact.
+pub(crate) fn run_report_evidence(
+    paths: &CodeDwellerPaths,
+    parent_session_id: &str,
+    report_id: &str,
+) -> CommandResult<Option<serde_json::Value>> {
+    let session = read_session_file(&session_path(paths, parent_session_id)?)?;
+    Ok(session
+        .agent_run_delivery
+        .as_ref()
+        .and_then(|delivery| delivery.report_evidence.get(report_id).cloned()))
+}
+
 pub(crate) fn append_run_report(
     paths: &CodeDwellerPaths,
     parent_session_id: &str,
@@ -2150,7 +2860,6 @@ pub(crate) fn append_run_report(
     }
     delivery.pending_report_ids.push(report_id.to_string());
     delivery.pending_payloads.insert(report_id.to_string(), report_text.to_string());
-    session.updated_at = Local::now().to_rfc3339();
     write_session_side_channel(paths, &mut session)?;
     Ok(true)
 }
@@ -2218,7 +2927,6 @@ pub(crate) fn acknowledge_run_reports(
         return Ok(());
     };
     retire_reports_in_ledger(delivery, report_ids);
-    session.updated_at = Local::now().to_rfc3339();
     write_session_side_channel(paths, &mut session)
 }
 
@@ -2256,32 +2964,6 @@ pub(crate) fn retire_reports_in_ledger(
     }
 }
 
-pub(crate) fn mark_reports_review_blocked(
-    paths: &CodeDwellerPaths,
-    parent_session_id: &str,
-    report_ids: &[String],
-) -> CommandResult<()> {
-    if report_ids.is_empty() {
-        return Ok(());
-    }
-    let session_lock = session_write_lock(parent_session_id)?;
-    let _session_guard = session_lock
-        .lock()
-        .map_err(|error| CommandError::SessionFailed(format!("lock run delivery: {error}")))?;
-    let path = session_path(paths, parent_session_id)?;
-    let mut session = read_session_file(&path)?;
-    let Some(delivery) = session.agent_run_delivery.as_mut() else {
-        return Ok(());
-    };
-    for report_id in report_ids {
-        if !delivery.review_blocked_report_ids.contains(report_id) {
-            delivery.review_blocked_report_ids.push(report_id.clone());
-        }
-    }
-    session.updated_at = Local::now().to_rfc3339();
-    write_session_side_channel(paths, &mut session)
-}
-
 pub(crate) fn clear_reports_review_blocked(
     paths: &CodeDwellerPaths,
     parent_session_id: &str,
@@ -2296,26 +2978,7 @@ pub(crate) fn clear_reports_review_blocked(
         return Ok(());
     };
     delivery.review_blocked_report_ids.clear();
-    session.updated_at = Local::now().to_rfc3339();
     write_session_side_channel(paths, &mut session)
-}
-
-#[cfg(test)]
-pub(crate) fn is_report_review_blocked(
-    paths: &CodeDwellerPaths,
-    parent_session_id: &str,
-    report_id: &str,
-) -> bool {
-    let Ok(path) = session_path(paths, parent_session_id) else {
-        return false;
-    };
-    let Ok(session) = read_session_file(&path) else {
-        return false;
-    };
-    session
-        .agent_run_delivery
-        .as_ref()
-        .is_some_and(|delivery| delivery.review_blocked_report_ids.iter().any(|id| id == report_id))
 }
 
 /// Read a session's unread-input ledger. A session with no inbox yet reads as
@@ -2362,7 +3025,6 @@ pub(crate) fn mutate_session_inbox<T>(
         return Ok(outcome);
     }
     session.inbox = Some(inbox);
-    session.updated_at = Local::now().to_rfc3339();
     // Side-channel: the inbox is not the transcript. Bumping here would make
     // the renderer stale from a lease it cannot see, turning every turn that
     // consumes queued input into a save conflict.
@@ -2404,7 +3066,6 @@ pub(crate) fn mutate_session_inbox_and_delivery<T>(
     if unchanged {
         return Ok(outcome);
     }
-    session.updated_at = Local::now().to_rfc3339();
     // Side-channel state: no message changed, so the message revision must not
     // move. See `write_session_side_channel`.
     write_session_side_channel(paths, &mut session)?;
@@ -2677,6 +3338,12 @@ fn model_messages_for_session(
         // records: they describe what the host observed, not what the worker
         // said. They must never enter model-facing history.
         .filter(|message| message.record_kind.as_deref() != Some(HOST_RECOVERED_RECORD_KIND))
+        // A recovery digest is display text, never something the next model
+        // turn should read back as the previous answer. Keep the native tool
+        // replay when one exists, but never the placeholder prose itself.
+        .filter(|message| {
+            !message.carries_provisional_content() || message.native_tool_transcript.is_some()
+        })
         // A message with no visible text can still carry model-facing content:
         // an attachment-only turn has an empty bubble and a full manifest in
         // `model_content`. Judging emptiness by `content` alone silently
@@ -2702,7 +3369,9 @@ fn model_messages_for_session(
                 }
                 messages.push(json!({
                     "role": "assistant",
-                    "content": if message.content.trim().is_empty() {
+                    "content": if message.content.trim().is_empty()
+                        || message.carries_provisional_content()
+                    {
                         "The turn completed after tool execution."
                     } else {
                         message.content.as_str()
@@ -2740,7 +3409,11 @@ pub(crate) fn run_last_assistant_message(
         .messages
         .iter()
         .rev()
-        .find(|message| message.role == "assistant" && !message.content.trim().is_empty())
+        .find(|message| {
+            message.role == "assistant"
+                && !message.content.trim().is_empty()
+                && !message.carries_provisional_content()
+        })
         .map(|message| message.content.clone()))
 }
 
@@ -2816,13 +3489,22 @@ pub(crate) fn agent_runs_for_parent(
     paths: &CodeDwellerPaths,
     parent_session_id: &str,
 ) -> CommandResult<Vec<(String, AgentRun)>> {
-    let mut runs: Vec<(String, AgentRun)> = list_all_session_metadata(paths)?
-        .into_iter()
-        .filter_map(|session| {
-            let run = session.run.map(|view| view.run)?;
-            (run.parent_session_id == parent_session_id).then(|| (session.session_id, run))
-        })
-        .collect();
+    let mut runs = Vec::new();
+    for run_session_id in run_ids_for_parent(paths, parent_session_id)? {
+        if !session_path(paths, &run_session_id)?.is_file() {
+            // The index is an optimization over durable session files, never a
+            // second source of truth. If something removed a run outside the
+            // normal trash path, discard the cached projection and continue.
+            invalidate_run_parent_index(paths);
+            continue;
+        }
+        let Some(run) = read_agent_run(paths, &run_session_id)? else {
+            continue;
+        };
+        if run.parent_session_id == parent_session_id {
+            runs.push((run_session_id, run));
+        }
+    }
     runs.sort_by_key(|(_, run)| run.status.is_terminal());
     Ok(runs)
 }
@@ -2872,28 +3554,6 @@ pub(crate) fn pending_review_obligations(
             status: run.status,
         })
         .collect())
-}
-
-/// Report ids whose run is no longer actionable — stale messages about work
-/// that has since been resolved. Safe to retire without a review turn.
-pub(crate) fn stale_report_ids(
-    paths: &CodeDwellerPaths,
-    parent_session_id: &str,
-) -> CommandResult<Vec<String>> {
-    let mut stale = Vec::new();
-    for (report_id, _) in pending_run_reports(paths, parent_session_id)? {
-        let actionable = report_id
-            .split(':')
-            .nth(1)
-            .filter(|run_id| !run_id.is_empty())
-            .and_then(|run_id| read_agent_run(paths, run_id).ok().flatten())
-            .map(|run| run.status.is_actionable())
-            .unwrap_or(false);
-        if !actionable {
-            stale.push(report_id);
-        }
-    }
-    Ok(stale)
 }
 
 /// Every parent session that still holds at least one unresolved run.
@@ -3004,14 +3664,19 @@ pub(crate) fn sessions_with_interrupted_input(paths: &CodeDwellerPaths) -> Vec<S
         let Some(session_id) = path.file_stem().and_then(|stem| stem.to_str()) else {
             continue;
         };
-        let has_interrupt = read_session_inbox(paths, session_id)
-            .map(|inbox| {
-                inbox.unread().into_iter().any(|item| {
-                    item.priority == crate::session_inbox::InputPriority::Now
-                        && item.kind == crate::session_inbox::InputKind::Human
-                })
-            })
-            .unwrap_or(false);
+        let has_interrupt = match read_session_inbox(paths, session_id) {
+            Ok(inbox) => inbox.unread().into_iter().any(|item| {
+                item.priority == crate::session_inbox::InputPriority::Now
+                    && item.kind == crate::session_inbox::InputKind::Human
+            }),
+            Err(error) => {
+                eprintln!(
+                    "[sessions] interrupted-input scan cannot decode {}: {error:?}",
+                    session_id
+                );
+                true
+            }
+        };
         if has_interrupt {
             sessions.push(session_id.to_string());
         }
@@ -3026,6 +3691,99 @@ pub(crate) struct ScannedSession {
     pub session_id: String,
     pub run: Option<AgentRun>,
     pub has_unread: bool,
+    /// Unknown run/inbox state must not be cached or treated as ordinary absence.
+    pub read_error: Option<CommandError>,
+}
+
+#[derive(Default)]
+struct RunParentIndex {
+    by_parent: HashMap<String, Vec<String>>,
+    complete: bool,
+}
+
+fn build_run_parent_index(scanned: &[ScannedSession], complete: bool) -> RunParentIndex {
+    let mut index = RunParentIndex {
+        complete,
+        ..RunParentIndex::default()
+    };
+    for session in scanned {
+        let Some(run) = session.run.as_ref() else {
+            continue;
+        };
+        index
+            .by_parent
+            .entry(run.parent_session_id.clone())
+            .or_default()
+            .push(session.session_id.clone());
+    }
+    for run_ids in index.by_parent.values_mut() {
+        run_ids.sort();
+        run_ids.dedup();
+    }
+    index
+}
+
+fn seed_run_parent_index(paths: &CodeDwellerPaths, scanned: &[ScannedSession], complete: bool) {
+    let Ok(mut indexes) = RUN_PARENT_INDEXES.get_or_init(Default::default).lock() else {
+        return;
+    };
+    indexes.insert(paths.sessions.clone(), build_run_parent_index(scanned, complete));
+}
+
+fn run_ids_for_parent(
+    paths: &CodeDwellerPaths,
+    parent_session_id: &str,
+) -> CommandResult<Vec<String>> {
+    if let Ok(indexes) = RUN_PARENT_INDEXES.get_or_init(Default::default).lock() {
+        if let Some(index) = indexes.get(&paths.sessions) {
+            if let Some(run_ids) = index.by_parent.get(parent_session_id) {
+                return Ok(run_ids.clone());
+            }
+            if index.complete {
+                return Ok(Vec::new());
+            }
+        }
+    }
+
+    let mut scanned = scan_sessions(paths);
+    if let Some(error) = scanned.iter_mut().find_map(|session| session.read_error.take()) {
+        return Err(error);
+    }
+    let run_ids = scanned
+        .iter()
+        .filter_map(|session| {
+            let run = session.run.as_ref()?;
+            (run.parent_session_id == parent_session_id).then(|| session.session_id.clone())
+        })
+        .collect();
+    seed_run_parent_index(paths, &scanned, true);
+    Ok(run_ids)
+}
+
+fn update_run_parent_index_after_write(paths: &CodeDwellerPaths, session: &SessionData) {
+    let Some(run) = session.run.as_ref() else {
+        return;
+    };
+    let Ok(mut indexes) = RUN_PARENT_INDEXES.get_or_init(Default::default).lock() else {
+        return;
+    };
+    let Some(index) = indexes.get_mut(&paths.sessions) else {
+        return;
+    };
+    let run_ids = index
+        .by_parent
+        .entry(run.parent_session_id.clone())
+        .or_default();
+    if !run_ids.iter().any(|run_id| run_id == &session.session_id) {
+        run_ids.push(session.session_id.clone());
+        run_ids.sort();
+    }
+}
+
+fn invalidate_run_parent_index(paths: &CodeDwellerPaths) {
+    if let Ok(mut indexes) = RUN_PARENT_INDEXES.get_or_init(Default::default).lock() {
+        indexes.remove(&paths.sessions);
+    }
 }
 
 /// One pass over the session directory, decoding each file exactly once.
@@ -3034,7 +3792,7 @@ pub(crate) struct ScannedSession {
 /// out of the same decode. Asking those two questions separately is what made
 /// the old boot path read every file twice on top of re-reading the whole
 /// directory per session.
-pub(crate) fn scan_sessions(paths: &CodeDwellerPaths) -> Vec<ScannedSession> {
+fn scan_sessions_impl(paths: &CodeDwellerPaths, recent_only: bool) -> Vec<ScannedSession> {
     let Ok(entries) = fs::read_dir(&paths.sessions) else {
         return Vec::new();
     };
@@ -3044,52 +3802,80 @@ pub(crate) fn scan_sessions(paths: &CodeDwellerPaths) -> Vec<ScannedSession> {
         if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
             continue;
         }
+        if recent_only && !session_path_within_recency_horizon(paths, &path) {
+            continue;
+        }
         let Some(session_id) = path.file_stem().and_then(|stem| stem.to_str()) else {
             continue;
         };
-        let (run, has_unread) = match read_session_file(&path) {
+        let (run, has_unread, read_error) = match read_session_file(&path) {
             Ok(session) => (
                 session.run,
                 session
                     .inbox
                     .map(|inbox| inbox.has_unread())
                     .unwrap_or(false),
+                None,
             ),
-            Err(_) => (None, false),
+            Err(error) => (None, false, Some(error)),
         };
         scanned.push(ScannedSession {
             session_id: session_id.to_string(),
             run,
             has_unread,
+            read_error,
         });
     }
     scanned
 }
 
-/// Every session boot recovery must wake, from a single directory pass.
+pub(crate) fn scan_sessions(paths: &CodeDwellerPaths) -> Vec<ScannedSession> {
+    scan_sessions_impl(paths, false)
+}
+
+/// Boot recovery is intentionally bounded by the user's 7/30/90 day session
+/// horizon. Older sessions stay on disk and remain available from project
+/// history, but startup does not decode them or recursively wake their work.
+pub(crate) fn scan_recent_sessions(paths: &CodeDwellerPaths) -> Vec<ScannedSession> {
+    scan_sessions_impl(paths, true)
+}
+
+/// Every RECENT session boot recovery must wake, from one horizon-bounded pass.
 ///
-/// The set is unchanged; the shape is not. The old path asked each session in
-/// turn whether it owed a turn, and answering that for ONE session re-read and
-/// re-decoded EVERY session file to find that session's child runs. On a real
-/// corpus (340 files, 117 MiB) that is ~116,000 full JSON decodes — minutes of
-/// unoptimized parsing, and it ran on the thread that draws the window.
+/// Older sessions are intentionally dormant until explicitly opened. Within
+/// the selected 7/30/90 day horizon, the old path asked each session in turn
+/// whether it owed a turn, and answering that for ONE session re-read and
+/// re-decoded the whole eligible corpus.
 ///
 /// A parent owes a turn when one of its children is actionable, and that
 /// parent's id is carried on the child's own run. So collecting runs in one
 /// pass answers the question for every parent at once, and the unread flag
 /// falls out of the same decode.
 pub(crate) fn boot_wake_set(paths: &CodeDwellerPaths) -> Vec<String> {
-    let scanned = scan_sessions(paths);
+    let scanned = scan_recent_sessions(paths);
+    // The boot scan is deliberately horizon-bounded, so this is a partial
+    // acceleration index. Missing parents must fall back to a full scan if the
+    // user later opens an older project session.
+    if scanned.iter().any(|session| session.read_error.is_some()) {
+        invalidate_run_parent_index(paths);
+    } else {
+        seed_run_parent_index(paths, &scanned, false);
+    }
+    let existing: HashSet<&str> = scanned
+        .iter()
+        .map(|session| session.session_id.as_str())
+        .collect();
     let mut wake: Vec<String> = scanned
         .iter()
         .filter_map(|session| session.run.as_ref())
         .filter(|run| run.status.is_actionable())
+        .filter(|run| existing.contains(run.parent_session_id.as_str()))
         .map(|run| run.parent_session_id.clone())
         .collect();
     wake.extend(
         scanned
             .iter()
-            .filter(|session| session.has_unread)
+            .filter(|session| session.has_unread || session.read_error.is_some())
             .map(|session| session.session_id.clone()),
     );
     wake.sort();
@@ -3107,7 +3893,7 @@ pub(crate) fn boot_wake_set(paths: &CodeDwellerPaths) -> Vec<String> {
 /// inbox tests assert against.
 #[cfg(test)]
 pub(crate) fn sessions_owing_turns(paths: &CodeDwellerPaths) -> Vec<String> {
-    let scanned = scan_sessions(paths);
+    let scanned = scan_recent_sessions(paths);
     let actionable_parents: std::collections::HashSet<&str> = scanned
         .iter()
         .filter_map(|session| session.run.as_ref())
@@ -3117,7 +3903,9 @@ pub(crate) fn sessions_owing_turns(paths: &CodeDwellerPaths) -> Vec<String> {
     scanned
         .iter()
         .filter(|session| {
-            session.has_unread || actionable_parents.contains(session.session_id.as_str())
+            session.has_unread
+                || session.read_error.is_some()
+                || actionable_parents.contains(session.session_id.as_str())
         })
         .map(|session| session.session_id.clone())
         .collect()
@@ -3270,14 +4058,9 @@ pub(crate) fn set_session_active_takeover_run_id_unchecked(
     // derived, routing keeps following the marker (overlay pending) rather
     // than the base workspace.
     let mut workspace_state = SessionWorkspaceState::from_session(&session);
-    match crate::workspace_assignment::sync_custody_overlay(paths, &mut workspace_state) {
-        Ok(_) => {
-            workspace_state.apply_to(&mut session);
-        }
-        Err(error) => eprintln!(
-            "[workspace-assignment] custody overlay for {session_id} left pending: {error}"
-        ),
-    }
+    crate::workspace_assignment::sync_custody_overlay(paths, &mut workspace_state)
+        .map_err(CommandError::from)?;
+    workspace_state.apply_to(&mut session);
     write_session_side_channel(paths, &mut session)
 }
 
@@ -3291,6 +4074,7 @@ pub(crate) struct SessionWorkspaceState {
     pub session_id: String,
     pub run: Option<AgentRun>,
     pub workspace_root: Option<String>,
+    pub workspace_selection: Option<WorkspaceSelection>,
     pub project_id: Option<String>,
     pub active_takeover_run_id: Option<String>,
     pub workspace_policy: Option<Value>,
@@ -3303,6 +4087,7 @@ impl SessionWorkspaceState {
             session_id: session.session_id.clone(),
             run: session.run.clone(),
             workspace_root: session.workspace_root.clone(),
+            workspace_selection: session.workspace_selection,
             project_id: session.project_id.clone(),
             active_takeover_run_id: session.active_takeover_run_id.clone(),
             workspace_policy: session.workspace_policy.clone(),
@@ -3373,6 +4158,8 @@ struct SessionWorkspaceEnvelope {
     #[serde(default)]
     workspace_root: Option<String>,
     #[serde(default)]
+    workspace_selection: Option<WorkspaceSelection>,
+    #[serde(default)]
     project_id: Option<String>,
     #[serde(default)]
     active_takeover_run_id: Option<String>,
@@ -3394,6 +4181,7 @@ fn decode_session_workspace_state(path: &Path, body: &[u8]) -> CommandResult<Ses
                 session_id: envelope.session_id,
                 run: envelope.run,
                 workspace_root: normalize_workspace_root(envelope.workspace_root),
+                workspace_selection: envelope.workspace_selection,
                 project_id: envelope.project_id,
                 active_takeover_run_id: envelope.active_takeover_run_id,
                 workspace_policy: envelope.workspace_policy,
@@ -3436,7 +4224,7 @@ pub(crate) fn read_session_workspace_state(
             }
         }
     }
-    let body = fs::read(&path)
+    let body = read_session_file_bytes(&path)
         .map_err(|error| CommandError::SessionFailed(format!("read {}: {error}", path.display())))?;
     let state = decode_session_workspace_state(&path, &body)?;
     if generation != u64::MAX {
@@ -3553,7 +4341,16 @@ pub(crate) fn apply_session_root_command(
         None => crate::workspace_assignment::RootChange::Clear,
     };
     crate::workspace_assignment::apply_root_change(paths, &mut state, change)?;
-    if state.apply_to(&mut session) {
+    let state_changed = state.apply_to(&mut session);
+    let next_selection = if root.is_some() {
+        WorkspaceSelection::Project
+    } else {
+        WorkspaceSelection::Unselected
+    };
+    let selection_changed = session.workspace_selection != Some(next_selection);
+    let project_changed = root.is_none() && session.project_id.take().is_some();
+    session.workspace_selection = Some(next_selection);
+    if state_changed || selection_changed || project_changed {
         write_session_side_channel(paths, &mut session)?;
     }
     Ok(())
@@ -3565,6 +4362,63 @@ pub(crate) fn session_workspace_root(
     session_id: &str,
 ) -> CommandResult<Option<String>> {
     Ok(read_session_file(&session_path(paths, session_id)?)?.workspace_root)
+}
+
+fn effective_workspace_selection(session: &SessionData) -> WorkspaceSelection {
+    session.workspace_selection.unwrap_or_else(|| {
+        // Compatibility for sessions written before the explicit picker state:
+        // a stored root meant a project; no stored root meant the historical
+        // source-root/Just Chatting behavior.
+        if session.workspace_root.is_some() {
+            WorkspaceSelection::Project
+        } else {
+            WorkspaceSelection::JustChatting
+        }
+    })
+}
+
+pub(crate) fn session_workspace_selection(
+    paths: &CodeDwellerPaths,
+    session_id: &str,
+) -> CommandResult<WorkspaceSelection> {
+    Ok(effective_workspace_selection(&read_session_file(&session_path(paths, session_id)?)?))
+}
+
+/// Persist the explicit Just Chatting choice without turning Code Dweller's
+/// own source root into a user project. The authoritative workspace assignment
+/// is created at the first Main turn and points at the app-owned `the_cave`
+/// directory, keeping scratch/artifact writes out of the source/install root.
+pub(crate) fn select_session_just_chatting(
+    paths: &CodeDwellerPaths,
+    session_id: &str,
+) -> CommandResult<()> {
+    if crate::code_mode::is_incognito_session_id(session_id) || validate_session_id(session_id).is_err() {
+        return Ok(());
+    }
+    let session_lock = session_write_lock(session_id)?;
+    let _guard = session_lock
+        .lock()
+        .map_err(|error| CommandError::SessionFailed(format!("lock Just Chatting selection: {error}")))?;
+    let path = session_path(paths, session_id)?;
+    if !path.is_file() {
+        return Ok(());
+    }
+    let mut session = read_session_file(&path)?;
+    let mut state = SessionWorkspaceState::from_session(&session);
+    crate::workspace_assignment::apply_root_change(
+        paths,
+        &mut state,
+        crate::workspace_assignment::RootChange::Clear,
+    )?;
+    let state_changed = state.apply_to(&mut session);
+    let selection_changed = session.workspace_selection != Some(WorkspaceSelection::JustChatting);
+    let root_changed = session.workspace_root.take().is_some();
+    let project_changed = session.project_id.take().is_some();
+    session.workspace_selection = Some(WorkspaceSelection::JustChatting);
+    if state_changed || selection_changed || root_changed || project_changed {
+        write_session_side_channel(paths, &mut session)?;
+    }
+    Ok(())
 }
 
 pub(crate) fn session_interaction_mode(
@@ -3607,7 +4461,7 @@ pub(crate) fn run_capability_transition_pending(
 /// resume write but before the worker is re-scheduled, so boot must still prove
 /// the authority/route pair and finish that scheduling edge idempotently.
 pub(crate) fn capability_transition_recovery_run_ids(paths: &CodeDwellerPaths) -> Vec<String> {
-    let mut run_ids: Vec<String> = scan_sessions(paths)
+    let mut run_ids: Vec<String> = scan_recent_sessions(paths)
         .into_iter()
         .filter_map(|session| {
             session
@@ -4010,6 +4864,11 @@ pub(crate) fn commit_run_capability_transition(
     }
     session.workspace_root = expected_committed_workspace_root(transition);
     run.capability_lease = Some(successor);
+    // The previous immutable Worker Result remains historical evidence, but a
+    // successor capability lease is a new authority epoch. A result published
+    // under the prior lease must not stay selected for review/discard under the
+    // new lease; the next reviewable turn publishes and binds fresh evidence.
+    run.review_result_revision = None;
     transition.state = RunCapabilityTransitionState::LeaseCommitted;
     transition.failure = None;
     transition.updated_at = Local::now().to_rfc3339();
@@ -4155,6 +5014,45 @@ pub(crate) fn bind_takeover_result_revision(
         return Ok(run.clone());
     }
     run.takeover_result_revision = Some(revision);
+    run.last_activity_at = Local::now().to_rfc3339();
+    let updated = run.clone();
+    write_session_side_channel(paths, &mut session)?;
+    Ok(updated)
+}
+
+
+/// Bind the immutable result that authorizes explicit discard of a stopped or
+/// failed run whose transcript remains durable. Retries may re-bind the same
+/// revision, but may never redirect the run to different discard evidence.
+pub(crate) fn bind_discard_result_revision(
+    paths: &CodeDwellerPaths,
+    session_id: &str,
+    revision: u32,
+) -> CommandResult<AgentRun> {
+    let session_lock = session_write_lock(session_id)?;
+    let _guard = session_lock.lock().map_err(|error| {
+        CommandError::SessionFailed(format!("lock discard result binding: {error}"))
+    })?;
+    let path = session_path(paths, session_id)?;
+    let mut session = read_session_file(&path)?;
+    let run = session.run.as_mut().ok_or_else(|| {
+        CommandError::SessionFailed(format!("not a delegated run: {session_id}"))
+    })?;
+    if !matches!(run.status, RunStatus::Stopped | RunStatus::Failed) {
+        return Err(CommandError::SessionFailed(format!(
+            "run {session_id} is {:?}, not stopped or failed",
+            run.status
+        )));
+    }
+    if let Some(bound) = run.review_result_revision {
+        if bound != revision {
+            return Err(CommandError::SessionFailed(format!(
+                "run {session_id} discard is already bound to Worker Result {bound}, not {revision}"
+            )));
+        }
+        return Ok(run.clone());
+    }
+    run.review_result_revision = Some(revision);
     run.last_activity_at = Local::now().to_rfc3339();
     let updated = run.clone();
     write_session_side_channel(paths, &mut session)?;
@@ -4333,8 +5231,9 @@ pub fn create_session(
     paths: State<'_, CodeDwellerPaths>,
     session_state: State<'_, crate::secret_session::SecretSessionState>,
     autonomous: State<'_, crate::autonomous::AutonomousState>,
+    interaction_mode: Option<String>,
 ) -> CommandResult<SessionData> {
-    let session = create_ordinary_session(paths.inner())?;
+    let session = create_ordinary_session(paths.inner(), interaction_mode.as_deref())?;
     autonomous.seed_permission_mode(&session.session_id, &session.permission_mode);
     // A freshly created session starts untainted and becomes the active session
     // (F3 `/new` lifecycle): clears taint for the new id and resets egress mode.
@@ -4342,9 +5241,10 @@ pub fn create_session(
     Ok(session)
 }
 
-fn create_ordinary_session(paths: &CodeDwellerPaths) -> CommandResult<SessionData> {
+fn create_ordinary_session(paths: &CodeDwellerPaths, interaction_mode: Option<&str>) -> CommandResult<SessionData> {
     let default_mode = crate::boot::default_permission_mode(paths);
     let mut session = blank_session_with_permission_mode(&default_mode);
+    session.interaction_mode = normalize_interaction_mode(interaction_mode.unwrap_or("caveman"));
     ensure_main_agent_identity(paths, &mut session)?;
     write_session_atomic(paths, &mut session)?;
     Ok(session)
@@ -4398,12 +5298,36 @@ pub(crate) fn commit_session_save(
     vault: &crate::secret_vault::SecretVault,
     session: SessionSaveInput,
 ) -> CommandResult<SessionData> {
+    // A degraded load returns an in-memory redacted copy. Do not let an
+    // ordinary renderer save replace the original transcript with that view.
+    if vault.index_is_untrusted() {
+        return Err(CommandError::SecretVaultFailed(
+            "secret vault index is untrusted; conversation is available read-only until vault recovery".to_string(),
+        ));
+    }
     let session_lock = session_write_lock(&session.session_id)?;
     let _session_guard = session_lock
         .lock()
         .map_err(|error| CommandError::SessionFailed(format!("lock session write: {error}")))?;
     let path = session_path(&paths, &session.session_id)?;
-    let existing = path.is_file().then(|| read_session_file(&path).ok()).flatten();
+    // Only genuine absence permits a first save. An unreadable or corrupt
+    // existing session must not be replaced with a fresh renderer snapshot.
+    let existing = match fs::metadata(&path) {
+        Ok(metadata) if metadata.is_file() => Some(read_session_file(&path)?),
+        Ok(_) => {
+            return Err(CommandError::SessionFailed(format!(
+                "session save target is not a file: {}",
+                path.display()
+            )));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => {
+            return Err(CommandError::SessionFailed(format!(
+                "inspect session save target {}: {error}",
+                path.display()
+            )));
+        }
+    };
     // Chat Run Ownership and Save Integrity §6 step 1 (I2): a run that finishes
     // after the user navigated away used to resolve its target session at save
     // time and overwrite whatever was current. The caller now states the
@@ -4448,6 +5372,32 @@ pub(crate) fn commit_session_save(
             other => other,
         }
     };
+    let workspace_selection = if assigned {
+        existing
+            .as_ref()
+            .map(effective_workspace_selection)
+            .unwrap_or(WorkspaceSelection::Unselected)
+    } else if workspace_root.is_some() {
+        // An explicit root is always a project selection. This also makes an
+        // older renderer that knows only `workspaceRoot` converge correctly.
+        WorkspaceSelection::Project
+    } else if let Some(selection) = session.workspace_selection {
+        selection
+    } else if let Some(stored) = existing.as_ref() {
+        effective_workspace_selection(stored)
+    } else {
+        WorkspaceSelection::Unselected
+    };
+    if !assigned {
+        if let Some(root) = workspace_root.as_deref() {
+            crate::tracked_folders::ensure_primary_root_disjoint(paths, &session_id, root)
+                .map_err(|detail| {
+                    CommandError::SessionFailed(format!(
+                        "refuse primary project root overlapping tracked composition: {detail}"
+                    ))
+                })?;
+        }
+    }
     let project_id = existing
         .as_ref()
         .and_then(|stored| stored.project_id.clone())
@@ -4494,6 +5444,7 @@ pub(crate) fn commit_session_save(
             .map(|stored| stored.permission_mode.clone())
             .unwrap_or_else(default_session_permission_mode),
         workspace_root,
+        workspace_selection: Some(workspace_selection),
         project_id,
         edit_policy: normalize_edit_policy(&session.edit_policy),
         session_goal: session
@@ -4584,6 +5535,13 @@ pub fn load_session(
     session_id: String,
 ) -> CommandResult<SessionData> {
     let vault: &crate::secret_vault::SecretVault = &vault;
+    let path = session_path(&paths, &session_id)?;
+    if !session_path_within_recency_horizon(paths.inner(), &path) {
+        // Old sessions are intentionally skipped by boot recovery. If the user
+        // explicitly opens one later, recover only that session's crash-stale
+        // inbox leases on demand before entering the normal load lock.
+        let _ = crate::session_inbox::release_all_leases(paths.inner(), &session_id);
+    }
     // Load is a read-modify-write: migration, secret sanitization, project
     // identity and the frontier projection can all rewrite the file at the
     // bottom of this function. Without the lock that rewrite is built from a
@@ -4594,8 +5552,16 @@ pub fn load_session(
     let _session_guard = session_lock
         .lock()
         .map_err(|error| CommandError::SessionFailed(format!("lock session load: {error}")))?;
-    let path = session_path(&paths, &session_id)?;
     let (mut data, migration_changed) = read_session_file_migrated(&path)?;
+    if vault.index_is_untrusted() {
+        // Loading is not authorization to edit a corrupt vault or to overwrite
+        // the saved conversation. Redact only the returned copy, without
+        // writing migrations, metadata or secret substitutions to disk.
+        redact_untrusted_session_view(&mut data)?;
+        autonomous.seed_permission_mode(&session_id, &data.permission_mode);
+        session_state.note_active_session(&session_id);
+        return Ok(data);
+    }
     let main_agent_identity_changed = ensure_main_agent_identity_on_load(paths.inner(), &mut data)?;
     let project_changed = migrate_session_project_identity(paths.inner(), &mut data)?;
     // F1 explicit workspace migration (plan §8.1): a resumed session's
@@ -4702,12 +5668,78 @@ pub fn load_session(
     Ok(data)
 }
 
+/// Inspect only the named session's damaged Main workspace identity. No
+/// fallback to a path-based authority claim and no mutation during preview.
+#[tauri::command]
+pub fn workspace_authority_recovery_preview(
+    paths: State<'_, CodeDwellerPaths>,
+    session_id: String,
+) -> CommandResult<Option<crate::workspace_assignment::WorkspaceAuthorityRecoveryPreview>> {
+    let path = session_path(&paths, &session_id)?;
+    let _guard_source = session_write_lock(&session_id)?;
+    let _guard = _guard_source.lock()
+        .map_err(|error| CommandError::SessionFailed(format!("lock workspace recovery preview: {error}")))?;
+    let session = read_session_file(&path)?;
+    let state = SessionWorkspaceState::from_session(&session);
+    let main = crate::workspace_assignment::preview_corrupt_main_workspace_recovery(paths.inner(), &state)
+        .map_err(|error| CommandError::SessionFailed(error.to_string()))?;
+    if main.is_some() { return Ok(main); }
+    crate::workspace_assignment::preview_corrupt_worker_workspace_recovery(paths.inner(), &state)
+        .map_err(|error| CommandError::SessionFailed(error.to_string()))
+}
+
+/// Explicit user-directed recovery of ONE Main session, under the same session
+/// write lock as saves and background completion. The workspace store ensures
+/// new identities cannot race; the original NUL file remains unmodified.
+#[tauri::command]
+pub fn workspace_authority_recover_session(
+    paths: State<'_, CodeDwellerPaths>,
+    session_id: String,
+    expected_workspace_id: String,
+    expected_evidence_sha256: String,
+) -> CommandResult<crate::workspace_assignment::WorkspaceAuthorityRecoveryReceipt> {
+    let path = session_path(&paths, &session_id)?;
+    let session_lock = session_write_lock(&session_id)?;
+    let _guard = session_lock.lock()
+        .map_err(|error| CommandError::SessionFailed(format!("lock workspace authority recovery: {error}")))?;
+    let mut session = read_session_file(&path)?;
+    let mut workspace = SessionWorkspaceState::from_session(&session);
+    let receipt = if workspace.run.is_some() {
+        crate::workspace_assignment::recover_corrupt_terminal_worker_binding(
+            paths.inner(), &mut workspace, &expected_workspace_id, &expected_evidence_sha256,
+        )
+    } else {
+        crate::workspace_assignment::recover_corrupt_main_workspace_binding(
+            paths.inner(), &mut workspace, &expected_workspace_id, &expected_evidence_sha256,
+        )
+    }.map_err(|error| CommandError::SessionFailed(error.to_string()))?;
+    if !workspace.apply_to(&mut session) {
+        return Err(CommandError::SessionFailed("recovery produced no new session binding".to_string()));
+    }
+    write_session_side_channel(paths.inner(), &mut session)?;
+    Ok(receipt)
+}
+
+#[cfg(test)]
+fn inspect_session_with_untrusted_vault(path: &Path) -> CommandResult<SessionData> {
+    let (mut data, _) = read_session_file_migrated(path)?;
+    redact_untrusted_session_view(&mut data)?;
+    Ok(data)
+}
+
 /// The ordinary Sessions list. Agent runs are deliberately excluded: they are
 /// reached through the roster on their parent, not by scrolling the chat list,
 /// and a delegation that spawns six Subagents must not bury the user's own chats.
 #[tauri::command]
-pub fn list_sessions(paths: State<'_, CodeDwellerPaths>) -> CommandResult<Vec<SessionMetadata>> {
-    list_session_metadata(&paths)
+pub async fn list_sessions(
+    paths: State<'_, CodeDwellerPaths>,
+) -> CommandResult<Vec<SessionMetadata>> {
+    let paths = paths.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || list_session_metadata(&paths))
+        .await
+        .map_err(|error| {
+            CommandError::SessionFailed(format!("join ordinary session catalog task: {error}"))
+        })?
 }
 
 /// Upgrade pre-ordinal AgentRun files in place. The Main Agent's high-water map
@@ -5023,7 +6055,19 @@ pub fn discard_empty_session(
     paths: State<'_, CodeDwellerPaths>,
     session_id: String,
 ) -> CommandResult<bool> {
-    let path = session_path(paths.inner(), &session_id)?;
+    discard_empty_session_core(paths.inner(), &session_id)
+}
+
+fn discard_empty_session_core(
+    paths: &CodeDwellerPaths,
+    session_id: &str,
+) -> CommandResult<bool> {
+    let session_lock = session_write_lock(session_id)?;
+    let _session_guard = session_lock.lock().map_err(|error| {
+        CommandError::SessionFailed(format!("lock empty-session discard: {error}"))
+    })?;
+    let path = session_path(paths, session_id)?;
+    crate::tracked_folders::recover_pending_delete_for_session(paths, session_id)?;
     if !path.is_file() {
         return Ok(false);
     }
@@ -5036,10 +6080,32 @@ pub fn discard_empty_session(
     if !session.messages.is_empty() {
         return Ok(false);
     }
-    crate::session_loops::retire_session_loops(paths.inner(), &session_id)?;
-    fs::remove_file(path)
-        .map_err(|error| CommandError::SessionFailed(format!("discard empty session: {error}")))?;
+    crate::session_loops::retire_session_loops(paths, session_id)?;
+    crate::tracked_folders::unlink_session_file_with_composition(
+        paths,
+        session_id,
+        &session.created_at,
+        &path,
+        "discard empty session",
+    )?;
     Ok(true)
+}
+
+/// Remove a scratch Main session that was created only for execution-capacity
+/// calibration. It has no user messages, but unlike an ordinary empty draft it
+/// may have acquired strict-execution identities, so those are settled and
+/// revoked through the normal destructive-cleanup boundary first.
+pub(crate) fn discard_execution_capacity_calibration_session(
+    paths: &CodeDwellerPaths,
+    session_id: &str,
+) -> CommandResult<bool> {
+    if !crate::worker_execution::is_execution_capacity_calibration_session_id(session_id) {
+        return Err(CommandError::SessionFailed(format!(
+            "refusing to discard non-calibration session {session_id} through calibration cleanup"
+        )));
+    }
+    cleanup_main_execution_identity_before_session_delete(paths, session_id)?;
+    discard_empty_session_core(paths, session_id)
 }
 
 #[tauri::command]
@@ -5051,10 +6117,36 @@ pub fn list_trashed_sessions(
 
 fn list_session_metadata(paths: &CodeDwellerPaths) -> CommandResult<Vec<SessionMetadata>> {
     let pulse_sessions = crate::pulse::owned_session_ids(paths)?;
-    Ok(list_all_session_metadata(paths)?
-        .into_iter()
-        .filter(|session| session.run.is_none() && !pulse_sessions.contains(&session.session_id))
-        .collect())
+    let mut sessions = Vec::new();
+    let entries = match fs::read_dir(&paths.sessions) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(sessions),
+        Err(error) => return Err(CommandError::SessionFailed(format!("list sessions: {error}"))),
+    };
+    for entry in entries {
+        let entry = entry
+            .map_err(|error| CommandError::SessionFailed(format!("read session entry: {error}")))?;
+        let file_type = entry.file_type().map_err(|error| {
+            CommandError::SessionFailed(format!("read session file type: {error}"))
+        })?;
+        if !file_type.is_file()
+            || entry.path().extension().and_then(|ext| ext.to_str()) != Some("json")
+        {
+            continue;
+        }
+        let session = read_session_file(&entry.path())?;
+        if session.run.is_some()
+            || pulse_sessions.contains(&session.session_id)
+            || crate::worker_execution::is_execution_capacity_calibration_session_id(
+                &session.session_id,
+            )
+        {
+            continue;
+        }
+        sessions.push(metadata_for(&session));
+    }
+    sessions.sort_by(|left, right| right.updated_at.cmp(&left.updated_at));
+    Ok(sessions)
 }
 
 /// F3 deletion boundary for ordinary/Main sessions. A session-owned strict
@@ -5129,12 +6221,12 @@ pub(crate) fn ordinary_session_files(paths: &CodeDwellerPaths) -> CommandResult<
 
 pub(crate) fn list_all_session_metadata(paths: &CodeDwellerPaths) -> CommandResult<Vec<SessionMetadata>> {
     let mut sessions = Vec::new();
-    if !paths.sessions.exists() {
-        return Ok(sessions);
-    }
-    for entry in fs::read_dir(&paths.sessions)
-        .map_err(|error| CommandError::SessionFailed(format!("list sessions: {error}")))?
-    {
+    let entries = match fs::read_dir(&paths.sessions) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(sessions),
+        Err(error) => return Err(CommandError::SessionFailed(format!("list sessions: {error}"))),
+    };
+    for entry in entries {
         let entry = entry
             .map_err(|error| CommandError::SessionFailed(format!("read session entry: {error}")))?;
         let file_type = entry.file_type().map_err(|error| {
@@ -5176,7 +6268,7 @@ pub(crate) fn list_all_session_metadata(paths: &CodeDwellerPaths) -> CommandResu
                 }
                 sessions.push(metadata);
             }
-            Err(_) => continue,
+            Err(error) => return Err(error),
         }
     }
     sessions.sort_by(|left, right| right.updated_at.cmp(&left.updated_at));
@@ -5286,33 +6378,31 @@ pub fn restore_trashed_session(
 
 #[tauri::command]
 pub fn permanently_delete_trashed_session(
-    app: AppHandle,
     paths: State<'_, CodeDwellerPaths>,
     trash_id: String,
-    force_snapshot_failure: Option<bool>,
 ) -> CommandResult<PermanentDeleteSessionResult> {
-    permanently_delete_trashed_session_sync(
-        &app,
-        &paths,
-        &trash_id,
-        force_snapshot_failure.unwrap_or(false),
-    )
+    permanently_delete_trashed_session_sync(&paths, &trash_id)
 }
 
 #[tauri::command]
-pub fn empty_session_trash(
-    app: AppHandle,
+pub async fn empty_session_trash(
     paths: State<'_, CodeDwellerPaths>,
     confirm: bool,
-    force_snapshot_failure: Option<bool>,
 ) -> CommandResult<EmptySessionTrashResult> {
     if !confirm {
         return Err(CommandError::SessionFailed(
             "empty trash requires confirmation".to_string(),
         ));
     }
-    let items = list_trashed_session_metadata(&paths)?;
-    delete_trash_items_sync(&app, &paths, items, force_snapshot_failure.unwrap_or(false))
+    let paths = paths.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let items = list_trashed_session_metadata(&paths)?;
+        delete_trash_items_sync(&paths, items)
+    })
+    .await
+    .map_err(|error| {
+        CommandError::SessionFailed(format!("join Empty Trash cleanup task: {error}"))
+    })?
 }
 
 #[tauri::command]
@@ -5338,10 +6428,9 @@ pub fn set_session_trash_settings(
 
 #[tauri::command]
 pub fn run_session_trash_auto_purge(
-    app: AppHandle,
     paths: State<'_, CodeDwellerPaths>,
 ) -> CommandResult<AutoPurgeSessionTrashResult> {
-    run_session_trash_auto_purge_sync(&app, &paths)
+    run_session_trash_auto_purge_sync(&paths)
 }
 
 fn generate_session_id() -> String {
@@ -5713,7 +6802,7 @@ fn validate_trash_id(trash_id: &str) -> CommandResult<()> {
     }
 }
 
-fn session_path(paths: &CodeDwellerPaths, session_id: &str) -> CommandResult<PathBuf> {
+pub(crate) fn session_path(paths: &CodeDwellerPaths, session_id: &str) -> CommandResult<PathBuf> {
     validate_session_id(session_id)?;
     Ok(paths.sessions.join(format!("{session_id}.json")))
 }
@@ -5827,12 +6916,20 @@ pub(crate) fn reset_session_decode_count() {
 fn read_session_file_migrated(path: &Path) -> CommandResult<(SessionData, bool)> {
     #[cfg(test)]
     SESSION_DECODES.with(|count| count.set(count.get() + 1));
-    let raw = fs::read_to_string(path).map_err(|error| {
+    let raw = read_session_file_text(path).map_err(|error| {
         CommandError::SessionFailed(format!("read {}: {error}", path.display()))
     })?;
     let value: Value = serde_json::from_str(&raw).map_err(|error| {
         CommandError::SessionFailed(format!("parse {}: {error}", path.display()))
     })?;
+    if let Err(error) = preserve_invalid_timeline_evidence(path, &raw, &value) {
+        // Loading remains tolerant. The original bytes still contain the
+        // evidence, and every writer retries preservation before replacing it.
+        eprintln!(
+            "[sessions] timeline evidence remains in {}: {error:?}",
+            path.display()
+        );
+    }
     let migrated = crate::session_migrations::migrate_session_value(value)
         .map_err(|error| CommandError::SessionFailed(format!("migrate {}: {error}", path.display())))?;
     let data: SessionData = serde_json::from_value(migrated.value).map_err(|error| {
@@ -5841,11 +6938,113 @@ fn read_session_file_migrated(path: &Path) -> CommandResult<(SessionData, bool)>
     Ok((normalize_session_data(data), migrated.changed))
 }
 
+#[cfg(windows)]
+fn session_file_io_lock(path: &Path) -> std::io::Result<Arc<std::sync::RwLock<()>>> {
+    let mut locks = SESSION_FILE_IO_LOCKS
+        .get_or_init(Default::default)
+        .lock()
+        .map_err(|error| std::io::Error::other(format!("session I/O registry poisoned: {error}")))?;
+    Ok(locks
+        .entry(path.to_path_buf())
+        .or_insert_with(|| Arc::new(std::sync::RwLock::new(())))
+        .clone())
+}
+
+/// Readers must release their Windows file handles before a same-process
+/// MoveFileExW replacement can begin. Keep the gate only over file I/O, not
+/// JSON parsing, model work or session mutations (which have other locks).
+/// Streaming readers use this closure to keep the gate until their File closes.
+pub(crate) fn with_session_file_read<T>(path: &Path, read: impl FnOnce() -> T) -> std::io::Result<T> {
+    #[cfg(windows)]
+    {
+        let lock = session_file_io_lock(path)?;
+        let _guard = lock
+            .read()
+            .map_err(|error| std::io::Error::other(format!("session read gate poisoned: {error}")))?;
+        Ok(read())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        Ok(read())
+    }
+}
+
+fn read_session_file_text(path: &Path) -> std::io::Result<String> {
+    with_session_file_read(path, || fs::read_to_string(path))?
+}
+
+fn read_session_file_bytes(path: &Path) -> std::io::Result<Vec<u8>> {
+    with_session_file_read(path, || fs::read(path))?
+}
+
+/// Preserve the original session bytes when a typed timeline is rejected.
+/// Content-addressed copies survive renderer filtering and message removal.
+fn preserve_invalid_timeline_evidence(path: &Path, raw: &str, value: &Value) -> CommandResult<()> {
+    let invalid = value
+        .get("messages")
+        .and_then(Value::as_array)
+        .is_some_and(|messages| {
+            messages.iter().any(|message| {
+                timeline_from_optional_json(message.get("toolTimeline")).is_err()
+            })
+        });
+    if !invalid {
+        return Ok(());
+    }
+
+    use sha2::{Digest, Sha256};
+
+    let digest = format!("{:x}", Sha256::digest(raw.as_bytes()));
+    let quarantine = path.with_file_name(".quarantine");
+    fs::create_dir_all(&quarantine).map_err(|error| {
+        CommandError::SessionFailed(format!(
+            "create timeline quarantine {}: {error}",
+            quarantine.display()
+        ))
+    })?;
+    let stem = path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or("session");
+    let target = quarantine.join(format!("{stem}-tool-timeline-{digest}.json"));
+    match fs::read(&target) {
+        Ok(bytes) if bytes == raw.as_bytes() => return Ok(()),
+        Ok(_) => {
+            return Err(CommandError::SessionFailed(format!(
+                "timeline quarantine evidence differs: {}",
+                target.display()
+            )))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(CommandError::SessionFailed(format!(
+                "read timeline quarantine {}: {error}",
+                target.display()
+            )))
+        }
+    }
+
+    let temp = quarantine.join(format!(".{digest}.tmp-{}", unique_stamp()));
+    let mut file = File::create_new(&temp).map_err(|error| {
+        CommandError::SessionFailed(format!("create timeline quarantine temp: {error}"))
+    })?;
+    file.write_all(raw.as_bytes())
+        .and_then(|_| file.sync_all())
+        .map_err(|error| {
+            CommandError::SessionFailed(format!("write timeline quarantine: {error}"))
+        })?;
+    drop(file);
+    replace_file(&temp, &target).map_err(|error| {
+        CommandError::SessionFailed(format!("commit timeline quarantine: {error}"))
+    })?;
+    Ok(())
+}
+
 /// F3 commit-vault: replace every secret-bearing span in a message list
-/// (content, reasoning, previous response, attachments) with an opaque handle so
-/// a session file can never hold a raw secret value. Returns whether anything was
-/// rewritten. Fail-closed — a vault error aborts the write rather than persisting
-/// raw.
+/// (content, reasoning, previous response, attachments, and native transcripts)
+/// with an opaque handle. Returns whether anything was rewritten. Fail-closed —
+/// a vault error aborts the write rather than persisting raw.
 fn sanitize_persisted_messages(
     messages: &mut [PersistedMessage],
     vault: &crate::secret_vault::SecretVault,
@@ -5869,8 +7068,43 @@ fn sanitize_persisted_messages(
                 changed = true;
             }
         }
+        if let Some(transcript) = message.native_tool_transcript.as_mut() {
+            let vaulted = crate::secret_sanitizer::commit_json_value(transcript, vault)
+                .map_err(CommandError::SecretVaultFailed)?;
+            if !vaulted.is_empty() {
+                changed = true;
+            }
+        }
     }
     Ok(changed)
+}
+
+/// In-memory, non-persisting display fallback for an untrusted secret index.
+/// Redact the entire renderer payload, not only top-level message content:
+/// tool timelines, plans, attachments and recovery records can carry secrets.
+/// Existing opaque handles remain opaque. No mutations are written back.
+fn redact_untrusted_session_view(data: &mut SessionData) -> CommandResult<()> {
+    let mut value = serde_json::to_value(&*data)
+        .map_err(|e| CommandError::SecretVaultFailed(format!("serialize degraded session view: {e}")))?;
+    crate::secret_sanitizer::redact_detected_json_value(&mut value);
+    *data = serde_json::from_value(value)
+        .map_err(|e| CommandError::SecretVaultFailed(format!("deserialize degraded session view: {e}")))?;
+    Ok(())
+}
+
+/// Redact transcripts in a serialized session at boundaries that do not own a
+/// vault, preserving the surrounding native JSON structure.
+pub(crate) fn redact_native_tool_transcripts(session: &mut Value) {
+    let Some(messages) = session.get_mut("messages").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for message in messages {
+        for key in ["nativeToolTranscript", "native_tool_transcript"] {
+            if let Some(transcript) = message.get_mut(key) {
+                crate::secret_sanitizer::redact_detected_json_value(transcript);
+            }
+        }
+    }
 }
 
 fn sanitize_string_field(
@@ -5976,19 +7210,6 @@ pub(crate) fn complete_automation_turn(
 /// E1: append the run's evidence artifact to the parent thread. Idempotent on
 /// the message id (one artifact per run/round); the caller reports whether
 /// this call created it.
-pub(crate) fn append_session_evidence_message(
-    paths: &CodeDwellerPaths,
-    parent_session_id: &str,
-    message: PersistedMessage,
-) -> CommandResult<bool> {
-    let message_id = message.id.clone();
-    let session = append_owned_assistant_message(paths, parent_session_id, message)?;
-    Ok(session
-        .messages
-        .iter()
-        .any(|existing| existing.id == message_id))
-}
-
 pub(crate) fn read_session_attention(
     paths: &CodeDwellerPaths,
     session_id: &str,
@@ -6458,7 +7679,27 @@ fn write_session_side_channel(
     paths: &CodeDwellerPaths,
     session: &mut SessionData,
 ) -> CommandResult<()> {
-    write_session_file(paths, session)
+    // Side-channel writes are observation/coordination state, not user-visible
+    // session activity. Preserve the file's modification time as well as
+    // updated_at, because boot recency filtering deliberately uses mtime to
+    // avoid decoding large stale session files. Without this, merely observing
+    // an old session would resurrect it into Recent and startup recovery.
+    let target = session_path(paths, &session.session_id)?;
+    let prior_modified = target.metadata().and_then(|metadata| metadata.modified()).ok();
+    write_session_file(paths, session)?;
+    if let Some(modified) = prior_modified {
+        let file = File::options()
+            .write(true)
+            .open(&target)
+            .map_err(|error| CommandError::SessionFailed(format!(
+                "reopen side-channel session to preserve activity time: {error}"
+            )))?;
+        file.set_times(std::fs::FileTimes::new().set_modified(modified))
+            .map_err(|error| CommandError::SessionFailed(format!(
+                "preserve side-channel session activity time: {error}"
+            )))?;
+    }
+    Ok(())
 }
 
 fn write_session_file(paths: &CodeDwellerPaths, session: &SessionData) -> CommandResult<()> {
@@ -6466,6 +7707,26 @@ fn write_session_file(paths: &CodeDwellerPaths, session: &SessionData) -> Comman
     fs::create_dir_all(&paths.sessions)
         .map_err(|error| CommandError::SessionFailed(format!("create sessions dir: {error}")))?;
     let target = session_path(paths, &session.session_id)?;
+    // Every writer must preserve rejected on-disk evidence before replacing a
+    // typed snapshot.
+    match read_session_file_text(&target) {
+        Ok(raw) => {
+            let value: Value = serde_json::from_str(&raw).map_err(|error| {
+                CommandError::SessionFailed(format!(
+                    "parse {} before write: {error}",
+                    target.display()
+                ))
+            })?;
+            preserve_invalid_timeline_evidence(&target, &raw, &value)?;
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(CommandError::SessionFailed(format!(
+                "read {} before write: {error}",
+                target.display()
+            )))
+        }
+    }
     let temp = paths
         .sessions
         .join(format!("{}.tmp-{}", session.session_id, unique_stamp()));
@@ -6474,6 +7735,9 @@ fn write_session_file(paths: &CodeDwellerPaths, session: &SessionData) -> Comman
     // JSON boundary avoids changing every existing constructor in this module.
     let mut envelope = serde_json::to_value(session)
         .map_err(|error| CommandError::SessionFailed(format!("serialize session: {error}")))?;
+    // Final guard for direct/recovery writers that do not have the vault in
+    // scope; normal save/load paths have already committed values to handles.
+    redact_native_tool_transcripts(&mut envelope);
     if let Value::Object(object) = &mut envelope {
         object.insert(
             "schemaVersion".to_string(),
@@ -6499,11 +7763,23 @@ fn write_session_file(paths: &CodeDwellerPaths, session: &SessionData) -> Comman
     // workspace read that began before this write can never outlive it.
     advance_session_write_generation(&session.session_id);
     committed.map_err(|error| CommandError::SessionFailed(format!("commit session: {error}")))?;
+    update_run_parent_index_after_write(paths, session);
     Ok(())
 }
 
 fn replace_file(temp: &Path, target: &Path) -> std::io::Result<()> {
-    crate::tool_loop::replace_staged(temp, target)
+    #[cfg(windows)]
+    {
+        let lock = session_file_io_lock(target)?;
+        let _guard = lock
+            .write()
+            .map_err(|error| std::io::Error::other(format!("session replace gate poisoned: {error}")))?;
+        crate::tool_loop::replace_staged(temp, target)
+    }
+    #[cfg(not(windows))]
+    {
+        crate::tool_loop::replace_staged(temp, target)
+    }
 }
 
 pub(crate) fn unique_stamp() -> String {
@@ -6619,6 +7895,14 @@ fn move_session_to_trash(
     path: &Path,
     session_id: &str,
 ) -> CommandResult<PathBuf> {
+    // Exact-request dumps are intentionally shorter-lived than recoverable
+    // session trash. A user deleting a session has explicitly asked for that
+    // session's captured provider payloads to go away too. Do this before the
+    // session move so a cleanup failure cannot report a successful deletion
+    // while leaving the request dump behind.
+    crate::request_capture::remove_session_captures(paths, session_id).map_err(|error| {
+        CommandError::SessionFailed(format!("remove captured requests before session delete: {error}"))
+    })?;
     let deleted_at = Local::now().to_rfc3339();
     fs::create_dir_all(trash_dir(paths))
         .map_err(|error| CommandError::SessionFailed(format!("create session trash: {error}")))?;
@@ -6637,11 +7921,12 @@ fn move_session_to_trash(
         let _ = fs::rename(&trash_path, path);
         return Err(error);
     }
+    invalidate_run_parent_index(paths);
     Ok(trash_path)
 }
 
 fn read_json_value(path: &Path) -> CommandResult<serde_json::Value> {
-    let raw = fs::read_to_string(path).map_err(|error| {
+    let raw = read_session_file_text(path).map_err(|error| {
         CommandError::SessionFailed(format!("read {}: {error}", path.display()))
     })?;
     serde_json::from_str(&raw)
@@ -6659,6 +7944,11 @@ fn write_json_value(path: &Path, value: &serde_json::Value) -> CommandResult<()>
 
 fn stamp_trash_metadata(path: &Path, session_id: &str, deleted_at: &str) -> CommandResult<()> {
     let mut value = read_json_value(path)?;
+    // A legacy/pre-fix session can reach trash without first passing through
+    // the normal load/save rescan. Trash is durable session storage too: never
+    // preserve a raw native-tool credential merely because deletion moved the
+    // file instead of saving it.
+    redact_native_tool_transcripts(&mut value);
     if let Some(object) = value.as_object_mut() {
         object.insert(
             "_trash".to_string(),
@@ -6673,6 +7963,7 @@ fn stamp_trash_metadata(path: &Path, session_id: &str, deleted_at: &str) -> Comm
 
 fn clear_trash_metadata(path: &Path) -> CommandResult<()> {
     let mut value = read_json_value(path)?;
+    redact_native_tool_transcripts(&mut value);
     if let Some(object) = value.as_object_mut() {
         object.remove("_trash");
     }
@@ -6722,6 +8013,19 @@ fn restore_trashed_session_sync(
             "delegated runs are restored from their parent roster".to_string(),
         ));
     }
+    let session_lock = session_write_lock(&session.session_id)?;
+    let _session_guard = session_lock.lock().map_err(|error| {
+        CommandError::SessionFailed(format!("lock trash restore: {error}"))
+    })?;
+    let locked_session = read_session_file(&source)?;
+    if locked_session.session_id != session.session_id
+        || locked_session.created_at != session.created_at
+    {
+        return Err(CommandError::SessionFailed(
+            "trash session lifecycle changed while restore was acquiring ownership".to_string(),
+        ));
+    }
+    crate::tracked_folders::recover_pending_delete_for_session(paths, &session.session_id)?;
     let target = session_path(paths, &session.session_id)?;
     if target.exists() {
         return Err(CommandError::SessionFailed(format!(
@@ -6732,6 +8036,7 @@ fn restore_trashed_session_sync(
     clear_trash_metadata(&source)?;
     fs::rename(&source, &target)
         .map_err(|error| CommandError::SessionFailed(format!("restore session: {error}")))?;
+    invalidate_run_parent_index(paths);
     Ok(RestoreTrashSessionResult {
         trash_id: trash_id.to_string(),
         session_id: session.session_id,
@@ -6740,26 +8045,7 @@ fn restore_trashed_session_sync(
     })
 }
 
-fn create_destructive_snapshot(
-    app: &AppHandle,
-    paths: &CodeDwellerPaths,
-    force_failure: bool,
-) -> CommandResult<snapshot::SnapshotMetadata> {
-    if !force_failure {
-        return snapshot::create_snapshot_sync(app, paths, DESTRUCTIVE_SNAPSHOT_TRIGGER);
-    }
-    let id = format!("t31a-blocked-{}", unique_stamp());
-    let blocker = paths.snapshots.join(&id);
-    fs::create_dir_all(&blocker).map_err(|error| {
-        CommandError::SnapshotFailed(format!("create snapshot blocker: {error}"))
-    })?;
-    let result =
-        snapshot::create_snapshot_with_id_for_probe(app, paths, DESTRUCTIVE_SNAPSHOT_TRIGGER, id);
-    let _ = fs::remove_dir_all(&blocker);
-    result
-}
-
-fn publish_worker_result_for_explicit_discard(
+pub(crate) fn publish_worker_result_for_explicit_discard(
     paths: &CodeDwellerPaths,
     run_session_id: &str,
     parent_session_id: &str,
@@ -6773,7 +8059,10 @@ fn publish_worker_result_for_explicit_discard(
             "run {run_session_id} has a capability lease but no bound target"
         ))
     })?;
-    let marker = format!("explicit-discard:parent-delete:{parent_session_id}");
+    let mut source_context = crate::workspace_assignment::result_source_context(paths, run_session_id)
+        .map_err(CommandError::from)?;
+    let expected_source_disposition = source_context.source_disposition;
+    let marker = format!("explicit-discard:{parent_session_id}");
     let latest = crate::worker_results::WorkerResultStore::latest_published_revision(
         paths,
         run_session_id,
@@ -6787,11 +8076,26 @@ fn publish_worker_result_for_explicit_discard(
     let validate_existing = |revision: u32,
                              result: &crate::worker_results::WorkerResultRecord|
      -> CommandResult<()> {
+        let source_disposition =
+            crate::worker_results::WorkerResultStore::source_disposition_checked(result).map_err(
+                |error| {
+                    CommandError::SessionFailed(format!(
+                        "validate discard Worker Result {revision} source disposition for run {run_session_id}: {error}"
+                    ))
+                },
+            )?;
+        let source_compatible = source_disposition == expected_source_disposition
+            || (expected_source_disposition
+                == crate::worker_results::WorkerResultSourceDisposition::PendingPrivateIntegration
+                && source_disposition
+                    == crate::worker_results::WorkerResultSourceDisposition::NoSourceChanges
+                && result.git_source_delta.is_none());
         if result.capability_lease_revision != lease.revision
             || result.target.effective_workspace_root != target.effective_workspace_root
             || result.target.repository_root != target.repository_root
             || result.target.selected_relative_scope != target.selected_relative_scope
             || result.target.project_id != target.project_id
+            || !source_compatible
         {
             return Err(CommandError::SessionFailed(format!(
                 "Worker Result {revision} does not match run {run_session_id} discard authority"
@@ -6846,52 +8150,98 @@ fn publish_worker_result_for_explicit_discard(
                 "freeze pending artifacts before discarding run {run_session_id}: {error}"
             ))
         })?;
-        let worker_root = crate::worker_workspace::worker_routed_root_for_run(paths, run_session_id)
-            .map_err(|error| {
-                CommandError::SessionFailed(format!(
-                    "resolve private worker root before discarding run {run_session_id}: {error}"
-                ))
-            })?;
-        let retained_inputs =
-            crate::worker_results::WorkerResultStore::retained_inputs_with_mediated_writes(
-                paths,
-                run_session_id,
-                worker_root.as_deref(),
-                managed_retained_inputs,
-            )
-            .map_err(|error| {
-                CommandError::SessionFailed(format!(
-                    "freeze mediated-write outputs before discarding run {run_session_id}: {error}"
-                ))
-            })?;
-        let git_source_delta = crate::worker_workspace::freeze_worker_git_source(
-            paths,
-            run_session_id,
-        )
-        .map_err(|error| {
-            CommandError::SessionFailed(format!(
-                "freeze Git candidate before discarding run {run_session_id}: {error}"
-            ))
-        })?
-        .map(|source| crate::worker_results::WorkerGitSourceDelta {
-            baseline_commit_oid: source.baseline_commit_oid,
-            baseline_tree_oid: source.baseline_tree_oid,
-            candidate_commit_oid: source.candidate_commit_oid,
-            candidate_tree_oid: source.candidate_tree_oid,
-            candidate_ref: Some(source.candidate_ref),
-        });
-        let inherited_fallout = latest
-            .and_then(|previous_revision| {
-                crate::worker_results::WorkerResultStore::load_disposition(
+        let (retained_inputs, git_source_delta) = match source_context.source_disposition {
+            crate::worker_results::WorkerResultSourceDisposition::PendingPrivateIntegration => {
+                let worker_root = crate::worker_workspace::worker_routed_root_for_run(
                     paths,
                     run_session_id,
-                    previous_revision,
                 )
-                .ok()
-                .map(|disposition| disposition.fallout)
-            })
-            .unwrap_or(crate::worker_results::WorkerResultFalloutDisposition::None);
+                .map_err(|error| {
+                    CommandError::SessionFailed(format!(
+                        "resolve private worker root before discarding run {run_session_id}: {error}"
+                    ))
+                })?;
+                let retained =
+                    crate::worker_results::WorkerResultStore::retained_inputs_with_mediated_writes(
+                        paths,
+                        run_session_id,
+                        worker_root.as_deref(),
+                        managed_retained_inputs,
+                    )
+                    .map_err(|error| {
+                        CommandError::SessionFailed(format!(
+                            "freeze mediated-write outputs before discarding run {run_session_id}: {error}"
+                        ))
+                    })?;
+                let delta = crate::worker_workspace::freeze_private_worker_git_source_if_changed(
+                    paths,
+                    run_session_id,
+                )
+                    .map_err(|error| {
+                        CommandError::SessionFailed(format!(
+                            "freeze Git candidate before discarding run {run_session_id}: {error}"
+                        ))
+                    })?
+                    .map(|source| crate::worker_results::WorkerGitSourceDelta {
+                        baseline_commit_oid: source.baseline_commit_oid,
+                        baseline_tree_oid: source.baseline_tree_oid,
+                        candidate_commit_oid: source.candidate_commit_oid,
+                        candidate_tree_oid: source.candidate_tree_oid,
+                        candidate_ref: Some(source.candidate_ref),
+                    });
+                if delta.is_none() {
+                    source_context.source_disposition =
+                        crate::worker_results::WorkerResultSourceDisposition::NoSourceChanges;
+                }
+                (retained, delta)
+            }
+            crate::worker_results::WorkerResultSourceDisposition::AlreadyInEffectiveWorkspace
+            | crate::worker_results::WorkerResultSourceDisposition::NoSourceChanges => {
+                (managed_retained_inputs, None)
+            }
+        };
+        let inherited_fallout = match latest {
+            Some(previous_revision) => crate::worker_results::WorkerResultStore::load_disposition(
+                paths,
+                run_session_id,
+                previous_revision,
+            )
+            .map(|disposition| disposition.fallout)
+            .map_err(|error| {
+                CommandError::SessionFailed(format!(
+                    "load prior fallout disposition before discarding run {run_session_id}: {error}"
+                ))
+            })?,
+            None => crate::worker_results::WorkerResultFalloutDisposition::None,
+        };
+        let run_command_effects =
+            crate::run_evidence::assess_run_command_effects(paths, run_session_id)
+                .map(|assessment| assessment.unresolved)
+                .unwrap_or(true);
+        let fallout_disposition = if run_command_effects
+            || inherited_fallout
+                == crate::worker_results::WorkerResultFalloutDisposition::Unresolved
+        {
+            crate::worker_results::WorkerResultFalloutDisposition::Unresolved
+        } else {
+            inherited_fallout
+        };
         let mut evidence_references = vec![marker.clone()];
+        if source_context.source_disposition
+            != crate::worker_results::WorkerResultSourceDisposition::PendingPrivateIntegration
+        {
+            evidence_references.extend(
+                crate::worker_results::WorkerResultStore::mediated_write_evidence_references(
+                    paths,
+                    run_session_id,
+                )
+                .map_err(|error| {
+                    CommandError::SessionFailed(format!(
+                        "load mediated-write evidence before discarding run {run_session_id}: {error}"
+                    ))
+                })?,
+            );
+        }
         if let Some(previous_revision) = latest {
             evidence_references.push(format!("supersedes-result:{previous_revision}"));
         }
@@ -6906,10 +8256,18 @@ fn publish_worker_result_for_explicit_discard(
                     repository_root: target.repository_root.clone(),
                     selected_relative_scope: target.selected_relative_scope.clone(),
                     project_id: target.project_id.clone(),
+                    integration_target:
+                        crate::workspace_assignment::integration_target_for_result_publication(
+                            paths,
+                            run_session_id,
+                        )
+                        .map_err(CommandError::from)?,
                 },
+                source_disposition: source_context.source_disposition,
+                observed_source_revision: Some(source_context.observed_source_revision.clone()),
                 git_source_delta,
                 evidence_references,
-                fallout_disposition: inherited_fallout,
+                fallout_disposition,
             },
             &retained_inputs,
         )
@@ -6937,10 +8295,22 @@ fn publish_worker_result_for_explicit_discard(
             "load discard Worker Result {revision} disposition for run {run_session_id}: {error}"
         ))
     })?;
-    let desired_git = if result.git_source_delta.is_some() {
-        crate::worker_results::WorkerResultPortionDisposition::Discarded
-    } else {
-        crate::worker_results::WorkerResultPortionDisposition::NotApplicable
+    let source_disposition =
+        crate::worker_results::WorkerResultStore::source_disposition_checked(&result).map_err(
+            |error| {
+                CommandError::SessionFailed(format!(
+                    "validate discard Worker Result {revision} source disposition for run {run_session_id}: {error}"
+                ))
+            },
+        )?;
+    let desired_git = match source_disposition {
+        crate::worker_results::WorkerResultSourceDisposition::PendingPrivateIntegration => {
+            crate::worker_results::WorkerResultPortionDisposition::Discarded
+        }
+        crate::worker_results::WorkerResultSourceDisposition::AlreadyInEffectiveWorkspace
+        | crate::worker_results::WorkerResultSourceDisposition::NoSourceChanges => {
+            crate::worker_results::WorkerResultPortionDisposition::NotApplicable
+        }
     };
     let desired_retained = if result.retained_entries.is_empty() {
         crate::worker_results::WorkerResultPortionDisposition::NotApplicable
@@ -6950,7 +8320,7 @@ fn publish_worker_result_for_explicit_discard(
     if disposition.review != crate::worker_results::WorkerResultReviewDisposition::Discarded
         || disposition.git != desired_git
         || disposition.retained != desired_retained
-        || disposition.fallout != crate::worker_results::WorkerResultFalloutDisposition::Resolved
+        || disposition.fallout != result.fallout_disposition
     {
         crate::worker_results::WorkerResultStore::update_disposition(
             paths,
@@ -6961,7 +8331,7 @@ fn publish_worker_result_for_explicit_discard(
                 review: crate::worker_results::WorkerResultReviewDisposition::Discarded,
                 git: desired_git,
                 retained: desired_retained,
-                fallout: crate::worker_results::WorkerResultFalloutDisposition::Resolved,
+                fallout: result.fallout_disposition,
             },
         )
         .map_err(|error| {
@@ -6988,6 +8358,240 @@ fn permanently_delete_delegated_run_family(
         )));
     }
     for (run_session_id, run) in runs {
+        let durable_assignment = if run.capability_lease.is_some() {
+            let state = read_session_workspace_state(paths, &run_session_id)?
+                .ok_or_else(|| {
+                    CommandError::SessionFailed(format!(
+                        "modern delegated run {run_session_id} has no durable session state"
+                    ))
+                })?;
+            crate::workspace_assignment::decode_assignment(&state)
+                .map_err(CommandError::from)?
+        } else {
+            None
+        };
+
+        let missing_modern_assignment =
+            run.capability_lease.is_some() && durable_assignment.is_none();
+        let missing_workspace_record = match durable_assignment.as_ref() {
+            Some(assignment) => crate::workspace_assignment::load_workspace_record(
+                paths,
+                &assignment.workspace.workspace_id,
+            )
+            .map_err(CommandError::from)?
+            .is_none(),
+            None => false,
+        };
+        if missing_modern_assignment || missing_workspace_record {
+            if let Some(assignment) = durable_assignment.as_ref() {
+                if !matches!(
+                    assignment.placement,
+                    crate::workspace_assignment::WorkspacePlacement::PrivateChild
+                        | crate::workspace_assignment::WorkspacePlacement::SharedParent
+                ) {
+                    return Err(CommandError::SessionFailed(format!(
+                        "modern delegated run {run_session_id} has unrecoverable placement {:?}; permanent deletion stays blocked",
+                        assignment.placement
+                    )));
+                }
+            }
+
+            let private_workspace = durable_assignment.as_ref().and_then(|assignment| {
+                (assignment.placement
+                    == crate::workspace_assignment::WorkspacePlacement::PrivateChild)
+                    .then_some(&assignment.workspace)
+            });
+            crate::worker_workspace::purge_unresolvable_run_workspace_for_permanent_delete(
+                paths,
+                &run_session_id,
+                private_workspace,
+            )?;
+            crate::worker_results::purge_run_storage_for_permanent_delete(
+                paths,
+                &run_session_id,
+            )
+            .map_err(CommandError::SessionFailed)?;
+            if let Some(assignment) = durable_assignment.as_ref().filter(|assignment| {
+                assignment.placement
+                    == crate::workspace_assignment::WorkspacePlacement::PrivateChild
+            }) {
+                crate::runtime_facade::remove_workspace_cache(
+                    &paths.data_root,
+                    &assignment.workspace,
+                )
+                .map_err(|error| {
+                    CommandError::SessionFailed(format!(
+                        "remove stale private workspace cache for {run_session_id}: {error}"
+                    ))
+                })?;
+            }
+            crate::session_loops::retire_session_loops(paths, &run_session_id)?;
+            crate::image_generation::remove_session_images(paths, &run_session_id)?;
+            let run_path = session_path(paths, &run_session_id)?;
+            if run_path.is_file() {
+                fs::remove_file(&run_path).map_err(|error| {
+                    CommandError::SessionFailed(format!(
+                        "permanently delete recovered delegated run {run_session_id}: {error}"
+                    ))
+                })?;
+                invalidate_run_parent_index(paths);
+            }
+            crate::run_evidence::remove_run_command_effect_state(paths, &run_session_id)
+                .map_err(|error| {
+                    CommandError::SessionFailed(format!(
+                        "remove command-effect state for delegated run {run_session_id}: {error}"
+                    ))
+                })?;
+            crate::turn_edits::remove_session_evidence(paths, &run_session_id).map_err(
+                |error| {
+                    CommandError::SessionFailed(format!(
+                        "remove turn edit evidence: {error}"
+                    ))
+                },
+            )?;
+            continue;
+        }
+
+        // A settled SharedParent run may legitimately outlive the workspace
+        // record it observed: F5 can retire M after the member detached. At
+        // permanent-delete time that run owns only metadata, not source. Prove
+        // the exact immutable result/assignment is settled without resolving
+        // the retired workspace back into live execution authority.
+        let settled_shared_result = if let Some(assignment) = durable_assignment.as_ref()
+            .filter(|assignment| {
+                assignment.placement
+                    == crate::workspace_assignment::WorkspacePlacement::SharedParent
+            })
+        {
+            let selected = run.takeover_result_revision.or(run.review_result_revision);
+            let settled = if let Some(revision) = selected {
+                let result = crate::worker_results::WorkerResultStore::load(
+                    paths,
+                    &run_session_id,
+                    revision,
+                )
+                .map_err(|error| {
+                    CommandError::SessionFailed(format!(
+                        "load shared Worker Result {revision} before permanent deletion of {run_session_id}: {error}"
+                    ))
+                })?;
+                if let Some(mismatch) =
+                    crate::worker_workspace::worker_result_authority_mismatch(&run, &result)
+                {
+                    return Err(CommandError::SessionFailed(format!(
+                        "shared Worker Result {revision} authority mismatch before permanent deletion of {run_session_id}: {mismatch:?}"
+                    )));
+                }
+                let source_disposition =
+                    crate::worker_results::WorkerResultStore::source_disposition_checked(&result)
+                        .map_err(|error| {
+                            CommandError::SessionFailed(format!(
+                                "validate shared Worker Result {revision} before permanent deletion of {run_session_id}: {error}"
+                            ))
+                        })?;
+                if !matches!(
+                    source_disposition,
+                    crate::worker_results::WorkerResultSourceDisposition::AlreadyInEffectiveWorkspace
+                        | crate::worker_results::WorkerResultSourceDisposition::NoSourceChanges
+                ) {
+                    return Err(CommandError::SessionFailed(format!(
+                        "shared run {run_session_id} Worker Result {revision} still owns private source integration"
+                    )));
+                }
+                if result
+                    .observed_source_revision
+                    .as_ref()
+                    .map(|observed| &observed.workspace)
+                    != Some(&assignment.workspace)
+                {
+                    return Err(CommandError::SessionFailed(format!(
+                        "shared run {run_session_id} Worker Result {revision} does not prove the exact durable workspace assignment"
+                    )));
+                }
+                let disposition = crate::worker_results::WorkerResultStore::load_disposition(
+                    paths,
+                    &run_session_id,
+                    revision,
+                )
+                .map_err(|error| {
+                    CommandError::SessionFailed(format!(
+                        "load shared Worker Result {revision} disposition before permanent deletion of {run_session_id}: {error}"
+                    ))
+                })?;
+                let cleanup_eligible = match disposition.review {
+                    crate::worker_results::WorkerResultReviewDisposition::Accepted => {
+                        crate::worker_results::WorkerResultStore::accepted_result_cleanup_eligible(
+                            paths,
+                            &run_session_id,
+                            revision,
+                        )
+                    }
+                    crate::worker_results::WorkerResultReviewDisposition::Discarded => {
+                        crate::worker_results::WorkerResultStore::discarded_result_cleanup_eligible(
+                            paths,
+                            &run_session_id,
+                            revision,
+                        )
+                    }
+                    crate::worker_results::WorkerResultReviewDisposition::PendingReview
+                    | crate::worker_results::WorkerResultReviewDisposition::RetainedForRecovery => {
+                        Ok(false)
+                    }
+                }
+                .map_err(|error| {
+                    CommandError::SessionFailed(format!(
+                        "verify shared Worker Result {revision} cleanup eligibility before permanent deletion of {run_session_id}: {error}"
+                    ))
+                })?;
+                cleanup_eligible.then_some(revision)
+            } else {
+                None
+            };
+            if !assignment.membership_attached && settled.is_none() {
+                return Err(CommandError::SessionFailed(format!(
+                    "detached shared run {run_session_id} has no fully settled immutable Worker Result; permanent deletion stays blocked"
+                )));
+            }
+            settled
+        } else {
+            None
+        };
+
+        if let Some(revision) = settled_shared_result {
+            if durable_assignment
+                .as_ref()
+                .is_some_and(|assignment| assignment.membership_attached)
+            {
+                crate::worker_workspace::release_shared_run_ownership(
+                    paths,
+                    &run_session_id,
+                    revision,
+                )?;
+                crate::workspace_assignment::detach_shared_membership(paths, &run_session_id)
+                    .map_err(CommandError::from)?;
+            }
+            crate::session_loops::retire_session_loops(paths, &run_session_id)?;
+            crate::image_generation::remove_session_images(paths, &run_session_id)?;
+            let run_path = session_path(paths, &run_session_id)?;
+            if run_path.is_file() {
+                fs::remove_file(&run_path).map_err(|error| {
+                    CommandError::SessionFailed(format!(
+                        "permanently delete delegated run {run_session_id}: {error}"
+                    ))
+                })?;
+                invalidate_run_parent_index(paths);
+            }
+            crate::run_evidence::remove_run_command_effect_state(paths, &run_session_id)
+                .map_err(|error| {
+                    CommandError::SessionFailed(format!(
+                        "remove command-effect state for delegated run {run_session_id}: {error}"
+                    ))
+                })?;
+            crate::turn_edits::remove_session_evidence(paths, &run_session_id)
+                .map_err(|error| CommandError::SessionFailed(format!("remove turn edit evidence: {error}")))?;
+            continue;
+        }
+
         let workspace_released = crate::worker_workspace::load_meta(paths, &run_session_id)
             .map_err(CommandError::SessionFailed)?
             .is_some_and(|meta| meta.state == crate::worker_workspace::WorkspaceState::Released);
@@ -7012,7 +8616,20 @@ fn permanently_delete_delegated_run_family(
             discard_result_revision,
         );
         match release {
-            Ok(outcome) if outcome.removed => {}
+            Ok(outcome) if outcome.removed => {
+                // Pre-P6.5 delegated runs have no durable WorkspaceAssignment.
+                // Their cleanup authorization above already followed the legacy
+                // compatibility path, so there is no F6 shared membership to
+                // detach. Modern leased runs must still prove their assignment
+                // and fail closed if it is missing/corrupt.
+                if durable_assignment.as_ref().is_some_and(|assignment| {
+                    assignment.placement
+                        == crate::workspace_assignment::WorkspacePlacement::SharedParent
+                }) {
+                    crate::workspace_assignment::detach_shared_membership(paths, &run_session_id)
+                        .map_err(CommandError::from)?;
+                }
+            }
             Ok(outcome) => {
                 let detail = outcome
                     .failure
@@ -7037,23 +8654,37 @@ fn permanently_delete_delegated_run_family(
                     "permanently delete delegated run {run_session_id}: {error}"
                 ))
             })?;
+            invalidate_run_parent_index(paths);
         }
+        crate::run_evidence::remove_run_command_effect_state(paths, &run_session_id)
+            .map_err(|error| {
+                CommandError::SessionFailed(format!(
+                    "remove command-effect state for delegated run {run_session_id}: {error}"
+                ))
+            })?;
+        crate::turn_edits::remove_session_evidence(paths, &run_session_id)
+            .map_err(|error| CommandError::SessionFailed(format!("remove turn edit evidence: {error}")))?;
     }
     Ok(())
 }
 
+#[cfg(test)]
+pub(crate) fn permanently_delete_delegated_run_family_for_test(
+    paths: &CodeDwellerPaths,
+    parent_session_id: &str,
+) -> CommandResult<()> {
+    permanently_delete_delegated_run_family(paths, parent_session_id)
+}
+
 fn permanently_delete_trashed_session_sync(
-    app: &AppHandle,
     paths: &CodeDwellerPaths,
     trash_id: &str,
-    force_snapshot_failure: bool,
 ) -> CommandResult<PermanentDeleteSessionResult> {
     let source = trash_path(paths, trash_id)?;
     if !source.is_file() {
         return Ok(PermanentDeleteSessionResult {
             trash_id: trash_id.to_string(),
             deleted: false,
-            snapshot_id: None,
         });
     }
     let session = read_session_file(&source)?;
@@ -7062,14 +8693,18 @@ fn permanently_delete_trashed_session_sync(
             "delegated runs are deleted from their parent roster".to_string(),
         ));
     }
+    let workspace_state = SessionWorkspaceState::from_session(&session);
+    crate::workspace_assignment::ensure_session_source_storage_deletion_safe(
+        paths,
+        &workspace_state,
+    )
+    .map_err(CommandError::from)?;
     cleanup_main_execution_identity_before_session_delete(paths, &session.session_id)?;
-    let snapshot = create_destructive_snapshot(app, paths, force_snapshot_failure)?;
     permanently_delete_delegated_run_family(paths, &session.session_id)?;
     let deleted = delete_trashed_session_file_sync(paths, &source, &session.session_id)?;
     Ok(PermanentDeleteSessionResult {
         trash_id: trash_id.to_string(),
         deleted,
-        snapshot_id: Some(snapshot.id),
     })
 }
 
@@ -7078,47 +8713,88 @@ fn delete_trashed_session_file_sync(
     source: &Path,
     session_id: &str,
 ) -> CommandResult<bool> {
+    let session_lock = session_write_lock(session_id)?;
+    let _session_guard = session_lock.lock().map_err(|error| {
+        CommandError::SessionFailed(format!("lock permanent session deletion: {error}"))
+    })?;
+    crate::tracked_folders::recover_pending_delete_for_session(paths, session_id)?;
     if !source.is_file() {
         return Ok(false);
     }
+    let session = read_session_file(source)?;
+    if session.session_id != session_id {
+        return Err(CommandError::SessionFailed(format!(
+            "permanent session deletion source no longer belongs to {session_id}"
+        )));
+    }
     crate::image_generation::remove_session_images(paths, session_id)?;
-    fs::remove_file(source).map_err(|error| {
-        CommandError::SessionFailed(format!("permanently delete session: {error}"))
-    })?;
+    crate::tracked_folders::unlink_session_file_with_composition(
+        paths,
+        session_id,
+        &session.created_at,
+        source,
+        "permanently delete session",
+    )?;
+    // Turn-edit evidence has the same lifetime as a permanently deleted
+    // session. Soft-trash paths never call this boundary, so historical cards
+    // remain renderable while a chat is recoverable.
+    crate::turn_edits::remove_session_evidence(paths, session_id)
+        .map_err(|error| CommandError::SessionFailed(format!("remove turn edit evidence: {error}")))?;
     Ok(true)
 }
 
+fn delete_trash_item_sync(
+    paths: &CodeDwellerPaths,
+    item: &TrashSessionMetadata,
+) -> CommandResult<bool> {
+    let source = trash_path(paths, &item.trash_id)?;
+    let session = read_session_file(&source)?;
+    if session.session_id != item.session_id || session.run.is_some() {
+        return Err(CommandError::SessionFailed(format!(
+            "trash item {} no longer matches ordinary session {}",
+            item.trash_id, item.session_id
+        )));
+    }
+    let workspace_state = SessionWorkspaceState::from_session(&session);
+    crate::workspace_assignment::ensure_session_source_storage_deletion_safe(
+        paths,
+        &workspace_state,
+    )
+    .map_err(CommandError::from)?;
+    cleanup_main_execution_identity_before_session_delete(paths, &item.session_id)?;
+    permanently_delete_delegated_run_family(paths, &item.session_id)?;
+    delete_trashed_session_file_sync(paths, &source, &item.session_id)
+}
+
 fn delete_trash_items_sync(
-    app: &AppHandle,
     paths: &CodeDwellerPaths,
     items: Vec<TrashSessionMetadata>,
-    force_snapshot_failure: bool,
 ) -> CommandResult<EmptySessionTrashResult> {
     if items.is_empty() {
         return Ok(EmptySessionTrashResult {
             deleted_count: 0,
             trash_ids: Vec::new(),
-            snapshot_id: None,
         });
     }
-    let snapshot = create_destructive_snapshot(app, paths, force_snapshot_failure)?;
     let mut deleted = Vec::new();
+    let mut failures = Vec::new();
     for item in items {
-        let source = trash_path(paths, &item.trash_id)?;
-        cleanup_main_execution_identity_before_session_delete(paths, &item.session_id)?;
-        permanently_delete_delegated_run_family(paths, &item.session_id)?;
-        if delete_trashed_session_file_sync(paths, &source, &item.session_id)? {
-            // image-generation spec §8.4: generated images live exactly as long
-            // as the session that produced them. Enforced here rather than
-            // merely documented — a permanently deleted session must not leave
-            // its images on disk, unreachable from any transcript.
-            deleted.push(item.trash_id);
+        match delete_trash_item_sync(paths, &item) {
+            Ok(true) => deleted.push(item.trash_id),
+            Ok(false) => {}
+            Err(error) => failures.push((item.trash_id, format!("{error:?}"))),
         }
+    }
+    if let Some((trash_id, detail)) = failures.first() {
+        return Err(CommandError::SessionFailed(format!(
+            "Empty Trash deleted {} item(s), but {} item(s) are blocked. First blocker {trash_id}: {detail}",
+            deleted.len(),
+            failures.len()
+        )));
     }
     Ok(EmptySessionTrashResult {
         deleted_count: deleted.len(),
         trash_ids: deleted,
-        snapshot_id: Some(snapshot.id),
     })
 }
 
@@ -7156,6 +8832,27 @@ fn read_trash_settings(paths: &CodeDwellerPaths) -> CommandResult<SessionTrashSe
     Ok(settings)
 }
 
+pub(crate) fn session_recency_days(paths: &CodeDwellerPaths) -> u32 {
+    read_trash_settings(paths)
+        .map(|settings| settings.auto_purge_days)
+        .unwrap_or(30)
+}
+
+pub(crate) fn session_path_within_recency_horizon(
+    paths: &CodeDwellerPaths,
+    path: &Path,
+) -> bool {
+    let Ok(modified) = path.metadata().and_then(|metadata| metadata.modified()) else {
+        // If the filesystem cannot tell us the age, fail open and let normal
+        // recovery inspect it rather than silently skipping potentially-live
+        // work.
+        return true;
+    };
+    let modified: chrono::DateTime<Local> = modified.into();
+    Local::now().signed_duration_since(modified)
+        < ChronoDuration::days(session_recency_days(paths) as i64)
+}
+
 fn write_trash_settings(
     paths: &CodeDwellerPaths,
     settings: &SessionTrashSettings,
@@ -7180,8 +8877,7 @@ fn trash_item_is_older_than(item: &TrashSessionMetadata, days: u32) -> bool {
         .unwrap_or(false)
 }
 
-fn run_session_trash_auto_purge_sync(
-    app: &AppHandle,
+pub(crate) fn run_session_trash_auto_purge_sync(
     paths: &CodeDwellerPaths,
 ) -> CommandResult<AutoPurgeSessionTrashResult> {
     let settings = read_trash_settings(paths)?;
@@ -7190,19 +8886,17 @@ fn run_session_trash_auto_purge_sync(
             settings,
             purged_count: 0,
             trash_ids: Vec::new(),
-            snapshot_id: None,
         });
     }
     let candidates: Vec<_> = list_trashed_session_metadata(paths)?
         .into_iter()
         .filter(|item| trash_item_is_older_than(item, settings.auto_purge_days))
         .collect();
-    let result = delete_trash_items_sync(app, paths, candidates, false)?;
+    let result = delete_trash_items_sync(paths, candidates)?;
     Ok(AutoPurgeSessionTrashResult {
         settings,
         purged_count: result.deleted_count,
         trash_ids: result.trash_ids,
-        snapshot_id: result.snapshot_id,
     })
 }
 
@@ -7220,10 +8914,77 @@ mod session_trash_deletion_tests {
         paths
     }
 
-    fn write_trash_file(paths: &CodeDwellerPaths, trash_id: &str) -> PathBuf {
+    fn write_trash_file(
+        paths: &CodeDwellerPaths,
+        trash_id: &str,
+        session_id: &str,
+    ) -> PathBuf {
         let path = trash_path(paths, trash_id).unwrap();
         fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(&path, b"trashed session").unwrap();
+        let mut session = blank_session();
+        session.session_id = session_id.to_string();
+        session.title = "Trash".to_string();
+        let live = session_path(paths, session_id).unwrap();
+        write_session_file(paths, &session).unwrap();
+        fs::rename(live, &path).unwrap();
+        path
+    }
+
+    #[test]
+    fn moving_a_legacy_session_to_trash_redacts_native_tool_transcript_secrets() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = test_paths(root.path());
+        let session_id = "sess-legacy-transcript";
+        let secret = "sk_live_abcdef0123456789ABCD";
+        let mut session = serde_json::to_value(blank_session()).unwrap();
+        session["sessionId"] = Value::String(session_id.to_string());
+        session["messages"] = json!([{
+            "id": "assistant-1",
+            "role": "assistant",
+            "content": "done",
+            "nativeToolTranscript": [{
+                "role": "assistant",
+                "tool_calls": [{ "function": { "arguments": {
+                    "api_key": secret,
+                    "safe": "keep this"
+                } } }]
+            }]
+        }]);
+        let live = session_path(&paths, session_id).unwrap();
+        fs::write(&live, serde_json::to_vec_pretty(&session).unwrap()).unwrap();
+
+        let trashed = move_session_to_trash(&paths, &live, session_id).unwrap();
+        let raw = fs::read_to_string(&trashed).unwrap();
+        assert!(!raw.contains(secret), "raw transcript secret survived trash move: {raw}");
+        let stored: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(
+            stored["messages"][0]["nativeToolTranscript"][0]["tool_calls"][0]["function"]
+                ["arguments"]["api_key"],
+            "[REDACTED SECRET]"
+        );
+        assert_eq!(
+            stored["messages"][0]["nativeToolTranscript"][0]["tool_calls"][0]["function"]
+                ["arguments"]["safe"],
+            "keep this"
+        );
+    }
+
+    fn write_tracked_composition(paths: &CodeDwellerPaths, session_id: &str) -> PathBuf {
+        let path = paths
+            .config
+            .join("tracked-folder-compositions")
+            .join(format!("{session_id}.json"));
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(
+            &path,
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "schemaVersion": 1,
+                "revision": 3,
+                "folders": []
+            }))
+            .unwrap(),
+        )
+        .unwrap();
         path
     }
 
@@ -7244,11 +9005,23 @@ mod session_trash_deletion_tests {
         path
     }
 
+    fn block_tracked_composition_cleanup(
+        paths: &CodeDwellerPaths,
+        session_id: &str,
+    ) -> PathBuf {
+        let path = paths
+            .config
+            .join("tracked-folder-compositions")
+            .join(format!("{session_id}.json"));
+        fs::create_dir_all(&path).unwrap();
+        path
+    }
+
     #[test]
     fn permanent_delete_helper_removes_only_the_deleted_sessions_images() {
         let root = tempfile::tempdir().unwrap();
         let paths = test_paths(root.path());
-        let trash_path = write_trash_file(&paths, "sess-1-trashed.json");
+        let trash_path = write_trash_file(&paths, "sess-1-trashed.json", "sess-1");
         let session_1_asset = write_attachment(&paths, "sess-1", "asset-1", b"session-1");
         let session_2_asset = write_attachment(&paths, "sess-2", "asset-2", b"session-2");
 
@@ -7265,7 +9038,7 @@ mod session_trash_deletion_tests {
     fn cleanup_failure_keeps_the_trash_file_available_for_retry() {
         let root = tempfile::tempdir().unwrap();
         let paths = test_paths(root.path());
-        let trash_path = write_trash_file(&paths, "sess-1-retry.json");
+        let trash_path = write_trash_file(&paths, "sess-1-retry.json", "sess-1");
         let image_path = paths.sessions.join("images").join("sess-1");
         fs::create_dir_all(image_path.parent().unwrap()).unwrap();
         fs::write(&image_path, b"not a directory").unwrap();
@@ -7279,10 +9052,164 @@ mod session_trash_deletion_tests {
     }
 
     #[test]
+    fn permanent_delete_is_final_and_does_not_create_a_snapshot() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = test_paths(root.path());
+        let trash_id = "sess-no-snapshot.json";
+        let trash_path = write_trash_file(&paths, trash_id, "sess-no-snapshot");
+
+        let result = permanently_delete_trashed_session_sync(&paths, trash_id).unwrap();
+
+        assert!(result.deleted);
+        assert!(!trash_path.exists());
+        let snapshot_count = fs::read_dir(&paths.snapshots)
+            .map(|entries| entries.flatten().count())
+            .unwrap_or(0);
+        assert_eq!(snapshot_count, 0, "permanent Session Trash deletion must not create a recovery snapshot");
+    }
+
+    #[test]
+    fn tracked_cleanup_failure_keeps_the_trash_file_available_for_retry() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = test_paths(root.path());
+        let trash_path = write_trash_file(
+            &paths,
+            "sess-tracked-retry.json",
+            "sess-tracked-retry",
+        );
+        let blocked = block_tracked_composition_cleanup(&paths, "sess-tracked-retry");
+
+        assert!(
+            delete_trashed_session_file_sync(&paths, &trash_path, "sess-tracked-retry")
+                .is_err()
+        );
+        assert!(
+            trash_path.is_file(),
+            "tracked metadata cleanup failure must leave permanent deletion retryable"
+        );
+
+        fs::remove_dir(&blocked).unwrap();
+        assert!(
+            delete_trashed_session_file_sync(&paths, &trash_path, "sess-tracked-retry")
+                .unwrap()
+        );
+        assert!(!trash_path.exists());
+    }
+
+    #[test]
+    fn empty_trash_deletes_safe_items_even_when_one_item_is_blocked() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = test_paths(root.path());
+        let safe_path = write_trash_file(&paths, "sess-safe.json", "sess-safe");
+        let blocked_path = write_trash_file(&paths, "sess-blocked.json", "sess-blocked");
+        let blocked = block_tracked_composition_cleanup(&paths, "sess-blocked");
+        let items = list_trashed_session_metadata(&paths).unwrap();
+
+        let error = delete_trash_items_sync(&paths, items).unwrap_err();
+        let message = format!("{error:?}");
+
+        assert!(!safe_path.exists(), "safe trash items should still be deleted");
+        assert!(blocked_path.exists(), "blocked trash item must remain retryable");
+        assert!(message.contains("deleted 1 item(s)"), "{message}");
+        assert!(message.contains("1 item(s) are blocked"), "{message}");
+        fs::remove_dir(&blocked).unwrap();
+    }
+
+    #[test]
+    fn tracked_cleanup_failure_keeps_empty_session_available_for_retry() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = test_paths(root.path());
+        let session_id = "sess-empty-tracked-retry";
+        ensure_session(&paths, session_id, "Empty").unwrap();
+        let live_path = session_path(&paths, session_id).unwrap();
+        let blocked = block_tracked_composition_cleanup(&paths, session_id);
+
+        assert!(discard_empty_session_core(&paths, session_id).is_err());
+        assert!(
+            live_path.is_file(),
+            "tracked metadata cleanup failure must not unlink the only retry source"
+        );
+
+        fs::remove_dir(&blocked).unwrap();
+        assert!(discard_empty_session_core(&paths, session_id).unwrap());
+        assert!(!live_path.exists());
+    }
+
+    #[test]
+    fn final_trash_unlink_failure_restores_tracked_composition_and_keeps_restore_valid() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = test_paths(root.path());
+        let session_id = "sess-tracked-unlink-rollback";
+        let trash_id = "sess-tracked-unlink-rollback.json";
+        let trash_path = write_trash_file(&paths, trash_id, session_id);
+        let composition_path = write_tracked_composition(&paths, session_id);
+        let composition_before: serde_json::Value =
+            serde_json::from_slice(&fs::read(&composition_path).unwrap()).unwrap();
+
+        crate::tracked_folders::fail_session_source_unlink_for_test(session_id, true);
+        let result = delete_trashed_session_file_sync(&paths, &trash_path, session_id);
+        crate::tracked_folders::fail_session_source_unlink_for_test(session_id, false);
+
+        assert!(result.is_err());
+        assert!(trash_path.is_file(), "failed final unlink must retain the trash source");
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&fs::read(&composition_path).unwrap())
+                .unwrap(),
+            composition_before,
+            "failed final unlink must roll tracked composition back before returning"
+        );
+        assert!(
+            !paths
+                .config
+                .join("tracked-folder-delete-intents")
+                .join(format!("{session_id}.json"))
+                .exists(),
+            "successful rollback should clear its durable delete intent"
+        );
+
+        let restored = restore_trashed_session_sync(&paths, trash_id).unwrap();
+        assert!(restored.restored);
+        assert_eq!(restored.session_id, session_id);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&fs::read(&composition_path).unwrap())
+                .unwrap(),
+            composition_before
+        );
+    }
+
+    #[test]
+    fn final_empty_session_unlink_failure_preserves_tracked_composition_for_retry() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = test_paths(root.path());
+        let session_id = "sess-empty-unlink-rollback";
+        ensure_session(&paths, session_id, "Empty").unwrap();
+        let live_path = session_path(&paths, session_id).unwrap();
+        let composition_path = write_tracked_composition(&paths, session_id);
+        let composition_before: serde_json::Value =
+            serde_json::from_slice(&fs::read(&composition_path).unwrap()).unwrap();
+
+        crate::tracked_folders::fail_session_source_unlink_for_test(session_id, true);
+        let result = discard_empty_session_core(&paths, session_id);
+        crate::tracked_folders::fail_session_source_unlink_for_test(session_id, false);
+
+        assert!(result.is_err());
+        assert!(live_path.is_file());
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&fs::read(&composition_path).unwrap())
+                .unwrap(),
+            composition_before
+        );
+
+        assert!(discard_empty_session_core(&paths, session_id).unwrap());
+        assert!(!live_path.exists());
+        assert!(!composition_path.exists());
+    }
+
+    #[test]
     fn invalid_session_id_keeps_unbound_images_and_trash_available() {
         let root = tempfile::tempdir().unwrap();
         let paths = test_paths(root.path());
-        let trash_path = write_trash_file(&paths, "sess-1-invalid.json");
+        let trash_path = write_trash_file(&paths, "sess-1-invalid.json", "sess-1");
         let unbound_asset = write_attachment(&paths, "unbound", "asset-1", b"unbound");
 
         assert!(delete_trashed_session_file_sync(&paths, &trash_path, "../escape").is_err());
@@ -7307,6 +9234,125 @@ mod agent_run_session_tests {
         );
         paths.ensure_directories().unwrap();
         (root, paths)
+    }
+
+    fn shared_discard_run_fixture(
+        root: &Path,
+        paths: &CodeDwellerPaths,
+        label: &str,
+    ) -> (String, String) {
+        let project = root.join(format!("workspace-{label}"));
+        fs::create_dir_all(&project).unwrap();
+        let registered = ensure_project_registered(paths, &project.to_string_lossy())
+            .unwrap()
+            .workspace_root;
+        let parent = format!("sess-{label}-parent");
+        ensure_session(paths, &parent, "Parent").unwrap();
+        set_session_workspace_root_raw(paths, &parent, Some(registered.clone())).unwrap();
+        crate::workspace_assignment::update_session_workspace_policy(paths, &parent, 1, false, false)
+            .unwrap();
+        let binding = crate::workspace_assignment::bind_session_for_project_operation(
+            paths,
+            &parent,
+            None,
+            crate::workspace_assignment::ProjectOperation::Delegation,
+        )
+        .unwrap()
+        .unwrap();
+        let target = crate::worker_workspace::resolve_run_target_binding(&registered, None).unwrap();
+        let lease = RunCapabilityLease {
+            schema_version: RUN_CAPABILITY_LEASE_SCHEMA_VERSION,
+            revision: 1,
+            requested_profile: "execute".to_string(),
+            requested_requirements: vec!["process_execution".to_string()],
+            spawn_tool_ceiling: vec!["run_command".to_string()],
+            authority_summary: vec!["project_read".to_string()],
+            workspace_requirement: RunWorkspaceRequirement::SharedProjectReadWrite,
+            matrix_fingerprint: format!("matrix-{label}"),
+            manifest_fingerprint_at_revision: format!("manifest-{label}"),
+            pending_artifact_ref: String::new(),
+            created_at: crate::worker_workspace::now_stamp_public(),
+        };
+        let run_id = create_run_session_with_authority(
+            paths,
+            &parent,
+            "CODING",
+            label,
+            Some(RunCreationAuthority {
+                target: target.clone(),
+                lease: lease.clone(),
+            }),
+        )
+        .unwrap()
+        .session_id()
+        .to_string();
+        crate::workspace_assignment::record_delegation_assignment(
+            paths,
+            &run_id,
+            &binding,
+            crate::workspace_assignment::DelegationIsolationRequest::Omitted,
+            &target,
+            RunWorkspaceRequirement::SharedProjectReadWrite,
+            lease.revision,
+        )
+        .unwrap();
+        (parent, run_id)
+    }
+
+    #[test]
+    fn explicit_discard_publication_uses_authoritative_command_effect_policy() {
+        let (root, paths) = test_paths("command-effect-discard");
+        for (label, class, expected) in [
+            (
+                "bounded-command",
+                crate::run_evidence::CommandEffectClass::BoundedCleanupContained,
+                crate::worker_results::WorkerResultFalloutDisposition::None,
+            ),
+            (
+                "unknown-command",
+                crate::run_evidence::CommandEffectClass::UnknownOrConsequential,
+                crate::worker_results::WorkerResultFalloutDisposition::Unresolved,
+            ),
+        ] {
+            let (parent, run_id) = shared_discard_run_fixture(&root, &paths, label);
+            let event = crate::execution_stream::ExecutionEvent {
+                event_type: crate::execution_stream::ExecutionEventType::ToolExecuted,
+                payload: json!({
+                    "toolCallId": format!("{label}-call"),
+                    "toolName": "run_command",
+                    "sessionId": run_id,
+                    "requestId": format!("{label}-request"),
+                    "status": "success",
+                    "ok": true,
+                    "commandEffectPolicy": crate::run_evidence::CommandEffectPolicy::new(
+                        class,
+                        crate::run_evidence::CommandEffectLifetime::Foreground
+                    )
+                }),
+            };
+            crate::execution_stream::append_daily_log_line(
+                &paths,
+                &serde_json::to_value(event).unwrap(),
+            )
+            .unwrap();
+            let run = read_agent_run(&paths, &run_id).unwrap().unwrap();
+            let revision = publish_worker_result_for_explicit_discard(
+                &paths,
+                &run_id,
+                &parent,
+                &run,
+            )
+            .unwrap()
+            .expect("modern explicit discard publishes a Worker Result");
+            let result = crate::worker_results::WorkerResultStore::load(
+                &paths,
+                &run_id,
+                revision,
+            )
+            .unwrap();
+            assert_eq!(result.fallout_disposition, expected, "{label}");
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -7376,11 +9422,165 @@ mod agent_run_session_tests {
     }
 
     #[test]
+    fn f6_soft_delete_restore_preserves_shared_assignment_result_and_fallout() {
+        let (root, paths) = test_paths("f6-shared-trash-restore");
+        let project = root.join("workspace");
+        fs::create_dir_all(&project).unwrap();
+        let registered = ensure_project_registered(&paths, &project.to_string_lossy())
+            .unwrap()
+            .workspace_root;
+        let parent = "sess-f6-shared-trash-parent";
+        ensure_session(&paths, parent, "Parent").unwrap();
+        set_session_workspace_root_raw(&paths, parent, Some(registered.clone())).unwrap();
+        crate::workspace_assignment::update_session_workspace_policy(
+            &paths,
+            parent,
+            1,
+            false,
+            false,
+        )
+        .unwrap();
+        let binding = crate::workspace_assignment::bind_session_for_project_operation(
+            &paths,
+            parent,
+            None,
+            crate::workspace_assignment::ProjectOperation::Delegation,
+        )
+        .unwrap()
+        .unwrap();
+        let target = crate::worker_workspace::resolve_run_target_binding(&registered, None).unwrap();
+        let lease = RunCapabilityLease {
+            schema_version: RUN_CAPABILITY_LEASE_SCHEMA_VERSION,
+            revision: 1,
+            requested_profile: "edit".to_string(),
+            requested_requirements: Vec::new(),
+            spawn_tool_ceiling: vec!["write_file".to_string()],
+            authority_summary: vec!["project_read".to_string(), "project_write".to_string()],
+            workspace_requirement: RunWorkspaceRequirement::SharedProjectReadWrite,
+            matrix_fingerprint: "f6-shared-trash-restore".to_string(),
+            manifest_fingerprint_at_revision: "f6-shared-trash-restore".to_string(),
+            pending_artifact_ref: String::new(),
+            created_at: crate::worker_workspace::now_stamp_public(),
+        };
+        let run_id = create_run_session_with_authority(
+            &paths,
+            parent,
+            "CODING",
+            "shared trash restore",
+            Some(RunCreationAuthority {
+                target: target.clone(),
+                lease: lease.clone(),
+            }),
+        )
+        .unwrap()
+        .session_id()
+        .to_string();
+        crate::workspace_assignment::record_delegation_assignment(
+            &paths,
+            &run_id,
+            &binding,
+            crate::workspace_assignment::DelegationIsolationRequest::Omitted,
+            &target,
+            RunWorkspaceRequirement::SharedProjectReadWrite,
+            lease.revision,
+        )
+        .unwrap();
+        set_run_status(&paths, &run_id, RunStatus::Stopped).unwrap();
+
+        let source_context = crate::workspace_assignment::result_source_context(&paths, &run_id)
+            .unwrap();
+        assert_eq!(
+            source_context.source_disposition,
+            crate::worker_results::WorkerResultSourceDisposition::AlreadyInEffectiveWorkspace
+        );
+        crate::worker_results::WorkerResultStore::publish(
+            &paths,
+            &run_id,
+            1,
+            crate::worker_results::WorkerResultDraft {
+                capability_lease_revision: lease.revision,
+                target: crate::worker_results::WorkerResultTargetIdentity {
+                    effective_workspace_root: target.effective_workspace_root.clone(),
+                    repository_root: target.repository_root.clone(),
+                    selected_relative_scope: target.selected_relative_scope.clone(),
+                    project_id: target.project_id.clone(),
+                    integration_target:
+                        crate::workspace_assignment::integration_target_for_result_publication(
+                            &paths,
+                            &run_id,
+                        )
+                        .unwrap(),
+                },
+                source_disposition: source_context.source_disposition,
+                observed_source_revision: Some(source_context.observed_source_revision.clone()),
+                git_source_delta: None,
+                evidence_references: vec!["request:f6-shared-trash-restore".to_string()],
+                fallout_disposition:
+                    crate::worker_results::WorkerResultFalloutDisposition::Unresolved,
+            },
+            &[],
+        )
+        .unwrap();
+        let assignment_before =
+            crate::workspace_assignment::resolve_execution_assignment(&paths, &run_id).unwrap();
+        let durable_before = crate::workspace_assignment::decode_assignment(
+            &read_session_workspace_state(&paths, &run_id)
+                .unwrap()
+                .expect("shared run session state exists before trash"),
+        )
+        .unwrap()
+        .expect("shared run has a durable assignment before trash");
+        let result_before = crate::worker_results::WorkerResultStore::load(&paths, &run_id, 1)
+            .unwrap();
+        let disposition_before =
+            crate::worker_results::WorkerResultStore::load_disposition(&paths, &run_id, 1)
+                .unwrap();
+
+        let parent_path = session_path(&paths, parent).unwrap();
+        let trashed = move_session_to_trash(&paths, &parent_path, parent).unwrap();
+        assert!(!parent_path.exists());
+        assert!(session_path(&paths, &run_id).unwrap().is_file());
+        let trash_id = trashed.file_name().unwrap().to_string_lossy().to_string();
+        restore_trashed_session_sync(&paths, &trash_id).unwrap();
+
+        let assignment_after =
+            crate::workspace_assignment::resolve_execution_assignment(&paths, &run_id).unwrap();
+        let durable_after = crate::workspace_assignment::decode_assignment(
+            &read_session_workspace_state(&paths, &run_id)
+                .unwrap()
+                .expect("shared run session state exists after restore"),
+        )
+        .unwrap()
+        .expect("shared run has a durable assignment after restore");
+        let result_after = crate::worker_results::WorkerResultStore::load(&paths, &run_id, 1)
+            .unwrap();
+        let disposition_after =
+            crate::worker_results::WorkerResultStore::load_disposition(&paths, &run_id, 1)
+                .unwrap();
+        assert_eq!(assignment_after.workspace, assignment_before.workspace);
+        assert_eq!(assignment_after.placement, assignment_before.placement);
+        assert_eq!(durable_after.workspace, durable_before.workspace);
+        assert_eq!(durable_after.placement, durable_before.placement);
+        assert_eq!(
+            durable_after.membership_attached,
+            durable_before.membership_attached
+        );
+        assert_eq!(result_after, result_before);
+        assert_eq!(disposition_after, disposition_before);
+        assert_eq!(
+            disposition_after.fallout,
+            crate::worker_results::WorkerResultFalloutDisposition::Unresolved
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn permanent_parent_deletion_purges_its_terminal_run_record() {
         let (root, paths) = test_paths("parent-permanent-delete");
         ensure_session(&paths, "sess-parent-permanent", "Parent").unwrap();
         let run = create_legacy_run_session_fixture(&paths, "sess-parent-permanent", "CODING", "Objective").unwrap();
         let run_id = run.session_id().to_string();
+        crate::run_evidence::initialize_run_command_effect_state(&paths, &run_id).unwrap();
         set_run_status(&paths, &run_id, RunStatus::Stopped).unwrap();
         let parent_path = session_path(&paths, "sess-parent-permanent").unwrap();
         move_session_to_trash(&paths, &parent_path, "sess-parent-permanent").unwrap();
@@ -7388,7 +9588,361 @@ mod agent_run_session_tests {
         permanently_delete_delegated_run_family(&paths, "sess-parent-permanent").unwrap();
 
         assert!(!session_path(&paths, &run_id).unwrap().exists());
+        assert!(
+            crate::run_evidence::cached_run_command_effects(&paths, &run_id)
+                .unwrap()
+                .is_none()
+        );
         assert!(agent_runs_for_parent(&paths, "sess-parent-permanent").unwrap().is_empty());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn permanent_parent_deletion_recovers_modern_run_with_missing_assignment_when_no_source_remains() {
+        let (root, paths) = test_paths("parent-permanent-delete-missing-assignment");
+        let project = root.join("workspace");
+        fs::create_dir_all(&project).unwrap();
+        let parent = "sess-parent-missing-assignment";
+        ensure_session(&paths, parent, "Parent").unwrap();
+        let target =
+            crate::worker_workspace::resolve_run_target_binding(&project.to_string_lossy(), None)
+                .unwrap();
+        let lease = RunCapabilityLease {
+            schema_version: RUN_CAPABILITY_LEASE_SCHEMA_VERSION,
+            revision: 1,
+            requested_profile: "execute".to_string(),
+            requested_requirements: vec!["command_execute".to_string()],
+            spawn_tool_ceiling: vec!["run_command".to_string()],
+            authority_summary: vec!["command_execute".to_string()],
+            workspace_requirement: RunWorkspaceRequirement::SharedProjectReadOnly,
+            matrix_fingerprint: "missing-assignment".to_string(),
+            manifest_fingerprint_at_revision: "missing-assignment".to_string(),
+            pending_artifact_ref: String::new(),
+            created_at: crate::worker_workspace::now_stamp_public(),
+        };
+        let run_id = create_run_session_with_authority(
+            &paths,
+            parent,
+            "CODING",
+            "missing assignment cleanup",
+            Some(RunCreationAuthority {
+                target,
+                lease,
+            }),
+        )
+        .unwrap()
+        .session_id()
+        .to_string();
+        set_run_status(&paths, &run_id, RunStatus::Stopped).unwrap();
+        assert!(
+            paths
+                .data_root
+                .join("worker-results")
+                .join(&run_id)
+                .is_dir(),
+            "modern run fixture should own pending result storage"
+        );
+        let state = read_session_workspace_state(&paths, &run_id)
+            .unwrap()
+            .expect("run state");
+        assert!(
+            crate::workspace_assignment::decode_assignment(&state)
+                .unwrap()
+                .is_none(),
+            "fixture intentionally models a missing modern assignment"
+        );
+
+        permanently_delete_delegated_run_family(&paths, parent).unwrap();
+
+        assert!(!session_path(&paths, &run_id).unwrap().exists());
+        assert!(
+            !paths
+                .data_root
+                .join("worker-results")
+                .join(&run_id)
+                .exists(),
+            "recovery purge removes backend-owned pending/result storage"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn f6_permanent_family_cleanup_of_shared_run_preserves_external_source_and_main_assignment() {
+        let (root, paths) = test_paths("f6-shared-family-cleanup");
+        let project = root.join("workspace");
+        fs::create_dir_all(&project).unwrap();
+        fs::write(project.join("keep-shared.txt"), b"already in R\n").unwrap();
+        let registered = ensure_project_registered(&paths, &project.to_string_lossy())
+            .unwrap()
+            .workspace_root;
+        let parent = "sess-f6-shared-family-parent";
+        ensure_session(&paths, parent, "Parent").unwrap();
+        set_session_workspace_root_raw(&paths, parent, Some(registered.clone())).unwrap();
+        crate::workspace_assignment::update_session_workspace_policy(
+            &paths,
+            parent,
+            1,
+            false,
+            false,
+        )
+        .unwrap();
+        let binding = crate::workspace_assignment::bind_session_for_project_operation(
+            &paths,
+            parent,
+            None,
+            crate::workspace_assignment::ProjectOperation::Delegation,
+        )
+        .unwrap()
+        .unwrap();
+        let target = crate::worker_workspace::resolve_run_target_binding(&registered, None).unwrap();
+        let lease = RunCapabilityLease {
+            schema_version: RUN_CAPABILITY_LEASE_SCHEMA_VERSION,
+            revision: 1,
+            requested_profile: "edit".to_string(),
+            requested_requirements: Vec::new(),
+            spawn_tool_ceiling: vec!["write_file".to_string()],
+            authority_summary: vec!["project_read".to_string(), "project_write".to_string()],
+            workspace_requirement: RunWorkspaceRequirement::SharedProjectReadWrite,
+            matrix_fingerprint: "f6-shared-family-cleanup".to_string(),
+            manifest_fingerprint_at_revision: "f6-shared-family-cleanup".to_string(),
+            pending_artifact_ref: String::new(),
+            created_at: crate::worker_workspace::now_stamp_public(),
+        };
+        let run_id = create_run_session_with_authority(
+            &paths,
+            parent,
+            "CODING",
+            "shared cleanup",
+            Some(RunCreationAuthority {
+                target: target.clone(),
+                lease: lease.clone(),
+            }),
+        )
+        .unwrap()
+        .session_id()
+        .to_string();
+        crate::workspace_assignment::record_delegation_assignment(
+            &paths,
+            &run_id,
+            &binding,
+            crate::workspace_assignment::DelegationIsolationRequest::Omitted,
+            &target,
+            RunWorkspaceRequirement::SharedProjectReadWrite,
+            lease.revision,
+        )
+        .unwrap();
+        set_run_status(&paths, &run_id, RunStatus::Stopped).unwrap();
+
+        let main_before = crate::workspace_assignment::resolve_execution_assignment(&paths, parent)
+            .unwrap();
+        let shared_before =
+            crate::workspace_assignment::resolve_execution_assignment(&paths, &run_id).unwrap();
+        assert_eq!(main_before.workspace, shared_before.workspace);
+        assert_eq!(
+            shared_before.placement,
+            crate::workspace_assignment::WorkspacePlacement::SharedParent
+        );
+        assert!(crate::worker_workspace::load_meta(&paths, &run_id).unwrap().is_none());
+
+        permanently_delete_delegated_run_family(&paths, parent).unwrap();
+
+        assert!(!session_path(&paths, &run_id).unwrap().exists());
+        assert!(session_path(&paths, parent).unwrap().is_file());
+        assert_eq!(
+            fs::read(project.join("keep-shared.txt")).unwrap(),
+            b"already in R\n",
+            "deleting the shared run record must never delete or roll back external R"
+        );
+        let main_after = crate::workspace_assignment::resolve_execution_assignment(&paths, parent)
+            .unwrap();
+        assert_eq!(main_after.workspace, main_before.workspace);
+        assert_eq!(main_after.effective_root, main_before.effective_root);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn permanent_shared_run_purge_survives_already_missing_workspace_record() {
+        let (root, paths) = test_paths("shared-missing-workspace-record");
+        let (parent, run_id) =
+            shared_discard_run_fixture(&root, &paths, "shared-missing-workspace-record");
+        set_run_status(&paths, &run_id, RunStatus::Stopped).unwrap();
+
+        let project = root.join("workspace-shared-missing-workspace-record");
+        let sentinel = project.join("keep-source.txt");
+        fs::write(&sentinel, b"external source stays\n").unwrap();
+
+        let state = read_session_workspace_state(&paths, &run_id)
+            .unwrap()
+            .expect("shared run session state");
+        let assignment = crate::workspace_assignment::decode_assignment(&state)
+            .unwrap()
+            .expect("shared run assignment");
+        assert_eq!(
+            assignment.placement,
+            crate::workspace_assignment::WorkspacePlacement::SharedParent
+        );
+        assert!(crate::worker_workspace::load_meta(&paths, &run_id)
+            .unwrap()
+            .is_none());
+        let workspace_record = paths
+            .data_root
+            .join("workspace-records")
+            .join(format!("{}.json", assignment.workspace.workspace_id));
+        fs::remove_file(&workspace_record).unwrap();
+        assert!(crate::workspace_assignment::load_workspace_record(
+            &paths,
+            &assignment.workspace.workspace_id,
+        )
+        .unwrap()
+        .is_none());
+
+        permanently_delete_delegated_run_family(&paths, &parent).unwrap();
+
+        assert!(!session_path(&paths, &run_id).unwrap().exists());
+        assert_eq!(
+            fs::read(&sentinel).unwrap(),
+            b"external source stays\n",
+            "final trash purge must never delete SharedParent source"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn permanent_private_run_purge_uses_physical_truth_when_workspace_record_is_missing() {
+        let (root, paths) = test_paths("private-missing-workspace-record");
+        let project = root.join("workspace");
+        fs::create_dir_all(&project).unwrap();
+        let sentinel = project.join("keep-source.txt");
+        fs::write(&sentinel, b"parent source stays\n").unwrap();
+        let registered = ensure_project_registered(&paths, &project.to_string_lossy())
+            .unwrap()
+            .workspace_root;
+        let parent = "sess-private-missing-workspace-parent";
+        ensure_session(&paths, parent, "Parent").unwrap();
+        set_session_workspace_root_raw(&paths, parent, Some(registered.clone())).unwrap();
+        crate::workspace_assignment::update_session_workspace_policy(
+            &paths,
+            parent,
+            1,
+            false,
+            false,
+        )
+        .unwrap();
+        let binding = crate::workspace_assignment::bind_session_for_project_operation(
+            &paths,
+            parent,
+            None,
+            crate::workspace_assignment::ProjectOperation::Delegation,
+        )
+        .unwrap()
+        .unwrap();
+        let target =
+            crate::worker_workspace::resolve_run_target_binding(&registered, None).unwrap();
+        let lease = RunCapabilityLease {
+            schema_version: RUN_CAPABILITY_LEASE_SCHEMA_VERSION,
+            revision: 1,
+            requested_profile: "edit".to_string(),
+            requested_requirements: vec!["project_write".to_string()],
+            spawn_tool_ceiling: vec!["write_file".to_string()],
+            authority_summary: vec!["project_write".to_string()],
+            workspace_requirement: RunWorkspaceRequirement::Isolated,
+            matrix_fingerprint: "private-missing-record".to_string(),
+            manifest_fingerprint_at_revision: "private-missing-record".to_string(),
+            pending_artifact_ref: String::new(),
+            created_at: crate::worker_workspace::now_stamp_public(),
+        };
+        let run_id = create_run_session_with_authority(
+            &paths,
+            parent,
+            "CODING",
+            "private stale cleanup",
+            Some(RunCreationAuthority {
+                target: target.clone(),
+                lease: lease.clone(),
+            }),
+        )
+        .unwrap()
+        .session_id()
+        .to_string();
+
+        let metadata_dir = paths.data_root.join("worker-workspaces").join(&run_id);
+        fs::create_dir_all(&metadata_dir).unwrap();
+        let checkout = paths
+            .data_root
+            .join("worker-roots")
+            .join("p-fixture")
+            .join(&run_id)
+            .join("checkout");
+        let meta = crate::worker_workspace::WorkerWorkspaceMeta {
+            schema: 2,
+            run_session_id: run_id.clone(),
+            parent_session_id: parent.to_string(),
+            soul_id: "CODING".to_string(),
+            display_name: "CODING 1".to_string(),
+            objective: "private stale cleanup".to_string(),
+            repo_root: root.join("missing-repo").to_string_lossy().to_string(),
+            workspace_root: registered.clone(),
+            workspace_relative: String::new(),
+            parent_head_sha: None,
+            parent_branch: None,
+            parent_unborn: false,
+            baseline_commit: "fixture-baseline".to_string(),
+            worker_ref: crate::worker_workspace::head_ref(&run_id),
+            baseline_ref: crate::worker_workspace::baseline_ref(&run_id),
+            worktree_path: checkout.to_string_lossy().to_string(),
+            state: crate::worker_workspace::WorkspaceState::Stopped,
+            conflict: None,
+            integrated_commit: None,
+            integration: None,
+            cleanup: None,
+            project_id: target.project_id.clone(),
+            placement: None,
+            environment: None,
+            created_at: crate::worker_workspace::now_stamp_public(),
+            updated_at: crate::worker_workspace::now_stamp_public(),
+        };
+        fs::write(
+            metadata_dir.join("workspace.json"),
+            serde_json::to_vec_pretty(&meta).unwrap(),
+        )
+        .unwrap();
+        let assignment = crate::workspace_assignment::record_delegation_assignment(
+            &paths,
+            &run_id,
+            &binding,
+            crate::workspace_assignment::DelegationIsolationRequest::Omitted,
+            &target,
+            RunWorkspaceRequirement::Isolated,
+            lease.revision,
+        )
+        .unwrap();
+        set_run_status(&paths, &run_id, RunStatus::Stopped).unwrap();
+
+        let workspace_record = paths
+            .data_root
+            .join("workspace-records")
+            .join(format!("{}.json", assignment.workspace.workspace_id));
+        fs::remove_file(&workspace_record).unwrap();
+        let orphan_dir = paths
+            .data_root
+            .join("worker-workspaces")
+            .join(format!("orphan-{run_id}-fixture"));
+        fs::rename(&metadata_dir, &orphan_dir).unwrap();
+        assert!(!checkout.exists(), "fixture has no private source left to preserve");
+
+        permanently_delete_delegated_run_family(&paths, parent).unwrap();
+
+        assert!(!session_path(&paths, &run_id).unwrap().exists());
+        assert!(!orphan_dir.exists(), "stale backend workspace metadata is purged");
+        assert!(
+            !paths
+                .data_root
+                .join("worker-results")
+                .join(&run_id)
+                .exists(),
+            "stale pending/result storage is purged"
+        );
+        assert_eq!(fs::read(&sentinel).unwrap(), b"parent source stays\n");
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -7540,6 +10094,21 @@ mod agent_run_session_tests {
     }
 
     #[test]
+    fn delegated_runs_inherit_parent_interaction_mode_at_launch() {
+        let (root, paths) = test_paths("run-mode");
+        ensure_session(&paths, "sess-parent-1", "Parent").unwrap();
+        for mode in ["code", "agentic", "caveman"] {
+            mutate_session_bindings(&paths, "sess-parent-1", |session| {
+                session.interaction_mode = mode.to_string();
+            }).unwrap();
+            let child = create_legacy_run_session_fixture(&paths, "sess-parent-1", "CODING", "Objective").unwrap();
+            assert_eq!(child.interaction_mode, mode);
+            assert_eq!(session_interaction_mode(&paths, child.session_id()).unwrap(), mode);
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn parent_delivery_is_idempotent_and_survives_a_normal_session_save() {
         let (root, paths) = test_paths("delivery");
         ensure_session(&paths, "sess-parent-1", "Parent").unwrap();
@@ -7612,6 +10181,58 @@ mod agent_run_session_tests {
         assert_eq!(saved.model_route.as_deref(), Some("frontier"));
         assert_eq!(saved.model_context_max, Some(200_000));
         assert_eq!(saved.run.unwrap().status, RunStatus::ReadyForReview);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_provisional_checkpoint_never_overwrites_the_real_run_final() {
+        let (root, paths) = test_paths("provisional-run-final");
+        ensure_session(&paths, "sess-parent-1", "Parent").unwrap();
+        let run = create_legacy_run_session_fixture(&paths, "sess-parent-1", "CODING", "Objective")
+            .unwrap();
+        let run_id = run.session_id().to_string();
+        mark_run_working(&paths, &run_id, "request-1", "answer-1").unwrap();
+
+        let path = session_path(&paths, &run_id).unwrap();
+        let mut session = read_session_file(&path).unwrap();
+        let shell = session
+            .messages
+            .iter_mut()
+            .find(|message| message.id == "answer-1")
+            .unwrap();
+        let digest = "[This turn executed 2 tool operations but its final answer was never committed.]";
+        shell.content = digest.to_string();
+        shell.provisional_content = Some(PersistedProvisionalContent {
+            kind: "toolTimelineDigest".to_string(),
+            version: 1,
+            text: digest.to_string(),
+            request_id: Some("request-1".to_string()),
+        });
+        write_session_atomic(&paths, &mut session).unwrap();
+
+        assert!(complete_run_turn(
+            &paths,
+            &run_id,
+            "request-1",
+            None,
+            PersistedMessage::agent_turn("answer-1", "assistant", "The real final answer"),
+            None,
+        )
+        .unwrap());
+
+        let saved = read_session_file(&path).unwrap();
+        let message = saved
+            .messages
+            .iter()
+            .find(|message| message.id == "answer-1")
+            .unwrap();
+        assert_eq!(message.content, "The real final answer");
+        assert!(message.provisional_content.is_none());
+        assert_eq!(message.request_id.as_deref(), Some("request-1"));
+        assert_eq!(
+            run_last_assistant_message(&paths, &run_id).unwrap().as_deref(),
+            Some("The real final answer")
+        );
         let _ = fs::remove_dir_all(root);
     }
 
@@ -7850,8 +10471,8 @@ mod main_agent_identity_tests {
         let (root, paths) = test_paths("monotonic");
         set_agent_name(&paths, "  TROG  ");
 
-        let first = create_ordinary_session(&paths).unwrap();
-        let second = create_ordinary_session(&paths).unwrap();
+        let first = create_ordinary_session(&paths, None).unwrap();
+        let second = create_ordinary_session(&paths, None).unwrap();
 
         assert_eq!(identity_json(&first), (Some(1), Some("TROG 1".to_string())));
         assert_eq!(identity_json(&second), (Some(2), Some("TROG 2".to_string())));
@@ -7864,14 +10485,29 @@ mod main_agent_identity_tests {
     }
 
     #[test]
+    fn ordinary_session_creation_persists_the_requested_interaction_mode() {
+        let (root, paths) = test_paths("initial-interaction-mode");
+        for (requested, expected) in [("code", "code"), ("agentic", "agentic"), ("caveman", "caveman"), ("invalid", "caveman")] {
+            let session = create_ordinary_session(&paths, Some(requested)).unwrap();
+            assert_eq!(session.interaction_mode, expected);
+            let stored: Value = serde_json::from_str(
+                &fs::read_to_string(session_path(&paths, &session.session_id).unwrap()).unwrap(),
+            ).unwrap();
+            assert_eq!(stored["interactionMode"], expected);
+        }
+        assert_eq!(create_ordinary_session(&paths, None).unwrap().interaction_mode, "caveman");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn deleting_an_ordinary_session_never_releases_its_main_agent_ordinal() {
         let (root, paths) = test_paths("delete-no-reuse");
 
-        let first = create_ordinary_session(&paths).unwrap();
+        let first = create_ordinary_session(&paths, None).unwrap();
         let first_path = session_path(&paths, &first.session_id).unwrap();
         fs::remove_file(first_path).unwrap();
 
-        let second = create_ordinary_session(&paths).unwrap();
+        let second = create_ordinary_session(&paths, None).unwrap();
 
         assert_eq!(identity_json(&first).0, Some(1));
         assert_eq!(identity_json(&second).0, Some(2));
@@ -7883,7 +10519,7 @@ mod main_agent_identity_tests {
         let (root, paths) = test_paths("reservation-gap");
 
         assert_eq!(reserve_main_agent_ordinal(&paths).unwrap(), 1);
-        let next = create_ordinary_session(&paths).unwrap();
+        let next = create_ordinary_session(&paths, None).unwrap();
 
         assert_eq!(identity_json(&next).0, Some(2));
         fs::remove_dir_all(root).unwrap();
@@ -7892,7 +10528,7 @@ mod main_agent_identity_tests {
     #[test]
     fn delegated_runs_do_not_advance_the_main_agent_high_water_mark() {
         let (root, paths) = test_paths("delegated-does-not-consume");
-        let parent = create_ordinary_session(&paths).unwrap();
+        let parent = create_ordinary_session(&paths, None).unwrap();
         let parent_id = parent.session_id.clone();
         assert_eq!(identity_json(&parent).0, Some(1));
 
@@ -7901,7 +10537,7 @@ mod main_agent_identity_tests {
         assert_eq!(identity_json(&coding), (None, None));
         assert_eq!(session_display_name(&paths, coding.session_id()), "CODING 1");
 
-        let next = create_ordinary_session(&paths).unwrap();
+        let next = create_ordinary_session(&paths, None).unwrap();
         assert_eq!(identity_json(&next).0, Some(2));
         fs::remove_dir_all(root).unwrap();
     }
@@ -7913,7 +10549,7 @@ mod main_agent_identity_tests {
         let subsystem = read_session_file(&session_path(&paths, "sess-subsystem-owned").unwrap()).unwrap();
         assert_eq!(identity_json(&subsystem), (None, None));
 
-        let first_user_session = create_ordinary_session(&paths).unwrap();
+        let first_user_session = create_ordinary_session(&paths, None).unwrap();
         assert_eq!(identity_json(&first_user_session).0, Some(1));
         fs::remove_dir_all(root).unwrap();
     }
@@ -7963,7 +10599,7 @@ mod main_agent_identity_tests {
         assert_eq!(identity_json(&loaded), (None, None));
         assert!(!main_agent_identity_state_path(&paths).exists());
 
-        let first_user_session = create_ordinary_session(&paths).unwrap();
+        let first_user_session = create_ordinary_session(&paths, None).unwrap();
         assert_eq!(identity_json(&first_user_session).0, Some(1));
         fs::remove_dir_all(root).unwrap();
     }
@@ -7979,7 +10615,7 @@ mod main_agent_identity_tests {
         assert_eq!(identity_json(&loaded), (None, None));
         assert!(!main_agent_identity_state_path(&paths).exists());
 
-        let first_user_session = create_ordinary_session(&paths).unwrap();
+        let first_user_session = create_ordinary_session(&paths, None).unwrap();
         assert_eq!(identity_json(&first_user_session).0, Some(1));
         fs::remove_dir_all(root).unwrap();
     }
@@ -7987,7 +10623,7 @@ mod main_agent_identity_tests {
     #[test]
     fn identified_main_agent_load_does_not_consult_subsystem_rosters() {
         let (root, paths) = test_paths("identified-load-skips-subsystem-rosters");
-        let created = create_ordinary_session(&paths).unwrap();
+        let created = create_ordinary_session(&paths, None).unwrap();
         fs::create_dir_all(&paths.pulse).unwrap();
         fs::write(paths.pulse.join("pulses.json"), b"not valid pulse json").unwrap();
 
@@ -8029,7 +10665,7 @@ mod main_agent_identity_tests {
     fn renderer_save_cannot_author_or_erase_backend_owned_main_agent_identity() {
         let (root, paths) = test_paths("save-protection");
         let vault = crate::secret_vault::SecretVault::in_memory_for_test();
-        let created = create_ordinary_session(&paths).unwrap();
+        let created = create_ordinary_session(&paths, None).unwrap();
         let original = identity_json(&created);
 
         let malicious: SessionSaveInput = serde_json::from_value(json!({
@@ -8077,7 +10713,7 @@ mod main_agent_identity_tests {
     fn persisted_display_name_survives_preference_rename_and_reopen() {
         let (root, paths) = test_paths("rename-stable");
         set_agent_name(&paths, "  CAVEMAN  ");
-        let session = create_ordinary_session(&paths).unwrap();
+        let session = create_ordinary_session(&paths, None).unwrap();
         let session_id = session.session_id.clone();
         let before = identity_json(&session);
 
@@ -8115,8 +10751,8 @@ mod agent_address_resolution_tests {
     #[test]
     fn main_handle_resolution_is_exact_case_insensitive_and_accepts_one_at_prefix() {
         let (root, paths) = test_paths("main-handle");
-        let first = create_ordinary_session(&paths).unwrap();
-        let second = create_ordinary_session(&paths).unwrap();
+        let first = create_ordinary_session(&paths, None).unwrap();
+        let second = create_ordinary_session(&paths, None).unwrap();
 
         assert_eq!(
             resolved_id(resolve_agent_target(&paths, "@cAvEmAn 2").unwrap()),
@@ -8138,8 +10774,8 @@ mod agent_address_resolution_tests {
     #[test]
     fn full_subagent_path_is_scoped_by_parent_main_handle() {
         let (root, paths) = test_paths("subagent-path");
-        let first = create_ordinary_session(&paths).unwrap();
-        let second = create_ordinary_session(&paths).unwrap();
+        let first = create_ordinary_session(&paths, None).unwrap();
+        let second = create_ordinary_session(&paths, None).unwrap();
         let mut first_third = String::new();
         let mut second_third = String::new();
         for index in 1..=3 {
@@ -8164,8 +10800,8 @@ mod agent_address_resolution_tests {
     #[test]
     fn ambiguous_persisted_main_handle_fails_closed() {
         let (root, paths) = test_paths("ambiguous");
-        let first = create_ordinary_session(&paths).unwrap();
-        let second = create_ordinary_session(&paths).unwrap();
+        let first = create_ordinary_session(&paths, None).unwrap();
+        let second = create_ordinary_session(&paths, None).unwrap();
         let second_path = session_path(&paths, &second.session_id).unwrap();
         let mut second_data = read_session_file(&second_path).unwrap();
         second_data.main_agent_display_name = first.main_agent_display_name.clone();
@@ -8182,7 +10818,7 @@ mod agent_address_resolution_tests {
         ensure_session(&paths, "sess-internal", "Internal").unwrap();
         assert_eq!(persisted_main_agent_identity(&paths, "sess-internal").unwrap(), None);
 
-        let main = create_ordinary_session(&paths).unwrap();
+        let main = create_ordinary_session(&paths, None).unwrap();
         assert_eq!(
             persisted_main_agent_identity(&paths, &main.session_id).unwrap(),
             Some((1, "CAVEMAN 1".to_string()))
@@ -8206,7 +10842,7 @@ mod agent_address_resolution_tests {
     fn delivery_route_requires_persisted_main_source_and_refuses_self_target() {
         let (root, paths) = test_paths("delivery-authorization");
         ensure_session(&paths, "sess-internal", "Internal").unwrap();
-        let target = create_ordinary_session(&paths).unwrap();
+        let target = create_ordinary_session(&paths, None).unwrap();
 
         let internal_error = resolve_agent_delivery_route(
             &paths,
@@ -8359,6 +10995,11 @@ mod project_registry_tests {
             interaction_mode: default_interaction_mode(),
             permission_mode: default_session_permission_mode(),
             workspace_root: workspace_root.map(str::to_string),
+            workspace_selection: Some(if workspace_root.is_some() {
+                WorkspaceSelection::Project
+            } else {
+                WorkspaceSelection::Unselected
+            }),
             project_id: None,
             edit_policy: default_edit_policy(),
             session_goal: None,
@@ -8507,12 +11148,6 @@ mod project_registry_tests {
     #[cfg(windows)]
     #[test]
     fn deleting_main_session_revokes_only_main_execution_containment() {
-        if !crate::worker_execution::strict_execution_admitted(
-            crate::worker_execution::host_containment_assessment(),
-        ) {
-            return;
-        }
-
         let (root, paths) = test_paths("delete-main-containment");
         let project = root.join("workspace");
         fs::create_dir_all(&project).unwrap();
@@ -8831,6 +11466,7 @@ mod project_registry_tests {
             interaction_mode: "caveman".to_string(),
             permission_mode: default_session_permission_mode(),
             workspace_root: None,
+            workspace_selection: Some(WorkspaceSelection::Unselected),
             project_id: None,
             edit_policy: default_edit_policy(),
             session_goal: None,
@@ -8984,6 +11620,7 @@ mod project_registry_tests {
             interaction_mode: "caveman".to_string(),
             permission_mode: default_session_permission_mode(),
             workspace_root: None,
+            workspace_selection: Some(WorkspaceSelection::Unselected),
             project_id: None,
             edit_policy: default_edit_policy(),
             session_goal: None,
@@ -9095,6 +11732,7 @@ mod project_registry_tests {
             interaction_mode: "caveman".to_string(),
             permission_mode: default_session_permission_mode(),
             workspace_root: Some(registered.workspace_root.clone()),
+            workspace_selection: Some(WorkspaceSelection::Project),
             project_id: None,
             edit_policy: default_edit_policy(),
             session_goal: None,
@@ -9164,6 +11802,7 @@ mod project_identity_tests {
             interaction_mode: default_interaction_mode(),
             permission_mode: default_session_permission_mode(),
             workspace_root: None,
+            workspace_selection: Some(WorkspaceSelection::Unselected),
             project_id: None,
             edit_policy: default_edit_policy(),
             session_goal: None,
@@ -9406,7 +12045,11 @@ mod project_identity_tests {
                     repository_root: target.repository_root.clone(),
                     selected_relative_scope: target.selected_relative_scope.clone(),
                     project_id: target.project_id.clone(),
+                    integration_target: None,
                 },
+                source_disposition:
+                    crate::worker_results::WorkerResultSourceDisposition::NoSourceChanges,
+                observed_source_revision: None,
                 git_source_delta: None,
                 evidence_references: vec!["request:request-1".to_string()],
                 fallout_disposition: crate::worker_results::WorkerResultFalloutDisposition::None,
@@ -9492,6 +12135,10 @@ mod project_identity_tests {
         let active = initial.capability_lease.clone().unwrap();
         let successor = successor_edit_lease(&active);
         let prior_root = session_workspace_root(&paths, &run_id).unwrap();
+        test_mutate_agent_run(&paths, &run_id, |run| {
+            run.review_result_revision = Some(41);
+        })
+        .unwrap();
 
         begin_run_capability_transition(
             &paths,
@@ -9549,6 +12196,11 @@ mod project_identity_tests {
 
         let committed = read_agent_run(&paths, &run_id).unwrap().unwrap();
         assert_eq!(committed.capability_lease.as_ref().unwrap().revision, 2);
+        assert_eq!(
+            committed.review_result_revision,
+            None,
+            "successor authority must invalidate the prior lease's selected review result"
+        );
         assert_eq!(
             committed.capability_transition.as_ref().unwrap().state,
             RunCapabilityTransitionState::LeaseCommitted
@@ -9766,6 +12418,282 @@ mod timeline_persistence_tests {
             .iter()
             .map(|message| message.id.clone())
             .collect()
+    }
+
+    #[test]
+    fn tier16_catalog_lists_valid_sessions() {
+        let (root, paths) = save_paths("tier16-catalog-valid");
+        ensure_session(&paths, "sess-tier16-valid", "Valid session").unwrap();
+
+        let ordinary = list_session_metadata(&paths).unwrap();
+        let all = list_all_session_metadata(&paths).unwrap();
+        assert_eq!(ordinary.len(), 1);
+        assert_eq!(ordinary[0].session_id, "sess-tier16-valid");
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].session_id, "sess-tier16-valid");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn tier16_catalog_missing_session_directory_is_empty() {
+        let (root, mut paths) = save_paths("tier16-catalog-missing");
+        paths.sessions = root.join("missing-sessions");
+
+        assert!(list_session_metadata(&paths).unwrap().is_empty());
+        assert!(list_all_session_metadata(&paths).unwrap().is_empty());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    fn assert_tier16_catalog_rejects_bytes(label: &str, bytes: &[u8]) {
+        let (root, paths) = save_paths(label);
+        ensure_session(&paths, "sess-tier16-valid", "Valid session").unwrap();
+        let corrupt_path = session_path(&paths, "sess-tier16-corrupt").unwrap();
+        fs::write(&corrupt_path, bytes).unwrap();
+
+        for result in [list_session_metadata(&paths), list_all_session_metadata(&paths)] {
+            let error = result.expect_err("corrupt session must not disappear from the catalog");
+            let message = match error {
+                CommandError::SessionFailed(message) => message,
+                other => panic!("unexpected catalog error: {other:?}"),
+            };
+            assert!(message.contains("sess-tier16-corrupt.json"));
+        }
+        assert_eq!(fs::read(&corrupt_path).unwrap(), bytes);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn tier16_catalog_malformed_json_is_not_silently_omitted() {
+        assert_tier16_catalog_rejects_bytes("tier16-catalog-json", b"{ not session json");
+    }
+
+    #[test]
+    fn tier16_catalog_invalid_utf8_is_not_silently_omitted() {
+        assert_tier16_catalog_rejects_bytes("tier16-catalog-utf8", &[0xff, 0xfe, 0x80]);
+    }
+
+    #[test]
+    fn tier16_recovery_does_not_treat_decode_failure_as_no_session() {
+        let (root, paths) = save_paths("tier16-recovery-corrupt");
+        let session_id = "sess-tier16-corrupt";
+        let path = session_path(&paths, session_id).unwrap();
+        let corrupt = b"{ broken run and inbox";
+        fs::write(&path, corrupt).unwrap();
+
+        assert!(matches!(
+            agent_runs_for_parent(&paths, "sess-tier16-parent"),
+            Err(CommandError::SessionFailed(_))
+        ));
+        assert!(matches!(
+            read_session_inbox(&paths, session_id),
+            Err(CommandError::SessionFailed(_))
+        ));
+        assert!(matches!(
+            live_agent_run_count(&paths),
+            Err(CommandError::SessionFailed(_))
+        ));
+        assert!(boot_wake_set(&paths).contains(&session_id.to_string()));
+        assert!(sessions_owing_turns(&paths).contains(&session_id.to_string()));
+        assert!(sessions_with_interrupted_input(&paths).contains(&session_id.to_string()));
+        assert_eq!(fs::read(&path).unwrap(), corrupt);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn tier16_recovery_does_not_cache_valid_runs_over_decode_failure() {
+        let (root, paths) = save_paths("tier16-recovery-index-corrupt");
+        let parent_id = "sess-tier16-parent";
+        ensure_session(&paths, parent_id, "Parent").unwrap();
+        create_legacy_run_session_fixture(&paths, parent_id, "CODING", "Valid run").unwrap();
+        let corrupt_id = "sess-tier16-corrupt";
+        fs::write(
+            session_path(&paths, corrupt_id).unwrap(),
+            b"{ broken sibling run",
+        )
+        .unwrap();
+
+        assert!(boot_wake_set(&paths).contains(&corrupt_id.to_string()));
+        assert!(matches!(
+            agent_runs_for_parent(&paths, parent_id),
+            Err(CommandError::SessionFailed(_))
+        ));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn tier16_malformed_timeline_load_keeps_durable_evidence() {
+        let (root, paths) = save_paths("tier16-timeline-corrupt");
+        let session_id = "sess-tier16-timeline";
+        ensure_session(&paths, session_id, "Timeline").unwrap();
+        let path = session_path(&paths, session_id).unwrap();
+        let mut raw: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let mut invalid = valid_timeline_json();
+        invalid["items"][0]["tools"][0]["status"] = json!("broken_status");
+        raw["messages"] = json!([message_json_with_timeline(invalid)]);
+        let bytes = serde_json::to_vec_pretty(&raw).unwrap();
+        fs::write(&path, &bytes).unwrap();
+
+        let loaded = read_session_file(&path).expect("one bad timeline must not brick the session");
+        assert!(loaded.messages[0].tool_timeline.is_none());
+        let quarantine = paths.sessions.join(".quarantine");
+        assert!(fs::read_dir(&quarantine).unwrap().any(|entry| {
+            fs::read(entry.unwrap().path()).unwrap() == bytes
+        }));
+
+        let vault = crate::secret_vault::SecretVault::in_memory_for_test();
+        commit_session_save(&paths, &vault, save_input(session_id, &["assistant-1"], None))
+            .unwrap();
+        assert!(fs::read_dir(&quarantine).unwrap().any(|entry| {
+            fs::read(entry.unwrap().path()).unwrap() == bytes
+        }));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn tier16_valid_timeline_save_reload_is_unchanged() {
+        let (root, paths) = save_paths("tier16-timeline-valid");
+        let session_id = "sess-tier16-valid-timeline";
+        let timeline = valid_timeline_json();
+        let input: SessionSaveInput = serde_json::from_value(json!({
+            "sessionId": session_id,
+            "messages": [message_json_with_timeline(timeline.clone())],
+        }))
+        .unwrap();
+        let vault = crate::secret_vault::SecretVault::in_memory_for_test();
+
+        commit_session_save(&paths, &vault, input).unwrap();
+        let loaded = read_session_file(&session_path(&paths, session_id).unwrap()).unwrap();
+        assert_eq!(
+            serde_json::to_value(loaded.messages[0].tool_timeline.as_ref().unwrap()).unwrap(),
+            timeline
+        );
+        assert!(!paths.sessions.join(".quarantine").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn persisted_corruption_save_missing_session_keeps_first_save_behavior() {
+        let (root, paths) = save_paths("corruption-missing");
+        let session_id = "sess-corruption-missing";
+        let path = session_path(&paths, session_id).unwrap();
+        let vault = crate::secret_vault::SecretVault::in_memory_for_test();
+        assert!(!path.exists());
+
+        let saved = commit_session_save(&paths, &vault, save_input(session_id, &["A"], None))
+            .expect("missing session permits first save");
+        assert_eq!(saved.session_id, session_id);
+        assert!(path.is_file());
+        assert_eq!(message_ids_on_disk(&paths, session_id), vec!["A".to_string()]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn untrusted_vault_opens_redacted_session_view_without_touching_original_and_blocks_save() {
+        let (root, paths) = save_paths("degraded-vault-session-view");
+        let session_id = "sess-degraded-vault-view";
+        ensure_session(&paths, session_id, "Preserved original chat").unwrap();
+        let path = session_path(&paths, session_id).unwrap();
+        let mut saved = read_session_file(&path).unwrap();
+        saved.messages = serde_json::from_value(json!([{
+            "id": "user-1",
+            "role": "user",
+            "content": "Read this AWS key AKIAIOSFODNN7EXAMPLE",
+            "attachments": {"apiKey": "AKIAIOSFODNN7EXAMPLE"},
+            "nativeToolTranscript": [{"output": "AKIAIOSFODNN7EXAMPLE"}]
+        }])).unwrap();
+        write_session_atomic(&paths, &mut saved).unwrap();
+        let original_bytes = fs::read(&path).unwrap();
+        let vault_index = paths.config.join("secret-vault-index.json");
+        fs::create_dir_all(&paths.config).unwrap();
+        fs::write(&vault_index, vec![0u8; 2048]).unwrap();
+        let vault = crate::secret_vault::SecretVault::new(vault_index);
+        assert!(vault.index_is_untrusted());
+
+        let displayed = inspect_session_with_untrusted_vault(&path).unwrap();
+        assert_eq!(displayed.title, "Preserved original chat");
+        let body = serde_json::to_string(&displayed.messages).unwrap();
+        assert!(!body.contains("AKIAIOSFODNN7EXAMPLE"));
+        assert!(body.contains("[REDACTED SECRET]"));
+        assert_eq!(fs::read(&path).unwrap(), original_bytes);
+
+        let rejected = commit_session_save(&paths, &vault, save_input(session_id, &["new-turn"], None));
+        assert!(format!("{:?}", rejected.unwrap_err()).contains("read-only"));
+        assert_eq!(fs::read(&path).unwrap(), original_bytes);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn persisted_corruption_save_valid_session_keeps_backend_owned_state() {
+        let (root, paths) = save_paths("corruption-valid");
+        let session_id = "sess-corruption-valid";
+        let path = session_path(&paths, session_id).unwrap();
+        let vault = crate::secret_vault::SecretVault::in_memory_for_test();
+        ensure_session(&paths, session_id, "Existing").unwrap();
+        let mut existing = read_session_file(&path).unwrap();
+        existing.caveman_reasoning_effort = Some("high".to_string());
+        write_session_atomic(&paths, &mut existing).unwrap();
+        let expected = read_session_file(&path).unwrap();
+
+        let saved = commit_session_save(
+            &paths,
+            &vault,
+            save_input(session_id, &["A"], Some(expected.revision)),
+        ).expect("valid session saves normally");
+        assert_eq!(saved.caveman_reasoning_effort, expected.caveman_reasoning_effort);
+        assert_eq!(saved.workspace_policy, expected.workspace_policy);
+        assert_eq!(saved.workspace_assignment, expected.workspace_assignment);
+        assert!(saved.revision > expected.revision);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn persisted_corruption_save_malformed_session_preserves_bytes() {
+        let (root, paths) = save_paths("corruption-malformed");
+        let session_id = "sess-corruption-malformed";
+        let path = session_path(&paths, session_id).unwrap();
+        let vault = crate::secret_vault::SecretVault::in_memory_for_test();
+        let corrupt = b"{ not valid session json";
+        fs::write(&path, corrupt).unwrap();
+
+        // No revision guard: this used to accept corruption as a new session.
+        let result = commit_session_save(&paths, &vault, save_input(session_id, &["A"], None));
+        assert!(matches!(result, Err(CommandError::SessionFailed(_))));
+        assert_eq!(fs::read(&path).unwrap(), corrupt);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn persisted_corruption_save_unreadable_text_preserves_bytes() {
+        let (root, paths) = save_paths("corruption-unreadable-text");
+        let session_id = "sess-corruption-unreadable-text";
+        let path = session_path(&paths, session_id).unwrap();
+        let vault = crate::secret_vault::SecretVault::in_memory_for_test();
+        // Invalid UTF-8 deterministically makes read_to_string fail with an
+        // I/O error on every platform, without altering filesystem ACLs.
+        let unreadable = [0xff, 0xfe, 0x80];
+        fs::write(&path, unreadable).unwrap();
+
+        let result = commit_session_save(&paths, &vault, save_input(session_id, &["A"], None));
+        assert!(matches!(result, Err(CommandError::SessionFailed(_))));
+        assert_eq!(fs::read(&path).unwrap(), unreadable);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn persisted_corruption_save_non_file_target_preserves_evidence() {
+        let (root, paths) = save_paths("corruption-non-file");
+        let session_id = "sess-corruption-non-file";
+        let path = session_path(&paths, session_id).unwrap();
+        let vault = crate::secret_vault::SecretVault::in_memory_for_test();
+        fs::create_dir(&path).unwrap();
+        let evidence = path.join("evidence");
+        fs::write(&evidence, b"leave intact").unwrap();
+
+        let result = commit_session_save(&paths, &vault, save_input(session_id, &["A"], None));
+        assert!(matches!(result, Err(CommandError::SessionFailed(_))));
+        assert!(path.is_dir());
+        assert_eq!(fs::read(&evidence).unwrap(), b"leave intact");
+        fs::remove_dir_all(root).unwrap();
     }
 
     /// THE regression. Backend appends C while the renderer still holds A,B;
@@ -10014,6 +12942,185 @@ mod timeline_persistence_tests {
     }
 
     #[test]
+    fn native_tool_transcript_is_recursively_vaulted_and_round_trips_on_save() {
+        let (_root, paths) = save_paths("native-transcript");
+        let session_id = "sess-save-transcript";
+        ensure_session(&paths, session_id, "Transcript").unwrap();
+        let vault = crate::secret_vault::SecretVault::in_memory_for_test();
+        let secret = "sk_live_abcdef0123456789ABCD";
+        let transcript = json!([
+            {
+                "role": "assistant",
+                "tool_calls": [{
+                    "function": { "name": "lookup", "arguments": [
+                        { "nested": { "api_key": secret, "note": "harmless detail" } },
+                        { "text": format!("result mentions {secret}") }
+                    ] }
+                }]
+            },
+            { "role": "tool", "content": [{ "text": "harmless result" }] }
+        ]);
+        let input: SessionSaveInput = serde_json::from_value(json!({
+            "sessionId": session_id,
+            "messages": [{
+                "id": "assistant-1",
+                "role": "assistant",
+                "content": "done",
+                "nativeToolTranscript": transcript
+            }]
+        }))
+        .unwrap();
+
+        let saved = commit_session_save(&paths, &vault, input).unwrap();
+        let path = session_path(&paths, session_id).unwrap();
+        let raw = fs::read_to_string(&path).unwrap();
+        assert!(!raw.contains(secret), "raw transcript secret reached disk: {raw}");
+
+        let stored: Value = serde_json::from_str(&raw).unwrap();
+        let stored_transcript = &stored["messages"][0]["nativeToolTranscript"];
+        assert_eq!(stored_transcript[0]["role"], "assistant");
+        assert_eq!(
+            stored_transcript[0]["tool_calls"][0]["function"]["arguments"][0]["nested"]["note"],
+            "harmless detail"
+        );
+        assert!(stored_transcript[0]["tool_calls"][0]["function"]["arguments"][0]["nested"]["api_key"]
+            .as_str()
+            .unwrap()
+            .starts_with("{{secret:ref-"));
+        assert!(stored_transcript[0]["tool_calls"][0]["function"]["arguments"][1]["text"]
+            .as_str()
+            .unwrap()
+            .contains("{{secret:ref-"));
+        assert_eq!(stored_transcript[1]["content"][0]["text"], "harmless result");
+
+        let reloaded = read_session_file(&path).unwrap();
+        assert_eq!(
+            reloaded.messages[0].native_tool_transcript.as_ref(),
+            Some(stored_transcript)
+        );
+        assert_eq!(
+            saved.messages[0].native_tool_transcript.as_ref(),
+            Some(stored_transcript)
+        );
+    }
+
+    /// DB-SEC-04 (Step 13): a tool-call `arguments` object is authored by the
+    /// model, so its KEYS are model-controlled and are persisted verbatim. A
+    /// secret placed only in a key must not survive to disk.
+    #[test]
+    fn native_tool_transcript_secrets_in_object_keys_are_redacted_on_save() {
+        const SECRET: &str = "sk_live_abcdef0123456789ABCD";
+        let (_root, paths) = save_paths("native-transcript-keys");
+        let session_id = "sess-save-transcript-keys";
+        ensure_session(&paths, session_id, "Transcript").unwrap();
+        let vault = crate::secret_vault::SecretVault::in_memory_for_test();
+
+        // Two keys that differ ONLY by the secret span: a naive replacement
+        // would collapse them and lose a field.
+        let transcript = json!([
+            {
+                "role": "assistant",
+                "tool_calls": [{
+                    "function": { "name": "lookup", "arguments": [
+                        { "auth": { format!("{SECRET}-alpha"): "a", format!("{SECRET}-beta"): "b" } },
+                        { "deep": [[[{ "nested": { format!("{SECRET}"): "leaf-value" } }]]] }
+                    ] }
+                }]
+            }
+        ]);
+        let input: SessionSaveInput = serde_json::from_value(json!({
+            "sessionId": session_id,
+            "messages": [{
+                "id": "assistant-1",
+                "role": "assistant",
+                "content": "done",
+                "nativeToolTranscript": transcript
+            }]
+        }))
+        .unwrap();
+
+        commit_session_save(&paths, &vault, input).unwrap();
+        let path = session_path(&paths, session_id).unwrap();
+        let raw = fs::read_to_string(&path).unwrap();
+        // Raw-byte scan of the whole durable file, not one parsed field.
+        assert!(!raw.contains(SECRET), "a secret in an object key reached disk: {raw}");
+        assert!(
+            !raw.contains("-alpha") && !raw.contains("-beta"),
+            "the secret tail must not survive inside a key: {raw}"
+        );
+
+        let stored: Value = serde_json::from_str(&raw).unwrap();
+        let arguments = &stored["messages"][0]["nativeToolTranscript"][0]["tool_calls"][0]
+            ["function"]["arguments"];
+        let auth = arguments[0]["auth"].as_object().expect("auth object survives");
+        assert_eq!(auth.len(), 2, "distinct keys must not collapse: {auth:?}");
+        let values: Vec<&Value> = auth.values().collect();
+        assert!(values.contains(&&json!("a")) && values.contains(&&json!("b")));
+        // Deeply nested mixed structure still parses and keeps its shape.
+        assert_eq!(
+            arguments[1]["deep"][0][0][0]["nested"][format!("{SECRET}")]
+                .as_str(),
+            None,
+            "the raw key must not survive at depth"
+        );
+        let deep = arguments[1]["deep"][0][0][0]["nested"].as_object().unwrap();
+        assert_eq!(deep.len(), 1, "deep object keeps its single field: {deep:?}");
+        assert_eq!(deep.values().next().unwrap(), &json!("leaf-value"));
+        assert_eq!(
+            stored["messages"][0]["nativeToolTranscript"][0]["tool_calls"][0]["function"]
+                ["name"],
+            "lookup"
+        );
+    }
+
+    /// DB-SEC-04 (Step 6): re-running the durable guard over an already
+    /// sanitized envelope must be a byte-for-byte no-op, so recovery and
+    /// re-save never re-wrap a marker or mutate a vault handle.
+    #[test]
+    fn native_tool_transcript_redaction_is_idempotent_over_durable_envelopes() {
+        const SECRET: &str = "sk_live_abcdef0123456789ABCD";
+        let (_root, paths) = save_paths("native-transcript-idempotent");
+        let session_id = "sess-transcript-idempotent";
+        ensure_session(&paths, session_id, "Transcript").unwrap();
+        let vault = crate::secret_vault::SecretVault::in_memory_for_test();
+        let input: SessionSaveInput = serde_json::from_value(json!({
+            "sessionId": session_id,
+            "messages": [{
+                "id": "assistant-1",
+                "role": "assistant",
+                "content": "done",
+                "nativeToolTranscript": [{
+                    "role": "assistant",
+                    "tool_calls": [{ "function": { "arguments": [
+                        { "nested": [{ "api_key": SECRET }, { "note": "harmless detail" }] }
+                    ] } }]
+                }]
+            }]
+        }))
+        .unwrap();
+        commit_session_save(&paths, &vault, input).unwrap();
+        let path = session_path(&paths, session_id).unwrap();
+
+        let raw = fs::read_to_string(&path).unwrap();
+        let mut envelope: Value = serde_json::from_str(&raw).unwrap();
+        let transcript_before = envelope["messages"][0]["nativeToolTranscript"].clone();
+        for _ in 0..3 {
+            redact_native_tool_transcripts(&mut envelope);
+        }
+        assert_eq!(
+            transcript_before,
+            envelope["messages"][0]["nativeToolTranscript"],
+            "redaction must be idempotent"
+        );
+        assert_eq!(
+            serde_json::to_vec_pretty(&envelope).unwrap(),
+            raw.as_bytes(),
+            "a re-redacted envelope must re-serialize to identical durable bytes"
+        );
+    }
+
+
+    #[test]
     fn ordinary_message_is_not_altered_by_sanitizer() {
         let vault = crate::secret_vault::SecretVault::in_memory_for_test();
         let mut messages = vec![parse_message(json!({
@@ -10142,6 +13249,25 @@ mod timeline_persistence_tests {
     }
 
     #[test]
+    fn completed_file_creation_evidence_survives_session_message_json_round_trip() {
+        let path = r"E:\project\the_cave\comparison.md";
+        let message = parse_message(json!({
+            "id": "assistant-created-report",
+            "role": "assistant",
+            "status": "ready",
+            "content": "[Comparison](the_cave/comparison.md)",
+            "producedArtifactPaths": [path],
+        }));
+        assert_eq!(message.produced_artifact_paths, vec![path]);
+        let saved = serde_json::to_string(&message).expect("serialize produced artifacts");
+        assert!(saved.contains("producedArtifactPaths"));
+        let restored: PersistedMessage = serde_json::from_str(&saved).expect("restore produced artifacts");
+        assert_eq!(restored.produced_artifact_paths, vec![path]);
+        let legacy = parse_message(json!({ "id": "legacy", "role": "assistant", "content": "hi" }));
+        assert!(legacy.produced_artifact_paths.is_empty());
+    }
+
+    #[test]
     fn saved_json_uses_camelcase_tooltimeline_and_typed_fields() {
         let message = parse_message(message_json_with_timeline(valid_timeline_json()));
         let serialized = serde_json::to_string(&message).expect("serialize");
@@ -10183,6 +13309,30 @@ mod timeline_persistence_tests {
     }
 
     #[test]
+    fn provisional_content_and_request_id_round_trip_through_the_save_boundary() {
+        let digest = "[This turn executed 3 tool operations but its final answer was never committed.]";
+        let message = parse_message(json!({
+            "id": "assistant-1",
+            "role": "assistant",
+            "content": digest,
+            "requestId": "request-1",
+            "provisionalContent": {
+                "kind": "toolTimelineDigest",
+                "version": 1,
+                "text": digest,
+                "requestId": "request-1"
+            }
+        }));
+        let serialized = serde_json::to_string(&message).expect("serialize");
+        assert!(serialized.contains("\"requestId\":\"request-1\""));
+        assert!(serialized.contains("\"provisionalContent\""));
+        let again: PersistedMessage =
+            serde_json::from_str(&serialized).expect("round-trip deserialize");
+        assert_eq!(again.request_id.as_deref(), Some("request-1"));
+        assert!(again.carries_provisional_content());
+    }
+
+    #[test]
     fn save_boundary_quarantines_invalid_timeline() {
         // A message holding a structurally-invalid timeline (empty toolCallId)
         // built in-process — the save guard drops it with a diagnostic.
@@ -10202,7 +13352,10 @@ mod timeline_persistence_tests {
             status: None,
             stopped: None,
             created_at: None,
+            request_id: None,
+            provisional_content: None,
             tool_timeline: Some(parsed),
+            produced_artifact_paths: Vec::new(),
             workflow_artifact: None,
             plan_intake: None,
             native_tool_transcript: None,
@@ -10367,6 +13520,338 @@ mod run_transition_recovery_tests {
     }
 
     #[test]
+    fn live_run_checkpoint_persists_code_written_diff_cards() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = paths_for(&root, "live-diff-checkpoint");
+        ensure_session(&paths, "sess-parent-live-diff", "Parent").unwrap();
+        let run = create_legacy_run_session_fixture(
+            &paths,
+            "sess-parent-live-diff",
+            "CODING",
+            "objective",
+        )
+        .unwrap();
+        let run_session_id = run.session_id().to_string();
+        let request_id = "request-live-diff";
+        let message_id = "run-turn:request-live-diff";
+        mark_run_working(&paths, &run_session_id, request_id, message_id).unwrap();
+        register_live_run_turn(&run_session_id, request_id, message_id);
+
+        checkpoint_run_tool_event(
+            &paths,
+            &json!({
+                "type": "codeWritten",
+                "hostRequestId": request_id,
+                "codeModeEvent": "codeModeDiffApplied",
+                "evidenceId": "evidence-live-diff",
+                "payload": {
+                    "path": "src/main.rs",
+                    "added": 8,
+                    "removed": 3,
+                    "coverage": "tracked"
+                }
+            }),
+        )
+        .unwrap();
+
+        // A later lifecycle event may carry ownership/evidence but no line
+        // counts (for example generic apply_patch bookkeeping). It must not
+        // erase the real counts already checkpointed for the file.
+        checkpoint_run_tool_event(
+            &paths,
+            &json!({
+                "type": "codeWritten",
+                "hostRequestId": request_id,
+                "codeModeEvent": "codeModeDiffApplied",
+                "evidenceId": "evidence-live-diff",
+                "payload": {
+                    "path": "src/main.rs",
+                    "coverage": "tracked"
+                }
+            }),
+        )
+        .unwrap();
+
+        let session = read_session_file(&session_path(&paths, &run_session_id).unwrap()).unwrap();
+        let message = session
+            .messages
+            .iter()
+            .find(|message| message.id == message_id)
+            .unwrap();
+        let diff = message
+            .tool_timeline
+            .as_ref()
+            .unwrap()
+            .items
+            .iter()
+            .find_map(|item| match item {
+                crate::tool_timeline::ToolTimelineItem::DiffCard {
+                    path,
+                    added,
+                    removed,
+                    lifecycle,
+                    evidence_id,
+                    coverage,
+                    ..
+                } => Some((
+                    path,
+                    *added,
+                    *removed,
+                    *lifecycle,
+                    evidence_id.as_deref(),
+                    coverage.as_deref(),
+                )),
+                _ => None,
+            })
+            .expect("codeWritten event persists as a diff card");
+        assert_eq!(diff.0, "src/main.rs");
+        assert_eq!(diff.1, 8);
+        assert_eq!(diff.2, 3);
+        assert_eq!(diff.3, crate::tool_timeline::DiffCardLifecycle::Applied);
+        assert_eq!(diff.4, Some("evidence-live-diff"));
+        assert_eq!(diff.5, Some("tracked"));
+
+        // The checkpoint is only useful if normal worker completion preserves
+        // it. `complete_run_turn` also has a request-wide evidence rebuild path
+        // (which intentionally contains tool rows, not diff cards), so exercise
+        // the real retirement/reload boundary rather than stopping at the
+        // intermediate live shell.
+        flush_live_run_turn(&paths, request_id, true).unwrap();
+        assert!(complete_run_turn(
+            &paths,
+            &run_session_id,
+            request_id,
+            None,
+            PersistedMessage::agent_turn_with_execution(
+                message_id,
+                "assistant",
+                "worker finished",
+                None,
+                None,
+            ),
+            None,
+        )
+        .unwrap());
+        let completed =
+            read_session_file(&session_path(&paths, &run_session_id).unwrap()).unwrap();
+        let completed_message = completed
+            .messages
+            .iter()
+            .find(|message| message.id == message_id)
+            .expect("completed worker message survives reload");
+        assert!(completed_message
+            .tool_timeline
+            .as_ref()
+            .is_some_and(|timeline| timeline.items.iter().any(|item| matches!(
+                item,
+                crate::tool_timeline::ToolTimelineItem::DiffCard {
+                    path,
+                    lifecycle: crate::tool_timeline::DiffCardLifecycle::Applied,
+                    evidence_id: Some(evidence_id),
+                    ..
+                } if path == "src/main.rs" && evidence_id == "evidence-live-diff"
+            ))));
+    }
+
+    #[test]
+    fn live_run_render_roll_persists_a1_agent_a2_chronology_and_moves_checkpoint_host() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = paths_for(&root, "live-agent-render-roll");
+        ensure_session(&paths, "sess-parent-render-roll", "Parent").unwrap();
+        let run = create_legacy_run_session_fixture(
+            &paths,
+            "sess-parent-render-roll",
+            "CODING",
+            "objective",
+        )
+        .unwrap();
+        let run_session_id = run.session_id().to_string();
+        let request_id = "request-render-roll";
+        let a1 = "assistant-a1";
+        let agent_message = "message-agent-1";
+        let a2 = "assistant-a2";
+
+        mark_run_working(&paths, &run_session_id, request_id, a1).unwrap();
+        register_live_run_turn(&run_session_id, request_id, a1);
+        checkpoint_run_token(&paths, request_id, "content", "before peer").unwrap();
+        append_run_message(
+            &paths,
+            &run_session_id,
+            PersistedMessage::agent_user_turn(
+                agent_message,
+                "Peer correction.",
+                None,
+                Some("[Message from Main]\nPeer correction.".to_string()),
+            ),
+        )
+        .unwrap();
+
+        checkpoint_run_render_segment_roll(
+            &paths,
+            request_id,
+            a1,
+            a2,
+            &[agent_message.to_string()],
+        )
+        .unwrap();
+        checkpoint_run_token(&paths, request_id, "content", "after peer").unwrap();
+        commit_run_render_segment_roll(request_id);
+        flush_live_run_turn(&paths, request_id, false).unwrap();
+
+        let snapshot = live_run_turn_completion_snapshot(request_id).unwrap();
+        assert_eq!(snapshot.0, a2);
+        assert_eq!(snapshot.1, "after peer");
+
+        let session =
+            read_session_file(&session_path(&paths, &run_session_id).unwrap()).unwrap();
+        assert_eq!(
+            session
+                .run
+                .as_ref()
+                .unwrap()
+                .active_assistant_message_id
+                .as_deref(),
+            Some(a2)
+        );
+        let ids = session
+            .messages
+            .iter()
+            .map(|message| message.id.as_str())
+            .collect::<Vec<_>>();
+        let a1_index = ids.iter().position(|id| *id == a1).unwrap();
+        let agent_index = ids.iter().position(|id| *id == agent_message).unwrap();
+        let a2_index = ids.iter().position(|id| *id == a2).unwrap();
+        assert!(a1_index < agent_index && agent_index < a2_index);
+        assert_eq!(
+            session
+                .messages
+                .iter()
+                .find(|message| message.id == a1)
+                .unwrap()
+                .content,
+            "before peer"
+        );
+        assert_eq!(
+            session
+                .messages
+                .iter()
+                .find(|message| message.id == a2)
+                .unwrap()
+                .content,
+            "after peer"
+        );
+
+        flush_live_run_turn(&paths, request_id, true).unwrap();
+        assert!(complete_run_turn(
+            &paths,
+            &run_session_id,
+            request_id,
+            None,
+            PersistedMessage::agent_turn_with_execution(
+                a2,
+                "assistant",
+                "request-global fallback must not replace A2",
+                Some("final reasoning".to_string()),
+                None,
+            ),
+            None,
+        )
+        .unwrap());
+        let completed =
+            read_session_file(&session_path(&paths, &run_session_id).unwrap()).unwrap();
+        let a2_message = completed
+            .messages
+            .iter()
+            .find(|message| message.id == a2)
+            .unwrap();
+        assert_eq!(a2_message.content, "after peer");
+        let a2_timeline = a2_message
+            .tool_timeline
+            .as_ref()
+            .expect("A2 keeps its segment-local timeline");
+        assert_eq!(
+            a2_timeline.items.len(),
+            1,
+            "A2 must keep only its own streamed progress row, not A1/request-wide tool rows"
+        );
+        assert!(matches!(
+            &a2_timeline.items[0],
+            crate::tool_timeline::ToolTimelineItem::Progress { content, .. }
+                if content == "after peer"
+        ));
+        assert_eq!(completed.run.as_ref().unwrap().status, RunStatus::ReadyForReview);
+    }
+
+    #[test]
+    fn unconsumed_render_roll_retracts_empty_a2_and_restores_a1() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = paths_for(&root, "live-agent-render-roll-rollback");
+        ensure_session(&paths, "sess-parent-render-rollback", "Parent").unwrap();
+        let run = create_legacy_run_session_fixture(
+            &paths,
+            "sess-parent-render-rollback",
+            "CODING",
+            "objective",
+        )
+        .unwrap();
+        let run_session_id = run.session_id().to_string();
+        let request_id = "request-render-rollback";
+        let a1 = "assistant-a1";
+        let agent_message = "message-agent-rollback";
+        let a2 = "assistant-a2";
+
+        mark_run_working(&paths, &run_session_id, request_id, a1).unwrap();
+        register_live_run_turn(&run_session_id, request_id, a1);
+        checkpoint_run_token(&paths, request_id, "content", "durable A1").unwrap();
+        append_run_message(
+            &paths,
+            &run_session_id,
+            PersistedMessage::agent_user_turn(
+                agent_message,
+                "Peer message not yet consumed.",
+                None,
+                None,
+            ),
+        )
+        .unwrap();
+        checkpoint_run_render_segment_roll(
+            &paths,
+            request_id,
+            a1,
+            a2,
+            &[agent_message.to_string()],
+        )
+        .unwrap();
+
+        rollback_pending_run_render_segment_roll(&paths, request_id).unwrap();
+
+        let snapshot = live_run_turn_completion_snapshot(request_id).unwrap();
+        assert_eq!(snapshot.0, a1);
+        assert_eq!(snapshot.1, "durable A1");
+        let session =
+            read_session_file(&session_path(&paths, &run_session_id).unwrap()).unwrap();
+        assert!(session.messages.iter().all(|message| message.id != a2));
+        assert_eq!(
+            session
+                .run
+                .as_ref()
+                .unwrap()
+                .active_assistant_message_id
+                .as_deref(),
+            Some(a1)
+        );
+        assert_eq!(
+            session
+                .messages
+                .iter()
+                .find(|message| message.id == a1)
+                .unwrap()
+                .content,
+            "durable A1"
+        );
+    }
+
+    #[test]
     fn normal_stop_preserves_the_same_live_assistant_message_and_tool_timeline() {
         let root = tempfile::tempdir().unwrap();
         let paths = paths_for(&root, "live-stop-same-message");
@@ -10483,7 +13968,20 @@ mod run_transition_recovery_tests {
         let paths = paths_for(&root, "partial-commit");
         let run_session_id = run_fixture(&paths, "sess-parent-partial", RunStatus::Stopped);
 
-        let transcript = vec![json!({"role": "assistant", "content": null, "tool_calls": []})];
+        let secret = "sk_live_abcdef0123456789ABCD";
+        let transcript = vec![
+            json!({
+                "role": "assistant",
+                "tool_calls": [{ "function": { "arguments": [
+                    { "safe": "keep this" },
+                    { "nested": [
+                        { "api_key": secret },
+                        { "text": format!("tool input includes {secret}") }
+                    ] }
+                ] } }]
+            }),
+            json!({ "role": "tool", "content": "harmless result" }),
+        ];
         let committed = commit_run_abandoned_turn(
             &paths,
             &run_session_id,
@@ -10499,7 +13997,10 @@ mod run_transition_recovery_tests {
         .unwrap();
         assert!(committed);
 
-        let session = read_session_file(&session_path(&paths, &run_session_id).unwrap()).unwrap();
+        let path = session_path(&paths, &run_session_id).unwrap();
+        let session = read_session_file(&path).unwrap();
+        let raw = fs::read_to_string(&path).unwrap();
+        assert!(!raw.contains(secret), "raw recovery transcript reached disk: {raw}");
         let message = session
             .messages
             .iter()
@@ -10508,7 +14009,22 @@ mod run_transition_recovery_tests {
         assert_eq!(message.role, "assistant");
         assert_eq!(message.record_kind.as_deref(), Some(PARTIAL_MODEL_OUTPUT_RECORD_KIND));
         assert_eq!(message.content, "I was mid-way through editing");
-        assert_eq!(message.native_tool_transcript, Some(Value::Array(transcript)));
+        assert_eq!(
+            message.native_tool_transcript,
+            Some(json!([
+                {
+                    "role": "assistant",
+                    "tool_calls": [{ "function": { "arguments": [
+                        { "safe": "keep this" },
+                        { "nested": [
+                            { "api_key": "[REDACTED SECRET]" },
+                            { "text": "tool input includes [REDACTED SECRET]" }
+                        ] }
+                    ] } }]
+                },
+                { "role": "tool", "content": "harmless result" }
+            ]))
+        );
 
         // Idempotent: a racing second commit for the same request is a no-op.
         let again = commit_run_abandoned_turn(
@@ -10587,6 +14103,77 @@ mod run_transition_recovery_tests {
         let summary = run_last_recovered_summary(&paths, &run_session_id).unwrap().unwrap();
         assert!(summary.starts_with("[HOST-RECOVERED EVIDENCE"));
         assert!(summary.contains("not worker-authored output"));
+    }
+
+    /// The handoff fallback is still an ANSWER surface: a recovery digest is
+    /// display text for a checkpointed turn, so it is excluded from both
+    /// handoff readers even when a persisted record is tagged as one. A
+    /// takeover/stop handoff can never present it as what the worker said.
+    #[test]
+    fn a_recovery_digest_is_never_a_handoff_answer() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = paths_for(&root, "handoff-digest");
+        let run_session_id = run_fixture(&paths, "sess-parent-digest", RunStatus::TakenOver);
+        let digest = "12 tool calls checkpointed (3 file edits) — provisional";
+
+        // A real answer first, then the newer provisional digest.
+        append_run_message(
+            &paths,
+            &run_session_id,
+            PersistedMessage::agent_turn("real-answer", "assistant", "The worker's real answer."),
+        )
+        .unwrap();
+        append_provisional_recovery_digest_for_test(
+            &paths,
+            &run_session_id,
+            "digest-checkpoint",
+            digest,
+        )
+        .unwrap();
+        assert_eq!(
+            run_last_assistant_message(&paths, &run_session_id)
+                .unwrap()
+                .as_deref(),
+            Some("The worker's real answer."),
+            "the digest never becomes the handoff answer"
+        );
+
+        // A host record that is ALSO tagged as a digest stays excluded, so the
+        // fallback cannot surface display prose either.
+        let mut host = PersistedMessage::host_recovered_record(
+            "host-digest",
+            digest.to_string(),
+            "HOST-RECOVERED EVIDENCE",
+        );
+        host.provisional_content = Some(PersistedProvisionalContent {
+            kind: "toolTimelineDigest".to_string(),
+            version: 1,
+            text: digest.to_string(),
+            request_id: None,
+        });
+        append_run_message(&paths, &run_session_id, host).unwrap();
+        assert_eq!(
+            run_last_recovered_summary(&paths, &run_session_id).unwrap(),
+            None,
+            "a digest-tagged host record is not a handoff summary"
+        );
+
+        // With the real answer removed, the handoff chain reports "no summary"
+        // rather than inventing one out of the digest.
+        let run_file = session_path(&paths, &run_session_id).unwrap();
+        let mut session = read_session_file(&run_file).unwrap();
+        session
+            .messages
+            .retain(|message| message.id != "real-answer");
+        write_session_atomic(&paths, &mut session).unwrap();
+        assert_eq!(
+            run_last_assistant_message(&paths, &run_session_id).unwrap(),
+            None
+        );
+        assert_eq!(
+            run_last_recovered_summary(&paths, &run_session_id).unwrap(),
+            None
+        );
     }
 
     #[test]
@@ -11204,6 +14791,7 @@ mod roster_worker_truth_tests {
             interaction_mode: default_interaction_mode(),
             permission_mode: default_session_permission_mode(),
             workspace_root: None,
+            workspace_selection: Some(WorkspaceSelection::Unselected),
             project_id: None,
             edit_policy: default_edit_policy(),
             session_goal: None,
@@ -11288,7 +14876,11 @@ mod roster_worker_truth_tests {
                     repository_root: None,
                     selected_relative_scope: None,
                     project_id: None,
+                    integration_target: None,
                 },
+                source_disposition:
+                    crate::worker_results::WorkerResultSourceDisposition::NoSourceChanges,
+                observed_source_revision: None,
                 git_source_delta: None,
                 evidence_references: vec!["request:fixture".to_string()],
                 fallout_disposition: fallout,
@@ -11316,7 +14908,11 @@ mod roster_worker_truth_tests {
                     repository_root: None,
                     selected_relative_scope: None,
                     project_id: None,
+                    integration_target: None,
                 },
+                source_disposition:
+                    crate::worker_results::WorkerResultSourceDisposition::NoSourceChanges,
+                observed_source_revision: None,
                 git_source_delta: None,
                 evidence_references: vec!["request:fixture".to_string()],
                 fallout_disposition: fallout,
@@ -11632,7 +15228,9 @@ mod roster_worker_truth_tests {
             &test_workspace_meta(&run_id, parent, WorkspaceState::ReadyForReview),
         )
         .unwrap();
-        // A leased run on its own private workspace.
+        // F7 no longer infers private placement from a lease + worker path.
+        // This synthetic roster fixture intentionally has no durable
+        // WorkspaceAssignment, so the UI must keep placement unavailable.
         test_mutate_agent_run(&paths, &run_id, |run| {
             run.capability_lease = Some(RunCapabilityLease {
                 schema_version: RUN_CAPABILITY_LEASE_SCHEMA_VERSION,
@@ -11655,7 +15253,7 @@ mod roster_worker_truth_tests {
             .get("detail")
             .unwrap_or_else(|| panic!("roster rows must carry the P9.3 detail projection"));
         assert_eq!(detail["capability"]["state"], "ready");
-        assert_eq!(detail["workspace"]["kind"], "private_worker");
+        assert_eq!(detail["workspace"]["kind"], "workspace_unavailable");
         assert_eq!(detail["result"]["state"], "no_result_yet");
         // The roster is the hot path: it never carries the validation facet.
         assert!(

@@ -8,6 +8,7 @@ import {
   type PickerSortMode,
 } from "../chat/composer/composerModelPickerModel";
 import type { CanonicalModel } from "../../models/modelCatalog";
+import { FastTierBadge } from "../model/FastTierBadge";
 import { ProviderLogo } from "../model/ProviderLogo";
 
 /**
@@ -179,14 +180,17 @@ function FrontierModelRow({
             className={`h-[6px] w-[6px] shrink-0 rounded-full ${reachable ? "bg-[var(--status-green)]" : "bg-[var(--text-muted)]"}`}
           />
           <span className="mono min-w-0 flex-1 truncate text-ui font-bold text-[var(--text-primary)]">{model.label}</span>
+          {model.supportsFast && <FastTierBadge />}
           <span
             className={`mono shrink-0 rounded-control px-1.5 py-0.5 text-micro font-semibold uppercase tracking-[1px] ${
-              model.kind === "subscription"
+              model.isFree
+                ? "bg-[rgba(63,185,113,0.14)] text-[var(--status-green)]"
+                : model.kind === "subscription"
                 ? "bg-[rgba(212,175,55,0.14)] text-[var(--accent-gold)]"
                 : "bg-[rgba(var(--mode-accent-rgb),0.14)] text-[var(--mode-accent)]"
             }`}
           >
-            {model.kind === "subscription" ? "Sub" : "API"}
+            {model.isFree ? "Free" : model.kind === "subscription" ? "Sub" : "API"}
           </span>
         </div>
         <div className="mono mt-1.5 flex items-center justify-between text-label text-[var(--text-muted)]">

@@ -1,5 +1,6 @@
 import { AnimatePresence, motion } from "framer-motion";
 import {
+  Activity,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -23,15 +24,18 @@ import {
 import { createPortal } from "react-dom";
 import { useShallow } from "zustand/react/shallow";
 import { emit, listen as listenTauriEvent } from "@tauri-apps/api/event";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import { openPath } from "@tauri-apps/plugin-opener";
 import { ChatTimelineBubble, type ChatTimelineBubblePart } from "./components/chat/ChatTimelineBubble";
 import { openReasoningCenterStage } from "./stores/centerStageStore";
 import { ChatMessageMarkdown } from "./components/chat/ChatMessageMarkdown";
 import { MessageTimestamp } from "./components/chat/MessageTimestamp";
 import { ChatComposerEditor, type ChatComposerEditorHandle } from "./components/chat/composer/ChatComposerEditor";
+import { activeAgentMention, type MentionAgent } from "./lib/agentMentions";
 import {
+  ArrowDown,
   ArrowUp,
   ArchiveRestore,
-  Box,
   ArrowLeftRight,
   Brain,
   Check,
@@ -46,7 +50,6 @@ import {
   Cpu,
   Diff,
   Download,
-  Eye,
   ExternalLink,
   FileText,
   Folder,
@@ -56,22 +59,21 @@ import {
   Ghost,
   Grid2X2,
   History,
-  KeyRound,
   Layers,
   LayoutList,
   ListTree,
+  Lock,
   Mic,
   Minus,
   Pause,
   PenLine,
   Play,
+  MoreHorizontal,
+  MoreVertical,
   Plus,
   Pencil,
-  QrCode,
   RefreshCw,
-  RotateCcw,
   Search,
-  Send,
   Settings,
   Shield,
   Sparkles,
@@ -83,6 +85,7 @@ import {
   Volume2,
   VolumeX,
   X,
+  Zap,
   type LucideIcon,
 } from "lucide-react";
 import { clampPanelWidth, sessionUiSnapshotForSession, useSessionUiStore } from "./stores/sessionUiStore";
@@ -101,6 +104,7 @@ import {
   NEW_SESSION_DRAFT_KEY,
   useComposerDraftStore,
 } from "./stores/composerDraftStore";
+import { useFastModelsStore } from "./stores/fastModelsStore";
 import { useFavoritesStore } from "./stores/favoritesStore";
 import { useZoomStore } from "./stores/zoomStore";
 import {
@@ -127,19 +131,28 @@ import {
 
 import {
   addProject,
+  discardMainWorktree,
+  integrateMainChanges,
+  loadSession,
   listProjects,
+  getSessionTrashSettings,
   removeProject,
   reorderProjects,
   pickProjectRootFolder,
+  sessionWorkspaceStatus,
+  setSessionWorkspacePolicy,
   updateSessionOrganization,
+  type MainFinalizationOutcome,
   type ProjectRecord,
   type SessionMetadata,
+  type SessionWorkspaceStatus,
   type TrashSessionMetadata,
   listenSessionInboxChanged,
 } from "./ipc/sessions";
 import { useTts } from "./hooks/useTts";
 import { useTtsPlaybackStore, initTtsPlaybackFinishedListener } from "./stores/ttsPlaybackStore";
 import { getSpokenText } from "./lib/speechRewrite";
+import { withoutReasoning } from "./lib/toolTimeline";
 import { startMicCapture, type MicCapture } from "./lib/micCapture";
 import { initBridgeChatRouter } from "./lib/bridgeChatRouter";
 import { describeError } from "./lib/describeError";
@@ -150,17 +163,17 @@ import { useDataPortability } from "./hooks/useDataPortability";
 
 import { cx as cxShared } from "./lib/cn";
 import { ErrorNotification } from "./components/ErrorNotification";
-import { PlanTasksPanel } from "./components/PlanTasksPanel";
 import { PlanResumeSelector, resumablePlanCandidates } from "./components/PlanResumeSelector";
 
 import { FirstRunFlow } from "./components/FirstRunFlow";
 import { HelpTooltipLayer } from "./components/HelpTooltipLayer";
+import { TitleTooltipLayer } from "./components/TitleTooltipLayer";
 import { HintEngine } from "./components/HintEngine";
 import { AutonomousPreApprovalPanel } from "./components/AutonomousPreApprovalPanel";
 import { ProtectedBoundaryPolicyPanel } from "./components/ProtectedBoundaryPolicyPanel";
 import { AccessibilityRuntime } from "./components/AccessibilityRuntime";
-import { AgentViewportPanel } from "./components/AgentViewportPanel";
 import { BrowserPanePanel } from "./components/BrowserPanePanel";
+import { suppressNativeSurfaces } from "./lib/nativeOverlaySuppression";
 import { CenterStageCard } from "./components/CenterStageCard";
 import { PaintOverlay } from "./components/paintings/PaintOverlay";
 import { CaveWallView } from "./components/paintings/CaveWallView";
@@ -168,19 +181,41 @@ import { BuiltInConsolePanel } from "./components/BuiltInConsolePanel";
 import { PermissionPrompt, PermissionPromptCard } from "./components/PermissionPrompt";
 import { AskUserPrompt } from "./components/AskUserPrompt";
 import { AdditionalWritableLocationsDialog } from "./components/AdditionalWritableLocationsDialog";
+import { TRACKED_FOLDER_ADD_TITLE, TrackedFoldersSection, useTrackedFolders } from "./components/TrackedFoldersSection";
+import { addAdditionalWritableLocation, listAdditionalWritableLocations, removeAdditionalWritableLocation, WRITABLE_LOCATIONS_CHANGED, type AdditionalWritableLocation } from "./ipc/workspaceLocations";
+import { WorkspaceIsolationControls } from "./components/WorkspaceIsolationControls";
+import { ContainmentSetting, CONTAINMENT_SETTING_COPY } from "./components/ContainmentSetting";
+import {
+  containmentGetState,
+  containmentSetEnabled,
+  type ContainmentState,
+} from "./ipc/containment";
+import {
+  requestCaptureClear,
+  requestCaptureGetState,
+  requestCaptureUpdateSettings,
+  type RequestCaptureRetention,
+  type RequestCaptureState,
+} from "./ipc/requestCapture";
 import { FlintGrantCard } from "./components/FlintGrantCard";
 import { PulsePanel as LivePulsePanel } from "./components/PulsePanel";
 import { SecurityTamperBanner } from "./components/SecurityTamperBanner";
+import { SecretVaultRecoveryBanner } from "./components/SecretVaultRecoveryBanner";
+import { WorkspaceAuthorityRecoveryBanner } from "./components/WorkspaceAuthorityRecoveryBanner";
 import { SessionSecurityBanner } from "./components/SessionSecurityBanner";
+import { PlaintextSecretConfirmHost } from "./components/PlaintextSecretConfirm";
 import { AgentRunSurface } from "./components/agents/AgentRunSurface";
-import { AgentRunRail } from "./components/agents/AgentRunRail";
+import { WorkspaceCard } from "./components/WorkspaceCard";
+import { WorkspaceGitModal, useWorkspaceGitEntry } from "./components/WorkspaceGitModal";
 import { AgentRunOperationalPanel } from "./components/agents/AgentRunOperationalPanel";
-import { agentRunsFor, useAgentRunStore } from "./stores/agentRunStore";
+import { agentRunRosterFor, agentRunsFor, useAgentRunStore } from "./stores/agentRunStore";
 import {
   acceptAgentRun,
   canStopRun,
   canTakeoverRun,
   completeTakeoverAgentRun,
+  discardAgentRun,
+  discardStoppedAgentRun,
   discardTakeoverAgentRun,
   isActivelyRunningRun,
   loadAgentRunContext,
@@ -188,14 +223,20 @@ import {
   messageAgentRun,
   runStatusLabel,
   stopAgentRun,
+  takeoverDependencyBlockers,
+  settleTakeoverFailedChild,
   takeoverAgentRun,
   type AgentRunContext,
   type AgentRunSession,
   type RunStatus,
+  type TakeoverDependencyBlocker,
 } from "./ipc/agentRuns";
+import { failedSharedTakeoverChildren, takeoverActionErrorGroupId } from "./lib/takeoverRecovery";
 import { LogsWorkspace } from "./components/LogsWorkspace";
 import { ActiveModelIndicator, shortModelId } from "./components/ActiveModelIndicator";
 import { ProviderLogo } from "./components/model/ProviderLogo";
+import emptyChatLogo from "../docs/assets/readme/code-dweller-logo.png";
+import emptyChatWordmark from "../docs/assets/readme/code-dweller-wordmark.png";
 import { useModelPresentation, activeModelLogo } from "./models/modelPresentation";
 import { ModelControlCenter } from "./components/ModelControlCenter";
 import { ComposerModelPicker, type ComposerModelRole } from "./components/chat/ComposerModelPicker";
@@ -216,11 +257,10 @@ import { ArtifactsTab } from "./components/ArtifactsTab";
 import { Dropdown } from "./components/ui/Dropdown";
 import { Menu } from "./components/ui/Menu";
 import { PanelHeader } from "./components/ui/PanelHeader";
-import { WhatsappQrCanvas } from "./components/messaging/WhatsappQrCanvas";
 import { PopMotion } from "./components/ui/PopMotion";
 import { SessionCard } from "./components/ui/SessionCard";
 import { toneAlpha, toneVar, type Tone } from "./components/ui/tones";
-import type { AppAccentColor, AppDensity } from "./ipc/boot";
+import type { AppAccentColor, AppDensity, AutoCompactThreshold } from "./ipc/boot";
 import {
   DEFAULT_THEME_PRESET,
   THEME_PRESETS,
@@ -233,15 +273,38 @@ import {
   displayReasoningEffort,
   localReasoningChoices,
   localReasoningLabel,
-  REASONING_EFFORT_LABELS,
+  reasoningEffortLabel,
   reasoningEffortsForRoute,
   type LocalReasoningCapability,
   type ReasoningEffort,
 } from "./lib/reasoningEfforts";
-import { buildToolsDrawerItems, type ToolsDrawerAction } from "./components/toolsDrawerModel";
-import { buildWorkspaceTreeNodes, filterWorkspaceTreeNodes, isFolderExpanded, toggleFolderExpansion, type WorkspaceTreeFileNode, type WorkspaceTreeNode } from "./lib/workspaceTreeModel";
+import {
+  buildWorkstationMenuItems,
+  type WorkstationMenuAction,
+} from "./components/workstationMenuModel";
+import { buildWorkspaceTreeNodes, filterWorkspaceTreeNodes, isFolderExpanded, toggleFolderExpansion, workspaceDirectoryEntriesToNodes, type WorkspaceTreeFileNode, type WorkspaceTreeNode } from "./lib/workspaceTreeModel";
 import { branchEntries, canOfferCreateBranch, checkoutTargetFor, filterBranches, type BranchListEntry } from "./lib/gitBranchModel";
 import { modeTheme } from "./lib/modeTheme";
+import { modeExperiencePolicy } from "./lib/interactionModePolicy";
+import {
+  classifyRun,
+  projectInputs,
+  projectSources,
+  projectWorkspacePanel,
+  evidenceDisposition,
+  toWorkspaceRunInput,
+  workspaceMenuActions,
+  type LoadState,
+  type WorkspaceMenuAction,
+  type WorkspaceMenuActionId,
+  type WorkspacePanelSection,
+  type WorkspaceRowAction,
+  type WorkspaceTruthInput,
+} from "./lib/workspacePanelProjection";
+import { deliverableFromPath, isDocumentDeliverable, pathIdentity } from "./lib/deliverableArtifacts";
+import { folderSourceLabel, folderSourceText } from "./lib/folderSource";
+import { hasTauriRuntime } from "./ipc/tts";
+import { useWorkspaceDisclosureStore, workspaceDisclosureFor } from "./stores/workspaceDisclosureStore";
 import { formatGenerationDuration, formatTokenCount } from "./lib/chatGenerationMetrics";
 import { formatTurnPerformanceFooter, turnPerformanceFooter } from "./lib/turnPerformanceModel";
 import { metricsForSession, useLiveGenerationMetricsStore } from "./stores/liveGenerationMetricsStore";
@@ -249,12 +312,15 @@ import { userMessageDisplay } from "./lib/chatMessageDisplay";
 import {
   closePanel,
   detachPanel,
+  dockDetachedPanelIntoCurrentWorkstation,
   listenForPanelDockRequests,
   loadAllPanelBounds,
   openPanelDocked,
   isWorkspaceHostedPanel,
   workspaceHostedKind,
   persistPanelSessionState,
+  persistWorkspaceDisclosure,
+  loadWorkspaceDisclosure,
   requestDockFromDetached,
   restoreDetachedPanels,
 } from "./panels/panelController";
@@ -275,10 +341,13 @@ import {
 import { slashRecordRuntimeEvent } from "./ipc/slash";
 
 import { globalRunPermissionPrompts, permissionRequestsForSession, usePermissionStore, type PermissionRequestEvent } from "./stores/permissionStore";
+import { usePermissionSurfaceRegistry } from "./stores/permissionSurfaceRegistry";
 import { usePreferencesStore } from "./stores/preferencesStore";
 import { planProjectionForSession, usePlanArtifactStore } from "./stores/planArtifactStore";
 import { CodeModeStoreProvider, useCodeModeStoreForSurface, useOwnedCodeModeStore } from "./stores/codeModeContext";
-import { findCodeModeStore } from "./stores/codeModeStore";
+import { useWorkspaceCodeHydration } from "./hooks/useWorkspaceCodeHydration";
+import { sameWorkspacePath } from "./lib/workspacePathIdentity";
+import { adoptBlankCodeModeStore, findCodeModeStore } from "./stores/codeModeStore";
 import type { WorkspaceGitBranches } from "./ipc/codeMode";
 import { openSessionStore } from "./stores/chatHistoryStore";
 import {
@@ -301,30 +370,43 @@ import {
 } from "./stores/sessionCatalog";
 import { workspaceRootForNewSession } from "./lib/sessionWorkspaceRoot";
 import { rootLabel, workspacePrimaryLabel } from "./lib/workspaceIdentity";
+import { recentProjects, type RecentProject } from "./lib/recentProjects";
 import { attentionSessionLabel } from "./lib/attentionSessionLabel";
-import { closeWorkstationView, createSessionInWorkstation, focusWorkstationView, initializeWorkstation, openSessionInWorkstation } from "./stores/workstationSessions";
+import { closeWorkstationView, createSessionInCleanWorkstation, createSessionInWorkstation, focusWorkstationView, initializeWorkstation, openSessionInCleanWorkstation, openSessionInWorkstation } from "./stores/workstationSessions";
 import {
   codeModeReadWorkspaceFile,
   codeModeRevealWorkspacePath,
   codeModeWorkspaceAbsolutePath,
+  codeModeWorkspaceDirectory,
+  codeModeWorkspaceFileSearch,
+  type WorkspaceDirectoryEntry,
   type WorkspaceFileEntry,
+  type WorkspaceFileSearchResult,
 } from "./ipc/codeMode";
 import { consoleCdCommand } from "./lib/consoleCommands";
 import { invoke, measureSetActiveView, useTransitionLifecycle } from "./diagnostics/transitionInstrumentation";
 
-import { useMessagingStore } from "./stores/messagingStore";
 import {
+  finalAssistantContent,
   getStreamingMessageProvider,
   notifyStreamingMessage,
   useStreamingMessageStore,
 } from "./stores/streamingMessageStore";
 import { useInferenceStreamStore } from "./stores/inferenceStreamStore";
+import {
+  listenForAssistantRenderSegmentRoll,
+} from "./lib/assistantRenderSegments";
+import {
+  rollAttachedAssistantMessages,
+  settleAssistantMessageList,
+} from "./lib/assistantTurnLifecycle";
 
 
 
 
 import {
   createChatHistoryStore,
+  rememberInteractionMode,
   createChatMessageId,
   buildQueuedAttachmentModelContent,
   persistImageAttachmentsForSession,
@@ -343,6 +425,8 @@ import {
   uiModelActionSessionId,
 } from "./stores/chatHistoryStore";
 import { workstationPanelLabel, workstationSurfaceDisplayName } from "./stores/workstationSurfaceLabels";
+import { LiveDiffPanel } from "./components/LiveDiffPanel";
+import { CodePanel } from "./components/CodePanel";
 import {
   loadCatalogMainDisplayNames,
   resolveWorkstationSurfaceRunOwners,
@@ -371,7 +455,6 @@ import {
   type WorkspaceSurfaceKind,
 } from "./stores/workspaceLayoutStore";
 import { openAgentRunSource } from "./lib/openAgentRunSource";
-import type { MessagingBridgeId } from "./ipc/messaging";
 
 import { isStreamResetToken } from "./ipc/inference";
 import { useAutonomousModeStore, deriveMode, autonomousSnapshotForSession } from "./stores/autonomousModeStore";
@@ -385,6 +468,38 @@ import { ensureSubscriptionStatusSubscription, useSubscriptionStore } from "./st
 import { useFrontierStore } from "./stores/frontierStore";
 import { inferenceActivateFrontierModel, inferenceActivateSubscriptionModel } from "./ipc/inference";
 import "./App.css";
+
+/**
+ * Opens the Live Diff surface for a session.
+ *
+ * Every "take me to the changes" affordance — the composer's review chip, the
+ * project tree's scope action — routes through here. They used to open the
+ * viewport and then nudge it onto a Live Diff tab, which meant the reader lost
+ * whatever the viewport was showing; Live Diff is its own surface now, so it
+ * opens beside the rest instead of replacing it.
+ */
+function openLiveDiffSurface(sessionId: string): void {
+  openSessionWorkspaceSurface(sessionId, {
+    id: "diff",
+    kind: "diff",
+    title: workstationPanelLabel("diff"),
+  });
+}
+
+/**
+ * Opens the Code surface for a session.
+ *
+ * Selecting a file used to open the agent viewport and switch it to a Code
+ * tab, bringing the run binding, the task list and four unrelated tabs with
+ * it. Reading a file is its own surface now, so the file opens in that.
+ */
+function openCodeSurface(sessionId: string): void {
+  openSessionWorkspaceSurface(sessionId, {
+    id: "files",
+    kind: "files",
+    title: workstationPanelLabel("files"),
+  });
+}
 
 type ViewId =
   | "dashboard"
@@ -420,12 +535,11 @@ const modeIcons: Record<ChatMode, LucideIcon> = {
   code: Code2,
 };
 
-// Single persistent rail used everywhere. Tools is a drawer toggle in chat,
-// a no-op elsewhere (kept in list so the icon never disappears between views).
+// Single persistent rail used everywhere. Tools is gone: it had been reduced
+// to one entry, Sessions, which the rail already offers a tab of its own.
 const navItems = [
   { id: "dashboard", icon: Grid2X2, label: "Dashboard" },
   { id: "chat", icon: MessageCircle, label: "Chat" },
-  { id: "tools", icon: Box, label: "Tools" },
   { id: "sessions", icon: History, label: "Sessions" },
   { id: "logs", icon: ListTree, label: "Runtime Logs" },
   { id: "models", icon: Cpu, label: "Model Control Center" },
@@ -494,12 +608,25 @@ const ownedSurfaceFocus = createOwnedSurfaceFocusRegistry();
 function GlobalRunPermissionPrompts() {
   const requestsBySession = usePermissionStore((state) => state.requestsBySession);
   const respondToPermission = usePermissionStore((state) => state.respond);
-  // App-level prompt layer: it renders the prompts belonging to sessions OTHER
-  // than the one on screen, so the session on screen is presentation input.
+  // App-level prompt layer: it renders prompts only for sessions with no
+  // mounted in-context surface. A worker pane can be open without focused, and
+  // its own PermissionPrompt still renders there; excluding only the focused
+  // session would show the same request twice.
   const sessionId = useFocusedSessionId();
+  const mountedBySession = usePermissionSurfaceRegistry(
+    (state) => state.mountedBySession,
+  );
+  const sessionsWithMountedPrompt = useMemo(
+    () => new Set(Object.keys(mountedBySession)),
+    [mountedBySession],
+  );
   const prompts = useMemo(
-    () => globalRunPermissionPrompts({ requestsBySession }, sessionId),
-    [requestsBySession, sessionId],
+    () => globalRunPermissionPrompts(
+      { requestsBySession },
+      sessionId,
+      sessionsWithMountedPrompt,
+    ),
+    [requestsBySession, sessionId, sessionsWithMountedPrompt],
   );
   if (prompts.length === 0) return null;
   return createPortal(
@@ -530,6 +657,52 @@ function GlobalRunPermissionPrompts() {
     </div>,
     document.body,
   );
+}
+
+/**
+ * One app-wide durable-inbox driver.
+ *
+ * A worker completion may target a Main chat that is not currently mounted,
+ * and a Main->worker correction may target a run pane that is visible but not
+ * focused. Delivery therefore cannot depend on one particular ChatTimeline
+ * component being alive. Resolve the owning per-session store, reconcile any
+ * transcript append, then let that store's ordinary visible chat lifecycle
+ * execute the queued turn.
+ */
+function SessionInboxRuntime() {
+  useEffect(() => {
+    const pending = listenSessionInboxChanged(({ sessionId, transcriptChanged, wakeMain }) => {
+      if (!sessionId) return;
+      if (transcriptChanged) {
+        // Main -> Subagent messages were already persisted by the backend.
+        // Reconcile a pane/store that is actually mounted; never create a
+        // phantom ordinary-chat store for a delegated-run session.
+        const store = findChatHistoryStore(sessionId);
+        if (!store) return;
+        void store.getState().reconcileSession(sessionId).catch((error) =>
+          console.error("[session-inbox] failed to reconcile delivered run message:", error));
+        return;
+      }
+
+      const existing = findChatHistoryStore(sessionId);
+      const resolveStore = wakeMain
+        ? openSessionStore(sessionId)
+        : existing
+          ? Promise.resolve(existing)
+          : null;
+      if (!resolveStore) return;
+      void resolveStore
+        .then(async (store) => {
+          await store.getState().refreshUnreadInput();
+          await store.getState().scheduleSuccessorTurnIfOwing(sessionId);
+        })
+        .catch((error) => console.error("[session-inbox] failed to redrive session:", error));
+    });
+    return () => {
+      void pending.then((unlisten) => unlisten());
+    };
+  }, []);
+  return null;
 }
 
 function SessionAttentionRuntime({
@@ -727,6 +900,14 @@ function App() {
   }, []);
   // The shell routes surfaces; it does not hold any session's store.
   const activeSessionId = useFocusedSessionId();
+  const focusedModeStore = useFocusedSessionStore();
+  const focusedInteractionMode = focusedModeStore((state) => state.interactionMode);
+  const focusedMainOrdinal = focusedModeStore((state) => state.mainAgentOrdinal);
+  useEffect(() => {
+    if (activeSessionId && focusedMainOrdinal != null && !getDetachedPanelRoute()) {
+      rememberInteractionMode(focusedInteractionMode);
+    }
+  }, [activeSessionId, focusedInteractionMode, focusedMainOrdinal]);
   const openAttentionSession = useCallback(async (sessionId: string) => {
     setActiveView("chat");
     await openSessionInFocusedSurface(sessionId);
@@ -799,29 +980,34 @@ function App() {
       style={reflowStyle}
     >
       <AppearanceSync />
+      <SessionInboxRuntime />
       <SessionAttentionRuntime onOpenSession={openAttentionSession} onOpenRunSurface={openRunSurface} />
       <GlobalRunPermissionPrompts />
       <AccessibilityRuntime />
       <ErrorNotification />
       <SecurityTamperBanner />
+      <SecretVaultRecoveryBanner />
+      <WorkspaceAuthorityRecoveryBanner />
       <SessionSecurityBanner />
+      <PlaintextSecretConfirmHost />
       <FlintGrantCard />
-      <PlanTasksPanel active={activeView === "chat"} />
 
       <HintEngine />
+      <TitleTooltipLayer />
       <HelpTooltipLayer />
       <CenterStageCard />
       <PaintOverlay />
       <VisionWarningDialog />
       <ModelChangeGateModal />
       <FirstRunFlow />
-      {activeView === "chat" ? (
-        workstationReady ? <SessionWorkspaceLayout setActiveView={setActiveView} /> : <div role="status">Opening workstation…</div>
-      ) : (
+      <Activity mode={activeView === "chat" ? "visible" : "hidden"}>
+        {workstationReady ? <SessionWorkspaceLayout setActiveView={setActiveView} /> : <div role="status">Opening workstation…</div>}
+      </Activity>
+      <Activity mode={activeView === "chat" ? "hidden" : "visible"}>
         <Frame activeView={activeView} setActiveView={setActiveView}>
           <ViewContent view={activeView} setActiveView={setActiveView} />
         </Frame>
-      )}
+      </Activity>
       {/* Tool panels (viewports, agent roster, project root, terminal) overlay
           every view, so they open no matter which section is being viewed.
           They read chat and Code Mode through the surface hooks, so they are
@@ -829,24 +1015,36 @@ function App() {
           overlay is outside every surface, and inheriting nothing is what made
           the drawer throw. */}
       <FocusedSurfacePanelProviders>
-        <PanelOverlay />
+        <PanelOverlay setActiveView={setActiveView} />
       </FocusedSurfacePanelProviders>
     </main>
   );
 }
 
-function PanelOverlay() {
+function PanelOverlay({ setActiveView }: { setActiveView: (view: ViewId) => void }) {
+  const setActiveViewRef = useRef(setActiveView);
+  useEffect(() => {
+    setActiveViewRef.current = setActiveView;
+  }, [setActiveView]);
+
   useEffect(() => {
     let unlisten: (() => void) | undefined;
     let active = true;
-    void listenForPanelDockRequests((panelId, sessionId) => {
-      const activeSessionId = useSessionUiStore.getState().activeSessionId;
-      if (sessionId && sessionId !== activeSessionId) {
-        useSessionUiStore.getState().setPanelModeForSession(sessionId, panelId, "docked");
-        void persistPanelSessionState(sessionId);
-        return;
-      }
-      if (activeSessionId) void openPanelDocked(panelId, activeSessionId);
+    void listenForPanelDockRequests((panelId, parentSessionId) => {
+      // A detached panel keeps its parent Main session even while it is outside
+      // the workstation. Parentage decides what the panel renders; it does not
+      // decide where in the shared workstation layout the panel returns.
+      void (async () => {
+        setActiveViewRef.current("chat");
+        if (!findChatHistoryStore(parentSessionId)) await openSessionStore(parentSessionId);
+        await dockDetachedPanelIntoCurrentWorkstation(panelId, parentSessionId);
+      })().catch((error) => {
+        console.error("[panel] failed to dock detached panel into current workstation", {
+          panelId,
+          parentSessionId,
+          error,
+        });
+      });
     }).then((nextUnlisten) => {
       if (!active) {
         nextUnlisten();
@@ -936,8 +1134,7 @@ function useNewSessionShortcut(panelRoute: PanelId | null) {
   }, [panelRoute]);
 }
 
-// Most panels are independent open/closed states. The two viewport identities
-// share one dock slot, so opening one closes the other.
+// Every workspace panel owns an independent open/closed state.
 async function togglePanelDocked(panelId: PanelId, ownerSessionId?: string | null): Promise<void> {
   // A caller that owns a session names it: a workspace's own chrome must toggle
   // its own panel, not the focused surface's. The tools drawer and Ctrl+` name
@@ -969,8 +1166,9 @@ async function togglePanelDocked(panelId: PanelId, ownerSessionId?: string | nul
 function detachablePanelForSurface(kind: WorkspaceSurfaceKind): PanelId | null {
   switch (kind) {
     case "diff":
+      return "diff";
     case "files":
-      return "viewport";
+      return "files";
     case "artifacts":
       return "artifacts";
     case "browser":
@@ -1051,11 +1249,9 @@ function Ambient() {
 function LeftRail({
   activeView,
   setActiveView,
-  chatChrome = false,
 }: {
   activeView: ViewId;
   setActiveView: (view: ViewId) => void;
-  chatChrome?: boolean;
 }) {
   const activeDrawer = useSessionUiStore((state) => state.openDrawer);
   const setOpenDrawer = useSessionUiStore((state) => state.setOpenDrawer);
@@ -1069,8 +1265,7 @@ function LeftRail({
       <aside
         data-left-rail
         className={cn(
-          "absolute bottom-0 left-0 top-0 z-20 flex w-[60px] flex-col items-center border-r border-[var(--glass-border)] bg-[rgba(16,16,18,0.5)] pb-3 pt-3 backdrop-blur-[20px]",
-          chatChrome && "z-30",
+          "absolute bottom-0 left-0 top-0 z-[120] flex w-[60px] flex-col items-center border-r border-[var(--glass-border)] bg-[rgba(16,16,18,0.5)] pb-3 pt-3 backdrop-blur-[20px]",
         )}
       >
         <div className="flex h-12 w-full items-center justify-center">
@@ -1085,28 +1280,21 @@ function LeftRail({
           {navItems.map((item) => {
             const Icon = item.icon;
             const inChatView = activeView === "chat";
-            // Tools always toggles its drawer from any view. Chat toggles the
-            // sessions drawer only when you're already in chat; from anywhere
-            // else the chat button navigates you into chat.
-            const isToolsItem = item.id === "tools";
+            // Chat toggles the sessions drawer only when you're already in
+            // chat; from anywhere else the chat button navigates into chat.
             const chatActsAsDrawer = item.id === "chat" && inChatView;
             const isActive =
-              isToolsItem
-                ? activeDrawer === "tools"
-                : item.id === "chat"
-                  ? inChatView || activeDrawer === "chat"
-                  : item.id === activeView;
+              item.id === "chat"
+                ? inChatView || activeDrawer === "chat"
+                : item.id === activeView;
             const isRealView = ["dashboard", "chat", "models", "logs", "sessions", "workshop", "paintings"].includes(item.id);
 
             return (
               <button
                 key={item.id}
                 title={item.label}
+                aria-label={item.label}
                 onClick={() => {
-                  if (isToolsItem) {
-                    toggleOpenDrawer("tools");
-                    return;
-                  }
                   if (chatActsAsDrawer) {
                     toggleOpenDrawer("chat");
                     return;
@@ -1184,7 +1372,6 @@ function LeftRail({
           }}
         />
       )}
-      {activeDrawer === "tools" && <ToolsDrawer onClose={() => setOpenDrawer(null)} setActiveView={setActiveView} />}
     </>
   );
 }
@@ -1247,13 +1434,13 @@ function ViewContent({
   useTransitionLifecycle("ViewContent", { view });
   return (
     <>
-      <div className={view === "models" ? "contents" : "hidden"}>
+      <Activity mode={view === "models" ? "visible" : "hidden"}>
         <ModelCenter />
-      </div>
+      </Activity>
       {view === "dashboard" && <Dashboard />}
       {view === "logs" && (
         <>
-          <TopStrip title="Runtime Logs" subtitle="indexed local event store" />
+          <TopStrip title="Runtime Logs" subtitle="What happened, what changed, and what needs attention." />
           <LogsWorkspace />
         </>
       )}
@@ -1288,28 +1475,13 @@ function SectionLabel({ children, tone = "muted" }: { children: ReactNode; tone?
   );
 }
 
-function WorkspaceSection({
-  title,
-  summary,
-  children,
-  defaultOpen = false,
-}: {
-  title: string;
-  summary?: ReactNode;
-  children: ReactNode;
-  defaultOpen?: boolean;
-}) {
-  return (
-    <details open={defaultOpen} className="group border-t border-[var(--glass-border)] py-1.5 first:border-t-0">
-      <summary className="flex cursor-pointer list-none items-center gap-2 px-2 py-1 text-label font-semibold uppercase tracking-wide text-[var(--text-muted)]">
-        <ChevronRight size={11} className="transition-transform group-open:rotate-90" />
-        <span>{title}</span>
-        {summary && <span className="ml-auto truncate normal-case tracking-normal text-[var(--text-secondary)]">{summary}</span>}
-      </summary>
-      <div className="px-2 pb-1.5 pt-1">{children}</div>
-    </details>
-  );
-}
+/**
+ * One Workspace section. A title and a quiet summary; the body discloses only
+ * when there is a body. No uppercase rule-separated accordion rows: every
+ * concept used to have the same visual rank as every other, which is what
+ * made an idle panel look busy.
+ */
+
 
 /**
  * A bare icon in the chat surface's top-right chrome row.
@@ -1321,12 +1493,16 @@ function SurfaceChromeToggle({
   label,
   open,
   onToggle,
+  hasContent = false,
 }: {
   kind: string;
   icon: LucideIcon;
   label: string;
   open: boolean;
   onToggle: () => void;
+  /** Something is waiting behind a closed toggle: a dot says so, the panel
+   *  itself stays where the user left it. */
+  hasContent?: boolean;
 }) {
   const action = `${open ? "Close" : "Open"} ${label}`;
   return (
@@ -1334,18 +1510,22 @@ function SurfaceChromeToggle({
       type="button"
       data-surface-toggle={kind}
       data-surface-toggle-open={open}
+      data-surface-toggle-has-content={hasContent}
       aria-expanded={open}
       aria-label={action}
       title={action}
       onClick={onToggle}
       className={cn(
-        "flex h-[30px] w-[30px] items-center justify-center rounded-panel transition",
+        "relative flex h-[30px] w-[30px] items-center justify-center rounded-panel transition",
         open
           ? "bg-[rgba(231,229,224,0.09)] text-[var(--mode-accent)] hover:bg-[rgba(231,229,224,0.16)]"
           : "text-[var(--text-muted)] hover:bg-[rgba(231,229,224,0.09)] hover:text-[var(--text-secondary)]",
       )}
     >
       <Icon size={14} />
+      {hasContent && !open && (
+        <span aria-hidden className="absolute right-[5px] top-[5px] h-1.5 w-1.5 rounded-full bg-[var(--mode-accent)]" />
+      )}
     </button>
   );
 }
@@ -1355,7 +1535,7 @@ function SurfaceChromeToggle({
  *
  * The browser is a surface in this session's workspace, so the lit state is
  * read from that layout rather than kept locally — a browser opened from
- * anywhere else (the pane's Background Processes row, a restored layout) shows
+ * anywhere else (the Workspace header menu, a restored layout) shows
  * as on here too, and closing its tab turns the light off. It is read for the
  * owning session, so another session's browser does not light up this control.
  */
@@ -1375,6 +1555,120 @@ function BrowserToggle({ sessionId }: { sessionId: string | null }) {
   );
 }
 
+/**
+ * Ways to add context from the Sources header. Connectors and plugins join
+ * this list; they do not become more permanent Workspace sections.
+ */
+const WORKSPACE_SOURCE_ACTIONS: Array<{ id: "attach-files" | "attach-folder"; label: string }> = [
+  { id: "attach-files", label: "Attach files" },
+  { id: "attach-folder", label: "Attach a folder" },
+];
+
+
+
+
+/** The Workspace header's "…": every surface, in the mode's order, plus the
+ *  layout management that used to be a permanent Workstation section. */
+function WorkspacePaneMenu({
+  actions,
+  onAction,
+}: {
+  actions: WorkspaceMenuAction[];
+  onAction: (action: WorkspaceMenuActionId) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
+  const menuRef = useDismissableMenu<HTMLDivElement>(
+    open,
+    () => setOpen(false),
+    "[data-workspace-menu-toggle]",
+  );
+  const [menuPosition, setMenuPosition] = useState({ left: -9999, top: -9999 });
+
+  useLayoutEffect(() => {
+    if (!open) return undefined;
+    const update = () => {
+      const trigger = triggerRef.current;
+      const menu = menuRef.current;
+      if (!trigger || !menu) return;
+      const triggerRect = trigger.getBoundingClientRect();
+      const width = menu.offsetWidth || 196;
+      const height = menu.offsetHeight || 160;
+      const margin = 8;
+      const gap = 6;
+      const left = Math.min(
+        Math.max(margin, triggerRect.right - width),
+        Math.max(margin, window.innerWidth - width - margin),
+      );
+      const below = triggerRect.bottom + gap;
+      const top = below + height <= window.innerHeight - margin
+        ? below
+        : Math.max(margin, triggerRect.top - height - gap);
+      setMenuPosition({ left, top });
+    };
+
+    update();
+    const frame = window.requestAnimationFrame(update);
+    window.addEventListener("resize", update);
+    window.addEventListener("scroll", update, true);
+    return () => {
+      window.cancelAnimationFrame(frame);
+      window.removeEventListener("resize", update);
+      window.removeEventListener("scroll", update, true);
+    };
+  }, [menuRef, open]);
+
+  return (
+    <div data-workspace-menu className="relative shrink-0">
+      <button
+        ref={triggerRef}
+        type="button"
+        data-workspace-menu-toggle
+        title="Workspace actions"
+        aria-label="Workspace actions"
+        aria-haspopup="menu"
+        aria-expanded={open}
+        onClick={() => setOpen((value) => !value)}
+        className="flex h-6 w-6 items-center justify-center rounded-control text-[var(--text-muted)] transition hover:bg-[rgba(231,229,224,0.09)] hover:text-[var(--text-secondary)]"
+      >
+        <MoreHorizontal size={13} />
+      </button>
+      {open && createPortal(
+        <div
+          ref={menuRef}
+          role="menu"
+          data-workspace-menu-popup
+          style={{ left: menuPosition.left, top: menuPosition.top }}
+          className="fixed z-[80] min-w-[196px] overflow-hidden rounded-overlay border border-[var(--glass-border-hi)] bg-[rgba(28,28,32,0.98)] py-1 shadow-[0_18px_44px_rgba(0,0,0,0.5)] backdrop-blur-[24px]"
+        >
+          {actions.map((action) => (
+            <button
+              key={action.id}
+              type="button"
+              role="menuitem"
+              data-workspace-menu-action={action.id}
+              onClick={() => {
+                setOpen(false);
+                onAction(action.id);
+              }}
+              className={cn(
+                "flex w-full items-center px-3 py-1.5 text-left text-meta text-[var(--text-secondary)] transition hover:bg-[rgba(255,255,255,0.06)] hover:text-[var(--text-primary)]",
+                action.id === "resetLayout" && "mt-1 border-t border-[var(--glass-border)] pt-2",
+              )}
+            >
+              {action.label}
+            </button>
+          ))}
+          <div className="px-3 pb-1 pt-0.5 text-micro text-[var(--text-muted)]">
+            Drag a tab to a center or edge to arrange.
+          </div>
+        </div>,
+        document.body,
+      )}
+    </div>
+  );
+}
+
 function ParentWorkspacePane({
   parentSessionId,
   onOpenSubagent,
@@ -1387,8 +1681,11 @@ function ParentWorkspacePane({
   const surfaceCodeMode = useCodeModeStoreForSurface();
   const chatStore = useChatHistoryStoreForSurface();
   const mode = chatStore((state) => state.interactionMode);
+  const policy = modeExperiencePolicy(mode);
   const workspaceRoot = chatStore((state) => state.workspaceRoot);
   const paneSessionId = chatStore((state) => state.sessionId);
+  const paneSessionRef = useRef(paneSessionId);
+  paneSessionRef.current = paneSessionId;
   // P9.1: takeover custody lives on the parent chat; when this pane's chat
   // operates inside a run's private checkout, the run name is the identity.
   const activeTakeoverRunId = chatStore((state) => state.activeTakeoverRunId);
@@ -1397,11 +1694,80 @@ function ParentWorkspacePane({
   const takeoverRunLabel = activeTakeoverRunId
     ? runs.find((session) => session.sessionId === activeTakeoverRunId)?.run.displayName ?? null
     : null;
-  const environmentIdentity = workspacePrimaryLabel(workspaceRoot, takeoverRunLabel);
-  const pendingDiffs = surfaceCodeMode((state) => state.pendingDiffs.length);
-  const appliedDiffs = surfaceCodeMode((state) => state.appliedDiffs.length);
+  // A failed read is "unavailable"; a failed refresh over a good read keeps it
+  // but marks it stale. Neither is ever shown as zero.
+  const [workspaceStatus, setWorkspaceStatus] = useState<{ state: LoadState; value: SessionWorkspaceStatus | null }>({ state: "loading", value: null });
+  const statusValue = workspaceStatus.value;
+  const projectRoot = statusValue ? statusValue.projectRoot : workspaceRoot;
+  const effectiveWorkspaceRoot = statusValue?.assignment?.effectiveRoot ?? workspaceRoot;
+  // The overview is another consumer of the existing session-owned hydration/watch.
+  useWorkspaceCodeHydration(Boolean(projectRoot));
+  // Three different things, never conflated: proposals awaiting a decision,
+  // edits this session already applied, and what git actually sees in the
+  // working tree. Counted as distinct files, not edit events.
+  const pendingFiles = surfaceCodeMode((state) => new Set(state.pendingDiffs.map((diff) => diff.path)).size);
+  const appliedFiles = surfaceCodeMode((state) => new Set(state.appliedDiffs.map((diff) => diff.path)).size);
+  const addedLines = surfaceCodeMode((state) =>
+    [...state.pendingDiffs, ...state.appliedDiffs].reduce((sum, diff) => sum + (diff.added || 0), 0),
+  );
+  const removedLines = surfaceCodeMode((state) =>
+    [...state.pendingDiffs, ...state.appliedDiffs].reduce((sum, diff) => sum + (diff.removed || 0), 0),
+  );
+  const workingTreeChanges = surfaceCodeMode((state) =>
+    state.gitStatus ? state.gitStatus.stagedCount + state.gitStatus.unstagedCount + state.gitStatus.untrackedCount : null,
+  );
+  const gitStatusError = surfaceCodeMode((state) => state.gitStatusError);
+  const gitStatus = surfaceCodeMode((state) => state.gitStatus);
+  const branch = gitStatus?.currentBranch || null;
+  const [branchPickerOpen, setBranchPickerOpen] = useState(false);
+  const gitEntry = useWorkspaceGitEntry({ sessionId: paneSessionId, mode, ensureSession: chatStore.getState().ensureSession });
+  const gitBranches = surfaceCodeMode((state) => state.gitBranches);
+  const gitBranchLoading = surfaceCodeMode((state) => state.gitBranchLoading);
+  const gitBranchError = surfaceCodeMode((state) => state.gitBranchError);
+  const refreshGitBranches = surfaceCodeMode((state) => state.refreshGitBranches);
+  const checkoutBranch = surfaceCodeMode((state) => state.checkoutBranch);
+  const createAndCheckoutBranch = surfaceCodeMode((state) => state.createAndCheckoutBranch);
+  const refreshWorkspaceGitStatus = surfaceCodeMode((state) => state.refreshGitStatus);
+  // The effective working tree is part of change truth in every mode — a
+  // direct Main's project changes, an isolated Main's unapplied work — so it
+  // is read whenever a project exists, not only where Git is promoted.
+  useEffect(() => {
+    if (projectRoot) void refreshWorkspaceGitStatus();
+  }, [refreshWorkspaceGitStatus, effectiveWorkspaceRoot, projectRoot]);
+  useEffect(() => {
+    if (!branchPickerOpen) return;
+    void refreshWorkspaceGitStatus();
+    void refreshGitBranches();
+  }, [branchPickerOpen, refreshWorkspaceGitStatus, refreshGitBranches]);
+  useEffect(() => {
+    setBranchPickerOpen(false);
+  }, [policy.promoteGit, paneSessionId]);
   const resetWorkspaceLayout = useWorkspaceLayoutStore((state) => state.resetLayout);
-  const [contexts, setContexts] = useState<Record<string, AgentRunContext>>({});
+  const disclosure = useWorkspaceDisclosureStore((state) => workspaceDisclosureFor(state, parentSessionId));
+  const rosterLoaded = useAgentRunStore((state) => Boolean(paneSessionId && state.rostersBySession[paneSessionId]));
+  const rosterError = useAgentRunStore((state) => agentRunRosterFor(state, paneSessionId).lastError);
+  // Outputs are files this session's tools created — never a path the answer
+  // only mentioned — plus the plan and its summary. During code work a new
+  // source file is implementation, not an output. A string, not a list: an
+  // absent projection is a fresh object on every read, which a selector must
+  // never return.
+  const outputSignature = usePlanArtifactStore((state) => {
+    if (!parentSessionId) return "";
+    const projection = planProjectionForSession(state, parentSessionId);
+    const created = new Set(projection.createdPaths.map(pathIdentity));
+    return [
+      projection.current ? "plan" : "",
+      projection.summary ? "summary" : "",
+      ...projection.deliverables
+        .filter((artifact) => created.has(pathIdentity(artifact.path)))
+        .filter((artifact) => !policy.promoteCode || isDocumentDeliverable(artifact))
+        .map((artifact) => `file:${artifact.path}`),
+    ].filter(Boolean).join("\n");
+  });
+  // Structured plan tasks, when a real task list exists.
+  const planTasks = usePlanArtifactStore((state) => planProjectionForSession(state, parentSessionId).tasks);
+  const currentTaskId = usePlanArtifactStore((state) => planProjectionForSession(state, parentSessionId).current?.currentTaskId ?? null);
+  const [contexts, setContexts] = useState<{ state: LoadState; value: Record<string, AgentRunContext> }>({ state: "loading", value: {} });
   const anchorRef = useRef<HTMLDivElement>(null);
   // The pane is opt-in — the layout mounts it only while the top-right toggle
   // is on. `compact` no longer gates visibility, it only narrows the pane.
@@ -1423,8 +1789,29 @@ function ParentWorkspacePane({
   }, [loadRuns, parentSessionId]);
 
   useEffect(() => {
+    if (!paneSessionId) {
+      // No session yet: nothing to read, which is not the same as unreadable.
+      setWorkspaceStatus({ state: "ready", value: null });
+      return;
+    }
+    let cancelled = false;
+    void sessionWorkspaceStatus(paneSessionId).then((next) => {
+      if (!cancelled) setWorkspaceStatus({ state: "ready", value: next });
+    }).catch(() => {
+      if (!cancelled) {
+        setWorkspaceStatus((previous) => previous.value?.sessionId === paneSessionId
+          ? { state: "stale", value: previous.value }
+          : { state: "unavailable", value: null });
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [paneSessionId, activeTakeoverRunId, runContextSignature]);
+
+  useEffect(() => {
     if (!parentSessionId) {
-      setContexts({});
+      setContexts({ state: "ready", value: {} });
       return;
     }
     let cancelled = false;
@@ -1437,8 +1824,15 @@ function ParentWorkspacePane({
         ] as const),
       ],
     ).then((entries) => {
-      if (!cancelled) setContexts(Object.fromEntries(entries));
-    }).catch(() => undefined);
+      if (!cancelled) setContexts({ state: "ready", value: Object.fromEntries(entries) });
+    }).catch(() => {
+      // Keep what was read before, marked stale; with nothing read, say so.
+      if (!cancelled) {
+        setContexts((previous) => Object.keys(previous.value).length > 0
+          ? { state: "stale", value: previous.value }
+          : { state: "unavailable", value: {} });
+      }
+    });
     return () => {
       cancelled = true;
     };
@@ -1454,123 +1848,232 @@ function ParentWorkspacePane({
     return () => observer.disconnect();
   }, []);
 
-  const sources = Array.from(new Map(
-    Object.values(contexts).flatMap((context) => context.sources).map((source) => [source.sourceId, source]),
+  const contextValues = Object.values(contexts.value);
+  const citations = Array.from(new Map(
+    contextValues.flatMap((context) => context.sources).map((source) => [source.sourceId, source]),
   ).values()).filter((source) => source.viewKind === "citation");
+  const citationById = new Map(citations.map((source) => [source.sourceId, source]));
   const inputs = Array.from(new Map(
-    Object.values(contexts).flatMap((context) => context.inputs).map((input) => [input.inputId, input]),
+    contextValues.flatMap((context) => context.inputs).map((input) => [input.inputId, input]),
   ).values());
-  const codeMode = mode === "code";
+  const outputs = useMemo(
+    () => outputSignature.split("\n").filter(Boolean).map((key) => {
+      if (key === "plan") return { key, label: "Plan" };
+      if (key === "summary") return { key, label: "Work summary" };
+      const path = key.slice("file:".length);
+      return { key, label: deliverableFromPath(path)?.filename ?? path };
+    }),
+    [outputSignature],
+  );
+  // The authoritative workspace facts (§4.4): placement from the assignment,
+  // finalization from the backend's Main-workspace projection.
+  const assignment = statusValue?.assignment ?? null;
+  const mainWorkspace = statusValue?.mainWorkspace ?? null;
+  const workspaceTruth: WorkspaceTruthInput | null = statusValue
+    ? {
+        placement: assignment?.custodyRunSessionId
+          ? "takeover"
+          : assignment?.placement === "main_isolated"
+            ? "isolated"
+            : assignment?.placement === "main_direct"
+              ? "direct"
+              : "unassigned",
+        takeoverRunName: takeoverRunLabel,
+        finalization: mainWorkspace
+          ? {
+              state: mainWorkspace.finalizationState,
+              canIntegrate: mainWorkspace.canIntegrate,
+              conflictPaths: mainWorkspace.conflictPaths,
+              blockers: mainWorkspace.blockers.map((blocker) => blocker.detail),
+            }
+          : null,
+      }
+    : null;
+  const model = projectWorkspacePanel({
+    mode,
+    project: { label: projectRoot ? workspacePrimaryLabel(projectRoot, null).label : null, branch },
+    workspace: { state: workspaceStatus.state, value: workspaceTruth },
+    runs: {
+      state: !paneSessionId
+        ? "ready"
+        : rosterError
+          ? runs.length > 0 ? "stale" : "unavailable"
+          : rosterLoaded ? "ready" : "loading",
+      value: runs.map(toWorkspaceRunInput),
+    },
+    edits: { pendingFiles, appliedFiles, added: addedLines, removed: removedLines },
+    git: !projectRoot
+      ? { state: "ready", value: { changedFiles: 0 } }
+      : gitStatusError
+        ? { state: "unavailable", value: null }
+        : workingTreeChanges === null
+          ? { state: "loading", value: null }
+          : { state: "ready", value: { changedFiles: workingTreeChanges } },
+    inputs: projectInputs(inputs),
+    sources: { state: contexts.state, value: projectSources(citations) },
+    outputs,
+    plan: planTasks.length > 0 ? { tasks: planTasks, currentTaskId } : null,
+    progressExpanded: disclosure.progressExpanded ?? false,
+    expandedSections: disclosure.expandedSections,
+    liveDiff: gitStatusError
+      ? { state: "unavailable", value: null }
+      : !gitStatus
+        ? { state: "loading", value: null }
+        : gitStatus.addedLines === undefined || gitStatus.removedLines === undefined
+          ? { state: "unavailable", value: null }
+          : { state: "ready", value: { added: gitStatus.addedLines, removed: gitStatus.removedLines } },
+  }, policy);
+  const hasPanelContent = model.sections.length > 0 || Boolean(model.escalation);
+
+  // Disclosure choices belong to this session and survive reload; the mode
+  // never writes them.
+  const disclosureKey = parentSessionId ?? "";
+  const remember = (change: (store: ReturnType<typeof useWorkspaceDisclosureStore.getState>) => void) => {
+    change(useWorkspaceDisclosureStore.getState());
+    if (parentSessionId) void persistWorkspaceDisclosure(parentSessionId).catch(() => undefined);
+  };
+  const sectionOpen = (section: WorkspacePanelSection) => section.id === "sources" && sourceActionsOpen
+    ? true
+    : disclosure.sections[section.id] ?? section.defaultOpen;
+  // Expanded Progress keeps the current task in view as it advances, without
+  // moving anything else.
+  useEffect(() => {
+    if (!disclosure.progressExpanded || !currentTaskId) return;
+    anchorRef.current
+      ?.closest<HTMLElement>("[data-chat-surface]")
+      ?.querySelector<HTMLElement>(`[data-workspace-task-current="true"]`)
+      ?.scrollIntoView({ block: "nearest" });
+  }, [currentTaskId, disclosure.progressExpanded]);
+
+  const openOutput = (key: string) => {
+    if (!parentSessionId) return;
+    const store = usePlanArtifactStore.getState();
+    if (planProjectionForSession(store, parentSessionId).closedArtifactKeys.includes(key)) {
+      store.reopenArtifact(parentSessionId, key);
+    } else {
+      store.setActiveArtifact(parentSessionId, key);
+    }
+    onOpenSurface("artifacts");
+  };
+  const openSource = (sourceId: string) => {
+    const source = citationById.get(sourceId);
+    if (!source || !parentSessionId) return;
+    setSourceBusy(sourceId);
+    void openAgentRunSource(source, parentSessionId, workspaceRoot, (ownerSessionId) => {
+      if (ownerSessionId === parentSessionId) onOpenSurface("files");
+      else openCodeSurface(ownerSessionId);
+    })
+      .finally(() => setSourceBusy(null));
+  };
+  // Adding a source goes through this chat's own composer, so it lands in the
+  // same place a paperclip click would.
+  const [sourceActionsOpen, setSourceActionsOpen] = useState(false);
+  const runSourceAction = (actionId: string) => {
+    setSourceActionsOpen(false);
+    const surface = anchorRef.current?.closest<HTMLElement>("[data-chat-surface]");
+    const selector = actionId === "attach-folder" ? "[data-composer-folder-attach]" : "input[data-composer-file-input]";
+    surface?.querySelector<HTMLElement>(selector)?.click();
+  };
+
+  const onRowAction = (action: WorkspaceRowAction) => {
+    if (action.kind === "open_run") onOpenSubagent(action.runId);
+    else if (action.kind === "open_diff") onOpenSurface("diff");
+    else if (action.kind === "open_source") openSource(action.sourceId);
+    else if (action.kind === "expand_sources") remember((store) => {
+      store.setSectionOpen(disclosureKey, "sources", true);
+      store.setSectionExpanded(disclosureKey, "sources", true);
+    });
+    else if (action.kind === "open_output") openOutput(action.key);
+    else if (action.kind === "open_branch") setBranchPickerOpen((open) => !open);
+    else if (action.kind === "open_git") {
+      void gitEntry.open();
+    }
+  };
+  const workspaceLabel = workspaceTruth?.placement === "takeover"
+    ? workspacePrimaryLabel(effectiveWorkspaceRoot, takeoverRunLabel).label
+    : workspaceTruth?.placement === "isolated" ? "Isolated Main workspace" : null;
+  const rowButton = "flex h-10 w-full items-center gap-2 rounded-lg px-2 text-left text-[14px] text-[var(--text-secondary)] hover:bg-white/5";
+  const refreshGitWorkspace = async () => {
+    await surfaceCodeMode.getState().refresh();
+    if (!paneSessionId) return;
+    try {
+      const value = await sessionWorkspaceStatus(paneSessionId);
+      if (paneSessionRef.current === paneSessionId) setWorkspaceStatus({ state: "ready", value });
+    } catch (error) {
+      if (paneSessionRef.current === paneSessionId) setWorkspaceStatus((previous) => ({
+        state: previous.value?.sessionId === paneSessionId ? "stale" : "unavailable",
+        value: previous.value?.sessionId === paneSessionId ? previous.value : null,
+      }));
+      throw error;
+    }
+  };
+  const branchAction = async (action: () => Promise<void>) => {
+    try {
+      await action(); await refreshGitWorkspace();
+      if (paneSessionRef.current === paneSessionId) setBranchPickerOpen(false);
+    } catch (error) {
+      await refreshGitWorkspace().catch(() => undefined);
+      surfaceCodeMode.setState({ gitBranchError: describeError(error) });
+      throw error;
+    }
+  };
+  if (!hasPanelContent) return null;
 
   return (
     <div ref={anchorRef} className="contents">
-      <aside
-        data-main-workspace-pane
-        data-workspace-mode={mode}
-        data-workspace-compact={compact}
-        // The pane belongs to the chat, so it rides the chat's own right inset
-        // — the one the composer reflows to — rather than the window edge. A
-        // docked browser or viewport moves it left with the conversation
-        // instead of being covered by it. Like the plan panel, it does not
-        // contribute to that inset itself.
-        style={{ right: "calc(var(--chat-reflow-right, 0px) + 12px)" }}
-        className={cn(
-          "absolute top-14 z-30 max-h-[calc(100%-250px)] overflow-y-auto rounded-panel border border-[var(--glass-border)] bg-[rgba(24,24,28,0.82)] shadow-[0_14px_40px_rgba(0,0,0,0.34)] backdrop-blur-[28px] transition-[right] duration-200 ease-in-out",
-          compact ? "w-[min(250px,calc(100%-24px))]" : "w-[min(250px,32%)] min-w-[170px]",
-        )}
-      >
-      <div className="mono px-3 py-2 text-meta font-semibold uppercase tracking-[2px] text-[var(--text-secondary)]">
-        Workspace
-      </div>
-      {codeMode && (
-        <>
-          <WorkspaceSection title="Environment" summary={workspaceRoot ? (takeoverRunLabel ? "taken over" : "project") : "none"}>
-            {/* P9.1: during takeover custody the root is the run's private
-                checkout; the run's backend display name is the identity and
-                the internal worker path stays out of normal UI entirely. */}
-            <div
-              className="truncate text-label text-[var(--text-secondary)]"
-              title={environmentIdentity.physicalPath ? displayPath(environmentIdentity.physicalPath) : undefined}
-            >
-              {environmentIdentity.label}
-            </div>
-          </WorkspaceSection>
-          <WorkspaceSection title="Changes / Diff" summary={`${pendingDiffs} pending · ${appliedDiffs} applied`}>
-            <button
-              type="button"
-              onClick={() => {
-                onOpenSurface("diff");
-              }}
-              className="text-label text-[var(--mode-accent)] hover:underline"
-            >
-              Open Live Diff
-            </button>
-          </WorkspaceSection>
-          <WorkspaceSection title="Background Processes" summary="dedicated">
-            <div className="flex gap-2">
-              <button type="button" onClick={() => parentSessionId && void openPanelDocked("console", parentSessionId)} className="text-label text-[var(--mode-accent)] hover:underline">Console</button>
-              <button type="button" onClick={() => parentSessionId && void openPanelDocked("browser", parentSessionId)} className="text-label text-[var(--mode-accent)] hover:underline">Browser</button>
-            </div>
-          </WorkspaceSection>
-        </>
-      )}
-      <WorkspaceSection title="Subagents" summary={runs.length} defaultOpen>
-        {parentSessionId && runs.length > 0 ? (
-          <AgentRunRail parentSessionId={parentSessionId} onOpenRun={onOpenSubagent} showHeading={false} />
-        ) : (
-          <div className="text-label text-[var(--text-muted)]">No Subagents yet.</div>
-        )}
-      </WorkspaceSection>
-      <WorkspaceSection title="Sources" summary={sources.length}>
-        <div className="flex flex-col gap-1">
-          {sources.slice(0, 6).map((source) => (
-            <button
-              key={source.sourceId}
-              type="button"
-              data-workspace-source={source.sourceId}
-              disabled={sourceBusy === source.sourceId}
-              onClick={() => {
-                if (!parentSessionId) return;
-                setSourceBusy(source.sourceId);
-                void openAgentRunSource(source, parentSessionId, workspaceRoot, () => onOpenSurface("files"))
-                  .finally(() => setSourceBusy(null));
-              }}
-              className="truncate rounded-control px-1 py-0.5 text-left text-label text-[var(--text-secondary)] hover:bg-[rgba(255,255,255,0.05)]"
-              title={source.label}
-            >
-              {source.label}
-            </button>
-          ))}
-          {sources.length === 0 && <div className="text-label text-[var(--text-muted)]">No recorded sources.</div>}
-        </div>
-      </WorkspaceSection>
-      <WorkspaceSection title="Inputs" summary={inputs.length}>
-        <div className="flex flex-col gap-1">
-          {inputs.slice(0, 6).map((input) => (
-            <div key={input.inputId} className="truncate text-label text-[var(--text-secondary)]" title={input.content}>
-              {input.kind} · {input.content}
-            </div>
-          ))}
-          {inputs.length === 0 && <div className="text-label text-[var(--text-muted)]">No recorded inputs.</div>}
-        </div>
-      </WorkspaceSection>
-      {codeMode && (
-        <>
-          <WorkspaceSection title="Files" summary={workspaceRoot ? "project" : "none"}>
-            <button type="button" onClick={() => onOpenSurface("files")} className="text-label text-[var(--mode-accent)] hover:underline">Open code surface</button>
-          </WorkspaceSection>
-          <WorkspaceSection title="Artifacts" summary="session-owned">
-            <button type="button" onClick={() => onOpenSurface("artifacts")} className="text-label text-[var(--mode-accent)] hover:underline">Open artifacts</button>
-          </WorkspaceSection>
-        </>
-      )}
-      <WorkspaceSection title="Workstation" summary="arrange">
-        <div className="space-y-1 text-label text-[var(--text-muted)]">
-          <div>Drag a tab to a center or edge. Drag dividers to resize.</div>
-          <button type="button" onClick={() => resetWorkspaceLayout(WORKSTATION_LAYOUT_ID)} className="text-[var(--mode-accent)] hover:underline">Reset layout</button>
-        </div>
-      </WorkspaceSection>
-      </aside>
+      <WorkspaceCard
+        model={model}
+        mode={mode}
+        compact={compact}
+        projectLabel={projectRoot ? workspacePrimaryLabel(projectRoot, null).label : null}
+        workspaceLabel={workspaceLabel}
+        currentTaskId={currentTaskId}
+        menu={<WorkspacePaneMenu
+          actions={workspaceMenuActions(policy, Boolean(projectRoot))}
+          onAction={(action) => {
+            if (action === "resetLayout") resetWorkspaceLayout(WORKSTATION_LAYOUT_ID);
+            else onOpenSurface(action);
+          }}
+        />}
+        sectionOpen={sectionOpen}
+        onToggleSection={(id, open) => {
+          if (id === "sources" && !open) setSourceActionsOpen(false);
+          remember((store) => store.setSectionOpen(disclosureKey, id, open));
+        }}
+        onExpandSection={(id, expanded) => remember((store) => {
+          if (id === "progress") store.setProgressExpanded(disclosureKey, expanded);
+          else store.setSectionExpanded(disclosureKey, id, expanded);
+        })}
+        historyOpen={disclosure.historyOpen ?? false}
+        onToggleHistory={(open) => remember((store) => store.setHistoryOpen(disclosureKey, open))}
+        onEscalate={() => void chatStore.getState().setInteractionMode("agentic").catch(() => undefined)}
+        onRowAction={onRowAction}
+        isSourceBusy={(id) => sourceBusy === id}
+        sourceActionsOpen={sourceActionsOpen}
+        onAddSource={() => {
+          if (!sourceActionsOpen) remember((store) => store.setSectionOpen(disclosureKey, "sources", true));
+          setSourceActionsOpen((open) => !open);
+        }}
+        sourceActions={WORKSPACE_SOURCE_ACTIONS.map((action) => (
+          <button key={action.id} type="button" data-workspace-source-action={action.id}
+            onClick={() => runSourceAction(action.id)} className={rowButton}>
+            <Plus size={16} /><span>{action.label}</span>
+          </button>
+        ))}
+        branchPicker={branchPickerOpen && policy.promoteGit ? <BranchPicker
+          branches={gitBranches} loading={gitBranchLoading} error={gitBranchError}
+          onClose={() => setBranchPickerOpen(false)}
+          onCheckout={(name) => branchAction(() => checkoutBranch(name))}
+          onCreate={(name) => branchAction(() => createAndCheckoutBranch(name))}
+        /> : undefined}
+      />
+      {gitEntry.error && <div role="alert" className="absolute right-4 top-12 z-30 rounded-lg bg-[var(--glass-bg-strong)] p-3 text-[14px] text-[var(--status-red)]">{gitEntry.error}</div>}
+      {gitEntry.owner && <WorkspaceGitModal
+        key={gitEntry.owner}
+        sessionId={gitEntry.owner}
+        onClose={gitEntry.close}
+        onChanged={refreshGitWorkspace}
+      />}
     </div>
   );
 }
@@ -1658,11 +2161,25 @@ function SubagentChatSurface({
 
   useEffect(() => {
     let cancelled = false;
+    let unregisterRenderRoll: (() => void) | null = null;
+    let attachedRequestId: string | null = null;
     const synchronize = async () => {
-      if (store.getState().sessionId !== runId) await store.getState().loadSessionById(runId);
+      if (store.getState().sessionId !== runId) {
+        await store.getState().loadSessionById(runId);
+      } else {
+        await store.getState().reconcileSession(runId);
+      }
       if (cancelled) return;
-      const requestId = run.activeRequestId?.trim();
-      const messageId = run.activeAssistantMessageId?.trim();
+      // The pane may open after the backend already rolled A1 -> A2 while no
+      // renderer was mounted. Refresh the authoritative roster before choosing
+      // what request/message to attach to; the prop can legitimately be one
+      // event behind during that reopen race.
+      await useAgentRunStore.getState().load(parentSessionId).catch(() => undefined);
+      if (cancelled) return;
+      const latestRun = agentRunsFor(useAgentRunStore.getState(), parentSessionId)
+        .find((candidate) => candidate.sessionId === runId)?.run ?? run;
+      const requestId = latestRun.activeRequestId?.trim();
+      const messageId = latestRun.activeAssistantMessageId?.trim();
       if (!requestId || !messageId) {
         const attached = useInferenceStreamStore.getState().runsBySession[runId];
         if (attached) useInferenceStreamStore.getState().retireAttachedStream(runId, attached.requestId);
@@ -1671,7 +2188,14 @@ function SubagentChatSurface({
         return;
       }
 
+      let liveMessageId = messageId;
       const current = store.getState();
+      const durableSession = await loadSession(runId).catch(() => null);
+      if (cancelled) return;
+      const durableHost = durableSession?.messages.find((message) => message.id === messageId);
+      const heldHost = current.messages.find((message) => message.id === messageId);
+      let segmentContent = durableHost?.content ?? heldHost?.content ?? "";
+      let segmentReasoning = durableHost?.reasoningContent ?? heldHost?.reasoningContent ?? "";
       const shell: ChatTimelineMessage = {
         id: messageId,
         role: "assistant",
@@ -1689,36 +2213,151 @@ function SubagentChatSurface({
         activeAssistantMessageId: messageId,
       });
       const streaming = useStreamingMessageStore.getState();
-      if (!streaming.hasStream(messageId)) streaming.startStream(messageId);
-      else streaming.activateStream(messageId);
+      if (!streaming.hasStream(messageId)) {
+        streaming.startStream(messageId);
+        if (segmentContent || segmentReasoning) {
+          notifyStreamingMessage(messageId, segmentContent, segmentReasoning);
+        }
+      } else {
+        streaming.activateStream(messageId);
+        const attachedSnapshot = streaming.getStreamSnapshot(messageId);
+        segmentContent = attachedSnapshot?.content ?? segmentContent;
+        segmentReasoning = attachedSnapshot?.reasoningContent ?? segmentReasoning;
+      }
 
+      const settleLiveSegment = (status: "ready" | "stopped" | "error") => {
+        const snapshot = streaming.getStreamSnapshot(liveMessageId);
+        const finalContent = finalAssistantContent(
+          streaming.modelFacingContent(liveMessageId),
+          (snapshot?.flushedContentLength ?? 0) > 0,
+          segmentContent,
+        );
+        const finalReasoning = snapshot?.reasoningContent || segmentReasoning;
+        // The transcript message becomes self-sufficient BEFORE the live stream
+        // is retired. This is the same invariant Main relies on: switching the
+        // renderer from live stream -> message.content can never expose an empty
+        // assistant shell while the durable backend commit catches up.
+        store.setState((state) => ({
+          messages: settleAssistantMessageList(
+            state.messages,
+            liveMessageId,
+            {
+              requestId,
+              content: finalContent,
+              reasoningContent: finalReasoning,
+              status,
+            },
+          ),
+          isStreaming: false,
+          activeRequestId: state.activeRequestId === requestId ? null : state.activeRequestId,
+          activeAssistantMessageId:
+            state.activeAssistantMessageId === liveMessageId ? null : state.activeAssistantMessageId,
+        }));
+        streaming.stopStream(liveMessageId);
+      };
+
+      const hydrateCommittedTranscript = () => {
+        void (async () => {
+          // InferenceDone precedes the backend-owned run/session commit. Keep
+          // rendering the locally settled answer while the backend crosses that
+          // boundary, then replace the transcript from durable truth only after
+          // the roster proves this request no longer owns the worker.
+          for (let attempt = 0; attempt < 12; attempt += 1) {
+            await new Promise((resolve) => window.setTimeout(resolve, attempt === 0 ? 75 : 50));
+            if (cancelled) return;
+            await useAgentRunStore.getState().load(parentSessionId).catch(() => undefined);
+            if (cancelled) return;
+            const latest = agentRunsFor(useAgentRunStore.getState(), parentSessionId)
+              .find((candidate) => candidate.sessionId === runId)?.run;
+            if (!latest || latest.activeRequestId?.trim() !== requestId) {
+              await store.getState().loadSessionById(runId);
+              return;
+            }
+          }
+          // Bounded fallback: keep the already-settled local answer and merge
+          // whatever durable state is available rather than ever blanking it.
+          await store.getState().reconcileSession(runId);
+        })();
+      };
+
+      unregisterRenderRoll = listenForAssistantRenderSegmentRoll(requestId, (roll) => {
+        if (roll.sessionId && roll.sessionId !== runId) return;
+        const priorSnapshot = streaming.getStreamSnapshot(roll.hostMessageId);
+        const priorContent = finalAssistantContent(
+          streaming.modelFacingContent(roll.hostMessageId),
+          (priorSnapshot?.flushedContentLength ?? 0) > 0,
+          segmentContent,
+        );
+        const priorReasoning = priorSnapshot?.reasoningContent || segmentReasoning;
+
+        store.setState((state) => ({
+          messages: rollAttachedAssistantMessages(
+            state.messages,
+            roll,
+            priorContent,
+            priorReasoning,
+          ),
+          activeAssistantMessageId: roll.segmentId,
+          isStreaming: true,
+        }));
+        streaming.stopStream(roll.hostMessageId);
+        liveMessageId = roll.segmentId;
+        segmentContent = "";
+        segmentReasoning = "";
+        if (!streaming.hasStream(liveMessageId)) streaming.startStream(liveMessageId);
+        else streaming.activateStream(liveMessageId);
+        useInferenceStreamStore.getState().rerouteStreamHost(requestId, liveMessageId);
+        useSessionRuntimeStore.getState().applyEvent({
+          sessionId: runId,
+          requestId,
+          status: "streaming",
+          streamingMessageId: liveMessageId,
+        });
+
+        // The peer message is persisted before it is injected, but the mounted
+        // worker surface can learn about the rollover event before its own
+        // transcript has reconciled that message. Reconcile, then re-run the
+        // idempotent placement so chronology converges to A1 -> Agent -> A2
+        // without duplicating or clearing the live continuation.
+        void store.getState().reconcileSession(runId).then(() => {
+          store.setState((state) => ({
+            messages: rollAttachedAssistantMessages(
+              state.messages,
+              roll,
+              priorContent,
+              priorReasoning,
+            ),
+          }));
+        });
+      });
+
+      attachedRequestId = requestId;
       await useInferenceStreamStore.getState().attachStream(runId, requestId, {
         hostMessageId: messageId,
-        onToken: (payload, streamRun) => {
+        onToken: (payload) => {
           // streamReset is control state: the attached run was already
           // rewound to the committed boundary inside attachStream; sync the
           // visible surface (and fire the reasoning rollback) instead of
           // notifying with stale accumulated content.
           if (isStreamResetToken(payload)) {
-            useStreamingMessageStore.getState().resetToCommittedBoundary(messageId);
-            notifyStreamingMessage(messageId, streamRun.content, streamRun.reasoningContent);
+            streaming.resetToCommittedBoundary(liveMessageId);
+            const snapshot = streaming.getStreamSnapshot(liveMessageId);
+            segmentContent = snapshot?.content ?? "";
+            segmentReasoning = snapshot?.reasoningContent ?? "";
             return;
           }
-          notifyStreamingMessage(messageId, streamRun.content, streamRun.reasoningContent);
+          const kind = payload.kind ?? "content";
+          if (kind === "reasoning") segmentReasoning += payload.token;
+          else if (kind === "content") segmentContent += payload.token;
+          notifyStreamingMessage(liveMessageId, segmentContent, segmentReasoning);
         },
-        onDone: () => {
-          useStreamingMessageStore.getState().stopStream(messageId);
-          window.setTimeout(() => {
-            void useAgentRunStore.getState().load(parentSessionId);
-            void store.getState().loadSessionById(runId);
-          }, 75);
+        onDone: (payload) => {
+          settleLiveSegment(payload.finishReason === "abort" ? "stopped" : "ready");
+          hydrateCommittedTranscript();
         },
         onError: () => {
-          useStreamingMessageStore.getState().stopStream(messageId);
-          window.setTimeout(() => {
-            void useAgentRunStore.getState().load(parentSessionId);
-            void store.getState().loadSessionById(runId);
-          }, 75);
+          settleLiveSegment("error");
+          hydrateCommittedTranscript();
         },
       });
     };
@@ -1727,8 +2366,12 @@ function SubagentChatSurface({
     });
     return () => {
       cancelled = true;
+      unregisterRenderRoll?.();
+      if (attachedRequestId) {
+        useInferenceStreamStore.getState().detachAttachedStream(runId, attachedRequestId);
+      }
     };
-  }, [parentSessionId, run.activeAssistantMessageId, run.activeRequestId, runId, store]);
+  }, [parentSessionId, runId, store]);
 
   const adapter = useMemo<ChatSurfaceAdapter>(() => ({
     kind: "subagent",
@@ -1798,7 +2441,6 @@ function SubagentChatSurface({
             surfaceId={`run:${runId}`}
             sessionId={runId}
             setActiveView={setActiveView}
-            showLeftRail={false}
             sessionAdapter={adapter}
           />
         </WorkerAuthorityProvider>
@@ -1841,7 +2483,7 @@ function SessionWorkspaceLayout({ setActiveView }: { setActiveView: (view: ViewI
     }
     return names;
   }, [catalogMainDisplayNames, sessionListRefreshToken]);
-  const [runActionError, setRunActionError] = useState<string | null>(null);
+  const [runActionError, setRunActionError] = useState<{ runId: string; message: string } | null>(null);
   // P9.1: durable cleanup truth returned by complete-takeover — non-null means
   // the private workspace is retained despite finalization.
   const [takeoverCleanupWarning, setTakeoverCleanupWarning] = useState<{
@@ -1950,7 +2592,7 @@ function SessionWorkspaceLayout({ setActiveView }: { setActiveView: (view: ViewI
     return "center";
   };
 
-  const showGroupChrome = surfaces.length > 1 || surfaces.some((surface) => surface.kind === "main" && surface.resourceId);
+  const showGroupChrome = surfaces.length > 1;
   const displayNameForSurface = useCallback((surface: (typeof surfaces)[number]) => {
     const mainSessionId = surface.kind === "main"
       ? sessionBySurface[sessionSurfaceRoutingId(surface.id)] ?? surface.resourceId ?? null
@@ -1960,11 +2602,16 @@ function SessionWorkspaceLayout({ setActiveView }: { setActiveView: (view: ViewI
 
   return (
     <div
-      ref={containerRef}
       data-session-workspace
       data-layout-groups={geometry.groups.length}
       className="relative h-full w-full overflow-hidden bg-[var(--bg-base)]"
     >
+      <LeftRail activeView="chat" setActiveView={setActiveView} />
+      <div
+        ref={containerRef}
+        data-workstation-surface-region
+        className="absolute bottom-0 left-[60px] right-0 top-0 overflow-hidden"
+      >
       {surfaces.map((surface) => {
         const surfaceId = sessionSurfaceRoutingId(surface.id);
         const parentSessionId = surface.kind === "main"
@@ -1985,7 +2632,7 @@ function SessionWorkspaceLayout({ setActiveView }: { setActiveView: (view: ViewI
             transition={{ duration: 0.18, ease: "easeOut" }}
             aria-hidden={!active}
             className={cn(
-              "absolute min-h-0 min-w-0 overflow-hidden border border-[var(--glass-border)] bg-[var(--bg-base)] transition-[left,top,width,height] duration-150",
+              "absolute min-h-0 min-w-0 overflow-hidden border border-[var(--glass-border)] bg-[var(--bg-base)]",
               !active && "invisible pointer-events-none",
             )}
             style={{
@@ -1996,12 +2643,12 @@ function SessionWorkspaceLayout({ setActiveView }: { setActiveView: (view: ViewI
               paddingTop: showGroupChrome ? 36 : 0,
             }}
           >
+            <Activity mode={active ? "visible" : "hidden"}>
             <div className="relative h-full min-h-0 overflow-hidden">
               {surface.kind === "main" && (
                 <MainSessionPanel
                   surfaceId={surfaceId}
                   parentSessionId={parentSessionId}
-                  showLeftRail={surface.id === surfaces.find((candidate) => candidate.kind === "main")?.id}
                   setActiveView={setActiveView}
                   onOpenSubagent={(runId) => void openSubagent(parentSessionId, runId)}
                   onOpenSurface={(kind) => openCompatibleSurface(parentSessionId, kind)}
@@ -2018,21 +2665,23 @@ function SessionWorkspaceLayout({ setActiveView }: { setActiveView: (view: ViewI
                   ones are. They belong to this workspace's own surface rather
                   than to whichever surface has focus — clicking into a subagent
                   pane must not repoint the parent's diff view. */}
-              {(surface.kind === "diff" || surface.kind === "files") && (
+              {surface.kind === "diff" && (
                 <SessionPanelProviders sessionId={parentSessionId}>
                   <div className="flex h-full min-h-0 overflow-hidden">
-                    <AgentViewportPanel
-                      panelId="viewport"
-                      mode="docked"
-                      initialTab={surface.kind === "diff" ? "live_diff" : "code"}
-                      PanelChrome={({ children }) => <>{children}</>}
-                    />
+                    <LiveDiffPanel />
+                  </div>
+                </SessionPanelProviders>
+              )}
+              {surface.kind === "files" && (
+                <SessionPanelProviders sessionId={parentSessionId}>
+                  <div className="flex h-full min-h-0 overflow-hidden">
+                    <CodePanel />
                   </div>
                 </SessionPanelProviders>
               )}
               {surface.kind === "artifacts" && (
                 <SessionPanelProviders sessionId={parentSessionId}>
-                  <div className="flex h-full min-h-0 overflow-hidden"><ArtifactsTab /></div>
+                  <div className="flex h-full min-h-0 w-full overflow-hidden"><ArtifactsTab /></div>
                 </SessionPanelProviders>
               )}
               {surface.kind === "browser" && (
@@ -2063,11 +2712,12 @@ function SessionWorkspaceLayout({ setActiveView }: { setActiveView: (view: ViewI
               {surface.kind === "projectRoot" && (
                 <SessionPanelProviders sessionId={parentSessionId}>
                   <div className="flex h-full min-h-0 overflow-hidden">
-                    <CodeFilesDrawer onClose={() => closeWorkstationView(surface)} />
+                    <CodeFilesDrawer />
                   </div>
                 </SessionPanelProviders>
               )}
             </div>
+            </Activity>
           </motion.section>
         );
       })}
@@ -2081,10 +2731,10 @@ function SessionWorkspaceLayout({ setActiveView }: { setActiveView: (view: ViewI
           <div
             key={group.id}
             data-workspace-tab-group={group.id}
-            className="absolute z-50 flex h-9 min-w-0 items-center border border-[var(--glass-border)] bg-[rgba(24,24,28,0.94)] px-1 backdrop-blur-[24px] transition-[left,top,width] duration-150"
+            className="absolute z-50 flex h-9 min-w-0 items-center border border-[var(--glass-border)] bg-[rgba(24,24,28,0.94)] px-1 backdrop-blur-[24px]"
             style={{ left: `${rect.x * 100}%`, top: `${rect.y * 100}%`, width: `${rect.width * 100}%` }}
           >
-            <div className="flex min-w-0 flex-1 items-center overflow-x-auto">
+            <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto">
               {group.tabs.map((surface) => {
                 const run = surface.kind === "subagent" && surface.resourceId ? byId.get(surface.resourceId) ?? null : null;
                 const displayName = displayNameForSurface(surface);
@@ -2114,7 +2764,7 @@ function SessionWorkspaceLayout({ setActiveView }: { setActiveView: (view: ViewI
                       setDropTarget(null);
                     }}
                     className={cn(
-                      "flex h-8 shrink-0 items-center border-r border-[var(--glass-border)] text-label text-[var(--text-muted)]",
+                      "flex h-8 shrink-0 items-center rounded-control border border-[var(--glass-border)] text-label text-[var(--text-muted)]",
                       surface.id === group.activeId && "bg-[rgba(255,255,255,0.05)] text-[var(--text-primary)]",
                     )}
                   >
@@ -2136,7 +2786,7 @@ function SessionWorkspaceLayout({ setActiveView }: { setActiveView: (view: ViewI
                 );
               })}
             </div>
-            {activeRun && <WorkstationRunActions activeRun={activeRun} onError={setRunActionError} onCleanupWarning={setTakeoverCleanupWarning} />}
+            {activeRun && <WorkstationRunActions activeRun={activeRun} onError={(message) => setRunActionError(message ? { runId: activeRun.sessionId, message } : null)} onCleanupWarning={setTakeoverCleanupWarning} />}
             {activeRun && activeRun.run.integrationState === "conflict" && activeRun.run.conflictPaths && activeRun.run.conflictPaths.length > 0 && (
               <div className="pointer-events-none absolute right-2 top-10 z-[70] max-w-md rounded-control border border-[var(--glass-border)] bg-[rgba(20,20,24,0.92)] px-3 py-2 text-label text-[var(--text-primary)] shadow-lg">
                 Integration conflict — nothing was integrated. Conflicting files: {activeRun.run.conflictPaths.join(", ")}
@@ -2166,9 +2816,9 @@ function SessionWorkspaceLayout({ setActiveView }: { setActiveView: (view: ViewI
                 {takeoverCleanupWarning.message}
               </div>
             )}
-            {runActionError && (
-              <div className="pointer-events-none absolute right-2 top-10 z-[70] max-w-md rounded-control border border-[var(--glass-border)] bg-[rgba(20,20,24,0.92)] px-3 py-2 text-label text-[var(--text-primary)] shadow-lg">
-                {runActionError}
+            {activeRun && runActionError?.runId === activeRun.sessionId && takeoverActionErrorGroupId(geometry.groups, runActionError.runId) === group.id && (
+              <div data-takeover-action-error-run={activeRun.sessionId} className="pointer-events-none absolute right-2 top-10 z-[70] max-w-md rounded-control border border-[var(--glass-border)] bg-[rgba(20,20,24,0.96)] px-3 py-2 text-label text-[var(--text-primary)] shadow-lg">
+                {runActionError.message}
               </div>
             )}
             {/* Every tile that came from a panel can leave the window again,
@@ -2267,6 +2917,7 @@ function SessionWorkspaceLayout({ setActiveView }: { setActiveView: (view: ViewI
           )}
         </div>
       ))}
+      </div>
     </div>
   );
 }
@@ -2277,24 +2928,111 @@ function WorkstationRunActions({ activeRun, onError, onCleanupWarning }: { activ
   const refreshRuns = () => useAgentRunStore.getState().load(activeRun.run.parentSessionId);
   const setTakeoverCustody = (runId: string | null) => parentStore.setState({ activeTakeoverRunId: runId });
   const setRunActionError = onError;
+  const onErrorRef = useRef(onError);
+  onErrorRef.current = onError;
+  const parentRuns = useAgentRunStore((state) => agentRunsFor(state, activeRun.run.parentSessionId));
+  const [takeoverBlockers, setTakeoverBlockers] = useState<TakeoverDependencyBlocker[]>([]);
+  const [settlingChildId, setSettlingChildId] = useState<string | null>(null);
+  const isCurrentTakeover = activeRun.run.status === "taken_over" && activeRun.sessionId === activeTakeoverRunId;
+  const refreshTakeoverBlockers = useCallback(async () => {
+    if (!isCurrentTakeover) return;
+    try {
+      setTakeoverBlockers(await takeoverDependencyBlockers(activeRun.sessionId, activeRun.run.parentSessionId));
+    } catch (error) {
+      onErrorRef.current(`Could not inspect takeover dependencies: ${describeError(error)}`);
+    }
+  }, [activeRun.sessionId, activeRun.run.parentSessionId, isCurrentTakeover]);
+  useEffect(() => {
+    if (!isCurrentTakeover) {
+      setTakeoverBlockers([]);
+      return;
+    }
+    void refreshTakeoverBlockers();
+  }, [isCurrentTakeover, refreshTakeoverBlockers]);
+  const failedSharedChildren = failedSharedTakeoverChildren(parentRuns, takeoverBlockers, activeRun.sessionId);
+  const settleFailedChild = async (child: AgentRunSession) => {
+    if (settlingChildId || !isCurrentTakeover) return;
+    setSettlingChildId(child.sessionId);
+    setRunActionError(null);
+    try {
+      await settleTakeoverFailedChild(child.sessionId, activeRun.run.parentSessionId, activeRun.sessionId);
+      await refreshRuns();
+      await refreshTakeoverBlockers();
+    } catch (error) {
+      setRunActionError(`Failed child ${child.run.displayName} could not be settled: ${describeError(error)}`);
+    } finally {
+      setSettlingChildId(null);
+    }
+  };
+  const sourceDisposition = activeRun.run.detail?.result.sourceDisposition ?? null;
+  const reviewActionCopy = sourceDisposition === "pending_private_integration"
+    ? { accept: "Integrate & accept", discard: "Discard private result" }
+    : sourceDisposition === "already_in_effective_workspace" || sourceDisposition === "no_source_changes"
+      ? { accept: "Acknowledge", discard: "Dismiss review" }
+      : null;
   return (
               <div className="flex shrink-0 items-center gap-1 px-1">
-                {activeRun.run.status === "ready_for_review" && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setRunActionError(null);
-                      void acceptAgentRun(activeRun.sessionId, activeRun.run.parentSessionId)
-                        .then(refreshRuns)
-                        .catch(() => setRunActionError("Run could not be accepted. Review its integration and retained-output state."));
-                    }}
-                    className="rounded-control px-2 py-1 text-label text-[var(--status-green)] hover:bg-[rgba(255,255,255,0.05)]"
-                  >
-                    Accept
-                  </button>
-                )}
-                {activeRun.run.status === "taken_over" && activeRun.sessionId === activeTakeoverRunId && (
+                {activeRun.run.status === "ready_for_review" && reviewActionCopy && (
                   <>
+                    <button
+                      type="button"
+                      data-worker-result-review-action="accept"
+                      data-worker-result-source-disposition={sourceDisposition}
+                      onClick={() => {
+                        setRunActionError(null);
+                        void acceptAgentRun(activeRun.sessionId, activeRun.run.parentSessionId)
+                          .then(refreshRuns)
+                          .catch(() => setRunActionError(
+                            sourceDisposition === "pending_private_integration"
+                              ? "Private result could not be integrated and accepted. Review its integration and retained-output state."
+                              : "Worker Result could not be acknowledged. Review its retained-output state.",
+                          ));
+                      }}
+                      className="rounded-control px-2 py-1 text-label text-[var(--status-green)] hover:bg-[rgba(255,255,255,0.05)]"
+                    >
+                      {reviewActionCopy.accept}
+                    </button>
+                    <button
+                      type="button"
+                      data-worker-result-review-action="discard"
+                      data-worker-result-source-disposition={sourceDisposition}
+                      onClick={() => {
+                        setRunActionError(null);
+                        void discardAgentRun(activeRun.sessionId, activeRun.run.parentSessionId)
+                          .then(refreshRuns)
+                          .catch(() => setRunActionError(
+                            sourceDisposition === "pending_private_integration"
+                              ? "Private result could not be discarded safely."
+                              : "Worker Result review could not be dismissed.",
+                          ));
+                      }}
+                      className="rounded-control px-2 py-1 text-label text-[var(--text-muted)] hover:bg-[rgba(255,255,255,0.05)]"
+                    >
+                      {reviewActionCopy.discard}
+                    </button>
+                  </>
+                )}
+                {activeRun.run.status === "ready_for_review" && !reviewActionCopy && (
+                  <span className="px-2 py-1 text-label text-[var(--status-red)]">
+                    Result source disposition unavailable
+                  </span>
+                )}
+                {isCurrentTakeover && (
+                  <>
+                    {failedSharedChildren.map((child) => (
+                      <button
+                        key={child.sessionId}
+                        type="button"
+                        data-takeover-settle-failed-child={child.sessionId}
+                        disabled={settlingChildId !== null}
+                        title={`Settle ${child.run.status} shared reviewer ${child.run.displayName}: discard its pending review, preserve edits already in this takeover workspace. Does not discard the taken-over workspace.`}
+                        onClick={() => void settleFailedChild(child)}
+                        className="rounded-control px-2 py-1 text-label text-[var(--status-amber)] hover:bg-[rgba(255,255,255,0.05)] disabled:opacity-50"
+                      >
+                        {settlingChildId === child.sessionId ? "Settling…" : `Settle failed ${child.run.displayName}`}
+                      </button>
+                    ))}
+                    <button type="button" title="Refresh takeover dependencies" onClick={() => void refreshTakeoverBlockers()} className="rounded-control px-2 py-1 text-label text-[var(--text-muted)] hover:bg-[rgba(255,255,255,0.05)]">Refresh blockers</button>
                     <button type="button" onClick={() => {
                       setRunActionError(null);
                       onCleanupWarning(null);
@@ -2312,7 +3050,10 @@ function WorkstationRunActions({ activeRun, onError, onCleanupWarning }: { activ
                           return refreshRuns();
                         })
                         .then(() => setTakeoverCustody(null))
-                        .catch(() => setRunActionError("Takeover could not be completed. Review the run state and any integration conflicts."));
+                        .catch((error) => {
+                          setRunActionError(`Takeover could not be completed: ${describeError(error)}`);
+                          void refreshTakeoverBlockers();
+                        });
                     }} className="rounded-control px-2 py-1 text-label text-[var(--status-green)] hover:bg-[rgba(255,255,255,0.05)]">Complete takeover</button>
                     <button type="button" onClick={() => {
                       setRunActionError(null);
@@ -2338,59 +3079,189 @@ function WorkstationRunActions({ activeRun, onError, onCleanupWarning }: { activ
             );
 }
 
-function MainSessionPanel({ surfaceId, parentSessionId, showLeftRail, setActiveView, onOpenSubagent, onOpenSurface }: {
+function MainSessionPanel({ surfaceId, parentSessionId, setActiveView, onOpenSubagent, onOpenSurface }: {
   surfaceId: string;
   parentSessionId: string | null;
-  showLeftRail: boolean;
   setActiveView: (view: ViewId) => void;
   onOpenSubagent: (runId: string) => void;
   onOpenSurface: (kind: Exclude<WorkspaceSurfaceKind, "main" | "subagent">) => void;
 }) {
-  const [workspaceOpen, setWorkspaceOpen] = useState(false);
+  // One Workspace in every mode. Caveman projects the ZCode Office interface;
+  // Agentic Caveman and Code Dweller project the Coding interface. Precedence
+  // (plan §4.5): the user's own persisted choice for this session, then automatic
+  // arrival. Arrival is something new happening in the foreground session —
+  // a delegated run or an output in Agentic/Code (Caveman's panel is on
+  // demand), a plan's task list in every mode — never a mode switch, and
+  // never a background session.
+  const mode = useSurfaceChatStore(surfaceId, parentSessionId)((state) => state.interactionMode);
+  const policy = modeExperiencePolicy(mode);
+  const paneChoice = useWorkspaceDisclosureStore((state) => workspaceDisclosureFor(state, parentSessionId).pane);
+  // Every visible Main surface restores its own session's choices, not only
+  // the focused one.
+  useEffect(() => {
+    if (parentSessionId) void loadWorkspaceDisclosure(parentSessionId).catch(() => undefined);
+  }, [parentSessionId]);
+  const foreground = useFocusedSessionId() === parentSessionId;
+  const runCount = useAgentRunStore((state) =>
+    agentRunsFor(state, parentSessionId)
+      .map(toWorkspaceRunInput)
+      .filter((run) => classifyRun(run).lifecycle !== "historical")
+      .length
+  );
+  const outputCount = usePlanArtifactStore((state) => {
+    if (!parentSessionId) return 0;
+    const projection = planProjectionForSession(state, parentSessionId);
+    return (projection.current ? 1 : 0) + (projection.summary ? 1 : 0) + projection.deliverables.length;
+  });
+  const taskCount = usePlanArtifactStore((state) => planProjectionForSession(state, parentSessionId).tasks.length);
+  const [arrived, setArrived] = useState(false);
+  const arrivalRef = useRef({ sessionId: parentSessionId, runs: runCount, outputs: outputCount, tasks: taskCount });
+  useEffect(() => {
+    const previous = arrivalRef.current;
+    arrivalRef.current = { sessionId: parentSessionId, runs: runCount, outputs: outputCount, tasks: taskCount };
+    if (previous.sessionId !== parentSessionId) {
+      // A different session in this surface: its history is not an arrival.
+      setArrived(false);
+      return;
+    }
+    if (!foreground) return;
+    const tasksArrived = previous.tasks === 0 && taskCount > 0;
+    const workArrived = policy.promoteSubagents && (runCount > previous.runs || outputCount > previous.outputs);
+    if (tasksArrived || workArrived) setArrived(true);
+    // The policy is read at arrival time on purpose: a mode switch is not an
+    // arrival and must not re-run this.
+  }, [parentSessionId, runCount, outputCount, taskCount, foreground]);
+  const meaningful = runCount > 0 || outputCount > 0 || taskCount > 0;
+  const workspaceOpen = paneChoice ?? arrived;
+  const [workstationMenuOpen, setWorkstationMenuOpen] = useState(false);
+  const setWorkspaceChoice = (open: boolean) => {
+    if (!parentSessionId) {
+      setArrived(open);
+      return;
+    }
+    useWorkspaceDisclosureStore.getState().setPaneOpen(parentSessionId, open);
+    void persistWorkspaceDisclosure(parentSessionId).catch(() => undefined);
+  };
   return (
     <ChatSurface
       surfaceId={surfaceId}
       sessionId={parentSessionId}
-      showLeftRail={showLeftRail}
       setActiveView={setActiveView}
       chromeToggles={<>
         <BrowserToggle sessionId={parentSessionId} />
-        <SurfaceChromeToggle kind="workspace" icon={LayoutList} label="Workspace" open={workspaceOpen} onToggle={() => setWorkspaceOpen((value) => !value)} />
-        <NewSessionPanelControl />
+        <SurfaceChromeToggle
+          kind="workspace"
+          icon={LayoutList}
+          label={policy.workspaceTitle}
+          open={workspaceOpen}
+          hasContent={meaningful}
+          onToggle={() => setWorkspaceChoice(!workspaceOpen)}
+        />
+        <WorkstationMenuControl open={workstationMenuOpen} onOpenChange={setWorkstationMenuOpen} />
       </>}
-      workspace={workspaceOpen && <ParentWorkspacePane parentSessionId={parentSessionId} onOpenSubagent={onOpenSubagent} onOpenSurface={onOpenSurface} />}
+      workspace={workspaceOpen && !workstationMenuOpen && <ParentWorkspacePane parentSessionId={parentSessionId} onOpenSubagent={onOpenSubagent} onOpenSurface={onOpenSurface} />}
     />
   );
 }
 
-function NewSessionPanelControl() {
+/**
+ * The workstation overflow menu.
+ *
+ * Replaces a bare "+" that could only do one thing. Adding a session panel is
+ * still here, alongside the destinations that used to be a second entrance in
+ * the Tools drawer. Cave Painting dispatches the same event the Ctrl+Alt+P
+ * shortcut does rather than reaching into the overlay a second way.
+ */
+function WorkstationMenuControl({
+  open,
+  onOpenChange,
+}: {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+}) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  return <>
-    <button
-      type="button"
-      data-new-session-panel
-      title="New session panel"
-      aria-label="New session panel"
-      disabled={busy}
-      onClick={() => {
-        setBusy(true);
-        setError(null);
-        void createSessionInWorkstation().catch((error) => setError(describeError(error))).finally(() => setBusy(false));
-      }}
-      className="flex h-[30px] w-[30px] items-center justify-center rounded-panel text-[var(--text-muted)] transition hover:bg-[rgba(231,229,224,0.09)] hover:text-[var(--text-secondary)] disabled:opacity-50"
-    >
-      <Plus size={14} />
-    </button>
-    {error && <span role="alert" className="absolute right-0 top-9 rounded-panel bg-[var(--bg-base)] p-2 text-meta text-[var(--status-red)]">{error}</span>}
-  </>;
+  const items = buildWorkstationMenuItems(true);
+
+  useEffect(() => {
+    if (!open) return;
+    const onPointerDown = (event: Event) => {
+      const target = event.target;
+      if (target instanceof Element && !target.closest("[data-workstation-menu]")) onOpenChange(false);
+    };
+    const onKeyDown = (event: Event) => {
+      if ((event as globalThis.KeyboardEvent).key === "Escape") onOpenChange(false);
+    };
+    window.addEventListener("mousedown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("mousedown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [onOpenChange, open]);
+
+  const run = (action: WorkstationMenuAction) => {
+    onOpenChange(false);
+    if (action === "newSessionPanel") {
+      setBusy(true);
+      setError(null);
+      void createSessionInWorkstation()
+        .catch((reason) => setError(describeError(reason)))
+        .finally(() => setBusy(false));
+      return;
+    }
+    if (action === "cavePainting") {
+      window.dispatchEvent(new CustomEvent("cave-paintings:open"));
+      return;
+    }
+    void togglePanelDocked(action).catch(() => undefined);
+  };
+
+  return (
+    <div data-workstation-menu className="relative">
+      <button
+        type="button"
+        data-workstation-menu-toggle
+        title="More"
+        aria-label="More"
+        aria-expanded={open}
+        disabled={busy}
+        onClick={() => onOpenChange(!open)}
+        className="flex h-[30px] w-[30px] items-center justify-center rounded-panel text-[var(--text-muted)] transition hover:bg-[rgba(231,229,224,0.09)] hover:text-[var(--text-secondary)] disabled:opacity-50"
+      >
+        <MoreVertical size={14} />
+      </button>
+      {open && (
+        <div
+          role="menu"
+          className="absolute right-0 top-9 z-50 min-w-[196px] overflow-hidden rounded-overlay border border-[var(--glass-border-hi)] bg-[rgba(28,28,32,0.94)] py-1 shadow-[0_18px_44px_rgba(0,0,0,0.5)] backdrop-blur-[24px]"
+        >
+          {items.map((item) => (
+            <button
+              key={item.action}
+              type="button"
+              role="menuitem"
+              data-workstation-menu-action={item.action}
+              onClick={() => run(item.action)}
+              className="flex w-full items-center gap-3 px-3 py-1.5 text-left text-meta text-[var(--text-secondary)] transition hover:bg-[rgba(255,255,255,0.06)] hover:text-[var(--text-primary)]"
+            >
+              <span className="min-w-0 flex-1 truncate">{item.title}</span>
+              {item.keyHint && (
+                <span className="mono shrink-0 text-micro text-[var(--text-muted)]">{item.keyHint}</span>
+              )}
+            </button>
+          ))}
+        </div>
+      )}
+      {error && <span role="alert" className="absolute right-0 top-9 rounded-panel bg-[var(--bg-base)] p-2 text-meta text-[var(--status-red)]">{error}</span>}
+    </div>
+  );
 }
 
 function ChatSurface({
   surfaceId,
   sessionId,
   setActiveView,
-  showLeftRail = true,
   sessionAdapter,
   workspace,
   chromeToggles,
@@ -2400,7 +3271,6 @@ function ChatSurface({
   /** The session this surface displays. Its store is resolved from this id. */
   sessionId: string | null;
   setActiveView: (view: ViewId) => void;
-  showLeftRail?: boolean;
   sessionAdapter?: ChatSurfaceAdapter;
   workspace?: ReactNode;
   /** Session and panel controls in the top-right row. */
@@ -2415,11 +3285,18 @@ function ChatSurface({
   const codeModeStore = useOwnedCodeModeStore(surfaceId, sessionId, surfaceSessionId);
   const setSurfaceSession = useSurfaceFocusStore((state) => state.setSurfaceSession);
   const focusSurface = useSurfaceFocusStore((state) => state.focusSurface);
+  const registerPermissionSurface = usePermissionSurfaceRegistry(
+    (state) => state.register,
+  );
   // Routing is presentation: it records which session this surface shows so
   // app-level chrome can describe it. Nothing session-owned reads it.
   useEffect(() => {
     setSurfaceSession(surfaceId, surfaceSessionId);
   }, [setSurfaceSession, surfaceId, surfaceSessionId]);
+  useEffect(
+    () => registerPermissionSurface(surfaceSessionId),
+    [registerPermissionSurface, surfaceSessionId],
+  );
   const [showContextDetails, setShowContextDetails] = useState(false);
   const sessionTitle = chatStore((state) => state.sessionTitle);
   useEffect(() => {
@@ -2431,9 +3308,7 @@ function ChatSurface({
   const messages = chatStore((state) => state.messages);
   const theme = modeTheme[interactionMode];
   const reflowStyle = useChatReflowStyle();
-  const contentLeft = showLeftRail
-    ? "calc(60px + var(--chat-reflow-left))"
-    : "var(--chat-reflow-left)";
+  const contentLeft = "var(--chat-reflow-left)";
   const modeStyle = {
     "--mode-accent": theme.accentVar,
     "--mode-accent-rgb": theme.accentRgb,
@@ -2460,7 +3335,6 @@ function ChatSurface({
         style={{ left: contentLeft }}
         className="pointer-events-none absolute right-0 top-0 z-20 h-[2px] bg-[linear-gradient(90deg,transparent,rgba(var(--mode-accent-rgb),0.55),transparent)] transition-[background] duration-[250ms] ease-in-out"
       />
-      {showLeftRail && <LeftRail activeView="chat" setActiveView={setActiveView} chatChrome />}
       {chromeToggles && (
         <div className="absolute right-3 top-2 z-30 flex items-center gap-1">
           {chromeToggles}
@@ -2571,6 +3445,10 @@ function DetachedPanelShell({ panelId, sessionId }: { panelId: PanelId; sessionI
   // registration is only ever read back by itself.
   const codeModeStore = useOwnedCodeModeStore(`detached:${panelId}`, sessionId);
   const loadSessionById = chatStore((state) => state.loadSessionById);
+  const mainAgentDisplayName = chatStore((state) => state.mainAgentDisplayName);
+  const detachedPanelTitle = mainAgentDisplayName?.trim()
+    ? `${mainAgentDisplayName.trim()} · ${workstationPanelLabel(panelId)}`
+    : workstationPanelLabel(panelId);
 
   useEffect(() => {
     if (!sessionId) return;
@@ -2583,6 +3461,10 @@ function DetachedPanelShell({ panelId, sessionId }: { panelId: PanelId; sessionI
     })();
   }, [loadSessionById, panelId, sessionId]);
 
+  useEffect(() => {
+    void getCurrentWindow().setTitle(`${detachedPanelTitle} - Code Dweller`).catch(() => undefined);
+  }, [detachedPanelTitle]);
+
   return (
     <ChatHistoryStoreProvider store={chatStore}>
     <CodeModeStoreProvider store={codeModeStore}>
@@ -2593,9 +3475,18 @@ function DetachedPanelShell({ panelId, sessionId }: { panelId: PanelId; sessionI
     >
       <AccessibilityRuntime />
       <Ambient />
-      {panelId === "viewport" && <AgentViewportPanel panelId="viewport" mode="detached" PanelChrome={PanelChrome} />}
+      {panelId === "files" && (
+        <PanelChrome panelId="files" mode="detached" ownerSessionId={sessionId} chromeTitle={detachedPanelTitle}>
+          <CodePanel />
+        </PanelChrome>
+      )}
+      {panelId === "diff" && (
+        <PanelChrome panelId="diff" mode="detached" ownerSessionId={sessionId} chromeTitle={detachedPanelTitle}>
+          <LiveDiffPanel />
+        </PanelChrome>
+      )}
       {panelId === "artifacts" && (
-        <PanelChrome panelId="artifacts" mode="detached">
+        <PanelChrome panelId="artifacts" mode="detached" ownerSessionId={sessionId} chromeTitle={detachedPanelTitle}>
           <ArtifactsTab />
         </PanelChrome>
       )}
@@ -2605,7 +3496,7 @@ function DetachedPanelShell({ panelId, sessionId }: { panelId: PanelId; sessionI
         </PanelChrome>
       )}
       {panelId === "agents" && (
-        <PanelChrome panelId="agents" mode="detached">
+        <PanelChrome panelId="agents" mode="detached" ownerSessionId={sessionId} chromeTitle={detachedPanelTitle}>
           <AgentRunSurface />
         </PanelChrome>
       )}
@@ -2621,6 +3512,8 @@ function PanelChrome({
   mode,
   rightOffset = 0,
   headerless = false,
+  ownerSessionId,
+  chromeTitle,
   children,
 }: {
   panelId: PanelId;
@@ -2628,6 +3521,10 @@ function PanelChrome({
   rightOffset?: number;
   /** The panel supplies its own title row; see the browser's tab strip. */
   headerless?: boolean;
+  /** Detached panels know their owner from the URL before shared UI state hydrates. */
+  ownerSessionId?: string | null;
+  /** Detached workspace surfaces keep the same owner · panel identity as their tab. */
+  chromeTitle?: string;
   children: ReactNode;
 }) {
   const surfaceCodeMode = useCodeModeStoreForSurface();
@@ -2635,14 +3532,16 @@ function PanelChrome({
   const Icon = config.icon;
   const panelRef = useRef<HTMLElement | null>(null);
   const codeActiveFilePath = surfaceCodeMode((state) => state.activeFilePath);
-  const panelSessionId = useSessionUiStore((state) => state.activeSessionId);
+  const activePanelSessionId = useSessionUiStore((state) => state.activeSessionId);
+  const panelSessionId = ownerSessionId ?? activePanelSessionId;
+  const displayedChromeTitle = chromeTitle ?? config.chromeTitle;
   const panelWidth = useSessionUiStore((state) => state.panelDockWidth(panelId));
   const setPanelWidth = useSessionUiStore((state) => state.setPanelWidth);
   const setPanelWidthForSession = useSessionUiStore((state) => state.setPanelWidthForSession);
-  const showViewportCodePath = panelId === "viewport" && Boolean(codeActiveFilePath);
+  const showCodePath = panelId === "files" && Boolean(codeActiveFilePath);
   const panelStyle = mode === "docked" ? { right: 24 + rightOffset, width: panelWidth } : undefined;
   const dockedInset =
-    panelId === "agents" || panelId === "viewport" || panelId === "console"
+    panelId === "agents" || panelId === "files" || panelId === "diff" || panelId === "console"
       // `top-4` put these under the workspace tab strip. The strip is `h-9` at
       // z-50 and these asides are z-20, so the strip painted straight over the
       // panel's own header -- the console title rendered as a clipped "CONSOLE"
@@ -2744,7 +3643,8 @@ function PanelChrome({
       )}
     >
       {mode === "docked" &&
-        (panelId === "viewport" ||
+        (panelId === "files" ||
+          panelId === "diff" ||
           panelId === "agents" ||
           panelId === "browser" ||
           panelId === "artifacts") && (
@@ -2761,9 +3661,9 @@ function PanelChrome({
       <div className="flex h-11 shrink-0 items-center gap-2 border-b border-[var(--glass-border)] px-3.5">
         <Icon size={13} style={{ color: toneVar[config.tone] }} />
         <span className="mono min-w-0 shrink-0 truncate text-meta font-semibold uppercase tracking-[2px] text-[var(--text-secondary)]">
-          {config.chromeTitle}
+          {displayedChromeTitle}
         </span>
-        {showViewportCodePath ? (
+        {showCodePath ? (
           <span className="mono min-w-0 flex-1 truncate text-meta font-semibold tracking-[0.3px] text-[var(--text-muted)]">
             &middot; {codeActiveFilePath}
           </span>
@@ -2773,7 +3673,7 @@ function PanelChrome({
         {mode === "docked" ? (
           <button
             data-panel-popout={panelId}
-            title={`Pop out ${config.chromeTitle}`}
+            title={`Pop out ${displayedChromeTitle}`}
             onClick={() => panelSessionId && void detachPanel(panelId, panelSessionId)}
             className="flex h-[22px] w-[22px] items-center justify-center rounded-control border border-transparent text-[var(--text-secondary)] transition hover:border-[var(--glass-border-hi)] hover:text-[var(--mode-accent)]"
           >
@@ -2782,21 +3682,23 @@ function PanelChrome({
         ) : (
           <button
             data-panel-dock={panelId}
-            title={`Dock ${config.chromeTitle}`}
+            title={`Dock ${displayedChromeTitle}`}
             onClick={() => panelSessionId && void requestDockFromDetached(panelId, panelSessionId)}
             className="mono rounded-panel border border-[rgba(var(--mode-accent-rgb),0.28)] bg-[rgba(231,229,224,0.09)] px-2 py-1 text-meta font-semibold uppercase text-[var(--mode-accent)]"
           >
             Dock
           </button>
         )}
-        <button
-          data-panel-close={panelId}
-          title={`Close ${config.chromeTitle}`}
-          onClick={() => panelSessionId && void closePanel(panelId, panelSessionId)}
-          className="flex h-[22px] w-[22px] items-center justify-center rounded-control border border-transparent text-[var(--text-secondary)] transition hover:border-[var(--glass-border-hi)] hover:text-[var(--status-red)]"
-        >
-          <X size={11} />
-        </button>
+        {mode === "docked" && (
+          <button
+            data-panel-close={panelId}
+            title={`Close ${displayedChromeTitle}`}
+            onClick={() => panelSessionId && void closePanel(panelId, panelSessionId)}
+            className="flex h-[22px] w-[22px] items-center justify-center rounded-control border border-transparent text-[var(--text-secondary)] transition hover:border-[var(--glass-border-hi)] hover:text-[var(--status-red)]"
+          >
+            <X size={11} />
+          </button>
+        )}
       </div>
       )}
       {children}
@@ -2804,12 +3706,14 @@ function PanelChrome({
   );
 }
 
-function CodeFilesDrawer({ onClose }: { onClose?: () => void } = {}) {
+function CodeFilesDrawer() {
   const surfaceCodeMode = useCodeModeStoreForSurface();
   const surfaceChatStore = useChatHistoryStoreForSurface();
   useTransitionLifecycle("CodeFilesDrawer");
+  useWorkspaceCodeHydration(true);
   const interactionMode = surfaceChatStore((state) => state.interactionMode);
-  const sessionWorkspaceRoot = surfaceChatStore((state) => state.workspaceRoot);
+  const surfaceSessionId = surfaceChatStore((state) => state.sessionId);
+  const ensureSession = surfaceChatStore((state) => state.ensureSession);
   const panelSessionId = surfaceChatStore(uiModelActionSessionId);
   // P9.1: takeover custody reroutes this surface's root into a run's private
   // checkout; the run's backend display name is the primary identity there.
@@ -2823,13 +3727,57 @@ function CodeFilesDrawer({ onClose }: { onClose?: () => void } = {}) {
     ? runs.find((session) => session.sessionId === takeoverRunId)?.run.displayName ?? null
     : null;
   const workspaceRoot = surfaceCodeMode((state) => state.workspaceRoot);
-  // The header names the root the code tools operate on. User-owned project
-  // roots may remain tooltip detail; a taken-over worker checkout is identified
-  // only by the run's logical label in normal UI.
-  const codeModeWorkspaceIdentity = workspacePrimaryLabel(workspaceRoot, takeoverRunLabel);
   const tree = surfaceCodeMode((state) => state.tree);
+  const [workspaceStatus, setWorkspaceStatus] = useState<SessionWorkspaceStatus | null>(null);
+  useEffect(() => {
+    if (!surfaceSessionId) {
+      setWorkspaceStatus(null);
+      return;
+    }
+    let cancelled = false;
+    void sessionWorkspaceStatus(surfaceSessionId).then((next) => {
+      if (!cancelled) setWorkspaceStatus(next);
+    }).catch(() => {
+      if (!cancelled) setWorkspaceStatus(null);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [surfaceSessionId, takeoverRunId, tree?.root]);
+  const projectedAssignment = workspaceStatus?.assignment ?? null;
+  const effectiveRoot = projectedAssignment?.effectiveRoot ?? tree?.root ?? workspaceRoot;
+  const effectiveKind = projectedAssignment?.custodyRunSessionId
+    ? "W"
+    : projectedAssignment?.placement === "main_isolated"
+      ? "M"
+      : projectedAssignment?.placement === "private_child"
+        ? "W"
+        : projectedAssignment?.placement === "shared_parent"
+          ? "shared"
+          : effectiveRoot
+            ? "R"
+            : "none";
+  // User-owned R may expose its physical path. Managed M/W roots stay logical:
+  // backend assignment identity chooses the label, not the shape of an internal
+  // checkout path.
+  const codeModeWorkspaceLabel = effectiveKind === "W"
+    ? (takeoverRunLabel ?? "Private workspace")
+    : effectiveKind === "M"
+      ? "Isolated Main workspace"
+      : effectiveKind === "shared"
+        ? "Main workspace"
+        : effectiveRoot
+          ? workspacePrimaryLabel(effectiveRoot, null).label
+          : "No workspace";
+  const codeModeWorkspaceTitle = effectiveKind === "R" && effectiveRoot
+    ? displayPath(effectiveRoot)
+    : undefined;
+  const trackedFoldersVisible = Boolean(
+    workspaceRoot && surfaceSessionId && workspaceStatus?.ownerKind === "main_session",
+  );
+  const trackedFolders = useTrackedFolders(trackedFoldersVisible ? surfaceSessionId : null);
+  const [addingWritableFolder, setAddingWritableFolder] = useState(false);
   const activeFilePath = surfaceCodeMode((state) => state.activeFilePath);
-  const loadWorkspace = surfaceCodeMode((state) => state.loadWorkspace);
   const selectFile = surfaceCodeMode((state) => state.selectFile);
   const setDiffScope = surfaceCodeMode((state) => state.setDiffScope);
   const pickWorkspaceRoot = surfaceCodeMode((state) => state.pickWorkspaceRoot);
@@ -2844,20 +3792,66 @@ function CodeFilesDrawer({ onClose }: { onClose?: () => void } = {}) {
   const checkoutBranch = surfaceCodeMode((state) => state.checkoutBranch);
   const createAndCheckoutBranch = surfaceCodeMode((state) => state.createAndCheckoutBranch);
   const lastError = surfaceCodeMode((state) => state.lastError);
-  const files = tree?.files ?? [];
-  const nodes = useMemo(
-    () => buildWorkspaceTreeNodes(files, tree?.directoryStats),
-    [files, tree?.directoryStats],
-  );
   const branchLabel = gitStatus?.currentBranch || gitBranches?.current || tree?.branch || "no-root";
   // Folders start collapsed: the set holds only folders the user opened, so a
   // tree refresh can never re-expand anything the user didn't open themselves.
   const [expandedFolders, setExpandedFolders] = useState<ReadonlySet<string>>(new Set());
   const [branchPickerOpen, setBranchPickerOpen] = useState(false);
   const [treeSearch, setTreeSearch] = useState("");
+  const [directoryEntriesByPath, setDirectoryEntriesByPath] = useState<Record<string, WorkspaceDirectoryEntry[]>>({});
+  const [loadingDirectories, setLoadingDirectories] = useState<ReadonlySet<string>>(new Set());
+  const [treeBrowserError, setTreeBrowserError] = useState<string | null>(null);
+  const [writableLocationsState, setWritableLocationsState] = useState<{ root: string; locations: AdditionalWritableLocation[] } | null>(null);
+  const writableLocations = writableLocationsState?.root === workspaceRoot ? writableLocationsState.locations : [];
+  useEffect(() => {
+    if (!workspaceRoot || !trackedFoldersVisible) return;
+    let cancelled = false;
+    let revision = 0;
+    const refresh = async () => {
+      const request = ++revision;
+      try {
+        const locations = await listAdditionalWritableLocations(workspaceRoot);
+        if (!cancelled && request === revision) setWritableLocationsState({ root: workspaceRoot, locations });
+      } catch (error) {
+        if (!cancelled && request === revision) setTreeBrowserError(describeError(error));
+      }
+    };
+    const changed = (event: Event) => {
+      if ((event as CustomEvent<string>).detail === workspaceRoot) void refresh();
+    };
+    window.addEventListener(WRITABLE_LOCATIONS_CHANGED, changed);
+    void refresh();
+    return () => {
+      cancelled = true;
+      window.removeEventListener(WRITABLE_LOCATIONS_CHANGED, changed);
+    };
+  }, [workspaceRoot, trackedFoldersVisible]);
+  const [treeSearchResult, setTreeSearchResult] = useState<WorkspaceFileSearchResult | null>(null);
+  const [treeSearchLoading, setTreeSearchLoading] = useState(false);
+  const loadedDirectoryPathsRef = useRef<Set<string>>(new Set());
+  const nodes = useMemo(
+    () => workspaceDirectoryEntriesToNodes(
+      directoryEntriesByPath[""] ?? [],
+      tree?.files,
+      tree?.directoryStats,
+    ),
+    [directoryEntriesByPath, tree?.directoryStats, tree?.files],
+  );
+  const childrenByFolder = useMemo(() => {
+    const children: Record<string, WorkspaceTreeNode[]> = {};
+    for (const [path, entries] of Object.entries(directoryEntriesByPath)) {
+      if (!path) continue;
+      children[path] = workspaceDirectoryEntriesToNodes(entries, tree?.files, tree?.directoryStats);
+    }
+    return children;
+  }, [directoryEntriesByPath, tree?.directoryStats, tree?.files]);
+  const searchNodes = useMemo(
+    () => buildWorkspaceTreeNodes(treeSearchResult?.files ?? [], treeSearchResult?.directoryStats ?? []),
+    [treeSearchResult],
+  );
   const { nodes: searchedNodes, matchedFolders } = useMemo(
-    () => filterWorkspaceTreeNodes(nodes, treeSearch),
-    [nodes, treeSearch],
+    () => filterWorkspaceTreeNodes(searchNodes, treeSearch),
+    [searchNodes, treeSearch],
   );
   const visibleNodes = treeSearch.trim() ? searchedNodes : nodes;
   const effectiveExpandedFolders = treeSearch.trim()
@@ -2865,15 +3859,87 @@ function CodeFilesDrawer({ onClose }: { onClose?: () => void } = {}) {
     : expandedFolders;
   const [treeContextMenu, setTreeContextMenu] = useState<TreeContextMenuState | null>(null);
 
-  useEffect(() => {
-    void loadWorkspace(sessionWorkspaceRoot);
-  }, [loadWorkspace, sessionWorkspaceRoot]);
+  const loadDirectoryPath = useCallback(async (path: string) => {
+    if (!workspaceRoot) return;
+    const expectedRoot = workspaceRoot;
+    setLoadingDirectories((current) => {
+      const next = new Set(current);
+      next.add(path);
+      return next;
+    });
+    try {
+      const listing = await codeModeWorkspaceDirectory(path, surfaceSessionId);
+      if (surfaceCodeMode.getState().workspaceRoot !== expectedRoot) return;
+      loadedDirectoryPathsRef.current.add(path);
+      setDirectoryEntriesByPath((current) => ({ ...current, [path]: listing.entries }));
+      setTreeBrowserError(null);
+    } catch (error) {
+      if (surfaceCodeMode.getState().workspaceRoot === expectedRoot) {
+        setTreeBrowserError(describeError(error));
+      }
+    } finally {
+      if (surfaceCodeMode.getState().workspaceRoot === expectedRoot) {
+        setLoadingDirectories((current) => {
+          const next = new Set(current);
+          next.delete(path);
+          return next;
+        });
+      }
+    }
+  }, [surfaceCodeMode, surfaceSessionId, workspaceRoot]);
 
   useEffect(() => {
     // A different root is a different tree; the previous root's expansion
     // paths are not user intent for this one.
     setExpandedFolders(new Set());
-  }, [workspaceRoot]);
+    loadedDirectoryPathsRef.current = new Set();
+    setDirectoryEntriesByPath({});
+    setLoadingDirectories(new Set());
+    setTreeBrowserError(null);
+    setTreeSearch("");
+    setTreeSearchResult(null);
+    if (workspaceRoot) void loadDirectoryPath("");
+  }, [loadDirectoryPath, workspaceRoot]);
+
+  useEffect(() => {
+    if (!workspaceRoot || !tree) return;
+    for (const path of loadedDirectoryPathsRef.current) {
+      void loadDirectoryPath(path);
+    }
+  }, [loadDirectoryPath, tree, workspaceRoot]);
+
+  useEffect(() => {
+    const query = treeSearch.trim();
+    if (!workspaceRoot || !query) {
+      setTreeSearchResult(null);
+      setTreeSearchLoading(false);
+      return;
+    }
+    let cancelled = false;
+    setTreeSearchLoading(true);
+    const timer = window.setTimeout(() => {
+      void codeModeWorkspaceFileSearch(query, surfaceSessionId)
+        .then((result) => {
+          if (!cancelled) {
+            setTreeSearchResult(result);
+            setTreeBrowserError(null);
+          }
+        })
+        .catch((error) => {
+          if (!cancelled) {
+            setTreeSearchResult(null);
+            setTreeBrowserError(describeError(error));
+          }
+        })
+        .finally(() => {
+          if (!cancelled) setTreeSearchLoading(false);
+        });
+    }, 120);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [surfaceSessionId, tree, treeSearch, workspaceRoot]);
 
   useEffect(() => {
     if (!branchPickerOpen) return;
@@ -2882,19 +3948,60 @@ function CodeFilesDrawer({ onClose }: { onClose?: () => void } = {}) {
   }, [branchPickerOpen, refreshGitBranches, refreshGitStatus]);
 
   const handleFolderClick = (path: string) => {
+    const opening = !expandedFolders.has(path);
     setExpandedFolders((current) => toggleFolderExpansion(current, path));
+    if (opening && !treeSearch.trim() && !loadedDirectoryPathsRef.current.has(path)) {
+      void loadDirectoryPath(path);
+    }
     // Selecting a folder scopes the diff area to the combined diffs of every
     // changed file beneath it; selecting a file narrows to that file alone.
     setDiffScope({ path, kind: "folder" });
   };
 
-  const requestCodeTabFocus = surfaceCodeMode((state) => state.requestCodeTabFocus);
+  const selectProjectRoot = async () => {
+    const picked = await pickWorkspaceRoot();
+    if (!picked) return;
+    let ownerSessionId = surfaceChatStore.getState().sessionId;
+    if (!ownerSessionId) {
+      ownerSessionId = await ensureSession();
+      await adoptBlankCodeModeStore(surfaceCodeMode, ownerSessionId);
+    }
+  };
+
+  const addWritableFolder = async () => {
+    if (!workspaceRoot || addingWritableFolder) return;
+    const targetRoot = workspaceRoot;
+    setAddingWritableFolder(true);
+    try {
+      const path = await pickProjectRootFolder("Add read/write folder to this workspace");
+      if (!path || surfaceCodeMode.getState().workspaceRoot !== targetRoot) return;
+      await addAdditionalWritableLocation(targetRoot, path);
+      setTreeBrowserError(null);
+    } catch (error) {
+      setTreeBrowserError(describeError(error));
+    } finally {
+      setAddingWritableFolder(false);
+    }
+  };
 
   const handleFileClick = (path: string) => {
     setDiffScope({ path, kind: "file" });
     void selectFile(path);
-    if (panelSessionId) void openPanelDocked("viewport", panelSessionId).catch(() => undefined);
-    requestCodeTabFocus();
+    if (panelSessionId) openCodeSurface(panelSessionId);
+  };
+
+  const removeWritableFolder = async (path: string) => {
+    if (!workspaceRoot || addingWritableFolder) return;
+    const targetRoot = workspaceRoot;
+    setAddingWritableFolder(true);
+    try {
+      await removeAdditionalWritableLocation(targetRoot, path);
+      if (surfaceCodeMode.getState().workspaceRoot === targetRoot) setTreeBrowserError(null);
+    } catch (error) {
+      if (surfaceCodeMode.getState().workspaceRoot === targetRoot) setTreeBrowserError(describeError(error));
+    } finally {
+      setAddingWritableFolder(false);
+    }
   };
 
   return (
@@ -2905,6 +4012,7 @@ function CodeFilesDrawer({ onClose }: { onClose?: () => void } = {}) {
       data-code-files-drawer="true"
       data-panel-id="projectRoot"
       data-workspace-root={workspaceRoot ?? ""}
+      data-effective-workspace-kind={effectiveKind}
       data-branch={tree?.branch ?? ""}
       data-aggregate-added={tree?.aggregateAdded ?? 0}
       data-aggregate-removed={tree?.aggregateRemoved ?? 0}
@@ -2912,32 +4020,67 @@ function CodeFilesDrawer({ onClose }: { onClose?: () => void } = {}) {
       // tab are its chrome, so it carries no geometry of its own any more.
       className="flex h-full min-h-0 w-full flex-col overflow-hidden bg-[rgba(28,28,32,0.66)] backdrop-blur-[34px]"
     >
-      <div className="flex items-center gap-2 border-b border-[var(--glass-border)] px-4 py-3">
-        <Folder size={12} className="text-[var(--mode-accent)]" />
-        <span className="mono min-w-0 flex-1 truncate text-meta font-semibold uppercase tracking-[2px] text-[var(--text-secondary)]">
-          Project Root
-        </span>
-        <button
-          data-panel-close="projectRoot"
-          title="Close Project Root"
-          onClick={() => {
-            if (onClose) onClose();
-            else if (panelSessionId) void closePanel("projectRoot", panelSessionId);
-          }}
-          className="flex h-[22px] w-[22px] items-center justify-center rounded-control border border-transparent text-[var(--text-secondary)] transition hover:border-[var(--glass-border-hi)] hover:text-[var(--status-red)]"
-        >
-          <X size={11} />
-        </button>
-      </div>
-      {workspaceRoot && interactionMode === "code" && (
+      {workspaceRoot && modeExperiencePolicy(interactionMode).promoteCode && (
         <div
           data-project-root-path={workspaceRoot}
-          title={codeModeWorkspaceIdentity.physicalPath ? displayPath(codeModeWorkspaceIdentity.physicalPath) : undefined}
+          title={codeModeWorkspaceTitle}
           className="mono flex items-center gap-2 border-b border-[var(--glass-border)] px-4 py-2 text-meta text-[var(--accent-gold)]"
         >
           <Folder size={11} style={{ color: toneVar.gold }} />
-          <span className="min-w-0 flex-1 truncate font-semibold">{codeModeWorkspaceIdentity.label}</span>
+          <span className="min-w-0 flex-1 truncate font-semibold">{codeModeWorkspaceLabel}</span>
+          {trackedFoldersVisible && (
+            <div className="flex shrink-0 items-center gap-1">
+              <button
+                type="button"
+                data-tracked-folder-add="true"
+                data-help={TRACKED_FOLDER_ADD_TITLE}
+                aria-label={TRACKED_FOLDER_ADD_TITLE}
+                disabled={trackedFolders.busy}
+                onClick={() => void trackedFolders.add()}
+                className="inline-flex h-6 shrink-0 items-center gap-1 rounded-control border border-[var(--glass-border-hi)] px-2 text-label font-semibold text-[var(--text-secondary)] transition hover:text-[var(--mode-accent)] disabled:opacity-50"
+              >
+                <FolderPlus size={13} aria-hidden />
+                Read
+              </button>
+              <button
+                type="button"
+                data-writable-folder-add="true"
+                data-help="Add read/write folder to this workspace"
+                aria-label="Add read/write folder to this workspace"
+                disabled={addingWritableFolder}
+                onClick={() => void addWritableFolder()}
+                className="inline-flex h-6 shrink-0 items-center gap-1 rounded-control border border-[var(--glass-border-hi)] px-2 text-label font-semibold text-[var(--text-secondary)] transition hover:text-[var(--mode-accent)] disabled:opacity-50"
+              >
+                <FolderPlus size={13} aria-hidden />
+                Write
+              </button>
+            </div>
+          )}
         </div>
+      )}
+      {trackedFoldersVisible && (
+        <TrackedFoldersSection
+          folders={trackedFolders.folders}
+          busy={trackedFolders.busy}
+          error={trackedFolders.error}
+          onRemove={(folderId) => void trackedFolders.remove(folderId)}
+        />
+      )}
+      {trackedFoldersVisible && writableLocations.length > 0 && (
+        <section data-writable-folders-section="true" aria-label="Write folders" className="border-b border-[var(--glass-border)] px-4 py-2.5">
+          <div className="mono mb-2 text-micro font-semibold uppercase tracking-[1px] text-[var(--text-muted)]">Write folders</div>
+          <ul className="grid max-h-40 gap-1.5 overflow-auto">
+            {writableLocations.map((location) => (
+              <li key={location.path} data-writable-folder-path={location.path} className="rounded-panel border border-[var(--glass-border)] bg-[rgba(16,16,18,0.3)] px-2.5 py-2">
+                <div className="mb-1 flex items-center justify-between gap-2">
+                  <span className="mono rounded-control border border-[var(--glass-border)] px-1.5 py-0.5 text-micro text-[var(--mode-accent)]">Read/write</span>
+                  <button type="button" disabled={addingWritableFolder} aria-label={`Remove write access to ${displayPath(location.path)}`} onClick={() => void removeWritableFolder(location.path)} className="shrink-0 rounded-control text-label font-semibold text-[var(--text-muted)] hover:text-[var(--status-red)] disabled:opacity-50">Remove</button>
+                </div>
+                <div className="mono break-all text-meta text-[var(--text-primary)]">{displayPath(location.path)}</div>
+              </li>
+            ))}
+          </ul>
+        </section>
       )}
       {workspaceRoot && (
         <div
@@ -2973,7 +4116,7 @@ function CodeFilesDrawer({ onClose }: { onClose?: () => void } = {}) {
           </div>
         </div>
       )}
-      {workspaceRoot && nodes.length > 0 && (
+      {workspaceRoot && (
         <div className="border-b border-[var(--glass-border)] px-3 py-2">
           <div className="relative">
             <Search size={11} className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-[var(--text-muted)]" />
@@ -2987,15 +4130,15 @@ function CodeFilesDrawer({ onClose }: { onClose?: () => void } = {}) {
           </div>
         </div>
       )}
-      {tree?.truncated && (
-        <div data-project-root-truncated="true" className="mono border-b border-[rgba(201,168,76,0.24)] bg-[rgba(201,168,76,0.06)] px-3 py-1.5 text-label text-[var(--accent-gold)]">
-          Showing {tree.files.length} of {tree.totalFiles} files
-        </div>
-      )}
       <div className="flex-1 overflow-auto px-3 py-3">
         {lastError && (
           <div className="mb-2 rounded-panel border border-[rgba(217,85,85,0.28)] bg-[rgba(217,85,85,0.08)] px-2 py-1.5 text-meta font-semibold text-[var(--status-red)]">
             {lastError}
+          </div>
+        )}
+        {treeBrowserError && (
+          <div className="mb-2 rounded-panel border border-[rgba(217,85,85,0.28)] bg-[rgba(217,85,85,0.08)] px-2 py-1.5 text-meta font-semibold text-[var(--status-red)]">
+            {treeBrowserError}
           </div>
         )}
         {!workspaceRoot ? (
@@ -3006,13 +4149,21 @@ function CodeFilesDrawer({ onClose }: { onClose?: () => void } = {}) {
             <button
               type="button"
               data-project-root-select="true"
-              onClick={() => void pickWorkspaceRoot().catch(() => undefined)}
+              onClick={() => void selectProjectRoot().catch(() => undefined)}
               className="mono self-start rounded-panel border border-[rgba(201,168,76,0.32)] bg-[rgba(201,168,76,0.08)] px-2.5 py-1.5 text-meta font-semibold uppercase tracking-[0.5px] text-[var(--accent-gold)] transition hover:border-[rgba(201,168,76,0.52)]"
             >
-              Select root
+              Select project
             </button>
           </div>
-        ) : nodes.length === 0 ? (
+        ) : loadingDirectories.has("") && nodes.length === 0 ? (
+          <div className="mono rounded-panel border border-[var(--glass-border)] bg-[rgba(16,16,18,0.35)] px-2.5 py-2 text-meta text-[var(--text-muted)]">
+            Loading project files…
+          </div>
+        ) : treeSearch.trim() && treeSearchLoading ? (
+          <div className="mono rounded-panel border border-[var(--glass-border)] bg-[rgba(16,16,18,0.35)] px-2.5 py-2 text-meta text-[var(--text-muted)]">
+            Searching project files…
+          </div>
+        ) : !treeSearch.trim() && nodes.length === 0 ? (
           <div className="mono rounded-panel border border-[var(--glass-border)] bg-[rgba(16,16,18,0.35)] px-2.5 py-2 text-meta text-[var(--text-muted)]">
             This folder has no files to show.
           </div>
@@ -3026,6 +4177,9 @@ function CodeFilesDrawer({ onClose }: { onClose?: () => void } = {}) {
             depth={0}
             expandedFolders={effectiveExpandedFolders}
             activeFilePath={activeFilePath}
+            childrenByFolder={childrenByFolder}
+            loadingFolders={loadingDirectories}
+            useLazyChildren={!treeSearch.trim()}
             onFolderClick={handleFolderClick}
             onFileClick={handleFileClick}
             onContextMenu={(event, node) => {
@@ -3041,8 +4195,7 @@ function CodeFilesDrawer({ onClose }: { onClose?: () => void } = {}) {
           onClose={() => setTreeContextMenu(null)}
           onScopeLiveDiff={(node) => {
             setDiffScope({ path: node.path, kind: node.kind === "folder" ? "folder" : "file" });
-            if (panelSessionId) void openPanelDocked("viewport", panelSessionId).catch(() => undefined);
-            surfaceCodeMode.getState().requestLiveDiffFocus();
+            if (panelSessionId) openLiveDiffSurface(panelSessionId);
           }}
         />
       )}
@@ -3093,6 +4246,9 @@ function WorkspaceTreeRows({
   depth,
   expandedFolders,
   activeFilePath,
+  childrenByFolder,
+  loadingFolders,
+  useLazyChildren,
   onFolderClick,
   onFileClick,
   onContextMenu,
@@ -3101,19 +4257,25 @@ function WorkspaceTreeRows({
   depth: number;
   expandedFolders: ReadonlySet<string>;
   activeFilePath: string | null;
+  childrenByFolder: Readonly<Record<string, WorkspaceTreeNode[]>>;
+  loadingFolders: ReadonlySet<string>;
+  useLazyChildren: boolean;
   onFolderClick: (path: string) => void;
   onFileClick: (path: string) => void;
   onContextMenu: (event: MouseEvent<HTMLElement>, node: WorkspaceTreeNode) => void;
 }) {
   return (
     <>
-      {nodes.map((node) =>
-        node.kind === "folder" ? (
+      {nodes.map((node) => {
+        if (node.kind === "folder") {
+          const expanded = isFolderExpanded(expandedFolders, node.path);
+          const children = useLazyChildren ? (childrenByFolder[node.path] ?? []) : node.children;
+          return (
           <div key={node.path}>
             <button
               type="button"
               data-code-mode-folder={node.path}
-              data-folder-collapsed={!isFolderExpanded(expandedFolders, node.path)}
+              data-folder-collapsed={!expanded}
               onClick={() => onFolderClick(node.path)}
               onContextMenu={(event) => onContextMenu(event, node)}
               className="mono flex h-7 w-full items-center gap-1.5 rounded-control px-2 text-left text-ui font-semibold text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
@@ -3121,30 +4283,42 @@ function WorkspaceTreeRows({
             >
               <ChevronDown
                 size={9}
-                className={cn("shrink-0 text-[var(--text-muted)] transition-transform", !isFolderExpanded(expandedFolders, node.path) && "-rotate-90")}
+                className={cn("shrink-0 text-[var(--text-muted)] transition-transform", !expanded && "-rotate-90")}
               />
               <Folder size={11} className="shrink-0 text-[var(--mode-accent)]" />
               <span className="min-w-0 flex-1 truncate">{node.name}</span>
-              {(node.added > 0 || node.removed > 0) && !isFolderExpanded(expandedFolders, node.path) && (
+              {(node.added > 0 || node.removed > 0) && !expanded && (
                 <span className="shrink-0 text-meta">
                   <span className="text-[var(--status-green)]">+{node.added}</span>{" "}
                   <span className="text-[var(--status-red)]">-{node.removed}</span>
                 </span>
               )}
             </button>
-            {isFolderExpanded(expandedFolders, node.path) && (
+            {expanded && loadingFolders.has(node.path) && useLazyChildren ? (
+              <div
+                className="mono h-6 text-meta text-[var(--text-muted)]"
+                style={{ paddingLeft: 22 + depth * 14 }}
+              >
+                Loading…
+              </div>
+            ) : expanded ? (
               <WorkspaceTreeRows
-                nodes={node.children}
+                nodes={children}
                 depth={depth + 1}
                 expandedFolders={expandedFolders}
                 activeFilePath={activeFilePath}
+                childrenByFolder={childrenByFolder}
+                loadingFolders={loadingFolders}
+                useLazyChildren={useLazyChildren}
                 onFolderClick={onFolderClick}
                 onFileClick={onFileClick}
                 onContextMenu={onContextMenu}
               />
-            )}
+            ) : null}
           </div>
-        ) : (
+          );
+        }
+        return (
           <FileRow
             key={node.path}
             node={node}
@@ -3153,8 +4327,8 @@ function WorkspaceTreeRows({
             onSelect={() => onFileClick(node.path)}
             onContextMenu={(event) => onContextMenu(event, node)}
           />
-        ),
-      )}
+        );
+      })}
     </>
   );
 }
@@ -3515,6 +4689,12 @@ function formatSessionTokenCount(tokens: number): string {
   return String(tokens);
 }
 
+function sessionWithinRecencyDays(session: SessionMetadata, days: number): boolean {
+  const updated = Date.parse(session.updatedAt);
+  if (!Number.isFinite(updated)) return true;
+  return Date.now() - updated < days * 24 * 60 * 60 * 1000;
+}
+
 type SessionTab = "recent" | "projects";
 
 const SESSION_TAB_ORDER_KEY = "cd_ui_session_tab_order";
@@ -3534,15 +4714,16 @@ function loadSessionTabOrder(): SessionTab[] {
 }
 
 function ChatSessionsDrawer({ onClose, onOpenLibrary, onOpenWorkstation }: { onClose: () => void; onOpenLibrary?: () => void; onOpenWorkstation: () => void }) {
+  useEffect(() => suppressNativeSurfaces(), []);
   const activeSessionId = useFocusedSessionId();
   const runtimeBySession = useSessionRuntimeStore((state) => state.bySession);
   const refreshToken = useSessionListRefreshToken();
   const createNewSession = createSessionInFocusedSurface;
-  const loadSessionById = openSessionInFocusedSurface;
   const deleteSessionById = deleteSessionFromCatalog;
   const listSessions = listSessionCatalog;
   const [sessions, setSessions] = useState<SessionMetadata[]>([]);
   const [registeredProjects, setRegisteredProjects] = useState<ProjectRecord[]>([]);
+  const [recentDays, setRecentDays] = useState(30);
   const [query, setQuery] = useState("");
   const [tabOrder, setTabOrder] = useState<SessionTab[]>(loadSessionTabOrder);
   const [tab, setTab] = useState<SessionTab>(() => loadSessionTabOrder()[0]);
@@ -3553,10 +4734,15 @@ function ChatSessionsDrawer({ onClose, onOpenLibrary, onOpenWorkstation }: { onC
 
   useEffect(() => {
     let cancelled = false;
-    void Promise.all([listSessions(), listProjects()]).then(([nextSessions, nextProjects]) => {
+    void Promise.all([
+      listSessions(),
+      listProjects(),
+      getSessionTrashSettings().catch(() => ({ autoPurgeEnabled: false, autoPurgeDays: 30 as const })),
+    ]).then(([nextSessions, nextProjects, trashSettings]) => {
       if (cancelled) return;
       setSessions(nextSessions);
       setRegisteredProjects(nextProjects);
+      setRecentDays(trashSettings.autoPurgeDays);
     });
     return () => {
       cancelled = true;
@@ -3590,14 +4776,15 @@ function ChatSessionsDrawer({ onClose, onOpenLibrary, onOpenWorkstation }: { onC
   }, [attentionSeedKey]);
 
   const filtered = filterSessions(sessions, query)
-    .filter((session) => !session.archived)
     .sort((left, right) => Number(right.pinned) - Number(left.pinned));
   // Every session, project-bound or not. This list used to exclude anything with a
   // workspaceRoot, which split the drawer into two views that disagreed: a session
   // started inside a project was invisible here no matter how recently it ran, so
   // "most recent" was only true for one half of the sessions. Projects group the
   // same sessions; they do not own them.
-  const recent = [...filtered].sort(
+  const recent = filtered
+    .filter((session) => !session.archived && sessionWithinRecencyDays(session, recentDays))
+    .sort(
     (left, right) =>
       Number(right.pinned) - Number(left.pinned)
       || Date.parse(right.updatedAt) - Date.parse(left.updatedAt),
@@ -3633,8 +4820,14 @@ function ChatSessionsDrawer({ onClose, onOpenLibrary, onOpenWorkstation }: { onC
     onClose();
   };
 
+  const handleNewChat = async () => {
+    await createSessionInCleanWorkstation(workspaceRootForNewSession(undefined));
+    setSessions(await listSessions());
+    onClose();
+  };
+
   const handleLoad = async (sessionId: string) => {
-    await loadSessionById(sessionId);
+    await openSessionInCleanWorkstation(sessionId);
     const unread = useSessionAttentionStore.getState().unreadForSession(sessionId);
     for (const record of unread) {
       useSessionAttentionStore.getState().markRead(sessionId, record.attentionId);
@@ -3740,7 +4933,7 @@ function ChatSessionsDrawer({ onClose, onOpenLibrary, onOpenWorkstation }: { onC
       animate={{ x: 0, opacity: 1 }}
       transition={{ duration: 0.2, ease: "easeOut" }}
       data-session-sidebar="chat"
-      className="absolute bottom-4 left-[60px] top-4 z-40 flex w-[clamp(340px,32vw,380px)] flex-col overflow-hidden rounded-[var(--r-lg)] border border-[var(--glass-border-hi)] bg-[var(--glass-bg-strong)] shadow-[0_20px_52px_rgba(0,0,0,0.48),0_0_0_1px_rgba(231,229,224,0.06)] backdrop-blur-[36px]"
+      className="absolute bottom-4 left-[60px] top-4 z-[110] flex w-[clamp(340px,32vw,380px)] flex-col overflow-hidden rounded-[var(--r-lg)] border border-[var(--glass-border-hi)] bg-[var(--glass-bg-strong)] shadow-[0_20px_52px_rgba(0,0,0,0.48),0_0_0_1px_rgba(231,229,224,0.06)] backdrop-blur-[36px]"
     >
       <div className="flex items-center gap-3 px-4 pb-3 pt-4">
         <MessageCircle size={15} className="text-[var(--mode-accent)]" />
@@ -3777,7 +4970,7 @@ function ChatSessionsDrawer({ onClose, onOpenLibrary, onOpenWorkstation }: { onC
       </div>
       <div className="flex-1 overflow-auto px-3 py-3">
         {tab === "recent" && (
-          <button onClick={() => void handleNewSession()} data-session-new className="mb-3 flex h-10 w-full items-center gap-2 rounded-panel border border-[rgba(201,168,76,0.28)] bg-[rgba(201,168,76,0.04)] px-3 text-left text-ui font-semibold text-[var(--text-primary)]">
+          <button onClick={() => void handleNewChat()} data-session-new className="mb-3 flex h-10 w-full items-center gap-2 rounded-panel border border-[rgba(201,168,76,0.28)] bg-[rgba(201,168,76,0.04)] px-3 text-left text-ui font-semibold text-[var(--text-primary)]">
             <Plus size={13} className="text-[var(--accent-gold)]" /> New chat
           </button>
         )}
@@ -3921,109 +5114,6 @@ function VisionWarningDialog() {
         </div>
       </div>
     </div>
-  );
-}
-
-function ToolsDrawer({ onClose, setActiveView }: { onClose: () => void; setActiveView: (view: ViewId) => void }) {
-  const drawerRef = useRef<HTMLElement | null>(null);
-  // Click-outside to collapse. Clicks on the left rail are ignored so the rail's
-  // own Tools toggle keeps working; content clicks pass through (capture phase,
-  // no stopPropagation) so a single click both closes the drawer and hits its
-  // target. Escape also closes.
-  useEffect(() => {
-    const handlePointer = (event: globalThis.PointerEvent) => {
-      const target = event.target as Element | null;
-      if (!target) return;
-      if (drawerRef.current?.contains(target)) return;
-      if (target.closest?.("[data-left-rail]")) return;
-      onClose();
-    };
-    const handleKey = (event: globalThis.KeyboardEvent) => {
-      if (event.key === "Escape") onClose();
-    };
-    document.addEventListener("pointerdown", handlePointer, true);
-    document.addEventListener("keydown", handleKey);
-    return () => {
-      document.removeEventListener("pointerdown", handlePointer, true);
-      document.removeEventListener("keydown", handleKey);
-    };
-  }, [onClose]);
-  const tools = buildToolsDrawerItems(false).map((tool) => ({
-    ...tool,
-    icon:
-      tool.action === "browser"
-        ? Globe
-        : tool.action === "artifacts"
-        ? FileText
-        : tool.action === "viewport"
-        ? Eye
-        : tool.action === "agents"
-          ? Grid2X2
-          : tool.action === "console"
-            ? Terminal
-            : tool.action === "projectRoot"
-              ? Folder
-              : tool.action === "cavePainting"
-                ? PenLine
-                : History,
-  }));
-  // Every action closes the drawer first — selecting a tool never leaves the
-  // drawer hanging over it.
-  const handleToolAction = (action: ToolsDrawerAction) => {
-    onClose();
-    if (action === "sessions") {
-      setActiveView("sessions");
-      return;
-    }
-    if (action === "cavePainting") {
-      window.dispatchEvent(new CustomEvent("cave-paintings:open"));
-      return;
-    }
-    void togglePanelDocked(action).catch(() => undefined);
-  };
-
-  return (
-    <motion.aside
-      ref={drawerRef}
-      initial={false}
-      animate={{ x: 0, opacity: 1 }}
-      transition={{ duration: 0.2, ease: "easeOut" }}
-      className="absolute left-[60px] top-4 z-40 flex w-[390px] flex-col overflow-hidden rounded-overlay border border-[var(--glass-border-hi)] bg-[rgba(28,28,32,0.82)] shadow-[0_20px_52px_rgba(0,0,0,0.48),0_0_0_1px_rgba(231,229,224,0.06)] backdrop-blur-[36px]"
-    >
-      <div className="flex items-center gap-3 border-b border-[var(--glass-border)] px-4 py-4">
-        <Box size={15} className="text-[var(--mode-accent)]" />
-        <span className="mono text-body font-semibold uppercase tracking-[4px] text-[var(--text-secondary)]">Tools</span>
-        <button title="Close tools" onClick={onClose} className="ml-auto text-[var(--text-secondary)] hover:text-[var(--mode-accent)]">
-          <X size={18} />
-        </button>
-      </div>
-      <div className="flex flex-col gap-3 px-5 py-5">
-        {tools.map((tool) => {
-          const Icon = tool.icon;
-          return (
-            <button
-              key={tool.title}
-              type="button"
-              data-tools-drawer-action={tool.action}
-              onClick={() => handleToolAction(tool.action)}
-              className="flex min-w-0 items-center gap-4 rounded-surface px-1.5 py-2 text-left transition hover:bg-[rgba(255,255,255,0.035)]"
-            >
-              <span
-                className="flex h-10 w-10 shrink-0 items-center justify-center rounded-surface border"
-                style={{ borderColor: toneAlpha(tool.tone as Tone, 0.28), background: toneAlpha(tool.tone as Tone, 0.08), color: toneVar[tool.tone as Tone] }}
-              >
-                <Icon size={16} />
-              </span>
-              <span className="min-w-0 flex-1">
-                <span className="block truncate text-title font-extrabold text-[var(--text-primary)]">{tool.title}</span>
-                <span className="mono mt-0.5 block truncate text-ui leading-[1.25] tracking-[1px] text-[var(--text-secondary)]">{tool.meta}</span>
-              </span>
-              {tool.keyHint && <span className="mono ml-auto shrink-0 text-meta text-[var(--text-secondary)]">{tool.keyHint}</span>}
-            </button>
-          );
-        })}
-      </div>
-    </motion.aside>
   );
 }
 
@@ -4172,27 +5262,13 @@ function ActiveCavemanSession({
   const pendingScrollTargetIdRef = useRef<string | null>(null);
   const activeAssistantIdRef = useRef<string | null>(null);
   const prevStreamingRef = useRef(false);
-  // Backend workflow/review consumers can change unread state outside a
-  // renderer-owned chat turn. Re-read the durable inbox so the queued
-  // affordance always reflects actual ownership/consumption.
-  useEffect(() => {
-    const pending = listenSessionInboxChanged(({ sessionId }) => {
-      const state = chatStore.getState();
-      if (state.sessionId !== sessionId) return;
-      void state.refreshUnreadInput().then(() =>
-        chatStore.getState().scheduleSuccessorTurnIfOwing(sessionId),
-      );
-    });
-    return () => {
-      void pending.then((unlisten) => unlisten());
-    };
-  }, [chatStore]);
   const [scrollSpacerHeight, setScrollSpacerHeight] = useState(0);
   // Stays true while a user message is anchored near the top, including after a
   // short response completes — the spacer must not vanish just because inference
   // finished. Released only when the response fills the viewport or the user
   // manually returns to the bottom.
   const [spacerActive, setSpacerActive] = useState(false);
+  const [showJumpToBottom, setShowJumpToBottom] = useState(false);
 
   const scrollToBottom = (behavior: ScrollBehavior = "smooth") => {
     bottomRef.current?.scrollIntoView({ block: "end", behavior });
@@ -4209,10 +5285,27 @@ function ActiveCavemanSession({
     userScrollIntentRef.current = false;
     const distanceFromBottom = element.scrollHeight - element.scrollTop - element.clientHeight;
     stickToBottomRef.current = distanceFromBottom < 48;
+    setShowJumpToBottom(!stickToBottomRef.current);
+    if (!stickToBottomRef.current) {
+      // Explicit user movement away from the tail owns the viewport until they
+      // deliberately return. Streaming may continue, but it must not pull them
+      // back down while they are reading earlier content.
+      followStreamingBottomRef.current = false;
+      return;
+    }
+    // Returning to the tail re-attaches live follow immediately. This is
+    // intentionally driven by user input rather than by a later token, so a
+    // quiet tool phase still leaves the viewport in the correct sticky state.
+    if (isStreaming) {
+      followStreamingBottomRef.current = true;
+      requestAnimationFrame(() => {
+        const current = timelineRef.current;
+        if (current && stickToBottomRef.current) current.scrollTop = current.scrollHeight;
+      });
+    }
     // User manually returned to the bottom — release the anchor and the spacer.
     if (stickToBottomRef.current && pendingScrollTargetIdRef.current) {
       pendingScrollTargetIdRef.current = null;
-      followStreamingBottomRef.current = false;
       setSpacerActive(false);
     }
   };
@@ -4257,7 +5350,12 @@ function ActiveCavemanSession({
 
   const scrollUserMessageToTop = useCallback((userId: string) => {
     followStreamingBottomRef.current = false;
-    stickToBottomRef.current = false;
+    setShowJumpToBottom(false);
+    // A fresh send starts in follow-ready state. The message is still anchored
+    // near the top while the response is short; once the response reaches the
+    // viewport bottom, streamingScrollTick can transition into sticky follow.
+    // Only an explicit user scroll upward may revoke that state.
+    stickToBottomRef.current = true;
     pendingScrollTargetIdRef.current = userId;
     // Give the spacer a full viewport of slack so the user message can reach the
     // top. Without this the scroll target clamps to the bottom (looks like the
@@ -4291,10 +5389,24 @@ function ActiveCavemanSession({
     requestAnimationFrame(settle);
   }, []);
 
+  const jumpToLatestInference = () => {
+    userScrollIntentRef.current = false;
+    stickToBottomRef.current = true;
+    followStreamingBottomRef.current = isStreaming;
+    pendingScrollTargetIdRef.current = null;
+    setSpacerActive(false);
+    setShowJumpToBottom(false);
+    requestAnimationFrame(() => scrollToBottom("smooth"));
+  };
+
   // Keep the streaming-follow tick's view of the active assistant id current.
   useEffect(() => {
     activeAssistantIdRef.current = activeAssistantMessageId;
   }, [activeAssistantMessageId]);
+
+  useEffect(() => {
+    setShowJumpToBottom(false);
+  }, [chatSessionId]);
 
   // Anchor a freshly-sent user message near the top, driven by an explicit
   // store signal set synchronously at send time (matching the Electron build).
@@ -4383,7 +5495,7 @@ function ActiveCavemanSession({
     <section
       data-chat-timeline
       style={{ left: contentLeft }}
-      className="absolute bottom-[178px] right-[var(--chat-reflow-right)] top-14 z-10 overflow-hidden pt-6 transition-[left,right] duration-200 ease-in-out"
+      className="absolute bottom-[164px] right-[var(--chat-reflow-right)] top-12 z-10 overflow-hidden"
     >
       <div
         ref={timelineRef}
@@ -4392,9 +5504,11 @@ function ActiveCavemanSession({
         onWheel={markUserScroll}
         onTouchMove={markUserScroll}
         onPointerDown={markUserScroll}
-        className="chat-timeline-scroll h-full overflow-y-auto overflow-x-hidden px-8 pb-8 pt-24"
+        className="chat-timeline-scroll h-full overflow-y-auto overflow-x-hidden px-8 pb-4 pt-8"
       >
-        <div className="mx-auto flex w-full max-w-[760px] flex-col gap-5">
+        {/* 988px is 30% wider than the former 760px cap; the column still
+            shrinks with its workspace pane when other surfaces are open. */}
+        <div data-chat-content-column className="mx-auto flex w-full max-w-[988px] flex-col gap-5">
           {visibleMessages.map((message) => (
             <MemoizedInteractiveChatTimelineBubble key={message.id} message={message} agentLabel={agentLabel} />
           ))}
@@ -4404,6 +5518,18 @@ function ActiveCavemanSession({
           <div ref={bottomRef} />
         </div>
       </div>
+      {showJumpToBottom && (
+        <button
+          type="button"
+          aria-label="Jump to latest inference"
+          title="Jump to latest inference"
+          data-chat-jump-to-bottom
+          onClick={jumpToLatestInference}
+          className="absolute bottom-10 left-1/2 z-30 flex h-10 w-10 -translate-x-1/2 items-center justify-center rounded-full border border-[var(--border)] bg-[var(--bg-base)] text-[var(--text-primary)] shadow-lg transition hover:bg-[rgba(231,229,224,0.12)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--mode-accent)]"
+        >
+          <ArrowDown size={16} />
+        </button>
+      )}
     </section>
   );
 }
@@ -4412,7 +5538,8 @@ function NewSessionEmptyState({ contentLeft = "calc(60px + var(--chat-reflow-lef
   const chatStore = useChatHistoryStoreForSurface();
   const refreshToken = chatStore((state) => state.sessionListRefreshToken);
   const listSessions = chatStore((state) => state.listSessions);
-  const loadSessionById = chatStore((state) => state.loadSessionById);
+  const loadSessionById = openSessionInFocusedSurface;
+  const setOpenDrawer = useSessionUiStore((state) => state.setOpenDrawer);
   const [sessions, setSessions] = useState<SessionMetadata[]>([]);
 
   useEffect(() => {
@@ -4430,13 +5557,18 @@ function NewSessionEmptyState({ contentLeft = "calc(60px + var(--chat-reflow-lef
   return (
     <section
       style={{ left: contentLeft }}
-      className="absolute inset-y-0 right-[var(--chat-reflow-right)] z-10 flex items-center justify-center px-8 pb-[220px] pt-10 transition-[left,right] duration-200 ease-in-out max-[700px]:px-4 max-[700px]:pb-[190px]"
+      className="absolute inset-y-0 right-[var(--chat-reflow-right)] z-10 flex items-center justify-center px-8 pb-[220px] pt-10 max-[700px]:px-4 max-[700px]:pb-[190px]"
     >
-      <div className="flex w-full max-w-[760px] flex-col items-center">
+      <div className="flex w-full max-w-[988px] flex-col items-center">
         <img
-          src="/code-dweller-logo.png"
+          src={emptyChatLogo}
           alt=""
-          className="h-auto w-[440px] object-contain brightness-110 drop-shadow-[0_0_30px_rgba(var(--mode-accent-rgb),0.18)] max-[700px]:w-[320px]"
+          className="h-auto w-[440px] object-contain max-[700px]:w-[320px]"
+        />
+        <img
+          src={emptyChatWordmark}
+          alt=""
+          className="mt-1 h-auto w-[440px] object-contain max-[700px]:w-[320px]"
         />
         <p className="mono m-0 mt-4 text-center text-title tracking-[1.3px] text-[var(--text-secondary)] max-[700px]:text-ui max-[700px]:tracking-[0.6px]">
           Build shit. Break shit. Build it again.
@@ -4452,7 +5584,11 @@ function NewSessionEmptyState({ contentLeft = "calc(60px + var(--chat-reflow-lef
               onLoad={() => void loadSessionById(session.sessionId)}
             />
           ))}
-          <button className="mono flex min-h-[64px] items-center justify-center rounded-surface border border-dashed border-[var(--glass-border-hi)] bg-[rgba(22,22,25,0.2)] px-4 text-ui tracking-[0.8px] text-[var(--text-secondary)] transition hover:border-[var(--mode-accent)] hover:bg-[rgba(231,229,224,0.07)] hover:text-[var(--mode-accent)]">
+          <button
+            type="button"
+            onClick={() => setOpenDrawer("chat")}
+            className="mono flex min-h-[64px] items-center justify-center rounded-surface border border-dashed border-[var(--glass-border-hi)] bg-[rgba(22,22,25,0.2)] px-4 text-ui tracking-[0.8px] text-[var(--text-secondary)] transition hover:border-[var(--mode-accent)] hover:bg-[rgba(231,229,224,0.07)] hover:text-[var(--mode-accent)]"
+          >
             <History size={12} className="mr-2" />
             all {sessions.length} -&gt;
           </button>
@@ -4571,6 +5707,28 @@ export function InteractiveChatTimelineBubble({
   const editUserMessage = chatStore((state) => state.editUserMessage);
   const regenerateAssistantMessage = chatStore((state) => state.regenerateAssistantMessage);
   const chatSessionId = chatStore((state) => state.sessionId);
+  // The turn renders in its session's mode; the same durable turn reads
+  // differently after a switch, and nothing about it is recomputed.
+  const interactionMode = chatStore((state) => state.interactionMode);
+  const runName = useCallback(
+    (runId: string) =>
+      agentRunsFor(useAgentRunStore.getState(), chatSessionId).find((session) => session.sessionId === runId)?.run.displayName ?? null,
+    [chatSessionId],
+  );
+  // Where each delegated run's changes stand, kept live: a result moving from
+  // "ready to review" to "applied" re-renders its evidence card.
+  const runDispositionSignature = useAgentRunStore((state) =>
+    agentRunsFor(state, chatSessionId)
+      .map((session) => `${session.sessionId}=${evidenceDisposition(toWorkspaceRunInput(session)) ?? ""}`)
+      .join("|"),
+  );
+  const runDisposition = useMemo(() => {
+    const byRun = new Map(runDispositionSignature.split("|").filter(Boolean).map((entry) => {
+      const [runId, disposition] = entry.split("=");
+      return [runId, (disposition || null) as ReturnType<typeof evidenceDisposition>];
+    }));
+    return (runId: string) => byRun.get(runId) ?? null;
+  }, [runDispositionSignature]);
   const runtimeSessionId = chatSessionId;
   const isStreaming = useSessionRuntimeStore((state) => {
     const runtime = runtimeSessionId ? state.bySession[runtimeSessionId] : undefined;
@@ -4635,10 +5793,20 @@ export function InteractiveChatTimelineBubble({
   const evidenceArtifact = isAgentRunEvidenceArtifact(message.workflowArtifact)
     ? message.workflowArtifact
     : undefined;
+  // Reasoning suppression hides this session's reasoning rows and nothing
+  // else: narration between rounds and the tool calls stay in place.
+  const reasoningOwnerSessionId = chatStore((state) => uiModelActionSessionId(state));
+  const hideReasoning = useSessionUiStore(
+    (state) => sessionUiSnapshotForSession(state, reasoningOwnerSessionId).noThink,
+  );
+  const shownTimeline = useMemo(
+    () => (message.toolTimeline && hideReasoning ? withoutReasoning(message.toolTimeline) : message.toolTimeline),
+    [message.toolTimeline, hideReasoning],
+  );
   const presentationParts: ChatTimelineBubblePart[] = !isUser && !message.noModel
     ? [
         ...(evidenceArtifact ? [{ kind: "evidence" as const, id: `${message.id}:evidence`, artifact: evidenceArtifact }] : []),
-        ...(message.toolTimeline ? [{ kind: "tools" as const, id: `${message.id}:tools`, timeline: message.toolTimeline, answerStarted: message.answerStarted }] : []),
+        ...(shownTimeline ? [{ kind: "tools" as const, id: `${message.id}:tools`, timeline: shownTimeline, answerStarted: message.answerStarted }] : []),
         ...(liveContent ? [{ kind: "markdown" as const, id: `${message.id}:content`, content: liveContent }] : []),
         ...(message.toolTimeline ? [{ kind: "diffs" as const, id: `${message.id}:diffs`, timeline: message.toolTimeline }] : []),
       ]
@@ -4695,7 +5863,7 @@ export function InteractiveChatTimelineBubble({
         transition={{ duration: 0.16, ease: "easeOut" }}
         className="flex flex-col items-start"
       >
-        <div className="w-full max-w-[min(720px,92%)] rounded-overlay border border-dashed border-[var(--glass-border)] bg-[rgba(16,16,18,0.45)] px-4 py-3">
+        <div className="w-full max-w-[min(936px,92%)] rounded-overlay border border-dashed border-[var(--glass-border)] bg-[rgba(16,16,18,0.45)] px-4 py-3">
           <div className="mb-2 flex items-center gap-2">
             <span className="mono text-label font-semibold uppercase tracking-[1px] text-[var(--text-muted)]">
               Host-recovered evidence
@@ -4726,7 +5894,7 @@ export function InteractiveChatTimelineBubble({
           data-chat-system-notice="panel"
           className="flex justify-start"
         >
-          <div className="w-full max-w-[min(720px,92%)] rounded-overlay border border-[var(--glass-border)] bg-[rgba(16,16,18,0.45)] px-4 py-3">
+          <div className="w-full max-w-[min(936px,92%)] rounded-overlay border border-[var(--glass-border)] bg-[rgba(16,16,18,0.45)] px-4 py-3">
             <ChatMessageMarkdown content={message.content} streaming={false} />
           </div>
         </article>
@@ -4785,7 +5953,7 @@ export function InteractiveChatTimelineBubble({
       initial={{ opacity: 0, y: 6 }}
       animate={{ opacity: 1, y: 0 }}
       transition={{ duration: 0.16, ease: "easeOut" }}
-      className={cn("flex flex-col", isUser ? "items-end" : "items-start")}
+      className={cn("chat-timeline-message flex flex-col", isUser ? "items-end" : "items-start")}
     >
       {!isUser && (
         <div className="mb-2 flex items-center gap-2">
@@ -4804,12 +5972,12 @@ export function InteractiveChatTimelineBubble({
       )}
       <div
         className={cn(
-          "max-w-[min(720px,92%)] rounded-overlay px-4 py-3 text-subhead font-semibold leading-[1.6] shadow-[0_10px_28px_rgba(0,0,0,0.14)]",
+          "max-w-[min(936px,92%)] rounded-overlay px-4 py-3 text-subhead font-semibold leading-[1.6] shadow-[0_10px_28px_rgba(0,0,0,0.14)]",
           isUser
             ? "bg-[rgba(28,28,32,0.62)] text-[var(--text-primary)]"
             : message.noModel
               ? "border border-[rgba(217,144,58,0.35)] bg-[rgba(217,144,58,0.08)] text-[var(--text-primary)]"
-              : "bg-transparent px-0 text-[var(--text-primary)] shadow-none",
+              : "w-full bg-transparent px-0 text-[var(--text-primary)] shadow-none",
         )}
       >
         {!isUser && !message.noModel && (
@@ -4817,6 +5985,9 @@ export function InteractiveChatTimelineBubble({
             parts={presentationParts}
             streaming={message.status === "streaming"}
             onExpandReasoning={openReasoningCenterStage}
+            interactionMode={interactionMode}
+            runName={runName}
+            runDisposition={runDisposition}
           />
         )}
         {editing && isUser ? (
@@ -4874,34 +6045,27 @@ export function InteractiveChatTimelineBubble({
         {isUser && message.attachments && message.attachments.length > 0 && (
           <SmartPasteTimelineCards attachments={message.attachments} />
         )}
-        {isUser && (
+        {/* Present only while the message is genuinely unread. It is a
+            temporary affordance on a live state, not a delivery receipt: once
+            a turn has read the message it disappears and the bubble is an
+            ordinary one again. The send time lives with the actions under the
+            bubble, not as a line inside it. */}
+        {isUser && queuedItemId ? (
           <div className="mt-1 flex items-center gap-2">
-            <MessageTimestamp
-              createdAtMs={message.createdAt}
-              className="text-meta text-[var(--text-muted)]"
-            />
-            {/* Present only while the message is genuinely unread. It is a
-                temporary affordance on a live state, not a delivery receipt:
-                once a turn has read the message it disappears and the bubble
-                is an ordinary one again. */}
-            {queuedItemId ? (
-              <>
-                <span data-chat-message-queued="true" className="text-meta text-[var(--text-muted)]">
-                  queued
-                </span>
-                <button
-                  type="button"
-                  data-chat-interrupt-queued={queuedItemId}
-                  title="Stop what the agent is doing and answer this message now"
-                  onClick={() => void interruptQueuedInput(queuedItemId)}
-                  className="border-0 bg-transparent p-0 text-meta font-semibold text-[var(--mode-accent)] opacity-80 transition-opacity duration-150 hover:opacity-100 focus-visible:opacity-100"
-                >
-                  Interrupt
-                </button>
-              </>
-            ) : null}
+            <span data-chat-message-queued="true" className="text-meta text-[var(--text-muted)]">
+              queued
+            </span>
+            <button
+              type="button"
+              data-chat-interrupt-queued={queuedItemId}
+              title="Stop what the agent is doing and answer this message now"
+              onClick={() => void interruptQueuedInput(queuedItemId)}
+              className="border-0 bg-transparent p-0 text-meta font-semibold text-[var(--mode-accent)] opacity-80 transition-opacity duration-150 hover:opacity-100 focus-visible:opacity-100"
+            >
+              Interrupt
+            </button>
           </div>
-        )}
+        ) : null}
         {!isUser && message.noModel && message.status === "streaming" && (
           <span
             data-chat-stream-cursor="true"
@@ -4960,7 +6124,6 @@ export function InteractiveChatTimelineBubble({
       {!isUser && <ChatTurnMetrics message={message} />}
       {!editing && !isUser && (
         <div className="mt-2 flex items-center gap-1">
-          <TurnRestoreButton turnId={message.id} />
           <button
             type="button"
             title="Copy"
@@ -5007,6 +6170,13 @@ export function InteractiveChatTimelineBubble({
       )}
       {!editing && isUser && (
         <div className="mt-1.5 flex items-center justify-end gap-1">
+          {/* The send time belongs with the message actions, under the bubble —
+              the row the copy and edit affordances own — rather than as a line
+              inside the bubble itself. */}
+          <MessageTimestamp
+            createdAtMs={message.createdAt}
+            className="mr-1.5 text-meta text-[var(--text-muted)]"
+          />
           <button
             type="button"
             title="Copy"
@@ -5180,7 +6350,7 @@ function SlashCommandPopup({
   return (
     <div
       data-slash-command-popup
-      className="mb-[-2px] w-full max-w-[760px] rounded-surface border border-[var(--glass-border)] bg-[rgba(16,16,18,0.92)] p-1.5 shadow-[0_16px_38px_rgba(0,0,0,0.42)] backdrop-blur-[28px]"
+      className="mb-[-2px] w-full max-w-[988px] rounded-surface border border-[var(--glass-border)] bg-[rgba(16,16,18,0.92)] p-1.5 shadow-[0_16px_38px_rgba(0,0,0,0.42)] backdrop-blur-[28px]"
       role="listbox"
       aria-label="Slash commands"
     >
@@ -5204,9 +6374,14 @@ function SlashCommandPopup({
           <span className="mono w-[150px] shrink-0 text-body font-semibold text-[var(--mode-accent)]">
             /{command.displayName ?? command.name}
           </span>
-          <span className="min-w-0 truncate text-body font-semibold text-[var(--text-secondary)]">
+          <span className="min-w-0 flex-1 truncate text-body font-semibold text-[var(--text-secondary)]">
             {command.description}
           </span>
+          {index === selectedIndex && (
+            <span className="shrink-0 text-meta text-[var(--text-muted)]">
+              <kbd className="rounded border border-[var(--glass-border)] px-1 py-0.5">Tab</kbd> to select
+            </span>
+          )}
         </button>
       ))}
     </div>
@@ -5225,7 +6400,7 @@ function AtMentionPopup({
   return (
     <div
       data-at-mention-popup
-      className="mb-[-2px] w-full max-w-[760px] rounded-surface border border-[var(--glass-border)] bg-[rgba(16,16,18,0.92)] p-1.5 shadow-[0_16px_38px_rgba(0,0,0,0.42)] backdrop-blur-[28px]"
+      className="mb-[-2px] w-full max-w-[988px] rounded-surface border border-[var(--glass-border)] bg-[rgba(16,16,18,0.92)] p-1.5 shadow-[0_16px_38px_rgba(0,0,0,0.42)] backdrop-blur-[28px]"
       role="listbox"
       aria-label="Attach workspace file"
     >
@@ -5263,7 +6438,6 @@ const MemoizedChatComposerControlRow = memo(function ChatComposerControlRow({
   incognito,
   toggleIncognito,
   noThink,
-  noThinkSupported,
   noThinkTooltip,
   onNoThinkToggle,
   isSpeaking,
@@ -5282,7 +6456,6 @@ const MemoizedChatComposerControlRow = memo(function ChatComposerControlRow({
   incognito: boolean;
   toggleIncognito: () => boolean;
   noThink: boolean;
-  noThinkSupported: boolean;
   noThinkTooltip: string;
   onNoThinkToggle: () => void;
   isSpeaking: boolean;
@@ -5312,10 +6485,9 @@ const MemoizedChatComposerControlRow = memo(function ChatComposerControlRow({
         <ComposerToggle
           icon={Brain}
           title={noThinkTooltip}
-          active={noThink && noThinkSupported}
+          active={noThink}
           onClick={onNoThinkToggle}
           dataKey="no-think"
-          disabled={!noThinkSupported}
         />
       </div>
       <div className="flex-1" />
@@ -5380,23 +6552,38 @@ const MemoizedChatComposerFooter = memo(function ChatComposerFooter({
   compact,
   contextOpen,
   onContextToggle,
+  mainWorkspaceControls,
+  mode,
 }: {
   workspaceRoot: string | null;
   compact: boolean;
   contextOpen: boolean;
   onContextToggle?: () => void;
+  mainWorkspaceControls: boolean;
+  mode: ChatMode;
 }) {
+  // Chrome tiers by mode; authority does not. Permissions, Project and
+  // Isolation render identically in every mode. Caveman reads changes as an
+  // outcome in the Context panel instead of a pending/applied chip, and the
+  // Sub-agent model row stays in the Model Center there.
+  const policy = modeExperiencePolicy(mode);
   return (
-    <div className="flex w-full min-w-0 items-center justify-between px-2">
-      <div className="flex min-w-0 items-center gap-1">
+    <div className="flex w-full min-w-0 items-start justify-between px-2">
+      <div className="flex min-w-0 items-start gap-1">
         <PermissionsChip compact={compact} />
-        <WorkspaceRootChip root={workspaceRoot} compact={compact} />
-        <DiffReviewChip />
+        <WorkspaceSetupControls
+          root={workspaceRoot}
+          compact={compact}
+          mainWorkspaceControls={mainWorkspaceControls}
+        />
+        {policy.diffDetail !== "summary" && <DiffReviewChip detail={policy.diffDetail} />}
       </div>
-      {/* Model, reasoning, context ring — and the sub-agent on a second row
-          beneath the model it answers to. A grid rather than two rows so the
-          reasoning controls share a column and line up exactly; an inset
-          picked by eye drifts the moment a name gets longer. */}
+      {/* Model, reasoning, context ring — and the optional sub-agent row.
+          Keep this group aligned with the left workspace row so a lone model
+          stays on the first line instead of centering between left-side rows.
+          The sub-agent row is session state, not mode chrome: it shows in
+          every mode whenever a sub-agent model is chosen, and the pill hides
+          itself when none is. */}
       <div className="grid grid-cols-[auto_auto_auto] items-center justify-end gap-x-1 gap-y-0.5">
         <ModelPicker compact={compact} />
         <ReasoningPicker compact={compact} />
@@ -5472,6 +6659,10 @@ function ChatBubble({
     [composerMessages],
   );
   const sessionId = chatStore((state) => state.sessionId);
+  const workspaceSelection = chatStore((state) => state.workspaceSelection);
+  const agentName = usePreferencesStore((state) => state.preferences?.agentName?.trim() || "Main agent");
+  const catalogRefresh = useSessionListRefreshToken();
+  const [mentionAgents, setMentionAgents] = useState<MentionAgent[]>([]);
 
   useEffect(() => {
     const node = composerControlRowRef.current;
@@ -5549,25 +6740,23 @@ function ChatBubble({
     () => toggleNoThinkForSession(ownerSessionId),
     [toggleNoThinkForSession, ownerSessionId],
   );
-  const activeModelStatus = useActiveModelStatus(ownerSessionId);
-  const noThinkSupported = Boolean(activeModelStatus?.loaded && activeModelStatus.noThink && activeModelStatus.noThink.kind !== "none");
-  const noThinkTooltip = !activeModelStatus?.loaded
-    ? "Load a model to enable reasoning suppression"
-    : !noThinkSupported
-      ? "Loaded model does not support reasoning suppression"
-        : noThink
-          ? "Reasoning suppressed"
-          : "Suppress reasoning";
-  const handleNoThinkToggle = useCallback(() => {
-    if (noThinkSupported) toggleNoThink();
-  }, [noThinkSupported, toggleNoThink]);
+  // Reasoning suppression is presentation only: it hides this session's
+  // reasoning blocks from the chat and leaves narration and tool calls in
+  // place. It never changes what the model does — the reasoning level is the
+  // reasoning picker's job — so it needs no model and works on every route.
+  const noThinkTooltip = noThink
+    ? "Reasoning hidden in chat — click to show it"
+    : "Hide reasoning in chat";
+  const handleNoThinkToggle = toggleNoThink;
   const composerStyle = {
     borderColor: `rgba(var(--mode-accent-rgb), ${isComposerFocused ? 0.56 : 0.3})`,
     boxShadow: isComposerFocused
       ? `0 12px 48px rgba(0,0,0,0.5), 0 0 0 1px rgba(var(--mode-accent-rgb),0.18), 0 0 28px rgba(var(--mode-accent-rgb),0.16)`
       : "0 12px 48px rgba(0,0,0,0.5)",
   } as CSSProperties;
-  const canSend = draft.trim().length > 0 || smartPasteAttachments.length > 0 || stagedCommand !== null;
+  const hasSendableContent = draft.trim().length > 0 || smartPasteAttachments.length > 0 || stagedCommand !== null;
+  const workspaceReady = Boolean(sessionAdapter) || incognito || workspaceSelection !== "unselected";
+  const canSend = hasSendableContent && workspaceReady;
   const [composerCaret, setComposerCaret] = useState(0);
   const [composerSelectionCollapsed, setComposerSelectionCollapsed] = useState(true);
   const activeSlashToken = useMemo(
@@ -5586,19 +6775,35 @@ function ChatBubble({
   // pick" flow the composer supports.
   const atMentionMatch = /(^|\s)@([^\s@]*)$/.exec(draft);
   const atQuery = atMentionMatch?.[2] ?? "";
-  const atMatches = atMentionMatch
+  const agentMention = !sessionAdapter && composerSelectionCollapsed
+    ? activeAgentMention(draft, composerCaret, mentionAgents, agentName) : null;
+  const atMatches = atMentionMatch && !agentMention
     ? (workspaceTree?.files ?? [])
         .filter((file) => file.path.toLowerCase().includes(atQuery.toLowerCase()))
         .slice(0, 8)
     : [];
   const [atSelectedIndex, setAtSelectedIndex] = useState(0);
+  const agentQueryOpen = /(^|\s)@[^\r\n@]*$/.test(draft.slice(0, composerCaret));
+  useEffect(() => {
+    if (sessionAdapter) return;
+    let cancelled = false;
+    void listSessionCatalog().then((sessions) => {
+      if (!cancelled) setMentionAgents(sessions
+        .filter((session) => !session.run && session.sessionId !== sessionId
+          && (session.mainAgentOrdinal ?? 0) > 0 && session.mainAgentDisplayName)
+        .map((session) => ({ sessionId: session.sessionId, displayName: session.mainAgentDisplayName! })));
+    }).catch(() => { if (!cancelled) setMentionAgents([]); });
+    return () => { cancelled = true; };
+  }, [sessionId, sessionAdapter, catalogRefresh, isComposerFocused, agentQueryOpen]);
 
   useEffect(() => {
     if (!sessionId) return;
-    // Project Root is a session projection. Reset the Code Mode projection
-    // immediately on a session switch, even when the viewport is closed.
+    // Composer file mentions need a session snapshot even when the code
+    // surfaces are closed, but they do not need a recursive filesystem watch.
+    const current = surfaceCodeMode.getState();
+    if (sameWorkspacePath(current.workspaceRoot, sessionWorkspaceRoot) && (!sessionWorkspaceRoot || current.tree)) return;
     void loadWorkspace(sessionWorkspaceRoot).catch(() => undefined);
-  }, [loadWorkspace, sessionId, sessionWorkspaceRoot]);
+  }, [loadWorkspace, sessionId, sessionWorkspaceRoot, surfaceCodeMode]);
 
   useEffect(() => {
     setSlashSelectedIndex(0);
@@ -5647,6 +6852,17 @@ function ChatBubble({
     void attachWorkspaceFile(path).catch((error: unknown) =>
       setSendError(describeError(error)),
     );
+  };
+
+  const selectAgentMention = () => {
+    if (!agentMention?.target) return;
+    const token = `@${agentMention.target.displayName}`;
+    const next = draft.slice(0, agentMention.start) + token + " " + draft.slice(agentMention.end);
+    const caret = agentMention.start + token.length + 1;
+    setDraft(next);
+    setComposerCaret(caret);
+    composerRef.current?.setPlainText(next, { caret });
+    composerRef.current?.focus();
   };
 
   const slashContext: SlashCommandContext = {
@@ -5948,6 +7164,11 @@ function ChatBubble({
       setStagedCommand(null);
       return;
     }
+    if (agentMention?.target && event.key === "Tab" && !event.shiftKey) {
+      event.preventDefault();
+      selectAgentMention();
+      return;
+    }
     if (atMatches.length > 0) {
       if (event.key === "ArrowDown") {
         event.preventDefault();
@@ -6140,6 +7361,23 @@ function ChatBubble({
     void handleVoiceInput();
   };
 
+  const attachFolderSource = async () => {
+    if (!hasTauriRuntime()) {
+      setSendError("Attaching a folder needs the desktop app.");
+      return;
+    }
+    try {
+      const picked = await invoke<string | string[] | null>("plugin:dialog|open", {
+        options: { directory: true, multiple: false, title: "Attach a folder" },
+      });
+      const path = Array.isArray(picked) ? picked[0] ?? null : picked;
+      if (!path) return;
+      await addSmartPasteAttachment(folderSourceText(path), folderSourceLabel(path));
+    } catch (error) {
+      setSendError(describeError(error));
+    }
+  };
+
   const handleFileInputChange = (event: ChangeEvent<HTMLInputElement>) => {
     const files = Array.from(event.currentTarget.files ?? []);
     event.currentTarget.value = "";
@@ -6188,7 +7426,7 @@ function ChatBubble({
   return (
     <div
       style={{ left: contentLeft }}
-      className="absolute bottom-7 right-[var(--chat-reflow-right)] z-30 flex flex-col items-center gap-2.5 px-[clamp(16px,4vw,96px)] transition-[left,right] duration-200 ease-in-out max-[759px]:px-4"
+      className="absolute bottom-3.5 right-[var(--chat-reflow-right)] z-30 flex flex-col items-center gap-2.5 px-[clamp(16px,4vw,96px)] max-[759px]:px-4"
     >
       <AnimatePresence>
         {contextOpen && (
@@ -6201,7 +7439,7 @@ function ChatBubble({
       {previewAttachment && <AttachmentPreview attachment={previewAttachment} onClose={() => setPreviewAttachment(null)} />}
       <AnimatePresence>
         {slashMatches.length > 0 && (
-          <PopMotion className="w-full max-w-[760px]">
+          <PopMotion className="w-full max-w-[988px]">
             <SlashCommandPopup
               commands={slashMatches}
               selectedIndex={slashSelectedIndex}
@@ -6211,8 +7449,32 @@ function ChatBubble({
         )}
       </AnimatePresence>
       <AnimatePresence>
+        {agentMention && (
+          <PopMotion className="w-full max-w-[988px]">
+            <button
+              type="button"
+              data-agent-mention-hint
+              disabled={!agentMention.target}
+              onMouseDown={(event) => event.preventDefault()}
+              onClick={selectAgentMention}
+              className="flex w-full items-center gap-3 rounded-surface border border-[var(--glass-border)] bg-[rgba(var(--mode-accent-rgb),0.13)] px-3 py-2 text-left"
+            >
+              <span className="mono shrink-0 text-body font-semibold text-[var(--mode-accent)]">{agentMention.label}</span>
+              <span className="min-w-0 flex-1 truncate text-body text-[var(--text-secondary)]">
+                {agentMention.target ? "Coordinate with this Main agent session" : "Mention another Main agent session · enter an existing session number"}
+              </span>
+              {agentMention.target && (
+                <span className="shrink-0 text-meta text-[var(--text-muted)]">
+                  <kbd className="rounded border border-[var(--glass-border)] px-1 py-0.5">Tab</kbd> to select
+                </span>
+              )}
+            </button>
+          </PopMotion>
+        )}
+      </AnimatePresence>
+      <AnimatePresence>
         {atMatches.length > 0 && (
-          <PopMotion className="w-full max-w-[760px]">
+          <PopMotion className="w-full max-w-[988px]">
             <AtMentionPopup files={atMatches} selectedIndex={atSelectedIndex} onSelect={(path) => selectAtMention(path)} />
           </PopMotion>
         )}
@@ -6224,7 +7486,7 @@ function ChatBubble({
           onPreview={setPreviewAttachment}
         />
       )}
-      <div ref={composerControlRowRef} data-composer-control-row={composerControlLayout} className="w-full min-w-0 max-w-[760px]">
+      <div ref={composerControlRowRef} data-composer-control-row={composerControlLayout} className="w-full min-w-0 max-w-[988px]">
       <form
         data-chat-bubble="true"
         data-chat-mode={mode}
@@ -6240,7 +7502,11 @@ function ChatBubble({
         className="w-full min-w-0 rounded-[var(--r-lg)] border bg-[var(--glass-bg-strong)] px-3.5 pb-3 pt-3.5 backdrop-blur-[40px] outline-none transition-[border-color,box-shadow] duration-[250ms] ease-in-out"
         style={composerStyle}
       >
-        <input ref={fileInputRef} type="file" multiple className="hidden" onChange={handleFileInputChange} />
+        <input ref={fileInputRef} data-composer-file-input type="file" multiple className="hidden" onChange={handleFileInputChange} />
+        {/* The Workspace's Sources "+" reaches this composer's attachments
+            through these two hidden controls, so a source added there lands
+            exactly where a paperclip click would put it. */}
+        <button type="button" hidden data-composer-folder-attach onClick={() => void attachFolderSource()} />
         {stagedCommand && (
           <div className="mb-2 flex items-center gap-2">
             <span
@@ -6269,6 +7535,7 @@ function ChatBubble({
           value={draft}
           placeholder={isEmptySession ? "what are we breaking today" : ""}
           slashCommands={slashSkillCommands}
+          mentionAgents={mentionAgents}
           onChange={handleComposerChange}
           onKeyDown={stableHandleKeyDown}
           onPaste={stableHandlePaste}
@@ -6287,7 +7554,6 @@ function ChatBubble({
           incognito={incognito}
           toggleIncognito={toggleIncognito}
           noThink={noThink}
-          noThinkSupported={noThinkSupported}
           noThinkTooltip={noThinkTooltip}
           onNoThinkToggle={handleNoThinkToggle}
           isSpeaking={isSpeaking}
@@ -6304,6 +7570,8 @@ function ChatBubble({
         compact={composerControlLayout !== "full"}
         contextOpen={contextOpen}
         onContextToggle={onContextToggle}
+        mainWorkspaceControls={!sessionAdapter}
+        mode={mode}
       />
       </div>
     </div>
@@ -6362,7 +7630,7 @@ function ComposerSmartPasteCards({
   // text context renders as a mini-preview card with a badge. Click opens the
   // full preview (lightbox for images, content modal for text).
   return (
-    <div data-smart-paste-input-card-list className="flex w-full max-w-[760px] flex-wrap gap-2 self-center pb-1.5">
+    <div data-smart-paste-input-card-list className="flex w-full max-w-[988px] flex-wrap gap-2 self-center pb-1.5">
       {attachments.map((attachment) => {
         const badge =
           attachment.kind === "painting"
@@ -6712,80 +7980,717 @@ function ComposerToggle({
   );
 }
 
-function WorkspaceRootChip({ root, compact = false }: { root: string | null; compact?: boolean }) {
-  const surfaceCodeMode = useCodeModeStoreForSurface();
-  const chipChatStore = useChatHistoryStoreForSurface();
-  const panelSessionId = chipChatStore(uiModelActionSessionId);
-  // P9.1: when the chip's surface holds takeover custody, the run's backend
-  // display name is the identity. The roster is read-only here — surfaces that
-  // own it (pane, drawer) trigger the load; the chip degrades to the leaf
-  // label when no roster is cached yet.
-  const takeoverRunId = chipChatStore((state) => state.activeTakeoverRunId);
-  const runs = useAgentRunStore((state) => agentRunsFor(state, panelSessionId));
-  const takeoverRunLabel = takeoverRunId
-    ? runs.find((session) => session.sessionId === takeoverRunId)?.run.displayName ?? null
-    : null;
-  const identity = workspacePrimaryLabel(root, takeoverRunLabel);
-  const pickWorkspaceRoot = surfaceCodeMode((state) => state.pickWorkspaceRoot);
-  const label = identity ? identity.label : "select root";
-  const handleClick = async () => {
-    // Picking a folder makes it the active project root: the Project Root
-    // panel and workspace tree follow this selection.
-    const picked = await pickWorkspaceRoot().catch(() => null);
-    if (picked && panelSessionId) await openPanelDocked("projectRoot", panelSessionId).catch(() => undefined);
-  };
-  return (
-    <button
-      type="button"
-      data-workspace-root-chip="true"
-      data-workspace-root={root ?? ""}
-      title={identity?.physicalPath ? displayPath(identity.physicalPath) : "Select project root folder"}
-      onClick={() => void handleClick()}
-      className={cn("mono flex shrink-0 items-center gap-1 rounded-panel border border-transparent bg-transparent py-1 text-meta text-[var(--accent-gold)] transition hover:bg-[rgba(201,168,76,0.09)] hover:shadow-[0_0_14px_rgba(201,168,76,0.12)]", compact ? "h-7 w-7 justify-center px-1 [&>span]:hidden" : "px-1.5")}
-    >
-      <Folder size={11} style={{ color: toneVar.gold }} />
-      <span className="truncate" style={{ maxWidth: 112 }}>{label}</span>
-    </button>
-  );
+function selectedWorkspaceModeDescription(
+  isolateMainAgent: boolean,
+  isolateMutatingSubagents: boolean,
+): string {
+  if (!isolateMainAgent && !isolateMutatingSubagents) {
+    return "Main works directly in your project. File-changing subagents share it by default, so shared changes appear immediately; a delegation can still request a private workspace.";
+  }
+  if (!isolateMainAgent && isolateMutatingSubagents) {
+    return "Main works directly in your project. File-changing subagents work separately, and their changes stay separate until you or Main accepts them.";
+  }
+  if (isolateMainAgent && !isolateMutatingSubagents) {
+    return "Main works in a private workspace instead of changing your project directly. Subagents share Main's workspace by default; a delegation can still request its own private workspace. Your project changes only when you apply Main's work back to it.";
+  }
+  return "Main works in a private workspace. File-changing subagents get their own private workspaces; accepted subagent changes go into Main's workspace. Your project changes only when you apply Main's work back to it.";
 }
 
-// "Restore workspace to before this turn" — composes the Phase 1 per-file undo
-// over every applied (ledger) diff correlated to this assistant turn. Only
-// ledger-mode edits carry a turn id (accept_diff threads none), so the button
-// appears only when this turn actually has undoable applied diffs.
-function TurnRestoreButton({ turnId }: { turnId: string }) {
+function workspaceModeChipLabel(
+  isolateMainAgent: boolean,
+  isolateMutatingSubagents: boolean,
+): string {
+  if (!isolateMainAgent && !isolateMutatingSubagents) return "Direct · Shared";
+  if (!isolateMainAgent && isolateMutatingSubagents) return "Direct · Isolated";
+  if (isolateMainAgent && !isolateMutatingSubagents) return "Private · Shared";
+  return "Private · Isolated";
+}
+
+function workspaceSetupErrorMessage(error: unknown): string {
+  const message = describeError(error);
+  if (message.includes("workspace_already_bound") || message.includes("policy_already_bound")) {
+    return "This project is locked because work has already started. Start a new session to choose a different project or isolation mode.";
+  }
+  if (message.includes("stale_policy_revision")) {
+    return "Workspace settings changed while this menu was open. Close it, reopen it, and try again.";
+  }
+  return message;
+}
+
+function workspaceAssignmentLabel(status: SessionWorkspaceStatus | null, fallbackRoot: string | null): string {
+  const assignment = status?.assignment;
+  if (!assignment) {
+    return fallbackRoot ? workspacePrimaryLabel(fallbackRoot, null).label : "select project";
+  }
+  if (assignment.custodyRunSessionId) return "Subagent · takeover";
+  switch (assignment.placement) {
+    case "main_isolated":
+      return "Main · private";
+    case "main_direct":
+      return workspacePrimaryLabel(assignment.effectiveRoot, null).label;
+    case "private_child":
+      return "Subagent · private";
+    case "shared_parent":
+      return "Main · shared";
+    default:
+      return "workspace";
+  }
+}
+
+function WorkspaceSetupControls({
+  root,
+  compact = false,
+  mainWorkspaceControls,
+}: {
+  root: string | null;
+  compact?: boolean;
+  mainWorkspaceControls: boolean;
+}) {
   const surfaceCodeMode = useCodeModeStoreForSurface();
-  const matchingCount = surfaceCodeMode(
-    (state) => state.appliedDiffs.filter((diff) => diff.turnId === turnId).length,
-  );
-  const restoreTurn = surfaceCodeMode((state) => state.restoreTurn);
+  const chipChatStore = useChatHistoryStoreForSurface();
+  const surfaceSessionId = chipChatStore((state) => state.sessionId);
+  const workspaceSelection = chipChatStore((state) => state.workspaceSelection);
+  const activeTakeoverRunId = chipChatStore((state) => state.activeTakeoverRunId);
+  const ensureSession = chipChatStore((state) => state.ensureSession);
+  const panelSessionId = chipChatStore(uiModelActionSessionId);
+  const pickWorkspaceRoot = surfaceCodeMode((state) => state.pickWorkspaceRoot);
+  const setWorkspaceRoot = surfaceCodeMode((state) => state.setWorkspaceRoot);
+  const selectJustChatting = surfaceCodeMode((state) => state.selectJustChatting);
+  const [status, setStatus] = useState<SessionWorkspaceStatus | null>(null);
+  const [statusError, setStatusError] = useState<string | null>(null);
+  const [modeOpen, setModeOpen] = useState(false);
+  const [projectPickerOpen, setProjectPickerOpen] = useState(false);
+  const [recentProjectChoices, setRecentProjectChoices] = useState<RecentProject[]>([]);
+  const [projectPickerLoading, setProjectPickerLoading] = useState(false);
   const [busy, setBusy] = useState(false);
-  if (matchingCount === 0) return null;
-  const handleClick = async () => {
-    setBusy(true);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [rootError, setRootError] = useState<string | null>(null);
+  const [finalizationOutcome, setFinalizationOutcome] = useState<MainFinalizationOutcome | null>(null);
+  const blockerRuns = useAgentRunStore((state) => agentRunsFor(state, surfaceSessionId));
+  // The project picker and the workspace-isolation popover are anchored menus
+  // that share this controls container with their trigger chips. Dismiss on an
+  // outside pointerdown or on Escape so neither can be left trapped open. The
+  // two are mutually exclusive — each trigger already closes the other — so a
+  // single combined dismissable menu covers both.
+  const controlsRef = useDismissableMenu<HTMLDivElement>(projectPickerOpen || modeOpen, () => {
+    setProjectPickerOpen(false);
+    setModeOpen(false);
+  });
+
+  const refreshStatus = useCallback(async (sessionId: string) => {
+    const next = await sessionWorkspaceStatus(sessionId);
+    setStatus(next);
+    setStatusError(null);
+    return next;
+  }, []);
+
+  useEffect(() => {
+    setRootError(null);
+    if (!surfaceSessionId) {
+      setStatus(null);
+      setStatusError(null);
+      return;
+    }
+    let cancelled = false;
+    void sessionWorkspaceStatus(surfaceSessionId).then((next) => {
+      if (!cancelled) {
+        setStatus(next);
+        setStatusError(null);
+      }
+    }).catch((error) => {
+      if (!cancelled) {
+        setStatus(null);
+        setStatusError(describeError(error));
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [surfaceSessionId, root]);
+
+  useEffect(() => {
+    if (!projectPickerOpen) return;
+    let cancelled = false;
+    setProjectPickerLoading(true);
+    void Promise.all([listProjects(), listSessionCatalog()])
+      .then(([projects, sessions]) => {
+        if (!cancelled) setRecentProjectChoices(recentProjects(projects, sessions, 6));
+      })
+      .catch((error) => {
+        if (!cancelled) setRootError(describeError(error));
+      })
+      .finally(() => {
+        if (!cancelled) setProjectPickerLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [projectPickerOpen]);
+
+  // Main-finalization blockers are authoritative backend state, but their
+  // explicit Stop/Discard controls also need the owning run's live status.
+  // Hydrate this roster here so a cold reload does not depend on some other
+  // agent-run panel having been opened first.
+  useEffect(() => {
+    if (
+      !surfaceSessionId ||
+      !mainWorkspaceControls ||
+      status?.ownerKind !== "main_session"
+    ) {
+      return;
+    }
+    void useAgentRunStore.getState().load(surfaceSessionId);
+  }, [mainWorkspaceControls, status?.ownerKind, surfaceSessionId]);
+
+  const policy = status?.policy ?? null;
+  // A blank Main surface has not minted its durable session yet. Render the
+  // backend's documented new-session compatibility defaults (OFF/ON) only as
+  // pre-session presentation; the first mutation calls ensureSession(), reads
+  // that newly-created backend policy, and then performs the CAS update.
+  const visiblePolicy = policy ?? (!surfaceSessionId && mainWorkspaceControls
+    ? {
+        isolateMainAgent: false,
+        isolateMutatingSubagents: false,
+        revision: 0,
+        bound: false,
+        boundWorkspaceId: null,
+        provenance: "new_session_compatibility" as const,
+      }
+    : null);
+  const bound = Boolean(policy?.bound);
+  const authoritativeMain = mainWorkspaceControls && (!surfaceSessionId || status?.ownerKind === "main_session");
+  const statusKnown = !surfaceSessionId || status !== null;
+  const canPickRoot = authoritativeMain && statusKnown && !bound;
+  const projectRoot = status ? status.projectRoot : root;
+  const label = workspaceSelection === "just_chatting"
+    ? "Just Chatting"
+    : projectRoot
+      ? workspacePrimaryLabel(projectRoot, null).label
+      : workspaceAssignmentLabel(status, root);
+
+  const ensureProjectOwner = async () => {
+    let ownerSessionId = chipChatStore.getState().sessionId ?? panelSessionId;
+    if (!ownerSessionId) {
+      ownerSessionId = await ensureSession();
+      await adoptBlankCodeModeStore(surfaceCodeMode, ownerSessionId);
+    }
+    await refreshStatus(ownerSessionId);
+  };
+
+  const handleRootClick = () => {
+    if (!canPickRoot) {
+      setRootError(
+        bound
+          ? "This project is locked because work has already started. Start a new session to choose a different project."
+          : "Project selection is temporarily unavailable while workspace state is loading.",
+      );
+      return;
+    }
+    setRootError(null);
+    setActionError(null);
+    setModeOpen(false);
+    setProjectPickerOpen((value) => !value);
+  };
+
+  const handleOpenProjectFolder = async () => {
+    if (!canPickRoot) return;
+    setRootError(null);
+    setActionError(null);
     try {
-      await restoreTurn(turnId);
+      setProjectPickerOpen(false);
+      const picked = await pickWorkspaceRoot();
+      if (picked) {
+        await ensureProjectOwner();
+      }
+    } catch (error) {
+      setRootError(workspaceSetupErrorMessage(error));
+    }
+  };
+
+  const handleRecentProject = async (workspaceRoot: string) => {
+    if (!canPickRoot) return;
+    setRootError(null);
+    setActionError(null);
+    setProjectPickerOpen(false);
+    try {
+      await setWorkspaceRoot(workspaceRoot);
+      await ensureProjectOwner();
+    } catch (error) {
+      setRootError(workspaceSetupErrorMessage(error));
+    }
+  };
+
+  const handleJustChatting = async () => {
+    if (!canPickRoot) return;
+    setRootError(null);
+    setActionError(null);
+    setProjectPickerOpen(false);
+    try {
+      let ownerSessionId = chipChatStore.getState().sessionId ?? panelSessionId;
+      if (!ownerSessionId) {
+        ownerSessionId = await ensureSession();
+        await adoptBlankCodeModeStore(surfaceCodeMode, ownerSessionId);
+      }
+      await selectJustChatting();
+      await refreshStatus(ownerSessionId);
+    } catch (error) {
+      setRootError(workspaceSetupErrorMessage(error));
+    }
+  };
+
+  const updatePolicyFlag = async (
+    field: "isolateMainAgent" | "isolateMutatingSubagents",
+    value: boolean,
+  ) => {
+    setBusy(true);
+    setActionError(null);
+    try {
+      const sessionId = surfaceSessionId ?? await ensureSession();
+      const current = status?.sessionId === sessionId ? status : await sessionWorkspaceStatus(sessionId);
+      const currentPolicy = current.policy;
+      if (current.ownerKind !== "main_session" || !currentPolicy) {
+        throw new Error("Workspace policy is unavailable for this Main session.");
+      }
+      const next = await setSessionWorkspacePolicy({
+        sessionId,
+        expectedRevision: currentPolicy.revision,
+        isolateMainAgent: field === "isolateMainAgent" ? value : currentPolicy.isolateMainAgent,
+        isolateMutatingSubagents:
+          field === "isolateMutatingSubagents" ? value : currentPolicy.isolateMutatingSubagents,
+      });
+      setStatus(next);
+    } catch (error) {
+      setActionError(workspaceSetupErrorMessage(error));
+      const liveSessionId = chipChatStore.getState().sessionId;
+      if (liveSessionId) {
+        try {
+          await refreshStatus(liveSessionId);
+        } catch {
+          // Keep the real mutation error visible. A refresh failure does not
+          // manufacture a successful renderer state.
+        }
+      }
     } finally {
       setBusy(false);
     }
   };
+
+  const runMainFinalization = async (action: "integrate" | "discard") => {
+    const sessionId = chipChatStore.getState().sessionId;
+    if (!sessionId) return;
+    setBusy(true);
+    setActionError(null);
+    setFinalizationOutcome(null);
+    try {
+      const outcome = action === "integrate"
+        ? await integrateMainChanges(sessionId)
+        : await discardMainWorktree(sessionId);
+      setFinalizationOutcome(outcome);
+      await refreshStatus(sessionId).catch(() => undefined);
+    } catch (error) {
+      setActionError(describeError(error));
+      await refreshStatus(sessionId).catch(() => undefined);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const runBlockerAction = async (
+    action: "stop" | "discard_result" | "discard_stopped" | "discard_takeover",
+    runId: string,
+  ) => {
+    const parentSessionId = chipChatStore.getState().sessionId;
+    if (!parentSessionId) return;
+    setBusy(true);
+    setActionError(null);
+    try {
+      if (action === "stop") {
+        await stopAgentRun(runId, parentSessionId);
+      } else if (action === "discard_result") {
+        await discardAgentRun(runId, parentSessionId);
+      } else if (action === "discard_stopped") {
+        await discardStoppedAgentRun(runId, parentSessionId);
+      } else {
+        await discardTakeoverAgentRun(runId, parentSessionId);
+        chipChatStore.setState({ activeTakeoverRunId: null });
+      }
+      await useAgentRunStore.getState().load(parentSessionId);
+      await refreshStatus(parentSessionId);
+    } catch (error) {
+      setActionError(describeError(error));
+      await refreshStatus(parentSessionId).catch(() => undefined);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const projectTitle = projectRoot ? displayPath(projectRoot) : "No project selected";
+  const assignment = status?.assignment ?? null;
+  const mainWorkspace = status?.mainWorkspace ?? null;
+  const modeDescription = visiblePolicy
+    ? selectedWorkspaceModeDescription(
+        visiblePolicy.isolateMainAgent,
+        visiblePolicy.isolateMutatingSubagents,
+      )
+    : "Workspace policy is loading.";
+  const lockedMessage = bound
+    ? "These settings are locked after work starts. Start a new session to change the project or isolation settings."
+    : null;
+  const effectiveKind = assignment?.custodyRunSessionId
+    ? "W"
+    : assignment?.placement === "main_isolated"
+      ? "M"
+      : assignment?.placement === "private_child"
+        ? "W"
+        : assignment?.placement === "shared_parent"
+          ? "shared"
+          : assignment
+            ? "R"
+            : "";
+  const safeEffectiveTitle = effectiveKind === "R"
+    ? projectTitle
+    : effectiveKind === "M"
+      ? "Main's private workspace"
+      : effectiveKind === "W"
+        ? "a private subagent workspace"
+        : effectiveKind === "shared"
+          ? "Main's shared workspace"
+          : "unassigned";
+
   return (
-    <button
-      type="button"
-      data-turn-restore-button="true"
-      data-turn-id={turnId}
-      disabled={busy}
-      title={`Restore workspace to before this turn (${matchingCount} ${matchingCount === 1 ? "edit" : "edits"})`}
-      onClick={() => void handleClick()}
-      className="mono flex h-6 items-center gap-1 rounded-control px-1.5 text-meta text-[var(--text-secondary)] transition hover:text-[var(--status-amber)] disabled:cursor-not-allowed disabled:opacity-45"
+    <div
+      ref={controlsRef}
+      className={cn(
+        "relative flex shrink-0 gap-0.5",
+        mainWorkspaceControls ? "flex-col items-start" : "items-center",
+      )}
+      data-workspace-setup-controls={mainWorkspaceControls ? "main" : "subagent"}
     >
-      <RotateCcw size={12} />
-      <span>Restore ({matchingCount})</span>
-    </button>
+      <button
+        type="button"
+        data-workspace-root-chip="true"
+        data-workspace-root={projectRoot ?? ""}
+        data-workspace-effective-kind={effectiveKind}
+        data-workspace-placement={assignment?.placement ?? ""}
+        aria-expanded={projectPickerOpen}
+        title={
+          canPickRoot
+            ? `Project: ${projectTitle}. Select a project.`
+            : bound
+              ? `Project: ${projectTitle}. Locked after work starts.`
+              : assignment
+                ? `Project: ${projectTitle}. Working in: ${safeEffectiveTitle}.`
+                : projectTitle
+        }
+        onClick={handleRootClick}
+        className={cn(
+          "mono flex shrink-0 items-center gap-1 rounded-panel border border-transparent bg-transparent py-1 text-meta text-[var(--accent-gold)] transition hover:bg-[rgba(201,168,76,0.09)] hover:shadow-[0_0_14px_rgba(201,168,76,0.12)]",
+          compact ? "h-7 w-7 justify-center px-1 [&>span]:hidden" : "px-1.5",
+          !canPickRoot && "cursor-default",
+        )}
+      >
+        <Folder size={11} style={{ color: toneVar.gold }} />
+        <span className="truncate" style={{ maxWidth: 160 }}>{label}</span>
+      </button>
+      {projectPickerOpen && canPickRoot && (
+        <div
+          data-project-picker="true"
+          className="absolute bottom-9 left-0 z-[95] w-[360px] overflow-hidden rounded-overlay border border-[var(--glass-border)] bg-[rgba(16,16,18,0.97)] p-2 shadow-[0_18px_42px_rgba(0,0,0,0.5)] backdrop-blur-[30px]"
+        >
+          <div className="px-2 pb-1.5 pt-1 text-micro font-semibold uppercase tracking-[1px] text-[var(--text-muted)]">
+            Recent projects
+          </div>
+          <div className="flex max-h-[250px] flex-col gap-0.5 overflow-y-auto">
+            {recentProjectChoices.map((project) => {
+              const selected = Boolean(projectRoot)
+                && projectRoot!.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase()
+                  === project.workspaceRoot.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+              return (
+                <button
+                  key={project.workspaceRoot}
+                  type="button"
+                  data-project-picker-recent={project.workspaceRoot}
+                  onClick={() => void handleRecentProject(project.workspaceRoot)}
+                  className="flex w-full items-center gap-2 rounded-control px-2 py-2 text-left transition hover:bg-[rgba(255,255,255,0.06)]"
+                >
+                  <Folder size={14} className="shrink-0 text-[var(--text-muted)]" />
+                  <span className="min-w-0 flex-1">
+                    <span className="block truncate text-body font-semibold text-[var(--text-primary)]">
+                      {rootLabel(project.workspaceRoot)}
+                    </span>
+                    <span className="mono block truncate text-micro text-[var(--text-muted)]">
+                      {displayPath(project.workspaceRoot)}
+                    </span>
+                  </span>
+                  {selected && <Check size={14} className="shrink-0 text-[var(--mode-accent)]" />}
+                </button>
+              );
+            })}
+            {projectPickerLoading && recentProjectChoices.length === 0 && (
+              <div className="px-2 py-2 text-meta text-[var(--text-muted)]">Loading recent projects…</div>
+            )}
+            {!projectPickerLoading && recentProjectChoices.length === 0 && (
+              <div className="px-2 py-2 text-meta text-[var(--text-muted)]">No recent projects yet.</div>
+            )}
+          </div>
+          <div className="mt-1 border-t border-[var(--glass-border)] pt-1">
+            <button
+              type="button"
+              data-project-picker-open-folder="true"
+              onClick={() => void handleOpenProjectFolder()}
+              className="flex w-full items-center gap-2 rounded-control px-2 py-2 text-left text-body font-semibold text-[var(--text-primary)] transition hover:bg-[rgba(255,255,255,0.06)]"
+            >
+              <FolderPlus size={14} className="text-[var(--text-muted)]" />
+              Open folder…
+            </button>
+            <button
+              type="button"
+              data-project-picker-just-chatting="true"
+              onClick={() => void handleJustChatting()}
+              className="flex w-full items-center gap-2 rounded-control px-2 py-2 text-left text-body font-semibold text-[var(--text-primary)] transition hover:bg-[rgba(255,255,255,0.06)]"
+            >
+              <MessageCircle size={14} className="text-[var(--text-muted)]" />
+              Just Chatting
+            </button>
+          </div>
+        </div>
+      )}
+      {rootError && (
+        <div role="alert" className="max-w-[320px] text-micro text-[var(--status-red)]">
+          {rootError}
+        </div>
+      )}
+      {mainWorkspaceControls && (
+        <button
+          type="button"
+          data-workspace-mode-chip="true"
+          data-workspace-policy-bound={bound ? "true" : "false"}
+          aria-expanded={modeOpen}
+          title="Workspace isolation"
+          onClick={() => {
+            setProjectPickerOpen(false);
+            setModeOpen((value) => !value);
+          }}
+          className={cn(
+            "flex h-7 shrink-0 items-center gap-1 rounded-panel border border-transparent px-1.5 text-meta transition hover:bg-[rgba(231,229,224,0.08)]",
+            bound ? "text-[var(--text-muted)]" : "text-[var(--mode-accent)]",
+          )}
+        >
+          <Shield size={11} />
+          {!compact && (
+            <span>
+              {visiblePolicy
+                ? workspaceModeChipLabel(
+                    visiblePolicy.isolateMainAgent,
+                    visiblePolicy.isolateMutatingSubagents,
+                  )
+                : "Workspace"}
+            </span>
+          )}
+        </button>
+      )}
+      {modeOpen && (
+        <div
+          data-workspace-mode-popover="true"
+          className="absolute bottom-9 left-0 z-[90] w-[390px] rounded-overlay border border-[var(--glass-border)] bg-[rgba(16,16,18,0.96)] p-3 shadow-[0_18px_42px_rgba(0,0,0,0.48)] backdrop-blur-[30px]"
+        >
+          <div className="flex items-start justify-between gap-3">
+            <div>
+              <div className="text-ui font-semibold text-[var(--text-primary)]">How agents edit your project</div>
+              <div className="mt-0.5 text-meta text-[var(--text-muted)]">{modeDescription}</div>
+            </div>
+            <button type="button" aria-label="Close workspace settings" onClick={() => setModeOpen(false)} className="text-[var(--text-muted)] hover:text-[var(--text-primary)]">
+              <X size={13} />
+            </button>
+          </div>
+
+          {authoritativeMain && visiblePolicy && (
+            <div data-workspace-policy-revision={visiblePolicy.revision}>
+              <WorkspaceIsolationControls
+                policy={visiblePolicy}
+                busy={busy}
+                bound={bound}
+                onChange={(field, value) => void updatePolicyFlag(field, value)}
+              />
+            </div>
+          )}
+
+          {!surfaceSessionId && authoritativeMain && (
+            <div className="mt-3 text-meta text-[var(--text-muted)]">
+              Changing either setting creates this session and saves your choice.
+            </div>
+          )}
+          {lockedMessage && <div className="mt-3 rounded-control border border-[var(--glass-border)] px-2 py-1.5 text-meta text-[var(--text-secondary)]">{lockedMessage}</div>}
+
+          <div className="mt-3 border-t border-[var(--glass-border)] pt-2 text-meta text-[var(--text-secondary)]">
+            <div><span className="text-[var(--text-muted)]">Project: </span>{projectTitle}</div>
+            {assignment && (
+              <>
+                <div data-workspace-base-kind={assignment.placement === "main_isolated" ? "M" : "R"}>
+                  <span className="text-[var(--text-muted)]">Main workspace: </span>
+                  {assignment.placement === "main_isolated"
+                    ? "Private workspace"
+                    : assignment.placement === "main_direct"
+                      ? "Your project"
+                      : assignment.placement === "private_child"
+                        ? "Private subagent workspace"
+                        : assignment.placement === "shared_parent"
+                          ? "Main's shared workspace"
+                          : "Assigned workspace"}
+                </div>
+                <div data-workspace-effective-kind-detail={effectiveKind}>
+                  <span className="text-[var(--text-muted)]">Working in now: </span>
+                  {assignment.custodyRunSessionId
+                    ? "Taken-over subagent workspace"
+                    : assignment.placement === "main_isolated"
+                      ? "Main's private workspace"
+                      : assignment.placement === "main_direct"
+                        ? "Your project"
+                        : assignment.placement === "private_child"
+                          ? "Private subagent workspace"
+                          : assignment.placement === "shared_parent"
+                            ? "Main's shared workspace"
+                            : "Assigned workspace"}
+                </div>
+              </>
+            )}
+            {status?.resolution === "blocked" && (
+              <div className="mt-1 text-[var(--status-red)]">Workspace assignment blocked: {status.reason ?? "unknown backend refusal"}</div>
+            )}
+            {statusError && <div className="mt-1 text-[var(--status-red)]">{statusError}</div>}
+          </div>
+
+          {mainWorkspace && (
+            <div className="mt-3 border-t border-[var(--glass-border)] pt-2" data-main-finalization-state={mainWorkspace.finalizationState}>
+              <div className="text-label font-semibold text-[var(--text-primary)]">Main's private workspace</div>
+              <div className="text-meta text-[var(--text-muted)]">
+                {mainWorkspace.finalizationState === "completed"
+                  ? mainWorkspace.finalizationAction === "discard"
+                    ? "Main's private changes were discarded."
+                    : "Main's changes were applied to your project."
+                  : mainWorkspace.finalizationState === "conflict"
+                    ? "Some Main changes conflict with your project. Resolve the listed files, then try again."
+                    : mainWorkspace.finalizationState === "in_progress"
+                      ? mainWorkspace.finalizationAction === "discard"
+                        ? "Discarding Main's private changes is in progress. Retrying will resume it."
+                        : "Applying Main's changes is in progress. Retrying will resume it."
+                      : "When you're ready, apply Main's changes to your project or discard them. Code Dweller will stop you if unfinished subagent work still depends on this workspace."}
+              </div>
+              {mainWorkspace.conflictPaths.length > 0 && (
+                <div className="mt-1 text-meta text-[var(--status-red)]">
+                  Conflicts: {mainWorkspace.conflictPaths.join(", ")}
+                </div>
+              )}
+              {mainWorkspace.blockers.length > 0 && (
+                <div className="mt-2 rounded-control border border-[rgba(201,76,76,0.5)] px-2 py-1.5 text-meta text-[var(--status-red)]">
+                  {mainWorkspace.blockers.map((blocker) => {
+                    const ownerRun = blocker.ownerSessionId
+                      ? blockerRuns.find((run) => run.sessionId === blocker.ownerSessionId)
+                      : null;
+                    const canStop = ownerRun ? canStopRun(ownerRun.run.status) : false;
+                    const canDiscardResult = ownerRun?.run.status === "ready_for_review";
+                    const canDiscardStopped =
+                      ownerRun?.run.status === "stopped" || ownerRun?.run.status === "failed";
+                    const canDiscardTakeover =
+                      blocker.kind === "takeover_custody" && Boolean(activeTakeoverRunId);
+                    return (
+                      <div
+                        key={`${blocker.kind}:${blocker.ownerSessionId ?? ""}:${blocker.resultRevision ?? ""}`}
+                        className="flex items-start justify-between gap-2 py-0.5"
+                      >
+                        <span>{blocker.detail}</span>
+                        {(canStop || canDiscardResult || canDiscardStopped || canDiscardTakeover) && (
+                          <span className="flex shrink-0 gap-1">
+                            {canStop && ownerRun && (
+                              <button
+                                type="button"
+                                data-main-blocker-action="stop"
+                                disabled={busy}
+                                onClick={() => void runBlockerAction("stop", ownerRun.sessionId)}
+                                className="rounded-control px-1.5 py-0.5 text-[var(--text-secondary)] hover:bg-[rgba(255,255,255,0.06)]"
+                              >
+                                Stop subagent
+                              </button>
+                            )}
+                            {canDiscardResult && ownerRun && (
+                              <button
+                                type="button"
+                                data-main-blocker-action="discard-result"
+                                disabled={busy}
+                                onClick={() => void runBlockerAction("discard_result", ownerRun.sessionId)}
+                                className="rounded-control px-1.5 py-0.5 text-[var(--text-secondary)] hover:bg-[rgba(255,255,255,0.06)]"
+                              >
+                                Discard result
+                              </button>
+                            )}
+                            {canDiscardStopped && ownerRun && (
+                              <button
+                                type="button"
+                                data-main-blocker-action="discard-stopped"
+                                disabled={busy}
+                                onClick={() => void runBlockerAction("discard_stopped", ownerRun.sessionId)}
+                                className="rounded-control px-1.5 py-0.5 text-[var(--text-secondary)] hover:bg-[rgba(255,255,255,0.06)]"
+                              >
+                                Discard stopped work
+                              </button>
+                            )}
+                            {canDiscardTakeover && activeTakeoverRunId && (
+                              <button
+                                type="button"
+                                data-main-blocker-action="discard-takeover"
+                                disabled={busy}
+                                onClick={() => void runBlockerAction("discard_takeover", activeTakeoverRunId)}
+                                className="rounded-control px-1.5 py-0.5 text-[var(--text-secondary)] hover:bg-[rgba(255,255,255,0.06)]"
+                              >
+                                Discard takeover
+                              </button>
+                            )}
+                          </span>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+              {(mainWorkspace.canIntegrate || mainWorkspace.canDiscard) && (
+                <div className="mt-2 flex gap-2">
+                  {mainWorkspace.canIntegrate && (
+                    <button type="button" data-main-finalization-action="integrate" disabled={busy} onClick={() => void runMainFinalization("integrate")} className="rounded-control px-2 py-1 text-label text-[var(--status-green)] hover:bg-[rgba(255,255,255,0.05)]">
+                      Apply Main changes to project
+                    </button>
+                  )}
+                  {mainWorkspace.canDiscard && (
+                    <button type="button" data-main-finalization-action="discard" disabled={busy} onClick={() => void runMainFinalization("discard")} className="rounded-control px-2 py-1 text-label text-[var(--text-muted)] hover:bg-[rgba(255,255,255,0.05)]">
+                      Discard Main changes
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+
+          {finalizationOutcome?.status === "blocked" && finalizationOutcome.blockers.length > 0 && (
+            <div className="mt-2 rounded-control border border-[rgba(201,76,76,0.5)] px-2 py-1.5 text-meta text-[var(--status-red)]">
+              {finalizationOutcome.blockers.map((blocker) => <div key={`${blocker.kind}:${blocker.ownerSessionId ?? ""}:${blocker.resultRevision ?? ""}`}>{blocker.detail}</div>)}
+            </div>
+          )}
+          {finalizationOutcome?.status === "conflict" && finalizationOutcome.conflictPaths.length > 0 && (
+            <div className="mt-2 text-meta text-[var(--status-red)]">Conflicts: {finalizationOutcome.conflictPaths.join(", ")}</div>
+          )}
+          {actionError && <div role="alert" className="mt-2 text-meta text-[var(--status-red)]">{actionError}</div>}
+        </div>
+      )}
+    </div>
   );
 }
 
-function DiffReviewChip() {
+/**
+ * The composer's change chip. `full` is the technical pending/applied form;
+ * `compact` says the same thing as an outcome — "7 files changed" — because
+ * the automation view supervises results, not the edit ledger. Both open
+ * Live Diff, where the full detail always is.
+ */
+function DiffReviewChip({ detail = "full" }: { detail?: "compact" | "full" }) {
   const surfaceCodeMode = useCodeModeStoreForSurface();
   const pendingCount = surfaceCodeMode((state) => state.pendingDiffs.length);
   const chatStore = useChatHistoryStoreForSurface();
@@ -6800,15 +8705,31 @@ function DiffReviewChip() {
   const appliedCount = surfaceCodeMode((state) =>
     isStreaming ? 0 : state.appliedDiffs.length,
   );
-  const requestLiveDiffFocus = surfaceCodeMode((state) => state.requestLiveDiffFocus);
+  const changedFiles = surfaceCodeMode((state) =>
+    new Set([...state.pendingDiffs, ...(isStreaming ? [] : state.appliedDiffs)].map((diff) => diff.path)).size,
+  );
   if (pendingCount === 0 && appliedCount === 0) return null;
-  const handleClick = async () => {
-    // Surface the review surface: open the viewport and pull it onto Live
-    // Diff (the panel honors the focus nonce even if it was already open).
+  const handleClick = () => {
+    // Live Diff is its own workspace surface: open it directly rather than
+    // opening the viewport and steering it onto a tab that no longer exists.
     if (!chatSessionId) return;
-    await openPanelDocked("viewport", chatSessionId).catch(() => undefined);
-    requestLiveDiffFocus();
+    openLiveDiffSurface(chatSessionId);
   };
+  if (detail === "compact") {
+    return (
+      <button
+        type="button"
+        data-diff-review-chip="compact"
+        data-changed-files={changedFiles}
+        title="Review changes in Live Diff"
+        onClick={handleClick}
+        className="flex shrink-0 items-center gap-1 rounded-panel border border-transparent bg-transparent px-1.5 py-1 text-meta text-[var(--mode-accent)] transition hover:bg-[rgba(var(--mode-accent-rgb),0.09)]"
+      >
+        <Diff size={11} className="text-[var(--mode-accent)]" />
+        <span>{changedFiles} {changedFiles === 1 ? "file" : "files"} changed</span>
+      </button>
+    );
+  }
   return (
     <button
       type="button"
@@ -6816,7 +8737,7 @@ function DiffReviewChip() {
       data-pending-count={pendingCount}
       data-applied-count={appliedCount}
       title="Review pending and applied changes in Live Diff"
-      onClick={() => void handleClick()}
+      onClick={handleClick}
       className="mono flex shrink-0 items-center gap-1 rounded-panel border border-transparent bg-transparent px-1.5 py-1 text-meta text-[var(--mode-accent)] transition hover:bg-[rgba(var(--mode-accent-rgb),0.09)] hover:shadow-[0_0_14px_rgba(231,229,224,0.12)]"
     >
       <Diff size={11} className="text-[var(--mode-accent)]" />
@@ -6985,8 +8906,11 @@ function ReasoningEffortControl({
         modelId,
         catalogModel?.defaultReasoningEffort,
       );
+  // Unknown values fall back to the capitalized raw string (mirroring
+  // localReasoningLabel), so a custom model's configured levels are offered
+  // exactly as configured.
   const labelOf = (value: string): string =>
-    isLocalRoute ? localReasoningLabel(value) : REASONING_EFFORT_LABELS[value as ReasoningEffort];
+    isLocalRoute ? localReasoningLabel(value) : reasoningEffortLabel(value, providerId);
   const setEffort = (value: string) => {
     setIsOpen(false);
     void setReasoningEffort(role, value).catch(() => undefined);
@@ -7046,11 +8970,35 @@ function ReasoningEffortControl({
   );
 }
 
-// Main-agent reasoning control next to the model picker.
+// Fast-mode indicator: shown beside the reasoning control only while fast mode
+// is actually running — the bound model is marked and its route has a tier.
+// The switch itself is the ⚡ on that model's picker row. Clicking this unmarks
+// the model, the one action that makes sense from a lit indicator.
+function FastModeIndicator({ model }: { model: CanonicalModel }) {
+  const toggleFastModel = useFastModelsStore((state) => state.toggleModel);
+  const label = "Fast mode on — faster output at a higher per-token price. Click to turn off.";
+  return (
+    <button
+      type="button"
+      data-composer-fast-mode="on"
+      aria-label={label}
+      title={label}
+      onClick={() => void toggleFastModel(model)}
+      className="flex h-7 w-5 items-center justify-center text-[var(--accent-gold)]"
+    >
+      <Zap size={12} className="shrink-0" fill="currentColor" />
+    </button>
+  );
+}
+
+// Main-agent reasoning control next to the model picker, with the fast-mode
+// indicator beside it while fast mode is running.
 function ReasoningPicker({ compact = false }: { compact?: boolean }) {
   const chatStore = useChatHistoryStoreForSurface();
   const ownerSessionId = chatStore((state) => uiModelActionSessionId(state));
   const status = useActiveModelStatus(ownerSessionId);
+  const route = status?.route ?? "local";
+  const fastModel = useRunningFastModel(route, status?.providerId, status?.modelId);
   if (!status?.loaded || !status.modelId) return null;
   // A delegated run INHERITS its reasoning at creation and OWNS it afterwards.
   // The control used to render read-only on every worker surface, on the
@@ -7062,15 +9010,45 @@ function ReasoningPicker({ compact = false }: { compact?: boolean }) {
   //
   // Permission posture is genuinely inherited and stays read-only; that is a
   // different contract and lives on its own control.
-  return (
+  const reasoning = (
     <ReasoningEffortControl
       role="caveman"
-      route={status.route ?? "local"}
+      route={route}
       providerId={status.providerId ?? ""}
       modelId={status.modelId}
       localCapability={status.localReasoning ?? null}
       compact={compact}
     />
+  );
+  return <WithFastModeIndicator model={fastModel}>{reasoning}</WithFastModeIndicator>;
+}
+
+/** The catalog model a role's route is bound to, when that model is marked
+ *  fast and its route has a tier — i.e. when fast mode is actually running
+ *  for that role. Main agent and sub-agent each ask about their own model. */
+function useRunningFastModel(
+  route: string,
+  providerId: string | null | undefined,
+  modelId: string | null | undefined,
+): CanonicalModel | undefined {
+  const catalog = useModelCatalogStore((state) => state.catalog);
+  const fastModels = useFastModelsStore((state) => state.fastModels);
+  if (route === "local" || !modelId) return undefined;
+  const model = catalog.modelsByKey[
+    canonicalModelKey(route === "subscription" ? "subscription" : "frontier", providerId ?? "", modelId)
+  ];
+  return model?.supportsFast === true && fastModels.has(model.key) ? model : undefined;
+}
+
+/** A role's reasoning control, with the lit ⚡ beside it while that role's
+ *  model runs fast. One grid cell either way, so the row keeps its columns. */
+function WithFastModeIndicator({ model, children }: { model: CanonicalModel | undefined; children: ReactNode }) {
+  if (!model) return <>{children}</>;
+  return (
+    <div className="flex items-center">
+      {children}
+      <FastModeIndicator model={model} />
+    </div>
   );
 }
 
@@ -7085,9 +9063,10 @@ function SubAgentModelPill({ compact = false }: { compact?: boolean }) {
   // One canonical presentation for label and logo — a local route is not a
   // brand, so the sub-agent shows the same mark as everywhere else.
   const presentation = useModelPresentation(subagentModelId);
-  if (!subagentModelId) return null;
   const subagentRoute = status?.subagentRoute ?? "local";
   const subagentProviderId = status?.subagentProviderId ?? "";
+  const subagentFastModel = useRunningFastModel(subagentRoute, subagentProviderId, subagentModelId);
+  if (!subagentModelId) return null;
   const subagentLogo = activeModelLogo(presentation, subagentRoute, subagentProviderId || null, "Local");
   return (
     <>
@@ -7111,14 +9090,16 @@ function SubAgentModelPill({ compact = false }: { compact?: boolean }) {
           </span>
         )}
       </div>
-      <ReasoningEffortControl
-        role="subagent"
-        route={subagentRoute}
-        providerId={subagentProviderId}
-        modelId={subagentModelId}
-        localCapability={status?.subagentLocalReasoning ?? null}
-        compact={compact}
-      />
+      <WithFastModeIndicator model={subagentFastModel}>
+        <ReasoningEffortControl
+          role="subagent"
+          route={subagentRoute}
+          providerId={subagentProviderId}
+          modelId={subagentModelId}
+          localCapability={status?.subagentLocalReasoning ?? null}
+          compact={compact}
+        />
+      </WithFastModeIndicator>
       {/* Keeps the context ring's column empty on this row. */}
       <span aria-hidden />
     </>
@@ -7135,6 +9116,12 @@ function ModelPicker({ compact = false }: { compact?: boolean }) {
   const [roleChoice, setRoleChoice] = useState<{ model: CanonicalModel; kind: "local" | "frontier" } | null>(null);
   const chatStore = useChatHistoryStoreForSurface();
   const ownerSessionId = chatStore((state) => uiModelActionSessionId(state));
+  const fastModels = useFastModelsStore((state) => state.fastModels);
+  const toggleFastModel = useFastModelsStore((state) => state.toggleModel);
+  const hydrateFastModels = useFastModelsStore((state) => state.hydrate);
+  useEffect(() => {
+    void hydrateFastModels();
+  }, [hydrateFastModels]);
   useActiveModelPoller(ownerSessionId);
 
   const status = useActiveModelStatus(ownerSessionId);
@@ -7256,6 +9243,8 @@ function ModelPicker({ compact = false }: { compact?: boolean }) {
       onToggleFavorite={toggleModelFavorite}
       onCancelRoleChoice={() => setRoleChoice(null)}
       onChooseRole={(role) => void chooseRole(role)}
+      isModelFast={(model) => fastModels.has(model.key)}
+      onToggleFastMode={(model) => void toggleFastModel(model)}
     />
   );
 }
@@ -8027,8 +10016,17 @@ function RecentSessions() {
 
   useEffect(() => {
     let cancelled = false;
-    void listSessions().then((nextSessions) => {
-      if (!cancelled) setSessions(nextSessions.slice(0, 3));
+    void Promise.all([
+      listSessions(),
+      getSessionTrashSettings().catch(() => ({ autoPurgeEnabled: false, autoPurgeDays: 30 as const })),
+    ]).then(([nextSessions, trashSettings]) => {
+      if (!cancelled) {
+        setSessions(
+          nextSessions
+            .filter((session) => !session.archived && sessionWithinRecencyDays(session, trashSettings.autoPurgeDays))
+            .slice(0, 3),
+        );
+      }
     });
     return () => {
       cancelled = true;
@@ -8107,11 +10105,14 @@ function SessionsView({ setActiveView }: { setActiveView: (view: ViewId) => void
   const deleteSessionById = deleteSessionFromCatalog;
   const deleteAllSessions = deleteAllSessionsFromCatalog;
   const listSessions = listSessionCatalog;
-  const trashedSessions = useSessionTrash().trashedSessions;
-  const refreshTrash = useSessionTrash().refresh;
-  const restoreTrash = useSessionTrash().restore;
-  const permanentlyDeleteTrash = useSessionTrash().permanentlyDelete;
-  const emptyTrash = useSessionTrash().emptyTrash;
+  const {
+    trashedSessions,
+    error: trashError,
+    refresh: refreshTrash,
+    restore: restoreTrash,
+    permanentlyDelete: permanentlyDeleteTrash,
+    emptyTrash,
+  } = useSessionTrash();
   const [sessions, setSessions] = useState<SessionMetadata[]>([]);
   const [query, setQuery] = useState("");
   const [trashOpen, setTrashOpen] = useState(false);
@@ -8181,19 +10182,34 @@ function SessionsView({ setActiveView }: { setActiveView: (view: ViewId) => void
   };
 
   const handleRestoreTrash = async (trashId: string) => {
-    await restoreTrash(trashId);
-    await reloadSessions();
+    setOpenError(null);
+    try {
+      await restoreTrash(trashId);
+      await reloadSessions();
+    } catch (error) {
+      setOpenError(describeError(error));
+    }
   };
 
   const handlePermanentDeleteTrash = async (session: TrashSessionMetadata) => {
     if (!window.confirm(`Permanently delete "${session.title}"? This cannot be undone.`)) return;
-    await permanentlyDeleteTrash(session.trashId);
+    setOpenError(null);
+    try {
+      await permanentlyDeleteTrash(session.trashId);
+    } catch (error) {
+      setOpenError(describeError(error));
+    }
   };
 
   const handleEmptyTrash = async () => {
     if (!trashedSessions.length) return;
     if (!window.confirm(`Permanently delete all ${trashedSessions.length} trashed sessions?`)) return;
-    await emptyTrash();
+    setOpenError(null);
+    try {
+      await emptyTrash();
+    } catch {
+      // useSessionTrash owns the actionable error and refreshes the visible list.
+    }
   };
 
   return (
@@ -8267,6 +10283,7 @@ function SessionsView({ setActiveView }: { setActiveView: (view: ViewId) => void
         <SessionTrashSection
           open={trashOpen}
           trashedSessions={trashedSessions}
+          error={trashError}
           onToggle={() => setTrashOpen((current) => !current)}
           onRestore={(trashId) => void handleRestoreTrash(trashId)}
           onPermanentDelete={(session) => void handlePermanentDeleteTrash(session)}
@@ -8295,6 +10312,7 @@ function SessionFilterPill({ children, active }: { children: ReactNode; active?:
 function SessionTrashSection({
   open,
   trashedSessions,
+  error,
   onToggle,
   onRestore,
   onPermanentDelete,
@@ -8302,6 +10320,7 @@ function SessionTrashSection({
 }: {
   open: boolean;
   trashedSessions: TrashSessionMetadata[];
+  error: string | null;
   onToggle: () => void;
   onRestore: (trashId: string) => void;
   onPermanentDelete: (session: TrashSessionMetadata) => void;
@@ -8343,6 +10362,14 @@ function SessionTrashSection({
           <Trash2 size={12} /> Empty
         </button>
       </div>
+      {error && (
+        <div
+          role="alert"
+          className="mono mb-2.5 rounded-panel border border-[rgba(255,91,91,0.28)] bg-[rgba(255,91,91,0.05)] px-3 py-2 text-meta text-[var(--status-red)]"
+        >
+          {error}
+        </div>
+      )}
       {open && (
         <div className="grid grid-cols-3 gap-2.5" data-session-trash-list="library">
           {trashedSessions.map((session) => (
@@ -9420,39 +11447,76 @@ function SoulManifestEditor({ soul }: { soul: SoulView }) {
   );
 }
 
+type SettingsSectionId =
+  | "personalization"
+  | "workspace"
+  | "containment"
+  | "session-trash"
+  | "request-capture"
+  | "data-portability"
+  | "permissions"
+  | "danger";
+
+const SETTINGS_SECTIONS: Array<{
+  id: SettingsSectionId;
+  label: string;
+  icon: LucideIcon;
+  danger?: boolean;
+}> = [
+  { id: "personalization", label: "Personalization", icon: PenLine },
+  { id: "workspace", label: "Workspace", icon: Grid2X2 },
+  { id: "containment", label: "Containment", icon: Lock },
+  { id: "session-trash", label: "Session Trash", icon: Trash2 },
+  { id: "request-capture", label: "Request Capture", icon: FileText },
+  { id: "data-portability", label: "Data Portability", icon: ArchiveRestore },
+  { id: "permissions", label: "Permissions", icon: Shield },
+  { id: "danger", label: "Danger Zone", icon: X, danger: true },
+];
+
 function SettingsView() {
+  const [activeSection, setActiveSection] = useState<SettingsSectionId>("personalization");
+
   return (
     <>
       <TopStrip title="Settings" subtitle="· lives in the gear, not the rail" />
       <div className="absolute bottom-0 left-[60px] right-0 top-12 grid grid-cols-[220px_1fr] overflow-hidden">
-        <SettingsNav />
-        <SettingsBody />
+        <SettingsNav activeSection={activeSection} onSelect={setActiveSection} />
+        <SettingsBody activeSection={activeSection} />
       </div>
     </>
   );
 }
 
-function SettingsNav() {
-  const items = [
-    { id: "personal", label: "Personalization", icon: PenLine, active: true, danger: false },
-    { id: "memory", label: "What you know", icon: Layers, active: false, danger: false },
-    { id: "perms", label: "Permissions", icon: Shield, active: false, danger: false },
-    { id: "danger", label: "Danger Zone", icon: X, active: false, danger: true },
-  ] as const;
-
+function SettingsNav({
+  activeSection,
+  onSelect,
+}: {
+  activeSection: SettingsSectionId;
+  onSelect: (section: SettingsSectionId) => void;
+}) {
   return (
-    <div className="flex flex-col gap-0.5 border-r border-[var(--glass-border)] px-3 py-5">
-      {items.map((item) => {
+    <nav
+      aria-label="Settings sections"
+      className="flex flex-col gap-0.5 border-r border-[var(--glass-border)] px-3 py-5"
+      data-settings-nav
+    >
+      {SETTINGS_SECTIONS.map((item) => {
         const Icon = item.icon;
+        const active = item.id === activeSection;
         return (
           <button
             key={item.id}
+            type="button"
+            data-settings-nav-item={item.id}
+            data-active={active}
+            aria-current={active ? "page" : undefined}
+            onClick={() => onSelect(item.id)}
             className="flex items-center gap-2.5 rounded-lg border px-3 py-2 text-left text-body"
             style={{
-              background: item.active ? "rgba(var(--mode-accent-rgb),0.07)" : "transparent",
-              borderColor: item.active ? "rgba(var(--mode-accent-rgb),0.25)" : "transparent",
-              color: item.active ? toneVar.accent : item.danger ? toneVar.red : "var(--text-secondary)",
-              fontWeight: item.active ? 600 : 500,
+              background: active ? "rgba(var(--mode-accent-rgb),0.07)" : "transparent",
+              borderColor: active ? "rgba(var(--mode-accent-rgb),0.25)" : "transparent",
+              color: active ? toneVar.accent : item.danger ? toneVar.red : "var(--text-secondary)",
+              fontWeight: active ? 600 : 500,
             }}
           >
             <Icon size={12} />
@@ -9460,51 +11524,67 @@ function SettingsNav() {
           </button>
         );
       })}
-    </div>
+    </nav>
   );
 }
 
 function ZoomSettingsRow() {
   const zoom = useZoomStore((s) => s.zoom);
+  const displayScale = useZoomStore((s) => s.displayScale);
+  const effectiveZoom = useZoomStore((s) => s.effectiveZoom);
+  const normalizationReady = useZoomStore((s) => s.normalizationReady);
   const { step, reset } = useZoomStore.getState();
   const pct = Math.round(zoom * 100);
+  const displayPct = Math.round(displayScale * 100);
+  const effectivePct = Math.round(effectiveZoom * 100);
   return (
-    <SettingsRow label="Zoom" desc="Ctrl + / Ctrl − to adjust, Ctrl 0 to reset.">
-      <div className="flex items-center gap-1.5">
-        <button
-          type="button"
-          onClick={() => step(-1)}
-          className="flex h-7 w-7 items-center justify-center rounded-panel border border-[var(--glass-border-hi)] bg-[rgba(255,255,255,0.03)] text-[var(--text-secondary)] hover:bg-[rgba(255,255,255,0.07)] hover:text-[var(--text-primary)] transition"
-          title="Zoom out (Ctrl -)"
-        >
-          <Minus size={12} />
-        </button>
-        <button
-          type="button"
-          onClick={reset}
-          className="mono flex h-7 min-w-[46px] items-center justify-center rounded-panel border border-[var(--glass-border-hi)] bg-[rgba(255,255,255,0.03)] text-meta font-semibold text-[var(--text-secondary)] hover:bg-[rgba(255,255,255,0.07)] hover:text-[var(--text-primary)] transition"
-          title="Reset zoom (Ctrl 0)"
-        >
-          {pct}%
-        </button>
-        <button
-          type="button"
-          onClick={() => step(1)}
-          className="flex h-7 w-7 items-center justify-center rounded-panel border border-[var(--glass-border-hi)] bg-[rgba(255,255,255,0.03)] text-[var(--text-secondary)] hover:bg-[rgba(255,255,255,0.07)] hover:text-[var(--text-primary)] transition"
-          title="Zoom in (Ctrl +)"
-        >
-          <Plus size={12} />
-        </button>
+    <SettingsRow
+      label="UI zoom"
+      desc="Your preference relative to the current display. Ctrl + / Ctrl − adjusts it; Ctrl 0 resets to 100%."
+    >
+      <div className="flex flex-col items-end gap-1.5">
+        <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => step(-1)}
+            className="flex h-7 w-7 items-center justify-center rounded-panel border border-[var(--glass-border-hi)] bg-[rgba(255,255,255,0.03)] text-[var(--text-secondary)] hover:bg-[rgba(255,255,255,0.07)] hover:text-[var(--text-primary)] transition"
+            title="Zoom out (Ctrl -)"
+          >
+            <Minus size={12} />
+          </button>
+          <button
+            type="button"
+            onClick={reset}
+            className="mono flex h-7 min-w-[52px] items-center justify-center rounded-panel border border-[var(--glass-border-hi)] bg-[rgba(255,255,255,0.03)] text-meta font-semibold text-[var(--text-secondary)] hover:bg-[rgba(255,255,255,0.07)] hover:text-[var(--text-primary)] transition"
+            title="Reset zoom preference (Ctrl 0)"
+          >
+            {pct}%
+          </button>
+          <button
+            type="button"
+            onClick={() => step(1)}
+            className="flex h-7 w-7 items-center justify-center rounded-panel border border-[var(--glass-border-hi)] bg-[rgba(255,255,255,0.03)] text-[var(--text-secondary)] hover:bg-[rgba(255,255,255,0.07)] hover:text-[var(--text-primary)] transition"
+            title="Zoom in (Ctrl +)"
+          >
+            <Plus size={12} />
+          </button>
+        </div>
+        <div className="mono text-micro text-[var(--text-muted)]">
+          {normalizationReady
+            ? `Auto display ${displayPct}% · effective ${effectivePct}%`
+            : "Detecting display…"}
+        </div>
       </div>
     </SettingsRow>
   );
 }
 
-function SettingsBody() {
+function SettingsBody({ activeSection }: { activeSection: SettingsSectionId }) {
   const preferences = usePreferencesStore((store) => store.preferences);
   const updatePreferences = usePreferencesStore((store) => store.updatePreferences);
   const agentName = usePreferencesStore((store) => store.preferences?.agentName)?.trim() || "the agent";
-  const autoCompactAt75 = preferences?.autoCompactAt75 ?? false;
+  const autoCompactThreshold: AutoCompactThreshold =
+    preferences?.autoCompactThreshold ?? (preferences?.autoCompactAt75 ? "75" : "off");
   const accentColor = preferences?.accentColor ?? "orange";
   const density = preferences?.density ?? "balanced";
   const densityOptions: Array<"Compact" | "Balanced" | "Comfortable" | "Large"> = [
@@ -9514,156 +11594,110 @@ function SettingsBody() {
     "Large",
   ];
   const densityLabel = { compact: "Compact", balanced: "Balanced", comfortable: "Comfortable", large: "Large" } as const;
-  // Segmented hands back a bare string, so this is keyed loosely and the caller
-  // checks — an unrecognized label must not reach updatePreferences, where the
-  // Rust normalizer would quietly turn it back into "balanced".
   const densityValue: Record<string, AppDensity> = {
     Compact: "compact",
     Balanced: "balanced",
     Comfortable: "comfortable",
     Large: "large",
   };
+
   return (
-    <div className="overflow-auto p-6">
-      <SettingsCard title="Personalization" sub="Identity, theme, density. Live-edits - they ripple immediately.">
-        <SettingsRow label="Agent name" desc="Updates sidebar label, dashboard greeting, chat header.">
-          <PreferenceNameInput field="agentName" label="Agent name" placeholder="Name your agent" />
-        </SettingsRow>
-        <SettingsRow label="Your name" desc="How the agent addresses you.">
-          <PreferenceNameInput field="userName" label="Your name" placeholder="Your name" />
-        </SettingsRow>
-        <SettingsRow label="Theme" desc="Palette for backgrounds, borders and text. Derived from the editor themes the app already ships.">
-          <select
-            value={preferences?.colorTheme ?? DEFAULT_THEME_PRESET}
-            onChange={(event) => void updatePreferences({ colorTheme: event.target.value })}
-            aria-label="Colour theme"
-            className="mono rounded-panel border border-[var(--border)] bg-[rgba(16,16,18,0.5)] px-2 py-1 text-label text-[var(--text-primary)]"
+    <div className="overflow-auto p-6" data-settings-section={activeSection}>
+      {activeSection === "personalization" && (
+        <SettingsCard title="Personalization" sub="Identity, theme, density. Live-edits - they ripple immediately.">
+          <SettingsRow label="Agent name" desc="Updates sidebar label, dashboard greeting, chat header.">
+            <PreferenceNameInput field="agentName" label="Agent name" placeholder="Name your agent" />
+          </SettingsRow>
+          <SettingsRow label="Your name" desc="How the agent addresses you.">
+            <PreferenceNameInput field="userName" label="Your name" placeholder="Your name" />
+          </SettingsRow>
+          <SettingsRow label="Theme" desc="Palette for backgrounds, borders and text. Derived from the editor themes the app already ships.">
+            <select
+              value={preferences?.colorTheme ?? DEFAULT_THEME_PRESET}
+              onChange={(event) => void updatePreferences({ colorTheme: event.target.value })}
+              aria-label="Colour theme"
+              className="mono rounded-panel border border-[var(--border)] bg-[rgba(16,16,18,0.5)] px-2 py-1 text-label text-[var(--text-primary)]"
+            >
+              {THEME_PRESETS.map((preset) => (
+                <option key={preset.id} value={preset.id}>
+                  {preset.label}
+                </option>
+              ))}
+            </select>
+          </SettingsRow>
+          <SettingsRow label="Accent" desc="Active accent ripples across all views.">
+            <SwatchGroup
+              active={accentColor}
+              onChange={(next) => void updatePreferences({ accentColor: next })}
+            />
+          </SettingsRow>
+          <SettingsRow label="Information density" desc="Scales every text size in the app, not just a few.">
+            <Segmented
+              options={densityOptions}
+              active={densityLabel[density]}
+              onChange={(option) => {
+                const next = densityValue[option];
+                if (next) void updatePreferences({ density: next });
+              }}
+            />
+          </SettingsRow>
+          <ZoomSettingsRow />
+          <SettingsRow
+            label="Auto Compact"
+            desc="Session-wide context rebuild threshold."
           >
-            {THEME_PRESETS.map((preset) => (
-              <option key={preset.id} value={preset.id}>
-                {preset.label}
-              </option>
-            ))}
-          </select>
-        </SettingsRow>
-        <SettingsRow label="Accent" desc="Active accent ripples across all views.">
-          <SwatchGroup
-            active={accentColor}
-            onChange={(next) => void updatePreferences({ accentColor: next })}
-          />
-        </SettingsRow>
-        <SettingsRow label="Information density" desc="Scales every text size in the app, not just a few.">
-          <Segmented
-            options={densityOptions}
-            active={densityLabel[density]}
-            onChange={(option) => {
-              const next = densityValue[option];
-              if (next) void updatePreferences({ density: next });
-            }}
-          />
-        </SettingsRow>
-        <ZoomSettingsRow />
-        <SettingsRow label="Auto-compact at 75% context">
-          <Toggle
-            on={autoCompactAt75}
-            onClick={() => void updatePreferences({ autoCompactAt75: !autoCompactAt75 })}
-            dataKey="autoCompactAt75"
-            label="Auto-compact at 75% context"
-          />
-        </SettingsRow>
-        <SettingsRow label="Hints" desc="Contextual hints appear only on first encounter.">
-          <HintsSettingsToggle />
-        </SettingsRow>
-      </SettingsCard>
-      <SettingsCard title="Workspace" sub="Choose how session-owned tabs and splits behave when Code Dweller starts.">
-        <WorkspaceRestoreRows />
-      </SettingsCard>
-      <TtsSettingsCard />
-      <MessagingSettingsCard />
-      <SessionTrashSettingsCard />
-      <DataPortabilitySettingsCard />
-      <SettingsCard title="Permissions" sub={`Standing permissions ${agentName} has been granted.`}>
-        <DefaultPermissionModeRow />
-        <PermsList />
-        <AutonomousPreApprovalPanel />
-        <ProtectedBoundaryPolicyPanel />
-      </SettingsCard>
-      <SettingsCard title="Danger Zone" danger sub="Confirmations required. Effects are real.">
-        <SettingsRow label="Clear all sessions" desc="Wipes session history. The knowledge graph is unaffected.">
-          <DangerButton filled>Wipe</DangerButton>
-        </SettingsRow>
-      </SettingsCard>
+            <div className="w-[132px]" data-auto-compact-threshold>
+              <Dropdown
+                value={autoCompactThreshold}
+                onChange={(value) =>
+                  void updatePreferences({ autoCompactThreshold: value as AutoCompactThreshold })
+                }
+                triggerClassName="h-9 rounded-panel px-3 text-body"
+                options={[
+                  { value: "off", label: "Off" },
+                  { value: "75", label: "75%" },
+                  { value: "85", label: "85%" },
+                  { value: "95", label: "95%" },
+                ]}
+              />
+            </div>
+          </SettingsRow>
+          <SettingsRow label="Hints" desc="Contextual hints appear only on first encounter.">
+            <HintsSettingsToggle />
+          </SettingsRow>
+        </SettingsCard>
+      )}
+
+      {activeSection === "workspace" && (
+        <SettingsCard title="Workspace" sub="Choose how session-owned tabs and splits behave when Code Dweller starts.">
+          <WorkspaceRestoreRows />
+        </SettingsCard>
+      )}
+
+      {activeSection === "containment" && <ContainmentSettingsCard />}
+
+      {activeSection === "session-trash" && <SessionTrashSettingsCard />}
+      {activeSection === "request-capture" && <RequestCaptureSettingsCard />}
+      {activeSection === "data-portability" && <DataPortabilitySettingsCard />}
+
+      {activeSection === "permissions" && (
+        <SettingsCard title="Permissions" sub={`Standing permissions ${agentName} has been granted.`}>
+          <DefaultPermissionModeRow />
+          <PermsList />
+          <AutonomousPreApprovalPanel />
+          <ProtectedBoundaryPolicyPanel />
+        </SettingsCard>
+      )}
+
+      {activeSection === "danger" && (
+        <SettingsCard title="Danger Zone" danger sub="Confirmations required. Effects are real.">
+          <SettingsRow label="Clear all sessions" desc="Wipes session history. The knowledge graph is unaffected.">
+            <DangerButton filled>Wipe</DangerButton>
+          </SettingsRow>
+        </SettingsCard>
+      )}
     </div>
   );
-}
-
-// Friendly names for the kokoro-multi-lang-v1_0 speaker ids (voice strings
-// are "kokoro-<n>", n = 0..52), per the sherpa-onnx speaker table
-// (af_alloy .. zm_yunyang). The id is kept in the label so a slightly-off
-// name still disambiguates against the underlying speaker.
-const KOKORO_VOICE_LABELS: Record<string, string> = {
-  "kokoro-0": "0 · Alloy (US F)",
-  "kokoro-1": "1 · Aoede (US F)",
-  "kokoro-2": "2 · Bella (US F)",
-  "kokoro-3": "3 · Heart (US F)",
-  "kokoro-4": "4 · Jessica (US F)",
-  "kokoro-5": "5 · Kore (US F)",
-  "kokoro-6": "6 · Nicole (US F)",
-  "kokoro-7": "7 · Nova (US F)",
-  "kokoro-8": "8 · River (US F)",
-  "kokoro-9": "9 · Sarah (US F)",
-  "kokoro-10": "10 · Sky (US F)",
-  "kokoro-11": "11 · Adam (US M)",
-  "kokoro-12": "12 · Echo (US M)",
-  "kokoro-13": "13 · Eric (US M)",
-  "kokoro-14": "14 · Fenrir (US M)",
-  "kokoro-15": "15 · Liam (US M)",
-  "kokoro-16": "16 · Michael (US M)",
-  "kokoro-17": "17 · Onyx (US M)",
-  "kokoro-18": "18 · Puck (US M)",
-  "kokoro-19": "19 · Santa (US M)",
-  "kokoro-20": "20 · Alice (UK F)",
-  "kokoro-21": "21 · Emma (UK F)",
-  "kokoro-22": "22 · Isabella (UK F)",
-  "kokoro-23": "23 · Lily (UK F)",
-  "kokoro-24": "24 · Daniel (UK M)",
-  "kokoro-25": "25 · Fable (UK M)",
-  "kokoro-26": "26 · George (UK M)",
-  "kokoro-27": "27 · Lewis (UK M)",
-  "kokoro-28": "28 · Dora (ES F)",
-  "kokoro-29": "29 · Alex (ES M)",
-  "kokoro-30": "30 · Siwis (FR F)",
-  "kokoro-31": "31 · Alpha (HI F)",
-  "kokoro-32": "32 · Beta (HI F)",
-  "kokoro-33": "33 · Omega (HI M)",
-  "kokoro-34": "34 · Psi (HI M)",
-  "kokoro-35": "35 · Sara (IT F)",
-  "kokoro-36": "36 · Nicola (IT M)",
-  "kokoro-37": "37 · Alpha (JA F)",
-  "kokoro-38": "38 · Gongitsune (JA F)",
-  "kokoro-39": "39 · Nezumi (JA F)",
-  "kokoro-40": "40 · Tebukuro (JA F)",
-  "kokoro-41": "41 · Kumo (JA M)",
-  "kokoro-42": "42 · Dora (PT F)",
-  "kokoro-43": "43 · Alex (PT M)",
-  "kokoro-44": "44 · Santa (PT M)",
-  "kokoro-45": "45 · Xiaobei (ZH F)",
-  "kokoro-46": "46 · Xiaoni (ZH F)",
-  "kokoro-47": "47 · Xiaoxiao (ZH F)",
-  "kokoro-48": "48 · Xiaoyi (ZH F)",
-  "kokoro-49": "49 · Yunjian (ZH M)",
-  "kokoro-50": "50 · Yunxi (ZH M)",
-  "kokoro-51": "51 · Yunxia (ZH M)",
-  "kokoro-52": "52 · Yunyang (ZH M)",
-};
-
-function kokoroVoiceLabel(voice: string): string {
-  return KOKORO_VOICE_LABELS[voice] ?? voice;
-}
-
-function fileBaseName(path?: string | null): string {
-  if (!path) return "";
-  return path.split(/[\\/]/).filter(Boolean).pop() ?? path;
 }
 
 function WorkspaceRestoreRows() {
@@ -9698,186 +11732,11 @@ function WorkspaceRestoreRows() {
   );
 }
 
-function TtsSettingsCard() {
-  const tts = useTts();
-  const autoReadAloud = useTtsPlaybackStore((store) => store.autoReadAloud);
-  const setAutoReadAloud = useTtsPlaybackStore((store) => store.setAutoReadAloud);
-  const agentName = usePreferencesStore((store) => store.preferences?.agentName)?.trim() || "the agent";
-  const {
-    state,
-    ttsProviders,
-    lastVoiceCheck,
-    refresh,
-    setSystemVoice,
-    setSttAutoSend,
-    setVoice,
-    selectEngine,
-    importVoiceReference,
-    preview,
-    statusMessage,
-    error,
-  } = tts;
 
-  useEffect(() => {
-    void refresh().catch(() => undefined);
-  }, [refresh]);
 
-  const settings = state?.settings;
-  const selectedTtsEngine = settings?.selectedTtsEngine ?? "kokoro";
-  const kokoroVoices = ttsProviders.find((provider) => provider.id === "kokoro")?.voices ?? [];
-  const selectedVoice = settings?.selectedVoice ?? "kokoro-0";
-  const voiceReferenceName = fileBaseName(settings?.refAudioPath);
-  const chooseVoiceReference = async () => {
-    const picked = await invoke<string | string[] | null>("plugin:dialog|open", {
-      options: {
-        directory: false,
-        multiple: false,
-        title: "Choose OmniVoice reference audio",
-        filters: [{ name: "Audio", extensions: ["wav", "mp3", "m4a", "flac", "ogg", "webm"] }],
-      },
-    });
-    const path = Array.isArray(picked) ? picked[0] : picked;
-    if (path) await importVoiceReference(path);
-  };
 
-  return (
-    <SettingsCard title="Voice" sub={state?.hardwareRecommendation ?? "Voice output and speech input."}>
-      <span
-        className="hidden"
-        data-tts-settings-section="true"
-        data-chat-tts-enabled={settings?.chatTtsEnabled ?? false}
-        data-system-voice-enabled={settings?.systemVoiceEnabled ?? false}
-        data-selected-stt-engine={settings?.selectedSttEngine ?? "parakeet"}
-        data-selected-tts-engine={selectedTtsEngine}
-        data-voice-profile-saved={settings?.voiceProfileSaved ?? false}
-        data-ref-audio-path={settings?.refAudioPath ?? ""}
-        data-ref-text={settings?.refText ?? ""}
-        data-ffmpeg-available={state?.ffmpegAvailable ?? false}
-      />
-      {(error || statusMessage || state?.lastSynthError || state?.synthStatus) && (
-        <div
-          data-tts-settings-status
-          data-tone={error || state?.lastSynthError ? "error" : "info"}
-          className={cn(
-            "mb-3 rounded-panel border px-3 py-2 text-ui",
-            error || state?.lastSynthError
-              ? "border-[rgba(255,99,99,0.32)] bg-[rgba(255,99,99,0.08)] text-[var(--status-red)]"
-              : "border-[rgba(var(--mode-accent-rgb),0.28)] bg-[rgba(var(--mode-accent-rgb),0.08)] text-[var(--mode-accent)]",
-          )}
-        >
-          {error || state?.lastSynthError || state?.synthStatus || statusMessage}
-        </div>
-      )}
-      <SettingsRow label="Auto read aloud" desc={`${agentName} automatically reads each finished response aloud as a spoken-prose version (a separate quick model pass). Off by default — use the Read Aloud button on any message for on-demand playback.`}>
-        <Toggle
-          on={autoReadAloud}
-          dataKey="tts-chat"
-          label="Auto read aloud"
-          onClick={() => setAutoReadAloud(!autoReadAloud)}
-        />
-      </SettingsRow>
-      <SettingsRow label="System voice" desc={`Notifications and completion events use ${agentName}'s voice.`}>
-        <Toggle
-          on={settings?.systemVoiceEnabled ?? false}
-          dataKey="tts-system"
-          label="System voice"
-          onClick={() => void setSystemVoice(!(settings?.systemVoiceEnabled ?? false))}
-        />
-      </SettingsRow>
-      <SettingsRow label="Send speech straight to agent" desc="On: mic transcripts are sent immediately. Off: the transcript drops into the composer so you can review and edit before sending.">
-        <Toggle
-          on={settings?.sttAutoSend ?? false}
-          dataKey="tts-stt-auto-send"
-          label="Send speech straight to agent"
-          onClick={() => void setSttAutoSend(!(settings?.sttAutoSend ?? false))}
-        />
-      </SettingsRow>
-      <SettingsRow label="TTS engine" desc="STT and install management live in the Model Control Center Integrations tab.">
-        <div className="flex gap-1" data-tts-engine-selector>
-          {(["kokoro", "omnivoice", "gpt-realtime-2"] as const).map((engine) => (
-            <button
-              key={engine}
-              type="button"
-              data-tts-engine-option={engine}
-              data-active={selectedTtsEngine === engine}
-              onClick={() => void selectEngine(engine, "tts")}
-              className={cn(
-                "rounded-panel border px-2.5 py-1.5 text-ui font-semibold",
-                selectedTtsEngine === engine
-                  ? "border-[rgba(var(--mode-accent-rgb),0.34)] bg-[rgba(231,229,224,0.12)] text-[var(--mode-accent)]"
-                  : "border-[var(--border)] bg-[rgba(16,16,18,0.35)] text-[var(--text-secondary)]",
-              )}
-            >
-              {engine}
-            </button>
-          ))}
-        </div>
-      </SettingsRow>
-      {selectedTtsEngine === "kokoro" && (
-        <SettingsRow label="Kokoro voice" desc="Choose which Kokoro speaker is used for chat and system speech. Preview plays the selected voice.">
-          <div className="flex items-center gap-2">
-            <div data-tts-kokoro-voice={selectedVoice}>
-              <Dropdown
-                value={selectedVoice}
-                onChange={(value) => void setVoice(value)}
-                options={(kokoroVoices.length > 0 ? kokoroVoices : [selectedVoice]).map((voice) => ({
-                  value: voice,
-                  label: kokoroVoiceLabel(voice),
-                }))}
-              />
-            </div>
-            <button
-              type="button"
-              data-tts-kokoro-voice-preview
-              onClick={() => void preview(`Hi, this is ${agentName} speaking with the ${kokoroVoiceLabel(selectedVoice)} voice.`)}
-              className="rounded-panel border border-[rgba(201,168,76,0.28)] bg-[rgba(201,168,76,0.08)] px-2.5 py-1.5 text-ui font-semibold text-[var(--accent-gold)]"
-            >
-              Preview
-            </button>
-          </div>
-        </SettingsRow>
-      )}
-      {selectedTtsEngine === "omnivoice" && (
-      <SettingsRow
-        label="OmniVoice clone"
-        desc={
-          lastVoiceCheck?.message ??
-          (voiceReferenceName
-            ? `${voiceReferenceName}${settings?.refText ? " · transcript ready" : " · transcript missing"}`
-            : "Choose a reference audio file. Code Dweller will normalize it and derive the transcript with Parakeet.")
-        }
-      >
-        <div className="flex items-center gap-2">
-          <span className="rounded-panel border border-[var(--border)] bg-[rgba(16,16,18,0.35)] px-2.5 py-1.5 text-ui font-semibold text-[var(--text-secondary)]">
-            clone
-          </span>
-          <button
-            type="button"
-            data-tts-clone-reference-picker
-            onClick={() => void chooseVoiceReference()}
-            className="rounded-panel border border-[rgba(var(--mode-accent-rgb),0.28)] bg-[rgba(231,229,224,0.09)] px-2.5 py-1.5 text-ui font-semibold text-[var(--mode-accent)]"
-          >
-            <span className="inline-flex items-center gap-1">
-              <Upload size={12} /> Reference
-            </span>
-          </button>
-          <button
-            type="button"
-            data-tts-system-speak
-            onClick={() => void preview(`Hi, this is ${agentName} speaking with the ${selectedTtsEngine} voice engine.`)}
-            className="rounded-panel border border-[rgba(201,168,76,0.28)] bg-[rgba(201,168,76,0.08)] px-2.5 py-1.5 text-ui font-semibold text-[var(--accent-gold)]"
-          >
-            Preview
-          </button>
-          <span className="mono text-meta text-[var(--text-muted)]">
-            {settings?.voiceProfileSaved ? "clone saved" : "no reference"}
-          </span>
-        </div>
-      </SettingsRow>
-      )}
-    </SettingsCard>
-  );
-}
+
+
 
 function SessionTrashSettingsCard() {
   const { settings, trashedSessions, lastResult, setAutoPurge, runAutoPurge } = useSessionTrash();
@@ -9931,6 +11790,153 @@ function SessionTrashSettingsCard() {
           <RefreshCw size={11} /> Run
         </button>
       </SettingsRow>
+    </SettingsCard>
+  );
+}
+
+const REQUEST_CAPTURE_RETENTION_OPTIONS: Array<{
+  value: RequestCaptureRetention;
+  label: string;
+}> = [
+  { value: "session", label: "Until session deleted" },
+  { value: "7_days", label: "7 days" },
+  { value: "30_days", label: "30 days" },
+  { value: "90_days", label: "90 days" },
+  { value: "forever", label: "Forever" },
+];
+
+function formatRequestCaptureBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+  const units = ["B", "KB", "MB", "GB", "TB"] as const;
+  let value = bytes;
+  let unit = 0;
+  while (value >= 1024 && unit < units.length - 1) {
+    value /= 1024;
+    unit += 1;
+  }
+  const digits = unit === 0 || value >= 100 ? 0 : value >= 10 ? 1 : 2;
+  return `${value.toFixed(digits)} ${units[unit]}`;
+}
+
+function RequestCaptureSettingsCard() {
+  const [state, setState] = useState<RequestCaptureState | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    requestCaptureGetState()
+      .then((next) => {
+        if (!cancelled) setState(next);
+      })
+      .catch((failure: unknown) => {
+        if (!cancelled) setError(String(failure));
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const persist = (enabled: boolean, retention: RequestCaptureRetention) => {
+    if (busy) return;
+    setBusy(true);
+    setError(null);
+    requestCaptureUpdateSettings(enabled, retention)
+      .then((next) => setState(next))
+      .catch((failure: unknown) => setError(String(failure)))
+      .finally(() => setBusy(false));
+  };
+
+  const clear = () => {
+    if (busy) return;
+    setBusy(true);
+    setError(null);
+    requestCaptureClear()
+      .then((next) => setState(next))
+      .catch((failure: unknown) => setError(String(failure)))
+      .finally(() => setBusy(false));
+  };
+
+  const enabled = state?.settings.enabled ?? false;
+  const retention = state?.settings.retention ?? "7_days";
+  const artifactCount = state?.artifactCount ?? 0;
+  const storageBytes = state?.storageBytes ?? 0;
+
+  return (
+    <SettingsCard
+      title="Request Capture"
+      sub="Opt-in provider request evidence. Complete serialized JSON bodies can consume significant disk space."
+    >
+      <div
+        data-request-capture-settings
+        data-request-capture-enabled={enabled}
+        data-request-capture-retention={retention}
+        data-request-capture-count={artifactCount}
+      >
+        <SettingsRow
+          label="Capture exact requests"
+          desc="Off by default. Saves the serialized JSON body at the final outbound provider boundary for local, hosted, and subscription inference. Secrets are processed by Code Dweller's credential rules before anything is written to disk."
+        >
+          <Toggle
+            on={enabled}
+            dataKey="request-capture-enabled"
+            label="Capture exact model requests"
+            onClick={() => persist(!enabled, retention)}
+          />
+        </SettingsRow>
+        <SettingsRow
+          label="Retention"
+          desc="Choose how long captures remain on disk. Deleting a session always deletes that session's captures, regardless of this setting."
+        >
+          <div className="w-[190px]" data-request-capture-retention>
+            <Dropdown<RequestCaptureRetention>
+              value={retention}
+              disabled={busy || !state}
+              onChange={(next) => persist(enabled, next)}
+              triggerClassName="h-9 rounded-panel px-3 text-body"
+              options={REQUEST_CAPTURE_RETENTION_OPTIONS}
+            />
+          </div>
+        </SettingsRow>
+        <SettingsRow
+          label="Captured storage"
+          desc={`${artifactCount.toLocaleString()} request${artifactCount === 1 ? "" : "s"} · ${formatRequestCaptureBytes(storageBytes)}. Sanitized captures retain the raw body byte count and SHA-256 without persisting the raw credential material.`}
+        >
+          <button
+            type="button"
+            data-request-capture-clear
+            disabled={busy || artifactCount === 0}
+            onClick={clear}
+            className="inline-flex h-8 items-center gap-1.5 rounded-panel border border-[var(--glass-border-hi)] bg-[rgba(255,255,255,0.035)] px-2.5 text-ui font-semibold text-[var(--text-secondary)] disabled:cursor-not-allowed disabled:opacity-40"
+          >
+            <Trash2 size={11} /> Clear captures
+          </button>
+        </SettingsRow>
+        <SettingsRow
+          label="Capture folder"
+          desc={state?.capturePath ?? "Code Dweller logs/request-captures"}
+        >
+          <button
+            type="button"
+            data-request-capture-open-folder
+            disabled={!state?.capturePath}
+            onClick={() => {
+              if (state?.capturePath) void openPath(state.capturePath).catch((failure: unknown) => setError(String(failure)));
+            }}
+            className="inline-flex h-8 items-center gap-1.5 rounded-panel border border-[var(--glass-border-hi)] bg-[rgba(255,255,255,0.035)] px-2.5 text-ui font-semibold text-[var(--text-secondary)] disabled:cursor-not-allowed disabled:opacity-40"
+          >
+            <Folder size={11} /> Open folder
+          </button>
+        </SettingsRow>
+        <p className="mt-3 text-meta leading-relaxed text-[var(--text-muted)]" data-request-capture-note>
+          Each outbound attempt is captured separately, including credential-refresh and transport retries. A capture is marked exact only when the persisted JSON matches the transmitted request body; otherwise it is marked sanitized.
+        </p>
+        {error ? (
+          <p className="mt-2 text-meta text-[var(--status-red)]" data-request-capture-error>
+            {error}
+          </p>
+        ) : null}
+      </div>
     </SettingsCard>
   );
 }
@@ -10075,331 +12081,52 @@ function DataPortabilitySettingsCard() {
   );
 }
 
-const messagingBridgeOrder: MessagingBridgeId[] = ["whatsapp", "telegram", "discord"];
-
-const messagingTokenHint: Partial<Record<MessagingBridgeId, string>> = {
-  telegram: "Message @BotFather → /newbot → copy the token. It is validated against Telegram before it is stored in the secure keyring.",
-  discord: "Developer Portal → Bot → Reset Token → enable Message Content Intent. It is validated against Discord before it is stored in the secure keyring.",
-};
-
-const messagingAllowlistHint: Partial<Record<MessagingBridgeId, string>> = {
-  whatsapp: "user:<number> or group:<name>",
-  telegram: "numeric user ID (ask @userinfobot)",
-  discord: "user or channel ID",
-};
-
-function MessagingSettingsCard() {
-  const state = useMessagingStore((store) => store.state);
-  const bridges = useMessagingStore((store) => store.bridges);
-  const refresh = useMessagingStore((store) => store.refresh);
-  const connect = useMessagingStore((store) => store.connect);
-  const disconnect = useMessagingStore((store) => store.disconnect);
-  const addAllowlistAccount = useMessagingStore((store) => store.addAllowlistAccount);
-  const removeAllowlistAccount = useMessagingStore((store) => store.removeAllowlistAccount);
-  const setDmPolicy = useMessagingStore((store) => store.setDmPolicy);
-  const respondPairing = useMessagingStore((store) => store.respondPairing);
-  const sendProactive = useMessagingStore((store) => store.sendProactive);
-  const statusMessage = useMessagingStore((store) => store.statusMessage);
-  const error = useMessagingStore((store) => store.error);
-  const [tokens, setTokens] = useState<Record<MessagingBridgeId, string>>({
-    whatsapp: "",
-    telegram: "",
-    discord: "",
-  });
-  const [allowlistDrafts, setAllowlistDrafts] = useState<Record<MessagingBridgeId, string>>({
-    whatsapp: "",
-    telegram: "",
-    discord: "",
-  });
-  const [busyBridge, setBusyBridge] = useState<MessagingBridgeId | null>(null);
-  const [proactiveText, setProactiveText] = useState("Task complete.");
-  const [proactiveBusy, setProactiveBusy] = useState(false);
+/**
+ * Containment is its own setting, entirely separate from workspace isolation.
+ * Isolation decides where work happens (main direct vs managed Main worktree,
+ * shared subagent vs private child worktree); Containment decides which
+ * Windows account runs external programs.
+ */
+function ContainmentSettingsCard() {
+  const [state, setState] = useState<ContainmentState | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    const id = setTimeout(() => void refresh().catch(() => undefined), 0);
-    return () => clearTimeout(id);
-  }, [refresh]);
+    let cancelled = false;
+    containmentGetState()
+      .then((next) => {
+        if (!cancelled) setState(next);
+      })
+      .catch((failure: unknown) => {
+        if (!cancelled) setError(String(failure));
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
-  const bridgeCards = messagingBridgeOrder
-    .map((bridge) => bridges.find((candidate) => candidate.id === bridge))
-    .filter(Boolean);
-  const anyConnected = bridgeCards.some((bridge) => bridge?.connected);
-
-  const runBridgeAction = async (bridge: MessagingBridgeId, action: () => Promise<unknown>) => {
-    setBusyBridge(bridge);
-    try {
-      await action();
-    } catch {
-      // store already captured the error message
-    } finally {
-      setBusyBridge(null);
-    }
-  };
-
-  const handlePrimaryAction = (bridge: NonNullable<(typeof bridgeCards)[number]>) => {
-    if (bridge.connected) {
-      void runBridgeAction(bridge.id, () => disconnect(bridge.id));
-      return;
-    }
-    const token = tokens[bridge.id].trim();
-    void runBridgeAction(bridge.id, async () => {
-      await connect(bridge.id, bridge.requiresToken ? token : undefined);
-      setTokens((current) => ({ ...current, [bridge.id]: "" }));
-    });
-  };
-
-  const handleAllowlistAdd = (bridge: MessagingBridgeId) => {
-    const account = allowlistDrafts[bridge].trim();
-    if (!account) return;
-    void runBridgeAction(bridge, async () => {
-      await addAllowlistAccount(bridge, account);
-      setAllowlistDrafts((current) => ({ ...current, [bridge]: "" }));
-    });
-  };
-
-  const handleProactive = async () => {
-    const text = proactiveText.trim();
-    if (!text) return;
-    setProactiveBusy(true);
-    try {
-      await sendProactive(text);
-    } catch {
-      // store already captured the error message
-    } finally {
-      setProactiveBusy(false);
-    }
+  const setEnabled = (enabled: boolean) => {
+    setBusy(true);
+    setError(null);
+    containmentSetEnabled(enabled)
+      .then((next) => setState(next))
+      .catch((failure: unknown) => setError(String(failure)))
+      .finally(() => setBusy(false));
   };
 
   return (
-    <SettingsCard title="Messaging Bridges" sub="Phone and chat bridges run through the Rust-managed Node sidecar. Tokens are validated, then stored in the OS keyring — never on disk.">
-      <span
-        className="hidden"
-        data-messaging-settings-section="true"
-        data-bridge-count={bridgeCards.length}
-        data-sidecar-localhost={state?.sidecar.boundToLocalhost ?? false}
-        data-rust-orchestrator={state?.sidecar.rustOrchestrator ?? false}
-        data-whatsapp-auth-path={state?.whatsappAuthPath ?? ""}
-        data-config-path={state?.configPath ?? ""}
-      />
-      <div className="grid gap-3">
-        {bridgeCards.map((bridge) => {
-          if (!bridge) return null;
-          const token = tokens[bridge.id];
-          const busy = busyBridge === bridge.id;
-          const pairing = bridge.status === "pairing";
-          const loggedOut = bridge.status === "logged_out";
-          const tone: Tone = bridge.connected ? "green" : pairing ? "accent" : bridge.requiresToken ? "amber" : "accent";
-          const actionLabel = busy
-            ? "Working..."
-            : bridge.connected
-              ? "Disconnect"
-              : bridge.id === "whatsapp"
-                ? loggedOut
-                  ? "Re-pair"
-                  : pairing
-                    ? "Pairing…"
-                    : "Pair"
-                : "Connect";
-          return (
-            <div
-              key={bridge.id}
-              data-messaging-card={bridge.id}
-              data-connected={bridge.connected}
-              data-status={bridge.status}
-              data-dm-policy={bridge.dmPolicy}
-              data-pending-pairings={bridge.pendingPairings.length}
-              data-token-keyring={bridge.tokenKeyringTarget ?? ""}
-              data-token-returned={bridge.tokenReturnedToRenderer}
-              data-managed-sidecar={bridge.managedSidecar}
-              data-sidecar-localhost={bridge.sidecarBoundToLocalhost}
-              data-secondary-state={bridge.secondaryStateSignal}
-              className="rounded-surface border border-[var(--glass-border)] bg-[rgba(16,16,18,0.32)] p-3"
-            >
-              <div className="flex items-start gap-3">
-                <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-panel border" style={{ borderColor: toneAlpha(tone, 0.34), background: toneAlpha(tone, 0.09), color: toneVar[tone] }}>
-                  {bridge.id === "whatsapp" ? <QrCode size={14} /> : <MessageCircle size={14} />}
-                </div>
-                <div className="min-w-0 flex-1">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="text-body font-semibold text-[var(--text-primary)]">{bridge.label}</span>
-                    <span className="mono rounded-control border px-2 py-0.5 text-label font-semibold uppercase" style={{ borderColor: toneAlpha(tone, 0.3), color: toneVar[tone], background: toneAlpha(tone, 0.07) }}>
-                      {bridge.secondaryStateSignal}
-                    </span>
-                    {bridge.connected && <span className="mono text-meta text-[var(--text-muted)]">{bridge.account}</span>}
-                  </div>
-                  {pairing && bridge.id === "whatsapp" && bridge.whatsappQr && (
-                    <div className="mt-3 flex items-start gap-3" data-whatsapp-qr-display="true">
-                      <WhatsappQrCanvas payload={bridge.whatsappQr} />
-                      <p className="m-0 max-w-[260px] text-ui leading-5 text-[var(--text-secondary)]">
-                        On your phone: WhatsApp → Settings → Linked Devices → Link a Device → scan this code. It rotates every ~20 seconds.
-                      </p>
-                    </div>
-                  )}
-                  {loggedOut && bridge.id === "whatsapp" && (
-                    <div className="mt-2 text-meta leading-4 text-[var(--status-amber)]">
-                      WhatsApp invalidated this session. Re-pair to link again.
-                    </div>
-                  )}
-                  {bridge.id === "whatsapp" && bridge.dedicatedNumberRecommended && !bridge.connected && (
-                    <div className="mt-2 text-meta leading-4 text-[var(--text-muted)]" data-whatsapp-disclaimer="true">
-                      Unofficial WhatsApp Web library — small ban risk. Dedicated number recommended; never use it for bulk or outbound-first messaging.
-                    </div>
-                  )}
-                  {bridge.requiresToken && !bridge.connected && (
-                    <>
-                      <div className="mt-3 max-w-[520px]">
-                        <div className="relative">
-                          <KeyRound size={12} className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-[var(--text-muted)]" />
-                          <input
-                            data-messaging-token-input={bridge.id}
-                            value={token}
-                            type="password"
-                            autoComplete="off"
-                            spellCheck={false}
-                            placeholder={`${bridge.label} bot token`}
-                            onChange={(event) => {
-                              const value = event.currentTarget.value;
-                              setTokens((current) => ({ ...current, [bridge.id]: value }));
-                            }}
-                            onKeyDown={(event) => {
-                              if (event.key === "Enter" && token.trim().length > 0 && !busy) handlePrimaryAction(bridge);
-                            }}
-                            className="h-8 w-full rounded-panel border border-[var(--border)] bg-[rgba(28,28,32,0.72)] pl-8 pr-3 text-ui font-semibold text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)]"
-                          />
-                        </div>
-                      </div>
-                      {messagingTokenHint[bridge.id] && (
-                        <div className="mt-1.5 max-w-[520px] text-meta leading-4 text-[var(--text-muted)]">{messagingTokenHint[bridge.id]}</div>
-                      )}
-                    </>
-                  )}
-                  <div className="mt-2 flex flex-wrap items-center gap-1">
-                    {bridge.allowlist.map((account) => (
-                      <span key={account} className="mono inline-flex items-center gap-1 rounded-control border border-[var(--border)] px-2 py-1 text-label text-[var(--text-secondary)]">
-                        {account}
-                        <button
-                          type="button"
-                          data-messaging-allowlist-remove={`${bridge.id}:${account}`}
-                          title={`Remove ${account}`}
-                          onClick={() => void runBridgeAction(bridge.id, () => removeAllowlistAccount(bridge.id, account))}
-                          className="text-[var(--text-muted)] hover:text-[var(--status-red)]"
-                        >
-                          <X size={9} />
-                        </button>
-                      </span>
-                    ))}
-                    <button
-                      type="button"
-                      data-messaging-policy-toggle={bridge.id}
-                      onClick={() => void runBridgeAction(bridge.id, () => setDmPolicy(bridge.id, bridge.dmPolicy === "pairing" ? "allowlist" : "pairing"))}
-                      title="allowlist: only listed senders are processed. pairing: unknown senders receive a code you can approve here."
-                      className="rounded-control border border-[var(--border)] px-2 py-1 text-label text-[var(--mode-accent)]"
-                    >
-                      policy: {bridge.dmPolicy}
-                    </button>
-                  </div>
-                  <div className="mt-2 flex max-w-[520px] items-center gap-2">
-                    <input
-                      data-messaging-allowlist-input={bridge.id}
-                      value={allowlistDrafts[bridge.id]}
-                      placeholder={messagingAllowlistHint[bridge.id] ?? "account id"}
-                      onChange={(event) => {
-                        const value = event.currentTarget.value;
-                        setAllowlistDrafts((current) => ({ ...current, [bridge.id]: value }));
-                      }}
-                      onKeyDown={(event) => {
-                        if (event.key === "Enter") handleAllowlistAdd(bridge.id);
-                      }}
-                      className="h-7 w-[220px] rounded-panel border border-[var(--border)] bg-[rgba(28,28,32,0.5)] px-2.5 text-meta text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)]"
-                    />
-                    <button
-                      type="button"
-                      data-messaging-expand-allowlist={bridge.id}
-                      disabled={allowlistDrafts[bridge.id].trim().length === 0 || busy}
-                      onClick={() => handleAllowlistAdd(bridge.id)}
-                      className="inline-flex h-7 items-center gap-1 rounded-panel border border-[rgba(201,168,76,0.28)] bg-[rgba(201,168,76,0.08)] px-2 text-meta font-semibold text-[var(--accent-gold)] disabled:opacity-50"
-                    >
-                      <Plus size={10} /> Allow
-                    </button>
-                  </div>
-                  {bridge.pendingPairings.length > 0 && (
-                    <div className="mt-2 flex flex-col gap-1" data-messaging-pending-list={bridge.id}>
-                      {bridge.pendingPairings.map((pending) => (
-                        <div key={pending.code} className="flex items-center gap-2 rounded-control border border-[rgba(201,168,76,0.3)] bg-[rgba(201,168,76,0.08)] px-2 py-1">
-                          <span className="mono text-meta text-[var(--accent-gold)]">{pending.code}</span>
-                          <span className="min-w-0 flex-1 truncate text-meta text-[var(--text-secondary)]">
-                            {pending.senderDisplay} ({pending.senderId})
-                          </span>
-                          <button
-                            type="button"
-                            data-messaging-pairing-approve={pending.code}
-                            onClick={() => void runBridgeAction(bridge.id, () => respondPairing(bridge.id, pending.code, true))}
-                            className="rounded-control border px-2 py-0.5 text-meta font-semibold"
-                            style={{ borderColor: toneAlpha("green", 0.34), color: toneVar.green, background: toneAlpha("green", 0.08) }}
-                          >
-                            Approve
-                          </button>
-                          <button
-                            type="button"
-                            data-messaging-pairing-deny={pending.code}
-                            onClick={() => void runBridgeAction(bridge.id, () => respondPairing(bridge.id, pending.code, false))}
-                            className="rounded-control border px-2 py-0.5 text-meta font-semibold"
-                            style={{ borderColor: toneAlpha("red", 0.34), color: toneVar.red, background: toneAlpha("red", 0.08) }}
-                          >
-                            Deny
-                          </button>
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                </div>
-                <button
-                  type="button"
-                  data-messaging-primary-action={bridge.id}
-                  onClick={() => handlePrimaryAction(bridge)}
-                  disabled={busy || pairing || (!bridge.connected && bridge.requiresToken && token.trim().length === 0)}
-                  className="inline-flex shrink-0 items-center gap-1.5 rounded-panel border px-2.5 py-1.5 text-ui font-semibold disabled:opacity-50"
-                  style={{ borderColor: toneAlpha(bridge.connected ? "red" : tone, 0.34), color: toneVar[bridge.connected ? "red" : tone], background: toneAlpha(bridge.connected ? "red" : tone, 0.08) }}
-                >
-                  {bridge.connected ? <X size={11} /> : <Check size={11} />}
-                  {actionLabel}
-                </button>
-              </div>
-            </div>
-          );
-        })}
-      </div>
-      <SettingsRow label="Proactive test" desc="Sends a test notification to every connected bridge.">
-        <div className="flex items-center gap-2">
-          <input
-            data-messaging-proactive-input
-            value={proactiveText}
-            onChange={(event) => setProactiveText(event.currentTarget.value)}
-            onKeyDown={(event) => {
-              if (event.key === "Enter" && anyConnected && !proactiveBusy) void handleProactive();
-            }}
-            className="h-8 w-[220px] rounded-panel border border-[var(--border)] bg-[rgba(28,28,32,0.5)] px-2.5 text-ui text-[var(--text-primary)] outline-none"
-          />
-          <button
-            type="button"
-            data-messaging-proactive-test
-            disabled={!anyConnected || proactiveBusy || proactiveText.trim().length === 0}
-            title={anyConnected ? undefined : "Connect a bridge first"}
-            onClick={() => void handleProactive()}
-            className="inline-flex h-8 items-center gap-1.5 rounded-panel border border-[rgba(var(--mode-accent-rgb),0.28)] bg-[rgba(231,229,224,0.09)] px-2.5 text-ui font-semibold text-[var(--mode-accent)] disabled:opacity-50"
-          >
-            <Send size={11} /> {proactiveBusy ? "Sending..." : "Send"}
-          </button>
-        </div>
-      </SettingsRow>
-      {(statusMessage || error) && (
-        <div className="mt-2 text-ui font-semibold" style={{ color: error ? toneVar.red : toneVar.green }}>
-          {error ?? statusMessage}
-        </div>
-      )}
+    <SettingsCard title={CONTAINMENT_SETTING_COPY.title} sub={CONTAINMENT_SETTING_COPY.sub}>
+      <ContainmentSetting state={state} busy={busy} onChange={setEnabled} />
+      {error ? (
+        <p className="mt-2 text-meta text-[var(--status-red)]" data-containment-error>
+          {error}
+        </p>
+      ) : null}
     </SettingsCard>
   );
 }
+
 
 function SettingsCard({ title, sub, danger = false, children }: { title: ReactNode; sub?: string; danger?: boolean; children: ReactNode }) {
   return (

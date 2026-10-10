@@ -79,8 +79,8 @@ export function BuiltInConsolePanel({
       cols: 100,
       rows: 28,
       fontFamily: '"JetBrains Mono", Consolas, monospace',
-      fontSize: 12,
-      lineHeight: 1.35,
+      fontSize: 16,
+      lineHeight: 1.3,
       theme: {
         background: "#0f0f11",
         foreground: "#e7e5e0",

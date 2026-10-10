@@ -15,7 +15,7 @@ use tauri::{AppHandle, State};
 use tauri_plugin_dialog::DialogExt;
 
 const ARCHIVE_VERSION: u32 = 1;
-const DESTRUCTIVE_SNAPSHOT_TRIGGER: &str = "pre-action:destructive-local";
+const FULL_OVERWRITE_SNAPSHOT_TRIGGER: &str = "pre-data-import-overwrite";
 const MANIFEST_ENTRY: &str = "manifest.json";
 const CODE_DWELLER_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -232,6 +232,23 @@ fn export_data_sync(
     })
 }
 
+fn session_payload_references_evidence(bytes: &[u8]) -> bool {
+    let Ok(value) = serde_json::from_slice::<Value>(bytes) else {
+        return false;
+    };
+    fn contains_evidence_id(value: &Value) -> bool {
+        match value {
+            Value::Object(map) => map.iter().any(|(key, child)| {
+                (key == "evidenceId" && child.as_str().is_some_and(|id| !id.trim().is_empty()))
+                    || contains_evidence_id(child)
+            }),
+            Value::Array(values) => values.iter().any(contains_evidence_id),
+            _ => false,
+        }
+    }
+    contains_evidence_id(&value)
+}
+
 fn import_data_sync(
     app: &AppHandle,
     paths: &CodeDwellerPaths,
@@ -258,6 +275,41 @@ fn import_data_sync(
     } else {
         None
     };
+
+    let evidence_present = archive
+        .entries
+        .keys()
+        .any(|name| name.starts_with("turnEditEvidence/"));
+    let session_evidence_referenced = archive
+        .entries
+        .iter()
+        .filter(|(name, _)| name.starts_with("sessions/"))
+        .any(|(_, bytes)| session_payload_references_evidence(bytes));
+    if session_evidence_referenced && !evidence_present {
+        return Err(CommandError::DataPortabilityFailed(
+            "sessions reference turn edit evidence, but the archive contains no turnEditEvidence payloads"
+                .to_string(),
+        ));
+    }
+    if evidence_present && request.mode != ImportMode::FullOverwrite {
+        let session_choice = choices.get("sessions").copied().unwrap_or(ImportChoice::Add);
+        let evidence_choice = choices
+            .get("turnEditEvidence")
+            .copied()
+            .unwrap_or(ImportChoice::Skip);
+        if session_choice == ImportChoice::Add {
+            return Err(CommandError::DataPortabilityFailed(
+                "turn edit evidence is present; Add-import would orphan its session/workspace identity, choose session Overwrite or skip sessions"
+                    .to_string(),
+            ));
+        }
+        if session_choice != ImportChoice::Skip && evidence_choice == ImportChoice::Skip {
+            return Err(CommandError::DataPortabilityFailed(
+                "turn edit evidence is present but was not selected; refusing to import sessions with orphaned historical evidence"
+                    .to_string(),
+            ));
+        }
+    }
 
     let mut reports = Vec::new();
     for option in default_category_options() {
@@ -367,6 +419,12 @@ fn category_specs() -> Vec<CategorySpec> {
             default_choice: ImportChoice::Skip,
         },
         CategorySpec {
+            id: "turnEditEvidence",
+            label: "Turn Edit Evidence",
+            choices: OVERWRITE_SKIP,
+            default_choice: ImportChoice::Skip,
+        },
+        CategorySpec {
             id: "settings",
             label: "Settings",
             choices: OVERWRITE_SKIP,
@@ -384,6 +442,7 @@ fn export_category_labels() -> BTreeMap<&'static str, &'static str> {
         ("souls", "Soul Profiles"),
         ("modelProfiles", "Model Profiles"),
         ("taskArchive", "Task Archive"),
+        ("turnEditEvidence", "Turn Edit Evidence"),
         ("hints", "Hints Fired State"),
         ("ttsVoiceReference", "TTS Voice Reference"),
         ("settings", "Settings"),
@@ -500,6 +559,7 @@ fn build_export_entries(
         &mut counts,
     )?;
     add_recursive_category(&paths.skills, "skills", "skills", &mut entries, &mut counts)?;
+    add_turn_edit_evidence_category(paths, &mut entries, &mut counts)?;
     add_single_file(
         paths.boot.join("CAVEMAN.md"),
         "CAVEMAN.md",
@@ -565,11 +625,76 @@ fn add_active_sessions(
     counts: &mut BTreeMap<String, usize>,
 ) -> CommandResult<()> {
     for path in crate::sessions::ordinary_session_files(paths)? {
+        if !path.is_file() {
+            continue;
+        }
         let name = file_name_string(&path)?;
-        add_single_file(
-            path,
-            &format!("sessions/{name}"),
-            "sessions",
+        let raw = crate::sessions::with_session_file_read(&path, || fs::read(&path))
+            .map_err(|error| CommandError::DataPortabilityFailed(format!("lock session export {}: {error}", path.display())))?
+            .map_err(|error| {
+            CommandError::DataPortabilityFailed(format!("read {}: {error}", path.display()))
+        })?;
+        let mut session: Value = serde_json::from_slice(&raw).map_err(|error| {
+            CommandError::DataPortabilityFailed(format!("parse {}: {error}", path.display()))
+        })?;
+        crate::sessions::redact_native_tool_transcripts(&mut session);
+        // Saved transcripts can retain provider reasoning blocks that are opaque but decodable.
+        if let Some(messages) = session.get_mut("messages").and_then(Value::as_array_mut) {
+            for message in messages {
+                for key in ["nativeToolTranscript", "native_tool_transcript"] {
+                    let Some(entries) = message.get_mut(key).and_then(Value::as_array_mut) else {
+                        continue;
+                    };
+                    for entry in entries {
+                        let Some(object) = entry.as_object_mut() else {
+                            continue;
+                        };
+                        object.remove("responses_reasoning_items");
+                        object.remove("reasoning_content");
+                        if let Some(blocks) = object
+                            .get_mut("anthropic_content")
+                            .and_then(Value::as_array_mut)
+                        {
+                            blocks.retain(|block| {
+                                !matches!(
+                                    block.get("type").and_then(Value::as_str),
+                                    Some("thinking" | "redacted_thinking")
+                                )
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        let bytes = serde_json::to_vec_pretty(&session).map_err(|error| {
+            CommandError::DataPortabilityFailed(format!("serialize {}: {error}", path.display()))
+        })?;
+        let archive_name = format!("sessions/{name}");
+        validate_archive_name(&archive_name)?;
+        entries.push(ZipEntry {
+            name: archive_name,
+            bytes,
+        });
+        *counts.entry("sessions".to_string()).or_default() += 1;
+    }
+    Ok(())
+}
+
+/// Export immutable evidence records and content-addressed blobs. Prepared Undo
+/// journals are machine-local recovery records (their target paths belong to
+/// the exporting machine) and are intentionally not made portable; startup
+/// reconciliation recreates them from the retained evidence after import.
+fn add_turn_edit_evidence_category(
+    paths: &CodeDwellerPaths,
+    entries: &mut Vec<ZipEntry>,
+    counts: &mut BTreeMap<String, usize>,
+) -> CommandResult<()> {
+    let root = paths.snapshots.join("turn-edits");
+    for name in ["records", "blobs", "markers"] {
+        add_recursive_category(
+            &root.join(name),
+            &format!("turnEditEvidence/{name}"),
+            "turnEditEvidence",
             entries,
             counts,
         )?;
@@ -810,6 +935,7 @@ fn apply_sessions(
                 payload.archive_name
             ))
         })?;
+        crate::sessions::redact_native_tool_transcripts(&mut value);
         let original_id = value
             .get("sessionId")
             .and_then(Value::as_str)
@@ -1051,6 +1177,7 @@ fn payloads_for_category(archive: &Archive, category: &str) -> CommandResult<Vec
         "settings" => payloads_for_prefix(archive, "settings", "settings/"),
         "modelProfiles" => payloads_for_prefix(archive, "modelProfiles", "modelProfiles/"),
         "taskArchive" => payloads_for_prefix(archive, "taskArchive", "taskArchive/"),
+        "turnEditEvidence" => payloads_for_prefix(archive, "turnEditEvidence", "turnEditEvidence/"),
         "ttsVoiceReference" => {
             payloads_for_prefix(archive, "ttsVoiceReference", "ttsVoiceReference/")
         }
@@ -1092,6 +1219,7 @@ fn target_for_payload(
         "caveman" => paths.boot.join("CAVEMAN.md"),
         "souls" => paths.souls.join(relative_path),
         "taskArchive" => paths.tasks.join("archive").join(relative_path),
+        "turnEditEvidence" => paths.snapshots.join("turn-edits").join(relative_path),
         "ttsVoiceReference" => paths.data_root.join("voices").join(relative_path),
         _ => {
             return Err(CommandError::DataPortabilityFailed(format!(
@@ -1100,6 +1228,20 @@ fn target_for_payload(
         }
     };
     Ok(target)
+}
+
+fn clear_turn_edit_evidence_category(paths: &CodeDwellerPaths) -> CommandResult<()> {
+    let root = paths.snapshots.join("turn-edits");
+    for name in ["records", "blobs", "markers"] {
+        replace_dir(paths, &root.join(name))?;
+    }
+    // Recovery journals are intentionally retained across a category clear so
+    // an in-flight Undo can still be reconciled instead of silently losing its
+    // recovery record.
+    fs::create_dir_all(root.join("undo-journals")).map_err(|error| {
+        CommandError::DataPortabilityFailed(format!("create undo journal directory: {error}"))
+    })?;
+    Ok(())
 }
 
 fn clear_category(paths: &CodeDwellerPaths, category: &str) -> CommandResult<()> {
@@ -1125,6 +1267,7 @@ fn clear_category(paths: &CodeDwellerPaths, category: &str) -> CommandResult<()>
         "souls" => replace_dir(paths, &paths.souls)?,
         "modelProfiles" => remove_file_if_exists(paths, &paths.config.join("model-profiles.json"))?,
         "taskArchive" => replace_dir(paths, &paths.tasks.join("archive"))?,
+        "turnEditEvidence" => clear_turn_edit_evidence_category(paths)?,
         "ttsVoiceReference" => replace_dir(paths, &paths.data_root.join("voices"))?,
         "settings" => {
             fs::create_dir_all(&paths.config).map_err(|error| {
@@ -1232,7 +1375,7 @@ fn create_destructive_snapshot(
     force_failure: bool,
 ) -> CommandResult<snapshot::SnapshotMetadata> {
     if !force_failure {
-        return snapshot::create_snapshot_sync(app, paths, DESTRUCTIVE_SNAPSHOT_TRIGGER);
+        return snapshot::create_snapshot_sync(app, paths, FULL_OVERWRITE_SNAPSHOT_TRIGGER);
     }
     let id = format!("t31b-blocked-{}", unique_stamp());
     let blocker = paths.snapshots.join(&id);
@@ -1240,7 +1383,7 @@ fn create_destructive_snapshot(
         CommandError::DataPortabilityFailed(format!("create snapshot blocker: {error}"))
     })?;
     let result =
-        snapshot::create_snapshot_with_id_for_probe(app, paths, DESTRUCTIVE_SNAPSHOT_TRIGGER, id);
+        snapshot::create_snapshot_with_id_for_probe(app, paths, FULL_OVERWRITE_SNAPSHOT_TRIGGER, id);
     let _ = fs::remove_dir_all(&blocker);
     result
 }
@@ -1714,6 +1857,144 @@ mod tests {
             &fs::read(paths.data_root.join("session-loops.json")).unwrap(),
         ).unwrap();
         assert!(loop_store["loops"].as_array().unwrap().is_empty());
+        let _ = fs::remove_dir_all(&data_root);
+    }
+
+    #[test]
+    fn export_includes_durable_turn_edit_evidence_and_private_blobs() {
+        let (data_root, paths) = temp_paths();
+        let record = paths.snapshots.join("turn-edits").join("records").join("e.json");
+        let blob = paths.snapshots.join("turn-edits").join("blobs").join("abc");
+        fs::create_dir_all(record.parent().unwrap()).unwrap();
+        fs::create_dir_all(blob.parent().unwrap()).unwrap();
+        fs::write(&record, b"{\"evidenceId\":\"e\"}").unwrap();
+        fs::write(&blob, b"private bytes").unwrap();
+        let (entries, manifest) = build_export_entries(&paths).unwrap();
+        assert!(entries.iter().any(|entry| entry.name == "turnEditEvidence/records/e.json"));
+        assert!(entries.iter().any(|entry| entry.name == "turnEditEvidence/blobs/abc"));
+        assert!(manifest.categories.iter().any(|category| category.id == "turnEditEvidence"));
+        let _ = fs::remove_dir_all(&data_root);
+    }
+
+    #[test]
+    fn export_redacts_nested_native_tool_transcript_secrets() {
+        let (data_root, paths) = temp_paths();
+        let session_id = "sess-transcript-export";
+        let secret = "sk_live_abcdef0123456789ABCD";
+        crate::sessions::ensure_session(&paths, session_id, "Transcript").unwrap();
+        let session_path = paths.sessions.join(format!("{session_id}.json"));
+        let mut session: Value = serde_json::from_slice(&fs::read(&session_path).unwrap()).unwrap();
+        session["messages"] = serde_json::json!([{
+            "id": "assistant-1",
+            "role": "assistant",
+            "content": "done",
+            "nativeToolTranscript": [{
+                "role": "assistant",
+                "responses_reasoning_items": [{ "encrypted_content": "opaque-gpt-trace" }],
+                "anthropic_content": [
+                    { "type": "thinking", "thinking": "private reasoning", "signature": "opaque-claude-signature" },
+                    { "type": "redacted_thinking", "data": "opaque-claude-trace" },
+                    { "type": "tool_use", "id": "tool-1", "name": "read_file" }
+                ],
+                "tool_calls": [{ "function": { "arguments": [
+                    { "nested": [{ "api_key": secret }, { "note": "harmless detail" }] },
+                    { "text": format!("tool result mentions {secret}") }
+                ] } }]
+            }]
+        }]);
+        fs::write(&session_path, serde_json::to_vec_pretty(&session).unwrap()).unwrap();
+
+        let (entries, _) = build_export_entries(&paths).unwrap();
+        let exported = entries
+            .iter()
+            .find(|entry| entry.name == format!("sessions/{session_id}.json"))
+            .expect("session is included in the archive");
+        let exported_text = std::str::from_utf8(&exported.bytes).unwrap();
+        assert!(!exported_text.contains(secret), "raw transcript secret reached archive");
+        assert!(!exported_text.contains("opaque-gpt-trace"));
+        assert!(!exported_text.contains("private reasoning"));
+        assert!(!exported_text.contains("opaque-claude-signature"));
+        assert!(!exported_text.contains("opaque-claude-trace"));
+        let exported_session: Value = serde_json::from_slice(&exported.bytes).unwrap();
+        let transcript = &exported_session["messages"][0]["nativeToolTranscript"];
+        assert!(transcript[0].get("responses_reasoning_items").is_none());
+        assert_eq!(transcript[0]["anthropic_content"].as_array().unwrap().len(), 1);
+        assert_eq!(transcript[0]["anthropic_content"][0]["type"], "tool_use");
+        assert_eq!(
+            transcript[0]["tool_calls"][0]["function"]["arguments"][0]["nested"][0]["api_key"],
+            "[REDACTED SECRET]"
+        );
+        assert_eq!(
+            transcript[0]["tool_calls"][0]["function"]["arguments"][0]["nested"][1]["note"],
+            "harmless detail"
+        );
+        assert_eq!(
+            transcript[0]["tool_calls"][0]["function"]["arguments"][1]["text"],
+            "tool result mentions [REDACTED SECRET]"
+        );
+        let _ = fs::remove_dir_all(&data_root);
+    }
+
+    #[test]
+    fn import_redacts_nested_native_tool_transcript_secrets() {
+        let (data_root, paths) = temp_paths();
+        let session_id = "sess-transcript-import";
+        let secret = "sk_live_abcdef0123456789ABCD";
+        let session = serde_json::json!({
+            "sessionId": session_id,
+            "messages": [{
+                "id": "assistant-1",
+                "role": "assistant",
+                "content": "done",
+                "nativeToolTranscript": [{
+                    "role": "assistant",
+                    "tool_calls": [{ "function": { "arguments": [
+                        { "nested": [{ "api_key": secret }, { "note": "harmless detail" }] },
+                        { "text": format!("tool result mentions {secret}") }
+                    ] } }]
+                }]
+            }]
+        });
+        let archive = Archive {
+            entries: BTreeMap::from([(
+                format!("sessions/{session_id}.json"),
+                serde_json::to_vec(&session).unwrap(),
+            )]),
+        };
+
+        let report = apply_sessions(&paths, &archive, ImportChoice::Overwrite).unwrap();
+        assert_eq!(report.imported_files, 1);
+        let raw = fs::read_to_string(paths.sessions.join(format!("{session_id}.json"))).unwrap();
+        assert!(!raw.contains(secret), "raw transcript secret reached imported session");
+        let imported: Value = serde_json::from_str(&raw).unwrap();
+        let transcript = &imported["messages"][0]["nativeToolTranscript"];
+        assert_eq!(
+            transcript[0]["tool_calls"][0]["function"]["arguments"][0]["nested"][0]["api_key"],
+            "[REDACTED SECRET]"
+        );
+        assert_eq!(
+            transcript[0]["tool_calls"][0]["function"]["arguments"][0]["nested"][1]["note"],
+            "harmless detail"
+        );
+        assert_eq!(
+            transcript[0]["tool_calls"][0]["function"]["arguments"][1]["text"],
+            "tool result mentions [REDACTED SECRET]"
+        );
+        let _ = fs::remove_dir_all(&data_root);
+    }
+
+    #[test]
+    fn clearing_turn_evidence_keeps_undo_journals_for_recovery() {
+        let (data_root, paths) = temp_paths();
+        let journal = paths
+            .snapshots
+            .join("turn-edits")
+            .join("undo-journals")
+            .join("recovery.json");
+        fs::create_dir_all(journal.parent().unwrap()).unwrap();
+        fs::write(&journal, b"{\"recoveryId\":\"recovery\"}").unwrap();
+        clear_category(&paths, "turnEditEvidence").unwrap();
+        assert!(journal.is_file());
         let _ = fs::remove_dir_all(&data_root);
     }
 

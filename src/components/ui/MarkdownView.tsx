@@ -2,7 +2,14 @@ import { lazy, memo, Suspense } from "react";
 
 const MarkdownViewRenderer = lazy(() => import("./MarkdownViewRenderer"));
 
-export const MarkdownView = memo(function MarkdownView({ markdown }: { markdown: string }) {
+export const MarkdownView = memo(function MarkdownView({
+  markdown,
+  onSourceLink,
+}: {
+  markdown: string;
+  /** Optional host-owned link routing (e.g. Artifacts local file citations). */
+  onSourceLink?: (href: string) => boolean;
+}) {
   return (
     <Suspense
       fallback={
@@ -11,7 +18,7 @@ export const MarkdownView = memo(function MarkdownView({ markdown }: { markdown:
         </div>
       }
     >
-      <MarkdownViewRenderer markdown={markdown} />
+      <MarkdownViewRenderer markdown={markdown} onSourceLink={onSourceLink} />
     </Suspense>
   );
 });

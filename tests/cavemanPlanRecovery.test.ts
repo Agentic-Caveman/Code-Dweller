@@ -18,7 +18,6 @@ function reduceEvents(events: ExecutionEvent[]): PlanArtifactSlice {
     tasks: [],
     summary: null,
     deliverables: [],
-    tasksPanelVisible: false,
     artifactFocusNonce: 0,
   };
   for (const event of events) {

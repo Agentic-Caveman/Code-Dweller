@@ -33,6 +33,7 @@
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
@@ -49,7 +50,7 @@ use crate::sessions::{self, AgentRun, RunTargetBinding, RunWorkspaceRequirement,
 /// writes. A stored record with a higher schema is future state: it is
 /// typed-refused (never reinterpreted, never overwritten) and fails closed for
 /// any consumer that would execute or delete through it.
-pub(crate) const WORKSPACE_ASSIGNMENT_SCHEMA_VERSION: u32 = 1;
+pub(crate) const WORKSPACE_ASSIGNMENT_SCHEMA_VERSION: u32 = 2;
 
 const WORKSPACE_RECORDS_DIR: &str = "workspace-records";
 const RECORD_INDEX_FILE: &str = "index.json";
@@ -59,6 +60,9 @@ const INCARNATION_ID_PREFIX: &str = "workspace-incarnation-";
 /// Serializes find-or-create and every other write to the shared record
 /// store, so two owners binding the same root cannot mint two identities.
 static WORKSPACE_RECORD_STORE_LOCK: Mutex<()> = Mutex::new(());
+#[cfg(test)]
+static MAIN_FINALIZATION_TEST_INTERRUPT_AFTER_SOURCE_APPLIED: Mutex<Option<String>> =
+    Mutex::new(None);
 
 pub(crate) type WAResult<T> = Result<T, WorkspaceAssignmentError>;
 
@@ -99,6 +103,13 @@ pub(crate) enum WorkspaceAssignmentError {
     WorkspaceRetired {
         workspace_id: String,
     },
+    ManagedMainNotFinalized {
+        workspace_id: String,
+    },
+    WorkspaceFinalizing {
+        workspace_id: String,
+        action: MainFinalizationAction,
+    },
     /// The session's policy is bound to its workspace epoch; the flags are
     /// frozen until a new session/epoch is started.
     PolicyAlreadyBound {
@@ -118,10 +129,16 @@ pub(crate) enum WorkspaceAssignmentError {
         expected: u32,
         actual: u32,
     },
-    /// Main isolation is recorded but this build cannot create a managed Main
-    /// worktree (F4). Refused instead of silently operating on the real project.
+    /// Main isolation cannot be honored at the requested binding boundary.
+    /// This is refused instead of silently operating on the real project.
     MainIsolationUnavailable {
         session_id: String,
+    },
+    /// A managed Main workspace preparation failed. The assignment is not
+    /// published and callers must not fall back to the real project.
+    MainWorkspacePreparationFailed {
+        session_id: String,
+        detail: String,
     },
     CustodyActive {
         session_id: String,
@@ -155,10 +172,13 @@ impl WorkspaceAssignmentError {
             Self::MissingWorkspaceRecord { .. } => "missing_workspace_record",
             Self::StaleIncarnation { .. } => "stale_incarnation",
             Self::WorkspaceRetired { .. } => "workspace_retired",
+            Self::ManagedMainNotFinalized { .. } => "managed_main_not_finalized",
+            Self::WorkspaceFinalizing { .. } => "workspace_finalizing",
             Self::PolicyAlreadyBound { .. } => "policy_already_bound",
             Self::WorkspaceAlreadyBound { .. } => "workspace_already_bound",
             Self::StalePolicyRevision { .. } => "stale_policy_revision",
             Self::MainIsolationUnavailable { .. } => "main_isolation_unavailable",
+            Self::MainWorkspacePreparationFailed { .. } => "main_workspace_preparation_failed",
             Self::CustodyActive { .. } => "custody_active",
             Self::CustodyMismatch { .. } => "custody_mismatch",
             Self::UnknownIsolationRequest { .. } => "unknown_isolation_request",
@@ -201,6 +221,17 @@ impl fmt::Display for WorkspaceAssignmentError {
             Self::WorkspaceRetired { workspace_id } => {
                 write!(formatter, "workspace record {workspace_id} is retired")
             }
+            Self::ManagedMainNotFinalized { workspace_id } => write!(
+                formatter,
+                "managed Main workspace {workspace_id} is still active; explicitly integrate or discard Main work before permanent session deletion"
+            ),
+            Self::WorkspaceFinalizing {
+                workspace_id,
+                action,
+            } => write!(
+                formatter,
+                "workspace record {workspace_id} is finalizing via {action:?}; it is no longer executable"
+            ),
             Self::PolicyAlreadyBound {
                 session_id,
                 revision,
@@ -222,7 +253,11 @@ impl fmt::Display for WorkspaceAssignmentError {
             ),
             Self::MainIsolationUnavailable { session_id } => write!(
                 formatter,
-                "session {session_id} requests an isolated Main Agent workspace, which this build cannot create; start a new session with Isolate Main Agent off"
+                "session {session_id} requests an isolated Main Agent workspace, which cannot be resolved; refusing to operate on the real project"
+            ),
+            Self::MainWorkspacePreparationFailed { session_id, detail } => write!(
+                formatter,
+                "session {session_id} could not prepare its isolated Main Agent workspace: {detail}"
             ),
             Self::CustodyActive {
                 session_id,
@@ -292,6 +327,43 @@ pub(crate) enum WorkspaceStorageOwnership {
     ManagedMainCheckout,
     /// A managed private subagent checkout (today's isolated worker worktree).
     ManagedSubagentCheckout,
+}
+
+/// Integration is authorized against a workspace identity, never against a
+/// destination path alone. External user checkouts retain the existing
+/// branch/lineage rules; managed parents may be detached, but only after their
+/// exact Code Dweller workspace identity and ownership have been revalidated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum IntegrationTargetKind {
+    ExternalUserCheckout,
+    ManagedWorkspace,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct IntegrationTargetIdentity {
+    pub workspace: WorkspaceRef,
+    pub kind: IntegrationTargetKind,
+    pub storage_ownership: WorkspaceStorageOwnership,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub managed_owner_session_id: Option<String>,
+    pub effective_root: String,
+    pub repository_root: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_relative_scope: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_baseline_commit: Option<String>,
+    /// Lineage captured when the source workspace was derived from this target.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub captured_parent_head_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub captured_parent_branch: Option<String>,
+    #[serde(default)]
+    pub captured_parent_unborn: bool,
+    /// Immutable source baseline used by the child/result three-way merge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub captured_source_baseline: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -370,8 +442,8 @@ impl DelegationIsolationRequest {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum PolicyProvenance {
-    /// Written by session creation: the compatibility choices Main OFF /
-    /// Subagents ON, still editable until the session binds.
+    /// Written by session creation: the product defaults, still editable until
+    /// the session binds.
     NewSessionCompatibility,
     /// Written by the explicit v2→v3 session migration for a session that
     /// predates the policy.
@@ -458,6 +530,12 @@ pub(crate) struct WorkspaceRecord {
     /// later write/launch failure are safe; missing a real mutation is not.
     #[serde(default)]
     pub source_mutation_revision: u64,
+    /// Stable physical identity of an external user checkout. A canonical
+    /// path is only a lookup key; this evidence distinguishes the same path's
+    /// original filesystem object from a replacement. Managed workspaces are
+    /// identified by their durable worker metadata instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub physical_identity: Option<String>,
     /// Real project association, kept separate from the physical root.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_id: Option<String>,
@@ -475,12 +553,85 @@ pub(crate) struct WorkspaceRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_workspace: Option<WorkspaceRef>,
     /// Immutable captured baseline evidence. Worker metadata remains the
-    /// lineage authority for private workers in F1.
+    /// source baseline authority for managed workspaces.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub baseline_commit: Option<String>,
+    /// Parent Git lineage captured when this managed workspace was created.
+    /// F5 uses it when the managed Main aggregate is finally integrated back to
+    /// its external parent. Historical pre-F5 records deserialize without it
+    /// and fail closed at finalization rather than guessing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub integration_parent_head_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub integration_parent_branch: Option<String>,
+    #[serde(default)]
+    pub integration_parent_unborn: bool,
+    /// F5 finalization intent/journal. Presence is an execution barrier even
+    /// while lifecycle remains Active: once an aggregate candidate is frozen,
+    /// the old M epoch may not continue mutating underneath it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub main_finalization: Option<MainFinalizationRecord>,
     pub lifecycle: WorkspaceLifecycle,
     pub created_at: String,
     pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum MainFinalizationAction {
+    Integrate,
+    Discard,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct MainFinalizationRecord {
+    pub action: MainFinalizationAction,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_revision: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub journal: Option<crate::worker_workspace::IntegrationJournal>,
+    #[serde(default)]
+    pub source_applied: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conflict_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cleanup_verified_path_identity: Option<String>,
+    pub started_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct MainFinalizationBlocker {
+    pub kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner_session_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result_revision: Option<u32>,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum MainFinalizationStatus {
+    Blocked,
+    Conflict,
+    Completed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct MainFinalizationOutcome {
+    pub status: MainFinalizationStatus,
+    pub action: MainFinalizationAction,
+    pub workspace: WorkspaceRef,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result_revision: Option<u32>,
+    pub blockers: Vec<MainFinalizationBlocker>,
+    pub conflict_paths: Vec<String>,
 }
 
 impl WorkspaceRecord {
@@ -506,9 +657,19 @@ pub(crate) struct WorkspaceAssignment {
     pub assignment_revision: u32,
     /// The base binding. Never the custody workspace.
     pub workspace: WorkspaceRef,
+    /// The selected source scope for this owner inside the shared checkout.
+    /// This stays on the assignment because two owners may select different
+    /// subdirectories while sharing one physical workspace identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_relative_scope: Option<String>,
     pub source_access: SourceAccess,
     pub placement: WorkspacePlacement,
     pub placement_reason: PlacementReason,
+    /// Shared members stay an authoritative dependency until their own
+    /// lifecycle operation releases that membership. Historical schema-v1
+    /// assignments default to attached; only an explicit F6 detach clears it.
+    #[serde(default = "default_membership_attached")]
+    pub membership_attached: bool,
     /// The original per-delegation request; `omitted` for Main sessions and
     /// for every historical delegation.
     pub isolation_request: DelegationIsolationRequest,
@@ -525,6 +686,10 @@ pub(crate) struct WorkspaceAssignment {
     pub custody: Option<CustodyOverlay>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<String>,
+}
+
+fn default_membership_attached() -> bool {
+    true
 }
 
 /// Authoritative execution projection for one assigned owner. Filesystem
@@ -630,6 +795,9 @@ pub(crate) struct WorkspaceGrantAuthorization {
     /// assignment authority immediately before production ACL grants.
     owner_session_id: String,
     origin: WorkspaceGrantAuthorizationOrigin,
+    /// The active Code Dweller data root used for owned-state checks. It is
+    /// captured from `CodeDwellerPaths`, never reconstructed from process env.
+    active_data_root: Option<String>,
     /// Assignment identity this authorization was taken under; `None` for the
     /// non-assignment origins. Read by `is_current_for` to refuse a grant
     /// taken under a replaced assignment.
@@ -639,6 +807,11 @@ pub(crate) struct WorkspaceGrantAuthorization {
     source_access: SourceAccess,
     /// Normalized absolute roots a grant ACE may be added beneath.
     grantable_roots: Vec<String>,
+    /// Narrow Code Dweller-owned/runtime roots that are intentionally allowed
+    /// even when ordinary source-root policy would reject them. These paths are
+    /// ACL authority only; they never become semantic source writable scopes.
+    protected_exempt_roots: Vec<String>,
+    revalidate_exempt_roots: bool,
     /// Normalized absolute roots that are protected for this owner: never
     /// grantable. B2 keeps these disjoint from `grantable_roots` at assignment
     /// resolution, so an overlap reaching here is a fail-closed condition.
@@ -749,12 +922,138 @@ impl WorkspaceGrantAuthorization {
         Ok(Self {
             owner_session_id: assignment.owner_session_id.clone(),
             origin: WorkspaceGrantAuthorizationOrigin::ExecutionAssignment,
+            active_data_root: None,
             workspace_id: Some(assignment.workspace.workspace_id.clone()),
             workspace_incarnation: Some(assignment.workspace.incarnation.clone()),
             assignment_revision: Some(assignment.assignment_revision),
             source_access: assignment.source_access,
             grantable_roots,
+            protected_exempt_roots: Vec::new(),
+            revalidate_exempt_roots: false,
             protected_roots,
+        })
+    }
+
+    /// Production containment/ordinary-access authorization. Source authority
+    /// stays assignment-derived. The exact workspace/environment cache is a
+    /// separate Code Dweller-owned capability root keyed by the durable
+    /// workspace incarnation; shared members intentionally reuse that one root.
+    /// Adding it here makes the cache capability ACL durable with the
+    /// containment identity instead of being an execution-local grant.
+    pub(crate) fn for_execution_containment(
+        paths: &CodeDwellerPaths,
+        assignment: &ResolvedExecutionAssignment,
+    ) -> WAResult<Self> {
+        let mut authorization = Self::from_assignment(assignment)?;
+        authorization.active_data_root = Some(crate::path_safety::normalize(
+            &paths.data_root.to_string_lossy(),
+        ));
+        let cache_root = crate::runtime_facade::workspace_cache_dir_for_ref(
+            &paths.data_root,
+            &assignment.workspace,
+        )
+        .map_err(|error| WorkspaceAssignmentError::Storage {
+            detail: format!("resolve workspace runtime cache authority: {error}"),
+        })?;
+        let cache_root = crate::path_safety::normalize(&cache_root.to_string_lossy());
+        authorization.grantable_roots.push(cache_root.clone());
+        authorization.protected_exempt_roots.push(cache_root);
+        authorization.grantable_roots.sort();
+        authorization.grantable_roots.dedup();
+        authorization.protected_exempt_roots.sort();
+        authorization.protected_exempt_roots.dedup();
+        authorization.revalidate_exempt_roots = true;
+        Ok(authorization)
+    }
+
+    /// Durable workspace-incarnation capability shared by every writer of the
+    /// same effective workspace. This deliberately excludes Main-only
+    /// Additional Writable Locations: those remain on the per-owner SID.
+    /// The shared SID covers only the assigned source scope plus the
+    /// workspace-owned runtime cache, so Main/shared writers can consume
+    /// objects created by one another without widening run-specific authority.
+    pub(crate) fn for_workspace_source_capability(
+        paths: &CodeDwellerPaths,
+        assignment: &ResolvedExecutionAssignment,
+    ) -> WAResult<Self> {
+        let mut authorization = Self::from_assignment(assignment)?;
+        authorization.active_data_root = Some(crate::path_safety::normalize(
+            &paths.data_root.to_string_lossy(),
+        ));
+        let source_root = crate::path_safety::normalize(&assignment.authorized_source_scope);
+        let cache_root = crate::runtime_facade::workspace_cache_dir_for_ref(
+            &paths.data_root,
+            &assignment.workspace,
+        )
+        .map_err(|error| WorkspaceAssignmentError::Storage {
+            detail: format!("resolve workspace source capability cache authority: {error}"),
+        })?;
+        let cache_root = crate::path_safety::normalize(&cache_root.to_string_lossy());
+        authorization.grantable_roots = vec![source_root, cache_root.clone()];
+        authorization.grantable_roots.sort();
+        authorization.grantable_roots.dedup();
+        authorization.protected_exempt_roots = vec![cache_root];
+        authorization.revalidate_exempt_roots = true;
+        Ok(authorization)
+    }
+
+    /// Launch-scoped private Git metadata authorization. This is deliberately
+    /// NOT used by normal containment reconciliation: only a verified Git
+    /// invocation may temporarily expand its existing workspace SID onto these
+    /// exact, owner-proven metadata directories, and teardown contracts the
+    /// grants before the mutation-domain lease is released.
+    pub(crate) fn for_private_git_metadata(
+        paths: &CodeDwellerPaths,
+        assignment: &ResolvedExecutionAssignment,
+        write_roots: &[String],
+    ) -> WAResult<Self> {
+        if assignment.placement != WorkspacePlacement::PrivateChild
+            || assignment.source_access != SourceAccess::ReadWrite
+        {
+            return Err(WorkspaceAssignmentError::Storage {
+                detail: "private Git metadata authority requires a read-write private assignment"
+                    .to_string(),
+            });
+        }
+        let record = validated_record(paths, &assignment.workspace)?;
+        if record.managed_owner_session_id.as_deref()
+            != Some(assignment.owner_session_id.as_str())
+        {
+            return Err(WorkspaceAssignmentError::Storage {
+                detail: "private Git metadata authority owner does not match the managed workspace"
+                    .to_string(),
+            });
+        }
+        let grantable_roots =
+            normalize_grant_roots(write_roots).map_err(|detail| WorkspaceAssignmentError::Storage {
+                detail,
+            })?;
+        if grantable_roots.is_empty() {
+            return Err(WorkspaceAssignmentError::Storage {
+                detail: "private Git metadata authority has no write roots".to_string(),
+            });
+        }
+        for root in &grantable_roots {
+            if let Some(refusal) = classify_unconditional_host_danger(root) {
+                return Err(WorkspaceAssignmentError::Storage {
+                    detail: format!("private Git metadata root is host-dangerous: {refusal}"),
+                });
+            }
+        }
+        Ok(Self {
+            owner_session_id: assignment.owner_session_id.clone(),
+            origin: WorkspaceGrantAuthorizationOrigin::ExecutionAssignment,
+            active_data_root: Some(crate::path_safety::normalize(
+                &paths.data_root.to_string_lossy(),
+            )),
+            workspace_id: Some(assignment.workspace.workspace_id.clone()),
+            workspace_incarnation: Some(assignment.workspace.incarnation.clone()),
+            assignment_revision: Some(assignment.assignment_revision),
+            source_access: SourceAccess::ReadWrite,
+            protected_exempt_roots: grantable_roots.clone(),
+            revalidate_exempt_roots: false,
+            grantable_roots,
+            protected_roots: assignment.protected_roots.clone(),
         })
     }
 
@@ -768,6 +1067,7 @@ impl WorkspaceGrantAuthorization {
     /// exclusions (persistence surfaces, profile/AppData, system locations)
     /// still apply to each one.
     pub(crate) fn for_managed_checkout_preparation(
+        data_root: &std::path::Path,
         owner_session_id: &str,
         checkout_roots: &[String],
     ) -> Result<Self, String> {
@@ -778,11 +1078,16 @@ impl WorkspaceGrantAuthorization {
         Ok(Self {
             owner_session_id: owner_session_id.to_string(),
             origin: WorkspaceGrantAuthorizationOrigin::ManagedCheckoutPreparation,
+            active_data_root: Some(crate::path_safety::normalize(
+                &data_root.to_string_lossy(),
+            )),
             workspace_id: None,
             workspace_incarnation: None,
             assignment_revision: None,
             source_access: SourceAccess::ReadWrite,
             grantable_roots,
+            protected_exempt_roots: Vec::new(),
+            revalidate_exempt_roots: false,
             protected_roots: Vec::new(),
         })
     }
@@ -794,6 +1099,7 @@ impl WorkspaceGrantAuthorization {
     /// refused at construction. This origin can never authorize an external
     /// project root, the profile, AppData, Startup, or a system location.
     pub(crate) fn for_owned_or_disposable_state(
+        data_root: &std::path::Path,
         owner_session_id: &str,
         roots: &[String],
     ) -> Result<Self, String> {
@@ -805,7 +1111,7 @@ impl WorkspaceGrantAuthorization {
                     "owned/disposable grant roots must be absolute local paths: {root}"
                 ));
             }
-            if !is_owned_or_disposable_root(&normalized) {
+            if !is_owned_or_disposable_root(&normalized, Some(data_root)) {
                 return Err(format!(
                     "grant root {root} is not Code Dweller-owned or disposable state; an external project root requires an assignment-bound authorization"
                 ));
@@ -817,11 +1123,16 @@ impl WorkspaceGrantAuthorization {
         Ok(Self {
             owner_session_id: owner_session_id.to_string(),
             origin: WorkspaceGrantAuthorizationOrigin::OwnedOrDisposableState,
+            active_data_root: Some(crate::path_safety::normalize(
+                &data_root.to_string_lossy(),
+            )),
             workspace_id: None,
             workspace_incarnation: None,
             assignment_revision: None,
             source_access: SourceAccess::ReadWrite,
             grantable_roots,
+            protected_exempt_roots: Vec::new(),
+            revalidate_exempt_roots: false,
             protected_roots: Vec::new(),
         })
     }
@@ -877,6 +1188,22 @@ impl WorkspaceGrantAuthorization {
             )
         })?;
         if self.is_current_for(&current) {
+            if self.revalidate_exempt_roots {
+                let rebuilt = Self::for_execution_containment(paths, &current).map_err(|error| {
+                    format!(
+                        "workspace grant authorization runtime roots are no longer current for {}: {error:?}",
+                        self.owner_session_id
+                    )
+                })?;
+                if rebuilt.grantable_roots != self.grantable_roots
+                    || rebuilt.protected_exempt_roots != self.protected_exempt_roots
+                {
+                    return Err(format!(
+                        "workspace grant authorization Git metadata changed for {}; refusing stale ACL grant",
+                        self.owner_session_id
+                    ));
+                }
+            }
             Ok(())
         } else {
             Err(format!(
@@ -911,20 +1238,35 @@ impl WorkspaceGrantAuthorization {
         //   origin is already construction-verified; other origins re-prove
         //   it per path here.
         let exempt = self.origin == WorkspaceGrantAuthorizationOrigin::OwnedOrDisposableState
-            || is_owned_or_disposable_root(&normalized);
+            || is_owned_or_disposable_root(
+                &normalized,
+                self.active_data_root.as_deref().map(std::path::Path::new),
+            );
         if !exempt {
             if let Some(refusal) = classify_profile_host_danger(&normalized) {
                 return Err(refusal);
             }
         }
-        // A read-only owner never receives a source-write grant.
-        if self.source_access == SourceAccess::ReadOnly {
+        let protected_exempt = self
+            .protected_exempt_roots
+            .iter()
+            .any(|root| crate::path_safety::is_within(&normalized, root));
+        // Read-only means no source mutation. It must not also block the exact
+        // Code Dweller-owned runtime/containment roots explicitly carried as
+        // protected exemptions: those are execution plumbing, not semantic
+        // source-write authority. The exemption is intentionally narrow and
+        // construction-verified; every ordinary source path still refuses.
+        if self.source_access == SourceAccess::ReadOnly && !protected_exempt {
             return Err(WorkspaceGrantRefusal::ReadOnlyOwner);
         }
-        // Never beneath a protected root.
-        for protected_root in &self.protected_roots {
-            if crate::path_safety::is_within(&normalized, protected_root) {
-                return Err(WorkspaceGrantRefusal::ProtectedRoot(path.to_string()));
+        // Never beneath a protected root except for one of the exact verified
+        // private-Git metadata roots above. The exemption cannot authorize any
+        // parent source path because it is checked in the contained direction.
+        if !protected_exempt {
+            for protected_root in &self.protected_roots {
+                if crate::path_safety::is_within(&normalized, protected_root) {
+                    return Err(WorkspaceGrantRefusal::ProtectedRoot(path.to_string()));
+                }
             }
         }
         // Must be beneath a root this authorization says is grantable.
@@ -972,22 +1314,14 @@ fn has_drive_letter(path: &str) -> bool {
         && bytes[1] == b':'
 }
 
-/// True when a normalized path is Code Dweller-owned or disposable: under the
-/// app-data root, `%TEMP%`/`%TMP%`, or `CODE_DWELLER_DISPOSABLE_TEST_ROOT`.
-fn is_owned_or_disposable_root(normalized: &str) -> bool {
-    let mut roots: Vec<String> = Vec::new();
-    if let Ok(root) = std::env::var("CODE_DWELLER_APP_DATA_ROOT") {
-        if !root.trim().is_empty() {
-            roots.push(crate::path_safety::normalize(&root));
-        }
-    }
-    if let Ok(home) = std::env::var("USERPROFILE") {
-        if !home.trim().is_empty() {
-            let mut owned = crate::path_safety::normalize(&home);
-            owned.push_str("\\.codedweller");
-            roots.push(owned);
-        }
-    }
+/// True when a normalized path is beneath the active data root or a supported
+/// disposable root. Production passes the active root from `CodeDwellerPaths`;
+/// it is never guessed from environment variables.
+fn is_owned_or_disposable_root(normalized: &str, data_root: Option<&Path>) -> bool {
+    let mut roots: Vec<String> = data_root
+        .map(|root| crate::path_safety::normalize(&root.to_string_lossy()))
+        .into_iter()
+        .collect();
     for key in ["TEMP", "TMP"] {
         if let Ok(temp) = std::env::var(key) {
             if !temp.trim().is_empty() {
@@ -995,6 +1329,7 @@ fn is_owned_or_disposable_root(normalized: &str) -> bool {
             }
         }
     }
+    #[cfg(test)]
     if let Ok(test_root) = std::env::var("CODE_DWELLER_DISPOSABLE_TEST_ROOT") {
         if !test_root.trim().is_empty() {
             roots.push(crate::path_safety::normalize(&test_root));
@@ -1002,6 +1337,34 @@ fn is_owned_or_disposable_root(normalized: &str) -> bool {
     }
     roots.iter()
         .any(|root| crate::path_safety::is_within(normalized, root))
+}
+
+/// Test-only scope for `CODE_DWELLER_DISPOSABLE_TEST_ROOT`. The variable is
+/// process-wide, so tests that point it at different roots must never
+/// overlap: holding the guard serializes them, and dropping it (including on
+/// panic) clears the variable before the next test can set its own root.
+#[cfg(test)]
+pub(crate) struct DisposableTestRootGuard {
+    _serialized: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(test)]
+impl DisposableTestRootGuard {
+    pub(crate) fn set(root: &std::path::Path) -> Self {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let serialized = LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        std::env::set_var("CODE_DWELLER_DISPOSABLE_TEST_ROOT", root);
+        Self {
+            _serialized: serialized,
+        }
+    }
+}
+
+#[cfg(test)]
+impl Drop for DisposableTestRootGuard {
+    fn drop(&mut self) {
+        std::env::remove_var("CODE_DWELLER_DISPOSABLE_TEST_ROOT");
+    }
 }
 
 /// Host-danger surfaces that are NEVER grantable for any origin: host
@@ -1216,11 +1579,79 @@ fn write_json_atomic(path: &Path, value: &Value) -> WAResult<()> {
         path.file_name().and_then(|name| name.to_str()).unwrap_or("record"),
         Uuid::new_v4().simple()
     ));
-    fs::write(&temp, &body).map_err(|error| storage_error("write workspace record", error))?;
+    // The temp must reach durable storage before publishing its filename.
+    // Merely fs::write + rename allows a hard power loss to leave a zeroed
+    // record that is visible as the latest authoritative revision.
+    use std::io::Write;
+    let mut writer = fs::OpenOptions::new().create_new(true).write(true).open(&temp)
+        .map_err(|error| storage_error("create workspace record temp", error))?;
+    writer.write_all(&body).map_err(|error| storage_error("write workspace record", error))?;
+    writer.sync_all().map_err(|error| storage_error("sync workspace record", error))?;
+    drop(writer);
     fs::rename(&temp, path).map_err(|error| {
         let _ = fs::remove_file(&temp);
         storage_error("commit workspace record", error)
     })
+}
+
+/// Persist evidence without ever exposing a partial final file. A crash before
+/// rename leaves only a uniquely named temporary file, so retry can safely
+/// publish the same snapshot while retaining all previously written bytes.
+fn preserve_workspace_evidence(path: &Path, bytes: &[u8]) -> WAResult<()> {
+    if path.exists() {
+        return if fs::read(path).map_err(|error| storage_error("read workspace evidence", error))? == bytes {
+            Ok(())
+        } else {
+            Err(storage_error("preserve workspace evidence", "existing evidence differs from the source"))
+        };
+    }
+    let parent = path.parent().ok_or_else(|| storage_error("preserve workspace evidence", "missing parent"))?;
+    fs::create_dir_all(parent).map_err(|error| storage_error("create workspace evidence directory", error))?;
+    let temporary = parent.join(format!(".workspace-evidence-{}.tmp", Uuid::new_v4().simple()));
+    use std::io::Write;
+    let mut file = fs::OpenOptions::new().create_new(true).write(true).open(&temporary)
+        .map_err(|error| storage_error("create temporary workspace evidence", error))?;
+    file.write_all(bytes).map_err(|error| storage_error("write temporary workspace evidence", error))?;
+    file.sync_all().map_err(|error| storage_error("sync workspace evidence", error))?;
+    drop(file);
+    if path.exists() {
+        return preserve_workspace_evidence(path, bytes);
+    }
+    fs::rename(&temporary, path).map_err(|error| storage_error("publish workspace evidence", error))?;
+    if fs::read(path).map_err(|error| storage_error("verify workspace evidence", error))? != bytes {
+        return Err(storage_error("verify workspace evidence", "published copy differs"));
+    }
+    Ok(())
+}
+
+fn verify_workspace_recovery_checkpoint(
+    paths: &CodeDwellerPaths,
+    receipt: &WorkspaceAuthorityRecoveryReceipt,
+    original_id: &str,
+    raw: &[u8],
+    expected_index_key: &str,
+) -> WAResult<()> {
+    validate_generated_id(&receipt.replacement_workspace.workspace_id, WORKSPACE_ID_PREFIX)?;
+    validate_generated_id(&receipt.replacement_workspace.incarnation, INCARNATION_ID_PREFIX)?;
+    let expected_dir = records_dir(paths).join("recovery-evidence").join(original_id);
+    if receipt.damaged_workspace_id != original_id
+        || Path::new(&receipt.evidence_directory) != expected_dir
+        || receipt.original_sha256 != format!("{:x}", Sha256::digest(raw))
+    {
+        return Err(storage_error("verify workspace recovery", "checkpoint identity or checksum differs"));
+    }
+    if fs::read(expected_dir.join("workspace-record.original.bin"))
+        .map_err(|error| storage_error("read recovery original", error))? != raw
+    {
+        return Err(storage_error("verify workspace recovery", "original backup is missing or damaged"));
+    }
+    let original_index: RecordIndex = serde_json::from_slice(&fs::read(expected_dir.join("index.original.json"))
+        .map_err(|error| storage_error("read recovery index snapshot", error))?)
+        .map_err(|error| storage_error("parse recovery index snapshot", error))?;
+    if original_index.entries.get(expected_index_key).map(String::as_str) != Some(original_id) {
+        return Err(storage_error("verify workspace recovery", "archived index does not bind original authority"));
+    }
+    Ok(())
 }
 
 /// Load one record by identity. `Ok(None)` only when no record file exists.
@@ -1247,6 +1678,427 @@ pub(crate) fn load_workspace_record(
         });
     }
     Ok(Some(record))
+}
+
+/// A corrupt authority record is not a cache miss. Recovery deliberately
+/// issues a DIFFERENT identity and incarnation: the lost mutation epoch must
+/// never be guessed or reset under the old permit identity.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct WorkspaceAuthorityRecoveryPreview {
+    pub session_id: String,
+    pub damaged_workspace_id: String,
+    pub source_root: String,
+    pub expected_evidence_sha256: String,
+    pub scope: Option<String>,
+    pub recovery_kind: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct WorkspaceAuthorityRecoveryReceipt {
+    pub damaged_workspace_id: String,
+    pub replacement_workspace: WorkspaceRef,
+    pub evidence_directory: String,
+    pub original_sha256: String,
+}
+
+fn corrupt_main_recovery_context(
+    paths: &CodeDwellerPaths,
+    state: &SessionWorkspaceState,
+) -> WAResult<Option<(WorkspaceAssignment, String, Vec<u8>)>> {
+    if state.run.is_some() || state.active_takeover_run_id.is_some() {
+        return Ok(None); // never change an active takeover or delegated run
+    }
+    let Some(assignment) = decode_assignment(state)? else { return Ok(None) };
+    if assignment.owner_kind != AssignmentOwnerKind::MainSession
+        || assignment.owner_session_id != state.session_id
+        || assignment.placement != WorkspacePlacement::MainDirect
+        || assignment.custody.is_some()
+    {
+        return Ok(None);
+    }
+    let Some(policy) = decode_policy(state)? else { return Ok(None) };
+    if !policy.bound || policy.isolate_main_agent
+        || policy.bound_workspace.as_ref().is_some_and(|reference| reference != &assignment.workspace)
+    {
+        return Ok(None);
+    }
+    let Some(root) = normalized_root(&state.workspace_root) else { return Ok(None) };
+    let (canonical, selected_scope) = external_workspace_target(&root, state.project_id.as_deref())?;
+    if selected_scope != assignment.selected_relative_scope {
+        return Ok(None);
+    }
+    let record_file = record_path(paths, &assignment.workspace.workspace_id)?;
+    let raw = match fs::read(record_file) {
+        Ok(bytes) if !bytes.is_empty() && bytes.iter().all(|byte| *byte == 0) => bytes,
+        _ => return Ok(None), // never interpret arbitrary tampering as a crash tail
+    };
+    // An independent index must bind this exact identity to the physical root.
+    // A completed recovery can instead be resumed from its pinned checkpoint.
+    let original_index: RecordIndex = fs::read(index_path(paths))
+        .ok().and_then(|body| serde_json::from_slice(&body).ok())
+        .ok_or_else(|| storage_error("read intact workspace recovery index", "missing or invalid"))?;
+    let key = external_index_key(&canonical);
+    let indexed_id = original_index.entries.get(&key);
+    if indexed_id != Some(&assignment.workspace.workspace_id)
+        && recovery_checkpoint(paths, &assignment.workspace.workspace_id)?.is_none()
+    {
+        return Ok(None);
+    }
+    // The root must exist and yield a physical identity before offering to
+    // create a new authority epoch, not merely be a remembered string.
+    external_physical_identity(&canonical)?;
+    Ok(Some((assignment, canonical, raw)))
+}
+
+pub(crate) fn preview_corrupt_main_workspace_recovery(
+    paths: &CodeDwellerPaths,
+    state: &SessionWorkspaceState,
+) -> WAResult<Option<WorkspaceAuthorityRecoveryPreview>> {
+    let Some((assignment, root, raw)) = corrupt_main_recovery_context(paths, state)? else {
+        return Ok(None);
+    };
+    Ok(Some(WorkspaceAuthorityRecoveryPreview {
+        session_id: state.session_id.clone(),
+        damaged_workspace_id: assignment.workspace.workspace_id,
+        source_root: root,
+        expected_evidence_sha256: format!("{:x}", Sha256::digest(&raw)),
+        scope: assignment.selected_relative_scope,
+        recovery_kind: "main_direct".to_string(),
+    }))
+}
+
+fn corrupt_terminal_worker_recovery_context(
+    paths: &CodeDwellerPaths,
+    state: &SessionWorkspaceState,
+) -> WAResult<Option<(WorkspaceAssignment, crate::worker_workspace::WorkerWorkspaceMeta, Vec<u8>)>> {
+    let Some(run) = state.run.as_ref() else { return Ok(None) };
+    if !matches!(run.status, sessions::RunStatus::Completed | sessions::RunStatus::Failed) {
+        return Ok(None); // never reissue authority to in-flight or reviewable workers
+    }
+    let Some(assignment) = decode_assignment(state)? else { return Ok(None) };
+    if assignment.owner_kind != AssignmentOwnerKind::DelegatedRun
+        || assignment.owner_session_id != state.session_id
+        || assignment.placement != WorkspacePlacement::PrivateChild
+        || assignment.custody.is_some()
+        || assignment.integration_target.is_none()
+        || assignment.parent_session_id.as_deref() != Some(run.parent_session_id.as_str())
+    {
+        return Ok(None);
+    }
+    let meta = match crate::worker_workspace::load_meta(paths, &state.session_id) {
+        Ok(Some(meta)) => meta,
+        _ => return Ok(None), // damaged secondary evidence can never authorize reconstruction
+    };
+    if meta.run_session_id != state.session_id
+        || meta.parent_session_id != run.parent_session_id
+        || meta.project_id != state.project_id
+        || meta.baseline_commit.len() != 40
+        || !meta.baseline_commit.bytes().all(|byte| byte.is_ascii_hexdigit())
+        || !matches!(meta.state,
+            crate::worker_workspace::WorkspaceState::Active
+            | crate::worker_workspace::WorkspaceState::ReadyForReview
+            | crate::worker_workspace::WorkspaceState::Conflict)
+    {
+        return Ok(None);
+    }
+    let root = Path::new(&meta.worktree_path);
+    let managed = paths.data_root.join("worker-roots");
+    let (Ok(root), Ok(managed)) = (root.canonicalize(), managed.canonicalize()) else { return Ok(None) };
+    if !root.starts_with(&managed) || !root.join(".git").exists() {
+        return Ok(None);
+    }
+    let Some(assigned) = normalized_root(&state.workspace_root) else { return Ok(None) };
+    let Ok(assigned) = Path::new(&assigned).canonicalize() else { return Ok(None) };
+    if assigned != root { return Ok(None); }
+    let raw = match fs::read(record_path(paths, &assignment.workspace.workspace_id)?) {
+        Ok(bytes) if !bytes.is_empty() && bytes.iter().all(|byte| *byte == 0) => bytes,
+        _ => return Ok(None),
+    };
+    let index: RecordIndex = fs::read(index_path(paths))
+        .ok().and_then(|body| serde_json::from_slice(&body).ok())
+        .ok_or_else(|| storage_error("read intact worker workspace index", "missing or invalid"))?;
+    let key = managed_subagent_index_key(&state.session_id);
+    if index.entries.get(&key) != Some(&assignment.workspace.workspace_id)
+        && recovery_checkpoint(paths, &assignment.workspace.workspace_id)?.is_none()
+    {
+        return Ok(None);
+    }
+    Ok(Some((assignment, meta, raw)))
+}
+
+pub(crate) fn preview_corrupt_worker_workspace_recovery(
+    paths: &CodeDwellerPaths,
+    state: &SessionWorkspaceState,
+) -> WAResult<Option<WorkspaceAuthorityRecoveryPreview>> {
+    let Some((assignment, meta, raw)) = corrupt_terminal_worker_recovery_context(paths, state)? else {
+        return Ok(None);
+    };
+    Ok(Some(WorkspaceAuthorityRecoveryPreview {
+        session_id: state.session_id.clone(),
+        damaged_workspace_id: assignment.workspace.workspace_id,
+        source_root: meta.worktree_path,
+        expected_evidence_sha256: format!("{:x}", Sha256::digest(&raw)),
+        scope: assignment.selected_relative_scope,
+        recovery_kind: "terminal_private_worker".to_string(),
+    }))
+}
+
+fn recovery_checkpoint(
+    paths: &CodeDwellerPaths,
+    damaged_id: &str,
+) -> WAResult<Option<WorkspaceAuthorityRecoveryReceipt>> {
+    let path = records_dir(paths).join("recovery-evidence").join(format!("{damaged_id}.json"));
+    match fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map(Some)
+            .map_err(|error| storage_error("parse workspace recovery checkpoint", error)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(storage_error("read workspace recovery checkpoint", error)),
+    }
+}
+
+/// Called only with the owning session's write lock held. Store lock serializes
+/// new identity publication and competing project assignments. The checkpoint
+/// is written before the replacement so a crash between records/index/session
+/// may resume without minting a second incarnation.
+pub(crate) fn recover_corrupt_main_workspace_binding(
+    paths: &CodeDwellerPaths,
+    state: &mut SessionWorkspaceState,
+    expected_workspace_id: &str,
+    expected_sha256: &str,
+) -> WAResult<WorkspaceAuthorityRecoveryReceipt> {
+    let _guard = store_guard()?;
+    let (mut assignment, root, source) = corrupt_main_recovery_context(paths, state)?
+        .ok_or_else(|| storage_error("recover workspace authority", "this session lacks independently verified recovery evidence"))?;
+    if assignment.workspace.workspace_id != expected_workspace_id
+        || format!("{:x}", Sha256::digest(&source)) != expected_sha256
+    {
+        return Err(storage_error("recover workspace authority", "incident changed; reload recovery options"));
+    }
+    let mut index: RecordIndex = serde_json::from_slice(&fs::read(index_path(paths))
+        .map_err(|error| storage_error("read workspace index", error))?)
+        .map_err(|error| storage_error("parse workspace index", error))?;
+    let key = external_index_key(&root);
+    let receipt = if let Some(previous) = recovery_checkpoint(paths, expected_workspace_id)? {
+        verify_workspace_recovery_checkpoint(paths, &previous, expected_workspace_id, &source, &key)?;
+        previous
+    } else {
+        if index.entries.get(&key).map(String::as_str) != Some(expected_workspace_id) {
+            return Err(storage_error("recover workspace authority", "external root index no longer binds damaged identity"));
+        }
+        let stamp = now_stamp();
+        let replacement = WorkspaceRecord {
+            schema: WORKSPACE_ASSIGNMENT_SCHEMA_VERSION,
+            workspace_id: new_workspace_id(), incarnation: new_incarnation_id(),
+            generation: 1, source_mutation_revision: 0,
+            physical_identity: Some(external_physical_identity(&root)?),
+            project_id: state.project_id.clone(), root: root.clone(),
+            selected_relative_scope: None,
+            storage_ownership: WorkspaceStorageOwnership::ExternalUserCheckout,
+            managed_owner_session_id: None, parent_workspace: None, baseline_commit: None,
+            integration_parent_head_sha: None, integration_parent_branch: None,
+            integration_parent_unborn: false, main_finalization: None,
+            lifecycle: WorkspaceLifecycle::Active,
+            created_at: stamp.clone(), updated_at: stamp,
+        };
+        let archive = records_dir(paths).join("recovery-evidence").join(expected_workspace_id);
+        fs::create_dir_all(&archive).map_err(|error| storage_error("create workspace evidence archive", error))?;
+        let original_file = archive.join("workspace-record.original.bin");
+        let original_index_file = archive.join("index.original.json");
+        let original_index_bytes = fs::read(index_path(paths))
+            .map_err(|error| storage_error("read original index for archive", error))?;
+        for (target, bytes) in [(&original_file, source.as_slice()),
+            (&original_index_file, original_index_bytes.as_slice())]
+        {
+            preserve_workspace_evidence(target, bytes)?;
+        }
+        if fs::read(record_path(paths, expected_workspace_id)?)
+            .map_err(|error| storage_error("recheck damaged record", error))? != source {
+            return Err(storage_error("recover workspace authority", "workspace evidence changed during backup"));
+        }
+        if fs::read(index_path(paths))
+            .map_err(|error| storage_error("recheck original index", error))? != original_index_bytes {
+            return Err(storage_error("recover workspace authority", "workspace index changed during backup"));
+        }
+        let receipt = WorkspaceAuthorityRecoveryReceipt {
+            damaged_workspace_id: expected_workspace_id.to_string(),
+            replacement_workspace: replacement.reference(),
+            evidence_directory: archive.to_string_lossy().into_owned(),
+            original_sha256: expected_sha256.to_string(),
+        };
+        verify_workspace_recovery_checkpoint(paths, &receipt, expected_workspace_id, &source, &key)?;
+        let checkpoint_path = records_dir(paths).join("recovery-evidence").join(format!("{expected_workspace_id}.json"));
+        write_json_atomic(&checkpoint_path, &encode_record(&receipt)?)?;
+        write_workspace_record(paths, &replacement)?;
+        receipt
+    };
+    let replacement = match load_workspace_record(paths, &receipt.replacement_workspace.workspace_id)? {
+        Some(record) => record,
+        None => {
+            // A crash may occur after the durable evidence checkpoint but
+            // before publishing the new record. Recreate only that exact new
+            // identity, never the corrupted incarnation or its lost epoch.
+            let stamp = now_stamp();
+            let record = WorkspaceRecord {
+                schema: WORKSPACE_ASSIGNMENT_SCHEMA_VERSION,
+                workspace_id: receipt.replacement_workspace.workspace_id.clone(),
+                incarnation: receipt.replacement_workspace.incarnation.clone(),
+                generation: 1, source_mutation_revision: 0,
+                physical_identity: Some(external_physical_identity(&root)?),
+                project_id: state.project_id.clone(), root: root.clone(),
+                selected_relative_scope: None,
+                storage_ownership: WorkspaceStorageOwnership::ExternalUserCheckout,
+                managed_owner_session_id: None, parent_workspace: None, baseline_commit: None,
+                integration_parent_head_sha: None, integration_parent_branch: None,
+                integration_parent_unborn: false, main_finalization: None,
+                lifecycle: WorkspaceLifecycle::Active, created_at: stamp.clone(), updated_at: stamp,
+            };
+            write_workspace_record(paths, &record)?;
+            record
+        }
+    };
+    if replacement.reference() != receipt.replacement_workspace
+        || replacement.root != root
+        || replacement.storage_ownership != WorkspaceStorageOwnership::ExternalUserCheckout
+        || replacement.physical_identity.as_deref() != Some(external_physical_identity(&root)?.as_str())
+    {
+        return Err(storage_error("recover workspace authority", "replacement identity/physical root mismatch"));
+    }
+    match index.entries.get(&key) {
+        Some(id) if id == expected_workspace_id => {
+            index.entries.insert(key, replacement.workspace_id.clone());
+            write_index(paths, &index)?;
+        }
+        Some(id) if id == &replacement.workspace_id => (),
+        _ => return Err(storage_error("recover workspace authority", "external root binding changed; refusing rebind")),
+    }
+    let old_ref = assignment.workspace.clone();
+    assignment.workspace = replacement.reference();
+    assignment.assignment_revision = assignment.assignment_revision.saturating_add(1);
+    assignment.updated_at = Some(now_stamp());
+    state.workspace_assignment = Some(encode_record(&assignment)?);
+    if let Some(mut policy) = decode_policy(state)? {
+        if policy.bound_workspace.as_ref() == Some(&old_ref) {
+            policy.bound_workspace = Some(replacement.reference());
+            state.workspace_policy = Some(encode_record(&policy)?);
+        }
+    }
+    Ok(receipt)
+}
+
+/// Recover only a TERMINAL isolated worker whose separate durable worker
+/// metadata, owning run assignment, Git worktree and index agree. No source
+/// permissions are created: the worker retains its terminal run status, the
+/// old incarnation remains invalid, and its integration parent is unchanged.
+pub(crate) fn recover_corrupt_terminal_worker_binding(
+    paths: &CodeDwellerPaths,
+    state: &mut SessionWorkspaceState,
+    expected_workspace_id: &str,
+    expected_sha256: &str,
+) -> WAResult<WorkspaceAuthorityRecoveryReceipt> {
+    let _guard = store_guard()?;
+    let (mut assignment, meta, raw) = corrupt_terminal_worker_recovery_context(paths, state)?
+        .ok_or_else(|| storage_error("recover private worker", "terminal ownership and checkout evidence is incomplete"))?;
+    if assignment.workspace.workspace_id != expected_workspace_id
+        || format!("{:x}", Sha256::digest(&raw)) != expected_sha256
+    {
+        return Err(storage_error("recover private worker", "incident changed; reload recovery options"));
+    }
+    let key = managed_subagent_index_key(&state.session_id);
+    let mut index: RecordIndex = serde_json::from_slice(&fs::read(index_path(paths))
+        .map_err(|error| storage_error("read worker workspace index", error))?)
+        .map_err(|error| storage_error("parse worker workspace index", error))?;
+    let checkpoint = recovery_checkpoint(paths, expected_workspace_id)?;
+    let receipt = if let Some(previous) = checkpoint {
+        verify_workspace_recovery_checkpoint(paths, &previous, expected_workspace_id, &raw, &key)?;
+        previous
+    } else {
+        if index.entries.get(&key).map(String::as_str) != Some(expected_workspace_id) {
+            return Err(storage_error("recover private worker", "workspace index no longer binds the worker"));
+        }
+        let replacement = WorkspaceRef {
+            workspace_id: new_workspace_id(), incarnation: new_incarnation_id(),
+        };
+        let archive = records_dir(paths).join("recovery-evidence").join(expected_workspace_id);
+        fs::create_dir_all(&archive)
+            .map_err(|error| storage_error("create worker recovery archive", error))?;
+        let before_index = fs::read(index_path(paths))
+            .map_err(|error| storage_error("read indexed worker evidence", error))?;
+        for (name, bytes) in [("workspace-record.original.bin", raw.as_slice()),
+            ("index.original.json", before_index.as_slice())]
+        {
+            let target = archive.join(name);
+            preserve_workspace_evidence(&target, bytes)?;
+        }
+        if fs::read(record_path(paths, expected_workspace_id)?)
+            .map_err(|error| storage_error("recheck worker record", error))? != raw {
+            return Err(storage_error("recover private worker", "source record changed during recovery"));
+        }
+        if fs::read(index_path(paths))
+            .map_err(|error| storage_error("recheck worker index", error))? != before_index {
+            return Err(storage_error("recover private worker", "worker index changed during backup"));
+        }
+        let receipt = WorkspaceAuthorityRecoveryReceipt {
+            damaged_workspace_id: expected_workspace_id.to_string(),
+            replacement_workspace: replacement,
+            evidence_directory: archive.to_string_lossy().into_owned(),
+            original_sha256: expected_sha256.to_string(),
+        };
+        verify_workspace_recovery_checkpoint(paths, &receipt, expected_workspace_id, &raw, &key)?;
+        let checkpoint_path = records_dir(paths).join("recovery-evidence").join(format!("{expected_workspace_id}.json"));
+        write_json_atomic(&checkpoint_path, &encode_record(&receipt)?)?;
+        receipt
+    };
+    let replacement = match load_workspace_record(paths, &receipt.replacement_workspace.workspace_id)? {
+        Some(record) => record,
+        None => {
+            let stamp = now_stamp();
+            let record = WorkspaceRecord {
+                schema: WORKSPACE_ASSIGNMENT_SCHEMA_VERSION,
+                workspace_id: receipt.replacement_workspace.workspace_id.clone(),
+                incarnation: receipt.replacement_workspace.incarnation.clone(),
+                generation: 1, source_mutation_revision: 0,
+                physical_identity: None,
+                project_id: meta.project_id.clone(), root: meta.worktree_path.clone(),
+                selected_relative_scope: None,
+                storage_ownership: WorkspaceStorageOwnership::ManagedSubagentCheckout,
+                managed_owner_session_id: Some(state.session_id.clone()),
+                parent_workspace: assignment.integration_target.clone(),
+                baseline_commit: Some(meta.baseline_commit.clone()),
+                integration_parent_head_sha: meta.parent_head_sha.clone(),
+                integration_parent_branch: meta.parent_branch.clone(),
+                integration_parent_unborn: meta.parent_unborn,
+                main_finalization: None,
+                lifecycle: WorkspaceLifecycle::Active,
+                created_at: stamp.clone(), updated_at: stamp,
+            };
+            write_workspace_record(paths, &record)?;
+            record
+        }
+    };
+    if replacement.reference() != receipt.replacement_workspace
+        || replacement.storage_ownership != WorkspaceStorageOwnership::ManagedSubagentCheckout
+        || replacement.managed_owner_session_id.as_deref() != Some(state.session_id.as_str())
+        || replacement.root != meta.worktree_path
+        || replacement.baseline_commit.as_deref() != Some(meta.baseline_commit.as_str())
+        || replacement.parent_workspace != assignment.integration_target
+    {
+        return Err(storage_error("recover private worker", "replacement worker identity no longer matches evidence"));
+    }
+    match index.entries.get(&key) {
+        Some(id) if id == expected_workspace_id => {
+            index.entries.insert(key, replacement.workspace_id.clone());
+            write_index(paths, &index)?;
+        }
+        Some(id) if id == &replacement.workspace_id => (),
+        _ => return Err(storage_error("recover private worker", "worker index was reassigned")),
+    }
+    assignment.workspace = replacement.reference();
+    assignment.assignment_revision = assignment.assignment_revision.saturating_add(1);
+    assignment.updated_at = Some(now_stamp());
+    state.workspace_assignment = Some(encode_record(&assignment)?);
+    Ok(receipt)
 }
 
 fn write_workspace_record(paths: &CodeDwellerPaths, record: &WorkspaceRecord) -> WAResult<()> {
@@ -1283,6 +2135,10 @@ fn managed_subagent_index_key(run_session_id: &str) -> String {
     format!("managed_subagent_checkout:{run_session_id}")
 }
 
+fn managed_main_index_key(session_id: &str) -> String {
+    format!("managed_main_checkout:{session_id}")
+}
+
 /// Rebuildable lookup cache from index key to the active record for it.
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1302,7 +2158,10 @@ fn index_key_of(record: &WorkspaceRecord) -> Option<String> {
             .managed_owner_session_id
             .as_deref()
             .map(managed_subagent_index_key),
-        WorkspaceStorageOwnership::ManagedMainCheckout => None,
+        WorkspaceStorageOwnership::ManagedMainCheckout => record
+            .managed_owner_session_id
+            .as_deref()
+            .map(managed_main_index_key),
     }
 }
 
@@ -1404,6 +2263,53 @@ fn lookup_active_record(
     Ok(None)
 }
 
+fn external_physical_identity(root: &str) -> WAResult<String> {
+    crate::worker_filesystem::path_instance_identity(Path::new(root)).map_err(|error| {
+        WorkspaceAssignmentError::Storage {
+            detail: format!(
+                "inspect external workspace physical identity {root}: {}",
+                error.detail()
+            ),
+        }
+    })
+}
+
+fn external_workspace_target(
+    root: &str,
+    project_id: Option<&str>,
+) -> WAResult<(String, Option<String>)> {
+    let selected_root = crate::worker_workspace::canonical_root_str_strict(root).map_err(
+        |error| WorkspaceAssignmentError::Storage {
+            detail: format!("canonicalize external workspace root {root}: {error}"),
+        },
+    )?;
+    let target = crate::worker_workspace::resolve_run_target_binding(
+        &selected_root,
+        project_id.map(str::to_string),
+    )
+    .map_err(|error| WorkspaceAssignmentError::Storage {
+        detail: format!("resolve external workspace target {selected_root}: {error:?}"),
+    })?;
+    let record_root = target
+        .repository_root
+        .unwrap_or_else(|| selected_root.clone());
+    let selected_scope = target
+        .selected_relative_scope
+        .filter(|scope| !scope.is_empty());
+    Ok((record_root, selected_scope))
+}
+
+fn selected_scope_for_assignment(
+    selected_root: &str,
+    record: &WorkspaceRecord,
+    project_id: Option<&str>,
+) -> WAResult<Option<String>> {
+    if record.storage_ownership == WorkspaceStorageOwnership::ExternalUserCheckout {
+        return external_workspace_target(selected_root, project_id).map(|(_, scope)| scope);
+    }
+    Ok(record.selected_relative_scope.clone())
+}
+
 /// Reuse-or-create the identity of an external user checkout. Every owner
 /// binding the same canonical root shares one workspace identity.
 pub(crate) fn ensure_external_record(
@@ -1412,10 +2318,31 @@ pub(crate) fn ensure_external_record(
     project_id: Option<&str>,
 ) -> WAResult<WorkspaceRecord> {
     let _guard = store_guard()?;
-    let key = external_index_key(root);
+    let (canonical_root, _selected_scope) = external_workspace_target(root, project_id)?;
+    let physical_identity = external_physical_identity(&canonical_root)?;
+    let key = external_index_key(&canonical_root);
     let mut index = read_index(paths);
     if let Some(record) = lookup_active_record(paths, &mut index, &key)? {
-        return Ok(record);
+        match record.physical_identity.as_deref() {
+            Some(expected) if expected == physical_identity => return Ok(record),
+            Some(_) => {
+                let workspace_id = record.workspace_id.clone();
+                drop(_guard);
+                return reincarnate_workspace_record(
+                    paths,
+                    &workspace_id,
+                    Some(&physical_identity),
+                    false,
+                );
+            }
+            None => {
+                return Err(WorkspaceAssignmentError::CorruptRecord {
+                    record: format!("external workspace {}", record.workspace_id),
+                    detail: "external workspace has no durable physical identity; refusing to reuse it"
+                        .to_string(),
+                })
+            }
+        }
     }
     let stamp = now_stamp();
     let record = WorkspaceRecord {
@@ -1424,13 +2351,18 @@ pub(crate) fn ensure_external_record(
         incarnation: new_incarnation_id(),
         generation: 1,
         source_mutation_revision: 0,
+        physical_identity: Some(physical_identity),
         project_id: project_id.map(str::to_string).filter(|id| !id.trim().is_empty()),
-        root: crate::worker_workspace::canonical_root_str(root).unwrap_or_else(|| root.trim().to_string()),
+        root: canonical_root,
         selected_relative_scope: None,
         storage_ownership: WorkspaceStorageOwnership::ExternalUserCheckout,
         managed_owner_session_id: None,
         parent_workspace: None,
         baseline_commit: None,
+        integration_parent_head_sha: None,
+        integration_parent_branch: None,
+        integration_parent_unborn: false,
+        main_finalization: None,
         lifecycle: WorkspaceLifecycle::Active,
         created_at: stamp.clone(),
         updated_at: stamp,
@@ -1474,6 +2406,41 @@ pub(crate) fn ensure_managed_subagent_record(
             }
             return Ok(record);
         }
+        let old_workspace = record.reference();
+        crate::worker_execution::settle_run_execution_owners_for_destructive_cleanup(
+            paths,
+            run_session_id,
+        )
+        .map_err(|error| {
+            storage_error(
+                "settle old private execution owners before workspace reincarnation",
+                error,
+            )
+        })?;
+        crate::worker_execution::revoke_worker_containment_identity(paths, run_session_id)
+            .map_err(|error| {
+                storage_error(
+                    "revoke old private containment before workspace reincarnation",
+                    error,
+                )
+            })?;
+        crate::sandbox_account::release_all_sandbox_ordinary_access_for_owner(
+            &paths.data_root,
+            run_session_id,
+        )
+        .map_err(|error| {
+            storage_error(
+                "release old private ordinary access before workspace reincarnation",
+                error,
+            )
+        })?;
+        crate::runtime_facade::remove_workspace_cache(&paths.data_root, &old_workspace)
+            .map_err(|error| {
+                storage_error(
+                    "remove old private workspace cache before reincarnation",
+                    error,
+                )
+            })?;
         record.incarnation = new_incarnation_id();
         record.generation = record.generation.saturating_add(1);
         record.root = meta.worktree_path.clone();
@@ -1508,6 +2475,7 @@ pub(crate) fn ensure_managed_subagent_record(
         incarnation: new_incarnation_id(),
         generation: 1,
         source_mutation_revision: 0,
+        physical_identity: None,
         project_id: meta.project_id.clone(),
         root: meta.worktree_path.clone(),
         selected_relative_scope: scope,
@@ -1515,6 +2483,10 @@ pub(crate) fn ensure_managed_subagent_record(
         managed_owner_session_id: Some(run_session_id.to_string()),
         parent_workspace,
         baseline_commit: Some(meta.baseline_commit.clone()),
+        integration_parent_head_sha: meta.parent_head_sha.clone(),
+        integration_parent_branch: meta.parent_branch.clone(),
+        integration_parent_unborn: meta.parent_unborn,
+        main_finalization: None,
         lifecycle,
         created_at: stamp.clone(),
         updated_at: stamp,
@@ -1527,14 +2499,174 @@ pub(crate) fn ensure_managed_subagent_record(
     Ok(record)
 }
 
+/// Find the active managed Main workspace owned by one Main session. The lookup
+/// is durable and indexed by owner identity, so binding/reopen never mints a
+/// second Main checkout for the same session.
+pub(crate) fn find_managed_main_record(
+    paths: &CodeDwellerPaths,
+    session_id: &str,
+) -> WAResult<Option<WorkspaceRecord>> {
+    let _guard = store_guard()?;
+    let key = managed_main_index_key(session_id);
+    let mut index = read_index(paths);
+    lookup_active_record(paths, &mut index, &key)
+}
+
+/// Publish the durable identity of a successfully prepared managed Main
+/// checkout. Preparation is deliberately separate: callers publish the session
+/// assignment only after this record and the physical checkout are complete.
+pub(crate) fn ensure_managed_main_record(
+    paths: &CodeDwellerPaths,
+    session_id: &str,
+    preparation: &crate::worker_workspace::OwnedWorkspacePreparation,
+    parent: &WorkspaceRecord,
+) -> WAResult<WorkspaceRecord> {
+    let _guard = store_guard()?;
+    let key = managed_main_index_key(session_id);
+    let mut index = read_index(paths);
+    if let Some(record) = lookup_active_record(paths, &mut index, &key)? {
+        let expected_scope = Some(preparation.workspace_relative.clone())
+            .filter(|scope| !scope.is_empty());
+        if record.storage_ownership != WorkspaceStorageOwnership::ManagedMainCheckout
+            || record.managed_owner_session_id.as_deref() != Some(session_id)
+            || root_key(&record.root) != root_key(&preparation.checkout_path)
+            || record.baseline_commit.as_deref() != Some(preparation.baseline_commit.as_str())
+            || record.selected_relative_scope != expected_scope
+            || record.parent_workspace.as_ref() != Some(&parent.reference())
+        {
+            return Err(WorkspaceAssignmentError::CorruptRecord {
+                record: format!("managed Main workspace of {session_id}"),
+                detail: "an active Main workspace owner already names different checkout or lineage facts".to_string(),
+            });
+        }
+        return Ok(record);
+    }
+
+    let stamp = now_stamp();
+    let record = WorkspaceRecord {
+        schema: WORKSPACE_ASSIGNMENT_SCHEMA_VERSION,
+        workspace_id: new_workspace_id(),
+        incarnation: new_incarnation_id(),
+        generation: 1,
+        source_mutation_revision: 0,
+        physical_identity: None,
+        project_id: preparation
+            .project_id
+            .clone()
+            .or_else(|| parent.project_id.clone()),
+        root: preparation.checkout_path.clone(),
+        selected_relative_scope: Some(preparation.workspace_relative.clone())
+            .filter(|scope| !scope.is_empty()),
+        storage_ownership: WorkspaceStorageOwnership::ManagedMainCheckout,
+        managed_owner_session_id: Some(session_id.to_string()),
+        parent_workspace: Some(parent.reference()),
+        baseline_commit: Some(preparation.baseline_commit.clone()),
+        integration_parent_head_sha: preparation.parent_head_sha.clone(),
+        integration_parent_branch: preparation.parent_branch.clone(),
+        integration_parent_unborn: preparation.parent_unborn,
+        main_finalization: None,
+        lifecycle: WorkspaceLifecycle::Active,
+        created_at: stamp.clone(),
+        updated_at: stamp,
+    };
+    write_workspace_record(paths, &record)?;
+    index.entries.insert(key, record.workspace_id.clone());
+    if let Err(error) = write_index(paths, &index) {
+        // The record was published before the owner index commit failed. Retire
+        // it immediately so a failed Main bind cannot leave an active orphan
+        // that later resource accounting or lookup could treat as live.
+        let mut retired = record.clone();
+        retired.lifecycle = WorkspaceLifecycle::Retired;
+        retired.updated_at = now_stamp();
+        let _ = write_workspace_record(paths, &retired);
+        return Err(error);
+    }
+    Ok(record)
+}
+
+/// Enumerate active managed Main checkout roots for the shared resource
+/// accounting gate. Main workspaces are durable workspace records rather than
+/// WorkerWorkspaceMeta entries, so they must be included explicitly.
+pub(crate) fn managed_main_workspace_roots_for_resource_accounting(
+    paths: &CodeDwellerPaths,
+) -> Result<Vec<PathBuf>, String> {
+    let _guard = store_guard().map_err(|error| error.to_string())?;
+    let index = rebuild_index(paths);
+    let mut roots = Vec::new();
+    for workspace_id in index.entries.values() {
+        let Some(record) = load_workspace_record(paths, workspace_id)
+            .map_err(|error| error.to_string())?
+        else {
+            continue;
+        };
+        if record.lifecycle != WorkspaceLifecycle::Active
+            || record.storage_ownership != WorkspaceStorageOwnership::ManagedMainCheckout
+        {
+            continue;
+        }
+        let path = PathBuf::from(&record.root);
+        let Ok(metadata) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if metadata.is_dir() && !metadata.file_type().is_symlink() {
+            roots.push(path);
+        }
+    }
+    roots.sort();
+    roots.dedup();
+    Ok(roots)
+}
+
+pub(crate) fn active_managed_workspace_roots_for_overlap(
+    paths: &CodeDwellerPaths,
+) -> WAResult<Vec<String>> {
+    let _guard = store_guard()?;
+    let mut roots = Vec::new();
+    let entries = match fs::read_dir(records_dir(paths)) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(roots),
+        Err(error) => return Err(storage_error("scan managed workspace roots", error)),
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(workspace_id) = path.file_stem().and_then(|stem| stem.to_str()) else {
+            continue;
+        };
+        if path.extension().and_then(|extension| extension.to_str()) != Some("json")
+            || !workspace_id.starts_with(WORKSPACE_ID_PREFIX)
+        {
+            continue;
+        }
+        let Some(record) = load_workspace_record(paths, workspace_id)? else {
+            continue;
+        };
+        if record.storage_ownership == WorkspaceStorageOwnership::ExternalUserCheckout {
+            continue;
+        }
+        // Tracked-folder admission protects implementation storage, not merely
+        // the selected/routed source scope. A managed M/W may represent a
+        // subdirectory through selected_relative_scope while its checkout root
+        // contains sibling files that are still Code Dweller-owned storage.
+        // Expose the full physical checkout root so no part of that managed
+        // tree can be re-imported as user composition.
+        let root = record.root.clone();
+        if Path::new(&root).exists() {
+            roots.push(root);
+        }
+    }
+    roots.sort_by_key(|root| root_key(root));
+    roots.dedup_by(|left, right| root_key(left) == root_key(right));
+    Ok(roots)
+}
+
 /// Replace a workspace's incarnation (its filesystem was replaced). Existing
 /// references stay pointed at the old incarnation and therefore resolve as
 /// `StaleIncarnation`; nothing on disk is touched.
-// Consumed by F4/F8 replacement detection; F1 proves the invalidation contract.
-#[allow(dead_code)]
 pub(crate) fn reincarnate_workspace_record(
     paths: &CodeDwellerPaths,
     workspace_id: &str,
+    expected_physical_identity: Option<&str>,
+    force: bool,
 ) -> WAResult<WorkspaceRecord> {
     let _guard = store_guard()?;
     let mut record = load_workspace_record(paths, workspace_id)?.ok_or_else(|| {
@@ -1547,9 +2679,36 @@ pub(crate) fn reincarnate_workspace_record(
             workspace_id: workspace_id.to_string(),
         });
     }
+    if !force {
+        let current_identity = match record.storage_ownership {
+            WorkspaceStorageOwnership::ExternalUserCheckout => {
+                Some(external_physical_identity(&record.root)?)
+            }
+            WorkspaceStorageOwnership::ManagedSubagentCheckout
+            | WorkspaceStorageOwnership::ManagedMainCheckout => None,
+        };
+        if expected_physical_identity != current_identity.as_deref() {
+            return Err(WorkspaceAssignmentError::Storage {
+                detail: format!(
+                    "external workspace {} changed again while reincarnation was being committed",
+                    record.workspace_id
+                ),
+            });
+        }
+        if record.physical_identity.as_deref() == current_identity.as_deref() {
+            return Ok(record);
+        }
+    }
     record.incarnation = new_incarnation_id();
     record.generation = record.generation.saturating_add(1);
     record.source_mutation_revision = 0;
+    record.physical_identity = match record.storage_ownership {
+        WorkspaceStorageOwnership::ExternalUserCheckout => {
+            Some(external_physical_identity(&record.root)?)
+        }
+        WorkspaceStorageOwnership::ManagedSubagentCheckout
+        | WorkspaceStorageOwnership::ManagedMainCheckout => None,
+    };
     record.updated_at = now_stamp();
     write_workspace_record(paths, &record)?;
     Ok(record)
@@ -1558,17 +2717,19 @@ pub(crate) fn reincarnate_workspace_record(
 /// Retire a workspace identity (its filesystem is gone). Membership never
 /// implied deletion ownership: retiring flips only this record and removes it
 /// from lookup, so a later workspace at the same path gets a new identity.
-// Consumed by F6 cleanup ownership; F1 proves the identity contract.
-#[allow(dead_code)]
+// F5 finalization consumes this after verified physical cleanup.
 pub(crate) fn retire_workspace_record(paths: &CodeDwellerPaths, workspace_id: &str) -> WAResult<()> {
-    let _guard = store_guard()?;
+    let guard = store_guard()?;
     let Some(mut record) = load_workspace_record(paths, workspace_id)? else {
         return Err(WorkspaceAssignmentError::MissingWorkspaceRecord {
             workspace_id: workspace_id.to_string(),
         });
     };
     if record.lifecycle == WorkspaceLifecycle::Retired {
-        return Ok(());
+        let workspace = record.reference();
+        drop(guard);
+        return crate::runtime_facade::remove_workspace_cache(&paths.data_root, &workspace)
+            .map_err(|error| storage_error("remove retired workspace runtime cache", error));
     }
     record.lifecycle = WorkspaceLifecycle::Retired;
     record.updated_at = now_stamp();
@@ -1582,7 +2743,91 @@ pub(crate) fn retire_workspace_record(paths: &CodeDwellerPaths, workspace_id: &s
         index.entries.retain(|_, indexed| indexed.as_str() != workspace_id);
         write_index(paths, &index)?;
     }
-    Ok(())
+    let workspace = record.reference();
+    drop(guard);
+    crate::runtime_facade::remove_workspace_cache(&paths.data_root, &workspace)
+        .map_err(|error| storage_error("remove retired workspace runtime cache", error))
+}
+
+/// Retry workspace/environment-cache deletion for workspace identities already
+/// durably retired. This closes the host-death window between publishing the
+/// retired lifecycle and deleting the cache; the retained record supplies the
+/// exact old incarnation, so restart never guesses from a path.
+pub(crate) fn reconcile_retired_workspace_runtime_state(
+    paths: &CodeDwellerPaths,
+) -> WAResult<()> {
+    let retired = {
+        let _guard = store_guard()?;
+        let entries = match fs::read_dir(records_dir(paths)) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(storage_error("scan retired workspace runtime state", error)),
+        };
+        let mut retired = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(workspace_id) = path.file_stem().and_then(|stem| stem.to_str()) else {
+                continue;
+            };
+            if path.extension().and_then(|ext| ext.to_str()) != Some("json")
+                || !workspace_id.starts_with(WORKSPACE_ID_PREFIX)
+            {
+                continue;
+            }
+            let Some(record) = load_workspace_record(paths, workspace_id)? else {
+                continue;
+            };
+            if record.lifecycle == WorkspaceLifecycle::Retired {
+                retired.push(record.reference());
+            }
+        }
+        retired
+    };
+    let mut failures = Vec::new();
+    for workspace in retired {
+        if let Err(error) =
+            crate::runtime_facade::remove_workspace_cache(&paths.data_root, &workspace)
+        {
+            failures.push(format!(
+                "{}:{}: {error}",
+                workspace.workspace_id, workspace.incarnation
+            ));
+        }
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(WorkspaceAssignmentError::Storage {
+            detail: format!(
+                "retired workspace runtime cleanup remains pending: {}",
+                failures.join("; ")
+            ),
+        })
+    }
+}
+
+/// Retire the exact managed private-workspace record owned by one run and
+/// remove its workspace/environment cache. This is intentionally callable
+/// after the source checkout has already been removed: a Released tombstone
+/// can therefore retry cache retirement after a crash or cleanup failure.
+pub(crate) fn retire_managed_subagent_workspace_for_run(
+    paths: &CodeDwellerPaths,
+    run_session_id: &str,
+) -> WAResult<()> {
+    let workspace_id = {
+        let _guard = store_guard()?;
+        let key = managed_subagent_index_key(run_session_id);
+        let mut index = read_index(paths);
+        if let Some(record) = lookup_active_record(paths, &mut index, &key)? {
+            Some(record.workspace_id)
+        } else {
+            retired_managed_record(paths, run_session_id).map(|record| record.workspace_id)
+        }
+    };
+    let Some(workspace_id) = workspace_id else {
+        return Ok(());
+    };
+    retire_workspace_record(paths, &workspace_id)
 }
 
 /// A loaded record that the reference still names: same incarnation, active.
@@ -1603,6 +2848,38 @@ fn validated_record(paths: &CodeDwellerPaths, reference: &WorkspaceRef) -> WARes
         return Err(WorkspaceAssignmentError::WorkspaceRetired {
             workspace_id: reference.workspace_id.clone(),
         });
+    }
+    if let Some(finalization) = record.main_finalization.as_ref() {
+        return Err(WorkspaceAssignmentError::WorkspaceFinalizing {
+            workspace_id: record.workspace_id.clone(),
+            action: finalization.action,
+        });
+    }
+    if record.storage_ownership == WorkspaceStorageOwnership::ExternalUserCheckout {
+        let expected_physical_identity =
+            record
+                .physical_identity
+                .as_deref()
+                .ok_or_else(|| WorkspaceAssignmentError::CorruptRecord {
+                    record: format!("external workspace {}", record.workspace_id),
+                    detail:
+                        "external workspace has no durable physical identity; refusing bound resolution"
+                            .to_string(),
+                })?;
+        let current_physical_identity = external_physical_identity(&record.root)?;
+        if expected_physical_identity != current_physical_identity {
+            let reincarnated = reincarnate_workspace_record(
+                paths,
+                &record.workspace_id,
+                Some(&current_physical_identity),
+                false,
+            )?;
+            return Err(WorkspaceAssignmentError::StaleIncarnation {
+                workspace_id: reference.workspace_id.clone(),
+                expected: reference.incarnation.clone(),
+                actual: reincarnated.incarnation,
+            });
+        }
     }
     Ok(record)
 }
@@ -1645,6 +2922,12 @@ pub(crate) fn claim_workspace_source_mutation_revision(
             workspace_id: reference.workspace_id.clone(),
         });
     }
+    if let Some(finalization) = record.main_finalization.as_ref() {
+        return Err(WorkspaceAssignmentError::WorkspaceFinalizing {
+            workspace_id: record.workspace_id.clone(),
+            action: finalization.action,
+        });
+    }
     record.source_mutation_revision = record
         .source_mutation_revision
         .checked_add(1)
@@ -1666,6 +2949,7 @@ pub(crate) fn claim_workspace_source_mutation_revision(
 pub(crate) struct WorkspaceSourceMutationEpoch {
     paths: CodeDwellerPaths,
     workspace: WorkspaceRef,
+    source_owner: Option<String>,
     opened_revision: u64,
     closed: bool,
 }
@@ -1676,9 +2960,26 @@ impl WorkspaceSourceMutationEpoch {
         Ok(Self {
             paths: paths.clone(),
             workspace,
+            source_owner: None,
             opened_revision,
             closed: false,
         })
+    }
+
+    fn record_phase(&self, phase: &str, revision: u64) {
+        // Path-free, command-free provenance: a later stale permit can be
+        // correlated with the owner that advanced this workspace revision.
+        // Telemetry failure must not turn an already-open mutation epoch into
+        // a partial filesystem mutation or a permission bypass.
+        let event = serde_json::json!({
+            "type": "workspaceSourceMutationEpoch",
+            "sessionId": self.source_owner,
+            "workspaceId": self.workspace.workspace_id,
+            "workspaceIncarnation": self.workspace.incarnation,
+            "phase": phase,
+            "sourceRevision": revision,
+        });
+        let _ = crate::execution_stream::append_daily_log_line(&self.paths, &event);
     }
 
     pub(crate) fn opened_revision(&self) -> u64 {
@@ -1694,6 +2995,7 @@ impl WorkspaceSourceMutationEpoch {
         }
         let revision = claim_workspace_source_mutation_revision(&self.paths, &self.workspace)?;
         self.closed = true;
+        self.record_phase("closed", revision);
         Ok(revision)
     }
 }
@@ -1701,7 +3003,9 @@ impl WorkspaceSourceMutationEpoch {
 impl Drop for WorkspaceSourceMutationEpoch {
     fn drop(&mut self) {
         if !self.closed {
-            let _ = claim_workspace_source_mutation_revision(&self.paths, &self.workspace);
+            if let Ok(revision) = claim_workspace_source_mutation_revision(&self.paths, &self.workspace) {
+                self.record_phase("dropped", revision);
+            }
             self.closed = true;
         }
     }
@@ -1718,7 +3022,81 @@ pub(crate) fn begin_source_mutation_epoch_for_owner(
             session_id: owner_session_id.to_string(),
         });
     };
-    WorkspaceSourceMutationEpoch::begin(paths, resolved.effective_workspace)
+    let mut epoch = WorkspaceSourceMutationEpoch::begin(paths, resolved.effective_workspace)?;
+    epoch.source_owner = Some(owner_session_id.to_string());
+    epoch.record_phase("opened", epoch.opened_revision);
+    Ok(epoch)
+}
+
+/// Open a source-mutation epoch for an already-authoritative workspace
+/// identity. Callers must hold the physical checkout mutation-domain lease for
+/// the guard's entire lifetime. Unlike the root-lookup compatibility path,
+/// this preserves selected-subdirectory workspace identity and therefore
+/// invalidates permits against the exact WorkspaceRef being mutated.
+pub(crate) fn begin_source_mutation_epoch_for_workspace(
+    paths: &CodeDwellerPaths,
+    workspace: &WorkspaceRef,
+) -> WAResult<WorkspaceSourceMutationEpoch> {
+    let epoch = WorkspaceSourceMutationEpoch::begin(paths, workspace.clone())?;
+    epoch.record_phase("opened", epoch.opened_revision);
+    Ok(epoch)
+}
+
+/// Re-prove the physical destination represented by a durable integration
+/// journal immediately before materialization. Exact WorkspaceRef validation
+/// protects every target; managed targets additionally require the Code
+/// Dweller worktree owner marker so a same-path replacement cannot be accepted
+/// during retry/restart roll-forward.
+pub(crate) fn revalidate_integration_materialization_workspace(
+    paths: &CodeDwellerPaths,
+    workspace: &WorkspaceRef,
+    target_repository_root: &str,
+) -> WAResult<()> {
+    let record = validated_record(paths, workspace)?;
+    let effective_root = effective_root_of(&record);
+    let binding = crate::worker_workspace::resolve_run_target_binding(
+        &effective_root,
+        record.project_id.clone(),
+    )
+    .map_err(WorkspaceAssignmentError::from)?;
+    let repository_root = binding.repository_root.ok_or_else(|| {
+        WorkspaceAssignmentError::CorruptRecord {
+            record: format!("integration materialization target {}", record.workspace_id),
+            detail: "target is no longer a Git working tree".to_string(),
+        }
+    })?;
+    if root_key(&repository_root) != root_key(target_repository_root) {
+        return Err(WorkspaceAssignmentError::CorruptRecord {
+            record: format!("integration materialization target {}", record.workspace_id),
+            detail: "durable journal repository root no longer matches the exact workspace identity"
+                .to_string(),
+        });
+    }
+    if matches!(
+        record.storage_ownership,
+        WorkspaceStorageOwnership::ManagedMainCheckout
+            | WorkspaceStorageOwnership::ManagedSubagentCheckout
+    ) {
+        let owner = record.managed_owner_session_id.as_deref().ok_or_else(|| {
+            WorkspaceAssignmentError::CorruptRecord {
+                record: format!("integration materialization target {}", record.workspace_id),
+                detail: "managed target has no lifecycle owner".to_string(),
+            }
+        })?;
+        crate::worker_filesystem::verify_worktree_owner(
+            Path::new(&repository_root),
+            Path::new(&record.root),
+            owner,
+        )
+        .map_err(|failure| WorkspaceAssignmentError::CorruptRecord {
+            record: format!("integration materialization target {}", record.workspace_id),
+            detail: format!(
+                "managed integration target physical checkout ownership could not be proven before materialization: {}",
+                failure.detail()
+            ),
+        })?;
+    }
+    Ok(())
 }
 
 
@@ -1755,6 +3133,12 @@ pub(crate) fn claim_source_mutation_revision_for_root(
         };
         if record.lifecycle != WorkspaceLifecycle::Active || root_key(&record.root) != wanted {
             continue;
+        }
+        if let Some(finalization) = record.main_finalization.as_ref() {
+            return Err(WorkspaceAssignmentError::WorkspaceFinalizing {
+                workspace_id: record.workspace_id.clone(),
+                action: finalization.action,
+            });
         }
         if let Some(existing) = matched.as_ref() {
             if existing.workspace_id != record.workspace_id {
@@ -1840,8 +3224,8 @@ pub(crate) fn claim_source_mutation_revision_for_owner(
 /// The root an owner routes into: the selected scope inside the checkout when
 /// one was captured — normalized exactly like worker routed roots — else the
 /// checkout root itself.
-pub(crate) fn effective_root_of(record: &WorkspaceRecord) -> String {
-    match record.selected_relative_scope.as_deref() {
+fn effective_root_for_scope(record: &WorkspaceRecord, selected_scope: Option<&str>) -> String {
+    match selected_scope {
         Some(scope) if !scope.is_empty() => Path::new(&record.root)
             .join(scope)
             .to_string_lossy()
@@ -1850,17 +3234,1567 @@ pub(crate) fn effective_root_of(record: &WorkspaceRecord) -> String {
     }
 }
 
+pub(crate) fn effective_root_of(record: &WorkspaceRecord) -> String {
+    effective_root_for_scope(record, record.selected_relative_scope.as_deref())
+}
+
+/// Resolve and revalidate the integration edge of one private delegated run.
+///
+/// F4 already records this edge as \`WorkspaceAssignment::integration_target\`.
+/// F5 consumes that exact \`WorkspaceRef\`: the current parent session's durable
+/// BASE assignment must still resolve to the same workspace incarnation, and
+/// managed targets must still be owned managed workspaces. F6 takeover custody
+/// is only an overlay: while this run owns custody the parent's effective
+/// workspace is W, but the private integration edge still targets the exact
+/// recorded base R/M. A path match cannot substitute for any of those facts.
+pub(crate) fn integration_target_for_private_run(
+    paths: &CodeDwellerPaths,
+    run_session_id: &str,
+) -> WAResult<IntegrationTargetIdentity> {
+    let state = sessions::read_session_workspace_state(paths, run_session_id)?.ok_or_else(|| {
+        WorkspaceAssignmentError::UnassignedOwner {
+            session_id: run_session_id.to_string(),
+        }
+    })?;
+    let run = state.run.as_ref().ok_or_else(|| WorkspaceAssignmentError::NotAMainSession {
+        session_id: run_session_id.to_string(),
+    })?;
+    let assignment = decode_assignment(&state)?.ok_or_else(|| {
+        WorkspaceAssignmentError::UnassignedOwner {
+            session_id: run_session_id.to_string(),
+        }
+    })?;
+    if assignment.owner_kind != AssignmentOwnerKind::DelegatedRun
+        || assignment.placement != WorkspacePlacement::PrivateChild
+        || assignment.owner_session_id != run_session_id
+    {
+        return Err(WorkspaceAssignmentError::CorruptRecord {
+            record: format!("private integration assignment of {run_session_id}"),
+            detail: "the run is not bound as a private delegated workspace".to_string(),
+        });
+    }
+    if assignment.parent_session_id.as_deref() != Some(run.parent_session_id.as_str()) {
+        return Err(WorkspaceAssignmentError::CorruptRecord {
+            record: format!("private integration assignment of {run_session_id}"),
+            detail: "the assignment parent does not match the delegated run parent".to_string(),
+        });
+    }
+    let target_ref = assignment.integration_target.as_ref().ok_or_else(|| {
+        WorkspaceAssignmentError::CorruptRecord {
+            record: format!("private integration assignment of {run_session_id}"),
+            detail: "private child has no recorded integration target".to_string(),
+        }
+    })?;
+    let target = validated_record(paths, target_ref)?;
+
+    let EffectiveWorkspace::Assigned(parent_now) =
+        resolve_effective_workspace(paths, &run.parent_session_id, None)?
+    else {
+        return Err(WorkspaceAssignmentError::CorruptRecord {
+            record: format!("private integration target of {run_session_id}"),
+            detail: "the parent no longer has an authoritative effective workspace".to_string(),
+        });
+    };
+    if parent_now.workspace != *target_ref {
+        return Err(WorkspaceAssignmentError::CorruptRecord {
+            record: format!("private integration target of {run_session_id}"),
+            detail: format!(
+                "the recorded target {}@{} is no longer the parent's durable base workspace {}@{}",
+                target_ref.workspace_id,
+                target_ref.incarnation,
+                parent_now.workspace.workspace_id,
+                parent_now.workspace.incarnation
+            ),
+        });
+    }
+    match parent_now.custody_run_session_id.as_deref() {
+        None => {}
+        Some(custody_run) if custody_run == run_session_id => {
+            if parent_now.effective_workspace != assignment.workspace {
+                return Err(WorkspaceAssignmentError::CorruptRecord {
+                    record: format!("private integration target of {run_session_id}"),
+                    detail: format!(
+                        "the parent custody overlay points at {}@{} instead of this run's private workspace {}@{}",
+                        parent_now.effective_workspace.workspace_id,
+                        parent_now.effective_workspace.incarnation,
+                        assignment.workspace.workspace_id,
+                        assignment.workspace.incarnation
+                    ),
+                });
+            }
+        }
+        Some(_) => {
+            // Unrelated takeover custody is only an overlay on Main's effective
+            // workspace. This child's integration edge was durably captured
+            // against `parent_now.workspace` (the base R/M) above, so sibling
+            // custody must not strand it. Integration continues against that
+            // exact base; normal merge/conflict handling resolves concurrent
+            // child work when custody is later settled.
+        }
+    }
+
+    let kind = match target.storage_ownership {
+        WorkspaceStorageOwnership::ExternalUserCheckout => {
+            if target.managed_owner_session_id.is_some() {
+                return Err(WorkspaceAssignmentError::CorruptRecord {
+                    record: format!("integration target {}", target.workspace_id),
+                    detail: "external checkout unexpectedly has a managed owner".to_string(),
+                });
+            }
+            IntegrationTargetKind::ExternalUserCheckout
+        }
+        WorkspaceStorageOwnership::ManagedMainCheckout
+        | WorkspaceStorageOwnership::ManagedSubagentCheckout => {
+            if target.managed_owner_session_id.as_deref().is_none() {
+                return Err(WorkspaceAssignmentError::CorruptRecord {
+                    record: format!("integration target {}", target.workspace_id),
+                    detail: "managed checkout has no lifecycle owner".to_string(),
+                });
+            }
+            IntegrationTargetKind::ManagedWorkspace
+        }
+    };
+    if root_key(&target.root) != root_key(&parent_now.base_workspace_root) {
+        return Err(WorkspaceAssignmentError::CorruptRecord {
+            record: format!("integration target {}", target.workspace_id),
+            detail: "workspace identity and authoritative parent base root disagree".to_string(),
+        });
+    }
+    let effective_root = parent_now.base_root.clone();
+    let binding = crate::worker_workspace::resolve_run_target_binding(
+        &effective_root,
+        target.project_id.clone(),
+    )
+    .map_err(WorkspaceAssignmentError::from)?;
+    let repository_root = binding.repository_root.ok_or_else(|| {
+        WorkspaceAssignmentError::CorruptRecord {
+            record: format!("integration target {}", target.workspace_id),
+            detail: "private integration target is no longer a Git working tree".to_string(),
+        }
+    })?;
+    if kind == IntegrationTargetKind::ManagedWorkspace {
+        let owner = target.managed_owner_session_id.as_deref().ok_or_else(|| {
+            WorkspaceAssignmentError::CorruptRecord {
+                record: format!("integration target {}", target.workspace_id),
+                detail: "managed integration target has no lifecycle owner".to_string(),
+            }
+        })?;
+        crate::worker_filesystem::verify_worktree_owner(
+            Path::new(&repository_root),
+            Path::new(&target.root),
+            owner,
+        )
+        .map_err(|failure| WorkspaceAssignmentError::CorruptRecord {
+            record: format!("integration target {}", target.workspace_id),
+            detail: format!(
+                "managed integration target physical checkout ownership could not be proven: {}",
+                failure.detail()
+            ),
+        })?;
+    }
+    let meta = crate::worker_workspace::load_meta(paths, run_session_id)
+        .map_err(|detail| WorkspaceAssignmentError::Storage { detail })?
+        .ok_or_else(|| WorkspaceAssignmentError::CorruptRecord {
+            record: format!("private workspace of {run_session_id}"),
+            detail: "private assignment has no worker workspace metadata".to_string(),
+        })?;
+    if root_key(&meta.repo_root) != root_key(&repository_root)
+        || root_key(&meta.workspace_root) != root_key(&effective_root)
+        || meta.scope() != binding.selected_relative_scope.clone().unwrap_or_default()
+    {
+        return Err(WorkspaceAssignmentError::CorruptRecord {
+            record: format!("private integration target of {run_session_id}"),
+            detail: "worker metadata no longer matches the recorded parent integration edge"
+                .to_string(),
+        });
+    }
+    let child_record = validated_record(paths, &assignment.workspace)?;
+    if child_record.storage_ownership != WorkspaceStorageOwnership::ManagedSubagentCheckout
+        || child_record.parent_workspace.as_ref() != Some(target_ref)
+        || child_record.baseline_commit.as_deref() != Some(meta.baseline_commit.as_str())
+    {
+        return Err(WorkspaceAssignmentError::CorruptRecord {
+            record: format!("private workspace identity of {run_session_id}"),
+            detail: "child workspace ownership/baseline does not match its integration edge"
+                .to_string(),
+        });
+    }
+
+    Ok(IntegrationTargetIdentity {
+        workspace: target.reference(),
+        kind,
+        storage_ownership: target.storage_ownership,
+        managed_owner_session_id: target.managed_owner_session_id.clone(),
+        effective_root,
+        repository_root,
+        selected_relative_scope: binding.selected_relative_scope,
+        workspace_baseline_commit: target.baseline_commit.clone(),
+        captured_parent_head_sha: meta.parent_head_sha.clone(),
+        captured_parent_branch: meta.parent_branch.clone(),
+        captured_parent_unborn: meta.parent_unborn,
+        captured_source_baseline: Some(meta.baseline_commit),
+    })
+}
+
+/// Result publication needs to know whether a run has an integration edge at
+/// all. Shared members deliberately have none; private children must resolve
+/// the exact edge above or publication fails closed.
+pub(crate) fn integration_target_for_run(
+    paths: &CodeDwellerPaths,
+    run_session_id: &str,
+) -> WAResult<Option<IntegrationTargetIdentity>> {
+    let state = sessions::read_session_workspace_state(paths, run_session_id)?.ok_or_else(|| {
+        WorkspaceAssignmentError::UnassignedOwner {
+            session_id: run_session_id.to_string(),
+        }
+    })?;
+    let assignment = decode_assignment(&state)?.ok_or_else(|| {
+        WorkspaceAssignmentError::UnassignedOwner {
+            session_id: run_session_id.to_string(),
+        }
+    })?;
+    match assignment.placement {
+        WorkspacePlacement::PrivateChild => {
+            integration_target_for_private_run(paths, run_session_id).map(Some)
+        }
+        WorkspacePlacement::SharedParent => {
+            if assignment.integration_target.is_some() {
+                return Err(WorkspaceAssignmentError::CorruptRecord {
+                    record: format!("shared assignment of {run_session_id}"),
+                    detail: "shared child unexpectedly carries a source-integration edge".to_string(),
+                });
+            }
+            Ok(None)
+        }
+        other => Err(WorkspaceAssignmentError::CorruptRecord {
+            record: format!("delegated assignment of {run_session_id}"),
+            detail: format!("delegated run has unexpected placement {other:?}"),
+        }),
+    }
+}
+
+fn main_epoch_admission_domain(workspace: &WorkspaceRef) -> String {
+    format!(
+        "code-dweller://main-epoch-admission/{}/{}",
+        workspace.workspace_id, workspace.incarnation
+    )
+}
+
+fn acquire_main_epoch_admission_lease(
+    workspace: &WorkspaceRef,
+) -> crate::worker_workspace::WorkspaceMutationLease {
+    crate::worker_workspace::acquire_workspace_mutation_lease_for_domain(
+        &main_epoch_admission_domain(workspace),
+    )
+}
+
+/// Serialize the gap between a delegation binding to M and publishing its
+/// child assignment against Main finalization. The returned guard must remain
+/// alive through run creation, private checkout preparation and assignment
+/// publication. After waiting for the guard, the exact M record is revalidated,
+/// so a finalization that won the race fails the delegation before it can create
+/// a durable child dependency.
+pub(crate) fn acquire_delegation_main_epoch_admission(
+    paths: &CodeDwellerPaths,
+    binding: &SessionBinding,
+) -> WAResult<Option<crate::worker_workspace::WorkspaceMutationLease>> {
+    let Some(workspace) = binding.effective_workspace.as_ref() else {
+        return Ok(None);
+    };
+    let record = load_workspace_record(paths, &workspace.workspace_id)?.ok_or_else(|| {
+        WorkspaceAssignmentError::MissingWorkspaceRecord {
+            workspace_id: workspace.workspace_id.clone(),
+        }
+    })?;
+    if record.incarnation != workspace.incarnation {
+        return Err(WorkspaceAssignmentError::StaleIncarnation {
+            workspace_id: workspace.workspace_id.clone(),
+            expected: workspace.incarnation.clone(),
+            actual: record.incarnation,
+        });
+    }
+    if !matches!(
+        record.storage_ownership,
+        WorkspaceStorageOwnership::ManagedMainCheckout
+            | WorkspaceStorageOwnership::ManagedSubagentCheckout
+    ) {
+        return Ok(None);
+    }
+    let lease = acquire_main_epoch_admission_lease(workspace);
+    let current = validated_record(paths, workspace)?;
+    match current.storage_ownership {
+        WorkspaceStorageOwnership::ManagedMainCheckout => {
+            if current.managed_owner_session_id.as_deref() != Some(binding.session_id.as_str()) {
+                return Err(WorkspaceAssignmentError::CorruptRecord {
+                    record: format!("managed Main workspace {}", current.workspace_id),
+                    detail: "delegation admission no longer names the binding Main session's managed workspace"
+                        .to_string(),
+                });
+            }
+        }
+        WorkspaceStorageOwnership::ManagedSubagentCheckout => {
+            let state = sessions::read_session_workspace_state(paths, &binding.session_id)?
+                .ok_or_else(|| WorkspaceAssignmentError::UnassignedOwner {
+                    session_id: binding.session_id.clone(),
+                })?;
+            let assignment = decode_assignment(&state)?.ok_or_else(|| {
+                WorkspaceAssignmentError::UnassignedOwner {
+                    session_id: binding.session_id.clone(),
+                }
+            })?;
+            let custody = assignment.custody.as_ref().ok_or_else(|| {
+                WorkspaceAssignmentError::CorruptRecord {
+                    record: format!("takeover custody of {}", binding.session_id),
+                    detail: "delegation bound to a managed subagent checkout after Main custody ended"
+                        .to_string(),
+                }
+            })?;
+            if custody.workspace != *workspace
+                || state.active_takeover_run_id.as_deref()
+                    != Some(custody.run_session_id.as_str())
+                || current.managed_owner_session_id.as_deref()
+                    != Some(custody.run_session_id.as_str())
+            {
+                return Err(WorkspaceAssignmentError::CorruptRecord {
+                    record: format!("takeover custody of {}", binding.session_id),
+                    detail: "delegation admission no longer names the exact active takeover workspace"
+                        .to_string(),
+                });
+            }
+        }
+        _ => return Ok(None),
+    }
+    Ok(Some(lease))
+}
+
+/// Serialize private-takeover completion/discard against delegations that can
+/// attach to the custody W. The returned exact-workspace lease must remain
+/// alive through dependency scanning, custody restoration, and W cleanup/stop.
+pub(crate) fn acquire_takeover_workspace_admission(
+    paths: &CodeDwellerPaths,
+    parent_session_id: &str,
+    run_session_id: &str,
+    workspace: &WorkspaceRef,
+) -> WAResult<crate::worker_workspace::WorkspaceMutationLease> {
+    let lease = acquire_main_epoch_admission_lease(workspace);
+    let state = sessions::read_session_workspace_state(paths, parent_session_id)?
+        .ok_or_else(|| WorkspaceAssignmentError::UnassignedOwner {
+            session_id: parent_session_id.to_string(),
+        })?;
+    let assignment = decode_assignment(&state)?.ok_or_else(|| {
+        WorkspaceAssignmentError::UnassignedOwner {
+            session_id: parent_session_id.to_string(),
+        }
+    })?;
+    let custody = assignment.custody.as_ref().ok_or_else(|| {
+        WorkspaceAssignmentError::CorruptRecord {
+            record: format!("takeover custody of {parent_session_id}"),
+            detail: "takeover finalization no longer has active custody".to_string(),
+        }
+    })?;
+    if custody.run_session_id != run_session_id
+        || custody.workspace != *workspace
+        || state.active_takeover_run_id.as_deref() != Some(run_session_id)
+    {
+        return Err(WorkspaceAssignmentError::CorruptRecord {
+            record: format!("takeover custody of {parent_session_id}"),
+            detail: "takeover finalization no longer owns the exact requested custody workspace"
+                .to_string(),
+        });
+    }
+    let current = validated_record(paths, workspace)?;
+    if current.storage_ownership != WorkspaceStorageOwnership::ManagedSubagentCheckout
+        || current.managed_owner_session_id.as_deref() != Some(run_session_id)
+    {
+        return Err(WorkspaceAssignmentError::CorruptRecord {
+            record: format!("takeover workspace {}", current.workspace_id),
+            detail: "takeover finalization custody workspace ownership changed".to_string(),
+        });
+    }
+    Ok(lease)
+}
+
+/// Result publication is intentionally weaker than source integration.
+///
+/// Historical/pre-F5 delegated runs may have a capability lease and immutable
+/// result without a durable WorkspaceAssignment. They remain publishable and
+/// reviewable, but receive no identity-bound integration target. Acceptance
+/// through a detached managed parent still fails closed because only an
+/// explicitly captured managed target can authorize that path.
+pub(crate) fn integration_target_for_result_publication(
+    paths: &CodeDwellerPaths,
+    run_session_id: &str,
+) -> WAResult<Option<IntegrationTargetIdentity>> {
+    match integration_target_for_run(paths, run_session_id) {
+        Ok(target) => Ok(target),
+        Err(WorkspaceAssignmentError::UnassignedOwner { .. }) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn managed_main_record_for_finalization(
+    paths: &CodeDwellerPaths,
+    main_session_id: &str,
+) -> WAResult<(WorkspaceAssignment, WorkspaceRecord)> {
+    let state = sessions::read_session_workspace_state(paths, main_session_id)?.ok_or_else(|| {
+        WorkspaceAssignmentError::UnassignedOwner {
+            session_id: main_session_id.to_string(),
+        }
+    })?;
+    if state.run.is_some() {
+        return Err(WorkspaceAssignmentError::NotAMainSession {
+            session_id: main_session_id.to_string(),
+        });
+    }
+    let assignment = decode_assignment(&state)?.ok_or_else(|| {
+        WorkspaceAssignmentError::UnassignedOwner {
+            session_id: main_session_id.to_string(),
+        }
+    })?;
+    if assignment.owner_kind != AssignmentOwnerKind::MainSession
+        || assignment.placement != WorkspacePlacement::MainIsolated
+        || assignment.owner_session_id != main_session_id
+    {
+        return Err(WorkspaceAssignmentError::MainIsolationUnavailable {
+            session_id: main_session_id.to_string(),
+        });
+    }
+    let record = load_workspace_record(paths, &assignment.workspace.workspace_id)?.ok_or_else(|| {
+        WorkspaceAssignmentError::MissingWorkspaceRecord {
+            workspace_id: assignment.workspace.workspace_id.clone(),
+        }
+    })?;
+    if record.incarnation != assignment.workspace.incarnation {
+        return Err(WorkspaceAssignmentError::StaleIncarnation {
+            workspace_id: record.workspace_id.clone(),
+            expected: assignment.workspace.incarnation.clone(),
+            actual: record.incarnation.clone(),
+        });
+    }
+    if record.storage_ownership != WorkspaceStorageOwnership::ManagedMainCheckout
+        || record.managed_owner_session_id.as_deref() != Some(main_session_id)
+    {
+        return Err(WorkspaceAssignmentError::CorruptRecord {
+            record: format!("managed Main workspace {}", record.workspace_id),
+            detail: "assignment does not name a Main-owned managed checkout".to_string(),
+        });
+    }
+    Ok((assignment, record))
+}
+
+fn main_external_integration_target(
+    paths: &CodeDwellerPaths,
+    main: &WorkspaceRecord,
+) -> WAResult<(WorkspaceRecord, IntegrationTargetIdentity)> {
+    let parent_ref = main.parent_workspace.as_ref().ok_or_else(|| {
+        WorkspaceAssignmentError::CorruptRecord {
+            record: format!("managed Main workspace {}", main.workspace_id),
+            detail: "managed Main has no recorded external integration parent".to_string(),
+        }
+    })?;
+    let parent = load_workspace_record(paths, &parent_ref.workspace_id)?.ok_or_else(|| {
+        WorkspaceAssignmentError::MissingWorkspaceRecord {
+            workspace_id: parent_ref.workspace_id.clone(),
+        }
+    })?;
+    if parent.incarnation != parent_ref.incarnation {
+        return Err(WorkspaceAssignmentError::StaleIncarnation {
+            workspace_id: parent.workspace_id.clone(),
+            expected: parent_ref.incarnation.clone(),
+            actual: parent.incarnation.clone(),
+        });
+    }
+    if parent.lifecycle != WorkspaceLifecycle::Active
+        || parent.storage_ownership != WorkspaceStorageOwnership::ExternalUserCheckout
+        || parent.managed_owner_session_id.is_some()
+    {
+        return Err(WorkspaceAssignmentError::CorruptRecord {
+            record: format!("Main integration parent {}", parent.workspace_id),
+            detail: "recorded Main parent is no longer the active external user checkout"
+                .to_string(),
+        });
+    }
+    let baseline = main
+        .baseline_commit
+        .clone()
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(|| WorkspaceAssignmentError::CorruptRecord {
+            record: format!("managed Main workspace {}", main.workspace_id),
+            detail: "managed Main has no captured integration baseline".to_string(),
+        })?;
+    let effective_root = effective_root_for_scope(&parent, main.selected_relative_scope.as_deref());
+    let binding =
+        crate::worker_workspace::resolve_run_target_binding(&effective_root, parent.project_id.clone())
+            .map_err(WorkspaceAssignmentError::from)?;
+    let repository_root = binding.repository_root.ok_or_else(|| {
+        WorkspaceAssignmentError::CorruptRecord {
+            record: format!("Main integration parent {}", parent.workspace_id),
+            detail: "external Main parent is no longer a Git working tree".to_string(),
+        }
+    })?;
+    let target = IntegrationTargetIdentity {
+        workspace: parent.reference(),
+        kind: IntegrationTargetKind::ExternalUserCheckout,
+        storage_ownership: WorkspaceStorageOwnership::ExternalUserCheckout,
+        managed_owner_session_id: None,
+        effective_root,
+        repository_root,
+        selected_relative_scope: binding.selected_relative_scope,
+        workspace_baseline_commit: parent.baseline_commit.clone(),
+        captured_parent_head_sha: main.integration_parent_head_sha.clone(),
+        captured_parent_branch: main.integration_parent_branch.clone(),
+        captured_parent_unborn: main.integration_parent_unborn,
+        captured_source_baseline: Some(baseline),
+    };
+    Ok((parent, target))
+}
+
+/// Authoritative dependency scan for an isolated Main epoch. It derives live
+/// obligations from session assignments, private workspace/result state,
+/// environment preparation, takeover custody and durable execution owners.
+pub(crate) fn main_finalization_blockers(
+    paths: &CodeDwellerPaths,
+    main_session_id: &str,
+    workspace: &WorkspaceRef,
+) -> WAResult<Vec<MainFinalizationBlocker>> {
+    let main = load_workspace_record(paths, &workspace.workspace_id)?.ok_or_else(|| {
+        WorkspaceAssignmentError::MissingWorkspaceRecord {
+            workspace_id: workspace.workspace_id.clone(),
+        }
+    })?;
+    if main.incarnation != workspace.incarnation {
+        return Err(WorkspaceAssignmentError::StaleIncarnation {
+            workspace_id: workspace.workspace_id.clone(),
+            expected: workspace.incarnation.clone(),
+            actual: main.incarnation,
+        });
+    }
+    let main_effective_root = effective_root_of(&main);
+    let mut blockers = Vec::new();
+    for scanned in sessions::scan_sessions(paths) {
+        let state = match sessions::read_session_workspace_state(paths, &scanned.session_id) {
+            Ok(Some(state)) => state,
+            Ok(None) => continue,
+            Err(error) => {
+                blockers.push(MainFinalizationBlocker {
+                    kind: "unreadable_session".to_string(),
+                    owner_session_id: Some(scanned.session_id.clone()),
+                    result_revision: None,
+                    detail: format!(
+                        "session workspace ownership could not be decoded; it cannot be proven unrelated to M: {error:?}"
+                    ),
+                });
+                continue;
+            }
+        };
+        let assignment = match decode_assignment(&state) {
+            Ok(Some(assignment)) => assignment,
+            Ok(None) => {
+                if let Some(run) = state.run.as_ref() {
+                    let direct_main_child = run.parent_session_id == main_session_id;
+                    let target_names_main = run
+                        .target_binding
+                        .as_ref()
+                        .is_some_and(|target| {
+                            root_key(&target.effective_workspace_root)
+                                == root_key(&main_effective_root)
+                        });
+                    let workspace_evidence =
+                        crate::worker_workspace::preassignment_workspace_evidence_exists(
+                            paths,
+                            &scanned.session_id,
+                        );
+                    let environment_active =
+                        crate::worker_environment::preparation_active(&scanned.session_id);
+                    if direct_main_child
+                        && (target_names_main || workspace_evidence)
+                        && (!run.status.is_terminal() || workspace_evidence || environment_active)
+                    {
+                        blockers.push(MainFinalizationBlocker {
+                            kind: "pending_delegation".to_string(),
+                            owner_session_id: Some(scanned.session_id.clone()),
+                            result_revision: run.review_result_revision,
+                            detail: format!(
+                                "delegated run {} captured managed Main {}@{} but has not yet published its workspace assignment",
+                                scanned.session_id, workspace.workspace_id, workspace.incarnation
+                            ),
+                        });
+                    }
+                }
+                continue;
+            }
+            Err(error) => {
+                blockers.push(MainFinalizationBlocker {
+                    kind: "unreadable_assignment".to_string(),
+                    owner_session_id: Some(scanned.session_id.clone()),
+                    result_revision: None,
+                    detail: format!(
+                        "workspace assignment could not be decoded; dependency safety is unknown: {error}"
+                    ),
+                });
+                continue;
+            }
+        };
+        let uses_main = assignment.workspace == *workspace;
+        let targets_main = assignment.integration_target.as_ref() == Some(workspace);
+        if scanned.session_id == main_session_id {
+            if state.active_takeover_run_id.is_some() || assignment.custody.is_some() {
+                blockers.push(MainFinalizationBlocker {
+                    kind: "takeover_custody".to_string(),
+                    owner_session_id: Some(main_session_id.to_string()),
+                    result_revision: None,
+                    detail: format!(
+                        "Main holds takeover custody of {}",
+                        state
+                            .active_takeover_run_id
+                            .as_deref()
+                            .unwrap_or("a delegated workspace")
+                    ),
+                });
+            }
+            continue;
+        }
+        let run = state.run.as_ref();
+        if uses_main
+            && assignment.placement == WorkspacePlacement::SharedParent
+            && assignment.membership_attached
+        {
+            blockers.push(MainFinalizationBlocker {
+                kind: "shared_member".to_string(),
+                owner_session_id: Some(scanned.session_id.clone()),
+                result_revision: run.and_then(|run| {
+                    run.takeover_result_revision.or(run.review_result_revision)
+                }),
+                detail: format!(
+                    "shared child {} is still attached to managed Main {}@{}",
+                    scanned.session_id, workspace.workspace_id, workspace.incarnation
+                ),
+            });
+        }
+        if uses_main && assignment.placement == WorkspacePlacement::SharedParent {
+            let selected_revision = run.and_then(|run| {
+                run.takeover_result_revision.or(run.review_result_revision)
+            });
+            match selected_revision {
+                Some(revision) => {
+                    match crate::worker_results::WorkerResultStore::load_metadata(
+                        paths,
+                        &scanned.session_id,
+                        revision,
+                    ) {
+                        Ok(result) => {
+                            let source_ok = matches!(
+                                crate::worker_results::WorkerResultStore::source_disposition_checked(
+                                    &result
+                                ),
+                                Ok(crate::worker_results::WorkerResultSourceDisposition::AlreadyInEffectiveWorkspace)
+                                    | Ok(crate::worker_results::WorkerResultSourceDisposition::NoSourceChanges)
+                            );
+                            let observed_matches = result
+                                .observed_source_revision
+                                .as_ref()
+                                .is_some_and(|observed| observed.workspace == *workspace);
+                            if !source_ok || !observed_matches {
+                                blockers.push(MainFinalizationBlocker {
+                                    kind: "unreadable_shared_result".to_string(),
+                                    owner_session_id: Some(scanned.session_id.clone()),
+                                    result_revision: Some(revision),
+                                    detail: "shared Worker Result source ownership cannot be proven against this exact Main workspace incarnation"
+                                        .to_string(),
+                                });
+                            } else {
+                                match crate::worker_results::WorkerResultStore::load_disposition_metadata(
+                                    paths,
+                                    &scanned.session_id,
+                                    revision,
+                                ) {
+                                    Ok(disposition) => {
+                                        if !matches!(
+                                            disposition.review,
+                                            crate::worker_results::WorkerResultReviewDisposition::Accepted
+                                                | crate::worker_results::WorkerResultReviewDisposition::Discarded
+                                        ) {
+                                            blockers.push(MainFinalizationBlocker {
+                                                kind: "pending_shared_result".to_string(),
+                                                owner_session_id: Some(scanned.session_id.clone()),
+                                                result_revision: Some(revision),
+                                                detail: format!(
+                                                    "shared Worker Result {revision} is still {:?}",
+                                                    disposition.review
+                                                ),
+                                            });
+                                        }
+                                        if disposition.fallout
+                                            == crate::worker_results::WorkerResultFalloutDisposition::Unresolved
+                                        {
+                                            blockers.push(MainFinalizationBlocker {
+                                                kind: "unresolved_shared_fallout".to_string(),
+                                                owner_session_id: Some(scanned.session_id.clone()),
+                                                result_revision: Some(revision),
+                                                detail: format!(
+                                                    "shared Worker Result {revision} still owns unresolved command fallout"
+                                                ),
+                                            });
+                                        }
+                                    }
+                                    Err(error) => blockers.push(MainFinalizationBlocker {
+                                        kind: "unreadable_shared_result".to_string(),
+                                        owner_session_id: Some(scanned.session_id.clone()),
+                                        result_revision: Some(revision),
+                                        detail: format!(
+                                            "shared Worker Result disposition is unreadable: {error}"
+                                        ),
+                                    }),
+                                }
+                            }
+                        }
+                        Err(error) => blockers.push(MainFinalizationBlocker {
+                            kind: "unreadable_shared_result".to_string(),
+                            owner_session_id: Some(scanned.session_id.clone()),
+                            result_revision: Some(revision),
+                            detail: format!("shared Worker Result is unreadable: {error}"),
+                        }),
+                    }
+                }
+                None if !assignment.membership_attached => {
+                    blockers.push(MainFinalizationBlocker {
+                        kind: "unproven_shared_settlement".to_string(),
+                        owner_session_id: Some(scanned.session_id.clone()),
+                        result_revision: None,
+                        detail: "detached shared member has no immutable result proving that its lifecycle obligations were settled"
+                            .to_string(),
+                    });
+                }
+                None => {}
+            }
+        }
+        if targets_main {
+            let private_meta = crate::worker_workspace::load_meta(paths, &scanned.session_id)
+                .map_err(|detail| WorkspaceAssignmentError::Storage { detail })?;
+            if private_meta
+                .as_ref()
+                .is_some_and(|meta| meta.state != crate::worker_workspace::WorkspaceState::Released)
+                || run.is_none_or(|run| !run.status.is_terminal())
+            {
+                blockers.push(MainFinalizationBlocker {
+                    kind: "private_descendant".to_string(),
+                    owner_session_id: Some(scanned.session_id.clone()),
+                    result_revision: run.and_then(|run| run.review_result_revision),
+                    detail: format!(
+                        "private child {} still owns or can integrate work into this Main epoch",
+                        scanned.session_id
+                    ),
+                });
+            }
+        }
+        if (uses_main || targets_main)
+            && crate::worker_environment::preparation_active(&scanned.session_id)
+        {
+            blockers.push(MainFinalizationBlocker {
+                kind: "environment_preparation".to_string(),
+                owner_session_id: Some(scanned.session_id.clone()),
+                result_revision: None,
+                detail: "workspace-dependent environment preparation is still active".to_string(),
+            });
+        }
+        if let Some(run) = run {
+            if let Some(revision) = run.review_result_revision {
+                match crate::worker_results::WorkerResultStore::load_metadata(
+                    paths,
+                    &scanned.session_id,
+                    revision,
+                ) {
+                    Ok(result) => {
+                        let result_targets_main = result
+                            .target
+                            .integration_target
+                            .as_ref()
+                            .is_some_and(|target| target.workspace == *workspace);
+                        if targets_main || result_targets_main {
+                            match crate::worker_results::WorkerResultStore::load_disposition_metadata(
+                                paths,
+                                &scanned.session_id,
+                                revision,
+                            ) {
+                                Ok(disposition)
+                                    if matches!(
+                                        disposition.review,
+                                        crate::worker_results::WorkerResultReviewDisposition::Accepted
+                                            | crate::worker_results::WorkerResultReviewDisposition::Discarded
+                                    ) => {}
+                                Ok(disposition) => blockers.push(MainFinalizationBlocker {
+                                    kind: "pending_private_result".to_string(),
+                                    owner_session_id: Some(scanned.session_id.clone()),
+                                    result_revision: Some(revision),
+                                    detail: format!(
+                                        "Worker Result {revision} targeting M is still {:?}",
+                                        disposition.review
+                                    ),
+                                }),
+                                Err(error) => blockers.push(MainFinalizationBlocker {
+                                    kind: "unreadable_private_result".to_string(),
+                                    owner_session_id: Some(scanned.session_id.clone()),
+                                    result_revision: Some(revision),
+                                    detail: format!(
+                                        "Worker Result disposition targeting M is unreadable: {error}"
+                                    ),
+                                }),
+                            }
+                        }
+                    }
+                    Err(error) if targets_main => blockers.push(MainFinalizationBlocker {
+                        kind: "unreadable_private_result".to_string(),
+                        owner_session_id: Some(scanned.session_id.clone()),
+                        result_revision: Some(revision),
+                        detail: format!("Worker Result targeting M is unreadable: {error}"),
+                    }),
+                    Err(_) => {}
+                }
+            }
+        }
+    }
+    let execution = crate::worker_execution::execution_blockers_for_workspace(paths, workspace)
+        .map_err(|detail| WorkspaceAssignmentError::Storage { detail })?;
+    blockers.extend(execution.into_iter().map(|blocker| MainFinalizationBlocker {
+        kind: "active_execution".to_string(),
+        owner_session_id: blocker.process_owner,
+        result_revision: None,
+        detail: format!(
+            "execution owner {} is {}: {}",
+            blocker.owner_id, blocker.state, blocker.detail
+        ),
+    }));
+    Ok(blockers)
+}
+
+
+/// Authoritative dependency scan for a private takeover custody workspace.
+/// The parent Main session's own custody is expected and is the only blocker
+/// suppressed; every other exact-workspace obligation must settle before W can
+/// be detached, stopped, or destroyed.
+pub(crate) fn takeover_workspace_dependency_blockers(
+    paths: &CodeDwellerPaths,
+    parent_session_id: &str,
+    workspace: &WorkspaceRef,
+) -> WAResult<Vec<MainFinalizationBlocker>> {
+    let mut blockers = main_finalization_blockers(paths, parent_session_id, workspace)?;
+    blockers.retain(|blocker| {
+        !(blocker.kind == "takeover_custody"
+            && blocker.owner_session_id.as_deref() == Some(parent_session_id))
+    });
+    Ok(blockers)
+}
+
+fn mutate_exact_workspace_record<F>(
+    paths: &CodeDwellerPaths,
+    reference: &WorkspaceRef,
+    mutate: F,
+) -> WAResult<WorkspaceRecord>
+where
+    F: FnOnce(&mut WorkspaceRecord) -> WAResult<()>,
+{
+    let _guard = store_guard()?;
+    let mut record =
+        load_workspace_record(paths, &reference.workspace_id)?.ok_or_else(|| {
+            WorkspaceAssignmentError::MissingWorkspaceRecord {
+                workspace_id: reference.workspace_id.clone(),
+            }
+        })?;
+    if record.incarnation != reference.incarnation {
+        return Err(WorkspaceAssignmentError::StaleIncarnation {
+            workspace_id: reference.workspace_id.clone(),
+            expected: reference.incarnation.clone(),
+            actual: record.incarnation.clone(),
+        });
+    }
+    mutate(&mut record)?;
+    record.updated_at = now_stamp();
+    write_workspace_record(paths, &record)?;
+    Ok(record)
+}
+
+fn install_main_finalization_intent(
+    paths: &CodeDwellerPaths,
+    main: &WorkspaceRecord,
+    action: MainFinalizationAction,
+) -> WAResult<WorkspaceRecord> {
+    mutate_exact_workspace_record(paths, &main.reference(), |record| {
+        if record.lifecycle != WorkspaceLifecycle::Active {
+            return Err(WorkspaceAssignmentError::WorkspaceRetired {
+                workspace_id: record.workspace_id.clone(),
+            });
+        }
+        match record.main_finalization.as_ref() {
+            Some(existing) if existing.action == action => return Ok(()),
+            Some(existing) => {
+                return Err(WorkspaceAssignmentError::CorruptRecord {
+                    record: format!("Main finalization {}", record.workspace_id),
+                    detail: format!(
+                        "workspace is already finalizing via {:?}, not {:?}",
+                        existing.action, action
+                    ),
+                });
+            }
+            None => {}
+        }
+        let stamp = now_stamp();
+        record.main_finalization = Some(MainFinalizationRecord {
+            action,
+            result_revision: None,
+            candidate_ref: None,
+            journal: None,
+            source_applied: false,
+            conflict_paths: Vec::new(),
+            cleanup_verified_path_identity: None,
+            started_at: stamp.clone(),
+            updated_at: stamp,
+        });
+        Ok(())
+    })
+}
+
+fn clear_pristine_main_finalization_intent(
+    paths: &CodeDwellerPaths,
+    reference: &WorkspaceRef,
+    action: MainFinalizationAction,
+) -> WAResult<()> {
+    mutate_exact_workspace_record(paths, reference, |record| {
+        if record.main_finalization.as_ref().is_some_and(|finalization| {
+            finalization.action == action
+                && finalization.result_revision.is_none()
+                && finalization.journal.is_none()
+                && !finalization.source_applied
+                && finalization.cleanup_verified_path_identity.is_none()
+        }) {
+            record.main_finalization = None;
+        }
+        Ok(())
+    })?;
+    Ok(())
+}
+
+fn update_main_finalization<F>(
+    paths: &CodeDwellerPaths,
+    reference: &WorkspaceRef,
+    action: MainFinalizationAction,
+    mutate: F,
+) -> WAResult<WorkspaceRecord>
+where
+    F: FnOnce(&mut MainFinalizationRecord) -> WAResult<()>,
+{
+    mutate_exact_workspace_record(paths, reference, |record| {
+        let finalization = record.main_finalization.as_mut().ok_or_else(|| {
+            WorkspaceAssignmentError::CorruptRecord {
+                record: format!("Main finalization {}", record.workspace_id),
+                detail: "finalization intent disappeared".to_string(),
+            }
+        })?;
+        if finalization.action != action {
+            return Err(WorkspaceAssignmentError::CorruptRecord {
+                record: format!("Main finalization {}", record.workspace_id),
+                detail: format!(
+                    "finalization action changed from {:?} to {:?}",
+                    action, finalization.action
+                ),
+            });
+        }
+        mutate(finalization)?;
+        finalization.updated_at = now_stamp();
+        Ok(())
+    })
+}
+
+fn finalization_outcome(
+    main: &WorkspaceRecord,
+    action: MainFinalizationAction,
+    status: MainFinalizationStatus,
+    blockers: Vec<MainFinalizationBlocker>,
+    conflict_paths: Vec<String>,
+) -> MainFinalizationOutcome {
+    MainFinalizationOutcome {
+        status,
+        action,
+        workspace: main.reference(),
+        result_revision: main
+            .main_finalization
+            .as_ref()
+            .and_then(|record| record.result_revision),
+        blockers,
+        conflict_paths,
+    }
+}
+
+fn command_failure(context: &str, detail: impl std::fmt::Debug) -> CommandError {
+    CommandError::SessionFailed(format!("{context}: {detail:?}"))
+}
+
+fn main_result_owner(main_session_id: &str, main: &WorkspaceRecord) -> crate::worker_results::ResultOwner {
+    crate::worker_results::ResultOwner::MainWorkspace {
+        session_id: main_session_id.to_string(),
+        workspace: main.reference(),
+    }
+}
+
+fn main_candidate_ref(main: &WorkspaceRecord, revision: u32) -> String {
+    format!(
+        "refs/code-dweller/main-results/{}/{revision}",
+        main.workspace_id
+    )
+}
+
+fn ensure_main_aggregate_result(
+    paths: &CodeDwellerPaths,
+    main_session_id: &str,
+    main: &WorkspaceRecord,
+    target: &IntegrationTargetIdentity,
+) -> CommandResult<(u32, crate::worker_results::WorkerResultRecord)> {
+    let owner = main_result_owner(main_session_id, main);
+    if let Some(revision) = main
+        .main_finalization
+        .as_ref()
+        .and_then(|finalization| finalization.result_revision)
+    {
+        let result = crate::worker_results::WorkerResultStore::load_main(paths, &owner, revision)
+            .map_err(|error| command_failure("load Main aggregate result", error))?;
+        if result.target.integration_target.as_ref() != Some(target) {
+            return Err(CommandError::SessionFailed(
+                "Main aggregate result target no longer matches the authoritative R workspace incarnation/lineage"
+                    .to_string(),
+            ));
+        }
+        return Ok((revision, result));
+    }
+
+    if let Some(revision) =
+        crate::worker_results::WorkerResultStore::latest_main_revision(paths, &owner)
+            .map_err(|error| command_failure("inspect Main aggregate results", error))?
+    {
+        let result = crate::worker_results::WorkerResultStore::load_main(paths, &owner, revision)
+            .map_err(|error| command_failure("recover Main aggregate result", error))?;
+        if result.target.integration_target.as_ref() != Some(target) {
+            return Err(CommandError::SessionFailed(
+                "existing Main aggregate result belongs to a different external workspace identity"
+                    .to_string(),
+            ));
+        }
+        let candidate_ref = result
+            .git_source_delta
+            .as_ref()
+            .and_then(|source| source.candidate_ref.clone());
+        update_main_finalization(paths, &main.reference(), MainFinalizationAction::Integrate, |state| {
+            state.result_revision = Some(revision);
+            state.candidate_ref = candidate_ref;
+            Ok(())
+        })
+        .map_err(CommandError::from)?;
+        return Ok((revision, result));
+    }
+
+    let revision = 1;
+    let candidate_ref = main_candidate_ref(main, revision);
+    let frozen = crate::worker_workspace::freeze_managed_main_git_source(
+        paths,
+        main_session_id,
+        main,
+        &target.repository_root,
+        &candidate_ref,
+    )
+    .map_err(|error| CommandError::SessionFailed(format!("freeze managed Main aggregate: {error}")))?;
+    let source = crate::worker_results::WorkerGitSourceDelta {
+        baseline_commit_oid: frozen.baseline_commit_oid,
+        baseline_tree_oid: frozen.baseline_tree_oid,
+        candidate_commit_oid: frozen.candidate_commit_oid,
+        candidate_tree_oid: frozen.candidate_tree_oid,
+        candidate_ref: Some(frozen.candidate_ref),
+    };
+    let result = crate::worker_results::WorkerResultStore::publish_main(
+        paths,
+        &owner,
+        revision,
+        crate::worker_results::MainResultDraft {
+            target: crate::worker_results::WorkerResultTargetIdentity {
+                effective_workspace_root: target.effective_root.clone(),
+                repository_root: Some(target.repository_root.clone()),
+                selected_relative_scope: target.selected_relative_scope.clone(),
+                project_id: main.project_id.clone(),
+                integration_target: Some(target.clone()),
+            },
+            git_source_delta: source,
+            evidence_references: vec![
+                format!("main-session:{main_session_id}"),
+                format!(
+                    "workspace:{}@{}",
+                    main.workspace_id, main.incarnation
+                ),
+            ],
+        },
+    )
+    .map_err(|error| command_failure("publish Main aggregate result", error))?;
+    update_main_finalization(paths, &main.reference(), MainFinalizationAction::Integrate, |state| {
+        state.result_revision = Some(revision);
+        state.candidate_ref = result
+            .git_source_delta
+            .as_ref()
+            .and_then(|source| source.candidate_ref.clone());
+        Ok(())
+    })
+    .map_err(CommandError::from)?;
+    Ok((revision, result))
+}
+
+fn mark_main_result_integrated(
+    paths: &CodeDwellerPaths,
+    main_session_id: &str,
+    main: &WorkspaceRecord,
+    revision: u32,
+) -> CommandResult<()> {
+    let owner = main_result_owner(main_session_id, main);
+    loop {
+        let disposition =
+            crate::worker_results::WorkerResultStore::load_main_disposition(paths, &owner, revision)
+                .map_err(|error| command_failure("load Main result disposition", error))?;
+        if disposition.review == crate::worker_results::WorkerResultReviewDisposition::Accepted
+            && disposition.git == crate::worker_results::WorkerResultPortionDisposition::Accepted
+        {
+            return Ok(());
+        }
+        match crate::worker_results::WorkerResultStore::update_main_disposition(
+            paths,
+            &owner,
+            revision,
+            disposition.disposition_revision,
+            crate::worker_results::WorkerResultDispositionUpdate {
+                review: crate::worker_results::WorkerResultReviewDisposition::Accepted,
+                git: crate::worker_results::WorkerResultPortionDisposition::Accepted,
+                retained: crate::worker_results::WorkerResultPortionDisposition::NotApplicable,
+                fallout: crate::worker_results::WorkerResultFalloutDisposition::None,
+            },
+        ) {
+            Ok(_) => return Ok(()),
+            Err(crate::worker_results::WorkerResultError::DispositionConflict { .. }) => continue,
+            Err(error) => return Err(command_failure("update Main result disposition", error)),
+        }
+    }
+}
+
+fn cleanup_and_retire_main(
+    paths: &CodeDwellerPaths,
+    main_session_id: &str,
+    main: &WorkspaceRecord,
+    target: &IntegrationTargetIdentity,
+    action: MainFinalizationAction,
+) -> CommandResult<WorkspaceRecord> {
+    let mut current = load_workspace_record(paths, &main.workspace_id)
+        .map_err(CommandError::from)?
+        .ok_or_else(|| {
+            CommandError::SessionFailed("managed Main workspace record disappeared".to_string())
+        })?;
+    let mut expected_identity = current
+        .main_finalization
+        .as_ref()
+        .and_then(|state| state.cleanup_verified_path_identity.clone());
+    if expected_identity.is_none() {
+        if !Path::new(&current.root).exists() {
+            return Err(CommandError::SessionFailed(
+                "managed Main checkout is already missing but no durable cleanup path identity was recorded; refusing to infer deletion ownership"
+                    .to_string(),
+            ));
+        }
+        let identity = crate::worker_workspace::verify_managed_main_cleanup_identity(
+            &target.repository_root,
+            &current.root,
+            main_session_id,
+        )
+        .map_err(|error| {
+            CommandError::SessionFailed(format!(
+                "verify managed Main cleanup ownership before deletion: {error}"
+            ))
+        })?;
+        current = update_main_finalization(paths, &main.reference(), action, |state| {
+            state.cleanup_verified_path_identity = Some(identity.clone());
+            Ok(())
+        })
+        .map_err(CommandError::from)?;
+        expected_identity = Some(identity);
+    }
+    let candidate_ref = current
+        .main_finalization
+        .as_ref()
+        .and_then(|state| state.candidate_ref.as_deref());
+    crate::worker_workspace::cleanup_managed_main_workspace(
+        paths,
+        main_session_id,
+        &target.repository_root,
+        &current.root,
+        expected_identity.as_deref().expect("cleanup identity was established"),
+        candidate_ref,
+    )
+    .map_err(|error| {
+        CommandError::SessionFailed(format!("finalize managed Main checkout cleanup: {error}"))
+    })?;
+    retire_workspace_record(paths, &current.workspace_id).map_err(CommandError::from)?;
+    load_workspace_record(paths, &current.workspace_id)
+        .map_err(CommandError::from)?
+        .ok_or_else(|| {
+            CommandError::SessionFailed("retired Main workspace record disappeared".to_string())
+        })
+}
+
+fn finalize_main_workspace(
+    paths: &CodeDwellerPaths,
+    main_session_id: &str,
+    action: MainFinalizationAction,
+) -> CommandResult<MainFinalizationOutcome> {
+    let (_assignment, mut initial) =
+        managed_main_record_for_finalization(paths, main_session_id).map_err(CommandError::from)?;
+    if initial.lifecycle == WorkspaceLifecycle::Retired {
+        let same = initial
+            .main_finalization
+            .as_ref()
+            .is_some_and(|state| state.action == action);
+        if same {
+            retire_workspace_record(paths, &initial.workspace_id).map_err(CommandError::from)?;
+            return Ok(finalization_outcome(
+                &initial,
+                action,
+                MainFinalizationStatus::Completed,
+                Vec::new(),
+                Vec::new(),
+            ));
+        }
+        return Err(CommandError::SessionFailed(
+            "managed Main workspace epoch is already retired by a different finalization"
+                .to_string(),
+        ));
+    }
+
+    // F5 dependency admission barrier: delegation holds this same exact-epoch
+    // guard from its post-bind revalidation through child assignment
+    // publication. Finalization holds it through the entire transition, so a
+    // child cannot capture M before the intent and publish its dependency after
+    // the blocker scan.
+    let _main_epoch_admission = acquire_main_epoch_admission_lease(&initial.reference());
+    let (_assignment, refreshed) =
+        managed_main_record_for_finalization(paths, main_session_id).map_err(CommandError::from)?;
+    initial = refreshed;
+    if initial.lifecycle == WorkspaceLifecycle::Retired {
+        let same = initial
+            .main_finalization
+            .as_ref()
+            .is_some_and(|state| state.action == action);
+        if same {
+            retire_workspace_record(paths, &initial.workspace_id).map_err(CommandError::from)?;
+            return Ok(finalization_outcome(
+                &initial,
+                action,
+                MainFinalizationStatus::Completed,
+                Vec::new(),
+                Vec::new(),
+            ));
+        }
+        return Err(CommandError::SessionFailed(
+            "managed Main workspace epoch was retired while finalization waited for delegation admission"
+                .to_string(),
+        ));
+    }
+
+    if initial.main_finalization.is_none() {
+        let blockers = main_finalization_blockers(paths, main_session_id, &initial.reference())
+            .map_err(CommandError::from)?;
+        if !blockers.is_empty() {
+            return Ok(finalization_outcome(
+                &initial,
+                action,
+                MainFinalizationStatus::Blocked,
+                blockers,
+                Vec::new(),
+            ));
+        }
+        install_main_finalization_intent(paths, &initial, action).map_err(CommandError::from)?;
+        // Recheck after publishing the execution barrier. Anything that raced
+        // the first scan now either has a durable owner/assignment and blocks,
+        // or its launch revalidation sees WorkspaceFinalizing and cannot spawn.
+        let raced = main_finalization_blockers(paths, main_session_id, &initial.reference())
+            .map_err(CommandError::from)?;
+        if !raced.is_empty() {
+            clear_pristine_main_finalization_intent(paths, &initial.reference(), action)
+                .map_err(CommandError::from)?;
+            let refreshed = load_workspace_record(paths, &initial.workspace_id)
+                .map_err(CommandError::from)?
+                .unwrap_or(initial.clone());
+            return Ok(finalization_outcome(
+                &refreshed,
+                action,
+                MainFinalizationStatus::Blocked,
+                raced,
+                Vec::new(),
+            ));
+        }
+    } else if initial
+        .main_finalization
+        .as_ref()
+        .is_some_and(|state| state.action != action)
+    {
+        return Err(CommandError::SessionFailed(format!(
+            "managed Main workspace is already finalizing via {:?}",
+            initial.main_finalization.as_ref().map(|state| state.action)
+        )));
+    }
+
+    let mut main = load_workspace_record(paths, &initial.workspace_id)
+        .map_err(CommandError::from)?
+        .ok_or_else(|| CommandError::SessionFailed("managed Main record disappeared".to_string()))?;
+    let (_external, target) =
+        main_external_integration_target(paths, &main).map_err(CommandError::from)?;
+
+    match action {
+        MainFinalizationAction::Discard => {
+            let retired =
+                cleanup_and_retire_main(paths, main_session_id, &main, &target, action)?;
+            Ok(finalization_outcome(
+                &retired,
+                action,
+                MainFinalizationStatus::Completed,
+                Vec::new(),
+                Vec::new(),
+            ))
+        }
+        MainFinalizationAction::Integrate => {
+            let (revision, result) =
+                ensure_main_aggregate_result(paths, main_session_id, &main, &target)?;
+            main = load_workspace_record(paths, &main.workspace_id)
+                .map_err(CommandError::from)?
+                .ok_or_else(|| {
+                    CommandError::SessionFailed("managed Main record disappeared".to_string())
+                })?;
+            let source = result.git_source_delta.as_ref().ok_or_else(|| {
+                CommandError::SessionFailed("Main aggregate result has no Git source".to_string())
+            })?;
+            let mut state = main
+                .main_finalization
+                .clone()
+                .ok_or_else(|| CommandError::SessionFailed("Main finalization intent disappeared".to_string()))?;
+            if !state.source_applied {
+                if let Some(journal) = state.journal.clone() {
+                    match crate::worker_workspace::materialize_integration_journal(
+                        paths,
+                        &target.repository_root,
+                        &journal,
+                    ) {
+                        Ok(()) => {
+                            let mut materialized = journal;
+                            materialized.phase = crate::worker_workspace::JournalPhase::Materialized;
+                            main = update_main_finalization(
+                                paths,
+                                &main.reference(),
+                                action,
+                                |finalization| {
+                                    finalization.journal = Some(materialized);
+                                    finalization.source_applied = true;
+                                    finalization.conflict_paths.clear();
+                                    Ok(())
+                                },
+                            )
+                            .map_err(CommandError::from)?;
+                        }
+                        Err(crate::worker_workspace::IntegrationFailure::DirtyCollision(paths_changed)) => {
+                            main = update_main_finalization(
+                                paths,
+                                &main.reference(),
+                                action,
+                                |finalization| {
+                                    finalization.conflict_paths = paths_changed.clone();
+                                    Ok(())
+                                },
+                            )
+                            .map_err(CommandError::from)?;
+                            return Ok(finalization_outcome(
+                                &main,
+                                action,
+                                MainFinalizationStatus::Conflict,
+                                Vec::new(),
+                                paths_changed,
+                            ));
+                        }
+                        Err(failure) => {
+                            return Err(CommandError::SessionFailed(failure.message()));
+                        }
+                    }
+                } else {
+                    match crate::worker_workspace::prepare_main_integration_journal(
+                        paths,
+                        &main.workspace_id,
+                        &target,
+                        source,
+                    ) {
+                        Ok(crate::worker_workspace::MainIntegrationPrepareOutcome::Empty { .. }) => {
+                            main = update_main_finalization(
+                                paths,
+                                &main.reference(),
+                                action,
+                                |finalization| {
+                                    finalization.source_applied = true;
+                                    finalization.conflict_paths.clear();
+                                    Ok(())
+                                },
+                            )
+                            .map_err(CommandError::from)?;
+                        }
+                        Ok(crate::worker_workspace::MainIntegrationPrepareOutcome::Ready(journal)) => {
+                            main = update_main_finalization(
+                                paths,
+                                &main.reference(),
+                                action,
+                                |finalization| {
+                                    finalization.journal = Some(journal.clone());
+                                    finalization.conflict_paths.clear();
+                                    Ok(())
+                                },
+                            )
+                            .map_err(CommandError::from)?;
+                            match crate::worker_workspace::materialize_integration_journal(
+                                paths,
+                                &target.repository_root,
+                                &journal,
+                            ) {
+                                Ok(()) => {
+                                    let mut materialized = journal;
+                                    materialized.phase =
+                                        crate::worker_workspace::JournalPhase::Materialized;
+                                    main = update_main_finalization(
+                                        paths,
+                                        &main.reference(),
+                                        action,
+                                        |finalization| {
+                                            finalization.journal = Some(materialized);
+                                            finalization.source_applied = true;
+                                            Ok(())
+                                        },
+                                    )
+                                    .map_err(CommandError::from)?;
+                                }
+                                Err(crate::worker_workspace::IntegrationFailure::DirtyCollision(paths_changed)) => {
+                                    main = update_main_finalization(
+                                        paths,
+                                        &main.reference(),
+                                        action,
+                                        |finalization| {
+                                            finalization.conflict_paths = paths_changed.clone();
+                                            Ok(())
+                                        },
+                                    )
+                                    .map_err(CommandError::from)?;
+                                    return Ok(finalization_outcome(
+                                        &main,
+                                        action,
+                                        MainFinalizationStatus::Conflict,
+                                        Vec::new(),
+                                        paths_changed,
+                                    ));
+                                }
+                                Err(failure) => {
+                                    return Err(CommandError::SessionFailed(failure.message()));
+                                }
+                            }
+                        }
+                        Err(crate::worker_workspace::IntegrationFailure::Conflicted(conflicts)) => {
+                            main = update_main_finalization(
+                                paths,
+                                &main.reference(),
+                                action,
+                                |finalization| {
+                                    finalization.conflict_paths = conflicts.clone();
+                                    Ok(())
+                                },
+                            )
+                            .map_err(CommandError::from)?;
+                            return Ok(finalization_outcome(
+                                &main,
+                                action,
+                                MainFinalizationStatus::Conflict,
+                                Vec::new(),
+                                conflicts,
+                            ));
+                        }
+                        Err(failure) => {
+                            return Err(CommandError::SessionFailed(failure.message()));
+                        }
+                    }
+                }
+                state = main
+                    .main_finalization
+                    .clone()
+                    .ok_or_else(|| {
+                        CommandError::SessionFailed("Main finalization state disappeared".to_string())
+                    })?;
+            }
+            if !state.source_applied {
+                return Err(CommandError::SessionFailed(
+                    "Main integration did not durably reach source-applied state".to_string(),
+                ));
+            }
+            #[cfg(test)]
+            {
+                let mut interrupt = MAIN_FINALIZATION_TEST_INTERRUPT_AFTER_SOURCE_APPLIED
+                    .lock()
+                    .expect("Main finalization test interrupt lock");
+                if interrupt.as_deref() == Some(main_session_id) {
+                    *interrupt = None;
+                    return Err(CommandError::SessionFailed(
+                        "test interruption after Main source materialization".to_string(),
+                    ));
+                }
+            }
+            mark_main_result_integrated(paths, main_session_id, &main, revision)?;
+            let retired =
+                cleanup_and_retire_main(paths, main_session_id, &main, &target, action)?;
+            Ok(finalization_outcome(
+                &retired,
+                action,
+                MainFinalizationStatus::Completed,
+                Vec::new(),
+                Vec::new(),
+            ))
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn finalize_main_workspace_for_test(
+    paths: &CodeDwellerPaths,
+    main_session_id: &str,
+    action: MainFinalizationAction,
+) -> CommandResult<MainFinalizationOutcome> {
+    finalize_main_workspace(paths, main_session_id, action)
+}
+
+#[tauri::command]
+pub(crate) fn integrate_main_changes(
+    paths: State<'_, CodeDwellerPaths>,
+    session_id: String,
+) -> CommandResult<MainFinalizationOutcome> {
+    finalize_main_workspace(&paths, &session_id, MainFinalizationAction::Integrate)
+}
+
+#[tauri::command]
+pub(crate) fn discard_main_worktree(
+    paths: State<'_, CodeDwellerPaths>,
+    session_id: String,
+) -> CommandResult<MainFinalizationOutcome> {
+    finalize_main_workspace(&paths, &session_id, MainFinalizationAction::Discard)
+}
+
 // ---------------------------------------------------------------------------
 // Policy
 // ---------------------------------------------------------------------------
 
-/// The policy written by session creation: compatibility choices Main OFF /
-/// Subagents ON, unbound. Written as data, never manufactured at read time.
+/// The policy written by session creation: Main OFF / Subagents OFF, unbound.
+/// Written as data, never manufactured at read time.
 pub(crate) fn new_session_policy() -> SessionWorkspacePolicy {
     SessionWorkspacePolicy {
         schema: WORKSPACE_ASSIGNMENT_SCHEMA_VERSION,
         isolate_main_agent: false,
-        isolate_mutating_subagents: true,
+        isolate_mutating_subagents: false,
         revision: 1,
         bound: false,
         bound_workspace: None,
@@ -1870,7 +4804,7 @@ pub(crate) fn new_session_policy() -> SessionWorkspacePolicy {
 }
 
 pub(crate) fn new_session_policy_value() -> Value {
-    serde_json::to_value(new_session_policy()).expect("the compatibility policy always serializes")
+    serde_json::to_value(new_session_policy()).expect("the new-session policy always serializes")
 }
 
 /// The policy written by the explicit v2→v3 session migration. Deterministic
@@ -1878,9 +4812,17 @@ pub(crate) fn new_session_policy_value() -> Value {
 /// `bound` records whether the session already has project-scoped history.
 pub(crate) fn migrated_compatibility_policy_value(bound: bool) -> Value {
     serde_json::to_value(SessionWorkspacePolicy {
+        schema: WORKSPACE_ASSIGNMENT_SCHEMA_VERSION,
+        isolate_main_agent: false,
+        // Preserve the pre-policy behavior for old sessions. Changing the
+        // defaults for brand-new sessions must not silently rewrite historical
+        // sessions during migration.
+        isolate_mutating_subagents: true,
+        revision: 1,
         bound,
+        bound_workspace: None,
         provenance: PolicyProvenance::MigratedCompatibility,
-        ..new_session_policy()
+        updated_at: None,
     })
     .expect("the compatibility policy always serializes")
 }
@@ -1995,7 +4937,9 @@ fn load_worker_meta(
 fn main_assignment(
     state: &SessionWorkspaceState,
     workspace: WorkspaceRef,
+    selected_relative_scope: Option<String>,
     captured_policy: CapturedWorkspacePolicy,
+    placement: WorkspacePlacement,
     placement_reason: PlacementReason,
 ) -> WorkspaceAssignment {
     WorkspaceAssignment {
@@ -2005,9 +4949,11 @@ fn main_assignment(
         parent_session_id: None,
         assignment_revision: 1,
         workspace,
+        selected_relative_scope,
         source_access: SourceAccess::ReadWrite,
-        placement: WorkspacePlacement::MainDirect,
+        placement,
         placement_reason,
+        membership_attached: true,
         isolation_request: DelegationIsolationRequest::Omitted,
         captured_policy: Some(captured_policy),
         integration_target: None,
@@ -2064,43 +5010,41 @@ fn check_placement_ownership(assignment: &WorkspaceAssignment, record: &Workspac
     }
 }
 
-/// Under custody the parent's session root is the taken-over checkout, so its
-/// BASE workspace must come from the run's durable origin, never from the
-/// overwritten session root.
-fn base_root_under_custody(paths: &CodeDwellerPaths, custody_run_id: &str) -> WAResult<String> {
-    if let Some(meta) = load_worker_meta(paths, custody_run_id)? {
-        return Ok(meta.workspace_root);
-    }
-    if let Some(target) = sessions::read_session_workspace_state(paths, custody_run_id)?
-        .and_then(|run_state| run_state.run)
-        .and_then(|run| run.target_binding)
-    {
-        return Ok(target.effective_workspace_root);
-    }
-    Err(WorkspaceAssignmentError::CustodyMismatch {
-        session_id: custody_run_id.to_string(),
-        detail: "the taken-over run has no durable origin workspace".to_string(),
-    })
-}
-
-/// The identity of a taken-over run's private workspace: its recorded
-/// assignment when present, else derived from its durable worker metadata.
+/// The identity of a taken-over run's private workspace comes only from its
+/// durable assignment. F6 deliberately refuses metadata/path reconstruction:
+/// a stale or missing identity is recovery state, not permission to invent W.
 fn custody_workspace_for_run(paths: &CodeDwellerPaths, run_session_id: &str) -> WAResult<WorkspaceRef> {
-    if let Some(run_state) = sessions::read_session_workspace_state(paths, run_session_id)? {
-        if let Some(assignment) = decode_assignment(&run_state)? {
-            if assignment.placement == WorkspacePlacement::PrivateChild {
-                return Ok(assignment.workspace);
-            }
-        }
-    }
-    let meta = load_worker_meta(paths, run_session_id)?.ok_or_else(|| {
+    let run_state = sessions::read_session_workspace_state(paths, run_session_id)?.ok_or_else(|| {
         WorkspaceAssignmentError::CustodyMismatch {
             session_id: run_session_id.to_string(),
-            detail: "the taken-over run has no private workspace".to_string(),
+            detail: "the taken-over run has no durable session state".to_string(),
         }
     })?;
-    let parent = ensure_external_record(paths, &meta.workspace_root, meta.project_id.as_deref())?;
-    Ok(ensure_managed_subagent_record(paths, run_session_id, &meta, Some(parent.reference()))?.reference())
+    let assignment = decode_assignment(&run_state)?.ok_or_else(|| {
+        WorkspaceAssignmentError::CustodyMismatch {
+            session_id: run_session_id.to_string(),
+            detail: "the taken-over run has no durable workspace assignment".to_string(),
+        }
+    })?;
+    if assignment.placement != WorkspacePlacement::PrivateChild {
+        return Err(WorkspaceAssignmentError::CustodyMismatch {
+            session_id: run_session_id.to_string(),
+            detail: format!(
+                "takeover custody requires PrivateChild, found {:?}",
+                assignment.placement
+            ),
+        });
+    }
+    let record = validated_record(paths, &assignment.workspace)?;
+    if record.storage_ownership != WorkspaceStorageOwnership::ManagedSubagentCheckout
+        || record.managed_owner_session_id.as_deref() != Some(run_session_id)
+    {
+        return Err(WorkspaceAssignmentError::CustodyMismatch {
+            session_id: run_session_id.to_string(),
+            detail: "taken-over workspace identity is not owned by this private child".to_string(),
+        });
+    }
+    Ok(record.reference())
 }
 
 /// Keep the durable custody overlay in step with the custody marker. Called
@@ -2113,6 +5057,10 @@ pub(crate) fn sync_custody_overlay(paths: &CodeDwellerPaths, state: &mut Session
     let Some(mut assignment) = decode_assignment(state)? else {
         return Ok(false);
     };
+    // The exact base assignment must remain live while custody is entered or
+    // exited. Never clear custody and then discover that M/R was retired or
+    // replaced underneath it.
+    let base_record = validated_record(paths, &assignment.workspace)?;
     let desired = match state.active_takeover_run_id.clone() {
         None => None,
         Some(run_session_id) => {
@@ -2130,11 +5078,30 @@ pub(crate) fn sync_custody_overlay(paths: &CodeDwellerPaths, state: &mut Session
         }
     };
     if assignment.custody == desired {
+        let effective = match assignment.custody.as_ref() {
+            Some(custody) => validated_record(paths, &custody.workspace)?,
+            None => base_record,
+        };
+        state.workspace_root = Some(if assignment.custody.is_some() {
+            effective_root_of(&effective)
+        } else {
+            effective_root_for_scope(&effective, assignment.selected_relative_scope.as_deref())
+        });
         return Ok(false);
     }
     assignment.custody = desired;
+    assignment.schema = WORKSPACE_ASSIGNMENT_SCHEMA_VERSION;
     assignment.assignment_revision = assignment.assignment_revision.saturating_add(1);
     assignment.updated_at = Some(now_stamp());
+    let effective = match assignment.custody.as_ref() {
+        Some(custody) => validated_record(paths, &custody.workspace)?,
+        None => base_record,
+    };
+    state.workspace_root = Some(if assignment.custody.is_some() {
+        effective_root_of(&effective)
+    } else {
+        effective_root_for_scope(&effective, assignment.selected_relative_scope.as_deref())
+    });
     state.workspace_assignment = Some(encode_record(&assignment)?);
     Ok(true)
 }
@@ -2142,6 +5109,94 @@ pub(crate) fn sync_custody_overlay(paths: &CodeDwellerPaths, state: &mut Session
 // ---------------------------------------------------------------------------
 // Explicit migration / reconciliation (plan §8.1)
 // ---------------------------------------------------------------------------
+
+/// Prepare or reopen the one managed Main checkout for an ordinary session.
+/// The source target is always the session's real project root; the returned
+/// record is the managed M identity. No session assignment is written here.
+fn prepare_or_reuse_main_workspace(
+    paths: &CodeDwellerPaths,
+    state: &SessionWorkspaceState,
+    source_root: &str,
+) -> WAResult<WorkspaceRecord> {
+    let parent = ensure_external_record(paths, source_root, state.project_id.as_deref())?;
+    if let Some(existing) = find_managed_main_record(paths, &state.session_id)? {
+        if existing.parent_workspace.as_ref() != Some(&parent.reference()) {
+            return Err(WorkspaceAssignmentError::CorruptRecord {
+                record: format!("managed Main workspace of {}", state.session_id),
+                detail: "the managed Main workspace points at a different real project".to_string(),
+            });
+        }
+        let parent_repo = crate::worker_workspace::resolve_run_target_binding(
+            &parent.root,
+            parent.project_id.clone(),
+        )
+        .map_err(|error| WorkspaceAssignmentError::MainWorkspacePreparationFailed {
+            session_id: state.session_id.clone(),
+            detail: format!("resolve existing Main repository: {error:?}"),
+        })?
+        .repository_root
+        .unwrap_or_else(|| parent.root.clone());
+        crate::worker_filesystem::verify_worktree_owner(
+            Path::new(&parent_repo),
+            Path::new(&existing.root),
+            &state.session_id,
+        )
+        .map_err(|failure| WorkspaceAssignmentError::MainWorkspacePreparationFailed {
+            session_id: state.session_id.clone(),
+            detail: format!("reopen existing Main checkout: {}", failure.detail()),
+        })?;
+        crate::worker_workspace::finalize_main_workspace_allocation_residue(
+            paths,
+            &state.session_id,
+        )
+        .map_err(|detail| WorkspaceAssignmentError::MainWorkspacePreparationFailed {
+            session_id: state.session_id.clone(),
+            detail: format!("recover Main allocation residue: {detail}"),
+        })?;
+        return Ok(existing);
+    }
+
+    let target = crate::worker_workspace::resolve_run_target_binding(
+        source_root,
+        state.project_id.clone(),
+    )
+    .map_err(|_| WorkspaceAssignmentError::MainIsolationUnavailable {
+        session_id: state.session_id.clone(),
+    })?;
+    let owner = crate::worker_workspace::ManagedWorkspaceOwner::MainSession(
+        state.session_id.clone(),
+    );
+    let preparation = crate::worker_workspace::prepare_owned_workspace_for_owner(
+        paths,
+        &owner,
+        &target,
+    )
+    .map_err(|error| WorkspaceAssignmentError::MainWorkspacePreparationFailed {
+        session_id: state.session_id.clone(),
+        detail: error,
+    })?;
+    let record = match ensure_managed_main_record(paths, &state.session_id, &preparation, &parent) {
+        Ok(record) => record,
+        Err(error) => {
+            let _ = crate::worker_workspace::rollback_owned_workspace_preparation(paths, &preparation);
+            return Err(error);
+        }
+    };
+    if let Err(error) = crate::worker_workspace::finalize_owned_workspace_preparation(paths, &preparation) {
+        let retired = retire_workspace_record(paths, &record.workspace_id);
+        let rolled_back = crate::worker_workspace::rollback_owned_workspace_preparation(
+            paths,
+            &preparation,
+        );
+        return Err(WorkspaceAssignmentError::MainWorkspacePreparationFailed {
+            session_id: state.session_id.clone(),
+            detail: format!(
+                "finalize Main workspace preparation: {error}; retire={retired:?}; rollback={rolled_back:?}"
+            ),
+        });
+    }
+    Ok(record)
+}
 
 /// Materialize the Main assignment of a BOUND ordinary session from durable
 /// evidence: its recorded root, or the custody run's recorded origin while
@@ -2151,7 +5206,17 @@ fn materialize_main_assignment(paths: &CodeDwellerPaths, state: &mut SessionWork
     if state.run.is_some() {
         return Ok(false);
     }
-    if decode_assignment(state)?.is_some() {
+    if let Some(existing) = decode_assignment(state)? {
+        if existing.placement == WorkspacePlacement::MainIsolated {
+            crate::worker_workspace::finalize_main_workspace_allocation_residue(
+                paths,
+                &state.session_id,
+            )
+            .map_err(|detail| WorkspaceAssignmentError::MainWorkspacePreparationFailed {
+                session_id: state.session_id.clone(),
+                detail: format!("recover Main allocation residue: {detail}"),
+            })?;
+        }
         return sync_custody_overlay(paths, state);
     }
     let Some(mut policy) = decode_policy(state)? else {
@@ -2167,19 +5232,33 @@ fn materialize_main_assignment(paths: &CodeDwellerPaths, state: &mut SessionWork
         return Ok(false);
     }
     let base_root = match state.active_takeover_run_id.clone() {
-        Some(run_session_id) => base_root_under_custody(paths, &run_session_id)?,
+        Some(run_session_id) => {
+            return Err(WorkspaceAssignmentError::CustodyMismatch {
+                session_id: state.session_id.clone(),
+                detail: format!(
+                    "takeover marker {run_session_id} predates a durable base assignment; F6 refuses path/project fallback"
+                ),
+            })
+        }
         None => match normalized_root(&state.workspace_root) {
             Some(root) => root,
             None => return Ok(false),
         },
     };
-    if policy.isolate_main_agent {
-        return Err(WorkspaceAssignmentError::MainIsolationUnavailable {
-            session_id: state.session_id.clone(),
-        });
-    }
-    let record = ensure_external_record(paths, &base_root, state.project_id.as_deref())?;
-    if policy.bound_workspace.is_none() {
+    let (record, placement) = if policy.isolate_main_agent {
+        (
+            prepare_or_reuse_main_workspace(paths, state, &base_root)?,
+            WorkspacePlacement::MainIsolated,
+        )
+    } else {
+        (
+            ensure_external_record(paths, &base_root, state.project_id.as_deref())?,
+            WorkspacePlacement::MainDirect,
+        )
+    };
+    let selected_relative_scope =
+        selected_scope_for_assignment(&base_root, &record, state.project_id.as_deref())?;
+    if policy.bound_workspace.as_ref() != Some(&record.reference()) {
         policy.bound_workspace = Some(record.reference());
         state.workspace_policy = Some(encode_record(&policy)?);
     }
@@ -2188,7 +5267,14 @@ fn materialize_main_assignment(paths: &CodeDwellerPaths, state: &mut SessionWork
     } else {
         PlacementReason::SessionPolicy
     };
-    let assignment = main_assignment(state, record.reference(), policy.captured(), reason);
+    let assignment = main_assignment(
+        state,
+        record.reference(),
+        selected_relative_scope,
+        policy.captured(),
+        placement,
+        reason,
+    );
     state.workspace_assignment = Some(encode_record(&assignment)?);
     sync_custody_overlay(paths, state)?;
     Ok(true)
@@ -2214,19 +5300,67 @@ fn derive_run_assignment(
             )
         })
         .unwrap_or(false);
+    let parent_record_for_root = |root: &str| -> WAResult<WorkspaceRecord> {
+        match resolve_effective_workspace(paths, &run.parent_session_id, None)? {
+            EffectiveWorkspace::Assigned(resolved) => {
+                if workspace_root_key(&resolved.effective_root) != workspace_root_key(root) {
+                    return Err(WorkspaceAssignmentError::CorruptRecord {
+                        record: format!("parent workspace of run {}", state.session_id),
+                        detail: format!(
+                            "child target {root} does not match the parent's authoritative workspace {}",
+                            resolved.effective_root
+                        ),
+                    });
+                }
+                load_workspace_record(paths, &resolved.effective_workspace.workspace_id)?
+                    .ok_or_else(|| WorkspaceAssignmentError::CorruptRecord {
+                        record: format!("parent workspace of run {}", state.session_id),
+                        detail: format!(
+                            "authoritative workspace {} is missing",
+                            resolved.effective_workspace.workspace_id
+                        ),
+                    })
+            }
+            EffectiveWorkspace::Unassigned(_) | EffectiveWorkspace::Rootless => {
+                // Compatibility evidence for pre-F1 runs may have a target
+                // without a parent assignment. Preserve that history only when
+                // no authoritative parent exists; an invalid assignment above
+                // has already failed closed.
+                ensure_external_record(paths, root, state.project_id.as_deref())
+            }
+            EffectiveWorkspace::NotApplicable => ensure_external_record(
+                paths,
+                root,
+                state.project_id.as_deref(),
+            ),
+        }
+    };
     let private = |meta: &crate::worker_workspace::WorkerWorkspaceMeta, access: SourceAccess| -> WAResult<_> {
-        let parent = ensure_external_record(paths, &meta.workspace_root, meta.project_id.as_deref())?;
+        let parent = parent_record_for_root(&meta.workspace_root)?;
         let record = ensure_managed_subagent_record(paths, &state.session_id, meta, Some(parent.reference()))?;
         Ok((
             WorkspacePlacement::PrivateChild,
             access,
             record.reference(),
             Some(parent.reference()),
+            record.selected_relative_scope.clone(),
         ))
     };
     let shared = |root: &str| -> WAResult<_> {
-        let parent = ensure_external_record(paths, root, state.project_id.as_deref())?;
-        Ok((WorkspacePlacement::SharedParent, SourceAccess::ReadOnly, parent.reference(), None))
+        let parent = parent_record_for_root(root)?;
+        let selected_scope = run
+            .target_binding
+            .as_ref()
+            .and_then(|target| target.selected_relative_scope.clone())
+            .filter(|scope| !scope.is_empty())
+            .or_else(|| parent.selected_relative_scope.clone());
+        Ok((
+            WorkspacePlacement::SharedParent,
+            SourceAccess::ReadOnly,
+            parent.reference(),
+            None,
+            selected_scope,
+        ))
     };
     let derived = match (lease.map(|lease| lease.workspace_requirement), meta.as_ref()) {
         (Some(RunWorkspaceRequirement::Isolated), Some(meta)) => private(
@@ -2251,12 +5385,17 @@ fn derive_run_assignment(
                 .or_else(|| normalized_root(&state.workspace_root));
             match root {
                 Some(root) => {
-                    let parent = ensure_external_record(paths, &root, state.project_id.as_deref())?;
+                    let parent = parent_record_for_root(&root)?;
                     (
                         WorkspacePlacement::SharedParent,
                         SourceAccess::ReadWrite,
                         parent.reference(),
                         None,
+                        run.target_binding
+                            .as_ref()
+                            .and_then(|target| target.selected_relative_scope.clone())
+                            .filter(|scope| !scope.is_empty())
+                            .or_else(|| parent.selected_relative_scope.clone()),
                     )
                 }
                 None => return Ok(None),
@@ -2281,7 +5420,8 @@ fn derive_run_assignment(
             None => return Ok(None),
         },
     };
-    let (placement, source_access, workspace, integration_target) = derived;
+    let (placement, source_access, workspace, integration_target, selected_relative_scope) =
+        derived;
     let captured_policy = sessions::read_session_workspace_state(paths, &run.parent_session_id)
         .ok()
         .flatten()
@@ -2294,9 +5434,11 @@ fn derive_run_assignment(
         parent_session_id: Some(run.parent_session_id.clone()),
         assignment_revision: 1,
         workspace,
+        selected_relative_scope,
         source_access,
         placement,
         placement_reason: PlacementReason::LegacyPreserved,
+        membership_attached: true,
         isolation_request: DelegationIsolationRequest::Omitted,
         captured_policy,
         integration_target,
@@ -2345,6 +5487,7 @@ fn reconcile_run_state(paths: &CodeDwellerPaths, state: &mut SessionWorkspaceSta
         existing.placement_reason = PlacementReason::LegacyPreserved;
     }
     existing.workspace = derived.workspace;
+    existing.selected_relative_scope = derived.selected_relative_scope;
     existing.placement = derived.placement;
     existing.source_access = derived.source_access;
     existing.integration_target = derived.integration_target;
@@ -2460,14 +5603,19 @@ fn bind_state(
             assignment_revision: None,
         }));
     };
-    if policy.isolate_main_agent {
-        // Refused before anything is bound, so the user can still turn Main
-        // isolation off for this session.
-        return Err(WorkspaceAssignmentError::MainIsolationUnavailable {
-            session_id: state.session_id.clone(),
-        });
-    }
-    let record = ensure_external_record(paths, &root, state.project_id.as_deref())?;
+    let (record, placement) = if policy.isolate_main_agent {
+        (
+            prepare_or_reuse_main_workspace(paths, state, &root)?,
+            WorkspacePlacement::MainIsolated,
+        )
+    } else {
+        (
+            ensure_external_record(paths, &root, state.project_id.as_deref())?,
+            WorkspacePlacement::MainDirect,
+        )
+    };
+    let selected_relative_scope =
+        selected_scope_for_assignment(&root, &record, state.project_id.as_deref())?;
     if !policy.bound {
         policy.bound = true;
         policy.revision = policy.revision.saturating_add(1);
@@ -2479,12 +5627,26 @@ fn bind_state(
     } else {
         PlacementReason::SessionPolicy
     };
-    let assignment = main_assignment(state, record.reference(), policy.captured(), reason);
+    let assignment = main_assignment(
+        state,
+        record.reference(),
+        selected_relative_scope,
+        policy.captured(),
+        placement,
+        reason,
+    );
     state.workspace_policy = Some(encode_record(&policy)?);
     state.workspace_assignment = Some(encode_record(&assignment)?);
-    // Project the bound root into the session record so a later picker
-    // activation re-sends the root this assignment is bound to.
-    if state.workspace_root.as_deref().map(root_key) != Some(root_key(&root)) {
+    // Project ordinary project roots into the session record so a later picker
+    // activation re-sends the root this assignment is bound to. Just Chatting
+    // deliberately keeps its displayed/persisted root empty: `the_cave` is
+    // operational authority, not a user project and must not appear in the
+    // recent-project registry.
+    let just_chatting = state.workspace_selection == Some(sessions::WorkspaceSelection::JustChatting)
+        || (state.workspace_selection.is_none() && state.workspace_root.is_none());
+    if just_chatting {
+        state.workspace_root = None;
+    } else if state.workspace_root.as_deref().map(root_key) != Some(root_key(&root)) {
         state.workspace_root = Some(sessions::registered_project_root(paths, &root)?);
     }
     Ok(Some(SessionBinding {
@@ -2577,7 +5739,8 @@ pub(crate) fn record_delegation_assignment(
             isolation_request,
             may_mutate_project_or_execute,
         );
-        let (placement, source_access, workspace, integration_target) = match requirement {
+        let (placement, source_access, workspace, integration_target, selected_relative_scope) =
+            match requirement {
             RunWorkspaceRequirement::Isolated => {
                 let meta = load_worker_meta(paths, run_session_id)?
                     .ok_or_else(|| corrupt("an isolated run has no worker workspace metadata"))?;
@@ -2587,7 +5750,13 @@ pub(crate) fn record_delegation_assignment(
                 } else {
                     SourceAccess::ReadOnly
                 };
-                (WorkspacePlacement::PrivateChild, access, record.reference(), Some(parent))
+                (
+                    WorkspacePlacement::PrivateChild,
+                    access,
+                    record.reference(),
+                    Some(parent),
+                    record.selected_relative_scope.clone(),
+                )
             }
             // Shared membership points at the parent's already-authoritative
             // workspace identity. It never manufactures an integration edge:
@@ -2595,10 +5764,22 @@ pub(crate) fn record_delegation_assignment(
             // (plan §2.1). A mutating member's read-write access is exactly
             // its semantic capability — placement never grants authority.
             RunWorkspaceRequirement::SharedProjectReadWrite => {
-                (WorkspacePlacement::SharedParent, SourceAccess::ReadWrite, parent, None)
+                (
+                    WorkspacePlacement::SharedParent,
+                    SourceAccess::ReadWrite,
+                    parent,
+                    None,
+                    target.selected_relative_scope.clone().filter(|scope| !scope.is_empty()),
+                )
             }
             RunWorkspaceRequirement::SharedProjectReadOnly => {
-                (WorkspacePlacement::SharedParent, SourceAccess::ReadOnly, parent, None)
+                (
+                    WorkspacePlacement::SharedParent,
+                    SourceAccess::ReadOnly,
+                    parent,
+                    None,
+                    target.selected_relative_scope.clone().filter(|scope| !scope.is_empty()),
+                )
             }
         };
         let placement_reason = if decision.placement == placement {
@@ -2613,9 +5794,11 @@ pub(crate) fn record_delegation_assignment(
             parent_session_id: Some(run.parent_session_id.clone()),
             assignment_revision: 1,
             workspace,
+            selected_relative_scope,
             source_access,
             placement,
             placement_reason,
+            membership_attached: true,
             isolation_request,
             captured_policy: Some(binding.captured_policy),
             integration_target,
@@ -2692,6 +5875,14 @@ pub(crate) fn apply_root_change(
                 },
             });
         }
+        if let RootChange::Select(root) = change {
+            crate::tracked_folders::ensure_primary_root_disjoint(
+                paths,
+                &state.session_id,
+                root,
+            )
+            .map_err(|detail| WorkspaceAssignmentError::Storage { detail })?;
+        }
         return Ok(RootChangeOutcome::NotAssigned);
     };
     check_custody_consistency(state, &assignment)?;
@@ -2710,6 +5901,38 @@ pub(crate) fn apply_root_change(
             }),
         };
     }
+    if assignment.placement == WorkspacePlacement::MainIsolated {
+        // A managed Main assignment has two legitimate projections: the real
+        // project root kept on the session for project association, and M, the
+        // effective routed root. Accepting either is a re-projection only; it
+        // never changes the bound epoch or writes M as the project root.
+        let managed = validated_record(paths, &assignment.workspace)?;
+        let project_root = managed
+            .parent_workspace
+            .as_ref()
+            .map(|parent| validated_record(paths, parent))
+            .transpose()?
+            .map(|record| effective_root_for_scope(&record, managed.selected_relative_scope.as_deref()))
+            .or_else(|| normalized_root(&state.workspace_root))
+            .ok_or_else(|| WorkspaceAssignmentError::MainIsolationUnavailable {
+                session_id: state.session_id.clone(),
+            })?;
+        let effective_root = effective_root_of(&managed);
+        return match change {
+            RootChange::Clear => Err(WorkspaceAssignmentError::WorkspaceAlreadyBound {
+                session_id: state.session_id.clone(),
+            }),
+            RootChange::Select(root)
+                if root_key(&project_root) == root_key(root)
+                    || root_key(&effective_root) == root_key(root) => {
+                state.workspace_root = Some(sessions::registered_project_root(paths, &project_root)?);
+                Ok(RootChangeOutcome::Unchanged)
+            }
+            RootChange::Select(_) => Err(WorkspaceAssignmentError::WorkspaceAlreadyBound {
+                session_id: state.session_id.clone(),
+            }),
+        };
+    }
     if assignment.placement != WorkspacePlacement::MainDirect {
         return Err(WorkspaceAssignmentError::MainIsolationUnavailable {
             session_id: state.session_id.clone(),
@@ -2718,7 +5941,10 @@ pub(crate) fn apply_root_change(
     // An assignment exists only because the session bound its workspace
     // epoch, so the selected project/root is fixed (plan §2.2).
     let current = validated_record(paths, &assignment.workspace)?;
-    let effective_root = effective_root_of(&current);
+    let effective_root = effective_root_for_scope(
+        &current,
+        assignment.selected_relative_scope.as_deref(),
+    );
     match change {
         RootChange::Clear => Err(WorkspaceAssignmentError::WorkspaceAlreadyBound {
             session_id: state.session_id.clone(),
@@ -2754,12 +5980,15 @@ pub(crate) struct ResolvedWorkspace {
     pub project_id: Option<String>,
     pub workspace: WorkspaceRef,
     /// The assigned workspace record's raw checkout root (no selected scope
-    /// applied). F2 uses it as the conservative checkout-wide mutation-domain
-    /// key: aliases and overlapping subdirectories of one checkout must not
-    /// acquire independent mutation domains.
+    /// applied). Kept separately from the routed `base_root`.
     pub base_workspace_root: String,
     pub base_root: String,
     pub effective_workspace: WorkspaceRef,
+    /// The effective workspace record's raw checkout root (no selected scope
+    /// applied). Mutation coordination uses this durable checkout identity so
+    /// selected subdirectories cannot split locks when live Git discovery is
+    /// unavailable; custody naturally switches this root to W.
+    pub effective_workspace_root: String,
     pub effective_root: String,
     pub storage_ownership: WorkspaceStorageOwnership,
     pub source_access: SourceAccess,
@@ -2809,14 +6038,24 @@ fn resolve_assignment(
         Some(custody) => validated_record(paths, &custody.workspace)?,
         None => base.clone(),
     };
+    let base_root = effective_root_for_scope(
+        &base,
+        assignment.selected_relative_scope.as_deref(),
+    );
+    let effective_root = if assignment.custody.is_some() {
+        effective_root_of(&effective)
+    } else {
+        base_root.clone()
+    };
     Ok(ResolvedWorkspace {
         owner_session_id: assignment.owner_session_id.clone(),
         project_id: state.project_id.clone().or_else(|| base.project_id.clone()),
         workspace: base.reference(),
         base_workspace_root: base.root.clone(),
-        base_root: effective_root_of(&base),
+        base_root,
         effective_workspace: effective.reference(),
-        effective_root: effective_root_of(&effective),
+        effective_workspace_root: effective.root.clone(),
+        effective_root,
         storage_ownership: effective.storage_ownership,
         source_access: assignment.source_access,
         placement: assignment.placement,
@@ -2896,6 +6135,232 @@ pub(crate) fn resolve_effective_workspace(
     resolve_state(paths, &state, legacy_root)
 }
 
+/// F6 result-source truth derived from the durable assignment, never from
+/// global mode flags, a path string, run status, or the accidental presence of
+/// a private-worker metadata file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ResultSourceContext {
+    pub source_disposition: crate::worker_results::WorkerResultSourceDisposition,
+    pub observed_source_revision: crate::worker_results::WorkerObservedSourceRevision,
+    pub placement: WorkspacePlacement,
+}
+
+pub(crate) fn result_source_context(
+    paths: &CodeDwellerPaths,
+    run_session_id: &str,
+) -> WAResult<ResultSourceContext> {
+    let EffectiveWorkspace::Assigned(resolved) =
+        resolve_effective_workspace(paths, run_session_id, None)?
+    else {
+        return Err(WorkspaceAssignmentError::UnassignedOwner {
+            session_id: run_session_id.to_string(),
+        });
+    };
+    if !matches!(resolved.placement, WorkspacePlacement::PrivateChild | WorkspacePlacement::SharedParent)
+    {
+        return Err(WorkspaceAssignmentError::CorruptRecord {
+            record: format!("delegated result assignment of {run_session_id}"),
+            detail: format!("delegated run has unexpected placement {:?}", resolved.placement),
+        });
+    }
+    let source_disposition = match (resolved.placement, resolved.source_access) {
+        (WorkspacePlacement::PrivateChild, SourceAccess::ReadWrite) => {
+            crate::worker_results::WorkerResultSourceDisposition::PendingPrivateIntegration
+        }
+        (WorkspacePlacement::SharedParent, SourceAccess::ReadWrite) => {
+            crate::worker_results::WorkerResultSourceDisposition::AlreadyInEffectiveWorkspace
+        }
+        (WorkspacePlacement::PrivateChild | WorkspacePlacement::SharedParent, SourceAccess::ReadOnly) => {
+            crate::worker_results::WorkerResultSourceDisposition::NoSourceChanges
+        }
+        _ => unreachable!(),
+    };
+    Ok(ResultSourceContext {
+        source_disposition,
+        observed_source_revision: crate::worker_results::WorkerObservedSourceRevision {
+            workspace: resolved.effective_workspace.clone(),
+            assignment_revision: resolved.assignment_revision,
+            source_mutation_revision: workspace_source_mutation_revision(
+                paths,
+                &resolved.effective_workspace,
+            )?,
+        },
+        placement: resolved.placement,
+    })
+}
+
+/// Release only one shared run's durable membership. The workspace record and
+/// every other owner remain untouched. This is deliberately separate from run
+/// deletion so unresolved result/fallout evidence can continue to exist after
+/// the filesystem membership has ended.
+pub(crate) fn detach_shared_membership(
+    paths: &CodeDwellerPaths,
+    run_session_id: &str,
+) -> WAResult<bool> {
+    sessions::update_session_workspace_state::<bool, WorkspaceAssignmentError>(
+        paths,
+        run_session_id,
+        |state| {
+            let mut assignment = decode_assignment(state)?.ok_or_else(|| {
+                WorkspaceAssignmentError::UnassignedOwner {
+                    session_id: run_session_id.to_string(),
+                }
+            })?;
+            if assignment.owner_kind != AssignmentOwnerKind::DelegatedRun
+                || assignment.placement != WorkspacePlacement::SharedParent
+            {
+                return Err(WorkspaceAssignmentError::CorruptRecord {
+                    record: format!("shared membership of {run_session_id}"),
+                    detail: format!(
+                        "membership detach requires SharedParent, found {:?}/{:?}",
+                        assignment.owner_kind, assignment.placement
+                    ),
+                });
+            }
+            if !assignment.membership_attached {
+                return Ok(false);
+            }
+            assignment.membership_attached = false;
+            assignment.schema = WORKSPACE_ASSIGNMENT_SCHEMA_VERSION;
+            assignment.assignment_revision = assignment.assignment_revision.saturating_add(1);
+            assignment.updated_at = Some(now_stamp());
+            state.workspace_assignment = Some(encode_record(&assignment)?);
+            Ok(true)
+        },
+    )?
+    .ok_or_else(|| WorkspaceAssignmentError::UnassignedOwner {
+        session_id: run_session_id.to_string(),
+    })
+}
+
+/// F6 permanent-session deletion admission. External R is never Code Dweller
+/// source to delete, while managed M may disappear only after the authoritative
+/// F5 finalization has physically cleaned and retired this exact incarnation.
+/// Active takeover custody also blocks deletion rather than abandoning W.
+pub(crate) fn ensure_session_source_storage_deletion_safe(
+    paths: &CodeDwellerPaths,
+    state: &SessionWorkspaceState,
+) -> WAResult<()> {
+    let Some(assignment) = decode_assignment(state)? else {
+        // Legacy/unbound sessions own no proven managed source. Session-file
+        // deletion is allowed, but no source deletion authority is inferred.
+        return Ok(());
+    };
+    if state.active_takeover_run_id.is_some() || assignment.custody.is_some() {
+        return Err(WorkspaceAssignmentError::CustodyMismatch {
+            session_id: state.session_id.clone(),
+            detail: "permanent deletion cannot abandon active takeover custody; complete or discard the takeover first"
+                .to_string(),
+        });
+    }
+    match assignment.placement {
+        WorkspacePlacement::MainDirect => Ok(()),
+        WorkspacePlacement::MainIsolated => {
+            let record = load_workspace_record(paths, &assignment.workspace.workspace_id)?
+                .ok_or_else(|| WorkspaceAssignmentError::MissingWorkspaceRecord {
+                    workspace_id: assignment.workspace.workspace_id.clone(),
+                })?;
+            if record.incarnation != assignment.workspace.incarnation
+                || record.storage_ownership != WorkspaceStorageOwnership::ManagedMainCheckout
+            {
+                return Err(WorkspaceAssignmentError::CorruptRecord {
+                    record: format!("workspace assignment of {}", state.session_id),
+                    detail: "managed Main deletion identity no longer matches the assigned M incarnation"
+                        .to_string(),
+                });
+            }
+            if record.lifecycle != WorkspaceLifecycle::Retired {
+                return Err(WorkspaceAssignmentError::ManagedMainNotFinalized {
+                    workspace_id: record.workspace_id,
+                });
+            }
+            Ok(())
+        }
+        placement => Err(WorkspaceAssignmentError::CorruptRecord {
+            record: format!("ordinary session assignment of {}", state.session_id),
+            detail: format!("ordinary session unexpectedly has placement {placement:?}"),
+        }),
+    }
+}
+
+/// Reconstruct only the *protected path* of an unreadable indexed private
+/// worktree, never its missing authority or mutation revision. This is a
+/// disjointness witness, not a workspace-recovery operation: the corrupt
+/// worker itself still fails every authoritative assignment check.
+///
+/// An index key alone is not evidence of a protected root. Require a distinct
+/// owner-session assignment, a physical Git worktree and its durable owner
+/// marker. The marker also supports historical workers whose secondary
+/// workspace metadata was damaged in the same system interruption.
+fn protected_root_for_corrupt_indexed_worker(
+    paths: &CodeDwellerPaths,
+    index_key: &str,
+    indexed_workspace_id: &str,
+) -> WAResult<Option<String>> {
+    let Some(run_id) = index_key.strip_prefix("managed_subagent_checkout:") else {
+        return Ok(None);
+    };
+    if !run_id.starts_with("sess-") || !run_id.bytes().all(|byte| {
+        byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_'
+    }) {
+        return Ok(None);
+    }
+    let raw = match fs::read(record_path(paths, indexed_workspace_id)?) {
+        Ok(bytes) if !bytes.is_empty() && bytes.iter().all(|byte| *byte == 0) => bytes,
+        _ => return Ok(None),
+    };
+    // A record with arbitrary parse errors cannot be treated as an
+    // interrupted zero-write. Keep the fail-closed behavior in that case.
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    let Some(state) = sessions::read_session_workspace_state(paths, run_id)? else {
+        return Ok(None);
+    };
+    let Some(assignment) = decode_assignment(&state)? else { return Ok(None) };
+    let Some(run) = state.run.as_ref() else { return Ok(None) };
+    if state.session_id != run_id
+        || assignment.owner_session_id != run_id
+        || assignment.owner_kind != AssignmentOwnerKind::DelegatedRun
+        || assignment.placement != WorkspacePlacement::PrivateChild
+        || assignment.workspace.workspace_id != indexed_workspace_id
+        || assignment.parent_session_id.as_deref() != Some(run.parent_session_id.as_str())
+    {
+        return Ok(None);
+    }
+    let Some(root) = state.workspace_root.as_deref() else { return Ok(None) };
+    let Some(repository) = run.target_binding.as_ref().and_then(|binding| binding.repository_root.as_deref()) else {
+        return Ok(None);
+    };
+    let (Ok(checkout), Ok(repository)) = (
+        Path::new(root).canonicalize(), Path::new(repository).canonicalize(),
+    ) else { return Ok(None) };
+    if checkout.file_name().and_then(|part| part.to_str()) != Some("checkout")
+        || checkout.parent().and_then(|dir| dir.file_name()).and_then(|part| part.to_str()) != Some(run_id)
+    {
+        return Ok(None);
+    }
+    if crate::worker_filesystem::verify_worktree_owner(&repository, &checkout, run_id).is_err() {
+        return Ok(None);
+    }
+    match crate::worker_workspace::load_meta(paths, run_id) {
+        Ok(Some(meta)) => {
+            if meta.run_session_id != run_id
+                || root_key(&meta.worktree_path) != root_key(root)
+                || root_key(&meta.repo_root) != root_key(repository.to_string_lossy().as_ref())
+            {
+                return Ok(None);
+            }
+        }
+        Ok(None) | Err(_) => {
+            // Damaged worker metadata cannot authorize recovery. The separate
+            // Git owner marker still proves which checkout must be protected.
+        }
+    }
+    Ok(Some(crate::paths::strip_windows_verbatim_prefix(checkout)
+        .to_string_lossy().into_owned()))
+}
+
 /// Resolve the complete assignment identity consumed by execution admission.
 /// No worker metadata is required to establish filesystem identity. Private
 /// worker metadata remains a compatibility source for its environment
@@ -2918,6 +6383,13 @@ pub(crate) fn resolve_execution_assignment(
             session_id: owner_session_id.to_string(),
         }
     })?;
+    if assignment.placement == WorkspacePlacement::SharedParent
+        && !assignment.membership_attached
+    {
+        return Err(WorkspaceAssignmentError::UnassignedOwner {
+            session_id: owner_session_id.to_string(),
+        });
+    }
     let workspace_record = validated_record(paths, &resolved.effective_workspace)?;
     let authorized_source_scope = resolved.effective_root.clone();
     let writable_scopes = match resolved.source_access {
@@ -2925,14 +6397,34 @@ pub(crate) fn resolve_execution_assignment(
         SourceAccess::ReadOnly => Vec::new(),
     };
     let mut protected_roots = Vec::new();
-    for workspace_id in read_index(paths).entries.into_values() {
-        let Some(record) = load_workspace_record(paths, &workspace_id)? else {
-            continue;
+    let current_checkout_key =
+        crate::worker_workspace::workspace_mutation_domain_key_from_checkout_root(&workspace_record.root);
+    for (index_key, workspace_id) in read_index(paths).entries {
+        let record = match load_workspace_record(paths, &workspace_id) {
+            Ok(record) => record,
+            Err(error @ WorkspaceAssignmentError::CorruptRecord { .. }) => {
+                // An unrelated zero-filled worker record must not make EVERY
+                // execution owner unusable. Never restore the corrupt record's
+                // authority here. Independently prove only its protected
+                // physical checkout from its index key, owner session and
+                // Git worktree owner marker. An unprovable root still fails
+                // closed: it might overlap the current writable scope.
+                let protected = protected_root_for_corrupt_indexed_worker(
+                    paths, &index_key, &workspace_id,
+                )?.ok_or(error)?;
+                protected_roots.push(protected);
+                continue;
+            }
+            Err(error) => return Err(error),
         };
+        let Some(record) = record else { continue };
         if record.lifecycle != WorkspaceLifecycle::Active
             || record.reference() == resolved.effective_workspace
-            || workspace_mutation_domain_key_for_execution(&record.root)
-                == workspace_mutation_domain_key_for_execution(&workspace_record.root)
+            || workspace_records_share_mutation_domain(
+                &record.root,
+                &workspace_record.root,
+                &current_checkout_key,
+            )
         {
             continue;
         }
@@ -2982,7 +6474,7 @@ pub(crate) fn resolve_execution_assignment(
         capability_revision: assignment.capability_revision,
         environment_identity,
         environment_generation,
-        permission_state_fingerprint: crate::tool_loop::effective_policy_fingerprint(paths),
+        permission_state_fingerprint: crate::tool_loop::execution_authority_policy_fingerprint(paths),
         permission_revision: crate::permissions::execution_permission_revision(paths),
         backend_policy_revision: crate::sandbox_account::DEDICATED_USER_BACKEND_POLICY_REVISION,
         custody_run_session_id: resolved.custody_run_session_id,
@@ -2991,6 +6483,30 @@ pub(crate) fn resolve_execution_assignment(
 
 fn workspace_mutation_domain_key_for_execution(root: &str) -> String {
     crate::worker_workspace::workspace_mutation_domain_key(root)
+}
+
+/// Assignment records already store canonical checkout roots. Comparing
+/// those physical roots is sufficient for independent worktrees. Previously
+/// each permit revalidation spawned Git for every indexed workspace record.
+/// Retain full Git resolution for overlapping/nested checkout candidates.
+/// Disjoint legacy subdirectory records remain conservatively protected.
+fn workspace_records_share_mutation_domain(
+    candidate_root: &str,
+    active_root: &str,
+    active_checkout_key: &str,
+) -> bool {
+    let candidate_key =
+        crate::worker_workspace::workspace_mutation_domain_key_from_checkout_root(candidate_root);
+    if candidate_key == active_checkout_key {
+        return true;
+    }
+    if crate::path_safety::is_within(&candidate_key, active_checkout_key)
+        || crate::path_safety::is_within(active_checkout_key, &candidate_key)
+    {
+        return workspace_mutation_domain_key_for_execution(candidate_root)
+            == workspace_mutation_domain_key_for_execution(active_root);
+    }
+    false
 }
 
 /// B2: fail closed when a writable scope and an independently protected root
@@ -3069,6 +6585,27 @@ pub struct WorkspacePolicyProjection {
     pub provenance: PolicyProvenance,
 }
 
+/// F7 read-only lifecycle truth for an isolated Main workspace. This survives
+/// states where normal assignment resolution intentionally refuses a workspace
+/// that is already finalizing, so reload never has to infer whether M→R can be
+/// started, retried, or is already complete.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MainWorkspaceProjection {
+    pub workspace: WorkspaceRef,
+    pub root: String,
+    /// ready | in_progress | conflict | completed
+    pub finalization_state: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub finalization_action: Option<MainFinalizationAction>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result_revision: Option<u32>,
+    pub conflict_paths: Vec<String>,
+    pub blockers: Vec<MainFinalizationBlocker>,
+    pub can_integrate: bool,
+    pub can_discard: bool,
+}
+
 /// Backend-owned projection of one session's policy and assignment. Every
 /// non-assigned state is named; nothing here describes a fallback.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -3084,7 +6621,52 @@ pub struct SessionWorkspaceStatus {
     pub resolution: String,
     /// The unassigned reason or blocked refusal code.
     pub reason: Option<String>,
+    /// The user-owned project root (R), kept separate from the effective
+    /// R/M/W checkout. During takeover this remains R while assignment routes
+    /// execution into the custody workspace.
+    pub project_root: Option<String>,
     pub assignment: Option<ResolvedWorkspace>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub main_workspace: Option<MainWorkspaceProjection>,
+}
+
+fn project_root_for_workspace(
+    paths: &CodeDwellerPaths,
+    workspace: &WorkspaceRef,
+) -> WAResult<String> {
+    let mut current = workspace.clone();
+    for _ in 0..4 {
+        // Project identity is historical ownership truth, not execution
+        // authority. Main finalization intentionally retires M, but its exact
+        // incarnation and parent chain still identify the user's R. Do not use
+        // validated_record here: it rejects finalizing/retired records by
+        // design and would make the Project label disappear after completion.
+        let record = load_workspace_record(paths, &current.workspace_id)?.ok_or_else(|| {
+            WorkspaceAssignmentError::MissingWorkspaceRecord {
+                workspace_id: current.workspace_id.clone(),
+            }
+        })?;
+        if record.incarnation != current.incarnation {
+            return Err(WorkspaceAssignmentError::StaleIncarnation {
+                workspace_id: current.workspace_id.clone(),
+                expected: current.incarnation.clone(),
+                actual: record.incarnation,
+            });
+        }
+        if record.storage_ownership == WorkspaceStorageOwnership::ExternalUserCheckout {
+            return Ok(effective_root_of(&record));
+        }
+        current = record.parent_workspace.clone().ok_or_else(|| {
+            WorkspaceAssignmentError::CorruptRecord {
+                record: record.workspace_id.clone(),
+                detail: "managed workspace has no project-parent workspace".to_string(),
+            }
+        })?;
+    }
+    Err(WorkspaceAssignmentError::CorruptRecord {
+        record: workspace.workspace_id.clone(),
+        detail: "workspace parent chain did not reach the user project".to_string(),
+    })
 }
 
 fn snake_name<T: Serialize>(value: &T) -> String {
@@ -3092,6 +6674,89 @@ fn snake_name<T: Serialize>(value: &T) -> String {
         .ok()
         .and_then(|value| value.as_str().map(str::to_string))
         .unwrap_or_default()
+}
+
+fn main_workspace_projection(
+    paths: &CodeDwellerPaths,
+    state: &sessions::SessionWorkspaceState,
+) -> Option<MainWorkspaceProjection> {
+    if state.run.is_some() {
+        return None;
+    }
+    let assignment = decode_assignment(state).ok().flatten()?;
+    if assignment.owner_kind != AssignmentOwnerKind::MainSession
+        || assignment.placement != WorkspacePlacement::MainIsolated
+    {
+        return None;
+    }
+    let record = load_workspace_record(paths, &assignment.workspace.workspace_id)
+        .ok()
+        .flatten()?;
+    if record.incarnation != assignment.workspace.incarnation
+        || record.storage_ownership != WorkspaceStorageOwnership::ManagedMainCheckout
+        || record.managed_owner_session_id.as_deref() != Some(state.session_id.as_str())
+    {
+        return None;
+    }
+    let finalization = record.main_finalization.as_ref();
+    let completed = record.lifecycle == WorkspaceLifecycle::Retired && finalization.is_some();
+    let conflicted = finalization.is_some_and(|value| !value.conflict_paths.is_empty());
+    let finalization_state = if completed {
+        "completed"
+    } else if conflicted {
+        "conflict"
+    } else if finalization.is_some() {
+        "in_progress"
+    } else {
+        "ready"
+    };
+    let action = finalization.map(|value| value.action);
+    let mut blockers = Vec::new();
+    if !completed && finalization.is_none() {
+        match main_finalization_blockers(paths, &state.session_id, &record.reference()) {
+            Ok(found) => blockers = found,
+            Err(error) => blockers.push(MainFinalizationBlocker {
+                kind: "finalization_preflight".to_string(),
+                owner_session_id: Some(state.session_id.clone()),
+                result_revision: None,
+                detail: format!(
+                    "Main workspace dependencies could not be verified ({})",
+                    error.code()
+                ),
+            }),
+        }
+        if let Err(error) = main_external_integration_target(paths, &record) {
+            blockers.push(MainFinalizationBlocker {
+                kind: "integration_target".to_string(),
+                owner_session_id: Some(state.session_id.clone()),
+                result_revision: None,
+                detail: format!(
+                    "The project target for Main's private workspace could not be verified ({})",
+                    error.code()
+                ),
+            });
+        }
+    }
+    let available = blockers.is_empty();
+    let can_integrate = available
+        && !completed
+        && action.is_none_or(|value| value == MainFinalizationAction::Integrate);
+    let can_discard = available
+        && !completed
+        && action.is_none_or(|value| value == MainFinalizationAction::Discard);
+    Some(MainWorkspaceProjection {
+        workspace: record.reference(),
+        root: effective_root_of(&record),
+        finalization_state: finalization_state.to_string(),
+        finalization_action: action,
+        result_revision: finalization.and_then(|value| value.result_revision),
+        conflict_paths: finalization
+            .map(|value| value.conflict_paths.clone())
+            .unwrap_or_default(),
+        blockers,
+        can_integrate,
+        can_discard,
+    })
 }
 
 pub(crate) fn workspace_status_for_session(
@@ -3105,7 +6770,9 @@ pub(crate) fn workspace_status_for_session(
         policy: None,
         resolution: "not_applicable".to_string(),
         reason: None,
+        project_root: None,
         assignment: None,
+        main_workspace: None,
     };
     if crate::code_mode::is_incognito_session_id(session_id) {
         return Ok(not_applicable("not_applicable"));
@@ -3137,6 +6804,14 @@ pub(crate) fn workspace_status_for_session(
             Err(error) => status.policy_state = error.code().to_string(),
         }
     }
+    status.main_workspace = main_workspace_projection(paths, &state);
+    // Project association must survive an execution assignment becoming
+    // temporarily/finally unroutable (takeover, conflict, finalization,
+    // retirement). Derive R from the durable base assignment before asking the
+    // execution resolver whether the effective workspace is currently usable.
+    if let Ok(Some(assignment)) = decode_assignment(&state) {
+        status.project_root = project_root_for_workspace(paths, &assignment.workspace).ok();
+    }
     match resolve_state(paths, &state, None) {
         Ok(EffectiveWorkspace::Assigned(resolved)) => {
             status.resolution = "assigned".to_string();
@@ -3148,6 +6823,12 @@ pub(crate) fn workspace_status_for_session(
         }
         Ok(EffectiveWorkspace::Rootless) => status.resolution = "rootless".to_string(),
         Ok(EffectiveWorkspace::NotApplicable) => {}
+        Err(WorkspaceAssignmentError::MainIsolationUnavailable { .. })
+            if status.policy.as_ref().is_some_and(|policy| !policy.bound) =>
+        {
+            status.resolution = "unassigned".to_string();
+            status.reason = Some(snake_name(&UnassignedReason::PreBind));
+        }
         Err(error) => {
             status.resolution = "blocked".to_string();
             status.reason = Some(error.code().to_string());
@@ -3191,6 +6872,7 @@ mod tests {
     use super::*;
     use crate::sessions::{RunCapabilityLease, RunCreationAuthority};
     use serde_json::json;
+    use std::collections::HashSet;
     use tempfile::TempDir;
 
     // -- fixtures ------------------------------------------------------------
@@ -3217,6 +6899,21 @@ mod tests {
         );
     }
 
+    fn git_text(repo: &Path, args: &[&str]) -> String {
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(args)
+            .output()
+            .expect("git runs");
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    }
+
     /// A committed Git checkout, returned in canonical (verbatim-free) form.
     fn git_repo(temp: &TempDir, name: &str) -> PathBuf {
         let repo = temp.path().join(name);
@@ -3239,6 +6936,427 @@ mod tests {
 
     fn text(path: &Path) -> String {
         path.to_string_lossy().to_string()
+    }
+
+    #[test]
+    fn external_workspace_record_refuses_an_unresolvable_root() {
+        let temp = TempDir::new().unwrap();
+        let paths = paths_for(&temp);
+        let missing = temp.path().join("missing-external-root");
+
+        let error = ensure_external_record(&paths, &text(&missing), None)
+            .expect_err("a durable authority record must not store a lexical root");
+        assert!(format!("{error:?}").contains("canonical"), "{error:?}");
+    }
+
+    #[test]
+    fn external_workspace_record_collapses_existing_path_aliases() {
+        let temp = TempDir::new().unwrap();
+        let paths = paths_for(&temp);
+        let root = plain_dir(&temp, "external-root");
+        let alias = root.join(".");
+
+        let first = ensure_external_record(&paths, &text(&root), None).unwrap();
+        let second = ensure_external_record(&paths, &text(&alias), None).unwrap();
+        assert_eq!(first.workspace_id, second.workspace_id);
+        assert_eq!(first.root, second.root);
+    }
+
+    #[test]
+    fn damaged_main_workspace_recovery_archives_exact_evidence_and_rotates_authority() {
+        let temp = TempDir::new().unwrap();
+        let paths = paths_for(&temp);
+        let root = git_repo(&temp, "authority-recovery-root");
+        let session_id = "sess-workspace-damaged-main";
+        main_session(&paths, session_id, Some(&root));
+        delegation_binding(&paths, session_id);
+        let mut state = state(&paths, session_id);
+        let previous = decode_assignment(&state).unwrap().unwrap();
+        let previous_reference = previous.workspace.clone();
+        let source = vec![0u8; 583];
+        let original_file = record_path(&paths, &previous_reference.workspace_id).unwrap();
+        fs::write(&original_file, &source).unwrap();
+
+        let preview = preview_corrupt_main_workspace_recovery(&paths, &state)
+            .unwrap().expect("zeroed record with independent root/index and policy is recoverable");
+        assert_eq!(preview.damaged_workspace_id, previous_reference.workspace_id);
+        assert_eq!(preview.source_root, text(&root));
+        assert!(recover_corrupt_main_workspace_binding(
+            &paths, &mut state, &preview.damaged_workspace_id, "wrong-evidence-sha",
+        ).is_err());
+        assert_eq!(fs::read(&original_file).unwrap(), source);
+
+        let receipt = recover_corrupt_main_workspace_binding(
+            &paths, &mut state, &preview.damaged_workspace_id, &preview.expected_evidence_sha256,
+        ).unwrap();
+        assert_ne!(receipt.replacement_workspace, previous_reference);
+        assert_eq!(fs::read(&original_file).unwrap(), source, "original record stays intact");
+        assert_eq!(fs::read(Path::new(&receipt.evidence_directory).join("workspace-record.original.bin")).unwrap(), source);
+        assert!(Path::new(&receipt.evidence_directory).join("index.original.json").is_file());
+        let current = decode_assignment(&state).unwrap().unwrap();
+        assert_eq!(current.workspace, receipt.replacement_workspace);
+        assert_eq!(current.assignment_revision, previous.assignment_revision + 1);
+        assert_eq!(current.source_access, previous.source_access);
+        assert_eq!(current.selected_relative_scope, previous.selected_relative_scope);
+        assert_eq!(current.captured_policy, previous.captured_policy);
+        assert_eq!(decode_policy(&state).unwrap().unwrap().bound_workspace, Some(current.workspace.clone()));
+        assert!(validated_record(&paths, &previous_reference).is_err());
+        let new_record = validated_record(&paths, &current.workspace).unwrap();
+        assert_eq!(new_record.source_mutation_revision, 0);
+        assert_eq!(new_record.root, text(&root));
+        assert_eq!(ensure_external_record(&paths, &text(&root), None).unwrap().reference(), current.workspace);
+
+        // Reopening the old session after an interrupted session write reuses
+        // the checkpoint and SAME replacement identity, not a second new one.
+        let mut unsaved_session = super::tests::state(&paths, session_id);
+        let repeated = recover_corrupt_main_workspace_binding(
+            &paths, &mut unsaved_session, &preview.damaged_workspace_id, &preview.expected_evidence_sha256,
+        ).unwrap();
+        assert_eq!(repeated.replacement_workspace, receipt.replacement_workspace);
+        assert_eq!(fs::read(&original_file).unwrap(), source);
+    }
+
+    #[test]
+    fn corrupt_workspace_recovery_refuses_without_independent_scope_or_index_evidence() {
+        let temp = TempDir::new().unwrap();
+        let paths = paths_for(&temp);
+        let root = git_repo(&temp, "authority-recovery-refusals");
+        let session_id = "sess-workspace-refusal-main";
+        main_session(&paths, session_id, Some(&root));
+        delegation_binding(&paths, session_id);
+        let state = state(&paths, session_id);
+        let workspace = decode_assignment(&state).unwrap().unwrap().workspace;
+        let path = record_path(&paths, &workspace.workspace_id).unwrap();
+        fs::write(&path, b"not JSON but not a crash-zero record").unwrap();
+        assert!(preview_corrupt_main_workspace_recovery(&paths, &state).unwrap().is_none());
+        fs::write(&path, vec![0u8; 583]).unwrap();
+        let mut in_custody = state.clone();
+        in_custody.active_takeover_run_id = Some("sess-active-takeover".to_string());
+        assert!(preview_corrupt_main_workspace_recovery(&paths, &in_custody).unwrap().is_none());
+        let mut broadened = state.clone();
+        let mut assignment = decode_assignment(&broadened).unwrap().unwrap();
+        assignment.selected_relative_scope = Some("other-unverified-scope".to_string());
+        broadened.workspace_assignment = Some(encode_record(&assignment).unwrap());
+        assert!(preview_corrupt_main_workspace_recovery(&paths, &broadened).unwrap().is_none());
+
+        let mut index = read_index(&paths);
+        index.entries.insert(external_index_key(&text(&root)), new_workspace_id());
+        write_index(&paths, &index).unwrap();
+        assert!(preview_corrupt_main_workspace_recovery(&paths, &state).unwrap().is_none());
+    }
+
+    #[test]
+    fn corrupt_terminal_private_worker_recovery_requires_independent_checkout_evidence() {
+        let temp = TempDir::new().unwrap();
+        let paths = paths_for(&temp);
+        let repo = git_repo(&temp, "private-corrupt-recovery");
+        let parent = "sess-private-corrupt-main";
+        main_session(&paths, parent, Some(&repo));
+        let binding = delegation_binding(&paths, parent);
+        let main_assignment = assignment(&paths, parent);
+        let parent_record = record(&paths, &main_assignment.workspace);
+        let (run_id, checkout, worker_assignment) = private_child_of_main(
+            &paths, parent, &binding, &parent_record,
+        );
+        let mut worker = state(&paths, &run_id);
+        let original = decode_assignment(&worker).unwrap().unwrap();
+        assert_eq!(original.workspace, worker_assignment.workspace);
+        let original_file = record_path(&paths, &original.workspace.workspace_id).unwrap();
+        fs::write(&original_file, vec![0; 1013]).unwrap();
+        assert!(preview_corrupt_worker_workspace_recovery(&paths, &worker).unwrap().is_none(),
+            "a nonterminal worker must never be rebound during execution");
+
+        worker.run.as_mut().unwrap().status = sessions::RunStatus::Failed;
+        let preview = preview_corrupt_worker_workspace_recovery(&paths, &worker)
+            .unwrap().expect("terminal worker with intact checkout and metadata can rotate its identity");
+        assert_eq!(preview.recovery_kind, "terminal_private_worker");
+        assert_eq!(Path::new(&preview.source_root).canonicalize().unwrap(), checkout.canonicalize().unwrap());
+        let receipt = recover_corrupt_terminal_worker_binding(
+            &paths, &mut worker, &preview.damaged_workspace_id, &preview.expected_evidence_sha256,
+        ).unwrap();
+        assert_ne!(receipt.replacement_workspace, original.workspace);
+        assert_eq!(fs::read(&original_file).unwrap(), vec![0; 1013]);
+        assert_eq!(fs::read(Path::new(&receipt.evidence_directory).join("workspace-record.original.bin")).unwrap(), vec![0; 1013]);
+        let updated = decode_assignment(&worker).unwrap().unwrap();
+        assert_eq!(updated.assignment_revision, original.assignment_revision + 1);
+        assert_eq!(updated.source_access, original.source_access);
+        assert_eq!(updated.integration_target, original.integration_target,
+            "never retarget a worker to an unverified integration parent");
+        assert_eq!(worker.run.as_ref().unwrap().status, sessions::RunStatus::Failed);
+        let recovered = validated_record(&paths, &updated.workspace).unwrap();
+        assert_eq!(recovered.source_mutation_revision, 0);
+        assert_eq!(recovered.managed_owner_session_id.as_deref(), Some(run_id.as_str()));
+        assert_eq!(recovered.parent_workspace, original.integration_target);
+        assert!(validated_record(&paths, &original.workspace).is_err());
+    }
+
+    #[test]
+    fn unrelated_zeroed_worker_record_protects_its_checkout_without_blocking_main() {
+        let temp = TempDir::new().unwrap();
+        let paths = paths_for(&temp);
+        let repo = git_repo(&temp, "unrelated-corrupt-protection");
+        let parent = "sess-corrupt-protection-main";
+        main_session(&paths, parent, Some(&repo));
+        let binding = delegation_binding(&paths, parent);
+        let main_workspace = assignment(&paths, parent).workspace;
+        let main_record = record(&paths, &main_workspace);
+        let (run_id, checkout, child) = private_child_of_main(&paths, parent, &binding, &main_record);
+
+        fs::write(record_path(&paths, &child.workspace.workspace_id).unwrap(), vec![0; 1013]).unwrap();
+        assert!(validated_record(&paths, &child.workspace).is_err(),
+            "corrupt worker must NOT regain execution authority");
+        let index_key = managed_subagent_index_key(&run_id);
+        let protected = protected_root_for_corrupt_indexed_worker(
+            &paths, &index_key, &child.workspace.workspace_id,
+        ).unwrap().expect("independent owner marker and session bind the physical root");
+        assert_eq!(root_key(&protected), root_key(&text(&checkout)));
+        let main_execution = resolve_execution_assignment(&paths, parent)
+            .expect("unrelated corrupted worker must not make healthy Main unusable");
+        assert!(main_execution.protected_roots.iter().any(|root| root_key(root) == root_key(&text(&checkout))));
+        assert!(validate_writable_protected_disjoint(&[text(&checkout)], &[protected]).is_err(),
+            "corrupt checkout must stay protected against overlapping writes");
+        assert!(resolve_execution_assignment(&paths, &run_id).is_err(),
+            "worker with corrupt authority still fails closed");
+
+        // Simulate the same power-loss damage in the secondary metadata. The
+        // independent Git owner marker still proves the root we must protect.
+        fs::write(crate::worker_workspace::meta_dir(&paths, &run_id).join("workspace.json"), vec![0; 400]).unwrap();
+        assert!(protected_root_for_corrupt_indexed_worker(
+            &paths, &index_key, &child.workspace.workspace_id,
+        ).unwrap().is_some());
+        assert!(resolve_execution_assignment(&paths, parent).is_ok());
+    }
+
+    #[test]
+    fn corrupt_indexed_workspace_without_verified_owner_cannot_be_skipped() {
+        let temp = TempDir::new().unwrap();
+        let paths = paths_for(&temp);
+        let repo = git_repo(&temp, "unprovable-corrupt-protection");
+        let parent = "sess-unprovable-corrupt-main";
+        main_session(&paths, parent, Some(&repo));
+        let binding = delegation_binding(&paths, parent);
+        let main_workspace = assignment(&paths, parent).workspace;
+        let main_record = record(&paths, &main_workspace);
+        let (run_id, _checkout, child) = private_child_of_main(&paths, parent, &binding, &main_record);
+        fs::write(record_path(&paths, &child.workspace.workspace_id).unwrap(), vec![0; 1013]).unwrap();
+        let index_key = managed_subagent_index_key(&run_id);
+        sessions::set_session_workspace_root_raw(&paths, &run_id, Some(text(&repo))).unwrap();
+        assert!(protected_root_for_corrupt_indexed_worker(&paths, &index_key, &child.workspace.workspace_id)
+            .unwrap().is_none(), "a substituted project root is not the worker checkout");
+        assert!(resolve_execution_assignment(&paths, parent).is_err(),
+            "unprovable protection must not widen Main execution authority");
+    }
+
+    #[test]
+    fn terminal_private_worker_with_damaged_secondary_metadata_stays_blocked() {
+        let temp = TempDir::new().unwrap();
+        let paths = paths_for(&temp);
+        let repo = git_repo(&temp, "private-corrupt-metadata-refusal");
+        let parent = "sess-corrupt-worker-parent";
+        main_session(&paths, parent, Some(&repo));
+        let binding = delegation_binding(&paths, parent);
+        let main_assignment = assignment(&paths, parent);
+        let parent_record = record(&paths, &main_assignment.workspace);
+        let (run_id, _, worker_assignment) = private_child_of_main(
+            &paths, parent, &binding, &parent_record,
+        );
+        let mut state = state(&paths, &run_id);
+        state.run.as_mut().unwrap().status = sessions::RunStatus::Failed;
+        fs::write(record_path(&paths, &worker_assignment.workspace.workspace_id).unwrap(), vec![0; 1013]).unwrap();
+        let worker_meta = paths.data_root.join("worker-workspaces").join(&run_id).join("workspace.json");
+        fs::write(&worker_meta, vec![0; 5300]).unwrap();
+        assert!(preview_corrupt_worker_workspace_recovery(&paths, &state).unwrap().is_none());
+        assert!(recover_corrupt_terminal_worker_binding(
+            &paths, &mut state, &worker_assignment.workspace.workspace_id,
+            &format!("{:x}", Sha256::digest(vec![0; 1013])),
+        ).is_err());
+    }
+
+    #[test]
+    fn f8_selected_git_scopes_share_external_identity_without_widening_routing() {
+        let temp = TempDir::new().unwrap();
+        let paths = paths_for(&temp);
+        let repo = git_repo(&temp, "selected-scope-shared-identity");
+        fs::create_dir_all(repo.join("packages").join("foo")).unwrap();
+        fs::create_dir_all(repo.join("packages").join("bar")).unwrap();
+        fs::write(repo.join("packages").join("foo").join("README.md"), "foo\n").unwrap();
+        fs::write(repo.join("packages").join("bar").join("README.md"), "bar\n").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-m", "add selected scopes"]);
+
+        let root_session = "sess-f8-selected-root";
+        let foo_session = "sess-f8-selected-foo";
+        let bar_session = "sess-f8-selected-bar";
+        main_session(&paths, root_session, Some(&repo));
+        main_session(&paths, foo_session, Some(&repo.join("packages").join("foo")));
+        main_session(&paths, bar_session, Some(&repo.join("packages").join("bar")));
+
+        delegation_binding(&paths, root_session);
+        delegation_binding(&paths, foo_session);
+        delegation_binding(&paths, bar_session);
+
+        let root_assignment = assignment(&paths, root_session);
+        let foo_assignment = assignment(&paths, foo_session);
+        let bar_assignment = assignment(&paths, bar_session);
+        assert_eq!(root_assignment.workspace, foo_assignment.workspace);
+        assert_eq!(foo_assignment.workspace, bar_assignment.workspace);
+        assert_eq!(root_assignment.selected_relative_scope, None);
+        assert_eq!(foo_assignment.selected_relative_scope.as_deref(), Some("packages/foo"));
+        assert_eq!(bar_assignment.selected_relative_scope.as_deref(), Some("packages/bar"));
+
+        let root_resolved = resolved(&paths, root_session);
+        let foo_resolved = resolved(&paths, foo_session);
+        let bar_resolved = resolved(&paths, bar_session);
+        assert_eq!(root_key(&root_resolved.effective_root), root_key(&text(&repo)));
+        assert_eq!(
+            root_key(&foo_resolved.effective_root),
+            root_key(&text(&repo.join("packages").join("foo")))
+        );
+        assert_eq!(
+            root_key(&bar_resolved.effective_root),
+            root_key(&text(&repo.join("packages").join("bar")))
+        );
+        assert_eq!(
+            crate::worker_workspace::workspace_mutation_domain_key(&root_resolved.effective_root),
+            crate::worker_workspace::workspace_mutation_domain_key(&foo_resolved.effective_root)
+        );
+        assert_eq!(
+            crate::worker_workspace::workspace_mutation_domain_key(&foo_resolved.effective_root),
+            crate::worker_workspace::workspace_mutation_domain_key(&bar_resolved.effective_root)
+        );
+
+        let alias_session = "sess-f8-selected-alias";
+        let alias = repo.join("packages").join("foo").join("..").join("foo");
+        main_session(&paths, alias_session, Some(&alias));
+        delegation_binding(&paths, alias_session);
+        let alias_assignment = assignment(&paths, alias_session);
+        assert_eq!(alias_assignment.workspace, foo_assignment.workspace);
+        assert_eq!(alias_assignment.selected_relative_scope, foo_assignment.selected_relative_scope);
+    }
+
+
+    #[test]
+    fn f8_bound_selected_scopes_keep_checkout_domain_when_selected_paths_disappear() {
+        let temp = TempDir::new().unwrap();
+        let paths = paths_for(&temp);
+        let repo = git_repo(&temp, "selected-scope-domain-without-live-git");
+        let foo = repo.join("packages").join("foo");
+        let bar = repo.join("packages").join("bar");
+        fs::create_dir_all(&foo).unwrap();
+        fs::create_dir_all(&bar).unwrap();
+        fs::write(foo.join("README.md"), "foo\n").unwrap();
+        fs::write(bar.join("README.md"), "bar\n").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-m", "add selected scopes"]);
+
+        let foo_session = "sess-f8-domain-missing-foo";
+        let bar_session = "sess-f8-domain-missing-bar";
+        main_session(&paths, foo_session, Some(&foo));
+        main_session(&paths, bar_session, Some(&bar));
+        delegation_binding(&paths, foo_session);
+        delegation_binding(&paths, bar_session);
+        assert_eq!(
+            assignment(&paths, foo_session).workspace,
+            assignment(&paths, bar_session).workspace
+        );
+
+        let checkout_domain =
+            crate::worker_workspace::workspace_mutation_domain_key(&text(&repo));
+        fs::remove_dir_all(&foo).unwrap();
+        fs::remove_dir_all(&bar).unwrap();
+
+        let foo_domain =
+            crate::worker_workspace::workspace_mutation_domain_for_session_without_fallback(
+                &paths,
+                foo_session,
+            )
+            .unwrap()
+            .expect("bound selected foo still has a mutation domain");
+        let bar_domain =
+            crate::worker_workspace::workspace_mutation_domain_for_session_without_fallback(
+                &paths,
+                bar_session,
+            )
+            .unwrap()
+            .expect("bound selected bar still has a mutation domain");
+
+        assert_eq!(foo_domain, checkout_domain);
+        assert_eq!(bar_domain, checkout_domain);
+        assert_eq!(foo_domain, bar_domain);
+        assert!(
+            resolved(&paths, foo_session)
+                .effective_root
+                .ends_with("packages\\foo")
+                || resolved(&paths, foo_session)
+                    .effective_root
+                    .ends_with("packages/foo"),
+            "coordination identity must not widen the selected routed source scope"
+        );
+    }
+
+    #[test]
+    fn f8_external_same_path_replacement_reincarnates_without_retargeting_old_reference() {
+        let temp = TempDir::new().unwrap();
+        let paths = paths_for(&temp);
+        let root = plain_dir(&temp, "external-replacement");
+        let first = ensure_external_record(&paths, &text(&root), None).unwrap();
+        let old_reference = first.reference();
+
+        let moved_old = temp.path().join("external-replacement-old");
+        fs::rename(&root, &moved_old).unwrap();
+        fs::create_dir_all(&root).unwrap();
+
+        let replacement = ensure_external_record(&paths, &text(&root), None).unwrap();
+        assert_eq!(replacement.workspace_id, first.workspace_id);
+        assert_ne!(replacement.incarnation, first.incarnation);
+        assert_eq!(replacement.generation, first.generation + 1);
+        assert!(matches!(
+            validated_record(&paths, &old_reference),
+            Err(WorkspaceAssignmentError::StaleIncarnation { .. })
+        ));
+        assert!(moved_old.is_dir(), "replacement detection must not delete user-owned R");
+        assert!(root.is_dir(), "the replacement checkout remains user-owned");
+    }
+
+
+    #[test]
+    fn f8_bound_external_replacement_reincarnates_before_execution_resolution() {
+        let temp = TempDir::new().unwrap();
+        let paths = paths_for(&temp);
+        let root = plain_dir(&temp, "bound-external-replacement");
+        let session = "sess-f8-bound-external-replacement";
+        main_session(&paths, session, Some(&root));
+        delegation_binding(&paths, session);
+
+        let bound = assignment(&paths, session);
+        let before = record(&paths, &bound.workspace);
+        let moved_old = temp.path().join("bound-external-replacement-old");
+        fs::rename(&root, &moved_old).unwrap();
+        fs::create_dir_all(&root).unwrap();
+
+        let execution_error = resolve_execution_assignment(&paths, session)
+            .expect_err("bound execution resolution must detect same-path R replacement");
+        assert!(matches!(
+            execution_error,
+            WorkspaceAssignmentError::StaleIncarnation { .. }
+        ));
+
+        let reincarnated = record(&paths, &bound.workspace);
+        assert_eq!(reincarnated.workspace_id, before.workspace_id);
+        assert_ne!(reincarnated.incarnation, before.incarnation);
+        assert_eq!(reincarnated.generation, before.generation + 1);
+        assert!(matches!(
+            resolve_effective_workspace(&paths, session, None),
+            Err(WorkspaceAssignmentError::StaleIncarnation { .. })
+        ));
+        assert!(
+            moved_old.is_dir(),
+            "bound replacement detection must not delete the old user-owned R"
+        );
+        assert!(
+            root.is_dir(),
+            "bound replacement detection must not delete the replacement R"
+        );
     }
 
     fn main_session(paths: &CodeDwellerPaths, session_id: &str, root: Option<&Path>) {
@@ -3288,6 +7406,7 @@ mod tests {
             session.insert("schemaVersion".to_string(), json!(2));
             session.remove("workspacePolicy");
             session.remove("workspaceAssignment");
+            session.remove("workspaceSelection");
         });
     }
 
@@ -3512,6 +7631,38 @@ mod tests {
     }
 
     #[test]
+    fn read_only_execution_containment_allows_only_verified_runtime_exemption() {
+        let temp = TempDir::new().unwrap();
+        let paths = paths_for(&temp);
+        let source = temp.path().join("read-only-source");
+        fs::create_dir_all(&source).unwrap();
+        let source_text = text(&source);
+        let assignment = resolved_assignment(
+            "sess-read-only-runtime-cache",
+            "workspace-read-only-runtime-cache",
+            "workspace-incarnation-read-only-runtime-cache",
+            1,
+            &source_text,
+            SourceAccess::ReadOnly,
+            &[],
+        );
+        let auth = WorkspaceGrantAuthorization::for_execution_containment(&paths, &assignment)
+            .expect("read-only execution containment authorization builds");
+        let cache = crate::runtime_facade::workspace_cache_dir_for_ref(
+            &paths.data_root,
+            &assignment.workspace,
+        )
+        .unwrap();
+
+        auth.authorize_path(&text(&cache))
+            .expect("verified Code Dweller runtime cache is execution plumbing, not source write authority");
+        let refusal = auth
+            .authorize_path(&source_text)
+            .expect_err("read-only source remains non-writable");
+        assert!(matches!(refusal, WorkspaceGrantRefusal::ReadOnlyOwner), "{refusal}");
+    }
+
+    #[test]
     fn b2_protected_root_overlap_is_refused() {
         // A protected root nested under the writable scope is an ambiguous,
         // unrepresentable boundary: construction fails closed.
@@ -3592,6 +7743,7 @@ mod tests {
         // An arbitrary external project root cannot be granted under the
         // owned/disposable origin: construction refuses it.
         let error = WorkspaceGrantAuthorization::for_owned_or_disposable_state(
+            Path::new(r"E:\code-dweller-test-data"),
             "sess-owner",
             &["E:\\some-project".to_string()],
         )
@@ -3600,11 +7752,52 @@ mod tests {
     }
 
     #[test]
+    fn b2_owned_runtime_root_uses_the_active_data_root_and_rejects_siblings() {
+        let data_root = r"E:\arbitrary-project\.codedweller";
+        let runtime_root = format!(r"{data_root}\worker-runtime\execution-owner-X");
+        let normalized_runtime_root = crate::path_safety::normalize(&runtime_root);
+        let authorization = WorkspaceGrantAuthorization::for_owned_or_disposable_state(
+            Path::new(data_root),
+            "sess-owned-runtime-root",
+            &[runtime_root],
+        )
+        .expect("runtime state beneath the active data root is Code Dweller-owned");
+        assert_eq!(authorization.grantable_roots(), &[normalized_runtime_root]);
+
+        let sibling = r"E:\arbitrary-project\.codedweller-sibling\worker-runtime\execution-owner-X";
+        assert!(WorkspaceGrantAuthorization::for_owned_or_disposable_state(
+            Path::new(data_root),
+            "sess-owned-runtime-root",
+            &[sibling.to_string()],
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn b2_disposable_test_root_remains_available_without_becoming_the_active_data_root() {
+        let data_root = Path::new(r"E:\active-codedweller-data");
+        let disposable_root = Path::new(r"E:\f3-test-disposable-root");
+        let _guard = DisposableTestRootGuard::set(disposable_root);
+        let path = disposable_root.join("worker-runtime").join("execution-owner-test");
+        let authorization = WorkspaceGrantAuthorization::for_owned_or_disposable_state(
+            data_root,
+            "test-execution-owner",
+            &[path.to_string_lossy().to_string()],
+        )
+        .expect("explicit test-only disposable roots remain authorized");
+        assert_eq!(
+            authorization.grantable_roots(),
+            &[crate::path_safety::normalize(&path.to_string_lossy())]
+        );
+    }
+
+    #[test]
     fn b2_owned_or_disposable_origin_authorizes_managed_and_temp_roots() {
         let temp = TempDir::new().unwrap();
         let managed = temp.path().join("workspaces").join("run-1");
         std::fs::create_dir_all(&managed).unwrap();
         let auth = WorkspaceGrantAuthorization::for_owned_or_disposable_state(
+            &temp.path().join("active-data-root"),
             "run-1",
             &[managed.to_string_lossy().to_string()],
         )
@@ -3633,6 +7826,7 @@ mod tests {
         // paths BEFORE the delegation assignment is published, so this origin
         // is construction authority for exactly those paths.
         let auth = WorkspaceGrantAuthorization::for_managed_checkout_preparation(
+            Path::new(r"E:\worker-roots"),
             "run-prep",
             &[
                 "E:\\worker-roots\\proj\\run-prep\\checkout".to_string(),
@@ -3669,11 +7863,13 @@ mod tests {
         ));
         // A relative or empty path is refused at construction.
         assert!(WorkspaceGrantAuthorization::for_managed_checkout_preparation(
+            Path::new(r"E:\worker-roots"),
             "run-prep",
             &["not-absolute".to_string()]
         )
         .is_err());
         assert!(WorkspaceGrantAuthorization::for_managed_checkout_preparation(
+            Path::new(r"E:\worker-roots"),
             "run-prep",
             &[]
         )
@@ -3760,6 +7956,58 @@ mod tests {
         load_workspace_record(paths, &reference.workspace_id).unwrap().unwrap()
     }
 
+    fn isolated_main(
+        paths: &CodeDwellerPaths,
+        repo: &Path,
+        session_id: &str,
+    ) -> (SessionBinding, WorkspaceAssignment, WorkspaceRecord) {
+        main_session(paths, session_id, Some(repo));
+        update_session_workspace_policy(paths, session_id, 1, true, true).unwrap();
+        let binding = delegation_binding(paths, session_id);
+        let assignment = assignment(paths, session_id);
+        assert_eq!(assignment.placement, WorkspacePlacement::MainIsolated);
+        let workspace = record(paths, &assignment.workspace);
+        assert_eq!(
+            workspace.storage_ownership,
+            WorkspaceStorageOwnership::ManagedMainCheckout
+        );
+        (binding, assignment, workspace)
+    }
+
+    fn private_child_of_main(
+        paths: &CodeDwellerPaths,
+        parent: &str,
+        binding: &SessionBinding,
+        main: &WorkspaceRecord,
+    ) -> (String, PathBuf, WorkspaceAssignment) {
+        let run = delegated_run(
+            paths,
+            parent,
+            Path::new(&main.root),
+            RunWorkspaceRequirement::Isolated,
+            main.project_id.as_deref(),
+        );
+        let routed = PathBuf::from(prepare_private(paths, parent, &run));
+        let target = sessions::read_agent_run(paths, &run)
+            .unwrap()
+            .unwrap()
+            .target_binding
+            .unwrap();
+        let assignment = record_delegation_assignment(
+            paths,
+            &run,
+            binding,
+            DelegationIsolationRequest::Omitted,
+            &target,
+            RunWorkspaceRequirement::Isolated,
+            1,
+        )
+        .unwrap();
+        assert_eq!(assignment.placement, WorkspacePlacement::PrivateChild);
+        assert_eq!(assignment.integration_target.as_ref(), Some(&main.reference()));
+        (run, routed, assignment)
+    }
+
     // -- 1. policy round trip --------------------------------------------------
 
     #[test]
@@ -3783,8 +8031,8 @@ mod tests {
                     initial.bound,
                     initial.provenance
                 ),
-                (false, true, false, PolicyProvenance::NewSessionCompatibility),
-                "creation writes the explicit compatibility policy"
+                (false, false, false, PolicyProvenance::NewSessionCompatibility),
+                "creation writes the explicit no-isolation defaults"
             );
 
             let updated = update_session_workspace_policy(
@@ -3813,6 +8061,123 @@ mod tests {
                 (isolate_main_agent, isolate_mutating_subagents, reloaded.revision)
             );
             assert_eq!(status.resolution, "rootless");
+        }
+    }
+
+    #[test]
+    fn unbound_isolated_main_status_stays_prebind_until_first_project_operation() {
+        let temp = TempDir::new().unwrap();
+        let paths = paths_for(&temp);
+        let project = plain_dir(&temp, "prebind-isolated-main");
+        let session_id = "sess-prebind-isolated-main";
+        main_session(&paths, session_id, Some(&project));
+        let initial = policy(&paths, session_id);
+        update_session_workspace_policy(
+            &paths,
+            session_id,
+            initial.revision,
+            true,
+            initial.isolate_mutating_subagents,
+        )
+        .unwrap();
+
+        let status = workspace_status_for_session(&paths, session_id).unwrap();
+
+        assert_eq!(status.resolution, "unassigned");
+        assert_eq!(status.reason.as_deref(), Some("pre_bind"));
+        assert!(status.assignment.is_none());
+        assert!(!status.policy.unwrap().bound);
+    }
+
+    #[test]
+    fn main_workspace_projection_serializes_empty_collections_as_arrays() {
+        let projection = MainWorkspaceProjection {
+            workspace: WorkspaceRef {
+                workspace_id: "workspace-test".to_string(),
+                incarnation: "incarnation-test".to_string(),
+            },
+            root: "C:\\workspace-test".to_string(),
+            finalization_state: "ready".to_string(),
+            finalization_action: None,
+            result_revision: None,
+            conflict_paths: Vec::new(),
+            blockers: Vec::new(),
+            can_integrate: true,
+            can_discard: true,
+        };
+
+        let serialized = serde_json::to_value(projection).unwrap();
+
+        assert_eq!(serialized["conflictPaths"], json!([]));
+        assert_eq!(serialized["blockers"], json!([]));
+
+        let outcome = MainFinalizationOutcome {
+            status: MainFinalizationStatus::Completed,
+            action: MainFinalizationAction::Integrate,
+            workspace: WorkspaceRef {
+                workspace_id: "workspace-test".to_string(),
+                incarnation: "incarnation-test".to_string(),
+            },
+            result_revision: None,
+            blockers: Vec::new(),
+            conflict_paths: Vec::new(),
+        };
+        let serialized_outcome = serde_json::to_value(outcome).unwrap();
+        assert_eq!(serialized_outcome["conflictPaths"], json!([]));
+        assert_eq!(serialized_outcome["blockers"], json!([]));
+    }
+
+    /// Three-mode contract (acceptance K): the interaction mode is
+    /// presentation. For every isolation combination, persisting the mode the
+    /// way the UI does — a session save carrying `interactionMode` — through
+    /// Caveman → Agentic → Code → Caveman leaves the policy bits, revision,
+    /// bound state, assignment and project binding exactly as they were.
+    #[test]
+    fn interaction_mode_switches_never_touch_workspace_authority() {
+        let vault = crate::secret_vault::SecretVault::in_memory_for_test();
+        for (isolate_main_agent, isolate_mutating_subagents) in
+            [(false, false), (false, true), (true, false), (true, true)]
+        {
+            let temp = TempDir::new().unwrap();
+            let paths = paths_for(&temp);
+            let repo = git_repo(&temp, "repo");
+            let session = "sess-mode-authority";
+            main_session(&paths, session, Some(&repo));
+            let initial = policy(&paths, session);
+            update_session_workspace_policy(&paths, session, initial.revision, isolate_main_agent, isolate_mutating_subagents)
+                .unwrap();
+            let before = state(&paths, session);
+            let status_before = workspace_status_for_session(&paths, session).unwrap();
+
+            for mode in ["caveman", "agentic", "code", "caveman"] {
+                let save: sessions::SessionSaveInput = serde_json::from_value(json!({
+                    "sessionId": session,
+                    "messages": [],
+                    "interactionMode": mode,
+                    "workspaceRoot": text(&repo),
+                }))
+                .unwrap();
+                sessions::commit_session_save(&paths, &vault, save).unwrap();
+                assert_eq!(sessions::session_interaction_mode(&paths, session).unwrap(), mode, "the save took effect");
+
+                let after = state(&paths, session);
+                assert_eq!(after.workspace_policy, before.workspace_policy, "{mode}: policy unchanged");
+                assert_eq!(after.workspace_assignment, before.workspace_assignment, "{mode}: no rebinding");
+                // Same root identity; the save may canonicalize its spelling.
+                assert_eq!(
+                    after.workspace_root.as_deref().map(root_key),
+                    before.workspace_root.as_deref().map(root_key),
+                    "{mode}: project binding unchanged"
+                );
+                let status = workspace_status_for_session(&paths, session).unwrap();
+                let projected = status.policy.expect("policy projects");
+                assert_eq!(
+                    (projected.isolate_main_agent, projected.isolate_mutating_subagents, projected.revision, projected.bound),
+                    (isolate_main_agent, isolate_mutating_subagents, status_before.policy.as_ref().unwrap().revision, false),
+                    "{mode}: authority is mode-independent"
+                );
+                assert_eq!(status.resolution, status_before.resolution);
+            }
         }
     }
 
@@ -3989,7 +8354,10 @@ mod tests {
         delegation_binding(&paths, session);
         let captured = assignment(&paths, session).workspace;
 
-        let replaced = reincarnate_workspace_record(&paths, &captured.workspace_id).unwrap();
+        let moved_old = temp.path().join("project-old");
+        fs::rename(&repo, &moved_old).unwrap();
+        fs::create_dir_all(&repo).unwrap();
+        let replaced = ensure_external_record(&paths, &text(&repo), None).unwrap();
         assert_eq!(replaced.workspace_id, captured.workspace_id, "identity is stable");
         assert_ne!(replaced.incarnation, captured.incarnation);
         assert_eq!(replaced.generation, 2);
@@ -4406,7 +8774,7 @@ mod tests {
     // -- 10. active takeover migration -----------------------------------------
 
     #[test]
-    fn f1_active_takeover_survives_migration_with_its_base_assignment_retained() {
+    fn f6_legacy_takeover_without_base_assignment_fails_closed_during_reconcile() {
         let temp = TempDir::new().unwrap();
         let paths = paths_for(&temp);
         let repo = git_repo(&temp, "repo");
@@ -4427,56 +8795,170 @@ mod tests {
             "before migration the marker still routes custody"
         );
 
-        assert!(reconcile_persisted(&paths, parent).unwrap());
-        let migrated = assignment(&paths, parent);
-        assert_eq!(migrated.placement, WorkspacePlacement::MainDirect);
-        assert_eq!(
-            root_key(&record(&paths, &migrated.workspace).root),
-            root_key(&text(&repo)),
-            "the base is the run's recorded origin, not the overwritten session root"
-        );
-        let custody = migrated.custody.clone().expect("custody overlay");
-        assert_eq!(custody.run_session_id, run);
-        let under_custody = resolved(&paths, parent);
-        assert_eq!(root_key(&under_custody.effective_root), root_key(&routed));
-        assert_eq!(root_key(&under_custody.base_root), root_key(&text(&repo)));
-        assert_eq!(under_custody.custody_run_session_id.as_deref(), Some(run.as_str()));
+        let error = reconcile_persisted(&paths, parent)
+            .expect_err("F6 must not reconstruct a missing Main base assignment from paths/project ids");
+        assert!(matches!(error, WorkspaceAssignmentError::CustodyMismatch { .. }));
+        let after = state(&paths, parent);
+        assert!(after.workspace_assignment.is_none());
+        assert_eq!(after.active_takeover_run_id.as_deref(), Some(run.as_str()));
+        assert_eq!(after.workspace_root.as_deref(), Some(routed.as_str()));
+    }
 
-        // No root command may retarget a session that holds custody.
-        let mut custody_state = state(&paths, parent);
-        assert!(matches!(
-            apply_root_change(&paths, &mut custody_state, RootChange::Select(&text(&repo))),
-            Err(WorkspaceAssignmentError::CustodyActive { .. })
-        ));
-        assert_eq!(
-            apply_root_change(&paths, &mut custody_state, RootChange::Select(&routed)),
-            Ok(RootChangeOutcome::Unchanged),
-            "re-selecting the custody root is a no-op"
-        );
-        // The organization move is admitted by the same custody overlay: it
-        // is refused while custody is held and never treated as a user root
-        // change of the base assignment.
-        let mut custody_session = load_session(&paths, parent);
-        let custody_move =
-            sessions::apply_organization_root_move(&paths, &mut custody_session, Some(text(&repo)));
-        assert!(
-            matches!(&custody_move, Err(CommandError::WorkspaceAssignmentRefused(message))
-                if message.starts_with("custody_active: ")),
-            "{custody_move:?}"
-        );
-        assert_eq!(assignment(&paths, parent), migrated, "custody refused the move");
+    #[test]
+    fn f6_private_takeover_over_isolated_main_restores_exact_m_after_reconcile() {
+        let temp = TempDir::new().unwrap();
+        let paths = paths_for(&temp);
+        let repo = git_repo(&temp, "f6-custody-isolated-main");
+        let parent = "sess-f6-custody-main";
+        let (binding, main_assignment, main_record) = isolated_main(&paths, &repo, parent);
+        let base_ref = main_assignment.workspace.clone();
+        let base_root = effective_root_of(&main_record);
+        let policy_before = policy(&paths, parent);
+        let (run, _routed, child_assignment) =
+            private_child_of_main(&paths, parent, &binding, &main_record);
+        assert_eq!(child_assignment.integration_target, Some(base_ref.clone()));
 
-        // Ending custody clears the overlay in the marker's own write and
-        // routes back to the retained base.
-        sessions::set_session_active_takeover_run_id(&paths, parent, None).unwrap();
-        let returned = assignment(&paths, parent);
-        assert!(returned.custody.is_none());
-        assert_eq!(returned.workspace, migrated.workspace, "the base assignment never moved");
-        assert_eq!(root_key(&resolved(&paths, parent).effective_root), root_key(&text(&repo)));
-
-        // Taking custody again records the overlay atomically with the marker.
         sessions::set_session_active_takeover_run_id(&paths, parent, Some(run.clone())).unwrap();
-        assert_eq!(assignment(&paths, parent).custody, Some(custody));
+        let during = assignment(&paths, parent);
+        assert_eq!(during.workspace, base_ref, "base assignment is not overwritten by custody");
+        let custody = during.custody.clone().expect("private custody overlay");
+        assert_eq!(custody.run_session_id, run);
+        assert_eq!(custody.workspace, child_assignment.workspace);
+        let routed_during = resolved(&paths, parent);
+        assert_eq!(routed_during.workspace, base_ref);
+        assert_eq!(routed_during.effective_workspace, child_assignment.workspace);
+        assert_eq!(routed_during.custody_run_session_id.as_deref(), Some(run.as_str()));
+        let main_custody_domain =
+            crate::worker_workspace::workspace_mutation_domain_for_session_without_fallback(
+                &paths, parent,
+            )
+            .unwrap()
+            .expect("custody Main has an effective mutation domain");
+        let child_domain =
+            crate::worker_workspace::workspace_mutation_domain_for_session_without_fallback(
+                &paths, &run,
+            )
+            .unwrap()
+            .expect("the custody child has a mutation domain");
+        assert_eq!(
+            main_custody_domain, child_domain,
+            "Main in custody and the W-owning child must share one mutation domain"
+        );
+        assert_ne!(
+            main_custody_domain,
+            crate::worker_workspace::workspace_mutation_domain_key(&base_root),
+            "custody must not keep Main on its base R/M domain"
+        );
+        let projected_during = workspace_status_for_session(&paths, parent).unwrap();
+        let projected_assignment = projected_during
+            .assignment
+            .as_ref()
+            .expect("takeover remains an assigned Main projection");
+        assert_eq!(projected_assignment.workspace, base_ref);
+        assert_eq!(projected_assignment.effective_workspace, child_assignment.workspace);
+        assert_eq!(
+            projected_assignment.custody_run_session_id.as_deref(),
+            Some(run.as_str())
+        );
+        let projected_main = projected_during
+            .main_workspace
+            .as_ref()
+            .expect("durable isolated Main base remains projected during custody");
+        assert_eq!(projected_main.workspace, base_ref);
+        assert_eq!(root_key(&projected_main.root), root_key(&base_root));
+        assert_eq!(policy(&paths, parent), policy_before, "custody never mutates policy flags");
+
+        // Restart/reconciliation reuses the persisted base + custody identities;
+        // it does not manufacture another M or fall back to R.
+        let _ = reconcile_persisted(&paths, parent).unwrap();
+        let after_reconcile = assignment(&paths, parent);
+        assert_eq!(after_reconcile.workspace, base_ref);
+        assert_eq!(after_reconcile.custody.as_ref().unwrap().workspace, child_assignment.workspace);
+        let main_after = record(&paths, &base_ref);
+        assert_eq!(main_after.root, main_record.root);
+        assert_eq!(main_after.incarnation, main_record.incarnation);
+        let projected_after_reconcile = workspace_status_for_session(&paths, parent).unwrap();
+        assert_eq!(
+            projected_after_reconcile
+                .assignment
+                .as_ref()
+                .unwrap()
+                .effective_workspace,
+            child_assignment.workspace,
+            "normal reload/reconcile still projects W as effective custody"
+        );
+        assert_eq!(
+            projected_after_reconcile.main_workspace.as_ref().unwrap().workspace,
+            base_ref,
+            "normal reload/reconcile never rewrites durable M to custody W"
+        );
+
+        sessions::set_session_active_takeover_run_id(&paths, parent, None).unwrap();
+        let restored = assignment(&paths, parent);
+        assert!(restored.custody.is_none());
+        assert_eq!(restored.workspace, base_ref);
+        let resolved_restored = resolved(&paths, parent);
+        assert_eq!(resolved_restored.effective_workspace, base_ref);
+        assert_eq!(root_key(&resolved_restored.effective_root), root_key(&base_root));
+        assert_ne!(
+            root_key(&resolved_restored.effective_root),
+            root_key(&text(&repo)),
+            "isolated Main must restore M, never infer R"
+        );
+        let projected_restored = workspace_status_for_session(&paths, parent).unwrap();
+        let restored_assignment = projected_restored.assignment.as_ref().unwrap();
+        assert_eq!(restored_assignment.workspace, base_ref);
+        assert_eq!(restored_assignment.effective_workspace, base_ref);
+        assert!(restored_assignment.custody_run_session_id.is_none());
+        assert_eq!(
+            projected_restored.main_workspace.as_ref().unwrap().workspace,
+            base_ref
+        );
+        assert_eq!(policy(&paths, parent), policy_before);
+    }
+
+    #[test]
+    fn f6_private_takeover_refuses_to_restore_after_base_incarnation_replacement() {
+        let temp = TempDir::new().unwrap();
+        let paths = paths_for(&temp);
+        let repo = git_repo(&temp, "f6-custody-replaced-base");
+        let parent = "sess-f6-custody-replaced-base-main";
+        let (binding, main_assignment, main_record) = isolated_main(&paths, &repo, parent);
+        let (run, _routed, child_assignment) =
+            private_child_of_main(&paths, parent, &binding, &main_record);
+
+        sessions::set_session_active_takeover_run_id(&paths, parent, Some(run.clone())).unwrap();
+        let during = state(&paths, parent);
+        let during_assignment = decode_assignment(&during).unwrap().unwrap();
+        assert_eq!(during_assignment.workspace, main_assignment.workspace);
+        assert_eq!(
+            during_assignment.custody.as_ref().unwrap().workspace,
+            child_assignment.workspace
+        );
+
+        // Simulate replacement of M at the same durable workspace id. The
+        // parent assignment still names the old incarnation, so ending custody
+        // must fail closed instead of inferring R or silently creating a new M.
+        let mut replaced = main_record.clone();
+        replaced.incarnation = "f6-replacement-incarnation".to_string();
+        write_workspace_record(&paths, &replaced).unwrap();
+
+        let error = sessions::set_session_active_takeover_run_id(&paths, parent, None)
+            .expect_err("restoration must refuse a replaced base workspace incarnation");
+        assert!(
+            matches!(error, CommandError::WorkspaceAssignmentRefused(_)),
+            "{error:?}"
+        );
+        let after = state(&paths, parent);
+        assert_eq!(after.active_takeover_run_id.as_deref(), Some(run.as_str()));
+        let after_assignment = decode_assignment(&after).unwrap().unwrap();
+        assert_eq!(after_assignment.workspace, main_assignment.workspace);
+        assert_eq!(after_assignment.custody, during_assignment.custody);
+        assert_ne!(
+            after_assignment.workspace.incarnation,
+            replaced.incarnation,
+            "the durable base assignment must not retarget itself to the replacement"
+        );
     }
 
     // -- 11. renderer saves cannot forge ---------------------------------------
@@ -4656,7 +9138,8 @@ mod tests {
         let policy_session = "sess-f1-future-policy";
         main_session(&paths, policy_session, None);
         edit_session_json(&paths, policy_session, |session| {
-            session["workspacePolicy"]["schema"] = json!(2);
+            session["workspacePolicy"]["schema"] =
+                json!(WORKSPACE_ASSIGNMENT_SCHEMA_VERSION + 1);
         });
         let before = state(&paths, policy_session).workspace_policy;
         assert!(matches!(
@@ -4727,6 +9210,68 @@ mod tests {
         assert!(!reconcile_persisted(&paths, legacy).unwrap());
         assert_eq!(resolve_effective_workspace(&paths, legacy, None).unwrap(), EffectiveWorkspace::Rootless);
         assert_eq!(resolve_effective_workspace(&paths, "incognito-7", None).unwrap(), EffectiveWorkspace::NotApplicable);
+    }
+
+    #[test]
+    fn just_chatting_binds_the_cave_without_becoming_a_project_selection() {
+        let temp = TempDir::new().unwrap();
+        let paths = paths_for(&temp);
+        fs::create_dir_all(&paths.source_root).unwrap();
+        paths.ensure_directories().unwrap();
+        let session = "sess-just-chatting";
+        main_session(&paths, session, None);
+
+        assert_eq!(
+            sessions::session_workspace_selection(&paths, session).unwrap(),
+            sessions::WorkspaceSelection::Unselected
+        );
+        sessions::select_session_just_chatting(&paths, session).unwrap();
+        assert_eq!(
+            sessions::session_workspace_selection(&paths, session).unwrap(),
+            sessions::WorkspaceSelection::JustChatting
+        );
+        let code_mode = crate::code_mode::CodeModeState::default();
+        let prebind_routed = crate::code_mode::workspace_root_for_session(
+            &paths,
+            &code_mode,
+            Some(session),
+        )
+        .unwrap();
+        assert_eq!(
+            root_key(&prebind_routed.to_string_lossy()),
+            root_key(&paths.the_cave.to_string_lossy()),
+            "Just Chatting routes into the_cave before the first Main bind"
+        );
+
+        let binding = bind_session_for_project_operation(
+            &paths,
+            session,
+            Some(&text(&paths.the_cave)),
+            ProjectOperation::MainTurn,
+        )
+        .unwrap()
+        .expect("Just Chatting Main turn binds the_cave");
+        assert!(binding.effective_workspace.is_some());
+        let persisted = state(&paths, session);
+        assert!(persisted.workspace_root.is_none(), "Just Chatting must stay visually rootless");
+        assert!(persisted.project_id.is_none(), "Just Chatting must not become a registered project");
+        assert!(persisted.workspace_assignment.is_some());
+        let execution = resolve_execution_assignment(&paths, session).unwrap();
+        assert_eq!(
+            root_key(&execution.effective_root),
+            root_key(&paths.the_cave.to_string_lossy()),
+            "Just Chatting execution authority must be scoped to the_cave"
+        );
+        let mut mutation_epoch = begin_source_mutation_epoch_for_owner(&paths, session)
+            .expect("Just Chatting writes have an authoritative mutation identity");
+        mutation_epoch.close().unwrap();
+
+        let routed = crate::code_mode::workspace_root_for_session(&paths, &code_mode, Some(session)).unwrap();
+        assert_eq!(
+            root_key(&routed.to_string_lossy()),
+            root_key(&paths.the_cave.to_string_lossy()),
+            "Just Chatting operates in Code Dweller's the_cave workspace"
+        );
     }
 
     // -- 15. absent legacy fields never become OFF/OFF --------------------------
@@ -4940,17 +9485,1126 @@ mod tests {
         );
         assert!(state(&paths, bound_rootless).workspace_assignment.is_none());
 
-        // Main isolation that this build cannot create is still refused
-        // BEFORE binding, so the user can turn the flag back off.
-        let isolated = "sess-f1-main-on";
-        main_session(&paths, isolated, Some(&first));
+        // F4: Main isolation creates a real managed checkout from the selected
+        // project root, including dirty and untracked source state, before the
+        // assignment is published. Routing then resolves M and never falls
+        // back to R.
+        let isolated = "sess-f4-main-on";
+        let isolated_repo = git_repo(&temp, "f4-main-repo");
+        git(&isolated_repo, &["config", "--local", "core.autocrlf", "false"]);
+        main_session(&paths, isolated, Some(&isolated_repo));
+        fs::write(isolated_repo.join("base.txt"), "dirty from Main\n").unwrap();
+        fs::write(isolated_repo.join("untracked.txt"), "untracked from Main\n").unwrap();
         update_session_workspace_policy(&paths, isolated, 1, true, true).unwrap();
-        assert!(matches!(
-            bind_session_for_project_operation(&paths, isolated, None, ProjectOperation::MainTurn),
-            Err(WorkspaceAssignmentError::MainIsolationUnavailable { .. })
-        ));
-        assert!(!policy(&paths, isolated).bound, "the refused session can still change its flags");
         assert!(crate::code_mode::current_root(&paths, &code_mode, Some(isolated)).is_err());
+
+        let binding = bind_session_for_project_operation(
+            &paths,
+            isolated,
+            None,
+            ProjectOperation::MainTurn,
+        )
+        .unwrap()
+        .expect("Main isolation binds the session");
+        let main_assignment = assignment(&paths, isolated);
+        assert_eq!(main_assignment.owner_kind, AssignmentOwnerKind::MainSession);
+        assert_eq!(main_assignment.placement, WorkspacePlacement::MainIsolated);
+        assert_eq!(binding.effective_workspace, Some(main_assignment.workspace.clone()));
+        let managed = record(&paths, &main_assignment.workspace);
+        assert_eq!(
+            managed.storage_ownership,
+            WorkspaceStorageOwnership::ManagedMainCheckout
+        );
+        let parent_record = ensure_external_record(&paths, &text(&isolated_repo), None).unwrap();
+        assert_eq!(managed.parent_workspace.as_ref(), Some(&parent_record.reference()));
+        assert_ne!(root_key(&managed.root), root_key(&text(&isolated_repo)));
+        assert!(Path::new(&managed.root).is_dir());
+        crate::worker_filesystem::verify_worktree_owner(
+            &isolated_repo,
+            Path::new(&managed.root),
+            isolated,
+        )
+        .expect("managed Main checkout carries its owner marker");
+        assert_eq!(
+            fs::read(Path::new(&managed.root).join("base.txt")).unwrap().as_slice(),
+            b"dirty from Main\n"
+        );
+        assert_eq!(
+            fs::read(Path::new(&managed.root).join("untracked.txt"))
+                .unwrap()
+                .as_slice(),
+            b"untracked from Main\n"
+        );
+        let routed = crate::code_mode::workspace_root_for_session(&paths, &code_mode, Some(isolated))
+            .unwrap();
+        assert_eq!(root_key(&text(&routed)), root_key(&managed.root));
+        let execution = resolve_execution_assignment(&paths, isolated)
+            .expect("Main-isolated assignment admits its effective checkout");
+        assert_eq!(root_key(&execution.authorized_source_scope), root_key(&managed.root));
+
+        // Reopening from durable policy/root evidence verifies and reuses the
+        // same physical M instead of minting a second checkout.
+        edit_session_json(&paths, isolated, |session| {
+            session.remove("workspaceAssignment");
+        });
+        assert!(reconcile_persisted(&paths, isolated).unwrap());
+        assert_eq!(assignment(&paths, isolated).workspace, main_assignment.workspace);
+
+        // Rebinding is likewise idempotent: no second active managed record is
+        // minted.
+        let second_binding = bind_session_for_project_operation(
+            &paths,
+            isolated,
+            Some(&text(&isolated_repo)),
+            ProjectOperation::MainTurn,
+        )
+        .unwrap()
+        .expect("already-bound Main session remains routable");
+        assert_eq!(second_binding.effective_workspace, binding.effective_workspace);
+        assert_eq!(find_managed_main_record(&paths, isolated).unwrap().unwrap().workspace_id,
+                   managed.workspace_id);
+        assert_eq!(
+            managed_main_workspace_roots_for_resource_accounting(&paths).unwrap(),
+            vec![PathBuf::from(&managed.root)]
+        );
+    }
+
+    #[test]
+    fn f4_main_isolation_preserves_selected_git_scope_across_reopen() {
+        let temp = TempDir::new().unwrap();
+        let paths = paths_for(&temp);
+        let repo = git_repo(&temp, "f4-scoped-repo");
+        fs::create_dir_all(repo.join("src")).unwrap();
+        fs::write(repo.join("src").join("main.rs"), "fn main() {}\n").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-m", "add scope"]);
+        fs::write(repo.join("src").join("main.rs"), "fn main() { dirty }\n").unwrap();
+        fs::write(repo.join("src").join("untracked.rs"), "dirty\n").unwrap();
+        let selected = repo.join("src");
+        let session = "sess-f4-scoped-main";
+        main_session(&paths, session, Some(&selected));
+        update_session_workspace_policy(&paths, session, 1, true, false).unwrap();
+
+        bind_session_for_project_operation(&paths, session, None, ProjectOperation::MainTurn)
+            .unwrap()
+            .expect("scoped Main binds");
+        let first = assignment(&paths, session);
+        let first_record = record(&paths, &first.workspace);
+        assert_eq!(first_record.selected_relative_scope.as_deref(), Some("src"));
+        let first_effective = effective_root_of(&first_record);
+        assert!(Path::new(&first_effective).is_dir());
+        assert!(Path::new(&first_effective).join("untracked.rs").is_file());
+
+        edit_session_json(&paths, session, |value| {
+            value.remove("workspaceAssignment");
+        });
+        assert!(reconcile_persisted(&paths, session).unwrap());
+        let reopened = assignment(&paths, session);
+        assert_eq!(reopened.workspace, first.workspace);
+        assert_eq!(effective_root_of(&record(&paths, &reopened.workspace)), first_effective);
+    }
+
+    #[test]
+    fn f8_main_allocation_residue_reconciles_before_publishing_one_m() {
+        let temp = TempDir::new().unwrap();
+        let paths = paths_for(&temp);
+        let repo = git_repo(&temp, "f8-main-allocation-residue");
+        let session = "sess-f8-main-allocation";
+        main_session(&paths, session, Some(&repo));
+        update_session_workspace_policy(&paths, session, 1, true, false).unwrap();
+        edit_session_json(&paths, session, |raw| {
+            let policy = raw
+                .get_mut("workspacePolicy")
+                .and_then(Value::as_object_mut)
+                .expect("policy is persisted before binding");
+            policy.insert("bound".to_string(), json!(true));
+            policy.insert("revision".to_string(), json!(3));
+        });
+
+        let source_before = fs::read(repo.join("base.txt")).unwrap();
+        let status_before = git_text(&repo, &["status", "--porcelain"]);
+        let branch_before = git_text(&repo, &["branch", "--show-current"]);
+        let target = crate::worker_workspace::resolve_run_target_binding(
+            &text(&repo),
+            None,
+        )
+        .unwrap();
+        let owner = crate::worker_workspace::ManagedWorkspaceOwner::MainSession(
+            session.to_string(),
+        );
+        let interrupted = crate::worker_workspace::prepare_owned_workspace_for_owner(
+            &paths, &owner, &target,
+        )
+        .expect("the pre-publication Main preparation completes before the simulated crash");
+        assert!(Path::new(&interrupted.checkout_path).is_dir());
+        assert!(decode_assignment(&state(&paths, session)).unwrap().is_none());
+        assert!(find_managed_main_record(&paths, session).unwrap().is_none());
+        assert_eq!(fs::read(repo.join("base.txt")).unwrap(), source_before);
+        assert_eq!(git_text(&repo, &["status", "--porcelain"]), status_before);
+        assert_eq!(git_text(&repo, &["branch", "--show-current"]), branch_before);
+
+        // Restart/reconciliation adopts the unpublised intent and residue,
+        // prepares once more, then publishes exactly one authoritative M.
+        assert!(reconcile_persisted(&paths, session).unwrap());
+        let first_assignment = assignment(&paths, session);
+        let first_record = record(&paths, &first_assignment.workspace);
+        assert_eq!(first_record.storage_ownership, WorkspaceStorageOwnership::ManagedMainCheckout);
+        assert_ne!(root_key(&first_record.root), root_key(&text(&repo)));
+        assert!(Path::new(&first_record.root).is_dir());
+        assert_eq!(fs::read(repo.join("base.txt")).unwrap(), source_before);
+        assert_eq!(git_text(&repo, &["status", "--porcelain"]), status_before);
+        assert_eq!(git_text(&repo, &["branch", "--show-current"]), branch_before);
+
+        let _ = reconcile_persisted(&paths, session).unwrap();
+        let second_assignment = assignment(&paths, session);
+        assert_eq!(second_assignment.workspace, first_assignment.workspace);
+        assert_eq!(
+            find_managed_main_record(&paths, session)
+                .unwrap()
+                .unwrap()
+                .workspace_id,
+            first_record.workspace_id
+        );
+    }
+
+
+    #[test]
+    fn f8_main_allocation_post_record_pre_finalize_reuses_exactly_one_m() {
+        let temp = TempDir::new().unwrap();
+        let paths = paths_for(&temp);
+        let repo = git_repo(&temp, "f8-main-post-record-interruption");
+        let session = "sess-f8-main-post-record";
+        main_session(&paths, session, Some(&repo));
+        update_session_workspace_policy(&paths, session, 1, true, false).unwrap();
+
+        let source_before = fs::read(repo.join("base.txt")).unwrap();
+        let status_before = git_text(&repo, &["status", "--porcelain"]);
+        let branch_before = git_text(&repo, &["branch", "--show-current"]);
+
+        let parent = ensure_external_record(&paths, &text(&repo), None).unwrap();
+        let target =
+            crate::worker_workspace::resolve_run_target_binding(&text(&repo), None).unwrap();
+        let owner =
+            crate::worker_workspace::ManagedWorkspaceOwner::MainSession(session.to_string());
+        let preparation =
+            crate::worker_workspace::prepare_owned_workspace_for_owner(&paths, &owner, &target)
+                .expect("Main preparation completes before the simulated crash");
+        let published =
+            ensure_managed_main_record(&paths, session, &preparation, &parent)
+                .expect("managed Main record is published before the simulated crash");
+
+        let state_before_restart = state(&paths, session);
+        assert!(decode_assignment(&state_before_restart).unwrap().is_none());
+        assert!(
+            !decode_policy(&state_before_restart).unwrap().unwrap().bound,
+            "the session write transaction never committed before the crash"
+        );
+        assert_eq!(
+            find_managed_main_record(&paths, session)
+                .unwrap()
+                .unwrap()
+                .reference(),
+            published.reference()
+        );
+        assert!(
+            crate::worker_workspace::meta_dir(&paths, session).is_dir(),
+            "post-record/pre-finalize crash must leave allocation residue"
+        );
+
+        crate::worker_workspace::recover_all_workers(&paths);
+        assert!(decode_assignment(&state(&paths, session)).unwrap().is_none());
+        assert_eq!(
+            find_managed_main_record(&paths, session)
+                .unwrap()
+                .unwrap()
+                .reference(),
+            published.reference(),
+            "restart must not mint a second managed Main record"
+        );
+
+        let binding = bind_session_for_project_operation(
+            &paths,
+            session,
+            None,
+            ProjectOperation::Delegation,
+        )
+        .unwrap()
+        .expect("the next project-scoped operation retries the interrupted bind");
+        let recovered = assignment(&paths, session);
+        assert_eq!(recovered.workspace, published.reference());
+        assert_eq!(recovered.placement, WorkspacePlacement::MainIsolated);
+        assert_eq!(binding.effective_workspace, Some(published.reference()));
+        assert!(
+            !crate::worker_workspace::meta_dir(&paths, session).exists(),
+            "reusing the published M must finalize the interrupted allocation residue"
+        );
+        assert!(Path::new(&published.root).is_dir());
+        crate::worker_filesystem::verify_worktree_owner(
+            &repo,
+            Path::new(&published.root),
+            session,
+        )
+        .expect("the surviving managed record and physical checkout still line up");
+
+        let rebound =
+            bind_session_for_project_operation(&paths, session, None, ProjectOperation::Delegation)
+                .unwrap()
+                .unwrap();
+        assert_eq!(rebound.effective_workspace, Some(published.reference()));
+        assert_eq!(
+            find_managed_main_record(&paths, session)
+                .unwrap()
+                .unwrap()
+                .reference(),
+            published.reference()
+        );
+        assert_eq!(fs::read(repo.join("base.txt")).unwrap(), source_before);
+        assert_eq!(git_text(&repo, &["status", "--porcelain"]), status_before);
+        assert_eq!(git_text(&repo, &["branch", "--show-current"]), branch_before);
+    }
+
+    #[test]
+    fn f4_isolated_main_shared_writer_reconciliation_preserves_managed_workspace_identity() {
+        let temp = TempDir::new().unwrap();
+        let paths = paths_for(&temp);
+        let repo = git_repo(&temp, "f4-shared-rw-reconcile");
+        let parent = "sess-f4-shared-rw-parent";
+        main_session(&paths, parent, Some(&repo));
+        update_session_workspace_policy(&paths, parent, 1, true, false).unwrap();
+        let binding = delegation_binding(&paths, parent);
+        let main = assignment(&paths, parent);
+        assert_eq!(main.placement, WorkspacePlacement::MainIsolated);
+        let managed = record(&paths, &main.workspace);
+
+        let child = delegated_run(
+            &paths,
+            parent,
+            Path::new(&managed.root),
+            RunWorkspaceRequirement::SharedProjectReadOnly,
+            managed.project_id.as_deref(),
+        );
+        let target = sessions::read_agent_run(&paths, &child)
+            .unwrap()
+            .unwrap()
+            .target_binding
+            .unwrap();
+        let before = record_delegation_assignment(
+            &paths,
+            &child,
+            &binding,
+            DelegationIsolationRequest::Omitted,
+            &target,
+            RunWorkspaceRequirement::SharedProjectReadOnly,
+            1,
+        )
+        .unwrap();
+        assert_eq!(before.workspace, main.workspace);
+        assert_eq!(before.source_access, SourceAccess::ReadOnly);
+
+        // This is the reconciliation step invoked immediately after a
+        // capability-transition commit installs its successor lease.
+        edit_session_json(&paths, &child, |session| {
+            session["run"]["capabilityLease"]["revision"] = json!(2);
+            session["run"]["capabilityLease"]["requestedProfile"] = json!("edit");
+            session["run"]["capabilityLease"]["workspaceRequirement"] =
+                json!("shared_project_read_write");
+            session["run"]["capabilityLease"]["authoritySummary"] = json!(["source_write"]);
+        });
+        assert!(reconcile_persisted(&paths, &child).unwrap());
+        let after = assignment(&paths, &child);
+        assert_eq!(after.workspace, main.workspace);
+        assert_eq!(after.workspace, before.workspace);
+        assert_eq!(after.source_access, SourceAccess::ReadWrite);
+        assert_eq!(after.capability_revision, Some(2));
+        assert_eq!(
+            record(&paths, &after.workspace).storage_ownership,
+            WorkspaceStorageOwnership::ManagedMainCheckout
+        );
+    }
+
+    #[test]
+    fn f5_private_child_accepts_into_current_detached_main_without_touching_real_checkout() {
+        let temp = TempDir::new().unwrap();
+        let paths = paths_for(&temp);
+        let repo = git_repo(&temp, "f5-w-to-m");
+        let parent = "sess-f5-w-to-m-parent";
+        let (binding, _main_assignment, main) = isolated_main(&paths, &repo, parent);
+        let r_branch_before = git_text(&repo, &["branch", "--show-current"]);
+        let r_index_before = git_text(&repo, &["write-tree"]);
+        let r_base_before = fs::read_to_string(repo.join("base.txt")).unwrap();
+
+        let (run, worker_root, _child_assignment) =
+            private_child_of_main(&paths, parent, &binding, &main);
+        fs::write(worker_root.join("base.txt"), "worker accepted into M\n").unwrap();
+
+        // Main continues independently after W was created. This state is the
+        // "ours" side of the later merge and must survive child acceptance.
+        fs::write(
+            Path::new(&main.root).join("main-continued.txt"),
+            "Main kept working\n",
+        )
+        .unwrap();
+
+        let frozen = crate::worker_workspace::freeze_worker_git_source(&paths, &run)
+            .unwrap()
+            .expect("private child has a Git candidate");
+        let source = crate::worker_results::WorkerGitSourceDelta {
+            baseline_commit_oid: frozen.baseline_commit_oid,
+            baseline_tree_oid: frozen.baseline_tree_oid,
+            candidate_commit_oid: frozen.candidate_commit_oid,
+            candidate_tree_oid: frozen.candidate_tree_oid,
+            candidate_ref: Some(frozen.candidate_ref),
+        };
+        let target = integration_target_for_private_run(&paths, &run).unwrap();
+        assert_eq!(target.kind, IntegrationTargetKind::ManagedWorkspace);
+        assert_eq!(target.workspace, main.reference());
+        crate::worker_workspace::integrate_worker_result_delta_to_target(
+            &paths,
+            &run,
+            &target,
+            &source,
+        )
+        .expect("identity-bound detached M accepts W");
+
+        assert_eq!(
+            fs::read_to_string(Path::new(&main.root).join("base.txt")).unwrap(),
+            "worker accepted into M\n"
+        );
+        assert_eq!(
+            fs::read_to_string(Path::new(&main.root).join("main-continued.txt")).unwrap(),
+            "Main kept working\n"
+        );
+        assert_eq!(
+            fs::read_to_string(repo.join("base.txt")).unwrap(),
+            r_base_before,
+            "W -> M must not write R"
+        );
+        assert_eq!(
+            git_text(&repo, &["write-tree"]),
+            r_index_before,
+            "W -> M must not touch R's index"
+        );
+        assert_eq!(
+            git_text(&repo, &["branch", "--show-current"]),
+            r_branch_before,
+            "W -> M must not move R's checkout/branch"
+        );
+    }
+
+    #[test]
+    fn f5_private_child_conflict_uses_current_main_and_leaves_real_checkout_unchanged() {
+        let temp = TempDir::new().unwrap();
+        let paths = paths_for(&temp);
+        let repo = git_repo(&temp, "f5-w-to-m-conflict");
+        let parent = "sess-f5-w-to-m-conflict-parent";
+        let (binding, _main_assignment, main) = isolated_main(&paths, &repo, parent);
+        let r_before = fs::read_to_string(repo.join("base.txt")).unwrap();
+        let (run, worker_root, _) =
+            private_child_of_main(&paths, parent, &binding, &main);
+
+        fs::write(worker_root.join("base.txt"), "worker side\n").unwrap();
+        fs::write(Path::new(&main.root).join("base.txt"), "Main side\n").unwrap();
+        let frozen = crate::worker_workspace::freeze_worker_git_source(&paths, &run)
+            .unwrap()
+            .expect("private child has a Git candidate");
+        let source = crate::worker_results::WorkerGitSourceDelta {
+            baseline_commit_oid: frozen.baseline_commit_oid,
+            baseline_tree_oid: frozen.baseline_tree_oid,
+            candidate_commit_oid: frozen.candidate_commit_oid,
+            candidate_tree_oid: frozen.candidate_tree_oid,
+            candidate_ref: Some(frozen.candidate_ref),
+        };
+        let target = integration_target_for_private_run(&paths, &run).unwrap();
+
+        let result = crate::worker_workspace::integrate_worker_result_delta_to_target(
+            &paths,
+            &run,
+            &target,
+            &source,
+        );
+        assert!(
+            matches!(
+                result,
+                Err(crate::worker_workspace::IntegrationFailure::Conflicted(_))
+            ),
+            "{result:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(Path::new(&main.root).join("base.txt")).unwrap(),
+            "Main side\n",
+            "conflict must preserve current M"
+        );
+        assert_eq!(
+            fs::read_to_string(repo.join("base.txt")).unwrap(),
+            r_before,
+            "conflicted W -> M must not touch R"
+        );
+    }
+
+    #[test]
+    fn f5_explicit_main_integration_preserves_real_checkout_index_branch_and_concurrent_files() {
+        let temp = TempDir::new().unwrap();
+        let paths = paths_for(&temp);
+        let repo = git_repo(&temp, "f5-main-integrate");
+        let main_session_id = "sess-f5-main-integrate";
+        let (_binding, _assignment, main) =
+            isolated_main(&paths, &repo, main_session_id);
+
+        fs::write(Path::new(&main.root).join("base.txt"), "aggregate M result\n").unwrap();
+        assert_eq!(
+            fs::read_to_string(repo.join("base.txt")).unwrap(),
+            "base\n",
+            "R stays unchanged until explicit Main integration"
+        );
+
+        fs::write(repo.join("staged-by-user.txt"), "staged user state\n").unwrap();
+        git(&repo, &["add", "staged-by-user.txt"]);
+        fs::write(repo.join("concurrent-user.txt"), "concurrent user state\n").unwrap();
+        let index_before = git_text(&repo, &["write-tree"]);
+        let branch_before = git_text(&repo, &["branch", "--show-current"]);
+
+        let outcome =
+            finalize_main_workspace(&paths, main_session_id, MainFinalizationAction::Integrate)
+                .expect("explicit Main integration completes");
+        assert_eq!(outcome.status, MainFinalizationStatus::Completed);
+        assert_eq!(outcome.result_revision, Some(1));
+        assert_eq!(
+            fs::read_to_string(repo.join("base.txt")).unwrap(),
+            "aggregate M result\n"
+        );
+        assert_eq!(
+            fs::read_to_string(repo.join("staged-by-user.txt")).unwrap(),
+            "staged user state\n"
+        );
+        assert_eq!(
+            fs::read_to_string(repo.join("concurrent-user.txt")).unwrap(),
+            "concurrent user state\n"
+        );
+        assert_eq!(
+            git_text(&repo, &["write-tree"]),
+            index_before,
+            "M -> R materialization must not alter the user's index/staging"
+        );
+        assert_eq!(
+            git_text(&repo, &["branch", "--show-current"]),
+            branch_before,
+            "M -> R materialization must not move the user's branch"
+        );
+        let retired = record(&paths, &main.reference());
+        assert_eq!(retired.lifecycle, WorkspaceLifecycle::Retired);
+        assert!(
+            !Path::new(&main.root).exists(),
+            "successful final integration closes and removes the old M epoch"
+        );
+    }
+
+    #[test]
+    fn f5_discard_closes_main_epoch_without_source_integration_or_fake_result() {
+        let temp = TempDir::new().unwrap();
+        let paths = paths_for(&temp);
+        let repo = git_repo(&temp, "f5-main-discard");
+        let session = "sess-f5-main-discard";
+        let (_binding, _assignment, main) = isolated_main(&paths, &repo, session);
+        fs::write(Path::new(&main.root).join("base.txt"), "discard me\n").unwrap();
+        let r_before = fs::read_to_string(repo.join("base.txt")).unwrap();
+        let branch_before = git_text(&repo, &["branch", "--show-current"]);
+        let index_before = git_text(&repo, &["write-tree"]);
+
+        let outcome =
+            finalize_main_workspace(&paths, session, MainFinalizationAction::Discard)
+                .expect("Main discard completes");
+        assert_eq!(outcome.status, MainFinalizationStatus::Completed);
+        assert_eq!(outcome.result_revision, None);
+        assert_eq!(fs::read_to_string(repo.join("base.txt")).unwrap(), r_before);
+        assert_eq!(git_text(&repo, &["write-tree"]), index_before);
+        assert_eq!(git_text(&repo, &["branch", "--show-current"]), branch_before);
+        assert_eq!(
+            record(&paths, &main.reference()).lifecycle,
+            WorkspaceLifecycle::Retired
+        );
+        assert!(!Path::new(&main.root).exists());
+        let owner = crate::worker_results::ResultOwner::MainWorkspace {
+            session_id: session.to_string(),
+            workspace: main.reference(),
+        };
+        assert_eq!(
+            crate::worker_results::WorkerResultStore::latest_main_revision(&paths, &owner)
+                .unwrap(),
+            None,
+            "discard does not fabricate a Main source result"
+        );
+        assert!(
+            resolve_execution_assignment(&paths, session).is_err(),
+            "retired M must not silently fall back to R for execution"
+        );
+    }
+
+    #[test]
+    fn f5_main_finalization_reports_concrete_shared_private_result_and_custody_blockers() {
+        let temp = TempDir::new().unwrap();
+        let paths = paths_for(&temp);
+        let repo = git_repo(&temp, "f5-finalization-blockers");
+        let parent = "sess-f5-blocked-main";
+        let (binding, _main_assignment, main) = isolated_main(&paths, &repo, parent);
+
+        let shared = delegated_run(
+            &paths,
+            parent,
+            Path::new(&main.root),
+            RunWorkspaceRequirement::SharedProjectReadWrite,
+            main.project_id.as_deref(),
+        );
+        let shared_target = sessions::read_agent_run(&paths, &shared)
+            .unwrap()
+            .unwrap()
+            .target_binding
+            .unwrap();
+        let shared_assignment = record_delegation_assignment(
+            &paths,
+            &shared,
+            &binding,
+            DelegationIsolationRequest::Omitted,
+            &shared_target,
+            RunWorkspaceRequirement::SharedProjectReadWrite,
+            1,
+        )
+        .unwrap();
+        assert_eq!(shared_assignment.placement, WorkspacePlacement::SharedParent);
+        assert!(shared_assignment.integration_target.is_none());
+
+        let (private, _private_root, _private_assignment) =
+            private_child_of_main(&paths, parent, &binding, &main);
+        let private_run = sessions::read_agent_run(&paths, &private)
+            .unwrap()
+            .unwrap();
+        let private_target = private_run.target_binding.as_ref().unwrap();
+        let integration_target = integration_target_for_private_run(&paths, &private).unwrap();
+        crate::worker_results::WorkerResultStore::publish(
+            &paths,
+            &private,
+            1,
+            crate::worker_results::WorkerResultDraft {
+                capability_lease_revision: private_run
+                    .capability_lease
+                    .as_ref()
+                    .unwrap()
+                    .revision,
+                target: crate::worker_results::WorkerResultTargetIdentity {
+                    effective_workspace_root: private_target.effective_workspace_root.clone(),
+                    repository_root: private_target.repository_root.clone(),
+                    selected_relative_scope: private_target.selected_relative_scope.clone(),
+                    project_id: private_target.project_id.clone(),
+                    integration_target: Some(integration_target),
+                },
+                source_disposition:
+                    crate::worker_results::WorkerResultSourceDisposition::PendingPrivateIntegration,
+                observed_source_revision: None,
+                git_source_delta: Some(crate::worker_results::WorkerGitSourceDelta {
+                    baseline_commit_oid: "1".repeat(40),
+                    baseline_tree_oid: "2".repeat(40),
+                    candidate_commit_oid: "3".repeat(40),
+                    candidate_tree_oid: "4".repeat(40),
+                    candidate_ref: Some("refs/code-dweller/test/f5-pending-result".to_string()),
+                }),
+                evidence_references: vec!["f5-pending-result".to_string()],
+                fallout_disposition:
+                    crate::worker_results::WorkerResultFalloutDisposition::None,
+            },
+            &[],
+        )
+        .unwrap();
+        edit_session_json(&paths, &private, |session| {
+            session["run"]["reviewResultRevision"] = json!(1);
+            session["run"]["status"] = json!("ready_for_review");
+        });
+        let launch = crate::worker_execution::prepare_worker_execution_launch(
+            &paths,
+            parent,
+            crate::worker_execution::WorkerExecutionRoute::ForegroundFlint,
+            &"1".repeat(64),
+            &"a".repeat(64),
+        )
+        .expect("prepare representative Main execution owner")
+        .expect("isolated Main uses strict execution");
+        edit_session_json(&paths, parent, |session| {
+            session.insert("activeTakeoverRunId".to_string(), json!(private));
+        });
+
+        let outcome =
+            finalize_main_workspace(&paths, parent, MainFinalizationAction::Integrate)
+                .expect("dependencies return a structured refusal");
+        assert_eq!(outcome.status, MainFinalizationStatus::Blocked);
+        let kinds: HashSet<_> = outcome.blockers.iter().map(|b| b.kind.as_str()).collect();
+        assert!(kinds.contains("shared_member"), "{:?}", outcome.blockers);
+        assert!(kinds.contains("private_descendant"), "{:?}", outcome.blockers);
+        assert!(kinds.contains("pending_private_result"), "{:?}", outcome.blockers);
+        assert!(kinds.contains("takeover_custody"), "{:?}", outcome.blockers);
+        assert!(kinds.contains("active_execution"), "{:?}", outcome.blockers);
+        assert!(outcome.blockers.iter().any(|blocker| {
+            blocker.detail.contains(&launch.owner_id)
+        }));
+        assert!(
+            outcome
+                .blockers
+                .iter()
+                .any(|blocker| blocker.owner_session_id.as_deref() == Some(&shared))
+        );
+        assert!(
+            outcome
+                .blockers
+                .iter()
+                .any(|blocker| blocker.owner_session_id.as_deref() == Some(&private)
+                    && blocker.result_revision == Some(1))
+        );
+        let after = record(&paths, &main.reference());
+        assert_eq!(after.lifecycle, WorkspaceLifecycle::Active);
+        assert!(after.main_finalization.is_none());
+        assert!(Path::new(&main.root).exists());
+        assert_eq!(fs::read_to_string(repo.join("base.txt")).unwrap(), "base\n");
+
+        let discard =
+            finalize_main_workspace(&paths, parent, MainFinalizationAction::Discard)
+                .expect("discard uses the same dependency blockers");
+        assert_eq!(discard.status, MainFinalizationStatus::Blocked);
+        let discard_kinds: std::collections::BTreeSet<&str> =
+            discard.blockers.iter().map(|blocker| blocker.kind.as_str()).collect();
+        for expected in [
+            "shared_member",
+            "private_descendant",
+            "pending_private_result",
+            "takeover_custody",
+            "active_execution",
+        ] {
+            assert!(
+                discard_kinds.contains(expected),
+                "discard did not report blocker {expected}: {:?}",
+                discard.blockers
+            );
+        }
+        assert!(Path::new(&main.root).exists());
+        assert_eq!(fs::read_to_string(repo.join("base.txt")).unwrap(), "base\n");
+
+        edit_session_json(&paths, &shared, |session| {
+            session["run"]["status"] = json!("completed");
+        });
+        let terminal_shared =
+            main_finalization_blockers(&paths, parent, &main.reference()).unwrap();
+        assert!(
+            terminal_shared.iter().any(|blocker| {
+                blocker.kind == "shared_member"
+                    && blocker.owner_session_id.as_deref() == Some(&shared)
+            }),
+            "a terminal run is still a dependency while its shared assignment remains attached"
+        );
+    }
+
+    #[test]
+    fn f5_inflight_private_delegation_serializes_with_main_finalization_until_assignment_is_visible() {
+        let temp = TempDir::new().unwrap();
+        let paths = paths_for(&temp);
+        let repo = git_repo(&temp, "f5-inflight-delegation");
+        let parent = "sess-f5-inflight-parent";
+        let (binding, _assignment, main) = isolated_main(&paths, &repo, parent);
+
+        let admission = acquire_delegation_main_epoch_admission(&paths, &binding)
+            .unwrap()
+            .expect("isolated Main delegation owns the epoch admission guard");
+        let run = delegated_run(
+            &paths,
+            parent,
+            Path::new(&main.root),
+            RunWorkspaceRequirement::Isolated,
+            main.project_id.as_deref(),
+        );
+        let worker_root = prepare_private(&paths, parent, &run);
+        assert!(Path::new(&worker_root).is_dir());
+        assert!(state(&paths, &run).workspace_assignment.is_none());
+
+        let run_state = sessions::read_agent_run(&paths, &run)
+            .unwrap()
+            .expect("pre-assignment delegated run is durable");
+        let target = run_state
+            .target_binding
+            .clone()
+            .expect("pre-assignment delegated run captured M target");
+        let preassignment = main_finalization_blockers(&paths, parent, &main.reference()).unwrap();
+        assert!(
+            preassignment.iter().any(|blocker| {
+                blocker.kind == "pending_delegation"
+                    && blocker.owner_session_id.as_deref() == Some(&run)
+            }),
+            "durable run/W evidence must block finalization before WorkspaceAssignment publication"
+        );
+
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let thread_paths = paths.clone();
+        let thread_parent = parent.to_string();
+        let thread_barrier = barrier.clone();
+        let handle = std::thread::spawn(move || {
+            thread_barrier.wait();
+            let result = finalize_main_workspace(
+                &thread_paths,
+                &thread_parent,
+                MainFinalizationAction::Discard,
+            );
+            tx.send(result).unwrap();
+        });
+        barrier.wait();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(
+            rx.try_recv().is_err(),
+            "Main finalization must wait on the same admission guard while the delegation is between W preparation and assignment publication"
+        );
+
+        let child_assignment = record_delegation_assignment(
+            &paths,
+            &run,
+            &binding,
+            DelegationIsolationRequest::Omitted,
+            &target,
+            RunWorkspaceRequirement::Isolated,
+            1,
+        )
+        .unwrap();
+        assert_eq!(child_assignment.integration_target.as_ref(), Some(&main.reference()));
+        drop(admission);
+
+        let finalized = rx.recv().unwrap().unwrap();
+        handle.join().unwrap();
+        assert_eq!(finalized.status, MainFinalizationStatus::Blocked);
+        assert!(
+            finalized.blockers.iter().any(|blocker| {
+                blocker.kind == "private_descendant"
+                    && blocker.owner_session_id.as_deref() == Some(&run)
+            }),
+            "after the admission guard releases, finalization must observe the now-published W -> M dependency"
+        );
+        assert!(Path::new(&main.root).exists());
+        assert!(Path::new(&worker_root).exists());
+        assert_eq!(fs::read_to_string(repo.join("base.txt")).unwrap(), "base\n");
+    }
+
+    #[test]
+    fn f5_private_integration_edge_rejects_replaced_other_main_and_unrelated_targets() {
+        let temp = TempDir::new().unwrap();
+        let paths = paths_for(&temp);
+        let repo_a = git_repo(&temp, "f5-edge-a");
+        let parent_a = "sess-f5-edge-parent-a";
+        let (binding_a, _assignment_a, main_a) =
+            isolated_main(&paths, &repo_a, parent_a);
+        let (run_a, _root_a, _) =
+            private_child_of_main(&paths, parent_a, &binding_a, &main_a);
+        assert!(integration_target_for_private_run(&paths, &run_a).is_ok());
+        reincarnate_workspace_record(&paths, &main_a.workspace_id, None, true).unwrap();
+        assert!(
+            matches!(
+                integration_target_for_private_run(&paths, &run_a),
+                Err(WorkspaceAssignmentError::StaleIncarnation { .. })
+                    | Err(WorkspaceAssignmentError::CorruptRecord { .. })
+            ),
+            "same path with a new M incarnation must not satisfy the old child edge"
+        );
+
+        let repo_b = git_repo(&temp, "f5-edge-b");
+        let parent_b = "sess-f5-edge-parent-b";
+        let (binding_b, _assignment_b, main_b) =
+            isolated_main(&paths, &repo_b, parent_b);
+        let (run_b, _root_b, _) =
+            private_child_of_main(&paths, parent_b, &binding_b, &main_b);
+
+        let repo_c = git_repo(&temp, "f5-edge-c");
+        let parent_c = "sess-f5-edge-parent-c";
+        let (_binding_c, assignment_c, _main_c) =
+            isolated_main(&paths, &repo_c, parent_c);
+        edit_session_json(&paths, &run_b, |session| {
+            session["workspaceAssignment"]["integrationTarget"] =
+                serde_json::to_value(&assignment_c.workspace).unwrap();
+        });
+        assert!(
+            integration_target_for_private_run(&paths, &run_b).is_err(),
+            "another Main's M must not satisfy the recorded parent edge"
+        );
+
+        let (run_c, _root_c, _) =
+            private_child_of_main(&paths, parent_c, &_binding_c, &_main_c);
+        let unrelated = git_repo(&temp, "f5-edge-unrelated");
+        let unrelated_record = ensure_external_record(&paths, &text(&unrelated), None).unwrap();
+        edit_session_json(&paths, &run_c, |session| {
+            session["workspaceAssignment"]["integrationTarget"] =
+                serde_json::to_value(unrelated_record.reference()).unwrap();
+        });
+        assert!(
+            integration_target_for_private_run(&paths, &run_c).is_err(),
+            "an unrelated external checkout must not replace the child's authoritative parent edge"
+        );
+    }
+
+    #[test]
+    fn f5_private_integration_edge_rejects_same_path_physical_main_replacement() {
+        let temp = TempDir::new().unwrap();
+        let paths = paths_for(&temp);
+        let repo = git_repo(&temp, "f5-edge-physical-replacement");
+        let parent = "sess-f5-edge-physical-parent";
+        let (binding, _assignment, main) = isolated_main(&paths, &repo, parent);
+        let (run, _worker_root, _) = private_child_of_main(&paths, parent, &binding, &main);
+        let original_record = record(&paths, &main.reference());
+
+        git(
+            &repo,
+            &["worktree", "remove", "--force", main.root.as_str()],
+        );
+        git(&repo, &["worktree", "prune"]);
+        git(
+            &repo,
+            &["worktree", "add", "--detach", main.root.as_str(), "HEAD"],
+        );
+
+        let unchanged_record = record(&paths, &main.reference());
+        assert_eq!(unchanged_record.incarnation, original_record.incarnation);
+        assert_eq!(unchanged_record.root, original_record.root);
+        let refusal = integration_target_for_private_run(&paths, &run);
+        assert!(
+            matches!(
+                &refusal,
+                Err(WorkspaceAssignmentError::CorruptRecord { detail, .. })
+                    if detail.contains("physical checkout ownership")
+            ),
+            "a same-path replacement worktree without the Code Dweller owner marker must not satisfy the old W -> M edge: {refusal:?}"
+        );
+    }
+
+    #[test]
+    fn f5_main_result_refuses_replaced_external_incarnation_after_conflict() {
+        let temp = TempDir::new().unwrap();
+        let paths = paths_for(&temp);
+        let repo = git_repo(&temp, "f5-main-stale-r");
+        let session = "sess-f5-main-stale-r";
+        let (_binding, _assignment, main) = isolated_main(&paths, &repo, session);
+        fs::write(Path::new(&main.root).join("base.txt"), "M side\n").unwrap();
+        fs::write(repo.join("base.txt"), "R side\n").unwrap();
+
+        let conflict =
+            finalize_main_workspace(&paths, session, MainFinalizationAction::Integrate)
+                .expect("content conflict is a retained structured state");
+        assert_eq!(conflict.status, MainFinalizationStatus::Conflict);
+        assert_eq!(conflict.result_revision, Some(1));
+        assert!(!conflict.conflict_paths.is_empty());
+        assert_eq!(fs::read_to_string(repo.join("base.txt")).unwrap(), "R side\n");
+
+        let old_parent = main.parent_workspace.clone().unwrap();
+        let replaced =
+            reincarnate_workspace_record(&paths, &old_parent.workspace_id, None, true).unwrap();
+        assert_ne!(replaced.incarnation, old_parent.incarnation);
+        let retry = finalize_main_workspace(&paths, session, MainFinalizationAction::Integrate);
+        assert!(
+            retry.is_err(),
+            "an immutable Main result must not apply to R after its exact workspace incarnation changed"
+        );
+        assert_eq!(fs::read_to_string(repo.join("base.txt")).unwrap(), "R side\n");
+        assert!(Path::new(&main.root).exists(), "retained conflict candidate survives");
+    }
+
+    #[test]
+    fn f5_main_integration_retry_after_source_materialization_is_exactly_once() {
+        let temp = TempDir::new().unwrap();
+        let paths = paths_for(&temp);
+        let repo = git_repo(&temp, "f5-main-retry");
+        let session = "sess-f5-main-retry";
+        let (_binding, _assignment, main) = isolated_main(&paths, &repo, session);
+        fs::write(Path::new(&main.root).join("base.txt"), "retry aggregate\n").unwrap();
+        *MAIN_FINALIZATION_TEST_INTERRUPT_AFTER_SOURCE_APPLIED
+            .lock()
+            .unwrap() = Some(session.to_string());
+
+        let first = finalize_main_workspace(&paths, session, MainFinalizationAction::Integrate);
+        assert!(
+            matches!(&first, Err(CommandError::SessionFailed(message)) if message.contains("test interruption")),
+            "{first:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(repo.join("base.txt")).unwrap(),
+            "retry aggregate\n",
+            "source application committed before the simulated crash"
+        );
+        let interrupted = record(&paths, &main.reference());
+        let finalization = interrupted.main_finalization.as_ref().unwrap();
+        assert!(finalization.source_applied);
+        assert_eq!(finalization.result_revision, Some(1));
+        assert!(Path::new(&main.root).exists());
+        let external_ref = main.parent_workspace.clone().unwrap();
+        let mutation_after_first = record(&paths, &external_ref).source_mutation_revision;
+        assert!(mutation_after_first > 0);
+
+        let retry =
+            finalize_main_workspace(&paths, session, MainFinalizationAction::Integrate)
+                .expect("retry converges from durable source-applied state");
+        assert_eq!(retry.status, MainFinalizationStatus::Completed);
+        assert_eq!(retry.result_revision, Some(1), "retry reuses the immutable candidate");
+        assert_eq!(
+            record(&paths, &external_ref).source_mutation_revision,
+            mutation_after_first,
+            "retry must not materialize R a second time"
+        );
+        assert_eq!(
+            fs::read_to_string(repo.join("base.txt")).unwrap(),
+            "retry aggregate\n"
+        );
+        assert_eq!(
+            record(&paths, &main.reference()).lifecycle,
+            WorkspaceLifecycle::Retired
+        );
+        assert!(!Path::new(&main.root).exists());
+    }
+
+    #[test]
+    fn f5_main_materialization_rejects_branch_switch_after_prepare_before_first_write() {
+        let temp = TempDir::new().unwrap();
+        let paths = paths_for(&temp);
+        let repo = git_repo(&temp, "f5-main-branch-toctou");
+        let session = "sess-f5-main-branch-toctou";
+        let (_binding, _assignment, main) = isolated_main(&paths, &repo, session);
+        fs::write(Path::new(&main.root).join("base.txt"), "M branch race\n").unwrap();
+
+        let (_external, target) = main_external_integration_target(&paths, &main).unwrap();
+        let frozen = crate::worker_workspace::freeze_managed_main_git_source(
+            &paths,
+            session,
+            &main,
+            &target.repository_root,
+            "refs/code-dweller/f5-main-branch-toctou",
+        )
+        .unwrap();
+        let source = crate::worker_results::WorkerGitSourceDelta {
+            baseline_commit_oid: frozen.baseline_commit_oid,
+            baseline_tree_oid: frozen.baseline_tree_oid,
+            candidate_commit_oid: frozen.candidate_commit_oid,
+            candidate_tree_oid: frozen.candidate_tree_oid,
+            candidate_ref: Some(frozen.candidate_ref),
+        };
+        let journal = match crate::worker_workspace::prepare_main_integration_journal(
+            &paths,
+            "f5-main-branch-toctou",
+            &target,
+            &source,
+        )
+        .unwrap()
+        {
+            crate::worker_workspace::MainIntegrationPrepareOutcome::Ready(journal) => journal,
+            other => panic!("expected prepared Main journal, got {other:?}"),
+        };
+        let external_ref = target.workspace.clone();
+        let revision_before = record(&paths, &external_ref).source_mutation_revision;
+        let bytes_before = fs::read_to_string(repo.join("base.txt")).unwrap();
+
+        git(&repo, &["checkout", "-b", "f5-other-branch"]);
+        let result = crate::worker_workspace::materialize_integration_journal(
+            &paths,
+            &target.repository_root,
+            &journal,
+        );
+        assert!(
+            matches!(
+                &result,
+                Err(crate::worker_workspace::IntegrationFailure::LineageMismatch(message))
+                    if message.contains("prepared for branch")
+            ),
+            "branch switch after journal preparation must refuse before materialization: {result:?}"
+        );
+        assert_eq!(fs::read_to_string(repo.join("base.txt")).unwrap(), bytes_before);
+        assert_eq!(
+            record(&paths, &external_ref).source_mutation_revision,
+            revision_before,
+            "a refused branch-switch race must not claim a source mutation epoch"
+        );
+        assert_eq!(git_text(&repo, &["branch", "--show-current"]), "f5-other-branch");
+    }
+
+    #[test]
+    fn f5_selected_scope_main_integration_advances_exact_external_epoch_and_stales_permit() {
+        let temp = TempDir::new().unwrap();
+        let paths = paths_for(&temp);
+        let repo = git_repo(&temp, "f5-selected-scope-main");
+        fs::create_dir_all(repo.join("src")).unwrap();
+        fs::write(repo.join("src").join("main.rs"), "fn main() {}\n").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-m", "add selected scope"]);
+        let selected = repo.join("src");
+
+        let isolated = "sess-f5-selected-isolated";
+        let (_binding, _assignment, main) = isolated_main(&paths, &selected, isolated);
+        assert_eq!(main.selected_relative_scope.as_deref(), Some("src"));
+        let external_ref = main.parent_workspace.clone().unwrap();
+        let external = record(&paths, &external_ref);
+        assert_eq!(
+            root_key(&effective_root_for_scope(
+                &external,
+                main.selected_relative_scope.as_deref(),
+            )),
+            root_key(&text(&selected))
+        );
+
+        let observer = "sess-f5-selected-observer";
+        main_session(&paths, observer, Some(&selected));
+        update_session_workspace_policy(&paths, observer, 1, false, false).unwrap();
+        bind_session_for_project_operation(&paths, observer, None, ProjectOperation::MainTurn)
+            .unwrap()
+            .expect("observer binds exact selected external workspace");
+        assert_eq!(assignment(&paths, observer).workspace, external_ref);
+
+        let permission = "a".repeat(64);
+        let command = "b".repeat(64);
+        let permit = crate::worker_execution::issue_worker_execution_permit(
+            &paths,
+            observer,
+            crate::worker_execution::WorkerExecutionRoute::ForegroundFlint,
+            &permission,
+            &command,
+        )
+        .expect("capture pre-integration permit against selected external workspace");
+        let queued = crate::worker_execution::queue_execution_owner(&paths, permit)
+            .expect("queue selected-scope execution owner");
+        let revision_before = record(&paths, &external_ref).source_mutation_revision;
+
+        let main_effective = PathBuf::from(effective_root_of(&main));
+        fs::write(main_effective.join("main.rs"), "fn main() { changed(); }\n").unwrap();
+        let outcome = finalize_main_workspace(
+            &paths,
+            isolated,
+            MainFinalizationAction::Integrate,
+        )
+        .expect("selected-scope Main final integration completes");
+        assert_eq!(outcome.status, MainFinalizationStatus::Completed);
+        assert_eq!(
+            fs::read_to_string(repo.join("src").join("main.rs")).unwrap(),
+            "fn main() { changed(); }\n"
+        );
+        let revision_after = record(&paths, &external_ref).source_mutation_revision;
+        assert!(
+            revision_after > revision_before,
+            "M -> R must advance the exact selected external WorkspaceRef epoch"
+        );
+
+        let stale = crate::worker_execution::begin_execution_launch(
+            &paths,
+            &queued.owner_id,
+            queued.revision,
+            &permission,
+            &command,
+        )
+        .unwrap_err();
+        assert!(
+            stale.contains("became stale"),
+            "a permit captured before selected-scope M -> R must be rejected after the exact workspace revision changes: {stale}"
+        );
+        crate::worker_execution::finalize_execution_owner(
+            &paths,
+            &queued.owner_id,
+            queued.revision,
+            crate::worker_execution::ExecutionFinalizationKind::RejectedBeforeLaunch,
+            "F5 selected-scope source revision invalidated queued permit",
+        )
+        .unwrap();
     }
 
     // -- B2 protected-subpath enforcement -------------------------------------
@@ -5014,6 +10668,52 @@ mod tests {
         .is_ok());
     }
 
+    #[test]
+    fn f7_5_tracked_overlap_protects_full_managed_checkout_not_selected_scope() {
+        let temp = TempDir::new().unwrap();
+        let paths = paths_for(&temp);
+        let managed_root = temp.path().join("managed-root");
+        let selected = managed_root.join("selected");
+        let sibling = managed_root.join("sibling");
+        fs::create_dir_all(&selected).unwrap();
+        fs::create_dir_all(&sibling).unwrap();
+        let stamp = now_stamp();
+        let record = WorkspaceRecord {
+            schema: WORKSPACE_ASSIGNMENT_SCHEMA_VERSION,
+            workspace_id: new_workspace_id(),
+            incarnation: new_incarnation_id(),
+            generation: 1,
+            source_mutation_revision: 0,
+            physical_identity: None,
+            project_id: None,
+            root: text(&managed_root),
+            selected_relative_scope: Some("selected".to_string()),
+            storage_ownership: WorkspaceStorageOwnership::ManagedMainCheckout,
+            managed_owner_session_id: Some("sess-f75-managed-overlap".to_string()),
+            parent_workspace: None,
+            baseline_commit: Some("baseline".to_string()),
+            integration_parent_head_sha: None,
+            integration_parent_branch: None,
+            integration_parent_unborn: false,
+            main_finalization: None,
+            lifecycle: WorkspaceLifecycle::Active,
+            created_at: stamp.clone(),
+            updated_at: stamp,
+        };
+        write_workspace_record(&paths, &record).unwrap();
+
+        let roots = active_managed_workspace_roots_for_overlap(&paths).unwrap();
+        assert!(
+            roots.iter().any(|root| root_key(root) == root_key(&text(&managed_root))),
+            "tracked-folder admission must protect the full managed checkout root"
+        );
+        assert!(
+            !roots.iter().any(|root| root_key(root) == root_key(&text(&selected))),
+            "selected_relative_scope must not narrow the managed-storage exclusion"
+        );
+        assert!(sibling.starts_with(&managed_root));
+    }
+
     /// B2 end-to-end: a protected child workspace nested under an otherwise
     /// writable parent workspace fails assignment resolution closed, before
     /// any grant mutation. Uses two external records sharing one canonical
@@ -5052,6 +10752,58 @@ mod tests {
         );
     }
 
+    #[test]
+    fn source_mutation_epoch_records_owner_and_numeric_revisions_without_paths() {
+        let temp = TempDir::new().unwrap();
+        let paths = paths_for(&temp);
+        fs::create_dir_all(&paths.logs).unwrap();
+        let checkout = plain_dir(&temp, "epoch-revision-provenance");
+        let session = "sess-epoch-revision-provenance";
+        main_session(&paths, session, Some(&checkout));
+        delegation_binding(&paths, session);
+        let workspace = resolve_execution_assignment(&paths, session).unwrap().workspace;
+        let before = workspace_source_mutation_revision(&paths, &workspace).unwrap();
+        let mut epoch = begin_source_mutation_epoch_for_owner(&paths, session).unwrap();
+        assert_eq!(epoch.opened_revision(), before + 1);
+        assert_eq!(epoch.close().unwrap(), before + 2);
+        let log = fs::read_to_string(crate::execution_stream::current_daily_log_path(&paths)).unwrap();
+        let stages: Vec<_> = log.lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter(|event| event["type"] == "workspaceSourceMutationEpoch"
+                && event["sessionId"] == session)
+            .collect();
+        assert_eq!(stages.len(), 2);
+        assert_eq!(stages[0]["phase"], "opened");
+        assert_eq!(stages[0]["sourceRevision"], before + 1);
+        assert_eq!(stages[1]["phase"], "closed");
+        assert_eq!(stages[1]["sourceRevision"], before + 2);
+        assert_eq!(stages[1]["workspaceId"], workspace.workspace_id);
+        assert!(!log.contains(&checkout.to_string_lossy().to_string()),
+            "diagnostic epoch events must never include file paths");
+    }
+
+    #[test]
+    fn independent_checkout_records_use_fast_domains_and_nested_roots_revalidate() {
+        let temp = TempDir::new().unwrap();
+        let first = plain_dir(&temp, "first-checkout");
+        let second = plain_dir(&temp, "second-checkout");
+        let same = first.join("..").join("first-checkout");
+        let current = crate::worker_workspace::workspace_mutation_domain_key_from_checkout_root(
+            &text(&first),
+        );
+        assert!(workspace_records_share_mutation_domain(&text(&same), &text(&first), &current));
+        assert!(!workspace_records_share_mutation_domain(
+            &text(&second), &text(&first), &current
+        ));
+        // A nested independent checkout remains protected even though it
+        // starts under the same parent. The slow Git check is retained here.
+        let nested = first.join("nested");
+        fs::create_dir_all(&nested).unwrap();
+        assert!(!workspace_records_share_mutation_domain(
+            &text(&nested), &text(&first), &current
+        ));
+    }
+
     // -- routing cost ----------------------------------------------------------
 
     /// Root routing runs on every Code Mode operation. Resolving through the
@@ -5080,4 +10832,237 @@ mod tests {
         let root = crate::code_mode::workspace_root_for_session(&paths, &code_mode, Some(session)).unwrap();
         assert_eq!(root_key(&text(&root)), root_key(&text(&first)), "a refused change never moves routing");
     }
+
+    // -- Containment x isolation acceptance (authority model) ----------------
+
+    /// Broken containment state standing in for the reported
+    /// `C:\Users\...\.rust` shared-toolchain reconciliation failure.
+    fn poison_containment_state(paths: &CodeDwellerPaths) {
+        fs::create_dir_all(&paths.data_root).unwrap();
+        fs::write(paths.data_root.join("sandbox-account.json"), b"{ not a record").unwrap();
+        fs::write(
+            paths.data_root.join("shared-toolchain-ledger.json"),
+            b"{ corrupt ledger",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn containment_off_main_agent_uses_the_real_workspace_and_never_touches_containment() {
+        let temp = TempDir::new().unwrap();
+        let paths = paths_for(&temp);
+        let repo = git_repo(&temp, "repo");
+        poison_containment_state(&paths);
+        let parent = "sess-containment-off-main";
+        main_session(&paths, parent, Some(&repo));
+        crate::execution_containment::set_enabled(&paths, false).unwrap();
+        update_session_workspace_policy(&paths, parent, 1, false, false).unwrap();
+        let _binding = delegation_binding(&paths, parent);
+
+        // Isolation OFF ⇒ Main works in the real project workspace.
+        let main = assignment(&paths, parent);
+        assert_eq!(main.placement, WorkspacePlacement::MainDirect);
+        let execution = resolve_execution_assignment(&paths, parent).unwrap();
+        assert_eq!(execution.workspace, main.workspace);
+
+        // Containment OFF ⇒ host execution needs no extra authority, and the
+        // poisoned containment state is never consulted.
+        let containment = crate::execution_containment::resolve_containment(&paths, Some(parent));
+        assert_eq!(
+            containment.mode,
+            crate::execution_containment::ContainmentMode::Host
+        );
+        assert!(!containment.requires_uncontained_execution());
+        assert_eq!(
+            containment.authorized_mode(true),
+            Ok(crate::execution_containment::ContainmentMode::Host),
+            "the ordinary permission for the command is enough; no containment authority is needed"
+        );
+    }
+
+    #[test]
+    fn containment_off_shared_subagent_stays_on_the_parent_workspace() {
+        let temp = TempDir::new().unwrap();
+        let paths = paths_for(&temp);
+        let repo = plain_dir(&temp, "project");
+        poison_containment_state(&paths);
+        let parent = "sess-containment-off-shared";
+        main_session(&paths, parent, Some(&repo));
+        crate::execution_containment::set_enabled(&paths, false).unwrap();
+        update_session_workspace_policy(&paths, parent, 1, false, false).unwrap();
+        let binding = delegation_binding(&paths, parent);
+
+        let shared = delegated_run(
+            &paths,
+            parent,
+            &repo,
+            RunWorkspaceRequirement::SharedProjectReadOnly,
+            None,
+        );
+        let target = sessions::read_agent_run(&paths, &shared)
+            .unwrap()
+            .unwrap()
+            .target_binding
+            .unwrap();
+        let recorded = record_delegation_assignment(
+            &paths,
+            &shared,
+            &binding,
+            DelegationIsolationRequest::Omitted,
+            &target,
+            RunWorkspaceRequirement::SharedProjectReadOnly,
+            1,
+        )
+        .unwrap();
+        assert_eq!(recorded.placement, WorkspacePlacement::SharedParent);
+
+        let main_exec = resolve_execution_assignment(&paths, parent).unwrap();
+        let shared_exec = resolve_execution_assignment(&paths, &shared).unwrap();
+        assert_eq!(main_exec.workspace, shared_exec.workspace);
+
+        // Containment OFF ⇒ no dedicated-user containment machinery for the
+        // shared subagent either.
+        let containment = crate::execution_containment::resolve_containment(&paths, Some(&shared));
+        assert_eq!(
+            containment.mode,
+            crate::execution_containment::ContainmentMode::Host
+        );
+        assert!(!containment.requires_uncontained_execution());
+    }
+
+
+    #[test]
+    fn isolation_on_containment_off_still_uses_the_managed_worktree_on_the_host() {
+        let temp = TempDir::new().unwrap();
+        let paths = paths_for(&temp);
+        let repo = git_repo(&temp, "repo");
+        poison_containment_state(&paths);
+        let parent = "sess-isolation-on-containment-off";
+        main_session(&paths, parent, Some(&repo));
+        crate::execution_containment::set_enabled(&paths, false).unwrap();
+        // Isolation ON, containment OFF: the two controls are independent.
+        update_session_workspace_policy(&paths, parent, 1, true, false).unwrap();
+        let _binding = delegation_binding(&paths, parent);
+
+        let main = assignment(&paths, parent);
+        assert_eq!(
+            main.placement,
+            WorkspacePlacement::MainIsolated,
+            "managed worktree behaviour must remain when containment is off"
+        );
+
+        let containment = crate::execution_containment::resolve_containment(&paths, Some(parent));
+        assert_eq!(
+            containment.mode,
+            crate::execution_containment::ContainmentMode::Host
+        );
+        assert!(!containment.requires_uncontained_execution());
+    }
+
+    #[test]
+    fn containment_on_with_a_broken_shared_toolchain_is_a_permission_requirement_not_a_veto() {
+        let temp = TempDir::new().unwrap();
+        let paths = paths_for(&temp);
+        let repo = git_repo(&temp, "repo");
+        poison_containment_state(&paths);
+        let parent = "sess-containment-on-broken";
+        main_session(&paths, parent, Some(&repo));
+        crate::execution_containment::set_enabled(&paths, true).unwrap();
+        update_session_workspace_policy(&paths, parent, 1, false, false).unwrap();
+        let _binding = delegation_binding(&paths, parent);
+
+        let containment = crate::execution_containment::resolve_containment(&paths, Some(parent));
+        assert!(containment.requires_uncontained_execution());
+        assert!(containment
+            .unavailable_detail()
+            .unwrap()
+            .starts_with(crate::execution_containment::CONTAINMENT_UNAVAILABLE));
+
+        // It became a permission REQUIREMENT on the call …
+        let mut args = std::collections::BTreeMap::new();
+        args.insert("command".to_string(), json!("python script.py"));
+        let mut classified =
+            crate::protected_boundary::classify_action("run_command", &args, &paths);
+        crate::protected_boundary::require_uncontained_execution(&mut classified);
+        assert_eq!(
+            classified.required_permissions.first().map(String::as_str),
+            Some(crate::permission_registry::UNCONTAINED_EXECUTION)
+        );
+        // … and once the permission system authorizes host execution the call
+        // runs; containment gets no post-approval veto.
+        assert_eq!(
+            containment.authorized_mode(true),
+            Ok(crate::execution_containment::ContainmentMode::Host)
+        );
+    }
+
+
+    #[test]
+    fn an_unrelated_broken_shared_toolchain_cannot_block_a_non_contained_python_run() {
+        let temp = TempDir::new().unwrap();
+        let paths = paths_for(&temp);
+        let repo = git_repo(&temp, "repo");
+        poison_containment_state(&paths);
+        let parent = "sess-rust-cannot-block-python";
+        main_session(&paths, parent, Some(&repo));
+        crate::execution_containment::set_enabled(&paths, false).unwrap();
+        update_session_workspace_policy(&paths, parent, 1, false, false).unwrap();
+        let _binding = delegation_binding(&paths, parent);
+
+        // Python does not depend on `.rust`. With containment OFF the broken
+        // shared-toolchain entry is completely irrelevant to this execution.
+        let mut args = std::collections::BTreeMap::new();
+        args.insert("command".to_string(), json!("python script.py"));
+        let mut classified =
+            crate::protected_boundary::classify_action("run_command", &args, &paths);
+        let containment = crate::execution_containment::resolve_containment(&paths, Some(parent));
+        if containment.requires_uncontained_execution() {
+            crate::protected_boundary::require_uncontained_execution(&mut classified);
+        }
+        assert_eq!(
+            containment.mode,
+            crate::execution_containment::ContainmentMode::Host
+        );
+        assert!(
+            !classified
+                .required_permissions
+                .iter()
+                .any(|permission| permission == crate::permission_registry::UNCONTAINED_EXECUTION),
+            "a non-contained run must not gain a containment permission: {:?}",
+            classified.required_permissions
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn containment_on_and_healthy_still_resolves_the_dedicated_backend() {
+        if !crate::sandbox_account::canonical_launch_state_available_for_test() {
+            eprintln!(
+                "F3SKIP containment_on_and_healthy: no provisioned sandbox account in this environment"
+            );
+            return;
+        }
+        let temp = TempDir::new().unwrap();
+        let paths = paths_for(&temp);
+        let repo = git_repo(&temp, "repo");
+        let parent = "sess-containment-on-healthy";
+        main_session(&paths, parent, Some(&repo));
+        crate::execution_containment::set_enabled(&paths, true).unwrap();
+        update_session_workspace_policy(&paths, parent, 1, false, false).unwrap();
+        let _binding = delegation_binding(&paths, parent);
+        crate::sandbox_account::mirror_canonical_launch_state_for_test(&paths.data_root)
+            .expect("mirror canonical sandbox launch state into the fixture");
+
+        let containment = crate::execution_containment::resolve_containment(&paths, Some(parent));
+        assert_eq!(
+            containment.mode,
+            crate::execution_containment::ContainmentMode::Contained
+        );
+        assert!(!containment.requires_uncontained_execution());
+        assert_eq!(
+            containment.authorized_mode(true),
+            Ok(crate::execution_containment::ContainmentMode::Contained)
+        );
+    }
+
 }

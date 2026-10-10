@@ -9,10 +9,8 @@ const chatHistoryStoreSource = readFileSync(new URL("../src/stores/chatHistorySt
 const modeThemeSource = readFileSync(new URL("../src/lib/modeTheme.ts", import.meta.url), "utf8");
 const bootTsSource = readFileSync(new URL("../src/ipc/boot.ts", import.meta.url), "utf8");
 const bootRsSource = readFileSync(new URL("../src-tauri/src/boot.rs", import.meta.url), "utf8");
-const agentViewportSource = readFileSync(new URL("../src/components/AgentViewportPanel.tsx", import.meta.url), "utf8");
 const toolTimelineSource = readFileSync(new URL("../src/components/chat/ToolTimelineBlock.tsx", import.meta.url), "utf8");
 const permissionPromptSource = readFileSync(new URL("../src/components/PermissionPrompt.tsx", import.meta.url), "utf8");
-const planTasksPanelSource = readFileSync(new URL("../src/components/PlanTasksPanel.tsx", import.meta.url), "utf8");
 const activeModelIndicatorSource = readFileSync(new URL("../src/components/ActiveModelIndicator.tsx", import.meta.url), "utf8");
 const tauriConfigSource = readFileSync(new URL("../src-tauri/tauri.conf.json", import.meta.url), "utf8");
 const popMotionSource = readFileSync(new URL("../src/components/ui/PopMotion.tsx", import.meta.url), "utf8");
@@ -30,7 +28,7 @@ describe("Phase 0 placeholder convention", () => {
     expect(source).toContain("PLACEHOLDER");
   });
 
-  test("theme/accent/density controls are wired to preferences while no-think is wired to model support", () => {
+  test("theme/accent/density controls are wired to preferences while no-think only hides reasoning", () => {
     // The settings controls became real (wired to updatePreferences) and dropped
     // their placeholder badge; the wiring assertions below are the live contract.
     expect(appSource).toContain("Theme");
@@ -39,25 +37,29 @@ describe("Phase 0 placeholder convention", () => {
     // Theme control was removed with light mode; accent + density remain wired.
     expect(appSource).toContain("updatePreferences({ accentColor:");
     expect(appSource).toContain("updatePreferences({ density:");
-    expect(appSource).toContain("activeModelStatus.noThink && activeModelStatus.noThink.kind !== \"none\"");
-    expect(appSource).toContain("Suppress reasoning");
-    expect(appSource).toContain("Reasoning suppressed");
-    expect(appSource).toContain("Loaded model does not support reasoning suppression");
-    expect(appSource).toContain("if (noThinkSupported) toggleNoThink();");
+    // Reasoning suppression is presentation only: always available, never
+    // gated on a model, and it removes reasoning rows from the shown timeline.
+    expect(appSource).toContain("Hide reasoning in chat");
+    expect(appSource).toContain("Reasoning hidden in chat");
+    expect(appSource).not.toContain("Load a model to enable reasoning suppression");
+    expect(appSource).not.toContain("Loaded model does not support reasoning suppression");
+    expect(appSource).not.toContain("noThinkSupported");
+    expect(appSource).toContain("withoutReasoning(message.toolTimeline)");
     expect(appSource).not.toContain("No-think");
     expect(appSource).toContain("opacity-40");
     expect(appSource).not.toContain('data-contrast-valid="true"');
     expect(appSource).not.toContain("data-contrast-target");
   });
 
-  test("no-think sends reasoning suppression through the Tauri inference path", () => {
+  test("no-think never reaches generation; only the reasoning selector suppresses thinking", () => {
     const inferenceTsSource = readFileSync(new URL("../src/ipc/inference.ts", import.meta.url), "utf8");
     const inferenceRsSource = readFileSync(new URL("../src-tauri/src/inference.rs", import.meta.url), "utf8");
 
-    expect(chatHistoryStoreSource).toContain("status.noThink && status.noThink.kind !== \"none\"");
-    // Legacy flag seeds suppression; the composer's per-role reasoning selector
-    // is authoritative on local boolean-thinking models (explicit On/Off).
-    expect(chatHistoryStoreSource).toContain("let suppressThinking = noThink && noThinkSupported;");
+    // The composer toggle hides reasoning in the chat and is not read by the
+    // send path. The per-role reasoning selector (Off on a local
+    // boolean-thinking model) is the one thing that suppresses thinking.
+    expect(chatHistoryStoreSource).not.toContain("noThinkSupported");
+    expect(chatHistoryStoreSource).toContain("let suppressThinking = false;");
     expect(chatHistoryStoreSource).toContain("localReasoning?.thinkingToggle");
     expect(chatHistoryStoreSource).toContain("suppressThinking,");
     expect(inferenceTsSource).toContain("suppressThinking?: boolean");
@@ -91,7 +93,7 @@ describe("Phase 1 truth wiring", () => {
       useSessionUiStore.getState().toggleOpenDrawer("chat");
       expect(useSessionUiStore.getState().openDrawer).toBeNull();
 
-      expect(sessionUiStoreSource).toContain('openDrawer: "chat" | "tools" | null');
+      expect(sessionUiStoreSource).toContain('openDrawer: "chat" | null');
       expect(appSource).not.toContain('useState<"chat" | "tools" | null>');
       expect(appSource).toContain("setOpenDrawer");
       expect(appSource).toContain("toggleOpenDrawer");
@@ -214,9 +216,10 @@ describe("Phase 3 UI primitives", () => {
 describe("Phase 4 mode environment", () => {
   test("central mode theme map owns labels, accents, and behavioral descriptions", () => {
     expect(modeThemeSource).toContain("export const modeTheme");
-    expect(modeThemeSource).toContain("direct chat");
-    expect(modeThemeSource).toContain("workflows for multi-agents");
-    expect(modeThemeSource).toContain("repo-aware coding agent");
+    // Three-mode product contract: Chat / Project Automation / Codebase Workflow.
+    expect(modeThemeSource).toContain("chat — ask, create, explain");
+    expect(modeThemeSource).toContain("project automation — hand off and supervise work");
+    expect(modeThemeSource).toContain("codebase workflow — diffs, tests, git, terminal");
     expect(modeThemeSource).toContain("accentRgb");
     expect(modeThemeSource).toContain("modeNoticeText");
   });
@@ -239,7 +242,7 @@ describe("Phase 5 surface redesigns", () => {
     expect(appSource).toContain('data-composer-cluster="attachments"');
     expect(appSource).toContain('data-composer-cluster="actions"');
     expect(appSource).toContain("<PermissionsChip compact=");
-    expect(appSource).toContain("<WorkspaceRootChip root={workspaceRoot} compact=");
+    expect(appSource).toContain("<WorkspaceSetupControls");
     expect(appSource).toContain("<ModelPicker compact=");
     expect(appSource).toContain('data-context-ring="true"');
     expect(appSource).not.toContain(">ctx<");
@@ -247,21 +250,24 @@ describe("Phase 5 surface redesigns", () => {
   });
 
   test("the unified viewport status tab is a live dashboard with a raw disclosure and code credibility states", () => {
-    expect(agentViewportSource).toContain("data-viewport-status-tab");
-    expect(agentViewportSource).toContain("data-status-state-pill");
-    expect(agentViewportSource).toContain("Raw status");
-    expect(agentViewportSource).toContain("data-status-activity-feed");
-    expect(agentViewportSource).toContain("data-status-meters-rail");
-    expect(agentViewportSource).toContain("from \"./ui/VirtualizedLineSurface\"");
-    expect(agentViewportSource).toContain("<VirtualizedCode");
-    expect(agentViewportSource).toContain("READ ONLY");
+    const codePanelSource = readFileSync(new URL("../src/components/CodePanel.tsx", import.meta.url), "utf8");
+    const diffPanelSource = readFileSync(new URL("../src/components/LiveDiffPanel.tsx", import.meta.url), "utf8");
+    const agentPanelSource = readFileSync(new URL("../src/components/agents/AgentRunOperationalPanel.tsx", import.meta.url), "utf8");
+
+    expect(codePanelSource).toContain('from "./ui/VirtualizedLineSurface"');
+    expect(codePanelSource).toContain("<VirtualizedLineSurface");
+    expect(codePanelSource).toContain("Read only");
+    expect(diffPanelSource).toContain('data-live-diff-panel="true"');
+    expect(agentPanelSource).toContain("Ready for review");
+    expect(appSource).not.toContain("AgentViewportPanel");
   });
 
   test("the execution stream replaces raw scaffolding copy", () => {
     expect(toolTimelineSource).toContain("DETAIL_LABELS");
     expect(toolTimelineSource).toContain("commandPreview: \"command\"");
     expect(toolTimelineSource).toContain("exitCode: \"exit code\"");
-    expect(toolTimelineSource).toContain("<summary>Raw</summary>");
+    // "Raw" in Code, "Technical details" in the other modes; same disclosure.
+    expect(toolTimelineSource).toContain("<summary>{technicalDetailsLabel(context)}</summary>");
     expect(toolTimelineSource).not.toContain("toolName:");
     expect(toolTimelineSource).not.toContain("toolCallId:");
   });
@@ -292,7 +298,7 @@ describe("Phase 6 motion and layout reflow", () => {
     expect(appSource).toContain("function useChatReflowStyle");
     expect(appSource).toContain("--chat-reflow-left");
     expect(appSource).toContain("--chat-reflow-right");
-    expect(appSource).toContain("const contentLeft = showLeftRail");
+    expect(appSource).toContain('const contentLeft = "var(--chat-reflow-left)"');
     expect(appSource).toContain("style={{ left: contentLeft }}");
     expect(appSource).toContain("right-[var(--chat-reflow-right)]");
     expect(appSource).not.toContain("<AnimatePresence initial={false}>");
@@ -312,13 +318,10 @@ describe("Phase 6 motion and layout reflow", () => {
     expect(permissionPromptSource).not.toContain("left-[calc(60px+min(18vw,360px))]");
   });
 
-  test("plan tasks panel sizes to content and caps at the docked-panel bottom inset", () => {
-    expect(planTasksPanelSource).toContain("fixed top-16");
-    expect(planTasksPanelSource).toContain("max-h-[calc(100vh-5rem)]");
-    expect(planTasksPanelSource).toContain("overflow-hidden rounded-overlay");
-    expect(planTasksPanelSource).toContain("min-h-0 flex-1 overflow-y-scroll");
-    expect(planTasksPanelSource).not.toContain("fixed bottom-4 top-16");
-    expect(planTasksPanelSource).not.toContain("max-h-[calc(100vh-8rem)] overflow-y-auto");
+  test("plan tasks render inside the Workstation, not as a fixed overlay", () => {
+    // Three-mode plan §4.7: the checklist is the Workspace's Progress section.
+    expect(existsSync(new URL("../src/components/PlanTasksPanel.tsx", import.meta.url))).toBe(false);
+    expect(appSource).not.toContain("<PlanTasksPanel");
   });
 
   test("streaming rows show the agent activity indicator and new messages ease in", () => {

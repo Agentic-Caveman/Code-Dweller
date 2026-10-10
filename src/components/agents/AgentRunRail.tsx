@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { agentRunRosterFor, agentRunsFor, useAgentRunStore } from "../../stores/agentRunStore";
 import { permissionRequestsForSession, usePermissionStore } from "../../stores/permissionStore";
+import { classifyRun, toWorkspaceRunInput } from "../../lib/workspacePanelProjection";
 import {
   isActivelyRunningRun,
   isPausedRun,
@@ -44,10 +45,17 @@ export function AgentRunRail({
   parentSessionId,
   onOpenRun,
   showHeading = true,
+  compactHistory,
 }: {
   parentSessionId: string;
   onOpenRun: (runId: string) => void;
   showHeading?: boolean;
+  /**
+   * Completed, fully resolved runs sit behind one "N completed" control rather
+   * than beside live and actionable work. The open state is the caller's, so
+   * it can be the session's remembered disclosure choice.
+   */
+  compactHistory?: { open: boolean; onToggle: (open: boolean) => void };
 }) {
   // The parent whose roster this lists is a prop; the rail renders inside a
   // surface and inside the dashboard, and only the caller knows which.
@@ -75,7 +83,18 @@ export function AgentRunRail({
     return () => window.clearInterval(timer);
   }, [anyLive]);
 
+  const historical = useMemo(
+    () => (compactHistory
+      ? runs.filter((session) => classifyRun(toWorkspaceRunInput(session)).lifecycle === "historical")
+      : []),
+    [compactHistory, runs],
+  );
   const { shown, hidden } = useMemo(() => {
+    if (compactHistory) {
+      // Live and actionable work leads; history follows only when asked for.
+      const live = runs.filter((session) => !historical.includes(session));
+      return { shown: compactHistory.open ? [...live, ...historical] : live, hidden: 0 };
+    }
     if (expanded || runs.length <= COLLAPSED_LIMIT) {
       return { shown: runs, hidden: 0 };
     }
@@ -83,7 +102,7 @@ export function AgentRunRail({
     const finished = runs.filter((session) => !isActivelyRunningRun(session.run.status));
     const room = Math.max(0, COLLAPSED_LIMIT - live.length);
     return { shown: [...live, ...finished.slice(0, room)], hidden: finished.length - room };
-  }, [expanded, runs]);
+  }, [compactHistory, expanded, historical, runs]);
 
   if (runs.length === 0) {
     return null;
@@ -157,6 +176,17 @@ export function AgentRunRail({
           </button>
         ))}
       </div>
+      {compactHistory && historical.length > 0 && (
+        <button
+          type="button"
+          data-agent-run-history-toggle
+          aria-expanded={compactHistory.open}
+          onClick={() => compactHistory.onToggle(!compactHistory.open)}
+          className="px-1.5 py-1 text-left text-label text-[var(--text-muted)] hover:text-[var(--text-secondary)]"
+        >
+          {compactHistory.open ? "Hide completed" : `${historical.length} completed`}
+        </button>
+      )}
       {hidden > 0 && (
         <button
           type="button"

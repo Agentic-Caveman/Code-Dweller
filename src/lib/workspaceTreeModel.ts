@@ -1,4 +1,9 @@
-import type { PendingDiff, WorkspaceDirectoryStat, WorkspaceFileEntry } from "../ipc/codeMode";
+import type {
+  PendingDiff,
+  WorkspaceDirectoryEntry,
+  WorkspaceDirectoryStat,
+  WorkspaceFileEntry,
+} from "../ipc/codeMode";
 
 export interface WorkspaceTreeFileNode {
   kind: "file";
@@ -22,6 +27,40 @@ export interface WorkspaceTreeFolderNode {
 }
 
 export type WorkspaceTreeNode = WorkspaceTreeFileNode | WorkspaceTreeFolderNode;
+
+export function workspaceDirectoryEntriesToNodes(
+  entries: WorkspaceDirectoryEntry[],
+  files: WorkspaceFileEntry[] = [],
+  directoryStats: WorkspaceDirectoryStat[] = [],
+): WorkspaceTreeNode[] {
+  const filesByPath = new Map(files.map((file) => [file.path, file]));
+  const statsByPath = new Map(directoryStats.map((stat) => [stat.path, stat]));
+  return entries.map((entry) => {
+    if (entry.isDirectory) {
+      const stat = statsByPath.get(entry.path);
+      return {
+        kind: "folder" as const,
+        name: entry.name,
+        path: entry.path,
+        children: [],
+        added: stat?.added ?? 0,
+        removed: stat?.removed ?? 0,
+        pending: stat?.pending ?? false,
+      };
+    }
+    const file = filesByPath.get(entry.path);
+    return {
+      kind: "file" as const,
+      name: entry.name,
+      path: entry.path,
+      added: file?.added ?? 0,
+      removed: file?.removed ?? 0,
+      pending: file?.pending ?? false,
+      untracked: file?.untracked ?? false,
+      modified: file?.modified ?? false,
+    };
+  });
+}
 
 /**
  * Diff selection scope for the viewport diff area.

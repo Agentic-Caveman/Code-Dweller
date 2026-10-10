@@ -31,14 +31,47 @@ export const SESSION_COMMANDS = {
   setTrashSettings: "set_session_trash_settings",
   runTrashAutoPurge: "run_session_trash_auto_purge",
   inferTitle: "infer_session_title",
+  inferGitCommitMessage: "infer_git_commit_message",
   queueHumanInput: "session_queue_human_input",
   unreadInput: "session_unread_input",
   claimHumanInput: "session_claim_human_input_for_request",
+  claimNonHumanInput: "session_claim_non_human_input_for_request",
   releaseInputLease: "session_release_input_lease_for_request",
   redrivePendingDelivery: "session_redrive_pending_delivery",
   interruptWithInput: "session_interrupt_with_input",
   workspaceStatus: "session_workspace_status",
-  setWorkspacePolicy: "set_session_workspace_policy",} as const;
+  setWorkspacePolicy: "set_session_workspace_policy",
+  workspaceRecoveryPreview: "workspace_authority_recovery_preview",
+  workspaceRecoverMain: "workspace_authority_recover_session",
+} as const;
+
+export interface WorkspaceAuthorityRecoveryPreview {
+  sessionId: string;
+  damagedWorkspaceId: string;
+  sourceRoot: string;
+  expectedEvidenceSha256: string;
+  scope: string | null;
+  recoveryKind: "main_direct" | "terminal_private_worker";
+}
+
+export interface WorkspaceAuthorityRecoveryReceipt {
+  damagedWorkspaceId: string;
+  replacementWorkspace: { workspaceId: string; incarnation: string };
+  evidenceDirectory: string;
+  originalSha256: string;
+}
+
+export function workspaceAuthorityRecoveryPreview(sessionId: string): Promise<WorkspaceAuthorityRecoveryPreview | null> {
+  return invoke<WorkspaceAuthorityRecoveryPreview | null>(SESSION_COMMANDS.workspaceRecoveryPreview, { sessionId });
+}
+
+export function workspaceAuthorityRecoverMain(preview: WorkspaceAuthorityRecoveryPreview): Promise<WorkspaceAuthorityRecoveryReceipt> {
+  return invoke<WorkspaceAuthorityRecoveryReceipt>(SESSION_COMMANDS.workspaceRecoverMain, {
+    sessionId: preview.sessionId,
+    expectedWorkspaceId: preview.damagedWorkspaceId,
+    expectedEvidenceSha256: preview.expectedEvidenceSha256,
+  });
+}
 
 /** Where an unread item came from. Authority follows the kind: `agent` and
  * `workflow` content is identified as non-user and never carries system or
@@ -109,9 +142,9 @@ export const SESSION_INBOX_CHANGED_EVENT = "session-inbox-changed";
  * can also retire non-Human items. Re-read the authoritative inbox whenever
  * either side changes it. */
 export function listenSessionInboxChanged(
-  handler: (payload: { sessionId: string }) => void,
+  handler: (payload: { sessionId: string; transcriptChanged?: boolean; wakeMain?: boolean }) => void,
 ): Promise<UnlistenFn> {
-  return listen<{ sessionId: string }>(SESSION_INBOX_CHANGED_EVENT, (event) => {
+  return listen<{ sessionId: string; transcriptChanged?: boolean; wakeMain?: boolean }>(SESSION_INBOX_CHANGED_EVENT, (event) => {
     handler(event.payload);
   });
 }
@@ -130,6 +163,14 @@ export async function claimHumanInputForRequest(
   requestId: string,
 ): Promise<boolean> {
   return invoke<boolean>(SESSION_COMMANDS.claimHumanInput, { sessionId, itemId, requestId });
+}
+
+export async function claimNonHumanInputForRequest(
+  sessionId: string,
+  itemId: string,
+  requestId: string,
+): Promise<boolean> {
+  return invoke<boolean>(SESSION_COMMANDS.claimNonHumanInput, { sessionId, itemId, requestId });
 }
 
 export async function releaseInputLeaseForRequest(
@@ -174,6 +215,7 @@ export interface SessionData {
   interactionMode: InteractionMode;
   permissionMode: "ask" | "autonomous" | "fafo";
   workspaceRoot?: string | null;
+  workspaceSelection?: WorkspaceSelection | null;
   /** Stable association independent of the selected filesystem root. */
   projectId?: string | null;
   editPolicy?: EditPolicy | null;
@@ -224,6 +266,7 @@ export interface SessionSaveInput {
   title: string;
   interactionMode: InteractionMode;
   workspaceRoot?: string | null;
+  workspaceSelection?: WorkspaceSelection | null;
   projectId?: string | null;
   editPolicy?: EditPolicy | null;
   sessionGoal?: string | null;
@@ -243,6 +286,8 @@ export interface SessionSaveInput {
   modelContextMax?: number | null;
   panelState?: unknown;
 }
+
+export type WorkspaceSelection = "unselected" | "just_chatting" | "project";
 
 export interface SessionMetadata {
   sessionId: string;
@@ -323,20 +368,17 @@ export interface RestoreTrashSessionResult {
 export interface PermanentDeleteSessionResult {
   trashId: string;
   deleted: boolean;
-  snapshotId?: string | null;
 }
 
 export interface EmptySessionTrashResult {
   deletedCount: number;
   trashIds: string[];
-  snapshotId?: string | null;
 }
 
 export interface AutoPurgeSessionTrashResult {
   settings: SessionTrashSettings;
   purgedCount: number;
   trashIds: string[];
-  snapshotId?: string | null;
 }
 
 
@@ -371,12 +413,24 @@ export interface SessionTitleInference {
 export async function inferSessionTitle(
   userText: string,
   assistantText: string,
+  sessionId: string,
 ): Promise<SessionTitleInference> {
-  return invoke<SessionTitleInference>(SESSION_COMMANDS.inferTitle, { userText, assistantText });
+  return invoke<SessionTitleInference>(SESSION_COMMANDS.inferTitle, { userText, assistantText, sessionId });
 }
 
-export async function createSession(): Promise<SessionData> {
-  return migrateResponse(await invoke<SessionData>(SESSION_COMMANDS.create));
+export interface GitCommitMessageInference {
+  message: string;
+}
+
+export async function inferGitCommitMessage(
+  sessionId: string,
+  changeSummary: string,
+): Promise<GitCommitMessageInference> {
+  return invoke<GitCommitMessageInference>(SESSION_COMMANDS.inferGitCommitMessage, { sessionId, changeSummary });
+}
+
+export async function createSession(interactionMode?: InteractionMode): Promise<SessionData> {
+  return migrateResponse(await invoke<SessionData>(SESSION_COMMANDS.create, { interactionMode }));
 }
 
 export async function loadSession(sessionId: string): Promise<SessionData> {
@@ -392,13 +446,21 @@ export async function saveSession(session: SessionSaveInput): Promise<SessionDat
   return migrateResponse(await invoke<SessionData>(SESSION_COMMANDS.save, { session }));
 }
 
-export async function listSessions(): Promise<SessionMetadata[]> {
-  try {
-    return await invoke<SessionMetadata[]>(SESSION_COMMANDS.list);
-  } catch (error) {
-    if (hasTauriRuntime()) throw error;
-    return fetchDevSessionJson<SessionMetadata[]>("/__codedweller/session-list");
-  }
+let listSessionsInFlight: Promise<SessionMetadata[]> | null = null;
+
+export function listSessions(): Promise<SessionMetadata[]> {
+  if (listSessionsInFlight) return listSessionsInFlight;
+  listSessionsInFlight = (async () => {
+    try {
+      return await invoke<SessionMetadata[]>(SESSION_COMMANDS.list);
+    } catch (error) {
+      if (hasTauriRuntime()) throw error;
+      return fetchDevSessionJson<SessionMetadata[]>("/__codedweller/session-list");
+    }
+  })().finally(() => {
+    listSessionsInFlight = null;
+  });
+  return listSessionsInFlight;
 }
 
 export async function listProjects(): Promise<ProjectRecord[]> {
@@ -438,10 +500,12 @@ export function reorderProjects(workspaceRoots: string[]): Promise<ProjectRecord
   return invoke<ProjectRecord[]>(SESSION_COMMANDS.reorderProjects, { workspaceRoots });
 }
 
-export async function pickProjectRootFolder(): Promise<string | null> {
+export async function pickProjectRootFolder(
+  title = "Add project folder",
+): Promise<string | null> {
   if (!hasTauriRuntime()) return null;
   const picked = await invoke<string | string[] | null>("plugin:dialog|open", {
-    options: { directory: true, multiple: false, title: "Add project folder" },
+    options: { directory: true, multiple: false, title },
   });
   return Array.isArray(picked) ? picked[0] ?? null : picked;
 }
@@ -501,6 +565,7 @@ export interface ResolvedWorkspaceAssignment {
   /** Real project association — never derived from the root below. */
   projectId: string | null;
   workspace: WorkspaceReference;
+  baseWorkspaceRoot: string;
   baseRoot: string;
   effectiveWorkspace: WorkspaceReference;
   effectiveRoot: string;
@@ -523,7 +588,36 @@ export interface SessionWorkspaceStatus {
   resolution: "assigned" | "unassigned" | "rootless" | "blocked" | "not_applicable";
   /** The unassigned reason (e.g. `pre_bind`) or blocked refusal code. */
   reason: string | null;
+  /** User-owned project root, independent of the effective R/M/W checkout. */
+  projectRoot: string | null;
   assignment: ResolvedWorkspaceAssignment | null;
+  mainWorkspace?: {
+    workspace: WorkspaceReference;
+    root: string;
+    finalizationState: "ready" | "in_progress" | "conflict" | "completed";
+    finalizationAction?: "integrate" | "discard" | null;
+    resultRevision?: number | null;
+    conflictPaths: string[];
+    blockers: MainFinalizationBlocker[];
+    canIntegrate: boolean;
+    canDiscard: boolean;
+  } | null;
+}
+
+export interface MainFinalizationBlocker {
+  kind: string;
+  ownerSessionId?: string | null;
+  resultRevision?: number | null;
+  detail: string;
+}
+
+export interface MainFinalizationOutcome {
+  status: "blocked" | "conflict" | "completed";
+  action: "integrate" | "discard";
+  workspace: WorkspaceReference;
+  resultRevision?: number | null;
+  blockers: MainFinalizationBlocker[];
+  conflictPaths: string[];
 }
 
 /** Stable reason codes carried by `WorkspaceAssignmentRefused` errors. */
@@ -549,6 +643,16 @@ export function setSessionWorkspacePolicy(input: {
   isolateMutatingSubagents: boolean;
 }): Promise<SessionWorkspaceStatus> {
   return invoke<SessionWorkspaceStatus>(SESSION_COMMANDS.setWorkspacePolicy, input);
+}
+
+/** Finalize an isolated Main workspace into its exact external project parent (M → R). */
+export function integrateMainChanges(sessionId: string): Promise<MainFinalizationOutcome> {
+  return invoke<MainFinalizationOutcome>("integrate_main_changes", { sessionId });
+}
+
+/** Close an isolated Main epoch without applying M source changes to R. */
+export function discardMainWorktree(sessionId: string): Promise<MainFinalizationOutcome> {
+  return invoke<MainFinalizationOutcome>("discard_main_worktree", { sessionId });
 }
 
 export async function deleteSession(sessionId: string): Promise<DeleteSessionResult> {
@@ -580,20 +684,14 @@ export async function restoreTrashedSession(trashId: string): Promise<RestoreTra
   }
 }
 
-export async function permanentlyDeleteTrashedSession(
-  trashId: string,
-  options: { forceSnapshotFailure?: boolean } = {},
-): Promise<PermanentDeleteSessionResult> {
+export async function permanentlyDeleteTrashedSession(trashId: string): Promise<PermanentDeleteSessionResult> {
   try {
-    return await invoke<PermanentDeleteSessionResult>(SESSION_COMMANDS.permanentDeleteTrash, {
-      trashId,
-      forceSnapshotFailure: options.forceSnapshotFailure ?? false,
-    });
+    return await invoke<PermanentDeleteSessionResult>(SESSION_COMMANDS.permanentDeleteTrash, { trashId });
   } catch (error) {
     if (hasTauriRuntime()) throw error;
     return fetchDevSessionJson<PermanentDeleteSessionResult>("/__codedweller/session-trash/permanent-delete", {
       method: "POST",
-      body: JSON.stringify({ trashId, forceSnapshotFailure: options.forceSnapshotFailure ?? false }),
+      body: JSON.stringify({ trashId }),
     });
   }
 }

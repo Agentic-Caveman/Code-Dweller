@@ -27,7 +27,7 @@ function request(overrides: Partial<PermissionRequestEvent> = {}): PermissionReq
     agentIntentText: "Read the user-requested AGENTS.md file exactly as requested.",
     targetView: {
       summary: "Read AGENTS.md",
-      path: "C:\\Users\\munii\\.codex\\AGENTS.md",
+      path: "C:\\Users\\alice\\.codex\\AGENTS.md",
     },
     ...overrides,
   } as PermissionRequestEvent;
@@ -48,7 +48,7 @@ describe("ordinary permission requests are quiet", () => {
 
     expect(markup).toContain("Read AGENTS.md");
     expect(markup).toContain('data-permission-detail="path"');
-    expect(markup).toContain("C:\\Users\\munii\\.codex\\AGENTS.md");
+    expect(markup).toContain("C:\\Users\\alice\\.codex\\AGENTS.md");
     expect(markup).toContain("Agent&#x27;s reason: ");
     expect(markup).toContain("Read the user-requested AGENTS.md file exactly as requested.");
 
@@ -152,7 +152,7 @@ describe("a missing agent reason removes the row", () => {
     );
 
     expect(markup).toContain("Read AGENTS.md");
-    expect(markup).toContain("C:\\Users\\munii\\.codex\\AGENTS.md");
+    expect(markup).toContain("C:\\Users\\alice\\.codex\\AGENTS.md");
     expect(markup).not.toContain("data-permission-agent-intent");
     expect(markup).not.toContain("Agent&#x27;s reason");
     expect(markup).not.toContain("Reason unavailable");
@@ -192,7 +192,7 @@ describe("classifier warnings are exceptional and prominent", () => {
         userFacingRisk: "Recommended: deny — this touches sensitive app/security information.",
         targetView: {
           summary: "Write permissions.json",
-          path: "C:\\Users\\munii\\.codedweller\\config\\permissions.json",
+          path: "C:\\Users\\alice\\.codedweller\\config\\permissions.json",
         },
       }),
     );
@@ -353,6 +353,29 @@ describe("the standing checkbox describes what it would actually grant", () => {
 
     expect(markup).toContain("Add this permission to global Standing Permissions");
     expect(markup).not.toContain("Read local state");
+  });
+});
+
+describe("a vaulted-credential spend never offers a standing grant", () => {
+  test("a session-ceiling prompt offers once, this session, or deny", () => {
+    const markup = render(
+      request({
+        actionType: "credentials_secrets",
+        actionClass: "credentials_secrets",
+        actionLabel: "Use a vaulted github-token for https://api.github.com",
+        grantScopeCeiling: "session",
+      }),
+    );
+
+    expect(markup).not.toContain("data-permission-standing-toggle");
+    expect(markup).not.toContain("Standing Permission");
+    expect(markup).toContain("data-permission-allow");
+    expect(markup).toContain("data-permission-allow-session");
+    expect(markup).toContain("data-permission-deny");
+  });
+
+  test("ordinary prompts keep the standing option", () => {
+    expect(render(request())).toContain("data-permission-standing-toggle");
   });
 });
 

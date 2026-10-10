@@ -2,6 +2,7 @@ import type {
   ExplorerRepoFile,
   HuggingFaceExplorerResult,
   ModelDownloadRequest,
+  ModelGpuInfo,
 } from "../../ipc/modelControl";
 
 /**
@@ -29,7 +30,7 @@ export interface ExplorerGgufFile {
   /** Summed across every part. */
   sizeBytes: number;
   quantization: string;
-  role: "weights" | "projector";
+  role: "weights" | "projector" | "auxiliary";
   /** Every repo path this entry covers, in shard order. */
   parts: string[];
   /** An Unsloth dynamic quant: the same nominal quant, mixed differently, and
@@ -43,7 +44,7 @@ const SHARD = /^(.*)-(\d+)-of-(\d+)$/;
 
 /** `Q4_K_M`, `IQ4_XS`, `Q8_0`, `BF16`, `MXFP4` — but never `QWEN3`. The
  *  convention puts the encoding last, so the last match wins. */
-const QUANT_TOKEN = /^(Q\d|IQ\d|MXFP|F16|F32|BF16|F64)/i;
+const QUANT_TOKEN = /^(Q\d|IQ\d|NVFP\d|MXFP|FP\d|F16|F32|BF16|F64)/i;
 
 function stemOf(name: string): string {
   return name.replace(/\.gguf$/i, "");
@@ -80,74 +81,122 @@ export function groupRepoFiles(files: ExplorerRepoFile[]): ExplorerGgufFile[] {
       // that will not load.
       const parts = [...group.paths].sort();
       const projector = /mmproj|mm-proj/i.test(group.stem);
+      // Standalone speculative drafters and tokenizer files are not main
+      // weight choices. But '-MTP-' inside a *full model* filename is not
+      // proof of an auxiliary file: DavidAU and others publish genuine
+      // multimillion-parameter model quants with that part of their name.
+      const auxiliary = /(?:^|\/)(?:mtp|dflash|draft|dspark|imatrix|tokenizer)(?:\/|$)/i.test(parts[0])
+        || /^(?:mtp|dflash|draft|dspark|imatrix|tokenizer)[-_.]/i.test(group.stem)
+        || /[-_.](?:draft|tokenizer)(?:[-_.]|$)/i.test(group.stem);
       return {
         path: parts[0],
         name: parts[0].split("/").pop() ?? parts[0],
         sizeBytes: group.sizeBytes,
         quantization: quantOf(group.stem),
-        role: projector ? ("projector" as const) : ("weights" as const),
+        role: projector ? ("projector" as const) : auxiliary ? ("auxiliary" as const) : ("weights" as const),
         parts,
         dynamic: group.stem.split(/[-./]/).some((part) => part.toUpperCase() === "UD"),
       };
     })
     .sort(
       (left, right) =>
-        Number(left.role === "projector") - Number(right.role === "projector") ||
+        Number(left.role !== "weights") - Number(right.role !== "weights") ||
         left.sizeBytes - right.sizeBytes ||
         left.name.localeCompare(right.name),
     );
 }
 
-export type FitVerdict = "full" | "partial" | "over";
+export type FitVerdict = "full" | "partial" | "over" | "unverified";
 
-/** Weights are not the whole cost: KV cache, context and the runtime want room. */
+/** Legacy aggregate estimate for callers that have no per-GPU detection. */
 const OFFLOAD_HEADROOM_BYTES = 1.5 * 1000 * 1000 * 1000;
 
 export interface QuantChoice {
   file: ExplorerGgufFile;
   verdict: FitVerdict;
-  /** The best fidelity that still fits entirely in VRAM. */
+  /** Largest identified quant whose estimated per-GPU weights fit the reserve. */
   recommended: boolean;
 }
 
 export const FIT_LABEL: Record<FitVerdict, string> = {
-  full: "Full GPU offload",
-  partial: "Partial offload",
-  over: "Exceeds VRAM",
+  full: "Weights fit · runtime unverified",
+  partial: "Partial offload likely",
+  over: "Exceeds free GPU memory",
+  unverified: "Fit unverified",
 };
 
 export const FIT_TONE: Record<FitVerdict, "green" | "amber" | "red"> = {
-  full: "green",
+  full: "amber",
   partial: "amber",
   over: "red",
+  unverified: "amber",
 };
 
 /**
  * How this file lands on this machine.
  *
- * With no detected VRAM we know nothing, and saying "fits" would be a guess
- * dressed as a verdict — everything reads as partial until a GPU is found.
+ * The per-GPU form reserves runtime space on each card. Even a weight fit is
+ * not a load guarantee because the exact context and runtime allocations vary.
  */
-export function fitVerdict(sizeBytes: number, totalVramMb: number): FitVerdict {
-  const vramBytes = totalVramMb * 1024 * 1024;
-  if (vramBytes <= 0 || sizeBytes <= 0) return "partial";
-  if (sizeBytes + OFFLOAD_HEADROOM_BYTES <= vramBytes) return "full";
-  return sizeBytes <= vramBytes * 2 ? "partial" : "over";
+export function fitVerdict(
+  sizeBytes: number,
+  gpusOrTotalMb: ModelGpuInfo[] | number,
+  tensorSplit?: number[] | null,
+  additionalBytes = 0,
+  configuredReserveMiB = 2048,
+): FitVerdict {
+  // Keep the numeric form for existing callers that only have an aggregate.
+  if (typeof gpusOrTotalMb === "number") {
+    const vramBytes = gpusOrTotalMb * 1024 * 1024;
+    if (vramBytes <= 0 || sizeBytes <= 0) return "partial";
+    if (sizeBytes + additionalBytes + OFFLOAD_HEADROOM_BYTES <= vramBytes) return "full";
+    return sizeBytes + additionalBytes <= vramBytes * 2 ? "partial" : "over";
+  }
+  if (sizeBytes <= 0 || gpusOrTotalMb.length === 0) return "unverified";
+
+  const gpus = gpusOrTotalMb;
+  const totalPhysicalMb = gpus.reduce((sum, gpu) => sum + gpu.vramTotalMb, 0);
+  if (totalPhysicalMb <= 0) return "unverified";
+  const split = tensorSplit?.length === gpus.length && tensorSplit.some((weight) => weight > 0)
+    ? tensorSplit.map((weight) => Math.max(0, Number(weight) || 0))
+    : gpus.map((gpu) => gpu.vramTotalMb);
+  const splitTotal = split.reduce((sum, weight) => sum + weight, 0);
+  const projectedBytes = sizeBytes + additionalBytes;
+  const reserveMiB = Number.isFinite(configuredReserveMiB) ? configuredReserveMiB : 1024;
+  const reserveBytes = Math.max(2048, reserveMiB) * 1024 * 1024;
+  const freeBytes = gpus.map((gpu) => {
+    const freeMb = gpu.vramFreeMb || Math.max(0, gpu.vramTotalMb - gpu.vramUsedMb);
+    return freeMb * 1024 * 1024;
+  });
+  if (projectedBytes > freeBytes.reduce((sum, bytes) => sum + bytes, 0)) return "over";
+
+  const weightsFitPerGpu = gpus.every((gpu, index) => {
+    const share = splitTotal > 0 ? split[index] / splitTotal : gpu.vramTotalMb / totalPhysicalMb;
+    const reserveAdjustedFree = Math.max(0, freeBytes[index] - reserveBytes);
+    return projectedBytes * share <= reserveAdjustedFree;
+  });
+  return weightsFitPerGpu ? "full" : "partial";
 }
 
-/** The quants a person can actually pick, largest-that-fits marked. */
-export function quantChoices(files: ExplorerGgufFile[], totalVramMb: number): QuantChoice[] {
-  const weights = files.filter((file) => file.role !== "projector");
+/** The quants a person can pick, with an identified likely fit recommended. */
+export function quantChoices(
+  files: ExplorerGgufFile[],
+  gpusOrTotalMb: ModelGpuInfo[] | number,
+  tensorSplit?: number[] | null,
+  additionalBytes = 0,
+  configuredReserveMiB = 2048,
+): QuantChoice[] {
+  const weights = files.filter((file) => file.role === "weights");
   const choices = weights.map((file) => ({
     file,
-    verdict: fitVerdict(file.sizeBytes, totalVramMb),
+    verdict: fitVerdict(file.sizeBytes, gpusOrTotalMb, tensorSplit, additionalBytes, configuredReserveMiB),
     recommended: false,
   }));
-  // Biggest thing that still runs entirely on the GPU. Not the smallest that
-  // fits — that would recommend a 2-bit quant to a machine with room for Q8.
+  // Prefer the largest weights estimate with per-GPU reserve. Runtime fit stays
+  // explicitly unverified until the model is actually loaded.
   let best: QuantChoice | undefined;
   for (const choice of choices) {
-    if (choice.verdict !== "full") continue;
+    if (choice.verdict !== "full" || choice.file.quantization === "GGUF") continue;
     if (!best || choice.file.sizeBytes > best.file.sizeBytes) best = choice;
   }
   if (best) best.recommended = true;

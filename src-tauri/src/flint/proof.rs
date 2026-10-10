@@ -474,6 +474,20 @@ pub fn classification_key(
                 writes.clone(),
             )
         }
+        ("zip", ValidatedInvocation::Zip(z)) => (
+            format!("create/members={}", z.members.len()),
+            writes.clone(),
+        ),
+        ("unzip", ValidatedInvocation::Unzip(z)) => (
+            format!(
+                "{}/verbose={}/quiet={}/overwrite={}",
+                if z.list { "list" } else { "extract" },
+                z.verbose,
+                z.quiet,
+                z.overwrite
+            ),
+            writes.clone(),
+        ),
         ("printf", ValidatedInvocation::Printf(p)) => {
             // One format verb does not prove another. `%d` and `%s` are
             // different conversions with different failure modes.
@@ -888,6 +902,22 @@ pub fn transfer_key(
             t.gzip,
             t.members.len()
         ),
+        ("zip", ValidatedInvocation::Zip(z)) => format!(
+            "archive={}/members={}/recursive={}/quiet={}",
+            path_form(&z.archive),
+            z.members.len(),
+            z.recursive,
+            z.quiet
+        ),
+        ("unzip", ValidatedInvocation::Unzip(z)) => format!(
+            "archive={}/list={}/destination={}/verbose={}/quiet={}/overwrite={}",
+            path_form(&z.archive),
+            z.list,
+            path_form(&z.directory),
+            z.verbose,
+            z.quiet,
+            z.overwrite
+        ),
         ("sort", ValidatedInvocation::Sort(s)) => format!(
             "numeric={}/reverse={}/unique={}",
             s.numeric, s.reverse, s.unique
@@ -1018,6 +1048,9 @@ pub fn state_scope(tool: &str, certificate: Option<&Certificate>) -> StateScope 
         // prove behaviour across state it never varied.
         return StateScope::Unknown;
     };
+    // An axis settled by a corpus-established precondition is grounded only for
+    // the state the corpus observed, never generalized across it.
+    let mut observed = false;
     for axis in axes {
         match certificate.state_axes.iter().find(|a| a.name == *axis) {
             Some(StateAxis { coverage: StateCoverage::Generalized { .. }, .. }) => {}
@@ -1025,13 +1058,18 @@ pub fn state_scope(tool: &str, certificate: Option<&Certificate>) -> StateScope 
                 if !corpus_can_establish(requires) {
                     return StateScope::Unknown;
                 }
+                observed = true;
             }
             // An axis the tool has and the certificate never mentions is the
             // `cd nope` hole: silence is not coverage.
             None => return StateScope::Unknown,
         }
     }
-    StateScope::Generalized
+    if observed {
+        StateScope::Observed
+    } else {
+        StateScope::Generalized
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -4024,19 +4062,6 @@ pub enum ShellScope {
     Unknown,
 }
 
-impl ShellScope {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::LiteralOrQuoteOnly => "literal-or-quote-only",
-            Self::Proven => "shell-proven",
-            Self::Defect => "shell-defect",
-            Self::Unproven => "shell-unproven",
-            Self::Refused => "shell-refused",
-            Self::Unknown => "shell-unknown",
-        }
-    }
-}
-
 /// Shell transformations that are STATICALLY DETECTABLE as wrong — identifiable
 /// from command text alone, and therefore chargeable against observed weight.
 ///
@@ -4049,8 +4074,8 @@ impl ShellScope {
 /// Empty means precisely this: **no statically detectable defective shell
 /// mechanism remains in `DEFECTIVE_MECHANISMS`.** It does NOT mean no shell
 /// transformation is known-bad. Known witness-only shell defects remain
-/// registered in [`DEMONSTRATED_DEFECTS`] — `FLINT-GLOB-003` and
-/// `FLINT-GLOB-004` among them — and still diverge from the reference. They are
+/// registered in [`DEMONSTRATED_DEFECTS`], including `FLINT-GLOB-004`, and
+/// still diverge from the reference. They are
 /// not occurrence-weighted because the command-text corpus cannot statically
 /// identify the failing runtime condition/form with sufficient precision to say
 /// which observed invocations hit it. Absent from this list means unchargeable,
@@ -4419,22 +4444,6 @@ fn never(_: &str, _: &ValidatedInvocation, _: &[String]) -> bool {
     false
 }
 
-/// An unquoted bracket expression, which Flint emits without expanding.
-fn glob_character_class(_: &str, _: &ValidatedInvocation, args: &[String]) -> bool {
-    args.iter()
-        .any(|a| a.contains('[') && a.contains(']') && a.find('[') < a.find(']'))
-}
-
-/// A glob whose pattern names a directory, where Flint returns a backslash
-/// separator on Windows.
-fn glob_with_directory(_: &str, _: &ValidatedInvocation, args: &[String]) -> bool {
-    args.iter().any(|a| {
-        (a.contains('*') || a.contains('?')) && (a.contains('/') || a.contains('\\'))
-    })
-}
-
-/// `wc` with more than one count flag prints every count regardless of which
-/// were asked for. Visible in argv, so it can be charged.
 /// A place where Flint's output DELIBERATELY differs from the reference.
 ///
 /// Kept apart from [`DEMONSTRATED_DEFECTS`] on purpose. A demonstrated defect
@@ -4588,22 +4597,6 @@ pub const DEMONSTRATED_DEFECTS: &[DemonstratedDefect] = &[
         matches: never,
     },
     DemonstratedDefect {
-        id: "FLINT-GLOB-003",
-        witness: "mkdir -p sub && touch sub/x.rs && echo ./sub/*.rs",
-        tool: "echo",
-        args: &["./sub/*.rs"],
-        dynamic_axis: "",
-        flint: "sub/x.rs",
-        reference: "./sub/x.rs",
-        // A leading `./` is part of the shell-visible pathname and bash keeps
-        // it. Flint reconstructs the result from the absolute match minus the
-        // cwd, so the pattern's own literal prefix is lost. Different root
-        // cause from the separator leak: that was rendering a path, this is
-        // rebuilding a result from the wrong source. Zero observed demand.
-        statically_detectable: false,
-        matches: never,
-    },
-    DemonstratedDefect {
         id: "FLINT-GLOB-004",
         witness: "mkdir -p sub/deeper && touch sub/x.rs && cd sub/deeper && echo ../*.rs",
         tool: "echo",
@@ -4740,4 +4733,3 @@ mod tests {
         assert_ne!(key("wc", &["-l"], true).id(), key("wc", &["-l", "f"], false).id());
     }
 }
-

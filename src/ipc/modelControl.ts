@@ -116,7 +116,6 @@ export interface RuntimeLaneResolution {
   laneLabel: string;
   sidecarName: string;
   binaryFile: string;
-  externalBin: string;
   reason: string;
   compatibleFallbacks: RuntimeLane[];
   wslBlockedByOptIn: boolean;
@@ -209,6 +208,11 @@ export interface HuggingFaceExplorerResult {
   updatedAt?: string | null;
 }
 
+export interface HuggingFaceExplorerPage {
+  results: HuggingFaceExplorerResult[];
+  nextCursor: string | null;
+}
+
 export type ModelDownloadStatus =
   | "resolving"
   | "downloading"
@@ -257,8 +261,27 @@ export interface MeasuredModelPlacement {
   modelId: string;
   source: string;
   profile: ModelProfile;
+  runtimeSignature?: string;
   devices: ModelPlacementDevice[];
   measuredAt: string;
+}
+
+export interface ModelLoadFailureGpu {
+  index: number;
+  totalVramMiB: number;
+  usedVramMiB: number;
+  freeVramMiB: number;
+}
+
+export interface ModelLoadFailure {
+  modelId: string;
+  profile: ModelProfile;
+  runtimeSignature: string;
+  failedAt: string;
+  failedGpuIndex?: number | null;
+  requestedAllocationMiB?: number | null;
+  gpusAtStart: ModelLoadFailureGpu[];
+  message: string;
 }
 
 export interface ModelControlState {
@@ -268,10 +291,12 @@ export interface ModelControlState {
   mmprojModels: ModelLibraryEntry[];
   hardware: ModelHardwareSummary;
   runtime: RuntimeLaneState;
+  runtimeBuildSignature?: string;
   inferenceStatus: SidecarStatus;
   embeddingStatus: SidecarStatus;
   localServers: LocalServerStatus[];
   measuredPlacements: Record<string, MeasuredModelPlacement[]>;
+  loadFailures?: Record<string, ModelLoadFailure[]>;
   explorerResults: HuggingFaceExplorerResult[];
   downloads: ModelDownloadProgress[];
   timestamp: string;
@@ -340,16 +365,22 @@ export async function ejectServer(serverId: string, force = false): Promise<Serv
   return invoke<ServerEjectResult>(MODEL_CONTROL_COMMANDS.ejectServer, { serverId, force });
 }
 
-export async function searchHuggingFaceModels(query: string, fitVramOnly: boolean): Promise<HuggingFaceExplorerResult[]> {
+export async function searchHuggingFaceModels(
+  query: string,
+  fitVramOnly: boolean,
+  cursor?: string | null,
+): Promise<HuggingFaceExplorerPage> {
   try {
-    return await invoke<HuggingFaceExplorerResult[]>(MODEL_CONTROL_COMMANDS.searchHuggingFace, {
+    return await invoke<HuggingFaceExplorerPage>(MODEL_CONTROL_COMMANDS.searchHuggingFace, {
       query,
       fitVramOnly,
+      cursor: cursor ?? null,
     });
   } catch (error) {
     if (hasTauriRuntime()) throw error;
     const params = new URLSearchParams({ query, fitVramOnly: String(fitVramOnly) });
-    return fetchDevModelControlJson<HuggingFaceExplorerResult[]>(`/__codedweller/model-control-hf-search?${params.toString()}`);
+    if (cursor) params.set("cursor", cursor);
+    return fetchDevModelControlJson<HuggingFaceExplorerPage>(`/__codedweller/model-control-hf-search?${params.toString()}`);
   }
 }
 

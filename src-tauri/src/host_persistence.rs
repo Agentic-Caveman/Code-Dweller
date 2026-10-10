@@ -992,7 +992,7 @@ pub fn host_persistence_request(
     // SEC-ORIGIN-001: the wire cannot declare a user origin; resolve to an agent
     // origin (the fail-safe) unless trusted backend code says otherwise.
     let origin = ActionOrigin::default();
-    let policy = protected_policy::host_persistence_policy(paths);
+    let policy = protected_policy::host_persistence_policy(paths)?;
     let disposition = decide(origin, policy);
     let request_id = format!("persist-{}", Uuid::new_v4());
     let reason = disposition_reason(disposition, origin);

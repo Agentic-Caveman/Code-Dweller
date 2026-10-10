@@ -15,7 +15,6 @@ vi.mock("@tauri-apps/api/event", () => ({
   emit: async () => undefined,
 }));
 
-import { AgentViewportPanel } from "../components/AgentViewportPanel";
 import { BrowserPanePanel } from "../components/BrowserPanePanel";
 import { BuiltInConsolePanel } from "../components/BuiltInConsolePanel";
 import { ChatHistoryStoreProvider, useChatHistoryStoreForSurface } from "./chatHistoryContext";
@@ -432,18 +431,6 @@ describe("every globally docked panel renders under its owner", () => {
     ownedSession("session-a");
     return render([surface("surface-1", "session-a"), focusedPanels(panel)]);
   }
-
-  test("Viewport", () => {
-    expect(() =>
-      mountDockedPanel(
-        createElement(AgentViewportPanel, {
-          panelId: "viewport",
-          mode: "docked",
-          PanelChrome: chrome,
-        }),
-      ),
-    ).not.toThrow();
-  });
 
   test("Browser", () => {
     expect(() => mountDockedPanel(createElement(BrowserPanePanel))).not.toThrow();

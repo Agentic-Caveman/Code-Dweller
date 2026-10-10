@@ -1470,7 +1470,7 @@ async function dispatchParsedCommand(
           handled: true,
           keepInput: false,
           commandName: "plan",
-          forwardMessage: inlineRequest,
+          forwardMessage: context.visibleMessage ?? inlineRequest,
         };
       }
       reply(

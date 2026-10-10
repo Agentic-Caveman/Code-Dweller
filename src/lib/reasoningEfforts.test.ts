@@ -10,6 +10,7 @@ import {
   localReasoningChoices,
   localReasoningLabel,
   reasoningEffortsForRoute,
+  reasoningEffortLabel,
 } from "./reasoningEfforts";
 
 test("Claude Opus 5 exposes the full subscription effort scale", () => {
@@ -22,8 +23,23 @@ test("Claude Opus 5 exposes the full subscription effort scale", () => {
   ]);
 });
 
+test("Cline models expose effort levels and preserve model-specific restrictions", () => {
+  const choices = reasoningEffortsForRoute("subscription", "cline-pass", "cline-pass/mimo-v2.6-flash", ["none", "low", "medium", "high", "xhigh"]);
+  expect(choices.map((choice) => reasoningEffortLabel(choice, "cline-pass"))).toEqual(["None", "Low", "Medium", "High", "Extra"]);
+  expect(displayReasoningEffort(choices, "high", "cline-pass/mimo-v2.6-flash", "medium")).toBe("high");
+  expect(displayReasoningEffort(choices, "off", "cline-pass/mimo-v2.6-flash", "medium")).toBe("none");
+  expect(reasoningEffortsForRoute("subscription", "cline-pass", "cline-pass/mimo-v2.6-flash", ["off", "on"])).toEqual(choices);
+  expect(reasoningEffortsForRoute("subscription", "cline-pass", "cline-pass/glm-5.3", ["max", "high", "low"])).toEqual(["low", "high", "max"]);
+  expect(reasoningEffortsForRoute("subscription", "cline-pass", "cline-free/deepseek-v4.1-flash", ["none", "max", "high", "low"])).toEqual(["none", "low", "high", "max"]);
+  expect(reasoningEffortsForRoute("subscription", "cline-pass", "cline-pass/model", [])).toEqual([]);
+});
+
 test("existing frontier reasoning choices remain unchanged", () => {
   expect(reasoningEffortsForRoute("frontier", "openai", "gpt-5.5-x")).toEqual(["none", "low", "medium", "high", "xhigh"]);
+  expect(reasoningEffortsForRoute("frontier", "openai", "gpt-6-sol")).toEqual(["none", "low", "medium", "high", "xhigh", "max"]);
+  expect(reasoningEffortsForRoute("frontier", "openai", "gpt-6-luna")).toEqual(["none", "low", "medium", "high", "xhigh", "max"]);
+  expect(reasoningEffortsForRoute("frontier", "xai", "grok-4.7")).toEqual(["low", "medium", "high", "xhigh"]);
+  expect(reasoningEffortsForRoute("frontier", "google", "gemini-3.8-flash")).toEqual(["low", "medium", "high"]);
   expect(reasoningEffortsForRoute("frontier", "openrouter", "anything")).toEqual([
     "low",
     "medium",
@@ -32,7 +48,20 @@ test("existing frontier reasoning choices remain unchanged", () => {
   ]);
   expect(reasoningEffortsForRoute("subscription", "claude-subscription", "gemini-3-pro")).toEqual(["low", "high"]);
   expect(defaultReasoningEffortForModel("grok-4.5")).toBe("high");
+  expect(defaultReasoningEffortForModel("claude-opus-5-5")).toBe("medium");
+  expect(defaultReasoningEffortForModel("gemini-3.8-flash")).toBe("medium");
   expect(defaultReasoningEffortForModel("gpt-5.6-mini")).toBe("medium");
+});
+
+test("NVIDIA uses its recorded per-model controls, including thinking toggles", () => {
+  expect(reasoningEffortsForRoute("frontier", "nvidia", "google/diffusiongemma-26b-a4b-it", ["off", "on"])).toEqual(["off", "on"]);
+  expect(displayReasoningEffort(["off", "on"], "high", "google/diffusiongemma-26b-a4b-it", "on")).toBe("on");
+  expect(displayReasoningEffort(["off", "on"], "none", "google/diffusiongemma-26b-a4b-it", "on")).toBe("on");
+  expect(displayReasoningEffort(["off", "on"], "off", "google/diffusiongemma-26b-a4b-it", "on")).toBe("off");
+  expect(reasoningEffortsForRoute("frontier", "nvidia", "nvidia/nemotron-3-super-120b-a12b", ["none", "low", "high"])).toEqual(["none", "low", "high"]);
+  expect(reasoningEffortsForRoute("frontier", "nvidia", "openai/gpt-oss-20b", ["low", "medium", "high"])).toEqual(["low", "medium", "high"]);
+  expect(reasoningEffortsForRoute("frontier", "nvidia", "unknown", null)).toEqual([]);
+  expect(reasoningEffortsForRoute("frontier", "nvidia", "google/diffusiongemma-26b-a4b-it", [])).toEqual([]);
 });
 
 // stealth/ox-alpha records supported_efforts [max, high, low] — no medium, no

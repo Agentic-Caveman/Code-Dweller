@@ -16,6 +16,7 @@ export interface PlanRespondInput {
   planId: string;
   decision: PlanGateDecision;
   sessionId: string;
+  expectedRevision?: number;
   note?: string | null;
 }
 
@@ -40,6 +41,7 @@ export async function planRespond(input: PlanRespondInput): Promise<boolean> {
     planId: input.planId,
     decision: input.decision,
     sessionId: input.sessionId,
+    expectedRevision: input.expectedRevision ?? null,
     note: input.note ?? null,
   });
 }

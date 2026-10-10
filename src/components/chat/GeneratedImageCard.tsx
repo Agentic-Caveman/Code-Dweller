@@ -10,6 +10,7 @@
 
 import { useEffect, useState } from "react";
 import { Download, ImageOff, X } from "lucide-react";
+import { useDismissableOverlay } from "../../lib/useDismissableOverlay";
 import type { ImageCardItem } from "../../lib/toolTimeline";
 import { generatedImageData } from "../../ipc/imageGeneration";
 
@@ -157,27 +158,20 @@ function GeneratedImageOverlay({
   base64: string;
   onClose: () => void;
 }) {
-  useEffect(() => {
-    function onKey(event: KeyboardEvent) {
-      if (event.key === "Escape") onClose();
-    }
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [onClose]);
+  const overlayRef = useDismissableOverlay<HTMLDivElement>(true, onClose);
 
   const filename = item.path?.split(/[\\/]/).pop() ?? `${item.id}.png`;
 
   return (
     <div
+      ref={overlayRef}
       data-generated-image-overlay={item.id}
       role="dialog"
       aria-modal="true"
       aria-label={item.prompt ?? "Generated image"}
-      onClick={onClose}
       className="fixed inset-0 z-50 flex items-center justify-center bg-[rgba(0,0,0,0.72)] p-6 backdrop-blur-sm"
     >
       <div
-        onClick={(event) => event.stopPropagation()}
         className="flex max-h-full flex-col gap-2 overflow-hidden rounded-overlay border border-[rgba(var(--mode-accent-rgb),0.3)] bg-[rgba(14,14,16,0.96)] p-3"
         style={{ width: EXPANDED_WIDTH }}
       >

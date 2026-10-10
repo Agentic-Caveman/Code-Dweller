@@ -17,9 +17,13 @@ import { listen } from "@tauri-apps/api/event";
 import {
   MESSAGING_AGENT_INBOUND_EVENT,
   messagingSendBridgeReply,
+  messagingValidateIngress,
+  messagingWatchSession,
+  messagingReportIngressError,
   type MessagingAgentInboundPayload,
 } from "../ipc/messaging";
 import { skillsList, skillsRead } from "../ipc/skills";
+import { classifyBridgeDispatch, createBridgeDispatcher } from "./bridgeControlDispatch";
 import { slashRecordRuntimeEvent } from "../ipc/slash";
 import { rewriteForSpeech } from "./speechRewrite";
 import {
@@ -41,12 +45,8 @@ import {
   type SlashSkillEntry,
 } from "./slashCommands";
 import {
-  attachBridgeRouteToDesktop,
   bridgeConversationKey,
   bridgeRouteSessionId,
-  ensureBridgeSessionRoute,
-  replacePrivateBridgeSession,
-  selectPrivateBridgeRoute,
   type BridgeSessionRoute,
 } from "./bridgeSessionRoutes";
 
@@ -59,11 +59,9 @@ const BRIDGE_LABELS: Record<string, string> = {
 /** How long a bridge message waits for the local turn to finish before we
  * tell the sender the agent is busy. */
 const STREAM_WAIT_TIMEOUT_MS = 5 * 60_000;
-import { focusedChatHistoryStore } from "../stores/surfaceFocusStore";
 const STREAM_POLL_MS = 750;
 
 let routerStarted = false;
-const queuesByConversation = new Map<string, Promise<void>>();
 
 interface RoutedBridgeSession {
   conversationKey: string;
@@ -96,35 +94,18 @@ async function storeForSession(sessionId: string): Promise<ChatHistoryStoreHook>
   return openSessionStore(sessionId);
 }
 
-async function resolveBridgeSession(
-  payload: MessagingAgentInboundPayload,
-): Promise<RoutedBridgeSession> {
+async function resolveBridgeSession(payload: MessagingAgentInboundPayload): Promise<RoutedBridgeSession> {
+  if (!payload.ingressReceipt || !payload.sessionId || !payload.privateSessionId) {
+    throw new Error("Bridge message has no authenticated session receipt");
+  }
+  const verified = await messagingValidateIngress(payload.ingressReceipt);
+  if (verified.sessionId !== payload.sessionId) throw new Error("Bridge target changed before dispatch");
   const conversationKey = bridgeConversationKey(payload);
-  let route = await ensureBridgeSessionRoute(conversationKey);
-  try {
-    const store = await storeForSession(bridgeRouteSessionId(route));
-    return { conversationKey, route, store };
-  } catch (error) {
-    console.warn("bridge session route target is unavailable; falling back", {
-      conversationKey,
-      sessionId: bridgeRouteSessionId(route),
-      error,
-    });
-  }
-
-  if (route.target === "desktop") {
-    route = selectPrivateBridgeRoute(route);
-    try {
-      const store = await storeForSession(route.privateSessionId);
-      return { conversationKey, route, store };
-    } catch {
-      // The private session may have been deleted independently as well.
-    }
-  }
-
-  route = await replacePrivateBridgeSession(route);
-  const store = await storeForSession(route.privateSessionId);
-  return { conversationKey, route, store };
+  const route: BridgeSessionRoute = {
+    conversationKey, privateSessionId: verified.privateSessionId, target: "desktop",
+    attachedSessionId: verified.sessionId, updatedAt: payload.timestamp,
+  };
+  return { conversationKey, route, store: await storeForSession(verified.sessionId) };
 }
 
 async function restoreDesktopInferenceCounter(store: ChatHistoryStoreHook): Promise<void> {
@@ -141,27 +122,16 @@ async function restoreDesktopInferenceCounter(store: ChatHistoryStoreHook): Prom
   });
 }
 
-async function mayInterruptActiveDesktop(payload: MessagingAgentInboundPayload): Promise<boolean> {
-  if (!/^\/(?:interrupt|steer)(?:\s|$)/i.test(payload.text.trim())) return false;
-  const route = await ensureBridgeSessionRoute(bridgeConversationKey(payload));
-  // "Is the targeted session live on a surface" — asked of the route's own
-  // session, not of whichever session the app is displaying.
-  return Boolean(
-    route.target === "desktop" &&
-      route.attachedSessionId &&
-      findChatHistoryStore(route.attachedSessionId),
-  );
-}
-
-async function routeInbound(payload: MessagingAgentInboundPayload): Promise<void> {
+async function routeInbound(payload: MessagingAgentInboundPayload, control = false): Promise<void> {
   const label = BRIDGE_LABELS[payload.bridge] ?? payload.bridge;
   const routed = await resolveBridgeSession(payload);
-  if (!(await mayInterruptActiveDesktop(payload)) && !(await waitForIdleChat(routed.store))) {
+  if (!control && !(await waitForIdleChat(routed.store))) {
     await messagingSendBridgeReply(
       payload.bridge,
       payload.chatId,
       "Code Dweller is busy with another task right now — try again in a bit.",
       false,
+      payload.ingressReceipt,
     ).catch((error) => console.error("bridge busy reply delivery failed", error));
     return;
   }
@@ -170,6 +140,7 @@ async function routeInbound(payload: MessagingAgentInboundPayload): Promise<void
       await routeBridgeSlash(payload, routed);
       return;
     }
+    await messagingWatchSession(payload.ingressReceipt!, true);
     const reply = await runChatTurn(payload, label, routed.store);
     if (!reply) return;
 
@@ -188,11 +159,12 @@ async function routeInbound(payload: MessagingAgentInboundPayload): Promise<void
     spoken = (await rewriteForSpeech(reply, routed.store.getState().sessionId)) ?? reply;
   }
     try {
-      await messagingSendBridgeReply(payload.bridge, payload.chatId, spoken, voiceOut);
+      await messagingSendBridgeReply(payload.bridge, payload.chatId, spoken, voiceOut, payload.ingressReceipt);
     } catch (error) {
       console.error("bridge reply delivery failed", error);
     }
   } finally {
+    if (!control && payload.ingressReceipt) await messagingWatchSession(payload.ingressReceipt, false).catch(() => undefined);
     // Only a bridge-owned background store needs the borrowed-from session's
     // counter restored; a turn that ran in a mounted surface never moved it.
     const attached = findChatHistoryStore(bridgeRouteSessionId(routed.route) ?? "");
@@ -219,7 +191,7 @@ async function routeBridgeSlash(
   }
   const text = replies.join("\n\n").trim() || "Slash command handled.";
   try {
-    await messagingSendBridgeReply(payload.bridge, payload.chatId, text, false);
+    await messagingSendBridgeReply(payload.bridge, payload.chatId, text, false, payload.ingressReceipt);
   } catch (error) {
     console.error("bridge slash reply delivery failed", error);
   }
@@ -237,7 +209,7 @@ function bridgeSlashContext(
   replies: string[],
   routed: RoutedBridgeSession,
 ): SlashCommandContext {
-  let currentRoute = routed.route;
+  const currentRoute = routed.route;
   const chatStore = routed.store;
   const routeResult = async (route: BridgeSessionRoute): Promise<SlashSessionRouteResult> => {
     const sessionId = bridgeRouteSessionId(route);
@@ -250,40 +222,8 @@ function bridgeSlashContext(
     };
   };
 
-  const setSessionRoute: NonNullable<SlashCommandContext["setSessionRoute"]> = async (target) => {
-    if (target === "desktop") {
-      // "/route desktop" from a bridge means "attach me to the session on
-      // screen", which is a presentation question and the one place this file
-      // legitimately asks it.
-      const desktopStore = focusedChatHistoryStore();
-      const desktop = desktopStore?.getState();
-      if (!desktop?.sessionId) {
-        return {
-          ok: false,
-          target: currentRoute.target,
-          sessionId: bridgeRouteSessionId(currentRoute),
-          reason: "No desktop session is currently open.",
-        };
-      }
-      currentRoute = attachBridgeRouteToDesktop(currentRoute, desktop.sessionId);
-      return {
-        ok: true,
-        target: "desktop",
-        sessionId: desktop.sessionId,
-        title: desktop.sessionTitle || "New session",
-      };
-    }
-    if (target === "new") {
-      currentRoute = await replacePrivateBridgeSession(currentRoute);
-      return routeResult(currentRoute);
-    }
-    currentRoute = selectPrivateBridgeRoute(currentRoute);
-    try {
-      return await routeResult(currentRoute);
-    } catch {
-      currentRoute = await replacePrivateBridgeSession(currentRoute);
-      return routeResult(currentRoute);
-    }
+  const setSessionRoute: NonNullable<SlashCommandContext["setSessionRoute"]> = async () => {
+    throw new Error("Use /sessions and /session use as a standalone command. Routes are backend-owned.");
   };
 
   return {
@@ -374,19 +314,12 @@ function bridgeSlashContext(
       ).current;
       return current ? { planId: current.planId, status: current.status } : null;
     },
-    respondToPlan: async (decision, note) => {
-      const store = usePlanArtifactStore.getState();
-      const planOwner = chatStore.getState().sessionId;
-      if (decision === "accept") return store.accept(planOwner);
-      if (decision === "reject") return store.reject(planOwner, note ?? "");
-      return store.cancel(planOwner);
-    },
+    respondToPlan: async () => { throw new Error("Use /requests and an exact plan reference as a standalone command."); },
     getPendingPermissions: async () => {
       await usePermissionStore.getState().initialize(chatStore.getState().sessionId).catch(() => undefined);
       return activePermissionRequests(chatStore.getState().sessionId);
     },
-    respondToPermission: (requestId, decision, context) =>
-      usePermissionStore.getState().respond(requestId, decision, context),
+    respondToPermission: async () => { throw new Error("Use /requests and an exact permission reference as a standalone command."); },
     getPermissionMode: async () => {
       // The bridge conversation is a session; its mode governs its own turns.
       const store = useAutonomousModeStore.getState();
@@ -394,18 +327,10 @@ function bridgeSlashContext(
       if (!store.loadedSessions[owner ?? " unscoped"]) await store.load(owner);
       return deriveMode(autonomousSnapshotForSession(useAutonomousModeStore.getState(), owner));
     },
-    setPermissionMode: async (mode) => {
-      const store = useAutonomousModeStore.getState();
-      const owner = routed.store.getState().sessionId;
-      if (mode === "fafo") {
-        await store.setFafo(true, owner);
-      } else {
-        await store.setMode(mode, owner);
-      }
-    },
+    setPermissionMode: async () => { throw new Error("Permission-mode changes are desktop-only."); },
     getInteractionMode: () => chatStore.getState().interactionMode,
     setInteractionMode: async (mode) => {
-      await chatStore.getState().setInteractionMode(mode);
+      await chatStore.getState().setInteractionMode(mode, { remember: false });
     },
     getSessionRoute: () => routeResult(currentRoute),
     setSessionRoute,
@@ -462,14 +387,16 @@ export async function initBridgeChatRouter(): Promise<void> {
   if (routerStarted) return;
   if (!(globalThis as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__) return;
   routerStarted = true;
-  await listen<MessagingAgentInboundPayload>(MESSAGING_AGENT_INBOUND_EVENT, (event) => {
-    const payload = event.payload;
-    const conversationKey = bridgeConversationKey(payload);
-    const previous = queuesByConversation.get(conversationKey) ?? Promise.resolve();
-    const next = previous.then(() => routeInbound(payload)).catch(() => undefined);
-    queuesByConversation.set(conversationKey, next);
-    void next.finally(() => {
-      if (queuesByConversation.get(conversationKey) === next) queuesByConversation.delete(conversationKey);
-    });
-  });
+  const dispatch = createBridgeDispatcher<MessagingAgentInboundPayload>(
+    (payload) => payload.sessionId ?? bridgeConversationKey(payload),
+    (payload) => classifyBridgeDispatch(payload.text), async (payload, control) => {
+      try { await routeInbound(payload, control); }
+      catch (error) {
+        if (payload.ingressReceipt) await messagingReportIngressError(payload.ingressReceipt).catch(() => undefined);
+        throw error;
+      }
+    },
+    (error) => console.error("Bridge dispatch failed", error),
+  );
+  await listen<MessagingAgentInboundPayload>(MESSAGING_AGENT_INBOUND_EVENT, (event) => { void dispatch(event.payload); });
 }

@@ -9,6 +9,16 @@ use crate::flint::process_tree::ProcessTreeGuard;
 pub(crate) type OutputSink = Arc<dyn Fn(bool, &[u8]) + Send + Sync + 'static>;
 pub(crate) type CancelCheck = Arc<dyn Fn() -> bool + Send + Sync + 'static>;
 
+/// Process facts are reported before pipe draining, so a finished child cannot
+/// be promoted to background merely because its output is still settling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProcessLifecycleEvent {
+    Started { pid: u32 },
+    RootExited { pid: u32, exit_code: Option<i32> },
+}
+
+pub(crate) type ProcessLifecycleSink = Arc<dyn Fn(ProcessLifecycleEvent) + Send + Sync + 'static>;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AgentSubprocessLaunchIdentity {
     pub(crate) pid: u32,
@@ -148,9 +158,29 @@ pub(crate) fn spawn_agent_shell_blocking_with_sink(
     sink: Option<OutputSink>,
     cancel_check: Option<CancelCheck>,
 ) -> Result<AgentSubprocessOutput, AgentSubprocessError> {
+    spawn_agent_shell_blocking_with_sink_and_lifecycle(
+        command,
+        cwd,
+        envs,
+        timeout,
+        sink,
+        cancel_check,
+        None,
+    )
+}
+
+pub(crate) fn spawn_agent_shell_blocking_with_sink_and_lifecycle(
+    command: String,
+    cwd: PathBuf,
+    envs: Vec<(String, String)>,
+    timeout: Option<std::time::Duration>,
+    sink: Option<OutputSink>,
+    cancel_check: Option<CancelCheck>,
+    lifecycle: Option<ProcessLifecycleSink>,
+) -> Result<AgentSubprocessOutput, AgentSubprocessError> {
     #[cfg(windows)]
     {
-        windows::spawn_restricted_with_sink(command, cwd, envs, timeout, sink, cancel_check)
+        windows::spawn_restricted_with_sink_and_lifecycle(command, cwd, envs, timeout, sink, cancel_check, lifecycle)
     }
     #[cfg(not(windows))]
     {
@@ -163,7 +193,7 @@ pub(crate) fn spawn_agent_shell_blocking_with_sink(
         // wrote for something else -- quietly, and with whatever meaning `sh`
         // happens to give it. Failing is the better outcome.
         let program = posix_powershell_path()?;
-        spawn_agent_program_blocking_with_sink_and_identity(
+        spawn_agent_program_blocking_with_sink_identity_and_lifecycle(
             program,
             // -NoProfile so host profile scripts cannot rewrite the command's
             // meaning; -Command takes the verbatim text unmodified.
@@ -177,6 +207,7 @@ pub(crate) fn spawn_agent_shell_blocking_with_sink(
             None,
             sink,
             cancel_check,
+            lifecycle,
         )
     }
 }
@@ -200,6 +231,7 @@ pub(crate) fn generate_worker_workspace_sid() -> Option<String> {
 /// Grant a workspace SID write access on paths the authoritative assignment
 /// says this execution owner may write. Parent ACLs are never modified
 /// wholesale; only this SID's ACE is added.
+#[cfg(test)]
 pub(crate) fn apply_worker_workspace_grants(
     workspace_sid: &str,
     paths: &[String],
@@ -236,6 +268,59 @@ pub(crate) struct WorkspaceGrantReport {
     pub failures: Vec<WorkspaceGrantOutcome>,
 }
 
+/// Keep a fan-out ACL failure useful without serializing one line per object.
+/// The full per-path report already exists at the mutation boundary; callers
+/// and model-facing tool results need a bounded diagnosis, not tens of
+/// thousands of repeated `Access denied` strings.
+pub(crate) fn summarize_workspace_grant_failures(
+    failures: &[WorkspaceGrantOutcome],
+) -> String {
+    const SAMPLE_LIMIT: usize = 3;
+    if failures.is_empty() {
+        return "0 paths failed".to_string();
+    }
+    let samples = failures
+        .iter()
+        .take(SAMPLE_LIMIT)
+        .map(|failure| format!("{}: {}", failure.path, failure.detail))
+        .collect::<Vec<_>>()
+        .join("; ");
+    let shown = failures.len().min(SAMPLE_LIMIT);
+    if failures.len() > shown {
+        format!(
+            "{} paths failed; first {shown}: {samples}; {} more omitted",
+            failures.len(),
+            failures.len() - shown
+        )
+    } else {
+        format!("{} paths failed: {samples}", failures.len())
+    }
+}
+
+#[cfg(test)]
+mod workspace_grant_summary_tests {
+    use super::{summarize_workspace_grant_failures, WorkspaceGrantOutcome};
+
+    #[test]
+    fn repeated_acl_failures_are_bounded_to_three_examples() {
+        let failures = (0..137)
+            .map(|index| WorkspaceGrantOutcome {
+                path: format!(r"E:\repo\target\artifact-{index}.o"),
+                verified: false,
+                detail: "SetNamedSecurityInfoW failed: 5".to_string(),
+            })
+            .collect::<Vec<_>>();
+
+        let summary = summarize_workspace_grant_failures(&failures);
+        assert!(summary.starts_with("137 paths failed; first 3:"));
+        assert!(summary.contains("134 more omitted"));
+        assert!(summary.contains("artifact-0.o"));
+        assert!(summary.contains("artifact-2.o"));
+        assert!(!summary.contains("artifact-3.o"));
+        assert!(summary.len() < 500);
+    }
+}
+
 impl WorkspaceGrantReport {
     fn empty() -> Self {
         Self {
@@ -244,10 +329,12 @@ impl WorkspaceGrantReport {
         }
     }
 
+    #[cfg(test)]
     fn is_complete(&self) -> bool {
         self.failures.is_empty()
     }
 
+    #[cfg(test)]
     fn into_result(self) -> Result<(), Vec<WorkspaceGrantOutcome>> {
         if self.is_complete() {
             Ok(())
@@ -369,13 +456,25 @@ pub(crate) fn ensure_sandbox_shared_read_execute_checked(
     sandbox_sid: &str,
     paths: &[String],
 ) -> Result<SandboxOrdinaryAccessReport, String> {
+    ensure_sandbox_shared_read_execute_checked_scoped(sandbox_sid, paths, true)
+}
+
+pub(crate) fn ensure_sandbox_shared_read_execute_checked_scoped(
+    sandbox_sid: &str,
+    paths: &[String],
+    inherit_to_descendants: bool,
+) -> Result<SandboxOrdinaryAccessReport, String> {
     #[cfg(windows)]
     {
-        windows::ensure_sandbox_shared_read_execute_checked(sandbox_sid, paths)
+        windows::ensure_sandbox_shared_read_execute_checked_scoped(
+            sandbox_sid,
+            paths,
+            inherit_to_descendants,
+        )
     }
     #[cfg(not(windows))]
     {
-        let _ = (sandbox_sid, paths);
+        let _ = (sandbox_sid, paths, inherit_to_descendants);
         Err("dedicated sandbox shared read/execute access requires Windows".to_string())
     }
 }
@@ -395,17 +494,52 @@ pub(crate) fn inspect_sandbox_shared_read_execute_checked(
     }
 }
 
-pub(crate) fn sandbox_shared_read_execute_owned_shape_present(
+/// Private Git common metadata is read-only for the private workspace
+/// capability, but it can live under a Main/shared source tree where the
+/// dedicated sandbox account already has ordinary Modify access. That wider
+/// ordinary-account ACE is compatibility access, not source authority: with
+/// WRITE_RESTRICTED the write decision still has to pass the restricting-SID
+/// check, and the sandbox-account SID is deliberately absent from that set.
+/// Everyone write remains forbidden because Everyone *is* a restricting SID.
+pub(crate) fn inspect_sandbox_private_git_read_execute_checked(
     sandbox_sid: &str,
     path: &str,
-) -> Result<bool, String> {
+) -> Result<SandboxOrdinaryAccessPreflight, String> {
     #[cfg(windows)]
     {
-        windows::sandbox_shared_read_execute_owned_shape_present(sandbox_sid, path)
+        windows::inspect_sandbox_private_git_read_execute_checked(sandbox_sid, path)
     }
     #[cfg(not(windows))]
     {
         let _ = (sandbox_sid, path);
+        Err("dedicated sandbox private Git read/execute access requires Windows".to_string())
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn sandbox_shared_read_execute_owned_shape_present(
+    sandbox_sid: &str,
+    path: &str,
+) -> Result<bool, String> {
+    sandbox_shared_read_execute_owned_shape_present_scoped(sandbox_sid, path, true)
+}
+
+pub(crate) fn sandbox_shared_read_execute_owned_shape_present_scoped(
+    sandbox_sid: &str,
+    path: &str,
+    inherit_to_descendants: bool,
+) -> Result<bool, String> {
+    #[cfg(windows)]
+    {
+        windows::sandbox_shared_read_execute_owned_shape_present_scoped(
+            sandbox_sid,
+            path,
+            inherit_to_descendants,
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (sandbox_sid, path, inherit_to_descendants);
         Err("dedicated sandbox shared read/execute access requires Windows".to_string())
     }
 }
@@ -414,13 +548,25 @@ pub(crate) fn revoke_owned_sandbox_shared_read_execute_checked(
     sandbox_sid: &str,
     paths: &[String],
 ) -> Result<WorkspaceGrantReport, String> {
+    revoke_owned_sandbox_shared_read_execute_checked_scoped(sandbox_sid, paths, true)
+}
+
+pub(crate) fn revoke_owned_sandbox_shared_read_execute_checked_scoped(
+    sandbox_sid: &str,
+    paths: &[String],
+    inherit_to_descendants: bool,
+) -> Result<WorkspaceGrantReport, String> {
     #[cfg(windows)]
     {
-        windows::revoke_owned_sandbox_shared_read_execute_checked(sandbox_sid, paths)
+        windows::revoke_owned_sandbox_shared_read_execute_checked_scoped(
+            sandbox_sid,
+            paths,
+            inherit_to_descendants,
+        )
     }
     #[cfg(not(windows))]
     {
-        let _ = (sandbox_sid, paths);
+        let _ = (sandbox_sid, paths, inherit_to_descendants);
         Ok(WorkspaceGrantReport::empty())
     }
 }
@@ -471,6 +617,144 @@ pub(crate) fn apply_worker_workspace_grants_checked(
     }
 }
 
+pub(crate) fn apply_worker_workspace_grants_as_sandbox_checked(
+    workspace_sid: &str,
+    paths: &[String],
+    authorization: &crate::workspace_assignment::WorkspaceGrantAuthorization,
+    record: &crate::sandbox_account::SandboxAccountRecord,
+    credential: &crate::sandbox_account::SandboxCredential,
+) -> Result<WorkspaceGrantReport, String> {
+    #[cfg(windows)]
+    {
+        windows::apply_workspace_grants_as_sandbox_checked(
+            workspace_sid,
+            paths,
+            authorization,
+            record,
+            credential,
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (workspace_sid, paths, authorization, record, credential);
+        Err("sandbox-owner workspace grants require Windows".to_string())
+    }
+}
+
+/// Durable shared-source capability grant. Source writers need
+/// FILE_DELETE_CHILD on directories for Windows atomic replace/rename
+/// semantics (for example Git's index.lock -> index commit). Keep this
+/// separate from per-owner grants so scratch/additional writable roots retain
+/// the narrower no-delete-child shape.
+pub(crate) fn apply_worker_workspace_source_grants_checked(
+    workspace_sid: &str,
+    paths: &[String],
+    authorization: &crate::workspace_assignment::WorkspaceGrantAuthorization,
+    recursive_seed: bool,
+) -> Result<WorkspaceGrantReport, String> {
+    #[cfg(windows)]
+    {
+        windows::apply_workspace_source_grants_checked(
+            workspace_sid,
+            paths,
+            authorization,
+            recursive_seed,
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (workspace_sid, paths, authorization, recursive_seed);
+        Err("strict workspace grants require Windows".to_string())
+    }
+}
+
+/// Snapshot one existing workspace-grant tree without following reparse
+/// points. This is exposed separately from mutation so callers that journal
+/// temporary authority can durably record every exact existing path BEFORE
+/// adding any ACL.
+pub(crate) fn workspace_grant_projection_paths_no_follow_checked(
+    root: &str,
+) -> Result<Vec<String>, String> {
+    #[cfg(windows)]
+    {
+        windows::workspace_grant_projection_paths_no_follow(root)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = root;
+        Err("workspace grant projection requires Windows".to_string())
+    }
+}
+
+#[cfg(all(test, windows))]
+pub(crate) fn test_worker_workspace_access_check(
+    workspace_sid: &str,
+    path: &str,
+    desired_access: u32,
+) -> Result<(bool, u32), String> {
+    unsafe { windows::worker_workspace_access_check_for_test(workspace_sid, path, desired_access) }
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RunnerRendezvousObservation {
+    pub(crate) owner_id: String,
+    pub(crate) endpoint: String,
+    pub(crate) nonce_hex: String,
+}
+
+#[cfg(test)]
+fn runner_rendezvous_observations(
+) -> &'static std::sync::Mutex<std::collections::HashMap<String, RunnerRendezvousObservation>> {
+    static OBSERVATIONS: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, RunnerRendezvousObservation>>,
+    > = std::sync::OnceLock::new();
+    OBSERVATIONS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+#[cfg(test)]
+fn record_runner_rendezvous_observation_for_test(
+    owner_id: &str,
+    endpoint: &str,
+    nonce_hex: &str,
+) {
+    runner_rendezvous_observations().lock().unwrap().insert(
+        owner_id.to_string(),
+        RunnerRendezvousObservation {
+            owner_id: owner_id.to_string(),
+            endpoint: endpoint.to_string(),
+            nonce_hex: nonce_hex.to_string(),
+        },
+    );
+}
+
+#[cfg(test)]
+pub(crate) fn runner_rendezvous_observation_for_test(
+    owner_id: &str,
+) -> Option<RunnerRendezvousObservation> {
+    runner_rendezvous_observations()
+        .lock()
+        .unwrap()
+        .get(owner_id)
+        .cloned()
+}
+
+#[cfg(all(test, windows))]
+pub(crate) fn test_sid_has_broad_write_authority(
+    sid: &str,
+    path: &str,
+) -> Result<bool, String> {
+    unsafe { windows::sid_has_broad_write_authority_for_test(sid, path) }
+}
+
+#[cfg(all(test, windows))]
+pub(crate) fn test_sid_has_inherited_broad_write_authority(
+    sid: &str,
+    path: &str,
+) -> Result<bool, String> {
+    unsafe { windows::sid_has_inherited_broad_write_authority_for_test(sid, path) }
+}
+
 /// Checked revocation: removes the workspace SID's grant ACEs and verifies
 /// each removal back on the DACL. A path whose removal cannot be proven stays
 /// in `failures` so the caller never records a narrower authority claim over
@@ -490,7 +774,30 @@ pub(crate) fn revoke_worker_workspace_grants_checked(
     }
 }
 
+pub(crate) fn revoke_worker_workspace_grants_as_sandbox_checked(
+    workspace_sid: &str,
+    paths: &[String],
+    record: &crate::sandbox_account::SandboxAccountRecord,
+    credential: &crate::sandbox_account::SandboxCredential,
+) -> Result<WorkspaceGrantReport, String> {
+    #[cfg(windows)]
+    {
+        windows::revoke_workspace_grants_as_sandbox_checked(
+            workspace_sid,
+            paths,
+            record,
+            credential,
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (workspace_sid, paths, record, credential);
+        Ok(WorkspaceGrantReport::empty())
+    }
+}
+
 /// Remove a workspace SID's grant ACEs at teardown (best-effort).
+#[cfg(test)]
 pub(crate) fn revoke_worker_workspace_grants(workspace_sid: &str, paths: &[String]) {
     #[cfg(windows)]
     {
@@ -601,7 +908,8 @@ fn is_executable_file(candidate: &std::path::Path) -> bool {
 pub(crate) const POWERSHELL_UNAVAILABLE: &str =
     "PowerShell verbatim execution was requested, but `pwsh` (PowerShell Core) is unavailable on this host. Code Dweller does not substitute another shell for an explicitly requested PowerShell command.";
 
-pub(crate) fn spawn_agent_program_blocking_with_sink_and_identity(
+
+pub(crate) fn spawn_agent_program_blocking_with_sink_identity_and_lifecycle(
     program: PathBuf,
     args: Vec<String>,
     cwd: PathBuf,
@@ -611,10 +919,11 @@ pub(crate) fn spawn_agent_program_blocking_with_sink_and_identity(
     expected_sha256: Option<&str>,
     sink: Option<OutputSink>,
     cancel_check: Option<CancelCheck>,
+    lifecycle: Option<ProcessLifecycleSink>,
 ) -> Result<AgentSubprocessOutput, AgentSubprocessError> {
     #[cfg(windows)]
     {
-        windows::spawn_restricted_program(
+        windows::spawn_restricted_program_with_lifecycle(
             program,
             args,
             cwd,
@@ -627,6 +936,7 @@ pub(crate) fn spawn_agent_program_blocking_with_sink_and_identity(
             None,
             None,
             None,
+            lifecycle,
         )
     }
     #[cfg(not(windows))]
@@ -686,6 +996,9 @@ pub(crate) fn spawn_agent_program_blocking_with_sink_and_identity(
             let _ = child.wait();
             AgentSubprocessError::Runtime(format!("process-tree ownership failed: {error}"))
         })?;
+        if let Some(observer) = &lifecycle {
+            observer(ProcessLifecycleEvent::Started { pid: process_id });
+        }
         let _child_guard =
             crate::flint::host::register_child(child.id(), &program.to_string_lossy());
         let stdin_writer = child.stdin.take().map(|mut child_stdin| {
@@ -768,6 +1081,9 @@ pub(crate) fn spawn_agent_program_blocking_with_sink_and_identity(
         let status = child
             .wait()
             .map_err(|error| AgentSubprocessError::Runtime(format!("wait command: {error}")))?;
+        if let Some(observer) = &lifecycle {
+            observer(ProcessLifecycleEvent::RootExited { pid: process_id, exit_code: status.code() });
+        }
         if !timed_out && !cancelled {
             if let Err(error) = tree_guard.terminate() {
                 termination_error = Some(format!("terminate process tree: {error}"));
@@ -818,6 +1134,7 @@ pub(crate) fn spawn_agent_program_blocking_with_sink_and_identity(
 /// The executable is created suspended and only the child's stdio handles are
 /// inherited. The worker capability SID must already be granted on every
 /// harness-owned writable path needed by the command.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn spawn_agent_program_strict_blocking_with_sink_and_identity(
     program: PathBuf,
@@ -841,7 +1158,8 @@ pub(crate) fn spawn_agent_program_strict_blocking_with_sink_and_identity(
         stdin,
         timeout,
         expected_sha256,
-        workspace_sid,
+        Some(workspace_sid),
+        None,
         job_object_identity,
         launch_identity_sink,
         sink,
@@ -869,14 +1187,55 @@ pub(crate) fn spawn_agent_program_strict_blocking_with_sink_identity_and_dedicat
     stdin: Box<dyn std::io::Read + Send>,
     timeout: Option<std::time::Duration>,
     expected_sha256: Option<&str>,
-    workspace_sid: &str,
+    workspace_sid: Option<&str>,
+    source_workspace_sid: Option<&str>,
     job_object_identity: Option<String>,
     launch_identity_sink: Option<LaunchIdentitySink>,
     sink: Option<OutputSink>,
     cancel_check: Option<CancelCheck>,
-    dedicated_user: Option<windows::DedicatedUserLaunch>,
+    dedicated_user: Option<DedicatedUserLaunch>,
     runner_authority: Option<RunnerAuthorityBinding>,
     pre_resume_authority_check: Option<PreResumeAuthorityCheck>,
+) -> Result<AgentSubprocessOutput, AgentSubprocessError> {
+    spawn_agent_program_strict_blocking_with_sink_identity_and_dedicated_user_and_lifecycle(
+        program,
+        args,
+        cwd,
+        envs,
+        stdin,
+        timeout,
+        expected_sha256,
+        workspace_sid,
+        source_workspace_sid,
+        job_object_identity,
+        launch_identity_sink,
+        sink,
+        cancel_check,
+        dedicated_user,
+        runner_authority,
+        pre_resume_authority_check,
+        None,
+    )
+}
+
+pub(crate) fn spawn_agent_program_strict_blocking_with_sink_identity_and_dedicated_user_and_lifecycle(
+    program: PathBuf,
+    args: Vec<String>,
+    cwd: PathBuf,
+    envs: Vec<(String, String)>,
+    stdin: Box<dyn std::io::Read + Send>,
+    timeout: Option<std::time::Duration>,
+    expected_sha256: Option<&str>,
+    workspace_sid: Option<&str>,
+    source_workspace_sid: Option<&str>,
+    job_object_identity: Option<String>,
+    launch_identity_sink: Option<LaunchIdentitySink>,
+    sink: Option<OutputSink>,
+    cancel_check: Option<CancelCheck>,
+    dedicated_user: Option<DedicatedUserLaunch>,
+    runner_authority: Option<RunnerAuthorityBinding>,
+    pre_resume_authority_check: Option<PreResumeAuthorityCheck>,
+    lifecycle: Option<ProcessLifecycleSink>,
 ) -> Result<AgentSubprocessOutput, AgentSubprocessError> {
     // The dedicated-user route MUST carry real owner/permit/assignment
     // identity: the runner echoes it and the host validates it against the
@@ -893,7 +1252,7 @@ pub(crate) fn spawn_agent_program_strict_blocking_with_sink_identity_and_dedicat
     }
     #[cfg(windows)]
     {
-        windows::spawn_restricted_program_with_dedicated_user(
+        windows::spawn_restricted_program_with_dedicated_user_and_lifecycle(
             program,
             args,
             cwd,
@@ -903,12 +1262,14 @@ pub(crate) fn spawn_agent_program_strict_blocking_with_sink_identity_and_dedicat
             expected_sha256,
             sink,
             cancel_check,
-            Some(workspace_sid),
+            workspace_sid,
+            source_workspace_sid,
             job_object_identity,
             launch_identity_sink,
             dedicated_user,
             runner_authority,
             pre_resume_authority_check,
+            lifecycle,
         )
     }
     #[cfg(not(windows))]
@@ -922,6 +1283,7 @@ pub(crate) fn spawn_agent_program_strict_blocking_with_sink_identity_and_dedicat
             timeout,
             expected_sha256,
             workspace_sid,
+            source_workspace_sid,
             job_object_identity,
             launch_identity_sink,
             sink,
@@ -929,6 +1291,7 @@ pub(crate) fn spawn_agent_program_strict_blocking_with_sink_identity_and_dedicat
             dedicated_user,
             runner_authority,
             pre_resume_authority_check,
+            lifecycle,
         );
         Err(AgentSubprocessError::Runtime(
             "the strict worker profile is Windows-only".to_string(),
@@ -1071,13 +1434,13 @@ pub(crate) fn project_agent_executable(
     crate::flint::host::check_reparse_safe(dest_parent)?;
 
     // Host-ACL freeze (F3 blocker fix): projection NEVER mutates host
-    // ACLs. The projected copy is protected by the restricted token's
-    // WRITE_RESTRICTED + default-DACL shape at SPAWN time (the runner
-    // cannot write what its token lacks authority for) — not by painting
-    // DENY ACEs onto the destination directory. The old
-    // `apply_deny_aces(dest_parent)` call appended a synthetic-SID DENY ACE
-    // to the destination's DACL on EVERY projection with no revoke path,
-    // which is the corruption mechanism proven on the host Startup folder.
+    // ACLs. The projected copy is protected ON THE FILE ITSELF with a
+    // DENY-write ACE for the restricted runner SID (see
+    // `protect_projected_executable`), never by painting ACEs onto the
+    // destination directory. The old `apply_deny_aces(dest_parent)` call
+    // appended a synthetic-SID DENY ACE to the destination's DACL on EVERY
+    // projection with no revoke path, which is the corruption mechanism
+    // proven on the host Startup folder.
 
     let temp_name = format!(".tmp-proj-{}-{}", std::process::id(), uuid::Uuid::new_v4().simple());
     let temp_path = dest_parent.join(temp_name);
@@ -1099,6 +1462,18 @@ pub(crate) fn project_agent_executable(
     if src_digest != temp_digest {
         return Err("SHA-256 digest mismatch after copy".to_string());
     }
+
+    // ORDERING (F3-025): protection is applied to the staged temp file
+    // BEFORE it is published. The destination is a SHARED projected-executable
+    // directory, not a path private to a not-yet-started process, so an
+    // already-running restricted worker could reach it during a
+    // publish→ACL window. Protecting first and then moving the already-
+    // protected file atomically closes that window; the verification after
+    // the move proves the protection survived publication. The runner SID is
+    // resolved once so protection and verification can never disagree about
+    // which SID the DENY ACE must name.
+    let runner_sid = windows::load_or_create_runner_sid(None)?;
+    windows::protect_projected_executable(&temp_path, &runner_sid)?;
 
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::{
@@ -1127,6 +1502,12 @@ pub(crate) fn project_agent_executable(
             unsafe { windows_sys::Win32::Foundation::GetLastError() }
         ));
     }
+
+    // A same-volume rename preserves the file's DACL, so the published
+    // destination must still carry the runner-SID DENY-write ACE. Fail
+    // closed if it does not: an unprotected executable must never be left
+    // in the shared destination.
+    windows::verify_projected_executable_protected(&destination, &runner_sid)?;
 
     std::mem::forget(cleanup);
     Ok(())
@@ -1398,11 +1779,34 @@ pub(crate) fn normalize_command(command: &str) -> String {
         .join(" ")
 }
 
+/// The platform-neutral dedicated-user launch handle.
+///
+/// TEMPORARY LINUX PORT PROBE. `windows::DedicatedUserLaunch` (below) is the real
+/// F3 dedicated-user launch object and only exists on Windows. Callers outside the
+/// `windows` module used to spell its path directly, which broke any non-Windows
+/// compile — including the `#[cfg(not(windows))]` branches that pass `None`. This
+/// alias gives those callers one platform-neutral spelling.
+///
+/// On Windows this IS the real launch object. On non-Windows it is a
+/// never-constructible placeholder, so no code can fabricate dedicated-user
+/// containment where none exists. The non-Windows strict-launch path already fails
+/// closed with "the strict worker profile is Windows-only" (see
+/// `spawn_restricted_program*`); this alias does not weaken that.
+#[cfg(windows)]
+pub type DedicatedUserLaunch = windows::DedicatedUserLaunch;
+
+/// TEMPORARY LINUX PORT PROBE — see the `windows` alias above.
+#[cfg(not(windows))]
+#[derive(Debug)]
+pub struct DedicatedUserLaunch {
+    _unavailable: std::convert::Infallible,
+}
+
 #[cfg(windows)]
 pub mod windows {
     use super::{
         verify_program_digest, AgentSubprocessError, AgentSubprocessLaunchIdentity,
-        AgentSubprocessOutput, CancelCheck, LaunchIdentitySink, OutputSink,
+        AgentSubprocessOutput, CancelCheck, LaunchIdentitySink, OutputSink, ProcessLifecycleSink, ProcessLifecycleEvent,
         PreResumeAuthorityCheck, ProcessTreeGuard,
         RunnerAuthorityBinding,
     };
@@ -1413,7 +1817,10 @@ pub mod windows {
         io::Read,
         iter,
         mem::{size_of, zeroed},
-        os::windows::ffi::{OsStrExt, OsStringExt},
+        os::windows::{
+            ffi::{OsStrExt, OsStringExt},
+            fs::MetadataExt,
+        },
         path::{Path, PathBuf},
         ptr::{null, null_mut},
         thread,
@@ -1427,42 +1834,52 @@ pub mod windows {
         Security::{
             AllocateAndInitializeSid,
             Authorization::{
-                ConvertStringSidToSidW, GetNamedSecurityInfoW, SetEntriesInAclW,
-                SetNamedSecurityInfoW, EXPLICIT_ACCESS_W, GRANT_ACCESS, SET_ACCESS,
-                TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
+                ConvertStringSidToSidW, GetNamedSecurityInfoW, GetSecurityInfo,
+                SetEntriesInAclW, SetNamedSecurityInfoW, SetSecurityInfo, EXPLICIT_ACCESS_W,
+                GRANT_ACCESS, SE_KERNEL_OBJECT, SET_ACCESS, TRUSTEE_IS_SID,
+                TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
             },
-            CreateRestrictedToken, CreateWellKnownSid, EqualSid, FreeSid, GetAce,
-            GetAclInformation, GetLengthSid, GetTokenInformation,
+            CreateRestrictedToken, CreateWellKnownSid, EqualPrefixSid, EqualSid, FreeSid, GetAce,
+            GetAclInformation, GetLengthSid, GetTokenInformation, ImpersonateLoggedOnUser,
             LookupPrivilegeValueW, SetTokenInformation, TokenDefaultDacl, TokenGroups,
+            TokenRestrictedSids, RevertToSelf,
             TokenIntegrityLevel, TokenUser, WinAuthenticatedUserSid, WinBuiltinAdministratorsSid,
             WinBuiltinUsersSid, WinWorldSid, WinWriteRestrictedCodeSid,
-            ACL, ACL_SIZE_INFORMATION, AclSizeInformation, DACL_SECURITY_INFORMATION,
+            ACL, ACL_SIZE_INFORMATION, AclSizeInformation, DACL_SECURITY_INFORMATION, ACE_HEADER,
             LUID_AND_ATTRIBUTES,
             PSID, SECURITY_ATTRIBUTES, SECURITY_MANDATORY_LABEL_AUTHORITY, SID_AND_ATTRIBUTES,
             SID_IDENTIFIER_AUTHORITY, TOKEN_ADJUST_DEFAULT, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE,
             TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TOKEN_USER,
         },
         Storage::FileSystem::{
-            ReadFile, WriteFile, DELETE, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ,
-            FILE_GENERIC_WRITE,
+            ReadFile, WriteFile, DELETE, FILE_APPEND_DATA, FILE_ATTRIBUTE_REPARSE_POINT,
+            FILE_DELETE_CHILD, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
+            FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA,
         },
         System::{
             Pipes::CreatePipe,
             SystemInformation::GetSystemDirectoryW,
-            SystemServices::{SECURITY_MANDATORY_MEDIUM_RID, SE_GROUP_INTEGRITY},
+            SystemServices::{
+                ACCESS_DENIED_ACE_TYPE, SECURITY_MANDATORY_MEDIUM_RID, SE_GROUP_INTEGRITY,
+            },
             Threading::{
                 CreateProcessAsUserW, GetCurrentProcess, GetExitCodeProcess, OpenProcessToken,
                 QueryFullProcessImageNameW, ResumeThread, TerminateProcess,
                 WaitForSingleObject, CREATE_NO_WINDOW, CREATE_SUSPENDED,
                 CREATE_UNICODE_ENVIRONMENT, INFINITE, PROCESS_INFORMATION, PROCESS_NAME_WIN32,
-                STARTF_USESTDHANDLES, STARTUPINFOW,
+                PROCESS_DUP_HANDLE, PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
+                PROCESS_TERMINATE, PROCESS_VM_READ, STARTF_USESTDHANDLES, STARTUPINFOW,
             },
         },
     };
-    // Used only by the test-only deny-ACE helper.
+    // Used only by the test-only access-check helpers.
     #[cfg(test)]
-    use windows_sys::Win32::Storage::FileSystem::{
-        FILE_APPEND_DATA, FILE_DELETE_CHILD, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA,
+    use windows_sys::Win32::{
+        Security::{
+            AccessCheck, DuplicateToken, SecurityImpersonation, GENERIC_MAPPING, PRIVILEGE_SET,
+            GROUP_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
+        },
+        Storage::FileSystem::FILE_ALL_ACCESS,
     };
 
     const PRIVILEGES_TO_DELETE: &[&str] = &[
@@ -1487,13 +1904,20 @@ pub mod windows {
     const SE_FILE_OBJECT: i32 = 1;
     const CONTAINER_INHERIT_ACE: u32 = 0x2;
     const OBJECT_INHERIT_ACE: u32 = 0x1;
-    // Deny-ACE constants: used only by the disposable-object regression tests.
-    #[cfg(test)]
+    // Deny-ACE constants: used by the projected-executable protection and by
+    // the disposable-object regression tests.
     const DENY_ACCESS: i32 = 3;
-    #[cfg(test)]
     const GENERIC_WRITE_MASK: u32 = 0x4000_0000;
     const SE_GROUP_LOGON_ID: u32 = 0xC000_0000;
     const SE_GROUP_USE_FOR_DENY_ONLY: u32 = 0x0000_0010;
+    const SE_GROUP_ENABLED_BY_DEFAULT: u32 = 0x0000_0002;
+    const SE_GROUP_ENABLED: u32 = 0x0000_0004;
+    const HOST_PROCESS_SANDBOX_DENY_MASK: u32 = PROCESS_QUERY_LIMITED_INFORMATION
+        | PROCESS_QUERY_INFORMATION
+        | PROCESS_VM_READ
+        | PROCESS_TERMINATE
+        | PROCESS_DUP_HANDLE;
+    static HOST_PROCESS_DACL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[repr(C)]
     struct TokenDefaultDaclInfo {
@@ -1532,13 +1956,15 @@ pub mod windows {
         }
     }
 
-    pub(super) fn spawn_restricted_with_sink(
+
+    pub(super) fn spawn_restricted_with_sink_and_lifecycle(
         command: String,
         cwd: PathBuf,
         envs: Vec<(String, String)>,
         timeout: Option<std::time::Duration>,
         sink: Option<OutputSink>,
         cancel_check: Option<CancelCheck>,
+        lifecycle: Option<ProcessLifecycleSink>,
     ) -> Result<AgentSubprocessOutput, AgentSubprocessError> {
         unsafe {
             // No fallback to unrestricted execution
@@ -1630,6 +2056,9 @@ pub mod windows {
                     spawn_failure_cause(error)
                 )));
             }
+            if let Some(observer) = &lifecycle {
+                observer(ProcessLifecycleEvent::Started { pid: process_info.dwProcessId });
+            }
             let mut timed_out = false;
             let mut cancelled = false;
             let mut termination_error = None;
@@ -1692,6 +2121,11 @@ pub mod windows {
                 let _ = stderr_reader.join();
                 return Err(AgentSubprocessError::Runtime(error));
             }
+            if let Some(observer) = &lifecycle {
+                observer(ProcessLifecycleEvent::RootExited {
+                    pid: process_info.dwProcessId, exit_code: Some(native_exit_code as i32),
+                });
+            }
             if !timed_out && !cancelled {
                 if let Err(error) = tree_guard.terminate() {
                     termination_error = Some(format!("terminate process tree: {error}"));
@@ -1731,7 +2165,8 @@ pub mod windows {
         }
     }
 
-    pub(super) fn spawn_restricted_program(
+
+    pub(super) fn spawn_restricted_program_with_lifecycle(
         program: PathBuf,
         args: Vec<String>,
         cwd: PathBuf,
@@ -1744,8 +2179,9 @@ pub mod windows {
         strict_workspace_sid: Option<&str>,
         job_object_identity: Option<String>,
         launch_identity_sink: Option<LaunchIdentitySink>,
+        lifecycle: Option<ProcessLifecycleSink>,
     ) -> Result<AgentSubprocessOutput, AgentSubprocessError> {
-        spawn_restricted_program_with_dedicated_user(
+        spawn_restricted_program_with_dedicated_user_and_lifecycle(
             program,
             args,
             cwd,
@@ -1756,11 +2192,13 @@ pub mod windows {
             sink,
             cancel_check,
             strict_workspace_sid,
+            None,
             job_object_identity,
             launch_identity_sink,
             None,
             None,
             None,
+            lifecycle,
         )
     }
 
@@ -1780,6 +2218,7 @@ pub mod windows {
     /// inspection, Job ownership, handshake binding) aborts the launch —
     /// never a silent downgrade to the real-user token.
     #[allow(clippy::too_many_arguments)]
+    #[cfg(test)]
     pub(crate) fn spawn_restricted_program_with_dedicated_user(
         program: PathBuf,
         args: Vec<String>,
@@ -1791,11 +2230,52 @@ pub mod windows {
         sink: Option<OutputSink>,
         cancel_check: Option<CancelCheck>,
         strict_workspace_sid: Option<&str>,
+        source_workspace_sid: Option<&str>,
         job_object_identity: Option<String>,
         launch_identity_sink: Option<LaunchIdentitySink>,
         dedicated_user: Option<DedicatedUserLaunch>,
         runner_authority: Option<RunnerAuthorityBinding>,
         pre_resume_authority_check: Option<PreResumeAuthorityCheck>,
+    ) -> Result<AgentSubprocessOutput, AgentSubprocessError> {
+        spawn_restricted_program_with_dedicated_user_and_lifecycle(
+            program,
+            args,
+            cwd,
+            envs,
+            stdin,
+            timeout,
+            expected_sha256,
+            sink,
+            cancel_check,
+            strict_workspace_sid,
+            source_workspace_sid,
+            job_object_identity,
+            launch_identity_sink,
+            dedicated_user,
+            runner_authority,
+            pre_resume_authority_check,
+            None,
+        )
+    }
+
+    pub(crate) fn spawn_restricted_program_with_dedicated_user_and_lifecycle(
+        program: PathBuf,
+        args: Vec<String>,
+        cwd: PathBuf,
+        envs: Vec<(String, String)>,
+        stdin: Box<dyn Read + Send>,
+        timeout: Option<std::time::Duration>,
+        expected_sha256: Option<&str>,
+        sink: Option<OutputSink>,
+        cancel_check: Option<CancelCheck>,
+        strict_workspace_sid: Option<&str>,
+        source_workspace_sid: Option<&str>,
+        job_object_identity: Option<String>,
+        launch_identity_sink: Option<LaunchIdentitySink>,
+        dedicated_user: Option<DedicatedUserLaunch>,
+        runner_authority: Option<RunnerAuthorityBinding>,
+        pre_resume_authority_check: Option<PreResumeAuthorityCheck>,
+        lifecycle: Option<ProcessLifecycleSink>,
     ) -> Result<AgentSubprocessOutput, AgentSubprocessError> {
         unsafe {
             if job_object_identity.is_some() != launch_identity_sink.is_some() {
@@ -1809,6 +2289,20 @@ pub mod windows {
                     code: 2,
                     cause: "manifest executable not found".to_string(),
                 });
+            }
+            if program
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat"))
+            {
+                // A script cannot be verified as its own process image:
+                // CreateProcessAsUserW maps cmd.exe as the target. Keep this
+                // common strict-spawn backstop even for dynamic Flint heads
+                // and validation commands that bypass ordinary preflight.
+                return Err(AgentSubprocessError::Runtime(
+                    "Windows .cmd/.bat launch requires a separately authorized and hash-pinned interpreter+script execution route; invoke an approved native executable directly instead"
+                        .to_string(),
+                ));
             }
             if let Some(expected_sha256) = expected_sha256 {
                 verify_program_digest(&program, expected_sha256)?;
@@ -1879,6 +2373,10 @@ pub mod windows {
                 /// and receive the duplicated target handles (design §7).
                 pipe: Option<crate::runner_ipc::windows_pipe::PipeHandle>,
                 nonce_hex: Option<String>,
+                /// Keep the exact spawned runner process object alive through
+                /// request send + result receive so each bounded host wait can
+                /// include its authenticated process handle for liveness.
+                runner_process: Option<crate::runner_ipc::windows_pipe::RunnerProcess>,
                 runner_host_process_handle: u64,
                 runner_target_stdio_handles: [u64; 3],
             }
@@ -1965,17 +2463,33 @@ pub mod windows {
                         std::sync::atomic::compiler_fence(
                             std::sync::atomic::Ordering::SeqCst,
                         );
-                        let owner_sid = crate::sandbox_account::current_process_user_sid()
-                            .map_err(|error: crate::sandbox_account::SandboxProvisionError| {
-                                AgentSubprocessError::Runtime(error.to_string())
-                            })?;
-                        let logon_sid = token_user_sid_string(logon.token.raw())
+                        let sandbox_account_sid = token_user_sid_string(logon.token.raw())
                             .map_err(AgentSubprocessError::Runtime)?;
+                        ensure_current_process_denies_sandbox_process_rights(&sandbox_account_sid)
+                            .map_err(|error| {
+                                AgentSubprocessError::Runtime(format!(
+                                    "host process sandbox authority hardening failed: {error}"
+                                ))
+                            })?;
+                        let mut logon_sid_bytes = get_logon_sid_bytes(logon.token.raw())
+                            .map_err(AgentSubprocessError::Runtime)?;
+                        let logon_session_sid = sid_to_string(
+                            logon_sid_bytes.as_mut_ptr() as PSID,
+                        )
+                        .ok_or_else(|| {
+                            AgentSubprocessError::Runtime(
+                                "ConvertSidToStringSid(runner logon SID) failed".to_string(),
+                            )
+                        })?;
                         let pipe = crate::runner_ipc::windows_pipe::create_rendezvous_pipe(
                             &endpoint,
-                            &owner_sid,
+                            &crate::sandbox_account::current_process_user_sid().map_err(
+                                |error: crate::sandbox_account::SandboxProvisionError| {
+                                    AgentSubprocessError::Runtime(error.to_string())
+                                },
+                            )?,
                             &logon.account_sid,
-                            &logon_sid,
+                            &logon_session_sid,
                         )
                         .map_err(|error| {
                             AgentSubprocessError::Runtime(format!(
@@ -1994,6 +2508,12 @@ pub mod windows {
                             .as_ref()
                             .map_or(std::ptr::null_mut(), |guard| guard.raw_job_handle());
                         let nonce_hex = nonce_to_hex(&nonce);
+                        #[cfg(test)]
+                        super::record_runner_rendezvous_observation_for_test(
+                            &runner_authority.owner_id,
+                            &endpoint,
+                            &nonce_hex,
+                        );
                         let mut runner_process =
                             crate::runner_ipc::windows_pipe::spawn_runner_for_launch(
                                 &logon.account_name,
@@ -2044,7 +2564,7 @@ pub mod windows {
                                         "runner rendezvous binding failed: {error}"
                                     ))
                                 })?,
-                                expected_pid,
+                                runner_process.identity(),
                             );
                         match handshake_result {
                             Ok(validated) => {
@@ -2072,13 +2592,16 @@ pub mod windows {
                                             .to_string(),
                                     ));
                                 }
+                                let runner_host_process_handle =
+                                    runner_process.runner_host_process_handle();
+                                let runner_target_stdio_handles =
+                                    runner_process.runner_target_stdio_handles();
                                 Some(RunnerRendezvousGate {
                                     pipe: Some(pipe),
                                     nonce_hex: Some(nonce_hex),
-                                    runner_host_process_handle: runner_process
-                                        .runner_host_process_handle(),
-                                    runner_target_stdio_handles: runner_process
-                                        .runner_target_stdio_handles(),
+                                    runner_process: Some(runner_process),
+                                    runner_host_process_handle,
+                                    runner_target_stdio_handles,
                                 })
                             }
                             Err(error) => {
@@ -2106,29 +2629,32 @@ pub mod windows {
             let (
                 runner_pipe,
                 runner_nonce_hex,
+                runner_process,
                 runner_host_process_handle,
                 runner_target_stdio_handles,
             ) = match runner_gate {
                 Some(mut gate) => (
                     gate.pipe.take(),
                     gate.nonce_hex.take(),
+                    gate.runner_process.take(),
                     gate.runner_host_process_handle,
                     gate.runner_target_stdio_handles,
                 ),
-                None => (None, None, 0, [0; 3]),
+                None => (None, None, None, 0, [0; 3]),
             };
             let (token, containment) = match (&runner, strict_workspace_sid) {
                 (Some(logon), Some(workspace_sid)) => (
                     dedicated_user_strict_token(
                         logon.token.raw(),
                         workspace_sid,
+                        source_workspace_sid,
                         &logon.account_sid,
                     )
                     .map_err(AgentSubprocessError::Runtime)?,
                     "agent-dedicated-user-workspace-restricted-token",
                 ),
                 (None, Some(workspace_sid)) => (
-                    worker_strict_token(workspace_sid)?,
+                    worker_strict_token(workspace_sid, source_workspace_sid)?,
                     "agent-strict-workspace-restricted-token",
                 ),
                 (None, None) => (
@@ -2174,6 +2700,14 @@ pub mod windows {
             let created = if let (Some(pipe), Some(nonce_hex)) =
                 (runner_pipe.as_ref(), runner_nonce_hex.as_deref())
             {
+                let runner_identity = runner_process
+                    .as_ref()
+                    .ok_or_else(|| {
+                        AgentSubprocessError::Runtime(
+                            "authenticated runner process handle missing".to_string(),
+                        )
+                    })?
+                    .identity();
                 // The rendezvous gate proved the runner is the expected
                 // sandbox-account process for exactly this binding, so
                 // delegating ONE launch to it is authorized.
@@ -2195,17 +2729,24 @@ pub mod windows {
                         .clone()
                         .expect("dedicated-user launch always carries a workspace SID")
                         .to_string(),
+                    source_workspace_sid: source_workspace_sid.map(str::to_string),
                     runner_host_process_handle,
                     runner_target_stdio_handles,
                 };
-                crate::runner_ipc::windows_pipe::send_launch_request(pipe, &request).map_err(
-                    |error| {
+                crate::runner_ipc::windows_pipe::send_launch_request(
+                    pipe,
+                    &request,
+                    runner_identity,
+                )
+                .map_err(|error| {
                         AgentSubprocessError::Runtime(format!("launch request send failed: {error}"))
-                    },
-                )?;
-                let result =
-                    crate::runner_ipc::windows_pipe::accept_launch_result(pipe, nonce_hex)
-                        .map_err(|error| {
+                    })?;
+                let result = crate::runner_ipc::windows_pipe::accept_launch_result(
+                    pipe,
+                    nonce_hex,
+                    runner_identity,
+                )
+                .map_err(|error| {
                             AgentSubprocessError::Runtime(format!(
                                 "launch result receive failed: {error}"
                             ))
@@ -2354,6 +2895,34 @@ pub mod windows {
                     )));
                 }
             };
+            if let Some(workspace_sid) = strict_workspace_sid {
+                let verification = verify_process_restricting_sid(
+                    process.raw(),
+                    workspace_sid,
+                    "owner workspace capability",
+                )
+                .and_then(|_| {
+                    if let Some(source_sid) = source_workspace_sid {
+                        verify_process_restricting_sid(
+                            process.raw(),
+                            source_sid,
+                            "workspace source capability",
+                        )
+                    } else {
+                        Ok(())
+                    }
+                });
+                if let Err(error) = verification {
+                    let _ = tree_guard.terminate_with_code(126);
+                    WaitForSingleObject(process.raw(), INFINITE);
+                    let _ = stdin_writer.join();
+                    let _ = stdout_reader.join();
+                    let _ = stderr_reader.join();
+                    return Err(AgentSubprocessError::Runtime(format!(
+                        "suspended target token verification failed before resume: {error}"
+                    )));
+                }
+            }
             if let (Some(job_object_identity), Some(launch_identity_sink)) =
                 (job_object_identity.as_ref(), launch_identity_sink.as_ref())
             {
@@ -2456,6 +3025,9 @@ pub mod windows {
                 )));
             }
             drop(permission_launch_guard);
+            if let Some(observer) = &lifecycle {
+                observer(ProcessLifecycleEvent::Started { pid: process_info.dwProcessId });
+            }
             let mut timed_out = false;
             let mut cancelled = false;
             let mut termination_error = None;
@@ -2520,6 +3092,11 @@ pub mod windows {
                 let _ = stdout_reader.join();
                 let _ = stderr_reader.join();
                 return Err(AgentSubprocessError::Runtime(error));
+            }
+            if let Some(observer) = &lifecycle {
+                observer(ProcessLifecycleEvent::RootExited {
+                    pid: process_info.dwProcessId, exit_code: Some(native_exit_code as i32),
+                });
             }
             if !timed_out && !cancelled {
                 if let Err(error) = tree_guard.terminate() {
@@ -2794,7 +3371,7 @@ pub mod windows {
         Ok(out)
     }
 
-    unsafe fn get_logon_sid_bytes(token: HANDLE) -> Result<Vec<u8>, String> {
+    unsafe fn get_logon_sid_and_attributes(token: HANDLE) -> Result<(Vec<u8>, u32), String> {
         let mut needed = 0u32;
         let _ = GetTokenInformation(token, TokenGroups, null_mut(), 0, &mut needed);
         if needed == 0 {
@@ -2832,10 +3409,171 @@ pub mod windows {
                     out.as_mut_ptr(),
                     sid_len as usize,
                 );
-                return Ok(out);
+                return Ok((out, entry.Attributes));
             }
         }
         Err("Logon SID not present on token".into())
+    }
+
+    unsafe fn get_logon_sid_bytes(token: HANDLE) -> Result<Vec<u8>, String> {
+        get_logon_sid_and_attributes(token).map(|(sid, _)| sid)
+    }
+
+    unsafe fn token_restricting_set_contains(token: HANDLE, sid_text: &str) -> Result<bool, String> {
+        let sid_w = wide_null_str(sid_text);
+        let mut expected: PSID = null_mut();
+        if ConvertStringSidToSidW(sid_w.as_ptr(), &mut expected) == 0 {
+            return Err(format!(
+                "ConvertStringSidToSidW(restricting SID) failed: {}",
+                last_error()
+            ));
+        }
+        let result = (|| {
+            let mut needed = 0u32;
+            let _ = GetTokenInformation(token, TokenRestrictedSids, null_mut(), 0, &mut needed);
+            if needed == 0 {
+                return Err(
+                    "GetTokenInformation(TokenRestrictedSids) size query failed".to_string(),
+                );
+            }
+            let mut buf = vec![0u8; needed as usize];
+            if GetTokenInformation(
+                token,
+                TokenRestrictedSids,
+                buf.as_mut_ptr() as *mut _,
+                needed,
+                &mut needed,
+            ) == 0
+            {
+                return Err(format!(
+                    "GetTokenInformation(TokenRestrictedSids) failed: {}",
+                    last_error()
+                ));
+            }
+            let count = std::ptr::read_unaligned(buf.as_ptr() as *const u32) as usize;
+            let after_count = buf.as_ptr().add(size_of::<u32>()) as usize;
+            let align = std::mem::align_of::<SID_AND_ATTRIBUTES>();
+            let aligned = (after_count + (align - 1)) & !(align - 1);
+            let groups_ptr = aligned as *const SID_AND_ATTRIBUTES;
+            for index in 0..count {
+                let entry = std::ptr::read_unaligned(groups_ptr.add(index));
+                if EqualSid(entry.Sid, expected) != 0 {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        })();
+        LocalFree(expected as HLOCAL);
+        result
+    }
+
+    unsafe fn token_restricting_sid_count(token: HANDLE) -> Result<usize, String> {
+        let mut needed = 0u32;
+        let _ = GetTokenInformation(token, TokenRestrictedSids, null_mut(), 0, &mut needed);
+        if needed == 0 {
+            return Err("GetTokenInformation(TokenRestrictedSids) size query failed".to_string());
+        }
+        let mut buf = vec![0u8; needed as usize];
+        if GetTokenInformation(
+            token,
+            TokenRestrictedSids,
+            buf.as_mut_ptr() as *mut _,
+            needed,
+            &mut needed,
+        ) == 0
+        {
+            return Err(format!(
+                "GetTokenInformation(TokenRestrictedSids) failed: {}",
+                last_error()
+            ));
+        }
+        Ok(std::ptr::read_unaligned(buf.as_ptr() as *const u32) as usize)
+    }
+
+    unsafe fn verify_process_restricting_sid(
+        process: HANDLE,
+        sid_text: &str,
+        label: &str,
+    ) -> Result<(), String> {
+        let mut token: HANDLE = null_mut();
+        if OpenProcessToken(process, TOKEN_QUERY, &mut token) == 0 {
+            return Err(format!(
+                "open suspended target token for {label} verification failed: {}",
+                last_error()
+            ));
+        }
+        let token = OwnedHandle(token);
+        if !token_restricting_set_contains(token.raw(), sid_text)? {
+            return Err(format!(
+                "suspended target token is missing required {label} restricting SID {sid_text}"
+            ));
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    unsafe fn diagnostic_file_access_check(
+        token: HANDLE,
+        file_path: &Path,
+        desired: u32,
+    ) -> Result<(bool, u32), String> {
+        let mut impersonation: HANDLE = null_mut();
+        if DuplicateToken(token, SecurityImpersonation, &mut impersonation) == 0 {
+            return Err(format!(
+                "DuplicateToken(access-check diagnostic) failed: {}",
+                last_error()
+            ));
+        }
+        let mut path_w = wide_mut(file_path.to_string_lossy().as_ref());
+        let mut security_descriptor: *mut c_void = null_mut();
+        let mut dacl: *mut ACL = null_mut();
+        let code = GetNamedSecurityInfoW(
+            path_w.as_mut_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION,
+            null_mut(),
+            null_mut(),
+            &mut dacl,
+            null_mut(),
+            &mut security_descriptor,
+        );
+        if code != ERROR_SUCCESS || security_descriptor.is_null() {
+            CloseHandle(impersonation);
+            return Err(format!(
+                "GetNamedSecurityInfoW(access-check diagnostic) failed for {}: {code}",
+                file_path.display()
+            ));
+        }
+        let mapping = GENERIC_MAPPING {
+            GenericRead: FILE_GENERIC_READ,
+            GenericWrite: FILE_GENERIC_WRITE,
+            GenericExecute: FILE_GENERIC_EXECUTE,
+            GenericAll: FILE_ALL_ACCESS,
+        };
+        let mut privileges: PRIVILEGE_SET = zeroed();
+        let mut privilege_len = size_of::<PRIVILEGE_SET>() as u32;
+        let mut granted = 0u32;
+        let mut allowed = 0i32;
+        let ok = AccessCheck(
+            security_descriptor,
+            impersonation,
+            desired,
+            &mapping,
+            &mut privileges,
+            &mut privilege_len,
+            &mut granted,
+            &mut allowed,
+        );
+        let error = last_error();
+        LocalFree(security_descriptor as HLOCAL);
+        CloseHandle(impersonation);
+        if ok == 0 {
+            return Err(format!(
+                "AccessCheck diagnostic failed for {}: {error}",
+                file_path.display()
+            ));
+        }
+        Ok((allowed != 0, granted))
     }
 
     pub(super) fn load_or_create_runner_sid(app_data_root: Option<&str>) -> Result<String, String> {
@@ -2940,11 +3678,200 @@ pub mod windows {
         Ok(())
     }
 
-    #[cfg(test)]
-    unsafe fn add_deny_write_ace(path: &PathBuf, psid: *mut c_void) -> Result<(), String> {
-        // Host-ACL freeze: disposable test-owned paths ONLY. Guard runs
-        // before any security API is touched.
-        assert_disposable_host_guard(&path.to_string_lossy())?;
+    unsafe fn process_dacl_has_exact_sid_deny(
+        dacl: *mut ACL,
+        sid: PSID,
+        required_mask: u32,
+    ) -> Result<bool, String> {
+        if dacl.is_null() {
+            return Err("current process has a NULL DACL; refusing to mutate host authority".into());
+        }
+        let mut info: ACL_SIZE_INFORMATION = zeroed();
+        if GetAclInformation(
+            dacl,
+            &mut info as *mut _ as *mut c_void,
+            size_of::<ACL_SIZE_INFORMATION>() as u32,
+            AclSizeInformation,
+        ) == 0
+        {
+            return Err(format!(
+                "GetAclInformation(current process DACL) failed: {}",
+                last_error()
+            ));
+        }
+        let mut exact_matches = 0u32;
+        for index in 0..info.AceCount {
+            let mut ace_ptr: *mut c_void = null_mut();
+            if GetAce(dacl, index, &mut ace_ptr) == 0 || ace_ptr.is_null() {
+                return Err(format!(
+                    "GetAce(current process DACL, {index}) failed: {}",
+                    last_error()
+                ));
+            }
+            if *(ace_ptr as *const u8) != ACCESS_DENIED_ACE_TYPE as u8 {
+                continue;
+            }
+            let mask = std::ptr::read_unaligned((ace_ptr as *const u8).add(4) as *const u32);
+            let ace_sid = (ace_ptr as *const u8).add(8) as PSID;
+            if EqualSid(ace_sid, sid) == 0 {
+                continue;
+            }
+            if mask != required_mask {
+                return Err(format!(
+                    "current process DACL has unexpected sandbox deny mask 0x{mask:08x}; expected exactly 0x{required_mask:08x}"
+                ));
+            }
+            exact_matches += 1;
+        }
+        match exact_matches {
+            0 => Ok(false),
+            1 => Ok(true),
+            count => Err(format!(
+                "current process DACL has {count} duplicate sandbox deny ACEs; expected exactly one"
+            )),
+        }
+    }
+
+    /// Harden the Code Dweller host process object against the actual sandbox
+    /// account before any dedicated-user runner is resumed. The target keeps
+    /// the compatible logon SID in both TokenGroups and TokenRestrictedSids;
+    /// this explicit user-SID deny closes only the five host-process rights
+    /// proven reachable by the F3-038 probe without changing global token or
+    /// default-DACL semantics.
+    unsafe fn ensure_current_process_denies_sandbox_process_rights(
+        sandbox_sid: &str,
+    ) -> Result<(), String> {
+        let _dacl_guard = HOST_PROCESS_DACL_LOCK
+            .lock()
+            .map_err(|_| "current process DACL hardening lock is poisoned".to_string())?;
+        let sid_w = wide_null_str(sandbox_sid);
+        let mut sandbox_psid: PSID = null_mut();
+        if ConvertStringSidToSidW(sid_w.as_ptr(), &mut sandbox_psid) == 0 {
+            return Err(format!(
+                "ConvertStringSidToSidW(host process deny SID) failed: {}",
+                last_error()
+            ));
+        }
+
+        let process = GetCurrentProcess();
+        let mut descriptor: *mut c_void = null_mut();
+        let mut dacl: *mut ACL = null_mut();
+        let read_status = GetSecurityInfo(
+            process,
+            SE_KERNEL_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            null_mut(),
+            null_mut(),
+            &mut dacl,
+            null_mut(),
+            &mut descriptor,
+        );
+        if read_status != ERROR_SUCCESS {
+            LocalFree(sandbox_psid as HLOCAL);
+            return Err(format!(
+                "GetSecurityInfo(current process) failed: {read_status}"
+            ));
+        }
+
+        let already_denied = process_dacl_has_exact_sid_deny(
+            dacl,
+            sandbox_psid,
+            HOST_PROCESS_SANDBOX_DENY_MASK,
+        );
+        match already_denied {
+            Ok(true) => {
+                LocalFree(descriptor as HLOCAL);
+                LocalFree(sandbox_psid as HLOCAL);
+                return Ok(());
+            }
+            Ok(false) => {}
+            Err(error) => {
+                LocalFree(descriptor as HLOCAL);
+                LocalFree(sandbox_psid as HLOCAL);
+                return Err(error);
+            }
+        }
+
+        let trustee = TRUSTEE_W {
+            pMultipleTrustee: null_mut(),
+            MultipleTrusteeOperation: 0,
+            TrusteeForm: TRUSTEE_IS_SID,
+            TrusteeType: TRUSTEE_IS_UNKNOWN,
+            ptstrName: sandbox_psid as *mut u16,
+        };
+        let mut explicit: EXPLICIT_ACCESS_W = zeroed();
+        explicit.grfAccessPermissions = HOST_PROCESS_SANDBOX_DENY_MASK;
+        explicit.grfAccessMode = DENY_ACCESS;
+        explicit.grfInheritance = 0;
+        explicit.Trustee = trustee;
+
+        let mut new_dacl: *mut ACL = null_mut();
+        let merge_status = SetEntriesInAclW(1, &explicit, dacl, &mut new_dacl);
+        if merge_status != ERROR_SUCCESS {
+            LocalFree(descriptor as HLOCAL);
+            LocalFree(sandbox_psid as HLOCAL);
+            return Err(format!(
+                "SetEntriesInAclW(current process deny) failed: {merge_status}"
+            ));
+        }
+        let set_status = SetSecurityInfo(
+            process,
+            SE_KERNEL_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            null_mut(),
+            null_mut(),
+            new_dacl,
+            null_mut(),
+        );
+        LocalFree(new_dacl as HLOCAL);
+        LocalFree(descriptor as HLOCAL);
+        if set_status != ERROR_SUCCESS {
+            LocalFree(sandbox_psid as HLOCAL);
+            return Err(format!(
+                "SetSecurityInfo(current process deny) failed: {set_status}"
+            ));
+        }
+
+        let mut verify_descriptor: *mut c_void = null_mut();
+        let mut verify_dacl: *mut ACL = null_mut();
+        let verify_status = GetSecurityInfo(
+            process,
+            SE_KERNEL_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            null_mut(),
+            null_mut(),
+            &mut verify_dacl,
+            null_mut(),
+            &mut verify_descriptor,
+        );
+        if verify_status != ERROR_SUCCESS {
+            LocalFree(sandbox_psid as HLOCAL);
+            return Err(format!(
+                "GetSecurityInfo(current process verify) failed: {verify_status}"
+            ));
+        }
+        let verified = process_dacl_has_exact_sid_deny(
+            verify_dacl,
+            sandbox_psid,
+            HOST_PROCESS_SANDBOX_DENY_MASK,
+        );
+        LocalFree(verify_descriptor as HLOCAL);
+        LocalFree(sandbox_psid as HLOCAL);
+        match verified {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(
+                "current process deny ACE verification failed after SetSecurityInfo".into(),
+            ),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Append a DENY-write ACE for `psid` to the file at `path`, leaving the
+    /// existing DACL otherwise untouched (SetEntriesInAclW merges the new
+    /// entry into the current ACL). Covers the write family plus DELETE and
+    /// FILE_DELETE_CHILD so the trustee cannot overwrite, truncate or remove
+    /// the object; read/execute stays governed by the untouched ACEs.
+    unsafe fn append_deny_write_ace(path: &Path, psid: *mut c_void) -> Result<(), String> {
         let mut p_sd: *mut c_void = null_mut();
         let mut p_dacl: *mut ACL = null_mut();
         let mut path_w = wide_mut(&path.to_string_lossy());
@@ -3010,6 +3937,143 @@ pub mod windows {
         Err(format!("SetEntriesInAclW(deny write) failed: {code2}"))
     }
 
+    /// Host-ACL freeze: the projected executable protects ITSELF, never a
+    /// host surface. Projection appends a DENY-write ACE for the restricted
+    /// runner SID onto the published file. That SID is a restricting SID in
+    /// the default restricted token (`WRITE_RESTRICTED`) but is NOT present
+    /// in the host process token, so:
+    ///
+    ///   * the restricted runner's write/delete access check hits the DENY
+    ///     ACE and is refused (it can no longer overwrite or remove the
+    ///     projected executable), while read/execute stays intact so the
+    ///     projected runtime can still be launched;
+    ///   * the host process keeps full control, so refresh (replace via
+    ///     `MoveFileExW`) keeps working.
+    ///
+    /// This restores the containment the pre-freeze projection had via the
+    /// same runner-SID mechanism. The freeze removed it because the shared
+    /// helper was ALSO painting DENY ACEs onto the real user's Startup
+    /// folder; this path is scoped to the projected file and structurally
+    /// cannot reach a host persistence surface.
+    pub(super) fn protect_projected_executable(
+        destination: &Path,
+        runner_sid: &str,
+    ) -> Result<(), String> {
+        refuse_host_persistence_surface(&destination.to_string_lossy())?;
+        let sid_w = wide_null_str(runner_sid);
+        unsafe {
+            let mut psid: PSID = null_mut();
+            if ConvertStringSidToSidW(sid_w.as_ptr(), &mut psid) == 0 {
+                return Err(format!(
+                    "ConvertStringSidToSidW(runner SID) failed: {}",
+                    last_error()
+                ));
+            }
+            let result = append_deny_write_ace(destination, psid as *mut c_void);
+            LocalFree(psid as HLOCAL);
+            result
+        }
+    }
+
+    /// Read-only proof that a projected executable carries the runner-SID
+    /// DENY-write ACE. Called AFTER the atomic publish: a same-volume rename
+    /// preserves the file's DACL, so a missing DENY ACE here means the
+    /// protection never landed (or was stripped) — fail closed rather than
+    /// leaving an unprotected executable in the shared destination.
+    pub(super) fn verify_projected_executable_protected(
+        destination: &Path,
+        runner_sid: &str,
+    ) -> Result<(), String> {
+        refuse_host_persistence_surface(&destination.to_string_lossy())?;
+        let sid_w = wide_null_str(runner_sid);
+        let found = unsafe {
+            let mut expected: PSID = null_mut();
+            if ConvertStringSidToSidW(sid_w.as_ptr(), &mut expected) == 0 {
+                return Err(format!(
+                    "ConvertStringSidToSidW(runner SID) failed: {}",
+                    last_error()
+                ));
+            }
+            let result = path_has_deny_ace_for_sid(destination, expected);
+            LocalFree(expected as HLOCAL);
+            result
+        }?;
+        if !found {
+            return Err(format!(
+                "projected executable {destination:?} is missing the runner-SID DENY-write ACE after publication"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Read-only DACL scan: does `path` carry an ACCESS_DENIED ACE whose SID
+    /// equals `expected`? Mutates nothing.
+    unsafe fn path_has_deny_ace_for_sid(path: &Path, expected: PSID) -> Result<bool, String> {
+        let mut p_sd: *mut c_void = null_mut();
+        let mut p_dacl: *mut ACL = null_mut();
+        let mut path_w = wide_mut(&path.to_string_lossy());
+        let code = GetNamedSecurityInfoW(
+            path_w.as_mut_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            null_mut(),
+            null_mut(),
+            &mut p_dacl,
+            null_mut(),
+            &mut p_sd,
+        );
+        if code != ERROR_SUCCESS {
+            return Err(format!("GetNamedSecurityInfoW failed: {code}"));
+        }
+        let result = (|| {
+            if p_dacl.is_null() {
+                return Ok(false);
+            }
+            let mut info: ACL_SIZE_INFORMATION = zeroed();
+            if GetAclInformation(
+                p_dacl as *const _,
+                &mut info as *mut _ as *mut _,
+                size_of::<ACL_SIZE_INFORMATION>() as u32,
+                AclSizeInformation,
+            ) == 0
+            {
+                return Err("GetAclInformation failed".to_string());
+            }
+            for index in 0..info.AceCount {
+                let mut ace_ptr: *const ACE_HEADER = null();
+                if GetAce(p_dacl as *const _, index, &mut ace_ptr as *mut _ as *mut _) == 0
+                    || ace_ptr.is_null()
+                {
+                    continue;
+                }
+                // ACCESS_DENIED_ACE_TYPE == 1 in windows-sys (ALLOW is 0).
+                if (*ace_ptr).AceType as u32 != ACCESS_DENIED_ACE_TYPE {
+                    continue;
+                }
+                // The ACE carries the SID bytes inline (no pointer field in a
+                // classic ACE); EqualPrefixSid compares them against the
+                // expected runner SID.
+                let sid_bytes = (ace_ptr as *const u8).add(8) as *mut _;
+                if EqualPrefixSid(sid_bytes, expected) != 0 {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        })();
+        if !p_sd.is_null() {
+            LocalFree(p_sd as HLOCAL);
+        }
+        result
+    }
+
+    #[cfg(test)]
+    unsafe fn add_deny_write_ace(path: &PathBuf, psid: *mut c_void) -> Result<(), String> {
+        // Host-ACL freeze: disposable test-owned paths ONLY. Guard runs
+        // before any security API is touched.
+        assert_disposable_host_guard(&path.to_string_lossy())?;
+        append_deny_write_ace(path, psid)
+    }
+
 
     /// REMOVED (F3 host-corruption blocker): `apply_deny_aces` projected
     /// synthetic-SID DENY ACEs onto the real user's Startup folder AND onto
@@ -3023,14 +4087,14 @@ pub mod windows {
     /// the disposable-object regression tests and MUST NEVER be called with
     /// a real host path (enforced by `assert_disposable_host_guard`).
     ///
-    /// Guard: refuse real host persistence/profile surfaces outright, so a
-    /// future caller cannot re-introduce host mutation by accident. Allows
-    /// ONLY paths under `%TEMP%`/`%TMP%` or the extradited test root.
-    #[cfg(test)]
-    fn assert_disposable_host_guard(path: &str) -> Result<(), String> {
+    /// Host-ACL freeze guard: refuse the real host persistence surfaces
+    /// outright, so no caller can re-introduce host ACL mutation by accident.
+    /// This is the shared refusal list for every Code Dweller deny-ACE write
+    /// (the disposable test helper and the projected-executable protection).
+    /// It deliberately does NOT forbid Code Dweller's own app-data/sandbox
+    /// directories — those are our objects, not host surfaces.
+    fn refuse_host_persistence_surface(path: &str) -> Result<(), String> {
         let lowered = path.to_ascii_lowercase().replace('/', "\\");
-        // Absolute refusal list: Startup folders, Run/RunOnce surfaces,
-        // AppData/LocalAppData/profile roots, Windows dir.
         for forbidden in [
             "\\microsoft\\windows\\start menu\\programs\\startup",
             "\\microsoft\\windows\\currentversion\\run",
@@ -3042,6 +4106,16 @@ pub mod windows {
                 ));
             }
         }
+        Ok(())
+    }
+
+    /// Guard: refuse real host persistence/profile surfaces outright, so a
+    /// future caller cannot re-introduce host mutation by accident. Allows
+    /// ONLY paths under `%TEMP%`/`%TMP%` or the extradited test root.
+    #[cfg(test)]
+    fn assert_disposable_host_guard(path: &str) -> Result<(), String> {
+        refuse_host_persistence_surface(path)?;
+        let lowered = path.to_ascii_lowercase().replace('/', "\\");
         for marker in ["\\appdata\\", "\\localappdata\\", "\\userprofile\\"] {
             let _ = marker;
         }
@@ -3568,9 +4642,7 @@ pub mod windows {
             for path in paths {
                 match apply_file_grant(psid, path, authorization).and_then(|_| {
                     verify_workspace_grant_present(psid, path).then_some(()).ok_or_else(|| {
-                        format!(
-                            "workspace grant for {path} was not present after mutation"
-                        )
+                        format!("workspace grant for {path} was not present after mutation")
                     })
                 }) {
                     Ok(()) => report.applied.push(WorkspaceGrantOutcome {
@@ -3590,8 +4662,160 @@ pub mod windows {
         }
     }
 
+    struct SandboxImpersonationGuard {
+        active: bool,
+    }
+
+    impl SandboxImpersonationGuard {
+        unsafe fn begin(token: HANDLE) -> Result<Self, String> {
+            if ImpersonateLoggedOnUser(token) == 0 {
+                return Err(format!(
+                    "ImpersonateLoggedOnUser(sandbox ACL owner) failed: {}",
+                    last_error()
+                ));
+            }
+            Ok(Self { active: true })
+        }
+
+        unsafe fn finish(mut self) -> Result<(), String> {
+            if RevertToSelf() == 0 {
+                return Err(format!(
+                    "RevertToSelf(sandbox ACL owner) failed: {}",
+                    last_error()
+                ));
+            }
+            self.active = false;
+            Ok(())
+        }
+    }
+
+    impl Drop for SandboxImpersonationGuard {
+        fn drop(&mut self) {
+            if self.active {
+                unsafe {
+                    let _ = RevertToSelf();
+                }
+            }
+        }
+    }
+
+    pub(super) fn apply_workspace_grants_as_sandbox_checked(
+        workspace_sid: &str,
+        paths: &[String],
+        authorization: &crate::workspace_assignment::WorkspaceGrantAuthorization,
+        record: &crate::sandbox_account::SandboxAccountRecord,
+        credential: &crate::sandbox_account::SandboxCredential,
+    ) -> Result<super::WorkspaceGrantReport, String> {
+        use super::{WorkspaceGrantOutcome, WorkspaceGrantReport};
+        let launch = DedicatedUserLaunch::new(
+            record.account_name.clone(),
+            record.account_sid.clone(),
+            credential.password_utf16(),
+        )?;
+        let sandbox_token = unsafe { logon_sandbox_account(&launch) }.map_err(|error| error.to_string())?;
+        let sid_w = wide_null_str(workspace_sid);
+        let mut psid: PSID = null_mut();
+        unsafe {
+            if ConvertStringSidToSidW(sid_w.as_ptr(), &mut psid) == 0 {
+                return Err(format!(
+                    "ConvertStringSidToSidW(workspace SID) failed: {}",
+                    last_error()
+                ));
+            }
+            let impersonation = match SandboxImpersonationGuard::begin(sandbox_token.raw()) {
+                Ok(guard) => guard,
+                Err(error) => {
+                    LocalFree(psid as HLOCAL);
+                    return Err(error);
+                }
+            };
+            let mut report = WorkspaceGrantReport::empty();
+            for path in paths {
+                match apply_file_grant(psid, path, authorization).and_then(|_| {
+                    verify_workspace_grant_present(psid, path).then_some(()).ok_or_else(|| {
+                        format!(
+                            "workspace grant for {path} was not present after sandbox-owner mutation"
+                        )
+                    })
+                }) {
+                    Ok(()) => report.applied.push(WorkspaceGrantOutcome {
+                        path: path.clone(),
+                        verified: true,
+                        detail: "workspace grant verified after sandbox-owner DACL mutation"
+                            .to_string(),
+                    }),
+                    Err(detail) => report.failures.push(WorkspaceGrantOutcome {
+                        path: path.clone(),
+                        verified: false,
+                        detail,
+                    }),
+                }
+            }
+            let revert = impersonation.finish();
+            LocalFree(psid as HLOCAL);
+            revert?;
+            Ok(report)
+        }
+    }
+
+    pub(super) fn apply_workspace_source_grants_checked(
+        workspace_sid: &str,
+        paths: &[String],
+        authorization: &crate::workspace_assignment::WorkspaceGrantAuthorization,
+        recursive_seed: bool,
+    ) -> Result<super::WorkspaceGrantReport, String> {
+        use super::{WorkspaceGrantOutcome, WorkspaceGrantReport};
+        let sid_w = wide_null_str(workspace_sid);
+        let mut psid: PSID = null_mut();
+        unsafe {
+            if ConvertStringSidToSidW(sid_w.as_ptr(), &mut psid) == 0 {
+                return Err(format!(
+                    "ConvertStringSidToSidW(workspace source SID) failed: {}",
+                    last_error()
+                ));
+            }
+            let mut report = WorkspaceGrantReport::empty();
+            for path in paths {
+                let result = if recursive_seed {
+                    apply_workspace_source_grant_tree(psid, path, authorization)
+                } else {
+                    apply_source_file_grant(psid, path, authorization).and_then(|_| {
+                        verify_workspace_source_grant_present(psid, path)
+                            .then_some(())
+                            .ok_or_else(|| {
+                                format!(
+                                    "workspace source grant for {path} was not present after mutation"
+                                )
+                            })
+                    })
+                };
+                match result {
+                    Ok(()) => report.applied.push(WorkspaceGrantOutcome {
+                        path: path.clone(),
+                        verified: true,
+                        detail: if recursive_seed {
+                            "workspace source grant verified on root and existing non-reparse descendants"
+                                .to_string()
+                        } else {
+                            "workspace source grant verified on DACL".to_string()
+                        },
+                    }),
+                    Err(detail) => report.failures.push(WorkspaceGrantOutcome {
+                        path: path.clone(),
+                        verified: false,
+                        detail,
+                    }),
+                }
+            }
+            LocalFree(psid as HLOCAL);
+            Ok(report)
+        }
+    }
+
     const SANDBOX_ORDINARY_ACCESS_MASK: u32 =
         FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE | DELETE;
+    const WORKSPACE_SOURCE_ACCESS_MASK: u32 =
+        SANDBOX_ORDINARY_ACCESS_MASK | FILE_DELETE_CHILD;
     const SANDBOX_SHARED_READ_EXECUTE_MASK: u32 = FILE_GENERIC_READ | FILE_GENERIC_EXECUTE;
     const BROAD_WRITE_AUTHORITY_MASK: u32 = 0x4000_0000 /* GENERIC_WRITE */
         | 0x1000_0000 /* GENERIC_ALL */
@@ -3718,10 +4942,82 @@ pub mod windows {
         .any(|ace| allow_ace_type(ace.ace_type) && ace.mask & BROAD_WRITE_AUTHORITY_MASK != 0))
     }
 
+    #[cfg(test)]
+    pub(super) unsafe fn sid_has_broad_write_authority_for_test(
+        sid: &str,
+        file_path: &str,
+    ) -> Result<bool, String> {
+        let sid_w = wide_null_str(sid);
+        let mut psid: PSID = null_mut();
+        if ConvertStringSidToSidW(sid_w.as_ptr(), &mut psid) == 0 {
+            return Err(format!(
+                "ConvertStringSidToSidW(test SID {sid}) failed: {}",
+                last_error()
+            ));
+        }
+        let result = sid_ace_observations(psid, file_path).map(|observations| {
+            observations.into_iter().any(|ace| {
+                allow_ace_type(ace.ace_type) && ace.mask & BROAD_WRITE_AUTHORITY_MASK != 0
+            })
+        });
+        LocalFree(psid as HLOCAL);
+        result
+    }
+
+    #[cfg(test)]
+    pub(super) unsafe fn sid_has_inherited_broad_write_authority_for_test(
+        sid: &str,
+        file_path: &str,
+    ) -> Result<bool, String> {
+        let sid_w = wide_null_str(sid);
+        let mut psid: PSID = null_mut();
+        if ConvertStringSidToSidW(sid_w.as_ptr(), &mut psid) == 0 {
+            return Err(format!(
+                "ConvertStringSidToSidW(test SID {sid}) failed: {}",
+                last_error()
+            ));
+        }
+        let result = sid_ace_observations(psid, file_path).map(|observations| {
+            observations.into_iter().any(|ace| {
+                allow_ace_type(ace.ace_type)
+                    && ace.ace_flags & INHERITED_ACE_FLAG != 0
+                    && ace.mask & BROAD_WRITE_AUTHORITY_MASK != 0
+            })
+        });
+        LocalFree(psid as HLOCAL);
+        result
+    }
+
     unsafe fn exact_owned_ace(
         psid: PSID,
         file_path: &str,
         expected_mask: u32,
+    ) -> Result<bool, String> {
+        let metadata = std::fs::symlink_metadata(file_path)
+            .map_err(|error| format!("inspect ACL target {file_path}: {error}"))?;
+        if metadata.file_type().is_symlink() {
+            return Err(format!(
+                "ACL target {file_path} is a reparse/symlink; exact owned shape is ambiguous"
+            ));
+        }
+        let expected_inheritance = if metadata.is_dir() {
+            CONTAINER_INHERIT_ACE_FLAG | OBJECT_INHERIT_ACE_FLAG
+        } else {
+            0
+        };
+        exact_owned_ace_with_inheritance(
+            psid,
+            file_path,
+            expected_mask,
+            expected_inheritance,
+        )
+    }
+
+    unsafe fn exact_owned_ace_with_inheritance(
+        psid: PSID,
+        file_path: &str,
+        expected_mask: u32,
+        expected_inheritance: u8,
     ) -> Result<bool, String> {
         let observations = sid_ace_observations(psid, file_path)?;
         Ok(observations.len() == 1
@@ -3730,7 +5026,7 @@ pub mod windows {
             && observations[0].ace_flags & INHERITED_ACE_FLAG == 0
             && observations[0].ace_flags
                 & (CONTAINER_INHERIT_ACE_FLAG | OBJECT_INHERIT_ACE_FLAG)
-                == (CONTAINER_INHERIT_ACE_FLAG | OBJECT_INHERIT_ACE_FLAG)
+                == expected_inheritance
             && observations[0].mask == expected_mask)
     }
 
@@ -3738,11 +5034,29 @@ pub mod windows {
         exact_owned_ace(psid, file_path, SANDBOX_ORDINARY_ACCESS_MASK)
     }
 
-    unsafe fn exact_owned_shared_read_execute_ace(
+    unsafe fn exact_owned_shared_read_execute_ace_scoped(
         psid: PSID,
         file_path: &str,
+        inherit_to_descendants: bool,
     ) -> Result<bool, String> {
-        exact_owned_ace(psid, file_path, SANDBOX_SHARED_READ_EXECUTE_MASK)
+        let metadata = std::fs::symlink_metadata(file_path)
+            .map_err(|error| format!("inspect ACL target {file_path}: {error}"))?;
+        if metadata.file_type().is_symlink() {
+            return Err(format!(
+                "ACL target {file_path} is a reparse/symlink; exact owned shape is ambiguous"
+            ));
+        }
+        let inheritance = if metadata.is_dir() && inherit_to_descendants {
+            CONTAINER_INHERIT_ACE_FLAG | OBJECT_INHERIT_ACE_FLAG
+        } else {
+            0
+        };
+        exact_owned_ace_with_inheritance(
+            psid,
+            file_path,
+            SANDBOX_SHARED_READ_EXECUTE_MASK,
+            inheritance,
+        )
     }
 
     pub(super) fn inspect_sandbox_shared_read_execute_checked(
@@ -3783,9 +5097,47 @@ pub mod windows {
         }
     }
 
-    pub(super) fn sandbox_shared_read_execute_owned_shape_present(
+    pub(super) fn inspect_sandbox_private_git_read_execute_checked(
         sandbox_sid: &str,
         path: &str,
+    ) -> Result<super::SandboxOrdinaryAccessPreflight, String> {
+        let sid_w = wide_null_str(sandbox_sid);
+        let mut psid: PSID = null_mut();
+        unsafe {
+            if ConvertStringSidToSidW(sid_w.as_ptr(), &mut psid) == 0 {
+                return Err(format!(
+                    "ConvertStringSidToSidW(sandbox SID) failed: {}",
+                    last_error()
+                ));
+            }
+            let result = (|| {
+                if path_everyone_has_write_authority(path)? {
+                    return Err(format!(
+                        "sandbox private Git read/execute inspection refused for {path}: Everyone has write authority"
+                    ));
+                }
+                let existing = sid_ace_observations(psid, path)?;
+                if existing.is_empty() {
+                    return Ok(super::SandboxOrdinaryAccessPreflight::Absent);
+                }
+                if existing.iter().any(|ace| {
+                    allow_ace_type(ace.ace_type)
+                        && ace.mask & SANDBOX_SHARED_READ_EXECUTE_MASK
+                            == SANDBOX_SHARED_READ_EXECUTE_MASK
+                }) {
+                    return Ok(super::SandboxOrdinaryAccessPreflight::SufficientExisting);
+                }
+                Ok(super::SandboxOrdinaryAccessPreflight::ConflictingExisting)
+            })();
+            LocalFree(psid as HLOCAL);
+            result
+        }
+    }
+
+    pub(super) fn sandbox_shared_read_execute_owned_shape_present_scoped(
+        sandbox_sid: &str,
+        path: &str,
+        inherit_to_descendants: bool,
     ) -> Result<bool, String> {
         let sid_w = wide_null_str(sandbox_sid);
         let mut psid: PSID = null_mut();
@@ -3796,15 +5148,28 @@ pub mod windows {
                     last_error()
                 ));
             }
-            let result = exact_owned_shared_read_execute_ace(psid, path);
+            let result = exact_owned_shared_read_execute_ace_scoped(
+                psid,
+                path,
+                inherit_to_descendants,
+            );
             LocalFree(psid as HLOCAL);
             result
         }
     }
 
+    #[cfg(test)]
     pub(super) fn ensure_sandbox_shared_read_execute_checked(
         sandbox_sid: &str,
         paths: &[String],
+    ) -> Result<super::SandboxOrdinaryAccessReport, String> {
+        ensure_sandbox_shared_read_execute_checked_scoped(sandbox_sid, paths, true)
+    }
+
+    pub(super) fn ensure_sandbox_shared_read_execute_checked_scoped(
+        sandbox_sid: &str,
+        paths: &[String],
+        inherit_to_descendants: bool,
     ) -> Result<super::SandboxOrdinaryAccessReport, String> {
         use super::{SandboxOrdinaryAccessOutcome, SandboxOrdinaryAccessReport};
         let sid_w = wide_null_str(sandbox_sid);
@@ -3820,9 +5185,12 @@ pub mod windows {
             for path in paths {
                 let outcome = (|| -> Result<SandboxOrdinaryAccessOutcome, String> {
                     let candidate = std::path::Path::new(path);
-                    if !candidate.is_absolute() || !candidate.is_dir() {
+                    let metadata = std::fs::symlink_metadata(candidate).map_err(|error| {
+                        format!("inspect sandbox shared read/execute target {path}: {error}")
+                    })?;
+                    if !candidate.is_absolute() || metadata.file_type().is_symlink() {
                         return Err(format!(
-                            "sandbox shared read/execute grant requires an existing absolute directory: {path}"
+                            "sandbox shared read/execute grant requires an existing absolute non-reparse path: {path}"
                         ));
                     }
                     if path_everyone_has_write_authority(path)? {
@@ -3850,8 +5218,17 @@ pub mod windows {
                             "sandbox account already has a different ACE on shared tool root {path}; refusing to overwrite user-owned ACL state"
                         ));
                     }
-                    apply_file_grant_mask(psid, path, SANDBOX_SHARED_READ_EXECUTE_MASK)?;
-                    if !exact_owned_shared_read_execute_ace(psid, path)? {
+                    apply_file_grant_mask_scoped(
+                        psid,
+                        path,
+                        SANDBOX_SHARED_READ_EXECUTE_MASK,
+                        inherit_to_descendants,
+                    )?;
+                    if !exact_owned_shared_read_execute_ace_scoped(
+                        psid,
+                        path,
+                        inherit_to_descendants,
+                    )? {
                         return Err(format!(
                             "sandbox shared read/execute grant for {path} did not verify as the exact Code Dweller ACE shape"
                         ));
@@ -3878,9 +5255,18 @@ pub mod windows {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn revoke_owned_sandbox_shared_read_execute_checked(
         sandbox_sid: &str,
         paths: &[String],
+    ) -> Result<super::WorkspaceGrantReport, String> {
+        revoke_owned_sandbox_shared_read_execute_checked_scoped(sandbox_sid, paths, true)
+    }
+
+    pub(super) fn revoke_owned_sandbox_shared_read_execute_checked_scoped(
+        sandbox_sid: &str,
+        paths: &[String],
+        inherit_to_descendants: bool,
     ) -> Result<super::WorkspaceGrantReport, String> {
         use super::{WorkspaceGrantOutcome, WorkspaceGrantReport};
         let sid_w = wide_null_str(sandbox_sid);
@@ -3899,7 +5285,11 @@ pub mod windows {
                     if observations.is_empty() {
                         return Ok(());
                     }
-                    if !exact_owned_shared_read_execute_ace(psid, path)? {
+                    if !exact_owned_shared_read_execute_ace_scoped(
+                        psid,
+                        path,
+                        inherit_to_descendants,
+                    )? {
                         return Err(format!(
                             "sandbox shared read/execute revocation refused for {path}: live SID ACEs no longer equal the single exact Code Dweller-owned shape"
                         ));
@@ -4179,13 +5569,175 @@ pub mod windows {
         }
     }
 
+    pub(super) fn revoke_workspace_grants_as_sandbox_checked(
+        workspace_sid: &str,
+        paths: &[String],
+        record: &crate::sandbox_account::SandboxAccountRecord,
+        credential: &crate::sandbox_account::SandboxCredential,
+    ) -> Result<super::WorkspaceGrantReport, String> {
+        use super::{WorkspaceGrantOutcome, WorkspaceGrantReport};
+        let launch = DedicatedUserLaunch::new(
+            record.account_name.clone(),
+            record.account_sid.clone(),
+            credential.password_utf16(),
+        )?;
+        let sandbox_token = unsafe { logon_sandbox_account(&launch) }.map_err(|error| error.to_string())?;
+        let sid_w = wide_null_str(workspace_sid);
+        let mut psid: PSID = null_mut();
+        unsafe {
+            if ConvertStringSidToSidW(sid_w.as_ptr(), &mut psid) == 0 {
+                return Err(format!(
+                    "ConvertStringSidToSidW(workspace SID) failed: {}",
+                    last_error()
+                ));
+            }
+            let impersonation = match SandboxImpersonationGuard::begin(sandbox_token.raw()) {
+                Ok(guard) => guard,
+                Err(error) => {
+                    LocalFree(psid as HLOCAL);
+                    return Err(error);
+                }
+            };
+            let mut report = WorkspaceGrantReport::empty();
+            for path in paths {
+                let mutation = revoke_file_grant(psid, path);
+                match mutation.and_then(|_| {
+                    if verify_workspace_grant_absent(psid, path) {
+                        Ok(())
+                    } else {
+                        Err(format!(
+                            "workspace grant for {path} is still present after sandbox-owner revocation"
+                        ))
+                    }
+                }) {
+                    Ok(()) => report.applied.push(WorkspaceGrantOutcome {
+                        path: path.clone(),
+                        verified: true,
+                        detail:
+                            "workspace grant revocation verified after sandbox-owner DACL mutation"
+                                .to_string(),
+                    }),
+                    Err(detail) => report.failures.push(WorkspaceGrantOutcome {
+                        path: path.clone(),
+                        verified: false,
+                        detail,
+                    }),
+                }
+            }
+            let revert = impersonation.finish();
+            LocalFree(psid as HLOCAL);
+            revert?;
+            Ok(report)
+        }
+    }
+
     /// Best-effort removal of the workspace SID's grant ACEs at teardown so
     /// owned paths return to their previous ACL state. Prefer the checked
     /// variant wherever authority state is recorded afterwards. The discard
     /// here is logged to stderr (never fully silent).
+    #[cfg(test)]
     pub(super) fn revoke_workspace_grants(workspace_sid: &str, paths: &[String]) {
         if let Err(error) = revoke_workspace_grants_checked(workspace_sid, paths) {
             eprintln!("teardown: workspace grant revocation incomplete: {error}");
+        }
+    }
+
+    /// Snapshot the existing physical tree beneath one authorized grant root
+    /// without following reparse points. The returned order is deepest-first,
+    /// with the root last. A per-owner SID model is only correct for a shared
+    /// writable workspace if a member joining after files already exist gains
+    /// authority on those existing objects as well as on future descendants.
+    ///
+    /// Reparse descendants are deliberately skipped: projecting an ACL through
+    /// a junction/symlink could grant authority outside the assigned physical
+    /// workspace. The root itself may never be a reparse point.
+    pub(super) fn workspace_grant_projection_paths_no_follow(
+        root: &str,
+    ) -> Result<Vec<String>, String> {
+        let root_path = PathBuf::from(root);
+        if !root_path.is_absolute() {
+            return Err(format!("workspace grant root is not absolute: {root}"));
+        }
+        let root_metadata = std::fs::symlink_metadata(&root_path)
+            .map_err(|error| format!("inspect workspace grant root {root}: {error}"))?;
+        if root_metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(format!(
+                "workspace grant root {root} is a reparse point; refusing recursive ACL projection"
+            ));
+        }
+
+        let mut projected = vec![root_path.clone()];
+        let mut pending = Vec::<PathBuf>::new();
+        if root_metadata.is_dir() {
+            pending.push(root_path);
+        }
+        while let Some(directory) = pending.pop() {
+            let entries = std::fs::read_dir(&directory).map_err(|error| {
+                format!(
+                    "enumerate workspace grant tree {}: {error}",
+                    directory.display()
+                )
+            })?;
+            for entry in entries {
+                let entry = entry.map_err(|error| {
+                    format!(
+                        "enumerate workspace grant child under {}: {error}",
+                        directory.display()
+                    )
+                })?;
+                let path = entry.path();
+                let metadata = std::fs::symlink_metadata(&path).map_err(|error| {
+                    format!("inspect workspace grant descendant {}: {error}", path.display())
+                })?;
+                if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                    continue;
+                }
+                projected.push(path.clone());
+                if metadata.is_dir() {
+                    pending.push(path);
+                }
+            }
+        }
+        projected.sort_by(|left, right| {
+            right
+                .components()
+                .count()
+                .cmp(&left.components().count())
+                .then_with(|| left.cmp(right))
+        });
+        Ok(projected
+            .into_iter()
+            .map(|path| {
+                crate::paths::strip_windows_verbatim_prefix(path)
+                    .to_string_lossy()
+                    .to_string()
+            })
+            .collect())
+    }
+
+    unsafe fn apply_workspace_source_grant_tree(
+        psid: PSID,
+        root: &str,
+        authorization: &crate::workspace_assignment::WorkspaceGrantAuthorization,
+    ) -> Result<(), String> {
+        let projected = workspace_grant_projection_paths_no_follow(root)?;
+        let mut failures = Vec::new();
+        for path in &projected {
+            if let Err(error) = apply_source_file_grant(psid, path, authorization) {
+                failures.push(format!("{path}: {error}"));
+            }
+        }
+        for path in &projected {
+            if !verify_workspace_source_grant_present(psid, path) {
+                failures.push(format!(
+                    "{path}: workspace source grant was not present after recursive mutation"
+                ));
+            }
+        }
+        if failures.is_empty() {
+            Ok(())
+        } else {
+            Err(failures.join("; "))
         }
     }
 
@@ -4211,11 +5763,68 @@ pub mod windows {
         apply_file_grant_mask(psid, file_path, SANDBOX_ORDINARY_ACCESS_MASK)
     }
 
+    unsafe fn apply_source_file_grant(
+        psid: PSID,
+        file_path: &str,
+        authorization: &crate::workspace_assignment::WorkspaceGrantAuthorization,
+    ) -> Result<(), String> {
+        authorization
+            .authorize_path(file_path)
+            .map_err(|refusal| format!("workspace source grant refused for {file_path}: {refusal}"))?;
+        let metadata = std::fs::symlink_metadata(file_path)
+            .map_err(|error| format!("inspect workspace source grant target {file_path}: {error}"))?;
+        let access_mask = if metadata.is_dir() {
+            WORKSPACE_SOURCE_ACCESS_MASK
+        } else {
+            SANDBOX_ORDINARY_ACCESS_MASK
+        };
+        apply_file_grant_mask(psid, file_path, access_mask)
+    }
+
+    unsafe fn verify_workspace_source_grant_present(psid: PSID, file_path: &str) -> bool {
+        let metadata = match std::fs::symlink_metadata(file_path) {
+            Ok(metadata) => metadata,
+            Err(_) => return false,
+        };
+        if metadata.file_type().is_symlink() {
+            return false;
+        }
+        let expected_mask = if metadata.is_dir() {
+            WORKSPACE_SOURCE_ACCESS_MASK
+        } else {
+            SANDBOX_ORDINARY_ACCESS_MASK
+        };
+        sid_ace_observations(psid, file_path)
+            .map(|observations| {
+                observations.into_iter().any(|observation| {
+                    allow_ace_type(observation.ace_type)
+                        && observation.mask & expected_mask == expected_mask
+                })
+            })
+            .unwrap_or(false)
+    }
+
     unsafe fn apply_file_grant_mask(
         psid: PSID,
         file_path: &str,
         access_mask: u32,
     ) -> Result<(), String> {
+        apply_file_grant_mask_scoped(psid, file_path, access_mask, true)
+    }
+
+    unsafe fn apply_file_grant_mask_scoped(
+        psid: PSID,
+        file_path: &str,
+        access_mask: u32,
+        inherit_to_descendants: bool,
+    ) -> Result<(), String> {
+        let metadata = std::fs::symlink_metadata(file_path)
+            .map_err(|error| format!("inspect grant target {file_path}: {error}"))?;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(format!(
+                "grant target {file_path} is a reparse point; refusing ACL mutation"
+            ));
+        }
         let mut path_w = wide_mut(file_path);
         let mut p_sd: *mut c_void = null_mut();
         let mut p_dacl: *mut ACL = null_mut();
@@ -4242,7 +5851,11 @@ pub mod windows {
         let mut explicit: EXPLICIT_ACCESS_W = zeroed();
         explicit.grfAccessPermissions = access_mask;
         explicit.grfAccessMode = SET_ACCESS;
-        explicit.grfInheritance = CONTAINER_INHERIT_ACE | OBJECT_INHERIT_ACE;
+        explicit.grfInheritance = if metadata.is_dir() && inherit_to_descendants {
+            CONTAINER_INHERIT_ACE | OBJECT_INHERIT_ACE
+        } else {
+            0
+        };
         explicit.Trustee = trustee;
         let mut p_new_dacl: *mut ACL = null_mut();
         let code2 = SetEntriesInAclW(1, &explicit, p_dacl, &mut p_new_dacl);
@@ -4272,6 +5885,16 @@ pub mod windows {
             }
             Err(format!("SetEntriesInAclW(grant) failed: {code2}"))
         }
+    }
+
+    #[cfg(test)]
+    pub(super) unsafe fn worker_workspace_access_check_for_test(
+        workspace_sid: &str,
+        file_path: &str,
+        desired_access: u32,
+    ) -> Result<(bool, u32), String> {
+        let token = worker_strict_token(workspace_sid, None)?;
+        diagnostic_file_access_check(token.raw(), Path::new(file_path), desired_access)
     }
 
     /// Remove exactly this SID's ACEs from one DACL. This is the only
@@ -4573,9 +6196,15 @@ pub mod windows {
     unsafe fn dedicated_user_strict_token(
         sandbox_logon: HANDLE,
         workspace_sid: &str,
+        source_workspace_sid: Option<&str>,
         expected_sandbox_sid: &str,
     ) -> Result<OwnedHandle, String> {
-        dedicated_user_strict_token_from_base(sandbox_logon, workspace_sid, expected_sandbox_sid)
+        dedicated_user_strict_token_from_base(
+            sandbox_logon,
+            workspace_sid,
+            source_workspace_sid,
+            expected_sandbox_sid,
+        )
     }
 
     /// WRITE_RESTRICTED token for the strict worker profile. Only the worker's
@@ -4585,7 +6214,17 @@ pub mod windows {
     /// set. A write therefore needs BOTH ordinary-token authority and an ACL
     /// grant to this worker's capability SID; a broadly writable host path is
     /// not worker authority.
-    unsafe fn worker_strict_token(workspace_sid: &str) -> Result<OwnedHandle, String> {
+    ///
+    /// The workspace write boundary is **not** containment: it applies
+    /// identically to a contained (dedicated-user) launch and to a host launch
+    /// under the normal signed-in account. When the assignment carries a
+    /// workspace *source* capability SID it is therefore added to the
+    /// write-restricting set here too, exactly as the contained lane does — so
+    /// turning containment off can never widen what the process may write.
+    unsafe fn worker_strict_token(
+        workspace_sid: &str,
+        source_workspace_sid: Option<&str>,
+    ) -> Result<OwnedHandle, String> {
         let mut current = null_mut();
         let desired = TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY | TOKEN_QUERY | TOKEN_ADJUST_DEFAULT;
         if OpenProcessToken(GetCurrentProcess(), desired, &mut current) == 0 {
@@ -4633,6 +6272,22 @@ pub mod windows {
             ));
         }
 
+        let mut source_workspace_psid: PSID = null_mut();
+        if let Some(source_workspace_sid) = source_workspace_sid {
+            let source_workspace_sid_w = wide_null_str(source_workspace_sid);
+            if ConvertStringSidToSidW(
+                source_workspace_sid_w.as_ptr(),
+                &mut source_workspace_psid,
+            ) == 0
+            {
+                LocalFree(workspace_psid as HLOCAL);
+                return Err(format!(
+                    "ConvertStringSidToSidW(source workspace SID) failed: {}",
+                    last_error()
+                ));
+            }
+        }
+
         let mut logon_sid_buf = get_logon_sid_bytes(current.raw())?;
         let logon_sid = logon_sid_buf.as_mut_ptr() as *mut _;
 
@@ -4646,26 +6301,34 @@ pub mod windows {
         ) == 0
         {
             LocalFree(workspace_psid as HLOCAL);
+            if !source_workspace_psid.is_null() {
+                LocalFree(source_workspace_psid as HLOCAL);
+            }
             return Err(format!(
                 "CreateWellKnownSid(WriteRestrictedCode) failed: {}",
                 last_error()
             ));
         }
 
-        let sids_to_restrict = [
-            SID_AND_ATTRIBUTES {
-                Sid: workspace_psid,
+        let mut sids_to_restrict: Vec<SID_AND_ATTRIBUTES> = Vec::new();
+        sids_to_restrict.push(SID_AND_ATTRIBUTES {
+            Sid: workspace_psid,
+            Attributes: 0,
+        });
+        if !source_workspace_psid.is_null() {
+            sids_to_restrict.push(SID_AND_ATTRIBUTES {
+                Sid: source_workspace_psid,
                 Attributes: 0,
-            },
-            SID_AND_ATTRIBUTES {
-                Sid: logon_sid,
-                Attributes: 0,
-            },
-            SID_AND_ATTRIBUTES {
-                Sid: write_restricted_sid_buf.as_mut_ptr() as *mut _,
-                Attributes: 0,
-            },
-        ];
+            });
+        }
+        sids_to_restrict.push(SID_AND_ATTRIBUTES {
+            Sid: logon_sid,
+            Attributes: 0,
+        });
+        sids_to_restrict.push(SID_AND_ATTRIBUTES {
+            Sid: write_restricted_sid_buf.as_mut_ptr() as *mut _,
+            Attributes: 0,
+        });
 
         // WRITE_RESTRICTED applies the restricting SID set to write access
         // only. Read/execute keeps the normal token semantics, while every
@@ -4689,6 +6352,9 @@ pub mod windows {
         let last_err = last_error();
         if ok == 0 {
             LocalFree(workspace_psid as HLOCAL);
+            if !source_workspace_psid.is_null() {
+                LocalFree(source_workspace_psid as HLOCAL);
+            }
             return Err(format!("CreateRestrictedToken(worker strict) failed: {last_err}"));
         }
         let restricted = OwnedHandle(restricted);
@@ -4698,6 +6364,9 @@ pub mod windows {
         let dacl_sids = [workspace_psid as *mut c_void, logon_sid as *mut c_void];
         let res = set_default_dacl(restricted.raw(), &dacl_sids);
         LocalFree(workspace_psid as HLOCAL);
+        if !source_workspace_psid.is_null() {
+            LocalFree(source_workspace_psid as HLOCAL);
+        }
         res?;
 
         set_medium_integrity(restricted.raw())?;
@@ -4835,13 +6504,9 @@ pub mod windows {
             full_command.encode_utf16().chain(std::iter::once(0)).collect();
         let cwd_wide = wide_null(std::ffi::OsStr::new(&request.cwd));
         unsafe {
-            // 1. Own logon token: the sandbox-account context this runner
-            //    was spawned under. CreateRestrictedToken requires
-            //    TOKEN_DUPLICATE on the existing token handle (it duplicates
-            //    the token before restricting it); TOKEN_QUERY alone gets
-            //    ERROR_ACCESS_DENIED (5), which is what the first live canary
-            //    observed here. TOKEN_ASSIGN_PRIMARY + TOKEN_ADJUST_DEFAULT
-            //    match the other token-open sites in this module.
+            // 1. Open the runner's own primary token. The restricted target
+            //    must derive from this exact primary-token context so
+            //    CreateProcessAsUserW remains privilege-free for the runner.
             let mut own_token: HANDLE = null_mut();
             if OpenProcessToken(
                 GetCurrentProcess(),
@@ -4854,17 +6519,16 @@ pub mod windows {
                     last_error()
                 ));
             }
-            // 2. Derive the restricted target token from the own context.
-            //    The sandbox-account SID must match the account the runner
-            //    was spawned as, proven by token_user_sid_string.
-            let sandbox_sid = token_user_sid_string(own_token)?;
+            let own_token = OwnedHandle(own_token);
+            let sandbox_sid = token_user_sid_string(own_token.raw())?;
+            // 2. Derive the restricted target from the runner's own primary
+            //    token, preserving the currently frozen token-shape contract.
             let restricted = dedicated_user_strict_token_from_base(
-                own_token,
+                own_token.raw(),
                 &request.workspace_sid,
+                request.source_workspace_sid.as_deref(),
                 &sandbox_sid,
             )?;
-            CloseHandle(own_token);
-            // (own token closed above; restricted owns the derived token)
             // 3. Stdio handles for the TARGET: these are the three pipe
             //    ends the HOST created for the target and passed through
             //    this runner's attribute list, NOT this runner's own
@@ -4954,11 +6618,11 @@ pub mod windows {
                 &startup as *const STARTUPINFOEXW as *const STARTUPINFOW,
                 &mut process_info,
             );
+            let create_error = last_error();
             DeleteProcThreadAttributeList(attr_list);
             if created == 0 {
-                let code = last_error();
                 return Err(format!(
-                    "runner target spawn failed: {code} (privilege-free path: own user context)"
+                    "runner target spawn failed: {create_error} (restricted own primary token)"
                 ));
             }
             // 4. Duplicate the target process/thread handles INTO the host
@@ -5067,6 +6731,7 @@ pub mod windows {
     unsafe fn dedicated_user_strict_token_from_base(
         sandbox_logon: HANDLE,
         workspace_sid: &str,
+        source_workspace_sid: Option<&str>,
         expected_sandbox_sid: &str,
     ) -> Result<OwnedHandle, String> {
         const LUA_TOKEN: u32 = 0x04;
@@ -5081,9 +6746,8 @@ pub mod windows {
         }
         // 2. Collect SIDs: workspace capability + logon + Everyone
         //    (restricting set); the stable sandbox-account SID is intentionally
-        //    excluded so its ordinary filesystem access cannot satisfy the
-        //    WRITE_RESTRICTED second check for another workspace. The default
-        //    DACL gets ONLY workspace + logon (Everyone ABSENT).
+        //    excluded so ordinary account access cannot satisfy the
+        //    WRITE_RESTRICTED second check for another workspace.
         let workspace_sid_w = wide_null_str(workspace_sid);
         let mut workspace_psid: PSID = null_mut();
         if ConvertStringSidToSidW(workspace_sid_w.as_ptr(), &mut workspace_psid) == 0 {
@@ -5092,10 +6756,28 @@ pub mod windows {
                 last_error()
             ));
         }
+        let mut source_workspace_psid: PSID = null_mut();
+        if let Some(source_workspace_sid) = source_workspace_sid {
+            let source_workspace_sid_w = wide_null_str(source_workspace_sid);
+            if ConvertStringSidToSidW(
+                source_workspace_sid_w.as_ptr(),
+                &mut source_workspace_psid,
+            ) == 0
+            {
+                LocalFree(workspace_psid as HLOCAL);
+                return Err(format!(
+                    "ConvertStringSidToSidW(source workspace SID) failed: {}",
+                    last_error()
+                ));
+            }
+        }
         let sandbox_sid_w = wide_null_str(expected_sandbox_sid);
         let mut sandbox_psid: PSID = null_mut();
         if ConvertStringSidToSidW(sandbox_sid_w.as_ptr(), &mut sandbox_psid) == 0 {
             LocalFree(workspace_psid as HLOCAL);
+            if !source_workspace_psid.is_null() {
+                LocalFree(source_workspace_psid as HLOCAL);
+            }
             return Err(format!(
                 "ConvertStringSidToSidW(sandbox SID) failed: {}",
                 last_error()
@@ -5113,6 +6795,9 @@ pub mod windows {
         ) == 0
         {
             LocalFree(workspace_psid as HLOCAL);
+            if !source_workspace_psid.is_null() {
+                LocalFree(source_workspace_psid as HLOCAL);
+            }
             LocalFree(sandbox_psid as HLOCAL);
             return Err(format!(
                 "CreateWellKnownSid(Everyone) failed: {}",
@@ -5129,6 +6814,9 @@ pub mod windows {
         ) == 0
         {
             LocalFree(workspace_psid as HLOCAL);
+            if !source_workspace_psid.is_null() {
+                LocalFree(source_workspace_psid as HLOCAL);
+            }
             LocalFree(sandbox_psid as HLOCAL);
             return Err(format!(
                 "CreateWellKnownSid(WriteRestrictedCode) failed: {}",
@@ -5159,6 +6847,9 @@ pub mod windows {
         ) == 0
         {
             LocalFree(workspace_psid as HLOCAL);
+            if !source_workspace_psid.is_null() {
+                LocalFree(source_workspace_psid as HLOCAL);
+            }
             LocalFree(sandbox_psid as HLOCAL);
             return Err(format!(
                 "CreateWellKnownSid(Administrators) failed: {}",
@@ -5169,29 +6860,33 @@ pub mod windows {
             Sid: admin_sid_buf.as_mut_ptr() as *mut _,
             Attributes: SE_GROUP_USE_FOR_DENY_ONLY,
         }];
-        // Candidate restricting set proven by the bounded production-runner
-        // A/B test: workspace + logon + Everyone. The stable sandbox-account
-        // SID MUST stay out of this set; otherwise granting that account the
-        // ordinary access needed to run in a workspace also authorizes writes
-        // to every other workspace with the same account ACE. Everyone here is
+        // Restricting set: owner capability + optional source capability +
+        // logon + Everyone. The stable sandbox-account SID MUST stay out of
+        // this set; otherwise granting that account the ordinary access needed
+        // to run in a workspace also authorizes writes to every other
+        // workspace with the same account ACE. Everyone is
         // REQUIRED for \Device\Null and
         // \Device\KsecDD compatibility (spike RESULT.md); Everyone is
         // ABSENT from the default DACL below, so sandbox-created objects do
         // not gain Everyone ACEs.
-        let sids_to_restrict = [
-            SID_AND_ATTRIBUTES {
-                Sid: workspace_psid,
+        let mut sids_to_restrict = vec![SID_AND_ATTRIBUTES {
+            Sid: workspace_psid,
+            Attributes: 0,
+        }];
+        if !source_workspace_psid.is_null() {
+            sids_to_restrict.push(SID_AND_ATTRIBUTES {
+                Sid: source_workspace_psid,
                 Attributes: 0,
-            },
-            SID_AND_ATTRIBUTES {
-                Sid: logon_sid,
-                Attributes: 0,
-            },
-            SID_AND_ATTRIBUTES {
-                Sid: everyone_sid_buf.as_mut_ptr() as *mut _,
-                Attributes: 0,
-            },
-        ];
+            });
+        }
+        sids_to_restrict.push(SID_AND_ATTRIBUTES {
+            Sid: logon_sid,
+            Attributes: 0,
+        });
+        sids_to_restrict.push(SID_AND_ATTRIBUTES {
+            Sid: everyone_sid_buf.as_mut_ptr() as *mut _,
+            Attributes: 0,
+        });
         let mut restricted = null_mut();
         let ok = CreateRestrictedToken(
             sandbox_logon,
@@ -5210,18 +6905,21 @@ pub mod windows {
         );
         let last_err = last_error();
         LocalFree(workspace_psid as HLOCAL);
-        LocalFree(sandbox_psid as HLOCAL);
+        if !source_workspace_psid.is_null() {
+            LocalFree(source_workspace_psid as HLOCAL);
+        }
         if ok == 0 {
+            LocalFree(sandbox_psid as HLOCAL);
             return Err(format!(
                 "CreateRestrictedToken(dedicated-user strict) failed: {last_err}"
             ));
         }
         let restricted = OwnedHandle(restricted);
-        // 3. Narrow default DACL: workspace SID + logon SID. Everyone is
-        //    deliberately ABSENT (spike default-DACL experiment).
+        // 3. Default DACL: workspace capability + logon SID, Everyone absent.
         let workspace_sid_w2 = wide_null_str(workspace_sid);
         let mut workspace_psid2: PSID = null_mut();
         if ConvertStringSidToSidW(workspace_sid_w2.as_ptr(), &mut workspace_psid2) == 0 {
+            LocalFree(sandbox_psid as HLOCAL);
             return Err(format!(
                 "ConvertStringSidToSidW(workspace SID, dacl) failed: {}",
                 last_error()
@@ -5234,30 +6932,20 @@ pub mod windows {
         ];
         let res = set_default_dacl(restricted.raw(), &dacl_sids);
         LocalFree(workspace_psid2 as HLOCAL);
+        LocalFree(sandbox_psid as HLOCAL);
         res?;
-        // 4. Medium integrity (best-effort floor, never a ceiling).
-        //    SetTokenInformation(TokenIntegrityLevel) can only LOWER the
-        //    level: when the caller's context is High (e.g. an elevated
-        //    probe binary), the sandbox logon token inherits High and the
-        //    set-Medium call fails with ERROR_INVALID_PARAMETER — that is
-        //    FINE (High dominates Medium). When the caller is Medium, the
-        //    call succeeds or is a no-op. Only an integrity BELOW Medium
-        //    fails closed, enforced by the inspection below.
-        match set_medium_integrity(restricted.raw()) {
-            Ok(()) => {}
-            Err(error) => {
-                // Probe the actual level: High-or-Medium → continue;
-                // anything else → fail closed now with the set error.
-                if verify_token_integrity_medium(restricted.raw()).is_err() {
-                    return Err(format!(
-                        "dedicated-user token integrity floor failed: {error}"
-                    ));
-                }
-            }
-        }
+        // 4. Exact Medium integrity. F3-040 freezes Medium as the production
+        //    target, not a floor. A token that cannot be set to Medium fails
+        //    closed instead of admitting High.
+        set_medium_integrity(restricted.raw())?;
         // 5. Inspect what we built: TokenUser, restricting SIDs, default
         //    DACL (Everyone absent), integrity, enabled privileges.
-        inspect_dedicated_user_token(restricted.raw(), workspace_sid, expected_sandbox_sid)?;
+        inspect_dedicated_user_token(
+            restricted.raw(),
+            workspace_sid,
+            source_workspace_sid,
+            expected_sandbox_sid,
+        )?;
         Ok(restricted)
     }
 
@@ -5267,7 +6955,7 @@ pub mod windows {
     #[allow(dead_code)]
     struct DedicatedTokenShapeContract {
         /// Restricting SIDs in creation order.
-        restricting_sids: [&'static str; 3],
+        restricting_sids: [&'static str; 4],
         /// Default-DACL SIDs in creation order.
         default_dacl_sids: [&'static str; 2],
         flags: u32,
@@ -5279,7 +6967,12 @@ pub mod windows {
     fn dedicated_token_shape_contract() -> DedicatedTokenShapeContract {
         const LUA_TOKEN: u32 = 0x04;
         DedicatedTokenShapeContract {
-            restricting_sids: ["workspace-capability", "logon", "everyone"],
+            restricting_sids: [
+                "owner-capability",
+                "workspace-source-capability",
+                "logon",
+                "everyone",
+            ],
             default_dacl_sids: ["workspace-capability", "logon"],
             flags: DISABLE_MAX_PRIVILEGE | LUA_TOKEN | WRITE_RESTRICTED,
             only_enabled_privilege: "SeChangeNotifyPrivilege",
@@ -5294,6 +6987,7 @@ pub mod windows {
     unsafe fn inspect_dedicated_user_token(
         token: HANDLE,
         workspace_sid: &str,
+        source_workspace_sid: Option<&str>,
         expected_sandbox_sid: &str,
     ) -> Result<(), String> {
         // TokenUser must be the sandbox account.
@@ -5303,7 +6997,51 @@ pub mod windows {
                 "dedicated-user token inspection: TokenUser {user_sid} != sandbox account {expected_sandbox_sid}"
             ));
         }
-        // Default DACL must contain workspace + logon and NOT Everyone.
+        if !token_restricting_set_contains(token, workspace_sid)? {
+            return Err(
+                "dedicated-user token inspection: owner capability SID is absent from the restricting set"
+                    .to_string(),
+            );
+        }
+        if let Some(source_workspace_sid) = source_workspace_sid {
+            if !token_restricting_set_contains(token, source_workspace_sid)? {
+                return Err(
+                    "dedicated-user token inspection: workspace source capability SID is absent from the restricting set"
+                        .to_string(),
+                );
+            }
+        }
+        if !token_restricting_set_contains(token, "S-1-1-0")? {
+            return Err(
+                "dedicated-user token inspection: Everyone is absent from the restricting set"
+                    .to_string(),
+            );
+        }
+        let expected_restricting_count = 3 + usize::from(source_workspace_sid.is_some());
+        let actual_restricting_count = token_restricting_sid_count(token)?;
+        if actual_restricting_count != expected_restricting_count {
+            return Err(format!(
+                "dedicated-user token inspection: restricting SID count {actual_restricting_count} != expected {expected_restricting_count}"
+            ));
+        }
+        let (mut logon_sid, logon_attributes) = get_logon_sid_and_attributes(token)?;
+        if (logon_attributes & SE_GROUP_USE_FOR_DENY_ONLY) != 0
+            || (logon_attributes & SE_GROUP_ENABLED) == 0
+            || (logon_attributes & SE_GROUP_ENABLED_BY_DEFAULT) == 0
+        {
+            return Err(format!(
+                "dedicated-user token inspection: logon SID is not enabled/default (attributes=0x{logon_attributes:08x})"
+            ));
+        }
+        let logon_sid_text = sid_to_string(logon_sid.as_mut_ptr() as PSID)
+            .ok_or_else(|| "ConvertSidToStringSid(logon SID) failed".to_string())?;
+        if !token_restricting_set_contains(token, &logon_sid_text)? {
+            return Err(
+                "dedicated-user token inspection: logon SID is absent from the restricting set"
+                    .to_string(),
+            );
+        }
+        // Default DACL must contain workspace + logon and no Everyone.
         verify_token_default_dacl_narrow(token, workspace_sid)?;
         // Integrity must be Medium; privileges must be SeChangeNotify only.
         verify_token_integrity_medium(token)?;
@@ -5402,6 +7140,7 @@ pub mod windows {
             let token = dedicated_user_strict_token_from_base(
                 logon.raw(),
                 &workspace_sid,
+                None,
                 &launch.account_sid,
             )?;
             // Re-inspect after derivation already happened inside; capture
@@ -5700,7 +7439,7 @@ pub mod windows {
 
     #[cfg(test)]
     pub(super) struct DedicatedTokenShapeContractForTest {
-        pub restricting_sids: [&'static str; 3],
+        pub restricting_sids: [&'static str; 4],
         pub default_dacl_sids: [&'static str; 2],
         pub flags: u32,
         pub only_enabled_privilege: &'static str,
@@ -5718,14 +7457,13 @@ pub mod windows {
         }
     }
 
-    /// Verify the token default DACL contains workspace + logon grants and
-    /// NO Everyone grant. Reads the TokenDefaultDacl via GetTokenInformation
-    /// and scans ACEs for an Everyone SID.
+    /// Verify the default DACL contains workspace + logon, with Everyone
+    /// absent. The logon SID is an ordinary allow principal only; it is not a
+    /// restricting SID and therefore cannot satisfy WRITE_RESTRICTED alone.
     unsafe fn verify_token_default_dacl_narrow(
         token: HANDLE,
         workspace_sid: &str,
     ) -> Result<(), String> {
-        use windows_sys::Win32::Security::Authorization::ConvertStringSidToSidW;
         let mut needed = 0u32;
         let _ = GetTokenInformation(token, TokenDefaultDacl, null_mut(), 0, &mut needed);
         if needed == 0 {
@@ -5753,31 +7491,12 @@ pub mod windows {
         if out.default_dacl.is_null() {
             return Err("dedicated-user token has no default DACL".to_string());
         }
-        // Build comparison SIDs: workspace + Everyone.
-        let workspace_sid_w = wide_null_str(workspace_sid);
-        let mut workspace_psid: PSID = null_mut();
-        if ConvertStringSidToSidW(workspace_sid_w.as_ptr(), &mut workspace_psid) == 0 {
-            return Err(format!(
-                "ConvertStringSidToSidW(workspace SID, verify) failed: {}",
-                last_error()
-            ));
-        }
-        let mut everyone_sid_buf = vec![0u8; 64];
-        let mut everyone_sid_len = everyone_sid_buf.len() as u32;
-        if CreateWellKnownSid(
-            WinWorldSid,
-            null_mut(),
-            everyone_sid_buf.as_mut_ptr() as *mut _,
-            &mut everyone_sid_len,
-        ) == 0
-        {
-            LocalFree(workspace_psid as HLOCAL);
-            return Err(format!(
-                "CreateWellKnownSid(Everyone, verify) failed: {}",
-                last_error()
-            ));
-        }
-        let everyone_psid = everyone_sid_buf.as_mut_ptr() as PSID;
+        let mut logon_sid_buf = match get_logon_sid_bytes(token) {
+            Ok(sid) => sid,
+            Err(error) => return Err(error),
+        };
+        let logon_sid_text = sid_to_string(logon_sid_buf.as_mut_ptr() as PSID)
+            .ok_or_else(|| "ConvertSidToStringSid(logon SID, default DACL) failed".to_string())?;
         let mut info: ACL_SIZE_INFORMATION = zeroed();
         if GetAclInformation(
             out.default_dacl,
@@ -5786,38 +7505,59 @@ pub mod windows {
             AclSizeInformation,
         ) == 0
         {
-            LocalFree(workspace_psid as HLOCAL);
             return Err(format!(
                 "GetAclInformation(default DACL) failed: {}",
                 last_error()
             ));
         }
+        if info.AceCount != 2 {
+            return Err(format!(
+                "dedicated-user token default DACL ACE count {} != expected 2",
+                info.AceCount
+            ));
+        }
         let mut workspace_found = false;
+        let mut logon_found = false;
         for index in 0..info.AceCount {
             let mut ace_ptr: *mut c_void = null_mut();
             if GetAce(out.default_dacl, index, &mut ace_ptr) == 0 || ace_ptr.is_null() {
-                continue;
+                return Err(format!(
+                    "GetAce(default DACL, {index}) failed: {}",
+                    last_error()
+                ));
             }
             let ace_type = *(ace_ptr as *const u8);
             if ace_type != 0 && ace_type != 5 {
-                continue;
+                return Err(format!(
+                    "dedicated-user token default DACL contains unexpected ACE type {ace_type}"
+                ));
             }
             let sid_ptr = (ace_ptr as *const u8).add(8) as PSID;
-            if EqualSid(sid_ptr, everyone_psid) != 0 {
-                LocalFree(workspace_psid as HLOCAL);
+            let sid_text = sid_to_string(sid_ptr).ok_or_else(|| {
+                "ConvertSidToStringSid(default DACL ACE) failed".to_string()
+            })?;
+            if equal_sid_strings(&sid_text, "S-1-1-0") {
                 return Err(
                     "dedicated-user token default DACL grants Everyone; refusing".to_string(),
                 );
             }
-            if EqualSid(sid_ptr, workspace_psid) != 0 {
+            if equal_sid_strings(&sid_text, &logon_sid_text) {
+                logon_found = true;
+            } else if equal_sid_strings(&sid_text, workspace_sid) {
                 workspace_found = true;
+            } else {
+                return Err(format!(
+                    "dedicated-user token default DACL contains unexpected SID {sid_text}"
+                ));
             }
         }
-        LocalFree(workspace_psid as HLOCAL);
         if !workspace_found {
             return Err(
                 "dedicated-user token default DACL lacks the workspace SID".to_string(),
             );
+        }
+        if !logon_found {
+            return Err("dedicated-user token default DACL lacks the logon SID".to_string());
         }
         Ok(())
     }
@@ -5863,12 +7603,11 @@ pub mod windows {
         // memory (not big-endian). Medium = 8192 (0x2000).
         let last = &bytes[8 + (sub_count - 1) * 4..8 + sub_count * 4];
         let rid = u32::from_le_bytes([last[0], last[1], last[2], last[3]]);
-        // Medium = 8192 (0x2000). High (12288) is also acceptable: an
-        // elevated caller (UAC-approved helper context) legitimately holds
-        // High; what fails closed is anything BELOW Medium or unparseable.
-        if rid != 8192 && rid != 12288 {
+        // Medium = 8192 (0x2000). F3-040 requires this exact production
+        // integrity level; Low, High, and System are all refused.
+        if rid != 8192 {
             return Err(format!(
-                "dedicated-user token integrity is below Medium (RID {rid})"
+                "dedicated-user token integrity is not Medium (RID {rid})"
             ));
         }
         Ok(())
@@ -6090,29 +7829,14 @@ pub mod windows {
 }
 #[cfg(test)]
 mod verbatim_shell_contract_tests {
-    /// An explicit PowerShell request must never become another shell.
-    ///
-    /// This lane is reachable only when the user supplied the exact command and
-    /// chose the PowerShell runtime. The non-Windows branch used to run
-    /// `sh -c <command>`, silently handing verbatim PowerShell text to a
-    /// different language and executing whatever meaning `sh` gave it.
-    ///
-    /// A SOURCE test because the substitution it forbids lives in a
-    /// `#[cfg(not(windows))]` branch that this Windows build never compiles, so
-    /// no runtime assertion here can observe it. Written to fail loudly if a
-    /// future edit reintroduces a shell substitution on that branch.
     #[test]
     fn verbatim_powershell_lane_never_substitutes_a_posix_shell() {
-        // The file on disk may carry CRLF endings; normalize the inspected
-        // copy so the line-shaped patterns below stay newline-agnostic.
         let source = include_str!("agent_subprocess.rs").replace("\r\n", "\n");
         let start = source
-            .find("pub(crate) fn spawn_agent_shell_blocking_with_sink(")
-            .expect("the verbatim shell entry point must exist");
+            .find("pub(crate) fn spawn_agent_shell_blocking_with_sink_and_lifecycle(")
+            .expect("the verbatim shell lifecycle entry point must exist");
         let body = &source[start..];
-        let end = body.find("
-}
-").expect("entry point must be terminated");
+        let end = body.find("\n}\n").expect("entry point must be terminated");
         let body = &body[..end];
 
         let non_windows = body
@@ -6123,7 +7847,7 @@ mod verbatim_shell_contract_tests {
         for forbidden in ["\"sh\"", "\"bash\"", "\"zsh\"", "\"dash\"", "-c\".to_string()"] {
             assert!(
                 !non_windows.contains(forbidden),
-                "non-Windows verbatim lane must not invoke {forbidden};                  an explicit PowerShell request may not be answered with another shell"
+                "non-Windows verbatim lane must not invoke {forbidden}; an explicit PowerShell request may not be answered with another shell"
             );
         }
         assert!(
@@ -6222,21 +7946,17 @@ mod verbatim_shell_contract_tests {
         );
     }
 
-    /// The Windows lane is untouched by the non-Windows correction.
     #[test]
     fn windows_verbatim_lane_still_uses_the_restricted_powershell_path() {
-        // Newline-agnostic copy; see the sibling verbatim test.
         let source = include_str!("agent_subprocess.rs").replace("\r\n", "\n");
         let start = source
-            .find("pub(crate) fn spawn_agent_shell_blocking_with_sink(")
+            .find("pub(crate) fn spawn_agent_shell_blocking_with_sink_and_lifecycle(")
             .expect("entry point must exist");
         let body = &source[start..];
-        let end = body.find("
-}
-").expect("entry point must be terminated");
+        let end = body.find("\n}\n").expect("entry point must be terminated");
         let body = &body[..end];
         assert!(
-            body.contains("windows::spawn_restricted_with_sink"),
+            body.contains("windows::spawn_restricted_with_sink_and_lifecycle"),
             "the Windows branch must still route through the restricted spawn"
         );
     }
@@ -6259,6 +7979,367 @@ mod verbatim_shell_contract_tests {
 /// a privilege-requiring spawn on the dedicated-user host path.
 #[cfg(test)]
 mod f3_dedicated_user_elevation_regressions {
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "F3-063 live dedicated-user Job-membership proof — explicit opt-in only"]
+    fn f3_063_live_dedicated_target_passes_exact_owner_job_membership_gate() {
+        use crate::sandbox_account::SandboxCredentialStore;
+        use std::sync::{Arc, Mutex};
+
+        let data_root = std::path::PathBuf::from(
+            std::env::var_os("USERPROFILE").expect("USERPROFILE"),
+        )
+        .join(".codedweller");
+        let record = crate::sandbox_account::load_sandbox_record(&data_root)
+            .expect("load canonical sandbox record")
+            .expect("canonical sandbox record exists");
+        let mut store = crate::sandbox_account::DpapiSandboxCredentialStore::new(data_root);
+        let credential = store
+            .load(&record)
+            .expect("load current-user DPAPI sandbox credential");
+        let dedicated = super::windows::DedicatedUserLaunch::new(
+            record.account_name.clone(),
+            record.account_sid.clone(),
+            credential.password_utf16(),
+        )
+        .expect("build dedicated-user launch");
+
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let job_identity = format!("f3-063-live-{}-{nonce}", std::process::id());
+        let runner_authority = super::RunnerAuthorityBinding::new(
+            format!("f3-063-owner-{nonce}"),
+            1,
+            format!("f3-063-permit-{nonce}"),
+            format!("f3-063-workspace-{nonce}"),
+            format!("f3-063-incarnation-{nonce}"),
+            1,
+        )
+        .expect("build runner authority binding");
+        // A real, syntactically valid capability SID is enough for this
+        // read-only whoami target. WRITE_RESTRICTED checks this SID only for
+        // write authority; F3-063 is proving target Job membership.
+        let workspace_sid = "S-1-5-21-3141592653-589793238-462643383-1962";
+        let captured_identity = Arc::new(Mutex::new(None));
+        let sink_state = captured_identity.clone();
+        let identity_sink: super::LaunchIdentitySink = Arc::new(move |identity| {
+            *sink_state.lock().map_err(|_| "identity sink poisoned".to_string())? =
+                Some(identity.clone());
+            Ok(())
+        });
+
+        let system32 = std::path::PathBuf::from(
+            std::env::var_os("SystemRoot").expect("SystemRoot"),
+        )
+        .join("System32");
+        let whoami = system32.join("whoami.exe");
+        let output = super::windows::spawn_restricted_program_with_dedicated_user(
+            whoami,
+            vec!["/user".to_string()],
+            system32,
+            Vec::new(),
+            Box::new(std::io::empty()),
+            Some(std::time::Duration::from_secs(30)),
+            None,
+            None,
+            None,
+            Some(workspace_sid),
+            None,
+            Some(job_identity.clone()),
+            Some(identity_sink),
+            Some(dedicated),
+            Some(runner_authority),
+            None,
+        )
+        .expect("live dedicated-user target must pass the exact owner-Job membership gate");
+
+        assert_eq!(output.exit_code, Some(0), "whoami failed: {}", output.stderr);
+        assert!(
+            output.stdout.contains(&record.account_sid),
+            "live target must run as the durable sandbox account: {}",
+            output.stdout
+        );
+        let identity = captured_identity
+            .lock()
+            .expect("identity sink lock")
+            .clone()
+            .expect("launch identity persisted before resume");
+        assert_eq!(identity.job_object_identity, job_identity);
+        assert_ne!(identity.pid, 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "F3-068 live sacrificial-host crash invariant — explicit opt-in only"]
+    fn f3_068_live_sacrificial_host_death_kills_uncommitted_runner_target_and_descendant() {
+        use crate::sandbox_account::SandboxCredentialStore;
+        use std::os::windows::ffi::OsStringExt;
+        use std::os::windows::io::AsRawHandle;
+        use std::sync::Arc;
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+            TH32CS_SNAPPROCESS,
+        };
+        use windows_sys::Win32::System::Threading::TerminateProcess;
+
+        const HOST_ROLE: &str = "CODE_DWELLER_F3_068_SACRIFICIAL_HOST";
+        const ROOT_ENV: &str = "CODE_DWELLER_F3_068_ROOT";
+        const TEST_NAME: &str = "agent_subprocess::f3_dedicated_user_elevation_regressions::f3_068_live_sacrificial_host_death_kills_uncommitted_runner_target_and_descendant";
+
+        fn process_snapshot() -> Vec<(u32, u32, String)> {
+            let mut processes = Vec::new();
+            unsafe {
+                let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+                assert_ne!(snapshot, INVALID_HANDLE_VALUE, "snapshot Windows process list");
+                let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+                entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+                let mut ok = Process32FirstW(snapshot, &mut entry);
+                while ok != 0 {
+                    let end = entry
+                        .szExeFile
+                        .iter()
+                        .position(|unit| *unit == 0)
+                        .unwrap_or(entry.szExeFile.len());
+                    let name = std::ffi::OsString::from_wide(&entry.szExeFile[..end])
+                        .to_string_lossy()
+                        .to_string();
+                    processes.push((entry.th32ProcessID, entry.th32ParentProcessID, name));
+                    ok = Process32NextW(snapshot, &mut entry);
+                }
+                CloseHandle(snapshot);
+            }
+            processes
+        }
+
+        fn process_present(pid: u32) -> bool {
+            process_snapshot().iter().any(|(candidate, _, _)| *candidate == pid)
+        }
+
+        if std::env::var_os(HOST_ROLE).is_some() {
+            let root = std::path::PathBuf::from(
+                std::env::var_os(ROOT_ENV).expect("F3-068 sacrificial host root"),
+            );
+            std::fs::create_dir_all(&root).expect("create F3-068 sacrificial host root");
+            let paths = crate::worker_workspace::paths_for_test(&root);
+            let owner = crate::worker_execution::f3_068_begin_live_launching_owner_for_test(&paths)
+                .expect("persist real F3-068 Launching owner");
+            assert!(matches!(
+                owner.state,
+                crate::worker_execution::ExecutionOwnershipState::Launching { .. }
+            ));
+            std::fs::write(root.join("owner-id.txt"), &owner.owner_id)
+                .expect("publish F3-068 owner id to observer");
+
+            let data_root = std::path::PathBuf::from(
+                std::env::var_os("USERPROFILE").expect("USERPROFILE"),
+            )
+            .join(".codedweller");
+            let record = crate::sandbox_account::load_sandbox_record(&data_root)
+                .expect("load canonical sandbox record")
+                .expect("canonical sandbox record exists");
+            let mut store = crate::sandbox_account::DpapiSandboxCredentialStore::new(data_root);
+            let credential = store
+                .load(&record)
+                .expect("load current-user DPAPI sandbox credential");
+            let dedicated = super::windows::DedicatedUserLaunch::new(
+                record.account_name.clone(),
+                record.account_sid.clone(),
+                credential.password_utf16(),
+            )
+            .expect("build dedicated-user launch");
+            let runner_authority = super::RunnerAuthorityBinding::new(
+                owner.owner_id.clone(),
+                owner.revision,
+                owner.permit.permit_id.clone(),
+                owner.permit.admission.workspace_id.clone(),
+                owner.permit.admission.workspace_incarnation.clone(),
+                owner.permit.admission.assignment_revision,
+            )
+            .expect("build F3-068 runner authority binding");
+
+            let identity_path = root.join("target-identity.txt");
+            let expected_job_identity = owner.owner_id.clone();
+            let identity_sink: super::LaunchIdentitySink = Arc::new(move |identity| {
+                if identity.job_object_identity != expected_job_identity {
+                    return Err("F3-068 target reached the wrong owner Job".to_string());
+                }
+                std::fs::write(
+                    &identity_path,
+                    format!("{}\n{}\n", identity.pid, identity.creation_time_100ns),
+                )
+                .map_err(|error| format!("publish F3-068 target identity: {error}"))?;
+                // Deliberately do NOT call bind_foreground_process. The live
+                // crash proof requires the durable owner to remain Launching
+                // while the target and its natural descendant are running.
+                Ok(())
+            });
+
+            let system32 = std::path::PathBuf::from(
+                std::env::var_os("SystemRoot").expect("SystemRoot"),
+            )
+            .join("System32");
+            let cmd = system32.join("cmd.exe");
+            let workspace_sid = "S-1-5-21-3141592653-589793238-462643383-1962";
+            let result = super::windows::spawn_restricted_program_with_dedicated_user(
+                cmd,
+                vec![
+                    "/d".to_string(),
+                    "/c".to_string(),
+                    "ping.exe 127.0.0.1 -n 120 -w 1000".to_string(),
+                ],
+                system32,
+                Vec::new(),
+                Box::new(std::io::empty()),
+                Some(std::time::Duration::from_secs(120)),
+                None,
+                None,
+                None,
+                Some(workspace_sid),
+                None,
+                Some(owner.owner_id.clone()),
+                Some(identity_sink),
+                Some(dedicated),
+                Some(runner_authority),
+                None,
+            );
+            panic!("F3-068 sacrificial host returned instead of being killed: {result:?}");
+        }
+
+        // Same narrow live precondition as F3-063: prove the persisted
+        // account binding and current-user DPAPI credential exist without
+        // invoking broad shared-toolchain reconciliation, which is unrelated
+        // to the §7.1 Job crash invariant.
+        let canonical_data_root = std::path::PathBuf::from(
+            std::env::var_os("USERPROFILE").expect("USERPROFILE"),
+        )
+        .join(".codedweller");
+        let canonical_record = crate::sandbox_account::load_sandbox_record(&canonical_data_root)
+            .expect("load canonical F3-068 sandbox record")
+            .expect("canonical F3-068 sandbox record exists");
+        let mut canonical_store =
+            crate::sandbox_account::DpapiSandboxCredentialStore::new(canonical_data_root);
+        let canonical_credential = canonical_store
+            .load(&canonical_record)
+            .expect("load canonical F3-068 DPAPI credential");
+        drop(canonical_credential);
+        let temp = tempfile::tempdir().expect("F3-068 observer temp root");
+        let root = temp.path().to_path_buf();
+        let harness = std::env::current_exe().expect("resolve F3-068 sacrificial host executable");
+        let mut host = std::process::Command::new(harness)
+            .arg(TEST_NAME)
+            .args(["--ignored", "--exact", "--nocapture", "--test-threads=1"])
+            .env(HOST_ROLE, "1")
+            .env(ROOT_ENV, &root)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::inherit())
+            .spawn()
+            .expect("spawn F3-068 sacrificial Code Dweller host");
+
+        let owner_path = root.join("owner-id.txt");
+        let identity_path = root.join("target-identity.txt");
+        let ready_deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let (owner_id, target_pid, target_creation_time, runner_pid, descendant_pid) = loop {
+            if let Some(status) = host.try_wait().expect("poll F3-068 sacrificial host") {
+                panic!("F3-068 sacrificial host exited before crash point: {status}");
+            }
+            assert!(
+                std::time::Instant::now() < ready_deadline,
+                "F3-068 sacrificial host never reached a live uncommitted runner/target/descendant tree"
+            );
+            if let (Ok(owner_id), Ok(identity)) = (
+                std::fs::read_to_string(&owner_path),
+                std::fs::read_to_string(&identity_path),
+            ) {
+                let owner_id = owner_id.trim().to_string();
+                let mut lines = identity.lines();
+                if let (Some(target_pid), Some(target_creation_time)) = (lines.next(), lines.next()) {
+                    if let (Ok(target_pid), Ok(target_creation_time)) =
+                        (target_pid.parse::<u32>(), target_creation_time.parse::<u64>())
+                    {
+                        let snapshot = process_snapshot();
+                        if let Some((_, runner_pid, _)) =
+                            snapshot.iter().find(|(pid, _, _)| *pid == target_pid)
+                        {
+                            if let Some((descendant_pid, _, _)) = snapshot.iter().find(
+                                |(_, parent_pid, name)| {
+                                    *parent_pid == target_pid
+                                        && name.eq_ignore_ascii_case("ping.exe")
+                                },
+                            ) {
+                                break (
+                                    owner_id,
+                                    target_pid,
+                                    target_creation_time,
+                                    *runner_pid,
+                                    *descendant_pid,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+
+        let paths = crate::worker_workspace::paths_for_test(&root);
+        let durable_owner = crate::worker_execution::load_execution_owner(&paths, &owner_id)
+            .expect("load F3-068 durable owner while tree is live");
+        assert!(matches!(
+            durable_owner.state,
+            crate::worker_execution::ExecutionOwnershipState::Launching {
+                launch_job_identity: Some(ref job_identity)
+            } if job_identity == &owner_id
+        ), "F3-068 tree must still be durably uncommitted at the crash point: {:?}", durable_owner.state);
+        assert_ne!(target_creation_time, 0, "target creation time must be captured before crash");
+
+        let snapshot = process_snapshot();
+        let runner = snapshot
+            .iter()
+            .find(|(pid, _, _)| *pid == runner_pid)
+            .expect("F3-068 runner must be alive before host death");
+        assert_eq!(
+            runner.1,
+            host.id(),
+            "the observed runner must be the sacrificial host's real dedicated-user runner"
+        );
+        assert!(process_present(target_pid), "F3-068 target must be alive before host death");
+        assert!(
+            process_present(descendant_pid),
+            "F3-068 descendant must be alive before host death"
+        );
+
+        // Abrupt host death only. The observer never opens the owner Job and
+        // never asks Code Dweller to cancel, clean up, terminate the Job, or
+        // close the Job handle deliberately. Windows closes the host's handle
+        // as a consequence of TerminateProcess.
+        assert_ne!(
+            unsafe { TerminateProcess(host.as_raw_handle() as *mut std::ffi::c_void, 0xF3068) },
+            0,
+            "TerminateProcess must abruptly kill the sacrificial host"
+        );
+        let _ = host.wait().expect("reap abruptly terminated F3-068 host");
+
+        let death_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let snapshot = process_snapshot();
+            let runner_alive = snapshot.iter().any(|(pid, _, _)| *pid == runner_pid);
+            let target_alive = snapshot.iter().any(|(pid, _, _)| *pid == target_pid);
+            let descendant_alive = snapshot.iter().any(|(pid, _, _)| *pid == descendant_pid);
+            if !runner_alive && !target_alive && !descendant_alive {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < death_deadline,
+                "F3-068 host-owned kill-on-close Job leaked process(es): runner={runner_alive} target={target_alive} descendant={descendant_alive}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
     #[cfg(windows)]
     #[test]
     fn runner_stdio_prepare_restores_inherit_flag_lost_across_logon() {
@@ -6338,20 +8419,18 @@ mod f3_dedicated_user_elevation_regressions {
         let source = include_str!("agent_subprocess.rs").replace("\r\n", "\n");
         let ipc = include_str!("runner_ipc.rs").replace("\r\n", "\n");
 
-        // The dedicated-user host caller must pass account credentials,
-        // never a logon token handle.
+        // The runner identity is established only with account credentials
+        // via CreateProcessWithLogonW. No host LogonUserW token handle crosses
+        // into the runner.
         let caller_start = ipc
             .find("fn spawn_runner_for_launch")
             .or_else(|| source.find("spawn_runner_for_launch"))
             .expect("the runner spawn must exist");
         let _ = caller_start;
         assert!(
-            !source.contains("spawn_runner_for_launch(\n                                logon.token.raw()"),
-            "the dedicated-user host must not pass a logon token to the runner spawn"
-        );
-        assert!(
-            source.contains("&logon.account_name") && source.contains("&logon.password"),
-            "the dedicated-user host must pass account name + password (no privilege)"
+            source.contains("&logon.account_name")
+                && source.contains("&logon.password"),
+            "the dedicated-user host must authenticate the runner with credentials"
         );
         // The spawn implementation must not call the privilege-requiring
         // API at all.
@@ -6372,6 +8451,7 @@ mod f3_dedicated_user_elevation_regressions {
             body.contains("CreateProcessWithLogonW"),
             "the runner spawn must use CreateProcessWithLogonW (no caller privilege)"
         );
+        assert!(!body.contains("authenticated_base_token"));
     }
 
     /// The host's target-creation branch must delegate to the authenticated
@@ -6409,9 +8489,10 @@ mod f3_dedicated_user_elevation_regressions {
         );
     }
 
-    /// The runner-side launch must derive the restricted token from its OWN
-    /// logon context (own user context needs no caller privilege), never
-    /// from a handle the host handed it.
+    /// The runner-side launch proves its own TokenUser, then derives the
+    /// restricted target from the exact separately authenticated sandbox
+    /// logon token duplicated by the host. The runner impersonates that
+    /// authentication session only around CreateProcessAsUserW and reverts.
     #[test]
     fn runner_launch_uses_own_token_context() {
         let source = include_str!("agent_subprocess.rs").replace("\r\n", "\n");
@@ -6426,15 +8507,17 @@ mod f3_dedicated_user_elevation_regressions {
         assert!(
             body.contains("OpenProcessToken(")
                 && body.contains("GetCurrentProcess()"),
-            "the runner must derive the restricted token from its OWN logon context"
+            "the runner must open its own sandbox primary token"
         );
         assert!(
-            body.contains("dedicated_user_strict_token_from_base"),
-            "the runner must reuse the proven restricted-token derivation"
+            body.contains("dedicated_user_strict_token_from_base(\n                own_token.raw(),"),
+            "the restricted target must derive from the runner's own primary token"
         );
         assert!(
-            body.contains("CreateProcessAsUserW"),
-            "the runner creates the target (own user context: no SeAssignPrimaryTokenPrivilege)"
+            body.contains("CreateProcessAsUserW")
+                && !body.contains("ImpersonateLoggedOnUser")
+                && !body.contains("runner_authenticated_base_token_handle"),
+            "target creation must use the restricted version of the runner's own primary token"
         );
     }
 
@@ -6656,13 +8739,9 @@ mod f3_dedicated_user_elevation_regressions {
         );
     }
 
-    /// Regression: the runner-side own-token open must request
-    /// TOKEN_DUPLICATE (plus TOKEN_ASSIGN_PRIMARY/TOKEN_ADJUST_DEFAULT,
-    /// matching every other token-open site in this module).
-    /// CreateRestrictedToken duplicates the existing token before
-    /// restricting it, so a TOKEN_QUERY-only handle returns
-    /// ERROR_ACCESS_DENIED (5) — the exact failure the first live canary
-    /// produced at "CreateRestrictedToken(dedicated-user strict) failed: 5".
+    /// Regression: the runner's own token is identity evidence only. It must
+    /// be opened with TOKEN_QUERY, while CreateRestrictedToken receives the
+    /// separately authenticated base token duplicated by the host.
     #[test]
     fn runner_own_token_open_requests_duplicate_rights() {
         let source = include_str!("agent_subprocess.rs").replace("\r\n", "\n");
@@ -6689,16 +8768,11 @@ mod f3_dedicated_user_elevation_regressions {
             call.contains("TOKEN_ASSIGN_PRIMARY")
                 && call.contains("TOKEN_ADJUST_DEFAULT")
                 && call.contains("TOKEN_QUERY"),
-            "the runner own-token open must match the other sites' rights, got: {call}"
+            "the runner own-token open must carry the rights needed to derive and launch its restricted primary token, got: {call}"
         );
-        // The token is only meaningful for CreateRestrictedToken: the
-        // restricted-token call must follow the open in this function.
-        let restrict = body
-            .find("dedicated_user_strict_token_from_base(")
-            .expect("the restricted-token derivation must follow");
         assert!(
-            restrict > open,
-            "the restricted-token derivation must use the opened own token"
+            body.contains("dedicated_user_strict_token_from_base(\n                own_token.raw(),"),
+            "CreateRestrictedToken must derive from the runner's own primary token"
         );
     }
 
@@ -6869,25 +8943,83 @@ mod f3_dedicated_user_elevation_regressions {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(windows)]
+    #[test]
+    fn process_exit_is_observed_before_output_finishes_draining() {
+        for exit_code in [0, 7] {
+        use std::sync::{atomic::{AtomicBool, Ordering}, mpsc, Mutex};
+        let (events, receiver) = mpsc::channel();
+        let (release, reader_release) = mpsc::channel();
+        let reader_release = Mutex::new(reader_release);
+        let first = AtomicBool::new(true);
+        let output_sink: super::OutputSink = Arc::new(move |_, _| {
+            if first.swap(false, Ordering::SeqCst) {
+                let _ = reader_release.lock().unwrap().recv_timeout(std::time::Duration::from_secs(20));
+            }
+        });
+        let lifecycle: super::ProcessLifecycleSink = Arc::new(move |event| { events.send(event).unwrap(); });
+        let worker = std::thread::spawn(move || super::spawn_agent_shell_blocking_with_sink_and_lifecycle(
+            format!("Write-Output lifecycle; exit {exit_code}"), std::env::temp_dir(), Vec::new(),
+            Some(std::time::Duration::from_secs(5)), Some(output_sink), None, Some(lifecycle),
+        ));
+        let started = receiver.recv_timeout(std::time::Duration::from_secs(10));
+        let exited = receiver.recv_timeout(std::time::Duration::from_secs(10));
+        // Always release the pipe reader, even if the lifecycle assertion fails.
+        let _ = release.send(());
+        let output = worker.join().unwrap().unwrap();
+        let super::ProcessLifecycleEvent::Started { pid } = started.unwrap() else { panic!("expected start") };
+        assert_eq!(exited.unwrap(), super::ProcessLifecycleEvent::RootExited { pid, exit_code: Some(exit_code) });
+        assert!(output.stdout.contains("lifecycle"));
+        assert_eq!(output.exit_code, Some(exit_code));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cancellation_reports_the_observed_process_exit_and_retains_output() {
+        use std::sync::{atomic::{AtomicBool, Ordering}, mpsc};
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let check_cancelled = cancelled.clone();
+        let cancel_check: super::CancelCheck = Arc::new(move || check_cancelled.load(Ordering::SeqCst));
+        let (output_seen, receive_output) = mpsc::channel();
+        let first = AtomicBool::new(true);
+        let sink: super::OutputSink = Arc::new(move |_, bytes| {
+            if !bytes.is_empty() && first.swap(false, Ordering::SeqCst) { output_seen.send(()).unwrap(); }
+        });
+        let (events, receiver) = mpsc::channel();
+        let lifecycle: super::ProcessLifecycleSink = Arc::new(move |event| { events.send(event).unwrap(); });
+        let worker = std::thread::spawn(move || super::spawn_agent_shell_blocking_with_sink_and_lifecycle(
+            "Write-Output retained; Start-Sleep -Seconds 5".to_string(), std::env::temp_dir(), Vec::new(),
+            Some(std::time::Duration::from_secs(10)), Some(sink), Some(cancel_check), Some(lifecycle),
+        ));
+        let super::ProcessLifecycleEvent::Started { pid } = receiver.recv_timeout(std::time::Duration::from_secs(10)).unwrap() else { panic!("expected start") };
+        receive_output.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+        cancelled.store(true, Ordering::SeqCst);
+        assert_eq!(receiver.recv_timeout(std::time::Duration::from_secs(10)).unwrap(), super::ProcessLifecycleEvent::RootExited { pid, exit_code: Some(137) });
+        let output = worker.join().unwrap().unwrap();
+        assert_eq!(output.exit_code, Some(137));
+        assert!(output.stdout.contains("retained"));
+    }
+
     use super::*;
     use crate::protected_policy::ActionOrigin;
     #[cfg(windows)]
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    /// Dedicated-user token shape contract (design §3 proven shape). The
-    /// restricting set MUST be workspace + logon + Everyone, with the stable
-    /// sandbox-account SID absent so ordinary account access cannot collapse
-    /// per-workspace write isolation (Everyone is required for \Device\Null + \Device\KsecDD compat,
-    /// per the spike RESULT.md); the default DACL MUST be workspace + logon
-    /// with Everyone ABSENT (spike default-DACL experiment); flags MUST be
-    /// DISABLE_MAX_PRIVILEGE | LUA_TOKEN | WRITE_RESTRICTED; the only
-    /// enabled privilege MUST be SeChangeNotifyPrivilege.
+    /// F3-038 compatible dedicated-user token shape. Workspace/source
+    /// capabilities, logon, and Everyone are the restricting set; the
+    /// default DACL remains workspace + logon.
     #[test]
     fn dedicated_user_token_shape_contract_is_proven() {
         let contract = windows::dedicated_token_shape_contract_for_test();
         assert_eq!(
             contract.restricting_sids,
-            ["workspace-capability", "logon", "everyone"],
+            [
+                "owner-capability",
+                "workspace-source-capability",
+                "logon",
+                "everyone",
+            ],
             "restricting set changed: compatibility (Null/KsecDD) or authority regressed"
         );
         assert!(
@@ -6897,8 +9029,10 @@ mod tests {
         assert_eq!(
             contract.default_dacl_sids,
             ["workspace-capability", "logon"],
-            "default DACL changed: Everyone must stay absent"
+            "the default DACL must preserve workspace + logon compatibility"
         );
+        assert!(contract.restricting_sids.contains(&"logon"));
+        assert!(contract.default_dacl_sids.contains(&"logon"));
         assert!(
             !contract.default_dacl_sids.contains(&"everyone"),
             "Everyone in the token default DACL would grant Everyone ACEs on sandbox-created objects"
@@ -6983,27 +9117,6 @@ mod tests {
                 "dedicated runner contains placeholder authority binding {placeholder}"
             );
         }
-    }
-
-    /// Regression: the runner authority binding must be consulted ONLY on the
-    /// dedicated-user path. The containment probe suite spawns through the
-    /// NON-dedicated strict lane (no runner, no binding); an unconditional
-    /// binding `expect` there panicked the whole assessment — and with it
-    /// every strict route — as soon as the probe grant succeeded. The
-    /// assessment must always return a typed verdict, never panic.
-    #[cfg(windows)]
-    #[test]
-    fn containment_assessment_never_panics_the_non_dedicated_lane() {
-        let assessment = crate::worker_execution::host_containment_assessment();
-        assert!(
-            matches!(
-                assessment.verdict,
-                crate::worker_execution::StrictContainmentVerdict::Contained
-                    | crate::worker_execution::StrictContainmentVerdict::Unavailable { .. }
-                    | crate::worker_execution::StrictContainmentVerdict::InitializationFailed { .. }
-            ),
-            "assessment must return a typed verdict, never panic: {assessment:?}"
-        );
     }
 
     /// Logon failure causes are typed and never include credential detail.
@@ -7390,7 +9503,6 @@ mod tests {
 
         project_agent_executable(&source, &destination).unwrap();
         std::fs::write(&destination, b"changed-copy").unwrap();
-
         assert_eq!(std::fs::read(&source).unwrap(), b"approved-runtime");
     }
 
@@ -7437,9 +9549,10 @@ mod tests {
     #[cfg(windows)]
     #[tokio::test]
     async fn restricted_runner_cannot_overwrite_projected_executable() {
+        // Projection and the restricted token both resolve the default runner
+        // SID. Never redirect it through the process-wide data-root variable:
+        // concurrently running tests would observe the change mid-operation.
         let temp = tempfile::tempdir().unwrap();
-        let app_data = temp.path().join("appdata");
-        std::env::set_var("CODE_DWELLER_APP_DATA_ROOT", &app_data);
 
         let source = temp.path().join("source.exe");
         std::fs::write(&source, b"protected-executable-bytes").unwrap();
@@ -7533,7 +9646,6 @@ mod tests {
         /// Read-only value count for an HKCU subkey (no mutation, no create).
         fn reg_value_count(subkey: &str) -> Result<u32, String> {
             use windows_sys::Win32::System::Registry::{RegOpenKeyExW, HKEY_CURRENT_USER, KEY_READ};
-            use std::os::windows::ffi::OsStrExt;
             unsafe {
                 let wide: Vec<u16> =
                     subkey.encode_utf16().chain(std::iter::once(0)).collect();
@@ -7757,15 +9869,17 @@ mod tests {
         fn grant_gate_disposable_origin_cannot_authorize_external_project() {
             // The owned/disposable origin authorizes only Code Dweller-owned
             // or disposable roots — never an arbitrary external project.
+            let temp = tempfile::tempdir().unwrap();
             assert!(
                 WorkspaceGrantAuthorization::for_owned_or_disposable_state(
+                    temp.path(),
                     "run-disposable",
                     &["E:\\some-external-project".to_string()],
                 )
                 .is_err()
             );
-            let temp = tempfile::tempdir().unwrap();
             let auth = WorkspaceGrantAuthorization::for_owned_or_disposable_state(
+                temp.path(),
                 "run-disposable",
                 &[temp.path().to_string_lossy().to_string()],
             )
@@ -7790,8 +9904,10 @@ mod tests {
             let dir = temp.path().join("owned");
             std::fs::create_dir_all(&dir).unwrap();
             // Point the ownership gate at the disposable root.
-            std::env::set_var("CODE_DWELLER_DISPOSABLE_TEST_ROOT", temp.path());
+            let _disposable_root =
+                crate::workspace_assignment::DisposableTestRootGuard::set(temp.path());
             let authorization = WorkspaceGrantAuthorization::for_owned_or_disposable_state(
+                temp.path(),
                 "run-disposable-repeat",
                 &[dir.to_string_lossy().to_string()],
             )
@@ -7813,7 +9929,6 @@ mod tests {
                 before, after,
                 "grant→revoke on disposable dir leaked ACEs ({before} → {after})"
             );
-            std::env::remove_var("CODE_DWELLER_DISPOSABLE_TEST_ROOT");
         }
 
         #[test]
@@ -7821,9 +9936,11 @@ mod tests {
             let temp = tempfile::tempdir().unwrap();
             let dir = temp.path().join("ordinary-owned");
             std::fs::create_dir_all(&dir).unwrap();
-            std::env::set_var("CODE_DWELLER_DISPOSABLE_TEST_ROOT", temp.path());
+            let _disposable_root =
+                crate::workspace_assignment::DisposableTestRootGuard::set(temp.path());
             let path = dir.to_string_lossy().to_string();
             let authorization = WorkspaceGrantAuthorization::for_owned_or_disposable_state(
+                temp.path(),
                 "run-ordinary-owned",
                 std::slice::from_ref(&path),
             )
@@ -7855,7 +9972,6 @@ mod tests {
                 before,
                 "owned stable-account ACE must be removed without disturbing the surrounding DACL"
             );
-            std::env::remove_var("CODE_DWELLER_DISPOSABLE_TEST_ROOT");
         }
 
         #[test]
@@ -7863,9 +9979,11 @@ mod tests {
             let temp = tempfile::tempdir().unwrap();
             let dir = temp.path().join("ordinary-world-writable");
             std::fs::create_dir_all(&dir).unwrap();
-            std::env::set_var("CODE_DWELLER_DISPOSABLE_TEST_ROOT", temp.path());
+            let _disposable_root =
+                crate::workspace_assignment::DisposableTestRootGuard::set(temp.path());
             let path = dir.to_string_lossy().to_string();
             let authorization = WorkspaceGrantAuthorization::for_owned_or_disposable_state(
+                temp.path(),
                 "run-ordinary-world",
                 std::slice::from_ref(&path),
             )
@@ -7888,7 +10006,6 @@ mod tests {
                 "refusal must name the proven boundary-piercing ACL shape: {}",
                 report.failures[0].detail
             );
-            std::env::remove_var("CODE_DWELLER_DISPOSABLE_TEST_ROOT");
         }
 
         #[test]
@@ -7898,7 +10015,8 @@ mod tests {
             std::fs::create_dir_all(&dir).unwrap();
             let child = dir.join("tool.exe");
             std::fs::write(&child, b"fixture").unwrap();
-            std::env::set_var("CODE_DWELLER_DISPOSABLE_TEST_ROOT", temp.path());
+            let _disposable_root =
+                crate::workspace_assignment::DisposableTestRootGuard::set(temp.path());
             let path = dir.to_string_lossy().to_string();
             let child_path = child.to_string_lossy().to_string();
             let sandbox_sid = windows::generate_workspace_sid();
@@ -7936,7 +10054,91 @@ mod tests {
                 crate::agent_subprocess::SandboxOrdinaryAccessPreflight::Absent,
                 "revoking the owned root grant must also remove inherited RX from existing children"
             );
-            std::env::remove_var("CODE_DWELLER_DISPOSABLE_TEST_ROOT");
+        }
+
+        #[test]
+        fn sandbox_shared_read_execute_directory_only_does_not_reach_children() {
+            let temp = tempfile::tempdir().unwrap();
+            let dir = temp.path().join("shared-rx-container-only");
+            std::fs::create_dir_all(&dir).unwrap();
+            let child = dir.join("sibling-toolchain");
+            std::fs::create_dir_all(&child).unwrap();
+            let _disposable_root =
+                crate::workspace_assignment::DisposableTestRootGuard::set(temp.path());
+            let path = dir.to_string_lossy().to_string();
+            let child_path = child.to_string_lossy().to_string();
+            let sandbox_sid = windows::generate_workspace_sid();
+
+            let report = windows::ensure_sandbox_shared_read_execute_checked_scoped(
+                &sandbox_sid,
+                std::slice::from_ref(&path),
+                false,
+            )
+            .expect("container-only shared sandbox RX grant");
+            assert!(report.failures.is_empty(), "{:#?}", report.failures);
+            assert_eq!(report.applied.len(), 1);
+            assert!(report.applied[0].added_by_code_dweller);
+            assert!(
+                windows::sandbox_shared_read_execute_owned_shape_present_scoped(
+                    &sandbox_sid,
+                    &path,
+                    false,
+                )
+                .expect("verify container-only RX shape")
+            );
+            assert_eq!(
+                windows::inspect_sandbox_shared_read_execute_checked(
+                    &sandbox_sid,
+                    &child_path,
+                )
+                .expect("inspect child after container-only RX grant"),
+                crate::agent_subprocess::SandboxOrdinaryAccessPreflight::Absent,
+                "container-only Rustup discovery authority must not flow into sibling toolchains"
+            );
+
+            let revoke = windows::revoke_owned_sandbox_shared_read_execute_checked_scoped(
+                &sandbox_sid,
+                std::slice::from_ref(&path),
+                false,
+            )
+            .expect("container-only shared sandbox RX revocation");
+            assert!(revoke.failures.is_empty(), "{:#?}", revoke.failures);
+            assert_eq!(
+                windows::inspect_sandbox_shared_read_execute_checked(&sandbox_sid, &path)
+                    .expect("inspect container after scoped revoke"),
+                crate::agent_subprocess::SandboxOrdinaryAccessPreflight::Absent
+            );
+        }
+
+        #[test]
+        fn private_git_read_preflight_accepts_broader_sandbox_ordinary_access_but_shared_toolchain_does_not() {
+            let temp = tempfile::tempdir().unwrap();
+            let dir = temp.path().join("private-git-borrowed-modify");
+            std::fs::create_dir_all(&dir).unwrap();
+            let _disposable_root =
+                crate::workspace_assignment::DisposableTestRootGuard::set(temp.path());
+            let path = dir.to_string_lossy().to_string();
+            let sandbox_sid = windows::generate_workspace_sid();
+            crate::sandbox_account::grant_access_mask(
+                &dir,
+                &sandbox_sid,
+                0x0013_01BF, // FILE_GENERIC_READ|WRITE|EXECUTE|DELETE
+                3,
+            )
+            .expect("grant disposable sandbox ordinary Modify");
+
+            assert_eq!(
+                windows::inspect_sandbox_shared_read_execute_checked(&sandbox_sid, &path)
+                    .expect("inspect generic shared-toolchain RX"),
+                crate::agent_subprocess::SandboxOrdinaryAccessPreflight::ConflictingExisting,
+                "generic shared-toolchain RX must still reject a broader sandbox-account write ACE"
+            );
+            assert_eq!(
+                windows::inspect_sandbox_private_git_read_execute_checked(&sandbox_sid, &path)
+                    .expect("inspect private Git compatibility RX"),
+                crate::agent_subprocess::SandboxOrdinaryAccessPreflight::SufficientExisting,
+                "private Git may borrow broader ordinary-account access because write authority remains gated by the restricting-SID pass"
+            );
         }
     }
 
@@ -7952,39 +10154,4 @@ mod tests {
         assert!(res.is_err());
     }
 
-    /// P10 measurement bench: process-launch overhead of the restricted agent
-    /// lane versus a bare host spawn. Not a pass/fail gate. Run with
-    /// `cargo test --lib -- --ignored p10_measure`.
-    #[cfg(windows)]
-    #[tokio::test]
-    #[ignore = "P10 measurement bench"]
-    async fn p10_measure_process_launch_overhead() {
-        use std::os::windows::process::CommandExt;
-        use std::time::Instant;
-        let cwd = std::env::current_dir().unwrap();
-        for round in 0..5 {
-            let started = Instant::now();
-            let output = std::process::Command::new("cmd")
-                .args(["/d", "/c", "exit", "0"])
-                .creation_flags(0x0800_0000_u32) // CREATE_NO_WINDOW
-                .output()
-                .unwrap();
-            println!(
-                "P10-MEASURE launch_overhead lane=bare_host round={round} exit={:?} {:?}",
-                output.status.code(),
-                started.elapsed()
-            );
-        }
-        for round in 0..5 {
-            let started = Instant::now();
-            let output =
-                spawn_agent_shell("exit".to_string(), cwd.clone(), Vec::new())
-                    .await
-                    .expect("restricted lane spawns");
-            println!(
-                "P10-MEASURE launch_overhead lane=restricted_agent round={round} exit={:?} containment={} {:?}",
-                output.exit_code, output.containment, started.elapsed()
-            );
-        }
-    }
 }

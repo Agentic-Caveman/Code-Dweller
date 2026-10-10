@@ -1,6 +1,87 @@
 use std::path::PathBuf;
 
 fn main() {
+    // Baked into the compiled binary, never read from the mutable runtime
+    // environment. The release gate supplies an exact commit and per-build id;
+    // a normal local build can still run without either release-only field.
+    println!("cargo:rerun-if-env-changed=CODE_DWELLER_RELEASE_COMMIT");
+    println!("cargo:rerun-if-env-changed=CODE_DWELLER_RELEASE_BUILD_ID");
+    let release_commit = std::env::var("CODE_DWELLER_RELEASE_COMMIT").ok();
+    let release_build_id = std::env::var("CODE_DWELLER_RELEASE_BUILD_ID").ok();
+    assert_eq!(
+        release_commit.is_some(),
+        release_build_id.is_some(),
+        "release commit and build id must be supplied together"
+    );
+    let commit = if let Some(expected) = release_commit {
+        assert!(
+            expected.len() == 40 && expected.bytes().all(|byte| byte.is_ascii_hexdigit()),
+            "CODE_DWELLER_RELEASE_COMMIT must be a full 40-digit Git SHA"
+        );
+        let repo_head = std::process::Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(std::env::var("CARGO_MANIFEST_DIR").unwrap())
+            .output()
+            .expect("release build requires Git to verify the source revision");
+        assert!(repo_head.status.success(), "could not resolve release source revision");
+        let actual = String::from_utf8(repo_head.stdout).expect("Git SHA is UTF-8");
+        assert_eq!(
+            actual.trim(),
+            expected,
+            "release source revision changed after preflight"
+        );
+        expected
+    } else {
+        "development-unverified".to_owned()
+    };
+    let build_id = release_build_id.unwrap_or_else(|| "development-unverified".to_owned());
+    assert!(
+        !build_id.is_empty()
+            && build_id.len() <= 128
+            && build_id.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-'),
+        "build id must be 1-128 ASCII alphanumeric or hyphen characters"
+    );
+    println!("cargo:rustc-env=CODE_DWELLER_BUILD_COMMIT={commit}");
+    println!("cargo:rustc-env=CODE_DWELLER_BUILD_ID={build_id}");
+
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        // Unit-test executables do not receive Tauri's application manifest.
+        // The Windows UI bindings used by the library import TaskDialogIndirect,
+        // which only exists in Common Controls v6. Without this test-only
+        // activation-context dependency, Windows binds comctl32 v5.82 and the
+        // test process dies in the loader with STATUS_ENTRYPOINT_NOT_FOUND
+        // before Rust's test harness starts.
+        let out_dir = PathBuf::from(
+            std::env::var_os("OUT_DIR").expect("Cargo must set OUT_DIR for Windows builds"),
+        );
+        let common_controls_manifest = out_dir.join("common-controls-v6.manifest");
+        std::fs::write(
+            &common_controls_manifest,
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <dependency>
+    <dependentAssembly>
+      <assemblyIdentity
+        type="win32"
+        name="Microsoft.Windows.Common-Controls"
+        version="6.0.0.0"
+        processorArchitecture="*"
+        publicKeyToken="6595b64144ccf1df"
+        language="*"
+      />
+    </dependentAssembly>
+  </dependency>
+</assembly>
+"#,
+        )
+        .expect("write Common Controls v6 linker manifest");
+        println!("cargo:rustc-link-arg=/MANIFEST:EMBED");
+        println!(
+            "cargo:rustc-link-arg=/MANIFESTINPUT:{}",
+            common_controls_manifest.display()
+        );
+    }
+
     println!("cargo:rustc-check-cfg=cfg(code_dweller_internal_flint_oracle)");
     println!("cargo:rerun-if-env-changed=CODE_DWELLER_INTERNAL_FLINT_ORACLE");
     println!("cargo:rerun-if-changed=flint-oracle");
@@ -53,5 +134,17 @@ fn main() {
         println!("cargo:rustc-cfg=code_dweller_internal_flint_oracle");
     }
 
-    tauri_build::build()
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        // The linker manifest above is byte-for-byte the same Common Controls
+        // v6 dependency as tauri-build 2.6.3's default Windows app manifest.
+        // Keep one manifest source for both unit-test executables and the app;
+        // otherwise the app links Tauri's RT_MANIFEST resource plus
+        // /MANIFESTINPUT and fails with CVT1100 duplicate resource.
+        let attributes = tauri_build::Attributes::new().windows_attributes(
+            tauri_build::WindowsAttributes::new_without_app_manifest(),
+        );
+        tauri_build::try_build(attributes).expect("failed to run tauri build script");
+    } else {
+        tauri_build::build()
+    }
 }

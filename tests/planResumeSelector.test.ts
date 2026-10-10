@@ -6,7 +6,6 @@ import {
   resumablePlanCandidates,
   type PlanResumeCandidate,
 } from "../src/components/PlanResumeSelector";
-import { PlanTasksPanelView } from "../src/components/PlanTasksPanel";
 import type { PlanArtifact, PlanArtifactSlice } from "../src/stores/planArtifactStore";
 
 function plan(overrides: Partial<PlanArtifact> = {}): PlanArtifact {
@@ -46,7 +45,6 @@ function slice(current: PlanArtifact, taskCount = 4): PlanArtifactSlice {
     })),
     summary: null,
     deliverables: [],
-    tasksPanelVisible: true,
     artifactFocusNonce: 0,
   };
 }
@@ -107,25 +105,12 @@ describe("interrupted-plan selector behavior", () => {
     expect(errorMarkup).toContain("This plan has no ready resume checkpoint.");
   });
 
-  test("the slim planner renders Resume beneath its own scrollable checklist", () => {
-    const current = plan();
-    const projection = slice(current, 27);
-    const markup = renderToStaticMarkup(
-      createElement(PlanTasksPanelView, {
-        active: true,
-        current: projection.current,
-        tasks: projection.tasks,
-        projections: { "session-a:plan-a:r1": projection },
-        activeSessionId: "session-a",
-        selectPlan: () => undefined,
-        visible: true,
-        dismiss: () => undefined,
-        resumePlan: async () => true,
-      }),
-    );
-    expect(markup).toContain('data-testid="plan-task-list"');
-    expect(markup).toContain('data-testid="plan-tasks-resume"');
-    expect(markup).toContain("Resume plan");
-    expect(markup).toContain("3 of 27 tasks done");
+  test("interrupted-plan recovery lives in Artifacts only; no task overlay duplicates it", () => {
+    const { existsSync, readFileSync } = require("node:fs") as typeof import("node:fs");
+    const root = new URL("../src/", import.meta.url);
+    expect(existsSync(new URL("components/PlanTasksPanel.tsx", root))).toBe(false);
+    const artifacts = readFileSync(new URL("components/ArtifactsTab.tsx", root), "utf8");
+    expect(artifacts).toContain("<PlanResumeSelector");
+    expect(artifacts).toContain("resumablePlanCandidates(projections, activeSessionId)");
   });
 });

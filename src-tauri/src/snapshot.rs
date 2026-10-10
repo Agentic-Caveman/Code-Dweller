@@ -25,6 +25,7 @@ const SNAPSHOT_DIRS: &[&str] = &[
 
 const FIXED_TRIGGERS: &[&str] = &[
     "pre-restore",
+    "pre-data-import-overwrite",
     "autonomous-session-start",
     "pre-knowledge-graph-write",
     "pre-soul-write",
@@ -207,7 +208,17 @@ fn copy_dir_recursive(src: &Path, dest: &Path) -> CommandResult<()> {
         if file_type.is_dir() {
             copy_dir_recursive(&src_path, &dest_path)?;
         } else if file_type.is_file() {
-            fs::copy(&src_path, &dest_path).map_err(|error| {
+            // Snapshots include live session JSON. A long fs::copy keeps its
+            // source open and otherwise races Windows atomic session replace.
+            let is_live_session_json = src_path.extension().is_some_and(|ext| ext == "json")
+                && src_path.parent().and_then(Path::file_name).is_some_and(|name| name == "sessions");
+            let copied = if is_live_session_json {
+                crate::sessions::with_session_file_read(&src_path, || fs::copy(&src_path, &dest_path))
+                    .map_err(|error| CommandError::SnapshotFailed(format!("lock session snapshot {}: {error}", src_path.display())))?
+            } else {
+                fs::copy(&src_path, &dest_path)
+            };
+            copied.map_err(|error| {
                 CommandError::SnapshotFailed(format!(
                     "copy {} to {}: {error}",
                     src_path.display(),
@@ -306,6 +317,7 @@ fn is_allowed_trigger(trigger: &str) -> bool {
     }
     false
 }
+
 
 fn make_snapshot_id(trigger: &str) -> String {
     let timestamp = Utc::now().format("%Y-%m-%dT%H-%M-%S-%9fZ").to_string();

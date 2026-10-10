@@ -1,9 +1,11 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { ChevronDown, Maximize2 } from "lucide-react";
 import { ChatMessageMarkdown } from "./ChatMessageMarkdown";
 import { ToolTimelineBlock, TurnDiffCards } from "./ToolTimelineBlock";
-import { AgentRunEvidenceCard, type AgentRunEvidenceArtifact } from "./AgentRunEvidenceCard";
+import { AgentRunEvidenceCard, type AgentRunEvidenceArtifact, type RunEvidenceDisposition } from "./AgentRunEvidenceCard";
 import type { ToolTimeline } from "../../lib/toolTimeline";
+import { modeExperiencePolicy } from "../../lib/interactionModePolicy";
+import type { InteractionMode } from "../../stores/chatHistoryStore";
 
 export type ChatTimelineBubblePart =
   | { kind: "reasoning"; id: string; content: string }
@@ -23,32 +25,10 @@ function ReasoningBlock({
 }) {
   const [open, setOpen] = useState(streaming);
   const wasStreamingRef = useRef(streaming);
-  const reasoningScrollRef = useRef<HTMLDivElement | null>(null);
-  const followReasoningBottomRef = useRef(streaming);
-  const userReasoningScrollIntentRef = useRef(false);
-
-  const markReasoningUserScroll = () => {
-    userReasoningScrollIntentRef.current = true;
-  };
-
-  const handleReasoningScroll = () => {
-    const element = reasoningScrollRef.current;
-    if (!element || !userReasoningScrollIntentRef.current) return;
-    userReasoningScrollIntentRef.current = false;
-    const distanceFromBottom = element.scrollHeight - element.scrollTop - element.clientHeight;
-    followReasoningBottomRef.current = distanceFromBottom < 24;
-  };
-
-  useEffect(() => {
-    if (!open || !streaming || !followReasoningBottomRef.current) return;
-    const element = reasoningScrollRef.current;
-    if (element) element.scrollTop = element.scrollHeight;
-  }, [content, open, streaming]);
 
   useEffect(() => {
     if (streaming) {
       wasStreamingRef.current = true;
-      followReasoningBottomRef.current = true;
       setOpen(true);
     } else if (wasStreamingRef.current) {
       wasStreamingRef.current = false;
@@ -73,7 +53,6 @@ function ReasoningBlock({
           data-chat-reasoning-toggle
           aria-expanded={open}
           onClick={() => setOpen((value) => {
-            if (!value && streaming) followReasoningBottomRef.current = true;
             return !value;
           })}
           className="flex min-w-0 flex-1 items-center gap-2 py-1.5 text-left"
@@ -97,13 +76,8 @@ function ReasoningBlock({
       </div>
       {open && (
         <div
-          ref={reasoningScrollRef}
           data-chat-reasoning-scroll
-          onScroll={handleReasoningScroll}
-          onWheel={markReasoningUserScroll}
-          onTouchMove={markReasoningUserScroll}
-          onPointerDown={markReasoningUserScroll}
-          className="max-h-[260px] overflow-auto whitespace-pre-wrap break-words border-l border-[rgba(var(--mode-accent-rgb),0.28)] pl-3 text-body leading-[1.6] text-[var(--text-secondary)]"
+          className="whitespace-pre-wrap break-words border-l border-[rgba(var(--mode-accent-rgb),0.28)] pl-3 text-body leading-[1.6] text-[var(--text-secondary)]"
         >
           {content}
         </div>
@@ -122,12 +96,28 @@ export function ChatTimelineBubble({
   streaming,
   empty,
   onExpandReasoning,
+  interactionMode,
+  runName,
+  runDisposition,
 }: {
   parts: ChatTimelineBubblePart[];
   streaming: boolean;
   empty?: string;
   onExpandReasoning?: (content: string) => void;
+  /** The owning session's mode. Resolved into a presentation policy once,
+   *  here, and handed to every renderer below — no leaf reads a store to
+   *  invent its own. Omitted, the turn renders with full technical detail. */
+  interactionMode?: InteractionMode;
+  /** Resolves a delegated run id to its worker name for operational rows. */
+  runName?: (runId: string) => string | null;
+  /** Where a delegated run's changes stand, from the run projection. */
+  runDisposition?: (runId: string) => RunEvidenceDisposition;
 }) {
+  const policy = modeExperiencePolicy(interactionMode);
+  const toolContext = useMemo(
+    () => ({ detail: policy.toolDetail, runName }),
+    [policy.toolDetail, runName],
+  );
   return (
     <div data-chat-timeline-bubble className="flex min-w-0 flex-col">
       {parts.map((part) => {
@@ -142,11 +132,28 @@ export function ChatTimelineBubble({
           );
         }
         if (part.kind === "tools") {
-          return <ToolTimelineBlock key={part.id} timeline={part.timeline} streaming={streaming} answerStarted={part.answerStarted} />;
+          return (
+            <ToolTimelineBlock
+              key={part.id}
+              timeline={part.timeline}
+              streaming={streaming}
+              answerStarted={part.answerStarted}
+              context={toolContext}
+            />
+          );
         }
-        if (part.kind === "diffs") return <TurnDiffCards key={part.id} timeline={part.timeline} streaming={streaming} />;
+        if (part.kind === "diffs") {
+          return <TurnDiffCards key={part.id} timeline={part.timeline} streaming={streaming} detail={policy.diffDetail} />;
+        }
         if (part.kind === "evidence") {
-          return <AgentRunEvidenceCard key={part.id} artifact={part.artifact} />;
+          return (
+            <AgentRunEvidenceCard
+              key={part.id}
+              artifact={part.artifact}
+              variant={policy.evidenceDetail}
+              disposition={runDisposition?.(part.artifact.runSessionId) ?? null}
+            />
+          );
         }
         return <ChatMessageMarkdown key={part.id} content={part.content} streaming={streaming} />;
       })}

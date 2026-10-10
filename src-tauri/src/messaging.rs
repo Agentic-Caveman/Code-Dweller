@@ -63,6 +63,7 @@ pub struct MessagingRuntimeState {
     worker: Mutex<Option<BridgeWorker>>,
     managed_spawn_count: AtomicU64,
     sidecar_started: AtomicBool,
+    delivery_shutdown: AtomicBool,
 }
 
 impl MessagingRuntimeState {
@@ -83,6 +84,7 @@ impl MessagingRuntimeState {
 
     /// Kill the sidecar (app exit).
     pub fn shutdown(&self) {
+        self.delivery_shutdown.store(true, Ordering::Relaxed);
         if let Ok(mut guard) = self.worker.lock() {
             if let Some(mut worker) = guard.take() {
                 let _ = worker.child.kill();
@@ -91,6 +93,8 @@ impl MessagingRuntimeState {
         }
         self.sidecar_started.store(false, Ordering::Relaxed);
     }
+
+    pub(crate) fn delivery_stopped(&self) -> bool { self.delivery_shutdown.load(Ordering::Relaxed) }
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq, Hash)]
@@ -102,7 +106,7 @@ pub enum MessagingBridgeId {
 }
 
 impl MessagingBridgeId {
-    fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Whatsapp => "whatsapp",
             Self::Telegram => "telegram",
@@ -119,7 +123,7 @@ impl MessagingBridgeId {
         }
     }
 
-    fn label(self) -> &'static str {
+    pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Whatsapp => "WhatsApp",
             Self::Telegram => "Telegram",
@@ -282,6 +286,7 @@ pub struct MessagingState {
     pub task_count: usize,
     pub conversational_voice_replies: bool,
     pub timestamp: String,
+    pub operators: Vec<crate::messaging_control::OperatorGrant>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -441,6 +446,8 @@ struct InboundEnvelope {
     text: Option<String>,
     voice_note_path: Option<String>,
     attachment_kind: Option<String>,
+    #[serde(default)]
+    provider_message_id: Option<String>,
 }
 
 #[tauri::command]
@@ -560,6 +567,7 @@ pub fn messaging_receive_message(
     // Test/dev ingress: same policy pipeline as real sidecar events, without
     // reply delivery.
     let envelope = InboundEnvelope {
+        provider_message_id: None,
         bridge: request.bridge.as_str().to_string(),
         sender_id: request.account.clone(),
         sender_display: request.account.clone(),
@@ -605,61 +613,37 @@ pub struct MessagingBridgeReplyRequest {
     /// this when the inbound message was itself a voice note (voice in → voice
     /// out). Falls back to text if TTS/ffmpeg is unavailable.
     pub voice_note: Option<bool>,
+    pub ingress_receipt: Option<String>,
 }
 
-/// Deliver the final agent response for a bridge-originated chat turn back to
-/// the exact originating chat. The renderer only ever hands over assistant
-/// bubble content — reasoning/tool narration never reaches this command.
+/// Voice replies are attempted immediately; failed transport/synthesis falls
+/// back to durable text delivery to the admitted conversation.
 #[tauri::command]
 pub fn messaging_send_bridge_reply(
-    app: AppHandle,
-    paths: State<'_, CodeDwellerPaths>,
-    runtime: State<'_, MessagingRuntimeState>,
-    request: MessagingBridgeReplyRequest,
+    app: AppHandle, paths: State<'_, CodeDwellerPaths>,
+    runtime: State<'_, MessagingRuntimeState>, request: MessagingBridgeReplyRequest,
 ) -> CommandResult<MessagingSendResult> {
-    let (port, secret) = ensure_sidecar(&app, paths.inner(), runtime.inner())?;
-
-    // Voice-out is best-effort: if TTS/ffmpeg encoding fails we still deliver
-    // the answer as text rather than dropping the reply.
-    let mut voice_note_format = None;
-    let mut voice_note_sent = false;
-    let body = if request.voice_note.unwrap_or(false) {
-        match render_voice_note(paths.inner(), &request.text) {
-            Ok(ogg_path) => {
-                voice_note_sent = true;
-                voice_note_format = Some(MessagingVoiceNoteFormat {
-                    ptt: true,
-                    codec: "opus".to_string(),
-                    sample_rate_hz: 48_000,
-                    channels: 1,
-                    ffmpeg_available: true,
-                });
-                json!({ "chatId": request.chat_id, "voiceNotePath": ogg_path.to_string_lossy() })
-            }
-            Err(_) => json!({ "chatId": request.chat_id, "text": request.text }),
-        }
-    } else {
-        json!({ "chatId": request.chat_id, "text": request.text })
-    };
-
-    sidecar_post(
-        port,
-        &secret,
-        &format!("/bridges/{}/send", request.bridge.as_str()),
-        &body,
-    )?;
-    let mut config = load_config(paths.inner())?;
-    if let Ok(bridge) = config_bridge_mut(&mut config, request.bridge) {
-        bridge.last_outbound_message = Some(request.text.clone());
+    let receipt = request.ingress_receipt.as_deref().ok_or_else(|| CommandError::MessagingFailed("Platform receipt required for bridge replies".into()))?;
+    let origin = crate::messaging_control::verified_route(paths.inner(), receipt)?;
+    if origin.principal.bridge != request.bridge || origin.principal.chat_id != request.chat_id {
+        return Err(CommandError::MessagingFailed("Reply destination does not match admitted message".into()));
     }
-    save_config(paths.inner(), &mut config)?;
-    Ok(MessagingSendResult {
-        bridge: request.bridge,
-        sent: true,
-        voice_note: voice_note_sent,
-        text: request.text,
-        voice_note_format,
-    })
+    if request.voice_note.unwrap_or(false) {
+        let voice = render_voice_note(paths.inner(), &request.text).ok().and_then(|path| {
+            let (port, secret) = ensure_sidecar(&app, paths.inner(), runtime.inner()).ok()?;
+            sidecar_post(port, &secret, &format!("/bridges/{}/send", request.bridge.as_str()),
+                &json!({ "chatId": request.chat_id, "voiceNotePath": path.to_string_lossy() })).ok()
+        });
+        if voice.is_some() {
+            return Ok(MessagingSendResult { bridge: request.bridge, sent: true, voice_note: true,
+                text: request.text, voice_note_format: Some(MessagingVoiceNoteFormat {
+                    ptt: true, codec: "opus".into(), sample_rate_hz: 48_000, channels: 1, ffmpeg_available: true,
+                }) });
+        }
+    }
+    crate::messaging_delivery::enqueue(paths.inner(), origin, format!("reply:{receipt}"), request.text.clone(), None, None)?;
+    Ok(MessagingSendResult { bridge: request.bridge, sent: false, voice_note: false,
+        text: request.text, voice_note_format: None })
 }
 
 #[tauri::command]
@@ -850,7 +834,7 @@ fn install_bridge_inner(app: &AppHandle, paths: &CodeDwellerPaths) -> CommandRes
             })?;
         }
     }
-    copy_dir_recursive(&source.join("adapters"), &target.join("adapters"))?;
+    copy_bridge_source(&source, &target)?;
 
     // `npm ci` when the lockfile came along (reproducible, pinned); else install.
     let has_lock = target.join("package-lock.json").is_file();
@@ -965,6 +949,23 @@ fn read_bridge_version(dir: &std::path::Path) -> Option<String> {
         .map(str::to_string)
 }
 
+/// Refresh code only: preserve installed dependencies and linked accounts.
+fn copy_bridge_source(source: &std::path::Path, target: &std::path::Path) -> CommandResult<()> {
+    fs::create_dir_all(target).map_err(|error| CommandError::MessagingFailed(format!("Create bridge directory: {error}")))?;
+    for entry in fs::read_dir(source).map_err(|error| CommandError::MessagingFailed(format!("Read bundled bridge: {error}")))? {
+        let entry = entry.map_err(|error| CommandError::MessagingFailed(error.to_string()))?;
+        let path = entry.path();
+        if path.is_file() && path.extension().is_some_and(|extension| extension == "mjs") {
+            fs::copy(&path, target.join(entry.file_name())).map_err(|error| CommandError::MessagingFailed(format!("Update bridge source: {error}")))?;
+        }
+    }
+    copy_dir_recursive(&source.join("adapters"), &target.join("adapters"))?;
+    // Commit the version marker last, so a failed/crashed copy is retried.
+    fs::copy(source.join("package.json"), target.join("package.json"))
+        .map_err(|error| CommandError::MessagingFailed(format!("Commit bridge source version: {error}")))?;
+    Ok(())
+}
+
 fn copy_dir_recursive(from: &std::path::Path, to: &std::path::Path) -> CommandResult<()> {
     if !from.is_dir() {
         return Ok(());
@@ -1062,6 +1063,13 @@ fn ensure_sidecar(
     }
 
     let dir = bridge_dir(app, paths)?;
+    let source = bridge_source_dir(app)?;
+    if read_bridge_version(&dir) != read_bridge_version(&source) {
+        copy_bridge_source(&source, &dir)?;
+        if let Some(version) = read_bridge_version(&dir) {
+            crate::deps_install::write_installed_marker(paths, BRIDGE_COMPONENT_ID, &version, None)?;
+        }
+    }
     let port = free_port()?;
     let secret = new_secret();
     // Sidecar stdout/stderr carry the adapters' inbound-drop diagnostics —
@@ -1346,6 +1354,34 @@ fn allowlist_matches(allowlist: &[String], bridge: MessagingBridgeId, sender_id:
     })
 }
 
+pub(crate) fn require_admitted_sender(paths: &CodeDwellerPaths, id: MessagingBridgeId, sender: &str) -> CommandResult<()> {
+    let config = load_config(paths)?;
+    let bridge = config_bridge(&config, id)?;
+    if !allowlist_matches(&bridge.allowlist, id, sender) {
+        return Err(CommandError::MessagingFailed("Sender access was revoked or the bridge disconnected".into()));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn seed_bridge_sender_for_test(paths: &CodeDwellerPaths, sender: &str, allowed: bool) {
+    let mut config = default_config();
+    let bridge = config_bridge_mut(&mut config, MessagingBridgeId::Telegram).unwrap();
+    bridge.connected = true;
+    if allowed { bridge.allowlist.push(sender.into()); }
+    save_config(paths, &mut config).unwrap();
+}
+
+pub(crate) fn send_bridge_text(app: &AppHandle, paths: &CodeDwellerPaths, id: MessagingBridgeId, chat: &str, text: &str, delivery_id: &str) -> CommandResult<()> {
+    let config = load_config(paths)?;
+    if !config_bridge(&config, id)?.connected { return Err(CommandError::MessagingFailed("Bridge disconnected; reply retained for retry".into())); }
+    let runtime = app.state::<MessagingRuntimeState>();
+    let (port, secret) = ensure_sidecar(app, paths, runtime.inner())?;
+    sidecar_post(port, &secret, &format!("/bridges/{}/send", id.as_str()),
+        &json!({ "chatId": chat, "text": text, "deliveryId": delivery_id }))?;
+    Ok(())
+}
+
 fn pairing_code() -> String {
     uuid::Uuid::new_v4()
         .as_bytes()
@@ -1500,6 +1536,53 @@ fn process_inbound(
     bridge.last_chat_id = Some(envelope.chat_id.clone());
     save_config(paths, &mut config)?;
 
+    // Only real authenticated sidecar admission creates remote authority.
+    // The manual receive IPC is a diagnostics surface, not a way to forge it.
+    if sidecar.is_none() {
+        return Ok(rejected_message(bridge_id, envelope.sender_id, "Manual ingress cannot start or authorize remote work"));
+    }
+    let principal = crate::messaging_control::BridgePrincipal {
+        bridge: bridge_id, sender_id: envelope.sender_id.clone(), chat_id: envelope.chat_id.clone(),
+    };
+    let Some((receipt, route)) = crate::messaging_control::admit(paths, principal, envelope.provider_message_id.as_deref())? else {
+        return Ok(rejected_message(bridge_id, envelope.sender_id, "Duplicate platform message"));
+    };
+    let command_result = crate::messaging_control::handle_command(app, paths, &receipt, &body);
+    if let Some(reply) = match command_result {
+        Ok(reply) => reply,
+        Err(error) => Some(format!("Could not process that command: {error:?}")),
+    } {
+        let command = body.split_whitespace().next().unwrap_or("").to_ascii_lowercase();
+        let mut reply_origin = if command == "/session" || command == "/new" {
+            crate::messaging_control::current_route(paths, &route)?
+        } else { route.clone() };
+        if command == "/status" {
+            if let Some(target) = body.split_whitespace().nth(1) { reply_origin.session_id = target.into(); }
+        }
+        let scopes = (command == "/sessions").then(|| crate::messaging_control::reply_scopes(&receipt));
+        if crate::messaging_delivery::enqueue_scoped(paths, reply_origin, format!("command:{receipt}"), reply.clone(), None,
+            Some(body.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase()), scopes).is_err() {
+            let _ = crate::messaging_control::messaging_report_ingress_error(app.clone(), app.state(), receipt.clone());
+        }
+        return Ok(MessagingMessageResult { bridge: bridge_id, account: envelope.sender_id,
+            accepted: true, response_text: Some(reply), transcript, rejected_reason: None });
+    }
+    if let Err(error) = crate::messaging_control::verified_route(paths, &receipt) {
+        let detail = format!("{error:?}");
+        deliver_reply(sidecar, bridge_id, &envelope.chat_id, &detail);
+        return Ok(rejected_message(bridge_id, envelope.sender_id, &detail));
+    }
+    if crate::sessions::read_agent_run(paths, &route.session_id)?.is_some() {
+        let reply = if slash_command {
+            "Worker controls: /status, /requests, /interrupt, /steer <human follow-up>. Select its parent session for main-chat slash commands.".to_string()
+        } else {
+            crate::messaging_control::worker_input(app, paths, &receipt, &body, false)?
+        };
+        crate::messaging_delivery::enqueue(paths, route, format!("worker-ack:{receipt}"), reply.clone(), None, None)?;
+        return Ok(MessagingMessageResult { bridge: bridge_id, account: envelope.sender_id,
+            accepted: true, response_text: Some(reply), transcript, rejected_reason: None });
+    }
+
     // Task-board verbs answer directly; everything else routes into the live
     // caveman chat session via the renderer (the chat pipeline — system
     // prompt, tools, agentic gating — is renderer-orchestrated).
@@ -1509,7 +1592,8 @@ fn process_inbound(
         .map(|_| body["assign ".len()..].trim().to_string())
         .filter(|description| !description.is_empty())
     {
-        let run_id = create_bridge_run(app, paths, bridge_id, &description)?;
+        let run_id = create_bridge_run(app, paths, bridge_id, &description, Some(&route.session_id))?;
+        crate::messaging_control::register_delegation(paths, &receipt, &run_id)?;
         let mut config = load_config(paths)?;
         config.last_run_id = Some(run_id.clone());
         save_config(paths, &mut config)?;
@@ -1519,6 +1603,10 @@ fn process_inbound(
         .map(|_| body["status ".len()..].trim().to_string())
         .filter(|run_id| !run_id.is_empty())
     {
+        if !crate::messaging_control::can_access_session(paths, &route, &run_id)? {
+            deliver_reply(sidecar, bridge_id, &envelope.chat_id, "Run access is not granted. Use /status for the selected session.");
+            return Ok(rejected_message(bridge_id, envelope.sender_id, "Run access is not granted"));
+        }
         match crate::sessions::read_agent_run(paths, &run_id)? {
             Some(run) => format!(
                 "{}: {:?} — {}",
@@ -1531,12 +1619,8 @@ fn process_inbound(
         // Slash commands skip the ack because the renderer returns their
         // deterministic command response immediately without a model turn.
         if !slash_command {
-            deliver_reply(
-                sidecar,
-                bridge_id,
-                &envelope.chat_id,
-                "Received — processing…",
-            );
+            crate::messaging_delivery::enqueue(paths, route.clone(), format!("accepted:{receipt}"),
+                "Message queued for this session. /status, /requests, /interrupt and /steer remain available.".into(), None, None)?;
         }
         let _ = app.emit(
             MESSAGING_AGENT_INBOUND_EVENT,
@@ -1548,6 +1632,9 @@ fn process_inbound(
                 "text": body,
                 "isVoiceTranscript": transcript.is_some(),
                 "timestamp": now(),
+                "ingressReceipt": receipt,
+                "sessionId": route.session_id,
+                "privateSessionId": route.private_session_id,
             }),
         );
         return Ok(MessagingMessageResult {
@@ -1560,7 +1647,7 @@ fn process_inbound(
         });
     };
 
-    deliver_reply(sidecar, bridge_id, &envelope.chat_id, &direct_reply);
+    crate::messaging_delivery::enqueue(paths, route.clone(), format!("task:{receipt}"), direct_reply.clone(), None, None)?;
     if let Ok(mut config) = load_config(paths) {
         if let Ok(bridge) = config_bridge_mut(&mut config, bridge_id) {
             bridge.last_outbound_message = Some(direct_reply.clone());
@@ -1719,6 +1806,7 @@ fn messaging_state(
         .map(|bridge| bridge_card(paths, runtime, bridge))
         .collect::<CommandResult<Vec<_>>>()?;
     Ok(MessagingState {
+        operators: crate::messaging_control::operator_grants(paths)?,
         chunk: "T-30",
         data_root: paths.data_root.to_string_lossy().to_string(),
         config_path: config_path(paths).to_string_lossy().to_string(),
@@ -1931,7 +2019,7 @@ fn assign_task_inner(
     request: MessagingAssignTaskRequest,
 ) -> CommandResult<MessagingTaskResult> {
     ensure_bridge_sender(paths, request.bridge, &request.account)?;
-    let run_id = create_bridge_run(app, paths, request.bridge, &request.description)?;
+    let run_id = create_bridge_run(app, paths, request.bridge, &request.description, None)?;
     let mut config = load_config(paths)?;
     config.last_run_id = Some(run_id.clone());
     save_config(paths, &mut config)?;
@@ -2138,8 +2226,9 @@ fn create_bridge_run(
     paths: &CodeDwellerPaths,
     bridge: MessagingBridgeId,
     description: &str,
+    owner_session: Option<&str>,
 ) -> CommandResult<String> {
-    let session_id = bridge_home_session_id(bridge);
+    let session_id = owner_session.map(str::to_string).unwrap_or_else(|| bridge_home_session_id(bridge));
     crate::sessions::ensure_session(paths, &session_id, &format!("{} bridge", bridge.as_str()))?;
     let (soul_id, profile, requirements) = bridge_run_authority_policy();
     // A bridge delegation has no model-authored isolation field: it follows
@@ -2376,13 +2465,18 @@ fn normalize_config(config: &mut MessagingConfig) {
         MessagingBridgeId::Discord => 2,
     });
     for bridge in &mut config.bridges {
-        // A disconnected bridge has no real identity yet, so it must not show a
-        // fabricated account or a seeded allowlist — that read as "placeholder
-        // stuff" in the UI. The real account (and its allowlist seed) is set by
-        // the connect flow / sidecar `connected` event. Only a connected bridge
-        // with a real account seeds an empty allowlist here.
+        // Remove identities seeded by the old demo setup without discarding
+        // user-configured senders or identities reported by a live connection.
         if !bridge.connected {
-            if bridge.registered_account.ends_with(":unregistered") {
+            let legacy_account = match bridge.bridge {
+                MessagingBridgeId::Whatsapp => "whatsapp:+15550100",
+                MessagingBridgeId::Telegram => "telegram:@codedweller-user",
+                MessagingBridgeId::Discord => "discord:LisaDM#0001",
+            };
+            bridge.allowlist.retain(|account| account != legacy_account);
+            if bridge.registered_account == legacy_account
+                || bridge.registered_account.ends_with(":unregistered")
+            {
                 bridge.registered_account.clear();
             }
         } else if bridge.allowlist.is_empty() && !bridge.registered_account.trim().is_empty() {
@@ -2481,6 +2575,50 @@ mod tests {
         all_permitted_tools, attenuate_tools_for_profile, derive_semantic_authority,
         DelegationProfile, SemanticAuthority,
     };
+
+    #[test]
+    fn bridge_code_update_includes_helpers_and_preserves_dependencies() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("source"); let target = temp.path().join("target");
+        std::fs::create_dir_all(source.join("adapters")).unwrap();
+        std::fs::create_dir_all(target.join("node_modules")).unwrap();
+        std::fs::write(source.join("package.json"), r#"{"version":"0.2.0"}"#).unwrap();
+        std::fs::write(source.join("server.mjs"), "import './message-parts.mjs'").unwrap();
+        std::fs::write(source.join("message-parts.mjs"), "export const helper = true").unwrap();
+        std::fs::write(source.join("adapters/fixture.mjs"), "adapter").unwrap();
+        std::fs::write(target.join("node_modules/keep"), "installed").unwrap();
+        super::copy_bridge_source(&source, &target).unwrap();
+        assert!(target.join("message-parts.mjs").is_file());
+        assert_eq!(std::fs::read_to_string(target.join("node_modules/keep")).unwrap(), "installed");
+        assert_eq!(super::read_bridge_version(&target).as_deref(), Some("0.2.0"));
+    }
+
+    #[test]
+    fn normalization_removes_disconnected_legacy_demo_accounts_only() {
+        let mut config = super::default_config();
+        for (bridge, demo) in config.bridges.iter_mut().zip([
+            "whatsapp:+15550100", "telegram:@codedweller-user", "discord:LisaDM#0001",
+        ]) {
+            bridge.registered_account = demo.to_string();
+            bridge.allowlist = vec![demo.to_string(), "123456789".to_string()];
+        }
+        super::normalize_config(&mut config);
+        for bridge in &config.bridges {
+            assert!(bridge.registered_account.is_empty());
+            assert_eq!(bridge.allowlist, vec!["123456789"]);
+        }
+        let bridge = &mut config.bridges[2];
+        bridge.registered_account = "discord:real-bot".to_string();
+        super::normalize_config(&mut config);
+        assert_eq!(config.bridges[2].registered_account, "discord:real-bot");
+
+        let bridge = &mut config.bridges[2];
+        bridge.connected = true;
+        bridge.registered_account = "discord:LisaDM#0001".to_string();
+        bridge.allowlist = vec![bridge.registered_account.clone()];
+        super::normalize_config(&mut config);
+        assert_eq!(config.bridges[2].allowlist, vec!["discord:LisaDM#0001"]);
+    }
 
     #[test]
     fn bridge_assignment_uses_explicit_supported_execution_authority() {

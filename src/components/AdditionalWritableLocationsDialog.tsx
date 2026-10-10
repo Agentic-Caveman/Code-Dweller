@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { FolderPlus, X } from "lucide-react";
+import { useDismissableOverlay } from "../lib/useDismissableOverlay";
 import {
   addAdditionalWritableLocation,
   listAdditionalWritableLocations,
@@ -60,17 +61,16 @@ export function AdditionalWritableLocationsDialog({
     }
   };
 
+  const overlayRef = useDismissableOverlay<HTMLDivElement>(true, onClose);
+
   return (
     <div
+      ref={overlayRef}
       className="fixed inset-0 z-50 flex items-center justify-center bg-[rgba(0,0,0,0.55)]"
       role="dialog"
       aria-label="Additional writable locations"
-      onClick={onClose}
     >
-      <div
-        className="w-[420px] rounded-panel border border-[var(--glass-border-hi)] bg-[rgba(24,24,28,0.99)] p-4 shadow-[0_12px_34px_rgba(0,0,0,0.46)]"
-        onClick={(event) => event.stopPropagation()}
-      >
+      <div className="w-[420px] rounded-panel border border-[var(--glass-border-hi)] bg-[rgba(24,24,28,0.99)] p-4 shadow-[0_12px_34px_rgba(0,0,0,0.46)]">
         <div className="mb-2 flex items-center justify-between">
           <h3 className="text-ui font-semibold text-[var(--text-primary)]">
             Additional writable locations

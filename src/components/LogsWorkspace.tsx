@@ -12,7 +12,6 @@ import {
   RefreshCw,
   Search,
   ShieldCheck,
-  Terminal,
   X,
 } from "lucide-react";
 import { useLogsStore, type DetailLoadState } from "../stores/logsStore";
@@ -20,6 +19,7 @@ import { groupIntoTurns, turnCountsLabel, type RuntimeTurn } from "../lib/runtim
 import { Dropdown } from "./ui/Dropdown";
 import {
   buildDetailModel,
+  buildReadableActivityDetail,
   buildReadableActivityRow,
   buildReadableEventRow,
   buildSessionOption,
@@ -27,8 +27,10 @@ import {
   humanizeType,
   LOG_CATEGORY_LABELS,
   LOG_PRESET_QUERIES,
+  resolveAttentionSummary,
   type LogCategoryValue,
 } from "../lib/runtimeLogsNavigator";
+import { presentReadableOutcome } from "../lib/toolTimelinePresentation";
 import type {
   LogEventDetail,
   LogEventRecord,
@@ -39,39 +41,28 @@ import type {
 import { logsGetRuntimeDoctor } from "../ipc/logs";
 
 const CATEGORY_OPTIONS: Array<{ value: LogCategoryValue; label: string; hint: string }> = [
-  { value: "overview", label: "Everything", hint: "Readable session activity" },
-  { value: "tools", label: "Flint & tools", hint: "Commands and tool calls" },
-  { value: "permissions", label: "Permissions", hint: "Allowed and denied actions" },
-  { value: "errors", label: "Errors", hint: "Failures and blocked work" },
-  { value: "model_reasoning", label: "Model activity", hint: "Inference and finalization" },
-  { value: "raw_events", label: "Raw proof", hint: "Indexed event records" },
+  { value: "overview", label: "Activity", hint: "Readable session activity" },
+  { value: "tools", label: "Actions", hint: "Commands, edits, and tool actions" },
+  { value: "permissions", label: "Approvals", hint: "Allowed, denied, and waiting approvals" },
+  { value: "errors", label: "Issues", hint: "Failures, interruptions, and work needing attention" },
+  { value: "raw_events", label: "Technical records", hint: "Exact indexed event records" },
 ];
-
-function compactId(value?: string | null) {
-  if (!value) return "not linked";
-  return value.length > 18 ? `${value.slice(0, 8)}...${value.slice(-6)}` : value;
-}
 
 function RuntimeMetric({
   value,
   label,
   status,
+  coverage,
 }: {
   value: string | number;
   label: string;
-  status: "measured" | "inferred" | "unavailable";
+  status: "measured" | "unavailable";
+  coverage: "observed" | "missing" | "corrupt" | "unavailable" | "partial";
 }) {
-  const shown = status === "unavailable" ? "Unavailable" : value;
+  if (status !== "measured" || coverage !== "observed" || value === 0 || value === "") return null;
   return (
     <span className="flex items-center gap-1.5">
-      <span>{shown} {label}</span>
-      <span className={`rounded px-1 py-0.5 text-micro font-semibold uppercase ${
-        status === "measured"
-          ? "bg-[rgba(74,170,111,0.12)] text-[var(--status-green)]"
-          : status === "inferred"
-            ? "bg-[rgba(224,130,48,0.12)] text-[var(--status-amber)]"
-            : "bg-[rgba(140,140,150,0.12)] text-[var(--text-muted)]"
-      }`}>{status}</span>
+      <span>{value} {label}</span>
     </span>
   );
 }
@@ -81,7 +72,6 @@ export function LogsWorkspace() {
   const sessions = useLogsStore((state) => state.sessions);
   const facets = useLogsStore((state) => state.facets);
   const activities = useLogsStore((state) => state.activities);
-  const turns = useMemo(() => groupIntoTurns(activities), [activities]);
   const events = useLogsStore((state) => state.events);
   const warnings = useLogsStore((state) => state.warnings);
   const activityDetail = useLogsStore((state) => state.activityDetail);
@@ -100,15 +90,22 @@ export function LogsWorkspace() {
   const hasQueried = useLogsStore((state) => state.hasQueried);
   const activityCount = useLogsStore((state) => state.activityCount);
   const activityHasMore = useLogsStore((state) => state.activityHasMore);
+  const activityCoverage = useLogsStore((state) => state.activityCoverage);
+  const activitySummary = useLogsStore((state) => state.activitySummary);
+  const activityFacets = useLogsStore((state) => state.activityFacets);
+  const lastRefreshedAt = useLogsStore((state) => state.lastRefreshedAt);
+  const loadingOlder = useLogsStore((state) => state.loadingOlder);
   const setFilters = useLogsStore((state) => state.setFilters);
   const loadInitial = useLogsStore((state) => state.loadInitial);
   const loadFacets = useLogsStore((state) => state.loadFacets);
   const query = useLogsStore((state) => state.query);
+  const loadOlder = useLogsStore((state) => state.loadOlder);
   const rebuild = useLogsStore((state) => state.rebuild);
   const selectActivity = useLogsStore((state) => state.selectActivity);
   const selectEvent = useLogsStore((state) => state.selectEvent);
   const [filtersOpen, setFiltersOpen] = useState(false);
   const [doctor, setDoctor] = useState<RuntimeDoctorReport | null>(null);
+  const [questionView, setQuestionView] = useState<"all" | "issues" | "changes" | "time">("all");
 
   useEffect(() => {
     void loadInitial();
@@ -150,6 +147,7 @@ export function LogsWorkspace() {
       setDoctor(null);
       return;
     }
+    setDoctor(null);
     let cancelled = false;
     void logsGetRuntimeDoctor(filters.sessionId)
       .then((report) => {
@@ -166,14 +164,60 @@ export function LogsWorkspace() {
   const sessionOptions = useMemo(() => sessions.map(buildSessionOption), [sessions]);
   const showingRawEvents = filtersRequireRawEvents(filters);
   const shownCount = showingRawEvents ? events.length : activities.length;
-  const proofFilterCount = [filters.eventType, filters.status, filters.cause, filters.logFile].filter(Boolean).length;
+  const proofFilterCount = showingRawEvents
+    ? [filters.eventType, filters.status, filters.cause, filters.logFile].filter(Boolean).length
+    : [filters.status].filter(Boolean).length;
   const selectedCategory = filters.category || "overview";
+  const selectedSession = sessions.find((session) => session.sessionId === filters.sessionId) ?? null;
+  const recordedRange = activityCoverage?.from || activityCoverage?.through
+    ? `${formatDiagnosticTime(activityCoverage?.from)} → ${formatDiagnosticTime(activityCoverage?.through)}`
+    : "Recorded range unavailable";
+  // Evidence coverage describes how much history was read. It says nothing
+  // about whether the work succeeded, so it is never styled as a success.
+  const coverageLabel = activityCoverage
+    ? activityCoverage.complete && !activityCoverage.truncated
+      ? `History coverage: Complete · ${activityCoverage.eventCount.toLocaleString()} events`
+      : `History coverage: Partial · ${activityCoverage.eventCount.toLocaleString()} events${activityCoverage.missingSources.length ? ` · missing ${activityCoverage.missingSources.join(", ")}` : ""}`
+    : "History coverage: not loaded";
+  const terminalState = activitySummary?.state && activitySummary.state !== "unknown"
+    ? humanizeType(activitySummary.state)
+    : "Outcome not recorded";
+  const terminalStateNote = activitySummary?.state && activitySummary.state !== "unknown"
+    ? null
+    : "This session predates or ended without an authoritative finalization record.";
+  const unresolvedIssue = activitySummary?.unresolvedIncidents[0] ?? null;
+  const attentionValue = unresolvedIssue
+    ?? resolveAttentionSummary(
+      activitySummary?.currentAttention,
+      (id) => resolveAttentionFromActivities(id, activities),
+    );
+  const attentionNeedsWork = Boolean(unresolvedIssue) || activitySummary?.attentionState === "needs_attention";
+  const turns = useMemo(() => {
+    const grouped = groupIntoTurns(activities);
+    // Every question view answers in the readable vocabulary, so a turn header
+    // never shows the backend's `Tool executed: edit_file` underneath the row.
+    const readable = grouped.map((turn) => ({ ...turn, title: readableTurnTitle(turn) }));
+    if (questionView === "issues") {
+      return readable.filter((turn) => turn.outcome !== "completed" && turn.outcome !== "answered");
+    }
+    if (questionView === "changes") {
+      // The backend already records which actions change things, so this asks
+      // that field instead of pattern-matching tool names in the UI.
+      return readable.filter((turn) => turn.activities.some((activity) => changesSomething(activity.action)));
+    }
+    if (questionView === "time") {
+      return [...readable].sort((left, right) => (right.durationMs ?? -1) - (left.durationMs ?? -1));
+    }
+    return readable;
+  }, [activities, questionView]);
 
   const selectCategory = (category: LogCategoryValue) => {
-    setFilters({ category, eventType: "", status: "", cause: "" });
+    setQuestionView("all");
+    setFilters({ category, eventType: "", status: "", cause: "", logFile: "" });
   };
 
   const clearFilters = () => {
+    setQuestionView("all");
     setFilters({
       category: "overview",
       eventType: "",
@@ -187,7 +231,7 @@ export function LogsWorkspace() {
   return (
     <div
       data-testid="runtime-logs-workspace"
-      className="absolute bottom-6 left-[92px] right-6 top-[60px] flex min-w-0 flex-col gap-3 overflow-hidden"
+      className="absolute bottom-6 left-[92px] right-6 top-[60px] flex min-w-0 flex-col gap-3 overflow-auto pr-1"
     >
       <section className="shrink-0 rounded-[var(--r-md)] border border-[var(--glass-border)] bg-[var(--glass-bg-faint)] p-3.5">
         <div className="flex items-start justify-between gap-4">
@@ -202,32 +246,27 @@ export function LogsWorkspace() {
               </div>
             </div>
           </div>
-          <div className="flex shrink-0 items-center gap-2">
-            <div className="hidden h-8 items-center gap-1.5 rounded-panel border border-[rgba(var(--mode-accent-rgb),0.2)] bg-[rgba(var(--mode-accent-rgb),0.07)] px-2.5 text-meta font-semibold text-[var(--mode-accent)] lg:flex">
-              <Terminal size={12} /> Flint runtime
-            </div>
-            <button
-              type="button"
-              title="Rebuild the local log index"
-              aria-label="Rebuild the local log index"
-              onClick={() => void rebuild()}
-              disabled={rebuilding}
-              className="flex h-8 items-center justify-center gap-1.5 rounded-panel border border-[var(--glass-border)] bg-[rgba(16,16,18,0.3)] px-2.5 text-meta font-semibold text-[var(--text-secondary)] transition hover:border-[rgba(var(--mode-accent-rgb),0.28)] hover:text-[var(--mode-accent)] disabled:opacity-50"
-            >
-              <RefreshCw size={12} className={rebuilding ? "animate-spin" : ""} />
-              {rebuilding ? "Rebuilding" : "Rebuild index"}
-            </button>
-          </div>
+          <button
+            type="button"
+            title="Refresh runtime history"
+            onClick={() => void query()}
+            disabled={!filters.sessionId || loading}
+            className="flex h-8 shrink-0 items-center justify-center gap-1.5 rounded-panel border border-[var(--glass-border)] bg-[rgba(16,16,18,0.3)] px-2.5 text-meta font-semibold text-[var(--text-secondary)] transition hover:border-[rgba(var(--mode-accent-rgb),0.28)] hover:text-[var(--mode-accent)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[rgba(var(--mode-accent-rgb),0.45)] disabled:opacity-50"
+          >
+            <RefreshCw size={12} className={loading ? "animate-spin" : ""} />
+            {loading ? "Refreshing" : "Refresh"}
+          </button>
         </div>
 
-        <div className="mt-3 grid grid-cols-[minmax(210px,0.85fr)_minmax(260px,1.8fr)_auto] gap-2.5">
+        <div className="mt-3 grid grid-cols-1 gap-2.5 md:grid-cols-[minmax(210px,0.85fr)_minmax(260px,1.8fr)_auto]">
           <SelectField
             label="Session"
             value={filters.sessionId}
             disabled={loadingMeta}
-            onChange={(sessionId) =>
-              setFilters({ sessionId, category: "overview", eventType: "", status: "", cause: "" })
-            }
+            onChange={(sessionId) => {
+              setDoctor(null);
+              setFilters({ sessionId, category: "overview", eventType: "", status: "", cause: "", logFile: "" });
+            }}
             options={sessionOptions}
             placeholder={loadingMeta ? "Loading sessions..." : "Choose a session"}
           />
@@ -250,6 +289,47 @@ export function LogsWorkspace() {
             <Filter size={12} /> More filters{proofFilterCount ? ` · ${proofFilterCount}` : ""}
             {filtersOpen ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
           </button>
+        </div>
+
+        {filters.sessionId ? (
+          <div className="mt-3 rounded-panel border border-[var(--glass-border)] bg-[rgba(16,16,18,0.22)] p-3">
+            <div className="flex flex-wrap items-start justify-between gap-2">
+              <div className="min-w-0">
+                <div className="break-words text-body font-semibold text-[var(--text-primary)]">
+                  {selectedSession?.title?.trim() || selectedSession?.sessionId || filters.sessionId}
+                </div>
+                <div className="mt-1 text-label text-[var(--text-muted)]">{recordedRange}</div>
+              </div>
+              <div className="rounded-full border border-[var(--glass-border)] bg-[rgba(16,16,18,0.28)] px-2 py-0.5 text-label font-semibold text-[var(--text-secondary)]">
+                {coverageLabel}
+              </div>
+            </div>
+            <div className="mt-2 grid grid-cols-1 gap-2 text-meta sm:grid-cols-2 xl:grid-cols-4">
+              <SessionFact label="Outcome" value={terminalState} note={terminalStateNote} />
+              <SessionFact label="Task result" value={activitySummary?.taskResult ? humanizeType(activitySummary.taskResult) : "Not recorded"} note={activitySummary?.taskResult ? null : "No authoritative task result was recorded."} />
+              <SessionFact label="Needs attention" value={attentionValue} tone={attentionNeedsWork ? "warning" : "default"} />
+              <SessionFact label="Last refresh" value={lastRefreshedAt ? formatDiagnosticTime(lastRefreshedAt) : "Not refreshed"} />
+            </div>
+          </div>
+        ) : null}
+
+        <div className="mt-2.5 flex flex-wrap items-center gap-1.5" aria-label="Runtime questions">
+          {([
+            ["issues", "What went wrong?"],
+            ["changes", "What changed?"],
+            ["time", "Where did time go?"],
+          ] as const).map(([value, label]) => (
+            <button
+              key={value}
+              type="button"
+              aria-pressed={questionView === value}
+              disabled={!filters.sessionId || showingRawEvents}
+              onClick={() => setQuestionView((current) => current === value ? "all" : value)}
+              className={`inline-flex h-7 items-center rounded-full border px-2.5 text-meta font-semibold transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[rgba(var(--mode-accent-rgb),0.4)] disabled:opacity-40 ${questionView === value ? "border-[rgba(var(--mode-accent-rgb),0.38)] bg-[rgba(var(--mode-accent-rgb),0.12)] text-[var(--mode-accent)]" : "border-[var(--glass-border)] text-[var(--text-secondary)]"}`}
+            >
+              {label}
+            </button>
+          ))}
         </div>
 
         <div className="mt-2.5 flex flex-wrap items-center gap-1.5" aria-label="Log categories">
@@ -288,92 +368,108 @@ export function LogsWorkspace() {
 
         {filtersOpen ? (
           <div className="mt-3 rounded-panel border border-[var(--glass-border)] bg-[rgba(16,16,18,0.22)] p-3">
-            <div className="grid grid-cols-2 gap-2.5 xl:grid-cols-4">
-              <SelectField
-                label="Exact event type"
-                value={filters.eventType}
-                disabled={!filters.sessionId || !facets}
-                onChange={(eventType) => setFilters({ eventType })}
-                options={(facets?.eventTypes ?? []).map((value) => ({ value, label: humanizeType(value) }))}
-                placeholder="Any event type"
-              />
-              <SelectField
-                label="Status"
-                value={filters.status}
-                disabled={!filters.sessionId || !facets}
-                onChange={(status) => setFilters({ status })}
-                options={(facets?.statuses ?? []).map((value) => ({ value, label: humanizeType(value) }))}
-                placeholder="Any status"
-              />
-              <SelectField
-                label="Cause"
-                value={filters.cause}
-                disabled={!filters.sessionId || !facets}
-                onChange={(cause) => setFilters({ cause })}
-                options={(facets?.causes ?? []).map((value) => ({ value, label: humanizeType(value) }))}
-                placeholder="Any cause"
-              />
-              <SelectField
-                label="Source file"
-                value={filters.logFile}
-                onChange={(logFile) => setFilters({ logFile })}
-                options={(facets?.logFiles ?? files?.files ?? []).map((value) => ({ value, label: value }))}
-                placeholder="All indexed files"
-              />
-            </div>
-            <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
-              <span className="mr-1 text-label font-semibold uppercase tracking-[0.08em] text-[var(--text-muted)]">Find proof for</span>
-              {Object.entries(LOG_PRESET_QUERIES).map(([key, preset]) => {
-                const active = filters.eventType === preset.eventTypeFilter;
-                return (
-                  <button
-                    key={key}
-                    type="button"
-                    disabled={!filters.sessionId}
-                    onClick={() => setFilters({ eventType: active ? "" : preset.eventTypeFilter })}
-                    className={`inline-flex h-6 items-center rounded-control border px-2 text-label font-semibold transition disabled:opacity-40 ${
-                      active
-                        ? "border-[rgba(var(--mode-accent-rgb),0.34)] bg-[rgba(var(--mode-accent-rgb),0.12)] text-[var(--mode-accent)]"
-                        : "border-[var(--glass-border)] text-[var(--text-secondary)]"
-                    }`}
-                  >
-                    {preset.label}
-                  </button>
-                );
-              })}
-              <span className="ml-auto text-label text-[var(--text-muted)]">Exact filters show raw indexed records.</span>
-            </div>
+            {showingRawEvents ? (
+              <>
+                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 xl:grid-cols-4">
+                  <SelectField
+                    label="Exact event type"
+                    value={filters.eventType}
+                    disabled={!filters.sessionId || !facets}
+                    onChange={(eventType) => setFilters({ eventType })}
+                    options={(facets?.eventTypes ?? []).map((value) => ({ value, label: humanizeType(value) }))}
+                    placeholder="Any event type"
+                  />
+                  <SelectField
+                    label="Exact status"
+                    value={filters.status}
+                    disabled={!filters.sessionId || !facets}
+                    onChange={(status) => setFilters({ status })}
+                    options={(facets?.statuses ?? []).map((value) => ({ value, label: humanizeType(value) }))}
+                    placeholder="Any exact status"
+                  />
+                  <SelectField
+                    label="Exact cause"
+                    value={filters.cause}
+                    disabled={!filters.sessionId || !facets}
+                    onChange={(cause) => setFilters({ cause })}
+                    options={(facets?.causes ?? []).map((value) => ({ value, label: humanizeType(value) }))}
+                    placeholder="Any cause"
+                  />
+                  <SelectField
+                    label="Source record"
+                    value={filters.logFile}
+                    onChange={(logFile) => setFilters({ logFile })}
+                    options={(facets?.logFiles ?? files?.files ?? []).map((value) => ({ value, label: value }))}
+                    placeholder="All indexed files"
+                  />
+                </div>
+                <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
+                  <span className="mr-1 text-label font-semibold uppercase tracking-[0.08em] text-[var(--text-muted)]">Technical shortcuts</span>
+                  {Object.entries(LOG_PRESET_QUERIES).map(([key, preset]) => {
+                    const active = filters.eventType === preset.eventTypeFilter;
+                    return (
+                      <button
+                        key={key}
+                        type="button"
+                        disabled={!filters.sessionId}
+                        onClick={() => setFilters({ eventType: active ? "" : preset.eventTypeFilter })}
+                        className={`inline-flex h-6 items-center rounded-control border px-2 text-label font-semibold transition disabled:opacity-40 ${active ? "border-[rgba(var(--mode-accent-rgb),0.34)] bg-[rgba(var(--mode-accent-rgb),0.12)] text-[var(--mode-accent)]" : "border-[var(--glass-border)] text-[var(--text-secondary)]"}`}
+                      >
+                        {preset.label}
+                      </button>
+                    );
+                  })}
+                  <span className="ml-auto text-label text-[var(--text-muted)]">These filters operate on exact indexed records.</span>
+                </div>
+              </>
+            ) : (
+              <div className="max-w-sm">
+                <SelectField
+                  label="Outcome / status"
+                  value={filters.status}
+                  disabled={!filters.sessionId}
+                  onChange={(status) => setFilters({ status })}
+                  options={[...new Set(["recovered", "unresolved", "needs_attention", "completed", "cancelled", ...(activityFacets?.statuses ?? [])])].map((value) => ({ value, label: humanizeType(value) }))}
+                  placeholder="Any outcome or status"
+                />
+              </div>
+            )}
           </div>
         ) : null}
 
-        {doctor && doctor.toolLoopEfficiency.toolCalls > 0 ? (
-          <div
-            data-testid="runtime-doctor-efficiency"
-            className="mt-3 rounded-panel border border-[rgba(var(--mode-accent-rgb),0.22)] bg-[rgba(var(--mode-accent-rgb),0.055)] p-3"
-          >
-            <div className="flex items-start gap-2.5">
-              <div className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-panel bg-[rgba(var(--mode-accent-rgb),0.12)] text-[var(--mode-accent)]">
-                <Gauge size={13} />
-              </div>
-              <div className="min-w-0 flex-1">
-                <div className="text-meta font-semibold text-[var(--text-primary)]">Runtime Doctor · tool-loop efficiency</div>
-                <div className="mt-1 grid grid-cols-2 gap-x-5 gap-y-1 text-label text-[var(--text-secondary)] lg:grid-cols-4">
-                  <RuntimeMetric value={doctor.toolLoopEfficiency.modelRounds} label="model rounds" status={doctor.metricStatus.modelRounds} />
-                  <RuntimeMetric value={doctor.toolLoopEfficiency.toolCalls} label="tool calls" status={doctor.metricStatus.toolCalls} />
-                  <RuntimeMetric value={doctor.toolLoopEfficiency.failedAttempts} label="failed attempts" status={doctor.metricStatus.failedAttempts} />
-                  <RuntimeMetric value={doctor.toolLoopEfficiency.cacheHits} label="cache hits" status={doctor.metricStatus.cacheHits} />
-                  <RuntimeMetric value={doctor.toolLoopEfficiency.validationRuns} label="validation runs" status={doctor.metricStatus.validationRuns} />
-                  <RuntimeMetric value={doctor.toolLoopEfficiency.repairDepthMax} label="max recovery depth" status={doctor.metricStatus.repairDepthMax} />
-                  <RuntimeMetric value={formatDuration(doctor.toolLoopEfficiency.modelWaitMs)} label="model wait" status={doctor.metricStatus.modelWaitMs} />
-                  <RuntimeMetric value={formatDuration(doctor.toolLoopEfficiency.permissionWaitMs)} label="permission wait" status={doctor.metricStatus.permissionWaitMs} />
-                </div>
-                <div className="mt-1.5 text-label leading-4 text-[var(--text-muted)]">
-                  {doctor.findings.join(" ")}
-                </div>
-              </div>
+        <details className="mt-3 rounded-panel border border-[var(--glass-border)] bg-[rgba(16,16,18,0.18)] p-2.5">
+          <summary className="cursor-pointer rounded-control text-meta font-semibold text-[var(--text-secondary)] outline-none focus-visible:ring-2 focus-visible:ring-[rgba(var(--mode-accent-rgb),0.42)]">
+            Diagnostics and maintenance
+          </summary>
+          <div className="mt-3 flex flex-col gap-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="text-label text-[var(--text-muted)]">Rebuild only when the local index itself is stale or damaged.</div>
+              <button
+                type="button"
+                onClick={() => void rebuild()}
+                disabled={rebuilding}
+                className="flex h-8 items-center gap-1.5 rounded-panel border border-[var(--glass-border)] px-2.5 text-meta font-semibold text-[var(--text-secondary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[rgba(var(--mode-accent-rgb),0.42)] disabled:opacity-50"
+              >
+                <RefreshCw size={12} className={rebuilding ? "animate-spin" : ""} /> {rebuilding ? "Rebuilding" : "Rebuild index"}
+              </button>
             </div>
+            {doctor ? (
+              <div data-testid="runtime-doctor-efficiency" className="rounded-panel border border-[rgba(var(--mode-accent-rgb),0.18)] p-2.5">
+                <div className="flex items-center gap-2 text-meta font-semibold text-[var(--text-primary)]"><Gauge size={12} /> Runtime Doctor</div>
+                <div className="mt-1.5 grid grid-cols-1 gap-x-5 gap-y-1 text-label text-[var(--text-secondary)] sm:grid-cols-2 lg:grid-cols-4">
+                  <RuntimeMetric value={doctor.toolLoopEfficiency.modelRounds} label="model rounds" status={doctor.metricStatus.modelRounds} coverage={doctor.metricCoverage.modelRounds} />
+                  <RuntimeMetric value={doctor.toolLoopEfficiency.toolCalls} label="tool calls" status={doctor.metricStatus.toolCalls} coverage={doctor.metricCoverage.toolCalls} />
+                  <RuntimeMetric value={doctor.toolLoopEfficiency.failedAttempts} label="failed attempts" status={doctor.metricStatus.failedAttempts} coverage={doctor.metricCoverage.failedAttempts} />
+                  <RuntimeMetric value={doctor.toolLoopEfficiency.cacheHits} label="cache hits" status={doctor.metricStatus.cacheHits} coverage={doctor.metricCoverage.cacheHits} />
+                  <RuntimeMetric value={doctor.toolLoopEfficiency.validationRuns} label="validation runs" status={doctor.metricStatus.validationRuns} coverage={doctor.metricCoverage.validationRuns} />
+                  <RuntimeMetric value={formatDuration(doctor.toolLoopEfficiency.modelWaitMs)} label="model wait" status={doctor.metricStatus.modelWaitMs} coverage={doctor.metricCoverage.modelWaitMs} />
+                  <RuntimeMetric value={formatDuration(doctor.toolLoopEfficiency.permissionWaitMs)} label="permission wait" status={doctor.metricStatus.permissionWaitMs} coverage={doctor.metricCoverage.permissionWaitMs} />
+                </div>
+                {doctor.findings.length ? <div className="mt-2 text-label leading-4 text-[var(--text-muted)]">{doctor.findings.join(" ")}</div> : null}
+              </div>
+            ) : null}
           </div>
-        ) : null}
+        </details>
 
         {(error || warnings.length > 0) && (
           <div className="mt-3 flex max-h-20 items-start gap-2 overflow-auto rounded-panel border border-[rgba(224,130,48,0.28)] bg-[rgba(224,130,48,0.07)] px-2.5 py-2 text-meta text-[var(--status-amber)]">
@@ -382,7 +478,7 @@ export function LogsWorkspace() {
               {error ? <div>{error}</div> : null}
               {warnings.slice(0, 4).map((warning) => (
                 <div key={`${warning.warningId}-${warning.logFileRef ?? "index"}-${warning.lineNumber ?? 0}`}>
-                  {warning.message}
+                  <span className="font-semibold">{warning.warningId === "logs-session-unlinkable" ? "Session coverage:" : "Index health:"}</span> {warning.message}
                 </div>
               ))}
             </div>
@@ -390,16 +486,22 @@ export function LogsWorkspace() {
         )}
       </section>
 
-      <section className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-[var(--r-md)] border border-[var(--glass-border)] bg-[var(--glass-bg-faint)]">
+      <section className="flex flex-none flex-col rounded-[var(--r-md)] border border-[var(--glass-border)] bg-[var(--glass-bg-faint)]">
         <div className="flex h-11 shrink-0 items-center justify-between border-b border-[var(--glass-border)] px-3.5">
           <div className="min-w-0">
             <div className="text-body font-semibold text-[var(--text-primary)]">
-              {showingRawEvents ? "Indexed event proof" : "Readable session timeline"}
+              {showingRawEvents ? "Technical records" : "Activity"}
             </div>
             <div className="mt-0.5 text-label text-[var(--text-muted)]">
               {showingRawEvents
-                ? "Exact records are shown without hiding correlation or source evidence."
-                : "Commands, permissions, failures, and model activity are grouped into human-readable moments."}
+                ? "Exact indexed records with correlation and source evidence."
+                : questionView === "time"
+                  ? "Longest recorded turns first."
+                  : questionView === "changes"
+                    ? "Turns that contain recorded file-changing actions."
+                    : questionView === "issues"
+                      ? "Turns with failures, interruptions, or current attention."
+                      : "Actions, approvals, issues, and finalization are grouped into readable turns."}
             </div>
           </div>
           <div className="mono shrink-0 text-label text-[var(--text-muted)]">
@@ -407,7 +509,7 @@ export function LogsWorkspace() {
           </div>
         </div>
 
-        <div className="min-h-0 flex-1 overflow-auto">
+        <div>
           {resultsLoadState !== "loaded" ? (
             <ResultsState
               state={resultsLoadState}
@@ -433,20 +535,40 @@ export function LogsWorkspace() {
                 />
               );
             })
+          ) : turns.length === 0 ? (
+            <EmptyState
+              icon={<Search size={16} />}
+              title="No loaded activity matches this question"
+              body={activityHasMore ? "Load older activity to search farther back in this session." : "Choose another question or clear filters."}
+            />
           ) : (
-            turns.map((turn, index) => (
-              <TurnGroup
-                key={turn.key}
-                turn={turn}
-                // The most recent turn is the one you came to read.
-                defaultOpen={index === 0}
-                selectedActivityId={selectedActivityId}
-                detailLoadState={detailLoadState}
-                detailError={detailError}
-                activityDetail={activityDetail}
-                onSelectActivity={selectActivity}
-              />
-            ))
+            <>
+              {turns.map((turn, index) => (
+                <TurnGroup
+                  key={turn.key}
+                  turn={turn}
+                  // The most recent turn is the one you came to read.
+                  defaultOpen={index === 0 && questionView !== "time"}
+                  selectedActivityId={selectedActivityId}
+                  detailLoadState={detailLoadState}
+                  detailError={detailError}
+                  activityDetail={activityDetail}
+                  onSelectActivity={selectActivity}
+                />
+              ))}
+              {activityHasMore ? (
+                <div className="flex justify-center p-3">
+                  <button
+                    type="button"
+                    disabled={loadingOlder}
+                    onClick={() => void loadOlder()}
+                    className="rounded-panel border border-[var(--glass-border)] px-3 py-1.5 text-meta font-semibold text-[var(--text-secondary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[rgba(var(--mode-accent-rgb),0.42)] disabled:opacity-50"
+                  >
+                    {loadingOlder ? "Loading older activity…" : `Load older · ${Math.max(0, activityCount - activities.length)} remaining`}
+                  </button>
+                </div>
+              ) : null}
+            </>
           )}
         </div>
       </section>
@@ -501,7 +623,7 @@ function ResultsState({
         body={
           sessionUnlinkable
             ? "This older session was recorded before session-tagged logging, so its runtime history cannot be linked. New sessions are linked automatically."
-            : "Try a broader phrase, choose Everything, or clear the exact event filters."
+            : "Try a broader phrase, choose Activity, or clear the technical filters."
         }
       />
     );
@@ -522,6 +644,26 @@ function EmptyState({ icon, title, body, action }: { icon: React.ReactNode; titl
       <div className="text-body font-semibold text-[var(--text-primary)]">{title}</div>
       <div className="mt-1 max-w-lg text-meta leading-4 text-[var(--text-muted)]">{body}</div>
       {action ? <div className="mt-3">{action}</div> : null}
+    </div>
+  );
+}
+
+function SessionFact({
+  label,
+  value,
+  note,
+  tone = "default",
+}: {
+  label: string;
+  value: string;
+  note?: string | null;
+  tone?: "default" | "warning";
+}) {
+  return (
+    <div className="min-w-0 rounded-control border border-[var(--glass-border)] bg-[rgba(16,16,18,0.2)] px-2.5 py-2">
+      <div className="mono text-micro uppercase tracking-[0.08em] text-[var(--text-muted)]">{label}</div>
+      <div className={`mt-1 break-words text-meta font-semibold ${tone === "warning" ? "text-[var(--status-amber)]" : "text-[var(--text-primary)]"}`}>{value}</div>
+      {note ? <div className="mt-1 text-micro leading-3 text-[var(--text-muted)]">{note}</div> : null}
     </div>
   );
 }
@@ -577,7 +719,7 @@ function TurnGroup({
         type="button"
         aria-expanded={open}
         onClick={() => setOpen((value) => !value)}
-        className="flex w-full items-center gap-3 border-b border-[var(--glass-border)] bg-[rgba(16,16,18,0.34)] px-3.5 py-2 text-left transition hover:bg-[rgba(231,229,224,0.04)]"
+        className="flex w-full flex-wrap items-center gap-2 border-b border-[var(--glass-border)] bg-[rgba(16,16,18,0.34)] px-3.5 py-2 text-left transition hover:bg-[rgba(231,229,224,0.04)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[rgba(var(--mode-accent-rgb),0.42)] sm:flex-nowrap sm:gap-3"
       >
         <span className="mono w-[64px] shrink-0 text-label text-[var(--text-muted)]">
           {formatActivityTime(turn.startedAt)}
@@ -622,7 +764,7 @@ function ActivityRow({
         type="button"
         aria-expanded={active}
         onClick={onClick}
-        className="grid w-full grid-cols-[72px_minmax(0,1fr)_104px_18px] gap-3 px-3.5 py-3 text-left transition hover:bg-[rgba(231,229,224,0.04)]"
+        className="grid w-full grid-cols-[54px_minmax(0,1fr)_18px] gap-2 px-3 py-3 text-left transition hover:bg-[rgba(231,229,224,0.04)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[rgba(var(--mode-accent-rgb),0.42)] sm:grid-cols-[64px_minmax(0,1fr)_104px_18px] sm:gap-3 sm:px-3.5"
       >
         <div className="pt-0.5">
           <div className="mono text-label text-[var(--text-muted)]">{formatActivityTime(activity.startedAt)}</div>
@@ -647,13 +789,13 @@ function ActivityRow({
           ) : null}
           <div className="mt-1.5 line-clamp-2 text-meta leading-4 text-[var(--text-secondary)]">{row.description}</div>
         </div>
-        <div className="pt-0.5 text-right">
+        <div className="col-start-2 row-start-2 pt-0.5 text-left sm:col-start-3 sm:row-start-1 sm:text-right">
           <span className={`inline-flex rounded-full border px-2 py-0.5 text-label font-semibold ${tone.badge}`}>
             {row.statusLabel}
           </span>
           <div className="mono mt-2 text-micro text-[var(--text-muted)]">{formatDuration(activity.durationMs)}</div>
         </div>
-        <div className="pt-1 text-[var(--text-muted)]">{active ? <ChevronDown size={14} /> : <ChevronRight size={14} />}</div>
+        <div className="col-start-3 row-start-1 pt-1 text-[var(--text-muted)] sm:col-start-4">{active ? <ChevronDown size={14} /> : <ChevronRight size={14} />}</div>
       </button>
       {active ? (
         <InlineDetailState state={detailState} error={detailError}>
@@ -665,81 +807,98 @@ function ActivityRow({
 }
 
 function ActivityDetailPanel({ detail }: { detail: RuntimeActivityDetail }) {
-  const [copied, setCopied] = useState(false);
-  const row = buildReadableActivityRow(detail.activity);
-  // The row above already carries the title and the description. Repeating
-  // either here is the same sentence a third and fourth time.
-  const candidate = detail.whatHappened === detail.activity.title ? row.description : detail.whatHappened;
-  const whatHappened = candidate && candidate !== row.title && candidate !== row.description ? candidate : null;
-  const permission = permissionFromSummary(detail.activity.summary);
+  const [copyState, setCopyState] = useState<"idle" | "summary" | "technical" | "error">("idle");
+  const readable = buildReadableActivityDetail(detail.activity);
+  const permission = detail.activity.kind === "permissionDecision"
+    ? humanizeType(detail.activity.consequence ?? detail.activity.status ?? "recorded")
+    : null;
 
-  const handleCopy = () => {
+  const summaryText = () => {
     const lines = [
-      "Code Dweller - Session diagnostic",
-      `Activity: ${row.title}`,
-      `Time: ${formatDiagnosticTime(detail.activity.startedAt)}`,
-      `Status: ${row.statusLabel}`,
-      `Runtime: ${row.runtimeLabel ?? "not recorded"}`,
-      `Command / target: ${row.primaryValue ?? "not recorded"}`,
+      "Code Dweller - Runtime activity summary",
+      `Activity: ${readable.title}`,
+      `Time: ${readable.started ?? "not recorded"}`,
+      `Result: ${readable.result}`,
+      `Affected: ${readable.affected ?? "not recorded"}`,
       "",
       "What happened:",
-      whatHappened ?? row.description,
-      "",
-      "Timeline:",
-      ...detail.timelineSummary,
+      readable.narrative,
     ];
-    void navigator.clipboard.writeText(lines.join("\n")).then(() => {
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 1800);
-    });
+    return lines.join("\n");
+  };
+  const technicalText = () => [
+    ...detail.whereItHappened,
+    ...detail.technicalDetails,
+    "",
+    JSON.stringify(detail.rawEvents, null, 2),
+  ].join("\n");
+  const copy = async (kind: "summary" | "technical") => {
+    try {
+      await navigator.clipboard.writeText(kind === "summary" ? summaryText() : technicalText());
+      setCopyState(kind);
+      window.setTimeout(() => setCopyState("idle"), 1800);
+    } catch {
+      setCopyState("error");
+    }
   };
 
   return (
     <div className="px-3.5 pb-3.5">
       <div className="rounded-panel border border-[rgba(var(--mode-accent-rgb),0.2)] bg-[rgba(10,10,12,0.34)] p-3">
-        <div className="flex items-center justify-between gap-3">
-          <div className="flex min-w-0 flex-wrap items-center gap-2">
-            <span className="text-meta font-semibold uppercase tracking-[0.08em] text-[var(--mode-accent)]">Readable detail</span>
-            {detail.activity.requestId ? <EvidencePill label="request" value={detail.activity.requestId} /> : null}
-            {detail.activity.runId ? <EvidencePill label="run" value={detail.activity.runId} /> : null}
-            {detail.activity.toolCallId ? <EvidencePill label="tool" value={detail.activity.toolCallId} /> : null}
+        <div className="flex items-center justify-end gap-1.5">
+            <button
+              type="button"
+              onClick={() => void copy("summary")}
+              className="inline-flex h-7 items-center gap-1.5 rounded-panel border border-[var(--glass-border)] px-2.5 text-label font-semibold text-[var(--text-secondary)] hover:text-[var(--text-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[rgba(var(--mode-accent-rgb),0.42)]"
+            >
+              {copyState === "summary" ? <Check size={11} /> : <Copy size={11} />} {copyState === "summary" ? "Copied" : "Copy summary"}
+            </button>
+            <button
+              type="button"
+              onClick={() => void copy("technical")}
+              className="inline-flex h-7 items-center gap-1.5 rounded-panel border border-[var(--glass-border)] px-2.5 text-label font-semibold text-[var(--text-secondary)] hover:text-[var(--text-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[rgba(var(--mode-accent-rgb),0.42)]"
+            >
+              {copyState === "technical" ? <Check size={11} /> : <Copy size={11} />} {copyState === "technical" ? "Copied" : "Copy technical details"}
+            </button>
           </div>
-          <button
-            type="button"
-            onClick={handleCopy}
-            className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-panel border border-[var(--glass-border)] px-2.5 text-label font-semibold text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-          >
-            {copied ? <Check size={11} /> : <Copy size={11} />} {copied ? "Copied" : "Copy diagnostic"}
-          </button>
+        <div aria-live="polite" className="mt-1 min-h-4 text-right text-label text-[var(--text-muted)]">
+          {copyState === "error" ? "Copy failed. Clipboard access was unavailable." : copyState === "summary" ? "Summary copied." : copyState === "technical" ? "Technical details copied." : ""}
         </div>
 
-        {/* Only the sections that have something in them. Four panels, three of
-            which said "no X was recorded", is a detail view that has to be read
-            in full to discover it holds one fact. */}
+        {/* The expansion states the activity and nothing else. Every
+            identifier, raw code, exact timestamp and payload lives in the
+            Technical details disclosure underneath it. */}
         <div className="mt-3 grid grid-cols-1 gap-2.5 lg:grid-cols-2">
-          {whatHappened ? <DetailSection title="What happened" body={whatHappened} /> : null}
-          {row.primaryValue ? (
-            <DetailSection title={detail.activity.primaryLabel ?? "Command / target"} body={row.primaryValue} mono />
-          ) : null}
-          {permission ? (
-            <DetailSection title="Permission" body={permission} icon={<ShieldCheck size={11} />} />
-          ) : null}
-          {detail.timelineSummary.length > 0 ? (
-            <DetailSection title="Timing and related activity" body={detail.timelineSummary} />
-          ) : null}
+          <DetailSection title="What happened" body={readable.narrative} />
+          {readable.command ? <DetailSection title="Command" body={readable.command} mono /> : null}
+          {permission ? <DetailSection title="Permission" body={permission} icon={<ShieldCheck size={11} />} /> : null}
+          <div className="flex flex-col gap-2.5">
+            <DetailSection title="Result" body={readable.result} />
+            {readable.affected ? <DetailSection title="Affected" body={readable.affected} mono /> : null}
+            {readable.duration ? <DetailSection title="Duration" body={readable.duration} /> : null}
+            {readable.started ? <DetailSection title="Started" body={readable.started} /> : null}
+          </div>
         </div>
 
         <details className="mt-2.5 rounded-panel border border-[var(--glass-border)] bg-[rgba(16,16,18,0.24)] p-2.5">
-          <summary className="cursor-pointer text-meta font-semibold text-[var(--text-secondary)]">
-            Technical evidence · {detail.rawEvents.length} raw {detail.rawEvents.length === 1 ? "record" : "records"}
+          <summary className="cursor-pointer rounded-control text-meta font-semibold text-[var(--text-secondary)] outline-none focus-visible:ring-2 focus-visible:ring-[rgba(var(--mode-accent-rgb),0.42)]">
+            Technical details
           </summary>
           <div className="mt-2 grid grid-cols-1 gap-2 text-label leading-4 text-[var(--text-muted)] lg:grid-cols-2">
-            <div>{detail.whereItHappened.map((line) => <div key={line}>{line}</div>)}</div>
+            <div>
+              {detail.whereItHappened.map((line) => <div key={line}>{line}</div>)}
+              {detail.timelineSummary.map((line) => <div key={line}>{line}</div>)}
+            </div>
             <div>{detail.technicalDetails.map((line) => <div key={line}>{line}</div>)}</div>
           </div>
-          <pre className="mt-2.5 max-h-[260px] overflow-auto whitespace-pre-wrap rounded-panel bg-[rgba(8,8,10,0.5)] p-2.5 text-label leading-4 text-[var(--text-secondary)]">
-            {JSON.stringify(detail.rawEvents, null, 2)}
-          </pre>
+          <details className="mt-2">
+            <summary className="cursor-pointer rounded-control text-label font-semibold text-[var(--text-secondary)] outline-none focus-visible:ring-2 focus-visible:ring-[rgba(var(--mode-accent-rgb),0.42)]">
+              Technical records · {detail.rawEvents.length} raw {detail.rawEvents.length === 1 ? "record" : "records"}
+            </summary>
+            <pre className="mt-2 max-h-[260px] overflow-auto whitespace-pre-wrap rounded-panel bg-[rgba(8,8,10,0.5)] p-2.5 text-label leading-4 text-[var(--text-secondary)]">
+              {JSON.stringify(detail.rawEvents, null, 2)}
+            </pre>
+          </details>
         </details>
       </div>
     </div>
@@ -771,7 +930,7 @@ function EventRow({
         type="button"
         aria-expanded={active}
         onClick={onClick}
-        className="grid w-full grid-cols-[72px_minmax(0,1fr)_112px_18px] gap-3 px-3.5 py-3 text-left transition hover:bg-[rgba(231,229,224,0.04)]"
+        className="grid w-full grid-cols-[54px_minmax(0,1fr)_18px] gap-2 px-3 py-3 text-left transition hover:bg-[rgba(231,229,224,0.04)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[rgba(var(--mode-accent-rgb),0.42)] sm:grid-cols-[64px_minmax(0,1fr)_112px_18px] sm:gap-3 sm:px-3.5"
       >
         <div className="pt-0.5">
           <div className="mono text-label text-[var(--text-muted)]">{row.time}</div>
@@ -785,11 +944,11 @@ function EventRow({
           <div className="mt-1 line-clamp-2 text-meta leading-4 text-[var(--text-secondary)]">{row.explanation}</div>
           {row.targetLabel !== "-" ? <div className="mono mt-1 truncate text-label text-[var(--text-muted)]">{row.targetLabel}</div> : null}
         </div>
-        <div className="pt-0.5 text-right">
+        <div className="col-start-2 row-start-2 pt-0.5 text-left sm:col-start-3 sm:row-start-1 sm:text-right">
           <span className={`inline-flex rounded-full border px-2 py-0.5 text-label font-semibold ${tone.badge}`}>{humanizeType(row.statusLabel)}</span>
           <div className="mono mt-2 truncate text-micro text-[var(--text-muted)]">{event.eventType}</div>
         </div>
-        <div className="pt-1 text-[var(--text-muted)]">{active ? <ChevronDown size={14} /> : <ChevronRight size={14} />}</div>
+        <div className="col-start-3 row-start-1 pt-1 text-[var(--text-muted)] sm:col-start-4">{active ? <ChevronDown size={14} /> : <ChevronRight size={14} />}</div>
       </button>
       {active ? (
         <InlineDetailState state={detailState} error={detailError}>
@@ -815,7 +974,7 @@ function EventDetailPanel({ detail, relatedEvents }: { detail: LogEventDetail; r
           {model.sections.map((section) => <DetailSection key={section.title} title={section.title} body={section.body} />)}
         </div>
         <details className="mt-2.5 rounded-panel border border-[var(--glass-border)] bg-[rgba(16,16,18,0.24)] p-2.5">
-          <summary className="cursor-pointer text-meta font-semibold text-[var(--text-secondary)]">{model.advanced.title}</summary>
+          <summary className="cursor-pointer rounded-control text-meta font-semibold text-[var(--text-secondary)] outline-none focus-visible:ring-2 focus-visible:ring-[rgba(var(--mode-accent-rgb),0.42)]">{model.advanced.title}</summary>
           <pre className="mt-2.5 max-h-[280px] overflow-auto whitespace-pre-wrap rounded-panel bg-[rgba(8,8,10,0.5)] p-2.5 text-label leading-4 text-[var(--text-secondary)]">{model.advanced.rawJson}</pre>
         </details>
       </div>
@@ -857,7 +1016,8 @@ function DetailSection({
 
 function EvidencePill({ label, value }: { label: string; value?: string | null }) {
   if (!value) return null;
-  return <span title={value} className="mono rounded-full border border-[var(--glass-border)] px-1.5 py-0.5 text-micro text-[var(--text-muted)]">{label} {compactId(value)}</span>;
+  const compact = value.length > 18 ? `${value.slice(0, 8)}...${value.slice(-6)}` : value;
+  return <span title={value} className="mono rounded-full border border-[var(--glass-border)] px-1.5 py-0.5 text-micro text-[var(--text-muted)]">{label} {compact}</span>;
 }
 
 function SelectField({
@@ -976,12 +1136,66 @@ function formatDuration(value?: number | null) {
   return `${Math.floor(value / 60_000)}m ${Math.round((value % 60_000) / 1000)}s`;
 }
 
-/** The permission this activity needed, or nothing when it needed none. */
-function permissionFromSummary(summary: string): string | null {
-  const match = summary.match(/Permission:\s*([^·|]+)/i);
+/** Actions that change the workspace, as the backend names them. */
+const CHANGE_ACTIONS = new Set([
+  "edit_file",
+  "apply_patch",
+  "write_file",
+  "write_file_chunked",
+  "run_command",
+  "flint",
+]);
+
+function changesSomething(action?: string | null): boolean {
+  return CHANGE_ACTIONS.has(action?.trim().toLowerCase() ?? "");
+}
+
+/**
+ * The turn header, in the readable vocabulary.
+ *
+ * `groupIntoTurns` names a turn from the recorded titles, which for a tool is
+ * still the backend's `Tool executed: edit_file`. That string is the record's
+ * identity, not its meaning, so the header is rebuilt from the same projection
+ * the rows use, with the turn's outcome stated once and in words.
+ */
+function readableTurnTitle(turn: RuntimeTurn): string {
+  const recovered = turn.activities.some((activity) => (activity.recoveryOutcome ?? "").trim().toLowerCase() === "recovered");
+  const outcome = presentReadableOutcome({
+    status: turn.outcome === "failed" ? "failed" : null,
+    recoveryOutcome: recovered ? "recovered" : null,
+    taskOutcome: turn.outcome === "needs_attention" ? "failed" : turn.outcome === "unknown" ? null : turn.outcome,
+  });
+  const acted = turn.activities
+    .map((activity) => buildReadableActivityRow(activity))
+    .find((row) => row.title !== "A runtime operation ran" && row.title !== "A runtime operation failed");
+  const action = acted?.title ?? turn.title;
+  if (outcome.outcome === "failed" || outcome.outcome === "recovered" || outcome.outcome === "cancelled") {
+    return `${action} · ${outcome.label}`;
+  }
+  return action;
+}
+
+/**
+ * Turn an opaque attention id into something a reader can act on.
+ *
+ * `background-job:cmd-ba754ab4-...` identifies a record, not a problem. The
+ * id is minted in the backend as `background-job:{job_id}`, while an activity
+ * is minted as `{kindPrefix}|{eventId}` — so the two are compared on the part
+ * they can share, and a match resolves to the activity's readable title. An
+ * attention record also carries its own human `title` ("Background command
+ * failed"), which `presentAttentionSummary` prefers before reaching here.
+ */
+function resolveAttentionFromActivities(id: string, activities: RuntimeActivityItem[]): string | null {
+  // `tool|<eventId>` is the shape every activity id takes, so stripping the
+  // prefix leaves the event id the attention record may reference.
+  const wanted = id.includes("|") ? id.slice(id.indexOf("|") + 1) : id;
+  const matches = (value?: string | null) => typeof value === "string" && (value === wanted || value.endsWith(wanted));
+  const match = activities.find(
+    (activity) =>
+      matches(activity.id) ||
+      activity.technicalEvidence.some((ref) => matches(ref.eventId)) ||
+      activity.rawEventRefs.some((ref) => matches(ref.eventId)),
+  );
   if (!match) return null;
-  const value = match[1].trim();
-  // "not needed" is the overwhelming majority, and a panel devoted to saying so
-  // pushes the two facts that matter off the fold.
-  return /^not needed$/i.test(value) ? null : humanizeType(value);
+  return buildReadableActivityRow(match).title;
 }

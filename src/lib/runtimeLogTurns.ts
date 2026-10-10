@@ -43,6 +43,7 @@ export function incidentSignature(title: string): string {
 const INCIDENT_THRESHOLD = 2;
 
 export type TurnSeverity = "error" | "warning" | "info";
+export type TurnOutcome = "cancelled" | "interrupted" | "needs_attention" | "failed" | "answered" | "completed" | "unknown";
 
 export interface RuntimeTurn {
   key: string;
@@ -56,11 +57,53 @@ export interface RuntimeTurn {
   toolCount: number;
   errorCount: number;
   severity: TurnSeverity;
+  outcome: TurnOutcome;
   title: string;
 }
 
 function severityOf(activity: RuntimeActivityItem): TurnSeverity {
-  return activity.severity === "error" ? "error" : activity.severity === "warning" ? "warning" : "info";
+  const severity = activity.eventSeverity ?? activity.severity;
+  return severity === "error" ? "error" : severity === "warning" ? "warning" : "info";
+}
+
+function lower(value?: string | null): string {
+  return value?.trim().toLowerCase() ?? "";
+}
+
+function isRecovered(activity: RuntimeActivityItem): boolean {
+  return lower(activity.recoveryOutcome) === "recovered";
+}
+
+function isCancelled(activity: RuntimeActivityItem): boolean {
+  const values = [activity.taskOutcome, activity.status, activity.consequence].map(lower);
+  return values.some((value) => value === "cancelled" || value === "canceled" || value.includes("cancelled") || value.includes("canceled"));
+}
+
+function isInterrupted(activity: RuntimeActivityItem): boolean {
+  return [activity.taskOutcome, activity.status].map(lower).some((value) => value.includes("interrupt"));
+}
+
+function needsAttention(activity: RuntimeActivityItem): boolean {
+  return lower(activity.attentionState) === "needs_attention" || lower(activity.recoveryOutcome) === "unresolved";
+}
+
+function isUnresolvedFailure(activity: RuntimeActivityItem): boolean {
+  if (isRecovered(activity) || isCancelled(activity) || isInterrupted(activity)) return false;
+  if (needsAttention(activity)) return true;
+  const outcome = lower(activity.taskOutcome);
+  if (["failed", "failure", "error", "blocked"].includes(outcome)) return true;
+  return severityOf(activity) === "error";
+}
+
+function lastMatching(
+  activities: RuntimeActivityItem[],
+  predicate: (activity: RuntimeActivityItem) => boolean,
+): RuntimeActivityItem | undefined {
+  for (let index = activities.length - 1; index >= 0; index -= 1) {
+    const activity = activities[index];
+    if (activity && predicate(activity)) return activity;
+  }
+  return undefined;
 }
 
 function time(value: string | null | undefined): number | null {
@@ -99,13 +142,37 @@ function span(activities: RuntimeActivityItem[]): {
  * what went wrong, else what it ran.
  */
 function titleFor(activities: RuntimeActivityItem[]): string {
+  if (activities.some(isCancelled)) return "Cancelled";
+  const unresolved = lastMatching(activities, (activity) => needsAttention(activity) || isUnresolvedFailure(activity));
+  if (unresolved) return unresolved.attentionState === "needs_attention" ? "Needs attention" : unresolved.title;
+  if (activities.some(isInterrupted)) return "Interrupted";
+  const finalization = lastMatching(activities, (activity) => activity.kind === "requestFinalization");
+  if (finalization?.taskOutcome) return humanOutcome(finalization.taskOutcome);
   const answer = activities.find((activity) => activity.kind === "finalAnswer");
-  if (answer) return "Answered";
-  const failure = activities.find((activity) => severityOf(activity) === "error");
-  if (failure) return failure.title;
+  if (answer) return "Final response";
   const tool = activities.find((activity) => activity.kind === "toolExecution");
   if (tool) return tool.title;
   return activities[0]?.title ?? "Activity";
+}
+
+function humanOutcome(value: string): string {
+  return value
+    .replace(/[_-]+/g, " ")
+    .replace(/\b\w/g, (character) => character.toUpperCase());
+}
+
+function outcomeFor(activities: RuntimeActivityItem[]): TurnOutcome {
+  if (activities.some(isCancelled)) return "cancelled";
+  if (activities.some(needsAttention)) return "needs_attention";
+  if (activities.some(isInterrupted)) return "interrupted";
+  if (activities.some(isUnresolvedFailure)) return "failed";
+  const terminal = lastMatching(activities, (activity) => activity.kind === "requestFinalization");
+  if (terminal?.taskOutcome) {
+    const outcome = lower(terminal.taskOutcome);
+    if (["failed", "failure", "error", "blocked"].includes(outcome)) return "failed";
+    if (["completed", "complete", "success", "succeeded", "done"].includes(outcome)) return "completed";
+  }
+  return "unknown";
 }
 
 export function groupIntoTurns(activities: RuntimeActivityItem[]): RuntimeTurn[] {
@@ -123,6 +190,7 @@ export function groupIntoTurns(activities: RuntimeActivityItem[]): RuntimeTurn[]
     toolCount: 0,
     errorCount: 0,
     severity: "info",
+    outcome: "unknown",
     title: "",
   });
 
@@ -183,11 +251,14 @@ export function groupIntoTurns(activities: RuntimeActivityItem[]): RuntimeTurn[]
     Object.assign(turn, span(turn.activities));
     turn.toolCount = turn.activities.filter((activity) => activity.kind === "toolExecution").length;
     turn.errorCount = turn.activities.filter((activity) => severityOf(activity) === "error").length;
-    turn.severity = turn.errorCount > 0
+    turn.outcome = outcomeFor(turn.activities);
+    turn.severity = turn.outcome === "failed" || turn.outcome === "needs_attention"
       ? "error"
-      : turn.activities.some((activity) => severityOf(activity) === "warning")
+      : turn.outcome === "cancelled" || turn.outcome === "interrupted"
         ? "warning"
-        : "info";
+        : turn.activities.some((activity) => severityOf(activity) === "warning")
+          ? "warning"
+          : "info";
     turn.title = titleFor(turn.activities);
   }
 
@@ -208,7 +279,8 @@ export function turnCountsLabel(turn: RuntimeTurn): string {
   const parts: string[] = [];
   if (turn.toolCount > 0) parts.push(`${turn.toolCount} ${turn.toolCount === 1 ? "tool" : "tools"}`);
   if (turn.errorCount > 0) parts.push(`${turn.errorCount} ${turn.errorCount === 1 ? "error" : "errors"}`);
-  const others = turn.activities.length - turn.toolCount - turn.errorCount;
+  const represented = turn.activities.filter((activity) => activity.kind === "toolExecution" || severityOf(activity) === "error").length;
+  const others = turn.activities.length - represented;
   if (others > 0) parts.push(`${others} more`);
   return parts.join(" · ");
 }

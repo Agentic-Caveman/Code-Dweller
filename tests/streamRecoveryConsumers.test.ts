@@ -213,6 +213,23 @@ describe("attachStream: streamReset rewinds the attached run to the committed bo
     } as InferenceErrorPayload);
     expect(run2.content).toBe("user stopped partial");
   });
+
+  test("detaching a worker surface removes its callbacks without retiring backend runtime truth", async () => {
+    const run = await useInferenceStreamStore.getState().attachStream(SESSION, REQUEST, {
+      hostMessageId: HOST,
+    });
+    expect(run.status).toBe("streaming");
+    expect(useInferenceStreamStore.getState().runsBySession[SESSION]?.requestId).toBe(REQUEST);
+
+    useInferenceStreamStore.getState().detachAttachedStream(SESSION, REQUEST);
+    expect(useInferenceStreamStore.getState().runsBySession[SESSION]).toBeUndefined();
+
+    // Old observers are gone: a token emitted while the worker UI is closed
+    // must not mutate the detached renderer accumulator.
+    const before = run.content;
+    emit(TOKEN_EVENT, token(REQUEST, "hidden token"));
+    expect(run.content).toBe(before);
+  });
 });
 
 describe("speechRewrite accumulator: streamReset discards the abandoned rewrite", () => {

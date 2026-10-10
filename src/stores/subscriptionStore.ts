@@ -242,8 +242,14 @@ export const useSubscriptionStore = create<SubscriptionStore>((set, get) => ({
         statusMessage: s.pendingAuth ? "Device flow pending" : "Subscription updated",
         error: null,
       });
-      void get().refreshModels({ force: true, providerId });
-      if (providerId === CLAUDE_SUBSCRIPTION_PROVIDER && s.pendingAuth) {
+      const claudeOauthPending = providerId === CLAUDE_SUBSCRIPTION_PROVIDER && s.pendingAuth;
+      // Do not probe Claude's catalog with the old refresh token while a new
+      // browser OAuth flow is waiting on localhost. A stale-token 400/401 can
+      // otherwise race the replacement flow and tear down its callback server.
+      if (!claudeOauthPending) {
+        void get().refreshModels({ force: true, providerId });
+      }
+      if (claudeOauthPending) {
         startClaudeStatusPolling();
       }
       return s;

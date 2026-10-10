@@ -3,6 +3,7 @@ import type { LogEventDetail, LogEventRecord } from "../src/ipc/logs";
 import {
   buildDetailModel,
   buildFacetOptions,
+  buildReadableActivityDetail,
   buildReadableActivityRow,
   buildReadableEventRow,
   buildSessionOption,
@@ -64,8 +65,8 @@ describe("Runtime Logs navigator model", () => {
     expect(facets.eventTypes).toEqual(["permissionRequested", "toolExecuted"]);
     expect(facets.statuses).toEqual(["failed", "pending"]);
     expect(facets.causes).toEqual(["approval"]);
-    expect(facets.categories).toContain("Errors");
-    expect(facets.categories).toContain("Permissions");
+    expect(facets.categories).toContain("Issues");
+    expect(facets.categories).toContain("Approvals");
   });
 
   test("session option labels prefer title and date with fallback identifier", () => {
@@ -93,7 +94,7 @@ describe("Runtime Logs navigator model", () => {
 
     expect(row.title).toBe("read_file failed repeatedly on src/App.tsx");
     expect(row.title.startsWith("toolExecuted")).toBe(false);
-    expect(row.category).toBe("Errors");
+    expect(row.category).toBe("Issues");
     expect(row.severity).toBe("error");
   });
 
@@ -123,12 +124,14 @@ describe("Runtime Logs navigator model", () => {
   });
 
   test("category mapping exposes user-facing buckets separate from raw event types", () => {
-    expect(categoryForEvent(event({ status: "failed" }))).toBe("Errors");
-    expect(categoryForEvent(event({ eventType: "permissionRequested", status: "pending" }))).toBe("Permissions");
-    expect(categoryForEvent(event({ eventType: "planSurfaceUpdated", status: "ok" }))).toBe("Planning / Subagents");
+    expect(categoryForEvent(event({ status: "failed" }))).toBe("Issues");
+    expect(categoryForEvent(event({ eventType: "permissionRequested", status: "pending" }))).toBe("Approvals");
+    expect(categoryForEvent(event({ eventType: "planSurfaceUpdated", status: "ok", summary: "planSurfaceUpdated: phase advanced" }))).toBe("Activity");
   });
 
   test("Flint command activity is presented in plain language", () => {
+    // A legacy record: the action exists only inside the recorded title, and the
+    // command lives in primaryValue rather than target.
     const row = buildReadableActivityRow({
       id: "tool|event-1",
       kind: "toolExecution",
@@ -143,10 +146,24 @@ describe("Runtime Logs navigator model", () => {
       rawEventRefs: [{ eventId: "event-1" }],
     });
 
-    expect(row.title).toBe("Flint ran a command");
-    expect(row.categoryLabel).toBe("Flint");
+    // The action is described; the raw command is not the headline.
+    expect(row.title).toBe("Ran the test suite");
+    expect(row.title).not.toContain("bun test");
+    expect(row.categoryLabel).toBe("Actions");
     expect(row.runtimeLabel).toBe("Flint");
-    expect(row.primaryValue).toContain("bun test");
+    // The exact command stays reachable, just not as the explanation.
+    expect(buildReadableActivityDetail({
+      id: "tool|event-1",
+      kind: "toolExecution",
+      category: "Tools",
+      runtime: "flint",
+      title: "Tool executed: run_command",
+      summary: "",
+      status: "success",
+      primaryLabel: "Command",
+      primaryValue: "bun test tests/runtimeLogsNavigator.test.ts",
+      rawEventRefs: [{ eventId: "event-1" }],
+    }).command).toBe("bun test tests/runtimeLogsNavigator.test.ts");
     expect(row.description.startsWith("run_command")).toBe(false);
   });
 

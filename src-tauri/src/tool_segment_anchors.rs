@@ -121,6 +121,10 @@ pub struct AnchorRecord {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub evidence_views: Vec<AnchorEvidenceReference>,
     pub context_pressure_at_creation: u32,
+    /// Conversation/tool-work tokens already covered by this anchor. Older
+    /// records omit this field and establish a fresh baseline when reopened.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_tokens_at_creation: Option<u32>,
     pub trigger_reason: String,
     /// "valid" | "deterministic_only"
     pub validation_status: String,
@@ -182,6 +186,7 @@ pub enum GatePhase {
 #[derive(Debug)]
 pub struct SegmentAnchorState {
     pub phase: GatePhase,
+    pub work_tokens_at_creation: Option<u32>,
     pub anchors: Vec<AnchorRecord>,
     /// Tool calls executed in the current (un-anchored) segment.
     pub segment_tool_calls: Vec<SegmentToolCall>,
@@ -221,6 +226,7 @@ impl SegmentAnchorState {
     ) -> Self {
         Self {
             phase: GatePhase::Idle,
+            work_tokens_at_creation: None,
             anchors: carried_anchors,
             segment_tool_calls: Vec::new(),
             segment_evidence_views: Vec::new(),
@@ -350,6 +356,7 @@ impl SegmentAnchorState {
             evidence_refs,
             evidence_views: self.segment_evidence_views.clone(),
             context_pressure_at_creation: pressure_percent,
+            work_tokens_at_creation: self.work_tokens_at_creation,
             trigger_reason: trigger_reason.to_string(),
             validation_status: validation_status.to_string(),
             model_synthesis: synthesis,
@@ -544,7 +551,10 @@ fn validate_synthesis_fields(
     if synthesis.findings.iter().all(|f| f.trim().is_empty()) {
         return Err("missing required field findings (at least one non-empty entry)".to_string());
     }
-    if !synthesis.findings.is_empty() && synthesis.evidence_refs_used.is_empty() {
+    if !segment_tool_calls.is_empty()
+        && !synthesis.findings.is_empty()
+        && synthesis.evidence_refs_used.is_empty()
+    {
         return Err(
             "findings claimed without evidenceRefsUsed; cite the tool calls that support them"
                 .to_string(),
@@ -619,7 +629,7 @@ pub fn synthesis_gate_instruction(segment_index: u32, repair_reason: Option<&str
         .map(|reason| format!("\nYour previous synthesis was rejected: {reason}. Correct it.\n"))
         .unwrap_or_default();
     format!(
-        "SYNTHESIS GATE — pause the task. Summarize ONLY the work segment just completed as periodic synthesis {segment_index}.{repair}\nReturn a single JSON object, no prose.\nString fields: userGoal, currentObjective, toolsUsedSummary, nextIntendedStep.\nArray-of-string fields (each entry a plain string, never an object): findings (cite evidence), evidenceRefsUsed (tool call ids/names from this segment only), ruledOutTheories, openQuestions, doNotRepeat (work that must not be redone).\nOptional: currentPlanTask — the plan checklist task id (\"task-N\") this segment worked on. Omit it or use null when the work is not part of a plan checklist.\nThe object is rejected past {SYNTHESIS_REJECT_CHARS} characters — stay well under that. Do not call tools. Do not answer the task itself."
+        "SYNTHESIS GATE — pause the task. Summarize ONLY the work segment just completed as periodic synthesis {segment_index}.{repair}\nReturn a single JSON object, no prose.\nString fields: userGoal, currentObjective, toolsUsedSummary, nextIntendedStep.\nArray-of-string fields (each entry a plain string, never an object): findings (cite evidence when tool evidence exists), evidenceRefsUsed (tool call ids/names from this segment only; use [] when this segment has no tool calls), ruledOutTheories, openQuestions, doNotRepeat (work that must not be redone).\nOptional: currentPlanTask — the plan checklist task id (\"task-N\") this segment worked on. Omit it or use null when the work is not part of a plan checklist.\nThe object is rejected past {SYNTHESIS_REJECT_CHARS} characters — stay well under that. Do not call tools. Do not answer the task itself."
     )
 }
 
@@ -1060,6 +1070,15 @@ mod tests {
         assert!(accepted.is_ok(), "{accepted:?}");
         // No JSON at all rejected.
         assert!(validate_synthesis("I could not summarize.", &seg).is_err());
+    }
+
+    #[test]
+    fn synthesis_without_tool_calls_can_checkpoint_non_tool_context() {
+        let raw = r#"{"currentObjective":"continue the session","findings":["The current direction and constraints are preserved."],"evidenceRefsUsed":[],"nextIntendedStep":"continue"}"#;
+        let validated = validate_synthesis_detailed(raw, &[])
+            .expect("pre-compaction synthesis must work even when the segment has no tool calls");
+        assert!(validated.synthesis.evidence_refs_used.is_empty());
+        assert_eq!(validated.synthesis.next_intended_step, "continue");
     }
 
     #[test]

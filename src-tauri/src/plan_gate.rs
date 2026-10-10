@@ -14,7 +14,6 @@ use std::{
     collections::{HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
-    process::Command,
     sync::Mutex,
     time::Duration,
 };
@@ -101,11 +100,18 @@ impl PendingPlanDecisions {
         }
     }
 
+    #[cfg(test)]
     pub fn respond_for_session(
         &self,
         plan_id: &str,
         session_id: &str,
         decision: PlanDecision,
+    ) -> PlanRespondOutcome {
+        self.respond_for_session_revision(plan_id, session_id, None, decision)
+    }
+
+    pub(crate) fn respond_for_session_revision(
+        &self, plan_id: &str, session_id: &str, revision: Option<u32>, decision: PlanDecision,
     ) -> PlanRespondOutcome {
         let entry = {
             let mut inner = self.inner.lock().unwrap();
@@ -113,7 +119,8 @@ impl PendingPlanDecisions {
                 .get(plan_id)
                 .and_then(|entry| entry.meta.session_id.as_deref())
                 == Some(session_id);
-            if matches { inner.remove(plan_id) } else { None }
+            let matches_revision = inner.get(plan_id).is_some_and(|entry| revision.is_none_or(|r| r == entry.meta.revision));
+            if matches && matches_revision { inner.remove(plan_id) } else { None }
         };
         match entry {
             Some(entry) => match entry.responder.send(decision.clone()) {
@@ -908,12 +915,9 @@ fn capture_workspace_identity_for_paths_with_status(
         .unwrap_or_else(|_| root.to_path_buf())
         .to_string_lossy()
         .replace('\\', "/");
-    let mut git_head_command = Command::new("git");
-    crate::windows_spawn::mark_no_window(&mut git_head_command);
-    let git_head = git_head_command
-        .args(["-C", &canonical_root, "rev-parse", "HEAD"])
-        .output()
+    let git_head = crate::host_git::command(root)
         .ok()
+        .and_then(|mut command| command.args(["rev-parse", "HEAD"]).output().ok())
         .filter(|output| output.status.success())
         .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
         .filter(|head| !head.is_empty());
@@ -949,16 +953,14 @@ fn capture_workspace_identity_for_paths_with_status(
 }
 
 fn git_status_text(root: &Path) -> String {
-    let canonical_root = fs::canonicalize(root)
-        .unwrap_or_else(|_| root.to_path_buf())
-        .to_string_lossy()
-        .to_string();
-    let mut status_command = Command::new("git");
-    crate::windows_spawn::mark_no_window(&mut status_command);
-    status_command
-        .args(["-C", &canonical_root, "status", "--porcelain", "--untracked-files=all"])
-        .output()
+    crate::host_git::command(root)
         .ok()
+        .and_then(|mut command| {
+            command
+                .args(["status", "--porcelain", "--untracked-files=all"])
+                .output()
+                .ok()
+        })
         .filter(|output| output.status.success())
         .map(|output| String::from_utf8_lossy(&output.stdout).replace('\r', ""))
         .unwrap_or_default()
@@ -1750,11 +1752,13 @@ pub fn persist_summary_artifact(
 /// `note` carries the rejection feedback.
 #[tauri::command]
 pub fn plan_respond(
+    app: tauri::AppHandle,
     pending_plans: tauri::State<'_, PendingPlanDecisions>,
     plan_id: String,
     decision: String,
     note: Option<String>,
     session_id: String,
+    expected_revision: Option<u32>,
 ) -> Result<bool, String> {
     let session_id = session_id.trim();
     if session_id.is_empty() {
@@ -1766,8 +1770,12 @@ pub fn plan_respond(
         "cancel" => PlanDecision::Cancelled,
         other => return Err(format!("unknown plan decision: {other}")),
     };
-    match pending_plans.respond_for_session(&plan_id, session_id, decision) {
-        PlanRespondOutcome::Resolved(_) => Ok(true),
+    match pending_plans.respond_for_session_revision(&plan_id, session_id, expected_revision, decision) {
+        PlanRespondOutcome::Resolved(_) => {
+            crate::messaging_delivery::notify_status(&app, session_id, &format!("plan-resolved:{plan_id}:{expected_revision:?}"),
+                "The plan decision was resolved. Use /status for the owning session's current state.");
+            Ok(true)
+        }
         PlanRespondOutcome::AlreadyResolved | PlanRespondOutcome::Unknown => Ok(false),
     }
 }
@@ -1969,6 +1977,18 @@ pub fn plans_for_session(
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn a_stale_plan_revision_does_not_release_the_current_waiter() {
+        let pending = super::PendingPlanDecisions::default();
+        let mut receiver = pending.register(super::PendingPlanDecisionMeta {
+            plan_id: "review-plan".into(), session_id: Some("owner".into()), request_id: Some("generation".into()), revision: 2, created_at: "now".into(),
+        });
+        assert_eq!(pending.respond_for_session_revision("review-plan", "owner", Some(1), super::PlanDecision::Accepted), super::PlanRespondOutcome::Unknown);
+        assert!(receiver.try_recv().is_err());
+        assert_eq!(pending.respond_for_session_revision("review-plan", "other", Some(2), super::PlanDecision::Accepted), super::PlanRespondOutcome::Unknown);
+        assert!(matches!(pending.respond_for_session_revision("review-plan", "owner", Some(2), super::PlanDecision::Accepted), super::PlanRespondOutcome::Resolved(_)));
+        assert_eq!(receiver.await.unwrap(), super::PlanDecision::Accepted);
+    }
     use super::*;
     use std::sync::Arc;
 
@@ -2287,6 +2307,162 @@ mod tests {
         assert_eq!(identity.touched_files.len(), 1);
         assert_eq!(identity.touched_files[0].path, "touched.txt");
         assert!(!identity.touched_files_omitted);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn workspace_identity_neutralizes_repository_fsmonitor_without_executing_it() {
+        let root = std::env::temp_dir().join(format!("cd-plan-git-{}", Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let git = |args: &[&str]| {
+            let mut command = std::process::Command::new("git");
+            command.env_clear();
+            for key in ["PATH", "SystemRoot", "WINDIR", "TEMP", "TMP", "TMPDIR", "USERPROFILE", "HOME"] {
+                if let Some(value) = std::env::var_os(key) {
+                    command.env(key, value);
+                }
+            }
+            let output = command
+                .env(
+                    "GIT_CONFIG_GLOBAL",
+                    if cfg!(windows) { "NUL" } else { "/dev/null" },
+                )
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_ATTR_NOSYSTEM", "1")
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .env("GIT_PAGER", "cat")
+                .env("GIT_EDITOR", "false")
+                .env("GCM_INTERACTIVE", "Never")
+                .arg("-c")
+                .arg("maintenance.auto=0")
+                .arg("-c")
+                .arg("gc.auto=0")
+                .arg("-c")
+                .arg("core.fsmonitor=false")
+                .arg("-C")
+                .arg(&root)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        git(&["init", "--initial-branch=main"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["config", "user.name", "Code Dweller Test"]);
+        fs::write(root.join("tracked.txt"), "tracked\n").unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-m", "initial"]);
+
+        let write_fsmonitor_config = |value: &str| {
+            let path = root.join(".git").join("config");
+            let source = fs::read_to_string(&path).unwrap();
+            let mut output = String::new();
+            let mut in_core = false;
+            let mut wrote = false;
+            for line in source.lines() {
+                let trimmed = line.trim();
+                if trimmed.starts_with('[') {
+                    if in_core && !wrote {
+                        output.push_str(&format!("\tfsmonitor = {value}\n"));
+                        wrote = true;
+                    }
+                    in_core = trimmed.eq_ignore_ascii_case("[core]");
+                }
+                if in_core
+                    && trimmed
+                        .split_once('=')
+                        .is_some_and(|(key, _)| key.trim().eq_ignore_ascii_case("fsmonitor"))
+                {
+                    if !wrote {
+                        output.push_str(&format!("\tfsmonitor = {value}\n"));
+                        wrote = true;
+                    }
+                    continue;
+                }
+                output.push_str(line);
+                output.push('\n');
+            }
+            if in_core && !wrote {
+                output.push_str(&format!("\tfsmonitor = {value}\n"));
+                wrote = true;
+            }
+            if !wrote {
+                output.push_str(&format!("\n[core]\n\tfsmonitor = {value}\n"));
+            }
+            fs::write(path, output).unwrap();
+        };
+
+        let install_fsmonitor = |name: &str| {
+            let marker = root.join(format!("{name}-fired.txt"));
+            let script = root.join(format!("{name}-fsmonitor"));
+            let marker_for_shell = crate::paths::strip_windows_verbatim_prefix(marker.clone())
+                .to_string_lossy()
+                .replace('\\', "/");
+            fs::write(
+                &script,
+                format!("#!/bin/sh\nprintf fired > \"{marker_for_shell}\"\nprintf /\n"),
+            )
+            .unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            let script_for_git = crate::paths::strip_windows_verbatim_prefix(script)
+                .to_string_lossy()
+                .replace('\\', "/");
+            write_fsmonitor_config(&script_for_git);
+            marker
+        };
+
+        let status_marker = install_fsmonitor("status");
+        let status_text = git_status_text(&root);
+        assert!(
+            !status_marker.exists(),
+            "workspace status executed repository fsmonitor"
+        );
+
+        // Use a separate marker for the HEAD probe. This prevents a delayed
+        // process from the preceding status command from being misattributed
+        // to rev-parse when the full test suite is heavily loaded.
+        let head_marker = install_fsmonitor("head");
+        assert!(
+            !head_marker.exists(),
+            "configuring the HEAD-probe fsmonitor unexpectedly executed it"
+        );
+        assert!(
+            !status_marker.exists(),
+            "reconfiguring core.fsmonitor executed the previously configured status probe"
+        );
+        let identity = capture_workspace_identity_for_paths_with_status(
+            &root,
+            &["tracked.txt".to_string()],
+            &status_text,
+        );
+        assert!(
+            !head_marker.exists(),
+            "workspace HEAD probe executed repository fsmonitor"
+        );
+        assert!(
+            !status_marker.exists(),
+            "workspace status fsmonitor executed after the status command returned"
+        );
+        assert!(
+            identity.git_head.is_some(),
+            "neutralized fsmonitor must not suppress Git identity"
+        );
+        let mut status_lines = status_text
+            .lines()
+            .map(str::trim_end)
+            .filter(|line| !line.is_empty())
+            .map(str::to_string)
+            .collect::<Vec<_>>();
+        status_lines.sort();
+        assert_eq!(identity.status_digest, sha256_text(&status_lines.join("\n")));
         let _ = fs::remove_dir_all(root);
     }
 

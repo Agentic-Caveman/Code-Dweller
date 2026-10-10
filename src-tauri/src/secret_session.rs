@@ -30,7 +30,7 @@ use crate::secret_vault::SecretVault;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs,
     path::PathBuf,
     sync::{Arc, Mutex},
@@ -126,6 +126,8 @@ impl PlaintextGrant {
 struct Inner {
     taint: HashMap<String, TaintRecord>,
     taint_state_untrusted: bool,
+    // Clean overrides stay process-local; durable recovery needs a complete trusted reconstruction.
+    trusted_clean_sessions: HashSet<String>,
     grants: HashMap<(String, String), PlaintextGrant>,
     active_session: Option<String>,
 }
@@ -139,10 +141,25 @@ pub struct SecretSessionState {
 impl SecretSessionState {
     pub fn new(path: PathBuf, egress: Arc<EgressShared>) -> Self {
         let loaded = load_taint_state(&path);
+        // Make distrust durable before anything can act on this state. If the
+        // latch cannot be written we still fail closed for this process and say
+        // so, because a marker that only lives in memory would silently vanish
+        // on the next restart and reopen egress.
+        if loaded.untrusted && !loaded.marker_present {
+            if let Err(error) = persist_distrust_marker(&path) {
+                eprintln!(
+                    "[SecretSession] could not persist taint distrust marker for {}: {error}; \
+                     taint stays untrusted in memory but the latch is NOT durable",
+                    path.display()
+                );
+            }
+        }
+        egress.set_tainted(loaded.untrusted);
         Self {
             inner: Mutex::new(Inner {
                 taint: loaded.taint,
                 taint_state_untrusted: loaded.untrusted,
+                trusted_clean_sessions: HashSet::new(),
                 grants: HashMap::new(),
                 active_session: None,
             }),
@@ -164,7 +181,7 @@ impl SecretSessionState {
 
     pub fn is_tainted(&self, session_id: &str) -> bool {
         let inner = self.inner.lock().unwrap();
-        inner.taint_state_untrusted
+        (inner.taint_state_untrusted && !inner.trusted_clean_sessions.contains(session_id))
             || inner
                 .taint
                 .get(session_id)
@@ -175,7 +192,7 @@ impl SecretSessionState {
     pub fn mark_tainted(&self, session_id: &str, reason: &str) {
         {
             let mut inner = self.inner.lock().unwrap();
-            inner.taint_state_untrusted = false;
+            inner.trusted_clean_sessions.remove(session_id);
             inner.taint.insert(
                 session_id.to_string(),
                 TaintRecord {
@@ -208,8 +225,10 @@ impl SecretSessionState {
         }
         {
             let mut inner = self.inner.lock().unwrap();
-            inner.taint_state_untrusted = false;
             inner.taint.remove(session_id);
+            if inner.taint_state_untrusted {
+                inner.trusted_clean_sessions.insert(session_id.to_string());
+            }
         }
         self.persist();
         self.sync_egress(session_id);
@@ -221,8 +240,10 @@ impl SecretSessionState {
     pub fn note_new_session(&self, session_id: &str) {
         {
             let mut inner = self.inner.lock().unwrap();
-            inner.taint_state_untrusted = false;
             inner.taint.remove(session_id);
+            if inner.taint_state_untrusted {
+                inner.trusted_clean_sessions.insert(session_id.to_string());
+            }
             inner.active_session = Some(session_id.to_string());
         }
         self.persist();
@@ -321,6 +342,9 @@ impl SecretSessionState {
         };
         let snapshot: HashMap<String, TaintRecord> = {
             let inner = self.inner.lock().unwrap();
+            if inner.taint_state_untrusted {
+                return;
+            }
             inner.taint.clone()
         };
         if let Ok(body) = serde_json::to_vec_pretty(&snapshot) {
@@ -335,27 +359,75 @@ impl SecretSessionState {
 struct LoadedTaint {
     taint: HashMap<String, TaintRecord>,
     untrusted: bool,
+    /// Whether the durable sidecar latch was already present on disk. Lets the
+    /// caller avoid rewriting a marker it did not need to create.
+    marker_present: bool,
 }
 
+/// Path of the durable distrust sidecar for a primary taint-state file.
+fn distrust_marker_path(path: &PathBuf) -> PathBuf {
+    path.with_extension("json.untrusted")
+}
+
+/// Record that the primary taint state was once unreadable or corrupt.
+///
+/// The latch is what makes distrust survive a restart. Without it, damaged bytes
+/// that are later replaced with plausible-looking JSON make the next load report
+/// "trusted" again, silently reopening egress even though historical taint
+/// records may have been lost. Do not "simplify" this away.
+fn persist_distrust_marker(path: &PathBuf) -> std::io::Result<()> {
+    fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(distrust_marker_path(path))?
+        .sync_all()
+}
+
+/// Load taint state, honouring the durable distrust latch first.
+///
+/// A present marker outranks whatever the primary file currently says. So does a
+/// marker we cannot even inspect: absence cannot be proven, so we fail closed.
 fn load_taint_state(path: &PathBuf) -> LoadedTaint {
+    match fs::metadata(distrust_marker_path(path)) {
+        Ok(_) => {
+            return LoadedTaint {
+                taint: HashMap::new(),
+                untrusted: true,
+                marker_present: true,
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => {
+            return LoadedTaint {
+                taint: HashMap::new(),
+                untrusted: true,
+                marker_present: false,
+            }
+        }
+    }
     match fs::read_to_string(path) {
         Ok(body) => match serde_json::from_str::<HashMap<String, TaintRecord>>(&body) {
             Ok(taint) => LoadedTaint {
                 taint,
                 untrusted: false,
+                marker_present: false,
             },
             Err(_) => LoadedTaint {
                 taint: HashMap::new(),
                 untrusted: true,
+                marker_present: false,
             },
         },
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => LoadedTaint {
             taint: HashMap::new(),
             untrusted: false,
+            marker_present: false,
         },
         Err(_) => LoadedTaint {
             taint: HashMap::new(),
             untrusted: true,
+            marker_present: false,
         },
     }
 }
@@ -618,6 +690,291 @@ mod tests {
         state.note_active_session("sess-corrupt");
         assert!(state.is_tainted("sess-corrupt"));
         assert!(egress.is_tainted());
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn missing_taint_file_is_trusted_empty() {
+        let path = temp_taint_path("missing");
+        let _ = fs::remove_file(&path);
+        let egress = Arc::new(EgressShared::default());
+        let state = SecretSessionState::new(path.clone(), egress.clone());
+
+        assert!(!state.is_tainted("sess-A"));
+        assert!(!state.inner.lock().unwrap().taint_state_untrusted);
+        assert!(!egress.is_tainted());
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn valid_taint_file_loads_and_persists_normally() {
+        let path = temp_taint_path("valid");
+        fs::write(
+            &path,
+            br#"{"sess-A":{"tainted":true,"since":"then","reason":"tier3"}}"#,
+        )
+        .unwrap();
+        let state = SecretSessionState::new(path.clone(), Arc::new(EgressShared::default()));
+
+        assert!(!state.inner.lock().unwrap().taint_state_untrusted);
+        assert!(state.is_tainted("sess-A"));
+        assert!(!state.is_tainted("sess-B"));
+        state.mark_tainted("sess-B", "tier3");
+        let restarted = SecretSessionState::new(path.clone(), Arc::new(EgressShared::default()));
+        assert!(restarted.is_tainted("sess-A"));
+        assert!(restarted.is_tainted("sess-B"));
+        assert!(restarted.clear_taint_if_proven(
+            "sess-B",
+            "clean",
+            &SecretVault::in_memory_for_test()
+        ));
+        let restarted = SecretSessionState::new(path.clone(), Arc::new(EgressShared::default()));
+        assert!(restarted.is_tainted("sess-A"));
+        assert!(!restarted.is_tainted("sess-B"));
+        let _ = fs::remove_file(path);
+    }
+
+    /// Remove a taint-state primary and its durable distrust sidecar. Test
+    /// convenience only -- never a production recovery path.
+    fn remove_taint_artifacts(path: &PathBuf) {
+        for candidate in [path.clone(), distrust_marker_path(path)] {
+            match fs::remove_file(&candidate) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => panic!("remove {}: {error}", candidate.display()),
+            }
+        }
+    }
+
+    #[test]
+    fn corrupt_taint_state_stays_untrusted_after_the_bytes_look_valid_again() {
+        let path = temp_taint_path("latch");
+        fs::write(&path, b"{corrupt").unwrap();
+
+        let egress = Arc::new(EgressShared::default());
+        let state = SecretSessionState::new(path.clone(), egress.clone());
+        assert!(state.inner.lock().unwrap().taint_state_untrusted);
+        assert!(egress.is_tainted(), "a corrupt taint file must deny egress");
+        assert!(
+            distrust_marker_path(&path).exists(),
+            "distrust must be latched durably, not just for this process"
+        );
+
+        // The damage is "repaired" -- exactly what used to silently reopen egress.
+        fs::write(&path, b"{}").unwrap();
+
+        let egress = Arc::new(EgressShared::default());
+        let restarted = SecretSessionState::new(path.clone(), egress.clone());
+        assert!(
+            restarted.inner.lock().unwrap().taint_state_untrusted,
+            "a marker outranks whatever the primary file currently says"
+        );
+        assert!(egress.is_tainted());
+        assert!(restarted.is_tainted("sess-anything"));
+
+        remove_taint_artifacts(&path);
+    }
+
+    #[test]
+    fn distrust_marker_outranks_a_missing_primary_file() {
+        let path = temp_taint_path("latch-missing-primary");
+        fs::write(distrust_marker_path(&path), b"").unwrap();
+        // No primary file at all: absence proves nothing about lost history.
+        let egress = Arc::new(EgressShared::default());
+        let state = SecretSessionState::new(path.clone(), egress.clone());
+        assert!(state.inner.lock().unwrap().taint_state_untrusted);
+        assert!(egress.is_tainted());
+        remove_taint_artifacts(&path);
+    }
+
+    #[test]
+    fn a_clean_first_run_stays_trusted_and_writes_no_marker() {
+        let path = temp_taint_path("clean");
+        let egress = Arc::new(EgressShared::default());
+        let state = SecretSessionState::new(path.clone(), egress.clone());
+        assert!(!state.inner.lock().unwrap().taint_state_untrusted);
+        assert!(!egress.is_tainted());
+        assert!(
+            !distrust_marker_path(&path).exists(),
+            "a healthy vault must not latch distrust"
+        );
+        // Ordinary per-session tainting is not distrust: it must not latch.
+        state.mark_tainted("sess-A", "tier3");
+        assert!(state.is_tainted("sess-A"));
+        assert!(
+            !distrust_marker_path(&path).exists(),
+            "ordinary tainting is not distrust and must not write a marker"
+        );
+        remove_taint_artifacts(&path);
+    }
+
+    #[test]
+    fn process_local_clean_proof_does_not_retire_the_durable_latch() {
+        let path = temp_taint_path("latch-vs-clean-proof");
+        fs::write(&path, b"{corrupt").unwrap();
+        let egress = Arc::new(EgressShared::default());
+        let state = SecretSessionState::new(path.clone(), egress.clone());
+
+        // A specific session may still be proven clean in-process...
+        assert!(state.clear_taint_if_proven(
+            "sess-A",
+            "clean compact",
+            &SecretVault::in_memory_for_test()
+        ));
+        assert!(!state.is_tainted("sess-A"));
+        assert!(
+            distrust_marker_path(&path).exists(),
+            "a per-session clean proof must not clear global distrust"
+        );
+
+        // ...but the latch, and the distrust it implies, survive a restart.
+        let egress = Arc::new(EgressShared::default());
+        let restarted = SecretSessionState::new(path.clone(), egress.clone());
+        assert!(restarted.is_tainted("sess-A"), "process-local proof expired");
+        assert!(egress.is_tainted());
+        remove_taint_artifacts(&path);
+    }
+
+    #[test]
+    fn malformed_taint_file_is_global_distrust_for_arbitrary_sessions() {
+        let path = temp_taint_path("malformed");
+        fs::write(&path, b"{not-valid-json").unwrap();
+        let egress = Arc::new(EgressShared::default());
+        let state = SecretSessionState::new(path.clone(), egress.clone());
+
+        assert!(state.inner.lock().unwrap().taint_state_untrusted);
+        assert!(state.is_tainted("sess-A"));
+        assert!(state.is_tainted("never-seen-before"));
+        assert!(egress.is_tainted());
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn unreadable_taint_file_fails_closed() {
+        let path = temp_taint_path("unreadable");
+        let _ = fs::remove_file(&path);
+        fs::create_dir(&path).unwrap();
+        let egress = Arc::new(EgressShared::default());
+        let state = SecretSessionState::new(path.clone(), egress.clone());
+
+        assert!(state.inner.lock().unwrap().taint_state_untrusted);
+        assert!(state.is_tainted("sess-A"));
+        assert!(egress.is_tainted());
+        let _ = fs::remove_dir(path);
+    }
+
+    #[test]
+    fn new_session_after_corruption_only_cleans_that_session() {
+        let path = temp_taint_path("new-after-corrupt");
+        fs::write(&path, b"{lost historical taint records").unwrap();
+        let egress = Arc::new(EgressShared::default());
+        let state = SecretSessionState::new(path.clone(), egress.clone());
+
+        state.note_new_session("sess-B");
+        assert!(!state.is_tainted("sess-B"));
+        assert!(state.is_tainted("sess-A"));
+        assert!(state.inner.lock().unwrap().taint_state_untrusted);
+        assert!(!egress.is_tainted());
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn mark_tainted_after_corruption_does_not_clean_old_sessions() {
+        let path = temp_taint_path("mark-after-corrupt");
+        fs::write(&path, b"{lost historical taint records").unwrap();
+        let egress = Arc::new(EgressShared::default());
+        let state = SecretSessionState::new(path.clone(), egress.clone());
+        state.note_active_session("sess-A");
+
+        state.mark_tainted("sess-B", "tier3");
+        assert!(state.is_tainted("sess-A"));
+        assert!(state.is_tainted("sess-B"));
+        assert!(state.inner.lock().unwrap().taint_state_untrusted);
+        assert!(egress.is_tainted());
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn successful_proof_after_corruption_cleans_only_one_session() {
+        let path = temp_taint_path("proof-after-corrupt");
+        fs::write(&path, b"{lost historical taint records").unwrap();
+        let egress = Arc::new(EgressShared::default());
+        let state = SecretSessionState::new(path.clone(), egress.clone());
+        let vault = SecretVault::in_memory_for_test();
+        let vaulted = vault
+            .vault("super-secret-value-123456", "high-entropy")
+            .unwrap();
+        state.note_active_session("sess-B");
+
+        assert!(state.clear_taint_if_proven("sess-B", &vaulted.token, &vault));
+        assert!(!state.is_tainted("sess-B"));
+        assert!(state.is_tainted("sess-A"));
+        assert!(state.inner.lock().unwrap().taint_state_untrusted);
+        assert!(!egress.is_tainted());
+
+        state.mark_tainted("sess-B", "tier3");
+        assert!(state.is_tainted("sess-B"));
+        assert!(state.clear_taint_if_proven("sess-B", &vaulted.token, &vault));
+        assert!(!state.is_tainted("sess-B"));
+        assert!(state.is_tainted("sess-A"));
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn switching_sessions_restores_corruption_posture_per_session() {
+        let path = temp_taint_path("switch-after-corrupt");
+        fs::write(&path, b"{lost historical taint records").unwrap();
+        let egress = Arc::new(EgressShared::default());
+        let state = SecretSessionState::new(path.clone(), egress.clone());
+
+        state.note_new_session("sess-B");
+        assert!(!egress.is_tainted());
+        state.note_active_session("sess-A");
+        assert!(egress.is_tainted());
+        state.note_active_session("sess-B");
+        assert!(!egress.is_tainted());
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn ordinary_operations_preserve_corrupt_taint_bytes() {
+        let vault = SecretVault::in_memory_for_test();
+        for operation in ["new", "mark", "proof", "switch"] {
+            let path = temp_taint_path(operation);
+            let corrupt = b"{lost historical taint records";
+            fs::write(&path, corrupt).unwrap();
+            let state = SecretSessionState::new(path.clone(), Arc::new(EgressShared::default()));
+
+            match operation {
+                "new" => state.note_new_session("sess-B"),
+                "mark" => state.mark_tainted("sess-B", "tier3"),
+                "proof" => assert!(state.clear_taint_if_proven("sess-B", "clean", &vault)),
+                "switch" => state.note_active_session("sess-B"),
+                _ => unreachable!(),
+            }
+
+            assert_eq!(fs::read(&path).unwrap(), corrupt, "{operation} overwrote evidence");
+            assert!(!path.with_extension("json.tmp").exists());
+            assert!(state.is_tainted("sess-A"));
+            let _ = fs::remove_file(path);
+        }
+    }
+
+    #[test]
+    fn restart_reloads_corruption_and_expires_volatile_clean_override() {
+        let path = temp_taint_path("restart-after-corrupt");
+        let corrupt = b"{lost historical taint records";
+        fs::write(&path, corrupt).unwrap();
+        let state = SecretSessionState::new(path.clone(), Arc::new(EgressShared::default()));
+        state.note_new_session("sess-B");
+        assert!(!state.is_tainted("sess-B"));
+        drop(state);
+
+        let restarted = SecretSessionState::new(path.clone(), Arc::new(EgressShared::default()));
+        assert!(restarted.inner.lock().unwrap().taint_state_untrusted);
+        assert!(restarted.is_tainted("sess-A"));
+        assert!(restarted.is_tainted("sess-B"));
+        assert_eq!(fs::read(&path).unwrap(), corrupt);
         let _ = fs::remove_file(path);
     }
 

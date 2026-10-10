@@ -37,6 +37,28 @@ describe("diff-card timeline reducers", () => {
     expect(normalizeDiffCardEvent(codeWritten("codeModeGitStatus", { path: "a.ts" }))).toBeNull();
   });
 
+  test("uses authoritative envelope correlation when payload only carries diff data", () => {
+    const event = {
+      type: "codeWritten",
+      codeModeEvent: "codeModeDiffApplied",
+      sessionId: "session-7",
+      requestId: "request-7",
+      hostMessageId: "assistant-7",
+      evidenceId: "evidence-7",
+      payload: { path: "src/main.ts", added: 8, removed: 3, coverage: "tracked" },
+    } as unknown as ExecutionEvent;
+
+    expect(normalizeDiffCardEvent(event)).toEqual({
+      path: "src/main.ts",
+      lifecycle: "applied",
+      added: 8,
+      removed: 3,
+      hostMessageId: "assistant-7",
+      evidenceId: "evidence-7",
+      coverage: "tracked",
+    });
+  });
+
   test("upserts one card per path, mutating lifecycle in place", () => {
     let timeline = createTimeline(HOST);
     timeline = applyDiffCardEvent(timeline, { path: "a.ts", lifecycle: "pending", added: 3, removed: 1 });

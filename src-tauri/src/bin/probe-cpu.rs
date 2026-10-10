@@ -19,7 +19,7 @@ fn main() {
             ResumeThread, WaitForSingleObject,
         };
         use windows_sys::Win32::Security::{
-            TOKEN_ASSIGN_PRIMARY, TOKEN_QUERY, TOKEN_USER,
+            TOKEN_ASSIGN_PRIMARY, TOKEN_QUERY,
         };
 
         // 1. Open the process token with the rights CreateProcessAsUserW needs.

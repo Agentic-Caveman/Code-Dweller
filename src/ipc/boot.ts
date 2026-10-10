@@ -24,7 +24,6 @@ export interface AppPreferences {
   agentName: string;
   userName: string;
   firstRun: boolean;
-  agentViewportOpenByDefault: boolean;
   autoCompactAt75: boolean;
   autoCompactThreshold: AutoCompactThreshold;
   cavemanReasoningEffort: ChatGptSubscriptionReasoningEffort;
@@ -40,7 +39,6 @@ export interface PreferencePatch {
   agentName?: string;
   userName?: string;
   firstRun?: boolean;
-  agentViewportOpenByDefault?: boolean;
   autoCompactAt75?: boolean;
   autoCompactThreshold?: AutoCompactThreshold;
   cavemanReasoningEffort?: ChatGptSubscriptionReasoningEffort;

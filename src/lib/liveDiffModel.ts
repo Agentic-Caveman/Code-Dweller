@@ -9,6 +9,7 @@ export type LiveDiffRenderState =
       files: GitDiffFile[];
       lines: GitDiffLine[];
       rawDiff: string;
+      /** What the loaded diff actually covers — see {@link loadedScopeLabel}. */
       scopeLabel: string;
       refreshing: boolean;
       complete: boolean;
@@ -50,7 +51,7 @@ export function buildLiveDiffRenderState({
       files,
       lines,
       rawDiff,
-      scopeLabel,
+      scopeLabel: loadedScopeLabel(gitDiff, scopeLabel),
       refreshing: gitDiffLoading,
       complete: gitDiff?.complete ?? true,
       totalBytes: gitDiff?.totalBytes ?? null,
@@ -73,6 +74,19 @@ export function buildLiveDiffRenderState({
     return { kind: "error", message: gitDiffError };
   }
   return { kind: "empty", message: `No pending or git changes in ${scopeLabel}.` };
+}
+
+/**
+ * Names what the loaded diff body actually covers, which is not always the
+ * tree selection. Fetching one file's body on demand ("View diff") answers
+ * with a file-scoped response while the selection is still the whole tree, and
+ * labelling that "All changes" — as reading the selection alone did — told the
+ * reader they were looking at every change when one file was on screen.
+ */
+function loadedScopeLabel(gitDiff: WorkspaceGitDiff | null, selectionLabel: string): string {
+  if (gitDiff?.scopeKind === "file" && gitDiff.path) return gitDiff.path;
+  if (gitDiff?.scopeKind === "folder" && gitDiff.path) return `${gitDiff.path}/`;
+  return selectionLabel;
 }
 
 function mergeGitDiffFiles(parsed: GitDiffFile[], summaries: WorkspaceGitDiffFile[]): GitDiffFile[] {

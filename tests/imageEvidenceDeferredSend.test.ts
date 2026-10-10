@@ -132,6 +132,7 @@ function testStore(options: { supportsVision: boolean; sessionModel?: { modelId:
   const store = createChatHistoryStore();
   store.setState({
     sessionId: "session-1",
+    workspaceSelection: "just_chatting",
     sessionRevision: 0,
     interactionMode: "caveman",
     sessionTitle: "Existing session",

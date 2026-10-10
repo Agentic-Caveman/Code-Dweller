@@ -38,6 +38,7 @@ import {
 } from "../ipc/browserPane";
 import { useChatHistoryStoreForSurface } from "../stores/chatHistoryContext";
 import { uiModelActionSessionId } from "../stores/chatHistoryStore";
+import { subscribeBrowserLocalOpen, takeBrowserLocalOpen } from "../lib/browserLocalOpen";
 import { nativeSurfacesSuppressed, subscribeNativeSuppression } from "../lib/nativeOverlaySuppression";
 
 const EMPTY: PaneState = { open: false, tabs: [], activeId: null };
@@ -108,6 +109,7 @@ export function BrowserPanePanel({
   // scale, and the pane then paints somewhere other than its hole.
   const readDpr = () => window.devicePixelRatio || 1;
   const windowLabel = useRef(getCurrentWebviewWindow().label);
+  const paneId = ownerSessionId ?? ["unowned-browser", windowLabel.current].join(":");
   const [state, setState] = useState<PaneState>(EMPTY);
   const [address, setAddress] = useState("");
   const [editing, setEditing] = useState(false);
@@ -133,6 +135,26 @@ export function BrowserPanePanel({
     };
   }, []);
 
+  // A local result someone asked to view here (an HTML output). Claimed only
+  // once this panel owns the native host, which is what the authorized
+  // loopback route needs to navigate a tab.
+  const openPendingLocal = useCallback(async () => {
+    if (!ownedRef.current) return;
+    const request = takeBrowserLocalOpen(ownerSessionId);
+    if (!request) return;
+    try {
+      const current = await browserPaneState(paneId);
+      if (current.tabs.length === 0) await browserPaneNewTab(paneId);
+      await browserPaneOpenLocal(paneId, request.path, ownerSessionId, request.sandboxHtml);
+      setState(await browserPaneState(paneId));
+    } catch {
+      /* refusal surfaces as the page not changing */
+    }
+  }, [ownerSessionId, paneId]);
+  const openPendingLocalRef = useRef(openPendingLocal);
+  openPendingLocalRef.current = openPendingLocal;
+  useEffect(() => subscribeBrowserLocalOpen(() => void openPendingLocalRef.current()), []);
+
   // Workspace tabs stay mounted while inactive. Release the native surface
   // whenever this tab is hidden, but retain its pages for the next activation.
   useEffect(() => {
@@ -143,12 +165,13 @@ export function BrowserPanePanel({
       const bounds = rect();
       if (!bounds) return;
       try {
-        const next = await browserPaneOpen(label, bounds);
+        const next = await browserPaneOpen(paneId, label, bounds);
         if (cancelled) return;
         ownedRef.current = true;
-        await browserPaneSetVisible(true);
+        await browserPaneSetVisible(paneId, true);
         if (cancelled) return;
         setState(next);
+        await openPendingLocalRef.current();
       } catch {
         ownedRef.current = false;
       }
@@ -159,9 +182,9 @@ export function BrowserPanePanel({
       lastSentRef.current = "";
       // Hide, do not close. Switching viewport tabs must not throw away the
       // pages you had open — the host and its tabs stay alive underneath.
-      void browserPaneSetVisible(false).catch(() => undefined);
+      void browserPaneSetVisible(paneId, false).catch(() => undefined);
     };
-  }, [rect, visible]);
+  }, [paneId, rect, visible]);
 
   // Follow the hole every frame. Enumerating the events that move it does not
   // work: panel resize writes sibling styles directly, so a pushed panel moves
@@ -180,7 +203,7 @@ export function BrowserPanePanel({
       if (key === lastSentRef.current || inFlight) return;
       lastSentRef.current = key;
       inFlight = true;
-      void browserPaneSetBounds(bounds)
+      void browserPaneSetBounds(paneId, bounds)
         .catch(() => {
           lastSentRef.current = "";
         })
@@ -193,13 +216,14 @@ export function BrowserPanePanel({
       disposed = true;
       cancelAnimationFrame(frame);
     };
-  }, [rect]);
+  }, [paneId, rect]);
 
   // The page owns the address, not the text box: redirects and link clicks
   // change it without the frontend asking.
   useEffect(() => {
-    const pending = listen(BROWSER_PANE_NAVIGATED, () => {
-      void browserPaneState()
+    const pending = listen<{ paneId: string; tabId: number }>(BROWSER_PANE_NAVIGATED, (event) => {
+      if (event.payload?.paneId !== paneId) return;
+      void browserPaneState(paneId)
         .then((next) => {
           setState(next);
           const current = next.tabs.find((tab) => tab.active);
@@ -212,36 +236,38 @@ export function BrowserPanePanel({
     return () => {
       void pending.then((un) => un()).catch(() => undefined);
     };
-  }, [editing]);
+  }, [editing, paneId]);
 
   // Annotate and Pick live on the pane's chrome, so the menu forwards them
   // here rather than acting on the page itself.
   useEffect(() => {
-    const pending = listen<string>(BROWSER_PANE_MENU_ACTION, (event) => {
-      if (event.payload === "annotate") {
+    const pending = listen<{ paneId: string; action: string }>(BROWSER_PANE_MENU_ACTION, (event) => {
+      if (event.payload?.paneId !== paneId) return;
+      if (event.payload.action === "annotate") {
         setInking(true);
-        void browserPaneSetInk(true).catch(() => setInking(false));
+        void browserPaneSetInk(paneId, true).catch(() => setInking(false));
       }
-      if (event.payload === "pick") {
+      if (event.payload.action === "pick") {
         setPicking(true);
-        void browserPaneSetPicker(true).catch(() => setPicking(false));
+        void browserPaneSetPicker(paneId, true).catch(() => setPicking(false));
       }
     });
     return () => {
       void pending.then((un) => un()).catch(() => undefined);
     };
-  }, []);
+  }, [paneId]);
 
   // One selection per arming: the backend disarms as soon as a pick lands.
   useEffect(() => {
     const pending = listen<PickedElement>(BROWSER_PANE_ELEMENT_PICKED, (event) => {
+      if (event.payload?.paneId !== paneId) return;
       setPicking(false);
       setPicked(event.payload?.resolved ? event.payload : null);
     });
     return () => {
       void pending.then((un) => un()).catch(() => undefined);
     };
-  }, []);
+  }, [paneId]);
 
   const toLocal = useCallback((event: React.PointerEvent | React.WheelEvent) => {
     const node = holeRef.current;
@@ -266,18 +292,19 @@ export function BrowserPanePanel({
     const next = !inking;
     setInking(next);
     try {
-      await browserPaneSetInk(next);
+      await browserPaneSetInk(paneId, next);
     } catch {
       setInking(false);
     }
-  }, [inking]);
+  }, [inking, paneId]);
 
   // Add to chat inside the page lands here as a finished frame plus a manifest
   // of what was drawn — the same pair the app-side painting attachment carries.
   useEffect(() => {
     const committed = listen<InkCommit>(BROWSER_PANE_INK_COMMITTED, (event) => {
-      setInking(false);
       const payload = event.payload;
+      if (payload?.paneId !== paneId) return;
+      setInking(false);
       if (!payload?.frame) return;
       void chatStore.getState().addPaintingAttachment({
         manifest: payload.manifest,
@@ -294,12 +321,14 @@ export function BrowserPanePanel({
         hasUsefulAnchors: payload.markCount > 0,
       });
     });
-    const closed = listen(BROWSER_PANE_INK_CLOSED, () => setInking(false));
+    const closed = listen<{ paneId: string }>(BROWSER_PANE_INK_CLOSED, (event) => {
+      if (event.payload?.paneId === paneId) setInking(false);
+    });
     return () => {
       void committed.then((un) => un()).catch(() => undefined);
       void closed.then((un) => un()).catch(() => undefined);
     };
-  }, []);
+  }, [chatStore, paneId]);
 
   const go = useCallback(async () => {
     if (!active) return;
@@ -309,15 +338,15 @@ export function BrowserPanePanel({
       // Opening one inside the project is silent; outside it, the ordinary
       // permission prompt appears and this call waits for the answer.
       if (looksLocal(address)) {
-        await browserPaneOpenLocal(address, ownerSessionId);
-        setState(await browserPaneState());
+        await browserPaneOpenLocal(paneId, address, ownerSessionId);
+        setState(await browserPaneState(paneId));
         return;
       }
-      setState(await browserPaneNavigate(active.id, address));
+      setState(await browserPaneNavigate(paneId, active.id, address));
     } catch {
       /* refusal surfaces as the page not changing */
     }
-  }, [active, address, ownerSessionId]);
+  }, [active, address, ownerSessionId, paneId]);
 
   // Borderless glyphs. A border per button reads as a form; a browser toolbar
   // is bare icons that only acquire a surface on hover.
@@ -337,7 +366,7 @@ export function BrowserPanePanel({
             key={tab.id}
             type="button"
             data-browser-tab={tab.id}
-            onClick={() => void browserPaneSelectTab(tab.id).then(setState).catch(() => undefined)}
+            onClick={() => void browserPaneSelectTab(paneId, tab.id).then(setState).catch(() => undefined)}
             className={`group flex h-7 min-w-0 max-w-[190px] items-center gap-2 rounded-panel px-2 text-ui ${
               tab.active
                 ? "bg-[rgba(255,255,255,0.06)] text-[var(--text-primary)]"
@@ -351,7 +380,7 @@ export function BrowserPanePanel({
               aria-label="Close tab"
               onClick={(event) => {
                 event.stopPropagation();
-                void browserPaneCloseTab(tab.id).then(setState).catch(() => undefined);
+                void browserPaneCloseTab(paneId, tab.id).then(setState).catch(() => undefined);
               }}
               className="shrink-0 opacity-0 group-hover:opacity-100"
             >
@@ -362,7 +391,7 @@ export function BrowserPanePanel({
         <button
           type="button"
           title="New tab"
-          onClick={() => void browserPaneNewTab().then(setState).catch(() => undefined)}
+          onClick={() => void browserPaneNewTab(paneId).then(setState).catch(() => undefined)}
           className={chip}
         >
           <Plus size={12} />
@@ -400,7 +429,7 @@ export function BrowserPanePanel({
         <button
           type="button"
           title="Back"
-          onClick={() => active && void browserPaneHistory(active.id, -1)}
+          onClick={() => active && void browserPaneHistory(paneId, active.id, -1)}
           className={chip}
         >
           <ArrowLeft size={12} />
@@ -408,7 +437,7 @@ export function BrowserPanePanel({
         <button
           type="button"
           title="Forward"
-          onClick={() => active && void browserPaneHistory(active.id, 1)}
+          onClick={() => active && void browserPaneHistory(paneId, active.id, 1)}
           className={chip}
         >
           <ArrowRight size={12} />
@@ -416,7 +445,7 @@ export function BrowserPanePanel({
         <button
           type="button"
           title="Reload"
-          onClick={() => active && void browserPaneHistory(active.id, 0)}
+          onClick={() => active && void browserPaneHistory(paneId, active.id, 0)}
           className={chip}
         >
           <RotateCw size={12} />
@@ -450,7 +479,7 @@ export function BrowserPanePanel({
           onClick={() => {
             const next = !picking;
             setPicking(next);
-            void browserPaneSetPicker(next).catch(() => setPicking(false));
+            void browserPaneSetPicker(paneId, next).catch(() => setPicking(false));
           }}
           className={
             picking ? `${chip} border-[var(--mode-accent)] text-[var(--mode-accent)]` : chip
@@ -505,20 +534,20 @@ export function BrowserPanePanel({
         className="min-h-0 flex-1"
         onPointerMove={(event) => {
           const { x, y } = toLocal(event);
-          void browserPaneMouse("move", x, y, 0, event.buttons);
+          void browserPaneMouse(paneId, "move", x, y, 0, event.buttons);
         }}
         onPointerDown={(event) => {
           const { x, y } = toLocal(event);
-          void browserPaneFocus(true);
-          void browserPaneMouse(event.button === 2 ? "rightdown" : "down", x, y, 0, event.buttons);
+          void browserPaneFocus(paneId, true);
+          void browserPaneMouse(paneId, event.button === 2 ? "rightdown" : "down", x, y, 0, event.buttons);
         }}
         onPointerUp={(event) => {
           const { x, y } = toLocal(event);
-          void browserPaneMouse(event.button === 2 ? "rightup" : "up", x, y, 0, event.buttons);
+          void browserPaneMouse(paneId, event.button === 2 ? "rightup" : "up", x, y, 0, event.buttons);
         }}
         onPointerLeave={(event) => {
           const { x, y } = toLocal(event);
-          void browserPaneMouse("leave", x, y);
+          void browserPaneMouse(paneId, "leave", x, y);
         }}
         onContextMenu={(event) => {
           // WebView2's own menu is disabled: in composition hosting it places
@@ -529,6 +558,7 @@ export function BrowserPanePanel({
           // CSS pixels: the menu is positioned by the page, not by the
           // controller, and the page thinks in CSS pixels.
           void browserPaneContextMenu(
+            paneId,
             Math.round(event.clientX - (host?.left ?? 0)),
             Math.round(event.clientY - (host?.top ?? 0)),
           ).catch(() => undefined);
@@ -536,7 +566,7 @@ export function BrowserPanePanel({
         onWheel={(event) => {
           const { x, y } = toLocal(event);
           // WebView2 wants WHEEL_DELTA units, inverted from DOM deltaY.
-          void browserPaneMouse("wheel", x, y, Math.round(-event.deltaY), 0);
+          void browserPaneMouse(paneId, "wheel", x, y, Math.round(-event.deltaY), 0);
         }}
       />
     </section>

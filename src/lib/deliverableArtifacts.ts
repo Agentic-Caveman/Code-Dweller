@@ -57,6 +57,40 @@ export function pathIdentity(path: string): string {
   return /^[A-Za-z]:\//.test(normalized) ? normalized.toLowerCase() : normalized;
 }
 
+/** Never turn a model-provided relative path into a filesystem location.
+ * Only the successful tool's absolute target can establish that location. */
+export function absoluteArtifactPath(path: string): boolean {
+  return /^(?:[A-Za-z]:[\\/]|\/)/.test(path);
+}
+
+/** A final-answer link such as `the_cave/report.md` can identify a file whose
+ * successful write reported an absolute target. Require an exact path-segment
+ * suffix, not just the basename, to avoid selecting an unrelated report. */
+export function createdDeliverablesLinkedInAnswer(
+  markdown: string | null | undefined,
+  createdPaths: readonly string[],
+): DeliverableArtifact[] {
+  if (!markdown) return [];
+  const paths = new Set<string>();
+  for (const match of markdown.matchAll(/\]\(<?([^\s)<>]+)>?\)/g)) {
+    const href = match[1].split(/[?#]/, 1)[0];
+    let decoded = href;
+    try { decoded = decodeURIComponent(href); } catch { continue; }
+    if (decoded.startsWith("./")) decoded = decoded.slice(2);
+    if (!decoded || decoded.startsWith("../") || decoded.includes("/../") || decoded.includes("\\..\\")) continue;
+    paths.add(pathIdentity(decoded));
+  }
+  const out: DeliverableArtifact[] = [];
+  for (const raw of createdPaths) {
+    if (!absoluteArtifactPath(raw)) continue;
+    const identity = pathIdentity(raw);
+    if (![...paths].some((linked) => identity === linked || (!absoluteArtifactPath(linked) && identity.endsWith(`/${linked}`)))) continue;
+    const artifact = deliverableFromPath(raw);
+    if (artifact) out.push(artifact);
+  }
+  return out;
+}
+
 /**
  * A deliverable from a path the app already knows about — a tool's own report
  * of what it wrote, rather than a path scraped out of prose.
@@ -76,6 +110,15 @@ export function deliverableFromPath(path: string): DeliverableArtifact | null {
 /** True when the file can be previewed inline (vs. reveal-only). */
 export function isDisplayableDeliverable(artifact: DeliverableArtifact): boolean {
   return DISPLAYABLE_EXTS.has(artifact.ext);
+}
+
+// A document someone asked for, as opposed to source code or data the work
+// produced on its way. Only these may arrive without being handed over by name.
+const DOCUMENT_EXTS = new Set(["md", "markdown", "txt", "text", "html", "htm", "csv", "tsv", "svg"]);
+
+/** True when the file reads as a document (report, page, table), not code. */
+export function isDocumentDeliverable(artifact: DeliverableArtifact): boolean {
+  return DOCUMENT_EXTS.has(artifact.ext);
 }
 
 const HTML_EXTS = new Set(["html", "htm"]);

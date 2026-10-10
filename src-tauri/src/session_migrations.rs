@@ -89,6 +89,56 @@ fn normalize_permission_mode(object: &mut Map<String, Value>) -> bool {
     changed
 }
 
+fn migrate_retired_viewport_panel(object: &mut Map<String, Value>) -> bool {
+    fn migrate_envelope(value: &mut Value) -> bool {
+        let Some(envelope) = value.as_object_mut() else {
+            return false;
+        };
+        let mut changed = false;
+        {
+            let nested_panels = envelope.get("panels").is_some_and(Value::is_object);
+            let panels = if nested_panels {
+                envelope
+                    .get_mut("panels")
+                    .and_then(Value::as_object_mut)
+                    .expect("checked object")
+            } else {
+                &mut *envelope
+            };
+            if let Some(viewport) = panels.remove("viewport") {
+                panels.entry("files".to_string()).or_insert(viewport);
+                changed = true;
+            }
+        }
+        if let Some(order) = envelope.get_mut("dockOrder").and_then(Value::as_array_mut) {
+            let mut next = Vec::with_capacity(order.len());
+            for panel_id in order.iter() {
+                let mapped = if panel_id.as_str() == Some("viewport") {
+                    Value::String("files".to_string())
+                } else {
+                    panel_id.clone()
+                };
+                if !next.contains(&mapped) {
+                    next.push(mapped);
+                }
+            }
+            if *order != next {
+                *order = next;
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    let mut changed = false;
+    for key in ["panelState", "panels"] {
+        if let Some(value) = object.get_mut(key) {
+            changed |= migrate_envelope(value);
+        }
+    }
+    changed
+}
+
 /// Migrate the raw session envelope before typed deserialization. This keeps
 /// old renderer/runtime fields from becoming durable state and makes the
 /// operation deterministic: applying it twice returns the same JSON.
@@ -106,14 +156,18 @@ pub fn migrate_session_value(value: Value) -> Result<MigrationOutcome, SessionMi
         return Err(SessionMigrationError::FutureVersion(version));
     }
     let permission_mode_changed = normalize_permission_mode(&mut object);
+    let viewport_panel_changed = migrate_retired_viewport_panel(&mut object);
     if version == SESSION_SCHEMA_VERSION {
         if string_value(&object, "sessionId").is_none() {
             return Err(SessionMigrationError::MissingSessionId);
         }
-        return Ok(MigrationOutcome { value: Value::Object(object), changed: permission_mode_changed });
+        return Ok(MigrationOutcome {
+            value: Value::Object(object),
+            changed: permission_mode_changed || viewport_panel_changed,
+        });
     }
 
-    let mut changed = permission_mode_changed;
+    let mut changed = permission_mode_changed || viewport_panel_changed;
     for (from, to) in [
         ("session_id", "sessionId"),
         ("workspace_root", "workspaceRoot"),
@@ -168,6 +222,10 @@ pub fn migrate_session_value(value: Value) -> Result<MigrationOutcome, SessionMi
     } else if object.remove("panels").is_some() {
         changed = true;
     }
+    // panel_state is renamed by the legacy-key pass above, so perform the
+    // viewport retirement again after every old envelope has converged on
+    // panelState.
+    changed |= migrate_retired_viewport_panel(&mut object);
 
     for key in [
         "activeRequestId",
@@ -225,11 +283,59 @@ mod tests {
             "panels": { "viewport": { "mode": "docked" } },
         }))
         .unwrap();
-        assert_eq!(first.value["panelState"]["viewport"]["mode"], "docked");
+        assert_eq!(first.value["panelState"]["files"]["mode"], "docked");
+        assert!(first.value["panelState"].get("viewport").is_none());
         assert!(first.value.get("panels").is_none());
         let second = migrate_session_value(first.value.clone()).unwrap();
         assert!(!second.changed);
         assert_eq!(second.value, first.value);
+    }
+
+    #[test]
+    fn current_schema_retires_viewport_panel_without_a_schema_bump() {
+        let migrated = migrate_session_value(json!({
+            "sessionId": "session-current-panels",
+            "schemaVersion": SESSION_SCHEMA_VERSION,
+            "permissionMode": "ask",
+            "panelState": {
+                "panels": {
+                    "viewport": { "mode": "docked" },
+                    "agents": { "mode": "docked" }
+                },
+                "dockOrder": ["agents", "viewport", "files"],
+                "planDagOpen": false
+            }
+        }))
+        .unwrap();
+        assert!(migrated.changed);
+        assert_eq!(migrated.value["panelState"]["panels"]["files"]["mode"], "docked");
+        assert!(migrated.value["panelState"]["panels"].get("viewport").is_none());
+        assert_eq!(
+            migrated.value["panelState"]["dockOrder"],
+            json!(["agents", "files"])
+        );
+    }
+
+    #[test]
+    fn snake_case_panel_state_retires_viewport_after_legacy_key_migration() {
+        let migrated = migrate_session_value(json!({
+            "session_id": "session-snake-panels",
+            "schema_version": 1,
+            "panel_state": {
+                "panels": { "viewport": { "mode": "docked" } },
+                "dockOrder": ["viewport"],
+                "planDagOpen": false
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            migrated.value["panelState"],
+            json!({
+                "panels": { "files": { "mode": "docked" } },
+                "dockOrder": ["files"],
+                "planDagOpen": false
+            })
+        );
     }
 
     #[test]
@@ -291,7 +397,10 @@ mod tests {
         let rootless = migrate_session_value(json!({ "sessionId": "sess-rootless", "schemaVersion": 2 })).unwrap();
         assert!(rootless.changed);
         let policy = &rootless.value["workspacePolicy"];
-        assert_eq!(policy["schema"], 1);
+        assert_eq!(
+            policy["schema"],
+            json!(crate::workspace_assignment::WORKSPACE_ASSIGNMENT_SCHEMA_VERSION)
+        );
         assert_eq!(policy["isolateMainAgent"], false);
         assert_eq!(policy["isolateMutatingSubagents"], true);
         assert_eq!(policy["revision"], 1);

@@ -45,7 +45,7 @@ const byLabel = (left: PickerModel, right: PickerModel) =>
  * `null` means the provider published no pricing, which is not the same as
  * free and must not sort as cheapest.
  */
-/** The date the lab released this model. The only date the picker orders by. */
+/** Best available release or creation date for ordering provider models. */
 function releaseDate(model: PickerModel): number | null {
   return model.declaredReleaseAt ?? null;
 }
@@ -71,6 +71,7 @@ function byDate(
 }
 
 function priceRank(model: PickerModel): number | null {
+  if (model.isFree) return 0;
   const pricing = model.pricing as
     | { inputPerMillion?: number; outputPerMillion?: number }
     | undefined;

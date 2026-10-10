@@ -1,6 +1,7 @@
 import type { FrontierProviderCard } from "../ipc/frontier";
 import type { LocalServerStatus, ModelLibraryEntry } from "../ipc/modelControl";
 import type { SubscriptionModel } from "../ipc/subscription";
+import { apiModelSupportsFast } from "../lib/fastMode";
 
 export type ModelKind = "local" | "frontier" | "subscription";
 export type ModelAvailability = "available" | "unavailable" | "disconnected" | "capacity-exhausted";
@@ -46,17 +47,24 @@ export interface CanonicalModel {
   pending?: boolean;
   capabilities: ModelCapabilities;
   contextMax: number | null;
+  /** Distinct output ceiling for hosted models. Mirrors the Frontier DTO's
+  *  `maxOutputTokens` so the activation path can forward it. */
+  maxOutputTokens?: number | null;
   pricing?: unknown;
+  isFree?: boolean;
   /** Reasoning-effort levels the provider's catalog records for this model
    *  (OpenRouter only today). `null`/absent = unknown — the composer keeps
    *  the generic effort set. */
   supportedReasoningEfforts?: string[] | null;
   /** Provider/account catalog default for the same reasoning vocabulary. */
   defaultReasoningEffort?: string | null;
+  /** The route offers fast mode for this model: the ChatGPT subscription's
+   *  account catalog says so, or the documented per-model table does
+   *  (lib/fastMode.ts). Drives the ⚡ badge and the composer's toggle. */
+  supportsFast?: boolean;
   /**
-   * Unix seconds: the date the lab released this model, from the declared
-   * table rather than any provider catalog. This is what orders the lists.
-   * Absent means the table does not know the model, which sorts it last.
+   * Best available model date for sorting: declared release date, or a
+   * provider-supplied creation/release timestamp. Missing values sort last.
    */
   declaredReleaseAt?: number | null;
   /**
@@ -158,6 +166,7 @@ const LOCAL_BRANDS: Array<[RegExp, string]> = [
  *   alliance (huggingface.co/nex-agi).
  */
 const MODEL_CREATOR_BRANDS: Array<[RegExp, string]> = [
+  [/\bmimo\b/i, "xiaomimimo"],
   [/\bmuse[-_ ]?(glimmer|spark)/i, "meta"],
   [/\bornith\b/i, "ornith-ai"],
   [/\bnex[-_ ]?(n\d|pro|mini|agi)\b/i, "nex-agi"],
@@ -414,6 +423,9 @@ export function buildCanonicalCatalog(sources: CatalogSources): CanonicalCatalog
       connected: provider.connected,
       modelKeys: [],
     });
+    // A disabled custom profile stays listed on its card but must not expose
+    // routable models: its entries would be selectable and then fail.
+    const servesModels = provider.source !== "custom" || provider.enabled;
     for (const source of provider.models) {
       const model = addModel({
         key: canonicalModelKey("frontier", provider.id, source.id),
@@ -422,15 +434,22 @@ export function buildCanonicalCatalog(sources: CatalogSources): CanonicalCatalog
         kind: "frontier",
         providerId: provider.id,
         providerLabel: provider.label,
-        logoKey: provider.id,
+        logoKey: provider.source === "custom" ? "custom" : provider.id,
         favorite: false,
-        availability: provider.connected ? "available" : "disconnected",
+        availability: provider.connected && servesModels ? "available" : "disconnected",
         loadedServerIds: [],
         activeSessionCount: 0,
-        capabilities: {},
+        capabilities: {
+          vision: source.capabilities?.vision ?? null,
+          tools: source.capabilities?.tools ?? null,
+          reasoning: source.reasoning ? source.reasoning.mode !== "none" : null,
+        },
         contextMax: source.contextWindow || null,
+        maxOutputTokens: source.maxOutputTokens ?? null,
         pricing: source.pricing,
         supportedReasoningEfforts: source.supportedReasoningEfforts ?? null,
+        defaultReasoningEffort: source.defaultReasoningEffort ?? null,
+        supportsFast: apiModelSupportsFast(provider.id, source.id),
         declaredReleaseAt: source.declaredReleaseAt ?? null,
         hostedAt: source.hostedAt ?? null,
       });
@@ -462,8 +481,11 @@ export function buildCanonicalCatalog(sources: CatalogSources): CanonicalCatalog
         activeSessionCount: 0,
         capabilities: {},
         contextMax: source.effective_context_window || source.max_context_window || source.context_window || null,
+        maxOutputTokens: source.max_output_tokens ?? null,
+        isFree: source.is_free === true,
         supportedReasoningEfforts: source.supported_reasoning_efforts ?? null,
         defaultReasoningEffort: source.default_reasoning_effort ?? null,
+        supportsFast: source.supports_fast === true || apiModelSupportsFast(providerId, source.id),
         declaredReleaseAt: source.declared_release_at ?? null,
       });
       model.favorite = isFavorite(model, sources.favorites);
@@ -479,11 +501,12 @@ export function buildCanonicalCatalog(sources: CatalogSources): CanonicalCatalog
     const pending = sources.confirmedSources
       ? !sources.confirmedSources.has(catalogSourceKey(parsed.kind, parsed.providerId))
       : false;
-    const providerLabel = parsed.providerId === "chatgpt"
-      ? "ChatGPT Subscription"
-      : parsed.providerId === "local"
-        ? "Local"
-        : parsed.providerId;
+    const providerLabel = sources.subscriptionProviders[parsed.providerId]?.label
+      ?? (parsed.providerId === "chatgpt"
+        ? "ChatGPT Subscription"
+        : parsed.providerId === "local"
+          ? "Local"
+          : parsed.providerId);
     const model = addModel({
       key,
       modelId: parsed.modelId,

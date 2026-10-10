@@ -23,18 +23,60 @@ describe("session persistence migration", () => {
     expect(migrated.value.messages).toEqual(legacy.messages);
   });
 
-  test("preserves panel state and is byte-stable on a second migration", () => {
+  test("retires the old viewport identity and is byte-stable on a second migration", () => {
     const legacy = {
       sessionId: "session-panels",
       panels: { viewport: { mode: "docked" } },
       panelState: { viewport: { mode: "detached" } },
     };
     const first = migrateSessionRecord(legacy).value;
-    expect(first.panelState).toEqual(legacy.panelState);
+    expect(first.panelState).toEqual({ files: { mode: "detached" } });
     expect(first.panels).toBeUndefined();
     const second = migrateSessionRecord(first);
     expect(second.changed).toBe(false);
     expect(second.value).toEqual(first);
+  });
+
+  test("current-schema panel envelopes migrate viewport to Code without a schema bump", () => {
+    const migrated = migrateSessionRecord({
+      sessionId: "session-current-panels",
+      schemaVersion: SESSION_SCHEMA_VERSION,
+      permissionMode: "ask",
+      panelState: {
+        panels: {
+          viewport: { mode: "docked" },
+          agents: { mode: "docked" },
+        },
+        dockOrder: ["agents", "viewport", "files"],
+        planDagOpen: false,
+      },
+    });
+    expect(migrated.changed).toBe(true);
+    expect(migrated.value.panelState).toEqual({
+      panels: {
+        files: { mode: "docked" },
+        agents: { mode: "docked" },
+      },
+      dockOrder: ["agents", "files"],
+      planDagOpen: false,
+    });
+  });
+
+  test("snake_case legacy panel_state also retires viewport", () => {
+    const migrated = migrateSessionRecord({
+      session_id: "session-snake-panels",
+      schema_version: 1,
+      panel_state: {
+        panels: { viewport: { mode: "docked" } },
+        dockOrder: ["viewport"],
+        planDagOpen: false,
+      },
+    });
+    expect(migrated.value.panelState).toEqual({
+      panels: { files: { mode: "docked" } },
+      dockOrder: ["files"],
+      planDagOpen: false,
+    });
   });
 
   test("missing or invalid permission mode migrates conservatively to ask", () => {

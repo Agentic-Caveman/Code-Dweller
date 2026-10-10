@@ -56,6 +56,80 @@ function stateFor(status: Partial<SidecarStatus>): Pick<ModelControlState, "hard
 }
 
 describe("buildVramMeterRows", () => {
+  test("preserves backend per-GPU KV buffers at partial offload and detects overflow", () => {
+    const partialModel = { ...model, layerCount: 40 };
+    const profile: ModelProfile = { nGpuLayers: 20, ctxSize: 8192 };
+    const state = stateFor({ loaded: false });
+    state.hardware.gpus = [{ ...gpu, vramTotalMb: 8192, vramUsedMb: 0, vramFreeMb: 8192 }];
+    const placement = {
+      source: "fit-print-preload",
+      contextSize: 8192,
+      devices: [{ name: "CUDA0", modelBufferMiB: 4096, contextBufferMiB: 4096, computeBufferMiB: 512 }],
+    };
+
+    const row = buildVramMeterRows(partialModel, profile, state, placement)[0];
+    expect(row.estimatedAdditionalMb).toBe(8704);
+    expect(row.overCapacity).toBe(true);
+  });
+
+  test("scales backend KV growth by context only for partially offloaded loaded models", () => {
+    const placement = {
+      source: "measured-load",
+      contextSize: 4096,
+      devices: [{ name: "CUDA0", contextBufferMiB: 100 }],
+    };
+    const profile: ModelProfile = { nGpuLayers: 24, ctxSize: 8192 };
+    const row = buildVramMeterRows(model, profile, stateFor({ loaded: true, modelId: model.id, contextMax: 4096 }), placement)[0];
+    expect(row.estimatedAdditionalMb).toBe(100);
+  });
+
+  test("includes recurrent state without scaling it as ordinary KV", () => {
+    const placement = {
+      source: "measured-load",
+      contextSize: 4096,
+      devices: [{ name: "CUDA0", modelBufferMiB: 4096, contextBufferMiB: 1024, computeBufferMiB: 512, recurrentBufferMiB: 2048 }],
+    };
+    const row = buildVramMeterRows(model, { nGpuLayers: 48, ctxSize: 8192 }, stateFor({ loaded: false }), placement)[0];
+    expect(row.estimatedAdditionalMb).toBe(8704);
+  });
+
+  test("applies offload once to an unplaced aggregate KV fallback", () => {
+    const placement = {
+      source: "measured-load",
+      contextSize: 4096,
+      kvPerTokenMiB: 100 / 4096,
+      devices: [{ name: "CUDA0", modelBufferMiB: 5000, computeBufferMiB: 500 }],
+    };
+    const row = buildVramMeterRows(model, { nGpuLayers: 24, ctxSize: 4096 }, stateFor({ loaded: false }), placement)[0];
+    expect(row.estimatedAdditionalMb).toBe(5550);
+  });
+
+  test("honors a zero GPU KV buffer rather than adding analytic KV", () => {
+    const placement = {
+      source: "measured-load",
+      contextSize: 4096,
+      kvPerTokenMiB: 1,
+      devices: [{ name: "CUDA0", modelBufferMiB: 5000, contextBufferMiB: 0, computeBufferMiB: 500 }],
+    };
+    const row = buildVramMeterRows(model, { nGpuLayers: 24, ctxSize: 8192 }, stateFor({ loaded: false }), placement)[0];
+    expect(row.estimatedAdditionalMb).toBe(5500);
+  });
+
+  test("withholds stale estimate capacity flags while preserving actual live overflow", () => {
+    const state = stateFor({ loaded: false });
+    state.hardware.gpus = [{ ...gpu, vramTotalMb: 8192, vramUsedMb: 0, vramFreeMb: 8192 }];
+    const placement = { source: "fit-print-preload", devices: [{ name: "CUDA0", bufferSizeMiB: 8704 }] };
+    const rows = buildVramMeterRows(model, { nGpuLayers: 48, ctxSize: 4096 }, state, placement, false, true);
+    expect(rows[0].estimatedAdditionalMb).toBe(8704);
+    expect(rows[0].estimateUpdating).toBe(true);
+    expect(rows[0].overCapacity).toBe(false);
+    expect(rows[0].reserveInsufficient).toBe(false);
+    expect(vramPanelCopy(rows, false, placement, true).note).toContain("Fit verdict withheld");
+
+    state.hardware.gpus[0].vramUsedMb = 9000;
+    expect(buildVramMeterRows(model, { nGpuLayers: 48, ctxSize: 4096 }, state, placement, false, true)[0].overCapacity).toBe(true);
+  });
+
   test("reserved KV projection uses the multiplied total context", () => {
     const resolved = resolveKvContext({ kvMode: "reserved", contextPerSlot: 4096, parallel: 3 });
     expect(resolved.totalContext).toBe(12_288);

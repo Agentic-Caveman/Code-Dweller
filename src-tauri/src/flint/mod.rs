@@ -55,6 +55,10 @@ pub mod proof;
 pub mod validate;
 pub(crate) mod registry;
 pub(crate) mod search;
+/// C15: trusted preference context. Kept separate from the capability manifest
+/// because "may this run?" and "should the agent choose this?" are different
+/// questions; see the module documentation.
+pub(crate) mod preference;
 /// WS-PERM: canonical static semantic analysis of a command line. Permission
 /// classification consumes this instead of maintaining its own shell-semantic
 /// interpretation; see the module documentation for the one-truth contract.
@@ -62,10 +66,13 @@ pub(crate) mod semantics;
 mod steer;
 
 pub(crate) use error::{FlintError, FlintErrorCode};
+#[allow(unused_imports)] // Keep the standalone execution API available.
 pub(crate) use executor::{
-    execute_prepared, execute_with_deadline, execute_with_output_sink, preflight,
-    CommandEvidence, FlintPreparedCommand,
+    execute_prepared, execute_with_deadline, execute_with_output_sink,
+    preflight_with_preferences, CommandEvidence, FlintPreparedCommand,
 };
+#[cfg(test)]
+pub(crate) use executor::preflight;
 pub(crate) use http::NetworkEvidence;
 pub(crate) use semantics::{analyze_argv_semantics, analyze_command_semantics, CommandSemantics, Completeness};
 
@@ -194,7 +201,14 @@ mod tests {
     #[test]
     #[cfg(code_dweller_internal_flint_oracle)]
     fn zero_coverage_denials_across_the_known_command_surface() {
-        let bootstrap = ["git", "cargo", "rustc", "bun", "node", "python", "python3", "rg"];
+        // C15: `bun`/`node`/`python` are NOT a separate "bootstrap" class. They
+        // are ordinary external capabilities that production can reach:
+        // `manifest::INITIAL_CAPABILITIES` seeds them for first run, and
+        // `CodeDwellerFlintHost::find_executable_on_path` resolves real
+        // executables from `mcp::effective_path()`. Treating them as a special
+        // class is what let an earlier C15 revision claim they were unreachable
+        // and delete working preference steers.
+        let bootstrap = ["git", "cargo", "rustc", "rg"];
         let corpus: Corpus = serde_json::from_str(include_str!("../../flint-oracle/corpus-v1.json"))
             .expect("generated Flint corpus must be valid JSON");
         for name in corpus.observed.command_heads_by_unique_command.keys() {
@@ -219,9 +233,19 @@ mod tests {
                 "{name} is both builtin and registry entry"
             );
         }
-        assert!(steer::alias_steer("bunx").is_some());
+        // C15: `bunx` is an ordinary external-capability candidate carrying a
+        // PREFERENCE steer, not a Flint-owned alias. It is neither a builtin, a
+        // policy denial, nor a registry entry, and its destination `bun` is a
+        // real capability, so nothing here is a dead end.
+        assert!(steer::alias_steer("bunx").is_none());
         assert!(registry::lookup("bunx").is_none());
         assert!(steer::policy_steer("bunx").is_none());
+        assert!(super::manifest::capability_name_is_safe("bunx"));
+        assert!(
+            steer::preference_steer("bunx", &super::preference::PreferenceContext::none())
+                .is_some(),
+            "bunx keeps its canonical preference while the destination is real"
+        );
     }
 
     #[test]

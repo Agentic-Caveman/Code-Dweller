@@ -15,8 +15,10 @@ export const modeTheme: Record<InteractionMode, ModeTheme> = {
   caveman: {
     label: "Caveman",
     noticeLabel: "CAVEMAN",
-    description: "direct chat — replies, simple tools",
-    openedDetail: "plain chat surface ready",
+    // Every mode has the full capability set; the description names what the
+    // mode puts in front of you, never what it withholds.
+    description: "chat — ask, create, explain; outcomes first",
+    openedDetail: "context shows up as it happens",
     accentVar: "var(--accent-orange)",
     accentRgb: "232, 134, 60",
     tone: "orange",
@@ -24,10 +26,10 @@ export const modeTheme: Record<InteractionMode, ModeTheme> = {
   agentic: {
     label: "Agentic Caveman",
     noticeLabel: "AGENTIC CAVEMAN",
-    description: "workflows for multi-agents and long tool loops",
+    description: "project automation — hand off and supervise work",
     // Delegated Subagent sessions use the Workspace surface; no obsolete task
     // panel opens itself any more.
-    openedDetail: "multi-agent surface ready",
+    openedDetail: "workers and progress promoted",
     accentVar: "var(--accent-blue)",
     accentRgb: "79, 157, 217",
     tone: "blue",
@@ -35,8 +37,9 @@ export const modeTheme: Record<InteractionMode, ModeTheme> = {
   code: {
     label: "Code Dweller",
     noticeLabel: "CODE DWELLER",
-    description: "repo-aware coding agent — diffs, terminal, files",
-    openedDetail: "viewport + project root opened",
+    description: "codebase workflow — diffs, tests, git, terminal",
+    // Switching modes opens nothing; code surfaces are promoted, not forced.
+    openedDetail: "code surfaces promoted",
     accentVar: "var(--accent-gold)",
     accentRgb: "201, 168, 76",
     tone: "gold",

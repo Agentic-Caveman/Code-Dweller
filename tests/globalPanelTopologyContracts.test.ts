@@ -62,7 +62,9 @@ describe("globally rendered panels sit under a surface's providers", () => {
     expect(workspace).toContain("<SessionPanelProviders sessionId={parentSessionId}>");
     expect(workspace).toContain("surface.ownerSessionId ?? null");
     expect(bodyOf(app, "SessionWorkspaceLayout")).not.toContain('surfaceId="surface-1"');
-    for (const tag of ["AgentViewportPanel", "ArtifactsTab"]) {
+    // The workspace hosts the dedicated panels now; the legacy viewport is no
+    // longer one of them, so the surfaces to check are the ones it replaced.
+    for (const tag of ["LiveDiffPanel", "CodePanel", "ArtifactsTab"]) {
       const rendered = occurrences(workspace, tag);
       expect(rendered.length).toBeGreaterThan(0);
       for (const index of rendered) expect(isInside(bridged, index)).toBe(true);
@@ -109,6 +111,17 @@ describe("globally rendered panels sit under a surface's providers", () => {
     const workspace = bodyOf(app, "SessionWorkspaceLayout");
     expect(workspace).toContain("const movedSurface = surfaces.find((surface) => surface.id === surfaceId);");
     expect(workspace).toContain("if (movedSurface) focusWorkstationView(movedSurface);");
+  });
+
+  test("workspace tab chrome is hidden until more than one surface is displayed", () => {
+    const workspace = bodyOf(app, "SessionWorkspaceLayout");
+    expect(workspace).toContain("const showGroupChrome = surfaces.length > 1;");
+    expect(workspace).not.toContain(
+      'surfaces.some((surface) => surface.kind === "main" && surface.resourceId)',
+    );
+    expect(workspace).toContain(
+      '"flex h-8 shrink-0 items-center rounded-control border border-[var(--glass-border)] text-label text-[var(--text-muted)]"',
+    );
   });
 
   test("left-rail chrome names the session it means instead of inheriting one", () => {

@@ -13,13 +13,18 @@ describe("session-owned workspace root contracts", () => {
 
   test("frontend workspace hydration uses the visible session rather than a process-global root", () => {
     const store = readFileSync(new URL("../src/stores/codeModeStore.ts", import.meta.url), "utf8");
-    const viewport = readFileSync(new URL("../src/components/AgentViewportPanel.tsx", import.meta.url), "utf8");
+    // Hydration is a shared hook used by Code and Live Diff, so the session
+    // scoping contract lives with it.
+    const hydration = readFileSync(
+      new URL("../src/hooks/useWorkspaceCodeHydration.ts", import.meta.url),
+      "utf8",
+    );
 
     expect(store).toContain("const sessionId = get().sessionId;");
     expect(store).toContain("codeModeGetWorkspaceRoot(sessionId)");
-    expect(viewport).toContain("const chatStore = useChatHistoryStoreForSurface();");
-    expect(viewport).toContain("const sessionWorkspaceRoot = chatStore((state) => state.workspaceRoot);");
-    expect(viewport).not.toContain("codeModeGetWorkspaceRoot()");
+    expect(hydration).toContain("const chatStore = useChatHistoryStoreForSurface();");
+    expect(hydration).toContain("const sessionWorkspaceRoot = chatStore((state) => state.workspaceRoot);");
+    expect(hydration).not.toContain("codeModeGetWorkspaceRoot()");
   });
 
   test("backend workspace resolution is explicitly session-scoped", () => {

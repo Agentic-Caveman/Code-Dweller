@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
 
 /// I2 — every denial teaches. A machine-readable pointer from a denied or
 /// failed command to the sanctioned alternative (or the human path to a
@@ -7,7 +8,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Steer {
-    /// Steer class: `builtin_alias`, `capability_grant`, `policy`,
+    /// Steer class: `builtin_alias`, `request_capability`, `policy`,
     /// `unknown_command`, `flag_subset`, `windows_path_quoting`, `user_denied`.
     pub kind: String,
     /// The sanctioned command or flow to use instead, when one exists.
@@ -104,6 +105,133 @@ impl From<std::io::ErrorKind> for IoFailure {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FlintExecutionOutcome {
+    Completed,
+    Failed,
+    Denied,
+    Cancelled,
+    SinkFailed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FlintEvidenceEventKind {
+    AuthorizationDecision,
+    CapabilityResolution,
+    OperationStarted,
+    OperationFinished,
+    OperationFailed,
+    OperationCancelled,
+    ExecutionTerminated,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FlintOwnedOutput {
+    pub observed_bytes: u64,
+    pub sha256: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub forwarded_from: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FlintSemanticOutput {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner_operation_id: Option<String>,
+    pub observed_bytes: u64,
+    pub sha256: String,
+    pub retained: String,
+    pub display: String,
+    pub retention_truncated: bool,
+    pub display_truncated: bool,
+    pub aggregate: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub forwarded_from: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FlintEvidenceEvent {
+    pub request_id: String,
+    pub execution_id: String,
+    pub sequence: u64,
+    pub kind: FlintEvidenceEventKind,
+    pub operation_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_operation_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pipeline_id: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decision: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resolution: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub capability: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shell_exit_code: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<FlintErrorCode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<FlintExecutionOutcome>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stdout: Option<FlintOwnedOutput>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stderr: Option<FlintOwnedOutput>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub partial_mutations: Vec<PathBuf>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FlintExecutionErrorSummary {
+    pub code: FlintErrorCode,
+    pub message: String,
+    pub offset: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub construct: Option<String>,
+    pub retryable: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub steer: Option<Steer>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FlintSinkStatus {
+    NotConfigured,
+    NoReportedFailure,
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FlintExecutionResult {
+    pub request_id: String,
+    pub execution_id: String,
+    pub outcome: FlintExecutionOutcome,
+    pub cleanup_complete: bool,
+    pub sink_status: FlintSinkStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sink_failure: Option<String>,
+    pub evidence: Vec<FlintEvidenceEvent>,
+    pub stdout: FlintSemanticOutput,
+    pub stderr: FlintSemanticOutput,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub terminal_error: Option<FlintExecutionErrorSummary>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct PartialExecutionOutput {
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FlintError {
@@ -119,6 +247,12 @@ pub struct FlintError {
     pub retryable: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub steer: Option<Steer>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub partial_mutations: Vec<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_result: Option<Box<FlintExecutionResult>>,
+    #[serde(skip)]
+    pub(crate) partial_output: Option<PartialExecutionOutput>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -126,9 +260,20 @@ pub struct FlintError {
 pub enum FlintErrorCode {
     ParseFailed,
     UnsupportedConstruct,
+    /// A valid command was intentionally not attempted because Code Dweller's
+    /// canonical tool preference applies in this context. Unlike
+    /// `UnsupportedConstruct`, this is not a syntax/grammar failure and may be
+    /// bypassed by trusted user or project intent.
+    PreferenceRedirect,
     ExpansionFailed,
     PolicyDenied,
     IoDenied,
+    /// A real external capability with positive executable or acquisition
+    /// evidence exists, but it is not currently granted.
+    CapabilityRequired,
+    /// No builtin, compatibility form, executable evidence, or acquisition
+    /// metadata identifies this command. This is not an approval state.
+    CapabilityUnknown,
     CapabilityDenied,
     ExecutionFailed,
     /// A builtin ran past the deadline it was given -- either `timeout N` or
@@ -147,6 +292,9 @@ impl FlintError {
             retryable: true,
             steer: None,
             io_failure: None,
+            partial_mutations: Vec::new(),
+            execution_result: None,
+            partial_output: None,
         }
     }
 
@@ -162,6 +310,9 @@ impl FlintError {
             retryable: true,
             steer: None,
             io_failure: None,
+            partial_mutations: Vec::new(),
+            execution_result: None,
+            partial_output: None,
         }
     }
 
@@ -174,6 +325,9 @@ impl FlintError {
             retryable: true,
             steer: None,
             io_failure: None,
+            partial_mutations: Vec::new(),
+            execution_result: None,
+            partial_output: None,
         }
     }
 
@@ -186,6 +340,25 @@ impl FlintError {
 
     pub fn with_steer(mut self, steer: Steer) -> Self {
         self.steer = Some(steer);
+        self
+    }
+
+    pub fn with_partial_mutations(mut self, paths: Vec<PathBuf>) -> Self {
+        self.partial_mutations = paths;
+        self
+    }
+
+    pub(crate) fn with_partial_output(
+        mut self,
+        stdout: Vec<u8>,
+        stderr: Vec<u8>,
+    ) -> Self {
+        self.partial_output = Some(PartialExecutionOutput { stdout, stderr });
+        self
+    }
+
+    pub(crate) fn with_execution_result(mut self, result: FlintExecutionResult) -> Self {
+        self.execution_result = Some(Box::new(result));
         self
     }
 }

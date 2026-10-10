@@ -7,6 +7,7 @@ import { invoke } from "../diagnostics/transitionInstrumentation";
  * grants no authority by itself — only the permission broker grants.
  */
 export const ASK_USER_COMMANDS = {
+  listPending: "list_pending_ask_user",
   respond: "respond_ask_user",
 } as const;
 
@@ -26,6 +27,10 @@ export interface AskUserAnswerInput {
   answer: string;
   /** Index into the MODEL's choices; null/undefined when answered via Other. */
   choiceIndex?: number | null;
+}
+
+export async function listPendingAskUser(sessionId: string): Promise<AskUserQuestionEvent[]> {
+  return invoke<AskUserQuestionEvent[]>(ASK_USER_COMMANDS.listPending, { sessionId });
 }
 
 export async function respondAskUser(input: AskUserAnswerInput): Promise<boolean> {

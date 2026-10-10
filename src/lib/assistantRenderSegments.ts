@@ -2,16 +2,18 @@
 // assistantRenderSegments — request identity vs. render-segment identity.
 //
 // One inference request may legitimately own several Assistant RENDER
-// segments. When a Normal-priority Human course correction is consumed at a
-// PostToolBatch boundary, the backend rolls the request's render identity
-// (`hostMessageId`) to a fresh segment id and emits
+// segments. When durable visible input becomes provider-visible mid-request
+// (a Normal-priority Human correction at its strict PostToolBatch boundary, or
+// a visible lower-authority Agent message at the generic pass boundary), the
+// backend rolls the request's render identity (`hostMessageId`) to a fresh
+// segment id and emits
 // `assistantRenderSegmentRollover` carrying:
 //
 //   requestId        — the UNCHANGED inference request identity
 //   hostMessageId    — the Assistant bubble that owned the request until now
 //   segmentId        — the new Assistant bubble for everything after the steer
-//   steerMessageIds  — transcript bubbles of the Human items that caused the
-//                      roll (the new segment renders after the last of them)
+//   steerMessageIds  — transcript bubbles of the visible injected items that
+//                      caused the roll (new segment renders after the last)
 //
 // The renderer's job is purely to reflect the backend's chronology: finalize
 // the prior segment's visible content, insert the new segment after the Human
@@ -37,7 +39,7 @@ export interface AssistantRenderSegmentRoll {
   hostMessageId: string;
   /** New render identity for everything that follows the Human steer. */
   segmentId: string;
-  /** Transcript message ids of the Human items that caused the roll. */
+  /** Transcript message ids of visible injected Human/Agent items that caused the roll. */
   steerMessageIds: string[];
 }
 
@@ -105,10 +107,10 @@ export function routeAssistantRenderSegmentRollover(event: ExecutionEvent): bool
   return true;
 }
 
-/** Pure insertion point resolver: given the current transcript and the steer
- *  bubbles that caused the roll, return the insertion index of the new
- *  Assistant segment. The segment renders AFTER the last present steer bubble
- *  (that is the Human message the continuation answers). When none of the
+/** Pure insertion point resolver: given the current transcript and the visible
+ *  input bubbles that caused the roll, return the insertion index of the new
+ *  Assistant segment. The segment renders AFTER the last present input bubble.
+ *  When none of the
  *  steer bubbles is present in the transcript, the segment appends at the
  *  tail — the only order that can never strand its content. */
 export function rolledSegmentInsertIndex(

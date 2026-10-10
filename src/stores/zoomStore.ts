@@ -1,79 +1,161 @@
 import { create } from "zustand";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
+import { currentMonitor, getCurrentWindow } from "@tauri-apps/api/window";
+import {
+  displayNormalizationForMonitor,
+  relativeZoomForLegacyAbsolute,
+} from "../lib/displayScale";
 
 interface ZoomStore {
+  /** User preference, relative to the current display's normalized baseline. */
   zoom: number;
+  /** Automatic monitor normalization (2160 logical px = 100%). */
+  displayScale: number;
+  /** WebView zoom actually applied: user preference × display normalization. */
+  effectiveZoom: number;
+  normalizationReady: boolean;
   setZoom: (z: number) => void;
   step: (delta: number) => void;
   reset: () => void;
 }
 
-const STORAGE_KEY = "cd_ui_zoom";
-const MIN = 0.7;
-const MAX = 1.5;
+const LEGACY_STORAGE_KEY = "cd_ui_zoom";
+const PREFERENCE_STORAGE_KEY = "cd_ui_zoom_preference_v2";
+const MIN = 0.5;
+const MAX = 2;
+const MIN_EFFECTIVE = 0.25;
+const MAX_EFFECTIVE = 3;
 const STEP = 0.1;
 
 function clamp(v: number) {
   return Math.round(Math.min(MAX, Math.max(MIN, v)) * 10) / 10;
 }
 
-function loadZoom(): number {
+function clampEffective(v: number) {
+  return Math.min(MAX_EFFECTIVE, Math.max(MIN_EFFECTIVE, v));
+}
+
+function parseStored(key: string): number | null {
   try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    return raw ? clamp(parseFloat(raw)) : 1;
+    const raw = localStorage.getItem(key);
+    if (!raw) return null;
+    const value = Number.parseFloat(raw);
+    return Number.isFinite(value) ? value : null;
   } catch {
-    return 1;
+    return null;
+  }
+}
+
+const storedPreference = parseStored(PREFERENCE_STORAGE_KEY);
+let legacyAbsolutePending = storedPreference == null ? parseStored(LEGACY_STORAGE_KEY) : null;
+const initialZoom = clamp(storedPreference ?? legacyAbsolutePending ?? 1);
+
+function isTauri() {
+  return "__TAURI_INTERNALS__" in globalThis;
+}
+
+function persistPreference(userZoom: number, effectiveZoom: number) {
+  try {
+    localStorage.setItem(PREFERENCE_STORAGE_KEY, String(userZoom));
+    // Keep the legacy absolute value current so rolling back to an older build
+    // preserves the visible size rather than interpreting the relative value.
+    localStorage.setItem(LEGACY_STORAGE_KEY, String(effectiveZoom));
+  } catch {
+    // Storage is a convenience; zooming itself must still work.
   }
 }
 
 /**
- * Zoom the webview, not the document.
- *
- * This used to be `documentElement.style.zoom`. CSS zoom scales layout but
- * leaves viewport units resolving against the *unzoomed* window, so every
- * `vh`/`vw`-sized box was multiplied by the zoom factor and overflowed the
- * window — most visibly the plan tasks panel (`h-[calc(100vh-5rem)]`, pinned
- * `top-16`), whose resume footer fell off the bottom of the screen at any zoom
- * above 100%. It also made `getBoundingClientRect()` disagree with layout
- * `clientWidth`/`clientHeight`, which the Cave Wall surface has to compensate
- * for by hand (see `surfaceCoordinateConversion.ts`).
- *
- * The webview's own zoom re-resolves the viewport, so `vh` tracks what is
- * actually on screen and `devicePixelRatio` carries the factor for anything
- * converting to physical pixels. Every panel route loads this module, so each
- * webview zooms itself to the shared stored value.
- *
- * A plain browser (the Puppeteer verification harness, `vite dev` outside
- * Tauri) has no webview to zoom and keeps the CSS fallback.
+ * Zoom the WebView, not the document. `effectiveZoom` is already normalized
+ * for the current display; the user-facing percentage remains independent.
  */
-function applyZoom(z: number) {
-  if ("__TAURI_INTERNALS__" in globalThis) {
+function applyWebviewZoom(effectiveZoom: number) {
+  const value = clampEffective(effectiveZoom);
+  if (isTauri()) {
     void getCurrentWebview()
-      .setZoom(z)
+      .setZoom(value)
       .catch((error) => console.warn("[zoom] setZoom failed:", error));
-  } else {
-    document.documentElement.style.zoom = z === 1 ? "" : String(z);
+  } else if (typeof document !== "undefined") {
+    document.documentElement.style.zoom = value === 1 ? "" : String(value);
   }
-  localStorage.setItem(STORAGE_KEY, String(z));
 }
 
-const initial = loadZoom();
-applyZoom(initial);
-
 export const useZoomStore = create<ZoomStore>((set, get) => ({
-  zoom: initial,
+  zoom: initialZoom,
+  displayScale: 1,
+  effectiveZoom: initialZoom,
+  normalizationReady: false,
   setZoom: (z) => {
-    const v = clamp(z);
-    applyZoom(v);
-    set({ zoom: v });
+    legacyAbsolutePending = null;
+    const zoom = clamp(z);
+    const effectiveZoom = clampEffective(zoom * get().displayScale);
+    applyWebviewZoom(effectiveZoom);
+    persistPreference(zoom, effectiveZoom);
+    set({ zoom, effectiveZoom });
   },
   step: (delta) => {
-    const v = clamp(get().zoom + delta * STEP);
-    applyZoom(v);
-    set({ zoom: v });
+    get().setZoom(get().zoom + delta * STEP);
   },
   reset: () => {
-    applyZoom(1);
-    set({ zoom: 1 });
+    get().setZoom(1);
   },
 }));
+
+// Preserve the old absolute zoom until the first monitor query completes. This
+// avoids a startup flash and lets migration keep the user's current visible
+// size exactly on the display where the upgrade occurs.
+applyWebviewZoom(initialZoom);
+
+async function refreshDisplayNormalization() {
+  if (!isTauri()) {
+    useZoomStore.setState({ normalizationReady: true });
+    return;
+  }
+  try {
+    const monitor = await currentMonitor();
+    if (!monitor) return;
+    const displayScale = displayNormalizationForMonitor(monitor.size.height, monitor.scaleFactor);
+    const state = useZoomStore.getState();
+    let zoom = state.zoom;
+
+    if (legacyAbsolutePending != null) {
+      zoom = clamp(relativeZoomForLegacyAbsolute(legacyAbsolutePending, displayScale));
+      legacyAbsolutePending = null;
+    }
+
+    const effectiveZoom = clampEffective(zoom * displayScale);
+    applyWebviewZoom(effectiveZoom);
+    persistPreference(zoom, effectiveZoom);
+    useZoomStore.setState({
+      zoom,
+      displayScale,
+      effectiveZoom,
+      normalizationReady: true,
+    });
+  } catch (error) {
+    console.warn("[zoom] display normalization failed:", error);
+    useZoomStore.setState({ normalizationReady: true });
+  }
+}
+
+let refreshTimer: number | null = null;
+function scheduleDisplayRefresh() {
+  if (typeof window === "undefined") return;
+  if (refreshTimer !== null) window.clearTimeout(refreshTimer);
+  refreshTimer = window.setTimeout(() => {
+    refreshTimer = null;
+    void refreshDisplayNormalization();
+  }, 120);
+}
+
+void refreshDisplayNormalization();
+
+if (isTauri()) {
+  const appWindow = getCurrentWindow();
+  void appWindow.onMoved(scheduleDisplayRefresh).catch((error) =>
+    console.warn("[zoom] monitor move listener failed:", error),
+  );
+  void appWindow.onScaleChanged(scheduleDisplayRefresh).catch((error) =>
+    console.warn("[zoom] monitor scale listener failed:", error),
+  );
+}

@@ -9,6 +9,7 @@ struct MarkedChar {
     ch: char,
     split: bool,
     glob: bool,
+    backslash_separator: bool,
 }
 
 /// The shell status as a word expansion sees it.
@@ -121,7 +122,7 @@ pub fn expand_word(
                     index += 2;
                 }
                 Some(next) => {
-                    push_text(&mut out, &next.to_string(), false, false);
+                    push_text_with_separator(&mut out, &next.to_string(), false, false, next != '\\');
                     index += 2;
                 }
                 None => index += 1,
@@ -210,12 +211,17 @@ pub fn expand_word(
 
     let mut fields = split_fields(&out);
     if fields.is_empty() && (saw_quoted_fragment || saw_empty_tilde) {
-        fields.push((String::new(), Vec::new()));
+        fields.push((String::new(), Vec::new(), Vec::new()));
     }
     let mut expanded = Vec::new();
-    for (field, glob_mask) in fields {
+    for (field, glob_mask, backslash_separator_mask) in fields {
         let glob_allowed = has_active_glob(&field, &glob_mask);
-        if glob_allowed && has_glob_meta(&field) {
+        let escaped_windows_separator = cfg!(windows)
+            && field
+                .chars()
+                .zip(&backslash_separator_mask)
+                .any(|(character, is_separator)| character == '\\' && !is_separator);
+        if glob_allowed && has_glob_meta(&field) && !escaped_windows_separator {
             let absolute_pattern = Path::new(&field).is_absolute();
             let absolute = resolve_path(cwd, &field);
             let base = glob_base(&absolute);
@@ -225,16 +231,7 @@ pub fn expand_word(
                 expanded.push(field);
             } else {
                 expanded.extend(matches.into_iter().map(|path| {
-                    if absolute_pattern {
-                        shell_pathname(&path)
-                    } else {
-                        // FLINT-CASE-001: strip the real cwd, not its
-                        // normalized comparison form. Matched paths now carry
-                        // their true spelling, so a case-folded prefix no
-                        // longer matches and every glob result would leak as an
-                        // absolute path.
-                        shell_pathname(path.strip_prefix(cwd).unwrap_or(&path))
-                    }
+                    shell_glob_result(&field, &glob_mask, cwd, &path, absolute_pattern)
                 }));
             }
         } else {
@@ -245,29 +242,46 @@ pub fn expand_word(
 }
 
 fn push_text(out: &mut Vec<MarkedChar>, text: &str, split: bool, glob: bool) {
-        out.extend(text.chars().map(|ch| MarkedChar {
-            ch,
-            split,
-            glob: glob && matches!(ch, '*' | '?' | '[' | ']'),
-        }));
+    push_text_with_separator(out, text, split, glob, true);
 }
 
-fn split_fields(chars: &[MarkedChar]) -> Vec<(String, Vec<bool>)> {
+fn push_text_with_separator(
+    out: &mut Vec<MarkedChar>,
+    text: &str,
+    split: bool,
+    glob: bool,
+    backslash_is_separator: bool,
+) {
+    out.extend(text.chars().map(|ch| MarkedChar {
+        ch,
+        split,
+        glob: glob && matches!(ch, '*' | '?' | '[' | ']' | '-' | '!' | '^'),
+        backslash_separator: ch == '\\' && backslash_is_separator,
+    }));
+}
+
+fn split_fields(chars: &[MarkedChar]) -> Vec<(String, Vec<bool>, Vec<bool>)> {
     let mut fields = Vec::new();
     let mut current = String::new();
     let mut glob = Vec::new();
+    let mut backslash_separator = Vec::new();
     for marked in chars {
         if marked.split && marked.ch.is_whitespace() {
             if !current.is_empty() {
-                fields.push((std::mem::take(&mut current), std::mem::take(&mut glob)));
+                fields.push((
+                    std::mem::take(&mut current),
+                    std::mem::take(&mut glob),
+                    std::mem::take(&mut backslash_separator),
+                ));
             }
         } else {
             current.push(marked.ch);
             glob.push(marked.glob);
+            backslash_separator.push(marked.backslash_separator);
         }
     }
     if !current.is_empty() {
-        fields.push((current, glob));
+        fields.push((current, glob, backslash_separator));
     }
     fields
 }
@@ -573,6 +587,43 @@ fn special_parameter(name: char, status: i32) -> Result<Option<String>, FlintErr
 
 fn has_glob_meta(value: &str) -> bool {
     value.contains('*') || value.contains('?') || value.contains('[')
+}
+
+fn shell_glob_result(
+    pattern: &str,
+    mask: &[bool],
+    cwd: &Path,
+    path: &Path,
+    absolute_pattern: bool,
+) -> String {
+    let prefix_end = if cfg!(windows) {
+        pattern.rfind(['/', '\\'])
+    } else {
+        pattern.rfind('/')
+    }
+    .map_or(0, |index| index + 1);
+    let prefix = &pattern[..prefix_end];
+    let has_wildcard_parent = prefix
+        .chars()
+        .zip(mask)
+        .any(|(character, active)| *active && matches!(character, '*' | '?' | '['));
+    if has_wildcard_parent {
+        return if absolute_pattern {
+            shell_pathname(path)
+        } else {
+            shell_pathname(path.strip_prefix(cwd).unwrap_or(path))
+        };
+    }
+    let prefix = if cfg!(windows) {
+        prefix.replace('\\', "/")
+    } else {
+        prefix.to_string()
+    };
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy())
+        .unwrap_or_default();
+    format!("{prefix}{name}")
 }
 
 /// Render a host-native matched path as a **shell-visible pathname**.

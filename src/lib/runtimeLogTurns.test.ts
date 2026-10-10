@@ -70,15 +70,81 @@ describe("what the turn says about itself", () => {
     expect(turnCountsLabel(turn)).toBe("1 tool · 1 error");
   });
 
-  test("a turn that produced an answer says so, even after a failed step", () => {
+  test("a final answer cannot overwrite an unresolved failure", () => {
     const [turn] = groupIntoTurns([
       activity({ id: "b", requestId: "chat-1", kind: "error", severity: "error", title: "retry" }),
       activity({ id: "c", requestId: "chat-1", kind: "finalAnswer", title: "Final answer" }),
     ]);
-    expect(turn.title).toBe("Answered");
-    // The failure is still counted; it just is not the headline.
+    expect(turn.title).toBe("retry");
+    expect(turn.outcome).toBe("failed");
     expect(turn.errorCount).toBe(1);
     expect(turn.severity).toBe("error");
+    expect(turnCountsLabel(turn)).toBe("1 error · 1 more");
+  });
+
+  test("a recovered failure stays in history without poisoning the answered outcome", () => {
+    const [turn] = groupIntoTurns([
+      activity({
+        id: "b",
+        requestId: "chat-1",
+        severity: "error",
+        eventSeverity: "error",
+        recoveryOutcome: "recovered",
+        title: "Edit failed once",
+      }),
+      activity({ id: "c", requestId: "chat-1", kind: "finalAnswer", title: "Final answer" }),
+      activity({ id: "d", requestId: "chat-1", kind: "requestFinalization", taskOutcome: "completed" }),
+    ]);
+    expect(turn.title).toBe("Completed");
+    expect(turn.outcome).toBe("completed");
+    expect(turn.errorCount).toBe(1);
+    expect(turn.severity).toBe("info");
+    expect(turnCountsLabel(turn)).toBe("1 tool · 1 error · 2 more");
+  });
+
+  test("a final response without finalization stays outcome-unknown", () => {
+    const [turn] = groupIntoTurns([
+      activity({ id: "a", requestId: "chat-1", kind: "finalAnswer", title: "Final answer" }),
+    ]);
+    expect(turn.title).toBe("Final response");
+    expect(turn.outcome).toBe("unknown");
+    expect(turn.severity).toBe("info");
+  });
+
+  test("a final response cannot hide unresolved failed validation when finalization is missing", () => {
+    const [turn] = groupIntoTurns([
+      activity({
+        id: "a",
+        requestId: "chat-1",
+        kind: "error",
+        eventSeverity: "error",
+        recoveryOutcome: "unresolved",
+        knownCause: "validation_failed",
+        title: "Validation failed",
+      }),
+      activity({ id: "b", requestId: "chat-1", kind: "finalAnswer", title: "Final answer" }),
+    ]);
+    expect(turn.title).toBe("Validation failed");
+    expect(turn.outcome).toBe("needs_attention");
+    expect(turn.severity).toBe("error");
+  });
+
+  test("attention and cancellation stay distinct from an answer", () => {
+    const [attention] = groupIntoTurns([
+      activity({ id: "a", requestId: "attention", recoveryOutcome: "unresolved", attentionState: "needs_attention" }),
+      activity({ id: "b", requestId: "attention", kind: "finalAnswer" }),
+    ]);
+    expect(attention.title).toBe("Needs attention");
+    expect(attention.outcome).toBe("needs_attention");
+    expect(attention.severity).toBe("error");
+
+    const [cancelled] = groupIntoTurns([
+      activity({ id: "c", requestId: "cancelled", kind: "finalAnswer" }),
+      activity({ id: "d", requestId: "cancelled", kind: "requestFinalization", taskOutcome: "cancelled" }),
+    ]);
+    expect(cancelled.title).toBe("Cancelled");
+    expect(cancelled.outcome).toBe("cancelled");
+    expect(cancelled.severity).toBe("warning");
   });
 
   test("a turn nobody could time is not a turn that took no time", () => {

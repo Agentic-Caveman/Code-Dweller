@@ -375,7 +375,6 @@ pub struct SynthJob {
 pub struct VoiceRuntime {
     pub generation: AtomicU64,
     synth_tx: Mutex<Option<Sender<SynthJob>>>,
-    pub parakeet: Mutex<Option<sherpa_onnx::OfflineRecognizer>>,
     /// Last synthesis error surfaced back to state queries; the synth thread
     /// runs detached so command results cannot carry its failures directly.
     pub last_synth_error: Mutex<Option<String>>,
@@ -399,7 +398,6 @@ impl Default for VoiceRuntime {
         Self {
             generation: AtomicU64::new(0),
             synth_tx: Mutex::new(None),
-            parakeet: Mutex::new(None),
             last_synth_error: Mutex::new(None),
             synth_status: Mutex::new(None),
             pending_audio: AtomicUsize::new(0),
@@ -418,6 +416,7 @@ impl VoiceRuntime {
     /// Wire the app handle and start the playback watcher (idempotent). Called
     /// once at startup so `tts-playback-finished` can be emitted.
     pub fn set_app_handle(&self, app: AppHandle) {
+        crate::voice_sidecar::configure_helper(&app);
         let _ = self.app.set(app);
         self.ensure_watcher();
     }
@@ -586,7 +585,6 @@ fn spawn_synth_thread(
         .name("voice-synth".into())
         .spawn(move || {
             let runtime_ptr = runtime_ptr;
-            let mut kokoro: Option<sherpa_onnx::OfflineTts> = None;
             while let Ok(job) = rx.recv() {
                 // SAFETY: the runtime is app-lifetime managed state (same as the
                 // generation gate). Every received job decrements `pending_audio`
@@ -599,7 +597,7 @@ fn spawn_synth_thread(
                 }
                 runtime.record_synth_error(None);
                 runtime.record_synth_status(Some(format!("Synthesizing with {:?}...", job.engine)));
-                let result = run_synth_job(&job, &mut kokoro, &gate);
+                let result = run_synth_job(&job, &gate);
                 match result {
                     Ok(()) => runtime
                         .record_synth_status(Some(format!("Finished {:?} preview.", job.engine))),
@@ -622,15 +620,20 @@ fn spawn_synth_thread(
 
 fn run_synth_job(
     job: &SynthJob,
-    kokoro: &mut Option<sherpa_onnx::OfflineTts>,
     gate: &GenerationGate,
 ) -> Result<(), String> {
     let audio = AudioOut::shared()?.clone();
     match job.engine {
         SynthEngine::Kokoro => {
-            let tts = ensure_kokoro(kokoro, &job.paths)?;
-            let sid = kokoro_speaker_id(&job.voice);
-            let (sample_rate, samples) = kokoro_generate(tts, &job.text, sid, job.speed)?;
+            let files = crate::voice_models::kokoro_files(&job.paths)
+                .ok_or_else(|| "Kokoro model files are not installed".to_string())?;
+            let (sample_rate, samples) = crate::voice_sidecar::synthesize(
+                &job.paths,
+                &files,
+                &job.text,
+                &job.voice,
+                job.speed,
+            )?;
             if job.generation != gate.current() {
                 return Ok(());
             }
@@ -657,65 +660,6 @@ fn run_synth_job(
     }
 }
 
-fn ensure_kokoro<'a>(
-    slot: &'a mut Option<sherpa_onnx::OfflineTts>,
-    paths: &CodeDwellerPaths,
-) -> Result<&'a mut sherpa_onnx::OfflineTts, String> {
-    if slot.is_none() {
-        let files = crate::voice_models::kokoro_files(paths)
-            .ok_or_else(|| "Kokoro model files are not installed".to_string())?;
-        let mut config = sherpa_onnx::OfflineTtsConfig::default();
-        config.model.kokoro = sherpa_onnx::OfflineTtsKokoroModelConfig {
-            model: Some(files.model.to_string_lossy().to_string()),
-            voices: Some(files.voices.to_string_lossy().to_string()),
-            tokens: Some(files.tokens.to_string_lossy().to_string()),
-            data_dir: Some(files.data_dir.to_string_lossy().to_string()),
-            // `dict_dir`, `lexicon` and `lang` are legitimately absent for some
-            // bundles. They are passed as (possibly empty) strings rather than
-            // `None` because that is what the previous binding handed the C
-            // API -- `None` becomes a null pointer, a different input.
-            dict_dir: Some(files.dict_dir.to_string_lossy().to_string()),
-            lexicon: Some(files.lexicon.clone()),
-            lang: Some(String::new()),
-            length_scale: 1.0,
-        };
-        config.model.num_threads = 1;
-        config.model.provider = Some("cpu".to_string());
-        // The previous binding returned an engine unconditionally and only
-        // failed later, at the first synthesis; a rejected config is caught
-        // here instead.
-        *slot = Some(sherpa_onnx::OfflineTts::create(&config).ok_or_else(|| {
-            "load Kokoro engine: sherpa-onnx rejected the model configuration".to_string()
-        })?);
-    }
-    Ok(slot.as_mut().expect("kokoro engine present"))
-}
-
-/// One Kokoro generation, shared by the playback queue and the voice-note
-/// path. `silence_scale` is pinned to the engine-level `0.0` the previous
-/// binding used rather than `GenerationConfig`'s own `0.2` default, so
-/// inter-sentence pacing is unchanged by the migration.
-fn kokoro_generate(
-    tts: &sherpa_onnx::OfflineTts,
-    text: &str,
-    sid: i32,
-    speed: f32,
-) -> Result<(u32, Vec<f32>), String> {
-    let config = sherpa_onnx::GenerationConfig {
-        sid,
-        speed,
-        silence_scale: 0.0,
-        ..Default::default()
-    };
-    let generated = tts
-        .generate_with_config(text, &config, None::<fn(&[f32], f32) -> bool>)
-        .ok_or_else(|| "kokoro synthesis failed".to_string())?;
-    Ok((
-        generated.sample_rate() as u32,
-        generated.samples().to_vec(),
-    ))
-}
-
 /// One-shot Kokoro synthesis to raw samples, independent of the playback
 /// queue — used for messaging voice notes where the audio is written to a
 /// file instead of the speakers. Keeps its own engine slot so bridge sends
@@ -726,26 +670,14 @@ pub(crate) fn kokoro_synthesize(
     voice: &str,
     speed: f32,
 ) -> Result<(u32, Vec<f32>), String> {
-    static ENGINE: Mutex<Option<sherpa_onnx::OfflineTts>> = Mutex::new(None);
-    let mut guard = ENGINE
-        .lock()
-        .map_err(|_| "kokoro voice-note slot poisoned".to_string())?;
-    let tts = ensure_kokoro(&mut *guard, paths)?;
-    kokoro_generate(tts, text, kokoro_speaker_id(voice), speed)
+    let files = crate::voice_models::kokoro_files(paths)
+        .ok_or_else(|| "Kokoro model files are not installed".to_string())?;
+    crate::voice_sidecar::synthesize(paths, &files, text, voice, speed)
 }
 
 /// kokoro-multi-lang-v1_0 speaker ids: 0..52 (af_alloy .. zm_yunyang). Voice
 /// strings are "kokoro-<n>"; anything unparseable falls back to speaker 0.
 pub(crate) const KOKORO_MAX_SPEAKER_ID: i32 = 52;
-
-fn kokoro_speaker_id(voice: &str) -> i32 {
-    voice
-        .rsplit('-')
-        .next()
-        .and_then(|raw| raw.parse::<i32>().ok())
-        .filter(|sid| (0..=KOKORO_MAX_SPEAKER_ID).contains(sid))
-        .unwrap_or(0)
-}
 
 /// Decode base64 PCM16 mono into f32 samples for the recognizer.
 pub fn decode_pcm16_base64(audio_base64: &str) -> Result<Vec<f32>, String> {
@@ -839,14 +771,6 @@ mod tests {
         assert_eq!(decoded.len(), samples.len());
         assert!((decoded[1] - 0.5).abs() < 0.001);
         assert!(decode_pcm16_base64("not-base64!!").is_err());
-    }
-
-    #[test]
-    fn kokoro_speaker_ids_parse_with_fallback() {
-        assert_eq!(kokoro_speaker_id("kokoro-3"), 3);
-        assert_eq!(kokoro_speaker_id("kokoro-52"), 52);
-        assert_eq!(kokoro_speaker_id("kokoro-default"), 0);
-        assert_eq!(kokoro_speaker_id("kokoro-99"), 0);
     }
 
     #[test]

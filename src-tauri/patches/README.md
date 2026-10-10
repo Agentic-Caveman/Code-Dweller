@@ -1008,3 +1008,19 @@ one by size, date or `--version`, and it silently regresses the fix.
 > being true, which cost a real investigation into whether the shipped runtime had
 > lost the patch. The grep above is here so the next such question is answered in
 > one command instead of by reading this file.
+
+## Experimental v0.6.0 optional expert features (2026-10-05)
+
+`llama-moe-cache-and-async-cpu.patch` ports only expert caching and asynchronous CPU scheduling from thecodacus/perf (`27c54b4`) onto llama.cpp v0.6.0 (`d81235049`). Apply it to the runtime source alongside the existing checkpoint and CUDA AllReduce patches. It does not include TurboQuant or the fork's unrelated optimizations.
+
+Defaults preserve ordinary inference: empty cache profile, zero slots, single-GPU cache placement, and asynchronous CPU scheduling off. The cache requires both a routing CSV and positive slots. Zero slots remains zero when saving a Code Dweller profile.
+
+Advanced model settings map to:
+
+- MoE Cache Profile / MoE Cache Slots: `--moe-cache-profile` and `--moe-cache-slots`.
+- Distribute MoE Cache Across GPUs: `--moe-cache-multi-gpu`, emitted only when caching is enabled. Whole layer packs are assigned across selected physical GPUs according to free memory; individual packs are not split.
+- Asynchronous CPU Scheduling: `--sched-async-cpu`, independently opt-in. No CPU worker is created when disabled.
+
+Cache graph support is scoped to separate, unscaled SILU expert tensors in qwen35moe, qwen4exp, deepseek2, and laguna. Tensor-parallel meta devices and incompatible/clamped/LoRA graphs retain the ordinary path. Cache capacity competes with KV and compute buffers, which are allocated afterward; placement is not a guarantee that the complete context fits.
+
+This is a private experimental CUDA candidate, not a change to published runtime manifests or controller installations. Build, allocation and opt-out evidence is recorded in `E:/_llama060/audit/FEATURE-PORT.md`.

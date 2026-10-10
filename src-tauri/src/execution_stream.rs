@@ -6,7 +6,7 @@ use chrono::Local;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fs::{self, File, OpenOptions},
     io::{BufRead, BufReader, Write},
     sync::{Mutex, OnceLock},
@@ -221,6 +221,7 @@ pub enum RuntimeEventType {
     RuntimeNormalized,
     AssistantFinalized,
     RunStatusChanged,
+    RequestFinalized,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -628,8 +629,12 @@ pub fn emit_runtime_event<R: tauri::Runtime>(
     if is_durable_provenance_event(event) {
         append_provenance_value(paths, &value)?;
     }
-    app.emit(EXECUTION_EVENT_NAME, &value)
-        .map_err(|error| CommandError::EventEmitFailed(error.to_string()))?;
+    // Durable/logged runtime truth is authoritative. A closed, reloading, or
+    // temporarily unavailable webview is only a presentation failure and must
+    // never turn successfully persisted worker execution into a failed action.
+    if let Err(error) = app.emit(EXECUTION_EVENT_NAME, &value) {
+        eprintln!("[execution-stream] renderer event delivery failed after durable record: {error}");
+    }
     Ok(())
 }
 
@@ -872,13 +877,15 @@ pub enum ExecutionEventType {
     RunDelivery,
     #[serde(rename = "steerInjected")]
     SteerInjected,
-    /// The PostToolBatch Human steering boundary rolled the request's
-    /// Assistant RENDER segment. One inference request may own several
-    /// Assistant render segments: everything streamed or executed after a
-    /// consumed Human course correction belongs to the new segment, while
+    /// A durable visible-input boundary rolled the request's Assistant RENDER
+    /// segment. Human input still uses the strict PostToolBatch consumer;
+    /// lower-authority Agent input still uses the generic pass-boundary
+    /// consumer. One inference request may own several Assistant render
+    /// segments: everything streamed or executed after consumed visible input
+    /// belongs to the new segment, while
     /// `requestId` (request identity) never changes. The payload carries the
     /// prior and new host message ids plus the transcript message ids of the
-    /// Human items that caused the roll, so the renderer can place the new
+    /// visible injected items that caused the roll, so the renderer can place the new
     /// segment after them and rebind its stream/tool correlation.
     #[serde(rename = "assistantRenderSegmentRollover")]
     AssistantRenderSegmentRollover,
@@ -974,6 +981,13 @@ pub fn emit_execution_event<R: tauri::Runtime>(
     if is_durable_execution_event_value(&value) {
         append_daily_log_line(paths, &value)?;
     }
+    if event.event_type == ExecutionEventType::ToolExecuted {
+        crate::run_evidence::record_command_effect_event(paths, &value).map_err(|error| {
+            CommandError::ExecutionLogWriteFailed(format!(
+                "update command-effect projection: {error}"
+            ))
+        })?;
+    }
 
     if matches!(
         event.event_type,
@@ -985,6 +999,7 @@ pub fn emit_execution_event<R: tauri::Runtime>(
             | ExecutionEventType::ToolExecutionDenied
             | ExecutionEventType::ToolExecutionResumed
             | ExecutionEventType::ToolExecuted
+            | ExecutionEventType::CodeWritten
     ) {
         crate::sessions::checkpoint_run_tool_event(paths, &value)?;
     }
@@ -993,8 +1008,9 @@ pub fn emit_execution_event<R: tauri::Runtime>(
         append_json_line(&paths.logs.join("errors.log"), &value, "errors log")?;
     }
 
-    app.emit(EXECUTION_EVENT_NAME, &value)
-        .map_err(|error| CommandError::EventEmitFailed(error.to_string()))?;
+    if let Err(error) = app.emit(EXECUTION_EVENT_NAME, &value) {
+        eprintln!("[execution-stream] renderer event delivery failed after durable record: {error}");
+    }
     Ok(())
 }
 
@@ -1230,6 +1246,75 @@ pub(crate) fn lookup_tool_call_display_evidence(
     tool_call_id: &str,
 ) -> Result<ToolCallLookup, String> {
     lookup_tool_call_evidence_mode(paths, tool_call_id, false)
+}
+
+/// Durable workspace-relative paths that Code Dweller observed this session family
+/// mutate. This is intentionally path evidence only: callers still intersect it
+/// with the current Git status before offering a commit, so historical clean
+/// paths never re-enter the commit scope.
+pub(crate) fn code_written_paths_for_sessions(
+    paths: &CodeDwellerPaths,
+    session_ids: &BTreeSet<String>,
+) -> Result<BTreeSet<String>, String> {
+    if session_ids.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    let entries = match fs::read_dir(&paths.logs) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(BTreeSet::new())
+        }
+        Err(error) => return Err(format!("read logs dir: {error}")),
+    };
+    let mut log_files = entries
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("execution-") && name.ends_with(".log"))
+        })
+        .collect::<Vec<_>>();
+    log_files.sort();
+
+    let mut written = BTreeSet::new();
+    for path in log_files {
+        let file = match File::open(&path) {
+            Ok(file) => file,
+            Err(_) => continue,
+        };
+        for line in BufReader::new(file).lines().flatten() {
+            let Ok(value) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            if value.get("type").and_then(Value::as_str) != Some("codeWritten") {
+                continue;
+            }
+            let Some(session_id) = value
+                .get("sessionId")
+                .and_then(Value::as_str)
+                .or_else(|| value.get("payload").and_then(|payload| payload.get("sessionId")).and_then(Value::as_str))
+            else {
+                continue;
+            };
+            if !session_ids.contains(session_id) {
+                continue;
+            }
+            if value.get("codeModeEvent").and_then(Value::as_str) != Some("codeModeDiffApplied") {
+                continue;
+            }
+            let Some(path) = value
+                .get("payload")
+                .and_then(|payload| payload.get("path"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|path| !path.is_empty())
+            else {
+                continue;
+            };
+            written.insert(path.replace('\\', "/"));
+        }
+    }
+    Ok(written)
 }
 
 /// Enumerate the durable evidence records for one session.  The run Sources
@@ -1589,6 +1674,7 @@ mod seq_tests {
             RuntimeEventType::RuntimeNormalized,
             RuntimeEventType::AssistantFinalized,
             RuntimeEventType::RunStatusChanged,
+            RuntimeEventType::RequestFinalized,
         ];
 
         for (index, kind) in kinds.into_iter().enumerate() {

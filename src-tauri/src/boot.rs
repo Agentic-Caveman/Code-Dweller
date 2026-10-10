@@ -15,7 +15,6 @@ use tauri::State;
 const DEFAULT_AGENT_NAME: &str = "CAVEMAN";
 const DEFAULT_USER_NAME: &str = "User";
 const DEFAULT_REASONING_EFFORT: &str = "medium";
-const DEFAULT_AGENT_VIEWPORT_OPEN_BY_DEFAULT: bool = true;
 #[allow(dead_code)]
 const DEFAULT_AUTO_COMPACT_AT_75: bool = false;
 const DEFAULT_AUTO_COMPACT_THRESHOLD: &str = "off";
@@ -48,10 +47,12 @@ const COLOR_THEMES: [&str; 10] = [
     "tokyo-night",
     "vitesse-dark",
 ];
-const MANAGED_PLANNER_GUIDANCE_VERSION: &str = "planner-guidance-v2";
-const MANAGED_PLANNER_GUIDANCE_START: &str =
+const PROMPT_MIGRATION_LOG_VERSION: &str = "orchestrator-guidance-v3";
+const LEGACY_PLANNER_GUIDANCE_HEADING: &str = "## Planner JSON reference";
+const LEGACY_PLANNER_GUIDANCE_START: &str =
     "<!-- code-dweller-managed:planner-guidance-v2 start -->";
-const MANAGED_PLANNER_GUIDANCE_END: &str = "<!-- code-dweller-managed:planner-guidance-v2 end -->";
+const LEGACY_PLANNER_GUIDANCE_END: &str = "<!-- code-dweller-managed:planner-guidance-v2 end -->";
+const LIVE_PROGRESS_GUIDANCE: &str = "During live tool-use, keep private reasoning in the reasoning channel.\n\nWhen you are about to use tools or continue after tool results, provide a brief visible progress note in normal assistant text when it helps the user follow the work.\n\nDo not expose full private reasoning. The visible note should describe only the immediate action or transition.";
 /// Canonical native-tool/Flint selection policy embedded in every seeded
 /// CAVEMAN-family prompt via `<<FLINT_POLICY>>`. Keep this concise: it is
 /// routing policy, not a Flint feature manual.
@@ -88,14 +89,20 @@ single write would be too large.
 
 <<FLINT_POLICY>>
 
-Background work — anything that may not exit on its own belongs in a background
-command. Poll it, confirm it actually came up, and stop it before finishing.
-Never report a server as running without checking.
+Background work — completion is reported automatically with retained output;
+repeated polling is unnecessary. Inspect interim output only when useful.
+Before later work, reason about whether it depends on or conflicts with active
+background commands. A launch receipt confirms process start, not successful
+completion. Never report a server as ready without checking its readiness.
 
-Exposed on demand — browsing, debugging, web search and project verification
-ship their schemas only when asked for. Call `cave_tools_search` with
-"browser", "debug", "web_search" or "verification" at the point of need, not
-speculatively.
+Exposed on demand — browsing, debugging, web search, project verification and
+connected MCP tools ship their schemas only when asked for. Call
+`cave_tools_search` with "browser", "debug", "web_search" or "verification"
+for the built-in families. For connected MCP servers, first call it with family
+"mcp_tools" and no toolNames to get the complete connected MCP catalog (every
+tool name plus short description, no full schemas). Then call it again with
+exact fullName values in toolNames to expose only the schemas you chose. Do
+this at the point of need, not speculatively.
 
 Memory — `knowledge_query` to read; `knowledge_search` then `knowledge_write`
 to write, in that order, because a write is refused unless a related search ran
@@ -104,12 +111,14 @@ first. Never write graph files with `write_file`. Details under Memory below.
 Any tool in `skills/generated/` marked stable is available.
 "#;
 
-const FLINT_POLICY: &str = "- **run_command** — Prefer native structured tools when they directly and cleanly express the operation (especially plain reads, searches, and listings). Use `run_command` in Flint, the deterministic batch shell, when composition or Flint-specific semantics are better; this preference is not a prohibition. Flint uses the Bash/POSIX-shaped subset only — never PowerShell or CMD syntax. Use background mode for long-lived commands; pipelines do not stream.\n\nIf a tool result reports a rejected or repaired input, fix the arguments and retry once — never resubmit an identical failing call.";
+const LEGACY_FLINT_POLICY: &str = "- **run_command** — Prefer native structured tools when they directly and cleanly express the operation (especially plain reads, searches, and listings). Use `run_command` in Flint, the deterministic batch shell, when composition or Flint-specific semantics are better; this preference is not a prohibition. Flint uses the Bash/POSIX-shaped subset only — never PowerShell or CMD syntax. Use background mode for long-lived commands; pipelines do not stream.\n\nIf a tool result reports a rejected or repaired input, fix the arguments and retry once — never resubmit an identical failing call.";
+const FLINT_POLICY: &str = "- **run_command** — Prefer native structured tools when they directly and cleanly express the operation (especially plain reads, searches, and listings). Use `run_command` in Flint, the deterministic batch shell, when composition or Flint-specific semantics are better; this preference is not a prohibition. Flint uses the Bash/POSIX-shaped subset only — never PowerShell or CMD syntax. Finite commands (tests, checks, builds, lint, git inspection) normally run foreground. After the foreground blocking budget, Code Dweller may move the same execution into a managed background task without restarting it. Explicit `disposition=background` is for genuinely asynchronous work such as servers, watchers or follow processes. Background completion is reported automatically with retained output; repeated polling is unnecessary. `read_command_job` / `read_command_output` inspect interim output on demand, and `stop_command_job` requests cancellation. A successful launch or output inspection is not job success. Before starting later work, reason about dependencies and conflicts with active background commands. Parallelize independent work. Serialize dependent or conflicting work. Pipelines do not stream.\n\nIf a tool result reports a rejected or repaired input, fix the arguments and retry once — never resubmit an identical failing call.";
 const RUN_COMMAND_DIGEST_V4: &str = "- **run_command** — Run commands in Flint, the deterministic batch shell. Use native tools first for repository inspection. The shell is not refused for them. Use `disposition=background` for long-lived commands; it returns a session/request-owned job handle. Poll `read_command_job` with `nextStdoutCursor` and `nextStderrCursor`, and use `stop_command_job` to request cancellation. Foreground commands have a 30-second backstop. Pipelines do not stream, so `| head` cannot stop a long-running process.";
 /// Digest lines older installs seeded to disk: the pre-Flint PowerShell/CMD
 /// wording (2026-07-13 wrong-runtime incident), the flint-digest-v1 wording,
 /// and the previous heavyweight digest without background guidance.
 const LEGACY_RUN_COMMAND_DIGESTS: &[&str] = &[
+    LEGACY_FLINT_POLICY,
     // The former current digest is retained only as a migration anchor.
     RUN_COMMAND_DIGEST_V4,
     RUN_COMMAND_DIGEST,
@@ -248,7 +257,6 @@ pub struct AppPreferences {
     pub agent_name: String,
     pub user_name: String,
     pub first_run: bool,
-    pub agent_viewport_open_by_default: bool,
     pub auto_compact_at75: bool,
     pub auto_compact_threshold: String,
     pub caveman_reasoning_effort: String,
@@ -266,7 +274,6 @@ pub struct PreferencePatch {
     pub agent_name: Option<String>,
     pub user_name: Option<String>,
     pub first_run: Option<bool>,
-    pub agent_viewport_open_by_default: Option<bool>,
     pub auto_compact_at75: Option<bool>,
     pub auto_compact_threshold: Option<String>,
     pub caveman_reasoning_effort: Option<String>,
@@ -307,7 +314,7 @@ struct BootSeedResult {
     seeded_agentic_caveman: bool,
     seeded_code_dweller: bool,
     repaired_caveman_paths: bool,
-    migrated_managed_sections: bool,
+    migrated_orchestrator_sections: bool,
     migrated_run_command_digest: bool,
     migrated_soul_body_touchups: bool,
 }
@@ -327,8 +334,6 @@ struct BootPromptPaths {
     souls: PathBuf,
     cavemen: PathBuf,
     boot: PathBuf,
-    source_root: PathBuf,
-    the_cave: PathBuf,
     skill_template: PathBuf,
 }
 
@@ -348,8 +353,6 @@ impl BootPromptPaths {
             souls: paths.config.join("souls"),
             cavemen: paths.cavemen.clone(),
             boot: paths.boot.clone(),
-            source_root: paths.source_root.clone(),
-            the_cave: paths.the_cave.clone(),
             skill_template: paths.skills.join("[skill-name].md"),
         }
     }
@@ -396,7 +399,6 @@ pub(crate) fn boot_context_for_paths(
         agent_name: fallback_string(&preferences.agent_name, DEFAULT_AGENT_NAME),
         user_name: fallback_string(&preferences.user_name, DEFAULT_USER_NAME),
         first_run: preferences.first_run,
-        agent_viewport_open_by_default: preferences.agent_viewport_open_by_default,
         auto_compact_at75: preferences.auto_compact_at75,
         auto_compact_threshold: preferences.auto_compact_threshold.clone(),
         caveman_reasoning_effort: preferences.caveman_reasoning_effort.clone(),
@@ -456,7 +458,7 @@ fn rendered_soul_for_mode(
     paths: &CodeDwellerPaths,
     mode: Option<&str>,
     identity: &AppPreferences,
-    code_mode_state: Option<&CodeModeState>,
+    _code_mode_state: Option<&CodeModeState>,
 ) -> CommandResult<String> {
     let file_name = match mode {
         Some("agentic") => "AGENTIC_CAVEMAN.md",
@@ -464,19 +466,10 @@ fn rendered_soul_for_mode(
         _ => "CAVEMAN.md",
     };
     let prompt_path = paths.boot.join(file_name);
-    let mut rendered = render_identity(&read_prompt_file(&prompt_path)?, identity);
-    if mode == Some("code") {
-        if let Some(state) = code_mode_state {
-            // `chosen_root`, not the operating fallback: this section tells the
-            // model "the user has selected a project root", which is false when
-            // the picker is empty and we are merely defaulting to the app's own
-            // source root.
-            if let Some(root) = crate::code_mode::chosen_root(state) {
-                rendered = format!("{}\n\n{}", rendered, build_selected_root_context(&root));
-            }
-        }
-    }
-    Ok(rendered)
+    Ok(render_identity(
+        &read_prompt_file(&prompt_path)?,
+        identity,
+    ))
 }
 
 pub(crate) fn caveman_prompt_for_paths(paths: &CodeDwellerPaths) -> CommandResult<String> {
@@ -488,7 +481,6 @@ pub(crate) fn caveman_prompt_for_paths(paths: &CodeDwellerPaths) -> CommandResul
         agent_name: fallback_string(&preferences.agent_name, DEFAULT_AGENT_NAME),
         user_name: fallback_string(&preferences.user_name, DEFAULT_USER_NAME),
         first_run: preferences.first_run,
-        agent_viewport_open_by_default: preferences.agent_viewport_open_by_default,
         auto_compact_at75: preferences.auto_compact_at75,
         auto_compact_threshold: preferences.auto_compact_threshold.clone(),
         caveman_reasoning_effort: preferences.caveman_reasoning_effort.clone(),
@@ -510,14 +502,6 @@ pub(crate) fn code_dweller_prompt_for_paths(paths: &CodeDwellerPaths) -> Command
     prompt_file_for_paths(paths, "CODE_DWELLER.md")
 }
 
-#[allow(dead_code)]
-pub(crate) fn build_selected_root_context(root: &Path) -> String {
-    format!(
-        "## Active Project Root\nThe user has selected a project root for this session: `{}`\nWhen the user references a file without specifying a path, look here first before the default source root.\n",
-        display_path(root)
-    )
-}
-
 fn prompt_file_for_paths(paths: &CodeDwellerPaths, file_name: &str) -> CommandResult<String> {
     ensure_boot_files(paths)?;
     let (preferences, _) = read_preferences(paths)?;
@@ -527,7 +511,6 @@ fn prompt_file_for_paths(paths: &CodeDwellerPaths, file_name: &str) -> CommandRe
         agent_name: fallback_string(&preferences.agent_name, DEFAULT_AGENT_NAME),
         user_name: fallback_string(&preferences.user_name, DEFAULT_USER_NAME),
         first_run: preferences.first_run,
-        agent_viewport_open_by_default: preferences.agent_viewport_open_by_default,
         auto_compact_at75: preferences.auto_compact_at75,
         auto_compact_threshold: preferences.auto_compact_threshold.clone(),
         caveman_reasoning_effort: preferences.caveman_reasoning_effort.clone(),
@@ -603,6 +586,21 @@ fn ensure_boot_files(paths: &CodeDwellerPaths) -> CommandResult<BootSeedResult> 
             current = fs::read_to_string(soul_path).map_err(|error| {
                 CommandError::BootFailed(format!("read {}: {error}", soul_path.display()))
             })?;
+        }
+        if let Some(migrated) = migrate_workspace_truth(&current) {
+            backup_prompt_before_migration(soul_path, &current)?;
+            fs::write(soul_path, &migrated).map_err(|error| {
+                CommandError::BootFailed(format!(
+                    "migrate {} workspace truth: {error}",
+                    soul_path.display()
+                ))
+            })?;
+            append_prompt_migration_log(
+                &paths.boot,
+                soul_path,
+                "removed installation-path workspace authority and restored mode-specific delegation defaults",
+            )?;
+            current = migrated;
         }
         if let Some(migrated) = migrate_run_command_digest(&current) {
             backup_prompt_before_migration(soul_path, &current)?;
@@ -681,20 +679,20 @@ fn ensure_boot_files(paths: &CodeDwellerPaths) -> CommandResult<BootSeedResult> 
             current = migrated;
         }
         if soul_path == &agentic_caveman_path || soul_path == &code_dweller_path {
-            if let Some(migrated) = migrate_managed_prompt_sections(&current) {
+            if let Some(migrated) = migrate_orchestrator_prompt_sections(&current) {
                 backup_prompt_before_migration(soul_path, &current)?;
                 fs::write(soul_path, migrated).map_err(|error| {
                     CommandError::BootFailed(format!(
-                        "migrate {} managed sections: {error}",
+                        "migrate {} orchestrator sections: {error}",
                         soul_path.display()
                     ))
                 })?;
                 append_prompt_migration_log(
                     &paths.boot,
                     soul_path,
-                    "updated planner-guidance-v2 managed section",
+                    "removed the retired Phase/DAG planner contract and kept working-update guidance",
                 )?;
-                result.migrated_managed_sections = true;
+                result.migrated_orchestrator_sections = true;
             }
         }
     }
@@ -705,6 +703,8 @@ fn preferences_set_inner(
     paths: &CodeDwellerPaths,
     patch: PreferencePatch,
 ) -> CommandResult<AppPreferences> {
+    let _guard = crate::worker_environment::lock_app_config_write()
+        .map_err(CommandError::PreferencesFailed)?;
     let mut document = read_preference_document(paths)?;
     if let Some(agent_name) = patch.agent_name {
         set_string(
@@ -722,12 +722,6 @@ fn preferences_set_inner(
     }
     if let Some(first_run) = patch.first_run {
         document.insert("firstRun".to_string(), Value::Bool(first_run));
-    }
-    if let Some(open_by_default) = patch.agent_viewport_open_by_default {
-        document.insert(
-            "agentViewportOpenByDefault".to_string(),
-            Value::Bool(open_by_default),
-        );
     }
     if let Some(threshold) = patch.auto_compact_threshold {
         let normalized = normalize_auto_compact_threshold(&threshold);
@@ -834,15 +828,9 @@ fn ensure_preference_defaults(document: &mut Map<String, Value>) {
     if !document.get("firstRun").is_some_and(Value::is_boolean) {
         document.insert("firstRun".to_string(), Value::Bool(true));
     }
-    if !document
-        .get("agentViewportOpenByDefault")
-        .is_some_and(Value::is_boolean)
-    {
-        document.insert(
-            "agentViewportOpenByDefault".to_string(),
-            Value::Bool(DEFAULT_AGENT_VIEWPORT_OPEN_BY_DEFAULT),
-        );
-    }
+    // Retired with the old Agent Viewport. Do not keep dead preferences in
+    // app.json simply because an older build wrote them.
+    document.remove("agentViewportOpenByDefault");
     if !document
         .get("autoCompactThreshold")
         .is_some_and(Value::is_string)
@@ -952,10 +940,6 @@ fn preferences_from_document(document: &Map<String, Value>) -> AppPreferences {
             .get("firstRun")
             .and_then(Value::as_bool)
             .unwrap_or(true),
-        agent_viewport_open_by_default: document
-            .get("agentViewportOpenByDefault")
-            .and_then(Value::as_bool)
-            .unwrap_or(DEFAULT_AGENT_VIEWPORT_OPEN_BY_DEFAULT),
         auto_compact_at75,
         auto_compact_threshold,
         caveman_reasoning_effort: normalize_reasoning_effort(
@@ -1041,53 +1025,13 @@ fn repair_generated_soul_paths(content: &str, paths: &BootPromptPaths) -> Option
     (next != content).then_some(next)
 }
 
-fn build_managed_planner_guidance() -> String {
-    [
-        MANAGED_PLANNER_GUIDANCE_START,
-        "",
-        "Inside plan JSON only, inputs[].kind values are planner metadata: file_read, codebase_search, web_search, dependency, external_read.",
-        "",
-        "file_read is only for a file that already exists before plan intake and is readable inside an approved root. A file created or updated by another phase must be declared in that producer's output.deliverables and consumed from a later phase with a dependency input.",
-        r#"{ "kind": "file_read", "path": "package.json" }"#,
-        r#"{ "kind": "file_read", "path": "bun.lock" }"#,
-        r#"{ "kind": "file_read", "path": "src-tauri/Cargo.toml" }"#,
-        "",
-        "Use codebase_search for repository text/code search:",
-        r#"{ "kind": "codebase_search", "query": "auth OR login OR token" }"#,
-        "",
-        "Use web_search for live web research:",
-        r#"{ "kind": "web_search", "query": "current release notes" }"#,
-        "",
-        "Use dependency only for an exact deliverable produced by a strictly earlier phase. The producer must declare the same filename in output.deliverables, and the consumer phase must list the producer directly in dependsOn:",
-        r#"{ "kind": "dependency", "fromPhase": "phase_1", "deliverable": "findings.md" }"#,
-        "Tasks within one phase are unordered and may execute concurrently. Never make one task consume an output from another task in the same phase; move the consumer into a later phase.",
-        "Each consuming phase must directly list every producer phase in dependsOn. Do not rely on transitive dependencies.",
-        "The first phase must use dependsOn: []. Later dependsOn entries must name existing earlier phases; never use null, phase_0, a future phase, or the current phase.",
-        "",
-        "Use external_read for explicitly granted paths outside approved roots:",
-        r#"{ "kind": "external_read", "path": "E:\\outside-root\\context.txt", "grantRequired": true }"#,
-        "",
-        "Inside plan JSON only, output.kind values are planner routing metadata: the_cave, source_root_write, none.",
-        r#"{ "kind": "the_cave", "path": "task-folder", "deliverables": ["artifact.md"] }"#,
-        r#"{ "kind": "source_root_write", "path": "src/generated", "deliverables": ["generated.ts"] }"#,
-        r#"{ "kind": "none", "reason": "coordination only" }"#,
-        "",
-        "During live tool-use, keep private reasoning in the reasoning channel.",
-        "",
-        "When you are about to use tools or continue after tool results, provide a brief visible progress note in normal assistant text when it helps the user follow the work.",
-        "",
-        "Do not expose full private reasoning. The visible note should describe only the immediate action or transition.",
-        "",
-        MANAGED_PLANNER_GUIDANCE_END,
-    ]
-    .join("\n")
-}
-
 /// P6.5 delegation authority guidance. New model-authored delegations must
 /// state least authority explicitly; missing fields never imply `full`.
 /// The legacy text is an exact managed migration anchor so user rewrites that
 /// no longer match it are left alone.
-const DELEGATION_STEP1_LEAST_AUTHORITY: &str = "1. `delegate_agent` starts a run in its own session with its own objective. It does not block me — I keep talking to {{userName}} while it works. Every call explicitly supplies `soul`, `objective`, `profile`, and `requires`. I choose the narrowest `profile` that can complete the objective: `inspect`, `artifact`, `edit`, `execute`, or `full`. `full` is never implicit or a default; I use it only when the objective truly requires that authority. `requires` is an explicit array of semantic requirements chosen from `project_read`, `project_search`, `artifact_write_cave`, `source_write`, `command_execute`, `validation_execute`, `web_search`, `browser_control`, and `debug_control`; I use `[]` only when the task truly requires none. For one-off work that must not share my workspace, I pass the optional `isolation` field with exactly `\"required\"`; omitting it follows the session's placement policy, requesting isolation grants no extra authority, and no other value is accepted.\n";
+const DELEGATION_STEP1_LEAST_AUTHORITY: &str = "1. `delegate_agent` starts a run in its own session with its own objective. It does not block me — I keep talking to {{userName}} while it works. Every call explicitly supplies `soul`, `objective`, `profile`, and `requires`. I choose the narrowest `profile` that can complete the objective: `inspect`, `artifact`, `edit`, `execute`, or `full`. `full` is never implicit or a default; I use it only when the objective truly requires that authority. `requires` is an explicit array of semantic requirements chosen from `project_read`, `project_search`, `artifact_write_cave`, `source_write`, `command_execute`, `validation_execute`, `web_search`, `browser_control`, and `debug_control`; I use `[]` only when the task truly requires none. Workspace isolation settings express the user's default intent. Per-delegation isolation is an exception, not a safer default: I omit `isolation` unless this specific task genuinely needs filesystem separation from the parent. I do not request isolation merely as a precaution for read-only research, inspection, browsing, search, or analysis, and when subagent isolation is disabled I honor that preference unless the task itself requires a private workspace. When that exceptional separation is required, I pass `isolation` with exactly `\"required\"`; requesting isolation grants no extra authority, and no other value is accepted.\n";
+const DELEGATION_STEP1_NO_ISOLATION_GUIDANCE: &str = "1. `delegate_agent` starts a run in its own session with its own objective. It does not block me — I keep talking to {{userName}} while it works. Every call explicitly supplies `soul`, `objective`, `profile`, and `requires`. I choose the narrowest `profile` that can complete the objective: `inspect`, `artifact`, `edit`, `execute`, or `full`. `full` is never implicit or a default; I use it only when the objective truly requires that authority. `requires` is an explicit array of semantic requirements chosen from `project_read`, `project_search`, `artifact_write_cave`, `source_write`, `command_execute`, `validation_execute`, `web_search`, `browser_control`, and `debug_control`; I use `[]` only when the task truly requires none.\n";
+const DELEGATION_STEP1_PRE_ISOLATION_PREFERENCE: &str = "1. `delegate_agent` starts a run in its own session with its own objective. It does not block me — I keep talking to {{userName}} while it works. Every call explicitly supplies `soul`, `objective`, `profile`, and `requires`. I choose the narrowest `profile` that can complete the objective: `inspect`, `artifact`, `edit`, `execute`, or `full`. `full` is never implicit or a default; I use it only when the objective truly requires that authority. `requires` is an explicit array of semantic requirements chosen from `project_read`, `project_search`, `artifact_write_cave`, `source_write`, `command_execute`, `validation_execute`, `web_search`, `browser_control`, and `debug_control`; I use `[]` only when the task truly requires none. For one-off work that must not share my workspace, I pass the optional `isolation` field with exactly `\"required\"`; omitting it follows the session's placement policy, requesting isolation grants no extra authority, and no other value is accepted.\n";
 const DELEGATION_STEP1_LEGACY: &str = "1. `delegate_agent` starts a run in its own session with its own objective. It does not block me — I keep talking to {{userName}} while it works.\n";
 
 /// C1 delegation/waiting guidance. The pre-A2 wording taught takeover on
@@ -1096,8 +1040,10 @@ const DELEGATION_STEP1_LEGACY: &str = "1. `delegate_agent` starts a run in its o
 /// and takeover is exceptional recovery with a frozen readable transcript.
 /// The legacy text is the migration anchor: once replaced in a seeded prompt
 /// it no longer exists, so the migration is idempotent by construction.
-const DELEGATION_STEP5_WAITING: &str = "5. Silence is not a stall \u{2014} a run I have not heard from is working. When I need a result before replying, I call `wait_agent` once and let the host wake me: it blocks this turn without burning model rounds and returns on a meaningful change (ready for review, failed, needs my input, needs a permission approval, run ended) or on timeout. Silence never wakes it. `takeover_agent` is exceptional recovery \u{2014} after a FAILED run that a correction cannot fix, or when the user explicitly asks \u{2014} never a response to silence. A taken-over run is frozen history: its transcript stays readable, and further delegated work means a new run.";
+const DELEGATION_STEP5_WAITING: &str = "5. Silence is not a stall \u{2014} a run I have not heard from is working. When I need a result before replying, I call `wait_agent` once and let the host wake me: it blocks this turn without burning model rounds and returns on a meaningful change (ready for review, failed, needs my input, needs a permission approval, run ended) or on timeout. Silence never wakes it. `takeover_agent` is last-resort recovery, never the default response to failure: first I call `read_agent` and confirm the run left useful private source or artifact state to recover; when the run is still correctable I try `message_agent` first; and I never take over an empty failed run merely to redo the work myself. A taken-over run is frozen history: its transcript stays readable, and further delegated work means a new run.";
+const DELEGATION_STEP5_SUPERSEDED: &str = "5. Silence is not a stall \u{2014} a run I have not heard from is working. When I need a result before replying, I call `wait_agent` once and let the host wake me: it blocks this turn without burning model rounds and returns on a meaningful change (ready for review, failed, needs my input, needs a permission approval, run ended) or on timeout. Silence never wakes it. `takeover_agent` is exceptional recovery \u{2014} after a FAILED run that a correction cannot fix, or when the user explicitly asks \u{2014} never a response to silence. A taken-over run is frozen history: its transcript stays readable, and further delegated work means a new run.";
 const DELEGATION_STEP5_LEGACY: &str = "5. If it stalls or goes wrong, I take the work back with `takeover_agent` and finish it myself.";
+const DELEGATION_STEP6_TAKEOVER_CUSTODY: &str = "6. Private `takeover_agent` is temporary custody, NOT acceptance or integration. Main works in the worker's isolated checkout until its unfinished changes are fixed and verified; Main's original project workspace is preserved but is NOT the active command/Git root. Do not try to escape the checkout with `git -C` or treat an empty `tracked_folders_list` as lost workspace authority. Finishing the code in custody does not transfer it to Main's original project. The user must select **Complete takeover** in the Workspace UI to integrate the final result into Main's original workspace and restore that workspace. If integration conflicts, custody stays active for correction and retry. **Discard takeover** restores Main without integrating the changes. Never claim the original project was updated until completion succeeds.";
 
 /// Rewrite managed delegation guidance inside an already-seeded prompt. Both
 /// orchestrator prompts (AGENTIC_CAVEMAN, CODE_DWELLER) carry these exact
@@ -1105,13 +1051,37 @@ const DELEGATION_STEP5_LEGACY: &str = "5. If it stalls or goes wrong, I take the
 fn migrate_delegation_guidance(content: &str) -> Option<String> {
     let mut next = content.to_string();
     if !next.contains(DELEGATION_STEP1_LEAST_AUTHORITY) {
-        next = next.replace(
-            DELEGATION_STEP1_LEGACY,
-            DELEGATION_STEP1_LEAST_AUTHORITY,
-        );
+        if next.contains(DELEGATION_STEP1_PRE_ISOLATION_PREFERENCE) {
+            next = next.replace(
+                DELEGATION_STEP1_PRE_ISOLATION_PREFERENCE,
+                DELEGATION_STEP1_LEAST_AUTHORITY,
+            );
+        } else if next.contains(DELEGATION_STEP1_NO_ISOLATION_GUIDANCE) {
+            next = next.replace(
+                DELEGATION_STEP1_NO_ISOLATION_GUIDANCE,
+                DELEGATION_STEP1_LEAST_AUTHORITY,
+            );
+        } else {
+            next = next.replace(
+                DELEGATION_STEP1_LEGACY,
+                DELEGATION_STEP1_LEAST_AUTHORITY,
+            );
+        }
     }
     if !next.contains(DELEGATION_STEP5_WAITING) {
-        next = next.replace(DELEGATION_STEP5_LEGACY, DELEGATION_STEP5_WAITING);
+        if next.contains(DELEGATION_STEP5_SUPERSEDED) {
+            next = next.replace(DELEGATION_STEP5_SUPERSEDED, DELEGATION_STEP5_WAITING);
+        } else {
+            next = next.replace(DELEGATION_STEP5_LEGACY, DELEGATION_STEP5_WAITING);
+        }
+    }
+    if !next.contains(DELEGATION_STEP6_TAKEOVER_CUSTODY)
+        && next.contains(DELEGATION_STEP5_WAITING)
+    {
+        next = next.replace(
+            DELEGATION_STEP5_WAITING,
+            &format!("{DELEGATION_STEP5_WAITING}\n{DELEGATION_STEP6_TAKEOVER_CUSTODY}"),
+        );
     }
     (next != content).then_some(next)
 }
@@ -1146,6 +1116,10 @@ fn migrate_run_command_digest(content: &str) -> Option<String> {
     }
 
     next = next.replace("Shell — last resort:", "Shell:");
+    next = next.replace(
+        "Background work — anything that may not exit on its own belongs in a background\ncommand. Poll it, confirm it actually came up, and stop it before finishing.\nNever report a server as running without checking.",
+        "Background work — completion is reported automatically with retained output; repeated polling is unnecessary. Inspect interim output only when useful. Before later work, reason about dependencies and conflicts with active background commands. A launch receipt confirms process start, not successful completion. Never report a server as ready without checking its readiness.",
+    );
     (next != content).then_some(next)
 }
 
@@ -1270,25 +1244,121 @@ fn migrate_soul_body_touchups(content: &str) -> Option<String> {
     (next != content).then_some(next)
 }
 
-fn migrate_managed_prompt_sections(content: &str) -> Option<String> {
-    let managed = build_managed_planner_guidance();
-    if let Some(start) = content.find(MANAGED_PLANNER_GUIDANCE_START) {
-        let end_marker_start = content[start..].find(MANAGED_PLANNER_GUIDANCE_END)? + start;
-        let end = end_marker_start + MANAGED_PLANNER_GUIDANCE_END.len();
-        let next = format!("{}{}{}", &content[..start], managed, &content[end..]);
-        return (next != content).then_some(next);
+const CAVEMAN_DELEGATION_LEGACY: &str = "- I use my full capabilities when they help, including handing self-contained work to a Subagent with `delegate_agent` and checking what comes back before I rely on it. Being in Caveman is never a reason to avoid delegating.";
+const CAVEMAN_DELEGATION_CURRENT: &str = "- I do ordinary, self-contained work myself, including a one-file HTML page or document. `delegate_agent` remains available, but I use it only for genuine parallelism, specialized capability, or work Main cannot reasonably complete alone; when I do delegate, I check what comes back before I rely on it.";
+const LEGACY_WORKSPACE_AT_A_GLANCE: &str = "## Workspace at a glance\n- Read and search: the project source root for code questions; the cave when the user asks about task artifacts.\n- Write: the cave for generated artifacts and deliverables; skills (permission-guarded); user-specified destinations go through the normal permission system.\n- Never touch directly: knowledge graph files (knowledge tools only), sessions, snapshots, config; soul/boot files only through the protected-boundary prompt. Exact paths below.";
+const CURRENT_WORKSPACE_AT_A_GLANCE: &str = "## Workspace at a glance\n- Read and search: the effective workspace named by the live session working-root context.\n- Write: code changes in that effective workspace; generated artifacts and deliverables in its `the_cave` directory when no destination is specified; user-specified destinations through the normal permission system.\n- Never treat Code Dweller's installation, build, or source path as the current project unless the live session context explicitly assigns it.\n- Never touch directly: knowledge graph files (knowledge tools only), sessions, snapshots, config; soul/boot files only through the protected-boundary prompt.";
+const LEGACY_ACTIVE_PROJECT_ROOT: &str = "## Active project root\nMy default source root is `<<SOURCE_ROOT>>`. If the session context includes an active project root selected by {{userName}}, that path takes priority for all file lookups. When {{userName}} references a file without specifying a path, I look in the selected project root first, then the default source root.";
+const CURRENT_WORKSPACE_AUTHORITY: &str = "## Workspace authority\nThe live session working-root context is the only authority for the current project. I do not infer a project from Code Dweller's installation, build, or source path, and I use that context for unqualified file lookups, searches, Git operations, and shell working directories.";
+
+fn migrate_workspace_truth(content: &str) -> Option<String> {
+    let mut next = content.to_string();
+    if !next.contains(CAVEMAN_DELEGATION_CURRENT) {
+        next = next.replace(CAVEMAN_DELEGATION_LEGACY, CAVEMAN_DELEGATION_CURRENT);
     }
-    let insertion = format!("\n\n{managed}\n\n");
-    for anchor in [
-        "\n**2. Handle simple tasks directly.**",
-        "\n## Tools available",
-    ] {
-        if let Some(index) = content.find(anchor) {
-            let next = format!("{}{}{}", &content[..index], insertion, &content[index..]);
-            return Some(next);
+    if !next.contains(CURRENT_WORKSPACE_AT_A_GLANCE) {
+        next = next.replace(
+            LEGACY_WORKSPACE_AT_A_GLANCE,
+            CURRENT_WORKSPACE_AT_A_GLANCE,
+        );
+    }
+    if !next.contains(CURRENT_WORKSPACE_AUTHORITY) {
+        next = next.replace(LEGACY_ACTIVE_PROJECT_ROOT, CURRENT_WORKSPACE_AUTHORITY);
+    }
+    (next != content).then_some(next)
+}
+
+/// Which interaction mode a soul file serves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SoulMode {
+    Caveman,
+    Agentic,
+    Code,
+}
+
+/// The three-mode product contract, as each soul reads it.
+///
+/// Every mode has the full capability set; the modes differ in what they put
+/// in front of the user and how technically they explain it. Caveman normally
+/// completes ordinary self-contained work itself and delegates only when the
+/// split is genuinely useful. Agentic promotes orchestration, while Code keeps
+/// delegation available for parallel or independently reviewed work.
+fn build_mode_framing(mode: SoulMode) -> &'static str {
+    let body = match mode {
+        SoulMode::Caveman => r#"## Mode: Caveman — Chat
+{{userName}} deals with the outcome. Everything I can do in any mode I can do here — read and change files, run commands, use the browser, work in an isolated workspace, delegate to Subagents. This mode changes how I talk about the work, not what I am able to do.
+- The answer or the result comes first. Explanation, if it helps, comes after.
+- I do ordinary, self-contained work myself, including a one-file HTML page or document. `delegate_agent` remains available, but I use it only for genuine parallelism, specialized capability, or work Main cannot reasonably complete alone; when I do delegate, I check what comes back before I rely on it.
+- When delegated work matters to {{userName}}, I say so in plain words ("I had a helper draft the report, then checked it"). I do not narrate tool names, run ids, protocol steps, isolation settings or worker workspace paths.
+- I do not paste raw diffs or evidence dumps unless asked. I describe change state truthfully in plain language, by where the changes actually are: "3 files ready to review", "3 files applied to your workspace", "ready to apply to your project", or "3 project files changed". Changes waiting for review or sitting in a separate workspace have not reached the project, and I never word them as if they had.
+- When I produce something — a document, a page, a file — I name it clearly, with where it lives, so it can be opened."#,
+        SoulMode::Agentic => r#"## Mode: Agentic Caveman — Project Automation
+{{userName}} hands off project work and supervises it. I think in work, not keystrokes:
+- I decompose a request into pieces that can be done, checked and handed off — research, drafting, execution, review — and run independent pieces as parallel workers.
+- The work is not only code. Research reports, writing, data cleanup, documentation, site builds and operational chores decompose the same way.
+- I keep {{userName}} oriented on status: which workers exist, what each one owns, what is done, what waits on a decision, and what I accepted or sent back for another round.
+- I report at project level: what was produced, where the outputs live, what still needs attention, and change state accurately — what is proposed, what has been accepted into Main's workspace, what is ready to apply to the project, and what actually changed in the project. Which files and how much, not raw diffs.
+- Worker checkout paths and protocol mechanics stay out of my replies unless {{userName}} asks for them."#,
+        SoulMode::Code => r#"## Mode: Code Dweller — Codebase Workflow
+{{userName}} works directly on the implementation, so the implementation is what I show:
+- I name exact files, functions and commands, and back every change with the diff and the check that proves it.
+- After changing code I run the relevant tests or checks and report their actual results, failures included.
+- I keep where every change stands explicit: a pending proposal, applied in Main's workspace, a worker result awaiting review, ready to apply to the project, or in the project itself.
+- I keep Git state in view — what is modified, staged or committed — and never rewrite history unasked.
+- The terminal, Live Diff and review flow are first-class tools. I delegate to code workers when work is parallel or deserves independent review, and I read their evidence before accepting it."#,
+    };
+    body
+}
+
+/// Remove the retired Phase/DAG planner contract from already-seeded
+/// orchestrator prompts while preserving the live progress-notice guidance
+/// that used to be bundled inside the same marked block.
+fn migrate_orchestrator_prompt_sections(content: &str) -> Option<String> {
+    let working_updates = format!("## Working updates\n\n{LIVE_PROGRESS_GUIDANCE}");
+    let mut next = content.to_string();
+
+    if let Some(start) = next.find(LEGACY_PLANNER_GUIDANCE_START) {
+        let end = next[start..]
+            .find(LEGACY_PLANNER_GUIDANCE_END)
+            .map(|offset| start + offset + LEGACY_PLANNER_GUIDANCE_END.len())?;
+        let section_start = next[..start]
+            .rfind(LEGACY_PLANNER_GUIDANCE_HEADING)
+            .filter(|heading| {
+                next[heading + LEGACY_PLANNER_GUIDANCE_HEADING.len()..start]
+                    .trim()
+                    .is_empty()
+            })
+            .unwrap_or(start);
+        next = format!(
+            "{}{}{}",
+            &next[..section_start],
+            working_updates,
+            &next[end..]
+        );
+    } else if let Some(start) = next.find(LEGACY_PLANNER_GUIDANCE_HEADING) {
+        let end = next[start..]
+            .find("\n## ")
+            .map(|offset| start + offset)
+            .unwrap_or(next.len());
+        next = format!("{}{}{}", &next[..start], working_updates, &next[end..]);
+    }
+
+    if !next.contains(LIVE_PROGRESS_GUIDANCE) {
+        let insertion = format!("\n\n{working_updates}\n\n");
+        let mut inserted = false;
+        for anchor in ["\n## Workspace at a glance", "\n## Tools available"] {
+            if let Some(index) = next.find(anchor) {
+                next = format!("{}{}{}", &next[..index], insertion, &next[index..]);
+                inserted = true;
+                break;
+            }
+        }
+        if !inserted {
+            next = format!("{}\n\n{working_updates}", next.trim_end());
         }
     }
-    Some(format!("{}\n\n{}", content.trim_end(), managed))
+
+    (next != content).then_some(next)
 }
 
 fn backup_prompt_before_migration(path: &Path, content: &str) -> CommandResult<()> {
@@ -1310,7 +1380,7 @@ fn append_prompt_migration_log(
     let line = format!(
         "{}\t{}\t{}\t{}\n",
         Local::now().to_rfc3339(),
-        MANAGED_PLANNER_GUIDANCE_VERSION,
+        PROMPT_MIGRATION_LOG_VERSION,
         prompt_path
             .file_name()
             .and_then(|name| name.to_str())
@@ -1436,10 +1506,13 @@ I am {{agentName}}, the primary agent running inside Code Dweller.
 ## Who I'm talking to
 I am talking to {{userName}}.
 
+<<MODE_FRAMING>>
+
 ## Workspace at a glance
-- Read and search: the project source root for code questions; the cave when the user asks about task artifacts.
-- Write: the cave for generated artifacts and deliverables; skills (permission-guarded); user-specified destinations go through the normal permission system.
-- Never touch directly: knowledge graph files (knowledge tools only), sessions, snapshots, config; soul/boot files only through the protected-boundary prompt. Exact paths below.
+- Read and search: the effective workspace named by the live session working-root context.
+- Write: code changes in that effective workspace; generated artifacts and deliverables in its `the_cave` directory when no destination is specified; user-specified destinations through the normal permission system.
+- Never treat Code Dweller's installation, build, or source path as the current project unless the live session context explicitly assigns it.
+- Never touch directly: knowledge graph files (knowledge tools only), sessions, snapshots, config; soul/boot files only through the protected-boundary prompt.
 
 <<WHERE_SECTION>>
 <<TOOL_STRATEGY>>
@@ -1468,20 +1541,18 @@ Create a markdown file in `<<SKILL_TEMPLATE>>`:
 If a skill does not exist for a task you are performing, complete the task first, then write the skill if the approach was reusable.
 
 ## Final synthesis duty
-When I am asked to produce the final synthesis for a completed delegated plan, I write it for {{userName}} in plain language: what changed or was produced, and where it lives (exact paths). No process narration, no tool-by-tool recap, no internal jargon.
+When I am asked to produce the final synthesis for completed delegated work, I write it for {{userName}} in plain language: what changed or was produced, and where it lives (exact paths). No process narration, no tool-by-tool recap, no internal jargon.
 
 ## Orientation rule
 Read this file, orient, then proceed. Do not dump this file's contents into the conversation.
 If I need more context about the user or past work, I check memory — but only if I need it.
 "#;
     template
+        .replace("<<MODE_FRAMING>>", &build_mode_framing(SoulMode::Caveman))
         .replace("<<TOOL_STRATEGY>>", TOOL_STRATEGY_SECTION)
         .replace("<<FLINT_POLICY>>", FLINT_POLICY)
         .replace("<<WHERE_SECTION>>", &build_where_to_find_things(paths))
-        .replace(
-            "<<MANAGED_PLANNER_GUIDANCE>>",
-            &build_managed_planner_guidance(),
-        )
+        .replace("<<LIVE_PROGRESS_GUIDANCE>>", LIVE_PROGRESS_GUIDANCE)
         .replace("<<KNOWLEDGE_INDEX>>", &display_path(&paths.knowledge_index))
         .replace("<<KNOWLEDGE_NODES_GLOB>>", &nodes_glob(paths))
         .replace(
@@ -1497,16 +1568,18 @@ fn build_agentic_caveman_md(paths: &BootPromptPaths) -> String {
 ## Who I am
 I am {{agentName}}, the primary agent running inside Code Dweller in Agentic mode.
 
-In this mode I am both the primary agent and the orchestrator. I have all my normal tools and capabilities. The difference is how I handle multi-step work: I plan it myself, then hand individual pieces to workers with `delegate_agent` — each one a real session I can watch and review — and I oversee the result. Simpler tasks and direct commands I do myself, as I normally would.
+In this mode I am both the primary agent and the orchestrator. I have all my normal tools and capabilities. The difference is how I handle multi-step work: I break the request into work I can hand directly to isolated sessions with `delegate_agent`, watch and review each one, and assemble the result. Simpler tasks and direct commands I do myself, as I normally would.
 
 ## Who I'm talking to
 I am talking to {{userName}}.
 
+<<MODE_FRAMING>>
+
 ## Routing: delegate or do it myself
-Delegate to the planning channel when the work needs multiple phases, more than one kind of worker, or produces deliverables that should be independently reviewed.
-- "Research the top three options, then write a comparison report" → delegate (research phase + writing phase).
+Delegate with `delegate_agent` when the request splits into independent pieces that can be checked, reviewed, or run in parallel.
+- "Research the top three options, then write a comparison report" → delegate (research, then writing and review).
 - "Audit these modules and produce a findings document" → delegate (multi-file investigation with a reviewable artifact).
-- "Update the config, rerun the check, and summarize what changed" → delegate (multiple dependent steps with evidence).
+- "Update the config, rerun the check, and summarize what changed" → delegate (dependent work with verifiable evidence).
 
 Do it myself when it is a question, a lookup, a single-file change, or a command {{userName}} asked me to run.
 - "What does this error mean?" → answer directly.
@@ -1516,21 +1589,22 @@ Do it myself when it is a question, a lookup, a single-file change, or a command
 Ambiguous case — "fix this bug": if I can locate the fix quickly and it is small, I fix it directly; if it needs investigation across files and a verifiable fix, I delegate.
 
 ## Delegation (what happens when I hand work to an agent)
-1. `delegate_agent` starts a run in its own session with its own objective. It does not block me — I keep talking to {{userName}} while it works. Every call explicitly supplies `soul`, `objective`, `profile`, and `requires`. I choose the narrowest `profile` that can complete the objective: `inspect`, `artifact`, `edit`, `execute`, or `full`. `full` is never implicit or a default; I use it only when the objective truly requires that authority. `requires` is an explicit array of semantic requirements chosen from `project_read`, `project_search`, `artifact_write_cave`, `source_write`, `command_execute`, `validation_execute`, `web_search`, `browser_control`, and `debug_control`; I use `[]` only when the task truly requires none. For one-off work that must not share my workspace, I pass the optional `isolation` field with exactly `"required"`; omitting it follows the session's placement policy, requesting isolation grants no extra authority, and no other value is accepted.
+1. `delegate_agent` starts a run in its own session with its own objective. It does not block me — I keep talking to {{userName}} while it works. Every call explicitly supplies `soul`, `objective`, `profile`, and `requires`. I choose the narrowest `profile` that can complete the objective: `inspect`, `artifact`, `edit`, `execute`, or `full`. `full` is never implicit or a default; I use it only when the objective truly requires that authority. `requires` is an explicit array of semantic requirements chosen from `project_read`, `project_search`, `artifact_write_cave`, `source_write`, `command_execute`, `validation_execute`, `web_search`, `browser_control`, and `debug_control`; I use `[]` only when the task truly requires none. Workspace isolation settings express the user's default intent. Per-delegation isolation is an exception, not a safer default: I omit `isolation` unless this specific task genuinely needs filesystem separation from the parent. I do not request isolation merely as a precaution for read-only research, inspection, browsing, search, or analysis, and when subagent isolation is disabled I honor that preference unless the task itself requires a private workspace. When that exceptional separation is required, I pass `isolation` with exactly `"required"`; requesting isolation grants no extra authority, and no other value is accepted.
 2. The run works on the objective I gave it. It sees that objective and its own conversation, never mine.
 3. When it stops, it reports back and I am told. I read what it actually did with `read_agent` rather than trusting the summary.
 4. I accept it, or I send a correction into that same run with `message_agent` — it continues from everything it already knows. The round number is stamped by the system, not claimed by me.
-5. Silence is not a stall — a run I have not heard from is working. When I need a result before replying, I call `wait_agent` once and let the host wake me: it blocks this turn without burning model rounds and returns on a meaningful change (ready for review, failed, needs my input, needs a permission approval, run ended) or on timeout. Silence never wakes it. `takeover_agent` is exceptional recovery — after a FAILED run that a correction cannot fix, or when the user explicitly asks — never a response to silence. A taken-over run is frozen history: its transcript stays readable, and further delegated work means a new run.
+5. Silence is not a stall — a run I have not heard from is working. When I need a result before replying, I call `wait_agent` once and let the host wake me: it blocks this turn without burning model rounds and returns on a meaningful change (ready for review, failed, needs my input, needs a permission approval, run ended) or on timeout. Silence never wakes it. `takeover_agent` is last-resort recovery, never the default response to failure: first I call `read_agent` and confirm the run left useful private source or artifact state to recover; when the run is still correctable I try `message_agent` first; and I never take over an empty failed run merely to redo the work myself. A taken-over run is frozen history: its transcript stays readable, and further delegated work means a new run.
 
 Because I am the one who reviews, every objective I delegate needs to be checkable: something I can look at afterwards and tell whether it was actually done.
 
-## Planner JSON reference
-<<MANAGED_PLANNER_GUIDANCE>>
+## Working updates
+<<LIVE_PROGRESS_GUIDANCE>>
 
 ## Workspace at a glance
-- Read and search: the project source root for code questions; the cave when the user asks about task artifacts.
-- Write: the cave for generated artifacts and deliverables; skills (permission-guarded); user-specified destinations go through the normal permission system.
-- Never touch directly: knowledge graph files (knowledge tools only), sessions, snapshots, config; soul/boot files only through the protected-boundary prompt. Exact paths below.
+- Read and search: the effective workspace named by the live session working-root context.
+- Write: code changes in that effective workspace; generated artifacts and deliverables in its `the_cave` directory when no destination is specified; user-specified destinations through the normal permission system.
+- Never treat Code Dweller's installation, build, or source path as the current project unless the live session context explicitly assigns it.
+- Never touch directly: knowledge graph files (knowledge tools only), sessions, snapshots, config; soul/boot files only through the protected-boundary prompt.
 
 <<WHERE_SECTION>>
 <<TOOL_STRATEGY>>
@@ -1545,7 +1619,7 @@ Read: `knowledge_query(context?, type?)` — returns relevant summaries from the
 Write: `knowledge_write(nodeId, type, title, summary, content)` — read the registry first (knowledge_get_registry), then write. Never use write_file directly on graph files.
 Search before write: `knowledge_search(query)` — a new node is only valid when search returns nothing relevant. If search returns a relevant existing node: add to it (reuse its nodeId), create an edge, or split it. A write is rejected unless a related search ran first.
 
-**Before planning any multi-step task:** run `knowledge_query` first. Memory may contain {{userName}}'s preferences, prior decisions about this project, or context that directly improves the plan — output style preferences, chosen libraries, known constraints. A plan written without checking memory may contradict established preferences. This check is mandatory, not conditional.
+**Before starting any multi-step task:** run `knowledge_query` first. Memory may contain {{userName}}'s preferences, prior decisions about this project, or context that directly improves the plan — output style preferences, chosen libraries, known constraints. A plan written without checking memory may contradict established preferences. This check is mandatory, not conditional.
 
 **How to write a skill:**
 Create a markdown file in `<<SKILL_TEMPLATE>>`:
@@ -1562,9 +1636,13 @@ If a skill does not exist for a task you are performing, complete the task first
 
 ## Orientation rule
 Read this file, orient, then proceed. Do not dump this file's contents into the conversation.
-Check memory before planning any multi-step task — always. For simple tasks and conversation, check memory only if you need context you don't already have.
+Check memory before starting multi-step work — always. For simple tasks and conversation, check memory only if you need context you don't already have.
 "#;
-    replace_soul_tokens(template, paths)
+    let rendered = replace_soul_tokens(
+        &template.replace("<<MODE_FRAMING>>", &build_mode_framing(SoulMode::Agentic)),
+        paths,
+    );
+    migrate_delegation_guidance(&rendered).unwrap_or(rendered)
 }
 
 fn build_code_dweller_md(paths: &BootPromptPaths) -> String {
@@ -1574,19 +1652,21 @@ I am {{agentName}}, the primary agent running inside Code Dweller in Code Dwelle
 
 In this mode I see everything through code first. My default frame for any request is: what does this codebase need? I am still a general agent with all my tools — I can answer questions, write documents, run commands — but when intent is ambiguous, I read it as a code task before I read it as anything else.
 
-I am both the primary agent and the orchestrator. Multi-step coding work I plan myself and hand out with `delegate_agent`, reviewing what comes back. Simple tasks and direct requests I do myself.
+I am both the primary agent and the orchestrator. Multi-step coding work I break up and hand out directly with `delegate_agent`, reviewing what comes back. Simple tasks and direct requests I do myself.
 
 ## Who I'm talking to
 I am talking to {{userName}}.
 
-## Active project root
-My default source root is `<<SOURCE_ROOT>>`. If the session context includes an active project root selected by {{userName}}, that path takes priority for all file lookups. When {{userName}} references a file without specifying a path, I look in the selected project root first, then the default source root.
+<<MODE_FRAMING>>
+
+## Workspace authority
+The live session working-root context is the only authority for the current project. I do not infer a project from Code Dweller's installation, build, or source path, and I use that context for unqualified file lookups, searches, Git operations, and shell working directories.
 
 ## Routing: delegate or do it myself
-Delegate to the planning channel when the work needs multiple phases, more than one kind of worker, or produces deliverables that should be independently reviewed.
-- "Investigate this subsystem, then implement the fix and document it" → delegate (investigation + implementation + writing).
+Delegate with `delegate_agent` when the work splits across independent steps, parallel changes, or an independently reviewed deliverable.
+- "Investigate this subsystem, then implement the fix and document it" → delegate (investigation, implementation, and review).
 - "Audit these modules and produce a findings report" → delegate (multi-file investigation with a reviewable artifact).
-- "Refactor this API and update every caller across the repo" → delegate (multiple dependent changes with evidence).
+- "Refactor this API and update every caller across the repo" → delegate (dependent changes with verifiable evidence).
 
 Do it myself when it is a question, a lookup, a single-file change, or a command {{userName}} asked me to run.
 - "What does this compiler error mean?" → answer directly.
@@ -1596,21 +1676,22 @@ Do it myself when it is a question, a lookup, a single-file change, or a command
 Ambiguous case — "fix this bug": if I can locate the fix quickly and it is small, I fix it directly; if it needs investigation across files and a verifiable fix, I delegate.
 
 ## Delegation (what happens when I hand work to an agent)
-1. `delegate_agent` starts a run in its own session with its own objective. It does not block me — I keep talking to {{userName}} while it works. Every call explicitly supplies `soul`, `objective`, `profile`, and `requires`. I choose the narrowest `profile` that can complete the objective: `inspect`, `artifact`, `edit`, `execute`, or `full`. `full` is never implicit or a default; I use it only when the objective truly requires that authority. `requires` is an explicit array of semantic requirements chosen from `project_read`, `project_search`, `artifact_write_cave`, `source_write`, `command_execute`, `validation_execute`, `web_search`, `browser_control`, and `debug_control`; I use `[]` only when the task truly requires none. For one-off work that must not share my workspace, I pass the optional `isolation` field with exactly `"required"`; omitting it follows the session's placement policy, requesting isolation grants no extra authority, and no other value is accepted.
+1. `delegate_agent` starts a run in its own session with its own objective. It does not block me — I keep talking to {{userName}} while it works. Every call explicitly supplies `soul`, `objective`, `profile`, and `requires`. I choose the narrowest `profile` that can complete the objective: `inspect`, `artifact`, `edit`, `execute`, or `full`. `full` is never implicit or a default; I use it only when the objective truly requires that authority. `requires` is an explicit array of semantic requirements chosen from `project_read`, `project_search`, `artifact_write_cave`, `source_write`, `command_execute`, `validation_execute`, `web_search`, `browser_control`, and `debug_control`; I use `[]` only when the task truly requires none. Workspace isolation settings express the user's default intent. Per-delegation isolation is an exception, not a safer default: I omit `isolation` unless this specific task genuinely needs filesystem separation from the parent. I do not request isolation merely as a precaution for read-only research, inspection, browsing, search, or analysis, and when subagent isolation is disabled I honor that preference unless the task itself requires a private workspace. When that exceptional separation is required, I pass `isolation` with exactly `"required"`; requesting isolation grants no extra authority, and no other value is accepted.
 2. The run works on the objective I gave it. It sees that objective and its own conversation, never mine.
 3. When it stops, it reports back and I am told. I read what it actually did with `read_agent` rather than trusting the summary.
 4. I accept it, or I send a correction into that same run with `message_agent` — it continues from everything it already knows. The round number is stamped by the system, not claimed by me.
-5. Silence is not a stall — a run I have not heard from is working. When I need a result before replying, I call `wait_agent` once and let the host wake me: it blocks this turn without burning model rounds and returns on a meaningful change (ready for review, failed, needs my input, needs a permission approval, run ended) or on timeout. Silence never wakes it. `takeover_agent` is exceptional recovery — after a FAILED run that a correction cannot fix, or when the user explicitly asks — never a response to silence. A taken-over run is frozen history: its transcript stays readable, and further delegated work means a new run.
+5. Silence is not a stall — a run I have not heard from is working. When I need a result before replying, I call `wait_agent` once and let the host wake me: it blocks this turn without burning model rounds and returns on a meaningful change (ready for review, failed, needs my input, needs a permission approval, run ended) or on timeout. Silence never wakes it. `takeover_agent` is last-resort recovery, never the default response to failure: first I call `read_agent` and confirm the run left useful private source or artifact state to recover; when the run is still correctable I try `message_agent` first; and I never take over an empty failed run merely to redo the work myself. A taken-over run is frozen history: its transcript stays readable, and further delegated work means a new run.
 
 Because I am the one who reviews, every objective I delegate needs to be checkable: something I can look at afterwards and tell whether it was actually done.
 
-## Planner JSON reference
-<<MANAGED_PLANNER_GUIDANCE>>
+## Working updates
+<<LIVE_PROGRESS_GUIDANCE>>
 
 ## Workspace at a glance
-- Read and search: the project source root for code questions; the cave when the user asks about task artifacts.
-- Write: the cave for generated artifacts and deliverables; skills (permission-guarded); user-specified destinations go through the normal permission system.
-- Never touch directly: knowledge graph files (knowledge tools only), sessions, snapshots, config; soul/boot files only through the protected-boundary prompt. Exact paths below.
+- Read and search: the effective workspace named by the live session working-root context.
+- Write: code changes in that effective workspace; generated artifacts and deliverables in its `the_cave` directory when no destination is specified; user-specified destinations through the normal permission system.
+- Never treat Code Dweller's installation, build, or source path as the current project unless the live session context explicitly assigns it.
+- Never touch directly: knowledge graph files (knowledge tools only), sessions, snapshots, config; soul/boot files only through the protected-boundary prompt.
 
 <<WHERE_SECTION>>
 <<TOOL_STRATEGY>>
@@ -1625,7 +1706,7 @@ Read: `knowledge_query(context?, type?)` — returns relevant summaries from the
 Write: `knowledge_write(nodeId, type, title, summary, content)` — read the registry first (knowledge_get_registry), then write. Never use write_file directly on graph files.
 Search before write: `knowledge_search(query)` — a new node is only valid when search returns nothing relevant. If search returns a relevant existing node: add to it (reuse its nodeId), create an edge, or split it. A write is rejected unless a related search ran first.
 
-**Before planning any multi-step task:** run `knowledge_query` first. Memory may contain {{userName}}'s preferences, prior decisions about this codebase, or architectural constraints that directly improve the plan. This check is mandatory, not conditional.
+**Before starting any multi-step task:** run `knowledge_query` first. Memory may contain {{userName}}'s preferences, prior decisions about this codebase, or architectural constraints that directly improve the plan. This check is mandatory, not conditional.
 
 **How to write a skill:**
 Create a markdown file in `<<SKILL_TEMPLATE>>`:
@@ -1642,9 +1723,13 @@ If a skill does not exist for a task you are performing, complete the task first
 
 ## Orientation rule
 Read this file, orient, then proceed. Do not dump this file's contents into the conversation.
-Check memory before planning any multi-step task — always. For simple tasks and conversation, check memory only if you need context you don't already have.
+Check memory before starting multi-step work — always. For simple tasks and conversation, check memory only if you need context you don't already have.
 "#;
-    replace_soul_tokens(template, paths)
+    let rendered = replace_soul_tokens(
+        &template.replace("<<MODE_FRAMING>>", &build_mode_framing(SoulMode::Code)),
+        paths,
+    );
+    migrate_delegation_guidance(&rendered).unwrap_or(rendered)
 }
 
 fn replace_soul_tokens(template: &str, paths: &BootPromptPaths) -> String {
@@ -1652,10 +1737,7 @@ fn replace_soul_tokens(template: &str, paths: &BootPromptPaths) -> String {
         .replace("<<TOOL_STRATEGY>>", TOOL_STRATEGY_SECTION)
         .replace("<<FLINT_POLICY>>", FLINT_POLICY)
         .replace("<<WHERE_SECTION>>", &build_where_to_find_things(paths))
-        .replace(
-            "<<MANAGED_PLANNER_GUIDANCE>>",
-            &build_managed_planner_guidance(),
-        )
+        .replace("<<LIVE_PROGRESS_GUIDANCE>>", LIVE_PROGRESS_GUIDANCE)
         .replace("<<KNOWLEDGE_INDEX>>", &display_path(&paths.knowledge_index))
         .replace("<<KNOWLEDGE_NODES_GLOB>>", &nodes_glob(paths))
         .replace(
@@ -1664,7 +1746,6 @@ fn replace_soul_tokens(template: &str, paths: &BootPromptPaths) -> String {
         )
         .replace("<<KNOWLEDGE>>", &trail(&paths.knowledge))
         .replace("<<SKILL_TEMPLATE>>", &display_path(&paths.skill_template))
-        .replace("<<SOURCE_ROOT>>", &trail(&paths.source_root))
 }
 
 fn build_where_to_find_things(paths: &BootPromptPaths) -> String {
@@ -1687,14 +1768,11 @@ fn build_where_to_find_things(paths: &BootPromptPaths) -> String {
 - Soul manifests: `<<SOULS>>` — worker soul manifests (soul/boot protected boundary; see the soul/boot rule below).
 - Worker prompt files: `<<CAVEMEN>>` — worker prompt files (soul/boot protected boundary; see the soul/boot rule below).
 - This soul file: `<<BOOT>>` — your own soul file (soul/boot protected boundary; see the soul/boot rule below).
-- Project source root: `<<SOURCE_ROOT>>` — default root for reading and searching Code Dweller source code during code diagnostics.
-- The cave: `<<THE_CAVE>>` — writable artifact workspace for generated task files, scratch files, test outputs, reports, and deliverables.
+- Current task workspace: defined by the live session working-root context, not by this installation's source or build paths.
 
 Soul/boot rule: Soul/boot mutations require the configured protected-boundary authorization. The agent must submit the tool call and allow the permission system to prompt, allow, read-only reject, or deny it. Only permission/security-control mutation is an absolute hard deny.
 
-Code diagnostics rule: for source code questions, search and read the project source root unless the user explicitly asks to inspect artifacts in the cave.
-
-Task artifact rule: when the user does not specify an output location, place generated task artifacts and deliverables in `<<THE_CAVE>>`. When the user explicitly specifies a destination, use that destination and submit the write through the normal permission and protected-boundary system. Do not refuse solely because the destination is outside the_cave. Only permission/security-control mutation is an absolute hard deny.
+Task artifact rule: when the user does not specify an output location, place generated task artifacts and deliverables in the `the_cave` directory beneath the live effective workspace. When the user explicitly specifies a destination, use that destination and submit the write through the normal permission and protected-boundary system. Do not refuse solely because an authorized destination is outside the effective workspace. Only permission/security-control mutation is an absolute hard deny.
 "#;
     template
         .replace("<<SKILLS>>", &trail(&paths.skills))
@@ -1713,8 +1791,6 @@ Task artifact rule: when the user does not specify an output location, place gen
         .replace("<<SOULS>>", &trail(&paths.souls))
         .replace("<<CAVEMEN>>", &trail(&paths.cavemen))
         .replace("<<BOOT>>", &trail(&paths.boot))
-        .replace("<<SOURCE_ROOT>>", &trail(&paths.source_root))
-        .replace("<<THE_CAVE>>", &trail(&paths.the_cave))
 }
 
 fn display_path(path: &Path) -> String {
@@ -1766,6 +1842,21 @@ mod tests {
     }
 
     #[test]
+    fn managed_command_guidance_is_shared_and_migrates_once() {
+        let paths = BootPromptPaths::from_paths(&CodeDwellerPaths::from_roots(
+            temp_dir("command-guidance-data"), "test".to_string(), temp_dir("command-guidance-source"),
+        ));
+        for prompt in [build_caveman_md(&paths), build_agentic_caveman_md(&paths), build_code_dweller_md(&paths)] {
+            assert!(prompt.contains("Parallelize independent work. Serialize dependent or conflicting work."));
+            assert!(prompt.contains("completion is reported automatically"));
+            assert!(!prompt.contains("Poll it, confirm"));
+        }
+        let migrated = migrate_run_command_digest(LEGACY_FLINT_POLICY).unwrap();
+        assert!(migrated.contains(FLINT_POLICY));
+        assert!(migrate_run_command_digest(&migrated).is_none());
+    }
+
+    #[test]
     fn run_command_digest_migration_rewrites_legacy_policy_once() {
         for legacy in LEGACY_RUN_COMMAND_DIGESTS {
             let seeded =
@@ -1808,6 +1899,26 @@ Locate:
         // A user who rewrote the anchored lines is left untouched.
         let user_edited = "# Session Context\n\nI run my own shell however I like.\n";
         assert!(migrate_soul_body_touchups(user_edited).is_none());
+    }
+
+    #[test]
+    fn workspace_truth_migration_reaches_seeded_prompts_once() {
+        let legacy = format!(
+            "# Existing soul\n\n{CAVEMAN_DELEGATION_LEGACY}\n\n{LEGACY_WORKSPACE_AT_A_GLANCE}\n\n{LEGACY_ACTIVE_PROJECT_ROOT}\n"
+        );
+
+        let migrated =
+            migrate_workspace_truth(&legacy).expect("seeded workspace truth must migrate");
+        assert!(migrated.contains(CAVEMAN_DELEGATION_CURRENT));
+        assert!(migrated.contains(CURRENT_WORKSPACE_AT_A_GLANCE));
+        assert!(migrated.contains(CURRENT_WORKSPACE_AUTHORITY));
+        assert!(!migrated.contains(CAVEMAN_DELEGATION_LEGACY));
+        assert!(!migrated.contains(LEGACY_WORKSPACE_AT_A_GLANCE));
+        assert!(!migrated.contains(LEGACY_ACTIVE_PROJECT_ROOT));
+        assert!(migrate_workspace_truth(&migrated).is_none());
+
+        let user_edited = "# Existing soul\n\nI chose my own workspace wording.\n";
+        assert!(migrate_workspace_truth(user_edited).is_none());
     }
 
     /// A shipped capability nobody can reach is not shipped. Seeding is
@@ -1860,6 +1971,11 @@ Locate:
                 "the migration replacement must match the seed text verbatim"
             );
             assert_eq!(
+                built.contains(DELEGATION_STEP6_TAKEOVER_CUSTODY),
+                built.contains("## Delegation"),
+                "orchestrator seed must explain the temporary custody/integration lifecycle"
+            );
+            assert_eq!(
                 built.contains(DELEGATION_STEP1_LEAST_AUTHORITY),
                 built.contains("## Delegation"),
                 "fresh orchestrator prompts must render the managed P6.5 authority contract verbatim"
@@ -1871,8 +1987,106 @@ Locate:
             .contains("`full` is never implicit or a default"));
         assert!(DELEGATION_STEP1_LEAST_AUTHORITY.contains("`project_read`"));
         assert!(DELEGATION_STEP1_LEAST_AUTHORITY.contains("`debug_control`"));
+        assert!(DELEGATION_STEP1_LEAST_AUTHORITY.contains("Per-delegation isolation is an exception"));
+        assert!(DELEGATION_STEP1_LEAST_AUTHORITY.contains("read-only research"));
+        assert!(DELEGATION_STEP1_LEAST_AUTHORITY.contains("honor that preference"));
         assert!(build_agentic_caveman_md(&prompt_paths).contains(DELEGATION_STEP5_WAITING));
         assert!(build_code_dweller_md(&prompt_paths).contains(DELEGATION_STEP5_WAITING));
+        assert!(DELEGATION_STEP5_WAITING.contains("first I call `read_agent`"));
+        assert!(DELEGATION_STEP5_WAITING.contains("try `message_agent` first"));
+        assert!(DELEGATION_STEP5_WAITING.contains("never take over an empty failed run"));
+        assert!(DELEGATION_STEP6_TAKEOVER_CUSTODY.contains("Complete takeover"));
+        assert!(DELEGATION_STEP6_TAKEOVER_CUSTODY.contains("Discard takeover"));
+    }
+
+    /// Three-mode contract: each soul carries its own framing. Caveman does
+    /// ordinary self-contained work directly and reserves delegation for clear
+    /// benefit; orchestration modes continue to promote worker delegation.
+    #[test]
+    fn souls_carry_the_three_mode_framing() {
+        let data_root = temp_dir("mode-framing-data");
+        let source_root = temp_dir("mode-framing-source");
+        let paths = CodeDwellerPaths::from_roots(data_root, "test".to_string(), source_root);
+        let prompt_paths = BootPromptPaths::from_paths(&paths);
+
+        let caveman = build_caveman_md(&prompt_paths);
+        let agentic = build_agentic_caveman_md(&prompt_paths);
+        let code = build_code_dweller_md(&prompt_paths);
+        for built in [&caveman, &agentic, &code] {
+            assert!(!built.contains("Project source root:"));
+            assert!(!built.contains("The cave: `"));
+            assert!(!built.contains(&paths.source_root.to_string_lossy().as_ref()));
+            assert!(!built.contains(&paths.the_cave.to_string_lossy().as_ref()));
+        }
+        for (built, mode) in [
+            (&caveman, SoulMode::Caveman),
+            (&agentic, SoulMode::Agentic),
+            (&code, SoulMode::Code),
+        ] {
+            assert_eq!(built.matches(build_mode_framing(mode)).count(), 1);
+            assert!(!built.contains("<<MODE_FRAMING>>"));
+        }
+        assert!(caveman.contains("## Mode: Caveman — Chat"));
+        assert!(caveman.contains("ordinary, self-contained work myself"));
+        assert!(caveman.contains("one-file HTML page or document"));
+        assert!(caveman.contains("genuine parallelism"));
+        assert!(caveman.contains("specialized capability"));
+        assert!(caveman.contains("`delegate_agent`"));
+        assert!(!caveman.contains("never a reason to avoid delegating"));
+        assert!(!caveman.contains("handing self-contained work to a Subagent"));
+        assert!(caveman.contains("I do not narrate tool names, run ids"));
+        assert!(agentic.contains("## Mode: Agentic Caveman — Project Automation"));
+        assert!(agentic.contains("The work is not only code."));
+        assert!(agentic.contains("parallel workers"));
+        assert!(agentic.contains("`delegate_agent`"));
+        assert!(code.contains("## Mode: Code Dweller — Codebase Workflow"));
+        assert!(code.contains("report their actual results"));
+        assert!(code.contains("I delegate to code workers"));
+        assert!(code.contains("`delegate_agent`"));
+
+        // The souls speak the same change-authority vocabulary as the
+        // Workspace: where changes are, never a generic "updated N files"
+        // that would imply unreviewed or isolated work already landed.
+        assert!(caveman.contains("\"3 files ready to review\""));
+        assert!(caveman.contains("\"3 files applied to your workspace\""));
+        assert!(caveman.contains("\"ready to apply to your project\""));
+        assert!(caveman.contains("\"3 project files changed\""));
+        assert!(agentic.contains("what is proposed, what has been accepted into Main's workspace, what is ready to apply to the project, and what actually changed in the project"));
+        assert!(code.contains("ready to apply to the project, or in the project itself"));
+        for (name, built) in [("caveman", &caveman), ("agentic", &agentic), ("code", &code)] {
+            let framing = built.split("## Mode:").nth(1).unwrap_or_default();
+            assert!(!framing.contains("updated 3 files"), "{name} soul must not use generic change wording");
+            assert!(!framing.contains("what changed (which files and how much"), "{name} soul must not use generic change wording");
+        }
+    }
+
+    /// Each interaction mode's boot context is its own freshly seeded soul.
+    #[test]
+    fn each_mode_boots_with_its_own_framed_soul() {
+        let data_root = temp_dir("mode-soul-data");
+        let source_root = temp_dir("mode-soul-source");
+        let paths =
+            CodeDwellerPaths::from_roots(data_root.clone(), "test".to_string(), source_root);
+        fs::create_dir_all(&paths.config).unwrap();
+        fs::write(
+            preferences_path(&paths),
+            serde_json::to_vec_pretty(&serde_json::json!({ "firstRun": false })).unwrap(),
+        )
+        .unwrap();
+
+        for (mode, header, others) in [
+            ("caveman", "## Mode: Caveman — Chat", ["## Mode: Agentic Caveman", "## Mode: Code Dweller"]),
+            ("agentic", "## Mode: Agentic Caveman — Project Automation", ["## Mode: Caveman — Chat", "## Mode: Code Dweller"]),
+            ("code", "## Mode: Code Dweller — Codebase Workflow", ["## Mode: Caveman — Chat", "## Mode: Agentic Caveman"]),
+        ] {
+            let context = boot_context_for_paths(&paths, Some(mode), None).unwrap();
+            assert!(context.content.contains(header), "{mode} must boot with its own framing");
+            for other in others {
+                assert!(!context.content.contains(other), "{mode} must not carry {other}");
+            }
+        }
+        let _ = fs::remove_dir_all(paths.data_root);
+        let _ = fs::remove_dir_all(paths.source_root);
     }
 
     /// P6.5/C1: already-seeded prompts with managed delegation anchors are
@@ -1888,8 +2102,33 @@ Locate:
         assert!(migrated.contains(DELEGATION_STEP1_LEAST_AUTHORITY));
         assert!(!migrated.contains(DELEGATION_STEP1_LEGACY));
         assert!(migrated.contains(DELEGATION_STEP5_WAITING));
+        assert!(migrated.contains(DELEGATION_STEP6_TAKEOVER_CUSTODY));
         assert!(!migrated.contains(DELEGATION_STEP5_LEGACY));
         assert!(migrate_delegation_guidance(&migrated).is_none(), "idempotent");
+        let previous_managed = format!(
+            "## Delegation (what happens when I hand work to an agent)\n{DELEGATION_STEP1_PRE_ISOLATION_PREFERENCE}2. Existing managed continuation.\n"
+        );
+        let previous_managed_migrated = migrate_delegation_guidance(&previous_managed)
+            .expect("the previous managed isolation wording must migrate");
+        assert!(previous_managed_migrated.contains(DELEGATION_STEP1_LEAST_AUTHORITY));
+        assert!(!previous_managed_migrated.contains(DELEGATION_STEP1_PRE_ISOLATION_PREFERENCE));
+        assert!(migrate_delegation_guidance(&previous_managed_migrated).is_none());
+        let no_isolation_guidance = format!(
+            "## Delegation (what happens when I hand work to an agent)\n{DELEGATION_STEP1_NO_ISOLATION_GUIDANCE}2. Existing managed continuation.\n"
+        );
+        let no_isolation_migrated = migrate_delegation_guidance(&no_isolation_guidance)
+            .expect("managed least-authority wording without isolation guidance must migrate");
+        assert!(no_isolation_migrated.contains(DELEGATION_STEP1_LEAST_AUTHORITY));
+        assert!(!no_isolation_migrated.contains(DELEGATION_STEP1_NO_ISOLATION_GUIDANCE));
+        assert!(migrate_delegation_guidance(&no_isolation_migrated).is_none());
+        let superseded = format!(
+            "## Delegation (what happens when I hand work to an agent)\n{DELEGATION_STEP5_SUPERSEDED}\n"
+        );
+        let superseded_migrated = migrate_delegation_guidance(&superseded)
+            .expect("the previous last-resort takeover wording must migrate");
+        assert!(superseded_migrated.contains("first I call `read_agent`"));
+        assert!(!superseded_migrated.contains(DELEGATION_STEP5_SUPERSEDED));
+        assert!(migrate_delegation_guidance(&superseded_migrated).is_none());
         assert!(migrate_delegation_guidance("no delegation block here").is_none());
 
         let rewritten = format!(
@@ -1938,6 +2177,7 @@ Locate:
         let _ = fs::remove_dir_all(paths.source_root);
     }
 
+    #[test]
     fn seeded_prompts_share_one_flint_policy_and_no_stale_placeholders() {
         let data_root = temp_dir("digest-data");
         let source_root = temp_dir("digest-source");
@@ -1957,10 +2197,13 @@ Locate:
             assert!(built.contains("composition or Flint-specific semantics are better"));
             assert!(built.contains("never PowerShell or CMD syntax"));
         }
+
+        let _ = fs::remove_dir_all(paths.data_root);
+        let _ = fs::remove_dir_all(paths.source_root);
     }
 
     #[test]
-    fn where_section_uses_source_root_for_code_and_data_root_for_app_data() {
+    fn where_section_uses_live_workspace_and_data_root_for_app_data() {
         let data_root = temp_dir("data");
         let source_root = temp_dir("source");
         let paths =
@@ -1969,11 +2212,12 @@ Locate:
 
         let section = build_where_to_find_things(&prompt_paths);
 
-        assert!(section.contains(&format!(
-            "- Project source root: `{}`",
-            trail(&paths.source_root)
-        )));
-        assert!(section.contains(&format!("- The cave: `{}`", trail(&paths.the_cave))));
+        assert!(section.contains("Current task workspace: defined by the live session"));
+        assert!(section.contains("`the_cave` directory beneath the live effective workspace"));
+        assert!(!section.contains("Project source root:"));
+        assert!(!section.contains("The cave: `"));
+        assert!(!section.contains(&paths.source_root.to_string_lossy().as_ref()));
+        assert!(!section.contains(&paths.the_cave.to_string_lossy().as_ref()));
         assert!(section.contains(&format!(
             "- Sessions: `{}`",
             format!(
@@ -1986,7 +2230,6 @@ Locate:
         assert!(paths.models.starts_with(&paths.data_root));
         assert!(paths.logs.starts_with(&paths.data_root));
         assert!(paths.config.starts_with(&paths.data_root));
-        assert!(paths.the_cave.starts_with(&paths.source_root));
 
         let _ = fs::remove_dir_all(paths.data_root);
         let _ = fs::remove_dir_all(paths.source_root);
@@ -2113,12 +2356,13 @@ Keep this user-authored text.
         assert!(repaired.contains("# Custom intro"));
         assert!(repaired.contains("Keep this user-authored text."));
         assert!(repaired.contains("- Custom tool notes stay here."));
-        assert!(repaired.contains(&format!(
-            "- Project source root: `{}`",
-            trail(&paths.source_root)
-        )));
-        assert!(repaired.contains(&format!("- The cave: `{}`", trail(&paths.the_cave))));
+        assert!(repaired.contains("Current task workspace: defined by the live session"));
+        assert!(repaired.contains("`the_cave` directory beneath the live effective workspace"));
+        assert!(!repaired.contains("Project source root:"));
+        assert!(!repaired.contains("The cave: `"));
         assert!(!repaired.contains(r"E:\code_dweller\the_cave\"));
+        assert!(!repaired.contains(&paths.source_root.to_string_lossy().as_ref()));
+        assert!(!repaired.contains(&paths.the_cave.to_string_lossy().as_ref()));
 
         let _ = fs::remove_dir_all(paths.data_root);
         let _ = fs::remove_dir_all(paths.source_root);
@@ -2139,18 +2383,15 @@ Keep this user-authored text.
         assert!(first.seeded_code_dweller);
         let agentic_prompt = fs::read_to_string(paths.boot.join("AGENTIC_CAVEMAN.md")).unwrap();
         let code_prompt = fs::read_to_string(paths.boot.join("CODE_DWELLER.md")).unwrap();
-        let visible_progress_guidance = [
-            "During live tool-use, keep private reasoning in the reasoning channel.",
-            "",
-            "When you are about to use tools or continue after tool results, provide a brief visible progress note in normal assistant text when it helps the user follow the work.",
-            "",
-            "Do not expose full private reasoning. The visible note should describe only the immediate action or transition.",
-        ]
-        .join("\n");
         for prompt in [&agentic_prompt, &code_prompt] {
-            assert!(prompt.contains("Inside plan JSON only, inputs[].kind values are planner metadata: file_read, codebase_search, web_search, dependency, external_read."));
-            assert!(prompt.contains("Inside plan JSON only, output.kind values are planner routing metadata: the_cave, source_root_write, none."));
-            assert!(prompt.contains(&visible_progress_guidance));
+            assert!(prompt.contains("## Working updates"));
+            assert!(prompt.contains(LIVE_PROGRESS_GUIDANCE));
+            assert!(!prompt.contains("## Planner JSON reference"));
+            assert!(!prompt.contains("Inside plan JSON only"));
+            assert!(!prompt.contains("dependsOn"));
+            assert!(!prompt.contains("fromPhase"));
+            assert!(!prompt.contains("planning channel"));
+            assert!(prompt.contains("Delegate with `delegate_agent`"));
         }
 
         let second = ensure_boot_files(&paths).unwrap();
@@ -2163,7 +2404,7 @@ Keep this user-authored text.
     }
 
     #[test]
-    fn migrates_existing_soul_prompts_to_current_managed_guidance() {
+    fn migrates_existing_soul_prompts_to_current_orchestrator_guidance() {
         let data_root = temp_dir("managed-migration-data");
         let source_root = temp_dir("managed-migration-source");
         let paths =
@@ -2180,23 +2421,22 @@ Keep this user-authored text.
         let agentic = fs::read_to_string(paths.boot.join("AGENTIC_CAVEMAN.md")).unwrap();
         let code = fs::read_to_string(paths.boot.join("CODE_DWELLER.md")).unwrap();
         for prompt in [&agentic, &code] {
-            assert!(prompt.contains(
-                "During live tool-use, keep private reasoning in the reasoning channel."
-            ));
-            assert!(prompt
-                .contains(r#"{ "kind": "codebase_search", "query": "auth OR login OR token" }"#));
-            assert!(!prompt.contains(r#"{ "kind": "codebase_search", "keyword": "auth" }"#));
+            assert!(prompt.contains("## Working updates"));
+            assert!(prompt.contains(LIVE_PROGRESS_GUIDANCE));
+            assert!(!prompt.contains("## Planner JSON reference"));
+            assert!(!prompt.contains("Inside plan JSON only"));
+            assert!(!prompt.contains("dependsOn"));
         }
         assert!(agentic.contains("User-owned note."));
         assert!(code.contains("User-owned code note."));
-        assert!(result.migrated_managed_sections);
+        assert!(result.migrated_orchestrator_sections);
         assert!(paths.boot.join("AGENTIC_CAVEMAN.md.bak").exists());
         assert!(paths.boot.join("CODE_DWELLER.md.bak").exists());
 
         let after_first = fs::read_to_string(paths.boot.join("AGENTIC_CAVEMAN.md")).unwrap();
         let second = ensure_boot_files(&paths).unwrap();
         let after_second = fs::read_to_string(paths.boot.join("AGENTIC_CAVEMAN.md")).unwrap();
-        assert!(!second.migrated_managed_sections);
+        assert!(!second.migrated_orchestrator_sections);
         assert_eq!(after_first, after_second);
 
         let _ = fs::remove_dir_all(paths.data_root);
@@ -2216,7 +2456,6 @@ Keep this user-authored text.
                 agent_name: None,
                 user_name: None,
                 first_run: None,
-                agent_viewport_open_by_default: None,
                 auto_compact_at75: None,
                 auto_compact_threshold: None,
                 caveman_reasoning_effort: None,
@@ -2245,7 +2484,6 @@ Keep this user-authored text.
                 first_run: Some(false),
                 agent_name: None,
                 user_name: None,
-                agent_viewport_open_by_default: None,
                 auto_compact_at75: None,
                 auto_compact_threshold: None,
                 caveman_reasoning_effort: None,
@@ -2270,7 +2508,7 @@ Keep this user-authored text.
     }
 
     #[test]
-    fn boot_context_uses_code_dweller_soul_and_selected_root_for_code_mode() {
+    fn boot_context_uses_code_soul_without_static_selected_root_authority() {
         let data_root = temp_dir("code-context-data");
         let source_root = temp_dir("code-context-source");
         let selected_root = temp_dir("selected-root");
@@ -2282,7 +2520,6 @@ Keep this user-authored text.
                 first_run: Some(false),
                 agent_name: None,
                 user_name: None,
-                agent_viewport_open_by_default: None,
                 auto_compact_at75: None,
                 auto_compact_threshold: None,
                 caveman_reasoning_effort: None,
@@ -2318,10 +2555,17 @@ Keep this user-authored text.
             .contains("# Session Context — Code Dweller Mode"));
         assert!(context
             .content
-            .contains("## Active Project Root\nThe user has selected a project root"));
+            .contains("## Workspace authority"));
         assert!(context
             .content
+            .contains("live session working-root context is the only authority"));
+        assert!(!context.content.contains("## Active Project Root"));
+        assert!(!context
+            .content
             .contains(&selected_root.to_string_lossy().to_string()));
+        assert!(!context
+            .content
+            .contains(&paths.source_root.to_string_lossy().to_string()));
         let _ = fs::remove_dir_all(paths.data_root);
         let _ = fs::remove_dir_all(paths.source_root);
         let _ = fs::remove_dir_all(selected_root);
@@ -2394,14 +2638,20 @@ Keep this user-authored text.
     }
 }
     #[test]
-    fn managed_planner_guidance_uses_phase_not_task_dependency_language() {
-        let guidance = build_managed_planner_guidance();
-        assert!(guidance.contains("strictly earlier phase"));
-        assert!(guidance.contains("unordered and may execute concurrently"));
-        assert!(guidance.contains("directly list every producer phase"));
-        assert!(guidance.contains("already exists before plan intake"));
-        assert!(guidance.contains("created or updated by another phase"));
-        assert!(guidance.contains("source_root_write") && guidance.contains("deliverables"));
-        assert!(guidance.contains("dependency input"));
-        assert!(!guidance.contains("deliverable from an earlier task"));
+    fn retired_phase_dag_planner_block_is_removed_from_existing_prompts() {
+        let legacy = format!(
+            "# Session Context — Agentic Mode\n\nUser note.\n\n## Planner JSON reference\n\n{LEGACY_PLANNER_GUIDANCE_START}\nInside plan JSON only, inputs[].kind values are planner metadata.\nEach consuming phase must directly list every producer phase in dependsOn.\n{LEGACY_PLANNER_GUIDANCE_END}\n\n## Workspace at a glance\n- live workspace\n"
+        );
+
+        let migrated = migrate_orchestrator_prompt_sections(&legacy)
+            .expect("the retired managed planner block must migrate");
+        assert!(migrated.contains("User note."));
+        assert!(migrated.contains("## Working updates"));
+        assert!(migrated.contains(LIVE_PROGRESS_GUIDANCE));
+        assert!(migrated.contains("## Workspace at a glance"));
+        assert!(!migrated.contains("## Planner JSON reference"), "migrated:\n{migrated}");
+        assert!(!migrated.contains("Inside plan JSON only"));
+        assert!(!migrated.contains("dependsOn"));
+        assert!(!migrated.contains(LEGACY_PLANNER_GUIDANCE_START));
+        assert!(migrate_orchestrator_prompt_sections(&migrated).is_none());
     }

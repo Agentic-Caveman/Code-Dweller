@@ -21,7 +21,10 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Mutex,
+};
 
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -52,6 +55,17 @@ pub(crate) struct AskUserRequest {
 struct PendingAskUser {
     request: AskUserRequest,
     responder: tokio::sync::oneshot::Sender<AskUserAnswer>,
+    order: u64,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct AskUserQuestionView {
+    pub kind: String,
+    pub question_id: String,
+    pub session_id: Option<String>,
+    pub question: String,
+    pub choices: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -65,6 +79,46 @@ pub(crate) struct AskUserAnswer {
 
 static PENDING: std::sync::LazyLock<Mutex<HashMap<String, PendingAskUser>>> =
     std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+static NEXT_PENDING_ORDER: AtomicU64 = AtomicU64::new(1);
+
+fn pending_question_views(
+    pending: &HashMap<String, PendingAskUser>,
+    session_id: Option<&str>,
+) -> Vec<AskUserQuestionView> {
+    let mut rows = pending
+        .values()
+        .filter(|entry| {
+            session_id
+                .map(|session_id| entry.request.session_id.as_deref() == Some(session_id))
+                .unwrap_or(true)
+        })
+        .map(|entry| {
+            (
+                entry.order,
+                AskUserQuestionView {
+                    kind: "requested".to_string(),
+                    question_id: entry.request.question_id.clone(),
+                    session_id: entry.request.session_id.clone(),
+                    question: entry.request.question.clone(),
+                    choices: entry.request.choices.clone(),
+                },
+            )
+        })
+        .collect::<Vec<_>>();
+    rows.sort_by_key(|(order, _)| *order);
+    rows.into_iter().map(|(_, view)| view).collect()
+}
+
+/// Tauri command: recover pending questions after a missed event, session
+/// switch, renderer remount, or listener startup failure. The backend registry
+/// is the source of truth; the frontend event is only the fast path.
+#[tauri::command]
+pub fn list_pending_ask_user(session_id: Option<String>) -> Result<Vec<AskUserQuestionView>, String> {
+    let pending = PENDING
+        .lock()
+        .map_err(|error| format!("ask_user registry unavailable: {error}"))?;
+    Ok(pending_question_views(&pending, session_id.as_deref()))
+}
 
 pub(crate) fn validate_ask_user_arguments(
     args: &BTreeMap<String, Value>,
@@ -168,7 +222,14 @@ pub(crate) async fn execute_ask_user(
     PENDING
         .lock()
         .map_err(|error| format!("ask_user registry unavailable: {error}"))?
-        .insert(question_id.clone(), PendingAskUser { request, responder });
+        .insert(
+            question_id.clone(),
+            PendingAskUser {
+                request,
+                responder,
+                order: NEXT_PENDING_ORDER.fetch_add(1, Ordering::Relaxed),
+            },
+        );
 
     let emitted = app.emit(
         ASK_USER_REQUESTED_EVENT,
@@ -220,6 +281,7 @@ pub(crate) async fn execute_ask_user(
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct AskUserEventPayload<'a> {
     kind: &'a str,
     question_id: &'a str,
@@ -272,16 +334,6 @@ pub async fn respond_ask_user(
         choice_index: choice_index.filter(|index| pending.request.choices.get(*index).is_some()),
     });
     Ok(true)
-}
-
-/// Drop a pending question without answering (generation cancelled, session
-/// ended). The waiting executor receives a cancelled outcome.
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn cancel_pending(question_id: &str) -> bool {
-    PENDING
-        .lock()
-        .map(|mut pending| pending.remove(question_id).is_some())
-        .unwrap_or(false)
 }
 
 /// Model-visible schema contract: exactly 2-3 model choices are accepted, the
@@ -365,6 +417,56 @@ mod tests {
         // The model cannot remove or rename it: modal_options always appends.
         let renamed = modal_options(&["a", "b", "Other"].map(String::from).as_slice());
         assert_eq!(renamed.len(), 4);
+    }
+
+    #[test]
+    fn pending_question_hydration_is_session_scoped_and_ordered() {
+        fn pending(id: &str, session_id: &str, order: u64) -> PendingAskUser {
+            let (responder, _receiver) = tokio::sync::oneshot::channel();
+            PendingAskUser {
+                request: AskUserRequest {
+                    question_id: id.to_string(),
+                    session_id: Some(session_id.to_string()),
+                    workspace_root_id: None,
+                    question: format!("question {id}"),
+                    choices: vec!["a".to_string(), "b".to_string()],
+                },
+                responder,
+                order,
+            }
+        }
+
+        let pending = HashMap::from([
+            ("q-2".to_string(), pending("q-2", "sess-a", 2)),
+            ("q-other".to_string(), pending("q-other", "sess-b", 0)),
+            ("q-1".to_string(), pending("q-1", "sess-a", 1)),
+        ]);
+        let views = pending_question_views(&pending, Some("sess-a"));
+        assert_eq!(
+            views.iter().map(|view| view.question_id.as_str()).collect::<Vec<_>>(),
+            vec!["q-1", "q-2"]
+        );
+        assert!(views.iter().all(|view| view.kind == "requested"));
+        assert!(views
+            .iter()
+            .all(|view| view.session_id.as_deref() == Some("sess-a")));
+    }
+
+    #[test]
+    fn requested_event_uses_renderer_camel_case_keys() {
+        let value = serde_json::to_value(AskUserEventPayload {
+            kind: "requested",
+            question_id: "ask-1",
+            session_id: Some("sess-1"),
+            question: "Proceed?",
+            choices: &["yes".to_string(), "no".to_string()],
+        })
+        .expect("event payload serializes");
+
+        assert_eq!(value["questionId"], "ask-1");
+        assert_eq!(value["sessionId"], "sess-1");
+        assert!(value.get("question_id").is_none());
+        assert!(value.get("session_id").is_none());
     }
 
     #[test]

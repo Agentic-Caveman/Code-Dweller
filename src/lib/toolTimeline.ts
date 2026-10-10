@@ -37,7 +37,9 @@ export type ToolCallStatus =
   | "review"
   // Recoverable steering to a first-class native tool.
   | "redirect"
-  | "cancelled";
+  | "cancelled"
+  // The process disappeared before an authoritative outcome was recorded.
+  | "lost";
 
 const TOOL_CALL_STATUSES: ReadonlySet<ToolCallStatus> = new Set([
   "pending",
@@ -52,6 +54,7 @@ const TOOL_CALL_STATUSES: ReadonlySet<ToolCallStatus> = new Set([
   "review",
   "redirect",
   "cancelled",
+  "lost",
 ]);
 
 export function normalizeToolCallStatus(status: unknown): ToolCallStatus | null {
@@ -59,6 +62,27 @@ export function normalizeToolCallStatus(status: unknown): ToolCallStatus | null 
   return typeof status === "string" && TOOL_CALL_STATUSES.has(status as ToolCallStatus)
     ? (status as ToolCallStatus)
     : null;
+}
+
+function backgroundSnapshotToolStatus(event: ExecutionEvent): ToolCallStatus | null {
+  if (event.toolName === "read_command_job" || event.toolName === "read_command_output" || event.toolName === "stop_command_job") return null;
+  if (event.background !== true || !event.output || typeof event.output !== "object") return null;
+  const status = (event.output as Record<string, unknown>).status;
+  switch (status) {
+    case "starting":
+    case "running":
+      return "running";
+    case "completed":
+      return "success";
+    case "failed":
+      return "failed";
+    case "cancelled":
+      return "cancelled";
+    case "lost":
+      return "lost";
+    default:
+      return null;
+  }
 }
 
 export type ToolTimelineSource = "chat" | "agentic" | "code";
@@ -314,6 +338,9 @@ export type ToolTimelineItem =
       added: number;
       removed: number;
       lifecycle: DiffCardLifecycle;
+      /** Durable turn-edit evidence reference; absent on legacy v1 cards. */
+      evidenceId?: string;
+      coverage?: "tracked" | "untracked_mutation" | "unsupported";
     }
   | ImageCardItem;
 
@@ -352,6 +379,14 @@ export interface ToolTimeline {
   schemaVersion: number;
   host: ToolTimelineHost;
   items: ToolTimelineItem[];
+}
+
+/** The timeline as shown with reasoning suppressed: every reasoning row goes,
+ *  and narration, tool calls and everything else stay exactly where they were.
+ *  Presentation only — the stored timeline keeps its reasoning. */
+export function withoutReasoning(timeline: ToolTimeline): ToolTimeline {
+  if (!timeline.items.some((item) => item.kind === "reasoning")) return timeline;
+  return { ...timeline, items: timeline.items.filter((item) => item.kind !== "reasoning") };
 }
 
 export function normalizeToolTimeline(timeline: unknown): ToolTimeline | undefined {
@@ -425,6 +460,7 @@ const TERMINAL_STATUSES: ReadonlySet<ToolCallStatus> = new Set([
   "review",
   "redirect",
   "cancelled",
+  "lost",
 ]);
 
 export function isTerminalStatus(status: ToolCallStatus): boolean {
@@ -845,7 +881,9 @@ export function normalizeExecutionEvent(event: ExecutionEvent): NormalizedToolEv
     case "permissionTimedOut":
       return withSeq({ kind: "timedOut", toolCallId, correlation, timestamp });
     case "toolExecuted": {
-      const status = normalizeToolCallStatus(event.status) ?? (event.ok === true ? "success" : "failed");
+      const status = backgroundSnapshotToolStatus(event)
+        ?? normalizeToolCallStatus(event.status)
+        ?? (event.ok === true ? "success" : "failed");
       return withSeq({
         kind: "executed",
         toolCallId,
@@ -915,7 +953,7 @@ function appendProse(
 ): ToolTimeline {
   let content = prose.trim();
   if (!content) return timeline;
-  if (content.length > TIMELINE_STRING_CAPS.progressChars) {
+  if (kind === "progress" && content.length > TIMELINE_STRING_CAPS.progressChars) {
     content = `${content.slice(0, TIMELINE_STRING_CAPS.progressChars).trimEnd()} …`;
   }
   return {
@@ -1125,17 +1163,13 @@ export function upsertOpenReasoning(
     items.splice(index, 1);
     return { ...timeline, items };
   }
-  const capped =
-    trimmed.length > TIMELINE_STRING_CAPS.progressChars
-      ? `${trimmed.slice(0, TIMELINE_STRING_CAPS.progressChars).trimEnd()} …`
-      : trimmed;
   if (index === -1) {
-    return { ...timeline, items: [...timeline.items, { kind: "reasoning", id: rowId, content: capped }] };
+    return { ...timeline, items: [...timeline.items, { kind: "reasoning", id: rowId, content: trimmed }] };
   }
   const existing = timeline.items[index];
-  if (existing.kind !== "reasoning" || existing.content === capped) return timeline;
+  if (existing.kind !== "reasoning" || existing.content === trimmed) return timeline;
   const items = [...timeline.items];
-  items[index] = { kind: "reasoning", id: rowId, content: capped };
+  items[index] = { kind: "reasoning", id: rowId, content: trimmed };
   return { ...timeline, items };
 }
 
@@ -1335,6 +1369,8 @@ export interface DiffCardEvent {
   // Present once the backend threads turn provenance; the store prefers it over
   // the active-message fallback.
   hostMessageId?: string;
+  evidenceId?: string;
+  coverage?: "tracked" | "untracked_mutation" | "unsupported";
 }
 
 const CODE_MODE_DIFF_LIFECYCLE: Record<string, DiffCardLifecycle> = {
@@ -1369,7 +1405,21 @@ export function normalizeDiffCardEvent(event: ExecutionEvent): DiffCardEvent | n
     lifecycle,
     added: num(payload.added),
     removed: num(payload.removed),
-    hostMessageId: str(payload.hostMessageId) ?? str(payload.turnId),
+    // Correlation belongs to the execution-event envelope. Some older/code-mode
+    // emitters duplicated it into payload, but requiring that duplication made
+    // a successfully applied edit visible in Live Diff while silently dropping
+    // its transcript card. Prefer the authoritative envelope and retain the
+    // nested fields only for legacy records.
+    hostMessageId:
+      str(event.hostMessageId) ??
+      str(payload.hostMessageId) ??
+      str(payload.turnId),
+    evidenceId: str(event.evidenceId) ?? str(payload.evidenceId),
+    coverage: payload.coverage === "tracked" ||
+      payload.coverage === "untracked_mutation" ||
+      payload.coverage === "unsupported"
+      ? payload.coverage
+      : undefined,
   };
 }
 
@@ -1388,6 +1438,8 @@ export function applyDiffCardEvent(timeline: ToolTimeline, event: DiffCardEvent)
       lifecycle: event.lifecycle,
       added: event.added ?? existing.added,
       removed: event.removed ?? existing.removed,
+      evidenceId: event.evidenceId ?? existing.evidenceId,
+      coverage: event.coverage ?? existing.coverage,
     };
     return { ...timeline, items };
   }
@@ -1402,6 +1454,8 @@ export function applyDiffCardEvent(timeline: ToolTimeline, event: DiffCardEvent)
         added: event.added ?? 0,
         removed: event.removed ?? 0,
         lifecycle: event.lifecycle,
+        evidenceId: event.evidenceId,
+        coverage: event.coverage,
       },
     ],
   };
@@ -1560,7 +1614,7 @@ export const TIMELINE_STRING_CAPS = {
   /** Command previews and error strings. */
   commandChars: 2_000,
   errorChars: 4_000,
-  /** Progress prose per item at ingestion. */
+  /** Non-reasoning progress prose per item at ingestion. */
   progressChars: 20_000,
   /** Progress prose retained outside the full-retention window. */
   prunedProgressChars: 280,
@@ -1667,7 +1721,10 @@ export function pruneTimelineForRetention(
   let changed = false;
   const items = timeline.items.map((item, index) => {
     if (index >= boundary) return item;
-    if (item.kind === "progress" || item.kind === "reasoning") {
+    if (item.kind === "reasoning") {
+      return item;
+    }
+    if (item.kind === "progress") {
       if (item.content.length <= TIMELINE_STRING_CAPS.prunedProgressChars) return item;
       changed = true;
       return { ...item, content: `${item.content.slice(0, TIMELINE_STRING_CAPS.prunedProgressChars).trimEnd()} …` };

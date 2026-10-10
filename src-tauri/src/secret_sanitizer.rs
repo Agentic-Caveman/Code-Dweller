@@ -410,6 +410,29 @@ fn is_diagnostic_code(key: &str, value: &str) -> bool {
     !digits.is_empty() && digits.chars().all(|ch| ch.is_ascii_digit())
 }
 
+/// `Debug` output from Flint uses named, non-secret error variants:
+/// `FlintError { code: ExecutionFailed, message: ... }`. The bare `code`
+/// assignment is also used for OAuth credentials, so never allowlist these
+/// words outside this exact diagnostic structure.
+fn is_flint_error_diagnostic_code(prefix: &str, key: &str, value: &str) -> bool {
+    key.eq_ignore_ascii_case("code")
+        && prefix.trim_end().ends_with("FlintError {")
+        && matches!(
+            value,
+            "ParseFailed"
+                | "UnsupportedConstruct"
+                | "PreferenceRedirect"
+                | "ExpansionFailed"
+                | "PolicyDenied"
+                | "IoDenied"
+                | "CapabilityRequired"
+                | "CapabilityUnknown"
+                | "CapabilityDenied"
+                | "ExecutionFailed"
+                | "TimedOut"
+        )
+}
+
 /// Key and value together decide a keyword assignment, so an ambiguous key can
 /// be resolved by what it was assigned.
 fn is_secret_assignment(key: &str, value: &str) -> bool {
@@ -529,6 +552,11 @@ fn scan_keyword_assignment_line(line: &str, line_start: usize, out: &mut Vec<Sec
         if value_end > value_start
             && is_vaultable_assignment_value(&line[value_start..value_end])
             && !is_diagnostic_code(assignment_key, &line[value_start..value_end])
+            && !is_flint_error_diagnostic_code(
+                &line[..k],
+                assignment_key,
+                &line[value_start..value_end],
+            )
         {
             out.push(SecretMatch {
                 start: line_start + value_start,
@@ -763,6 +791,51 @@ pub fn commit_json_value(
     Ok(vaulted)
 }
 
+/// Rewrite an object's KEYS that carry secret spans, preserving every value.
+///
+/// Tool-call `arguments` are model-authored JSON, so a key is model-controlled
+/// and a secret hides in a key as easily as in a value; value-only recursion
+/// would leave it on disk. Rewriting keys can make two distinct keys collide
+/// (two keys differing only by the secret), so a collision is disambiguated
+/// with a deterministic suffix instead of silently dropping a field.
+///
+/// Returns an error so the vault path fails closed rather than leaving a raw
+/// key behind; the redaction path is infallible and returns `Ok`.
+fn map_object_keys(
+    obj: &mut serde_json::Map<String, Value>,
+    mut sanitize_key: impl FnMut(&str) -> Result<Option<String>, String>,
+) -> Result<(), String> {
+    let mut replacements: Vec<(String, String)> = Vec::new();
+    for key in obj.keys() {
+        if let Some(sanitized) = sanitize_key(key)? {
+            replacements.push((key.clone(), sanitized));
+        }
+    }
+    if replacements.is_empty() {
+        return Ok(());
+    }
+    // Keys that are not being rewritten already own their name.
+    let rewritten: Vec<&String> = replacements.iter().map(|(original, _)| original).collect();
+    let mut taken: Vec<String> = obj
+        .keys()
+        .filter(|key| !rewritten.contains(&key))
+        .cloned()
+        .collect();
+    for (original, sanitized) in replacements {
+        let mut candidate = sanitized.clone();
+        let mut suffix = 1usize;
+        while taken.contains(&candidate) {
+            candidate = format!("{sanitized}#{suffix}");
+            suffix += 1;
+        }
+        taken.push(candidate.clone());
+        if let Some(value) = obj.remove(&original) {
+            obj.insert(candidate, value);
+        }
+    }
+    Ok(())
+}
+
 fn commit_json_inner(
     value: &mut Value,
     vault: &SecretVault,
@@ -785,6 +858,11 @@ fn commit_json_inner(
             }
         }
         Value::Object(obj) => {
+            // Model-authored argument keys are sanitized too, fail-closed.
+            map_object_keys(obj, |key| {
+                let outcome = commit(key, vault)?;
+                Ok(outcome.had_secrets.then_some(outcome.text))
+            })?;
             for (key, child) in obj.iter_mut() {
                 if is_image_payload_key(key) && child.is_string() {
                     continue;
@@ -821,12 +899,11 @@ pub fn detect_json_value(value: &Value) -> bool {
             } else if let Value::String(s) = child {
                 // Mirror the commit path's object-key rule so the fail-closed
                 // re-check flags exactly what the committer would vault.
-                is_secret_assignment(key, s)
-                    || detect_json_value(child)
+                is_secret_assignment(key, s) || detect_json_value(child)
             } else {
                 detect_json_value(child)
             }
-        }),
+        }) || obj.keys().any(|key| detect(key).has_secret()),
         _ => false,
     }
 }
@@ -863,6 +940,11 @@ pub fn redact_detected_json_value(value: &mut Value) {
             }
         }
         Value::Object(obj) => {
+            // Mirror the commit path: a model-authored key can carry a secret.
+            map_object_keys(obj, |key| {
+                Ok(Some(redact_detected(key)).filter(|redacted| redacted != key))
+            })
+            .expect("key redaction is infallible");
             for (key, child) in obj.iter_mut() {
                 if is_image_payload_key(key) && child.is_string() {
                     continue;
@@ -1039,6 +1121,34 @@ mod tests {
             let out = commit(line, &vault).unwrap();
             assert_eq!(out.text, line, "diagnostic redacted: {line}");
             assert!(!out.had_secrets);
+        }
+    }
+
+    #[test]
+    fn flint_error_diagnostic_codes_survive_without_exposing_oauth_codes() {
+        let vault = SecretVault::in_memory_for_test();
+        for code in [
+            "ParseFailed", "UnsupportedConstruct", "PreferenceRedirect",
+            "ExpansionFailed", "PolicyDenied", "IoDenied",
+            "CapabilityRequired", "CapabilityUnknown", "CapabilityDenied",
+            "ExecutionFailed", "TimedOut",
+        ] {
+            let diagnostic = format!(
+                "FlintError {{ code: {code}, message: \"execution permit became stale while queued; changed fields: workspaceCandidateFingerprint\", retryable: true }}"
+            );
+            let out = commit(&diagnostic, &vault).unwrap();
+            assert_eq!(out.text, diagnostic, "Flint code was wrongly vaulted: {code}");
+            assert!(!out.had_secrets);
+        }
+        // The same word outside Flint's error structure remains a potentially
+        // sensitive authorization code, as does an unknown value inside it.
+        for secret in [
+            "code: ExecutionFailed",
+            "FlintError { code: realOpaqueAuthCode123, message: denied }",
+        ] {
+            let out = commit(secret, &vault).unwrap();
+            assert!(out.had_secrets, "unexpected secret exception: {secret}");
+            assert!(!out.text.contains("realOpaqueAuthCode123"));
         }
     }
 

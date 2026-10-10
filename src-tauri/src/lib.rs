@@ -20,6 +20,13 @@ mod boot;
 mod bootstrap;
 mod brave_search;
 mod browser_controller;
+// The browser pane is WebView2 + DirectComposition, so it is Windows-only today
+// (`browser_pane.rs` is `#![cfg(windows)]`). TEMPORARY LINUX PORT PROBE: gated so a
+// non-Windows build compiles. The agent browser tools are already `#[cfg(windows)]`-only
+// in `tools.rs`, so nothing claims to offer browser automation where it does not exist.
+// The eventual Linux pane host (spec §4.1) replaces this; do not treat the gate as the
+// final design.
+#[cfg(windows)]
 mod browser_pane;
 mod chatgpt_image_probe;
 mod code_mode;
@@ -27,11 +34,15 @@ mod commands;
 mod compact;
 mod compaction_plan;
 mod console;
+mod credential_spend;
 mod data_portability;
 mod deps_install;
 mod duckduckgo_search;
 mod embeddings;
 mod execution_stream;
+mod execution_capacity;
+mod execution_containment;
+mod fast_mode;
 mod frontier;
 mod frontier_usage;
 mod flint;
@@ -41,6 +52,7 @@ mod gguf;
 mod goalkeeper;
 mod hints;
 mod host_persistence;
+mod host_git;
 mod http_client;
 mod image_generation;
 mod session_image_assets;
@@ -58,6 +70,9 @@ mod inference;
 mod knowledge;
 mod mcp;
 mod messaging;
+mod messaging_control;
+mod messaging_decisions;
+mod messaging_delivery;
 mod model_control;
 mod model_profiles;
 mod model_releases;
@@ -77,6 +92,7 @@ mod protected_boundary;
 mod protected_policy;
 mod pulse;
 mod realtime_voice;
+mod request_capture;
 mod router_redirect;
 mod runtime_lanes;
 mod secret_egress;
@@ -107,6 +123,8 @@ mod stream_normalizer;
 mod structured_output;
 mod subscription;
 mod tavily;
+#[cfg(test)]
+mod test_discipline;
 mod unified_ledger;
 mod tool_call_pipeline;
 mod tool_input_repair;
@@ -117,15 +135,19 @@ mod tool_segment_anchors;
 mod tool_evidence;
 mod tool_semantics;
 mod tool_timeline;
+mod turn_edits;
+mod tracked_folders;
 mod tools;
 mod turn_performance;
+mod ui_lag_diagnostics;
 mod tts;
 mod voice_models;
+mod voice_sidecar;
 mod voice_runtime;
-/// Narrow maintenance surface for the F3 legacy-launch disposition CLI. Only
-/// the two historical pre-invariant launching records can travel this path,
-/// and only through the typed, evidence-preserving function it re-exports.
+/// Evidence-preserving maintenance for legacy execution records and verified
+/// action-log data-root relocation. These helpers never initialize the GUI.
 pub mod maintenance {
+    pub use crate::autonomous::repair_action_log_data_root;
     pub use crate::paths::CodeDwellerPaths;
     pub use crate::worker_execution::probe_legacy_launch;
     pub use crate::worker_execution::recover_all_execution_owners_after_restart;
@@ -162,7 +184,136 @@ pub mod maintenance {
 
 use tauri::Manager;
 
+#[cfg(windows)]
+fn set_windows_main_window_icon(window: &tauri::WebviewWindow) -> Result<(), String> {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{HINSTANCE, LPARAM, WPARAM};
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetSystemMetrics, LoadImageW, SendMessageW, ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_SHARED,
+        SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON, WM_SETICON,
+    };
+
+    const APP_ICON_RESOURCE_ID: usize = 32512;
+    let hwnd = window.hwnd().map_err(|error| format!("main window handle: {error}"))?;
+    let module = unsafe { GetModuleHandleW(PCWSTR::null()) }
+        .map_err(|error| format!("current module handle: {error}"))?;
+    let instance = HINSTANCE(module.0);
+    let resource = PCWSTR(APP_ICON_RESOURCE_ID as *const u16);
+
+    let small = unsafe {
+        LoadImageW(
+            Some(instance),
+            resource,
+            IMAGE_ICON,
+            GetSystemMetrics(SM_CXSMICON),
+            GetSystemMetrics(SM_CYSMICON),
+            LR_SHARED,
+        )
+    }
+    .map_err(|error| format!("load small app icon: {error}"))?;
+    let big = unsafe {
+        LoadImageW(
+            Some(instance),
+            resource,
+            IMAGE_ICON,
+            GetSystemMetrics(SM_CXICON),
+            GetSystemMetrics(SM_CYICON),
+            LR_SHARED,
+        )
+    }
+    .map_err(|error| format!("load taskbar app icon: {error}"))?;
+
+    unsafe {
+        SendMessageW(
+            hwnd,
+            WM_SETICON,
+            Some(WPARAM(ICON_SMALL as usize)),
+            Some(LPARAM(small.0 as isize)),
+        );
+        SendMessageW(
+            hwnd,
+            WM_SETICON,
+            Some(WPARAM(ICON_BIG as usize)),
+            Some(LPARAM(big.0 as isize)),
+        );
+    }
+    Ok(())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
+/// TEMPORARY LINUX PORT PROBE. Registers managed state that only exists on Windows.
+///
+/// The browser pane is WebView2 + DirectComposition (`browser_pane.rs` is
+/// `#![cfg(windows)]`), so its state cannot be registered unconditionally —
+/// `Builder::manage` has no `cfg` variant in Tauri 2, hence this helper. Replace
+/// this with the §4.1 platform-native pane host; do not treat the cfg split as
+/// the final design.
+#[cfg(windows)]
+fn register_platform_state(app: &tauri::AppHandle) {
+    app.manage(browser_pane::local_content::LocalContentState::default());
+    app.manage(browser_pane::agent::AgentRefs::default());
+}
+
+#[cfg(not(windows))]
+fn register_platform_state(_app: &tauri::AppHandle) {}
+
+/// TEMPORARY LINUX PORT PROBE. Dispatches the browser-pane IPC commands.
+///
+/// `generate_handler!` replaces rather than appends, and does not accept a nested
+/// macro invocation, so the Windows-only pane commands are dispatched by a second
+/// `generate_handler!` composed behind one cfg-selected function.
+///
+/// Like `generate_handler!` itself, this takes `Invoke` by value and moves the
+/// `InvokeResolver` out of it — which is why the caller re-homes the value through
+/// an `Option` rather than offering it to both dispatchers.
+#[cfg(windows)]
+fn browser_pane_invoke_handler(invoke: tauri::ipc::Invoke<tauri::Wry>) -> bool {
+    let handler: fn(tauri::ipc::Invoke<tauri::Wry>) -> bool = tauri::generate_handler![
+        browser_pane::browser_pane_open,
+        browser_pane::browser_pane_set_bounds,
+        browser_pane::browser_pane_state,
+        browser_pane::browser_pane_navigate,
+        browser_pane::browser_pane_new_tab,
+        browser_pane::browser_pane_select_tab,
+        browser_pane::browser_pane_close_tab,
+        browser_pane::browser_pane_history,
+        browser_pane::browser_pane_mouse,
+        browser_pane::browser_pane_focus,
+        browser_pane::browser_pane_snapshot,
+        browser_pane::browser_pane_capture,
+        browser_pane::browser_pane_set_visible,
+        browser_pane::browser_pane_eval,
+        browser_pane::browser_pane_close,
+        browser_pane::picker::browser_pane_set_picker,
+        browser_pane::browser_pane_open_local,
+        browser_pane::ink::browser_pane_set_ink,
+        browser_pane::menu::browser_pane_context_menu,
+    ];
+    handler(invoke)
+}
+
+/// TEMPORARY LINUX PORT PROBE — no pane exists off-Windows, so nothing dispatches.
+#[cfg(not(windows))]
+fn browser_pane_invoke_handler(_invoke: tauri::ipc::Invoke<tauri::Wry>) -> bool {
+    false
+}
+
+/// TEMPORARY LINUX PORT PROBE — see the composed `invoke_handler` closure in `run`.
+///
+/// `generate_handler!` consumes the `Invoke` (it moves the `InvokeResolver`), so the
+/// composed dispatcher cannot offer one value to two command tables. `Invoke` does not
+/// derive `Clone`, but both of its owned fields do: `InvokeMessage` and
+/// `InvokeResolver` each implement `Clone` (the resolver shares its `Arc` responder,
+/// so a clone routes its reply the same way).
+fn clone_invoke(invoke: &tauri::ipc::Invoke<tauri::Wry>) -> tauri::ipc::Invoke<tauri::Wry> {
+    tauri::ipc::Invoke {
+        message: invoke.message.clone(),
+        resolver: invoke.resolver.clone(),
+        acl: invoke.acl.clone(),
+    }
+}
+
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_fs::init())
@@ -181,6 +332,7 @@ pub fn run() {
         .manage(tools::ToolRuntimeState::default())
         .manage(host_persistence::HostPersistenceState::default())
         .manage(tool_permission_gate::PendingToolPermissions::default())
+        .manage(credential_spend::CredentialSpendGrants::default())
         .manage(run_signals::RunSignalHub::default())
         .manage(plan_gate::PendingPlanDecisions::default())
         .manage(plan_gate::PlanTaskRegistry::default())
@@ -188,20 +340,30 @@ pub fn run() {
         .manage(voice_runtime::VoiceRuntime::default())
         .manage(messaging::MessagingRuntimeState::default())
         .manage(browser_controller::BrowserControllerState::default())
-        .manage(browser_pane::local_content::LocalContentState::default())
-        .manage(browser_pane::agent::AgentRefs::default())
         .manage(console::ConsoleState::default())
         .manage(code_mode::CodeModeState::default())
+        .manage(execution_capacity::ExecutionCapacityRuntimeState::default())
         .manage(model_control::ModelDownloadManager::default())
         .manage(mcp::McpState::default())
         .register_uri_scheme_protocol(artifact_preview::PROTOCOL, |ctx, request| {
             artifact_preview::protocol_response(&ctx.app_handle().clone(), &request)
         })
-        .invoke_handler(tauri::generate_handler![
+        // TEMPORARY LINUX PORT PROBE. The generated handler is captured so it can be
+        // composed with the cfg-selected browser-pane dispatcher — `generate_handler!`
+        // replaces rather than appends, and cannot be nested.
+        //
+        // `generate_handler!` consumes the `Invoke` (it moves the `InvokeResolver`),
+        // so the value may be offered to exactly ONE dispatcher. `InvokeMessage` is
+        // `Clone`, so the pane dispatcher takes a clone and leaves the original for
+        // `base`; the pane table reports `false` for any non-pane command, which is
+        // what makes the fallthrough safe.
+        .invoke_handler({
+            let base: fn(tauri::ipc::Invoke<tauri::Wry>) -> bool = tauri::generate_handler![
             commands::ping,
             commands::additional_writable_locations_list,
             commands::additional_writable_locations_add,
             commands::additional_writable_locations_remove,
+            ask_user::list_pending_ask_user,
             ask_user::respond_ask_user,
             commands::panel_get_runtime_paths,
             artifact_preview::artifact_preview_open,
@@ -219,6 +381,11 @@ pub fn run() {
             boot::preferences_get,
             boot::preferences_set,
             execution_stream::execution_tool_call_detail,
+            execution_capacity::execution_capacity_get,
+            execution_capacity::execution_capacity_use_default,
+            execution_capacity::execution_capacity_use_custom,
+            execution_capacity::execution_capacity_calibrate,
+            execution_capacity::execution_capacity_apply_auto,
             logs_index::logs_list_files,
             logs_index::logs_rebuild_index,
             logs_index::logs_query_events,
@@ -227,6 +394,8 @@ pub fn run() {
             logs_index::logs_query_related,
             logs_index::logs_list_session_activity,
             logs_index::logs_get_activity_detail,
+            ui_lag_diagnostics::ui_lag_diagnostics_ping,
+            ui_lag_diagnostics::ui_lag_diagnostics_record,
             tool_loop::tool_loop_runtime_doctor,
             parser_profiles::parser_profiles_list,
             parser_profiles::parser_profiles_get,
@@ -258,16 +427,23 @@ pub fn run() {
             session_attention::session_attention_list,
             session_attention::session_attention_list_many,
             session_attention::session_attention_read,
+            background_commands::list_background_command_jobs,
+            background_commands::get_background_command_job_snapshot,
+            background_commands::read_background_command_output,
+            background_commands::cancel_background_command_job,
             inference::inference_activate_subscription_model,
             inference::inference_activate_frontier_model,
             inference::inference_clear_route,
             inference::inference_unbind_session_model,
             inference::inference_set_session_reasoning_effort,
+            fast_mode::fast_mode_list_models,
+            fast_mode::fast_mode_set_model,
             inference::inference_restore_session_bindings,
             inference::inference_rebase_token_counter,
             inference::inference_model_change_preflight,
             inference::inference_forget_session_accounting,
             inference::infer_session_title,
+            inference::infer_git_commit_message,
             tool_segment_anchors::segment_anchors_for_session,
             frontier::frontier_refresh_provider_models,
             frontier::frontier_list_model_endpoints,
@@ -305,6 +481,11 @@ pub fn run() {
             tts::tts_stream_end,
             tts::tts_stop,
             messaging::messaging_get_state,
+            messaging_control::messaging_set_operator,
+            messaging_control::messaging_validate_ingress,
+            messaging_control::messaging_report_ingress_error,
+            messaging_control::messaging_watch_session,
+            flint_host::flint_capability_resolve_reviewed,
             messaging::messaging_install_bridge,
             messaging::messaging_connect_bridge,
             messaging::messaging_disconnect_bridge,
@@ -328,6 +509,9 @@ pub fn run() {
             frontier::frontier_connect_provider,
             frontier::frontier_disconnect_provider,
             frontier::frontier_set_provider_enabled,
+            frontier::frontier_save_custom_provider,
+            frontier::frontier_delete_custom_provider,
+            frontier::frontier_save_manual_models,
             tavily::tavily_get_state,
             tavily::tavily_connect,
             tavily::tavily_disconnect,
@@ -356,6 +540,8 @@ pub fn run() {
             protected_policy::protected_policy_get_state,
             protected_policy::protected_policy_set_builtin,
             protected_policy::protected_policy_set_custom_entries,
+            execution_containment::containment_get_state,
+            execution_containment::containment_set_enabled,
             host_persistence::host_persistence_request,
             host_persistence::host_persistence_list_pending,
             host_persistence::host_persistence_resolve,
@@ -363,6 +549,10 @@ pub fn run() {
             autonomous::autonomous_set_state,
             autonomous::autonomous_get_security_state,
             autonomous::autonomous_acknowledge_tamper,
+            autonomous::autonomous_get_action_log_recovery_options,
+            autonomous::autonomous_resolve_action_log_incident,
+            secret_vault::secret_vault_recovery_status,
+            secret_vault::secret_vault_recover_index,
             secret_session::secret_detect_text,
             secret_session::secret_session_get_state,
             secret_session::secret_request_plaintext_grant,
@@ -373,27 +563,37 @@ pub fn run() {
             flint_host::flint_capability_initialize,
             flint_host::flint_capability_grant,
             flint_host::flint_capability_deny_always,
+            flint_host::flint_capability_dismiss,
             flint_host::flint_capability_list,
             tools::tools_registry_list,
             tools::tools_collect_calls,
             tools::tools_execute_call,
+            tools::dev_verify_tracked_folder_tool_call,
             model_profiles::load_model_profile,
             model_profiles::save_model_profile,
             generation_config::load_generation_config,
             generation_config::save_generation_config,
             sessions::create_session,
             sessions::load_session,
+            sessions::workspace_authority_recovery_preview,
+            sessions::workspace_authority_recover_session,
             sessions::save_session,
             session_inbox::session_queue_human_input,
             session_inbox::session_unread_input,
             session_inbox::session_claim_human_input_for_request,
+            session_inbox::session_claim_non_human_input_for_request,
             session_inbox::session_release_input_lease_for_request,
             session_inbox::session_redrive_pending_delivery,
             session_inbox::session_interrupt_with_input,
             sessions::list_sessions,
             sessions::list_agent_runs,
             agent_runs::agent_run_message,
+            agent_runs::agent_run_report_evidence,
             agent_runs::agent_run_accept,
+            agent_runs::agent_run_discard,
+            agent_runs::agent_run_discard_stopped,
+            agent_runs::agent_run_takeover_blockers,
+            agent_runs::agent_run_settle_takeover_failed_child,
             agent_runs::agent_run_stop,
             agent_runs::agent_run_takeover,
             agent_runs::agent_run_complete_takeover,
@@ -415,6 +615,14 @@ pub fn run() {
             sessions::update_session_organization,
             workspace_assignment::session_workspace_status,
             workspace_assignment::set_session_workspace_policy,
+            workspace_assignment::integrate_main_changes,
+            workspace_assignment::discard_main_worktree,
+            tracked_folders::tracked_folders_list,
+            tracked_folders::tracked_folders_add,
+            tracked_folders::tracked_folders_remove,
+            tracked_folders::tracked_folder_list_directory,
+            tracked_folders::tracked_folder_read_file,
+            tracked_folders::tracked_folder_search,
             sessions::discard_empty_session,
             sessions::delete_session,
             sessions::delete_all_sessions,
@@ -425,6 +633,9 @@ pub fn run() {
             sessions::get_session_trash_settings,
             sessions::set_session_trash_settings,
             sessions::run_session_trash_auto_purge,
+            request_capture::request_capture_get_state,
+            request_capture::request_capture_update_settings,
+            request_capture::request_capture_clear,
             data_portability::data_portability_export,
             data_portability::data_portability_import,
             data_portability::data_portability_selective_defaults,
@@ -451,25 +662,6 @@ pub fn run() {
             session_loops::session_loop_list,
             session_loops::session_loop_stop,
             browser_controller::browser_state_snapshot,
-            browser_pane::browser_pane_open,
-            browser_pane::browser_pane_set_bounds,
-            browser_pane::browser_pane_state,
-            browser_pane::browser_pane_navigate,
-            browser_pane::browser_pane_new_tab,
-            browser_pane::browser_pane_select_tab,
-            browser_pane::browser_pane_close_tab,
-            browser_pane::browser_pane_history,
-            browser_pane::browser_pane_mouse,
-            browser_pane::browser_pane_focus,
-            browser_pane::browser_pane_snapshot,
-            browser_pane::browser_pane_capture,
-            browser_pane::browser_pane_set_visible,
-            browser_pane::browser_pane_eval,
-            browser_pane::browser_pane_close,
-            browser_pane::picker::browser_pane_set_picker,
-            browser_pane::browser_pane_open_local,
-            browser_pane::ink::browser_pane_set_ink,
-            browser_pane::menu::browser_pane_context_menu,
             console::console_get_preferences,
             console::console_set_preferences,
             console::console_state_snapshot,
@@ -481,11 +673,17 @@ pub fn run() {
             code_mode::set_workspace_root,
             code_mode::get_workspace_root,
             code_mode::clear_workspace_root,
+            code_mode::select_just_chatting,
             code_mode::workspace_tree,
+            code_mode::acquire_workspace_watch,
+            code_mode::release_workspace_watch,
+            code_mode::workspace_directory,
+            code_mode::workspace_file_search,
             code_mode::get_edit_policy,
             code_mode::set_edit_policy,
             code_mode::pending_diffs,
             code_mode::applied_diffs,
+            code_mode::acknowledge_applied_diff,
             code_mode::read_workspace_file,
             code_mode::read_output_artifact,
             code_mode::register_pending_diff,
@@ -495,7 +693,13 @@ pub fn run() {
             code_mode::applied_diff_preview,
             code_mode::undo_applied_diff,
             code_mode::undo_all_applied_diffs,
+            turn_edits::undo_assistant_turn,
+            turn_edits::turn_edit_diff_page,
             code_mode::workspace_git_diff,
+            code_mode::workspace_git_action_state,
+            code_mode::workspace_git_commit,
+            code_mode::workspace_git_push,
+            code_mode::workspace_git_create_pr,
             code_mode::workspace_git_status,
             code_mode::workspace_git_branches,
             code_mode::workspace_git_checkout_branch,
@@ -521,8 +725,27 @@ pub fn run() {
             sandbox_account::sandbox_execution_status,
             sandbox_account::sandbox_execution_provision,
             sandbox_account::sandbox_execution_refresh,
-        ])
+            ];
+            move |invoke: tauri::ipc::Invoke<tauri::Wry>| {
+    // A clone goes to the pane table; the original is still owned here for `base`.
+    let pane_handled = browser_pane_invoke_handler(clone_invoke(&invoke));
+    if pane_handled {
+        return true;
+    }
+    base(invoke)
+}
+        })
         .setup(|app| {
+            // TEMPORARY LINUX PORT PROBE — see the `mod browser_pane` gate above.
+            // `Builder::manage` has no `cfg` variant in Tauri 2, so the Windows-only
+            // browser-pane state is registered from the single existing `setup` hook.
+            register_platform_state(app.handle());
+            #[cfg(windows)]
+            if let Some(window) = app.get_webview_window("main") {
+                if let Err(error) = set_windows_main_window_icon(&window) {
+                    eprintln!("failed to set Windows app icon: {error}");
+                }
+            }
             // The main window starts hidden so the webview's white default page
             // never reaches the screen. The frontend shows it after its first
             // paint; this is the fallback for a frontend that never gets there.
@@ -539,6 +762,16 @@ pub fn run() {
             }
             let paths = paths::CodeDwellerPaths::resolve(app.handle())?;
             paths.bootstrap()?;
+            // Request capture is opt-in, but retention still applies to captures
+            // from an earlier run even when the setting is currently disabled.
+            // Best-effort here: stale diagnostics must never prevent the app
+            // from starting; the Settings surface reports any persistent error.
+            if let Err(error) = request_capture::purge_expired(&paths) {
+                eprintln!("[request-capture] startup retention cleanup deferred: {error}");
+            }
+            app.state::<background_commands::BackgroundCommandState>()
+                .initialize(paths.logs.join("background-commands"))
+                .map_err(|error| std::io::Error::other(format!("restore background command history: {error}")))?;
             // Additional writable locations: load the backend-owned store into
             // the in-memory mirror so the path gate honors user-added
             // locations from the first call of the session onward.
@@ -575,6 +808,12 @@ pub fn run() {
             // parked at the instant of a crash is delivered rather than
             // stranded. Best-effort, like every other boot recovery here.
             session_inbox::recover_all(&paths);
+            // Reconcile durable turn-edit operations and prepared Undo journals
+            // before any snapshot cleanup can mistake an uncertain transaction
+            // for an orphan.
+            if let Err(error) = turn_edits::reconcile_startup(&paths) {
+                eprintln!("[turn-edits] startup reconciliation deferred: {error}");
+            }
             // Keep durable Code Mode snapshots that are still referenced by the
             // applied-diff ledger, and sweep only unreachable snapshot dirs.
             // Best-effort so stale app-data can never block startup.
@@ -595,14 +834,15 @@ pub fn run() {
             // and backend-owned tainted-session state. The vault is shared (Arc) so
             // the detached egress proxy task and the typed commands reference the
             // same store.
+            let configured_allowlist = secret_egress::configured_allowlist(&paths.config)?;
             let secret_vault = std::sync::Arc::new(secret_vault::SecretVault::new(
                 paths.config.join("secret-vault-index.json"),
             ));
             let egress_state = secret_egress::EgressProxyState::default();
             let egress_shared = egress_state.shared.clone();
-            // Initialize the tainted-session allowlist from configuration when
-            // present, falling back to the default loopback-only allowlist.
-            egress_shared.set_allowlist(secret_egress::configured_allowlist(&paths.config));
+            // Missing configuration and a valid empty array retain the default
+            // loopback-only policy; existing corrupt state aborts setup above.
+            egress_shared.set_allowlist(configured_allowlist);
             secret_egress::start(secret_vault.clone(), egress_shared.clone());
             let secret_session_state = secret_session::SecretSessionState::new(
                 paths.logs.join("secret-session-state.json"),
@@ -611,6 +851,7 @@ pub fn run() {
             app.manage(secret_vault);
             app.manage(egress_state);
             app.manage(secret_session_state);
+            ui_lag_diagnostics::start_native_window_watchdog(app.handle(), &paths);
             app.manage(paths);
             // Reconciliation runs off the setup thread so the window can draw,
             // but delegated turns must not race that scanner. Arm the run gate
@@ -620,6 +861,7 @@ pub fn run() {
             agent_runs::begin_boot_run_reconciliation();
             mcp::startup(app.handle());
             messaging::resume_on_boot(app.handle());
+            messaging_delivery::start(app.handle());
             pulse::start_scheduler(app.handle());
             session_loops::start_scheduler(app.handle());
             // Delivery re-drive runs HERE, not up with the other recoveries.
@@ -644,7 +886,27 @@ pub fn run() {
                 let handle = app.handle().clone();
                 if std::thread::Builder::new()
                     .name("boot-redrive".into())
-                    .spawn(move || agent_runs::redrive_pending_deliveries(&handle))
+                    .spawn(move || {
+                        if let Some(paths) = handle.try_state::<paths::CodeDwellerPaths>() {
+                            if let Err(error) = tools::reconcile_background_command_notifications(&handle, paths.inner()) {
+                                eprintln!("[background-command] terminal delivery recovery failed: {error}");
+                            }
+                        }
+                        agent_runs::redrive_pending_deliveries(&handle);
+                        // Auto-purge is a real policy, not merely a saved UI
+                        // preference. Run it after boot redrive, off the setup/UI
+                        // thread, so expired trash is actually retired without
+                        // making window startup wait for trash cleanup I/O.
+                        if let Some(paths) = handle.try_state::<paths::CodeDwellerPaths>() {
+                            if let Err(error) =
+                                sessions::run_session_trash_auto_purge_sync(paths.inner())
+                            {
+                                eprintln!(
+                                    "[session-trash] automatic purge after startup failed: {error:?}"
+                                );
+                            }
+                        }
+                    })
                     .is_err()
                 {
                     // A failed thread spawn must not leave delegated work
@@ -654,6 +916,7 @@ pub fn run() {
                     agent_runs::finish_boot_run_reconciliation();
                 }
             }
+            tools::start_background_command_notification_redrive(app.handle());
             // Wire the voice runtime so its playback watcher can emit
             // `tts-playback-finished` when the speaker actually falls silent.
             app.state::<voice_runtime::VoiceRuntime>()

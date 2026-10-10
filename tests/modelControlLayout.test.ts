@@ -76,10 +76,12 @@ describe("local MCC settings layout contract", () => {
     expect(source).toContain("Reload Model");
   });
 
-  test("tool-call compaction is disabled, not reset, when checkpoints are Off", () => {
+  test("subscription re-authorization keeps an explicit disconnect escape hatch", () => {
     const source = readFileSync(new URL("../src/components/ModelControlCenter.tsx", import.meta.url), "utf8");
-    expect(source).toContain('disabled={active === "off"}');
-    expect(source).toContain("data-tool-call-compaction-disabled");
-    expect(source).toContain("toolCallCompactionDisabled");
+    expect(source).toContain("subscriptionNeedsReauth && !subscriptionPending && !connected");
+    expect(source).toContain('data-subscription-reauthorize="true"');
+    expect(source).toContain('data-subscription-disconnect="true"');
+    expect(source).toContain("Re-authorize");
+    expect(source).toContain("Disconnect");
   });
 });

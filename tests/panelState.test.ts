@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { useSessionUiStore } from "../src/stores/sessionUiStore";
-import { DEFAULT_VIEWPORT_DOCKED_WIDTH, PANEL_CONFIG, PANEL_IDS } from "../src/panels/types";
+import { DEFAULT_CODE_DOCKED_WIDTH, PANEL_CONFIG, PANEL_IDS } from "../src/panels/types";
 
 const appSource = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8").replace(/\r\n/g, "\n");
 
@@ -18,69 +18,69 @@ describe("independent panel states", () => {
   test("detached panel bounds remain owned by their session", () => {
     withCleanStore(() => {
       useSessionUiStore.getState().setActiveSessionId("session-a");
-      useSessionUiStore.getState().setPanelBoundsForSession("session-a", "viewport", {
+      useSessionUiStore.getState().setPanelBoundsForSession("session-a", "files", {
         x: 10,
         y: 20,
         width: 700,
         height: 500,
       }, true);
       useSessionUiStore.getState().setActiveSessionId("session-b");
-      expect(useSessionUiStore.getState().panels.viewport.bounds.width).toBe(PANEL_CONFIG.viewport.defaultBounds.width);
+      expect(useSessionUiStore.getState().panels.files.bounds.width).toBe(PANEL_CONFIG.files.defaultBounds.width);
       useSessionUiStore.getState().setActiveSessionId("session-a");
-      expect(useSessionUiStore.getState().panels.viewport.bounds.width).toBe(700);
+      expect(useSessionUiStore.getState().panels.files.bounds.width).toBe(700);
     });
   });
 
-  test("agent runs and the viewport can be docked at the same time", () => {
+  test("agent runs and the Code panel can be docked at the same time", () => {
     withCleanStore(() => {
-      useSessionUiStore.getState().setPanelMode("viewport", "docked");
+      useSessionUiStore.getState().setPanelMode("files", "docked");
       useSessionUiStore.getState().setPanelMode("agents", "docked");
 
       const state = useSessionUiStore.getState();
-      expect(state.panels.viewport.mode).toBe("docked");
+      expect(state.panels.files.mode).toBe("docked");
       expect(state.panels.agents.mode).toBe("docked");
     });
   });
 
   test("closing one panel leaves the other panel open", () => {
     withCleanStore(() => {
-      useSessionUiStore.getState().setPanelMode("viewport", "docked");
+      useSessionUiStore.getState().setPanelMode("files", "docked");
       useSessionUiStore.getState().setPanelMode("agents", "docked");
       useSessionUiStore.getState().setPanelMode("agents", "closed");
 
       const state = useSessionUiStore.getState();
       expect(state.panels.agents.mode).toBe("closed");
-      expect(state.panels.viewport.mode).toBe("docked");
+      expect(state.panels.files.mode).toBe("docked");
     });
   });
 
   test("most recently opened panel takes the rightmost dock slot", () => {
     withCleanStore(() => {
-      useSessionUiStore.getState().setPanelMode("viewport", "docked");
+      useSessionUiStore.getState().setPanelMode("files", "docked");
       useSessionUiStore.getState().setPanelMode("agents", "docked");
 
       // dockOrder is chronological; PanelDockLayer renders it reversed so the
       // most recent open (agents) gets rightOffset 0 (the right edge) and
-      // the viewport shifts left by agents's width.
-      expect(useSessionUiStore.getState().dockOrder).toEqual(["viewport", "agents"]);
+      // the Code panel shifts left by agents's width.
+      expect(useSessionUiStore.getState().dockOrder).toEqual(["files", "agents"]);
     });
   });
 
   test("re-opening an already docked panel keeps its dock slot stable", () => {
     withCleanStore(() => {
-      useSessionUiStore.getState().setPanelMode("viewport", "docked");
+      useSessionUiStore.getState().setPanelMode("files", "docked");
       useSessionUiStore.getState().setPanelMode("agents", "docked");
-      useSessionUiStore.getState().setPanelMode("viewport", "docked");
+      useSessionUiStore.getState().setPanelMode("files", "docked");
 
-      expect(useSessionUiStore.getState().dockOrder).toEqual(["viewport", "agents"]);
+      expect(useSessionUiStore.getState().dockOrder).toEqual(["files", "agents"]);
     });
   });
 
   test("closing or detaching removes a panel from the dock order", () => {
     withCleanStore(() => {
-      useSessionUiStore.getState().setPanelMode("viewport", "docked");
+      useSessionUiStore.getState().setPanelMode("files", "docked");
       useSessionUiStore.getState().setPanelMode("agents", "docked");
-      useSessionUiStore.getState().setPanelMode("viewport", "closed");
+      useSessionUiStore.getState().setPanelMode("files", "closed");
 
       expect(useSessionUiStore.getState().dockOrder).toEqual(["agents"]);
 
@@ -95,124 +95,122 @@ describe("independent panel states", () => {
 
     withCleanStore(() => {
       useSessionUiStore.getState().setPanelMode("projectRoot", "docked");
-      useSessionUiStore.getState().setPanelMode("viewport", "docked");
-      useSessionUiStore.getState().setPanelMode("viewport", "closed");
+      useSessionUiStore.getState().setPanelMode("files", "docked");
+      useSessionUiStore.getState().setPanelMode("files", "closed");
 
       expect(useSessionUiStore.getState().panels.projectRoot.mode).toBe("docked");
     });
   });
 
-  test("viewport and agent runs both participate in dock order independently", () => {
+  test("Code and agent runs both participate in dock order independently", () => {
     withCleanStore(() => {
-      useSessionUiStore.getState().setPanelMode("viewport", "docked");
+      useSessionUiStore.getState().setPanelMode("files", "docked");
       useSessionUiStore.getState().setPanelMode("agents", "docked");
 
-      expect(useSessionUiStore.getState().dockOrder).toEqual(["viewport", "agents"]);
-      expect(useSessionUiStore.getState().panels.viewport.mode).toBe("docked");
+      expect(useSessionUiStore.getState().dockOrder).toEqual(["files", "agents"]);
+      expect(useSessionUiStore.getState().panels.files.mode).toBe("docked");
     });
   });
 });
 
-describe("viewport identity", () => {
-  test("there is a single unified viewport identity; the old dual identities are gone", () => {
-    expect(PANEL_IDS).toContain("viewport");
+describe("code surface identity", () => {
+  test("Code and Live Diff are first-class panels; the old viewport identities are gone", () => {
+    expect(PANEL_IDS).toContain("files");
+    expect(PANEL_IDS).toContain("diff");
+    expect(PANEL_IDS).not.toContain("viewport");
     expect(PANEL_IDS).not.toContain("agentViewport");
     expect(PANEL_IDS).not.toContain("codeViewport");
-    expect(PANEL_CONFIG.viewport.chromeTitle).toBe("Viewport");
+    expect(PANEL_CONFIG.files.chromeTitle).toBe("Code");
+    expect(PANEL_CONFIG.diff.chromeTitle).toBe("Live Diff");
   });
 
-  test("opening the viewport does not close any other panel", () => {
+  test("opening the Code panel does not close any other panel", () => {
     withCleanStore(() => {
       useSessionUiStore.getState().setPanelMode("agents", "docked");
-      useSessionUiStore.getState().setPanelMode("viewport", "docked");
+      useSessionUiStore.getState().setPanelMode("files", "docked");
 
       const state = useSessionUiStore.getState();
       expect(state.panels.agents.mode).toBe("docked");
-      expect(state.panels.viewport.mode).toBe("docked");
+      expect(state.panels.files.mode).toBe("docked");
     });
   });
 
-  test("AgentViewportPanel accepts only the unified viewport panel id", () => {
-    const panelSource = readFileSync(
-      new URL("../src/components/AgentViewportPanel.tsx", import.meta.url),
-      "utf8",
-    ).replace(/\r\n/g, "\n");
-    expect(panelSource).toContain('panelId: "viewport";');
-    expect(panelSource).not.toContain('"agentViewport" | "codeViewport"');
+  test("the retired viewport is absent from production panel routing", () => {
+    expect(appSource).not.toContain("AgentViewportPanel");
+    expect(appSource).not.toContain('panelId === "viewport"');
   });
 
-  test("the viewport stores a clamped docked width", () => {
+  test("the Code panel stores a clamped docked width", () => {
     withCleanStore(() => {
-      useSessionUiStore.getState().setPanelWidth("viewport", 620);
-      expect(useSessionUiStore.getState().panels.viewport.bounds.width).toBe(620);
+      useSessionUiStore.getState().setPanelWidth("files", 620);
+      expect(useSessionUiStore.getState().panels.files.bounds.width).toBe(620);
 
-      useSessionUiStore.getState().setPanelWidth("viewport", 1);
-      expect(useSessionUiStore.getState().panels.viewport.bounds.width).toBe(PANEL_CONFIG.viewport.minWidth);
+      useSessionUiStore.getState().setPanelWidth("files", 1);
+      expect(useSessionUiStore.getState().panels.files.bounds.width).toBe(PANEL_CONFIG.files.minWidth);
 
-      useSessionUiStore.getState().setPanelWidth("viewport", 10_000);
-      expect(useSessionUiStore.getState().panels.viewport.bounds.width).toBe(640);
+      useSessionUiStore.getState().setPanelWidth("files", 10_000);
+      expect(useSessionUiStore.getState().panels.files.bounds.width).toBe(640);
     });
   });
 
-  test("the viewport defaults to the shared viewport width", () => {
+  test("the Code panel defaults to the shared code width", () => {
     withCleanStore(() => {
-      expect(useSessionUiStore.getState().panelDockWidth("viewport")).toBe(DEFAULT_VIEWPORT_DOCKED_WIDTH);
+      expect(useSessionUiStore.getState().panelDockWidth("files")).toBe(DEFAULT_CODE_DOCKED_WIDTH);
     });
   });
 
-  test("the viewport uses its stored width once persisted", () => {
+  test("the Code panel uses its stored width once persisted", () => {
     withCleanStore(() => {
-      useSessionUiStore.getState().setPanelWidth("viewport", 620);
-      expect(useSessionUiStore.getState().panelDockWidth("viewport")).toBe(620);
+      useSessionUiStore.getState().setPanelWidth("files", 620);
+      expect(useSessionUiStore.getState().panelDockWidth("files")).toBe(620);
     });
   });
 });
 
 describe("panel control wiring", () => {
-  test("the solo-dock helper is gone; tools menu items use shared panel toggling", () => {
+  test("the solo-dock helper is gone; workstation menu items use shared panel toggling", () => {
     expect(appSource).not.toContain("openSoloDockedPanel");
     expect(appSource).toContain("async function togglePanelDocked");
     expect(appSource).toContain("void togglePanelDocked(action)");
   });
 
-  test("Tools opens the viewport explicitly and mode-independently", () => {
-    // The Tools handler routes to the panel named by the action; it never reads
-    // interactionMode to decide which viewport to open.
-    const handler = appSource.match(/const handleToolAction = \(action: ToolsDrawerAction\) => \{[\s\S]*?\n  \};/)?.[0] ?? "";
-    expect(handler).toContain("void togglePanelDocked(action)");
-    expect(handler).not.toContain("interactionMode");
+  test("the Tools rail item and drawer are gone", () => {
+    expect(appSource).not.toContain('id: "tools", icon:');
+    expect(appSource).not.toContain("function ToolsDrawer(");
   });
 
   test("mode switches do not auto-open panels", () => {
     // Panels are session-owned view state. Mode changes only update chat
-    // metadata; explicit Tools actions and plan acceptance open destinations.
+    // metadata; explicit workstation actions and plan acceptance open destinations.
     expect(appSource).not.toContain("Mode changes open");
     expect(appSource).not.toContain("agentViewportOpenByDefault");
     expect(appSource).not.toContain('void openPanelDocked("agents");');
     expect(appSource).not.toContain('void openPanelDocked("projectRoot");');
   });
 
-  test("project root opens as a workspace tile with a close affordance", () => {
+  test("project root uses the workspace tab as its only title and close chrome", () => {
     // Project Root is a surface in the session's grid, not an aside the shell
-    // draws from a panel mode. Its close button closes that tile.
+    // draws from a panel mode. The outer workspace tab already names and closes
+    // the tile, so the drawer must not duplicate either control internally.
     expect(appSource).toContain('{surface.kind === "projectRoot" && (');
-    expect(appSource).toContain("<CodeFilesDrawer onClose={() => closeWorkstationView(surface)} />");
-    expect(appSource).toContain('data-panel-close="projectRoot"');
+    expect(appSource).toContain("<CodeFilesDrawer />");
+    expect(appSource).not.toContain('data-panel-close="projectRoot"');
+    expect(appSource).not.toContain('title="Close Project Root"');
     expect(appSource).not.toContain("{projectRootOpen && <CodeFilesDrawer />}");
     expect(appSource).not.toContain('{interactionMode === "code" && <CodeFilesDrawer />}');
   });
 
-  test("project root panel header and empty state use user-facing language", () => {
+  test("project root omits redundant internal title chrome and keeps a user-facing empty state", () => {
     const drawer = appSource.match(/function CodeFilesDrawer\([\s\S]*?\n\}\n\nfunction /)?.[0] ?? "";
-    expect(drawer).toContain(">\n          Project Root\n        </span>");
+    expect(drawer).not.toContain(">\n          Project Root\n        </span>");
     expect(drawer).toContain("Select a project root folder to begin.");
-    // The composer chip may keep its "select root" label, but the panel header
-    // and empty state must not surface raw technical copy.
+    // The composer chip may keep its "select root" label, but the empty state
+    // must not surface raw technical copy.
     expect(drawer).not.toContain("No workspace files loaded");
     expect(drawer).not.toContain("TOOL_FAILED");
   });
 
-  test("Project Root carries no geometry of its own while temporary drawers keep the rail grid", () => {
+  test("Project Root carries no geometry of its own while the Sessions drawer keeps the rail grid", () => {
     // Project Root is a tile now: the grid places and sizes it, so the drawer
     // fills its host instead of anchoring itself to the left rail. The
     // temporary drawers are still asides and still keep the rail grid.
@@ -225,15 +223,9 @@ describe("panel control wiring", () => {
     const sessions = appSource.match(/data-session-sidebar="chat"[\s\S]*?className="([^"]*)"/)?.[1] ?? "";
     expect(sessions).toContain("left-[60px]");
     expect(sessions).toContain("top-4");
-    expect(sessions).toContain("z-40");
-
-    const toolsDrawer = appSource.match(/function ToolsDrawer\(\{[\s\S]*?className="(absolute left-\[[^"]*)"/)?.[1] ?? "";
-    expect(toolsDrawer).toContain("left-[60px]");
-    expect(toolsDrawer).toContain("top-4");
-    expect(toolsDrawer).toContain("z-40");
+    expect(sessions).toContain("z-[110]");
 
     // The temporary panels no longer carry the old 16px offset (left-[76px]).
-    expect(toolsDrawer).not.toContain("left-[76px]");
     expect(sessions).not.toContain("left-[76px]");
   });
 
@@ -250,10 +242,10 @@ describe("panel control wiring", () => {
     expect(layer).not.toContain("panelDockWidth(panelId)");
   });
 
-  test("the viewport resize uses an invisible left-border hit zone", () => {
+  test("the Code panel resize uses an invisible left-border hit zone", () => {
     const chrome = appSource.match(/function PanelChrome\([\s\S]*?\n\}\n\nfunction CodeFilesDrawer/)?.[0] ?? "";
 
-    expect(chrome).toContain('panelId === "viewport"');
+    expect(chrome).toContain('panelId === "files"');
     expect(chrome).toContain("onPointerDown={startPanelResize}");
     expect(chrome).toContain('data-panel-resize-edge="left"');
     expect(chrome).toContain("cursor-ew-resize");
@@ -263,9 +255,12 @@ describe("panel control wiring", () => {
   });
 
   test("composer workspace root chip launches the folder picker", () => {
-    const chip = appSource.match(/function WorkspaceRootChip\(\{ root[^}]*\}[\s\S]*?\n\}/)?.[0] ?? "";
-    expect(chip).toContain("pickWorkspaceRoot");
-    expect(chip).toContain("onClick");
+    const start = appSource.indexOf("function WorkspaceSetupControls");
+    const end = appSource.indexOf("// \"Restore workspace to before this turn\"", start);
+    const controls = appSource.slice(start, end);
+    expect(controls).toContain("pickWorkspaceRoot");
+    expect(controls).toContain("handleRootClick");
+    expect(controls).toContain("onClick={handleRootClick}");
   });
 });
 
@@ -300,8 +295,10 @@ describe("detached panel dock routing", () => {
     const source = readFileSync(new URL("../src/panels/panelController.ts", import.meta.url), "utf8");
 
     expect(source).toContain('import { listen, emit, type UnlistenFn } from "@tauri-apps/api/event";');
-    expect(source).toContain("await emit(PANEL_DOCK_REQUESTED_EVENT, { panelId, sessionId: ownerSessionId });");
-    expect(source).toContain("await getCurrentWebviewWindow().close();");
+    expect(source).toContain("await emit(PANEL_DOCK_REQUESTED_EVENT, { panelId, parentSessionId });");
+    expect(source).toContain("event.payload.parentSessionId?.trim()");
+    expect(source).not.toContain("await getCurrentWebviewWindow().close();");
+    expect(source).toContain("The main window closes us only after it has inserted the panel");
     expect(source).toContain('console.warn("[panel] dock request emit failed"');
     expect(source).not.toContain('emitTo("main"');
     expect(source).toContain(".setPanelModeForSession(sessionId, panelId");

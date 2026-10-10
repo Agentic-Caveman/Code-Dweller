@@ -42,5 +42,7 @@ describe("assistant source references", () => {
   test("does not treat a directory or ordinary prose as a source", () => {
     expect(parseSourceReference("E:/repo/src")).toBeNull();
     expect(parseSourceReference("run_command")).toBeNull();
+    expect(parseSourceReference("javascript:alert(1).md")).toBeNull();
+    expect(parseSourceReference("data:text/plain,report.md")).toBeNull();
   });
 });

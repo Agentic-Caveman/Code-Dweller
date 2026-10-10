@@ -49,6 +49,10 @@ export interface PermissionRequestEvent extends ExecutionEvent, PermissionReques
   protectedBoundary?: boolean;
   riskScope?: string;
   requestedGrantScope?: string;
+  // The widest grant this prompt may produce. "session" (a vaulted-credential
+  // spend) hides the Standing Permission option; the backend never stores one
+  // for such a prompt regardless.
+  grantScopeCeiling?: "session";
   fallbackUsed?: boolean;
   fallbackReason?: string;
   classifierTraceRef?: string;
@@ -515,11 +519,16 @@ export function permissionRequestsForSession(
 export function globalRunPermissionPrompts(
   state: Pick<PermissionStore, "requestsBySession">,
   onScreenSessionId: string | null | undefined,
+  sessionsWithMountedPrompt: ReadonlySet<string> = new Set(),
 ): PermissionRequestEvent[] {
   const active = sessionKey(onScreenSessionId);
   const prompts: PermissionRequestEvent[] = [];
   for (const [key, requests] of Object.entries(state.requestsBySession)) {
-    if (key === active || key === UNSCOPED_PERMISSION_SESSION) continue;
+    if (
+      key === active
+      || key === UNSCOPED_PERMISSION_SESSION
+      || sessionsWithMountedPrompt.has(key)
+    ) continue;
     for (const request of requests) {
       if (request.runDisplayName && request.parentSessionId) prompts.push(request);
     }

@@ -1,0 +1,42 @@
+{
+  "schemaVersion": 1,
+  "component": "llama-runtime",
+  "lane": "cuda",
+  "testedAt": "2026-10-07",
+  "installedVersion": "cuda-v0.6.0-experimental-ddd7c5047b49",
+  "identityScheme": "artifact-v2",
+  "componentSha256": "ddd7c5047b49ef1e64acc51c6fc96fceaf73057f319dc5d54d73b0fd98f1eddf",
+  "upstreamTag": "v0.6.0",
+  "upstreamCommit": "d81235049384534c167caea52b85a694f6103d14",
+  "upstreamBuild": 11429,
+  "sourcePatch": "src-tauri/patches/llama-v0.6.0-tested-oct7.patch",
+  "sourcePatchSha256": "71d6635fa453d584f49040104cd26f5fd4f92bfb9a4591a4c0037578baa0c7a1",
+  "patchSource": "local dirty working-tree diff relative to upstreamCommit; supersedes b10868-era patches",
+  "featureProvenance": "thecodacus/perf commit 27c54b4 plus Code Dweller modifications",
+  "cudaArchitectures": [86, 120],
+  "oct7Cuda": {
+    "currentSha256": "3bb7d19c2fa7cccb77d81660edb21b05c0fa28de14745b8b6bcdc92027fb80fd",
+    "supersededOct5Sha256": "b5dd45ef865c84369b67afbab14f93e5161026174c7194f3bc88445ebb65d450",
+    "removedLauncherMarker": "AllReduce launch worker",
+    "excludedUntrackedSource": "ggml/src/ggml-cuda/ar-worker.hpp",
+    "note": "The tested October 7 CUDA DLL no longer contains the old launch-worker marker. The stale untracked ar-worker.hpp is not in this patch. Never reapply llama-tensor-concurrent-ar.patch on top of this snapshot."
+  },
+  "files": [
+    {"path":"LICENSE.llama.cpp.txt","bytes":1790,"sha256":"94cb968b7414a848c068f0c0670a02fd0e9c24d0c614ec5cde401490fda66106"},
+    {"path":"llama/cuda/cublas64_13.dll","bytes":51870320,"sha256":"f1d500d0cd892f5b8c6b6cdbffd82d0c55d5f5427215668e7ceb55aeeccc1b63"},
+    {"path":"llama/cuda/cublasLt64_13.dll","bytes":460301424,"sha256":"b592cd016d7673e9cb97716a22b27c4010ee635377a3ba28f37070a9bdb76a68"},
+    {"path":"llama/cuda/cudart64_13.dll","bytes":551024,"sha256":"b00ca6f53699120da815bf3e06e2e4285fae2f201235b883dcbb50eec51e2a2a"},
+    {"path":"llama/cuda/ggml-base.dll","bytes":681984,"sha256":"8c846530b29308326c3bd9968d6787f74200a28e06171ff79ad2f754df1faa12"},
+    {"path":"llama/cuda/ggml-cpu.dll","bytes":1196032,"sha256":"8729cfcf5bd281c807837afba7ff7c18101afc389eff3b238589bcd9f9c3ebf0"},
+    {"path":"llama/cuda/ggml-cuda.dll","bytes":92183552,"sha256":"3bb7d19c2fa7cccb77d81660edb21b05c0fa28de14745b8b6bcdc92027fb80fd"},
+    {"path":"llama/cuda/ggml.dll","bytes":63488,"sha256":"ce509ddd8b7701d4c70717b638bcc30f4ebf3535ab9388025aceaffb2247c086"},
+    {"path":"llama/cuda/llama-common.dll","bytes":8302592,"sha256":"f3d79cc8250bb8dec050330c13868ba5ee571c53d079222c672beccba9b3683c"},
+    {"path":"llama/cuda/llama-fit-params-impl.dll","bytes":115200,"sha256":"262d9006de2dbd64eb12be9fc0b2cc2af5af21567f47be2c4742b3748d2a86b0"},
+    {"path":"llama/cuda/llama-fit-params.exe","bytes":10752,"sha256":"2f1bd480c094a88d6e199945c86e3631d4d429b6907544452ffaba1e8a3c97a0"},
+    {"path":"llama/cuda/llama-server-impl.dll","bytes":6550016,"sha256":"2f1d33d421c43cf86dcd3624d0c1892bc077f004691ede5bba988a027e5d3c72"},
+    {"path":"llama/cuda/llama-server.exe","bytes":10752,"sha256":"eed8905a6c655179c0fec5c502561c25ab3d62b2ab12dc257473730a91c00589"},
+    {"path":"llama/cuda/llama.dll","bytes":2752512,"sha256":"5e2339cc3d919603e745d69177a0f768beaced604c3fb312bdd9e3102f606a58"},
+    {"path":"llama/cuda/mtmd.dll","bytes":2472960,"sha256":"c8e12ba8a218fb0312cedf2f08ba2ba3046f22a2191ac755a3bdcb594a0b9408"},
+    {"path":"llama/cuda/vcomp140.dll","bytes":212920,"sha256":"95d4ce4a6802d1e18b5e0e1722cc30ea72ca7e033f83828f05c0b7b993fe7cbf"}
+  ]
+}

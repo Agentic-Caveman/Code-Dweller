@@ -315,6 +315,12 @@ struct PersistedPermissionsFile {
     counts_hmac: Option<String>,
 }
 
+#[derive(Debug)]
+enum PermissionStoreReadError {
+    Malformed(serde_json::Error),
+    Unreadable(std::io::Error),
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PreApprovalState {
@@ -431,6 +437,15 @@ impl PermissionBrokerState {
     }
 
     fn initialize_inner(&self, paths: &CodeDwellerPaths) {
+        self.initialize_with_keyring(paths, keyring_get, keyring_set);
+    }
+
+    fn initialize_with_keyring(
+        &self,
+        paths: &CodeDwellerPaths,
+        get_key: impl Fn(&str) -> Result<Option<String>, String>,
+        set_key: impl Fn(&str, &str) -> Result<(), String>,
+    ) {
         let mut inner = self.inner.lock().unwrap();
         if std::env::var("CODE_DWELLER_FORCE_PERMISSION_BROKER_DEGRADED").is_ok() {
             enter_degraded(
@@ -440,37 +455,14 @@ impl PermissionBrokerState {
             return;
         }
 
-        if let Err(error) = ensure_permissions_file(paths) {
-            enter_degraded(
-                &mut inner,
-                &format!("create permissions store failed: {error:?}"),
-            );
-            return;
-        }
-
-        let signed_store_existed = has_signed_store(paths);
-        let key = match keyring_get(BROKER_KEY_TARGET) {
-            Ok(Some(key)) => key,
-            Ok(None) => {
-                if signed_store_existed || keyring_get(SEQUENCE_TARGET).ok().flatten().is_some() {
-                    enter_degraded(
-                        &mut inner,
-                        "permission broker key is missing but prior signed security state exists",
-                    );
-                    return;
-                }
-                let fresh = broker_secret();
-                if let Err(error) = keyring_set(BROKER_KEY_TARGET, &fresh)
-                    .and_then(|_| keyring_set(SEQUENCE_TARGET, "0"))
-                {
-                    enter_degraded(
-                        &mut inner,
-                        &format!("keyring unavailable during broker init: {error}"),
-                    );
-                    return;
-                }
-                fresh
-            }
+        drop(inner);
+        let store = match self.read_store(paths) {
+            Ok(store) => store,
+            Err(_) => return,
+        };
+        let mut inner = self.inner.lock().unwrap();
+        let key = match get_key(BROKER_KEY_TARGET) {
+            Ok(key) => key,
             Err(error) => {
                 enter_degraded(
                     &mut inner,
@@ -480,11 +472,52 @@ impl PermissionBrokerState {
             }
         };
 
-        let sequence = keyring_get(SEQUENCE_TARGET)
-            .ok()
-            .flatten()
-            .and_then(|value| value.parse::<u64>().ok())
-            .unwrap_or(0);
+        let sequence = match get_key(SEQUENCE_TARGET) {
+            Ok(Some(value)) => match value.parse::<u64>() {
+                Ok(sequence) => Some(sequence),
+                Err(error) => {
+                    enter_degraded(&mut inner, &format!("malformed permission sequence: {error}"));
+                    return;
+                }
+            },
+            Ok(None) => None,
+            Err(error) => {
+                enter_degraded(&mut inner, &format!("read permission sequence failed: {error}"));
+                return;
+            }
+        };
+        let fresh_install = store.is_none() && key.is_none() && sequence.is_none();
+        let key = match key {
+            Some(key) => key,
+            None if fresh_install => {
+                let fresh = broker_secret();
+                if let Err(error) = set_key(BROKER_KEY_TARGET, &fresh)
+                    .and_then(|_| set_key(SEQUENCE_TARGET, "0"))
+                {
+                    enter_degraded(
+                        &mut inner,
+                        &format!("keyring unavailable during broker init: {error}"),
+                    );
+                    return;
+                }
+                fresh
+            }
+            None => {
+                enter_degraded(
+                    &mut inner,
+                    "permission broker key is missing but prior security state exists",
+                );
+                return;
+            }
+        };
+        let sequence = match sequence {
+            Some(sequence) => sequence,
+            None if fresh_install => 0,
+            None => {
+                enter_degraded(&mut inner, "permission sequence is missing for existing security state");
+                return;
+            }
+        };
         inner.key = Some(key);
         inner.sequence = sequence;
         inner.mode = BrokerMode::Healthy;
@@ -528,36 +561,18 @@ impl PermissionBrokerState {
     }
 
     fn initialize_store(&self, paths: &CodeDwellerPaths) -> CommandResult<()> {
-        let stored_sequence = self.inner.lock().unwrap().sequence;
-        let parsed = match read_raw_file_result(paths) {
-            Ok(Some(file)) => file,
-            Ok(None) => empty_persisted_file(),
-            Err(()) => {
-                // A store that exists but cannot be parsed, when we have prior
-                // signed history (sequence > 0), is an integrity failure — not a
-                // fresh install. Do not regenerate over it: preserve and notify.
-                if stored_sequence > 0 {
-                    self.recover_from_tamper(
-                        paths,
-                        "permission-store-malformed",
-                        "permission store is present but could not be parsed",
-                    )?;
-                    return Ok(());
-                }
-                empty_persisted_file()
-            }
-        };
+        let parsed = self.read_store(paths)?.unwrap_or_else(empty_persisted_file);
         let has_standing = !parsed.standing.is_empty();
         let looks_signed = parsed
             .standing
             .values()
             .all(|entry| !entry.hmac.trim().is_empty());
         if has_standing && !looks_signed {
-            self.persist_standing_change(paths, BTreeMap::new(), BTreeMap::new())?;
+            self.persist_standing_change(paths, BTreeMap::new(), BTreeMap::new(), true)?;
             return Ok(());
         }
         if !has_standing && parsed.sequence == 0 && parsed.counts_hmac.is_none() {
-            self.persist_standing_change(paths, BTreeMap::new(), parsed.allow_counts)?;
+            self.persist_standing_change(paths, BTreeMap::new(), parsed.allow_counts, false)?;
             return Ok(());
         }
         let verified = self.read_verified_file(paths)?;
@@ -583,7 +598,7 @@ impl PermissionBrokerState {
             }
         }
         if changed {
-            self.persist_standing_change(paths, migrated, BTreeMap::new())?;
+            self.persist_standing_change(paths, migrated, BTreeMap::new(), true)?;
         }
         Ok(())
     }
@@ -705,7 +720,15 @@ impl PermissionBrokerState {
         self.integrity_status()
     }
 
-    fn snapshot(
+    pub(crate) fn pending_views(&self) -> Vec<PendingPermissionView> {
+        let inner = self.inner.lock().unwrap();
+        inner.pending.iter().map(|(id, request)| PendingPermissionView {
+            request_id: id.clone(), session_id: request.session_id.clone(),
+            action_type: request.action_type.clone(), description: request.description.clone(), suggestion_shown: request.suggestion_shown,
+        }).collect()
+    }
+
+    pub(crate) fn snapshot(
         &self,
         paths: &CodeDwellerPaths,
         session_id: Option<&str>,
@@ -1042,9 +1065,12 @@ impl PermissionBrokerState {
                 .or_default()
                 .insert(grant_key.to_string());
             drop(inner);
-            if changed {
-                bump_execution_permission_revision_unlocked(paths);
-            }
+            // Adding authority cannot invalidate a permit that was already
+            // admitted. Bumping the revocation epoch here made one worker's
+            // freshly-approved grant stale a sibling permit while it waited
+            // for a launch/mutation barrier. Revocations and integrity loss
+            // still bump the epoch below.
+            let _ = changed;
             return Ok(());
         }
         if self.security_state().mode != BrokerMode::Healthy {
@@ -1056,7 +1082,7 @@ impl PermissionBrokerState {
             next.insert(action, entry.granted_at);
         }
         next.insert(grant_key.to_string(), Utc::now().to_rfc3339());
-        self.persist_standing_change(paths, next, current.allow_counts)
+        self.persist_standing_change(paths, next, current.allow_counts, false)
     }
 
     fn revoke_session_standing(
@@ -1105,7 +1131,7 @@ impl PermissionBrokerState {
                     next.insert(action, entry.granted_at);
                 }
             }
-            self.persist_standing_change(paths, next, current.allow_counts)?;
+            self.persist_standing_change(paths, next, current.allow_counts, true)?;
         }
         emit_permission_event(
             app,
@@ -1143,6 +1169,38 @@ impl PermissionBrokerState {
         })
     }
 
+    fn read_store(&self, paths: &CodeDwellerPaths) -> CommandResult<Option<PersistedPermissionsFile>> {
+        match read_raw_file_result(paths) {
+            Ok(file) => Ok(file),
+            Err(error) => {
+                let (reason_code, detail, malformed) = match error {
+                    PermissionStoreReadError::Malformed(error) => (
+                        "permission-store-malformed",
+                        format!("parse permission store failed: {error}"),
+                        true,
+                    ),
+                    PermissionStoreReadError::Unreadable(error) => (
+                        "permission-store-unreadable",
+                        format!("read permission store failed: {error}"),
+                        false,
+                    ),
+                };
+                let _launch_guard = acquire_execution_permission_launch_guard()
+                    .map_err(CommandError::PermissionFailed)?;
+                let mut inner = self.inner.lock().unwrap();
+                enter_degraded(&mut inner, &detail);
+                inner.session_standing.clear();
+                inner.tamper_active |= malformed;
+                inner.tamper_reason = Some(reason_code.to_string());
+                inner.tamper_acknowledged = false;
+                inner.tamper_notified = false;
+                drop(inner);
+                bump_execution_permission_revision_unlocked(paths);
+                Err(CommandError::PermissionFailed(detail))
+            }
+        }
+    }
+
     fn read_verified_file(&self, paths: &CodeDwellerPaths) -> CommandResult<VerifiedFile> {
         let empty = VerifiedFile::default();
         let (key, stored_sequence, tamper_active) = {
@@ -1154,23 +1212,7 @@ impl PermissionBrokerState {
             return Ok(empty);
         }
 
-        let parsed = match read_raw_file_result(paths) {
-            Ok(Some(file)) => file,
-            Ok(None) => empty_persisted_file(),
-            Err(()) => {
-                // Present but unparseable with prior signed history: integrity
-                // failure, not a fresh store.
-                if stored_sequence > 0 {
-                    self.recover_from_tamper(
-                        paths,
-                        "permission-store-malformed",
-                        "permission store is present but could not be parsed",
-                    )?;
-                    return Ok(empty);
-                }
-                empty_persisted_file()
-            }
-        };
+        let parsed = self.read_store(paths)?.unwrap_or_else(empty_persisted_file);
         if parsed.sequence < stored_sequence {
             self.recover_from_tamper(
                 paths,
@@ -1398,6 +1440,7 @@ impl PermissionBrokerState {
         paths: &CodeDwellerPaths,
         standing: BTreeMap<String, String>,
         allow_counts: BTreeMap<String, u32>,
+        invalidate_queued_execution: bool,
     ) -> CommandResult<()> {
         let _launch_guard = acquire_execution_permission_launch_guard()
             .map_err(CommandError::PermissionFailed)?;
@@ -1442,7 +1485,9 @@ impl PermissionBrokerState {
         };
         write_permissions_file(paths, &file)?;
         self.commit_sequence(next_sequence)?;
-        bump_execution_permission_revision_unlocked(paths);
+        if invalidate_queued_execution {
+            bump_execution_permission_revision_unlocked(paths);
+        }
         Ok(())
     }
 
@@ -1567,6 +1612,18 @@ pub fn permission_respond(
     } else {
         None
     };
+    let owner = response.session_id.clone();
+    let request_id = response.request_id.clone();
+    let label = decision_str(response.decision);
+    let notify = |result: PermissionRespondResult| {
+        if result.success {
+            if let Some(session) = owner.as_deref() {
+                crate::messaging_delivery::notify_status(&app, session, &format!("permission-resolved:{request_id}"),
+                    &format!("Permission request resolved ({label}). Execution follows that decision."));
+            }
+        }
+        Ok(result)
+    };
     // PERM-AWAIT-001: a chat tool call that is paused at the permission boundary
     // registers a pending waiter keyed by the same id used in the prompt event.
     // Resolve that waiter first so the blocked tool call resumes (or is denied)
@@ -1574,12 +1631,12 @@ pub fn permission_respond(
     if let Some(result) =
         resolve_pending_tool_permission(pending_tools.inner(), &response, broker_result.clone())?
     {
-        return Ok(result);
+        return notify(result);
     }
     if let Some(result) = broker_result {
-        return Ok(result);
+        return notify(result);
     }
-    broker.respond_permission(&app, paths.inner(), response)
+    notify(broker.respond_permission(&app, paths.inner(), response)?)
 }
 
 /// Resolve a paused chat tool call if `response.request_id` matches a pending
@@ -1785,33 +1842,19 @@ fn enter_degraded(inner: &mut PermissionInner, reason: &str) {
     inner.degraded_reason = Some(reason.to_string());
 }
 
-fn has_signed_store(paths: &CodeDwellerPaths) -> bool {
-    read_raw_file(paths)
-        .map(|file| {
-            file.sequence > 0
-                && file
-                    .standing
-                    .values()
-                    .any(|entry| !entry.hmac.trim().is_empty())
-        })
-        .unwrap_or(false)
-}
-
-fn read_raw_file(paths: &CodeDwellerPaths) -> Option<PersistedPermissionsFile> {
-    serde_json::from_str(&fs::read_to_string(permissions_path(paths)).ok()?).ok()
-}
-
 /// Distinguish an absent store (`Ok(None)`) from one that exists but cannot be
-/// parsed (`Err(())`). Unreadable-for-I/O is treated as absent (a recoverable
-/// I/O error), so only a present-but-corrupt file is flagged as malformed.
-fn read_raw_file_result(paths: &CodeDwellerPaths) -> Result<Option<PersistedPermissionsFile>, ()> {
+/// parsed or read. Only NotFound has first-run semantics; errors preserve evidence.
+fn read_raw_file_result(
+    paths: &CodeDwellerPaths,
+) -> Result<Option<PersistedPermissionsFile>, PermissionStoreReadError> {
     let body = match fs::read_to_string(permissions_path(paths)) {
         Ok(body) => body,
-        Err(_) => return Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(PermissionStoreReadError::Unreadable(error)),
     };
     serde_json::from_str::<PersistedPermissionsFile>(&body)
         .map(Some)
-        .map_err(|_| ())
+        .map_err(PermissionStoreReadError::Malformed)
 }
 
 /// Safe, secret-free payload for the `securityTamperDetected` surface. Never
@@ -1872,11 +1915,7 @@ fn verify_fresh_signed_store(
     sequence: u64,
 ) -> CommandResult<()> {
     let parsed = read_raw_file_result(paths)
-        .map_err(|()| {
-            CommandError::PermissionFailed(
-                "verify replacement store: malformed permissions store".to_string(),
-            )
-        })?
+        .map_err(|error| CommandError::PermissionFailed(format!("verify replacement store: {error:?}")))?
         .ok_or_else(|| {
             CommandError::PermissionFailed(
                 "verify replacement store: missing permissions store".to_string(),
@@ -1917,25 +1956,6 @@ fn empty_persisted_file() -> PersistedPermissionsFile {
         allow_counts: BTreeMap::new(),
         counts_hmac: None,
     }
-}
-
-fn ensure_permissions_file(paths: &CodeDwellerPaths) -> CommandResult<()> {
-    let path = permissions_path(paths);
-    if path.exists() {
-        return Ok(());
-    }
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|error| {
-            CommandError::PermissionFailed(format!("create permissions dir: {error}"))
-        })?;
-    }
-    fs::write(
-        path,
-        serde_json::to_vec_pretty(&empty_persisted_file()).map_err(|error| {
-            CommandError::PermissionFailed(format!("serialize permissions: {error}"))
-        })?,
-    )
-    .map_err(|error| CommandError::PermissionFailed(format!("write permissions: {error}")))
 }
 
 fn write_permissions_file(
@@ -2152,6 +2172,230 @@ mod tests {
     }
 
     const KEY: &str = "test-broker-key-0123456789abcdef";
+
+    fn startup_with_keys(
+        paths: &CodeDwellerPaths,
+        key: Result<Option<&str>, &str>,
+        sequence: Result<Option<&str>, &str>,
+    ) -> (PermissionBrokerState, Vec<String>) {
+        use std::cell::RefCell;
+        let values = RefCell::new(HashMap::from([
+            (BROKER_KEY_TARGET.to_string(), key.map(|value| value.map(str::to_string)).map_err(str::to_string)),
+            (SEQUENCE_TARGET.to_string(), sequence.map(|value| value.map(str::to_string)).map_err(str::to_string)),
+        ]));
+        let writes = RefCell::new(Vec::new());
+        let broker = PermissionBrokerState::for_test(BrokerMode::Uninitialized, None, 0);
+        broker.initialize_with_keyring(
+            paths,
+            |target| values.borrow().get(target).unwrap().clone(),
+            |target, value| {
+                writes.borrow_mut().push(target.to_string());
+                values.borrow_mut().insert(target.to_string(), Ok(Some(value.to_string())));
+                Ok(())
+            },
+        );
+        (broker, writes.into_inner())
+    }
+
+    #[test]
+    fn startup_missing_store_key_and_sequence_creates_healthy_signed_state() {
+        let paths = temp_paths();
+        assert!(!permissions_path(&paths).exists());
+        let (broker, writes) = startup_with_keys(&paths, Ok(None), Ok(None));
+        assert!(broker.integrity_status().is_trusted());
+        let file = read_raw_file_result(&paths).unwrap().unwrap();
+        assert!(file.standing.is_empty());
+        assert_eq!(file.sequence, broker.inner.lock().unwrap().sequence);
+        let key = broker.inner.lock().unwrap().key.clone().unwrap();
+        assert!(verify_hmac(&key, &counts_payload(file.sequence, &file.allow_counts),
+            file.counts_hmac.as_deref().unwrap()));
+        assert_eq!(writes, vec![BROKER_KEY_TARGET, SEQUENCE_TARGET]);
+    }
+
+    #[test]
+    fn startup_valid_signed_store_preserves_standing_authority() {
+        let paths = temp_paths();
+        write_permissions_file(&paths, &signed_file(KEY, 4, &[(registry::WRITE, "t")])).unwrap();
+        let before = fs::read(permissions_path(&paths)).unwrap();
+        let (broker, writes) = startup_with_keys(&paths, Ok(Some(KEY)), Ok(Some("4")));
+        assert!(broker.integrity_status().is_trusted());
+        assert_eq!(broker.inner.lock().unwrap().sequence, 4);
+        assert!(matches!(broker.check_standing(&paths, registry::WRITE, None).unwrap(),
+            Some(PermissionStandingScope::Persistent)));
+        assert_eq!(fs::read(permissions_path(&paths)).unwrap(), before);
+        assert!(writes.is_empty());
+    }
+
+    #[test]
+    fn startup_unsigned_legacy_store_with_known_keys_migrates_safely() {
+        let paths = temp_paths();
+        let mut legacy = empty_persisted_file();
+        legacy.standing.insert(registry::WRITE.to_string(), StoredStanding {
+            scope: "persistent".to_string(),
+            granted_at: "t".to_string(),
+            nonce: String::new(),
+            hmac: String::new(),
+        });
+        write_permissions_file(&paths, &legacy).unwrap();
+        let (broker, writes) = startup_with_keys(&paths, Ok(Some(KEY)), Ok(Some("0")));
+        assert!(broker.integrity_status().is_trusted());
+        assert!(broker.check_standing(&paths, registry::WRITE, None).unwrap().is_none());
+        let migrated = read_raw_file_result(&paths).unwrap().unwrap();
+        assert!(migrated.standing.is_empty());
+        assert_eq!(migrated.sequence, 1);
+        assert!(verify_hmac(KEY, &counts_payload(migrated.sequence, &migrated.allow_counts),
+            migrated.counts_hmac.as_deref().unwrap()));
+        assert!(writes.is_empty(), "legacy migration must retain the known signing key");
+    }
+
+    #[test]
+    fn startup_malformed_zero_and_positive_history_preserves_suspect_bytes() {
+        for sequence in ["0", "4"] {
+            let paths = temp_paths();
+            let suspect = b"malformed permission store evidence";
+            fs::write(permissions_path(&paths), suspect).unwrap();
+            let (broker, writes) = startup_with_keys(&paths, Ok(Some(KEY)), Ok(Some(sequence)));
+            assert!(!broker.integrity_status().is_trusted());
+            assert!(broker.tamper_active_for_test());
+            assert_eq!(broker.reason_for_test().as_deref(), Some("permission-store-malformed"));
+            assert_eq!(fs::read(permissions_path(&paths)).unwrap(), suspect);
+            assert_eq!(fs::read_dir(&paths.config).unwrap().count(), 1, "no automatic quarantine or replacement");
+            assert!(writes.is_empty());
+        }
+    }
+
+    #[test]
+    fn startup_malformed_store_without_keys_cannot_mint_fresh_authority() {
+        let paths = temp_paths();
+        fs::write(permissions_path(&paths), b"malformed evidence").unwrap();
+        let (broker, writes) = startup_with_keys(&paths, Ok(None), Ok(None));
+        assert!(!broker.integrity_status().is_trusted());
+        assert!(writes.is_empty(), "failed store detection must not mint a broker key");
+        assert_eq!(fs::read(permissions_path(&paths)).unwrap(), b"malformed evidence");
+    }
+
+    #[test]
+    fn startup_unreadable_store_is_not_missing_and_does_not_reset_keys() {
+        let paths = temp_paths();
+        fs::create_dir(permissions_path(&paths)).unwrap();
+        let evidence = permissions_path(&paths).join("evidence");
+        fs::write(&evidence, b"suspect evidence").unwrap();
+        let (broker, writes) = startup_with_keys(&paths, Ok(None), Ok(None));
+        assert!(matches!(broker.integrity_status(), IntegrityStatus::Degraded(_)));
+        assert!(writes.is_empty(), "an unreadable store must not be treated as first-run state");
+        assert!(permissions_path(&paths).is_dir());
+        assert_eq!(fs::read(evidence).unwrap(), b"suspect evidence");
+        assert!(read_raw_file_result(&paths).is_err());
+    }
+
+    #[test]
+    fn startup_missing_key_with_signed_store_is_degraded_even_without_sequence_key() {
+        for sequence in [0, 4] {
+            let paths = temp_paths();
+            write_permissions_file(&paths, &signed_file(KEY, sequence, &[])).unwrap();
+            let before = fs::read(permissions_path(&paths)).unwrap();
+            let (broker, writes) = startup_with_keys(&paths, Ok(None), Ok(None));
+            assert!(matches!(broker.integrity_status(), IntegrityStatus::Degraded(_)));
+            assert!(writes.is_empty());
+            assert_eq!(fs::read(permissions_path(&paths)).unwrap(), before);
+        }
+    }
+
+    #[test]
+    fn startup_sequence_read_failure_does_not_create_zero_history() {
+        let paths = temp_paths();
+        write_permissions_file(&paths, &signed_file(KEY, 4, &[(registry::WRITE, "t")])).unwrap();
+        let before = fs::read(permissions_path(&paths)).unwrap();
+        let (broker, writes) = startup_with_keys(&paths, Ok(Some(KEY)), Err("sequence read unavailable"));
+        assert!(matches!(broker.integrity_status(), IntegrityStatus::Degraded(_)));
+        assert!(!broker.integrity_status().is_trusted());
+        assert!(broker.check_standing(&paths, registry::WRITE, None).unwrap().is_none());
+        assert_eq!(fs::read(permissions_path(&paths)).unwrap(), before);
+        assert!(writes.is_empty());
+    }
+
+    #[test]
+    fn startup_malformed_sequence_is_not_fresh_zero() {
+        for value in ["", "garbage", "-1", "18446744073709551616"] {
+            let paths = temp_paths();
+            write_permissions_file(&paths, &signed_file(KEY, 4, &[(registry::WRITE, "t")])).unwrap();
+            let before = fs::read(permissions_path(&paths)).unwrap();
+            let (broker, writes) = startup_with_keys(&paths, Ok(Some(KEY)), Ok(Some(value)));
+            assert!(matches!(broker.integrity_status(), IntegrityStatus::Degraded(_)));
+            assert!(broker.check_standing(&paths, registry::WRITE, None).unwrap().is_none());
+            assert_eq!(fs::read(permissions_path(&paths)).unwrap(), before);
+            assert!(writes.is_empty());
+        }
+    }
+
+    #[test]
+    fn startup_sequence_read_failure_without_key_cannot_mint_authority() {
+        let paths = temp_paths();
+        let (broker, writes) = startup_with_keys(&paths, Ok(None), Err("sequence read unavailable"));
+        assert!(matches!(broker.integrity_status(), IntegrityStatus::Degraded(_)));
+        assert!(writes.is_empty());
+        assert!(!permissions_path(&paths).exists());
+    }
+
+    #[test]
+    fn startup_missing_sequence_with_existing_key_is_degraded() {
+        let paths = temp_paths();
+        write_permissions_file(&paths, &signed_file(KEY, 4, &[(registry::WRITE, "t")])).unwrap();
+        let before = fs::read(permissions_path(&paths)).unwrap();
+        let (broker, writes) = startup_with_keys(&paths, Ok(Some(KEY)), Ok(None));
+        assert!(matches!(broker.integrity_status(), IntegrityStatus::Degraded(_)));
+        assert_eq!(fs::read(permissions_path(&paths)).unwrap(), before);
+        assert!(writes.is_empty());
+    }
+
+    #[test]
+    fn authoritative_read_failure_does_not_become_missing_or_delete_standing() {
+        let paths = temp_paths();
+        let file = signed_file(KEY, 0, &[(registry::WRITE, "t")]);
+        write_permissions_file(&paths, &file).unwrap();
+        let broker = PermissionBrokerState::for_test(BrokerMode::Healthy, Some(KEY), 0);
+        assert!(broker.check_standing(&paths, registry::WRITE, None).unwrap().is_some());
+        broker.set_standing(&paths, registry::WRITE, PermissionStandingScope::Session, Some("chat-a")).unwrap();
+        let revision = execution_permission_revision(&paths);
+        let before = fs::read(permissions_path(&paths)).unwrap();
+        fs::remove_file(permissions_path(&paths)).unwrap();
+        fs::create_dir(permissions_path(&paths)).unwrap();
+        fs::write(permissions_path(&paths).join("preserved-store"), &before).unwrap();
+        assert!(broker.read_permissions(&paths).is_err());
+        assert!(!broker.integrity_status().is_trusted());
+        assert_eq!(execution_permission_revision(&paths), revision + 1);
+        assert!(broker.check_standing(&paths, registry::WRITE, Some("chat-a")).unwrap().is_none());
+        assert!(permissions_path(&paths).is_dir());
+        assert_eq!(fs::read(permissions_path(&paths).join("preserved-store")).unwrap(), before);
+    }
+
+    #[test]
+    fn additive_permission_grant_does_not_invalidate_already_admitted_execution() {
+        let paths = temp_paths();
+        let broker = PermissionBrokerState::for_test(BrokerMode::Healthy, Some(KEY), 0);
+        let initial = execution_permission_revision(&paths);
+
+        broker
+            .set_standing(
+                &paths,
+                registry::WRITE,
+                PermissionStandingScope::Session,
+                Some("chat-grant"),
+            )
+            .unwrap();
+        assert_eq!(
+            execution_permission_revision(&paths),
+            initial,
+            "adding authority must not stale a permit that was already authorized"
+        );
+
+        assert!(broker.revoke_session_standing(&paths, registry::WRITE, Some("chat-grant")));
+        assert_eq!(
+            execution_permission_revision(&paths),
+            initial + 1,
+            "revoking authority must still invalidate queued execution"
+        );
+    }
 
     #[test]
     fn execution_permission_mutation_waits_for_pre_resume_launch_barrier() {
@@ -2383,24 +2627,26 @@ mod tests {
         fs::write(permissions_path(&paths), b"{ this is not valid json").unwrap();
         let broker = PermissionBrokerState::for_test(BrokerMode::Healthy, Some(KEY), 3);
 
-        let verified = broker.read_verified_file(&paths).unwrap();
-        assert!(verified.standing.is_empty());
+        assert!(matches!(broker.read_verified_file(&paths), Err(CommandError::PermissionFailed(_))));
+        assert_eq!(fs::read(permissions_path(&paths)).unwrap(), b"{ this is not valid json");
+        assert!(broker.tamper_active_for_test());
         assert_eq!(
             broker.reason_for_test().as_deref(),
             Some("permission-store-malformed")
         );
     }
 
-    // A malformed store with NO prior history is a fresh install, not tamper.
+    // Malformed input remains an integrity failure even at sequence zero.
     #[test]
-    fn malformed_without_history_is_not_tamper() {
+    fn malformed_without_history_is_tamper_and_preserves_evidence() {
         let paths = temp_paths();
         fs::write(permissions_path(&paths), b"garbage").unwrap();
         let broker = PermissionBrokerState::for_test(BrokerMode::Healthy, Some(KEY), 0);
 
-        let verified = broker.read_verified_file(&paths).unwrap();
-        assert!(verified.standing.is_empty());
-        assert!(!broker.tamper_active_for_test());
+        assert!(matches!(broker.read_verified_file(&paths), Err(CommandError::PermissionFailed(_))));
+        assert!(broker.tamper_active_for_test());
+        assert!(!broker.integrity_status().is_trusted());
+        assert_eq!(fs::read(permissions_path(&paths)).unwrap(), b"garbage");
     }
 
     // Detection: required signing material unavailable => degraded => not trusted.

@@ -143,7 +143,9 @@ class FakeSessionBackend {
         };
       case "boot_get_context":
         return {
-          content: "System prompt for queued lifecycle test",
+          // Names the soul it was asked for, so a test can see which mode a
+          // request was built under.
+          content: `System prompt for queued lifecycle test (${args?.mode ?? "caveman"})`,
           path: "",
           bootPath: "",
           cavemanPath: "",
@@ -303,6 +305,7 @@ type PendingStream = {
   messages: ChatMessage[];
   hostMessageId: string | null;
   sessionId: string | null;
+  interactionMode?: string;
   onToken?: (payload: InferenceTokenPayload, run: InferenceStreamRun) => void;
   resolve: (run: InferenceStreamRun) => void;
   reject: (error: unknown) => void;
@@ -352,6 +355,7 @@ function installFakeInference(): void {
           messages: structuredClone(messages),
           hostMessageId: options.hostMessageId ?? null,
           sessionId,
+          interactionMode: options.interactionMode,
           onToken: options.onToken,
           resolve,
           reject,
@@ -424,6 +428,7 @@ function makeStore(sessionId: string) {
   backend.ensureSession(sessionId);
   store.setState({
     sessionId,
+    workspaceSelection: "just_chatting",
     sessionRevision: 0,
     interactionMode: "caveman",
     sessionTitle: "Queued lifecycle test",
@@ -482,6 +487,39 @@ afterEach(() => {
   __resetChatExecutionGateForTests();
   restoreRuntime();
   restoreRuntime = () => {};
+});
+
+describe("switching interaction mode during a streaming request (three-mode plan §18.1)", () => {
+  test("the running request keeps the soul and mode it started with; the next request uses the new mode", async () => {
+    const sessionId = "session-mode-switch";
+    const store = makeStore(sessionId);
+    const sendA = store.getState().sendMessage("User A", { userMessageId: "user-a" });
+    await waitFor(() => pendingStreams.length === 1, "request A to reach the fake provider");
+    const requestA = pendingStreams[0];
+    expect(requestA.interactionMode).toBe("caveman");
+    expect(payloadText(requestA.messages)).toContain("(caveman)");
+
+    // Presentation re-projects immediately; the request already running does not.
+    await store.getState().setInteractionMode("code");
+    expect(store.getState().interactionMode).toBe("code");
+    emitStreamToken(0, "Partial answer");
+    finishStream(0, "Assistant A");
+    await sendA;
+    await waitFor(() => !store.getState().isStreaming, "request A retirement");
+    expect(pendingStreams).toHaveLength(1);
+    expect(requestA.interactionMode).toBe("caveman");
+    // No duplicate turn state from the switch.
+    expect(store.getState().messages.map((message) => message.id)).toEqual(["user-a", requestA.hostMessageId]);
+
+    const sendB = store.getState().sendMessage("User B", { userMessageId: "user-b" });
+    await waitFor(() => pendingStreams.length === 2, "request B to reach the fake provider");
+    const requestB = pendingStreams[1];
+    expect(requestB.interactionMode).toBe("code");
+    expect(payloadText(requestB.messages)).toContain("(code)");
+    expect(payloadText(requestB.messages)).not.toContain("(caveman)");
+    finishStream(1, "Assistant B");
+    await sendB;
+  });
 });
 
 describe("queued Human production lifecycle", () => {

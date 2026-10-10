@@ -48,6 +48,7 @@ pub enum ToolCallStatus {
     Running,
     Success,
     Failed,
+    Lost,
     Denied,
     Blocked,
     Repairing,
@@ -64,6 +65,7 @@ impl ToolCallStatus {
             self,
             ToolCallStatus::Success
                 | ToolCallStatus::Failed
+                | ToolCallStatus::Lost
                 | ToolCallStatus::Denied
                 | ToolCallStatus::Blocked
                 | ToolCallStatus::Review
@@ -276,6 +278,10 @@ pub enum ToolTimelineItem {
     /// Model-generated prose only. Tool I/O/permission metadata must NEVER land
     /// here — it belongs inside the keyed tool row.
     Progress { id: String, content: String },
+    /// A round's reasoning, kept apart from `Progress` only so the renderer can
+    /// tell thinking from narration. Mirrors the frontend `reasoning` item
+    /// (src/lib/toolTimeline.ts). Display artifact only.
+    Reasoning { id: String, content: String },
     ToolGroup {
         id: String,
         title: String,
@@ -327,6 +333,14 @@ pub enum ToolTimelineItem {
         added: u32,
         removed: u32,
         lifecycle: DiffCardLifecycle,
+        /// Durable turn-edit evidence reference.  Optional so pre-evidence v1
+        /// cards continue to deserialize unchanged.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        evidence_id: Option<String>,
+        /// Coverage marker for mutations that are intentionally not exact-turn
+        /// undoable. Legacy cards omit it and remain readable.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        coverage: Option<String>,
     },
     /// A generated image, from placeholder to result. The card carries
     /// identity and a pointer to the durable file — never image bytes:
@@ -580,6 +594,13 @@ pub fn validate_timeline(timeline: &ToolTimeline) -> Result<(), ToolTimelineErro
                 if id.trim().is_empty() {
                     return Err(ToolTimelineError::Malformed(format!(
                         "items[{index}].id (progress) must not be empty"
+                    )));
+                }
+            }
+            ToolTimelineItem::Reasoning { id, .. } => {
+                if id.trim().is_empty() {
+                    return Err(ToolTimelineError::Malformed(format!(
+                        "items[{index}].id (reasoning) must not be empty"
                     )));
                 }
             }
@@ -1053,6 +1074,7 @@ fn build_target_view_inner(tool_name: &str, args: &BTreeMap<String, Value>) -> T
             simple_target(&summary)
         }
         "browser_wait_for" => simple_target("Wait for page"),
+        "browser_tabs" => simple_target("List or select browser tabs"),
         "debug_attach" => simple_target("Attach browser debugger"),
         "debug_dom" => simple_target("Inspect browser DOM"),
         "debug_console" => simple_target("Read browser console"),
@@ -1164,7 +1186,7 @@ mod tests {
         for (tool, call_args, expected) in [
             (
                 "read_file",
-                args(&[("path", json!("C:/Users/munii/.codex/AGENTS.md"))]),
+                args(&[("path", json!("C:/Users/alice/.codex/AGENTS.md"))]),
                 "Read AGENTS.md",
             ),
             ("write_file", args(&[("path", json!("E:/project/notes.md"))]), "Write notes.md"),
@@ -1453,7 +1475,7 @@ mod tests {
     }
 
     // --- Schema contract: every frontend-persistable item kind roundtrips ----
-    // The frontend union (src/lib/toolTimeline.ts) also persists
+    // The frontend union (src/lib/toolTimeline.ts) also persists reasoning /
     // compactionRequired / anchor / artifactLink / diffCard / imageCard rows.
     // These tests use the exact JSON shapes the frontend save path emits
     // (serializeSessionMessages -> save_session -> deserialize_tool_timeline).
@@ -1481,6 +1503,45 @@ mod tests {
             other => panic!("expected progress, got {other:?}"),
         }
         assert_eq!(timeline_from_json(&serde_json::to_value(&parsed).unwrap()).unwrap(), parsed);
+    }
+
+    #[test]
+    fn reasoning_item_round_trips() {
+        let parsed = timeline_from_json(&timeline_with_items(json!([
+            { "kind": "reasoning", "id": "reasoning-m1-1", "content": "Check the index first." },
+            { "kind": "progress", "id": "p1", "content": "Reading the graph." }
+        ])))
+        .expect("reasoning parses");
+        assert_eq!(parsed.items.len(), 2);
+        match &parsed.items[0] {
+            ToolTimelineItem::Reasoning { id, content } => {
+                assert_eq!(id, "reasoning-m1-1");
+                assert_eq!(content, "Check the index first.");
+            }
+            other => panic!("expected reasoning, got {other:?}"),
+        }
+        assert_eq!(timeline_from_json(&serde_json::to_value(&parsed).unwrap()).unwrap(), parsed);
+    }
+
+    #[test]
+    fn reasoning_only_timeline_loads_without_quarantine() {
+        // A round that has thought but not yet narrated or called a tool. Before
+        // the variant existed, dropping its only row left nothing to keep and
+        // the whole timeline was quarantined.
+        let parsed = timeline_from_optional_json(Some(&timeline_with_items(json!([
+            { "kind": "reasoning", "id": "reasoning-m1-1", "content": "Check the index first." }
+        ]))))
+        .expect("reasoning-only timeline must load, not quarantine");
+        assert_eq!(parsed.map(|timeline| timeline.items.len()), Some(1));
+    }
+
+    #[test]
+    fn reasoning_item_with_empty_id_is_malformed() {
+        let err = timeline_from_json(&timeline_with_items(json!([
+            { "kind": "reasoning", "id": " ", "content": "Check the index first." }
+        ])))
+        .unwrap_err();
+        assert!(matches!(err, ToolTimelineError::Malformed(_)));
     }
 
     #[test]
@@ -1681,15 +1742,38 @@ mod tests {
                 added,
                 removed,
                 lifecycle,
+                evidence_id,
+                coverage: _,
             } => {
                 assert_eq!(id, "diff-1");
                 assert_eq!(path, "src/main.rs");
                 assert_eq!(*added, 12);
                 assert_eq!(*removed, 3);
                 assert_eq!(*lifecycle, DiffCardLifecycle::Applied);
+                assert_eq!(evidence_id.as_deref(), None);
             }
             other => panic!("expected diffCard, got {other:?}"),
         }
+        assert_eq!(timeline_from_json(&serde_json::to_value(&parsed).unwrap()).unwrap(), parsed);
+    }
+
+    #[test]
+    fn diff_card_evidence_id_round_trips_additively() {
+        let parsed = timeline_from_json(&timeline_with_items(json!([{
+            "kind": "diffCard",
+            "id": "diff-evidence",
+            "path": "src/main.rs",
+            "added": 1,
+            "removed": 0,
+            "lifecycle": "applied",
+            "evidenceId": "evidence-1",
+            "coverage": "tracked"
+        }])))
+        .expect("evidence diffCard parses");
+        assert!(matches!(
+            &parsed.items[0],
+            ToolTimelineItem::DiffCard { evidence_id: Some(value), .. } if value == "evidence-1"
+        ));
         assert_eq!(timeline_from_json(&serde_json::to_value(&parsed).unwrap()).unwrap(), parsed);
     }
 
@@ -1747,6 +1831,7 @@ mod tests {
             "host": { "messageId": "m1", "source": "chat" },
             "items": [
                 { "kind": "progress", "id": "p1", "content": "Working." },
+                { "kind": "reasoning", "id": "reasoning-m1-1", "content": "Check the index first." },
                 {
                     "kind": "toolGroup",
                     "id": "g1",
@@ -1804,8 +1889,8 @@ mod tests {
                 }
             ]
         });
-        let parsed = timeline_from_json(&timeline).expect("all eight kinds parse");
-        assert_eq!(parsed.items.len(), 8);
+        let parsed = timeline_from_json(&timeline).expect("all nine kinds parse");
+        assert_eq!(parsed.items.len(), 9);
         // Every kind survives the Rust persistence boundary intact.
         let reserialized = serde_json::to_value(&parsed).unwrap();
         let reparsed = timeline_from_json(&reserialized).expect("re-parse");
@@ -1822,6 +1907,7 @@ mod tests {
             kinds,
             vec![
                 "progress",
+                "reasoning",
                 "toolGroup",
                 "checkpoint",
                 "compactionRequired",
@@ -1956,6 +2042,15 @@ mod tests {
                 }]
             }]
         })
+    }
+
+    #[test]
+    fn lost_status_deserializes_and_is_terminal() {
+        let timeline = timeline_from_json(&timeline_with_status("lost")).unwrap();
+        let ToolTimelineItem::ToolGroup { tools, .. } = &timeline.items[0] else { panic!("tool row") };
+        assert_eq!(tools[0].status, ToolCallStatus::Lost);
+        assert!(tools[0].status.is_terminal());
+        assert_eq!(serde_json::to_value(tools[0].status).unwrap(), json!("lost"));
     }
 
     #[test]

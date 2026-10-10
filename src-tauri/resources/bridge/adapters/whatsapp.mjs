@@ -119,6 +119,7 @@ export function createWhatsappAdapter(ctx) {
         }
         ctx.emitInbound({
           bridge: "whatsapp",
+          providerMessageId: message.key.id,
           senderId,
           senderDisplay: message.pushName ?? senderId,
           chatId,

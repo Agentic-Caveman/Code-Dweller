@@ -19,6 +19,7 @@ import {
   routeAssistantRenderSegmentRollover,
 } from "../lib/assistantRenderSegments";
 import {
+  reconcileProvisionalContent,
   uiModelActionSessionId,
   updateAssistantMessageForSession,
   type ChatHistoryStore,
@@ -207,12 +208,18 @@ function markAnswerStarted(event: ExecutionEvent): boolean {
       ? state.detachedMessages[ownerSessionId] ?? []
       : state.messages;
     const message = source.find((entry) => entry.id === hostMessageId);
+    // Duplicate events are refused here, BEFORE any reconciliation: a repeated
+    // answer_started is a lifecycle echo of a turn already marked started, not
+    // evidence that it resumed.
     if (!message || message.answerStarted === true) return {};
     return updateAssistantMessageForSession(
       state,
       ownerSessionId,
       hostMessageId,
-      (entry) => ({ ...entry, answerStarted: true }),
+      (entry) => reconcileProvisionalContent(
+        { ...entry, answerStarted: true },
+        { messageId: hostMessageId, requestId: status.requestId },
+      ),
     );
   });
   return true;
@@ -346,11 +353,25 @@ function applyEvent(event: NormalizedToolEvent, eventSessionId?: string): void {
       state,
       ownerSessionId,
       hostMessageId,
-      (entry) => ({
-        ...entry,
-        ...(flush.modelFacingContent !== null ? { content: flush.modelFacingContent } : {}),
-        toolTimeline: nextTimeline,
-      }),
+      (entry) => {
+        const nextContent = flush.modelFacingContent !== null ? flush.modelFacingContent : entry.content;
+        // A GENUINELY NEW row for the same host turn is a resume: the turn is
+        // still executing, so a recovery placeholder restored from an earlier
+        // interruption must stop claiming it died. Duplicate lifecycle and
+        // resolution events take the `isNewRow === false` path and change
+        // nothing, so an echo can never reconcile a turn that stayed abandoned.
+        const resumed = isNewRow
+          ? reconcileProvisionalContent(entry, {
+              messageId: hostMessageId,
+              requestId: event.correlation.requestId,
+            }, nextContent)
+          : entry;
+        return {
+          ...resumed,
+          ...(flush.modelFacingContent !== null ? { content: flush.modelFacingContent } : {}),
+          toolTimeline: nextTimeline,
+        };
+      },
     );
   });
 }

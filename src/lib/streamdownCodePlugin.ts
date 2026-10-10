@@ -1,98 +1,28 @@
-import { createHighlighterCore } from "@shikijs/core";
-import { createJavaScriptRegexEngine } from "@shikijs/engine-javascript";
-import type { BundledLanguage } from "shiki";
-import type { LanguageRegistration } from "@shikijs/types";
 import type {
   CodeHighlighterPlugin,
   HighlightResult,
 } from "@streamdown/code";
-import githubDarkDefault from "@shikijs/themes/github-dark-default";
-import githubLightDefault from "@shikijs/themes/github-light-default";
+import {
+  PLAIN_TEXT,
+  ensureLanguage,
+  getHighlighter,
+  normalizeLanguage,
+  shikiThemes,
+  supportedLanguages,
+} from "./shikiHighlighter";
 
-type SupportedLanguage =
-  | "bash"
-  | "c"
-  | "css"
-  | "dockerfile"
-  | "go"
-  | "html"
-  | "java"
-  | "javascript"
-  | "jsx"
-  | "json"
-  | "jsonc"
-  | "markdown"
-  | "powershell"
-  | "python"
-  | "rust"
-  | "shellscript"
-  | "sql"
-  | "tsx"
-  | "typescript"
-  | "xml"
-  | "yaml";
+/**
+ * Streamdown's code-block highlighter, backed by the app's shared Shiki
+ * instance. The grammars, themes and alias table live in `shikiHighlighter`
+ * so diff bodies can tokenize against the same loaded state.
+ */
 
-const languageLoaders: Record<
-  SupportedLanguage,
-  () => Promise<LanguageRegistration | LanguageRegistration[]>
-> = {
-  bash: () => import("@shikijs/langs/bash").then((module) => module.default),
-  c: () => import("@shikijs/langs/c").then((module) => module.default),
-  css: () => import("@shikijs/langs/css").then((module) => module.default),
-  dockerfile: () => import("@shikijs/langs/dockerfile").then((module) => module.default),
-  go: () => import("@shikijs/langs/go").then((module) => module.default),
-  html: () => import("@shikijs/langs/html").then((module) => module.default),
-  java: () => import("@shikijs/langs/java").then((module) => module.default),
-  javascript: () => import("@shikijs/langs/javascript").then((module) => module.default),
-  jsx: () => import("@shikijs/langs/jsx").then((module) => module.default),
-  json: () => import("@shikijs/langs/json").then((module) => module.default),
-  jsonc: () => import("@shikijs/langs/jsonc").then((module) => module.default),
-  markdown: () => import("@shikijs/langs/markdown").then((module) => module.default),
-  powershell: () => import("@shikijs/langs/powershell").then((module) => module.default),
-  python: () => import("@shikijs/langs/python").then((module) => module.default),
-  rust: () => import("@shikijs/langs/rust").then((module) => module.default),
-  shellscript: () => import("@shikijs/langs/shellscript").then((module) => module.default),
-  sql: () => import("@shikijs/langs/sql").then((module) => module.default),
-  tsx: () => import("@shikijs/langs/tsx").then((module) => module.default),
-  typescript: () => import("@shikijs/langs/typescript").then((module) => module.default),
-  xml: () => import("@shikijs/langs/xml").then((module) => module.default),
-  yaml: () => import("@shikijs/langs/yaml").then((module) => module.default),
-};
-
-const aliases: Record<string, SupportedLanguage> = {
-  cjs: "javascript",
-  htm: "html",
-  js: "javascript",
-  mjs: "javascript",
-  md: "markdown",
-  ps: "powershell",
-  ps1: "powershell",
-  sh: "bash",
-  shell: "shellscript",
-  ts: "typescript",
-  yml: "yaml",
-};
-
-const supportedLanguages = Object.keys(languageLoaders) as BundledLanguage[];
-const themes = [githubLightDefault, githubDarkDefault] as const;
-const highlighterPromise = createHighlighterCore({
-  engine: createJavaScriptRegexEngine({ forgiving: true }),
-  themes: [...themes],
-  langs: [],
-});
-const languagePromises = new Map<SupportedLanguage, Promise<void>>();
 const resultCache = new Map<string, HighlightResult>();
 /** Every callback waiting on the same in-flight highlight, not just the first.
  *  `highlight` is called again on each re-render while loading, and each call
  *  brings a fresh callback bound to that render's state setter. Keeping only the
  *  latest (or only the first) drops the update that actually repaints. */
 const pendingCallbacks = new Map<string, Set<(result: HighlightResult) => void>>();
-
-function normalizeLanguage(language: string): SupportedLanguage | null {
-  const normalized = language.trim().toLowerCase();
-  if (normalized in languageLoaders) return normalized as SupportedLanguage;
-  return aliases[normalized] ?? null;
-}
 
 function themeName(theme: unknown): string {
   if (typeof theme === "string") return theme;
@@ -102,27 +32,11 @@ function themeName(theme: unknown): string {
   return "theme";
 }
 
-function ensureLanguage(language: SupportedLanguage): Promise<void> {
-  const existing = languagePromises.get(language);
-  if (existing) return existing;
-  const loading = highlighterPromise.then((highlighter) =>
-    highlighter.loadLanguage(languageLoaders[language]()),
-  );
-  languagePromises.set(language, loading);
-  return loading;
-}
-
-/** Shiki renders "text" without a grammar, so it is always available and needs
- *  no dynamic import. Used for fenced blocks with no language and for languages
- *  we do not bundle -- previously those returned null and never called back, so
- *  the block was left holding whatever it had rendered with. */
-const PLAIN_TEXT = "text";
-
 export const streamdownCodePlugin: CodeHighlighterPlugin = {
   name: "shiki",
   type: "code-highlighter",
   getSupportedLanguages: () => supportedLanguages,
-  getThemes: () => [themes[0], themes[1]],
+  getThemes: () => [shikiThemes[0], shikiThemes[1]],
   // Claim every language. Anything unbundled is rendered as plain text rather
   // than declined, so the caller always gets a result to paint.
   supportsLanguage: () => true,
@@ -146,7 +60,7 @@ export const streamdownCodePlugin: CodeHighlighterPlugin = {
 
     const ready = language ? ensureLanguage(language) : Promise.resolve();
     void ready
-      .then(() => highlighterPromise)
+      .then(() => getHighlighter())
       .then((highlighter) => {
         const result = highlighter.codeToTokens(options.code, {
           lang,

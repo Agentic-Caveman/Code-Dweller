@@ -324,11 +324,13 @@ fn component_file_stamp(files: &[ComponentFile]) -> String {
 /// Composite identities already computed this run, keyed by component directory
 /// and valid only while the file set's stamp is unchanged.
 ///
-/// `dependency_state` is a synchronous command, so it runs on the main thread.
-/// Recomputing the identity there meant every Integrations open read and hashed
-/// the whole component -- 679 MB for a llama runtime lane, more while stale
-/// backup directories sat inside it -- and the panel froze for exactly as long
-/// as that took.
+/// `dependency_state` used to run this work synchronously on the native command
+/// path. Recomputing the identity there meant every Integrations open read and
+/// hashed the whole component -- 679 MB for a llama runtime lane, more while
+/// stale backup directories sat inside it -- and the native window could stop
+/// responding for exactly as long as that took. The command now executes this
+/// filesystem work on the blocking pool; this cache still prevents needless
+/// content rehashes once the cheap file-set stamp is unchanged.
 ///
 /// Caching against the stamp keeps the property the composite hash exists for.
 /// The single-file scheme it replaced could not see a swapped `ggml-cuda.dll`;
@@ -659,10 +661,13 @@ fn install_manifest_inner(
         }
     }
 
-    // Every on-disk copy of the patched llama.cpp build carries its MIT notice,
-    // so the R2 bundle itself can stay a bare file host.
+    // New patched runtimes carry their exact source and MIT notice AS A
+    // VERIFIED manifest file. Never overwrite that file with the old static
+    // b10868-era notice: doing so changed the composite artifact hash after
+    // installation and mislabeled the running binary's source provenance.
+    // Old manifests that did not supply a notice still get the legacy one.
     if matches!(component, ManifestComponent::LlamaRuntime) {
-        fs::write(dir.join("LICENSE.llama.cpp.txt"), LLAMA_CPP_LICENSE_NOTICE).map_err(io_error)?;
+        ensure_llama_license_notice(&dir)?;
     }
 
     write_installed_marker(paths, id, &manifest.version, lane.as_deref())?;
@@ -851,6 +856,18 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ";
+
+fn ensure_llama_license_notice(dir: &Path) -> CommandResult<()> {
+    let path = dir.join("LICENSE.llama.cpp.txt");
+    if !path.exists() {
+        fs::write(&path, LLAMA_CPP_LICENSE_NOTICE).map_err(io_error)?;
+    } else if !path.is_file() {
+        return Err(CommandError::ModelControlFailed(
+            "llama runtime license notice path is not a regular file".to_string(),
+        ));
+    }
+    Ok(())
+}
 
 // ---------------------------------------------------------------------------
 // Attribution — first-class curated credit for every opt-in dependency.
@@ -1141,14 +1158,21 @@ pub async fn check_dependency_update(
 
 /// Installed-state for any component id (manifest- or registry-backed).
 #[tauri::command]
-pub fn dependency_state(paths: State<'_, CodeDwellerPaths>, id: String) -> DependencyState {
-    let paths = paths.inner();
-    DependencyState {
-        installed: is_installed(paths, &id),
-        version: installed_version(paths, &id),
-        path: component_dir(paths, &id).to_string_lossy().to_string(),
+pub async fn dependency_state(
+    paths: State<'_, CodeDwellerPaths>,
+    id: String,
+) -> CommandResult<DependencyState> {
+    let paths = paths.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || DependencyState {
+        installed: is_installed(&paths, &id),
+        version: installed_version(&paths, &id),
+        path: component_dir(&paths, &id).to_string_lossy().to_string(),
         id,
-    }
+    })
+    .await
+    .map_err(|error| {
+        CommandError::ModelControlFailed(format!("dependency state task failed: {error}"))
+    })
 }
 
 /// Kick off a manifest-backed install (llama-runtime).
@@ -1279,6 +1303,24 @@ mod tests {
             assert_eq!(ManifestComponent::from_id(component.id()), Some(component));
         }
         assert_eq!(ManifestComponent::from_id("messaging-bridge"), None);
+    }
+
+    #[test]
+    fn a_manifest_provided_llama_source_license_is_never_overwritten() {
+        let root = tempfile::tempdir().unwrap();
+        let license = root.path().join("LICENSE.llama.cpp.txt");
+        fs::write(&license, "Pinned v0.6.0 Oct 7 build and exact source attribution").unwrap();
+        super::ensure_llama_license_notice(root.path()).unwrap();
+        assert_eq!(
+            fs::read_to_string(&license).unwrap(),
+            "Pinned v0.6.0 Oct 7 build and exact source attribution"
+        );
+
+        // Legacy manifests without a licence still meet the MIT notice
+        // requirement; they must not retroactively claim v0.6.0 provenance.
+        fs::remove_file(&license).unwrap();
+        super::ensure_llama_license_notice(root.path()).unwrap();
+        assert_eq!(fs::read_to_string(&license).unwrap(), super::LLAMA_CPP_LICENSE_NOTICE);
     }
 
     #[test]

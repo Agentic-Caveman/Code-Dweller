@@ -238,6 +238,10 @@ fn normalize_profile(profile: ModelProfile) -> ModelProfile {
         spec_ngram_mod_n_match: profile.spec_ngram_mod_n_match.map(|v| v.clamp(1, 4096)),
         spec_ngram_mod_n_min: profile.spec_ngram_mod_n_min.map(|v| v.clamp(1, 4096)),
         spec_ngram_mod_n_max: profile.spec_ngram_mod_n_max.map(|v| v.clamp(1, 4096)),
+        moe_cache_profile: non_empty(profile.moe_cache_profile),
+        moe_cache_slots: profile.moe_cache_slots.map(|v| v.min(4096)),
+        moe_cache_multi_gpu: profile.moe_cache_multi_gpu,
+        sched_async_cpu: profile.sched_async_cpu,
         repair_load: profile.repair_load,
         tool_transport: normalize_tool_transport_probe(profile.tool_transport),
         tool_transport_policy: normalize_tool_transport_policy_string(
@@ -557,6 +561,39 @@ mod tests {
             profile.spec_draft_model.as_deref(),
             Some("models/dspark-qwen3-block7.gguf")
         );
+    }
+
+    #[test]
+    fn optional_expert_features_preserve_off_and_round_trip() {
+        let off = normalize_profile(ModelProfile::default());
+        assert_eq!(off.moe_cache_profile, None);
+        assert_eq!(off.moe_cache_slots, None);
+        assert!(!off.moe_cache_multi_gpu.unwrap_or(false));
+        assert!(!off.sched_async_cpu.unwrap_or(false));
+
+        let zero = normalize_profile(ModelProfile {
+            moe_cache_profile: Some(" routing.csv ".to_string()),
+            moe_cache_slots: Some(0),
+            moe_cache_multi_gpu: Some(false),
+            sched_async_cpu: Some(false),
+            ..ModelProfile::default()
+        });
+        assert_eq!(zero.moe_cache_profile.as_deref(), Some("routing.csv"));
+        assert_eq!(zero.moe_cache_slots, Some(0));
+        let restored: ModelProfile = serde_json::from_value(serde_json::to_value(&zero).unwrap()).unwrap();
+        assert_eq!(restored.moe_cache_slots, Some(0));
+        assert_eq!(restored.moe_cache_multi_gpu, Some(false));
+        assert_eq!(restored.sched_async_cpu, Some(false));
+
+        let enabled = normalize_profile(ModelProfile {
+            moe_cache_slots: Some(u32::MAX),
+            moe_cache_multi_gpu: Some(true),
+            sched_async_cpu: Some(true),
+            ..ModelProfile::default()
+        });
+        assert_eq!(enabled.moe_cache_slots, Some(4096));
+        assert_eq!(enabled.moe_cache_multi_gpu, Some(true));
+        assert_eq!(enabled.sched_async_cpu, Some(true));
     }
 
     #[test]

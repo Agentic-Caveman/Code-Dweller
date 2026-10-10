@@ -49,9 +49,9 @@
 //! | `printf` | conversion-verb scanning |
 
 use super::{
-    archive::{self, TarPlan},
+    archive::{self, TarPlan, UnzipPlan, ZipPlan},
     builtins::{
-        self, ValidatedAwk, ValidatedGrep, ValidatedLs, ValidatedPrintf, ValidatedSed,
+        self, CpPlan, TestPlan, ValidatedAwk, ValidatedGrep, ValidatedPrintf, ValidatedSed,
         ValidatedSort, ValidatedWc,
     },
     coreutils::{self, ValidatedCut, ValidatedFind},
@@ -61,6 +61,8 @@ use super::{
 
 /// What Flint will do with an argv, decided once.
 pub enum ValidatedInvocation {
+    Cp(CpPlan),
+    Test(TestPlan),
     Sed(ValidatedSed),
     Sort(ValidatedSort),
     /// `grep` carries the context request: `-A3`, `-A 3` and `-nA3` are three
@@ -80,9 +82,12 @@ pub enum ValidatedInvocation {
     /// refusal of the *form*.
     Timeout(Option<ValidatedTimeout>),
     Tar(TarPlan),
+    Zip(ZipPlan),
+    Unzip(UnzipPlan),
     Printf(ValidatedPrintf),
     Awk(ValidatedAwk),
-    Ls(ValidatedLs),
+    /// Accepted by dispatch's own `ls` parser; no consumer needs the plan.
+    Ls,
     /// The `reject_unknown_flags` family: acceptance is the whole
     /// interpretation, since these builtins carry no structured options beyond
     /// their flag set.
@@ -128,6 +133,8 @@ pub fn validate_builtin_argv(
         "xargs" => ValidatedInvocation::Xargs(super::executor::parse_xargs(args)?),
         "timeout" => ValidatedInvocation::Timeout(super::executor::parse_timeout(args)?),
         "tar" => ValidatedInvocation::Tar(archive::parse_tar(args)?),
+        "zip" => ValidatedInvocation::Zip(archive::parse_zip(args)?),
+        "unzip" => ValidatedInvocation::Unzip(archive::parse_unzip(args)?),
         "printf" => ValidatedInvocation::Printf(builtins::validate_printf_argv(args)?),
         "awk" => ValidatedInvocation::Awk(builtins::validate_awk_argv(args)?),
         // Flag-guarded builtins: run the same guard dispatch runs.
@@ -151,21 +158,45 @@ pub fn validate_builtin_argv(
         // the builtin read `-l` while `validate_flag_guarded_argv` still only
         // knew `-a`/`-A`, so the census believed the long listing was refused
         // while dispatch was already serving it. One parse, one answer.
-        "ls" => ValidatedInvocation::Ls(builtins::validate_ls_argv(args)?),
-        "cat" | "head" | "tail" | "uniq" | "du" | "tee" | "cp" | "mv" => {
+        "ls" => {
+            builtins::validate_ls_argv(args)?;
+            ValidatedInvocation::Ls
+        }
+        "mkdir" => {
+            builtins::parse_mkdir_args(args)?;
+            ValidatedInvocation::FlagGuarded
+        }
+        "rm" => {
+            builtins::parse_rm_args(args)?;
+            ValidatedInvocation::FlagGuarded
+        }
+        "touch" => {
+            builtins::parse_touch_args(args)?;
+            ValidatedInvocation::FlagGuarded
+        }
+        "cp" => ValidatedInvocation::Cp(builtins::parse_cp_args(args)?),
+        "test" | "[" => ValidatedInvocation::Test(builtins::parse_test_args(args)?),
+        "cat" | "head" | "tail" | "uniq" | "du" | "tee" | "mv" => {
             builtins::validate_flag_guarded_argv(name, args)?;
             builtins::reject_extra_operands(name, args)?;
+            ValidatedInvocation::FlagGuarded
+        }
+        // C33: the checksums DO guard their flags (`hash_sum` calls
+        // `reject_unknown_flags`), so recording them as `Unguarded` made this
+        // census report ACCEPTED for the exact argv dispatch refuses.
+        "md5sum" | "sha256sum" => {
+            builtins::validate_flag_guarded_argv(name, args)?;
             ValidatedInvocation::FlagGuarded
         }
         // Builtins with no flag guard. Flint genuinely accepts whatever it is
         // given and reads only what it implements, so ACCEPTED is the honest
         // classification — but it is recorded as unguarded, because acceptance
         // proves nothing about support.
-        "echo" | "rm" | "mkdir" | "touch" | "test" | "[" | "diff" | "tr" | "comm"
+        "echo" | "diff" | "tr" | "comm"
         | "paste" | "nl" | "seq" | "sleep" | "date" | "basename" | "dirname" | "pwd"
         | "realpath" | "readlink" | "stat" | "df" | "rev" | "which" | "type" | "ps"
-        | "kill" | "exit" | "true" | "false" | ":" | "zip" | "unzip" | "sha256sum"
-        | "md5sum" | "fetch" | "curl" | "wget" | "env" | "export" | "unset" | "cd"
+        | "kill" | "exit" | "true" | "false" | ":"
+        | "fetch" | "curl" | "wget" | "env" | "export" | "unset" | "cd"
         | "move" | "ren" | "rename" | "copy" | "del" | "erase" | "md" | "dir"
         | "findstr" => ValidatedInvocation::Unguarded,
         _ => ValidatedInvocation::NoValidator,

@@ -130,4 +130,38 @@ describe("canonical catalog production integration", () => {
     expect(modeForWidth(560)).toBe("compact");
     expect(modeForWidth(420)).toBe("tight");
   });
+
+  test("fast mode is offered where the route has a fast tier and nowhere else", () => {
+    const catalog = buildCanonicalCatalog({
+      ...sources,
+      subscriptionProviders: {
+        chatgpt: {
+          label: "ChatGPT Subscription",
+          connected: true,
+          models: [
+            // The account catalog is the authority on the subscription.
+            { id: "gpt-5.6-sol", label: "GPT-5.6-Sol", context_window: 272_000, supports_fast: true },
+            { id: "gpt-6-sol", label: "GPT-6-Sol", context_window: 272_000, supports_fast: false },
+          ],
+        },
+        "claude-subscription": {
+          label: "Claude Pro/Max",
+          connected: true,
+          // Anthropic's list carries no tier; the documented models answer.
+          models: [
+            { id: "claude-opus-5", label: "Claude Opus 5", context_window: 1_000_000 },
+            { id: "claude-sonnet-5", label: "Claude Sonnet 5", context_window: 1_000_000 },
+          ],
+        },
+      },
+    });
+    const fast = (key: string) => catalog.modelsByKey[key]?.supportsFast;
+    expect(fast(canonicalModelKey("frontier", "openai", "gpt-5"))).toBe(true);
+    expect(fast(canonicalModelKey("frontier", "anthropic", "claude"))).toBe(false);
+    expect(fast(canonicalModelKey("subscription", "chatgpt", "gpt-5.6-sol"))).toBe(true);
+    expect(fast(canonicalModelKey("subscription", "chatgpt", "gpt-6-sol"))).toBe(false);
+    expect(fast(canonicalModelKey("subscription", "claude-subscription", "claude-opus-5"))).toBe(true);
+    expect(fast(canonicalModelKey("subscription", "claude-subscription", "claude-sonnet-5"))).toBe(false);
+    expect(fast(canonicalModelKey("local", "local", "C:/models/luna.gguf"))).toBeFalsy();
+  });
 });

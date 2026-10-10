@@ -21,6 +21,10 @@ export interface SubscriptionModel {
   /** Declared release date; what actually orders the subscription lists,
    *  since those catalogs send no date of their own. */
   declared_release_at?: number | null;
+  /** The account catalog advertises a fast speed tier for this model. */
+  supports_fast?: boolean;
+  /** Promotion in Cline's free feed; distinct from the paid Pass route. */
+  is_free?: boolean;
 }
 
 export interface SubscriptionPendingStatus {

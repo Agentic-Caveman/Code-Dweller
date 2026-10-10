@@ -20,8 +20,78 @@ const RETAINED_DIR: &str = "retained";
 const DISPOSITION_FILE: &str = "disposition.json";
 const MEDIATED_WRITES_DIR: &str = "mediated-writes";
 const MEDIATED_WRITE_SCHEMA_VERSION: u32 = 1;
-pub(crate) const WORKER_RESULT_SCHEMA_VERSION: u32 = 1;
+pub(crate) const WORKER_RESULT_SCHEMA_VERSION: u32 = 2;
 pub(crate) const WORKER_RESULT_DISPOSITION_SCHEMA_VERSION: u32 = 1;
+
+/// Context for one storage I/O failure. The original `io::Error` remains the
+/// source so callers that inspect the OS error code do not lose it while the
+/// operation and path become actionable in logs and user-facing errors.
+#[derive(Debug)]
+pub(crate) struct StorageIoError {
+    operation: String,
+    path: PathBuf,
+    related_path: Option<PathBuf>,
+    source: io::Error,
+}
+
+impl StorageIoError {
+    fn new(
+        operation: &str,
+        path: &Path,
+        related_path: Option<&Path>,
+        source: io::Error,
+    ) -> Self {
+        Self {
+            operation: operation.to_string(),
+            path: path.to_path_buf(),
+            related_path: related_path.map(Path::to_path_buf),
+            source,
+        }
+    }
+
+    #[cfg(test)]
+    fn source_error(&self) -> &io::Error {
+        &self.source
+    }
+
+    #[cfg(test)]
+    fn raw_os_error(&self) -> Option<i32> {
+        self.source.raw_os_error()
+    }
+}
+
+impl fmt::Display for StorageIoError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{} failed for {}",
+            self.operation,
+            self.path.display()
+        )?;
+        if let Some(related_path) = &self.related_path {
+            write!(f, " (related path: {})", related_path.display())?;
+        }
+        write!(f, ": {}", self.source)
+    }
+}
+
+impl std::error::Error for StorageIoError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
+/// Attach operation/path context to an I/O result without discarding its
+/// source error. This is intentionally a small wrapper rather than a blanket
+/// replacement for every `From<io::Error>` conversion in this module.
+fn contextual_storage_io<T>(
+    operation: &str,
+    path: &Path,
+    related_path: Option<&Path>,
+    result: io::Result<T>,
+) -> Result<T, StorageIoError> {
+    result.map_err(|source| StorageIoError::new(operation, path, related_path, source))
+}
 
 #[derive(Debug)]
 pub(crate) enum PendingArtifactError {
@@ -31,6 +101,7 @@ pub(crate) enum PendingArtifactError {
     ReparsePoint(PathBuf),
     InvalidMetadata(String),
     Io(io::Error),
+    ContextualIo(StorageIoError),
 }
 
 impl fmt::Display for PendingArtifactError {
@@ -54,6 +125,9 @@ impl fmt::Display for PendingArtifactError {
                 write!(f, "invalid pending-artifact metadata: {reason}")
             }
             Self::Io(error) => write!(f, "pending-artifact storage I/O failed: {error}"),
+            Self::ContextualIo(error) => {
+                write!(f, "pending-artifact storage I/O failed: {error}")
+            }
         }
     }
 }
@@ -62,6 +136,7 @@ impl std::error::Error for PendingArtifactError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Io(error) => Some(error),
+            Self::ContextualIo(error) => Some(error),
             _ => None,
         }
     }
@@ -70,6 +145,12 @@ impl std::error::Error for PendingArtifactError {
 impl From<io::Error> for PendingArtifactError {
     fn from(value: io::Error) -> Self {
         Self::Io(value)
+    }
+}
+
+impl From<StorageIoError> for PendingArtifactError {
+    fn from(value: StorageIoError) -> Self {
+        Self::ContextualIo(value)
     }
 }
 
@@ -153,13 +234,31 @@ impl PendingArtifactStore {
             .open(&meta_path)
         {
             Ok(mut file) => {
-                file.write_all(&encoded)?;
-                file.sync_all()?;
+                contextual_storage_io(
+                    "write pending-artifact metadata",
+                    &meta_path,
+                    None,
+                    file.write_all(&encoded),
+                )?;
+                contextual_storage_io(
+                    "sync pending-artifact metadata",
+                    &meta_path,
+                    None,
+                    file.sync_all(),
+                )?;
             }
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
                 return Self::open(paths, run_id);
             }
-            Err(error) => return Err(error.into()),
+            Err(error) => {
+                return Err(StorageIoError::new(
+                    "create pending-artifact metadata",
+                    &meta_path,
+                    None,
+                    error,
+                )
+                .into());
+            }
         }
 
         Self::from_meta(paths, meta)
@@ -180,7 +279,12 @@ impl PendingArtifactStore {
             &pending_root,
         )?;
         ensure_not_reparse_if_exists(&meta_path)?;
-        let bytes = fs::read(&meta_path)?;
+        let bytes = contextual_storage_io(
+            "read pending-artifact metadata",
+            &meta_path,
+            None,
+            fs::read(&meta_path),
+        )?;
         let meta: PendingArtifactMeta = serde_json::from_slice(&bytes).map_err(|error| {
             PendingArtifactError::InvalidMetadata(format!("could not decode metadata: {error}"))
         })?;
@@ -367,6 +471,36 @@ pub(crate) fn pending_artifact_roots_for_resource_accounting(
     Ok(roots)
 }
 
+
+/// Permanently remove backend-owned result/artifact storage for one delegated
+/// run after its source/execution ownership has already been settled by the
+/// caller. The root is derived only from the validated run id and removal never
+/// follows links outside Code Dweller's data tree.
+pub(crate) fn purge_run_storage_for_permanent_delete(
+    paths: &CodeDwellerPaths,
+    run_id: &str,
+) -> Result<(), String> {
+    validate_run_id(run_id).map_err(|error| error.to_string())?;
+    let run_root = paths.data_root.join(WORKER_RESULTS_DIR).join(run_id);
+    match fs::symlink_metadata(&run_root) {
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(format!(
+                "inspect worker-result storage {} before permanent deletion: {error}",
+                run_root.display()
+            ))
+        }
+    }
+    crate::worker_filesystem::remove_tree_no_follow(&run_root).map_err(|failure| {
+        format!(
+            "remove worker-result storage {} during permanent deletion: {}",
+            run_root.display(),
+            failure.detail()
+        )
+    })
+}
+
 #[derive(Debug)]
 pub(crate) enum WorkerResultError {
     InvalidRunId(String),
@@ -381,6 +515,7 @@ pub(crate) enum WorkerResultError {
     ReparsePoint(PathBuf),
     EscapesResultRoot(PathBuf),
     Io(io::Error),
+    ContextualIo(StorageIoError),
 }
 
 impl fmt::Display for WorkerResultError {
@@ -425,6 +560,9 @@ impl fmt::Display for WorkerResultError {
                 path.display()
             ),
             Self::Io(error) => write!(f, "worker-result storage I/O failed: {error}"),
+            Self::ContextualIo(error) => {
+                write!(f, "worker-result storage I/O failed: {error}")
+            }
         }
     }
 }
@@ -433,6 +571,7 @@ impl std::error::Error for WorkerResultError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Io(error) => Some(error),
+            Self::ContextualIo(error) => Some(error),
             _ => None,
         }
     }
@@ -444,7 +583,47 @@ impl From<io::Error> for WorkerResultError {
     }
 }
 
+impl From<StorageIoError> for WorkerResultError {
+    fn from(value: StorageIoError) -> Self {
+        Self::ContextualIo(value)
+    }
+}
+
 pub(crate) type WorkerResultStorageResult<T> = Result<T, WorkerResultError>;
+
+/// Durable owner of one immutable result lineage. Delegated runs keep their
+/// historical storage key; F5 Main aggregation uses the same result store but
+/// names the owning Main session and exact managed workspace incarnation
+/// directly — no fabricated run, soul, ordinal, or capability lease.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case", tag = "kind", deny_unknown_fields)]
+pub(crate) enum ResultOwner {
+    DelegatedRun {
+        run_session_id: String,
+    },
+    MainWorkspace {
+        session_id: String,
+        workspace: crate::workspace_assignment::WorkspaceRef,
+    },
+}
+
+impl ResultOwner {
+    fn storage_key(&self) -> String {
+        match self {
+            Self::DelegatedRun { run_session_id } => run_session_id.clone(),
+            Self::MainWorkspace { workspace, .. } => {
+                // The storage namespace follows the exact workspace epoch, not
+                // merely the durable workspace id. A re-incarnation therefore
+                // cannot inherit or collide with an older Main candidate.
+                format!("main-result-{}", workspace.incarnation)
+            }
+        }
+    }
+}
+
+fn is_zero_u32(value: &u32) -> bool {
+    *value == 0
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -453,6 +632,12 @@ pub(crate) struct WorkerResultTargetIdentity {
     pub(crate) repository_root: Option<String>,
     pub(crate) selected_relative_scope: Option<String>,
     pub(crate) project_id: Option<String>,
+    /// F5 integration authority. Historical Worker Results predate workspace
+    /// identity and deserialize with None; newly published private results bind
+    /// the exact target WorkspaceRef/incarnation and captured lineage here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) integration_target:
+        Option<crate::workspace_assignment::IntegrationTargetIdentity>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -511,6 +696,30 @@ pub(crate) enum WorkerResultFalloutDisposition {
     Unresolved,
 }
 
+/// Durable truth about what, if anything, remains to happen to source after a
+/// Worker Result is published. This is deliberately independent from the
+/// presence of a Git payload: shared source effects are already present and
+/// artifact-only/read-only results have no source action at all.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum WorkerResultSourceDisposition {
+    PendingPrivateIntegration,
+    AlreadyInEffectiveWorkspace,
+    NoSourceChanges,
+}
+
+/// Observed source identity at publication time. This is attribution/evidence,
+/// not an integration candidate: it names the exact workspace incarnation and
+/// its durable mutation epoch without claiming that every concurrent change in
+/// that workspace belongs to this run.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct WorkerObservedSourceRevision {
+    pub(crate) workspace: crate::workspace_assignment::WorkspaceRef,
+    pub(crate) assignment_revision: u32,
+    pub(crate) source_mutation_revision: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct WorkerResultRetainedEntry {
@@ -526,10 +735,25 @@ pub(crate) struct WorkerResultRetainedEntry {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct WorkerResultRecord {
     pub(crate) schema_version: u32,
+    /// Legacy delegated-run alias. New Main-owned records omit it entirely.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub(crate) run_id: String,
+    /// Explicit owner envelope. Absent only on historical pre-F5 records, where
+    /// the non-empty legacy runId remains sufficient to recover worker ownership.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) owner: Option<ResultOwner>,
     pub(crate) revision: u32,
+    /// Delegated-run authority revision. Main-owned aggregate results have no
+    /// capability lease and therefore omit this field instead of inventing one.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub(crate) capability_lease_revision: u32,
     pub(crate) target: WorkerResultTargetIdentity,
+    /// Added in result schema v2. Historical schema-v1 results deserialize with
+    /// None and are interpreted only through the narrow compatibility adapter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) source_disposition: Option<WorkerResultSourceDisposition>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) observed_source_revision: Option<WorkerObservedSourceRevision>,
     pub(crate) git_source_delta: Option<WorkerGitSourceDelta>,
     pub(crate) retained_entries: Vec<WorkerResultRetainedEntry>,
     pub(crate) evidence_references: Vec<String>,
@@ -541,9 +765,18 @@ pub(crate) struct WorkerResultRecord {
 pub(crate) struct WorkerResultDraft {
     pub(crate) capability_lease_revision: u32,
     pub(crate) target: WorkerResultTargetIdentity,
+    pub(crate) source_disposition: WorkerResultSourceDisposition,
+    pub(crate) observed_source_revision: Option<WorkerObservedSourceRevision>,
     pub(crate) git_source_delta: Option<WorkerGitSourceDelta>,
     pub(crate) evidence_references: Vec<String>,
     pub(crate) fallout_disposition: WorkerResultFalloutDisposition,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MainResultDraft {
+    pub(crate) target: WorkerResultTargetIdentity,
+    pub(crate) git_source_delta: WorkerGitSourceDelta,
+    pub(crate) evidence_references: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -577,7 +810,10 @@ pub(crate) enum WorkerResultPortionDisposition {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct WorkerResultDispositionRecord {
     pub(crate) schema_version: u32,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub(crate) run_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) owner: Option<ResultOwner>,
     pub(crate) result_revision: u32,
     pub(crate) disposition_revision: u32,
     pub(crate) review: WorkerResultReviewDisposition,
@@ -598,6 +834,52 @@ pub(crate) struct WorkerResultDispositionUpdate {
 pub(crate) struct WorkerResultStore;
 
 impl WorkerResultStore {
+    pub(crate) fn source_disposition_checked(
+        result: &WorkerResultRecord,
+    ) -> WorkerResultStorageResult<WorkerResultSourceDisposition> {
+        match result.schema_version {
+            WORKER_RESULT_SCHEMA_VERSION => result.source_disposition.ok_or_else(|| {
+                WorkerResultError::InvalidRecord(
+                    "worker-result schema v2 is missing sourceDisposition".to_string(),
+                )
+            }),
+            1 => {
+                // Narrow pre-F6 compatibility: a historical immutable Git
+                // candidate was private integration. Absence never upgrades an
+                // old record into shared-writer authority.
+                if result.source_disposition.is_some() || result.observed_source_revision.is_some() {
+                    return Err(WorkerResultError::InvalidRecord(
+                        "historical worker-result schema v1 unexpectedly contains F6 source metadata"
+                            .to_string(),
+                    ));
+                }
+                Ok(if result.git_source_delta.is_some() {
+                    WorkerResultSourceDisposition::PendingPrivateIntegration
+                } else {
+                    WorkerResultSourceDisposition::NoSourceChanges
+                })
+            }
+            version => Err(WorkerResultError::UnsupportedSchema {
+                record: "worker-result",
+                version,
+            }),
+        }
+    }
+
+    pub(crate) fn mediated_write_evidence_references(
+        paths: &CodeDwellerPaths,
+        run_id: &str,
+    ) -> WorkerResultStorageResult<Vec<String>> {
+        let mut references = Vec::new();
+        for record in load_mediated_write_records(paths, run_id)? {
+            references.push(format!(
+                "mediated-write:{}:{}:{}",
+                record.tool_call_id, record.transaction_id, record.operation
+            ));
+        }
+        Ok(references)
+    }
+
     pub(crate) fn append_mediated_write(
         paths: &CodeDwellerPaths,
         run_id: &str,
@@ -626,16 +908,35 @@ impl WorkerResultStore {
             )));
         }
 
+        // The mutation gate reports each target as its canonical execution path
+        // (`\\?\C:\...` on Windows) while the workspace root keeps its configured
+        // spelling, so a raw prefix test disagrees about the same directory.
+        // Contain and derive the logical destination from one canonical form:
+        // the root is canonicalized (fail closed when it cannot be) and each
+        // target is resolved with the same primitive `path_safety::contains`
+        // uses, which follows junctions and symlinks to the real location.
+        let root_canonical = workspace_root.canonicalize().map_err(|error| {
+            WorkerResultError::InvalidRecord(format!(
+                "mediated-write workspace root {} cannot be canonicalized: {error}",
+                workspace_root.display()
+            ))
+        })?;
+        let root_identity = path_safety::normalize(&root_canonical.to_string_lossy());
+
         let mut files = Vec::with_capacity(evidence.files.len());
         let mut logical_paths = HashSet::new();
         for file in &evidence.files {
-            let relative = file.path.strip_prefix(workspace_root).map_err(|_| {
-                WorkerResultError::InvalidRecord(format!(
-                    "mediated-write target {} is outside delegated workspace {}",
-                    file.path.display(),
-                    workspace_root.display()
-                ))
-            })?;
+            let target = path_safety::resolve_with_execution_path(&file.path);
+            let relative = path_safety::is_within(&target.comparison_identity, &root_identity)
+                .then(|| target.execution_path.strip_prefix(&root_canonical).ok())
+                .flatten()
+                .ok_or_else(|| {
+                    WorkerResultError::InvalidRecord(format!(
+                        "mediated-write target {} is outside delegated workspace {}",
+                        file.path.display(),
+                        workspace_root.display()
+                    ))
+                })?;
             let logical_destination = relative.to_string_lossy().replace('\\', "/");
             validate_worker_result_logical_path(&logical_destination)?;
             if !logical_paths.insert(logical_destination.clone()) {
@@ -708,7 +1009,13 @@ impl WorkerResultStore {
                         return Ok(existing);
                     }
                 }
-                Err(error.into())
+                Err(StorageIoError::new(
+                    "publish mediated-write provenance",
+                    &staging_path,
+                    Some(&record_path),
+                    error,
+                )
+                .into())
             }
         }
     }
@@ -756,7 +1063,11 @@ impl WorkerResultStore {
                 let expected_private = workspace_root
                     .join("the_cave")
                     .join(logical_destination.replace('/', std::path::MAIN_SEPARATOR_STR));
-                if PathBuf::from(&file.actual_private_path) != expected_private {
+                // The recorded path is the mutation gate's canonical spelling;
+                // the routed root is the configured one. Compare locations.
+                if path_safety::resolve_for_containment(Path::new(&file.actual_private_path))
+                    != path_safety::resolve_for_containment(&expected_private)
+                {
                     return Err(WorkerResultError::InvalidRecord(format!(
                         "mediated-write private path does not match its logical destination: {}",
                         file.actual_private_path
@@ -818,6 +1129,9 @@ impl WorkerResultStore {
         draft: WorkerResultDraft,
         retained_inputs: &[WorkerResultRetainedInput],
     ) -> WorkerResultStorageResult<WorkerResultRecord> {
+        let owner = ResultOwner::DelegatedRun {
+            run_session_id: run_id.to_string(),
+        };
         validate_worker_result_run_id(run_id)?;
         validate_worker_result_revision(revision)?;
         validate_worker_result_draft(&draft)?;
@@ -856,7 +1170,12 @@ impl WorkerResultStore {
             ".result-stage-{revision}-{}",
             Uuid::new_v4()
         ));
-        fs::create_dir(&staging_root)?;
+        contextual_storage_io(
+            "create Worker Result staging directory",
+            &staging_root,
+            None,
+            fs::create_dir(&staging_root),
+        )?;
         ensure_existing_result_directory(&run_root, &staging_root)?;
 
         let retained_root = staging_root.join(RETAINED_DIR);
@@ -882,9 +1201,12 @@ impl WorkerResultStore {
             let record = WorkerResultRecord {
                 schema_version: WORKER_RESULT_SCHEMA_VERSION,
                 run_id: run_id.to_string(),
+                owner: Some(owner.clone()),
                 revision,
                 capability_lease_revision: draft.capability_lease_revision,
                 target: draft.target,
+                source_disposition: Some(draft.source_disposition),
+                observed_source_revision: draft.observed_source_revision,
                 git_source_delta: draft.git_source_delta,
                 retained_entries,
                 evidence_references: draft.evidence_references,
@@ -896,10 +1218,13 @@ impl WorkerResultStore {
             let disposition = WorkerResultDispositionRecord {
                 schema_version: WORKER_RESULT_DISPOSITION_SCHEMA_VERSION,
                 run_id: run_id.to_string(),
+                owner: Some(owner.clone()),
                 result_revision: revision,
                 disposition_revision: 1,
                 review: WorkerResultReviewDisposition::PendingReview,
-                git: if record.git_source_delta.is_some() {
+                git: if record.source_disposition
+                    == Some(WorkerResultSourceDisposition::PendingPrivateIntegration)
+                {
                     WorkerResultPortionDisposition::Pending
                 } else {
                     WorkerResultPortionDisposition::NotApplicable
@@ -922,7 +1247,12 @@ impl WorkerResultStore {
             // Same-volume directory rename is the immutable publication point.
             // Nothing under the numeric revision becomes visible until every
             // retained byte and both metadata records are durable in staging.
-            fs::rename(&staging_root, &revision_root)?;
+            contextual_storage_io(
+                "publish Worker Result revision",
+                &staging_root,
+                Some(&revision_root),
+                fs::rename(&staging_root, &revision_root),
+            )?;
             Ok(record)
         })();
 
@@ -930,6 +1260,228 @@ impl WorkerResultStore {
             let _ = fs::remove_dir_all(&staging_root);
         }
         publish_result
+    }
+
+    /// Publish one immutable Main-owned aggregate candidate in the same durable
+    /// result store used by delegated workers. The owner envelope is the Main
+    /// session + exact managed workspace incarnation; there is deliberately no
+    /// runId or capabilityLeaseRevision in the serialized record.
+    pub(crate) fn publish_main(
+        paths: &CodeDwellerPaths,
+        owner: &ResultOwner,
+        revision: u32,
+        draft: MainResultDraft,
+    ) -> WorkerResultStorageResult<WorkerResultRecord> {
+        let ResultOwner::MainWorkspace { session_id, workspace } = owner else {
+            return Err(WorkerResultError::InvalidRecord(
+                "publish_main requires a MainWorkspace owner".to_string(),
+            ));
+        };
+        if session_id.trim().is_empty()
+            || workspace.workspace_id.trim().is_empty()
+            || workspace.incarnation.trim().is_empty()
+        {
+            return Err(WorkerResultError::InvalidRecord(
+                "Main result owner identity is incomplete".to_string(),
+            ));
+        }
+        validate_worker_result_revision(revision)?;
+        validate_worker_result_target(&draft.target)?;
+        validate_git_delta(&draft.git_source_delta)?;
+        if draft
+            .evidence_references
+            .iter()
+            .any(|reference| reference.trim().is_empty())
+        {
+            return Err(WorkerResultError::InvalidRecord(
+                "evidence references cannot be empty".to_string(),
+            ));
+        }
+        let storage_key = owner.storage_key();
+        validate_worker_result_run_id(&storage_key)?;
+        let published = published_result_revisions(paths, &storage_key)?;
+        let expected = published
+            .last()
+            .copied()
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or_else(|| {
+                WorkerResultError::InvalidRecord("result revision overflow".to_string())
+            })?;
+        if revision != expected {
+            return Err(WorkerResultError::RevisionOutOfSequence {
+                expected,
+                actual: revision,
+            });
+        }
+
+        let (_, owner_root, results_root) =
+            ensure_result_roots_for_write(paths, &storage_key)?;
+        let revision_root = results_root.join(revision.to_string());
+        ensure_result_not_reparse_if_exists(&revision_root)?;
+        if revision_root.exists() {
+            return Err(WorkerResultError::ResultAlreadyPublished {
+                run_id: storage_key,
+                revision,
+            });
+        }
+        let staging_root =
+            owner_root.join(format!(".result-stage-{revision}-{}", Uuid::new_v4()));
+        contextual_storage_io(
+            "create Main Worker Result staging directory",
+            &staging_root,
+            None,
+            fs::create_dir(&staging_root),
+        )?;
+        ensure_existing_result_directory(&owner_root, &staging_root)?;
+        let retained_root = staging_root.join(RETAINED_DIR);
+        ensure_result_directory(&staging_root, &retained_root)?;
+
+        let record = WorkerResultRecord {
+            schema_version: WORKER_RESULT_SCHEMA_VERSION,
+            run_id: String::new(),
+            owner: Some(owner.clone()),
+            revision,
+            capability_lease_revision: 0,
+            target: draft.target,
+            source_disposition: Some(WorkerResultSourceDisposition::PendingPrivateIntegration),
+            observed_source_revision: None,
+            git_source_delta: Some(draft.git_source_delta),
+            retained_entries: Vec::new(),
+            evidence_references: draft.evidence_references,
+            fallout_disposition: WorkerResultFalloutDisposition::None,
+            published_at: chrono::Utc::now().to_rfc3339(),
+        };
+        validate_main_result_record(&record, owner, revision)?;
+        let disposition = WorkerResultDispositionRecord {
+            schema_version: WORKER_RESULT_DISPOSITION_SCHEMA_VERSION,
+            run_id: String::new(),
+            owner: Some(owner.clone()),
+            result_revision: revision,
+            disposition_revision: 1,
+            review: WorkerResultReviewDisposition::PendingReview,
+            git: WorkerResultPortionDisposition::Pending,
+            retained: WorkerResultPortionDisposition::NotApplicable,
+            fallout: WorkerResultFalloutDisposition::None,
+            updated_at: chrono::Utc::now().to_rfc3339(),
+        };
+        validate_main_result_disposition(&disposition, owner, revision)?;
+        let publish_result = (|| {
+            write_new_json(
+                &staging_root.join(DISPOSITION_FILE),
+                &disposition,
+                "disposition",
+            )?;
+            write_new_json(&staging_root.join(RESULT_FILE), &record, "result")?;
+            contextual_storage_io(
+                "publish Main Worker Result revision",
+                &staging_root,
+                Some(&revision_root),
+                fs::rename(&staging_root, &revision_root),
+            )?;
+            Ok(record)
+        })();
+        if publish_result.is_err() && staging_root.exists() {
+            let _ = fs::remove_dir_all(&staging_root);
+        }
+        publish_result
+    }
+
+    pub(crate) fn latest_main_revision(
+        paths: &CodeDwellerPaths,
+        owner: &ResultOwner,
+    ) -> WorkerResultStorageResult<Option<u32>> {
+        if !matches!(owner, ResultOwner::MainWorkspace { .. }) {
+            return Err(WorkerResultError::InvalidRecord(
+                "latest_main_revision requires a MainWorkspace owner".to_string(),
+            ));
+        }
+        let key = owner.storage_key();
+        validate_worker_result_run_id(&key)?;
+        Ok(published_result_revisions(paths, &key)?.last().copied())
+    }
+
+    pub(crate) fn load_main(
+        paths: &CodeDwellerPaths,
+        owner: &ResultOwner,
+        revision: u32,
+    ) -> WorkerResultStorageResult<WorkerResultRecord> {
+        let key = owner.storage_key();
+        let revision_root = result_revision_root_for_read(paths, &key, revision)?;
+        let result_path = revision_root.join(RESULT_FILE);
+        ensure_result_file_is_regular(&revision_root, &result_path)?;
+        let bytes = fs::read(&result_path)?;
+        let record: WorkerResultRecord = serde_json::from_slice(&bytes).map_err(|error| {
+            WorkerResultError::InvalidRecord(format!("could not decode result.json: {error}"))
+        })?;
+        validate_main_result_record(&record, owner, revision)?;
+        validate_retained_result_bytes(&revision_root, &record)?;
+        Ok(record)
+    }
+
+    pub(crate) fn load_main_disposition(
+        paths: &CodeDwellerPaths,
+        owner: &ResultOwner,
+        revision: u32,
+    ) -> WorkerResultStorageResult<WorkerResultDispositionRecord> {
+        let _ = Self::load_main(paths, owner, revision)?;
+        let key = owner.storage_key();
+        let revision_root = result_revision_root_for_read(paths, &key, revision)?;
+        let path = revision_root.join(DISPOSITION_FILE);
+        ensure_result_file_is_regular(&revision_root, &path)?;
+        let bytes = fs::read(&path)?;
+        let disposition: WorkerResultDispositionRecord =
+            serde_json::from_slice(&bytes).map_err(|error| {
+                WorkerResultError::InvalidRecord(format!(
+                    "could not decode disposition.json: {error}"
+                ))
+            })?;
+        validate_main_result_disposition(&disposition, owner, revision)?;
+        Ok(disposition)
+    }
+
+    pub(crate) fn update_main_disposition(
+        paths: &CodeDwellerPaths,
+        owner: &ResultOwner,
+        revision: u32,
+        expected_disposition_revision: u32,
+        update: WorkerResultDispositionUpdate,
+    ) -> WorkerResultStorageResult<WorkerResultDispositionRecord> {
+        let current = Self::load_main_disposition(paths, owner, revision)?;
+        if current.disposition_revision != expected_disposition_revision {
+            return Err(WorkerResultError::DispositionConflict {
+                expected: expected_disposition_revision,
+                actual: current.disposition_revision,
+            });
+        }
+        let next_revision = current
+            .disposition_revision
+            .checked_add(1)
+            .ok_or_else(|| {
+                WorkerResultError::InvalidRecord("disposition revision overflow".to_string())
+            })?;
+        let next = WorkerResultDispositionRecord {
+            schema_version: WORKER_RESULT_DISPOSITION_SCHEMA_VERSION,
+            run_id: String::new(),
+            owner: Some(owner.clone()),
+            result_revision: revision,
+            disposition_revision: next_revision,
+            review: update.review,
+            git: update.git,
+            retained: update.retained,
+            fallout: update.fallout,
+            updated_at: chrono::Utc::now().to_rfc3339(),
+        };
+        validate_main_result_disposition(&next, owner, revision)?;
+        let key = owner.storage_key();
+        let revision_root = result_revision_root_for_read(paths, &key, revision)?;
+        let path = revision_root.join(DISPOSITION_FILE);
+        ensure_result_file_is_regular(&revision_root, &path)?;
+        let encoded = serde_json::to_vec_pretty(&next).map_err(|error| {
+            WorkerResultError::InvalidRecord(format!("could not encode disposition: {error}"))
+        })?;
+        replace_file_atomic(&revision_root, &path, &encoded, "disposition")?;
+        Ok(next)
     }
 
     pub(crate) fn load(
@@ -1038,6 +1590,11 @@ impl WorkerResultStore {
         let next = WorkerResultDispositionRecord {
             schema_version: WORKER_RESULT_DISPOSITION_SCHEMA_VERSION,
             run_id: run_id.to_string(),
+            owner: current.owner.clone().or_else(|| {
+                Some(ResultOwner::DelegatedRun {
+                    run_session_id: run_id.to_string(),
+                })
+            }),
             result_revision: revision,
             disposition_revision,
             review: update.review,
@@ -1209,10 +1766,14 @@ impl WorkerResultStore {
     ) -> WorkerResultStorageResult<bool> {
         let result = Self::load(paths, run_id, revision)?;
         let disposition = Self::load_disposition(paths, run_id, revision)?;
-        let git_complete = if result.git_source_delta.is_some() {
-            disposition.git == WorkerResultPortionDisposition::Accepted
-        } else {
-            disposition.git == WorkerResultPortionDisposition::NotApplicable
+        let git_complete = match Self::source_disposition_checked(&result)? {
+            WorkerResultSourceDisposition::PendingPrivateIntegration => {
+                disposition.git == WorkerResultPortionDisposition::Accepted
+            }
+            WorkerResultSourceDisposition::AlreadyInEffectiveWorkspace
+            | WorkerResultSourceDisposition::NoSourceChanges => {
+                disposition.git == WorkerResultPortionDisposition::NotApplicable
+            }
         };
         let retained_complete = if result.retained_entries.is_empty() {
             disposition.retained == WorkerResultPortionDisposition::NotApplicable
@@ -1239,10 +1800,14 @@ impl WorkerResultStore {
     ) -> WorkerResultStorageResult<bool> {
         let result = Self::load(paths, run_id, revision)?;
         let disposition = Self::load_disposition(paths, run_id, revision)?;
-        let git_complete = if result.git_source_delta.is_some() {
-            disposition.git == WorkerResultPortionDisposition::Discarded
-        } else {
-            disposition.git == WorkerResultPortionDisposition::NotApplicable
+        let git_complete = match Self::source_disposition_checked(&result)? {
+            WorkerResultSourceDisposition::PendingPrivateIntegration => {
+                disposition.git == WorkerResultPortionDisposition::Discarded
+            }
+            WorkerResultSourceDisposition::AlreadyInEffectiveWorkspace
+            | WorkerResultSourceDisposition::NoSourceChanges => {
+                disposition.git == WorkerResultPortionDisposition::NotApplicable
+            }
         };
         let retained_complete = if result.retained_entries.is_empty() {
             disposition.retained == WorkerResultPortionDisposition::NotApplicable
@@ -1534,9 +2099,12 @@ fn validate_worker_result_draft(draft: &WorkerResultDraft) -> WorkerResultStorag
         ));
     }
     validate_worker_result_target(&draft.target)?;
-    if let Some(delta) = &draft.git_source_delta {
-        validate_git_delta(delta)?;
-    }
+    validate_source_disposition_payload(
+        draft.source_disposition,
+        draft.observed_source_revision.as_ref(),
+        draft.target.integration_target.is_some(),
+        draft.git_source_delta.as_ref(),
+    )?;
     if draft
         .evidence_references
         .iter()
@@ -1595,12 +2163,77 @@ fn validate_git_delta(delta: &WorkerGitSourceDelta) -> WorkerResultStorageResult
     Ok(())
 }
 
+fn validate_observed_source_revision(
+    observed: &WorkerObservedSourceRevision,
+) -> WorkerResultStorageResult<()> {
+    if observed.workspace.workspace_id.trim().is_empty()
+        || observed.workspace.incarnation.trim().is_empty()
+        || observed.assignment_revision == 0
+    {
+        return Err(WorkerResultError::InvalidRecord(
+            "observed source revision has an incomplete workspace/assignment identity".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_source_disposition_payload(
+    source_disposition: WorkerResultSourceDisposition,
+    observed_source_revision: Option<&WorkerObservedSourceRevision>,
+    has_integration_target: bool,
+    git_source_delta: Option<&WorkerGitSourceDelta>,
+) -> WorkerResultStorageResult<()> {
+    if let Some(observed) = observed_source_revision {
+        validate_observed_source_revision(observed)?;
+    }
+    match source_disposition {
+        WorkerResultSourceDisposition::PendingPrivateIntegration => {
+            if !has_integration_target {
+                return Err(WorkerResultError::InvalidRecord(
+                    "pending private integration requires an exact durable integration target"
+                        .to_string(),
+                ));
+            }
+            let delta = git_source_delta.ok_or_else(|| {
+                WorkerResultError::InvalidRecord(
+                    "pending private integration requires an immutable Git source candidate"
+                        .to_string(),
+                )
+            })?;
+            validate_git_delta(delta)
+        }
+        WorkerResultSourceDisposition::AlreadyInEffectiveWorkspace => {
+            if has_integration_target || git_source_delta.is_some() {
+                return Err(WorkerResultError::InvalidRecord(
+                    "already-applied shared source cannot carry an integration target or Git candidate"
+                        .to_string(),
+                ));
+            }
+            if observed_source_revision.is_none() {
+                return Err(WorkerResultError::InvalidRecord(
+                    "already-applied shared source requires an observed workspace source revision"
+                        .to_string(),
+                ));
+            }
+            Ok(())
+        }
+        WorkerResultSourceDisposition::NoSourceChanges => {
+            if git_source_delta.is_some() {
+                return Err(WorkerResultError::InvalidRecord(
+                    "no-source Worker Result cannot carry a Git source candidate".to_string(),
+                ));
+            }
+            Ok(())
+        }
+    }
+}
+
 fn validate_worker_result_record(
     record: &WorkerResultRecord,
     expected_run_id: &str,
     expected_revision: u32,
 ) -> WorkerResultStorageResult<()> {
-    if record.schema_version != WORKER_RESULT_SCHEMA_VERSION {
+    if record.schema_version == 0 || record.schema_version > WORKER_RESULT_SCHEMA_VERSION {
         return Err(WorkerResultError::UnsupportedSchema {
             record: "worker-result",
             version: record.schema_version,
@@ -1611,6 +2244,21 @@ fn validate_worker_result_record(
             "result run id {:?} does not match requested run {expected_run_id:?}",
             record.run_id
         )));
+    }
+    if let Some(owner) = record.owner.as_ref() {
+        match owner {
+            ResultOwner::DelegatedRun { run_session_id } if run_session_id == expected_run_id => {}
+            ResultOwner::DelegatedRun { run_session_id } => {
+                return Err(WorkerResultError::InvalidRecord(format!(
+                    "typed result owner {run_session_id:?} does not match requested run {expected_run_id:?}"
+                )));
+            }
+            ResultOwner::MainWorkspace { .. } => {
+                return Err(WorkerResultError::InvalidRecord(
+                    "Main-owned result cannot be loaded through delegated-run APIs".to_string(),
+                ));
+            }
+        }
     }
     if record.revision != expected_revision {
         return Err(WorkerResultError::InvalidRecord(format!(
@@ -1624,7 +2272,15 @@ fn validate_worker_result_record(
         ));
     }
     validate_worker_result_target(&record.target)?;
-    if let Some(delta) = &record.git_source_delta {
+    if record.schema_version == WORKER_RESULT_SCHEMA_VERSION {
+        let source_disposition = WorkerResultStore::source_disposition_checked(record)?;
+        validate_source_disposition_payload(
+            source_disposition,
+            record.observed_source_revision.as_ref(),
+            record.target.integration_target.is_some(),
+            record.git_source_delta.as_ref(),
+        )?;
+    } else if let Some(delta) = &record.git_source_delta {
         validate_git_delta(delta)?;
     }
     if record.published_at.trim().is_empty() {
@@ -1674,6 +2330,64 @@ fn validate_worker_result_record(
     Ok(())
 }
 
+fn validate_main_result_record(
+    record: &WorkerResultRecord,
+    expected_owner: &ResultOwner,
+    expected_revision: u32,
+) -> WorkerResultStorageResult<()> {
+    if record.schema_version != WORKER_RESULT_SCHEMA_VERSION {
+        return Err(WorkerResultError::UnsupportedSchema {
+            record: "worker-result",
+            version: record.schema_version,
+        });
+    }
+    if !matches!(expected_owner, ResultOwner::MainWorkspace { .. })
+        || record.owner.as_ref() != Some(expected_owner)
+        || !record.run_id.is_empty()
+        || record.capability_lease_revision != 0
+    {
+        return Err(WorkerResultError::InvalidRecord(
+            "Main aggregate result owner/run/lease envelope is invalid".to_string(),
+        ));
+    }
+    if record.revision != expected_revision {
+        return Err(WorkerResultError::InvalidRecord(format!(
+            "result revision {} does not match storage revision {expected_revision}",
+            record.revision
+        )));
+    }
+    validate_worker_result_target(&record.target)?;
+    if record.source_disposition
+        != Some(WorkerResultSourceDisposition::PendingPrivateIntegration)
+        || record.observed_source_revision.is_some()
+    {
+        return Err(WorkerResultError::InvalidRecord(
+            "Main aggregate result must remain a pending private-style integration candidate"
+                .to_string(),
+        ));
+    }
+    let delta = record.git_source_delta.as_ref().ok_or_else(|| {
+        WorkerResultError::InvalidRecord(
+            "Main aggregate result must contain an immutable Git source candidate".to_string(),
+        )
+    })?;
+    validate_git_delta(delta)?;
+    if !record.retained_entries.is_empty()
+        || record.fallout_disposition != WorkerResultFalloutDisposition::None
+        || record.published_at.trim().is_empty()
+        || record
+            .evidence_references
+            .iter()
+            .any(|reference| reference.trim().is_empty())
+    {
+        return Err(WorkerResultError::InvalidRecord(
+            "Main aggregate result contains unsupported retained/fallout or incomplete evidence"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
 fn validate_worker_result_disposition(
     disposition: &WorkerResultDispositionRecord,
     expected_run_id: &str,
@@ -1693,9 +2407,46 @@ fn validate_worker_result_disposition(
             "disposition identity/revision does not match the published result".to_string(),
         ));
     }
+    if let Some(owner) = disposition.owner.as_ref() {
+        match owner {
+            ResultOwner::DelegatedRun { run_session_id } if run_session_id == expected_run_id => {}
+            _ => {
+                return Err(WorkerResultError::InvalidRecord(
+                    "disposition typed owner does not match delegated run".to_string(),
+                ));
+            }
+        }
+    }
     if disposition.updated_at.trim().is_empty() {
         return Err(WorkerResultError::InvalidRecord(
             "disposition updatedAt is empty".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_main_result_disposition(
+    disposition: &WorkerResultDispositionRecord,
+    expected_owner: &ResultOwner,
+    expected_revision: u32,
+) -> WorkerResultStorageResult<()> {
+    if disposition.schema_version != WORKER_RESULT_DISPOSITION_SCHEMA_VERSION {
+        return Err(WorkerResultError::UnsupportedSchema {
+            record: "worker-result disposition",
+            version: disposition.schema_version,
+        });
+    }
+    if !matches!(expected_owner, ResultOwner::MainWorkspace { .. })
+        || disposition.owner.as_ref() != Some(expected_owner)
+        || !disposition.run_id.is_empty()
+        || disposition.result_revision != expected_revision
+        || disposition.disposition_revision == 0
+        || disposition.retained != WorkerResultPortionDisposition::NotApplicable
+        || disposition.fallout != WorkerResultFalloutDisposition::None
+        || disposition.updated_at.trim().is_empty()
+    {
+        return Err(WorkerResultError::InvalidRecord(
+            "Main aggregate disposition owner/revision/portion state is invalid".to_string(),
         ));
     }
     Ok(())
@@ -1851,7 +2602,15 @@ fn ensure_result_directory(parent: &Path, directory: &Path) -> WorkerResultStora
     match fs::create_dir(directory) {
         Ok(()) => {}
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-        Err(error) => return Err(error.into()),
+        Err(error) => {
+            return Err(StorageIoError::new(
+                "create worker-result storage directory",
+                directory,
+                None,
+                error,
+            )
+            .into());
+        }
     }
     ensure_existing_result_directory(parent, directory)
 }
@@ -1917,8 +2676,18 @@ fn write_new_json<T: Serialize>(
     })?;
     match OpenOptions::new().write(true).create_new(true).open(path) {
         Ok(mut file) => {
-            file.write_all(&encoded)?;
-            file.sync_all()?;
+            contextual_storage_io(
+                &format!("write {record_name} metadata"),
+                path,
+                None,
+                file.write_all(&encoded),
+            )?;
+            contextual_storage_io(
+                &format!("sync {record_name} metadata"),
+                path,
+                None,
+                file.sync_all(),
+            )?;
             Ok(())
         }
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
@@ -1927,7 +2696,13 @@ fn write_new_json<T: Serialize>(
                 path.display()
             )))
         }
-        Err(error) => Err(error.into()),
+        Err(error) => Err(StorageIoError::new(
+            &format!("create {record_name} metadata"),
+            path,
+            None,
+            error,
+        )
+        .into()),
     }
 }
 
@@ -1939,23 +2714,43 @@ fn replace_file_atomic(
 ) -> WorkerResultStorageResult<()> {
     ensure_result_file_is_regular(root, destination)?;
     let temp = root.join(format!(".{label}-replace-{}.tmp", Uuid::new_v4()));
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temp)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
+    let mut file = contextual_storage_io(
+        &format!("create {label} replacement metadata"),
+        &temp,
+        Some(destination),
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp),
+    )?;
+    contextual_storage_io(
+        &format!("write {label} replacement metadata"),
+        &temp,
+        Some(destination),
+        file.write_all(bytes),
+    )?;
+    contextual_storage_io(
+        &format!("sync {label} replacement metadata"),
+        &temp,
+        Some(destination),
+        file.sync_all(),
+    )?;
     drop(file);
 
-    let replace_result = replace_path_atomic(&temp, destination);
+    let replace_result = contextual_storage_io(
+        &format!("replace {label} metadata"),
+        &temp,
+        Some(destination),
+        replace_path_atomic(&temp, destination),
+    );
     if replace_result.is_err() && temp.exists() {
         let _ = fs::remove_file(&temp);
     }
-    replace_result
+    replace_result.map_err(WorkerResultError::from)
 }
 
 #[cfg(windows)]
-fn replace_path_atomic(source: &Path, destination: &Path) -> WorkerResultStorageResult<()> {
+fn replace_path_atomic(source: &Path, destination: &Path) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::{
         MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
@@ -1979,23 +2774,27 @@ fn replace_path_atomic(source: &Path, destination: &Path) -> WorkerResultStorage
         )
     };
     if result == 0 {
-        Err(io::Error::last_os_error().into())
+        Err(io::Error::last_os_error())
     } else {
         Ok(())
     }
 }
 
 #[cfg(not(windows))]
-fn replace_path_atomic(source: &Path, destination: &Path) -> WorkerResultStorageResult<()> {
-    fs::rename(source, destination)?;
-    Ok(())
+fn replace_path_atomic(source: &Path, destination: &Path) -> io::Result<()> {
+    fs::rename(source, destination)
 }
 
 fn copy_retained_file(
     source: &Path,
     destination: &Path,
 ) -> WorkerResultStorageResult<(String, u64)> {
-    let source_metadata = fs::symlink_metadata(source)?;
+    let source_metadata = contextual_storage_io(
+        "inspect retained artifact source",
+        source,
+        Some(destination),
+        fs::symlink_metadata(source),
+    )?;
     if metadata_is_reparse(&source_metadata) || !source_metadata.is_file() {
         return Err(WorkerResultError::InvalidRetainedSource(
             source.to_path_buf(),
@@ -2003,26 +2802,51 @@ fn copy_retained_file(
     }
     ensure_result_not_reparse_if_exists(destination)?;
 
-    let mut input = fs::File::open(source)?;
-    let mut output = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(destination)?;
+    let mut input = contextual_storage_io(
+        "open retained artifact source",
+        source,
+        Some(destination),
+        fs::File::open(source),
+    )?;
+    let mut output = contextual_storage_io(
+        "create retained artifact destination",
+        destination,
+        Some(source),
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(destination),
+    )?;
     let mut hasher = Sha256::new();
     let mut byte_length = 0u64;
     let mut buffer = [0u8; 64 * 1024];
     loop {
-        let read = input.read(&mut buffer)?;
+        let read = contextual_storage_io(
+            "read retained artifact source",
+            source,
+            Some(destination),
+            input.read(&mut buffer),
+        )?;
         if read == 0 {
             break;
         }
-        output.write_all(&buffer[..read])?;
+        contextual_storage_io(
+            "write retained artifact destination",
+            destination,
+            Some(source),
+            output.write_all(&buffer[..read]),
+        )?;
         hasher.update(&buffer[..read]);
         byte_length = byte_length.checked_add(read as u64).ok_or_else(|| {
             WorkerResultError::InvalidRecord("retained byte length overflow".to_string())
         })?;
     }
-    output.sync_all()?;
+    contextual_storage_io(
+        "sync retained artifact destination",
+        destination,
+        Some(source),
+        output.sync_all(),
+    )?;
     Ok((format!("{:x}", hasher.finalize()), byte_length))
 }
 
@@ -2162,7 +2986,15 @@ fn ensure_storage_directory(parent: &Path, directory: &Path) -> PendingArtifactR
     match fs::create_dir(directory) {
         Ok(()) => {}
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-        Err(error) => return Err(error.into()),
+        Err(error) => {
+            return Err(StorageIoError::new(
+                "create pending-artifact storage directory",
+                directory,
+                None,
+                error,
+            )
+            .into());
+        }
     }
 
     let metadata = fs::symlink_metadata(directory)?;
@@ -2245,6 +3077,26 @@ mod tests {
     }
 
     fn result_draft(with_git_delta: bool) -> WorkerResultDraft {
+        let integration_target = with_git_delta.then(|| {
+            crate::workspace_assignment::IntegrationTargetIdentity {
+                workspace: crate::workspace_assignment::WorkspaceRef {
+                    workspace_id: "workspace-test-target".to_string(),
+                    incarnation: "workspace-incarnation-test-target".to_string(),
+                },
+                kind: crate::workspace_assignment::IntegrationTargetKind::ExternalUserCheckout,
+                storage_ownership:
+                    crate::workspace_assignment::WorkspaceStorageOwnership::ExternalUserCheckout,
+                managed_owner_session_id: None,
+                effective_root: "E:\\project".to_string(),
+                repository_root: "E:\\project".to_string(),
+                selected_relative_scope: None,
+                workspace_baseline_commit: None,
+                captured_parent_head_sha: Some("a".repeat(40)),
+                captured_parent_branch: Some("main".to_string()),
+                captured_parent_unborn: false,
+                captured_source_baseline: Some("a".repeat(40)),
+            }
+        });
         WorkerResultDraft {
             capability_lease_revision: 1,
             target: WorkerResultTargetIdentity {
@@ -2252,7 +3104,14 @@ mod tests {
                 repository_root: Some("E:\\project".to_string()),
                 selected_relative_scope: None,
                 project_id: Some("project-1".to_string()),
+                integration_target,
             },
+            source_disposition: if with_git_delta {
+                WorkerResultSourceDisposition::PendingPrivateIntegration
+            } else {
+                WorkerResultSourceDisposition::NoSourceChanges
+            },
+            observed_source_revision: None,
             git_source_delta: with_git_delta.then(|| WorkerGitSourceDelta {
                 baseline_commit_oid: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
                 baseline_tree_oid: "1111111111111111111111111111111111111111".to_string(),
@@ -2275,6 +3134,87 @@ mod tests {
             provenance: WorkerResultRetainedProvenance::ManagedArtifact,
             conflict_policy: WorkerResultConflictPolicy::RefuseOverwrite,
         }
+    }
+
+    fn assert_access_denied_source(error: &StorageIoError, display: &str) {
+        assert_eq!(error.raw_os_error(), Some(5));
+        assert_eq!(error.source_error().raw_os_error(), Some(5));
+        assert!(display.ends_with(&format!(": {}", error.source_error())));
+        #[cfg(windows)]
+        assert!(
+            error.source_error().to_string().contains("Access is denied"),
+            "the original Windows error text must remain visible: {error}"
+        );
+        assert!(std::error::Error::source(error).is_some());
+    }
+
+    #[test]
+    fn pending_metadata_io_error_keeps_operation_path_and_source() {
+        let metadata_path = PathBuf::from("data/worker-results/run-1/pending-artifacts.json");
+        let contextual = contextual_storage_io(
+            "write pending-artifact metadata",
+            &metadata_path,
+            None,
+            Err::<(), _>(io::Error::from_raw_os_error(5)),
+        )
+        .expect_err("synthetic metadata write must fail");
+        let error = PendingArtifactError::from(contextual);
+        let display = error.to_string();
+        assert!(display.contains("write pending-artifact metadata"));
+        assert!(display.contains(&metadata_path.display().to_string()));
+        let contextual = match &error {
+            PendingArtifactError::ContextualIo(error) => error,
+            other => panic!("expected contextual pending metadata error, got {other:?}"),
+        };
+        assert_access_denied_source(contextual, &display);
+    }
+
+    #[test]
+    fn retained_copy_io_error_keeps_source_destination_and_source_error() {
+        let source_path = PathBuf::from("data/worker-results/run-1/pending/artifact.bin");
+        let destination_path = PathBuf::from("data/worker-results/run-1/results/1/retained/000000.bin");
+        let contextual = contextual_storage_io(
+            "copy retained artifact",
+            &source_path,
+            Some(&destination_path),
+            Err::<(), _>(io::Error::from_raw_os_error(5)),
+        )
+        .expect_err("synthetic retained copy must fail");
+        let error = WorkerResultError::from(contextual);
+        let display = error.to_string();
+        assert!(display.contains("copy retained artifact"));
+        assert!(display.contains("related path"));
+        assert!(display.contains(&source_path.display().to_string()));
+        assert!(display.contains(&destination_path.display().to_string()));
+        let contextual = match &error {
+            WorkerResultError::ContextualIo(error) => error,
+            other => panic!("expected contextual retained-copy error, got {other:?}"),
+        };
+        assert_access_denied_source(contextual, &display);
+    }
+
+    #[test]
+    fn publish_rename_io_error_keeps_stage_revision_and_source_error() {
+        let staging_path = PathBuf::from("data/worker-results/run-1/.result-stage-1-test");
+        let revision_path = PathBuf::from("data/worker-results/run-1/results/1");
+        let contextual = contextual_storage_io(
+            "publish Worker Result revision",
+            &staging_path,
+            Some(&revision_path),
+            Err::<(), _>(io::Error::from_raw_os_error(5)),
+        )
+        .expect_err("synthetic publish rename must fail");
+        let error = WorkerResultError::from(contextual);
+        let display = error.to_string();
+        assert!(display.contains("publish Worker Result revision"));
+        assert!(display.contains("related path"));
+        assert!(display.contains(&staging_path.display().to_string()));
+        assert!(display.contains(&revision_path.display().to_string()));
+        let contextual = match &error {
+            WorkerResultError::ContextualIo(error) => error,
+            other => panic!("expected contextual publish-rename error, got {other:?}"),
+        };
+        assert_access_denied_source(contextual, &display);
     }
 
     /// C3: the cleanup-eligibility predicates are the last gate before
@@ -2747,8 +3687,9 @@ mod tests {
             WorkerResultStore::load(&paths, run_id, 1),
             Err(WorkerResultError::UnsupportedSchema {
                 record: "worker-result",
-                version: 2
+                version
             })
+                if version == WORKER_RESULT_SCHEMA_VERSION + 1
         ));
     }
 
@@ -2976,6 +3917,162 @@ mod tests {
         assert_eq!(fs::read(retained_path).unwrap(), b"parent takeover edit");
     }
 
+    /// Committed-write evidence as the mutation gate reports it: `path` is the
+    /// spelling under test, the identity is the bytes on disk.
+    #[cfg(windows)]
+    fn mediated_evidence(path: &Path) -> crate::tool_loop::CommittedWriteEvidence {
+        let (sha256, byte_length) = hash_regular_file(path).expect("output identity");
+        crate::tool_loop::CommittedWriteEvidence {
+            transaction_id: Uuid::new_v4().to_string(),
+            files: vec![crate::tool_loop::CommittedFileEvidence {
+                path: path.to_path_buf(),
+                before: None,
+                after: crate::tool_loop::FileBaseIdentity {
+                    sha256,
+                    byte_length,
+                    modified_at: None,
+                },
+            }],
+        }
+    }
+
+    /// FM-02: the gate reports a private worker's write as `\\?\C:\...` while
+    /// the bound workspace keeps its plain `C:\...` spelling. Both name one
+    /// workspace; the raw prefix test that refused this rolled back every
+    /// private-worker write.
+    #[cfg(windows)]
+    #[test]
+    fn mediated_write_accepts_verbatim_evidence_under_plain_workspace_root() {
+        let (temp, paths) = test_paths();
+        let run_id = "sess-mediated-verbatim";
+        let workspace_root = temp.path().join("checkout");
+        let output = workspace_root.join("F10_test").join("fm02.txt");
+        fs::create_dir_all(output.parent().unwrap()).expect("worker output parent");
+        fs::write(&output, b"fm02 private write").expect("worker output");
+        assert!(
+            !workspace_root.to_string_lossy().starts_with(r"\\?\"),
+            "the fixture root must be the plain spelling"
+        );
+        let verbatim_output = PathBuf::from(format!(r"\\?\{}", output.display()));
+
+        let record = WorkerResultStore::append_mediated_write(
+            &paths,
+            run_id,
+            "write_file",
+            "call-verbatim",
+            "write_file",
+            &workspace_root,
+            &mediated_evidence(&verbatim_output),
+        )
+        .expect("verbatim evidence under the plain root is inside the workspace");
+        assert_eq!(record.files[0].logical_destination, "F10_test/fm02.txt");
+        assert_eq!(record.files[0].actual_private_path, verbatim_output.to_string_lossy());
+
+        let verbatim_root = PathBuf::from(format!(r"\\?\{}", workspace_root.display()));
+        let swapped = WorkerResultStore::append_mediated_write(
+            &paths,
+            run_id,
+            "write_file",
+            "call-plain",
+            "write_file",
+            &verbatim_root,
+            &mediated_evidence(&output),
+        )
+        .expect("plain evidence under the verbatim root is inside the workspace");
+        assert_eq!(swapped.files[0].logical_destination, "F10_test/fm02.txt");
+    }
+
+    /// A junction inside the workspace is followed to its real location, so a
+    /// write reached through one that points outside is refused in either
+    /// spelling. The raw prefix test accepted the plain spelling of this escape.
+    #[cfg(windows)]
+    #[test]
+    fn mediated_write_rejects_junction_escape() {
+        let (temp, paths) = test_paths();
+        let run_id = "sess-mediated-junction";
+        let workspace_root = temp.path().join("checkout");
+        let outside = temp.path().join("outside");
+        fs::create_dir_all(&workspace_root).expect("workspace root");
+        fs::create_dir_all(&outside).expect("outside dir");
+        fs::write(outside.join("secret.txt"), b"outside bytes").expect("outside file");
+        let junction = workspace_root.join("link");
+        let mut mklink = std::process::Command::new("cmd");
+        crate::windows_spawn::mark_no_window(&mut mklink);
+        let status = mklink
+            .arg("/c")
+            .arg("mklink")
+            .arg("/J")
+            .arg(&junction)
+            .arg(&outside)
+            .status()
+            .expect("run mklink");
+        assert!(status.success(), "junction creation is required for this proof");
+
+        let through_junction = junction.join("secret.txt");
+        for evidence_path in [
+            through_junction.clone(),
+            PathBuf::from(format!(r"\\?\{}", through_junction.display())),
+        ] {
+            let error = WorkerResultStore::append_mediated_write(
+                &paths,
+                run_id,
+                "write_file",
+                "call-junction",
+                "write_file",
+                &workspace_root,
+                &mediated_evidence(&evidence_path),
+            )
+            .expect_err("a write reached through a junction to outside is refused");
+            assert!(
+                error.to_string().contains("is outside delegated workspace"),
+                "{}: {error}",
+                evidence_path.display()
+            );
+        }
+        assert!(
+            load_mediated_write_records(&paths, run_id).unwrap().is_empty(),
+            "an escaped write records no provenance"
+        );
+    }
+
+    /// Collection reads the run's routed root back in its plain spelling; the
+    /// canonical spelling recorded at write time must still match it.
+    #[cfg(windows)]
+    #[test]
+    fn verbatim_mediated_cave_write_is_collected_under_plain_routed_root() {
+        let (temp, paths) = test_paths();
+        let run_id = "sess-mediated-verbatim-cave";
+        let workspace_root = temp.path().join("checkout");
+        let output = workspace_root.join("the_cave").join("report.md");
+        fs::create_dir_all(output.parent().unwrap()).expect("worker cave parent");
+        fs::write(&output, b"collected report").expect("worker output");
+        let verbatim_output = PathBuf::from(format!(r"\\?\{}", output.display()));
+        WorkerResultStore::append_mediated_write(
+            &paths,
+            run_id,
+            "write_file",
+            "call-verbatim-cave",
+            "write_file",
+            &workspace_root,
+            &mediated_evidence(&verbatim_output),
+        )
+        .expect("append verbatim cave provenance");
+
+        let retained = WorkerResultStore::retained_inputs_with_mediated_writes(
+            &paths,
+            run_id,
+            Some(&workspace_root),
+            Vec::new(),
+        )
+        .expect("collect the verbatim-recorded cave output");
+        assert_eq!(retained.len(), 1);
+        assert_eq!(retained[0].logical_destination, "report.md");
+        assert_eq!(
+            retained[0].provenance,
+            WorkerResultRetainedProvenance::MediatedWrite
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn symlink_escape_is_rejected() {
@@ -3013,44 +4110,4 @@ mod tests {
         ));
     }
 
-    /// P10 measurement bench: metadata-only projection cost (the roster and
-    /// validation-identity read path) must stay bounded regardless of retained
-    /// inventory size, while a full load (which re-hashes every retained byte)
-    /// scales with it. Run with `cargo test --lib -- --ignored p10_measure`.
-    #[test]
-    #[ignore = "P10 measurement bench"]
-    fn p10_measure_metadata_projection_small_vs_large_inventory() {
-        use std::time::Instant;
-        let (_temp, paths) = test_paths();
-
-        let run_small = "sess-p10-result-small";
-        WorkerResultStore::publish(&paths, run_small, 1, result_draft(false), &[]).unwrap();
-        let started = Instant::now();
-        let small = WorkerResultStore::load_metadata(&paths, run_small, 1).unwrap();
-        println!("P10-MEASURE metadata_projection small_entries=0 {:?}", started.elapsed());
-        assert_eq!(small.revision, 1);
-
-        let run_large = "sess-p10-result-large";
-        let sources = paths.data_root.join("p10-bench-sources");
-        fs::create_dir_all(&sources).unwrap();
-        let mut inputs = Vec::new();
-        for index in 0..400u32 {
-            let source = sources.join(format!("artifact-{index}.bin"));
-            fs::write(&source, vec![(index % 251) as u8; 512]).unwrap();
-            inputs.push(retained_input(
-                source,
-                &format!("outputs/artifact-{index}.bin"),
-            ));
-        }
-        WorkerResultStore::publish(&paths, run_large, 1, result_draft(false), &inputs).unwrap();
-        let started = Instant::now();
-        let large_meta = WorkerResultStore::load_metadata(&paths, run_large, 1).unwrap();
-        println!("P10-MEASURE metadata_projection large_entries=400 {:?}", started.elapsed());
-        assert_eq!(large_meta.retained_entries.len(), 400);
-
-        let started = Instant::now();
-        let large_full = WorkerResultStore::load(&paths, run_large, 1).unwrap();
-        println!("P10-MEASURE full_load_with_hashing large_entries=400 {:?}", started.elapsed());
-        assert_eq!(large_full.retained_entries.len(), 400);
-    }
 }

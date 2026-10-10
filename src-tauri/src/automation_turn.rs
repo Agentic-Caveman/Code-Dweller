@@ -68,6 +68,7 @@ fn stage_scheduled_user_message(request_id: &str, payload: &str) -> PersistedMes
         "user",
         payload,
     )
+    .with_request_id(Some(request_id.to_string()))
 }
 
 /// Execute one ordinary CAVEMAN turn in an existing durable session. Pulse and

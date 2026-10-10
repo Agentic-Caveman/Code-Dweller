@@ -291,7 +291,7 @@ fn default_soul_manifests() -> Vec<SoulManifest> {
             &[
                 "browser_navigate", "browser_open_local", "browser_scrape", "browser_search", "browser_screenshot",
                 "browser_snapshot", "browser_click", "browser_fill", "browser_select",
-                "browser_scroll", "browser_press_key", "browser_wait_for", "debug_attach",
+                "browser_scroll", "browser_press_key", "browser_wait_for", "browser_tabs", "debug_attach",
                 "debug_dom", "debug_console", "debug_network", "debug_screenshot",
                 "debug_eval", "debug_drive", "debug_detach", "read_file", "read_json",
             ],
@@ -329,6 +329,7 @@ the pane when needed; you never launch a separate browser process yourself.
 - `browser_click` / `browser_fill` / `browser_select` — act on elements (by ref or selector).
 - `browser_scroll` / `browser_press_key` — scroll and send keys.
 - `browser_wait_for` — wait for a selector/condition before acting.
+- `browser_tabs` — list managed tabs or select one by `tabId`.
 
 Typical flow: `browser_navigate` → `browser_snapshot` (get refs) → act
 (`browser_click` / `browser_fill`) → `browser_scrape` / `browser_screenshot` for

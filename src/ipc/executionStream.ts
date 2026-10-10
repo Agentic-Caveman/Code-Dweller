@@ -1,5 +1,6 @@
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { invoke } from "../diagnostics/transitionInstrumentation";
+import { recordUiEventActivity } from "../diagnostics/uiLagFlightRecorder";
 
 export const EXECUTION_EVENT_NAME = "execution-event";
 
@@ -61,9 +62,10 @@ export function normalizeExecutionEvent(event: ExecutionEvent): ExecutionEvent {
 }
 
 export async function listenExecutionEvents(handler: (event: ExecutionEvent) => void): Promise<UnlistenFn> {
-  return listen<ExecutionEvent>(EXECUTION_EVENT_NAME, (event) =>
-    handler(normalizeExecutionEvent(event.payload)),
-  );
+  return listen<ExecutionEvent>(EXECUTION_EVENT_NAME, (event) => {
+    recordUiEventActivity("executionEvent");
+    handler(normalizeExecutionEvent(event.payload));
+  });
 }
 
 /** Recover the full durable evidence for a tool call whose heavy payloads were

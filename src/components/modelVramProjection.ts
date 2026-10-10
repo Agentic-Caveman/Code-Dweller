@@ -2,7 +2,7 @@ import type { ModelControlState, ModelGpuInfo, ModelLibraryEntry } from "../ipc/
 import type { ModelProfile } from "../ipc/sidecar";
 import { modelKvCostPerTokenBytes, BYTES_PER_MIB, resolveKvContext } from "./vramModel";
 
-type VramState = Pick<ModelControlState, "hardware" | "inferenceStatus"> | null | undefined;
+type VramState = Pick<ModelControlState, "hardware" | "inferenceStatus" | "models"> | null | undefined;
 
 export type VramMeterRow = {
   gpu: ModelGpuInfo;
@@ -13,6 +13,8 @@ export type VramMeterRow = {
   totalMb: number;
   pct: number;
   overCapacity: boolean;
+  reserveInsufficient: boolean;
+  estimateUpdating: boolean;
 };
 
 export type VramPanelCopy = {
@@ -59,6 +61,9 @@ function estimateComputeBufferMiBForGpus(params: { ctxSize: number; batchSize?: 
   return Math.ceil(Math.max(640, 128 + attentionMiB + logitsMiB));
 }
 
+// ponytail: honor the configured reserve, with a 2 GiB floor for the observed 1.7 GiB late allocation; replace with runtime placement data when tensor mode supports it.
+const ANALYTIC_GPU_RESERVE_MIN_MIB = 2048;
+
 export function isComponentizedPlacement(placement: VramPlacement | null | undefined): boolean {
   if (!placement) return false;
   if (placement.contextSize === null || placement.contextSize === undefined) return false;
@@ -79,9 +84,11 @@ export function isComponentizedPlacement(placement: VramPlacement | null | undef
 
 export function buildVramMeterRows(
   model: ModelLibraryEntry | null,
-  profile: Pick<ModelProfile, "nGpuLayers" | "gpuLayersMode" | "ctxSize" | "cacheTypeK" | "cacheTypeV" | "batchSize" | "ubatchSize" | "tensorSplit" | "kvMode" | "contextPerSlot" | "parallel" | "parallelSlots">,
+  profile: Pick<ModelProfile, "nGpuLayers" | "gpuLayersMode" | "ctxSize" | "cacheTypeK" | "cacheTypeV" | "batchSize" | "ubatchSize" | "tensorSplit" | "kvMode" | "contextPerSlot" | "parallel" | "parallelSlots" | "fitTarget" | "specType" | "specDraftModel">,
   state: VramState,
   placement?: VramPlacement | null,
+  loadInProgress = false,
+  estimateUpdating = false,
 ): VramMeterRow[] {
   const gpus = state?.hardware.gpus ?? [];
   const loaded = selectedModelIsLoaded(model, state);
@@ -103,6 +110,9 @@ export function buildVramMeterRows(
   }
   const cacheTypeK = profile.cacheTypeK ?? "f16";
   const cacheTypeV = profile.cacheTypeV ?? "f16";
+  const draftWeightMb = profile.specType && profile.specType !== "disabled" && profile.specDraftModel
+    ? state?.models.find((entry) => entry.id === profile.specDraftModel)?.sizeMb ?? 0
+    : 0;
 
   const analyticKvCostBytes = model
     ? modelKvCostPerTokenBytes(model, cacheTypeK, cacheTypeV)
@@ -121,34 +131,28 @@ export function buildVramMeterRows(
   return gpus.map((gpu, index) => {
     const totalMb = Math.max(1, gpu.vramTotalMb);
     const liveUsedMb = Math.max(0, gpu.vramUsedMb);
+    const devPlacement = placement?.devices.find((d) => d.name.toUpperCase() === `CUDA${index}`);
+    const share = splitWeights[index] / totalWeight;
+    // A per-device buffer already includes offload placement. Only an
+    // unplaced aggregate/analytic rate needs the layer and tensor fractions.
+    const deviceKvPerTokenMiB = devPlacement?.contextBufferMiB != null && placement?.contextSize
+      ? devPlacement.contextBufferMiB / placement.contextSize
+      : (placement?.kvPerTokenMiB ?? analyticKvPerTokenMiB) * share * offloadFraction;
     let estimatedAdditionalMb = 0;
 
-    if (model) {
+    if (model && !loadInProgress) {
       if (loaded) {
         // Loaded model rule: same context = actual loaded usage (estimatedAdditionalMb = 0).
         // Increased context = actual loaded usage + extra KV growth.
         if (sliderCtx > loadedCtxMax) {
-          let deviceKvPerTokenMiB = 0;
-          const devPlacement = placement?.devices.find((d) => d.name.toUpperCase() === `CUDA${index}`);
-          if (devPlacement && devPlacement.contextBufferMiB !== undefined && devPlacement.contextBufferMiB !== null && placement?.contextSize) {
-            deviceKvPerTokenMiB = devPlacement.contextBufferMiB / placement.contextSize;
-          } else if (placement?.kvPerTokenMiB) {
-            const share = splitWeights[index] / totalWeight;
-            deviceKvPerTokenMiB = placement.kvPerTokenMiB * share;
-          } else {
-            const share = splitWeights[index] / totalWeight;
-            deviceKvPerTokenMiB = analyticKvPerTokenMiB * share;
-          }
-          const extraKvMiB = deviceKvPerTokenMiB * (sliderCtx - loadedCtxMax) * offloadFraction;
+          const extraKvMiB = deviceKvPerTokenMiB * (sliderCtx - loadedCtxMax);
           estimatedAdditionalMb = Math.max(0, Math.round(extraKvMiB));
         }
       } else {
         // Unloaded model projection: base weights + base compute + dynamic KV Token delta.
-        const devPlacement = placement?.devices.find((d) => d.name.toUpperCase() === `CUDA${index}`);
         if (devPlacement) {
           let baseWeights = 0;
           let baseCompute = 0;
-          let deviceKvPerTokenMiB = 0;
           let skipDefaultProjection = false;
 
           if (
@@ -158,13 +162,7 @@ export function buildVramMeterRows(
             devPlacement.computeBufferMiB !== null
           ) {
             baseWeights = devPlacement.modelBufferMiB;
-            baseCompute = devPlacement.computeBufferMiB;
-            if (devPlacement.contextBufferMiB !== undefined && devPlacement.contextBufferMiB !== null && placement?.contextSize) {
-              deviceKvPerTokenMiB = devPlacement.contextBufferMiB / placement.contextSize;
-            } else {
-              const share = splitWeights[index] / totalWeight;
-              deviceKvPerTokenMiB = (placement?.kvPerTokenMiB ?? analyticKvPerTokenMiB) * share;
-            }
+            baseCompute = devPlacement.computeBufferMiB + (devPlacement.recurrentBufferMiB ?? 0);
           } else {
             // Legacy / nvidia-smi total delta fallback
             const totalDelta = Number(
@@ -173,14 +171,11 @@ export function buildVramMeterRows(
               devPlacement.bufferSizeMiB ??
               0
             );
-            const share = splitWeights[index] / totalWeight;
-            deviceKvPerTokenMiB = (placement?.kvPerTokenMiB ?? analyticKvPerTokenMiB) * share;
-
             if (placement?.contextSize) {
               if (sliderCtx <= placement.contextSize) {
                 estimatedAdditionalMb = Math.round(totalDelta);
               } else {
-                const extraKv = deviceKvPerTokenMiB * (sliderCtx - placement.contextSize) * offloadFraction;
+                const extraKv = deviceKvPerTokenMiB * (sliderCtx - placement.contextSize);
                 estimatedAdditionalMb = Math.round(totalDelta + extraKv);
               }
               skipDefaultProjection = true;
@@ -191,30 +186,37 @@ export function buildVramMeterRows(
           }
 
           if (!skipDefaultProjection) {
-            const projectedKvMiB = deviceKvPerTokenMiB * sliderCtx * offloadFraction;
+            const projectedKvMiB = deviceKvPerTokenMiB * sliderCtx;
             estimatedAdditionalMb = Math.round(baseWeights + baseCompute + projectedKvMiB);
           }
         } else if (model.metadataAvailable) {
           // GGUF Analytic Estimate fallback
-          const share = splitWeights[index] / totalWeight;
-          const deviceKvPerTokenMiB = analyticKvPerTokenMiB * share;
-          const projectedKvMiB = deviceKvPerTokenMiB * sliderCtx * offloadFraction;
+          const projectedKvMiB = analyticKvPerTokenMiB * share * sliderCtx * offloadFraction;
           
-          const weightsMiB = model.sizeMb * offloadFraction * share;
+          const weightsMiB = (model.sizeMb + draftWeightMb) * offloadFraction * share;
           
           const totalComputeMiB = estimateComputeBufferMiBForGpus({
             ctxSize: sliderCtx,
             batchSize: profile.batchSize,
             ubatchSize: profile.ubatchSize,
           });
-          const computeMiB = index === 0 ? totalComputeMiB : 0; // GPU0 holds the main compute graph
-
+          const computeMiB = share > 0 ? totalComputeMiB : 0;
           estimatedAdditionalMb = Math.round(weightsMiB + computeMiB + projectedKvMiB);
         }
       }
     }
 
     const displayUsedMb = liveUsedMb + estimatedAdditionalMb;
+    const configuredReserveMiB = Number(profile.fitTarget ?? 1024);
+    const reserveMiB = !loaded
+      && !loadInProgress
+      && offloadFraction > 0
+      && splitWeights[index] > 0
+      ? Math.max(
+          ANALYTIC_GPU_RESERVE_MIN_MIB,
+          Number.isFinite(configuredReserveMiB) ? configuredReserveMiB : 1024,
+        )
+      : 0;
     return {
       gpu,
       liveUsedMb,
@@ -223,12 +225,20 @@ export function buildVramMeterRows(
       displayTotalMb: totalMb,
       totalMb,
       pct: Math.min(100, Math.round((displayUsedMb / totalMb) * 100)),
-      overCapacity: displayUsedMb > totalMb,
+      overCapacity: (estimateUpdating ? liveUsedMb : displayUsedMb) > totalMb,
+      reserveInsufficient: !estimateUpdating && reserveMiB > 0 && displayUsedMb <= totalMb && displayUsedMb + reserveMiB > totalMb,
+      estimateUpdating,
     };
   });
 }
 
 export function vramPanelCopy(rows: VramMeterRow[], loadedSelected: boolean, placementOrSource?: string | VramPlacement | null, metadataAvailable?: boolean): VramPanelCopy {
+  if (rows.some((row) => row.estimateUpdating)) {
+    return {
+      title: "VRAM Usage + Load Estimate (updating)",
+      note: "Fit verdict withheld while re-planning for the current settings. Any retained estimate uses the previous settings; live GPU usage remains current.",
+    };
+  }
   if (loadedSelected) {
     const hasExtraKv = rows.some((row) => row.estimatedAdditionalMb > 0);
     if (hasExtraKv) {
@@ -247,7 +257,9 @@ export function vramPanelCopy(rows: VramMeterRow[], loadedSelected: boolean, pla
 
   const hasFactualSource =
     placementSource === "measured-load" ||
+    placementSource === "measured-load-legacy" ||
     placementSource === "fit-print-preload" ||
+    placementSource === "fit-print-preload-kv-mode-unverified" ||
     placementSource === "repair-load-min-context" ||
     metadataAvailable === true;
 
@@ -271,16 +283,31 @@ export function vramPanelCopy(rows: VramMeterRow[], loadedSelected: boolean, pla
     sourceLabel = isComponentizedPlacement(placementObj)
       ? "measured placement"
       : "startup delta";
+  } else if (placementSource === "measured-load-legacy") {
+    sourceLabel = "previous runtime measurement";
   } else if (placementSource === "fit-print-preload") {
     sourceLabel = "pre-load plan";
+  } else if (placementSource === "fit-print-preload-kv-mode-unverified") {
+    sourceLabel = "pre-load plan · KV mode unverified";
   } else if (placementSource === "repair-load-min-context") {
     sourceLabel = isComponentizedPlacement(placementObj)
       ? "measured placement"
       : "startup delta";
   }
 
+  const note = sourceLabel.startsWith("previous runtime measurement")
+    ? "Fit unverified: this successful placement predates runtime build fingerprinting, so current load behavior can differ. Amber means the reserve is insufficient; red means physical VRAM is exceeded."
+    : sourceLabel.startsWith("analytic estimate")
+      ? "Fit unverified: the estimate includes weights, KV and compute; the configured reserve (2 GiB minimum per GPU) is kept free, not added to the estimate. Amber means the reserve is insufficient; red means physical VRAM is exceeded."
+      : sourceLabel.startsWith("startup delta")
+        ? "Fit unverified: the saved startup delta has no per-buffer breakdown. Amber means the reserve is insufficient; red means physical VRAM is exceeded."
+        : sourceLabel.includes("KV mode unverified")
+          ? "The planner's CLI rejects the KV-mode flag. Its per-GPU memory estimate uses the default KV mode; fit is unverified."
+        : sourceLabel === "measured placement" || sourceLabel === "pre-load plan"
+          ? "Per-device runtime placement is shown. Amber means the reserve is insufficient; red means the projected allocation exceeds physical VRAM."
+        : "The estimate is added to live usage. Amber means the reserve is insufficient; red means the projected allocation exceeds physical VRAM.";
   return {
     title: `VRAM Usage + Load Estimate (${sourceLabel})`,
-    note: "Selected-model estimate is added to live GPU usage for a prospective load; capacity stays the physical VRAM reported by detection.",
+    note,
   };
 }

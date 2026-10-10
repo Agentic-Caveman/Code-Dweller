@@ -9,7 +9,7 @@ import {
 interface FlintCapabilityStore {
   requests: FlintCapabilityRequest[];
   enqueue: (request: FlintCapabilityRequest) => void;
-  remove: (command: string) => void;
+  remove: (request: FlintCapabilityRequest) => void;
 }
 
 let subscribedUnlisten: (() => void) | null = null;
@@ -19,13 +19,23 @@ export const useFlintCapabilityStore = create<FlintCapabilityStore>((set) => ({
 
   enqueue: (request) =>
     set((state) => {
-      if (state.requests.some((existing) => existing.command === request.command)) return state;
+      const existingIndex = state.requests.findIndex(
+        (existing) => existing.command === request.command,
+      );
+      if (existingIndex >= 0) {
+        const requests = [...state.requests];
+        requests[existingIndex] = request;
+        return { requests };
+      }
       return { requests: [...state.requests, request] };
     }),
 
-  remove: (command) =>
+  remove: (request) =>
     set((state) => ({
-      requests: state.requests.filter((request) => request.command !== command),
+      // Remove only the exact request the card settled. If a same-command
+      // revalidation request arrived while the grant/deny IPC was returning,
+      // it replaced this object above and must remain visible.
+      requests: state.requests.filter((existing) => existing !== request),
     })),
 }));
 

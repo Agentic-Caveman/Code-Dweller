@@ -163,6 +163,15 @@ fn kv_launch_args_for_context(settings: &KvSettings, context: u32) -> Vec<String
     args
 }
 
+fn kv_fit_print_args_for_context(settings: &KvSettings, context: u32) -> Vec<String> {
+    vec![
+        "--ctx-size".to_string(),
+        context.to_string(),
+        "--parallel".to_string(),
+        settings.parallel.to_string(),
+    ]
+}
+
 fn kv_launch_args(settings: &KvSettings) -> Vec<String> {
     kv_launch_args_for_context(settings, settings.total_context)
 }
@@ -222,6 +231,37 @@ impl Default for LlamaSidecarState {
 }
 
 impl LlamaSidecarState {
+    fn server_for_model(&self, model_id: &str) -> Option<Self> {
+        let servers = self
+            .servers
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(server_id, (inner, lifecycle_lock))| {
+                (server_id.clone(), inner.clone(), lifecycle_lock.clone())
+            })
+            .collect::<Vec<_>>();
+        servers.into_iter().find_map(|(server_id, inner, lifecycle_lock)| {
+            let matches = {
+                let status = inner.lock().unwrap();
+                status.loaded && status.health_ready && status.model_id == model_id
+            };
+            matches.then(|| Self {
+                inner,
+                lifecycle_lock,
+                pool: self.pool.clone(),
+                servers: self.servers.clone(),
+                server_id,
+                pulse_runtimes: self.pulse_runtimes.clone(),
+            })
+        })
+    }
+
+    pub(crate) fn resident_status_for_model(&self, model_id: &str) -> Option<SidecarStatus> {
+        self.server_for_model(model_id)
+            .map(|server| sidecar_status(&server))
+    }
+
     fn note_pulse_runtime_claim(
         &self,
         identity: LocalRuntimeIdentity,
@@ -248,6 +288,7 @@ impl LlamaSidecarState {
     pub(crate) fn set_test_status(&self, loaded: bool, model_id: &str, context_max: u32, kv_mode: &str) {
         let mut inner = self.inner.lock().unwrap();
         inner.loaded = loaded;
+        inner.health_ready = loaded;
         inner.model_id = model_id.to_string();
         inner.context_max = context_max;
         let mut profile = ModelProfile::default();
@@ -260,6 +301,20 @@ impl LlamaSidecarState {
     #[cfg(test)]
     pub(crate) fn set_test_port(&self, port: u16) {
         self.inner.lock().unwrap().port = port;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn add_test_resident_server(
+        &self,
+        server_id: &str,
+        model_id: &str,
+        port: u16,
+        context_max: u32,
+    ) {
+        let server = self.create_server(server_id);
+        server.set_test_status(true, model_id, context_max, "unified");
+        server.set_test_port(port);
+        server.register_pool_entry();
     }
 
     /// Test-only: seed a RESERVED-mode status with an explicit per-slot
@@ -885,6 +940,18 @@ pub struct ModelProfile {
     pub spec_ngram_mod_n_min: Option<u32>,
     #[serde(alias = "spec_ngram_mod_n_max")]
     pub spec_ngram_mod_n_max: Option<u32>,
+    // MoE hot-expert cache: keep the most-routed experts of each layer resident
+    // in VRAM instead of fetching them from host RAM every token. The profile is
+    // a routing trace captured by llama-moe-trace; without one the runtime has
+    // no basis for choosing which experts are hot, so both must be set together.
+    #[serde(alias = "moe_cache_profile")]
+    pub moe_cache_profile: Option<String>,
+    #[serde(alias = "moe_cache_slots")]
+    pub moe_cache_slots: Option<u32>,
+    #[serde(alias = "moe_cache_multi_gpu")]
+    pub moe_cache_multi_gpu: Option<bool>,
+    #[serde(alias = "sched_async_cpu")]
+    pub sched_async_cpu: Option<bool>,
     #[serde(alias = "repair_load")]
     pub repair_load: Option<bool>,
     #[serde(alias = "tool_transport")]
@@ -1027,10 +1094,34 @@ pub struct MeasuredPlacement {
     pub model_id: String,
     pub source: String,
     pub profile: ModelProfile,
+    #[serde(default)]
+    pub runtime_signature: String,
     pub devices: Vec<PlacementDevice>,
     pub measured_at: String,
     pub context_size: Option<u32>,
     pub kv_per_token_mi_b: Option<f64>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelLoadFailureGpu {
+    pub index: u32,
+    pub total_vram_mi_b: f64,
+    pub used_vram_mi_b: f64,
+    pub free_vram_mi_b: f64,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelLoadFailure {
+    pub model_id: String,
+    pub profile: ModelProfile,
+    pub runtime_signature: String,
+    pub failed_at: String,
+    pub failed_gpu_index: Option<u32>,
+    pub requested_allocation_mi_b: Option<f64>,
+    pub gpus_at_start: Vec<ModelLoadFailureGpu>,
+    pub message: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1088,6 +1179,7 @@ struct ResolvedLaunch {
     sidecar_name: String,
     runtime_lane: String,
     runtime_binary: String,
+    runtime_signature: String,
     recommended_parallel: u32,
 }
 
@@ -1145,8 +1237,7 @@ pub async fn load_model(
     // new session is seeded with.
     session_id: Option<String>,
 ) -> CommandResult<SidecarStatus> {
-    let _guard = acquire_lifecycle_lock(sidecar.inner()).await;
-    load_inference_model(
+    load_inference_model_preserving_residents(
         &app,
         paths.inner(),
         sidecar.inner(),
@@ -1155,6 +1246,92 @@ pub async fn load_model(
         session_id.as_deref(),
     )
     .await
+}
+
+async fn load_inference_model_preserving_residents(
+    app: &AppHandle,
+    paths: &CodeDwellerPaths,
+    sidecar: &LlamaSidecarState,
+    model_id: String,
+    profile: ModelProfile,
+    session_id: Option<&str>,
+) -> CommandResult<SidecarStatus> {
+    sidecar.refresh_pool_vram();
+    sidecar.register_pool_entry();
+
+    // Loading is residency, not replacement. If these exact weights are
+    // already healthy, bind the requesting session to that resident runtime
+    // without restarting it or disturbing any other loaded model.
+    if let Some(existing) = sidecar.server_for_model(&model_id) {
+        let status = sidecar_status(&existing);
+        crate::inference::note_local_model_loaded(
+            app,
+            paths,
+            session_id,
+            profile.role.as_deref(),
+            &model_id,
+            status.context_max,
+            Some((&status.server_id, status.load_generation)),
+        );
+        return Ok(status);
+    }
+
+    // Preserve the primary server as the first-resident compatibility lane.
+    // It is used only while empty; once occupied, a different model gets its
+    // own server from the pool instead of evicting primary.
+    let primary_empty = {
+        let inner = sidecar.inner.lock().unwrap();
+        inner.child.is_none() && !inner.loaded && inner.orphan_pid.is_none()
+    };
+    if primary_empty {
+        let _guard = acquire_lifecycle_lock(sidecar).await;
+        return load_inference_model(
+            app,
+            paths,
+            sidecar,
+            model_id,
+            profile,
+            session_id,
+        )
+        .await;
+    }
+
+    let mut launch_profile = profile;
+    launch_profile.embedding_mode = Some(false);
+    launch_profile.embedding_model_id = None;
+    let config = local_server_config_for_unloaded(app, paths, &model_id, &launch_profile)?;
+    let reservation = sidecar
+        .pool
+        .reserve_new_server(config.clone(), config.context_max)
+        .map_err(local_capacity_error)?;
+    let extra = sidecar.create_server(&reservation.server_id);
+    let _guard = acquire_lifecycle_lock(&extra).await;
+    let status = match load_inference_model(
+        app,
+        paths,
+        &extra,
+        model_id,
+        launch_profile,
+        session_id,
+    )
+    .await
+    {
+        Ok(status) => status,
+        Err(error) => {
+            sidecar.pool.cancel_new_server(&reservation);
+            extra.remove_server(&reservation.server_id);
+            return Err(error);
+        }
+    };
+    let mut entry = LocalServerEntry::new_with_generation(
+        reservation.server_id.clone(),
+        format!("http://127.0.0.1:{}/v1/chat/completions", status.port),
+        config,
+        status.load_generation,
+    );
+    entry.healthy = status.loaded && status.health_ready;
+    sidecar.pool.commit_new_server(reservation, entry);
+    Ok(status)
 }
 
 async fn load_inference_model(
@@ -1565,7 +1742,7 @@ pub fn sidecar_get_status(sidecar: State<'_, LlamaSidecarState>) -> SidecarStatu
 /// per-device buffer sizes llama.cpp would allocate for the given profile
 /// without performing a real load, so the Model Control Center can render a
 /// fit verdict before the model is ever loaded. Profiles that fit-print cannot
-/// plan (mmproj / embedding) are rejected with a clear reason so
+/// plan (tensor split, draft speculation, mmproj / embedding) are rejected with a clear reason so
 /// the UI can fall back to the metadata-unavailable / repair flow.
 #[tauri::command]
 pub async fn plan_fit_print(
@@ -1595,6 +1772,16 @@ pub async fn plan_fit_print(
             "Pre-load planning skipped: fit-print does not support embedding placement for this profile.".to_string(),
         ));
     }
+    if split_mode_arg(&profile) == "tensor" {
+        return Err(CommandError::ModelLoadFailed(
+            "Pre-load planning unavailable: llama.cpp fit-params does not support tensor split mode; fit is unverified.".to_string(),
+        ));
+    }
+    if !parse_spec_types(profile.spec_type.as_deref()).is_empty() {
+        return Err(CommandError::ModelLoadFailed(
+            "Pre-load planning unavailable: llama-fit-params does not account for draft/MTP allocations; fit is unverified.".to_string(),
+        ));
+    }
 
     let model_path = resolve_model_file(paths.inner(), &model_id)?;
     let model_estimate_mb = model_path
@@ -1615,6 +1802,7 @@ pub async fn plan_fit_print(
             runtime.lane.as_str()
         ))
     })?;
+    let runtime_signature = runtime_build_signature(&app, runtime.lane, &runtime.hardware_signature);
     let tensor_split = tensor_split_for_launch(
         profile.tensor_split.as_deref(),
         runtime.lane,
@@ -1639,7 +1827,11 @@ pub async fn plan_fit_print(
             "--fit-print".to_string(),
             "on".to_string(),
             "--fit".to_string(),
-            "off".to_string(),
+            if profile.fit.unwrap_or(DEFAULT_FIT) {
+                "on".to_string()
+            } else {
+                "off".to_string()
+            },
             "--model".to_string(),
             model_path.to_string_lossy().to_string(),
             "--split-mode".to_string(),
@@ -1674,7 +1866,9 @@ pub async fn plan_fit_print(
         if let Some(gpu_layers) = gpu_layers_arg(&profile) {
             args.extend(["--n-gpu-layers".to_string(), gpu_layers]);
         }
-        args.splice(0..0, kv_launch_args_for_context(&kv_settings, ctx));
+        // The bundled fit-params CLI rejects --kv-unified. Preserve context
+        // and slot count, and mark the resulting placement unverified below.
+        args.splice(0..0, kv_fit_print_args_for_context(&kv_settings, ctx));
         if matches!(split_mode_arg(&profile), "none" | "row") {
             args.extend([
                 "--main-gpu".to_string(),
@@ -1686,7 +1880,7 @@ pub async fn plan_fit_print(
             profile
                 .fit_target
                 .unwrap_or(DEFAULT_FIT_TARGET)
-                .to_string(),
+            .to_string(),
         ]);
         if let Some(tensor_split) = tensor_split.as_ref() {
             args.push("--tensor-split".to_string());
@@ -1779,8 +1973,9 @@ pub async fn plan_fit_print(
 
     Ok(MeasuredPlacement {
         model_id,
-        source: "fit-print-preload".to_string(),
+        source: "fit-print-preload-kv-mode-unverified".to_string(),
         profile,
+        runtime_signature,
         devices,
         measured_at: Local::now().to_rfc3339(),
         context_size: Some(sample_ctx_hi),
@@ -1856,9 +2051,6 @@ async fn load_model_inner(
     // binds the session that asked rather than every session at once.
     session_id: Option<&str>,
 ) -> CommandResult<SidecarStatus> {
-    if matches!(kind, SidecarKind::Inference) && sidecar.server_id == "primary" {
-        crate::inference::reset_tool_transport_state_for_app(app);
-    }
     // Every load begins by settling the orphan question. A previous force eject
     // that did not take leaves a server holding VRAM and a port; starting a
     // second one on top of it produces two processes competing for the same GPU
@@ -1910,6 +2102,7 @@ async fn load_model_inner(
             return Err(error);
         }
     };
+    let runtime_signature = resolved.runtime_signature.clone();
     let pre_load_vram = query_vram_snapshots();
     if sidecar.inner.lock().unwrap().load_cancel_requested {
         return Err(CommandError::ModelLoadFailed(
@@ -2017,6 +2210,37 @@ async fn load_model_inner(
             "llama-server did not become ready: {}",
             error_message(&error)
         );
+        let recent_error_lines = sidecar.inner.lock().unwrap().recent_error_lines.clone();
+        let diagnostics = if recent_error_lines.is_empty() {
+            message.clone()
+        } else {
+            format!("{message}\n{}", recent_error_lines.join("\n"))
+        };
+        if let Some((failed_gpu_index, requested_allocation_mi_b)) =
+            parse_oom_failure(&diagnostics)
+        {
+            persist_model_load_failure(
+                paths,
+                ModelLoadFailure {
+                    model_id: model_id.clone(),
+                    profile: profile.clone(),
+                    runtime_signature: runtime_signature.clone(),
+                    failed_at: Local::now().to_rfc3339(),
+                    failed_gpu_index,
+                    requested_allocation_mi_b,
+                    gpus_at_start: pre_load_vram
+                        .iter()
+                        .map(|gpu| ModelLoadFailureGpu {
+                            index: gpu.index,
+                            total_vram_mi_b: gpu.total_mib,
+                            used_vram_mi_b: gpu.used_mib,
+                            free_vram_mi_b: (gpu.total_mib - gpu.used_mib).max(0.0),
+                        })
+                        .collect(),
+                    message: diagnostics.chars().take(8_000).collect(),
+                },
+            );
+        }
         emit_inference_error(
             app,
             paths,
@@ -2075,10 +2299,13 @@ async fn load_model_inner(
         let inner = sidecar.inner.lock().unwrap();
         inner.pending_devices.clone()
     };
+    // Placements are saved only after readiness succeeds. A failed startup's
+    // partial allocations are recorded separately as an OOM failure below.
     let measured_placement = build_measured_placement(
         paths,
         &resolved.model_id,
         &profile,
+        &runtime_signature,
         &pre_load_vram,
         &post_load_vram,
         &pending_devices,
@@ -2104,6 +2331,7 @@ async fn load_model_inner(
             },
         )?;
     }
+    clear_model_load_failure(paths, &model_id, &profile, &runtime_signature);
 
     sidecar.register_pool_entry();
 
@@ -2211,9 +2439,6 @@ async fn unload_model_inner(
     if matches!(kind, SidecarKind::Inference) {
         sidecar.pool.mark_unhealthy(&sidecar.server_id);
     }
-    if matches!(kind, SidecarKind::Inference) && sidecar.server_id == "primary" {
-        crate::inference::reset_tool_transport_state_for_app(app);
-    }
     let (child, model_id, pid) = {
         let mut inner = sidecar.inner.lock().unwrap();
         let child = inner.child.take();
@@ -2278,9 +2503,9 @@ async fn unload_model_inner(
     let handle_kill_error = plan.handle_kill_error.clone();
 
     if orphan_process_running {
-        // No `ModelUnloaded`, and no `note_local_model_unloaded`: the model is
-        // not unloaded. Saying so would let routing and the UI both believe the
-        // GPU is free while a server sits on it.
+        // No `ModelUnloaded`: the model is not unloaded. Saying so would let
+        // routing and the UI both believe the GPU is free while a server sits
+        // on it.
         {
             let mut inner = sidecar.inner.lock().unwrap();
             inner.orphan_pid = pid;
@@ -2343,10 +2568,6 @@ async fn unload_model_inner(
     if matches!(kind, SidecarKind::Inference) {
         sidecar.pool.clear_server_slots(&sidecar.server_id);
     }
-    if matches!(kind, SidecarKind::Inference) && sidecar.server_id == "primary" {
-        crate::inference::note_local_model_unloaded(app);
-    }
-
     if !model_id.is_empty() {
         emit_execution_event(
             app,
@@ -2854,6 +3075,31 @@ fn resolve_launch(
             }
         }
     }
+    // Both or neither: a slot count with no routing profile has nothing to rank
+    // experts by, and a profile with no slots reserves no VRAM to put them in.
+    // Emitted only when set, because these flags exist solely in the
+    // hot-expert-cache runtime -- an unknown flag is a hard startup failure on a
+    // stock llama-server.
+    if let (Some(profile_path), Some(slots)) = (
+        profile
+            .moe_cache_profile
+            .as_deref()
+            .filter(|value| !value.is_empty()),
+        profile.moe_cache_slots.filter(|slots| *slots > 0),
+    ) {
+        args.extend([
+            "--moe-cache-profile".to_string(),
+            profile_path.to_string(),
+            "--moe-cache-slots".to_string(),
+            slots.to_string(),
+        ]);
+        if profile.moe_cache_multi_gpu.unwrap_or(false) {
+            args.push("--moe-cache-multi-gpu".to_string());
+        }
+    }
+    if profile.sched_async_cpu.unwrap_or(false) {
+        args.push("--sched-async-cpu".to_string());
+    }
     if !spec_types.is_empty() {
         if let Some(draft_model) = profile
             .spec_draft_model
@@ -2878,6 +3124,7 @@ fn resolve_launch(
             .as_ref()
             .map(|plan| plan.executable_path.to_string_lossy().to_string())
             .unwrap_or_else(|| runtime.binary_file.clone()),
+        runtime_signature: runtime_build_signature(app, runtime.lane, &runtime.hardware_signature),
         command_plan,
         cuda_visible_devices: runtime.cuda_visible_devices,
         nvidia_smi_status: runtime.nvidia_smi_status,
@@ -3109,6 +3356,34 @@ fn runtime_command_plan_for_binaries(
     })
 }
 
+pub(crate) fn runtime_build_signature(
+    app: &AppHandle,
+    lane: runtime_lanes::RuntimeLane,
+    hardware_signature: &str,
+) -> String {
+    let server = resolve_runtime_command_plan(app, lane, RuntimeBinary::Server)
+        .map(|plan| runtime_binary_fingerprint(&plan.executable_path))
+        .unwrap_or_else(|| "server-missing".to_string());
+    let fit_params = resolve_fit_print_command_plan(app, lane)
+        .map(|plan| runtime_binary_fingerprint(&plan.executable_path))
+        .unwrap_or_else(|| "fit-params-missing".to_string());
+    format!(
+        "{}|{}|{}|{}",
+        lane.as_str(), hardware_signature, server, fit_params
+    )
+}
+
+fn runtime_binary_fingerprint(path: &Path) -> String {
+    let metadata = fs::metadata(path).ok();
+    let size = metadata.as_ref().map(|metadata| metadata.len()).unwrap_or(0);
+    let modified = metadata
+        .and_then(|metadata| metadata.modified().ok())
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .map(|time| format!("{}.{:09}", time.as_secs(), time.subsec_nanos()))
+        .unwrap_or_else(|| "unknown-time".to_string());
+    format!("{size}:{modified}")
+}
+
 /// Locate the `llama-fit-params` binary that ships alongside the runtime-lane
 /// llama-server build, so pre-load planning links against the same ggml/cuda
 /// DLLs the real load uses.
@@ -3198,10 +3473,6 @@ fn handle_sidecar_exit(
     }) else {
         return;
     };
-    if matches!(kind, SidecarKind::Inference) && sidecar.server_id == "primary" {
-        crate::inference::reset_tool_transport_state_for_app(app);
-    }
-
     if was_loaded && !expected {
         let _ = emit_inference_error(
             app,
@@ -3526,6 +3797,7 @@ fn build_measured_placement(
     paths: &CodeDwellerPaths,
     model_id: &str,
     profile: &ModelProfile,
+    runtime_signature: &str,
     pre_load: &[VramSnapshot],
     post_load: &[VramSnapshot],
     pending_devices: &[PlacementDevice],
@@ -3595,7 +3867,8 @@ fn build_measured_placement(
         let profile_key = placement_profile_value(profile);
         let fit_print_plan = all_placements.get(model_id).and_then(|entries| {
             entries.iter().find(|p| {
-                p.source == "fit-print-preload"
+                p.source.starts_with("fit-print-preload")
+                    && p.runtime_signature == runtime_signature
                     && placement_profile_value(&p.profile) == profile_key
             })
         });
@@ -3631,6 +3904,7 @@ fn build_measured_placement(
         model_id: model_id.to_string(),
         source: "measured-load".to_string(),
         profile: profile.clone(),
+        runtime_signature: runtime_signature.to_string(),
         devices,
         measured_at: Local::now().to_rfc3339(),
         context_size: Some(context_size),
@@ -4100,6 +4374,97 @@ pub(crate) fn read_measured_placements(
     serde_json::from_str::<BTreeMap<String, Vec<MeasuredPlacement>>>(&raw).unwrap_or_default()
 }
 
+fn model_load_failures_path(paths: &CodeDwellerPaths) -> PathBuf {
+    paths.config.join("model-load-failures.json")
+}
+
+pub(crate) fn read_model_load_failures(
+    paths: &CodeDwellerPaths,
+) -> BTreeMap<String, Vec<ModelLoadFailure>> {
+    fs::read_to_string(model_load_failures_path(paths))
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn persist_model_load_failure(paths: &CodeDwellerPaths, failure: ModelLoadFailure) {
+    let mut failures = read_model_load_failures(paths);
+    let entries = failures.entry(failure.model_id.clone()).or_default();
+    entries.retain(|entry| {
+        entry.runtime_signature != failure.runtime_signature
+            || !same_placement_profile(&entry.profile, &failure.profile)
+    });
+    entries.insert(0, failure);
+    entries.truncate(8);
+    if fs::create_dir_all(&paths.config).is_ok() {
+        if let Ok(bytes) = serde_json::to_vec_pretty(&failures) {
+            let _ = fs::write(model_load_failures_path(paths), bytes);
+        }
+    }
+}
+
+fn clear_model_load_failure(
+    paths: &CodeDwellerPaths,
+    model_id: &str,
+    profile: &ModelProfile,
+    runtime_signature: &str,
+) {
+    let mut failures = read_model_load_failures(paths);
+    let Some(entries) = failures.get_mut(model_id) else {
+        return;
+    };
+    entries.retain(|entry| {
+        entry.runtime_signature != runtime_signature
+            || !same_placement_profile(&entry.profile, profile)
+    });
+    let remove_model = entries.is_empty();
+    if remove_model {
+        failures.remove(model_id);
+    }
+    if let Ok(bytes) = serde_json::to_vec_pretty(&failures) {
+        let _ = fs::write(model_load_failures_path(paths), bytes);
+    }
+}
+
+fn parse_oom_failure(message: &str) -> Option<(Option<u32>, Option<f64>)> {
+    let lower = message.to_ascii_lowercase();
+    if !lower.contains("out of memory")
+        && !(lower.contains("failed to allocate") && lower.contains("cuda"))
+    {
+        return None;
+    }
+
+    let mut gpu_index = None;
+    let mut requested_mi_b = None;
+    if let Some((_, allocation)) = message.split_once("allocating ") {
+        let amount = allocation.split_whitespace().next().unwrap_or_default();
+        requested_mi_b = amount.parse::<f64>().ok();
+        if let Some((_, device)) = allocation.split_once("on device ") {
+            let digits = device.chars().take_while(char::is_ascii_digit).collect::<String>();
+            gpu_index = digits.parse().ok();
+        }
+    }
+    if requested_mi_b.is_none() {
+        if let Some((_, allocation)) = message.split_once("buffer of size ") {
+            let bytes = allocation
+                .split_whitespace()
+                .next()
+                .unwrap_or_default()
+                .parse::<u64>()
+                .ok();
+            requested_mi_b = bytes.map(|bytes| bytes as f64 / 1_048_576.0);
+        }
+    }
+    if gpu_index.is_none() {
+        let lower_message = message.to_ascii_lowercase();
+        if let Some((_, device)) = lower_message.split_once("cuda") {
+            let digits = device.chars().take_while(char::is_ascii_digit).collect::<String>();
+            gpu_index = digits.parse().ok();
+        }
+    }
+    Some((gpu_index, requested_mi_b))
+}
+
 fn persist_measured_placement(
     paths: &CodeDwellerPaths,
     placement: &MeasuredPlacement,
@@ -4209,8 +4574,12 @@ fn placement_profile_value(profile: &ModelProfile) -> Value {
         json!(profile.spec_type.as_deref().unwrap_or("disabled")),
     );
     value.insert(
+        "specDraftModel".to_string(),
+        json!(profile.spec_draft_model),
+    );
+    value.insert(
         "specDraftNMax".to_string(),
-        json!(profile.spec_draft_n_max.unwrap_or(2).clamp(1, 20)),
+        json!(profile.spec_draft_n_max.unwrap_or(16).clamp(1, 20)),
     );
     // Null rather than a stand-in number: the UI must be able to show "using
     // llama.cpp's default" as distinct from a value the user actually chose.
@@ -4226,6 +4595,15 @@ fn placement_profile_value(profile: &ModelProfile) -> Value {
         "specNgramModNMax".to_string(),
         json!(profile.spec_ngram_mod_n_max),
     );
+    // Cache slots occupy the same VRAM the fitter would give to weights or KV,
+    // so placement planning has to see them.
+    value.insert(
+        "moeCacheProfile".to_string(),
+        json!(profile.moe_cache_profile),
+    );
+    value.insert("moeCacheSlots".to_string(), json!(profile.moe_cache_slots));
+    value.insert("moeCacheMultiGpu".to_string(), json!(profile.moe_cache_multi_gpu));
+    value.insert("schedAsyncCpu".to_string(), json!(profile.sched_async_cpu));
     Value::Object(value)
 }
 

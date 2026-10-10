@@ -285,7 +285,7 @@ export function PermissionPromptCard({
           </section>
         )}
 
-        {!activeRequest.persistenceReview && (
+        {!activeRequest.persistenceReview && activeRequest.grantScopeCeiling !== "session" && (
           <label
             className="mb-4 flex cursor-pointer items-start gap-2 text-body leading-[1.45] text-[var(--text-secondary)]"
             data-permission-standing-toggle="true"

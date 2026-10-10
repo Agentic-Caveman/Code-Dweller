@@ -17,10 +17,11 @@ import {
   FolderOpen,
   Search,
   ImageIcon,
+  RotateCcw,
   XCircle,
 } from "lucide-react";
 import { ChatArtifactLink } from "./ChatArtifactLink";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   capToolCallStrings,
   normalizeExecutionEvent,
@@ -35,9 +36,33 @@ import {
   type SessionCompactionRequired,
 } from "../../lib/toolTimeline";
 import { executionToolCallDetail } from "../../ipc/executionStream";
+import { codeModeUndoAssistantTurn } from "../../ipc/codeMode";
 import { DiffTimelineCard, GitDiffBody } from "./DiffTimelineCard";
+import { ChangeSummaryCard } from "./ChangeSummaryCard";
 import { GeneratedImageCard } from "./GeneratedImageCard";
 import { parseGitDiffLines } from "../../lib/gitDiffModel";
+import type { DetailLevel } from "../../lib/interactionModePolicy";
+import { openLiveDiffSurface } from "../../lib/openWorkspaceSurface";
+import { describeError } from "../../lib/describeError";
+import {
+  executeTurnUndo,
+  planTurnUndo,
+  undoBlockLabel,
+  type DiffCardItem,
+  type TurnUndoPresentation,
+  type TurnUndoRun,
+} from "../../lib/turnEditEvidence";
+import { useCodeModeStoreForSurface } from "../../stores/codeModeContext";
+import { useChatHistoryStoreForSurface } from "../../stores/chatHistoryContext";
+import {
+  TECHNICAL_TOOL_CONTEXT,
+  presentGroupTitle,
+  presentPrimaryEntry,
+  presentTaskWorkLabel,
+  presentToolTitle,
+  technicalDetailsLabel,
+  type ToolRenderContext,
+} from "../../lib/toolTimelinePresentation";
 
 type DetailEntry = {
   label: string;
@@ -90,6 +115,11 @@ export const STATUS_META: Record<ToolCallStatus, StatusMeta> = {
     label: "execution failed",
     className: "border-[rgba(217,85,85,0.36)] bg-[rgba(217,85,85,0.08)] text-[var(--status-red)]",
     Icon: XCircle,
+  },
+  lost: {
+    label: "outcome unknown",
+    className: "border-[rgba(224,130,48,0.38)] bg-[rgba(224,130,48,0.1)] text-[var(--status-amber)]",
+    Icon: AlertTriangle,
   },
   denied: {
     label: "denied",
@@ -296,10 +326,15 @@ function scrollToToolCall(targetCallId: string | undefined) {
     ?.scrollIntoView({ behavior: "smooth", block: "center" });
 }
 
-function ToolRow({ tool: retainedTool }: { tool: ToolCall }) {
+function ToolRow({ tool: retainedTool, context }: { tool: ToolCall; context: ToolRenderContext }) {
   const [detail, setDetail] = useState<PrunedDetailState>({ phase: "idle" });
   const tool = detail.phase === "loaded" ? detail.tool : retainedTool;
-  const status = STATUS_META[tool.status];
+  const commandInspection = tool.status === "success" && (
+    tool.toolName === "read_command_job" || tool.toolName === "read_command_output" || tool.toolName === "stop_command_job"
+  );
+  const status = commandInspection
+    ? { ...STATUS_META.pending, label: tool.toolName === "stop_command_job" ? "cancel requested" : "output read", Icon: FileText }
+    : STATUS_META[tool.status];
   const Icon = status.Icon;
   const [open, setOpen] = useState(false);
 
@@ -336,7 +371,12 @@ function ToolRow({ tool: retainedTool }: { tool: ToolCall }) {
     };
   }, [open, retainedTool, detail.phase]);
 
-  const primary = primaryEntries(tool);
+  const primary = primaryEntries(tool)
+    .map((entry) => {
+      const presented = presentPrimaryEntry(entry, context);
+      return presented ? { ...entry, ...presented } : null;
+    })
+    .filter((entry): entry is DetailEntry => entry !== null);
   const rawEntries = [
     ...toolTargetEntries(tool.target),
     ...toolOutputEntries(tool),
@@ -347,7 +387,9 @@ function ToolRow({ tool: retainedTool }: { tool: ToolCall }) {
   // The backend summary is already the complete human-readable action label
   // (for example, "Edit iphone-home-screen.html"). Prefixing it with the
   // tool category produced noisy duplicates such as "Edit file · Edit ...".
-  const summary = tool.target.summary || toolTitle(tool.toolName);
+  // Mode projection only rewords protocol rows (delegation); the canonical
+  // summary stays under Technical details.
+  const summary = presentToolTitle(tool, tool.target.summary || toolTitle(tool.toolName), context);
   const fileEdit = tool.semantics?.kind === "fileEdit" ? tool.semantics : undefined;
   const commandExecution = tool.semantics?.kind === "commandExecution" ? tool.semantics : undefined;
 
@@ -477,8 +519,11 @@ function ToolRow({ tool: retainedTool }: { tool: ToolCall }) {
             </div>
           )}
           <DetailList entries={primary} />
-          <details className="mono mt-2 rounded-control border border-[var(--glass-border)] bg-[rgba(16,16,18,0.3)] px-2 py-1.5 text-label text-[var(--text-muted)]">
-            <summary>Raw</summary>
+          <details
+            data-tool-technical-details="true"
+            className="mono mt-2 rounded-control border border-[var(--glass-border)] bg-[rgba(16,16,18,0.3)] px-2 py-1.5 text-label text-[var(--text-muted)]"
+          >
+            <summary>{technicalDetailsLabel(context)}</summary>
             <DetailList entries={rawEntries} />
           </details>
         </div>
@@ -525,9 +570,11 @@ export function resolveToolGroupAutoOpen({
 function ToolGroup({
   item,
   streaming,
+  context,
 }: {
   item: { id: string; title: string; tools: ToolCall[] };
   streaming: boolean;
+  context: ToolRenderContext;
 }) {
   const tools = uniqueTools(item.tools);
   const isLive = tools.some((t) => LIVE_STATUSES.has(t.status));
@@ -571,19 +618,19 @@ function ToolGroup({
   const Chevron = open ? ChevronDown : ChevronRight;
 
   return (
-    <div data-tool-timeline-group="true" className="flex min-w-0 flex-col">
+    <div data-tool-timeline-group="true" className="flex w-full min-w-0 flex-col">
       <button
         type="button"
         onClick={toggle}
         className="mono inline-flex items-center gap-1.5 self-start text-meta font-semibold uppercase tracking-[1px] text-[var(--text-secondary)] transition-colors hover:text-[var(--text-primary)]"
       >
         <Chevron size={10} className="shrink-0" />
-        {item.title}
+        {presentGroupTitle(tools, item.title, context)}
       </button>
       {open && (
         <div className="mt-2 flex flex-col gap-2">
           {tools.map((tool) => (
-            <ToolRow key={tool.toolCallId} tool={tool} />
+            <ToolRow key={tool.toolCallId} tool={tool} context={context} />
           ))}
         </div>
       )}
@@ -608,7 +655,7 @@ function InlineReasoningRow({ content }: { content: string }) {
       // lines up with the narration and the calls it sits between.
       className="-ml-3 border-l border-[var(--glass-border)] py-0.5 pl-[11px]"
     >
-      <div className="max-h-96 overflow-y-auto whitespace-pre-wrap text-body italic leading-[1.6] text-[var(--text-muted)]">
+      <div className="whitespace-pre-wrap text-body italic leading-[1.6] text-[var(--text-muted)]">
         {content}
       </div>
     </div>
@@ -650,8 +697,9 @@ function inlineEventPreview(value: string, maxLength = 180): string {
   return `${normalized.slice(0, maxLength - 1)}…`;
 }
 
-function AnchorRow({ anchor }: { anchor: SegmentAnchor }) {
-  const running = anchor.status === "running";
+function AnchorRow({ anchor, streaming }: { anchor: SegmentAnchor; streaming: boolean }) {
+  const running = anchor.status === "running" && streaming;
+  const incomplete = anchor.status === "running" && !streaming;
   const rejected = anchor.status === "rejected";
 
   const metrics: string[] = [];
@@ -680,11 +728,13 @@ function AnchorRow({ anchor }: { anchor: SegmentAnchor }) {
   return (
     <div
       data-tool-timeline-anchor="true"
-      data-anchor-status={anchor.status}
+      data-anchor-status={incomplete ? "incomplete" : anchor.status}
       data-anchor-segment={anchor.segmentIndex}
       data-anchor-tool-call-compaction={anchor.toolCallCompaction ?? "append"}
       title={
-        rejected
+        incomplete
+          ? "The request ended before this synthesis was recorded."
+          : rejected
           ? "The model's synthesis was rejected; a deterministic segment record was kept instead."
           : anchor.validationStatus === "deterministic_only"
             ? "A deterministic record of this work segment, carried forward as context so later turns do not repeat completed work."
@@ -694,6 +744,8 @@ function AnchorRow({ anchor }: { anchor: SegmentAnchor }) {
     >
       {running ? (
         <LoaderCircle className="h-3.5 w-3.5 flex-none animate-spin text-[var(--mode-accent)]" aria-hidden="true" />
+      ) : incomplete ? (
+        <Clock className="h-3.5 w-3.5 flex-none text-[var(--text-muted)]" aria-hidden="true" />
       ) : rejected ? (
         <AlertTriangle className="h-3.5 w-3.5 flex-none text-[var(--status-amber)]" aria-hidden="true" />
       ) : (
@@ -701,7 +753,7 @@ function AnchorRow({ anchor }: { anchor: SegmentAnchor }) {
       )}
       <span className="min-w-0 flex-1 truncate">
         Synthesis anchor {anchor.segmentIndex || ""}
-        {running ? " · recording" : rejected ? " · rejected" : ""}
+        {running ? " · recording" : incomplete ? " · incomplete" : rejected ? " · rejected" : ""}
       </span>
       {metrics.length > 0 && (
         <span className="shrink-0 tabular-nums text-[var(--text-muted)]">{metrics.join(" · ")}</span>
@@ -791,10 +843,13 @@ export function ToolTimelineBlock({
   timeline,
   streaming = false,
   answerStarted = false,
+  context = TECHNICAL_TOOL_CONTEXT,
 }: {
   timeline?: ToolTimeline;
   streaming?: boolean;
   answerStarted?: boolean;
+  /** Mode-aware wording, injected once here rather than read by each row. */
+  context?: ToolRenderContext;
 }) {
   if (!timeline || timeline.items.length === 0) return null;
 
@@ -841,7 +896,7 @@ export function ToolTimelineBlock({
           className="mono inline-flex items-center gap-1.5 self-start text-meta font-semibold uppercase tracking-[1px] text-[var(--text-secondary)] transition-colors hover:text-[var(--text-primary)]"
         >
           <TaskChevron size={10} className="shrink-0" />
-          Task work · {toolCount} {toolCount === 1 ? "tool call" : "tool calls"}
+          {presentTaskWorkLabel(toolCount, context)}
         </button>
       )}
       {(taskOpen || !headed) && (
@@ -906,10 +961,10 @@ export function ToolTimelineBlock({
         if (item.kind === "diffCard") return null;
 
         if (item.kind === "anchor") {
-          return <AnchorRow key={item.id} anchor={item.anchor} />;
+          return <AnchorRow key={item.id} anchor={item.anchor} streaming={streaming} />;
         }
 
-        return <ToolGroup key={item.id} item={item} streaming={streaming} />;
+        return <ToolGroup key={item.id} item={item} streaming={streaming} context={context} />;
       })}
         </div>
       )}
@@ -930,42 +985,188 @@ export function TurnDiffCards({
 }: {
   timeline?: ToolTimeline;
   streaming?: boolean;
+  /** Kept in the public shape while mode presentation is being reconsidered.
+   *  The pre-mode diff presentation renders the same inspectable card in every
+   *  mode. */
+  detail?: DetailLevel;
 }) {
   const [expanded, setExpanded] = useState(false);
-  const diffCards = (timeline?.items ?? []).filter(
-    (item): item is Extract<ToolTimelineItem, { kind: "diffCard" }> => item.kind === "diffCard",
+  const [undoBusy, setUndoBusy] = useState(false);
+  const [undoRun, setUndoRun] = useState<TurnUndoRun | null>(null);
+  const [undoError, setUndoError] = useState<string | null>(null);
+  const [undoBlockedAttempted, setUndoBlockedAttempted] = useState(false);
+  const codeMode = useCodeModeStoreForSurface();
+  const rejectDiff = codeMode((state) => state.rejectDiff);
+  const chatStore = useChatHistoryStoreForSurface();
+  const sessionId = chatStore((state) => state.sessionId);
+  const diffCards = useMemo(
+    () => (timeline?.items ?? []).filter((item): item is DiffCardItem => item.kind === "diffCard"),
+    [timeline],
   );
-  if (streaming || diffCards.length === 0) return null;
+  // The final change card is a net-change summary, not a mutation history.
+  // Scratch files that were created and cleaned up during the turn can leave a
+  // durable diff-card event with 0/0 counts; showing those as "Edited" files is
+  // false and makes temporary validation artifacts look like deliverables.
+  // Keep the full set for Undo safety below, but render/count only real net
+  // changes.
+  const visibleDiffCards = useMemo(
+    () => diffCards.filter((item) => item.added !== 0 || item.removed !== 0),
+    [diffCards],
+  );
+  // The plan is derived from the cards alone: which turn evidence exists, and
+  // which cards were never bound to any. Live workspace state decides what a
+  // card *can* do, never what a turn *is*.
+  const plan = useMemo(() => planTurnUndo(diffCards), [diffCards]);
+  if (streaming || visibleDiffCards.length === 0) return null;
 
-  const totalAdded = diffCards.reduce((sum, item) => sum + item.added, 0);
-  const totalRemoved = diffCards.reduce((sum, item) => sum + item.removed, 0);
-  const hiddenCount = Math.max(0, diffCards.length - DIFF_CARDS_VISIBLE);
-  const visible = expanded ? diffCards : diffCards.slice(0, DIFF_CARDS_VISIBLE);
+  const totalAdded = visibleDiffCards.reduce((sum, item) => sum + item.added, 0);
+  const totalRemoved = visibleDiffCards.reduce((sum, item) => sum + item.removed, 0);
+  const hiddenCount = Math.max(0, visibleDiffCards.length - DIFF_CARDS_VISIBLE);
+  const visible = expanded ? visibleDiffCards : visibleDiffCards.slice(0, DIFF_CARDS_VISIBLE);
   const ToggleChevron = expanded ? ChevronDown : ChevronRight;
 
+  // One `codeModeUndoAssistantTurn` per tracked turn, not a loop of per-path
+  // rolls back. The old per-path undo was not "undo this turn" — it rolled the
+  // file back to whatever the ledger said, which is how a later edit to the
+  // same file could be clobbered by an older turn's inverse.
+  const undoCardChanges = async () => {
+    if (undoBusy || !sessionId) return;
+    setUndoError(null);
+    setUndoRun(null);
+    // "Undo" means the whole turn. If any part of the turn lacks an exact
+    // inverse, do not silently undo the tracked subset and leave the rest in
+    // place. The reason is user-facing only after they actually ask to Undo.
+    if (plan.blocked.length > 0) {
+      setUndoBlockedAttempted(true);
+      return;
+    }
+    if (!plan.undoable) return;
+    setUndoBlockedAttempted(false);
+    setUndoBusy(true);
+    try {
+      const run = await executeTurnUndo(plan, {
+        undoTurn: (evidenceId) => codeModeUndoAssistantTurn(evidenceId, sessionId),
+        rejectStaged: (path) => rejectDiff(path),
+        // Once, at the end, so Live Diff reflects what actually landed.
+        refresh: () => codeMode.getState().refresh(),
+      });
+      setUndoRun(run);
+    } catch (error) {
+      setUndoRun(null);
+      setUndoError(describeError(error));
+    } finally {
+      setUndoBusy(false);
+    }
+  };
+
+  // A staged-only turn has no evidence, so there is no undo result to report.
+  // It was still a real mutation, and saying so is better than silence.
+  const stagedDiscarded = (undoRun?.rejects ?? 0) > 0 && undoRun?.presentation === null;
+
+  const actions = sessionId ? (
+    <div className="flex shrink-0 items-center gap-2">
+      <button
+        type="button"
+        data-turn-diff-undo="true"
+        disabled={undoBusy}
+        onClick={() => void undoCardChanges()}
+        className="inline-flex items-center gap-1.5 px-1.5 py-1 text-ui text-[var(--text-secondary)] transition hover:text-[var(--text-primary)] disabled:opacity-45"
+      >
+        Undo <RotateCcw size={13} />
+      </button>
+      <button
+        type="button"
+        data-turn-diff-review="true"
+        onClick={() => openLiveDiffSurface(sessionId)}
+        className="rounded-overlay border border-[var(--glass-border)] px-3 py-1.5 text-ui text-[var(--text-secondary)] transition hover:border-[var(--glass-border-hi)] hover:text-[var(--text-primary)]"
+      >
+        Review
+      </button>
+    </div>
+  ) : null;
+
   return (
-    <div data-tool-timeline-diff-cards="true" className="mt-3 flex min-w-0 flex-col gap-2">
-      <div className="mono flex items-center gap-2 text-meta font-semibold uppercase tracking-[1px] text-[var(--text-muted)]">
-        <span className="min-w-0 flex-1 truncate">
-          Edited {diffCards.length} {diffCards.length === 1 ? "file" : "files"}
-        </span>
-        <span className="shrink-0 text-[var(--status-green)]">+{totalAdded}</span>
-        <span className="shrink-0 text-[var(--status-red)]">-{totalRemoved}</span>
+    <ChangeSummaryCard
+      data-tool-timeline-diff-cards="true"
+      className="mt-3"
+      totalFiles={visibleDiffCards.length}
+      added={totalAdded}
+      removed={totalRemoved}
+      actions={actions}
+    >
+      {undoBlockedAttempted && plan.blocked.length > 0 && (
+        <div
+          data-turn-diff-undo-blocked="true"
+          className="flex flex-col gap-0.5 border-t border-[var(--glass-border)] px-3 py-2 text-meta text-[var(--text-muted)]"
+        >
+          {plan.blocked.map((entry) => (
+            <span key={`${entry.path}:${entry.reason}`}>{undoBlockLabel(entry, entry.reason)}</span>
+          ))}
+        </div>
+      )}
+      {undoError !== null && (
+        <div
+          data-turn-undo-error="true"
+          className="border-t border-[var(--glass-border)] px-3 py-2 text-meta text-[var(--status-red)]"
+        >
+          Undo did not complete: {undoError}
+        </div>
+      )}
+      {undoRun?.presentation && <TurnUndoNotice presentation={undoRun.presentation} />}
+      {stagedDiscarded && (
+        <div
+          data-turn-undo-tone="staged-discarded"
+          className="border-t border-[var(--glass-border)] px-3 py-2 text-meta text-[var(--status-green)]"
+        >
+          Staged changes discarded — this turn was never applied, so there was nothing applied to undo.
+        </div>
+      )}
+      <div className="border-t border-[var(--glass-border)]">
+        {visible.map((item) => (
+          <DiffTimelineCard key={item.id} item={item} turnId={timeline?.host?.messageId ?? null} />
+        ))}
       </div>
-      {visible.map((item) => (
-        <DiffTimelineCard key={item.id} item={item} />
-      ))}
-      {hiddenCount > 0 && (
+      {(hiddenCount > 0 || expanded) && visibleDiffCards.length > DIFF_CARDS_VISIBLE && (
         <button
           type="button"
           data-turn-diff-cards-toggle="true"
           onClick={() => setExpanded((value) => !value)}
-          className="mono inline-flex items-center gap-1.5 self-start text-meta font-semibold text-[var(--text-secondary)] transition-colors hover:text-[var(--text-primary)]"
+          className="change-summary-card-overflow flex w-full items-center gap-1 border-t border-[var(--glass-border)] px-3 py-2 text-left text-meta text-[var(--text-secondary)] transition hover:text-[var(--text-primary)]"
         >
           <ToggleChevron size={11} className="shrink-0" />
           {expanded ? "Show fewer files" : `Show ${hiddenCount} more ${hiddenCount === 1 ? "file" : "files"}`}
         </button>
       )}
+    </ChangeSummaryCard>
+  );
+}
+
+/**
+ * What the Undo actually did, in the backend's own terms.
+ *
+ * A conflict and a partial undo are not "undone". The notice names the files
+ * either way, and the partial case carries the recovery id the backend minted
+ * for the half that did not go back.
+ */
+function TurnUndoNotice({ presentation }: { presentation: TurnUndoPresentation }) {
+  const toneClass =
+    presentation.tone === "success"
+      ? "text-[var(--status-green)]"
+      : presentation.tone === "conflict" || presentation.tone === "partial"
+        ? "text-[var(--status-red)]"
+        : "text-[var(--text-muted)]";
+  return (
+    <div
+      data-turn-undo-tone={presentation.tone}
+      data-turn-undo-status={presentation.status}
+      className={`flex flex-col gap-0.5 border-t border-[var(--glass-border)] px-3 py-2 text-meta ${toneClass}`}
+    >
+      <span>{presentation.headline}</span>
+      {presentation.details.map((detail) => (
+        <span key={detail} className="mono text-[var(--text-muted)]">
+          {detail}
+        </span>
+      ))}
     </div>
   );
 }

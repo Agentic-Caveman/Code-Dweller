@@ -36,4 +36,15 @@ describe("Flint Approved Program requests", () => {
       approveLabel: "Re-approve program",
     });
   });
+
+  test("legacy path-only approval is explained as a one-time fingerprint migration", () => {
+    const legacy = request("invalid");
+    legacy.detail =
+      "approved capability 'git' predates executable fingerprinting; re-authorize it once to pin the current executable identity";
+    expect(flintCapabilityRequestPresentation(legacy)).toEqual({
+      message:
+        "git needs a one-time approval upgrade. Its saved path predates executable fingerprinting; approving it pins the current SHA-256. You will not be asked again unless that executable identity changes.",
+      approveLabel: "Upgrade approval",
+    });
+  });
 });

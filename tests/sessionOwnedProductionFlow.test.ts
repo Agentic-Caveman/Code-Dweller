@@ -5,7 +5,6 @@ import { updateAssistantMessageForSession, viewTeardownForOwner, createChatHisto
 import { initialSessionAttentionState, routeAttention, useSessionAttentionStore, type AttentionRecord } from "../src/stores/sessionAttentionStore";
 import { useSessionRuntimeStore } from "../src/stores/sessionRuntimeStore";
 import { useSessionUiStore } from "../src/stores/sessionUiStore";
-import { useViewportSessionEventStore, viewportEventsForSession } from "../src/stores/viewportSessionEventStore";
 import { PANEL_IDS } from "../src/panels/types";
 
 afterEach(() => {
@@ -16,7 +15,6 @@ afterEach(() => {
   for (const panelId of PANEL_IDS) useSessionUiStore.getState().setPanelMode(panelId, "closed");
   useSessionUiStore.getState().setPlanDagOpen(false);
   useSessionUiStore.setState({ sessionStates: {}, openDrawer: null, noThink: false, incognito: false });
-  useViewportSessionEventStore.setState({ eventsBySession: {}, subscribed: false });
   useSessionRuntimeStore.getState().resetAll();
   useSessionAttentionStore.setState(initialSessionAttentionState());
   __resetChatExecutionGateForTests();
@@ -77,29 +75,25 @@ describe("session-owned production flow", () => {
     expect(viewTeardownForOwner("session-a", "session-a")).toMatchObject({ isStreaming: false, activeRequestId: null });
   });
 
-  test("panel, agent runs, sub-agent, viewport, and runtime projections switch without cross-session rendering", () => {
+  test("panel, agent runs, code surface, and runtime projections switch without cross-session rendering", () => {
     useSessionUiStore.getState().setActiveSessionId("session-a");
     useSessionUiStore.getState().setPanelModeForSession("session-a", "agents", "docked");
     useSessionUiStore.getState().setPlanDagOpenForSession("session-a", false);
-    useViewportSessionEventStore.getState().ingestEvent({ type: "tokenCount", sessionId: "session-a", requestId: "request-a", tokenCount: 10 });
     useSessionRuntimeStore.getState().resetAll();
     useSessionRuntimeStore.getState().applyEvent({ sessionId: "session-a", requestId: "request-a", status: "streaming", streamingMessageId: "assistant-a" });
 
     useSessionUiStore.getState().setActiveSessionId("session-b");
-    useSessionUiStore.getState().setPanelModeForSession("session-b", "viewport", "docked");
+    useSessionUiStore.getState().setPanelModeForSession("session-b", "files", "docked");
     useSessionUiStore.getState().setPlanDagOpenForSession("session-b", true);
-    useViewportSessionEventStore.getState().ingestEvent({ type: "tokenCount", sessionId: "session-b", requestId: "request-b", tokenCount: 20 });
     useSessionRuntimeStore.getState().applyEvent({ sessionId: "session-b", requestId: "request-b", status: "streaming", streamingMessageId: "assistant-b" });
 
-    expect(useSessionUiStore.getState().panels.viewport.mode).toBe("docked");
+    expect(useSessionUiStore.getState().panels.files.mode).toBe("docked");
     expect(useSessionUiStore.getState().planDagOpen).toBe(true);
-    expect(viewportEventsForSession(useViewportSessionEventStore.getState(), "session-b")[0]?.sessionId).toBe("session-b");
     expect(useSessionRuntimeStore.getState().bySession["session-a"]?.foregroundRequestId).toBe("request-a");
 
     useSessionUiStore.getState().setActiveSessionId("session-a");
     expect(useSessionUiStore.getState().panels.agents.mode).toBe("docked");
     expect(useSessionUiStore.getState().planDagOpen).toBe(false);
-    expect(viewportEventsForSession(useViewportSessionEventStore.getState(), "session-a")[0]?.sessionId).toBe("session-a");
   });
 
   test("hidden owner attention routes to the toast while the visible session remains unread independently", () => {

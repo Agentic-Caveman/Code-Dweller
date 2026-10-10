@@ -7,6 +7,8 @@ vi.mock("@tauri-apps/api/event", () => ({ listen: async () => () => undefined })
 import {
   SESSION_COMMANDS,
   WORKSPACE_REFUSAL_CODES,
+  discardMainWorktree,
+  integrateMainChanges,
   sessionWorkspaceStatus,
   setSessionWorkspacePolicy,
   type SessionSaveInput,
@@ -61,5 +63,13 @@ describe("session workspace policy IPC contract", () => {
       workspacePolicy: { isolateMainAgent: false, isolateMutatingSubagents: false },
     };
     expect(Object.keys(save)).not.toContain("workspaceAssignment");
+  });
+
+  test("Main finalization uses the dedicated Main commands and never fabricates a worker run id", async () => {
+    await integrateMainChanges("sess-a");
+    expect(invoke).toHaveBeenLastCalledWith("integrate_main_changes", { sessionId: "sess-a" });
+
+    await discardMainWorktree("sess-a");
+    expect(invoke).toHaveBeenLastCalledWith("discard_main_worktree", { sessionId: "sess-a" });
   });
 });

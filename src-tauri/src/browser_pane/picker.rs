@@ -11,7 +11,7 @@
 //! never attaches its IPC handler to it — no shared traffic, and no injected
 //! console noise from messages it cannot parse.
 
-use super::{on_ui, with_active_tab, HOST};
+use super::{on_ui, with_active_tab, with_pane, with_pane_mut};
 use super::page_picker::{picker_script, RawPick, MAX_MESSAGE_BYTES, MAX_SELECTOR_CHARS};
 use crate::commands::{CommandError, CommandResult};
 use serde::Serialize;
@@ -26,6 +26,7 @@ pub const PICKED_EVENT: &str = "browser-pane-element-picked";
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PickedElement {
+    pub pane_id: String,
     /// The generation the click actually happened on — never restamped with
     /// whatever is current after resolution.
     pub generation: u64,
@@ -43,10 +44,15 @@ pub struct PickedElement {
 }
 
 /// Register our own message handler on this tab's webview. Called once per tab.
-pub(crate) fn attach_bus(app: &AppHandle, core: &ICoreWebView2) -> Result<(), String> {
+pub(crate) fn attach_bus(
+    app: &AppHandle,
+    core: &ICoreWebView2,
+    pane_id: &str,
+) -> Result<(), String> {
     use webview2_com::WebMessageReceivedEventHandler;
 
     let app = app.clone();
+    let pane_id = pane_id.to_string();
     // SAFETY: UI thread; the handler fires on the same thread.
     unsafe {
         let mut token = Default::default();
@@ -61,10 +67,10 @@ pub(crate) fn attach_bus(app: &AppHandle, core: &ICoreWebView2) -> Result<(), St
                 let message = webview2_com::take_pwstr(raw);
                 // One bus, three consumers, each claiming only its own
                 // traffic; whatever none of them recognise reaches the picker.
-                if !super::ink::accept_message(&app, &message)
-                    && !super::menu::accept_message(&app, &message)
+                if !super::ink::accept_message(&app, &pane_id, &message)
+                    && !super::menu::accept_message(&app, &pane_id, &message)
                 {
-                    accept_message(&app, &message);
+                    accept_message(&app, &pane_id, &message);
                 }
                 Ok(())
             })),
@@ -77,18 +83,13 @@ pub(crate) fn attach_bus(app: &AppHandle, core: &ICoreWebView2) -> Result<(), St
 
 /// Screen a raw message and, if it is a valid pick on the current generation,
 /// resolve it against the live DOM.
-fn accept_message(app: &AppHandle, raw: &str) {
+fn accept_message(app: &AppHandle, pane_id: &str, raw: &str) {
     // Bound and screen before parsing; the page controls this string.
     if raw.len() > MAX_MESSAGE_BYTES || !raw.contains(PICK_MARKER) {
         return;
     }
     // Picker mode is the gate: a page cannot volunteer a selection unprompted.
-    let armed = HOST.with(|cell| {
-        cell.borrow()
-            .as_ref()
-            .map(|host| host.picker_active)
-            .unwrap_or(false)
-    });
+    let armed = with_pane(pane_id, |pane| Ok(pane.picker_active)).unwrap_or(false);
     if !armed {
         return;
     }
@@ -102,18 +103,14 @@ fn accept_message(app: &AppHandle, raw: &str) {
         return;
     }
 
-    let current = HOST.with(|cell| {
-        cell.borrow()
-            .as_ref()
-            .map(|host| host.generation)
-            .unwrap_or(0)
-    });
+    let current = with_pane(pane_id, |pane| Ok(pane.generation)).unwrap_or(0);
     // The click happened on the generation baked in at arming. If the page has
     // navigated since, that click refers to a document that no longer exists.
     if pick.generation != current {
         let _ = app.emit(
             PICKED_EVENT,
             serde_json::json!({
+                "paneId": pane_id,
                 "resolved": false,
                 "error": "the page changed before that selection could be resolved",
             }),
@@ -122,10 +119,9 @@ fn accept_message(app: &AppHandle, raw: &str) {
     }
 
     // One pick per arming.
-    HOST.with(|cell| {
-        if let Some(host) = cell.borrow_mut().as_mut() {
-            host.picker_active = false;
-        }
+    let _ = with_pane_mut(pane_id, |pane| {
+        pane.picker_active = false;
+        Ok(())
     });
 
     // Resolution runs ExecuteScript and pumps the message loop, which cannot
@@ -137,10 +133,12 @@ fn accept_message(app: &AppHandle, raw: &str) {
     let selector = pick.selector.clone();
     let html = pick.html.clone();
     let generation = pick.generation;
+    let pane_id = pane_id.to_string();
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        let pane_for_ui = pane_id.clone();
         let outcome = super::on_ui(&queued, move |app| {
-            Ok(resolve(app, &selector, generation, &html))
+            Ok(resolve(app, &pane_for_ui, &selector, generation, &html))
         });
         match outcome {
             Ok(Ok(record)) => {
@@ -149,7 +147,7 @@ fn accept_message(app: &AppHandle, raw: &str) {
             Ok(Err(error)) | Err(error) => {
                 let _ = queued.emit(
                     PICKED_EVENT,
-                    serde_json::json!({ "resolved": false, "error": error }),
+                    serde_json::json!({ "paneId": pane_id, "resolved": false, "error": error }),
                 );
             }
         }
@@ -160,6 +158,7 @@ fn accept_message(app: &AppHandle, raw: &str) {
 /// model so the picker cannot drift from what the agent sees.
 fn resolve(
     _app: &AppHandle,
+    pane_id: &str,
     selector: &str,
     picked_generation: u64,
     html: &str,
@@ -190,7 +189,7 @@ fn resolve(
         model = crate::browser_controller::SNAPSHOT_ELEMENTS_SCRIPT,
     );
 
-    let raw = super::execute_script_blocking(&script)?;
+    let raw = super::execute_script_blocking(pane_id, &script)?;
     // ExecuteScript returns the JSON-serialized return value, so our JSON
     // string arrives double-encoded.
     let outer: serde_json::Value =
@@ -202,12 +201,7 @@ fn resolve(
     let value: serde_json::Value = serde_json::from_str(&inner).unwrap_or_default();
 
     // Re-check after the round trip: navigation can land mid-resolution.
-    let now = HOST.with(|cell| {
-        cell.borrow()
-            .as_ref()
-            .map(|host| host.generation)
-            .unwrap_or(0)
-    });
+    let now = with_pane(pane_id, |pane| Ok(pane.generation)).unwrap_or(0);
     if now != picked_generation {
         return Err("the page changed before that selection could be resolved".to_string());
     }
@@ -227,6 +221,7 @@ fn resolve(
     };
 
     Ok(PickedElement {
+        pane_id: pane_id.to_string(),
         generation: picked_generation,
         url: value.get("url").and_then(serde_json::Value::as_str).map(str::to_string),
         selector: selector.to_string(),
@@ -243,13 +238,15 @@ fn resolve(
 
 /// Arm or disarm the picker on the active tab.
 #[tauri::command]
-pub async fn browser_pane_set_picker(app: AppHandle, active: bool) -> CommandResult<()> {
+pub async fn browser_pane_set_picker(
+    app: AppHandle,
+    pane_id: String,
+    active: bool,
+) -> CommandResult<()> {
     on_ui(&app, move |_| {
-        let generation = HOST.with(|cell| {
-            let mut borrow = cell.borrow_mut();
-            let host = borrow.as_mut().ok_or("browser pane not open")?;
-            host.picker_active = active;
-            Ok::<_, String>(host.generation)
+        let generation = with_pane_mut(&pane_id, |pane| {
+            pane.picker_active = active;
+            Ok(pane.generation)
         })?;
         let script = if active {
             // Generation baked in at arming; navigation destroys the injected
@@ -261,7 +258,7 @@ pub async fn browser_pane_set_picker(app: AppHandle, active: bool) -> CommandRes
              window.__cdPickerActive = false; return 'off'; })()"
                 .to_string()
         };
-        with_active_tab(|core| {
+        with_active_tab(&pane_id, |core| {
             let text = HSTRING::from(script.as_str());
             // SAFETY: UI thread.
             unsafe {

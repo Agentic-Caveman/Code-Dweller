@@ -92,11 +92,14 @@ describe("bounded Pulse revamp contracts", () => {
   });
 
   test("discarding an empty ordinary session retires its exact loop records", () => {
-    const start = sessions.indexOf("pub fn discard_empty_session");
+    const start = sessions.indexOf("fn discard_empty_session_core");
     const end = sessions.indexOf("#[tauri::command]", start + 1);
     const discard = sessions.slice(start, end);
     expect(discard).toContain("retire_session_loops");
-    expect(discard.indexOf("retire_session_loops")).toBeLessThan(discard.indexOf("fs::remove_file"));
+    expect(discard).toContain("unlink_session_file_with_composition");
+    expect(discard.indexOf("retire_session_loops")).toBeLessThan(
+      discard.indexOf("unlink_session_file_with_composition"),
+    );
   });
 
   test("loop running marker is published only after durable interval advance", () => {

@@ -2,9 +2,10 @@
 //!
 //! Downloads sherpa-onnx model bundles (Parakeet TDT for STT, Kokoro for TTS)
 //! into `data_root/voice/models/<engine>/`, unpacks them, and probes install
-//! state for the Integrations-tab cards. Downloads stream progress to the
-//! renderer over the `voice-install:progress` event, mirroring the pattern
-//! used by `model_control::run_download_job`.
+//! state for the Integrations-tab cards. The shared sherpa native runtime is
+//! installed separately by `voice_sidecar` on first local-voice install, so the
+//! base Code Dweller executable never links or bundles sherpa itself. Downloads
+//! stream progress to the renderer over `voice-install:progress`.
 
 use crate::{
     commands::{CommandError, CommandResult},
@@ -217,6 +218,20 @@ fn install_bundle_inner(
     paths: &CodeDwellerPaths,
     kind: VoiceModelKind,
 ) -> CommandResult<()> {
+    // Parakeet and Kokoro share one native sherpa runtime. Install it only when
+    // the user explicitly installs local Voice; it is intentionally absent from
+    // the base app and from Cargo's main dependency graph.
+    crate::voice_sidecar::install(app, paths, kind)?;
+
+    // Existing Code Dweller installs may already have model weights from the
+    // old bundled-sherpa layout. In that case the only missing piece is the new
+    // on-demand native runtime; do not make the user re-download 300-640 MB of
+    // model data just to migrate to the sidecar boundary.
+    if is_installed(paths, kind) {
+        emit_progress(app, &VoiceInstallProgress::new(kind, "ready"));
+        return Ok(());
+    }
+
     let root = voice_models_root(paths);
     fs::create_dir_all(&root).map_err(voice_io_error)?;
 

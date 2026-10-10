@@ -16,9 +16,10 @@ import { useSessionAttentionStore } from "./sessionAttentionStore";
 import { useSessionRuntimeStore } from "./sessionRuntimeStore";
 import { useSessionUiStore } from "./sessionUiStore";
 import { useSurfaceFocusStore } from "./surfaceFocusStore";
-import { useViewportSessionEventStore } from "./viewportSessionEventStore";
 import { useWorkspaceLayoutStore, WORKSTATION_LAYOUT_ID } from "./workspaceLayoutStore";
+import { useWorkspaceDisclosureStore } from "./workspaceDisclosureStore";
 import { isIncognitoSessionId } from "../lib/incognitoSession";
+import { codeModeReleaseWorkspaceWatch } from "../ipc/codeMode";
 
 /**
  * Forget everything the frontend holds for a session that no longer exists.
@@ -62,10 +63,11 @@ export function forgetSessionEverywhere(sessionId: string): void {
   useAgentRunStore.getState().forgetSession(normalized);
   usePermissionStore.getState().forgetSession(normalized);
   useSessionUiStore.getState().forgetSession(normalized);
-  useViewportSessionEventStore.getState().forgetSession(normalized);
   useSessionAttentionStore.getState().forgetSession(normalized);
   useWorkspaceLayoutStore.getState().forgetSession(normalized);
+  useWorkspaceDisclosureStore.getState().forgetSession(normalized);
   useComposerDraftStore.getState().clearDraft(normalized);
+  void codeModeReleaseWorkspaceWatch(normalized).catch(() => undefined);
   forgetCodeModeSession(normalized);
 
   // Any surface still routed at it now shows nothing rather than a session the
@@ -124,7 +126,6 @@ export function forgetAllSessions(): void {
   add(Object.keys(useSessionAttentionStore.getState().recordsBySession));
   add(Object.keys(useSessionRuntimeStore.getState().bySession));
   add(Object.keys(useSessionUiStore.getState().sessionStates));
-  add(Object.keys(useViewportSessionEventStore.getState().eventsBySession));
   add(Object.keys(useWorkspaceLayoutStore.getState().layoutsBySession));
   add(Object.values(useSurfaceFocusStore.getState().sessionBySurface));
   add(registeredCodeModeSessionIds());

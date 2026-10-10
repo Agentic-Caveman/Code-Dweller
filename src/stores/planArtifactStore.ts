@@ -8,7 +8,18 @@ import {
   type PlanRecordSnapshot,
   type PlanTask,
 } from "../ipc/planGate";
-import { parseDeliverables, pathIdentity, isDisplayableDeliverable, type DeliverableArtifact } from "../lib/deliverableArtifacts";
+import {
+  absoluteArtifactPath,
+  createdDeliverablesLinkedInAnswer,
+  deliverableFromPath,
+  isDisplayableDeliverable,
+  isDocumentDeliverable,
+  parseDeliverables,
+  pathIdentity,
+  type DeliverableArtifact,
+} from "../lib/deliverableArtifacts";
+import type { ToolTimeline } from "../lib/toolTimeline";
+import type { ArtifactArrival } from "../lib/interactionModePolicy";
 import { stripSpokenBlocks } from "../lib/spokenSentinel";
 
 /// PLAN-GATE-001: state for the Artifacts tab and the Plan Tasks panel.
@@ -81,10 +92,7 @@ export interface PlanArtifactSlice {
   summary: string | null;
   /** File artifacts the run produced, parsed from the work summary (bug 7). */
   deliverables: DeliverableArtifact[];
-  /** True while the tasks panel is shown, anchored to the chat shell. */
-  tasksPanelVisible: boolean;
-  /** Bumped to ask the viewport to focus the current plan artifact (Artifacts
-   *  tab). AgentViewportPanel watches this like the code-mode focus nonces. */
+  /** Bumped to ask the Artifacts surface to focus the current plan artifact. */
   artifactFocusNonce: number;
   /**
    * Files this session's agent created, from the tool events rather than from
@@ -100,6 +108,15 @@ export interface PlanArtifactSlice {
   activeArtifactKey: string | null;
 }
 
+export interface CompletedArtifactMessage {
+  role: string;
+  status?: string;
+  content: string;
+  /** Small, durable, trusted write-evidence manifest for compacted timelines. */
+  producedArtifactPaths?: readonly string[];
+  toolTimeline?: ToolTimeline;
+}
+
 interface PlanArtifactStore {
   /** Every durable plan projection, keyed by session/plan/revision. Read one
    * with `planProjectionForSession`; there is no "current" projection. */
@@ -113,6 +130,13 @@ interface PlanArtifactStore {
   /** Restore this session's most recent durable plan from disk. Called on
    *  session load — the only path that survives a restart. */
   hydrateSession: (sessionId: string) => Promise<void>;
+  /** Rebuild the file tabs from durable message write evidence, without
+   *  treating a session reload as a new artifact arrival. */
+  restoreCompletedDeliverables: (
+    sessionId: string,
+    messages: readonly CompletedArtifactMessage[],
+    arrival: ArtifactArrival,
+  ) => void;
   /** Change the visible session without deleting any other session's plan. */
   /** Select one durable plan projection within the active session. */
   selectPlan: (sessionId: string | null, planId: string, revision?: number) => void;
@@ -121,8 +145,7 @@ interface PlanArtifactStore {
   accept: (sessionId: string | null) => Promise<boolean>;
   reject: (sessionId: string | null, note: string) => Promise<boolean>;
   cancel: (sessionId: string | null) => Promise<boolean>;
-  dismissTasksPanel: (sessionId: string | null) => void;
-  /** Request the viewport pull the current implementation plan into focus. */
+  /** Request the Artifacts surface pull the current implementation plan into focus. */
   focusArtifact: (sessionId: string | null) => void;
   /** Select an artifact tab. */
   setActiveArtifact: (sessionId: string | null, key: string) => void;
@@ -132,8 +155,13 @@ interface PlanArtifactStore {
   reopenArtifact: (sessionId: string | null, key: string) => void;
   /** Recognize deliverables named in a plain (non-agentic) answer and surface
    *  them in the Artifacts tab. Additive/deduped so it never clobbers an
-   *  agentic run's summary-driven deliverables. */
-  recognizeAnswerDeliverables: (sessionId: string | null, markdown: string | null | undefined) => void;
+   *  agentic run's summary-driven deliverables. `arrival` is the owning
+   *  session's mode policy for when a created file brings the panel in. */
+  recognizeAnswerDeliverables: (
+    sessionId: string | null,
+    markdown: string | null | undefined,
+    arrival?: ArtifactArrival,
+  ) => void;
   clear: () => void;
 }
 
@@ -141,19 +169,40 @@ interface PlanArtifactStore {
 const WRITE_TOOLS = new Set(["write_file", "write_file_chunked", "edit_file", "apply_patch"]);
 
 /** What a completed write tool reports: the path, and whether it is new. */
+function provenCreatedFile(
+  toolName: unknown,
+  ok: unknown,
+  output: unknown,
+  targetPath: unknown,
+): string | null {
+  if (!WRITE_TOOLS.has(String(toolName ?? "")) || ok === false) return null;
+  if (!output || typeof output !== "object" || Array.isArray(output)) return null;
+  const record = output as Record<string, unknown>;
+  if (record.created !== true && record.existed !== false) return null;
+  const reported = record.path;
+  if (typeof reported !== "string" || reported.length === 0) return null;
+  // The execution result may use a workspace-relative path, while its target
+  // view records the resolved path used by the tool. They must match exactly
+  // (allowing a path-segment suffix); never resolve against the *current*
+  // project, which could have changed since this write.
+  if (typeof targetPath === "string" && absoluteArtifactPath(targetPath)) {
+    const resolved = pathIdentity(targetPath);
+    const expected = pathIdentity(reported);
+    if (resolved === expected || (!absoluteArtifactPath(reported) && resolved.endsWith(`/${expected}`))) {
+      return targetPath;
+    }
+  }
+  return absoluteArtifactPath(reported) ? reported : null;
+}
+
 function writtenFile(event: ExecutionEvent): { path: string; created: boolean } | null {
   const type = String(event.type ?? "");
   if (type !== "toolExecuted" && type !== "tool_executed") return null;
-  if (!WRITE_TOOLS.has(String(event.toolName ?? ""))) return null;
-  if (event.ok === false) return null;
-  const output = event.output;
-  if (!output || typeof output !== "object" || Array.isArray(output)) return null;
-  const record = output as Record<string, unknown>;
-  const path = record.path;
-  if (typeof path !== "string" || path.length === 0) return null;
-  // `created` is the write tool's own answer to "did this file exist before?".
-  // Only a tool that can create reports it; an edit never does.
-  return { path, created: record.created === true };
+  const target = event.targetView;
+  const resolved = target && typeof target === "object" && !Array.isArray(target)
+    ? (target as Record<string, unknown>).path : undefined;
+  const path = provenCreatedFile(event.toolName, event.ok, event.output, resolved);
+  return path ? { path, created: true } : null;
 }
 
 function str(event: ExecutionEvent, key: string): string | null {
@@ -189,7 +238,6 @@ const EMPTY_PROJECTION: PlanProjection = {
   tasks: [],
   summary: null,
   deliverables: [],
-  tasksPanelVisible: false,
   artifactFocusNonce: 0,
   createdPaths: [],
   closedArtifactKeys: [],
@@ -221,7 +269,6 @@ function emptyProjection(): PlanProjection {
     tasks: [],
     summary: null,
     deliverables: [],
-    tasksPanelVisible: false,
     artifactFocusNonce: 0,
     createdPaths: [],
     closedArtifactKeys: [],
@@ -434,14 +481,12 @@ export function reducePlanEvent(
           interruption: null,
         },
         tasks,
-        tasksPanelVisible: tasks.length > 0,
       };
     }
     if (!eventIsForCurrentPlan(state, event)) return null;
     return {
       current: currentWithEventStatus(state.current, event),
       tasks,
-      tasksPanelVisible: tasks.length > 0,
     };
   }
   if (type === "planTaskUpdated") {
@@ -495,7 +540,6 @@ export function reducePlanEvent(
         interruption: null,
       },
       tasks,
-      tasksPanelVisible: tasks.length > 0,
     };
   }
   if (type === "planResumeValidated") {
@@ -520,7 +564,6 @@ export function reducePlanEvent(
         interruption: null,
       },
       tasks,
-      tasksPanelVisible: tasks.length > 0,
     };
   }
   if (type === "implementationSummaryCreated") {
@@ -554,7 +597,6 @@ function projectionFromRecord(record: PlanRecordSnapshot): PlanProjection {
     tasks: record.tasks,
     summary: null,
     deliverables: [],
-    tasksPanelVisible: record.tasks.length > 0,
     artifactFocusNonce: 0,
     createdPaths: [],
     closedArtifactKeys: [],
@@ -597,6 +639,41 @@ export function applyWriteEvent(
   const identity = pathIdentity(written.path);
   if (state.createdPaths.some((path) => pathIdentity(path) === identity)) return null;
   return { createdPaths: [...state.createdPaths, written.path].slice(-64) };
+}
+
+/** A stored assistant timeline is durable execution evidence, not model prose.
+ * Earlier sessions have no manifest; their successful tool rows may still
+ * retain the `existed:false` output. Newer sessions also store the bounded
+ * created-file list on completed assistant messages so pruning cannot lose it. */
+export function createdPathsFromCompletedMessages(messages: readonly CompletedArtifactMessage[]): string[] {
+  const paths = new Map<string, string>();
+  const include = (path: string | null) => {
+    if (path && absoluteArtifactPath(path)) paths.set(pathIdentity(path), path);
+  };
+  for (const message of messages) {
+    if (message.role !== "assistant") continue;
+    for (const item of message.toolTimeline?.items ?? []) {
+      if (item.kind !== "toolGroup") continue;
+      for (const tool of item.tools) {
+        if (tool.status !== "success") continue;
+        let output: unknown;
+        if (tool.output?.text?.startsWith("{")) {
+          try { output = JSON.parse(tool.output.text); } catch { /* compacted legacy row */ }
+        }
+        include(provenCreatedFile(tool.toolName, true, output, tool.target.path));
+        // After timeline detail pruning, the small file-edit semantic record
+        // remains and still proves that this tool actually created a file.
+        if (tool.semantics?.kind === "fileEdit" && tool.semantics.op === "created") {
+          include(provenCreatedFile(tool.toolName, true,
+            { path: tool.semantics.path, created: true }, tool.target.path));
+        }
+      }
+    }
+    if (message.status === "ready") {
+      for (const path of message.producedArtifactPaths ?? []) include(path);
+    }
+  }
+  return [...paths.values()].slice(-64);
 }
 
 /** Merge a change into one session's projection, creating it if absent. */
@@ -658,7 +735,7 @@ export const usePlanArtifactStore = create<PlanArtifactStore>((set, get) => ({
       set({ subscribed: false });
     });
     // Recover a plan whose planArtifactCreated event fired before this
-    // subscription existed (viewport closed during planning, app reload). The
+    // subscription existed (Artifacts closed during planning, app reload). The
     // backend keeps the gate parked for up to 30 minutes; without this the run
     // waits on an acceptance UI that never renders. Live events win: if a
     // current plan is already present by the time this resolves, keep it.
@@ -731,6 +808,43 @@ export const usePlanArtifactStore = create<PlanArtifactStore>((set, get) => ({
     // over a disk read, which is by definition the older picture.
     set({ projections, activeProjectionBySession });
   },
+  restoreCompletedDeliverables: (sessionId, messages, arrival) => {
+    if (!sessionId) return;
+    const state = get();
+    const projection = planProjectionForSession(state, sessionId);
+    const paths = createdPathsFromCompletedMessages(messages);
+    if (paths.length === 0) return;
+    const created = new Map(projection.createdPaths.filter(absoluteArtifactPath).map((p) => [pathIdentity(p), p]));
+    for (const path of paths) created.set(pathIdentity(path), path);
+    const createdPaths = [...created.values()].slice(-64);
+    const deliverables = new Map(projection.deliverables.map((a) => [pathIdentity(a.path), a]));
+    for (const message of messages) {
+      if (message.role !== "assistant" || message.status !== "ready") continue;
+      const named = [
+        ...parseDeliverables(message.content).filter((a) => created.has(pathIdentity(a.path))),
+        ...createdDeliverablesLinkedInAnswer(message.content, createdPaths),
+      ];
+      for (const artifact of named) {
+        if (arrival === "presented_created_documents" && !isDocumentDeliverable(artifact)) continue;
+        deliverables.set(pathIdentity(artifact.path), artifact);
+      }
+    }
+    if (arrival === "created_documents") {
+      for (const path of createdPaths) {
+        const artifact = deliverableFromPath(path);
+        if (artifact && isDocumentDeliverable(artifact)) deliverables.set(pathIdentity(path), artifact);
+      }
+    }
+    const restored = [...deliverables.values()].slice(-6);
+    const update = updateSessionProjection(state, sessionId, {
+      createdPaths,
+      deliverables: restored,
+      // A reload must never auto-open a previously dismissed workspace pane.
+      artifactFocusNonce: projection.artifactFocusNonce,
+      activeArtifactKey: projection.activeArtifactKey ?? (restored[0] ? `file:${restored[0].path}` : null),
+    });
+    if (update) set(update);
+  },
   selectPlan: (sessionId, planId, revision) => {
     const state = get();
     if (!sessionId) return;
@@ -768,7 +882,7 @@ export const usePlanArtifactStore = create<PlanArtifactStore>((set, get) => ({
     // accept, and offering accept here would just fail silently.
     if (current.interrupted) return false;
     if (!current.sessionId) return false;
-    const accepted = await planRespond({ planId: current.planId, sessionId: current.sessionId, decision: "accept" });
+    const accepted = await planRespond({ planId: current.planId, sessionId: current.sessionId, expectedRevision: current.revision, decision: "accept" });
     // Status flips via the planAccepted event; nothing optimistic needed.
     return accepted;
   },
@@ -776,15 +890,14 @@ export const usePlanArtifactStore = create<PlanArtifactStore>((set, get) => ({
     const current = planProjectionForSession(get(), sessionId).current;
     if (!current || current.status !== "awaiting_acceptance") return false;
     if (!current.sessionId) return false;
-    return planRespond({ planId: current.planId, sessionId: current.sessionId, decision: "reject", note });
+    return planRespond({ planId: current.planId, sessionId: current.sessionId, expectedRevision: current.revision, decision: "reject", note });
   },
   cancel: async (sessionId) => {
     const current = planProjectionForSession(get(), sessionId).current;
     if (!current || current.status !== "awaiting_acceptance") return false;
     if (!current.sessionId) return false;
-    return planRespond({ planId: current.planId, sessionId: current.sessionId, decision: "cancel" });
+    return planRespond({ planId: current.planId, sessionId: current.sessionId, expectedRevision: current.revision, decision: "cancel" });
   },
-  dismissTasksPanel: (sessionId) => set((state) => updateSessionProjection(state, sessionId, { tasksPanelVisible: false }) ?? {}),
   focusArtifact: (sessionId) => set((state) => updateSessionProjection(state, sessionId, {
     artifactFocusNonce: planProjectionForSession(state, sessionId).artifactFocusNonce + 1,
   }) ?? {}),
@@ -810,19 +923,37 @@ export const usePlanArtifactStore = create<PlanArtifactStore>((set, get) => ({
         activeArtifactKey: key,
       }) ?? {};
     }),
-  recognizeAnswerDeliverables: (sessionId, markdown) => {
+  recognizeAnswerDeliverables: (sessionId, markdown, arrival = "presented_created") => {
     // The interface took a session while the implementation still took only
     // markdown, so production passed the session id in as the text: every
     // answer parsed zero deliverables and no panel ever arrived.
-    const parsed = parseDeliverables(markdown);
-    if (parsed.length === 0) return;
     const state = get();
     const projection = planProjectionForSession(state, sessionId);
+    const parsed = [
+      ...parseDeliverables(markdown),
+      ...createdDeliverablesLinkedInAnswer(markdown, projection.createdPaths),
+    ].filter((artifact, index, all) => all.findIndex((candidate) => pathIdentity(candidate.path) === pathIdentity(artifact.path)) === index);
     const seen = new Set(projection.deliverables.map((artifact) => pathIdentity(artifact.path)));
     const added = parsed.filter((artifact) => !seen.has(pathIdentity(artifact.path)));
-    if (added.length === 0) return;
+    const closed = (artifact: DeliverableArtifact) => projection.closedArtifactKeys.includes(`file:${artifact.path}`);
+    const addedIdentities = new Set(added.map((artifact) => pathIdentity(artifact.path)));
+    // Caveman only: a document the tools say the agent created is a result
+    // even when the answer forgets to repeat its name. The write evidence is
+    // authoritative; prose paths never are. Every such document is listed at
+    // once, so one that did not take focus cannot surface in a later turn.
+    const unnamed = arrival === "created_documents"
+      ? projection.createdPaths
+        .map(deliverableFromPath)
+        .filter((artifact): artifact is DeliverableArtifact =>
+          artifact !== null &&
+          isDocumentDeliverable(artifact) &&
+          !seen.has(pathIdentity(artifact.path)) &&
+          !addedIdentities.has(pathIdentity(artifact.path)) &&
+          !closed(artifact))
+      : [];
+    if (added.length === 0 && unnamed.length === 0) return;
     // Displayable-first order, capped, matching parseDeliverables' own contract.
-    const merged = [...projection.deliverables, ...added]
+    const merged = [...projection.deliverables, ...added, ...unnamed]
       .sort((a, b) => Number(isDisplayableDeliverable(b)) - Number(isDisplayableDeliverable(a)))
       .slice(0, 6);
     const withDeliverables = updateSessionProjection(state, sessionId, { deliverables: merged });
@@ -839,14 +970,21 @@ export const usePlanArtifactStore = create<PlanArtifactStore>((set, get) => ({
     // Everything in the list is clickable regardless, so missing one here costs
     // a click, not the file. That is the right way to be wrong.
     const created = new Set(projection.createdPaths.map(pathIdentity));
-    const arrived = added.find(
+    const named = added.find(
       (artifact) =>
         isDisplayableDeliverable(artifact) &&
         created.has(pathIdentity(artifact.path)) &&
+        // During code work a new source file is implementation, not a
+        // deliverable, even when the answer names it.
+        (arrival !== "presented_created_documents" || isDocumentDeliverable(artifact)) &&
         // Only if it survived the cap, and only if the user hasn't already
         // closed this tab — reopening what someone dismissed is not an arrival.
         merged.includes(artifact) &&
-        !projection.closedArtifactKeys.includes(`file:${artifact.path}`),
+        !closed(artifact),
+    );
+    // The newest created document, when nothing was handed over by name.
+    const arrived = named ?? [...unnamed].reverse().find(
+      (artifact) => isDisplayableDeliverable(artifact) && merged.includes(artifact),
     );
     if (!arrived) return;
     // `added` is first-appearance only, so a file named again in a later answer

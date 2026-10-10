@@ -219,6 +219,14 @@ describe("canonical model catalog", () => {
  * of `~/.codedweller/model-header-cache.json`.
  */
 describe("local logo resolution", () => {
+  test("MiMo uses XiaomiMiMo branding even when ggml-org distributes the GGUF", () => {
+    for (const name of ["MiMo V2.6 Pro RL", "MiMo V2.6 Flash RL"]) {
+      expect(localLogoKey({
+        name, displayName: name, organization: "ggml-org", architecture: "mimo2",
+      })).toBe("xiaomimimo");
+    }
+    expect(localLogoKey({ name: "ggml-org-other-model", organization: "ggml-org" })).toBe("local");
+  });
   test("Muse-Glimmer resolves to Meta through known family provenance", () => {
     expect(
       localLogoKey({

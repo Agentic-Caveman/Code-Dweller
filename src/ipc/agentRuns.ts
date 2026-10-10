@@ -22,6 +22,10 @@ export const AGENT_RUN_COMMANDS = {
   detail: "agent_run_detail",
   message: "agent_run_message",
   accept: "agent_run_accept",
+  discard: "agent_run_discard",
+  discardStopped: "agent_run_discard_stopped",
+  takeoverBlockers: "agent_run_takeover_blockers",
+  settleTakeoverFailedChild: "agent_run_settle_takeover_failed_child",
   stop: "agent_run_stop",
   takeover: "agent_run_takeover",
   retryCleanup: "agent_run_retry_cleanup",
@@ -157,6 +161,11 @@ export interface RunCapabilityFacet {
 export type RunWorkspaceKind =
   | "shared_project"
   | "shared_project_read_only"
+  | "shared_project_read_write"
+  | "shared_main_workspace_read_only"
+  | "shared_main_workspace_read_write"
+  | "shared_takeover_workspace_read_only"
+  | "shared_takeover_workspace_read_write"
   | "private_worker"
   | "private_worker_taken_over"
   | "workspace_unavailable";
@@ -165,7 +174,16 @@ export interface RunWorkspaceFacet {
   kind: RunWorkspaceKind;
   selectedScope?: string | null;
   projectId?: string | null;
+  placement?: "main_direct" | "main_isolated" | "shared_parent" | "private_child" | null;
+  placementReason?: "session_policy" | "delegation_request" | "shared_default" | "legacy_preserved" | null;
+  isolationRequest?: "omitted" | "required" | null;
+  sourceAccess?: "read_only" | "read_write" | null;
 }
+
+export type WorkerResultSourceDisposition =
+  | "already_in_effective_workspace"
+  | "pending_private_integration"
+  | "no_source_changes";
 
 export type RunResultState =
   | "no_result_yet"
@@ -204,6 +222,7 @@ export interface RunResultFacet {
   publishedAt?: string | null;
   /** False does NOT mean "no result": retained-only results exist. */
   gitDeltaPresent?: boolean | null;
+  sourceDisposition?: WorkerResultSourceDisposition | null;
   retained?: RunRetainedArtifactsSummary | null;
   disposition?: RunResultDisposition | null;
   /** Managed artifacts staged but not yet frozen into a published revision. */
@@ -430,6 +449,41 @@ export async function messageAgentRun(
 
 export async function acceptAgentRun(runId: string, parentSessionId: string): Promise<AgentRun> {
   return invoke<AgentRun>(AGENT_RUN_COMMANDS.accept, { runId, parentSessionId });
+}
+
+export async function discardAgentRun(runId: string, parentSessionId: string): Promise<AgentRun> {
+  return invoke<AgentRun>(AGENT_RUN_COMMANDS.discard, { runId, parentSessionId });
+}
+
+export async function discardStoppedAgentRun(
+  runId: string,
+  parentSessionId: string,
+): Promise<AgentRun> {
+  return invoke<AgentRun>(AGENT_RUN_COMMANDS.discardStopped, { runId, parentSessionId });
+}
+
+export interface TakeoverDependencyBlocker {
+  kind: string;
+  ownerSessionId?: string;
+  resultRevision?: number;
+  detail: string;
+}
+
+export function takeoverDependencyBlockers(
+  runId: string,
+  parentSessionId: string,
+): Promise<TakeoverDependencyBlocker[]> {
+  return invoke<TakeoverDependencyBlocker[]>(AGENT_RUN_COMMANDS.takeoverBlockers, { runId, parentSessionId });
+}
+
+export function settleTakeoverFailedChild(
+  runId: string,
+  parentSessionId: string,
+  takeoverRunId: string,
+): Promise<AgentRun> {
+  return invoke<AgentRun>(AGENT_RUN_COMMANDS.settleTakeoverFailedChild, {
+    runId, parentSessionId, takeoverRunId,
+  });
 }
 
 export async function stopAgentRun(runId: string, parentSessionId: string): Promise<void> {

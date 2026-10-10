@@ -9,18 +9,18 @@ describe("session-owned panel state", () => {
   test("restores each session's panel layout independently", () => {
     const store = useSessionUiStore;
     store.getState().setActiveSessionId("session-a");
-    store.getState().setPanelMode("viewport", "docked");
+    store.getState().setPanelMode("files", "docked");
 
     store.getState().setActiveSessionId("session-b");
-    expect(store.getState().panels.viewport.mode).toBe("closed");
+    expect(store.getState().panels.files.mode).toBe("closed");
     store.getState().setPanelMode("agents", "docked");
 
     store.getState().setActiveSessionId("session-a");
-    expect(store.getState().panels.viewport.mode).toBe("docked");
+    expect(store.getState().panels.files.mode).toBe("docked");
     expect(store.getState().panels.agents.mode).toBe("closed");
 
     store.getState().setActiveSessionId("session-b");
-    expect(store.getState().panels.viewport.mode).toBe("closed");
+    expect(store.getState().panels.files.mode).toBe("closed");
     expect(store.getState().panels.agents.mode).toBe("docked");
   });
 
@@ -42,13 +42,13 @@ describe("session-owned panel state", () => {
   test("updates detached always-on-top state for an inactive owner only", () => {
     const store = useSessionUiStore;
     store.getState().setActiveSessionId("session-a");
-    store.getState().setPanelAlwaysOnTopForSession("session-a", "viewport", true);
+    store.getState().setPanelAlwaysOnTopForSession("session-a", "files", true);
 
     store.getState().setActiveSessionId("session-b");
-    expect(store.getState().panels.viewport.alwaysOnTop).toBe(false);
-    store.getState().setPanelAlwaysOnTopForSession("session-a", "viewport", false);
+    expect(store.getState().panels.files.alwaysOnTop).toBe(false);
+    store.getState().setPanelAlwaysOnTopForSession("session-a", "files", false);
     store.getState().setActiveSessionId("session-a");
-    expect(store.getState().panels.viewport.alwaysOnTop).toBe(false);
+    expect(store.getState().panels.files.alwaysOnTop).toBe(false);
   });
 
   test("hydrates durable panel mode and dock order into the named session", () => {
@@ -57,8 +57,8 @@ describe("session-owned panel state", () => {
     store.getState().hydratePanelStateForSession("session-a", {
       panels: {
         ...store.getState().panels,
-        viewport: {
-          ...store.getState().panels.viewport,
+        files: {
+          ...store.getState().panels.files,
           mode: "detached",
           alwaysOnTop: true,
         },
@@ -67,14 +67,14 @@ describe("session-owned panel state", () => {
           mode: "docked",
         },
       },
-      dockOrder: ["agents", "viewport"],
+      dockOrder: ["agents", "files"],
       planDagOpen: true,
     });
 
-    expect(store.getState().panels.viewport.mode).toBe("closed");
+    expect(store.getState().panels.files.mode).toBe("closed");
     store.getState().setActiveSessionId("session-a");
-    expect(store.getState().panels.viewport.mode).toBe("detached");
-    expect(store.getState().panels.viewport.alwaysOnTop).toBe(true);
+    expect(store.getState().panels.files.mode).toBe("detached");
+    expect(store.getState().panels.files.alwaysOnTop).toBe(true);
     expect(store.getState().panels.agents.mode).toBe("docked");
     expect(store.getState().dockOrder).toEqual(["agents"]);
     expect(store.getState().planDagOpen).toBe(true);

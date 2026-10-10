@@ -36,7 +36,8 @@ export interface ToolLoopEfficiencyMetrics {
 
 export interface RuntimeDoctorReport {
   toolLoopEfficiency: ToolLoopEfficiencyMetrics;
-  metricStatus: Record<string, "measured" | "inferred" | "unavailable">;
+  metricStatus: Record<string, "measured" | "unavailable">;
+  metricCoverage: Record<string, "observed" | "missing" | "corrupt" | "unavailable" | "partial">;
   overallStatus: "complete" | "incomplete";
   findings: string[];
   meanings: {
@@ -70,6 +71,8 @@ export interface LogsActivityQuery {
   text?: string | null;
   logFile?: string | null;
   limit?: number | null;
+  cursor?: string | null;
+  status?: string | null;
 }
 
 export interface LogSourceRef {
@@ -167,7 +170,29 @@ export type RuntimeActivityKind =
   | "error"
   | "modelRun"
   | "finalAnswer"
+  | "requestFinalization"
   | "rawEvent";
+
+export interface EvidenceCoverage {
+  complete: boolean;
+  from?: string | null;
+  through?: string | null;
+  eventCount: number;
+  truncated: boolean;
+  missingSources: string[];
+}
+
+export interface RuntimeRelatedAttempt {
+  attemptId?: string | null;
+  toolCallId?: string | null;
+  relationship: string;
+  outcome?: string | null;
+}
+
+export interface RuntimeNavigationTarget {
+  kind: string;
+  target: string;
+}
 
 export interface RuntimeRawEventRef {
   eventId?: string | null;
@@ -189,6 +214,18 @@ export interface RuntimeActivityItem {
   summary: string;
   status?: string | null;
   severity?: string | null;
+  eventSeverity?: string | null;
+  recoveryOutcome?: string | null;
+  taskOutcome?: string | null;
+  attentionState?: string | null;
+  actor?: string | null;
+  action?: string | null;
+  target?: string | null;
+  knownCause?: string | null;
+  consequence?: string | null;
+  relatedAttempts: RuntimeRelatedAttempt[];
+  navigationTargets: RuntimeNavigationTarget[];
+  technicalEvidence: RuntimeRawEventRef[];
   startedAt?: string | null;
   finishedAt?: string | null;
   durationMs?: number | null;
@@ -209,9 +246,28 @@ export interface LogsActivityResponse {
   count: number;
   limit: number;
   hasMore: boolean;
+  nextCursor?: string | null;
   facets: LogsActivityFacets;
   warnings: LogIndexWarning[];
   indexPath: string;
+  coverage: EvidenceCoverage;
+  summary?: SessionTaskSummary | null;
+}
+
+export interface SessionTaskSummary {
+  state: string;
+  reason?: string | null;
+  taskResult?: string | null;
+  unresolvedIncidents: string[];
+  recoveredIncidents: string[];
+  validationSummary?: unknown;
+  attentionState: string;
+  currentAttention: unknown[];
+  finalTurnId?: string | null;
+  terminalEventId?: string | null;
+  recordedFrom?: string | null;
+  recordedThrough?: string | null;
+  coverage: EvidenceCoverage;
 }
 
 export interface RuntimeActivityDetail {

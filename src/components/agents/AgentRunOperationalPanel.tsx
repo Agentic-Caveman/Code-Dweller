@@ -29,10 +29,49 @@ const RETAINED_PREVIEW_COUNT = 5;
 const WORKSPACE_LABELS: Record<RunWorkspaceKind, string> = {
   shared_project: "Shared project",
   shared_project_read_only: "Shared project · read-only",
+  shared_project_read_write: "Shared project · read-write",
+  shared_main_workspace_read_only: "Main's private workspace · read-only",
+  shared_main_workspace_read_write: "Main's private workspace · read-write",
+  shared_takeover_workspace_read_only: "Main's taken-over workspace · read-only",
+  shared_takeover_workspace_read_write: "Main's taken-over workspace · read-write",
   private_worker: "Private worker workspace",
   private_worker_taken_over: "Private workspace · taken over",
   workspace_unavailable: "Workspace unavailable",
 };
+
+function workspacePlacementDescription(
+  workspace: NonNullable<AgentRunSession["run"]["detail"]>["workspace"],
+): string | null {
+  if (!workspace) return null;
+  if (workspace.placement === "shared_parent" && workspace.sourceAccess === "read_write") {
+    return "Uses Main's workspace; source changes apply immediately.";
+  }
+  if (workspace.placement === "private_child") {
+    if (workspace.placementReason === "delegation_request" && workspace.isolationRequest === "required") {
+      return "Private workspace; source changes require integration. Isolation was requested for this delegation.";
+    }
+    if (workspace.placementReason === "session_policy") {
+      return "Private workspace; source changes require integration. Isolation comes from the session policy.";
+    }
+    return "Private workspace; source changes require integration.";
+  }
+  return null;
+}
+
+function sourceDispositionDescription(
+  disposition: NonNullable<AgentRunSession["run"]["detail"]>["result"]["sourceDisposition"],
+): string | null {
+  switch (disposition) {
+    case "already_in_effective_workspace":
+      return "Source changes are already in Main's effective workspace; this result is review/acknowledgement only.";
+    case "pending_private_integration":
+      return "Private source changes remain behind an integration boundary.";
+    case "no_source_changes":
+      return "This result has no source changes to integrate.";
+    default:
+      return null;
+  }
+}
 
 const CAPABILITY_LABELS: Record<RunCapabilityState, string> = {
   ready: "Capabilities ready",
@@ -215,6 +254,8 @@ export function AgentRunOperationalPanel({
 
   const actions = detail.actions;
   const retained = detail.result.retained;
+  const workspaceDescription = workspacePlacementDescription(detail.workspace);
+  const sourceDispositionCopy = sourceDispositionDescription(detail.result.sourceDisposition);
   const retainedPreview = retained
     ? retained.destinations.slice(0, RETAINED_PREVIEW_COUNT)
     : [];
@@ -282,7 +323,7 @@ export function AgentRunOperationalPanel({
       data-run-operational-panel="true"
       data-operational-capability={detail.capability.state}
       data-operational-result={detail.result.state}
-      className="w-full rounded-overlay border border-[var(--glass-border)] bg-[rgba(16,16,18,0.45)] px-3 py-2.5"
+      className="w-full rounded-control border border-[var(--glass-border)] bg-[rgba(16,16,18,0.3)] px-2.5 py-1.5"
     >
       {falloutUnresolved && (
         <div
@@ -301,16 +342,43 @@ export function AgentRunOperationalPanel({
         </div>
       )}
 
-      <div className="flex flex-col gap-1 text-label text-[var(--text-secondary)]">
+      <details data-run-operational-details="true">
+        <summary className="flex cursor-pointer list-none items-center gap-2 text-label text-[var(--text-muted)] hover:text-[var(--text-secondary)] [&::-webkit-details-marker]:hidden">
+          <span className="font-medium text-[var(--text-secondary)]">Run details</span>
+          {detail.workspace && (
+            <span className="truncate">{WORKSPACE_LABELS[detail.workspace.kind]}</span>
+          )}
+          <span aria-hidden="true">·</span>
+          <span>{RESULT_LABELS[detail.result.state]}</span>
+          {run.cleanup?.status === "failed" && (
+            <span className="text-[var(--status-red)]">cleanup needs attention</span>
+          )}
+          {falloutUnresolved && (
+            <span className="text-[var(--status-red)]">action required</span>
+          )}
+        </summary>
+
+        <div className="mt-2 flex flex-col gap-1 border-t border-[var(--glass-border)] pt-2 text-label text-[var(--text-secondary)]">
         {detail.workspace && (
-          <div data-operational-workspace={detail.workspace.kind} className="flex items-center gap-2">
-            <span className="shrink-0 text-[var(--text-muted)]">Workspace</span>
-            <span className="truncate text-[var(--text-primary)]">
-              {WORKSPACE_LABELS[detail.workspace.kind]}
-            </span>
-            {detail.workspace.selectedScope && (
-              <span className="truncate text-[var(--text-muted)]">
-                scope: {detail.workspace.selectedScope}
+          <div data-operational-workspace={detail.workspace.kind} data-workspace-placement={detail.workspace.placement ?? ""} className="flex flex-col gap-0.5">
+            <div className="flex items-center gap-2">
+              <span className="shrink-0 text-[var(--text-muted)]">Workspace</span>
+              <span className="truncate text-[var(--text-primary)]">
+                {WORKSPACE_LABELS[detail.workspace.kind]}
+              </span>
+              {detail.workspace.selectedScope && (
+                <span className="truncate text-[var(--text-muted)]">
+                  scope: {detail.workspace.selectedScope}
+                </span>
+              )}
+            </div>
+            {workspaceDescription && (
+              <span
+                data-workspace-placement-reason={detail.workspace.placementReason ?? ""}
+                data-workspace-isolation-request={detail.workspace.isolationRequest ?? ""}
+                className="text-meta text-[var(--text-muted)]"
+              >
+                {workspaceDescription}
               </span>
             )}
           </div>
@@ -386,6 +454,14 @@ export function AgentRunOperationalPanel({
             </span>
           )}
         </div>
+        {sourceDispositionCopy && (
+          <div
+            data-worker-result-source-disposition={detail.result.sourceDisposition ?? ""}
+            className="text-meta text-[var(--text-muted)]"
+          >
+            {sourceDispositionCopy}
+          </div>
+        )}
 
         {retained && retained.count > 0 && (
           <div
@@ -536,13 +612,14 @@ export function AgentRunOperationalPanel({
             )}
           </div>
         )}
-      </div>
-
-      {renderedActions.length > 0 && (
-        <div data-run-operational-actions="true" className="mt-2 flex flex-wrap items-center gap-1 border-t border-[var(--glass-border)] pt-2">
-          {renderedActions}
         </div>
-      )}
+
+        {renderedActions.length > 0 && (
+          <div data-run-operational-actions="true" className="mt-2 flex flex-wrap items-center gap-1 border-t border-[var(--glass-border)] pt-2">
+            {renderedActions}
+          </div>
+        )}
+      </details>
     </div>
   );
 }

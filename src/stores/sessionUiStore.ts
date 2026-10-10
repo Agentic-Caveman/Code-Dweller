@@ -105,7 +105,8 @@ async function softCdConsoleToWorkspaceRoot(root: string) {
   const shell = snapshot.shell;
   const command = consoleCdCommand(shell, root);
   await useSessionUiStore.getState().submitConsole(command);
-  await consoleWrite({ data: `${command}\n${exitMarkerCommand(shell)}` });
+  const sessionId = useSessionUiStore.getState().activeSessionId;
+  await consoleWrite({ data: `${command}\n${exitMarkerCommand(shell)}`, sessionId });
   updateConsoleSnapshotCwd(root);
 }
 
@@ -190,7 +191,7 @@ function errorText(error: unknown) {
 }
 
 /** Panels with a docked resize edge; see `PanelChrome`. */
-const RESIZABLE_DOCKED_PANELS = new Set<PanelId>(["viewport", "agents", "browser", "artifacts"]);
+const RESIZABLE_DOCKED_PANELS = new Set<PanelId>(["files", "diff", "agents", "browser", "artifacts"]);
 
 export function clampPanelWidth(panelId: PanelId, width: number): number {
   const minWidth = PANEL_CONFIG[panelId].minWidth;
@@ -212,9 +213,14 @@ function hintForExecutionEvent(event: ExecutionEvent): HintId | null {
 
 
 const createInitialPanels = (): Record<PanelId, PanelRuntimeState> => ({
-  viewport: {
+  files: {
     mode: "closed",
-    bounds: PANEL_CONFIG.viewport.defaultBounds,
+    bounds: PANEL_CONFIG.files.defaultBounds,
+    alwaysOnTop: false,
+    persisted: false },
+  diff: {
+    mode: "closed",
+    bounds: PANEL_CONFIG.diff.defaultBounds,
     alwaysOnTop: false,
     persisted: false },
   browser: {
@@ -247,7 +253,7 @@ export interface SessionUiSnapshot {
   panels: Record<PanelId, PanelRuntimeState>;
   dockOrder: PanelId[];
   planDagOpen: boolean;
-  openDrawer: "chat" | "tools" | null;
+  openDrawer: "chat" | null;
   noThink: boolean;
   incognito: boolean;
 }
@@ -312,7 +318,7 @@ interface SessionUiStore {
   // closest to the right edge. Panels leave the list when closed/detached.
   dockOrder: PanelId[];
   planDagOpen: boolean;
-  openDrawer: "chat" | "tools" | null;
+  openDrawer: "chat" | null;
   noThink: boolean;
   incognito: boolean;
   setPanelMode: (panelId: PanelId, mode: PanelMode) => void;
@@ -321,8 +327,8 @@ interface SessionUiStore {
   panelDockWidth: (panelId: PanelId) => number;
   setPanelAlwaysOnTop: (panelId: PanelId, alwaysOnTop: boolean) => void;
   setPlanDagOpen: (open: boolean) => void;
-  setOpenDrawer: (drawer: "chat" | "tools" | null) => void;
-  toggleOpenDrawer: (drawer: "chat" | "tools") => void;
+  setOpenDrawer: (drawer: "chat" | null) => void;
+  toggleOpenDrawer: (drawer: "chat") => void;
   toggleNoThink: () => void;
   toggleNoThinkForSession: (sessionId: string | null) => void;
   toggleIncognito: () => void;
@@ -687,7 +693,8 @@ export const useSessionUiStore = instrumentSessionUiStoreSetState(create<Session
     instrumentedSet({ consoleLoading: true, consoleError: null });
     try {
       const cwd = currentCodeWorkspaceRoot(codeMode);
-      const snapshot = await consoleStart({ shell, cwd, cols: 100, rows: 28 });
+      const sessionId = get().activeSessionId;
+      const snapshot = await consoleStart({ shell, cwd, sessionId, cols: 100, rows: 28 });
       instrumentedSet({ consoleSnapshot: snapshot, consoleLoaded: true, consoleLoading: false, consoleError: null });
       await ensureConsoleSubscriptions(() => get().loadConsole(codeMode), () => undefined);
       ensureConsoleWorkspaceSubscription(codeMode);
@@ -703,9 +710,12 @@ export const useSessionUiStore = instrumentSessionUiStoreSetState(create<Session
     instrumentedSet({ consoleSnapshot: snapshot });
     return snapshot;
   },
-  writeConsole: (data) => consoleWrite({ data }),
+  writeConsole: (data) => consoleWrite({ data, sessionId: get().activeSessionId }),
   submitConsole: async (command) => {
-    const record = await consoleSubmitCommand({ command });
+    const record = await consoleSubmitCommand({
+      command,
+      sessionId: get().activeSessionId,
+    });
     instrumentedSet((state) => {
       if (!state.consoleSnapshot) return state;
       return {

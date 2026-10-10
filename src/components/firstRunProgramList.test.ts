@@ -5,6 +5,7 @@ import {
   buildProgramApprovals,
   choicesFromScan,
   INITIAL_PROGRAMS,
+  withAutomaticProgramChoice,
   withManualProgramChoice,
 } from "./firstRunProgramList";
 
@@ -24,11 +25,15 @@ describe("Approved Program List first run", () => {
 
   test("automatic discovery stages found paths without creating approvals by itself", () => {
     const choices = choicesFromScan([
-      { command: "git", executable: "C:\\Program Files\\Git\\cmd\\git.exe" },
-      { command: "python3", executable: null },
+      {
+        command: "git",
+        executable: "C:\\Program Files\\Git\\cmd\\git.exe",
+      },
+      { command: "python3", executable: null, candidates: [] },
     ]);
 
     expect(choices.git.executable).toBe("C:\\Program Files\\Git\\cmd\\git.exe");
+    expect(choices.git.candidates).toEqual(["C:\\Program Files\\Git\\cmd\\git.exe"]);
     expect(choices.git.selected).toBe(true);
     expect(choices.python3.executable).toBeNull();
     expect(choices.python3.selected).toBe(false);
@@ -42,6 +47,20 @@ describe("Approved Program List first run", () => {
         source: "automatic",
       },
     ]);
+  });
+
+  test("automatic discovery preserves every candidate and lets the user select a different installed version", () => {
+    const python310 = "C:\\Python310\\python.exe";
+    const python313 = "C:\\Users\\ghost\\AppData\\Local\\Programs\\Python\\Python313\\python.exe";
+    const choices = choicesFromScan([
+      { command: "python", executable: python310, candidates: [python310, python313] },
+    ]);
+
+    expect(choices.python.candidates).toEqual([python310, python313]);
+    const changed = withAutomaticProgramChoice(choices, "python", python313);
+    expect(changed.python.executable).toBe(python313);
+    expect(changed.python.source).toBe("automatic");
+    expect(changed.python.selected).toBe(true);
   });
 
   test("manual linking keeps the exact chosen executable and leaves missing programs optional", () => {
@@ -72,6 +91,9 @@ describe("Approved Program List first run", () => {
     expect(source).toContain("Find programs automatically");
     expect(source).toContain("Choose programs manually");
     expect(source).toContain("Use these programs");
+    expect(source).toContain("data-first-run-program-browse");
+    expect(source).toContain("data-first-run-program-candidate");
+    expect(source).toContain("data-first-run-program-scan-status");
     expect(source).toContain("data-first-run-agent-name-input");
     expect(source).toContain("data-first-run-user-name-input");
     expect(source).toContain("removed, moved, or changed");

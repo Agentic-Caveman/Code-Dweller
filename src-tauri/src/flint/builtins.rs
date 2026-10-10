@@ -33,6 +33,26 @@ impl CommandResult {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CpPlan {
+    pub recursive: bool,
+    pub paths: Option<(String, String)>,
+}
+
+pub(crate) enum C31Plan {
+    Cp(CpPlan),
+    Test(TestPlan),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum TestPlan {
+    NoArgs,
+    Single(String),
+    File { operator: String, path: String },
+    String { left: String, operator: String, right: String },
+    Numeric { left: i64, operator: String, right: i64 },
+}
+
 pub struct BuiltinContext<'a> {
     pub io: &'a FlintIo<'a>,
     pub cwd: &'a mut PathBuf,
@@ -51,11 +71,21 @@ pub fn run(
     stdin: &[u8],
     context: &mut BuiltinContext<'_>,
 ) -> Result<Option<CommandResult>, FlintError> {
+    run_with_plan(name, args, stdin, context, None)
+}
+
+pub(crate) fn run_with_plan(
+    name: &str,
+    args: &[String],
+    stdin: &[u8],
+    context: &mut BuiltinContext<'_>,
+    plan: Option<&C31Plan>,
+) -> Result<Option<CommandResult>, FlintError> {
     let result = match name {
         ":" | "true" => CommandResult::success(Vec::new()),
         "false" => CommandResult::failure(""),
         "echo" => echo(args),
-        "printf" => CommandResult::success(printf(args)?.into_bytes()),
+        "printf" => printf(args)?,
         "pwd" => CommandResult::success(format!("{}\n", context.cwd.display()).into_bytes()),
         "cd" => change_dir(args, context)?,
         "export" => export(args, context)?,
@@ -82,16 +112,26 @@ pub fn run(
         "ls" => list(args, context)?,
         "mkdir" => mkdir(args, context)?,
         "rm" => remove(args, context)?,
-        "cp" => copy(args, context)?,
+        "cp" => {
+            let owned;
+            let copy_plan = match plan {
+                Some(C31Plan::Cp(plan)) => plan,
+                _ => {
+                    owned = parse_cp_args(args)?;
+                    &owned
+                }
+            };
+            copy(copy_plan, context)?
+        }
+        "copy" => copy_alias(args, context)?,
         "mv" => move_path(args, context)?,
         // Windows CMD/DOS file verbs, aliased to their coreutils equivalents.
         // Local models on native Windows emit these constantly; serving them
         // (rather than steering) mirrors the windows-paths accommodation. Slash
         // flags are not translated — see docs/specs/flint-dos-verb-aliasing.md.
         "move" | "ren" | "rename" => move_path(args, context)?,
-        "copy" => copy(args, context)?,
-        "del" | "erase" => remove(args, context)?,
-        "md" => mkdir(args, context)?,
+        "del" | "erase" => remove_dos_alias(args, context)?,
+        "md" => mkdir_dos_alias(args, context)?,
         "dir" => list(args, context)?,
         // DOS text search aliased to grep, with its common slash-flags
         // translated (/I → -i, /N → -n). See findstr_to_grep_args.
@@ -105,7 +145,17 @@ pub fn run(
         "grep" => grep(args, stdin, context)?,
         "sed" => sed(args, stdin, context)?,
         "awk" => awk(args, stdin, context)?,
-        "test" | "[" => test(args, context)?,
+        "test" | "[" => {
+            let owned;
+            let test_plan = match plan {
+                Some(C31Plan::Test(plan)) => plan,
+                _ => {
+                    owned = parse_test_args(args)?;
+                    &owned
+                }
+            };
+            test(test_plan, context)?
+        }
         "exit" => exit_builtin(args, context),
         "basename" => CommandResult::success(basename(args).into_bytes()),
         "dirname" => CommandResult::success(
@@ -176,6 +226,50 @@ pub const BUILTIN_NAMES: &[&str] = &[
 
 pub fn is_builtin(name: &str) -> bool {
     BUILTIN_NAMES.contains(&name)
+}
+
+#[cfg(test)]
+mod simple_status_builtin_contract_tests {
+    use super::{is_builtin, run, BuiltinContext};
+    use crate::flint::{host::StandaloneHost, io::FlintIo, manifest::CapabilityManifest};
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn colon_true_and_false_ignore_arguments_and_return_shell_statuses() {
+        let workspace = tempfile::tempdir().unwrap();
+        let host = StandaloneHost::new();
+        let io = FlintIo::new(&host);
+        let manifest = CapabilityManifest::load(workspace.path(), &io).unwrap();
+        let mut cwd = workspace.path().to_path_buf();
+        let mut env = BTreeMap::new();
+        let mut pending_exit = None;
+        let mut context = BuiltinContext {
+            io: &io,
+            cwd: &mut cwd,
+            env: &mut env,
+            host: &host,
+            manifest: &manifest,
+            pending_exit: &mut pending_exit,
+        };
+
+        for (name, arguments, expected_status) in [
+            (":", &["operand", "--unknown"][..], 0),
+            ("true", &["--unknown"][..], 0),
+            ("false", &["operand", "-x"][..], 1),
+        ] {
+            assert!(is_builtin(name));
+            let args = arguments
+                .iter()
+                .map(|arg| (*arg).to_string())
+                .collect::<Vec<_>>();
+            let result = run(name, &args, &[], &mut context)
+                .unwrap()
+                .expect("registered builtin must dispatch");
+            assert_eq!(result.status, expected_status, "{name} {arguments:?}");
+            assert!(result.stdout.is_empty(), "{name} {arguments:?}");
+            assert!(result.stderr.is_empty(), "{name} {arguments:?}");
+        }
+    }
 }
 
 /// `exit [N]` — end the script with a status.
@@ -256,7 +350,9 @@ fn basename(args: &[String]) -> String {
 /// path: an operation quietly doing something other than what it was asked, and
 /// reporting success. A matrix over these builtins is what surfaced it, which is
 /// why the matrix is now a test.
-fn reject_unknown_flags(
+/// `pub(super)` because C33 moved `md5sum`/`sha256sum` into `archive`, which
+/// shares this module's operand rules rather than re-deriving them.
+pub(super) fn reject_unknown_flags(
     command: &str,
     args: &[String],
     known: &[&str],
@@ -285,8 +381,13 @@ pub fn validate_flag_guarded_argv(name: &str, args: &[String]) -> Result<(), Fli
         "uniq" => reject_unknown_flags("uniq", args, &["-c", "--count"]),
         "du" => reject_unknown_flags("du", args, &["-s", "--summarize"]),
         "tee" => reject_unknown_flags("tee", args, &["-a", "--append"]),
-        "cp" => reject_unknown_flags("cp", args, &[]),
+        "cp" => parse_cp_args(args).map(|_| ()),
         "mv" => reject_unknown_flags("mv", args, &[]),
+        // C33: `hash_sum` guards its own flags, so the non-executing validator
+        // has to reach the same verdict. Leaving the checksums out made this
+        // table say "accepted" for exactly the argv dispatch refuses — the
+        // drift this function exists to prevent.
+        "md5sum" | "sha256sum" => reject_unknown_flags(name, args, &[]),
         _ => Ok(()),
     }
 }
@@ -349,6 +450,85 @@ fn reject_unknown_flags_inner(
     Ok(())
 }
 
+pub(super) fn parse_mkdir_args(args: &[String]) -> Result<(bool, Vec<&str>), FlintError> {
+    let mut parents = false;
+    let mut operands = Vec::new();
+    let mut options = true;
+    for arg in args {
+        if options && arg == "--" {
+            options = false;
+        } else if options && matches!(arg.as_str(), "-p" | "--parents") {
+            parents = true;
+        } else if options && arg.starts_with('-') && arg != "-" {
+            return Err(FlintError::unsupported(
+                format!("mkdir flag {arg} (supported: -p --parents)"),
+                0,
+            ));
+        } else {
+            operands.push(arg.as_str());
+        }
+    }
+    Ok((parents, operands))
+}
+
+pub(super) fn parse_rm_args(args: &[String]) -> Result<(bool, bool, Vec<&str>), FlintError> {
+    let mut force = false;
+    let mut recursive = false;
+    let mut operands = Vec::new();
+    let mut options = true;
+    for arg in args {
+        if options && arg == "--" {
+            options = false;
+        } else if options && arg == "--force" {
+            force = true;
+        } else if options && arg == "--recursive" {
+            recursive = true;
+        } else if options && arg.starts_with('-') && arg != "-" {
+            let flags = arg.strip_prefix('-').unwrap();
+            if flags.is_empty() || !flags.chars().all(|flag| matches!(flag, 'f' | 'r' | 'R')) {
+                return Err(FlintError::unsupported(
+                    format!("rm flag {arg} (supported: -f -r -R -rf --force --recursive)"),
+                    0,
+                ));
+            }
+            force |= flags.contains('f');
+            recursive |= flags.contains('r') || flags.contains('R');
+        } else {
+            operands.push(arg.as_str());
+        }
+    }
+    Ok((force, recursive, operands))
+}
+
+pub(super) fn parse_touch_args(args: &[String]) -> Result<(Option<&str>, Vec<&str>), FlintError> {
+    let mut timestamp = None;
+    let mut operands = Vec::new();
+    let mut options = true;
+    let mut index = 0;
+    while index < args.len() {
+        let arg = args[index].as_str();
+        if options && arg == "--" {
+            options = false;
+            index += 1;
+        } else if options && arg == "-t" {
+            let Some(value) = args.get(index + 1) else {
+                return Err(FlintError::unsupported("touch -t requires a timestamp", 0));
+            };
+            timestamp.get_or_insert(value.as_str());
+            index += 2;
+        } else if options && arg.starts_with('-') && arg != "-" {
+            return Err(FlintError::unsupported(
+                format!("touch flag {arg} (supported: -t)"),
+                0,
+            ));
+        } else {
+            operands.push(arg);
+            index += 1;
+        }
+    }
+    Ok((timestamp, operands))
+}
+
 fn echo(args: &[String]) -> CommandResult {
     let suppress_newline = args.first().is_some_and(|arg| arg == "-n");
     let values = if suppress_newline { &args[1..] } else { args };
@@ -357,6 +537,31 @@ fn echo(args: &[String]) -> CommandResult {
         output.push('\n');
     }
     CommandResult::success(output.into_bytes())
+}
+
+#[cfg(test)]
+mod echo_contract_tests {
+    use super::echo;
+
+    #[test]
+    fn only_exact_leading_n_is_a_flag_and_other_dash_args_are_literal() {
+        let cases: &[(&[&str], &[u8])] = &[
+            (&["-e"], b"-e\n"),
+            (&["--", "-n"], b"-- -n\n"),
+            (&["-nn"], b"-nn\n"),
+            (&["-n", "-e"], b"-e"),
+            (&["value", "-n"], b"value -n\n"),
+            (&["-n"], b""),
+            (&["-n", "value"], b"value"),
+        ];
+
+        for (args, expected) in cases {
+            let argv = args.iter().map(|arg| (*arg).to_string()).collect::<Vec<_>>();
+            let result = echo(&argv);
+            assert_eq!(result.status, 0, "args={argv:?}");
+            assert_eq!(result.stdout.as_slice(), *expected, "args={argv:?}");
+        }
+    }
 }
 
 /// Which formatting operations a `printf` format string asks for.
@@ -369,7 +574,7 @@ fn echo(args: &[String]) -> CommandResult {
 pub struct ValidatedPrintf {
     /// Conversion characters present, in order of appearance.
     pub verbs: Vec<char>,
-    /// Verbs outside the implemented `%s`/`%d`/`%%` set. Non-empty means the
+    /// Verbs outside the implemented `%s`/`%d`/`%c`/`%%` set. Non-empty means the
     /// builtin refuses.
     pub unsupported: Vec<char>,
 }
@@ -398,7 +603,7 @@ pub fn validate_printf_argv(args: &[String]) -> Result<ValidatedPrintf, FlintErr
             Some('%') => {}
             Some(verb) => {
                 verbs.push(verb);
-                if !matches!(verb, 's' | 'd') {
+                if !matches!(verb, 's' | 'd' | 'c') {
                     unsupported.push(verb);
                 }
             }
@@ -411,9 +616,84 @@ pub fn validate_printf_argv(args: &[String]) -> Result<ValidatedPrintf, FlintErr
     Ok(ValidatedPrintf { verbs, unsupported })
 }
 
-fn printf(args: &[String]) -> Result<String, FlintError> {
-    let Some(format) = args.first() else { return Ok(String::new()); };
-    let mut out = String::new();
+fn printf_integer(value: &str) -> (i64, Option<&'static str>) {
+    let value = value.trim_start();
+    let (negative, value) = if let Some(value) = value.strip_prefix('-') {
+        (true, value)
+    } else {
+        (false, value.strip_prefix('+').unwrap_or(value))
+    };
+    let bytes = value.as_bytes();
+    let (radix, start) = if bytes.starts_with(b"0x") || bytes.starts_with(b"0X") {
+        (16u32, 2)
+    } else if bytes.first() == Some(&b'0') {
+        (8, 0)
+    } else {
+        (10, 0)
+    };
+    let limit = if negative {
+        i64::MAX as u128 + 1
+    } else {
+        i64::MAX as u128
+    };
+    let mut number = 0u128;
+    let mut overflow = false;
+    let mut end = start;
+    while let Some(byte) = bytes.get(end) {
+        let digit = match byte {
+            b'0'..=b'9' => u32::from(*byte - b'0'),
+            b'a'..=b'f' => u32::from(*byte - b'a') + 10,
+            b'A'..=b'F' => u32::from(*byte - b'A') + 10,
+            _ => break,
+        };
+        if digit >= radix {
+            break;
+        }
+        number = match number
+            .checked_mul(u128::from(radix))
+            .and_then(|number| number.checked_add(u128::from(digit)))
+        {
+            Some(number) => number,
+            None => {
+                overflow = true;
+                u128::MAX
+            }
+        };
+        end += 1;
+    }
+    if end == start {
+        return (0, Some("invalid number"));
+    }
+
+    let out_of_range = overflow || number > limit;
+    let number = if out_of_range {
+        if negative { i64::MIN } else { i64::MAX }
+    } else if negative && number == limit {
+        i64::MIN
+    } else if negative {
+        -(number as i64)
+    } else {
+        number as i64
+    };
+    let error = if out_of_range {
+        Some("Numerical result out of range")
+    } else if end < bytes.len() {
+        Some(if radix == 8 && matches!(bytes[end], b'8' | b'9') {
+            "invalid octal number"
+        } else {
+            "invalid number"
+        })
+    } else {
+        None
+    };
+    (number, error)
+}
+
+fn printf(args: &[String]) -> Result<CommandResult, FlintError> {
+    let Some(format) = args.first() else { return Ok(CommandResult::success(Vec::new())); };
+    let mut out = Vec::new();
+    let mut stderr = Vec::new();
+    let mut status = 0;
     let mut value_index = 1usize;
     loop {
         let mut consumed = false;
@@ -421,33 +701,113 @@ fn printf(args: &[String]) -> Result<String, FlintError> {
         while let Some(ch) = chars.next() {
             if ch == '%' {
                 match chars.next() {
-                    Some('%') => out.push('%'),
-                    Some('s') => { out.push_str(args.get(value_index).map(String::as_str).unwrap_or("")); value_index += 1; consumed = true; }
-                    Some('d') => { out.push_str(args.get(value_index).map(String::as_str).unwrap_or("0")); value_index += 1; consumed = true; }
+                    Some('%') => out.push(b'%'),
+                    Some('s') => { out.extend(args.get(value_index).map(String::as_bytes).unwrap_or_default()); value_index += 1; consumed = true; }
+                    Some('d') => {
+                        if let Some(value) = args.get(value_index) {
+                            let (number, error) = printf_integer(value);
+                            out.extend(number.to_string().as_bytes());
+                            if let Some(error) = error {
+                                status = 1;
+                                stderr.extend(format!("printf: {value}: {error}\n").as_bytes());
+                            }
+                        } else {
+                            out.push(b'0');
+                        }
+                        value_index += 1;
+                        consumed = true;
+                    }
+                    Some('c') => {
+                        out.push(args.get(value_index).and_then(|value| value.as_bytes().first().copied()).unwrap_or(0));
+                        value_index += 1;
+                        consumed = true;
+                    }
                     Some(other) => return Err(FlintError::unsupported(format!("printf %{other}"), 0)),
-                    None => out.push('%'),
+                    None => out.push(b'%'),
                 }
             } else if ch == '\\' {
-                // `\0` is a NUL byte, and the differential needs it: it is the
-                // only way a fixture can build binary input for `grep -a`. The
-                // OCTAL form `\0ddd` is refused rather than guessed -- this
-                // toolchain's bash consumes two digits after the zero where
-                // the documentation says three, observed demand is zero, and a
-                // silently wrong byte is worse than a refusal.
-                if chars.peek() == Some(&'0') {
-                    chars.next();
-                    if chars.peek().is_some_and(|c| c.is_digit(8)) {
-                        return Err(FlintError::unsupported("printf \\0 with octal digits".to_string(), 0));
+                match chars.next() {
+                    Some('a') => out.push(0x07),
+                    Some('b') => out.push(0x08),
+                    Some('e' | 'E') => out.push(0x1b),
+                    Some('f') => out.push(0x0c),
+                    Some('n') => out.push(b'\n'),
+                    Some('r') => out.push(b'\r'),
+                    Some('t') => out.push(b'\t'),
+                    Some('v') => out.push(0x0b),
+                    Some('\\') => out.push(b'\\'),
+                    Some('0') => {
+                        let mut byte = 0u8;
+                        for _ in 0..2 {
+                            let Some(next @ '0'..='7') = chars.peek().copied() else { break };
+                            chars.next();
+                            byte = byte * 8 + next.to_digit(8).unwrap() as u8;
+                        }
+                        out.push(byte);
                     }
-                    out.push('\0');
-                    continue;
+                    Some(other) => {
+                        out.push(b'\\');
+                        out.extend(other.to_string().as_bytes());
+                    }
+                    None => out.push(b'\\'),
                 }
-                match chars.next() { Some('n') => out.push('\n'), Some('t') => out.push('\t'), Some('r') => out.push('\r'), Some(c) => out.push(c), None => out.push('\\') }
-            } else { out.push(ch); }
+            } else {
+                out.extend(ch.to_string().as_bytes());
+            }
         }
         if !consumed || value_index >= args.len() { break; }
     }
-    Ok(out)
+    Ok(CommandResult { status, native_status: None, stdout: out, stderr, network: None })
+}
+
+#[cfg(test)]
+mod printf_contract_tests {
+    use super::printf;
+
+    #[test]
+    fn decimal_conversion_uses_shell_integer_syntax() {
+        let result = printf(&["%d".into(), "010".into()]).unwrap();
+        assert_eq!(result.status, 0);
+        assert_eq!(result.stdout, b"8");
+    }
+
+    #[test]
+    fn character_conversion_is_supported() {
+        let result = printf(&["%c|%c".into(), "Ω".into(), "".into()]).unwrap();
+        assert_eq!(result.stdout, b"\xce|\0");
+    }
+
+    #[test]
+    fn invalid_decimal_keeps_its_numeric_prefix() {
+        let result = printf(&["%d".into(), "12abc".into()]).unwrap();
+        assert_eq!(result.status, 1);
+        assert_eq!(result.stdout, b"12");
+        assert_eq!(result.stderr, b"printf: 12abc: invalid number\n");
+    }
+
+    #[test]
+    fn invalid_octal_keeps_the_parsed_prefix_and_diagnostic() {
+        let result = printf(&["%d".into(), "09".into()]).unwrap();
+        assert_eq!(result.status, 1);
+        assert_eq!(result.stdout, b"0");
+        assert_eq!(result.stderr, b"printf: 09: invalid octal number\n");
+    }
+
+    #[test]
+    fn octal_escape_after_zero_is_supported() {
+        assert_eq!(printf(&[r"x\012y".into()]).unwrap().stdout, b"x\ny");
+    }
+
+    #[test]
+    fn unknown_escape_keeps_its_backslash() {
+        assert_eq!(printf(&[r"\q".into()]).unwrap().stdout, b"\\q");
+    }
+
+    #[test]
+    fn character_conversion_is_included_in_validation() {
+        let validated = super::validate_printf_argv(&["%c".into()]).unwrap();
+        assert!(validated.unsupported.is_empty());
+    }
 }
 
 /// FLINT-CD-002. `cd nope` used to abort the whole run.
@@ -598,7 +958,10 @@ fn unset(args: &[String], context: &mut BuiltinContext<'_>) -> Result<CommandRes
 ///
 /// The question is not "is it there" but "is this a readable regular file", and
 /// there are three ordinary ways for the answer to be no.
-enum OperandFailure {
+/// `pub(super)` for C33: `archive::hash_sum` reports checksum operand failures
+/// through the same `operand_failure` shapes rather than inventing its own, so
+/// `md5sum missing.txt` says exactly what `cat missing.txt` says.
+pub(super) enum OperandFailure {
     Missing,
     IsDirectory,
     /// The target exists and is not a directory. The mirror image of
@@ -619,7 +982,7 @@ enum OperandFailure {
     Unreadable(String),
 }
 
-enum InputRead {
+pub(super) enum InputRead {
     Bytes(Vec<u8>),
     Failed { name: String, failure: OperandFailure },
 }
@@ -642,7 +1005,7 @@ enum InputRead {
 ///
 /// `awk` is not a mistake: a directory operand is a *warning* there, the
 /// operand is skipped, and the exit status is success.
-fn operand_failure(command: &str, name: &str, failure: &OperandFailure) -> CommandResult {
+pub(super) fn operand_failure(command: &str, name: &str, failure: &OperandFailure) -> CommandResult {
     let reason = match failure {
         OperandFailure::Missing => "No such file or directory".to_string(),
         OperandFailure::IsDirectory => "Is a directory".to_string(),
@@ -705,7 +1068,10 @@ fn os_reason(error: &FlintError) -> String {
         .to_string()
 }
 
-fn read_one_input(
+/// `pub(super)` for C33: `archive::hash_sum` reads checksum operands through the
+/// same classifier `cat` uses, so "is this a readable regular file" is answered
+/// identically by every reader instead of per-builtin.
+pub(super) fn read_one_input(
     path: Option<&str>,
     stdin: &[u8],
     context: &BuiltinContext<'_>,
@@ -1215,6 +1581,19 @@ fn ls_time(entry: &LsEntry, plan: &ValidatedLs) -> Result<String, FlintError> {
 
 
 fn mkdir(args: &[String], context: &mut BuiltinContext<'_>) -> Result<CommandResult, FlintError> {
+    let (parents, paths) = parse_mkdir_args(args)?;
+    for value in paths {
+        let path = resolve_path(context.cwd, value);
+        if parents {
+            context.io.create_dir_all(&path)?;
+        } else {
+            context.io.create_dir(&path)?;
+        }
+    }
+    Ok(CommandResult::success(Vec::new()))
+}
+
+fn mkdir_dos_alias(args: &[String], context: &mut BuiltinContext<'_>) -> Result<CommandResult, FlintError> {
     let parents = args.iter().any(|arg| arg == "-p" || arg == "--parents");
     for value in operands(args, &[]) {
         let path = resolve_path(context.cwd, value);
@@ -1228,6 +1607,28 @@ fn mkdir(args: &[String], context: &mut BuiltinContext<'_>) -> Result<CommandRes
 }
 
 fn remove(args: &[String], context: &mut BuiltinContext<'_>) -> Result<CommandResult, FlintError> {
+    let (force, recursive, paths) = parse_rm_args(args)?;
+    let mut first_io_error = None;
+    for value in paths {
+        let path = resolve_path(context.cwd, value);
+        if let Err(error) = context.io.remove(&path, recursive) {
+            if force && error.io_failure == Some(IoFailure::NotFound) {
+                continue;
+            }
+            if error.io_failure.is_some() {
+                first_io_error.get_or_insert(error);
+            } else {
+                return Err(error);
+            }
+        }
+    }
+    if let Some(error) = first_io_error {
+        return Err(error);
+    }
+    Ok(CommandResult::success(Vec::new()))
+}
+
+fn remove_dos_alias(args: &[String], context: &mut BuiltinContext<'_>) -> Result<CommandResult, FlintError> {
     let recursive = args.iter().any(|arg| {
         arg == "--recursive" || arg.strip_prefix('-').is_some_and(|flags| flags.contains('r') || flags.contains('R'))
     });
@@ -1245,7 +1646,42 @@ fn remove(args: &[String], context: &mut BuiltinContext<'_>) -> Result<CommandRe
     Ok(CommandResult::success(Vec::new()))
 }
 
-fn copy(args: &[String], context: &mut BuiltinContext<'_>) -> Result<CommandResult, FlintError> {
+pub(crate) fn parse_cp_args(args: &[String]) -> Result<CpPlan, FlintError> {
+    let mut recursive = false;
+    let mut paths = Vec::new();
+    for arg in args {
+        if arg == "-r" {
+            recursive = true;
+        } else if arg.starts_with('-') {
+            return Err(FlintError::unsupported(
+                format!("cp flag {arg} (supported: -r)"),
+                0,
+            ));
+        } else {
+            paths.push(arg.clone());
+        }
+    }
+    Ok(CpPlan {
+        recursive,
+        paths: (paths.len() == 2).then(|| (paths[0].clone(), paths[1].clone())),
+    })
+}
+
+fn copy(plan: &CpPlan, context: &mut BuiltinContext<'_>) -> Result<CommandResult, FlintError> {
+    let Some((source, destination)) = &plan.paths else {
+        return Ok(CommandResult::failure("cp: expected source and destination\n"));
+    };
+    let from = resolve_path(context.cwd, source);
+    let to = resolve_path(context.cwd, destination);
+    if plan.recursive {
+        context.io.copy_recursive(&from, &to)?;
+    } else {
+        context.io.copy(&from, &to)?;
+    }
+    Ok(CommandResult::success(Vec::new()))
+}
+
+fn copy_alias(args: &[String], context: &mut BuiltinContext<'_>) -> Result<CommandResult, FlintError> {
     reject_unknown_flags("cp", args, &[])?;
     let values = operands(args, &[]);
     if values.len() != 2 {
@@ -1275,11 +1711,9 @@ fn touch(args: &[String], context: &mut BuiltinContext<'_>) -> Result<CommandRes
     // treated as an ordinary operand, so `touch -t 202608040000 f` silently
     // CREATED A FILE NAMED 202608040000 and stamped nothing -- exactly the
     // false-native behaviour this programme refuses to ship.
-    let stamp: Option<std::time::SystemTime> = match args.windows(2).find(|pair| pair[0] == "-t") {
-        Some(pair) => Some(parse_touch_stamp(&pair[1])?),
-        None => None,
-    };
-    for value in operands(args, &["-t"]) {
+    let (raw_stamp, paths) = parse_touch_args(args)?;
+    let stamp = raw_stamp.map(parse_touch_stamp).transpose()?;
+    for value in paths {
         let path = resolve_path(context.cwd, value);
         context.io.write(&path, b"", true)?;
         if let Some(stamp) = stamp {
@@ -2431,6 +2865,23 @@ fn grep(args: &[String], stdin: &[u8], context: &mut BuiltinContext<'_>) -> Resu
     let mut groups = ContextGroups::default();
 
     for target in &targets {
+        // -a treats *every* byte of a binary archive as regex input. A raw
+        // gigabyte .asar can contain one enormous logical line; reject it
+        // before a full scan, with a visible error and grep's exit status 2.
+        const MAX_GREPPED_RAW_TEXT_FILE_BYTES: u64 = 128 * 1024 * 1024;
+        if binary_as_text {
+            let metadata = context.io.metadata(&target.path)?;
+            if metadata.len() > MAX_GREPPED_RAW_TEXT_FILE_BYTES {
+                return Err(FlintError::runtime(
+                    FlintErrorCode::ExecutionFailed,
+                    format!(
+                        "grep: {}: -a raw-text input exceeds 128 MiB ({} bytes); extract the archive or search individual files",
+                        target.display,
+                        metadata.len()
+                    ),
+                ));
+            }
+        }
         let outcome = search::match_file(
             context.io,
             target,
@@ -2472,6 +2923,7 @@ fn grep(args: &[String], stdin: &[u8], context: &mut BuiltinContext<'_>) -> Resu
             FileOutcome::Unreadable(reason) => {
                 stderr.push(format!("grep: {}: {reason}", target.display));
             }
+            FileOutcome::Interrupted(error) => return Err(error),
             FileOutcome::Text { hits, count, match_lines: _, context: window } => {
                 if count > 0 {
                     matched_files.push(target.display.clone());
@@ -5112,51 +5564,102 @@ fn awk_compare(
 /// wrong answer, not a missing feature.
 ///
 /// A refusal here is loud and recoverable; a wrong branch is neither.
-fn test(args: &[String], context: &mut BuiltinContext<'_>) -> Result<CommandResult, FlintError> {
+pub(crate) fn parse_test_args(args: &[String]) -> Result<TestPlan, FlintError> {
     let args = args
         .iter()
         .filter(|arg| arg.as_str() != "]")
         .collect::<Vec<_>>();
-    let success = match args.as_slice() {
-        // POSIX: no operands is false. This is an implemented answer, not a
-        // fallthrough.
-        [] => false,
-        [flag, path] if matches!(flag.as_str(), "-e" | "-f" | "-d") => {
-            let path = resolve_path(context.cwd, path);
-            context.io.metadata(&path).is_ok_and(|metadata| {
-                flag.as_str() == "-e"
-                    || (flag.as_str() == "-f" && metadata.is_file())
-                    || (flag.as_str() == "-d" && metadata.is_dir())
+    if args.first().is_some_and(|arg| {
+        arg.starts_with('-') && !matches!(arg.as_str(), "-e" | "-f" | "-d" | "-s")
+    }) {
+        return Err(FlintError::unsupported(
+            format!("test option {}", args[0]),
+            0,
+        ));
+    }
+    match args.as_slice() {
+        [] => Ok(TestPlan::NoArgs),
+        [operator, path] if matches!(operator.as_str(), "-e" | "-f" | "-d" | "-s") => {
+            Ok(TestPlan::File {
+                operator: operator.to_string(),
+                path: path.to_string(),
             })
         }
-        [left, op, right] if matches!(op.as_str(), "=" | "==") => left == right,
-        [left, op, right] if op.as_str() == "!=" => left != right,
-        // POSIX: one operand is true when the string is non-empty. `test -f`
-        // with no path is this form, not a file test.
-        [value] => !value.is_empty(),
+        [left, operator, right] if matches!(operator.as_str(), "=" | "==" | "!=") => {
+            Ok(TestPlan::String {
+                left: left.to_string(),
+                operator: operator.to_string(),
+                right: right.to_string(),
+            })
+        }
+        [left, operator, right]
+            if matches!(operator.as_str(), "-eq" | "-ne" | "-lt" | "-le" | "-gt" | "-ge") =>
+        {
+            Ok(TestPlan::Numeric {
+                left: left
+                    .parse()
+                    .map_err(|_| FlintError::parse("invalid integer", 0))?,
+                operator: operator.to_string(),
+                right: right
+                    .parse()
+                    .map_err(|_| FlintError::parse("invalid integer", 0))?,
+            })
+        }
+        [value] => Ok(TestPlan::Single(value.to_string())),
         _ => {
-            let rendered = args
-                .iter()
-                .map(|arg| arg.as_str())
-                .collect::<Vec<_>>()
-                .join(" ");
-            return Err(FlintError::unsupported(
+            let rendered = args.iter().map(|arg| arg.as_str()).collect::<Vec<_>>().join(" ");
+            Err(FlintError::unsupported(
                 format!("test/[ expression: {rendered}"),
                 0,
             )
             .with_steer(
                 super::error::Steer::new("unsupported_construct")
                     .use_instead(
-                        "test -e/-f/-d FILE, test STRING, or test X =/==/!= Y",
+                        "test -e/-f/-d/-s FILE, test STRING, test X =/==/!= Y, or test INTEGER -eq/-ne/-lt/-le/-gt/-ge INTEGER",
                     )
-                    .example("test -f build.rs && echo present")
+                    .example("test -s build.rs && echo nonempty")
                     .note(
                         "unimplemented test expressions are refused rather than \
                          answered false; an unsupported condition must not look \
                          like a condition that was checked and failed",
                     ),
-            ));
+            ))
         }
+    }
+}
+
+fn test(plan: &TestPlan, context: &mut BuiltinContext<'_>) -> Result<CommandResult, FlintError> {
+    let success = match plan {
+        TestPlan::NoArgs => false,
+        TestPlan::Single(value) => !value.is_empty(),
+        TestPlan::File { operator, path } => {
+            let path = resolve_path(context.cwd, path);
+            match context.io.metadata(&path) {
+                Ok(metadata) => match operator.as_str() {
+                    "-e" => true,
+                    "-f" => metadata.is_file(),
+                    "-d" => metadata.is_dir(),
+                    "-s" => metadata.len() > 0,
+                    _ => false,
+                },
+                Err(error) if error.io_failure == Some(IoFailure::NotFound) => false,
+                Err(error) => return Err(error),
+            }
+        }
+        TestPlan::String { left, operator, right } => match operator.as_str() {
+            "=" | "==" => left == right,
+            "!=" => left != right,
+            _ => false,
+        },
+        TestPlan::Numeric { left, operator, right } => match operator.as_str() {
+            "-eq" => left == right,
+            "-ne" => left != right,
+            "-lt" => left < right,
+            "-le" => left <= right,
+            "-gt" => left > right,
+            "-ge" => left >= right,
+            _ => false,
+        },
     };
     Ok(if success {
         CommandResult::success(Vec::new())

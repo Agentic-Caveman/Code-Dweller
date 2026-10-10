@@ -19,16 +19,20 @@ import {
  */
 export function useDependencyInstall(componentId: string) {
   const [state, setState] = useState<DependencyState | null>(null);
+  const [stateLoading, setStateLoading] = useState(true);
   const [progress, setProgress] = useState<DepInstallProgress | null>(null);
   const [update, setUpdate] = useState<DependencyUpdate | null>(null);
 
   const refresh = useCallback(async () => {
+    setStateLoading(true);
     try {
       const next = await dependencyState(componentId);
       setState(next);
       return next;
     } catch {
       return null;
+    } finally {
+      setStateLoading(false);
     }
   }, [componentId]);
 
@@ -84,7 +88,7 @@ export function useDependencyInstall(componentId: string) {
   }, [componentId, refresh, checkUpdate]);
 
   const installing = Boolean(progress && progress.phase !== "ready" && progress.phase !== "failed");
-  const installed = Boolean(state?.installed);
+  const installed = state?.installed ?? null;
   /** True only when we positively know a newer artifact is published. */
   const updateAvailable =
     update?.status === "update-available" || update?.status === "lane-changed";
@@ -101,7 +105,18 @@ export function useDependencyInstall(componentId: string) {
     });
   }, [componentId]);
 
-  return { installed, installing, progress, state, update, updateAvailable, refresh, checkUpdate, beginInstall };
+  return {
+    installed,
+    stateLoading,
+    installing,
+    progress,
+    state,
+    update,
+    updateAvailable,
+    refresh,
+    checkUpdate,
+    beginInstall,
+  };
 }
 
 /** Human-readable one-liner for a dependency install progress frame. */

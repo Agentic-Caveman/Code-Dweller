@@ -2,8 +2,39 @@ import { describe, expect, test } from "bun:test";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { ComposerModelPicker } from "./ComposerModelPicker";
+import { FrontierModelsSection } from "../mcc/FrontierModelsSection";
+import { buildCanonicalCatalog } from "../../models/modelCatalog";
+import { sortPickerModels } from "./composer/composerModelPickerModel";
 
 describe("ComposerModelPicker", () => {
+  test("Cline catalog preserves context limits and labels only promotional routes Free on both surfaces", () => {
+    const models = buildCanonicalCatalog({
+      localModels: [], localServers: [], frontierProviders: [],
+      favorites: new Set(["subscription:cline-pass:cline-free/mimo-v2.6-flash", "subscription:cline-pass:cline-pass/mimo-v2.6-flash"]),
+      subscriptionProviders: {
+        "cline-pass": {
+          label: "Cline Pass", connected: true,
+          models: [
+            { id: "cline-pass/mimo-v2.6-flash", label: "MiMo Flash", context_window: 1050000, max_output_tokens: 131072 },
+            { id: "cline-free/mimo-v2.6-flash", label: "MiMo Flash", context_window: 1050000, max_output_tokens: 131072, is_free: true },
+          ],
+        },
+      },
+    }).models;
+    expect(models.every((model) => model.contextMax === 1050000 && model.maxOutputTokens === 131072)).toBe(true);
+    expect(sortPickerModels(models, "free")[0].modelId).toBe("cline-free/mimo-v2.6-flash");
+    const picker = renderToStaticMarkup(createElement(ComposerModelPicker, {
+      models, open: true, onClose: () => {}, onToggle: () => {}, onSelect: () => {}, onToggleFavorite: () => {},
+    }));
+    const rail = renderToStaticMarkup(createElement(FrontierModelsSection, { models, searching: true }));
+    for (const html of [picker, rail]) {
+      expect(html).toContain(">Free</span>");
+      expect(html).toContain(">Sub</span>");
+      expect(html).toContain("cline-free/mimo-v2.6-flash");
+    }
+    expect(rail).toContain("1,050,000 ctx");
+  });
+
   test("renders the three top-level accordion sections and universal favorite controls", () => {
     const html = renderToStaticMarkup(createElement(ComposerModelPicker, {
       models: [{

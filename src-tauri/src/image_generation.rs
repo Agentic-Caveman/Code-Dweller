@@ -654,7 +654,7 @@ pub(crate) async fn chatgpt_generate(
                 transport_failure("configuration", None, &format!("{error:?}"))
             })?
             .0;
-    let endpoint = subscription::subscription_responses_endpoint_for_provider(
+    let endpoint = subscription::subscription_endpoint_for_provider(
         paths,
         CHATGPT_PROVIDER_ID,
     )

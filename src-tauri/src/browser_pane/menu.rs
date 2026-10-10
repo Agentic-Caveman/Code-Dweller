@@ -10,7 +10,7 @@
 //! browser composites over the app, so a menu built from our own DOM would be
 //! behind the page rather than on top of it.
 
-use super::{on_ui, with_active_tab, HOST};
+use super::{on_ui, with_active_tab, with_pane};
 use crate::commands::{CommandError, CommandResult};
 use serde::Deserialize;
 use tauri::{AppHandle, Emitter};
@@ -29,7 +29,7 @@ struct RawMenu {
 }
 
 /// Handle one raw message. Returns false when it is not ours.
-pub(crate) fn accept_message(app: &AppHandle, raw: &str) -> bool {
+pub(crate) fn accept_message(app: &AppHandle, pane_id: &str, raw: &str) -> bool {
     if raw.len() > MAX_MESSAGE_BYTES || !raw.contains(MENU_MARKER) {
         return false;
     }
@@ -38,14 +38,16 @@ pub(crate) fn accept_message(app: &AppHandle, raw: &str) -> bool {
     };
     let action = menu.action;
     let app = app.clone();
+    let pane_id = pane_id.to_string();
     // Navigation pumps the message loop, which cannot happen inside a WebView2
     // event handler, so leave the handler before doing anything.
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         match action.as_str() {
             "back" | "forward" | "reload" => {
+                let pane = pane_id.clone();
                 let _ = on_ui(&app, move |_| {
-                    with_active_tab(|core| {
+                    with_active_tab(&pane, |core| {
                         // SAFETY: UI thread.
                         unsafe {
                             match action.as_str() {
@@ -61,7 +63,10 @@ pub(crate) fn accept_message(app: &AppHandle, raw: &str) -> bool {
             // "annotate" and "pick" belong to the pane's own controls, which
             // own the armed/disarmed state.
             other => {
-                let _ = app.emit(MENU_ACTION_EVENT, other.to_string());
+                let _ = app.emit(
+                    MENU_ACTION_EVENT,
+                    serde_json::json!({ "paneId": pane_id, "action": other }),
+                );
             }
         }
     });
@@ -70,17 +75,17 @@ pub(crate) fn accept_message(app: &AppHandle, raw: &str) -> bool {
 
 /// Open the menu at a point in the page, in CSS pixels.
 #[tauri::command]
-pub async fn browser_pane_context_menu(app: AppHandle, x: f64, y: f64) -> CommandResult<()> {
+pub async fn browser_pane_context_menu(
+    app: AppHandle,
+    pane_id: String,
+    x: f64,
+    y: f64,
+) -> CommandResult<()> {
     on_ui(&app, move |_| {
-        HOST.with(|cell| {
-            cell.borrow()
-                .as_ref()
-                .map(|_| ())
-                .ok_or("browser pane not open")
-        })?;
+        with_pane(&pane_id, |_| Ok(()))?;
         let script = menu_script(x, y);
         let text = HSTRING::from(script.as_str());
-        with_active_tab(|core| {
+        with_active_tab(&pane_id, |core| {
             // SAFETY: UI thread.
             unsafe {
                 core.ExecuteScript(PCWSTR(text.as_ptr()), None)

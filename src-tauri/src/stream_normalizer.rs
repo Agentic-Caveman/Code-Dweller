@@ -6,11 +6,7 @@ use crate::execution_stream::{
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-const REASONING_TAGS: [(&str, &str); 3] = [
-    ("<think>", "</think>"),
-    ("<reasoning>", "</reasoning>"),
-    ("<thought>", "</thought>"),
-];
+use crate::assistant_output_markup::STANDARD_REASONING_DELIMITERS as REASONING_TAGS;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -437,6 +433,25 @@ mod tests {
 
         assert_eq!(reasoning(&events), "ab");
         assert_eq!(visible(&events), "c");
+    }
+
+    #[test]
+    fn gemma_thought_channel_routes_reasoning_without_leaking_markers() {
+        for (text, expected_reasoning) in [
+            ("<|channel>thought\n<channel|>Answer", ""),
+            ("<|channel>thought\nhidden μ reasoning<channel|>Answer", "hidden μ reasoning"),
+        ] {
+            for split in text.char_indices().map(|(index, _)| index).chain(std::iter::once(text.len())) {
+                let mut normalizer = StreamNormalizer::new("gemma-request", "gemma-run");
+                let mut events = normalizer.consume_visible_delta(&text[..split]);
+                events.extend(normalizer.consume_visible_delta(&text[split..]));
+                let finish = normalizer.finish();
+                events.extend(finish.events);
+                assert_eq!(visible(&events), "Answer", "split {split}");
+                assert_eq!(reasoning(&events), expected_reasoning, "split {split}");
+                assert!(!finish.unterminated_reasoning);
+            }
+        }
     }
 
 

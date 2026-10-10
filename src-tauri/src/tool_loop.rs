@@ -12,11 +12,15 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+#[cfg(test)]
 use crate::flint::process_tree::ProcessTreeGuard;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
+#[cfg(test)]
+use std::io::Read;
 use std::path::{Path, PathBuf};
+#[cfg(test)]
 use std::process::Stdio;
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
@@ -26,6 +30,7 @@ const TOOL_ERROR_PREFIX: &str = "CODEDWELLER_TOOL_ERROR:";
 const MAX_CANDIDATES: usize = 3;
 const MAX_CANDIDATE_PREVIEW_CHARS: usize = 480;
 const MAX_CACHE_ENTRIES: usize = 512;
+const MAX_FILE_BASE_TOKENS: usize = 4096;
 const MAX_VALIDATION_OUTPUT_BYTES: usize = 64 * 1024;
 const VALIDATION_MANIFEST_PATH: &str = ".codedweller/project-validation.json";
 
@@ -91,6 +96,108 @@ pub(crate) struct AppliedFilePatch {
     pub hunks_applied: usize,
     pub lines_added: usize,
     pub lines_removed: usize,
+}
+
+#[derive(Debug, Clone)]
+struct FileBaseTokenRecord {
+    session_key: String,
+    path_identity: String,
+    identity: FileBaseIdentity,
+}
+
+#[derive(Default)]
+struct FileBaseTokenStore {
+    entries: HashMap<String, FileBaseTokenRecord>,
+    order: VecDeque<String>,
+}
+
+static FILE_BASE_TOKENS: LazyLock<Mutex<FileBaseTokenStore>> =
+    LazyLock::new(|| Mutex::new(FileBaseTokenStore::default()));
+
+pub(crate) fn issue_file_base_token(
+    session_key: &str,
+    path: &Path,
+    identity: &FileBaseIdentity,
+) -> String {
+    let token = format!("base:{}", Uuid::new_v4().simple());
+    let record = FileBaseTokenRecord {
+        session_key: session_key.to_string(),
+        path_identity: crate::path_safety::resolve_for_containment(path),
+        identity: identity.clone(),
+    };
+    let mut store = FILE_BASE_TOKENS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    while store.entries.len() >= MAX_FILE_BASE_TOKENS {
+        let Some(oldest) = store.order.pop_front() else {
+            break;
+        };
+        store.entries.remove(&oldest);
+    }
+    store.order.push_back(token.clone());
+    store.entries.insert(token.clone(), record);
+    token
+}
+
+pub(crate) fn resolve_file_base_token(
+    session_key: &str,
+    path: &Path,
+    token: &str,
+) -> Result<FileBaseIdentity, ToolLoopError> {
+    let path_identity = crate::path_safety::resolve_for_containment(path);
+    let store = FILE_BASE_TOKENS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let Some(record) = store.entries.get(token) else {
+        return Err(ToolLoopError::new("invalid_base_token", Some(path), true)
+            .detail("reason", "baseToken is unknown or expired; reread the file"));
+    };
+    if record.session_key != session_key {
+        return Err(ToolLoopError::new("invalid_base_token", Some(path), true)
+            .detail("reason", "baseToken belongs to a different session; reread the file"));
+    }
+    if record.path_identity != path_identity {
+        return Err(ToolLoopError::new("invalid_base_token", Some(path), true)
+            .detail("reason", "baseToken belongs to a different file; reread this file"));
+    }
+    Ok(record.identity.clone())
+}
+
+/// Resolve the model-authored base-token field without weakening the actual
+/// read-before-write proof. Some local models defensively rewrite an opaque
+/// `base:...` value into a `{{secret:...}}` placeholder even though this token
+/// is not a credential. In that one transport shape, recover the most recent
+/// token that this host itself issued for the same session + canonical path.
+///
+/// A real `base:` token stays strict: wrong-session/path/unknown tokens are
+/// never silently substituted. The recovered identity is still checked against
+/// the live file by the normal stale-base gate before any mutation happens.
+pub(crate) fn resolve_model_file_base_token(
+    session_key: &str,
+    path: &Path,
+    token: &str,
+) -> Result<FileBaseIdentity, ToolLoopError> {
+    match resolve_file_base_token(session_key, path, token) {
+        Ok(identity) => Ok(identity),
+        Err(error) if token.trim().starts_with("{{secret:") => {
+            let path_identity = crate::path_safety::resolve_for_containment(path);
+            let store = FILE_BASE_TOKENS
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let recovered = store.order.iter().rev().find_map(|issued| {
+                let record = store.entries.get(issued)?;
+                (record.session_key == session_key && record.path_identity == path_identity)
+                    .then(|| record.identity.clone())
+            });
+            recovered.ok_or_else(|| {
+                error.detail(
+                    "reason",
+                    "baseToken was rewritten as a secret placeholder, but no read_file token exists for this session and file; reread the file",
+                )
+            })
+        }
+        Err(error) => Err(error),
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -171,6 +278,20 @@ impl From<ToolLoopError> for BoundFilesystemCommitError {
 
 pub(crate) fn typed_error_payload(message: &str) -> Option<Value> {
     serde_json::from_str(message.strip_prefix(TOOL_ERROR_PREFIX)?).ok()
+}
+
+/// Parse a typed tool-error payload embedded anywhere in a message.
+///
+/// Some hosts wrap their own prose around the payload they were handed — Flint
+/// renders `Flint could not <action> <path>: <host error>` around the host
+/// error verbatim — so the payload is a suffix rather than the whole string.
+/// The prefix-anchored form stays the fast path.
+pub(crate) fn embedded_typed_error_payload(message: &str) -> Option<Value> {
+    if let Some(payload) = typed_error_payload(message) {
+        return Some(payload);
+    }
+    let (_, tail) = message.rsplit_once(TOOL_ERROR_PREFIX)?;
+    serde_json::from_str(tail).ok()
 }
 
 fn sha256_bytes(bytes: &[u8]) -> String {
@@ -463,10 +584,10 @@ fn nearest_candidates(content: &str, requested: &str) -> Vec<EditCandidate> {
 
 #[derive(Debug)]
 pub(crate) struct PreparedPatch {
-    path: PathBuf,
-    original_bytes: Vec<u8>,
-    updated_bytes: Vec<u8>,
-    result: AppliedFilePatch,
+    pub(crate) path: PathBuf,
+    pub(crate) original_bytes: Vec<u8>,
+    pub(crate) updated_bytes: Vec<u8>,
+    pub(crate) result: AppliedFilePatch,
 }
 
 pub(crate) fn prepare_patch(path: &Path, patch: &FilePatch) -> Result<PreparedPatch, ToolLoopError> {
@@ -1300,12 +1421,27 @@ pub(crate) fn apply_file_patches_with_hook<F>(
 where
     F: FnOnce(&CommittedWriteEvidence) -> Result<(), ToolLoopError>,
 {
+    let prepared = prepare_file_patches(root, patches, gate)?;
+    commit_prepared_patches_with_hook(transaction_store, prepared, on_committed)
+}
+
+/// Resolve and fully plan a patch batch without mutating the workspace.
+///
+/// Main-chat mutation authority uses this as the common pre-mutation boundary:
+/// every expected base and hunk is validated first, then staging or exact-turn
+/// evidence can be prepared from the exact before/after bytes before anything
+/// reaches disk.
+pub(crate) fn prepare_file_patches(
+    root: &Path,
+    patches: Vec<FilePatch>,
+    gate: MutationGateContext<'_>,
+) -> Result<Vec<PreparedPatch>, ToolLoopError> {
     let mut prepared = Vec::with_capacity(patches.len());
     for patch in &patches {
         let path = resolve_for_mutation_with(root, &patch.path, &gate)?;
         prepared.push(prepare_patch(&path, patch)?);
     }
-    commit_prepared_patches_with_hook(transaction_store, prepared, on_committed)
+    Ok(prepared)
 }
 
 pub(crate) fn commit_file_bytes(
@@ -1853,25 +1989,52 @@ pub(crate) fn resolve_for_mutation_with(
             return Ok(resolution.execution_path);
         }
     }
-    let blocked_operation_id = crate::path_authority::record_denial(
+    Err(outside_project_denial(
         gate.tool_name,
         "write",
         &resolution.comparison_identity,
         &root_identity,
         &workspace_root_id,
         gate.source_session,
+        Path::new(&resolution.execution_path),
+    ))
+}
+
+/// Record one denied outside-project mutation and render it in the single
+/// actionable shape every mediated mutation returns, whatever tool performed
+/// it.
+///
+/// Recording a denial authorizes nothing. The returned payload is what makes
+/// the denial actionable: `retryable:false` stays (blindly repeating the same
+/// call cannot help), while `actionable:true` + `resolution:"ask_user"` +
+/// the backend-derived `blockedOperationId` tell the model there is exactly
+/// one way forward — ask the user about *this* target, which arms *this*
+/// operation and nothing else. Every field is derived here; no caller and no
+/// model supplies any of them.
+pub(crate) fn outside_project_denial(
+    tool_name: &str,
+    operation: &str,
+    canonical_target: &str,
+    canonical_root: &str,
+    workspace_root_id: &str,
+    source_session: &str,
+    execution_path: &Path,
+) -> ToolLoopError {
+    let blocked_operation_id = crate::path_authority::record_denial(
+        tool_name,
+        operation,
+        canonical_target,
+        canonical_root,
+        workspace_root_id,
+        source_session,
     );
-    Err(ToolLoopError::new(
-        "path_outside_project",
-        Some(Path::new(&resolution.execution_path)),
-        false,
-    )
-    .detail("canonicalTarget", resolution.comparison_identity.clone())
-    .detail("canonicalRoot", root_identity.clone())
-    .detail("operation", "write")
-    .detail("actionable", true)
-    .detail("resolution", "ask_user")
-    .detail("blockedOperationId", blocked_operation_id))
+    ToolLoopError::new("path_outside_project", Some(execution_path), false)
+        .detail("canonicalTarget", canonical_target.to_string())
+        .detail("canonicalRoot", canonical_root.to_string())
+        .detail("operation", operation.to_string())
+        .detail("actionable", true)
+        .detail("resolution", "ask_user")
+        .detail("blockedOperationId", blocked_operation_id)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2267,6 +2430,32 @@ pub(crate) fn effective_policy_fingerprint(paths: &crate::paths::CodeDwellerPath
     sha256_bytes(inputs.join("\n").as_bytes())
 }
 
+/// Fingerprint only policy inputs that can revoke or redirect an already
+/// admitted external execution. `permissions.json` is intentionally excluded:
+/// answering parallel prompts mutates additive standing grants/allow counters,
+/// and that must not stale a sibling permit that is already authorized. Actual
+/// permission revocation/tamper is carried by `execution_permission_revision`.
+pub(crate) fn execution_authority_policy_fingerprint(
+    paths: &crate::paths::CodeDwellerPaths,
+) -> String {
+    let mut inputs = Vec::new();
+    for name in [
+        "protected-boundary-policy.json",
+        "additional-writable-locations.json",
+    ] {
+        let path = paths.config.join(name);
+        match fs::read(&path) {
+            Ok(bytes) => inputs.push(format!("{name}:{}", sha256_bytes(&bytes))),
+            Err(_) => inputs.push(format!("{name}:missing")),
+        }
+    }
+    inputs.push(format!(
+        "autonomousForcedDegraded:{}",
+        std::env::var("CODE_DWELLER_FORCE_PERMISSION_BROKER_DEGRADED").is_ok()
+    ));
+    sha256_bytes(inputs.join("\n").as_bytes())
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ToolLoopEfficiencyMetrics {
@@ -2336,6 +2525,14 @@ pub(crate) struct ToolLoopEfficiencyMetrics {
 #[serde(rename_all = "camelCase")]
 struct MetricsState {
     metrics: ToolLoopEfficiencyMetrics,
+    #[serde(default)]
+    tool_tracking_observed: bool,
+    #[serde(default)]
+    validation_tracking_observed: bool,
+    #[serde(default)]
+    plan_tracking_observed: bool,
+    #[serde(default)]
+    anchor_tracking_observed: bool,
     #[serde(default)]
     model_round_ids: HashSet<String>,
     #[serde(default)]
@@ -2512,6 +2709,23 @@ fn read_metrics_state(
         .unwrap_or_default()
 }
 
+fn metrics_file_state(
+    paths: &crate::paths::CodeDwellerPaths,
+    session_key: &str,
+) -> &'static str {
+    match fs::read(metrics_path(paths, session_key)) {
+        Ok(bytes) => {
+            if serde_json::from_slice::<MetricsState>(&bytes).is_ok() {
+                "present"
+            } else {
+                "corrupt"
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => "missing",
+        Err(_) => "unavailable",
+    }
+}
+
 fn persist_metrics_state(
     paths: &crate::paths::CodeDwellerPaths,
     session_key: &str,
@@ -2605,6 +2819,7 @@ pub(crate) fn record_attempt_started(
     let mut permission_wait_ms_at_start = 0;
     if let Ok(mut states) = METRICS.lock() {
         let state = ensure_metrics_loaded(&mut states, paths, session_key);
+        state.tool_tracking_observed = true;
         permission_wait_ms_at_start = state.metrics.permission_wait_ms;
         state.metrics.tool_calls += 1;
         state.metrics.tool_attempts += 1;
@@ -2669,7 +2884,7 @@ pub(crate) fn record_attempt_finished(timer: AttemptTimer, ok: bool, repaired: b
         if !ok {
             state.metrics.failed_attempts += 1;
         }
-        if repaired {
+        if repaired && ok {
             state.metrics.repaired_attempts += 1;
         }
         persist_metrics_state(&timer.paths, &timer.session_key, state);
@@ -2693,7 +2908,9 @@ pub(crate) fn attempt_elapsed(timer: &AttemptTimer) -> (u64, u64, u64) {
 
 pub(crate) fn record_cache_hit(session_key: &str) {
     if let Ok(mut states) = METRICS.lock() {
-        states.entry(session_key.to_string()).or_default().metrics.cache_hits += 1;
+        let state = states.entry(session_key.to_string()).or_default();
+        state.tool_tracking_observed = true;
+        state.metrics.cache_hits += 1;
     }
 }
 
@@ -2710,21 +2927,25 @@ pub(crate) fn tool_loop_cache_hits_for_test(session_key: &str) -> Option<u64> {
 
 fn record_duplicate_coalesced(session_key: &str) {
     if let Ok(mut states) = METRICS.lock() {
-        states
-            .entry(session_key.to_string())
-            .or_default()
-            .metrics
-            .duplicate_requests_coalesced += 1;
+        let state = states.entry(session_key.to_string()).or_default();
+        state.tool_tracking_observed = true;
+        state.metrics.duplicate_requests_coalesced += 1;
     }
 }
 
-fn record_validation_run(session_key: &str, cache_hit: bool) {
+fn record_validation_run(
+    paths: &crate::paths::CodeDwellerPaths,
+    session_key: &str,
+    cache_hit: bool,
+) {
     if let Ok(mut states) = METRICS.lock() {
-        let metrics = &mut states.entry(session_key.to_string()).or_default().metrics;
-        metrics.validation_runs += 1;
+        let state = ensure_metrics_loaded(&mut states, paths, session_key);
+        state.validation_tracking_observed = true;
+        state.metrics.validation_runs += 1;
         if cache_hit {
-            metrics.duplicate_validation_runs += 1;
+            state.metrics.duplicate_validation_runs += 1;
         }
+        persist_metrics_state(paths, session_key, state);
     }
 }
 
@@ -2734,6 +2955,7 @@ pub(crate) fn record_plan_reopened(
 ) {
     if let Ok(mut states) = METRICS.lock() {
         let state = ensure_metrics_loaded(&mut states, paths, session_key);
+        state.plan_tracking_observed = true;
         state.metrics.plan_reopen_count += 1;
         persist_metrics_state(paths, session_key, state);
     }
@@ -2764,6 +2986,7 @@ pub(crate) fn record_anchor_tier(
 ) {
     if let Ok(mut states) = METRICS.lock() {
         let state = ensure_metrics_loaded(&mut states, paths, session_key);
+        state.anchor_tracking_observed = true;
         state.metrics.continuity_tier = tier.to_string();
         persist_metrics_state(paths, session_key, state);
     }
@@ -2776,6 +2999,7 @@ pub(crate) fn record_anchor_gate_fired(
 ) {
     if let Ok(mut states) = METRICS.lock() {
         let state = ensure_metrics_loaded(&mut states, paths, session_key);
+        state.anchor_tracking_observed = true;
         *state
             .metrics
             .anchor_trigger_reasons
@@ -2792,6 +3016,7 @@ pub(crate) fn record_anchor_repair_requested(
 ) {
     if let Ok(mut states) = METRICS.lock() {
         let state = ensure_metrics_loaded(&mut states, paths, session_key);
+        state.anchor_tracking_observed = true;
         state.metrics.anchor_repair_requests += 1;
         persist_metrics_state(paths, session_key, state);
     }
@@ -2803,6 +3028,7 @@ pub(crate) fn record_anchor_rejected(
 ) {
     if let Ok(mut states) = METRICS.lock() {
         let state = ensure_metrics_loaded(&mut states, paths, session_key);
+        state.anchor_tracking_observed = true;
         state.metrics.anchor_rejected_count += 1;
         persist_metrics_state(paths, session_key, state);
     }
@@ -2814,6 +3040,7 @@ pub(crate) fn record_anchor_committed(
 ) {
     if let Ok(mut states) = METRICS.lock() {
         let state = ensure_metrics_loaded(&mut states, paths, session_key);
+        state.anchor_tracking_observed = true;
         state.metrics.anchor_count += 1;
         persist_metrics_state(paths, session_key, state);
     }
@@ -2825,28 +3052,208 @@ pub(crate) fn record_anchor_finalization_requested(
 ) {
     if let Ok(mut states) = METRICS.lock() {
         let state = ensure_metrics_loaded(&mut states, paths, session_key);
+        state.anchor_tracking_observed = true;
         state.metrics.anchor_finalization_requests += 1;
         persist_metrics_state(paths, session_key, state);
     }
+}
+
+/// Return only the timed, path-free Flint launch events for this one session.
+/// Raw execution logs are protected because other events contain user file
+/// paths, command arguments, and model/tool output. Runtime Doctor exposes
+/// these numeric stage measurements without granting access to the log file.
+#[cfg(test)]
+fn flint_launch_timings_for_session(
+    paths: &crate::paths::CodeDwellerPaths,
+    session_key: &str,
+) -> Vec<Value> {
+    flint_launch_timing_projection(paths, session_key).0
+}
+
+/// Historical sessions must remain diagnosable after midnight. Report why a
+/// bounded lookup had no evidence rather than presenting missing data as zero
+/// latency. Never accept a path or a second session id from model arguments.
+fn flint_launch_timing_projection(
+    paths: &crate::paths::CodeDwellerPaths,
+    session_key: &str,
+) -> (Vec<Value>, Vec<Value>, &'static str) {
+    if !session_key.starts_with("sess-") {
+        return (Vec::new(), Vec::new(), "session_unavailable");
+    }
+    let mut result = Vec::new();
+    let mut source_epochs = Vec::new();
+    let mut files_seen = 0;
+    let mut files_unreadable = 0;
+    // Include the current day and six previous days. No arbitrary path, date,
+    // or cross-session selector is accepted from the model.
+    for days_ago in (0..7).rev() {
+        let day = chrono::Local::now().date_naive() - chrono::Duration::days(days_ago);
+        let path = paths.logs.join(format!("execution-{}.log", day.format("%Y-%m-%d")));
+        let metadata = match std::fs::metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => { files_unreadable += 1; continue; }
+        };
+        files_seen += 1;
+        if metadata.len() > 16 * 1024 * 1024 {
+            files_unreadable += 1;
+            continue;
+        }
+        let contents = match std::fs::read_to_string(path) {
+            Ok(contents) => contents,
+            Err(_) => { files_unreadable += 1; continue; }
+        };
+        for line in contents.lines() {
+            if line.contains(r#""workspaceSourceMutationEpoch""#) {
+                if let Ok(event) = serde_json::from_str::<Value>(line) {
+                    if event.get("type").and_then(Value::as_str) == Some("workspaceSourceMutationEpoch")
+                        && event.get("sessionId").and_then(Value::as_str) == Some(session_key)
+                    {
+                        let phase = event.get("phase").and_then(Value::as_str);
+                        let revision = event.get("sourceRevision").and_then(Value::as_u64);
+                        if let (Some(phase @ ("opened" | "closed" | "dropped")), Some(revision)) = (phase, revision) {
+                            source_epochs.push(serde_json::json!({
+                                "phase": phase,
+                                "sourceRevision": revision,
+                                "workspaceId": event.get("workspaceId").and_then(Value::as_str)
+                                    .filter(|id| id.starts_with("workspace-") && id.len() <= 128),
+                                "at": event.get("timestamp").and_then(Value::as_str)
+                                    .and_then(|time| chrono::DateTime::parse_from_rfc3339(time).ok())
+                                    .map(|time| time.to_rfc3339()),
+                            }));
+                            if source_epochs.len() > 32 {
+                                source_epochs.remove(0);
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            if !line.contains(r#""flintLaunchStageTiming""#) {
+                continue;
+            }
+            let Ok(event) = serde_json::from_str::<Value>(line) else {
+                continue;
+            };
+            if event.get("type").and_then(Value::as_str) != Some("flintLaunchStageTiming")
+                || event.get("sessionId").and_then(Value::as_str) != Some(session_key)
+            {
+                continue;
+            }
+            let stages = event.get("stages").and_then(Value::as_array)
+                .into_iter().flatten().take(24)
+                .filter_map(|stage| {
+                    let name = stage.get("stage")?.as_str()?;
+                    // Never echo arbitrary fields from an on-disk event.
+                    let recognized = matches!(name,
+                        "git_scope_preflight" | "resource_admission" |
+                        "durable_permit_and_capacity" | "workspace_lease" |
+                        "git_authority" | "sandbox_account_and_ordinary_acl" |
+                        "runtime_facade" | "runtime_facade_acl" |
+                        "environment_and_permit_revalidation" | "cargo_target_wait" |
+                        "git_metadata_authority" | "subprocess_until_started" |
+                        "process_until_root_exit" | "post_exit_drain_and_cleanup" |
+                        "process_and_output_drain" | "subprocess_before_start_or_failed" |
+                        "cleanup_and_finalization" | "return_to_caller"
+                    );
+                    if !recognized {
+                        return None;
+                    }
+                    Some(serde_json::json!({
+                        "stage": name, "elapsedMs": stage.get("elapsedMs")?.as_u64()?
+                    }))
+                }).collect::<Vec<_>>();
+            result.push(serde_json::json!({
+                "totalMs": event.get("totalMs").and_then(Value::as_u64),
+                "outcome": event.get("outcome").and_then(Value::as_str)
+                    .filter(|name| matches!(*name, "returned_output" | "returned_early" | "process_error")),
+                "at": event.get("timestamp").and_then(Value::as_str)
+                    .and_then(|timestamp| chrono::DateTime::parse_from_rfc3339(timestamp).ok())
+                    .map(|timestamp| timestamp.to_rfc3339()),
+                "stages": stages,
+            }));
+            if result.len() > 12 {
+                result.remove(0);
+            }
+        }
+    }
+    let status = if files_unreadable > 0 {
+        "partial_unavailable_logs"
+    } else if !result.is_empty() {
+        "measured"
+    } else if files_seen > 0 {
+        "no_matching_records"
+    } else {
+        "no_retained_daily_logs"
+    };
+    (result, source_epochs, status)
 }
 
 pub(crate) fn runtime_doctor_report(
     paths: &crate::paths::CodeDwellerPaths,
     session_key: &str,
 ) -> Value {
+    let disk_state = metrics_file_state(paths, session_key);
     let metrics = METRICS
         .lock()
         .ok()
         .map(|mut states| ensure_metrics_loaded(&mut states, paths, session_key).clone())
         .unwrap_or_else(|| read_metrics_state(paths, session_key));
+    let tool_observed = metrics.tool_tracking_observed
+        || metrics.metrics.tool_calls > 0
+        || metrics.metrics.tool_attempts > 0
+        || metrics.metrics.failed_attempts > 0
+        || metrics.metrics.cache_hits > 0
+        || metrics.metrics.duplicate_requests_coalesced > 0;
+    let validation_observed = metrics.validation_tracking_observed
+        || metrics.metrics.validation_runs > 0
+        || metrics.metrics.duplicate_validation_runs > 0;
+    let plan_observed = metrics.plan_tracking_observed || metrics.metrics.plan_reopen_count > 0;
+    let anchor_observed = metrics.anchor_tracking_observed
+        || metrics.metrics.anchor_count > 0
+        || metrics.metrics.anchor_synthesis_requests > 0
+        || metrics.metrics.anchor_repair_requests > 0
+        || metrics.metrics.anchor_rejected_count > 0
+        || metrics.metrics.anchor_finalization_requests > 0
+        || !metrics.metrics.continuity_tier.is_empty();
+    let any_observed = tool_observed
+        || validation_observed
+        || plan_observed
+        || anchor_observed
+        || metrics.model_wait_observed
+        || metrics.permission_tracking_observed;
+    let source_state = if any_observed && disk_state == "missing" {
+        "memory"
+    } else {
+        disk_state
+    };
+    let availability = |observed: bool| -> (&'static str, &'static str) {
+        if observed {
+            ("measured", "observed")
+        } else {
+            match source_state {
+                "missing" => ("unavailable", "missing"),
+                "corrupt" => ("unavailable", "corrupt"),
+                "unavailable" => ("unavailable", "unavailable"),
+                _ => ("unavailable", "partial"),
+            }
+        }
+    };
     let mut findings = Vec::new();
-    findings.push(format!(
-        "This run used {} tool calls across {} model rounds.",
-        metrics.metrics.tool_calls, metrics.metrics.model_rounds
-    ));
+    if tool_observed {
+        findings.push(format!(
+            "This run recorded {} tool calls across {} tool-loop model rounds.",
+            metrics.metrics.tool_calls, metrics.metrics.model_rounds
+        ));
+    } else {
+        findings.push(
+            "Tool-loop counters were not observed for this session; zero values are not treated as measured activity."
+                .to_string(),
+        );
+    }
     if metrics.metrics.failed_attempts > 0 {
         findings.push(format!(
-            "{} tool attempts failed and required recovery.",
+            "{} tool attempts failed.",
             metrics.metrics.failed_attempts
         ));
     }
@@ -2863,34 +3270,70 @@ pub(crate) fn runtime_doctor_report(
         ));
     }
     let mut metric_status = BTreeMap::new();
+    let mut metric_coverage = BTreeMap::new();
+    let mut set_metric = |name: &'static str, observed: bool| {
+        let (status, coverage) = availability(observed);
+        metric_status.insert(name, status);
+        metric_coverage.insert(name, coverage);
+    };
     for name in [
-        "modelRounds", "toolCalls", "toolAttempts", "toolBatches", "cacheHits",
-        "duplicateRequestsCoalesced", "failedAttempts", "repairedAttempts", "repairDepthMax",
-        "editFailureRecoveryDepthMax", "validationRuns", "duplicateValidationRuns",
-        "planReopenCount", "toolCallsAfterDisplayedCompletion", "toolExecutionMs",
-        "permissionWaitMs", "anchorCount", "anchorTriggerReasons", "anchorSynthesisRequests",
-        "anchorRepairRequests", "anchorRejectedCount", "anchorFinalizationRequests",
+        "modelRounds",
+        "toolCalls",
+        "toolAttempts",
+        "toolBatches",
+        "cacheHits",
+        "duplicateRequestsCoalesced",
+        "failedAttempts",
+        "repairedAttempts",
+        "repairDepthMax",
+        "editFailureRecoveryDepthMax",
+        "toolCallsAfterDisplayedCompletion",
+        "toolExecutionMs",
     ] {
-        metric_status.insert(name, "measured");
+        set_metric(name, tool_observed);
     }
+    for name in ["validationRuns", "duplicateValidationRuns"] {
+        set_metric(name, validation_observed);
+    }
+    set_metric("planReopenCount", plan_observed);
+    for name in [
+        "anchorCount",
+        "anchorTriggerReasons",
+        "anchorSynthesisRequests",
+        "anchorRepairRequests",
+        "anchorRejectedCount",
+        "anchorFinalizationRequests",
+    ] {
+        set_metric(name, anchor_observed);
+    }
+    set_metric("permissionWaitMs", metrics.permission_tracking_observed);
+    set_metric("modelWaitMs", metrics.model_wait_observed);
+    set_metric("continuityTier", anchor_observed && !metrics.metrics.continuity_tier.is_empty());
+    drop(set_metric);
     metric_status.insert("repeatedInputTokens", "unavailable");
     metric_status.insert("uniqueInputTokensEstimate", "unavailable");
-    metric_status.insert(
-        "modelWaitMs",
-        if metrics.model_wait_observed { "measured" } else { "unavailable" },
-    );
+    metric_coverage.insert("repeatedInputTokens", "unavailable");
+    metric_coverage.insert("uniqueInputTokensEstimate", "unavailable");
     // Not separately instrumented from the shared model-wait timer today, so
     // reported as unavailable rather than estimated by subtraction.
     metric_status.insert("anchorModelWaitMs", "unavailable");
     metric_status.insert("anchorInputTokens", "unavailable");
     metric_status.insert("anchorOutputTokens", "unavailable");
     metric_status.insert("anchorFinalizationWaitMs", "unavailable");
-    metric_status.insert(
-        "continuityTier",
-        if metrics.metrics.continuity_tier.is_empty() { "unavailable" } else { "measured" },
-    );
+    metric_coverage.insert("anchorModelWaitMs", "unavailable");
+    metric_coverage.insert("anchorInputTokens", "unavailable");
+    metric_coverage.insert("anchorOutputTokens", "unavailable");
+    metric_coverage.insert("anchorFinalizationWaitMs", "unavailable");
     if !metrics.model_wait_observed {
         findings.push("Model wait timing is unavailable for this session; Runtime Doctor cannot conclude the run is healthy.".to_string());
+    }
+    if !metrics.permission_tracking_observed {
+        findings.push("Permission wait timing was not observed for this session; a zero value is not treated as measured permission wait.".to_string());
+    }
+    if source_state == "missing" {
+        findings.push("Runtime Doctor has no persisted metrics record for this session.".to_string());
+    } else if source_state == "corrupt" {
+        findings.push("The persisted Runtime Doctor metrics record is unreadable; counters are unavailable unless this process observed them directly.".to_string());
     }
     findings.push("Repeated and unique input token metrics are unavailable because no authoritative per-round token-accounting source is recorded.".to_string());
     if metrics.metrics.anchor_count > 0 {
@@ -2902,15 +3345,22 @@ pub(crate) fn runtime_doctor_report(
             metrics.metrics.anchor_rejected_count,
         ));
     }
+    let (flint_launch_timings, source_mutation_epochs, flint_launch_timing_status) =
+        flint_launch_timing_projection(paths, session_key);
     json!({
+        "flintLaunchTimings": flint_launch_timings,
+        "workspaceSourceMutationEpochs": source_mutation_epochs,
+        "flintLaunchTimingStatus": flint_launch_timing_status,
         "toolLoopEfficiency": metrics.metrics,
         "metricStatus": metric_status,
+        "metricCoverage": metric_coverage,
+        "metricsSource": { "state": source_state },
         "overallStatus": "incomplete",
         "findings": findings,
         "meanings": {
             "authoritativeContextUsed": "current model-facing context occupancy",
             "sessionProcessedTokens": "cumulative model work; repeated payloads remain counted",
-            "toolLoopEfficiency": "progress, repetition, recovery, cache, and latency diagnostics"
+            "toolLoopEfficiency": "progress, repetition, successful linked repair attempts, cache, and accumulated latency diagnostics"
         }
     })
 }
@@ -4383,6 +4833,7 @@ struct BoundedCapture {
     truncated: bool,
 }
 
+#[cfg(test)]
 fn read_bounded_stream(
     mut reader: impl Read,
 ) -> std::io::Result<BoundedCapture> {
@@ -4438,11 +4889,17 @@ struct ProcessRunResult {
     termination: ProcessTerminationEvidence,
 }
 
+#[cfg(test)]
 #[derive(Debug)]
 enum ValidationWaitOutcome {
     Exited(std::process::ExitStatus),
 }
 
+/// Historical real-user execution lane. After F3-005 closed the pre-lease
+/// compatibility bypass, no production route reaches this: an owner without an
+/// authoritative execution assignment is typed-refused before spawn. It is kept
+/// for tests that assert the legacy lane's bounded-capture/timeout semantics.
+#[cfg(test)]
 async fn run_process_bounded(
     executable: &str,
     argv: &[String],
@@ -4682,6 +5139,114 @@ fn strict_spawn_failure_cause(
     }
 }
 
+/// The containment posture the permission system authorized for one owner's
+/// in-flight validation.
+///
+/// The dispatcher resolves containment *before* permission resolution and
+/// authorizes a concrete posture; the launch seam must execute exactly that
+/// posture instead of re-deciding containment after approval — re-deciding
+/// would silently downgrade (or silently contain) the execution the user
+/// actually authorized. The entry is keyed by the authoritative execution
+/// owner, the same identity that scopes the permit, assignment and capability
+/// lease. Callers that never authorized a posture — direct callers and tests —
+/// have no entry here and resolve from the durable Containment setting.
+static AUTHORIZED_VALIDATION_CONTAINMENT: LazyLock<Mutex<HashMap<String, ContainmentSlot>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+#[derive(Debug, Clone, Copy)]
+struct ContainmentSlot {
+    mode: crate::execution_containment::ContainmentMode,
+    depth: usize,
+}
+
+/// Scoped publication of the authorized containment posture for one owner.
+/// Nesting is depth-counted so concurrent/recursive validation for the same
+/// owner cannot clear an outer authorization early.
+pub(crate) struct AuthorizedContainmentGuard {
+    owner: String,
+}
+
+impl AuthorizedContainmentGuard {
+    pub(crate) fn install(
+        owner: &str,
+        mode: crate::execution_containment::ContainmentMode,
+    ) -> Self {
+        let mut slots = AUTHORIZED_VALIDATION_CONTAINMENT.lock().unwrap();
+        let slot = slots.entry(owner.to_string()).or_insert(ContainmentSlot {
+            mode,
+            depth: 0,
+        });
+        slot.mode = mode;
+        slot.depth = slot.depth.saturating_add(1);
+        Self {
+            owner: owner.to_string(),
+        }
+    }
+}
+
+impl Drop for AuthorizedContainmentGuard {
+    fn drop(&mut self) {
+        let mut slots = AUTHORIZED_VALIDATION_CONTAINMENT.lock().unwrap();
+        if let Some(slot) = slots.get_mut(&self.owner) {
+            slot.depth = slot.depth.saturating_sub(1);
+            if slot.depth == 0 {
+                slots.remove(&self.owner);
+            }
+        }
+    }
+}
+
+/// Run `work` with `mode` published as the containment posture the permission
+/// system authorized for `owner`. `None` publishes nothing, which is what a
+/// caller that has not resolved containment wants.
+pub(crate) async fn with_authorized_containment<T>(
+    owner: &str,
+    mode: Option<crate::execution_containment::ContainmentMode>,
+    work: impl std::future::Future<Output = T>,
+) -> T {
+    let guard = mode.map(|mode| AuthorizedContainmentGuard::install(owner, mode));
+    let output = work.await;
+    drop(guard);
+    output
+}
+
+fn authorized_validation_containment(
+    owner: &str,
+) -> Option<crate::execution_containment::ContainmentMode> {
+    AUTHORIZED_VALIDATION_CONTAINMENT
+        .lock()
+        .unwrap()
+        .get(owner)
+        .map(|slot| slot.mode)
+}
+
+fn resolve_validation_containment_mode(
+    paths: &crate::paths::CodeDwellerPaths,
+    session_key: &str,
+    cwd: &Path,
+) -> Result<crate::execution_containment::ContainmentMode, ToolLoopError> {
+    if let Some(mode) = authorized_validation_containment(session_key) {
+        return Ok(mode);
+    }
+    let resolution = crate::execution_containment::resolve_containment(paths, Some(session_key));
+    if let Some(detail) = resolution.unavailable_detail() {
+        return Err(ToolLoopError::new(
+            "validation_execution_backend_unavailable",
+            Some(cwd),
+            true,
+        )
+        .detail(
+            "rawError",
+            crate::execution_containment::LateContainmentFailure::new(detail).to_error(),
+        )
+        .detail(
+            "failureCause",
+            json!(ValidationFailureCause::ExecutionBackendUnavailable),
+        ));
+    }
+    Ok(resolution.mode)
+}
+
 /// One validation launch through the authoritative worker execution boundary
 /// Validation external processes use the same assignment-based execution
 /// chain as Flint: Main, shared children, and private children all issue and
@@ -4726,6 +5291,13 @@ async fn run_validation_process(
         }
     };
     let resource_monitor = if assignment_owned {
+        let resource_mode = if crate::flint_host::proven_read_only_resource_inspection(
+            Path::new(executable), process_args, cwd,
+        ) {
+            crate::worker_execution::ResourceAdmissionMode::ReadOnlyInspection
+        } else {
+            crate::worker_execution::ResourceAdmissionMode::PotentialGrowth
+        };
         let lifecycle_cancel = crate::worker_execution::worker_lifecycle_cancel_check(
             paths.clone(),
             session_key.to_string(),
@@ -4735,6 +5307,7 @@ async fn run_validation_process(
                 paths.clone(),
                 session_key.to_string(),
                 Some(lifecycle_cancel),
+                resource_mode,
             )
             .map_err(|error| {
                 ToolLoopError::new("validation_worker_resource_admission_failed", Some(cwd), true)
@@ -4746,18 +5319,24 @@ async fn run_validation_process(
         None
     };
     let capacity_cancel = resource_monitor.as_ref().map(|monitor| monitor.cancel_check());
+    // Resolve the authorized posture BEFORE launch preparation. Host execution
+    // must never create/reconcile workspace capability SIDs just to discover
+    // later that Containment was off.
+    let containment_mode = resolve_validation_containment_mode(paths, session_key, cwd)?;
     let paths_for_admission = paths.clone();
     let session_for_admission = session_key.to_string();
     let permission_for_admission = permission_fingerprint.clone();
     let command_for_admission = command_fingerprint.clone();
     let launch = tokio::task::spawn_blocking(move || {
-        crate::worker_execution::prepare_worker_execution_launch_with_cancel(
+        crate::worker_execution::prepare_worker_execution_launch_with_cancel_and_containment(
             &paths_for_admission,
             &session_for_admission,
             crate::worker_execution::WorkerExecutionRoute::Validation,
             &permission_for_admission,
             &command_for_admission,
+            containment_mode,
             capacity_cancel,
+            false,
         )
     })
     .await
@@ -4780,11 +5359,20 @@ async fn run_validation_process(
             .detail("rawError", error)
             .detail("failureCause", json!(cause))
     })?;
-    let Some(launch) = launch else {
-        // Explicit historical compatibility only: no modern assigned owner can
-        // return `None` from execution preparation.
-        return run_process_bounded(executable, process_args, cwd, timeout).await;
-    };
+    // F3-005: launch preparation must produce a strict launch. `None` means no
+    // authoritative execution assignment was available for this owner; it is a
+    // typed refusal and must never fall back to `run_process_bounded`, which
+    // spawns through `std::process::Command` as the real user outside the F3
+    // dedicated-user backend.
+    let launch = launch.ok_or_else(|| {
+        ToolLoopError::new("validation_worker_permit_failed", Some(cwd), true)
+            .detail(
+                "rawError",
+                "execution_assignment_unavailable: no strict worker execution launch; \
+                 legacy real-user execution is not permitted",
+            )
+            .detail("failureCause", json!(ValidationFailureCause::ExecutionBackendUnavailable))
+    })?;
 
     let owner_id = launch.owner_id.clone();
     let program = match resolve_strict_executable(executable, cwd) {
@@ -4809,6 +5397,46 @@ async fn run_validation_process(
             return Err(error);
         }
     };
+    if let Err(error) =
+        crate::flint_host::validate_rustup_read_only_invocation(&program, process_args)
+    {
+        crate::worker_execution::finalize_execution_owner(
+            paths,
+            &owner_id,
+            launch.owner_revision,
+            crate::worker_execution::ExecutionFinalizationKind::RejectedBeforeLaunch,
+            &error,
+        )
+        .map_err(|finalization_error| {
+            ToolLoopError::new("validation_worker_finalization_failed", Some(cwd), true)
+                .detail("rawError", finalization_error)
+        })?;
+        return Err(
+            ToolLoopError::new("validation_tool_environment_unavailable", Some(cwd), true)
+                .detail("rawError", error),
+        );
+    }
+    if crate::flint_host::is_git_executable(&program) {
+        if let Err(error) =
+            crate::flint_host::validate_git_exact_checkout_invocation(process_args)
+        {
+            crate::worker_execution::finalize_execution_owner(
+                paths,
+                &owner_id,
+                launch.owner_revision,
+                crate::worker_execution::ExecutionFinalizationKind::RejectedBeforeLaunch,
+                &error,
+            )
+            .map_err(|finalization_error| {
+                ToolLoopError::new("validation_worker_finalization_failed", Some(cwd), true)
+                    .detail("rawError", finalization_error)
+            })?;
+            return Err(
+                ToolLoopError::new("validation_tool_environment_unavailable", Some(cwd), true)
+                    .detail("rawError", error),
+            );
+        }
+    }
     let mutation_domain = crate::worker_workspace::workspace_mutation_domain_for_session_without_fallback(
         paths,
         session_key,
@@ -4881,20 +5509,40 @@ async fn run_validation_process(
     let args_for_spawn = process_args.to_vec();
     let cwd_for_spawn = cwd.to_path_buf();
     let process_cancel = resource_monitor.as_ref().map(|monitor| monitor.cancel_check());
-    // Canonical dedicated-user backend for the validation route: provision
-    // the sandbox account + build the authenticated launch BEFORE spawn.
-    // Any provisioning failure finalizes RejectedBeforeLaunch and refuses —
-    // never a silent downgrade to the real-user strict token. (The facade
-    // + final revalidation applied on the Flint route also apply here via
-    // the shared spawn seam.)
+    // CONTAINMENT: the dedicated-user backend is used only when the
+    // Containment setting resolved to `Contained` for this owner. With
+    // containment OFF (or waived by `uncontained_execution` authority) the
+    // validation process runs under the normal logged-in host account and
+    // nothing in the sandbox account / shared-toolchain ACL system is
+    // provisioned, inspected, reconciled or repaired here. (The facade + final
+    // revalidation applied on the Flint route also apply here via the shared
+    // spawn seam.)
     //
-    // Test/dev environments without an elevated provisioned sandbox account
-    // (no `cdwF3Sandbox` record, `NetUserAdd` needing one-time UAC) cannot
-    // run the dedicated-user backend: skip fail-closed with the typed
-    // backend-unavailable refusal rather than downgrading. Production with
-    // a provisioned account always takes the dedicated-user path.
+    // When containment IS requested, no silent downgrade exists: ANY
+    // provisioning/logon/token failure is reported with the typed
+    // `containment_unavailable` code — a containment failure, never a
+    // permission denial and never a post-approval veto that silently drops
+    // the action after the permission system said yes.
+    // Containment executes exactly what the permission engine authorized for
+    // this owner. `execute_call` resolves containment BEFORE permission
+    // resolution and `validate_project` publishes the authorized posture here,
+    // so the launch never re-decides containment after approval — doing so
+    // would silently downgrade (or silently contain) the execution the user
+    // actually authorized. A caller that authorized no posture — direct
+    // callers and tests — resolves from the durable Containment setting, and a
+    // containment failure there is reported as a late containment failure for
+    // permission resolution instead of silently downgrading to the host.
+    let contained =
+        containment_mode == crate::execution_containment::ContainmentMode::Contained;
+    // Containment-machinery failures below are provably pre-process and are
+    // returned to permission resolution for `uncontained_execution` instead of
+    // terminating an already-authorized action. The proof is dropped at the
+    // spawn seam so a host retry can never run the command twice.
+    let pre_process = crate::flint_host::pre_process_proof();
     #[cfg(windows)]
-    let validation_dedicated_user = {
+    let validation_dedicated_user = if !contained {
+        None
+    } else {
         match crate::flint_host::provision_dedicated_user_for_launch(
             paths,
             session_key,
@@ -4907,67 +5555,51 @@ async fn run_validation_process(
                 // dedicated-user provisioning + stable ordinary-workspace
                 // access acquisition seam as assigned Flint. If that seam
                 // cannot prove authority, validation is rejected before
-                // process creation.
+                // process creation and reported as a containment failure.
+                let evidence = crate::flint_host::containment_unavailable_before_process(
+                    &pre_process,
+                    format!("validation dedicated-user backend: {error}"),
+                );
                 crate::worker_execution::finalize_execution_owner(
                     paths,
                     &owner_id,
                     launch.owner_revision,
                     crate::worker_execution::ExecutionFinalizationKind::RejectedBeforeLaunch,
-                    &format!("validation dedicated-user backend unavailable: {error}"),
+                    &evidence,
                 )
                 .map_err(|finalization_error| {
                     ToolLoopError::new("validation_worker_finalization_failed", Some(cwd), true)
                         .detail("rawError", finalization_error)
                 })?;
                 return Err(ToolLoopError::new("validation_execution_backend_unavailable", Some(cwd), true)
-                    .detail("rawError", error)
+                    .detail("rawError", evidence)
                     .detail("failureCause", json!(ValidationFailureCause::ExecutionBackendUnavailable)));
             }
         }
     };
     #[cfg(not(windows))]
-    let validation_dedicated_user: Option<crate::agent_subprocess::windows::DedicatedUserLaunch> = None;
+    let validation_dedicated_user: Option<crate::agent_subprocess::DedicatedUserLaunch> = None;
     #[cfg(not(windows))]
     let _ = validation_dedicated_user;
 
     // Validation is the same dedicated execution backend as assigned Flint,
-    // so it gets the same disposable runtime facade. This prevents the child
-    // from inheriting the real user's TEMP/HOME/AppData/Cargo/Rustup caches.
-    let facade = match crate::runtime_facade::create_execution_facade(&paths.data_root, &owner_id) {
-        Ok(facade) => facade,
-        Err(error) => {
-            crate::worker_execution::finalize_execution_owner(
-                paths,
-                &owner_id,
-                launch.owner_revision,
-                crate::worker_execution::ExecutionFinalizationKind::RejectedBeforeLaunch,
-                &format!("validation runtime facade unavailable: {error}"),
-            )
-            .map_err(|finalization_error| {
-                ToolLoopError::new("validation_worker_finalization_failed", Some(cwd), true)
-                    .detail("rawError", finalization_error)
-            })?;
-            return Err(
-                ToolLoopError::new("validation_execution_backend_unavailable", Some(cwd), true)
-                    .detail("rawError", format!("runtime facade unavailable: {error}"))
-                    .detail("failureCause", json!(ValidationFailureCause::ExecutionBackendUnavailable)),
-            );
-        }
-    };
-    #[cfg(windows)]
-    let facade_access = match validation_dedicated_user.as_ref() {
-        Some(dedicated) => match crate::flint_host::grant_runtime_facade_access(
-            paths,
-            session_key,
-            &launch,
-            dedicated,
-            &facade,
+    // so it gets the same disposable runtime facade — but only when this launch
+    // is contained. A host launch keeps the real user's TEMP/HOME/AppData and
+    // touches no containment state.
+    let facade = if !contained {
+        None
+    } else {
+        match crate::runtime_facade::create_execution_facade(
+            &paths.data_root,
+            &owner_id,
+            &launch.workspace_id,
+            &launch.workspace_incarnation,
         ) {
-            Ok(lease) => lease,
+            Ok(facade) => Some(facade),
             Err(error) => {
-                let facade_cleanup = crate::runtime_facade::remove_execution_facade(&facade);
-                let evidence = format!(
-                    "validation runtime facade authority unavailable: {error}; facadeCleanup={facade_cleanup:?}"
+                let evidence = crate::flint_host::containment_unavailable_before_process(
+                    &pre_process,
+                    format!("validation runtime facade unavailable: {error}"),
                 );
                 crate::worker_execution::finalize_execution_owner(
                     paths,
@@ -4986,9 +5618,48 @@ async fn run_validation_process(
                         .detail("failureCause", json!(ValidationFailureCause::ExecutionBackendUnavailable)),
                 );
             }
-        },
-        None => {
-            let _ = crate::runtime_facade::remove_execution_facade(&facade);
+        }
+    };
+    #[cfg(windows)]
+    let facade_access = match (facade.as_ref(), validation_dedicated_user.as_ref()) {
+        (Some(facade_ref), Some(dedicated)) => {
+            match crate::flint_host::grant_runtime_facade_access(
+                paths,
+                session_key,
+                &launch,
+                dedicated,
+                facade_ref,
+            ) {
+                Ok(lease) => Some(lease),
+                Err(error) => {
+                    let facade_cleanup = crate::flint_host::remove_execution_facade_opt(&facade);
+                    let evidence = crate::flint_host::containment_unavailable_before_process(
+                        &pre_process,
+                        format!(
+                            "validation runtime facade authority unavailable: {error}; facadeCleanup={facade_cleanup:?}"
+                        ),
+                    );
+                    crate::worker_execution::finalize_execution_owner(
+                        paths,
+                        &owner_id,
+                        launch.owner_revision,
+                        crate::worker_execution::ExecutionFinalizationKind::RejectedBeforeLaunch,
+                        &evidence,
+                    )
+                    .map_err(|finalization_error| {
+                        ToolLoopError::new("validation_worker_finalization_failed", Some(cwd), true)
+                            .detail("rawError", finalization_error)
+                    })?;
+                    return Err(
+                        ToolLoopError::new("validation_execution_backend_unavailable", Some(cwd), true)
+                            .detail("rawError", evidence)
+                            .detail("failureCause", json!(ValidationFailureCause::ExecutionBackendUnavailable)),
+                    );
+                }
+            }
+        }
+        (Some(_), None) => {
+            let _ = crate::flint_host::remove_execution_facade_opt(&facade);
             crate::worker_execution::finalize_execution_owner(
                 paths,
                 &owner_id,
@@ -5006,6 +5677,7 @@ async fn run_validation_process(
                     .detail("failureCause", json!(ValidationFailureCause::ExecutionBackendUnavailable)),
             );
         }
+        (None, _) => None,
     };
     #[cfg(not(windows))]
     let facade_access: Option<()> = None;
@@ -5019,11 +5691,8 @@ async fn run_validation_process(
         &permission_fingerprint,
         &command_fingerprint,
     ) {
-        #[cfg(windows)]
-        let access_cleanup = crate::flint_host::release_runtime_facade_access(paths, facade_access);
-        #[cfg(not(windows))]
-        let access_cleanup: Result<(), String> = Ok(());
-        let facade_cleanup = crate::runtime_facade::remove_execution_facade(&facade);
+        let access_cleanup = crate::flint_host::release_runtime_facade_access_opt(paths, facade_access);
+        let facade_cleanup = crate::flint_host::remove_execution_facade_opt(&facade);
         let evidence = format!(
             "validation permit became stale during dedicated-user/facade authority setup: {error}; accessCleanup={access_cleanup:?}; facadeCleanup={facade_cleanup:?}"
         );
@@ -5045,20 +5714,31 @@ async fn run_validation_process(
                 .detail("failureCause", json!(cause)),
         );
     }
-    spawn_env = crate::runtime_facade::apply_facade_env(spawn_env, &facade);
+    // Runtime-facade and shared-toolchain environment projection are containment
+    // machinery: a host launch keeps the normal logged-in environment and never
+    // touches the sandbox toolchain ledger, so an unrelated broken shared
+    // toolchain entry cannot block it.
+    spawn_env = match facade.as_ref() {
+        Some(facade) => crate::runtime_facade::apply_facade_env(spawn_env, facade),
+        None => spawn_env,
+    };
     #[cfg(windows)]
-    {
+    if contained {
         spawn_env = match crate::sandbox_account::apply_sandbox_shared_toolchain_env(
             &paths.data_root,
+            cwd,
             spawn_env,
         ) {
             Ok(envs) => envs,
             Err(error) => {
                 let access_cleanup =
-                    crate::flint_host::release_runtime_facade_access(paths, facade_access);
-                let facade_cleanup = crate::runtime_facade::remove_execution_facade(&facade);
-                let evidence = format!(
-                    "validation shared toolchain environment projection failed: {error}; accessCleanup={access_cleanup:?}; facadeCleanup={facade_cleanup:?}"
+                    crate::flint_host::release_runtime_facade_access_opt(paths, facade_access);
+                let facade_cleanup = crate::flint_host::remove_execution_facade_opt(&facade);
+                let evidence = crate::flint_host::containment_unavailable_before_process(
+                    &pre_process,
+                    format!(
+                        "validation shared toolchain environment projection failed: {error}; accessCleanup={access_cleanup:?}; facadeCleanup={facade_cleanup:?}"
+                    ),
                 );
                 crate::worker_execution::finalize_execution_owner(
                     paths,
@@ -5090,15 +5770,74 @@ async fn run_validation_process(
             }
         };
     }
-    let mut source_mutation_epoch =
-        match crate::workspace_assignment::begin_source_mutation_epoch_for_owner(paths, session_key) {
+    let validation_git_safe_root = match crate::runtime_facade::git_safe_directory_root(
+        std::path::Path::new(&launch.effective_root),
+    ) {
+        Ok(root) => root,
+        Err(error) => {
+            let access_cleanup = crate::flint_host::release_runtime_facade_access_opt(paths, facade_access);
+            let facade_cleanup = crate::flint_host::remove_execution_facade_opt(&facade);
+            let evidence = format!(
+                "validation Git safe-directory resolution failed: {error}; accessCleanup={access_cleanup:?}; facadeCleanup={facade_cleanup:?}"
+            );
+            crate::worker_execution::finalize_execution_owner(
+                paths,
+                &owner_id,
+                launch.owner_revision,
+                crate::worker_execution::ExecutionFinalizationKind::RejectedBeforeLaunch,
+                &evidence,
+            )
+            .map_err(|finalization_error| {
+                ToolLoopError::new("validation_worker_finalization_failed", Some(cwd), true)
+                    .detail("rawError", finalization_error)
+            })?;
+            return Err(
+                ToolLoopError::new("validation_tool_environment_unavailable", Some(cwd), true)
+                    .detail("rawError", error.to_string()),
+            );
+        }
+    };
+    spawn_env = match crate::runtime_facade::apply_git_compat_env(
+        spawn_env,
+        &validation_git_safe_root,
+    ) {
+        Ok(envs) => envs,
+        Err(error) => {
+            let access_cleanup = crate::flint_host::release_runtime_facade_access_opt(paths, facade_access);
+            let facade_cleanup = crate::flint_host::remove_execution_facade_opt(&facade);
+            let evidence = format!(
+                "validation Git compatibility environment projection failed: {error}; accessCleanup={access_cleanup:?}; facadeCleanup={facade_cleanup:?}"
+            );
+            crate::worker_execution::finalize_execution_owner(
+                paths,
+                &owner_id,
+                launch.owner_revision,
+                crate::worker_execution::ExecutionFinalizationKind::RejectedBeforeLaunch,
+                &evidence,
+            )
+            .map_err(|finalization_error| {
+                ToolLoopError::new("validation_worker_finalization_failed", Some(cwd), true)
+                    .detail("rawError", finalization_error)
+            })?;
+            return Err(
+                ToolLoopError::new("validation_tool_environment_unavailable", Some(cwd), true)
+                    .detail("rawError", error.to_string()),
+            );
+        }
+    };
+    // Validation can run explicitly read-only probes such as Git status or
+    // compiler --version. Only a proven source-effect-free executable may
+    // skip the epoch; unknown and script-capable executables remain mutating.
+    let requires_source_epoch =
+        crate::flint_host::external_invocation_requires_source_mutation_epoch(
+            &program, process_args, cwd,
+        );
+    let mut source_mutation_epoch = if requires_source_epoch {
+        Some(match crate::workspace_assignment::begin_source_mutation_epoch_for_owner(paths, session_key) {
             Ok(epoch) => epoch,
             Err(error) => {
-                #[cfg(windows)]
-                let access_cleanup = crate::flint_host::release_runtime_facade_access(paths, facade_access);
-                #[cfg(not(windows))]
-                let access_cleanup: Result<(), String> = Ok(());
-                let facade_cleanup = crate::runtime_facade::remove_execution_facade(&facade);
+                let access_cleanup = crate::flint_host::release_runtime_facade_access_opt(paths, facade_access);
+                let facade_cleanup = crate::flint_host::remove_execution_facade_opt(&facade);
                 crate::worker_execution::finalize_execution_owner(
                     paths,
                     &owner_id,
@@ -5121,19 +5860,28 @@ async fn run_validation_process(
                         ),
                 );
             }
-        };
+        })
+    } else {
+        None
+    };
     let pre_resume_authority_check = crate::flint_host::pre_resume_authority_check(
         paths,
         &owner_id,
         &permission_fingerprint,
         &command_fingerprint,
-        source_mutation_epoch.opened_revision(),
+        source_mutation_epoch.as_ref().map(|epoch| epoch.opened_revision()),
+        None,
+        contained,
     );
     let identity_sink = crate::worker_execution::execution_launch_identity_sink(
         paths.clone(),
         launch.owner_id.clone(),
         launch.owner_revision,
     );
+    // The spawn seam consumes the pre-process proof: from here on a process
+    // may exist, so no failure can be retried on the host. This is the
+    // structural guarantee that one authorized action can never run twice.
+    drop(pre_process);
     let spawned = tokio::task::spawn_blocking(move || {
         // The authoritative owner/permit/assignment binding the dedicated-user
         // runner must prove. Refuses placeholders by construction, so the
@@ -5150,7 +5898,8 @@ async fn run_validation_process(
             // still persists the real image digest into the durable identity
             // before the process is allowed to run.
             None,
-            &launch.workspace_sid,
+            launch.workspace_sid.as_deref(),
+            launch.source_workspace_sid.as_deref(),
             Some(launch.job_object_identity),
             Some(identity_sink),
             None,
@@ -5170,12 +5919,12 @@ async fn run_validation_process(
         )
     })
     .await;
-    #[cfg(windows)]
-    let facade_access_cleanup = crate::flint_host::release_runtime_facade_access(paths, facade_access);
-    #[cfg(not(windows))]
-    let facade_access_cleanup: Result<(), String> = Ok(());
-    let facade_cleanup = crate::runtime_facade::remove_execution_facade(&facade);
-    let close_source_epoch = source_mutation_epoch.close();
+    let facade_access_cleanup = crate::flint_host::release_runtime_facade_access_opt(paths, facade_access);
+    let facade_cleanup = crate::flint_host::remove_execution_facade_opt(&facade);
+    let close_source_epoch = source_mutation_epoch
+        .as_mut()
+        .map(|epoch| epoch.close())
+        .transpose();
     drop(mutation_lease);
     if let Err(error) = facade_access_cleanup {
         let _ = crate::worker_execution::finalize_worker_execution_after_spawn(
@@ -5873,7 +6622,8 @@ fn worker_launch_block_cause(block: &str) -> ValidationFailureCause {
         || block.contains("managed workspace admission")
     {
         ValidationFailureCause::ResourceInterrupted
-    } else if block.contains("strict containment is unavailable")
+    } else if block.contains("execution_assignment_unavailable")
+        || block.contains("strict execution containment is unavailable")
         || block.contains("no durable per-workspace containment identity")
         || block.contains("containment identity disappeared")
         || block.contains("capability transition is pending")
@@ -6009,7 +6759,7 @@ async fn run_validation_command(
             }
         };
         record_cache_hit(session_key);
-        record_validation_run(session_key, true);
+        record_validation_run(paths, session_key, true);
         raw.cache = metadata;
         raw.reuse_safety = reuse_safety.clone();
         if let Ok(mut outcome) = flight.outcome.lock() {
@@ -6107,7 +6857,7 @@ async fn run_validation_command(
             raw.cache.invalidation_basis.push("workerValidationIdentity".to_string());
         }
     }
-    record_validation_run(session_key, false);
+    record_validation_run(paths, session_key, false);
     if let Ok(mut outcome) = flight.outcome.lock() {
         *outcome = Some(Ok(raw.clone()));
     }
@@ -6533,10 +7283,139 @@ pub(crate) async fn validate_project(
 mod tests {
     use super::*;
 
+    #[test]
+    fn runtime_doctor_exposes_session_only_path_free_flint_phase_timings() {
+        let root = temp_root();
+        let paths = crate::paths::CodeDwellerPaths::for_data_root(root.clone());
+        fs::create_dir_all(&paths.logs).unwrap();
+        let event = |session: &str| serde_json::json!({
+            "type": "flintLaunchStageTiming",
+            "sessionId": session,
+            "timestamp": "2026-10-09T03:43:31-04:00",
+            "totalMs": 70781,
+            "outcome": "returned_output",
+            "command": "SECRET_CMD",
+            "workspaceRoot": "SECRET_PATH",
+            "stages": [
+                {"stage": "durable_permit_and_capacity", "elapsedMs": 22331, "secret": "SECRET_STAGE"},
+                {"stage": "ATTACKER_CONTROLLED", "elapsedMs": 1234}
+            ]
+        });
+        fs::write(
+            crate::execution_stream::current_daily_log_path(&paths),
+            format!("{}\n{}\n{}\n{}\n",
+                event("sess-requester"),
+                event("sess-other"),
+                serde_json::json!({
+                    "type": "workspaceSourceMutationEpoch",
+                    "sessionId": "sess-requester",
+                    "workspaceId": "workspace-abcd",
+                    "phase": "opened",
+                    "sourceRevision": 12,
+                    "command": "SECRET_CMD",
+                    "secret": "SECRET_EPOCH",
+                }),
+                serde_json::json!({
+                    "type": "workspaceSourceMutationEpoch",
+                    "sessionId": "sess-other",
+                    "workspaceId": "workspace-other",
+                    "phase": "closed",
+                    "sourceRevision": 14,
+                    "secret": "OTHER_SECRET",
+                }),
+            ),
+        ).unwrap();
+        let view = flint_launch_timings_for_session(&paths, "sess-requester");
+        let (all_timings, source_epochs, status) =
+            flint_launch_timing_projection(&paths, "sess-requester");
+        assert_eq!(status, "measured");
+        assert_eq!(all_timings, view);
+        assert_eq!(view.len(), 1);
+        assert_eq!(view[0]["totalMs"], 70781);
+        assert_eq!(view[0]["stages"][0]["elapsedMs"], 22331);
+        assert_eq!(view[0]["stages"].as_array().unwrap().len(), 1);
+        let rendered = serde_json::to_string(&view).unwrap();
+        assert!(!rendered.contains("SECRET"));
+        assert!(!rendered.contains("ATTACKER_CONTROLLED"));
+        assert!(!rendered.contains("sess-other"));
+        assert_eq!(source_epochs.len(), 1);
+        assert_eq!(source_epochs[0]["sourceRevision"], 12);
+        assert_eq!(source_epochs[0]["phase"], "opened");
+        let epoch_text = serde_json::to_string(&source_epochs).unwrap();
+        assert!(!epoch_text.contains("SECRET"));
+        assert!(!epoch_text.contains("sess-other"));
+        assert!(flint_launch_timings_for_session(&paths, "unscoped").is_empty());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn runtime_doctor_reads_recent_historical_session_without_exposing_other_sessions() {
+        let root = temp_root();
+        let paths = crate::paths::CodeDwellerPaths::for_data_root(root.clone());
+        fs::create_dir_all(&paths.logs).unwrap();
+        let previous_day = chrono::Local::now().date_naive() - chrono::Duration::days(1);
+        let previous_log = paths.logs.join(format!("execution-{}.log", previous_day.format("%Y-%m-%d")));
+        fs::write(&previous_log, format!(
+            "{}\n{}\n",
+            serde_json::json!({"type":"flintLaunchStageTiming","sessionId":"sess-older","totalMs":70781,"outcome":"returned_output","command":"SECRET_OLDER","stages":[{"stage":"git_authority","elapsedMs":7123}]}),
+            serde_json::json!({"type":"flintLaunchStageTiming","sessionId":"sess-other","totalMs":12345,"outcome":"returned_output","command":"SECRET_OTHER","stages":[{"stage":"git_authority","elapsedMs":12000}]})
+        )).unwrap();
+        let (timings, _, status) = flint_launch_timing_projection(&paths, "sess-older");
+        assert_eq!(status, "measured");
+        assert_eq!(timings.len(), 1);
+        assert_eq!(timings[0]["stages"][0]["elapsedMs"], 7123);
+        let output = serde_json::to_string(&timings).unwrap();
+        assert!(!output.contains("SECRET"));
+        assert!(!output.contains("sess-other"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn runtime_doctor_differentiates_missing_logs_from_no_matching_launch() {
+        let root = temp_root();
+        let paths = crate::paths::CodeDwellerPaths::for_data_root(root.clone());
+        fs::create_dir_all(&paths.logs).unwrap();
+        let (_, _, missing) = flint_launch_timing_projection(&paths, "sess-missing");
+        assert_eq!(missing, "no_retained_daily_logs");
+        fs::write(crate::execution_stream::current_daily_log_path(&paths),
+            r#"{"type":"unrelated","sessionId":"sess-missing"}"#).unwrap();
+        let (_, _, no_match) = flint_launch_timing_projection(&paths, "sess-missing");
+        assert_eq!(no_match, "no_matching_records");
+        fs::remove_dir_all(root).unwrap();
+    }
+
     fn temp_root() -> PathBuf {
         let root = std::env::temp_dir().join(format!("codedweller-tool-loop-{}", Uuid::new_v4()));
         fs::create_dir_all(&root).unwrap();
         root
+    }
+
+    #[test]
+    fn execution_authority_fingerprint_ignores_additive_permission_store_changes() {
+        let root = temp_root();
+        let workspace = root.join("workspace");
+        fs::create_dir_all(&workspace).unwrap();
+        let paths = test_paths(&root, &workspace);
+
+        let before = execution_authority_policy_fingerprint(&paths);
+        fs::write(paths.config.join("permissions.json"), br#"{"sequence":1}"#).unwrap();
+        assert_eq!(
+            execution_authority_policy_fingerprint(&paths),
+            before,
+            "standing grants/allow counters must not stale already-admitted execution"
+        );
+
+        fs::write(
+            paths.config.join("protected-boundary-policy.json"),
+            br#"{"revision":2}"#,
+        )
+        .unwrap();
+        assert_ne!(
+            execution_authority_policy_fingerprint(&paths),
+            before,
+            "true protected-policy changes remain part of execution authority"
+        );
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -6584,21 +7463,112 @@ mod tests {
         paths
     }
 
+    /// Copy only the canonical account binding and DPAPI credential into a
+    /// disposable fixture, then bind that copy to a fresh fixture identity.
+    ///
+    /// The account SID, generations, and encrypted credential remain the
+    /// canonical provisioned values; only the test installation identity is
+    /// changed. Shared-toolchain ACL reconciliation is bypassed through a
+    /// data-root-scoped test sentinel because these tests do not own or test
+    /// physical toolchain ACLs.
+    #[cfg(windows)]
+    fn prepare_fixture_local_canonical_launch_state(target_data_root: &Path) {
+        let user_profile = std::env::var_os("USERPROFILE")
+            .expect("strict validation fixture requires USERPROFILE");
+        let source = PathBuf::from(user_profile).join(".codedweller");
+        let source_record = crate::sandbox_account::load_sandbox_record(&source)
+            .expect("read canonical sandbox record for strict validation fixture")
+            .expect("canonical sandbox record is required for strict validation fixture");
+        let _source_credential = crate::sandbox_account::load_sandbox_credential(
+            &source,
+            &source_record,
+        )
+        .expect("canonical sandbox credential is required for strict validation fixture");
+
+        fs::create_dir_all(target_data_root).unwrap();
+        fs::copy(
+            source.join("installation-id"),
+            target_data_root.join("installation-id"),
+        )
+        .expect("copy canonical installation identity into strict validation fixture");
+        fs::copy(
+            crate::sandbox_account::sandbox_record_path(&source),
+            crate::sandbox_account::sandbox_record_path(target_data_root),
+        )
+        .expect("copy canonical sandbox record into strict validation fixture");
+        fs::copy(
+            crate::sandbox_account::sandbox_credential_path(&source),
+            crate::sandbox_account::sandbox_credential_path(target_data_root),
+        )
+        .expect("copy canonical sandbox credential into strict validation fixture");
+
+        let fixture_installation_id = Uuid::new_v4().to_string();
+        fs::write(
+            target_data_root.join("installation-id"),
+            format!("{fixture_installation_id}\n"),
+        )
+        .expect("bind strict validation fixture to a unique installation identity");
+        for path in [
+            crate::sandbox_account::sandbox_record_path(target_data_root),
+            crate::sandbox_account::sandbox_credential_path(target_data_root),
+        ] {
+            let bytes = fs::read(&path).expect("read copied strict validation binding");
+            let mut document: Value =
+                serde_json::from_slice(&bytes).expect("decode copied strict validation binding");
+            document["installationId"] = json!(fixture_installation_id);
+            fs::write(
+                &path,
+                serde_json::to_vec_pretty(&document)
+                    .expect("encode copied strict validation binding"),
+            )
+            .expect("persist fixture-local strict validation binding");
+        }
+
+        let fixture_record = crate::sandbox_account::load_sandbox_record(target_data_root)
+            .expect("read fixture-local sandbox record")
+            .expect("fixture-local sandbox record is required");
+        assert_eq!(fixture_record.account_sid, source_record.account_sid);
+        assert_eq!(fixture_record.account_generation, source_record.account_generation);
+        crate::sandbox_account::load_sandbox_credential(target_data_root, &fixture_record)
+            .expect("fixture-local copied credential must remain bound and decryptable");
+        let bypass =
+            crate::sandbox_account::test_shared_toolchain_reconciliation_bypass_file(
+                target_data_root,
+            );
+        fs::write(&bypass, b"test-only\n")
+            .expect("enable fixture-local shared-toolchain reconciliation bypass");
+        crate::sandbox_account::ensure_provisioned_for_canonical_launch(target_data_root)
+            .expect("strict validation fixture must validate the copied launch binding");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn strict_validation_fixture_bypasses_shared_toolchain_acl_reconciliation() {
+        let fixture = tempfile::tempdir().unwrap();
+        let data_root = fixture.path().join("data");
+
+        prepare_fixture_local_canonical_launch_state(&data_root);
+
+        let bypass = crate::sandbox_account::test_shared_toolchain_reconciliation_bypass_file(
+            &data_root,
+        );
+        assert!(bypass.is_file());
+        let local_ledger = data_root
+            .join("sandbox-shared-toolchain-access.json");
+        assert!(
+            !local_ledger.exists(),
+            "strict validation fixture must not create a fixture ledger or touch physical ACLs"
+        );
+    }
+
     /// F3: validation launches only for an authoritative execution owner, and
     /// Main, shared, and private owners all use the same strict
     /// assigned-workspace backend. Validation selection, cache, and evidence
     /// tests therefore validate as a bound Main session on their own root.
-    /// `None` when this host cannot admit strict execution, where production
-    /// refuses every assigned owner's validation as well.
     fn bound_main_validation_owner(
         paths: &crate::paths::CodeDwellerPaths,
         root: &Path,
-    ) -> Option<String> {
-        if !crate::worker_execution::strict_execution_admitted(
-            crate::worker_execution::host_containment_assessment(),
-        ) {
-            return None;
-        }
+    ) -> String {
         let session = format!("sess-validation-main-{}", Uuid::new_v4().simple());
         crate::sessions::ensure_session(paths, &session, "Main").unwrap();
         crate::sessions::set_session_workspace_root_raw(
@@ -6615,7 +7585,7 @@ mod tests {
         )
         .unwrap()
         .expect("a foreground Main turn on a selected root binds its workspace");
-        Some(session)
+        session
     }
 
     fn validation_identity_for_test(generation: &str, reuse_safe: bool) -> ValidationWorkerIdentity {
@@ -6960,6 +7930,66 @@ mod tests {
         let error = apply_file_patches(&root, &root.join("transactions"), vec![patch]).unwrap_err();
         assert_eq!(error.code, "stale_base");
         assert_eq!(fs::read(&path).unwrap(), before);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn base_tokens_are_opaque_session_and_path_bound_and_preserve_stale_checks() {
+        let root = temp_root();
+        let first = root.join("first.txt");
+        let second = root.join("second.txt");
+        fs::write(&first, "before\n").unwrap();
+        fs::write(&second, "other\n").unwrap();
+
+        let identity = file_identity(&first).unwrap();
+        let token = issue_file_base_token("sess-a", &first, &identity);
+        assert!(token.starts_with("base:"));
+        assert!(!token.contains(&identity.sha256));
+
+        assert_eq!(
+            resolve_file_base_token("sess-a", &first, &token).unwrap(),
+            identity
+        );
+        assert_eq!(
+            resolve_model_file_base_token(
+                "sess-a",
+                &first,
+                "{{secret:tok-model-redacted-base}}"
+            )
+            .unwrap(),
+            identity,
+            "a model's secret-placeholder rewrite must recover the host-issued read binding"
+        );
+        assert_eq!(
+            resolve_model_file_base_token("sess-a", &first, "base:not-a-real-token")
+                .unwrap_err()
+                .code,
+            "invalid_base_token",
+            "a real-looking but invalid base token must remain strict"
+        );
+        assert_eq!(
+            resolve_file_base_token("sess-b", &first, &token)
+                .unwrap_err()
+                .code,
+            "invalid_base_token"
+        );
+        assert_eq!(
+            resolve_file_base_token("sess-a", &second, &token)
+                .unwrap_err()
+                .code,
+            "invalid_base_token"
+        );
+
+        fs::write(&first, "changed externally\n").unwrap();
+        let actual = file_identity(&first).unwrap();
+        let expected = resolve_file_base_token("sess-a", &first, &token).unwrap();
+        assert_eq!(
+            check_expected_base(&first, &actual, Some(&expected))
+                .unwrap_err()
+                .code,
+            "stale_base"
+        );
+
         let _ = fs::remove_dir_all(root);
     }
 
@@ -7436,9 +8466,7 @@ mod tests {
         let paths = test_paths(&base, &root);
         // This regression is about in-flight sharing for one reuse-safe
         // authoritative owner; unknown identities never coalesce.
-        let Some(session) = bound_main_validation_owner(&paths, &root) else {
-            return;
-        };
+        let session = bound_main_validation_owner(&paths, &root);
         let environment_commands = vec![&command];
 
         let (first, second) = tokio::join!(
@@ -7672,9 +8700,7 @@ mod tests {
         );
         let manifest = p92_manifest(&command);
         let paths = test_paths(&base, &root);
-        let Some(owner) = bound_main_validation_owner(&paths, &root) else {
-            return;
-        };
+        let owner = bound_main_validation_owner(&paths, &root);
         let environment_commands = vec![&command];
 
         let (first, second) = tokio::join!(
@@ -7760,9 +8786,7 @@ mod tests {
         );
         let manifest = p92_manifest(&command);
         let paths = test_paths(&base, &root);
-        let Some(owner) = bound_main_validation_owner(&paths, &root) else {
-            return;
-        };
+        let owner = bound_main_validation_owner(&paths, &root);
         let environment_commands = vec![&command];
 
         let first = run_validation_command(
@@ -7812,9 +8836,7 @@ mod tests {
         );
         let manifest = p92_manifest(&command);
         let paths = test_paths(&base, &root);
-        let Some(owner) = bound_main_validation_owner(&paths, &root) else {
-            return;
-        };
+        let owner = bound_main_validation_owner(&paths, &root);
         let environment_commands = vec![&command];
 
         let first = run_validation_command(
@@ -7940,9 +8962,7 @@ mod tests {
         )
         .unwrap();
         let paths = test_paths(&base, &root);
-        let Some(owner) = bound_main_validation_owner(&paths, &root) else {
-            return;
-        };
+        let owner = bound_main_validation_owner(&paths, &root);
         let request = || ValidateProjectRequest {
             changed_files: Vec::new(),
             include_full_suite: false,
@@ -7990,9 +9010,7 @@ mod tests {
         );
         let manifest = p92_manifest(&command);
         let paths = test_paths(&base, &root);
-        let Some(owner) = bound_main_validation_owner(&paths, &root) else {
-            return;
-        };
+        let owner = bound_main_validation_owner(&paths, &root);
         let environment_commands = vec![&command];
         let raw = run_validation_command(
             &paths,
@@ -8121,18 +9139,13 @@ mod tests {
         invalidate_workspace_cache("p92-separation-root");
     }
 
-    /// A run record whose required identity cannot be resolved (no durable
-    /// lease, target, or candidate) may still execute validation where the
-    /// permission layer authorized it — but it must never fabricate a reusable
-    /// cache identity: two sequential attempts run separately and neither is
-    /// ever served from cache.
+    /// F3-005 regression: a persisted pre-lease delegated run (a durable run
+    /// record with no capability lease, target, or candidate) has no
+    /// authoritative execution assignment. It must be typed-refused before any
+    /// process spawn — it may not execute validation through the historical
+    /// real-user lane — and it must never fabricate a reusable cache identity.
     #[tokio::test]
-    async fn validation_with_unknown_worker_identity_executes_but_never_caches() {
-        #[cfg(windows)]
-        if !dedicated_user_backend_available_for_test() {
-            eprintln!("F3SKIP unknown_identity_validation: no provisioned sandbox account in this environment");
-            return;
-        }
+    async fn validation_with_unknown_worker_identity_is_refused_and_never_caches() {
         let base = temp_root();
         let root = base.join("project");
         fs::create_dir_all(&root).unwrap();
@@ -8159,35 +9172,42 @@ mod tests {
         let command = p92_echo_command("ghost");
         let manifest = p92_manifest(&command);
         let environment_commands = vec![&command];
-        let first = run_validation_command(
-            &paths,
-            &root,
-            &manifest,
-            &command,
-            &environment_commands,
-            "policy",
-            &run_id,
-            None,
-        )
-        .await
-        .unwrap();
-        let second = run_validation_command(
-            &paths,
-            &root,
-            &manifest,
-            &command,
-            &environment_commands,
-            "policy",
-            &run_id,
-            None,
-        )
-        .await
-        .unwrap();
+        // The pre-lease delegated run must NOT execute: the historical
+        // real-user lane (`run_process_bounded`) is closed, so every attempt is
+        // a typed refusal naming the missing authoritative assignment. Nothing
+        // executes, so nothing is ever cached under this unknown identity.
+        for attempt in ["first", "second"] {
+            let error = run_validation_command(
+                &paths,
+                &root,
+                &manifest,
+                &command,
+                &environment_commands,
+                "policy",
+                &run_id,
+                None,
+            )
+            .await
+            .unwrap_err();
+            let rendered = format!("{error:?}");
+            assert!(
+                rendered.contains("validation_worker_permit_failed"),
+                "{attempt} attempt must be a typed permit refusal: {rendered}"
+            );
+            assert!(
+                rendered.contains("execution_assignment_unavailable"),
+                "{attempt} attempt must name the missing assignment: {rendered}"
+            );
+            assert_eq!(
+                error.details.get("failureCause"),
+                Some(&json!(ValidationFailureCause::ExecutionBackendUnavailable)),
+                "{attempt} attempt must classify as an unavailable execution backend: {rendered}"
+            );
+        }
         assert!(
-            !second.cache.hit,
-            "unknown identity must never be served a cached validation"
+            cache_lookup(&validation_cache_key_for_identity(&identity), &run_id).is_none(),
+            "a refused unknown-identity validation must never be cached"
         );
-        assert_ne!(first.evidence_id, second.evidence_id);
         let _ = fs::remove_dir_all(base);
     }
 
@@ -8207,9 +9227,7 @@ mod tests {
         let root = base.join("project");
         fs::create_dir_all(&root).unwrap();
         let paths = test_paths(&base, &root);
-        let Some(owner) = bound_main_validation_owner(&paths, &root) else {
-            return;
-        };
+        let owner = bound_main_validation_owner(&paths, &root);
         let command = p92_echo_command("provenance");
         let manifest = p92_manifest(&command);
         let environment_commands = vec![&command];
@@ -8280,15 +9298,14 @@ mod tests {
 
     /// A validation that cannot launch a process is not a command failure and
     /// not a validation failure: nothing ran, so no exit code semantics exist.
+    #[cfg(windows)]
     #[tokio::test]
     async fn validation_launch_failures_are_distinct_from_command_failures() {
         let base = temp_root();
         let root = base.join("project");
         fs::create_dir_all(&root).unwrap();
         let paths = test_paths(&base, &root);
-        let Some(owner) = bound_main_validation_owner(&paths, &root) else {
-            return;
-        };
+        let owner = bound_main_validation_owner(&paths, &root);
         let command = ValidationCommand {
             id: "missing-launcher".into(),
             label: "missing launcher".into(),
@@ -8676,7 +9693,11 @@ mod tests {
                     repository_root: target.repository_root.clone(),
                     selected_relative_scope: target.selected_relative_scope.clone(),
                     project_id: target.project_id.clone(),
+                    integration_target: None,
                 },
+                source_disposition:
+                    crate::worker_results::WorkerResultSourceDisposition::NoSourceChanges,
+                observed_source_revision: None,
                 git_source_delta: None,
                 evidence_references: vec!["p92-fallout".to_string()],
                 fallout_disposition:
@@ -8771,9 +9792,7 @@ mod tests {
         )
         .unwrap();
         let paths = test_paths(&base, &root);
-        let Some(owner) = bound_main_validation_owner(&paths, &root) else {
-            return;
-        };
+        let owner = bound_main_validation_owner(&paths, &root);
         let request = || ValidateProjectRequest {
             changed_files: Vec::new(),
             include_full_suite: false,
@@ -9092,9 +10111,7 @@ mod tests {
         )
         .unwrap();
         let paths = test_paths(&base, &root);
-        let Some(owner) = bound_main_validation_owner(&paths, &root) else {
-            return;
-        };
+        let owner = bound_main_validation_owner(&paths, &root);
         let request = ValidateProjectRequest {
             changed_files: Vec::new(),
             // A full_suite command that is mandatory must still run when its own
@@ -9171,9 +10188,7 @@ mod tests {
         )
         .unwrap();
         let paths = test_paths(&base, &root);
-        let Some(owner) = bound_main_validation_owner(&paths, &root) else {
-            return;
-        };
+        let owner = bound_main_validation_owner(&paths, &root);
         let report = validate_project(
             &paths,
             &root,
@@ -9429,6 +10444,10 @@ gamma
         }
         let report = runtime_doctor_report(&paths, &session);
         assert_eq!(report["metricStatus"]["modelWaitMs"], json!("measured"));
+        assert_eq!(report["metricStatus"]["permissionWaitMs"], json!("measured"));
+        assert_eq!(report["metricCoverage"]["permissionWaitMs"], json!("observed"));
+        assert_eq!(report["metricStatus"]["validationRuns"], json!("unavailable"));
+        assert_eq!(report["metricCoverage"]["validationRuns"], json!("partial"));
         assert_eq!(report["metricStatus"]["repeatedInputTokens"], json!("unavailable"));
         assert_eq!(report["overallStatus"], json!("incomplete"));
         assert_eq!(report["toolLoopEfficiency"]["repairDepthMax"], json!(1));
@@ -9439,6 +10458,106 @@ gamma
         let after_restart = runtime_doctor_report(&paths, &session);
         assert_eq!(after_restart["toolLoopEfficiency"]["toolAttempts"], json!(2));
         assert_eq!(after_restart["metricStatus"]["modelWaitMs"], json!("measured"));
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn runtime_doctor_missing_metrics_file_never_reports_measured_zero() {
+        let base = temp_root();
+        let root = base.join("project");
+        fs::create_dir_all(&root).unwrap();
+        let paths = test_paths(&base, &root);
+        let session = format!("metrics-missing:{}", Uuid::new_v4());
+        METRICS.lock().unwrap().remove(&session);
+        let report = runtime_doctor_report(&paths, &session);
+
+        assert_eq!(report["metricsSource"]["state"], json!("missing"));
+        assert_eq!(report["metricStatus"]["toolCalls"], json!("unavailable"));
+        assert_eq!(report["metricCoverage"]["toolCalls"], json!("missing"));
+        assert_eq!(report["metricStatus"]["failedAttempts"], json!("unavailable"));
+        assert_eq!(report["metricStatus"]["permissionWaitMs"], json!("unavailable"));
+        assert_eq!(report["metricStatus"]["modelWaitMs"], json!("unavailable"));
+        assert!(report["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|value| value.as_str().is_some_and(|text| text.contains("not observed"))));
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn runtime_doctor_corrupt_metrics_file_is_unavailable_not_zero_measured() {
+        let base = temp_root();
+        let root = base.join("project");
+        fs::create_dir_all(&root).unwrap();
+        let paths = test_paths(&base, &root);
+        let session = format!("metrics-corrupt:{}", Uuid::new_v4());
+        let path = metrics_path(&paths, &session);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, b"{not-json").unwrap();
+        METRICS.lock().unwrap().remove(&session);
+
+        let report = runtime_doctor_report(&paths, &session);
+        assert_eq!(report["metricsSource"]["state"], json!("corrupt"));
+        assert_eq!(report["metricStatus"]["toolCalls"], json!("unavailable"));
+        assert_eq!(report["metricCoverage"]["toolCalls"], json!("corrupt"));
+        assert_eq!(report["metricStatus"]["validationRuns"], json!("unavailable"));
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn repaired_attempts_counts_only_successful_repair_attempts() {
+        let base = temp_root();
+        let root = base.join("project");
+        fs::create_dir_all(&root).unwrap();
+        let paths = test_paths(&base, &root);
+        let session = format!("metrics-repair:{}", Uuid::new_v4());
+        let failed_repair = record_attempt_started(
+            &paths,
+            &session,
+            Some("round-1"),
+            Some("batch-1"),
+            "edit_file",
+            "args-a",
+            "attempt-repair-failed",
+            Some("attempt-original"),
+        );
+        record_attempt_finished(failed_repair, false, true);
+        let failed_report = runtime_doctor_report(&paths, &session);
+        assert_eq!(failed_report["toolLoopEfficiency"]["failedAttempts"], json!(1));
+        assert_eq!(failed_report["toolLoopEfficiency"]["repairedAttempts"], json!(0));
+
+        let successful_repair = record_attempt_started(
+            &paths,
+            &session,
+            Some("round-2"),
+            Some("batch-2"),
+            "edit_file",
+            "args-b",
+            "attempt-repair-success",
+            Some("attempt-original"),
+        );
+        record_attempt_finished(successful_repair, true, true);
+        let success_report = runtime_doctor_report(&paths, &session);
+        assert_eq!(success_report["toolLoopEfficiency"]["repairedAttempts"], json!(1));
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn validation_zero_is_measured_only_after_validation_tracking_is_observed() {
+        let base = temp_root();
+        let root = base.join("project");
+        fs::create_dir_all(&root).unwrap();
+        let paths = test_paths(&base, &root);
+        let session = format!("metrics-validation:{}", Uuid::new_v4());
+        let before = runtime_doctor_report(&paths, &session);
+        assert_eq!(before["metricStatus"]["validationRuns"], json!("unavailable"));
+
+        record_validation_run(&paths, &session, false);
+        let after = runtime_doctor_report(&paths, &session);
+        assert_eq!(after["toolLoopEfficiency"]["validationRuns"], json!(1));
+        assert_eq!(after["metricStatus"]["validationRuns"], json!("measured"));
+        assert_eq!(after["metricCoverage"]["validationRuns"], json!("observed"));
         let _ = fs::remove_dir_all(base);
     }
 
@@ -9509,9 +10628,7 @@ gamma
         )
         .unwrap();
         let paths = test_paths(&base, &root);
-        let Some(owner) = bound_main_validation_owner(&paths, &root) else {
-            return;
-        };
+        let owner = bound_main_validation_owner(&paths, &root);
         seed_current_validation_pass(&paths, &root, &owner);
         // Put a mutation on the lineage so baseline capture is inadmissible.
         fs::write(root.join("source.txt"), "after\n").unwrap();
@@ -9589,6 +10706,7 @@ gamma
         let _ = fs::remove_dir_all(base);
     }
 
+    #[cfg(windows)]
     #[tokio::test]
     async fn spawn_and_manifest_failures_replace_an_older_pass_with_durable_blocked_state() {
         let base = temp_root();
@@ -9608,9 +10726,7 @@ gamma
         });
         fs::write(root.join(VALIDATION_MANIFEST_PATH), serde_json::to_vec(&manifest).unwrap()).unwrap();
         let paths = test_paths(&base, &root);
-        let Some(owner) = bound_main_validation_owner(&paths, &root) else {
-            return;
-        };
+        let owner = bound_main_validation_owner(&paths, &root);
         seed_current_validation_pass(&paths, &root, &owner);
         let request = ValidateProjectRequest {
             changed_files: Vec::new(),
@@ -9663,9 +10779,7 @@ gamma
         });
         fs::write(root.join(VALIDATION_MANIFEST_PATH), serde_json::to_vec(&manifest).unwrap()).unwrap();
         let paths = test_paths(&base, &root);
-        let Some(owner) = bound_main_validation_owner(&paths, &root) else {
-            return;
-        };
+        let owner = bound_main_validation_owner(&paths, &root);
         seed_current_validation_pass(&paths, &root, &owner);
         let report = validate_project(
             &paths,
@@ -9916,8 +11030,7 @@ gamma
         );
         paths.ensure_directories().unwrap();
         #[cfg(windows)]
-        crate::sandbox_account::mirror_canonical_launch_state_for_test(&paths.data_root)
-            .expect("mirror canonical sandbox launch binding into strict validation fixture");
+        prepare_fixture_local_canonical_launch_state(&paths.data_root);
         crate::soul_defaults::ensure_seeded(&paths).unwrap();
 
         let parent = format!("sess-{label}-parent");
@@ -10049,8 +11162,7 @@ gamma
         );
         paths.ensure_directories().unwrap();
         #[cfg(windows)]
-        crate::sandbox_account::mirror_canonical_launch_state_for_test(&paths.data_root)
-            .expect("mirror canonical sandbox launch binding into shared validation fixture");
+        prepare_fixture_local_canonical_launch_state(&paths.data_root);
         crate::soul_defaults::ensure_seeded(&paths).unwrap();
         let parent = format!("sess-{label}-parent");
         crate::sessions::ensure_session(&paths, &parent, "Parent").unwrap();
@@ -10141,12 +11253,6 @@ gamma
     #[tokio::test]
     #[ignore = "F3 strict-token compatibility diagnosis (opt-in, host toolchain)"]
     async fn f3_strict_compat_diagnosis() {
-        if !crate::worker_execution::strict_execution_admitted(
-            crate::worker_execution::host_containment_assessment(),
-        ) {
-            eprintln!("F3DIAG skipped=strict_execution_not_admitted");
-            return;
-        }
         let (temp, paths, run_id, checkout) = strict_validation_worker_fixture("f3-compat");
         let checkout_text = checkout.to_string_lossy().to_string();
         let denied = temp.path().join("f3-denied-sentinel.txt");
@@ -10182,6 +11288,11 @@ gamma
             }
         } else {
             eprintln!("F3DIAG probe skipped=F3_STRICT_COMPAT_PROBE_unset");
+        }
+
+        if std::env::var_os("F3_STRICT_COMPAT_PROBE_ONLY").is_some() {
+            let _ = fs::remove_dir_all(temp.path());
+            return;
         }
 
         // Behavioral matrix: each executable launched through the same strict
@@ -10254,14 +11365,288 @@ gamma
         let _ = fs::remove_dir_all(temp.path());
     }
 
+
+    /// F3-038 production-route regression. The strict target must not inherit
+    /// same-session process authority over the host, and its default DACL
+    /// must still let it reopen a securable object it created.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn f3_038_strict_target_denies_host_process_and_reopens_own_event() {
+        if !dedicated_user_backend_available_for_test() {
+            return;
+        }
+        let (temp, paths, run_id, checkout) =
+            strict_validation_worker_fixture("f3-038-host-process");
+        // This regression is about the contained (dedicated-user) token shape:
+        // the strict target must carry no same-session authority over the host.
+        // Containment is now a real, independent setting, so the fixture has to
+        // request it explicitly instead of getting it by default.
+        crate::execution_containment::set_enabled(&paths, true).unwrap();
+        let probe_source = temp.path().join("f3_038_host_probe.rs");
+        let probe_binary = checkout.join("f3_038_host_probe.exe");
+        fs::write(
+            &probe_source,
+            r#"
+use std::ffi::{c_void, OsStr};
+use std::os::windows::ffi::OsStrExt;
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn OpenProcess(desired_access: u32, inherit_handle: i32, process_id: u32) -> *mut c_void;
+    fn CreateEventW(attrs: *const c_void, manual_reset: i32, initial_state: i32, name: *const u16) -> *mut c_void;
+    fn OpenEventW(desired_access: u32, inherit_handle: i32, name: *const u16) -> *mut c_void;
+    fn CloseHandle(handle: *mut c_void) -> i32;
+    fn GetLastError() -> u32;
+}
+
+fn wide(value: &str) -> Vec<u16> {
+    OsStr::new(value).encode_wide().chain(std::iter::once(0)).collect()
+}
+
+fn main() {
+    let host_pid: u32 = std::env::args().nth(1).expect("host pid").parse().expect("numeric host pid");
+    for (name, mask) in [
+        ("query_limited", 0x0000_1000u32),
+        ("query_information", 0x0000_0400u32),
+        ("vm_read", 0x0000_0010u32),
+        ("terminate", 0x0000_0001u32),
+        ("dup_handle", 0x0000_0040u32),
+    ] {
+        unsafe {
+            let handle = OpenProcess(mask, 0, host_pid);
+            let success = !handle.is_null();
+            let error = if success { 0 } else { GetLastError() };
+            println!("F3038_OPEN name={name} success={success} gle={error}");
+            if success { CloseHandle(handle); }
+        }
+    }
+
+    let event_name = format!("CodeDwellerF3038-{}", std::process::id());
+    let event_name = wide(&event_name);
+    unsafe {
+        let created = CreateEventW(std::ptr::null(), 0, 0, event_name.as_ptr());
+        if created.is_null() {
+            println!("F3038_EVENT created=false gle={}", GetLastError());
+            std::process::exit(2);
+        }
+        let reopened = OpenEventW(0x0010_0002, 0, event_name.as_ptr());
+        let success = !reopened.is_null();
+        let error = if success { 0 } else { GetLastError() };
+        println!("F3038_EVENT created=true reopened={success} gle={error}");
+        if success { CloseHandle(reopened); }
+        CloseHandle(created);
+        if !success { std::process::exit(3); }
+    }
+}
+"#,
+        )
+        .unwrap();
+        let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string());
+        let compile = std::process::Command::new(rustc)
+            .arg("--edition=2021")
+            .arg(&probe_source)
+            .arg("-o")
+            .arg(&probe_binary)
+            .output()
+            .unwrap();
+        assert!(
+            compile.status.success(),
+            "F3-038 native probe compilation failed: {}",
+            String::from_utf8_lossy(&compile.stderr)
+        );
+        let result = run_validation_process(
+            &paths,
+            &run_id,
+            None,
+            &probe_binary.to_string_lossy(),
+            &[std::process::id().to_string()],
+            &checkout,
+            Duration::from_secs(30),
+        )
+        .await
+        .unwrap();
+        assert!(
+            result.success,
+            "F3-038 production-route probe must run successfully: {result:?}"
+        );
+        let output = result.stdout.text.to_ascii_lowercase();
+        for name in [
+            "query_limited",
+            "query_information",
+            "vm_read",
+            "terminate",
+            "dup_handle",
+        ] {
+            assert!(
+                output.contains(&format!("name={name} success=false gle=5")),
+                "F3-038 strict target acquired {name} or failed for the wrong reason: {}",
+                result.stdout.text
+            );
+        }
+        assert!(
+            output.contains("f3038_event created=true reopened=true gle=0"),
+            "F3-038 default DACL did not permit the target to reopen its own named event: {}",
+            result.stdout.text
+        );
+        let _ = crate::worker_execution::revoke_worker_containment_identity(&paths, &run_id);
+        let _ = fs::remove_dir_all(temp.path());
+    }
+
+    /// Structural guarantee behind "a host retry can never run the command
+    /// twice" for the validation route: the retryable window closes before the
+    /// spawn seam, so no failure that could follow a live process is ever
+    /// reported as retryable.
+    #[test]
+    fn validation_host_retry_is_only_possible_before_the_process_exists() {
+        let source = include_str!("tool_loop.rs");
+        let start = source
+            .find("async fn run_validation_process(")
+            .expect("the validation launch seam exists");
+        let end = source[start..]
+            .find("fn classify_validation_evidence(")
+            .map(|offset| start + offset)
+            .expect("the validation launch seam terminates");
+        let body = &source[start..end];
+        let drop_proof = body
+            .find("drop(pre_process);")
+            .expect("the pre-process proof is dropped at the spawn seam");
+        let spawn = body
+            .find("spawn_agent_program_strict_blocking_with_sink_identity_and_dedicated_user(")
+            .expect("the spawn seam exists");
+        assert!(
+            drop_proof < spawn,
+            "the retryable window must close before any process can exist"
+        );
+        assert!(
+            !body[spawn..].contains("containment_unavailable_before_process("),
+            "no failure after the process may exist can be retried on the host"
+        );
+    }
+
+    /// Post-preflight race on the validation route: containment was authorized
+    /// as available, then the containment backend breaks before the process
+    /// exists. Validation must participate in the same
+    /// containment-preflight → actual-permission-resolution flow as
+    /// `run_command`: allow/preapproval retries on the host, an explicit
+    /// approval retries on the host, a denial stops — and the retry can never
+    /// run the command twice.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn late_containment_failure_on_validation_returns_to_permission_resolution() {
+        use crate::execution_containment::{
+            plan_late_containment, LateContainmentFailure, LateContainmentPlan,
+            UncontainedAuthorization,
+        };
+        if !dedicated_user_backend_available_for_test() {
+            eprintln!(
+                "F3SKIP late_containment_validation: no provisioned sandbox account in this environment"
+            );
+            return;
+        }
+        let (_temp, paths, run_id, checkout) =
+            strict_validation_worker_fixture("late-containment-validation");
+        crate::execution_containment::set_enabled(&paths, true).unwrap();
+        assert!(
+            crate::execution_containment::preflight(&paths, &run_id).is_ok(),
+            "this regression needs a containment backend that was healthy at preflight"
+        );
+        // …then the containment backend breaks AFTER preflight: the record is
+        // unreadable and the DPAPI credential is gone, so no launch-time
+        // reconciliation can repair it without elevation.
+        std::fs::write(
+            crate::sandbox_account::sandbox_record_path(&paths.data_root),
+            b"{ broken after preflight",
+        )
+        .unwrap();
+        std::fs::write(
+            crate::sandbox_account::sandbox_credential_path(&paths.data_root),
+            b"not a dpapi blob",
+        )
+        .unwrap();
+
+        // Production publishes the posture the permission engine authorized —
+        // here `Contained`, because preflight said containment was available.
+        // The launch therefore takes the contained lane and its containment
+        // machinery fails after preflight, before any process exists.
+        let error = with_authorized_containment(
+            &run_id,
+            Some(crate::execution_containment::ContainmentMode::Contained),
+            run_validation_process(
+                &paths,
+                &run_id,
+                None,
+                r"C:\Windows\System32\cmd.exe",
+                &["/c".to_string(), "ver".to_string()],
+                &checkout,
+                Duration::from_secs(30),
+            ),
+        )
+        .await
+        .unwrap_err();
+        let rendered = format!("{error:?}");
+        let failure = LateContainmentFailure::from_error(&rendered)
+            .unwrap_or_else(|| panic!("containment failure must be provably pre-process: {rendered}"));
+
+        // A caller with no published posture must not silently downgrade
+        // either: the same failure is reported, never a quiet host run.
+        let direct = run_validation_process(
+            &paths,
+            &run_id,
+            None,
+            r"C:\Windows\System32\cmd.exe",
+            &["/c".to_string(), "ver".to_string()],
+            &checkout,
+            Duration::from_secs(30),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            LateContainmentFailure::from_error(&format!("{direct:?}")).is_some(),
+            "an uncontained downgrade must never be silent: {direct:?}"
+        );
+
+        // allow/preapproval and explicit approval both authorize the host retry…
+        for authorization in [
+            UncontainedAuthorization::AlreadyAuthorized,
+            UncontainedAuthorization::Approved,
+        ] {
+            assert!(matches!(
+                plan_late_containment(&failure, authorization),
+                LateContainmentPlan::RetryOnHost { .. }
+            ));
+        }
+        // …and a denial stops the action.
+        assert!(matches!(
+            plan_late_containment(&failure, UncontainedAuthorization::Denied),
+            LateContainmentPlan::Stop { .. }
+        ));
+
+        // The contained process is proven not to have started, so the
+        // authorized host retry runs the validation exactly once.
+        let result = with_authorized_containment(
+            &run_id,
+            Some(crate::execution_containment::ContainmentMode::Host),
+            run_validation_process(
+                &paths,
+                &run_id,
+                None,
+                r"C:\Windows\System32\cmd.exe",
+                &["/c".to_string(), "ver".to_string()],
+                &checkout,
+                Duration::from_secs(30),
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(
+            result.success,
+            "the authorized host retry must run the validation: {result:?}"
+        );
+    }
+
     #[cfg(windows)]
     #[tokio::test]
     async fn worker_validation_uses_the_strict_boundary_owned_writes_succeed() {
-        if !crate::worker_execution::strict_execution_admitted(
-            crate::worker_execution::host_containment_assessment(),
-        ) {
-            return;
-        }
         // Dedicated-user backend gate: without a provisioned sandbox
         // account (one-time UAC `NetUserAdd` not done in this environment)
         // the canonical route refuses fail-closed. Skip rather than assert
@@ -10297,11 +11682,6 @@ gamma
     #[cfg(windows)]
     #[tokio::test]
     async fn main_and_shared_child_validation_execute_in_the_same_assigned_r_with_distinct_owners() {
-        if !crate::worker_execution::strict_execution_admitted(
-            crate::worker_execution::host_containment_assessment(),
-        ) {
-            return;
-        }
         if !dedicated_user_backend_available_for_test() {
             eprintln!("F3SKIP main_shared_validation: no provisioned sandbox account in this environment");
             return;
@@ -10312,28 +11692,36 @@ gamma
         assert_eq!(main_assignment.workspace, child_assignment.workspace);
         assert_ne!(main_assignment.process_owner, child_assignment.process_owner);
 
-        let main = run_validation_process(
-            &paths,
+        let main = with_authorized_containment(
             &parent,
-            None,
-            r"C:\Windows\System32\cmd.exe",
-            &["/C".to_string(), "echo main > main-validation.txt".to_string()],
-            &repo,
-            Duration::from_secs(30),
+            Some(crate::execution_containment::ContainmentMode::Contained),
+            run_validation_process(
+                &paths,
+                &parent,
+                None,
+                r"C:\Windows\System32\cmd.exe",
+                &["/C".to_string(), "echo main > main-validation.txt".to_string()],
+                &repo,
+                Duration::from_secs(30),
+            ),
         )
         .await
         .unwrap();
         assert!(main.success, "assigned Main validation must execute through strict containment: {main:?}");
         assert_eq!(fs::read_to_string(repo.join("main-validation.txt")).unwrap().trim(), "main");
 
-        let shared = run_validation_process(
-            &paths,
+        let shared = with_authorized_containment(
             &child,
-            None,
-            r"C:\Windows\System32\cmd.exe",
-            &["/C".to_string(), "echo child > shared-validation.txt".to_string()],
-            &repo,
-            Duration::from_secs(30),
+            Some(crate::execution_containment::ContainmentMode::Contained),
+            run_validation_process(
+                &paths,
+                &child,
+                None,
+                r"C:\Windows\System32\cmd.exe",
+                &["/C".to_string(), "echo child > shared-validation.txt".to_string()],
+                &repo,
+                Duration::from_secs(30),
+            ),
         )
         .await
         .unwrap();
@@ -10357,11 +11745,6 @@ gamma
     #[cfg(windows)]
     #[tokio::test]
     async fn shared_r_and_private_wi_validation_cannot_cross_write_workspace_boundaries() {
-        if !crate::worker_execution::strict_execution_admitted(
-            crate::worker_execution::host_containment_assessment(),
-        ) {
-            return;
-        }
         if !dedicated_user_backend_available_for_test() {
             eprintln!("F3SKIP cross_workspace_validation: no provisioned sandbox account in this environment");
             return;
@@ -10447,6 +11830,30 @@ gamma
         crate::sessions::mark_run_working(&paths, &private, "req-private", "ans-private").unwrap();
         let private_checkout = PathBuf::from(private_checkout);
 
+        let private_owned = private_checkout.join("private-owned.txt");
+        let private_owned_result = run_validation_process(
+            &paths,
+            &private,
+            None,
+            r"C:\Windows\System32\cmd.exe",
+            &[
+                "/C".to_string(),
+                "echo private > private-owned.txt".to_string(),
+            ],
+            &private_checkout,
+            Duration::from_secs(30),
+        )
+        .await
+        .unwrap();
+        assert!(
+            private_owned_result.success,
+            "private Wi owner must write its own workspace: {private_owned_result:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(&private_owned).unwrap().trim(),
+            "private"
+        );
+
         let shared_to_private = private_checkout.join("shared-must-not-write.txt");
         let shared_result = run_validation_process(
             &paths,
@@ -10492,17 +11899,12 @@ gamma
         let _ = crate::worker_execution::revoke_worker_containment_identity(&paths, &shared);
         let _ = crate::worker_execution::revoke_worker_containment_identity(&paths, &private);
         let _ = crate::worker_execution::revoke_worker_containment_identity(&paths, &parent);
-        drop(temp);
+        let _ = fs::remove_dir_all(temp.path());
     }
 
     #[cfg(windows)]
     #[tokio::test]
     async fn worker_validation_cannot_write_outside_the_worker_boundary() {
-        if !crate::worker_execution::strict_execution_admitted(
-            crate::worker_execution::host_containment_assessment(),
-        ) {
-            return;
-        }
         if !dedicated_user_backend_available_for_test() {
             eprintln!("F3SKIP worker_boundary_validation: no provisioned sandbox account in this environment");
             return;
@@ -10512,14 +11914,18 @@ gamma
         // write would succeed; under the strict worker profile it must fail.
         let outside = temp.path().join("outside-sentinel.txt");
         let redirect = format!("echo nope > {}", outside.display());
-        let result = run_validation_process(
-            &paths,
+        let result = with_authorized_containment(
             &run_id,
-            None,
-            r"C:\Windows\System32\cmd.exe",
-            &["/C".to_string(), redirect],
-            &checkout,
-            Duration::from_secs(30),
+            Some(crate::execution_containment::ContainmentMode::Contained),
+            run_validation_process(
+                &paths,
+                &run_id,
+                None,
+                r"C:\Windows\System32\cmd.exe",
+                &["/C".to_string(), redirect],
+                &checkout,
+                Duration::from_secs(30),
+            ),
         )
         .await
         .unwrap();
@@ -10561,8 +11967,13 @@ gamma
         let rendered = format!("{error:?}");
         assert!(rendered.contains("validation_worker_permit_failed"), "{rendered}");
         assert!(rendered.contains("execution_assignment_unavailable"), "{rendered}");
+        assert_eq!(
+            error.details.get("failureCause"),
+            Some(&json!(ValidationFailureCause::ExecutionBackendUnavailable)),
+            "no-context validation must classify as an unavailable execution backend: {rendered}"
+        );
         assert!(!marker.exists(), "no-context validation must not spawn a process");
-        drop(temp);
+        let _ = fs::remove_dir_all(temp.path());
     }
 
     #[cfg(windows)]
@@ -10590,7 +12001,86 @@ gamma
         .await
         .unwrap_err();
         assert!(format!("{error:?}").contains("execution_assignment_unavailable"), "{error:?}");
+        assert_eq!(
+            error.details.get("failureCause"),
+            Some(&json!(ValidationFailureCause::ExecutionBackendUnavailable)),
+            "unknown execution ownership must classify as an unavailable execution backend: {error:?}"
+        );
         assert!(!marker.exists(), "unknown execution ownership must fail before process creation");
+    }
+
+    /// F3-005 regression: a persisted pre-lease delegated run (a durable run
+    /// record with no capability lease) must not fall through to the historical
+    /// real-user subprocess lane. It is typed-refused before any process is
+    /// spawned, so `run_process_bounded` is never reached for that owner.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn pre_lease_delegated_run_is_refused_before_the_real_user_lane() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = crate::paths::CodeDwellerPaths::from_roots(
+            temp.path().join("data"),
+            "pre-lease-validation".to_string(),
+            temp.path().join("source"),
+        );
+        paths.ensure_directories().unwrap();
+        let cwd = temp.path().join("project");
+        fs::create_dir_all(&cwd).unwrap();
+        let parent = "sess-f3-005-pre-lease-parent";
+        crate::sessions::ensure_session(&paths, &parent, "Parent").unwrap();
+        crate::sessions::set_session_workspace_root_raw(
+            &paths,
+            &parent,
+            Some(cwd.to_string_lossy().to_string()),
+        )
+        .unwrap();
+        let run = crate::sessions::create_legacy_run_session_fixture(
+            &paths,
+            &parent,
+            "CODING",
+            "F3-005 pre-lease validation",
+        )
+        .unwrap();
+        let run_id = run.session_id().to_string();
+        assert!(
+            crate::sessions::read_agent_run(&paths, &run_id)
+                .unwrap()
+                .expect("the pre-lease run must be persisted")
+                .capability_lease
+                .is_none(),
+            "the fixture must be a pre-lease delegated run"
+        );
+
+        let marker = cwd.join("must-not-run.txt");
+        let error = run_validation_process(
+            &paths,
+            &run_id,
+            None,
+            r"C:\Windows\System32\cmd.exe",
+            &["/C".to_string(), "echo nope > must-not-run.txt".to_string()],
+            &cwd,
+            Duration::from_secs(30),
+        )
+        .await
+        .unwrap_err();
+        let rendered = format!("{error:?}");
+        assert!(
+            rendered.contains("validation_worker_permit_failed"),
+            "the refusal must be a typed permit failure: {rendered}"
+        );
+        assert!(
+            rendered.contains("execution_assignment_unavailable"),
+            "the refusal must name the missing assignment: {rendered}"
+        );
+        assert_eq!(
+            error.details.get("failureCause"),
+            Some(&json!(ValidationFailureCause::ExecutionBackendUnavailable)),
+            "the refusal must classify as an unavailable execution backend: {rendered}"
+        );
+        assert!(
+            !marker.exists(),
+            "a pre-lease delegated run must never reach the real-user process lane"
+        );
+        drop(temp);
     }
 
     /// F3 reconciles the owner's containment identity from its authoritative
@@ -10601,11 +12091,6 @@ gamma
     #[cfg(windows)]
     #[tokio::test]
     async fn worker_validation_reprovisions_a_missing_identity_but_fails_closed_on_an_unverifiable_one() {
-        if !crate::worker_execution::strict_execution_admitted(
-            crate::worker_execution::host_containment_assessment(),
-        ) {
-            return;
-        }
         if !dedicated_user_backend_available_for_test() {
             eprintln!("F3SKIP reprovision_validation: no provisioned sandbox account in this environment");
             return;
@@ -10613,14 +12098,18 @@ gamma
         let (temp, paths, run_id, checkout) = strict_validation_worker_fixture("strict-val-lost");
         crate::worker_execution::revoke_worker_containment_identity(&paths, &run_id).unwrap();
 
-        let owned = run_validation_process(
-            &paths,
+        let owned = with_authorized_containment(
             &run_id,
-            None,
-            r"C:\Windows\System32\cmd.exe",
-            &["/C".to_string(), "echo owned > reprovisioned.txt".to_string()],
-            &checkout,
-            Duration::from_secs(30),
+            Some(crate::execution_containment::ContainmentMode::Contained),
+            run_validation_process(
+                &paths,
+                &run_id,
+                None,
+                r"C:\Windows\System32\cmd.exe",
+                &["/C".to_string(), "echo owned > reprovisioned.txt".to_string()],
+                &checkout,
+                Duration::from_secs(30),
+            ),
         )
         .await
         .unwrap();
@@ -10641,14 +12130,18 @@ gamma
         );
 
         let outside = temp.path().join("reprovisioned-outside-sentinel.txt");
-        let escaped = run_validation_process(
-            &paths,
+        let escaped = with_authorized_containment(
             &run_id,
-            None,
-            r"C:\Windows\System32\cmd.exe",
-            &["/C".to_string(), format!("echo nope > {}", outside.display())],
-            &checkout,
-            Duration::from_secs(30),
+            Some(crate::execution_containment::ContainmentMode::Contained),
+            run_validation_process(
+                &paths,
+                &run_id,
+                None,
+                r"C:\Windows\System32\cmd.exe",
+                &["/C".to_string(), format!("echo nope > {}", outside.display())],
+                &checkout,
+                Duration::from_secs(30),
+            ),
         )
         .await
         .unwrap();
@@ -10665,14 +12158,18 @@ gamma
             b"{ not a containment identity",
         )
         .unwrap();
-        let error = run_validation_process(
-            &paths,
+        let error = with_authorized_containment(
             &run_id,
-            None,
-            r"C:\Windows\System32\cmd.exe",
-            &["/C".to_string(), "echo nope > lost.txt".to_string()],
-            &checkout,
-            Duration::from_secs(30),
+            Some(crate::execution_containment::ContainmentMode::Contained),
+            run_validation_process(
+                &paths,
+                &run_id,
+                None,
+                r"C:\Windows\System32\cmd.exe",
+                &["/C".to_string(), "echo nope > lost.txt".to_string()],
+                &checkout,
+                Duration::from_secs(30),
+            ),
         )
         .await
         .unwrap_err();
@@ -10684,7 +12181,7 @@ gamma
             !checkout.join("lost.txt").exists(),
             "a failed permit must not spawn anything"
         );
-        let _ = fs::remove_dir_all(temp.path());
+        drop(temp);
     }
 
     /// C2 finalization regression: a validation executable that cannot be
@@ -10695,11 +12192,6 @@ gamma
     #[cfg(windows)]
     #[tokio::test]
     async fn worker_validation_executable_resolution_failure_does_not_leak_a_launching_owner() {
-        if !crate::worker_execution::strict_execution_admitted(
-            crate::worker_execution::host_containment_assessment(),
-        ) {
-            return;
-        }
         let (temp, paths, run_id, checkout) =
             strict_validation_worker_fixture("strict-val-resolve");
         let error = run_validation_process(
@@ -10750,7 +12242,7 @@ gamma
                 .is_some_and(|evidence| evidence.contains("could not be resolved")),
             "the terminal evidence must name the resolution failure: {owner}"
         );
-        let _ = fs::remove_dir_all(temp.path());
+        drop(temp);
     }
 
     // ---- P9.3: the run-facing validation evidence projection ----
@@ -10796,9 +12288,7 @@ gamma
         )
         .unwrap();
         let paths = test_paths(&base, &root);
-        let Some(owner) = bound_main_validation_owner(&paths, &root) else {
-            return;
-        };
+        let owner = bound_main_validation_owner(&paths, &root);
 
         let first = validate_project(
             &paths,
@@ -10862,9 +12352,7 @@ gamma
         )
         .unwrap();
         let paths = test_paths(&base, &root);
-        let Some(owner) = bound_main_validation_owner(&paths, &root) else {
-            return;
-        };
+        let owner = bound_main_validation_owner(&paths, &root);
 
         let first = validate_project(&paths, &root, p93_evidence_request(), &owner, None)
             .await
@@ -10912,46 +12400,6 @@ gamma
         let _ = fs::remove_dir_all(base);
     }
 
-    /// P10 measurement bench: validation cache miss (first run) versus cache
-    /// hit for one local deterministic command. Run with
-    /// `cargo test --lib -- --ignored p10_measure`.
-    #[tokio::test]
-    #[ignore = "P10 measurement bench"]
-    async fn p10_measure_validation_cache_hit_vs_miss() {
-        use std::time::Instant;
-        let base = temp_root();
-        let root = base.join("project");
-        fs::create_dir_all(&root).unwrap();
-        let command =
-            validation_command_for_argv("bench", STRICT_LOCAL_PROBE.map(String::from).to_vec());
-        let manifest = p92_manifest(&command);
-        let paths = test_paths(&base, &root);
-        let Some(owner) = bound_main_validation_owner(&paths, &root) else {
-            return;
-        };
-        let environment_commands = vec![&command];
-        for round in 0..5 {
-            let started = Instant::now();
-            let raw = run_validation_command(
-                &paths,
-                &root,
-                &manifest,
-                &command,
-                &environment_commands,
-                "bench-policy",
-                &owner,
-                Some(format!("bench-attempt-{round}")),
-            )
-            .await
-            .unwrap();
-            println!(
-                "P10-MEASURE validation_cache round={round} cache_hit={} {:?}",
-                raw.cache.hit,
-                started.elapsed()
-            );
-        }
-        let _ = fs::remove_dir_all(base);
-    }
 }
 
 
@@ -11228,6 +12676,7 @@ mod pre_f2_stabilization_tests {
         let authorization = crate::tools::OutsidePathAuthorization {
             blocked_operation_id: "blocked-1".to_string(),
             tool: "write_file".to_string(),
+            operation: "write".to_string(),
             canonical_target: canonical_target.clone(),
             workspace_root_id: workspace_root_id.clone(),
             source_session: "sess-1".to_string(),

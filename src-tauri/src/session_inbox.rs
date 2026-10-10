@@ -192,7 +192,9 @@ pub(crate) struct InboxItem {
     /// The transcript message this item corresponds to. Human input is a real
     /// user message that already sits at the transcript tail, so the item and
     /// the message are two views of one thing and the UI must not render a
-    /// second bubble for it. Agent/workflow items usually have none.
+    /// second bubble for it. Explicit inter-agent messages are also durable
+    /// visible transcript turns and carry this id; background workflow/report
+    /// delivery usually does not.
     pub message_id: Option<String>,
     /// Explicit durable authorization to resume a worker that was Paused when
     /// this exact item was accepted. Ordinary unread input never gains this
@@ -450,18 +452,6 @@ pub(crate) fn has_unread_non_human(paths: &CodeDwellerPaths, session_id: &str) -
         .unwrap_or(false)
 }
 
-/// Whether any human unread input is waiting.
-pub(crate) fn has_unread_human(paths: &CodeDwellerPaths, session_id: &str) -> bool {
-    crate::sessions::read_session_inbox(paths, session_id)
-        .map(|inbox| {
-            inbox
-                .unread()
-                .iter()
-                .any(|item| item.kind == InputKind::Human)
-        })
-        .unwrap_or(false)
-}
-
 /// Claim exactly ONE unread human item for a successor turn.
 ///
 /// Explicit interrupts (`Now`) come first, followed by FIFO order. Multiple
@@ -551,6 +541,49 @@ pub(crate) fn lease_human_item_for_request(
     })
 }
 
+/// Claim one exact Agent/Workflow inbox item for a foreground Main request
+/// whose initial model payload already contains that item's framed content.
+///
+/// This is the visible review-turn counterpart to
+/// `lease_human_item_for_request`: the renderer selected the exact durable
+/// workflow obligation and is about to execute it through the ordinary chat
+/// lifecycle. Marking `already_in_context` prevents the generic pass-boundary
+/// injector from duplicating the same report, while the normal provider-answer
+/// consumption boundary still retires it atomically.
+pub(crate) fn lease_non_human_item_for_request(
+    paths: &CodeDwellerPaths,
+    session_id: &str,
+    item_id: &str,
+    request_id: &str,
+) -> CommandResult<Option<InboxItem>> {
+    crate::sessions::mutate_session_inbox(paths, session_id, |inbox| {
+        let Some(item) = inbox
+            .items
+            .iter_mut()
+            .find(|candidate| candidate.item_id == item_id)
+        else {
+            return Ok(None);
+        };
+        if item.kind == InputKind::Human {
+            return Err(crate::commands::CommandError::InvalidInput(
+                "Human inbox items must use the Human successor-turn claim".to_string(),
+            ));
+        }
+        match &item.state {
+            InputState::Pending => {
+                item.state = InputState::QueuedToRequest {
+                    request_id: request_id.to_string(),
+                    leased_at: chrono::Local::now().to_rfc3339(),
+                    already_in_context: true,
+                };
+            }
+            InputState::QueuedToRequest { request_id: holder, .. } if holder == request_id => {}
+            InputState::QueuedToRequest { .. } | InputState::Consumed { .. } => return Ok(None),
+        }
+        Ok(Some(item.clone()))
+    })
+}
+
 /// Claim the Human items eligible for PostToolBatch absorption by an ACTIVE
 /// request's tool-result continuation.
 ///
@@ -621,7 +654,9 @@ pub(crate) fn lease_human_for_post_tool_batch(
 /// stricter: a Human course correction is structurally attached to a completed
 /// tool batch by [`lease_human_for_post_tool_batch`], never injected as a bare
 /// standalone user message at an arbitrary pass boundary. Agent and workflow
-/// items have no transcript turn of their own and use this generic path.
+/// items use this generic path. Some Agent items also have a durable visible
+/// transcript turn; that changes render chronology, not their lower authority
+/// or their generic pass-boundary delivery semantics.
 pub(crate) fn lease_non_human_for_request(
     paths: &CodeDwellerPaths,
     session_id: &str,
@@ -890,10 +925,41 @@ pub(crate) const SESSION_INBOX_CHANGED_EVENT: &str = "session-inbox-changed";
 /// consumers can also change unread state. The event makes both sides converge
 /// on the same durable inbox rather than inferring delivery from UI lifecycle.
 pub(crate) fn emit_inbox_changed(app: &tauri::AppHandle, session_id: &str) {
+    emit_inbox_changed_detail(app, session_id, false, false);
+}
+
+/// Emit the unread-set update plus a signal that delivery also appended a
+/// transcript message. Mounted run panes use this to reconcile immediately
+/// instead of showing the message only after the worker turn completes.
+pub(crate) fn emit_inbox_changed_with_transcript(
+    app: &tauri::AppHandle,
+    session_id: &str,
+    transcript_changed: bool,
+) {
+    emit_inbox_changed_detail(app, session_id, transcript_changed, false);
+}
+
+/// A durable non-Human item has arrived for an ordinary Main session and owes
+/// a real visible chat turn. The frontend may hydrate that Main session even
+/// when it is not currently mounted; delegated-run sessions never emit this.
+pub(crate) fn emit_main_inbox_wake(app: &tauri::AppHandle, session_id: &str) {
+    emit_inbox_changed_detail(app, session_id, false, true);
+}
+
+fn emit_inbox_changed_detail(
+    app: &tauri::AppHandle,
+    session_id: &str,
+    transcript_changed: bool,
+    wake_main: bool,
+) {
     let _ = tauri::Emitter::emit(
         app,
         SESSION_INBOX_CHANGED_EVENT,
-        serde_json::json!({ "sessionId": session_id }),
+        serde_json::json!({
+            "sessionId": session_id,
+            "transcriptChanged": transcript_changed,
+            "wakeMain": wake_main,
+        }),
     );
 }
 
@@ -911,6 +977,9 @@ pub(crate) fn recover_all(paths: &CodeDwellerPaths) {
     for entry in entries.flatten() {
         let path = entry.path();
         if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+            continue;
+        }
+        if !crate::sessions::session_path_within_recency_horizon(paths, &path) {
             continue;
         }
         let Some(session_id) = path.file_stem().and_then(|stem| stem.to_str()) else {
@@ -1086,6 +1155,22 @@ pub fn session_claim_human_input_for_request(
     request_id: String,
 ) -> CommandResult<bool> {
     Ok(lease_human_item_for_request(
+        paths.inner(),
+        &session_id,
+        &item_id,
+        &request_id,
+    )?
+    .is_some())
+}
+
+#[tauri::command]
+pub fn session_claim_non_human_input_for_request(
+    paths: tauri::State<'_, CodeDwellerPaths>,
+    session_id: String,
+    item_id: String,
+    request_id: String,
+) -> CommandResult<bool> {
+    Ok(lease_non_human_item_for_request(
         paths.inner(),
         &session_id,
         &item_id,
@@ -1384,6 +1469,66 @@ mod tests {
             unread[0].state,
             InputState::Pending,
             "a lease from a process that no longer exists must be reclaimed at boot"
+        );
+    }
+
+    #[test]
+    fn boot_recovery_does_not_scan_sessions_older_than_the_selected_horizon() {
+        let (_root, paths) = inbox_paths("boot-old");
+        let session_id = "sess-inbox-old";
+        crate::sessions::ensure_session(&paths, session_id, "Old parent").unwrap();
+        enqueue(&paths, session_id, report_item(session_id, "run-report:old")).unwrap();
+        lease_for_request(&paths, session_id, "req-from-dead-process").unwrap();
+        std::fs::write(
+            paths.config.join("session-trash-settings.json"),
+            br#"{"autoPurgeEnabled":true,"autoPurgeDays":7}"#,
+        )
+        .unwrap();
+        let session_path = paths.sessions.join(format!("{session_id}.json"));
+        let file = std::fs::OpenOptions::new().write(true).open(&session_path).unwrap();
+        let old = std::time::SystemTime::now()
+            - std::time::Duration::from_secs(8 * 24 * 60 * 60);
+        file.set_times(std::fs::FileTimes::new().set_modified(old)).unwrap();
+
+        recover_all(&paths);
+
+        let unread = unread_items(&paths, session_id).unwrap();
+        assert!(matches!(unread[0].state, InputState::QueuedToRequest { .. }));
+    }
+
+    #[test]
+    fn side_channel_inbox_write_does_not_refresh_session_activity_time() {
+        let (_root, paths) = inbox_paths("side-channel-activity");
+        let session_id = "sess-side-channel-activity";
+        crate::sessions::ensure_session(&paths, session_id, "Old parent").unwrap();
+        let session_path = paths.sessions.join(format!("{session_id}.json"));
+        let before_json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&session_path).unwrap()).unwrap();
+        let before_updated_at = before_json["updatedAt"].as_str().unwrap().to_string();
+        let old = std::time::SystemTime::now()
+            - std::time::Duration::from_secs(8 * 24 * 60 * 60);
+        let file = std::fs::OpenOptions::new().write(true).open(&session_path).unwrap();
+        file.set_times(std::fs::FileTimes::new().set_modified(old)).unwrap();
+        drop(file);
+        let before_modified = session_path.metadata().unwrap().modified().unwrap();
+
+        enqueue(
+            &paths,
+            session_id,
+            report_item(session_id, "run-report:side-channel"),
+        )
+        .unwrap();
+
+        let after_json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&session_path).unwrap()).unwrap();
+        let after_modified = session_path.metadata().unwrap().modified().unwrap();
+        assert_eq!(
+            after_json["updatedAt"].as_str().unwrap(), before_updated_at,
+            "backend inbox bookkeeping must not make an untouched session look recently active"
+        );
+        assert_eq!(
+            after_modified, before_modified,
+            "side-channel persistence must preserve filesystem activity time used by boot recency"
         );
     }
 
@@ -2421,31 +2566,40 @@ mod tests {
     }
 
     #[test]
-    fn test_review_workflow_dispatch_separation_from_generic_chat() {
-        let (_root, paths) = inbox_paths("review-dispatch-sep");
+    fn visible_review_item_is_claimed_exactly_as_preloaded_non_human_input() {
+        let (_root, paths) = inbox_paths("visible-review-dispatch");
         let session_id = "sess-parent-review";
         crate::sessions::ensure_session(&paths, session_id, "Parent").unwrap();
 
-        // Enqueue a workflow review item for the session
-        let mut item = new_item(InputKind::Workflow, session_id, "Subagent run-1 ready for review");
-        item.report_ids.push("run-1".to_string());
-        enqueue(&paths, session_id, item).unwrap();
+        let mut item = new_item(InputKind::Agent, session_id, "CODING 1 is ready for review");
+        item.sender.agent_name = Some("CODING 1".to_string());
+        let enqueued = enqueue(&paths, session_id, item).unwrap();
+        let item_id = enqueued.item_id().expect("enqueued item id").to_string();
 
-        // Assert unread items has the workflow item
-        let unread = unread_items(&paths, session_id).unwrap();
-        assert_eq!(unread.len(), 1);
-        assert_eq!(unread[0].kind, InputKind::Workflow);
+        assert!(
+            lease_one_human_for_request(&paths, session_id, "req-chat")
+                .unwrap()
+                .is_none(),
+            "a visible Agent review is not a Human successor bubble"
+        );
 
-        // Assert has_unread_human is false, so generic human chat turn does not claim it
-        assert!(!has_unread_human(&paths, session_id));
+        let claimed = lease_non_human_item_for_request(
+            &paths,
+            session_id,
+            &item_id,
+            "req-visible-review",
+        )
+        .unwrap()
+        .expect("the exact visible review item should be claimable");
 
-        // When leasing human items, none are leased
-        assert!(lease_one_human_for_request(&paths, session_id, "req-chat").unwrap().is_none());
-
-        // Workflow item remains pending for the review lifecycle
-        let unread_after = unread_items(&paths, session_id).unwrap();
-        assert_eq!(unread_after.len(), 1);
-        assert_eq!(unread_after[0].kind, InputKind::Workflow);
+        assert!(matches!(
+            claimed.state,
+            InputState::QueuedToRequest {
+                ref request_id,
+                already_in_context: true,
+                ..
+            } if request_id == "req-visible-review"
+        ));
     }
 
     #[test]

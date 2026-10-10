@@ -113,6 +113,19 @@ describe("commands are commands wherever they are written", () => {
 });
 
 describe("an embedded command keeps the user's sentence intact", () => {
+  test("/plan forwards the complete typed sentence and arms planning once", async () => {
+    const typed = "I need you to /plan a way to implement this cleanly";
+    const [embedded] = findEmbeddedSlashCommands(typed);
+    let armed = 0;
+    const result = await dispatchSlashCommand(`${embedded.token} ${embedded.rest}`, {
+      ...planningContext(async () => undefined),
+      armPlanFirst: () => { armed += 1; },
+      visibleMessage: typed,
+    });
+    expect(result.forwardMessage).toBe(typed);
+    expect(armed).toBe(1);
+  });
+
   test("the skill receives clean arguments while the transcript keeps the whole line", async () => {
     const sent: Array<{ args: string; visible?: string }> = [];
     const context = planningContext(async (_skill, args, visible) => {

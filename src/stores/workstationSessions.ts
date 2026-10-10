@@ -4,6 +4,7 @@ import {
   MAIN_WORKSPACE_SURFACE,
   WORKSTATION_LAYOUT_ID,
   closeWorkspaceSurface,
+  createWorkspaceTabGroup,
   defaultWorkspaceLayout,
   openWorkspaceSurface,
   sessionSurfaceRoutingId,
@@ -54,6 +55,28 @@ export function initializeWorkstation(): Promise<void> {
 
 function currentLayout() {
   return useWorkspaceLayoutStore.getState().layoutsBySession[WORKSTATION_LAYOUT_ID] ?? defaultWorkspaceLayout();
+}
+
+function replaceWorkstationWithSession(sessionId: string, title: string): void {
+  const routing = useSurfaceFocusStore.getState();
+  for (const surface of workspaceSurfaces(currentLayout())) {
+    const routingId = surface.kind === "main" ? sessionSurfaceRoutingId(surface.id)
+      : surface.kind === "subagent" ? `run:${surface.resourceId}`
+      : surface.ownerSessionId ? workstationPanelRoutingId(surface.id)
+      : null;
+    if (routingId && routingId in routing.sessionBySurface) routing.releaseSurface(routingId);
+  }
+
+  const surface: WorkspaceSurface = {
+    ...MAIN_WORKSPACE_SURFACE,
+    resourceId: sessionId,
+    title: title || "New session",
+  };
+  useWorkspaceLayoutStore
+    .getState()
+    .replaceLayout(WORKSTATION_LAYOUT_ID, createWorkspaceTabGroup([surface]));
+  routing.setSurfaceSession(sessionSurfaceRoutingId(surface.id), sessionId);
+  focusWorkstationView(surface);
 }
 
 export function focusWorkstationView(surface: WorkspaceSurface): void {
@@ -129,4 +152,28 @@ export async function createSessionInWorkstation(workspaceRoot?: string | null):
   const sessionId = store.getState().sessionId;
   if (!sessionId) throw new Error("The new session could not be created.");
   await openSessionInWorkstation(sessionId);
+}
+
+/**
+ * Start a brand-new chat as a brand-new workspace.
+ *
+ * Unlike createSessionInWorkstation(), this is intentionally destructive only
+ * to presentation: every currently open workspace panel is dismissed and the
+ * new session becomes the sole chat surface. Saved sessions and their data are
+ * untouched and remain available from the session catalog.
+ */
+export async function createSessionInCleanWorkstation(workspaceRoot?: string | null): Promise<void> {
+  await initializeWorkstation();
+  const store = createChatHistoryStore();
+  await store.getState().createNewSession(workspaceRoot ?? undefined);
+  const sessionId = store.getState().sessionId;
+  if (!sessionId) throw new Error("The new session could not be created.");
+  replaceWorkstationWithSession(sessionId, store.getState().sessionTitle);
+}
+
+/** Open a saved session as a clean workspace, preserving every saved session and its data. */
+export async function openSessionInCleanWorkstation(sessionId: string): Promise<void> {
+  await initializeWorkstation();
+  const store = await openSessionStore(sessionId);
+  replaceWorkstationWithSession(sessionId, store.getState().sessionTitle);
 }

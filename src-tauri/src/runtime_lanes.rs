@@ -156,7 +156,6 @@ pub struct RuntimeLaneResolution {
     pub lane_label: String,
     pub sidecar_name: String,
     pub binary_file: String,
-    pub external_bin: String,
     pub reason: String,
     pub compatible_fallbacks: Vec<RuntimeLane>,
     pub wsl_blocked_by_opt_in: bool,
@@ -187,6 +186,7 @@ pub struct RuntimeLaunchResolution {
     pub lane: RuntimeLane,
     pub sidecar_name: String,
     pub binary_file: String,
+    pub hardware_signature: String,
     pub parallel: u32,
     pub ffmpeg_available: bool,
     pub cuda_visible_devices: Option<String>,
@@ -308,6 +308,7 @@ pub(crate) fn resolve_launch_runtime(
         lane: state.resolved.lane,
         sidecar_name: state.resolved.sidecar_name.clone(),
         binary_file: state.resolved.binary_file.clone(),
+        hardware_signature: hardware_identity_signature(&state),
         parallel,
         ffmpeg_available: state.ffmpeg_available,
         cuda_visible_devices: cuda_visible_devices(&state.detection),
@@ -321,6 +322,30 @@ pub(crate) fn detection_hardware_summary(
     paths: &CodeDwellerPaths,
 ) -> CommandResult<RuntimeLaneState> {
     runtime_lane_state(app.clone(), paths, DEFAULT_MODEL_ESTIMATE_MB)
+}
+
+pub(crate) fn hardware_identity_signature(state: &RuntimeLaneState) -> String {
+    let detection = &state.detection;
+    serde_json::to_string(&json!({
+        "lane": state.resolved.lane,
+        "cudaVersion": detection.cuda_version,
+        "gpus": detection.gpus.iter().map(|gpu| json!({
+            "index": gpu.index,
+            "name": gpu.name,
+            "vramTotalMb": gpu.vram_total_mb,
+            "computeCapability": gpu.compute_capability,
+            "sm": gpu.sm,
+        })).collect::<Vec<_>>(),
+        "otherGpus": detection.other_gpus.iter().map(|gpu| json!({
+            "name": gpu.name,
+            "vendor": gpu.vendor,
+            "driverVersion": gpu.driver_version,
+            "vramTotalMb": gpu.vram_total_mb,
+        })).collect::<Vec<_>>(),
+        "os": detection.os,
+        "runningUnderWsl": detection.running_under_wsl,
+    }))
+    .unwrap_or_default()
 }
 
 fn state_from_detection(
@@ -470,7 +495,6 @@ fn resolve_lane(detection: &RuntimeDetection) -> RuntimeLaneResolution {
         lane_label: lane.as_str().to_string(),
         sidecar_name: lane.sidecar_name().to_string(),
         binary_file: lane.binary_file().to_string(),
-        external_bin: format!("binaries/{}", lane.sidecar_name()),
         reason,
         compatible_fallbacks,
         wsl_blocked_by_opt_in,

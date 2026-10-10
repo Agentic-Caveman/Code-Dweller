@@ -65,6 +65,7 @@ import {
   toolbarButtonClass,
 } from "./SharedPaintingToolbar";
 import { describeError } from "../../lib/describeError";
+import { useCaveWallStore } from "../../stores/caveWallStore";
 
 /**
  * Cave Wall: the persistent whiteboard home for paintings. New blank
@@ -88,6 +89,9 @@ export function CaveWallView({ onOpenChat }: { onOpenChat: () => void }) {
   const [summaries, setSummaries] = useState<PaintingSummaryDto[]>([]);
   const [open, setOpen] = useState<OpenPainting | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const rememberedPaintingId = useCaveWallStore((state) => state.openPaintingId);
+  const setRememberedPaintingId = useCaveWallStore((state) => state.setOpenPaintingId);
+  const [restoringPainting, setRestoringPainting] = useState(Boolean(rememberedPaintingId));
 
   const refresh = useCallback(() => {
     void paintingList()
@@ -107,11 +111,26 @@ export function CaveWallView({ onOpenChat }: { onOpenChat: () => void }) {
       if (painting.frame?.assetId) {
         frameBase64 = await paintingReadAsset(id, painting.frame.assetId).catch(() => null);
       }
+      setRememberedPaintingId(id);
       setOpen({ id, painting, frameBase64 });
     } catch (err) {
+      if (useCaveWallStore.getState().openPaintingId === id) {
+        setRememberedPaintingId(null);
+      }
       setError(describeError(err));
+    } finally {
+      setRestoringPainting(false);
     }
-  }, []);
+  }, [setRememberedPaintingId]);
+
+  useEffect(() => {
+    if (!rememberedPaintingId || open) {
+      setRestoringPainting(false);
+      return;
+    }
+    setRestoringPainting(true);
+    void openPainting(rememberedPaintingId);
+  }, [rememberedPaintingId, open, openPainting]);
 
   const createBlank = useCallback(async () => {
     try {
@@ -124,11 +143,12 @@ export function CaveWallView({ onOpenChat }: { onOpenChat: () => void }) {
         privacy: { incognito: focusedChatHistoryStore()?.getState().incognito ?? false, redactionsApplied: false },
       };
       const summary = await paintingSave(null, { schemaVersion: 1, painting: painting as unknown as Record<string, unknown> });
+      setRememberedPaintingId(summary.id);
       await openPainting(summary.id);
     } catch (err) {
       setError(describeError(err));
     }
-  }, [openPainting]);
+  }, [openPainting, setRememberedPaintingId]);
 
   if (open) {
     return (
@@ -136,11 +156,20 @@ export function CaveWallView({ onOpenChat }: { onOpenChat: () => void }) {
         key={open.id}
         source={open}
         onClose={() => {
+          setRememberedPaintingId(null);
           setOpen(null);
           refresh();
         }}
         onOpenChat={onOpenChat}
       />
+    );
+  }
+
+  if (restoringPainting) {
+    return (
+      <div className="absolute bottom-0 left-[60px] right-0 top-0 flex items-center justify-center">
+        <div className="mono text-ui text-[var(--text-muted)]">Reopening painting…</div>
+      </div>
     );
   }
 
@@ -252,6 +281,7 @@ function WallEditor({ source, onClose, onOpenChat }: { source: OpenPainting; onC
   const [busy, setBusy] = useState<null | "save" | "send">(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [dirty, setDirty] = useState(false);
+  const [dirtyRevision, setDirtyRevision] = useState(0);
   const [imageAssets, setImageAssets] = useState<Record<string, ResolvedImageAsset>>({});
   const surfaceRef = useRef<HTMLDivElement | null>(null);
   const panLast = useRef<{ x: number; y: number } | null>(null);
@@ -260,15 +290,84 @@ function WallEditor({ source, onClose, onOpenChat }: { source: OpenPainting; onC
   const imageAssetsRef = useRef(imageAssets);
   imageAssetsRef.current = imageAssets;
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const dirtyRef = useRef(false);
+  const basePaintingRef = useRef<Painting>(source.painting);
+  const latestDraftRef = useRef<Painting>(source.painting);
+  const draftSaveTimerRef = useRef<number | null>(null);
+  const draftSaveInFlightRef = useRef<Promise<unknown> | null>(null);
+
+  const markDirty = useCallback(() => {
+    dirtyRef.current = true;
+    setDirty(true);
+    setDirtyRevision((revision) => revision + 1);
+  }, []);
 
   const canvas = usePaintingCanvas({
     objects: source.painting.objects,
     counters: source.painting.labelCounters,
-    onDirty: () => setDirty(true),
+    onDirty: markDirty,
     zoom: camera.zoom,
     initialTool: "select", // matches wallTool's initial value — no sync effect
   });
   const { editingText } = canvas;
+
+  latestDraftRef.current = {
+    ...basePaintingRef.current,
+    title,
+    objects: canvas.objects,
+    labelCounters: canvas.counters,
+  };
+
+  // Persist the editable document independently of the expensive thumbnail /
+  // redaction bake. This protects marks when the Cave Wall surface is switched
+  // away from or remounted; explicit Save and Back still perform the full bake.
+  useEffect(() => {
+    if (dirtyRevision === 0) return;
+    if (draftSaveTimerRef.current !== null) {
+      window.clearTimeout(draftSaveTimerRef.current);
+    }
+    const timer = window.setTimeout(() => {
+      draftSaveTimerRef.current = null;
+      const pending = paintingSave(source.id, {
+        schemaVersion: 1,
+        painting: latestDraftRef.current as unknown as Record<string, unknown>,
+      });
+      draftSaveInFlightRef.current = pending;
+      void pending
+        .catch((err) => {
+          setNotice(`Draft save failed: ${describeError(err)}`);
+        })
+        .finally(() => {
+          if (draftSaveInFlightRef.current === pending) {
+            draftSaveInFlightRef.current = null;
+          }
+        });
+    }, 200);
+    draftSaveTimerRef.current = timer;
+    return () => {
+      window.clearTimeout(timer);
+      if (draftSaveTimerRef.current === timer) draftSaveTimerRef.current = null;
+    };
+  }, [dirtyRevision, source.id]);
+
+  // If navigation beats the debounce, issue one final lightweight persistence
+  // request from the latest refs. The Tauri command is already queued before
+  // React finishes unmounting, so session/view changes cannot silently erase
+  // the current marks.
+  useEffect(
+    () => () => {
+      if (!dirtyRef.current) return;
+      if (draftSaveTimerRef.current !== null) {
+        window.clearTimeout(draftSaveTimerRef.current);
+        draftSaveTimerRef.current = null;
+      }
+      void paintingSave(source.id, {
+        schemaVersion: 1,
+        painting: latestDraftRef.current as unknown as Record<string, unknown>,
+      }).catch(() => undefined);
+    },
+    [source.id],
+  );
 
   const hasFrame = Boolean(source.painting.frame);
   const frameWidth = source.painting.frame?.cssWidth ?? BLANK_WIDTH;
@@ -529,15 +628,22 @@ function WallEditor({ source, onClose, onOpenChat }: { source: OpenPainting; onC
     return () => window.removeEventListener("paste", onPaste);
   }, [editingText, importImageFromBlob]);
 
-  const save = useCallback(async () => {
-    if (busy) return;
+  const save = useCallback(async (): Promise<boolean> => {
+    if (busy) return false;
     setBusy("save");
     try {
+      if (draftSaveTimerRef.current !== null) {
+        window.clearTimeout(draftSaveTimerRef.current);
+        draftSaveTimerRef.current = null;
+      }
+      if (draftSaveInFlightRef.current) {
+        await draftSaveInFlightRef.current.catch(() => undefined);
+      }
       const objects = canvas.objects;
       const redactions = objects.filter((object) => object.mark.kind === "redact");
-      let nextFrameAssetId = source.painting.frame?.assetId ?? "";
+      let nextFrameAssetId = basePaintingRef.current.frame?.assetId ?? "";
       let nextFrame = frameBase64;
-      if (redactions.length > 0 && frameBase64 && source.painting.frame) {
+      if (redactions.length > 0 && frameBase64 && basePaintingRef.current.frame) {
         const baked = await bakeToPng({
           frameBase64,
           physicalWidth: Math.round(frameWidth * dpr),
@@ -565,31 +671,55 @@ function WallEditor({ source, onClose, onOpenChat }: { source: OpenPainting; onC
       const thumbAsset = await paintingSaveAsset(source.id, thumbPng);
       const editable = objects.filter((object) => object.mark.kind !== "redact");
       const next: Painting = {
-        ...source.painting,
+        ...basePaintingRef.current,
         title,
         objects: editable,
         labelCounters: canvas.counters,
-        frame: source.painting.frame ? { ...source.painting.frame, assetId: nextFrameAssetId } : undefined,
+        frame: basePaintingRef.current.frame
+          ? { ...basePaintingRef.current.frame, assetId: nextFrameAssetId }
+          : undefined,
         thumbnailAssetId: thumbAsset.assetId,
-        privacy: { ...source.painting.privacy, redactionsApplied: source.painting.privacy.redactionsApplied || redactions.length > 0 },
+        privacy: {
+          ...basePaintingRef.current.privacy,
+          redactionsApplied: basePaintingRef.current.privacy.redactionsApplied || redactions.length > 0,
+        },
       };
       await paintingSave(source.id, { schemaVersion: 1, painting: next as unknown as Record<string, unknown> });
       if (nextFrame !== frameBase64) setFrameBase64(nextFrame);
       if (editable.length !== objects.length) canvas.setObjects(editable, canvas.counters);
+      basePaintingRef.current = next;
+      latestDraftRef.current = next;
+      dirtyRef.current = false;
       setDirty(false);
       setNotice("Saved");
+      return true;
     } catch (err) {
       setNotice(`Save failed: ${describeError(err)}`);
+      return false;
     } finally {
       setBusy(null);
     }
   }, [busy, canvas, frameBase64, frameWidth, frameHeight, dpr, source, title, hasFrame, resolveImageAsset, resolveImageAssetAsync]);
 
+  const closeEditor = useCallback(async () => {
+    if (busy) return;
+    if (dirtyRef.current) {
+      const saved = await save();
+      if (!saved) return;
+    }
+    onClose();
+  }, [busy, onClose, save]);
+
   const sendToAgent = useCallback(async () => {
     if (busy) return;
     setBusy("send");
     try {
-      const painting: Painting = { ...source.painting, title, objects: canvas.objects, labelCounters: canvas.counters };
+      const painting: Painting = {
+        ...basePaintingRef.current,
+        title,
+        objects: canvas.objects,
+        labelCounters: canvas.counters,
+      };
       // Frameless paintings bake over a plain dark ground so the agent sees
       // exactly what the wall shows.
       const imageBase64 = await bakeToPng({
@@ -633,9 +763,9 @@ function WallEditor({ source, onClose, onOpenChat }: { source: OpenPainting; onC
             dirty={dirty}
             onTitleChange={(value) => {
               setTitle(value);
-              setDirty(true);
+              markDirty();
             }}
-            onBack={onClose}
+            onBack={() => void closeEditor()}
             backIcon={<ArrowLeft size={14} />}
           />
         }

@@ -1,8 +1,8 @@
-import { Eye, FileText, Folder, Globe, Grid2X2, Terminal, type LucideIcon } from "lucide-react";
+import { Diff, FileText, Folder, Globe, Grid2X2, Terminal, type LucideIcon } from "lucide-react";
 
-export const PANEL_IDS = ["viewport", "browser", "artifacts", "agents", "console", "projectRoot"] as const;
+export const PANEL_IDS = ["files", "diff", "browser", "artifacts", "agents", "console", "projectRoot"] as const;
 export const MAX_DOCKED_PANEL_WIDTH = 640;
-export const DEFAULT_VIEWPORT_DOCKED_WIDTH = 488;
+export const DEFAULT_CODE_DOCKED_WIDTH = 488;
 
 export type PanelId = (typeof PANEL_IDS)[number];
 export type PanelMode = "closed" | "docked" | "detached";
@@ -53,18 +53,30 @@ export interface PanelRuntimeState {
 }
 
 export const PANEL_CONFIG: Record<PanelId, PanelConfig> = {
-  viewport: {
-    id: "viewport",
-    label: "panel-viewport",
-    route: "viewport",
-    title: "Viewport - Code Dweller",
-    chromeTitle: "Viewport",
-    width: DEFAULT_VIEWPORT_DOCKED_WIDTH,
+  files: {
+    id: "files",
+    label: "panel-files",
+    route: "files",
+    title: "Code - Code Dweller",
+    chromeTitle: "Code",
+    width: DEFAULT_CODE_DOCKED_WIDTH,
     minWidth: 320,
     minHeight: 220,
-    icon: Eye,
+    icon: FileText,
     tone: "accent",
     defaultBounds: { x: 980, y: 120, width: 760, height: 560 } },
+  diff: {
+    id: "diff",
+    label: "panel-live-diff",
+    route: "diff",
+    title: "Live Diff - Code Dweller",
+    chromeTitle: "Live Diff",
+    width: DEFAULT_CODE_DOCKED_WIDTH,
+    minWidth: 360,
+    minHeight: 220,
+    icon: Diff,
+    tone: "accent",
+    defaultBounds: { x: 960, y: 120, width: 820, height: 620 } },
   browser: {
     id: "browser",
     label: "panel-browser",
@@ -72,7 +84,7 @@ export const PANEL_CONFIG: Record<PanelId, PanelConfig> = {
     title: "Browser - Code Dweller",
     chromeTitle: "Browser",
     // A browser opens at a width you can actually read a page in, not at the
-    // viewport panel's column width.
+    // code panel's column width.
     width: 760,
     minWidth: 360,
     minHeight: 240,

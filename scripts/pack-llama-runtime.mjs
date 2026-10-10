@@ -118,6 +118,7 @@ const ALLOWED_PATTERNS = [
   // Licence files that ride along with a vendored runtime. Text, not code, but
   // they are a redistribution condition -- dropping them is the one packaging
   // "cleanup" that turns shipping into a licence violation.
+  /^LICENSE\.llama\.cpp\.txt$/,
   /^LICENSE-LLVM-OpenMP$/,
   // Intel oneAPI runtime shipped in upstream's SYCL bundle. These are the
   // backend's dependencies, not optional extras -- dropping them was how an
@@ -194,8 +195,11 @@ for (const path of files) {
   // dest nests under llama/cuda13/ so the installed component dir mirrors the
   // bundled `binaries/llama/cuda13/` layout the runtime resolver expects. R2
   // keys stay flat, so changing dest only requires re-uploading the manifest.
-  // Installed layout mirrors the lane: deps/llama-runtime/llama/<lane>/...
-  const dest = `llama/${LANE}/${rel}`;
+  // This notice describes the exact patched SOURCE of this release and is
+  // part of the composite identity. It must live at the component root,
+  // rather than being overwritten by an older hard-coded installer notice.
+  // Other runtime DLLs are lane-local.
+  const dest = rel === "LICENSE.llama.cpp.txt" ? rel : `llama/${LANE}/${rel}`;
   if (size <= PART_SIZE) {
     uploads.push({ local: path, key: `${keyPrefix}/${rel}` });
     manifestFiles.push({ url: `${BASE_URL}/${keyPrefix}/${rel}`, sha256: sha256(path), dest });

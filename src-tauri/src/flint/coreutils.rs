@@ -785,15 +785,20 @@ fn glob_match(pattern: &str, value: &str) -> bool {
 /// shell's pathname matcher so `find -name` and `echo [ab].rs` cannot disagree
 /// about what a bracket expression means.
 pub(super) fn char_set_matches(set: &[char], ch: char) -> bool {
-    let (negated, set) = if set.first() == Some(&'!') || set.first() == Some(&'^') {
-        (true, &set[1..])
-    } else {
-        (false, set)
-    };
+    char_set_matches_with_mask(set, None, ch)
+}
+
+pub(super) fn char_set_matches_masked(set: &[char], mask: &[bool], ch: char) -> bool {
+    char_set_matches_with_mask(set, Some(mask), ch)
+}
+
+fn char_set_matches_with_mask(set: &[char], mask: Option<&[bool]>, ch: char) -> bool {
+    let is_active = |index: usize| mask.map_or(true, |mask| mask.get(index).copied().unwrap_or(false));
+    let negated = set.first().is_some_and(|ch| matches!(ch, '!' | '^')) && is_active(0);
     let mut matched = false;
-    let mut index = 0usize;
+    let mut index = if negated { 1 } else { 0 };
     while index < set.len() {
-        if index + 2 < set.len() && set[index + 1] == '-' {
+        if index + 2 < set.len() && set[index + 1] == '-' && is_active(index + 1) {
             if (set[index]..=set[index + 2]).contains(&ch) {
                 matched = true;
             }
@@ -1511,17 +1516,50 @@ pub fn nl(
     stdin: &[u8],
     context: &mut BuiltinContext<'_>,
 ) -> Result<CommandResult, FlintError> {
-    let files: Vec<String> = operands(args, &[]).iter().map(|value| value.to_string()).collect();
-    let input = read_single_input(&files, stdin, context, "nl")?;
-    let text = String::from_utf8_lossy(&input);
+    // `-ba` numbers blank lines too. The default leaves the number field blank
+    // for them, which is what the pinned reference does.
+    //
+    // Options are parsed explicitly rather than through `operands`, which drops
+    // anything option-shaped: that would silently swallow an unknown option and
+    // would also read `-ba` as a flag even after `--`, where it is a filename.
+    let mut number_all = false;
+    let mut files = Vec::new();
+    let mut options = true;
+    let mut index = 0usize;
+    while index < args.len() {
+        let arg = args[index].as_str();
+        if options && arg == "--" {
+            options = false;
+            index += 1;
+            continue;
+        }
+        if options && arg == "-ba" {
+            number_all = true;
+            index += 1;
+            continue;
+        }
+        if options && arg.len() > 1 && arg.starts_with('-') && arg != "-" {
+            return Ok(CommandResult::failure(format!("nl: unrecognized option '{arg}'\n")));
+        }
+        files.push(arg.to_string());
+        index += 1;
+    }
+    // Numbering runs continuously across files, so this takes every operand
+    // rather than the single-input path the other builtins use. Inputs are read
+    // per-file: a file with no trailing newline keeps its last line separate
+    // from the first line of the next operand.
+    let inputs = read_each_input(&files, stdin, context)?;
     let mut out = String::new();
     let mut number = 0usize;
-    for line in text.lines() {
-        if line.is_empty() {
-            out.push_str("       \n");
-        } else {
-            number += 1;
-            out.push_str(&format!("{number:>6}\t{line}\n"));
+    for bytes in inputs {
+        let text = String::from_utf8_lossy(&bytes);
+        for line in text.lines() {
+            if line.is_empty() && !number_all {
+                out.push_str("       \n");
+            } else {
+                number += 1;
+                out.push_str(&format!("{number:>6}\t{line}\n"));
+            }
         }
     }
     Ok(CommandResult::success(out.into_bytes()))
@@ -1532,15 +1570,97 @@ pub fn rev(
     stdin: &[u8],
     context: &mut BuiltinContext<'_>,
 ) -> Result<CommandResult, FlintError> {
-    let files: Vec<String> = operands(args, &[]).iter().map(|value| value.to_string()).collect();
-    let input = read_single_input(&files, stdin, context, "rev")?;
-    let text = String::from_utf8_lossy(&input);
+    // Options are parsed explicitly rather than through `operands`, which drops
+    // anything option-shaped and would silently swallow an unknown one. `--`
+    // ends option parsing, so a later `-ba` is a filename.
+    let mut files = Vec::new();
+    let mut options = true;
+    let mut index = 0usize;
+    while index < args.len() {
+        let arg = args[index].as_str();
+        if options && arg == "--" {
+            options = false;
+            index += 1;
+            continue;
+        }
+        if options && arg.len() > 1 && arg.starts_with('-') && arg != "-" {
+            return Ok(CommandResult::failure(format!("rev: unrecognized option '{arg}'\n")));
+        }
+        files.push(arg.to_string());
+        index += 1;
+    }
+    // `rev` accepts several inputs and reverses each in turn, so this reads them
+    // per-file rather than through the single-input path other builtins use.
+    let inputs = read_each_input(&files, stdin, context)?;
     let mut out = String::new();
-    for line in text.lines() {
-        out.push_str(&line.chars().rev().collect::<String>());
-        out.push('\n');
+    for bytes in inputs {
+        let text = String::from_utf8_lossy(&bytes);
+        // An unterminated final line stays unterminated, so the terminator is
+        // re-applied per line rather than by splitting on it.
+        let unterminated = !text.is_empty() && !text.ends_with('\n');
+        // `split` leaves a trailing empty piece after a final '\n'; that is the
+        // terminator, not a line, so it is dropped.
+        let mut lines: Vec<&str> = text.split('\n').collect();
+        if !unterminated {
+            lines.pop();
+        }
+        let last = lines.len().saturating_sub(1);
+        for (position, line) in lines.into_iter().enumerate() {
+            // Characters are reversed within each line; line order is kept.
+            out.extend(line.chars().rev());
+            // The final line of an unterminated input must stay unterminated.
+            if !unterminated || position != last {
+                out.push('\n');
+            }
+        }
     }
     Ok(CommandResult::success(out.into_bytes()))
+}
+
+/// Expand a `paste -d` delimiter list into separator strings.
+///
+/// The four escapes verified against GNU coreutils 8.32 are supported. Any
+/// other backslash form -- an unknown letter, a digit starting an octal escape,
+/// or a trailing backslash -- is refused rather than silently reinterpreted,
+/// because guessing at those would produce a separator the user never asked
+/// for. An empty list is meaningful: it yields empty separators, which is not
+/// the same as falling back to a tab.
+fn expand_delimiters(raw: &str) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    let mut chars = raw.chars();
+    while let Some(value) = chars.next() {
+        if value != '\\' {
+            out.push(value.to_string());
+            continue;
+        }
+        match chars.next() {
+            Some('t') => out.push("\t".to_string()),
+            Some('n') => out.push("\n".to_string()),
+            Some('r') => out.push("\r".to_string()),
+            Some('\\') => out.push("\\".to_string()),
+            Some(other) if other.is_ascii_digit() => {
+                return Err(format!(
+                    "delimiter list contains an unsupported octal escape: \\{other}"
+                ))
+            }
+            Some(other) => {
+                return Err(format!("delimiter list contains an unsupported escape: \\{other}"))
+            }
+            None => return Err("delimiter list ends with an unescaped backslash".to_string()),
+        }
+    }
+    Ok(out)
+}
+
+/// The separator for a given gap between fields.
+///
+/// The list cycles, so `-d ab` alternates gaps, and an empty list yields empty
+/// separators rather than silently reverting to a tab.
+fn separator_at(delimiters: &[String], position: usize) -> &str {
+    if delimiters.is_empty() {
+        return "";
+    }
+    delimiters[position % delimiters.len()].as_str()
 }
 
 pub fn paste(
@@ -1548,21 +1668,37 @@ pub fn paste(
     stdin: &[u8],
     context: &mut BuiltinContext<'_>,
 ) -> Result<CommandResult, FlintError> {
-    let mut delimiter = "\t".to_string();
+    let mut delimiters: Vec<String> = vec!["\t".to_string()];
+    let mut serial = false;
     let mut files = Vec::new();
     let mut index = 0usize;
     while index < args.len() {
         match args[index].as_str() {
+            "-s" => serial = true,
+            // `-d` consumes the following argument even when it is empty or
+            // looks like a filename, which is what makes `-d `` and `-d file`
+            // behave as the reference does rather than erroring.
             "-d" => {
                 index += 1;
-                delimiter = args.get(index).cloned().unwrap_or_else(|| "\t".to_string());
+                let Some(raw) = args.get(index) else {
+                    return Ok(CommandResult::failure(
+                        "paste: option requires an argument -- 'd'\n",
+                    ));
+                };
+                match expand_delimiters(raw) {
+                    Ok(expanded) => delimiters = expanded,
+                    Err(reason) => {
+                        return Ok(CommandResult::failure(format!("paste: {reason}\n")))
+                    }
+                }
+            }
+            "--" => {
+                files.extend(args[index + 1..].iter().cloned());
+                break;
             }
             value if !value.starts_with('-') || value == "-" => files.push(value.to_string()),
             other => {
-                return Err(FlintError::runtime(
-                    FlintErrorCode::UnsupportedConstruct,
-                    format!("paste supports -d and file operands; got {other}"),
-                ))
+                return Ok(CommandResult::failure(format!("paste: unrecognized option '{other}'\n")))
             }
         }
         index += 1;
@@ -1585,18 +1721,130 @@ pub fn paste(
         })
         .collect();
     let contents = contents?;
-    let rows = contents.iter().map(Vec::len).max().unwrap_or(0);
     let mut out = String::new();
-    for row in 0..rows {
-        let line = contents
-            .iter()
-            .map(|column| column.get(row).map(String::as_str).unwrap_or(""))
-            .collect::<Vec<_>>()
-            .join(&delimiter);
-        out.push_str(&line);
-        out.push('\n');
+    // The delimiter list cycles by separator position, so `-d ab` alternates the
+    // gaps between columns rather than repeating one separator throughout.
+    if serial {
+        // `-s` serializes: each input collapses to one output line whose own
+        // lines are joined by the delimiter list, cycling within the input.
+        for column in &contents {
+            for (position, line) in column.iter().enumerate() {
+                if position > 0 {
+                    out.push_str(separator_at(&delimiters, position - 1));
+                }
+                out.push_str(line);
+            }
+            out.push('\n');
+        }
+    } else {
+        let rows = contents.iter().map(Vec::len).max().unwrap_or(0);
+        for row in 0..rows {
+            for (index, column) in contents.iter().enumerate() {
+                if index > 0 {
+                    out.push_str(separator_at(&delimiters, index - 1));
+                }
+                out.push_str(column.get(row).map(String::as_str).unwrap_or(""));
+            }
+            out.push('\n');
+        }
     }
     Ok(CommandResult::success(out.into_bytes()))
+}
+
+/// When `comm` reports disordered input.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OrderCheck {
+    /// Report disorder only once the merge has produced an unpairable line.
+    ///
+    /// This is the default, and it is why two identical unsorted files stay
+    /// silent: every line pairs, so checking never activates. The gate is
+    /// global across both inputs, so one unpairable line enables checking for
+    /// both from that point on.
+    Default,
+    /// Always report disorder, and treat a report as fatal rather than a
+    /// warning, so processing stops at the first disorder.
+    Always,
+    /// Never report disorder.
+    Never,
+}
+
+/// One `comm` input plus the two-deep line history GNU keeps for it.
+///
+/// `current` is the line under comparison, `previous` the one before it and
+/// `before_previous` the one before that. The history is required because at
+/// end-of-file the last two lines are re-checked: an unpairable line may have
+/// been discovered since the previous refill, which is what activates the check.
+struct CommInput {
+    lines: Vec<String>,
+    /// Index of the next unread line.
+    cursor: usize,
+    current: Option<String>,
+    previous: Option<String>,
+    before_previous: Option<String>,
+    warned: bool,
+}
+
+impl CommInput {
+    fn load(context: &BuiltinContext<'_>, stdin: &[u8], name: &str) -> Result<Self, FlintError> {
+        let bytes = if name == "-" {
+            stdin.to_vec()
+        } else {
+            context.io.read(&resolve_path(context.cwd, name))?
+        };
+        let lines: Vec<String> = String::from_utf8_lossy(&bytes)
+            .lines()
+            .map(str::to_string)
+            .collect();
+        // The opening read is not order-checked, so seed `current` directly
+        // rather than going through `advance`.
+        let current = lines.first().cloned();
+        let cursor = usize::from(current.is_some());
+        Ok(Self { lines, cursor, current, previous: None, before_previous: None, warned: false })
+    }
+
+    /// Take the next line, rotating the history the way GNU rotates its buffers.
+    ///
+    /// `current` becomes `None` once the input is exhausted.
+    fn advance(&mut self) {
+        self.before_previous = self.previous.take();
+        self.previous = self.current.take();
+        self.current = self.lines.get(self.cursor).cloned();
+        if self.current.is_some() {
+            self.cursor += 1;
+        }
+    }
+
+    /// The pair to order-check after a refill: the last two lines at EOF, and
+    /// the previous and current lines otherwise.
+    fn check_pair(&self) -> (Option<&str>, Option<&str>) {
+        if self.current.is_some() {
+            (self.previous.as_deref(), self.current.as_deref())
+        } else {
+            (self.before_previous.as_deref(), self.previous.as_deref())
+        }
+    }
+}
+
+/// Whether a refill of `input` should be reported as disordered.
+///
+/// Returns false without looking at the lines when checking is off, when the
+/// input has already been reported once, or -- in the default mode -- before
+/// any unpairable line has been seen.
+fn is_disordered(
+    mode: OrderCheck,
+    seen_unpairable: bool,
+    input: &CommInput,
+    pair: (Option<&str>, Option<&str>),
+) -> bool {
+    if mode == OrderCheck::Never || input.warned {
+        return false;
+    }
+    if mode == OrderCheck::Default && !seen_unpairable {
+        return false;
+    }
+    let (Some(previous), Some(current)) = pair else { return false; };
+    // Byte order, matching memcmp2 rather than locale collation.
+    previous.as_bytes() > current.as_bytes()
 }
 
 pub fn comm(
@@ -1604,26 +1852,52 @@ pub fn comm(
     stdin: &[u8],
     context: &mut BuiltinContext<'_>,
 ) -> Result<CommandResult, FlintError> {
-    let suppress1 = args.iter().any(|arg| arg.contains('1') && arg.starts_with('-'));
-    let suppress2 = args.iter().any(|arg| arg.contains('2') && arg.starts_with('-'));
-    let suppress3 = args.iter().any(|arg| arg.contains('3') && arg.starts_with('-'));
-    let files = operands(args, &[]);
+    let mut suppress1 = false;
+    let mut suppress2 = false;
+    let mut suppress3 = false;
+    let mut order_check = OrderCheck::Default;
+    let mut files: Vec<String> = Vec::new();
+    let mut options = true;
+    for arg in args {
+        if options && arg == "--" {
+            options = false;
+            continue;
+        }
+        if options && arg == "--check-order" {
+            order_check = OrderCheck::Always;
+            continue;
+        }
+        if options && arg == "--nocheck-order" {
+            order_check = OrderCheck::Never;
+            continue;
+        }
+        // Column selectors may be bundled, as in `-12`.
+        let is_column_selector = options
+            && arg.len() > 1
+            && arg.starts_with('-')
+            && arg[1..].bytes().all(|byte| matches!(byte, b'1' | b'2' | b'3'));
+        if is_column_selector {
+            for byte in arg[1..].bytes() {
+                match byte {
+                    b'1' => suppress1 = true,
+                    b'2' => suppress2 = true,
+                    _ => suppress3 = true,
+                }
+            }
+            continue;
+        }
+        if options && arg.len() > 1 && arg.starts_with('-') {
+            return Ok(CommandResult::failure(format!("comm: unrecognized option '{arg}'\n")));
+        }
+        files.push(arg.clone());
+    }
     if files.len() != 2 {
         return Ok(CommandResult::failure("comm: expected exactly two files\n"));
     }
-    let read = |context: &BuiltinContext<'_>, name: &str| -> Result<Vec<String>, FlintError> {
-        let bytes = if name == "-" {
-            stdin.to_vec()
-        } else {
-            context.io.read(&resolve_path(context.cwd, name))?
-        };
-        Ok(String::from_utf8_lossy(&bytes)
-            .lines()
-            .map(str::to_string)
-            .collect())
-    };
-    let left = read(context, files[0])?;
-    let right = read(context, files[1])?;
+    let mut inputs = [
+        CommInput::load(context, stdin, &files[0])?,
+        CommInput::load(context, stdin, &files[1])?,
+    ];
     let column2_prefix = if suppress1 { "" } else { "\t" };
     let column3_prefix = match (suppress1, suppress2) {
         (false, false) => "\t\t",
@@ -1631,44 +1905,84 @@ pub fn comm(
         _ => "\t",
     };
     let mut out = String::new();
-    let (mut i, mut j) = (0usize, 0usize);
-    while i < left.len() || j < right.len() {
-        match (left.get(i), right.get(j)) {
-            (Some(a), Some(b)) if a == b => {
-                if !suppress3 {
-                    out.push_str(&format!("{column3_prefix}{a}\n"));
-                }
-                i += 1;
-                j += 1;
+    let mut stderr = String::new();
+    let mut seen_unpairable = false;
+
+    while inputs[0].current.is_some() || inputs[1].current.is_some() {
+        // GNU orders an exhausted input as if it held an infinitely large line,
+        // so the surviving input's lines all become unpairable.
+        let order = match (&inputs[0].current, &inputs[1].current) {
+            (None, _) => 1,
+            (_, None) => -1,
+            (Some(left), Some(right)) => match left.as_bytes().cmp(right.as_bytes()) {
+                std::cmp::Ordering::Less => -1,
+                std::cmp::Ordering::Equal => 0,
+                std::cmp::Ordering::Greater => 1,
+            },
+        };
+
+        let refill;
+        if order == 0 {
+            if !suppress3 {
+                let line = inputs[0].current.clone().unwrap_or_default();
+                out.push_str(&format!("{column3_prefix}{line}\n"));
             }
-            (Some(a), Some(b)) if a < b => {
+            refill = [true, true];
+        } else {
+            seen_unpairable = true;
+            if order < 0 {
                 if !suppress1 {
-                    out.push_str(&format!("{a}\n"));
+                    let line = inputs[0].current.clone().unwrap_or_default();
+                    out.push_str(&format!("{line}\n"));
                 }
-                i += 1;
-            }
-            (Some(_), Some(b)) => {
+                refill = [true, false];
+            } else {
                 if !suppress2 {
-                    out.push_str(&format!("{column2_prefix}{b}\n"));
+                    let line = inputs[1].current.clone().unwrap_or_default();
+                    out.push_str(&format!("{column2_prefix}{line}\n"));
                 }
-                j += 1;
+                refill = [false, true];
             }
-            (Some(a), None) => {
-                if !suppress1 {
-                    out.push_str(&format!("{a}\n"));
+        }
+
+        for (index, fill) in refill.iter().enumerate() {
+            if !fill {
+                continue;
+            }
+            inputs[index].advance();
+            if is_disordered(order_check, seen_unpairable, &inputs[index], inputs[index].check_pair()) {
+                inputs[index].warned = true;
+                stderr.push_str(&format!("comm: file {} is not in sorted order\n", index + 1));
+                // --check-order makes the first disorder fatal, which is why the
+                // trailing "input is not in sorted order" never appears for it.
+                if order_check == OrderCheck::Always {
+                    return Ok(CommandResult {
+                        status: 1,
+                        native_status: None,
+                        stdout: out.into_bytes(),
+                        stderr: stderr.into_bytes(),
+                        network: None,
+                    });
                 }
-                i += 1;
             }
-            (None, Some(b)) => {
-                if !suppress2 {
-                    out.push_str(&format!("{column2_prefix}{b}\n"));
-                }
-                j += 1;
-            }
-            (None, None) => break,
         }
     }
-    Ok(CommandResult::success(out.into_bytes()))
+
+    // Deferred to the very end, so the default mode reports the disorder as a
+    // warning per file and fails once, here.
+    let status = if inputs.iter().any(|input| input.warned) {
+        stderr.push_str("comm: input is not in sorted order\n");
+        1
+    } else {
+        0
+    };
+    Ok(CommandResult {
+        status,
+        native_status: None,
+        stdout: out.into_bytes(),
+        stderr: stderr.into_bytes(),
+        network: None,
+    })
 }
 
 // --- du / df / realpath / readlink / stat ------------------------------------
@@ -1677,10 +1991,9 @@ pub fn du(
     args: &[String],
     context: &mut BuiltinContext<'_>,
 ) -> Result<CommandResult, FlintError> {
-    // FLINT-FLAG-001: -h was discarded, so `du -sh` printed KiB at exit 0 as
-    // though human-readable sizes had been produced.
-    super::builtins::reject_unknown_flags_for("du", args, &["-s", "--summarize"])?;
-    let summarize = args.iter().any(|arg| arg == "-s" || arg == "--summarize");
+    super::builtins::reject_unknown_flags_for("du", args, &["-s", "--summarize", "-sh"])?;
+    let human_readable = args.iter().any(|arg| arg == "-sh");
+    let summarize = human_readable || args.iter().any(|arg| arg == "-s" || arg == "--summarize");
     let targets = operands(args, &[]);
     let targets: Vec<&str> = if targets.is_empty() { vec!["."] } else { targets };
     let mut out = String::new();
@@ -1689,9 +2002,15 @@ pub fn du(
         let mut lines = Vec::new();
         let total = du_walk(context, &root, target.trim_end_matches(['/', '\\']), summarize, &mut lines)?;
         if !summarize {
+            lines.pop(); // The walker includes the root; append it once below.
             out.push_str(&lines.join(""));
         }
-        out.push_str(&format!("{}\t{}\n", total.div_ceil(1024), target.trim_end_matches(['/', '\\'])));
+        let size = if human_readable {
+            human_size(total)
+        } else {
+            total.div_ceil(1024).to_string()
+        };
+        out.push_str(&format!("{size}\t{}\n", target.trim_end_matches(['/', '\\'])));
     }
     Ok(CommandResult::success(out.into_bytes()))
 }
@@ -1714,7 +2033,7 @@ fn du_walk(
         .map(|entry| {
             (
                 entry.file_name().to_string_lossy().to_string(),
-                entry.followable(),
+                entry.followable() && !entry.is_reparse(),
             )
         })
         .collect::<Vec<_>>();
@@ -1741,6 +2060,24 @@ fn du_walk(
         lines.push(format!("{}\t{display}\n", total.div_ceil(1024)));
     }
     Ok(total)
+}
+
+fn human_size(bytes: u64) -> String {
+    if bytes < 1024 {
+        return bytes.to_string();
+    }
+    const UNITS: &[&str] = &["K", "M", "G", "T", "P"];
+    let mut value = bytes as f64 / 1024.0;
+    let mut unit = 0usize;
+    while value >= 1024.0 && unit + 1 < UNITS.len() {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if value < 10.0 {
+        format!("{value:.1}{}", UNITS[unit])
+    } else {
+        format!("{:.0}{}", value.ceil(), UNITS[unit])
+    }
 }
 
 pub fn df(
@@ -1896,6 +2233,32 @@ pub fn kill(args: &[String], context: &mut BuiltinContext<'_>) -> Result<Command
 
 // --- shared helpers ----------------------------------------------------------
 
+/// Read every input in order, `-` meaning stdin, keeping the files separate.
+///
+/// Used by builtins whose numbering continues across operands. Each input is
+/// returned as its own chunk so a file lacking a trailing newline does not run
+/// into the first line of the next one, and returns `None` when there are no
+/// operands and stdin is the sole input.
+fn read_each_input(
+    files: &[String],
+    stdin: &[u8],
+    context: &mut BuiltinContext<'_>,
+) -> Result<Vec<Vec<u8>>, FlintError> {
+    if files.is_empty() {
+        return Ok(vec![stdin.to_vec()]);
+    }
+    let mut out = Vec::new();
+    for file in files {
+        let bytes = if file == "-" {
+            stdin.to_vec()
+        } else {
+            context.io.read(&resolve_path(context.cwd, file))?
+        };
+        out.push(bytes);
+    }
+    Ok(out)
+}
+
 fn read_single_input(
     files: &[String],
     stdin: &[u8],
@@ -1920,6 +2283,272 @@ mod tests {
 
     fn argv(words: &[&str]) -> Vec<String> {
         words.iter().map(|w| w.to_string()).collect()
+    }
+
+    /// The shared C44 behavioral fixture, captured from GNU coreutils 8.32.
+    ///
+    /// The same file drives the Standalone implementation, so the two are held
+    /// to one set of expectations rather than each restating them.
+    #[derive(serde::Deserialize)]
+    struct C44Fixture {
+        files: std::collections::BTreeMap<String, String>,
+        cases: Vec<C44Case>,
+        #[serde(default)]
+        refusals: Vec<C44Refusal>,
+    }
+
+    /// A form outside the owned scope. Both implementations must refuse it the
+    /// same way, so the expectation is the shared contract rather than a
+    /// capture from the reference.
+    #[derive(serde::Deserialize)]
+    struct C44Refusal {
+        id: String,
+        builtin: String,
+        args: Vec<String>,
+        #[serde(default)]
+        stderr: Option<String>,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct C44Case {
+        id: String,
+        builtin: String,
+        args: Vec<String>,
+        expected: C44Expected,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct C44Expected {
+        status: i32,
+        stdout: String,
+        stderr: String,
+    }
+
+    fn c44_fixture() -> C44Fixture {
+        serde_json::from_str(include_str!("../../flint-oracle/c44-cases-v1.json"))
+            .expect("C44 fixture parses")
+    }
+
+    #[test]
+    fn comm_and_nl_match_the_pinned_gnu_fixture() {
+        let fixture = c44_fixture();
+        assert!(fixture.cases.len() >= 9, "fixture lost cases");
+
+        for case in &fixture.cases {
+            // Every builtin is executed: skipping any of them would let the two
+            // implementations drift while the fixture blobs still matched.
+            assert!(
+                matches!(case.builtin.as_str(), "comm" | "nl" | "paste" | "rev"),
+                "{}: fixture names an unexpected builtin",
+                case.id
+            );
+            let workspace = tempfile::tempdir().unwrap();
+            for (name, content) in &fixture.files {
+                std::fs::write(workspace.path().join(name), content).unwrap();
+            }
+            let host = crate::flint::host::StandaloneHost::with_effective_path([]);
+            let io = crate::flint::io::FlintIo::new(&host);
+            let manifest =
+                crate::flint::manifest::CapabilityManifest::load(workspace.path(), &io).unwrap();
+            for name in case.args.iter().filter(|arg| fixture.files.contains_key(*arg)) {
+                io.authorize(crate::flint::io::AuthorizedPathEffect {
+                    kind: crate::flint::io::EffectKind::Read,
+                    path: workspace.path().join(name),
+                    recursive: false,
+                });
+            }
+            let mut cwd = workspace.path().to_path_buf();
+            let mut env = std::collections::BTreeMap::new();
+            let mut pending_exit = None;
+            let mut context = BuiltinContext {
+                io: &io,
+                cwd: &mut cwd,
+                env: &mut env,
+                host: &host,
+                manifest: &manifest,
+                pending_exit: &mut pending_exit,
+            };
+            let args: Vec<String> = case.args.clone();
+            let result = match case.builtin.as_str() {
+                "comm" => comm(&args, b"", &mut context),
+                "nl" => nl(&args, b"", &mut context),
+                "paste" => paste(&args, b"", &mut context),
+                "rev" => rev(&args, b"", &mut context),
+                other => panic!("unhandled builtin {other}"),
+            }
+            .unwrap_or_else(|error| panic!("{} returned error: {error:?}", case.id));
+
+            assert_eq!(
+                result.status, case.expected.status,
+                "{}: status mismatch (stderr {:?})",
+                case.id, String::from_utf8_lossy(&result.stderr)
+            );
+            assert_eq!(
+                String::from_utf8_lossy(&result.stdout),
+                case.expected.stdout,
+                "{}: stdout mismatch",
+                case.id
+            );
+            assert_eq!(
+                String::from_utf8_lossy(&result.stderr),
+                case.expected.stderr,
+                "{}: stderr mismatch",
+                case.id
+            );
+        }
+
+        for refusal in &fixture.refusals {
+            let workspace = tempfile::tempdir().unwrap();
+            for (name, content) in &fixture.files {
+                std::fs::write(workspace.path().join(name), content).unwrap();
+            }
+            let host = crate::flint::host::StandaloneHost::with_effective_path([]);
+            let io = crate::flint::io::FlintIo::new(&host);
+            let manifest =
+                crate::flint::manifest::CapabilityManifest::load(workspace.path(), &io).unwrap();
+            for name in refusal.args.iter().filter(|arg| fixture.files.contains_key(*arg)) {
+                io.authorize(crate::flint::io::AuthorizedPathEffect {
+                    kind: crate::flint::io::EffectKind::Read,
+                    path: workspace.path().join(name),
+                    recursive: false,
+                });
+            }
+            let mut cwd = workspace.path().to_path_buf();
+            let mut env = std::collections::BTreeMap::new();
+            let mut pending_exit = None;
+            let mut context = BuiltinContext {
+                io: &io,
+                cwd: &mut cwd,
+                env: &mut env,
+                host: &host,
+                manifest: &manifest,
+                pending_exit: &mut pending_exit,
+            };
+            let result = match refusal.builtin.as_str() {
+                "comm" => comm(&refusal.args, b"", &mut context),
+                "nl" => nl(&refusal.args, b"", &mut context),
+                "paste" => paste(&refusal.args, b"", &mut context),
+                "rev" => rev(&refusal.args, b"", &mut context),
+                other => panic!("unhandled builtin {other}"),
+            }
+            .unwrap_or_else(|error| panic!("{} returned error: {error:?}", refusal.id));
+
+            // A refusal must be a shell failure -- status 1, empty stdout, and
+            // the agreed stderr -- not a silent success and not a runtime error.
+            assert_eq!(result.status, 1, "{}: refusal must set status 1", refusal.id);
+            assert_eq!(
+                result.stdout.len(),
+                0,
+                "{}: refusal must not write stdout",
+                refusal.id
+            );
+            let want = refusal.stderr.clone().unwrap_or_default();
+            if !want.is_empty() {
+                assert_eq!(
+                    String::from_utf8_lossy(&result.stderr),
+                    want,
+                    "{}: refusal stderr mismatch",
+                    refusal.id
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn nl_numbers_blanks_with_ba_and_continues_across_files() {
+        let workspace = tempfile::tempdir().unwrap();
+        let host = crate::flint::host::StandaloneHost::with_effective_path([]);
+        let io = crate::flint::io::FlintIo::new(&host);
+        let manifest = crate::flint::manifest::CapabilityManifest::load(workspace.path(), &io)
+            .unwrap();
+        let f1 = workspace.path().join("one.txt");
+        let f2 = workspace.path().join("two.txt");
+        std::fs::write(&f1, b"one\n\nthree").unwrap();
+        std::fs::write(&f2, b"alpha\nbeta").unwrap();
+        // `nl` reads its operands, so authority for those reads must be declared
+        // before the call -- Flint refuses undeclared effects.
+        for path in [&f1, &f2] {
+            io.authorize(crate::flint::io::AuthorizedPathEffect {
+                kind: crate::flint::io::EffectKind::Read,
+                path: path.clone(),
+                recursive: false,
+            });
+        }
+        let mut cwd = workspace.path().to_path_buf();
+        let mut env = std::collections::BTreeMap::new();
+        let mut pending_exit = None;
+        let mut context = BuiltinContext {
+            io: &io,
+            cwd: &mut cwd,
+            env: &mut env,
+            host: &host,
+            manifest: &manifest,
+            pending_exit: &mut pending_exit,
+        };
+
+        // Default: blank lines are skipped and leave the number field empty.
+        let plain = nl(&argv(&["one.txt"]), b"", &mut context).unwrap();
+        assert_eq!(String::from_utf8(plain.stdout).unwrap(), "     1\tone\n       \n     2\tthree\n");
+
+        // `-ba`: every line is numbered, blanks included.
+        let all = nl(&argv(&["-ba", "one.txt"]), b"", &mut context).unwrap();
+        assert_eq!(String::from_utf8(all.stdout).unwrap(), "     1\tone\n     2\t\n     3\tthree\n");
+
+        // Multiple operands: numbering continues rather than restarting.
+        let multi = nl(&argv(&["one.txt", "two.txt"]), b"", &mut context).unwrap();
+        assert_eq!(
+            String::from_utf8(multi.stdout).unwrap(),
+            "     1\tone\n       \n     2\tthree\n     3\talpha\n     4\tbeta\n"
+        );
+    }
+
+    #[test]
+    fn du_formats_sizes_in_postorder_and_honors_read_effects() {
+        let workspace = tempfile::tempdir().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(workspace.path().join("Alpha/a")).unwrap();
+        std::fs::create_dir_all(workspace.path().join("Alpha/z")).unwrap();
+        std::fs::create_dir(workspace.path().join("Beta")).unwrap();
+        std::fs::write(workspace.path().join("Alpha/a/one.bin"), vec![b'a'; 512]).unwrap();
+        std::fs::write(workspace.path().join("Alpha/z/two.bin"), vec![b'z'; 1024]).unwrap();
+        std::fs::write(workspace.path().join("Beta/three.bin"), vec![b'b'; 1024]).unwrap();
+        std::fs::write(workspace.path().join("outside.bin"), vec![b'x'; 1536]).unwrap();
+
+        let host = crate::flint::host::StandaloneHost::with_effective_path([bin.path().to_path_buf()]);
+        let io = crate::flint::io::FlintIo::new(&host);
+        for target in [workspace.path().join("Alpha"), workspace.path().join("Beta")] {
+            io.authorize(crate::flint::io::AuthorizedPathEffect {
+                kind: crate::flint::io::EffectKind::Read,
+                path: target,
+                recursive: true,
+            });
+        }
+        let manifest = crate::flint::manifest::CapabilityManifest::load(workspace.path(), &io).unwrap();
+        let mut cwd = workspace.path().to_path_buf();
+        let mut env = std::collections::BTreeMap::new();
+        let mut pending_exit = None;
+        let mut context = BuiltinContext {
+            io: &io,
+            cwd: &mut cwd,
+            env: &mut env,
+            host: &host,
+            manifest: &manifest,
+            pending_exit: &mut pending_exit,
+        };
+
+        let human = du(&argv(&["-sh", "Alpha"]), &mut context).unwrap();
+        assert_eq!(human.stdout, b"1.5K\tAlpha\n");
+
+        let unapproved = du(&argv(&["-sh", "outside.bin"]), &mut context).unwrap_err();
+        assert!(unapproved.message.contains("undeclared Read effect"), "{unapproved:?}");
+
+        let postorder = du(&argv(&["Alpha"]), &mut context).unwrap();
+        assert_eq!(postorder.stdout, b"1\tAlpha/a\n1\tAlpha/z\n2\tAlpha\n");
+
+        let summaries = du(&argv(&["-s", "Alpha", "Beta"]), &mut context).unwrap();
+        assert_eq!(summaries.stdout, b"2\tAlpha\n1\tBeta\n");
+        let long_summaries = du(&argv(&["--summarize", "Alpha", "Beta"]), &mut context).unwrap();
+        assert_eq!(long_summaries.stdout, summaries.stdout);
     }
 
     #[test]
@@ -2102,9 +2731,9 @@ mod tests {
             &[".", "-name", "*.ts", "-o", "-name", "*.tsx"],
             &[".", "-path", "*/src/*.ts", "-type", "f", "-not", "-path", "*/node_modules/*"],
             &[".", "-maxdepth", "2", "-type", "f", "(", "-name", "package.json", "-o", "-name", "Cargo.toml", ")"],
-            &["C:\\Users\\munii\\.codedweller\\sessions", "-maxdepth", "1", "-type", "f", "-printf", "%T@ %p\\n"],
+            &["C:\\Users\\alice\\.codedweller\\sessions", "-maxdepth", "1", "-type", "f", "-printf", "%T@ %p\\n"],
             &[".", "-name", "*task*", "-o", "-name", "*sched*", "-o", "-name", "*status*"],
-            &["C:\\Users\\munii\\.codedweller", "-name", "*.sqlite", "-o", "-name", "*.db"],
+            &["C:\\Users\\alice\\.codedweller", "-name", "*.sqlite", "-o", "-name", "*.db"],
             &[".", "-name", "oauth-providers.json", "-not", "-path", "*/node_modules/*"],
             &["E:/experimental", "-maxdepth", "3", "-type", "d", "-name", "models", "-not", "-path", "*/node_modules/*"],
             &["config", "-type", "f", "-printf", "%s\\t%p\\n"],
@@ -2117,11 +2746,11 @@ mod tests {
             &["/e", "-maxdepth", "2", "-iname", "*commandcode*", "-o", "-maxdepth", "2", "-iname", "*command-code*"],
             &["$USERPROFILE/.codedweller", "-maxdepth", "4", "-iname", "*server*.exe", "-o", "-maxdepth", "4", "-iname", "llama*.exe"],
             &["$LOCALAPPDATA", "-iname", "*.dmp", "-newermt", "2026-08-10"],
-            &["$LOCALAPPDATA", "C:/Users/munii/.codedweller", "E:/.codedweller", "-maxdepth", "6", "-iname", "*Crashpad*", "-o", "-maxdepth", "6", "-iname", "EBWebView"],
+            &["$LOCALAPPDATA", "C:/Users/alice/.codedweller", "E:/.codedweller", "-maxdepth", "6", "-iname", "*Crashpad*", "-o", "-maxdepth", "6", "-iname", "EBWebView"],
             &[".", "-name", "corpus-v1.json", "-not", "-path", "*/node_modules/*"],
             &[".", "-iname", "*soul*", "-not", "-path", "*/node_modules/*", "-not", "-path", "*/target/*"],
             &[".", "-iname", "*flint_standalone*", "-o", "-iname", "*flint-standalone*"],
-            &["C:/Users/munii/AppData/Local/antigravity", "(", "-iname", "*brain*", "-o", "-iname", "*cascade*", ")"],
+            &["C:/Users/alice/AppData/Local/antigravity", "(", "-iname", "*brain*", "-o", "-iname", "*cascade*", ")"],
             &["src-tauri/flint-oracle", "-name", "*.json", "-o", "-name", "*.toml", "-o", "-name", "*.yaml"],
             &[".", "-newermt", "2026-08-04 13:20", "-not", "-path", "./node_modules/*", "-not", "-path", "./.git/*", "-type", "f"],
             &["~/.codex", "-name", "*.jsonl", "-newermt", "2026-08-04 12:00"],
@@ -2132,7 +2761,7 @@ mod tests {
             &[".", "-iname", "*parity*", "-not", "-path", "./target/*"],
             &[".", "-maxdepth", "2", "-type", "f", "-newermt", "2026-08-01"],
             &["$LOCALAPPDATA", "-iname", "*.db", "-o", "-iname", "*.sqlite*"],
-            &["C:/Users/munii/.codedweller", "-iname", "*.db", "-o", "-iname", "*.sqlite*"],
+            &["C:/Users/alice/.codedweller", "-iname", "*.db", "-o", "-iname", "*.sqlite*"],
             &[".", "-iname", "*.patch", "-not", "-path", "./node_modules/*", "-not", "-path", "./.git/*"],
             &[".", "-iname", "*manifest*", "-not", "-path", "./node_modules/*", "-not", "-path", "./.git/*"],
             &[".", "-name", "*opt-in-dependency*", "-not", "-path", "./.git/*"],
@@ -2159,7 +2788,7 @@ mod tests {
             &["src", "-name", "*chatHistory*test*", "-o", "-name", "*.test.ts", "-path", "*store*"],
             &[".", "-path", "./node_modules", "-prune", "-o", "-name", "*.test.ts", "-print"],
             &[".", "-maxdepth", "3", "-iname", "*fix*list*", "-o", "-maxdepth", "3", "-iname", "*fixes*.md"],
-            &["/c/Users/munii/.claude/projects", "-name", "*.jsonl", "-newermt", "2026-07-29", "!", "-newermt", "2026-07-30"],
+            &["/c/Users/alice/.claude/projects", "-name", "*.jsonl", "-newermt", "2026-07-29", "!", "-newermt", "2026-07-30"],
             &["/e/.codedweller", "-name", "*ledger*", "-o", "-name", "*frontier*"],
             &["/e/code_dweller_tauri_dev", "-maxdepth", "3", "-iname", "*caveman*", "-o", "-maxdepth", "3", "-iname", "*.prompt*"],
             &[".", "-path", "./.git", "-prune", "-o", "-type", "f", "-print"],

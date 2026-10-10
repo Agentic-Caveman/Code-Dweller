@@ -62,8 +62,16 @@ pub const ACTION_PERMISSION_CONTROL: &str = registry::PERMISSION_CONTROL_MUTATIO
 /// Whether an action class sits on a hard security boundary. The evaluator
 /// (autonomous.rs) and the settings model (permissions.rs) must agree on this,
 /// so both read the shared list.
+///
+/// One registry action is deliberately **not** a hard boundary:
+/// [`registry::UNCONTAINED_EXECUTION`]. A hard boundary can never be
+/// pre-approved, which would reduce containment bypass to "a human clicks yes
+/// on every single command". Containment bypass instead has to stay a normal
+/// protected permission so explicit approval, the configured permission
+/// boundary, allowlist/preapproval, autonomous/FAFO semantics and explicit
+/// denial all apply to it under the ordinary permission rules.
 pub fn is_hard_boundary_action_class(action_class: &str) -> bool {
-    registry::is_protected_action(action_class)
+    registry::is_protected_action(action_class) && action_class != registry::UNCONTAINED_EXECUTION
 }
 
 /// Fixed reason returned for every hard-denied permission-control mutation.
@@ -191,6 +199,61 @@ impl ClassifiedAction {
     }
 }
 
+/// The `matched_boundary` slug for the containment boundary. Mapped to
+/// [`registry::UNCONTAINED_EXECUTION`] by
+/// [`crate::protected_policy::builtin_key_for`], so the configured protected
+/// boundary policy governs it exactly like every other protected boundary.
+pub const CONTAINMENT_BOUNDARY: &str = "uncontained-execution";
+
+/// Fold a containment failure into permission resolution.
+///
+/// This is the whole point of the reorder: containment infrastructure failing
+/// is a *containment* failure, never a permission denial, and never a
+/// post-approval veto. It only changes **which permission the call needs**.
+/// The permission engine then decides it through the ordinary authority
+/// sources — configured boundary, allowlist/preapproval, autonomous/FAFO,
+/// explicit approval, explicit denial.
+///
+/// The original command's own classification is preserved: its ordinary
+/// permissions stay in `required_permissions`, and a classification that
+/// already sat on a stronger protected boundary keeps that boundary untouched.
+pub(crate) fn require_uncontained_execution(classified: &mut ClassifiedAction) {
+    if !classified
+        .required_permissions
+        .iter()
+        .any(|permission| permission == crate::execution_containment::UNCONTAINED_EXECUTION_PERMISSION)
+    {
+        classified
+            .required_permissions
+            .insert(0, crate::execution_containment::UNCONTAINED_EXECUTION_PERMISSION.to_string());
+    }
+    if classified.protected_boundary {
+        // A registered protected boundary — a protected location or another
+        // protected action — is genuinely stronger and keeps governing the
+        // call; the containment requirement stays an ordinary required
+        // permission the gate still evaluates. A soft review guard (for
+        // example `unresolved-execution-effects`) is not an authority
+        // statement, so containment describes the authority being crossed.
+        let stronger_boundary = crate::protected_policy::builtin_key_for(
+            classified.matched_boundary.as_deref().unwrap_or(""),
+        )
+        .is_some();
+        if stronger_boundary {
+            return;
+        }
+    }
+    classified.protected_boundary = true;
+    classified.matched_boundary = Some(CONTAINMENT_BOUNDARY.to_string());
+    classified.action_class = registry::UNCONTAINED_EXECUTION.to_string();
+    classified.user_facing_title = "Run outside restricted execution?".to_string();
+    classified.user_facing_risk =
+        "Restricted execution is unavailable for this command. Allow it to run under your normal Windows account?"
+            .to_string();
+    classified.reason =
+        "containment preflight reported containment_unavailable before permission resolution"
+            .to_string();
+}
+
 /// Classify a tool call into a `ClassifiedAction`. Roots are derived from the
 /// backend path layout (`paths`) rather than any hardcoded machine path.
 pub fn classify_action(
@@ -199,6 +262,43 @@ pub fn classify_action(
     paths: &CodeDwellerPaths,
 ) -> ClassifiedAction {
     match tool_name {
+        "mcp_server_list" => ClassifiedAction::new(
+            registry::READ,
+            "List MCP servers",
+            "Read a sanitized MCP server catalog without configuration secrets.",
+            "read configured MCP server statuses",
+        ).read(),
+        "mcp_server_upsert" => {
+            let enabled = args.get("enabled").and_then(Value::as_bool) == Some(true);
+            let transport = args.get("transport").and_then(Value::as_str).unwrap_or("");
+            let permissions: &[&str] = match (enabled, transport) {
+                (true, "stdio") => &[registry::WRITE, registry::RUN, registry::HOST_PERSISTENCE],
+                (true, "http") => &[registry::WRITE, registry::NETWORK_ACCESS, registry::HOST_PERSISTENCE],
+                _ => &[registry::WRITE],
+            };
+            let classified = if enabled {
+                // Enabling an MCP server establishes persistent executable or
+                // network behavior across app restarts. Agent-originated host
+                // persistence must route to review even under a standing Allow.
+                ClassifiedAction::protected(
+                    registry::HOST_PERSISTENCE,
+                    "Enable persistent Code Dweller MCP server",
+                    RISK_HOST_PERSISTENCE,
+                    "host-persistence",
+                    "enable persistent MCP server through the managed app configuration API",
+                )
+            } else {
+                ClassifiedAction::protected(
+                    registry::WRITE,
+                    "Configure Code Dweller MCP server",
+                    RISK_PROTECTED_APP,
+                    "app-config-authority",
+                    "update disabled MCP server through the managed app configuration API",
+                )
+            };
+            classified.with_permissions(permissions)
+                .with_resolved_paths(vec![normalize(&paths.config.join("mcp_servers.json").to_string_lossy())])
+        }
         "write_file" | "write_file_chunked" | "edit_file" | "apply_patch" => classify_file_target(args, paths),
         "run_command" => classify_command(args, paths),
         "read_file"
@@ -218,11 +318,7 @@ pub fn classify_action(
         | "wait_agent"
         | "run_process_check"
         | "echo_test"
-        // ask_user reads nothing and mutates nothing: it interrupts the user
-        // with a question. Classified read-only so it flows through the
-        // ordinary policy lane; an ANSWER still grants no authority — any
-        // authorization happens in the permission broker.
-        | "ask_user" => ClassifiedAction::new(
+        | "tracked_folder_read_file" => ClassifiedAction::new(
             registry::READ,
             "Read local state",
             "Normal read-only access.",
@@ -232,7 +328,8 @@ pub fn classify_action(
         "context_search" | "list_directory" | "search_files" | "search_large_file" =>
             classify_search_target(args, paths),
         "knowledge_search" | "knowledge_query" | "list_agents" | "git_status"
-        | "git_diff" | "git_branches" | "cave_tools_search" => ClassifiedAction::new(
+        | "git_diff" | "git_branches" | "cave_tools_search"
+        | "tracked_folders_list" | "tracked_folder_list_directory" | "tracked_folder_search" => ClassifiedAction::new(
             registry::SEARCH_LIST,
             "Search / list local state",
             "Normal local search or listing.",
@@ -261,7 +358,7 @@ pub fn classify_action(
             ),
         },
         "browser_fill" | "browser_select" | "browser_scroll" | "browser_press_key"
-        | "browser_wait_for" => ClassifiedAction::new(
+        | "browser_wait_for" | "browser_tabs" => ClassifiedAction::new(
             registry::BROWSING,
             "Browsing",
             "Normal browser interaction.",
@@ -295,7 +392,7 @@ pub fn classify_action(
         name if name.starts_with("mcp__") => {
             classify_mcp_action(name, crate::mcp::permission_metadata(name))
         }
-        "knowledge_write" | "stop_command_job" | "validate_project" | "delegate_agent"
+        "ask_user" | "knowledge_write" | "stop_command_job" | "validate_project" | "delegate_agent"
         | "message_agent" | "message_session" | "accept_agent" | "stop_agent"
         | "takeover_agent" | "plan_task_update" | "plan_resume_validate"
         // Run-lifecycle orchestration: pauses/resumes the run and swaps its
@@ -374,6 +471,13 @@ fn classify_read_target(
     let Some(mut classified) = classify_protected_path(&target, paths) else {
         return ordinary().with_resolved_paths(vec![target]);
     };
+    // The `.git` boundary protects mutation because config/hooks can change
+    // later Git execution. Merely reading HEAD, refs, config, or a worktree's
+    // small `.git` gitdir pointer is ordinary local inspection and must not
+    // inherit executable-metadata protection.
+    if classified.matched_boundary.as_deref() == Some("git-executable-metadata") {
+        return ordinary().with_resolved_paths(vec![target]);
+    }
     if classified.hard_deny {
         return ClassifiedAction::protected(
             registry::READ,
@@ -473,6 +577,22 @@ fn classify_protected_path(target: &str, paths: &CodeDwellerPaths) -> Option<Cla
     // contents determine whether the agent is allowed to act.
     if is_permission_gate_source(target, paths) {
         return Some(ClassifiedAction::hard_denied("permission-gate-source"));
+    }
+
+    if target
+        .split(std::path::MAIN_SEPARATOR)
+        .any(|component| component.eq_ignore_ascii_case(".git"))
+    {
+        return Some(
+            ClassifiedAction::protected(
+                registry::RUN,
+                "Change executable Git metadata",
+                "Git configuration and hooks can make later Git commands run programs with host authority.",
+                "git-executable-metadata",
+                "mutation of Git administration",
+            )
+            .with_permissions(&[registry::WRITE, registry::RUN]),
+        );
     }
 
     // Soul / boot: the cavemen souls and boot manifests.
@@ -1379,6 +1499,33 @@ mod tests {
     }
 
     #[test]
+    fn git_administration_writes_require_execution_authority() {
+        let paths = test_paths();
+        for target in [".git", ".git/config", ".git/hooks/post-checkout", "nested/.git/config"] {
+            let classified = classify_action("write_file", &write_args(target), &paths);
+            assert!(classified.protected_boundary, "{target}");
+            assert_eq!(classified.matched_boundary.as_deref(), Some("git-executable-metadata"));
+            assert!(classified.required_permissions.contains(&registry::WRITE.to_string()));
+            assert!(classified.required_permissions.contains(&registry::RUN.to_string()));
+        }
+        assert!(!classify_action("write_file", &write_args("src/.gitkeep"), &paths).protected_boundary);
+    }
+
+    #[test]
+    fn git_administration_reads_are_ordinary_read_only_inspection() {
+        let paths = test_paths();
+        for target in [".git/HEAD", ".git/config", ".git/refs/heads/main", "nested/.git"] {
+            let classified = classify_action("read_file", &write_args(target), &paths);
+            assert!(!classified.protected_boundary, "{target}: {classified:?}");
+            assert_eq!(classified.action_class, registry::READ);
+            assert!(classified.is_read);
+        }
+        let listed = classify_action("list_directory", &write_args(".git/refs"), &paths);
+        assert!(!listed.protected_boundary, "{listed:?}");
+        assert_eq!(listed.action_class, registry::SEARCH_LIST);
+    }
+
+    #[test]
     fn file_name_platform_awareness_checks() {
         let paths = test_paths();
         let authority = paths.source_root.join("src-tauri/src/permissions.rs");
@@ -1405,6 +1552,36 @@ mod tests {
             classified.matched_boundary.as_deref(),
             Some("secret-vault")
         );
+    }
+
+    #[test]
+    fn managed_mcp_configuration_uses_protected_permission_and_transport_facets() {
+        let paths = test_paths();
+        for (transport, enabled, expected) in [
+            ("stdio", true, Some(registry::RUN)),
+            ("http", true, Some(registry::NETWORK_ACCESS)),
+            ("stdio", false, None),
+        ] {
+            let args = BTreeMap::from([
+                ("transport".to_string(), serde_json::json!(transport)),
+                ("enabled".to_string(), serde_json::json!(enabled)),
+            ]);
+            let classified = classify_action("mcp_server_upsert", &args, &paths);
+            assert!(classified.protected_boundary);
+            assert!(!classified.hard_deny);
+            assert_eq!(classified.matched_boundary.as_deref(),
+                Some(if enabled { "host-persistence" } else { "app-config-authority" }));
+            assert!(classified.required_permissions.iter().any(|p| p == registry::WRITE));
+            if let Some(facet) = expected {
+                assert!(classified.required_permissions.iter().any(|p| p == facet));
+                assert!(classified.required_permissions.iter().any(|p| p == registry::HOST_PERSISTENCE));
+            } else {
+                assert_eq!(classified.required_permissions, vec![registry::WRITE]);
+            }
+        }
+        let read = classify_action("mcp_server_list", &BTreeMap::new(), &paths);
+        assert!(read.is_read);
+        assert_eq!(read.required_permissions, vec![registry::READ]);
     }
 
     #[test]
@@ -2366,10 +2543,24 @@ mod tests {
     #[test]
     fn protected_external_actions_keep_run_and_ordinary_effect_overlays() {
         let paths = test_paths();
-        let push = classify_action("run_command", &command_args("git push origin main"), &paths);
-        assert_eq!(push.action_class, registry::EXTERNAL_IRREVERSIBLE);
-        for permission in [registry::RUN, registry::NETWORK_ACCESS] {
-            assert!(push.required_permissions.contains(&permission.to_string()), "git push missing {permission}");
+        for command in [
+            "git push origin main",
+            "gh pr create --repo owner/repo --base main --head feature --title fix",
+        ] {
+            let classified = classify_action("run_command", &command_args(command), &paths);
+            assert_eq!(
+                classified.action_class,
+                registry::EXTERNAL_IRREVERSIBLE,
+                "{command}"
+            );
+            for permission in [registry::RUN, registry::NETWORK_ACCESS] {
+                assert!(
+                    classified
+                        .required_permissions
+                        .contains(&permission.to_string()),
+                    "{command} missing {permission}"
+                );
+            }
         }
     }
     // =======================================================================
@@ -2626,6 +2817,32 @@ mod tests {
     }
 
     #[test]
+    fn f7_5_tracked_folder_tools_are_classified_read_only() {
+        let paths = test_paths();
+        for tool in [
+            "tracked_folders_list",
+            "tracked_folder_list_directory",
+            "tracked_folder_search",
+        ] {
+            let classified = classify_action(tool, &BTreeMap::new(), &paths);
+            assert_eq!(classified.action_class, registry::SEARCH_LIST);
+            assert!(classified.is_read);
+            assert!(!classified.protected_boundary);
+            assert!(!classified.hard_deny);
+        }
+
+        let classified = classify_action(
+            "tracked_folder_read_file",
+            &BTreeMap::new(),
+            &paths,
+        );
+        assert_eq!(classified.action_class, registry::READ);
+        assert!(classified.is_read);
+        assert!(!classified.protected_boundary);
+        assert!(!classified.hard_deny);
+    }
+
+    #[test]
     fn local_and_remote_effects_require_only_the_boundaries_they_actually_cross() {
         let paths = test_paths();
 
@@ -2660,9 +2877,9 @@ mod tests {
     }
 
     #[test]
-    fn browser_navigation_and_search_use_browsing_not_network() {
+    fn browser_navigation_search_and_tabs_use_browsing_not_network() {
         let paths = test_paths();
-        for tool in ["browser_navigate", "browser_search", "brave_search"] {
+        for tool in ["browser_navigate", "browser_search", "browser_tabs", "brave_search"] {
             let classified = classify_action(tool, &BTreeMap::new(), &paths);
             assert_eq!(classified.action_class, registry::BROWSING, "{tool}");
             assert_eq!(classified.required_permissions, vec![registry::BROWSING.to_string()], "{tool}");
@@ -2732,5 +2949,104 @@ mod tests {
             known_as_unknown.len(), genuinely_unknown.len(), genuinely_unknown
         );
         assert!(known_as_unknown.is_empty(), "Flint-known corpus cases classified Unknown: {known_as_unknown:?}");
+    }
+    // -- containment / permission ordering (WS-PERM authority model) ----------
+
+    fn run_command_paths() -> CodeDwellerPaths {
+        CodeDwellerPaths::from_roots(
+            std::path::PathBuf::from("C:\\cd-containment-test\\appdata"),
+            "test".to_string(),
+            std::path::PathBuf::from("C:\\cd-containment-test\\project"),
+        )
+    }
+
+    #[test]
+    fn containment_failure_adds_uncontained_execution_without_dropping_ordinary_permissions() {
+        let paths = run_command_paths();
+        let mut args = std::collections::BTreeMap::new();
+        args.insert("command".to_string(), serde_json::json!("python script.py"));
+        let mut classified = classify_action("run_command", &args, &paths);
+        assert_eq!(classified.action_class, registry::RUN);
+
+        require_uncontained_execution(&mut classified);
+
+        // The containment failure became a permission REQUIREMENT …
+        assert_eq!(
+            classified.required_permissions.first().map(String::as_str),
+            Some(registry::UNCONTAINED_EXECUTION)
+        );
+        // … the command's own ordinary permissions are still required …
+        assert!(
+            classified
+                .required_permissions
+                .iter()
+                .any(|permission| permission == registry::RUN),
+            "the ordinary execution permission must survive: {:?}",
+            classified.required_permissions
+        );
+        // … and the call is now the protected containment boundary, so the
+        // configured permission boundary/allowlist can authorize it.
+        assert_eq!(classified.action_class, registry::UNCONTAINED_EXECUTION);
+        assert!(classified.protected_boundary);
+        assert_eq!(
+            classified.matched_boundary.as_deref(),
+            Some(CONTAINMENT_BOUNDARY)
+        );
+    }
+
+    #[test]
+    fn containment_prompt_describes_the_actual_authority_being_requested() {
+        let paths = run_command_paths();
+        let mut args = std::collections::BTreeMap::new();
+        args.insert("command".to_string(), serde_json::json!("python script.py"));
+        let mut classified = classify_action("run_command", &args, &paths);
+        require_uncontained_execution(&mut classified);
+        assert_eq!(
+            classified.user_facing_risk,
+            "Restricted execution is unavailable for this command. Allow it to run under your normal Windows account?"
+        );
+        assert_eq!(
+            classified.user_facing_title,
+            "Run outside restricted execution?"
+        );
+    }
+
+    #[test]
+    fn containment_failure_keeps_a_stronger_protected_boundary() {
+        let paths = run_command_paths();
+        let mut args = std::collections::BTreeMap::new();
+        args.insert("command".to_string(), serde_json::json!("python script.py"));
+        let mut classified = classify_action("run_command", &args, &paths);
+        // Simulate a call that already sits on a stronger registered boundary
+        // (the classifier emits the hyphenated `matched_boundary` slug).
+        classified.protected_boundary = true;
+        classified.matched_boundary = Some("os-destructive".to_string());
+        classified.action_class = registry::OS_DESTRUCTIVE.to_string();
+
+        require_uncontained_execution(&mut classified);
+
+        assert_eq!(classified.action_class, registry::OS_DESTRUCTIVE);
+        assert_eq!(
+            classified.matched_boundary.as_deref(),
+            Some("os-destructive"),
+            "the stronger boundary keeps governing the call"
+        );
+        assert_eq!(
+            classified.required_permissions.first().map(String::as_str),
+            Some(registry::UNCONTAINED_EXECUTION),
+            "the containment requirement is added but never replaces the stronger boundary"
+        );
+    }
+
+    #[test]
+    fn uncontained_execution_is_a_normal_protected_permission_not_a_hard_boundary() {
+        // A hard boundary can never be pre-approved, which would make
+        // containment bypass a per-command human click. It must stay a normal
+        // protected permission so every ordinary authority source applies.
+        assert!(registry::is_protected_action(registry::UNCONTAINED_EXECUTION));
+        assert!(!is_hard_boundary_action_class(registry::UNCONTAINED_EXECUTION));
+        // The other protected actions are unchanged.
+        assert!(is_hard_boundary_action_class(registry::HOST_PERSISTENCE));
+        assert!(is_hard_boundary_action_class(registry::OS_DESTRUCTIVE));
     }
 }

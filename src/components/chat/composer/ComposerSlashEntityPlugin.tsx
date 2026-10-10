@@ -1,6 +1,8 @@
 import { useEffect } from "react";
 import { useLexicalComposerContext } from "@lexical/react/LexicalComposerContext";
-import { $createTextNode, TextNode } from "lexical";
+import { $createTextNode, TextNode, type LexicalEditor } from "lexical";
+import { agentMentionSpans, type MentionAgent } from "../../../lib/agentMentions";
+import { AgentMentionNode } from "./AgentMentionNode";
 import {
   resolveSlashCommand,
   slashTokenSpans,
@@ -13,6 +15,29 @@ import {
 
 export interface ComposerSlashEntityPluginProps {
   commands: SlashCommandDefinition[];
+  agents?: MentionAgent[];
+}
+
+export function registerAgentMentions(editor: LexicalEditor, agents: MentionAgent[]) {
+  return editor.registerNodeTransform(TextNode, (node) => {
+    const following = node.getNextSibling()?.getTextContent() ?? "";
+    if (node instanceof AgentMentionNode) {
+      const match = agentMentionSpans(node.getTextContent() + (following || " "), agents)[0];
+      if (!match || match.agent.sessionId !== node.__sessionId) node.replace($createTextNode(node.getTextContent()));
+      return;
+    }
+    if (node.isTextEntity()) return;
+    const previous = node.getPreviousSibling();
+    if (previous instanceof AgentMentionNode && node.getTextContent() && !/^[\s.,!?;:)\]}]/.test(node.getTextContent())) {
+      previous.replace($createTextNode(previous.getTextContent()));
+    }
+    const span = agentMentionSpans(node.getTextContent() + following, agents)[0];
+    if (!span || span.end > node.getTextContentSize()) return;
+    let part = node;
+    if (span.start > 0) [, part] = part.splitText(span.start);
+    if (part.getTextContentSize() > span.end - span.start) part.splitText(span.end - span.start);
+    part.replace(new AgentMentionNode(span.agent.sessionId, part.getTextContent()));
+  });
 }
 
 /**
@@ -22,8 +47,11 @@ export interface ComposerSlashEntityPluginProps {
  */
 export function ComposerSlashEntityPlugin({
   commands,
+  agents,
 }: ComposerSlashEntityPluginProps) {
   const [editor] = useLexicalComposerContext();
+
+  useEffect(() => registerAgentMentions(editor, agents ?? []), [editor, agents]);
 
   useEffect(() => {
     return editor.registerNodeTransform(TextNode, (node: TextNode) => {
@@ -37,6 +65,7 @@ export function ComposerSlashEntityPlugin({
         }
         return;
       }
+      if (node.isTextEntity()) return;
 
       // Do not process non-entity text inside an existing SlashCommandNode
       if (node.getParent()?.getType() === "slash-command") {

@@ -5,9 +5,21 @@ import {
   usePlanArtifactStore,
 } from "./planArtifactStore";
 import type { ExecutionEvent } from "../ipc/executionStream";
-import { artifactPanelAlreadyVisible } from "../lib/artifactPanelOpener";
+import {
+  artifactPanelAlreadyVisible,
+  ensureResultArrivalPresenter,
+  hasPendingArtifactArrival,
+  resetResultArrivalPresenterForTests,
+} from "../lib/resultArrivalPresenter";
+import { useSurfaceFocusStore } from "./surfaceFocusStore";
 import { useSessionUiStore } from "./sessionUiStore";
-import { openSessionWorkspaceSurface, useWorkspaceLayoutStore } from "./workspaceLayoutStore";
+import { takeBrowserLocalOpen } from "../lib/browserLocalOpen";
+import {
+  closeSessionWorkspaceSurface,
+  openSessionWorkspaceSurface,
+  sessionWorkspaceHasSurface,
+  useWorkspaceLayoutStore,
+} from "./workspaceLayoutStore";
 
 /**
  * When the Artifacts panel shows up on its own.
@@ -32,6 +44,17 @@ function wrote(path: string, created: boolean, toolName = "write_file"): Executi
     toolName,
     ok: true,
     output: { path, created },
+  } as unknown as ExecutionEvent;
+}
+
+/** Current Code Mode write_file contract: it reports whether the file existed
+ * before the mutation, rather than a redundant `created` field. */
+function wroteWithExisted(path: string, existed: boolean, toolName = "write_file"): ExecutionEvent {
+  return {
+    type: "toolExecuted",
+    toolName,
+    ok: true,
+    output: { path, existed },
   } as unknown as ExecutionEvent;
 }
 
@@ -170,5 +193,233 @@ describe("the Artifacts panel arrives for a file that was created and presented"
     const state = projection();
     expect(state.deliverables).toHaveLength(2);
     expect(state.artifactFocusNonce).toBe(2);
+  });
+});
+
+describe("arrival follows the session's mode, never prose alone", () => {
+  const PAGE = String.raw`E:\project\site\index.html`;
+  const MODULE = String.raw`E:\project\src\helper.ts`;
+
+  beforeEach(() => {
+    usePlanArtifactStore.setState({ projections: {}, activeProjectionBySession: {} });
+  });
+
+  function answerIn(arrival: "created_documents" | "presented_created" | "presented_created_documents", markdown: string): void {
+    usePlanArtifactStore.getState().recognizeAnswerDeliverables(SESSION, markdown, arrival);
+  }
+
+  test("Caveman: a created document arrives even when the answer forgets its name", () => {
+    deliver(wrote(REPORT, true));
+    answerIn("created_documents", "Done — your report is ready.");
+
+    const state = projection();
+    expect(state.deliverables.map((artifact) => artifact.path)).toEqual([REPORT]);
+    expect(state.artifactFocusNonce).toBe(1);
+    expect(state.activeArtifactKey).toBe(`file:${REPORT}`);
+  });
+
+  test("Caveman: created source code is work, not a result", () => {
+    deliver(wrote(MODULE, true));
+    answerIn("created_documents", "Done.");
+
+    expect(projection().artifactFocusNonce).toBe(0);
+    expect(projection().deliverables).toEqual([]);
+  });
+
+  test("Caveman: an unnamed document never trusts prose — a path only mentioned stays listed, not arrived", () => {
+    answerIn("created_documents", `See ${NOTES}.`);
+    expect(projection().deliverables.map((artifact) => artifact.path)).toEqual([NOTES]);
+    expect(projection().artifactFocusNonce).toBe(0);
+  });
+
+  test("Caveman: several created documents are listed together, the newest takes focus, and none resurfaces later", () => {
+    deliver(wrote(REPORT, true));
+    deliver(wrote(PAGE, true));
+    answerIn("created_documents", "Both are done.");
+    expect(projection().deliverables).toHaveLength(2);
+    expect(projection().activeArtifactKey).toBe(`file:${PAGE}`);
+    expect(projection().artifactFocusNonce).toBe(1);
+
+    answerIn("created_documents", "Anything else?");
+    expect(projection().artifactFocusNonce).toBe(1);
+  });
+
+  test("Caveman: a document the user closed is not dragged back", () => {
+    usePlanArtifactStore.getState().closeArtifact(SESSION, `file:${REPORT}`);
+    deliver(wrote(REPORT, true));
+    answerIn("created_documents", "Done.");
+    expect(projection().artifactFocusNonce).toBe(0);
+  });
+
+  test("Agentic: created and handed over by name, exactly as before", () => {
+    deliver(wrote(REPORT, true));
+    answerIn("presented_created", "Done.");
+    expect(projection().artifactFocusNonce).toBe(0);
+    answerIn("presented_created", `Wrote ${REPORT}.`);
+    expect(projection().artifactFocusNonce).toBe(1);
+  });
+
+  test("Code: a named new source file is implementation and does not steal focus", () => {
+    deliver(wrote(MODULE, true));
+    answerIn("presented_created_documents", `Added ${MODULE}.`);
+    expect(projection().deliverables.map((artifact) => artifact.path)).toEqual([MODULE]);
+    expect(projection().artifactFocusNonce).toBe(0);
+  });
+
+  test("Code: a named new document still arrives", () => {
+    deliver(wrote(REPORT, true));
+    answerIn("presented_created_documents", `Migration notes: ${REPORT}`);
+    expect(projection().artifactFocusNonce).toBe(1);
+  });
+
+  test("Code: current existed:false write evidence recognizes a new HTML result", () => {
+    deliver(wroteWithExisted(PAGE, false));
+    answerIn("presented_created_documents", `Done. The file is at ${PAGE}`);
+    expect(projection().createdPaths).toContain(PAGE);
+    expect(projection().activeArtifactKey).toBe(`file:${PAGE}`);
+    expect(projection().artifactFocusNonce).toBe(1);
+  });
+
+  test("Code: completed no-crash report arrives from relative markdown link and trusted absolute write target", () => {
+    const report = String.raw`E:\code_dweller_tauri_dev\the_cave\2026-10-07-top-10-agent-harnesses-vs-code-dweller.md`;
+    deliver({
+      type: "toolExecuted", sessionId: SESSION, toolName: "write_file", ok: true,
+      output: { path: "the_cave/2026-10-07-top-10-agent-harnesses-vs-code-dweller.md", existed: false },
+      targetView: { path: report, summary: "Write comparison report" },
+    } as unknown as ExecutionEvent);
+    answerIn("presented_created_documents",
+      "Completed [Top 10 AI Coding-Agent Harnesses vs. Code Dweller](the_cave/2026-10-07-top-10-agent-harnesses-vs-code-dweller.md)");
+    expect(projection().createdPaths).toEqual([report]);
+    expect(projection().deliverables.map((artifact) => artifact.path)).toEqual([report]);
+    expect(projection().activeArtifactKey).toBe(`file:${report}`);
+    expect(projection().artifactFocusNonce).toBe(1);
+  });
+
+  test("a relative link cannot manufacture a deliverable without matching write evidence", () => {
+    answerIn("presented_created_documents", "[Read me](the_cave/unknown.md)");
+    expect(projection().deliverables).toEqual([]);
+    expect(projection().artifactFocusNonce).toBe(0);
+  });
+
+  test("reopening an older completed session restores its report from its saved tool timeline", () => {
+    const report = String.raw`E:\code_dweller_tauri_dev\the_cave\comparison.md`;
+    const message = {
+      role: "assistant", status: "ready",
+      content: "Completed [the comparison](the_cave/comparison.md)",
+      toolTimeline: {
+        schemaVersion: 2, host: { messageId: "assistant-1", source: "code" },
+        items: [{ kind: "toolGroup", id: "tool-group", title: "Wrote 1 file", tools: [{
+          toolCallId: "call-write", toolName: "write_file", status: "success",
+          target: { path: report, summary: "Write comparison.md" },
+          correlation: { toolCallId: "call-write" },
+          output: { text: JSON.stringify({ path: "the_cave/comparison.md", existed: false }) },
+        }] }],
+      },
+    };
+    usePlanArtifactStore.getState().restoreCompletedDeliverables(
+      SESSION, [message], "presented_created_documents");
+    expect(projection().deliverables.map((artifact) => artifact.path)).toEqual([report]);
+    expect(projection().activeArtifactKey).toBe(`file:${report}`);
+    expect(projection().artifactFocusNonce).toBe(0); // reopening is not a new arrival
+    usePlanArtifactStore.getState().restoreCompletedDeliverables(
+      SESSION, [message], "presented_created_documents");
+    expect(projection().deliverables).toHaveLength(1);
+  });
+
+  test("a saved created-file manifest restores docs even when tool detail was pruned", () => {
+    const report = String.raw`E:\code_dweller_tauri_dev\the_cave\later-report.md`;
+    usePlanArtifactStore.getState().restoreCompletedDeliverables(SESSION, [{
+      role: "assistant", status: "ready", content: "[Result](the_cave/later-report.md)",
+      producedArtifactPaths: [report],
+    }], "presented_created_documents");
+    expect(projection().deliverables.map((artifact) => artifact.path)).toEqual([report]);
+    expect(projection().artifactFocusNonce).toBe(0);
+  });
+});
+
+describe("arrival steals no focus from another session (§4.5, matrix N/O)", () => {
+  const A = "attention-a";
+  const B = "attention-b";
+  const REPORT_A = String.raw`E:\a\report.md`;
+  const REPORT_B = String.raw`E:\b\report.md`;
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
+
+  beforeEach(() => {
+    resetResultArrivalPresenterForTests();
+    usePlanArtifactStore.setState({ projections: {}, activeProjectionBySession: {} });
+    useWorkspaceLayoutStore.setState({ layoutsBySession: {} });
+    useSurfaceFocusStore.setState({ sessionBySurface: { "surface-1": A, "surface-2": B }, focusedSurfaceId: "surface-1" });
+    ensureResultArrivalPresenter();
+  });
+
+  test("a background session records its result without touching the foreground layout, and delivers it once when focused", async () => {
+    deliver(wrote(REPORT_B, true), B);
+    answer(`Wrote ${REPORT_B}`, B);
+    await settle();
+    expect(hasPendingArtifactArrival(B)).toBe(true);
+    expect(sessionWorkspaceHasSurface(B, "artifacts")).toBe(false);
+    expect(useWorkspaceLayoutStore.getState().layoutsBySession.__workstation__).toBeUndefined();
+
+    useSurfaceFocusStore.getState().focusSurface("surface-2");
+    await settle();
+    expect(sessionWorkspaceHasSurface(B, "artifacts")).toBe(true);
+    expect(hasPendingArtifactArrival(B)).toBe(false);
+  });
+
+  test("the foreground owning session opens its own result", async () => {
+    deliver(wrote(REPORT_A, true), A);
+    answer(`Wrote ${REPORT_A}`, A);
+    await settle();
+    expect(sessionWorkspaceHasSurface(A, "artifacts")).toBe(true);
+    expect(sessionWorkspaceHasSurface(B, "artifacts")).toBe(false);
+  });
+
+  test("a foreground HTML result opens the built-in Browser instead of Artifacts", async () => {
+    const page = String.raw`E:\a\page.html`;
+    deliver(wrote(page, true), A);
+    answer(`Wrote ${page}`, A);
+    await settle();
+
+    expect(sessionWorkspaceHasSurface(A, "browser")).toBe(true);
+    expect(sessionWorkspaceHasSurface(A, "artifacts")).toBe(false);
+    expect(takeBrowserLocalOpen(A)).toEqual({ path: page, sandboxHtml: true });
+  });
+
+  test("current write_file existed:false creation evidence auto-opens HTML", async () => {
+    const page = String.raw`E:\a\current-write-result.html`;
+    deliver(wroteWithExisted(page, false), A);
+    answer(`Done. The file is at ${page}`, A);
+    await settle();
+
+    expect(projection(A).createdPaths).toContain(page);
+    expect(sessionWorkspaceHasSurface(A, "browser")).toBe(true);
+    expect(takeBrowserLocalOpen(A)).toEqual({ path: page, sandboxHtml: true });
+  });
+
+  test("dismissed content is not reopened by duplicates, later mentions or unrelated store changes", async () => {
+    deliver(wrote(REPORT_A, true), A);
+    answer(`Wrote ${REPORT_A}`, A);
+    await settle();
+    closeSessionWorkspaceSurface(A, "artifacts");
+    expect(sessionWorkspaceHasSurface(A, "artifacts")).toBe(false);
+
+    answer(`Wrote ${REPORT_A} again`, A);
+    usePlanArtifactStore.getState().setActiveArtifact(A, `file:${REPORT_A}`);
+    // A mode switch is not an arrival: nothing in the opener depends on it,
+    // and no arrival nonce moves.
+    await settle();
+    expect(sessionWorkspaceHasSurface(A, "artifacts")).toBe(false);
+  });
+
+  test("a genuinely new result arrives once", async () => {
+    deliver(wrote(REPORT_A, true), A);
+    answer(`Wrote ${REPORT_A}`, A);
+    await settle();
+    closeSessionWorkspaceSurface(A, "artifacts");
+    const summary = String.raw`E:\a\summary.md`;
+    deliver(wrote(summary, true), A);
+    answer(`And ${summary}`, A);
+    await settle();
+    expect(sessionWorkspaceHasSurface(A, "artifacts")).toBe(true);
   });
 });

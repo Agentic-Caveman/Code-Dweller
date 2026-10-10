@@ -16,7 +16,7 @@
 //! else; the raster is produced by `CapturePreview` on our side, and every
 //! message is gated on ink mode having been armed from the app.
 
-use super::{on_ui, with_active_tab, HOST};
+use super::{on_ui, with_active_tab, with_pane, with_pane_mut};
 use crate::commands::{CommandError, CommandResult};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter};
@@ -65,6 +65,7 @@ struct RawInk {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InkCommit {
+    pub pane_id: String,
     pub frame: crate::paintings_capture::CapturedFrame,
     pub manifest: String,
     pub mark_count: usize,
@@ -113,17 +114,12 @@ fn manifest(marks: &[Mark], url: Option<&str>) -> String {
 
 /// Handle one raw message. Returns false when it is not ours, so the shared
 /// handler passes it on to the picker.
-pub(crate) fn accept_message(app: &AppHandle, raw: &str) -> bool {
+pub(crate) fn accept_message(app: &AppHandle, pane_id: &str, raw: &str) -> bool {
     if raw.len() > MAX_MESSAGE_BYTES || !raw.contains(INK_MARKER) {
         return false;
     }
     // Ink mode is the gate: a page cannot volunteer a painting unprompted.
-    let armed = HOST.with(|cell| {
-        cell.borrow()
-            .as_ref()
-            .map(|host| host.ink_active)
-            .unwrap_or(false)
-    });
+    let armed = with_pane(pane_id, |pane| Ok(pane.ink_active)).unwrap_or(false);
     if !armed {
         return true;
     }
@@ -134,28 +130,36 @@ pub(crate) fn accept_message(app: &AppHandle, raw: &str) -> bool {
 
     match ink.action.as_str() {
         "close" => {
-            set_armed(false);
+            set_armed(pane_id, false);
             let app = app.clone();
+            let pane_id = pane_id.to_string();
             // Teardown pumps the message loop, which cannot happen inside a
             // WebView2 event handler. Leave the handler first, then run it.
             queue(move || {
-                let _ = on_ui(&app, |_| teardown_script());
-                let _ = app.emit(INK_CLOSED_EVENT, serde_json::json!({}));
+                let pane = pane_id.clone();
+                let _ = on_ui(&app, move |_| teardown_script(&pane));
+                let _ = app.emit(
+                    INK_CLOSED_EVENT,
+                    serde_json::json!({ "paneId": pane_id }),
+                );
             });
         }
         "commit" => {
-            set_armed(false);
+            set_armed(pane_id, false);
             let app = app.clone();
+            let pane_id = pane_id.to_string();
             let marks = ink.marks;
             let url = ink.url;
             queue(move || {
                 // The toolbar has already hidden itself in the page, so the
                 // capture holds the page and the ink and nothing else.
-                let captured = super::capture_frame(&app);
-                let _ = on_ui(&app, |_| teardown_script());
+                let captured = super::capture_frame(&app, &pane_id);
+                let pane = pane_id.clone();
+                let _ = on_ui(&app, move |_| teardown_script(&pane));
                 match captured {
                     Ok(frame) => {
                         let payload = InkCommit {
+                            pane_id: pane_id.clone(),
                             frame,
                             manifest: manifest(&marks, url.as_deref()),
                             mark_count: marks.len(),
@@ -164,7 +168,10 @@ pub(crate) fn accept_message(app: &AppHandle, raw: &str) -> bool {
                         let _ = app.emit(INK_COMMITTED_EVENT, payload);
                     }
                     Err(error) => {
-                        let _ = app.emit(INK_CLOSED_EVENT, serde_json::json!({ "error": error }));
+                        let _ = app.emit(
+                            INK_CLOSED_EVENT,
+                            serde_json::json!({ "paneId": pane_id, "error": error }),
+                        );
                     }
                 }
             });
@@ -174,11 +181,10 @@ pub(crate) fn accept_message(app: &AppHandle, raw: &str) -> bool {
     true
 }
 
-fn set_armed(active: bool) {
-    HOST.with(|cell| {
-        if let Some(host) = cell.borrow_mut().as_mut() {
-            host.ink_active = active;
-        }
+fn set_armed(pane_id: &str, active: bool) {
+    let _ = with_pane_mut(pane_id, |pane| {
+        pane.ink_active = active;
+        Ok(())
     });
 }
 
@@ -192,13 +198,13 @@ fn queue<F: FnOnce() + Send + 'static>(work: F) {
     });
 }
 
-fn teardown_script() -> Result<(), String> {
-    run("(() => { try { if (window.__cdInkTeardown) window.__cdInkTeardown(); } catch (e) {} return 'off'; })()")
+fn teardown_script(pane_id: &str) -> Result<(), String> {
+    run(pane_id, "(() => { try { if (window.__cdInkTeardown) window.__cdInkTeardown(); } catch (e) {} return 'off'; })()")
 }
 
-fn run(script: &str) -> Result<(), String> {
+fn run(pane_id: &str, script: &str) -> Result<(), String> {
     let text = HSTRING::from(script);
-    with_active_tab(|core| {
+    with_active_tab(pane_id, |core| {
         // SAFETY: UI thread.
         unsafe {
             core.ExecuteScript(PCWSTR(text.as_ptr()), None)
@@ -209,13 +215,17 @@ fn run(script: &str) -> Result<(), String> {
 
 /// Turn ink mode on or off for the active tab.
 #[tauri::command]
-pub async fn browser_pane_set_ink(app: AppHandle, active: bool) -> CommandResult<()> {
+pub async fn browser_pane_set_ink(
+    app: AppHandle,
+    pane_id: String,
+    active: bool,
+) -> CommandResult<()> {
     on_ui(&app, move |_| {
-        set_armed(active);
+        set_armed(&pane_id, active);
         if active {
-            run(&ink_script())
+            run(&pane_id, &ink_script())
         } else {
-            teardown_script()
+            teardown_script(&pane_id)
         }
     })
     .map_err(CommandError::BrowserFailed)

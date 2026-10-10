@@ -34,8 +34,18 @@ pub struct HostSpawnOutput {
 pub trait FlintOutputSink: Send + Sync {
     fn stdout(&self, bytes: &[u8]);
     fn stderr(&self, bytes: &[u8]);
+    fn command_started(&self) {}
+    fn command_resumed(&self) {}
+    fn command_settling(&self) {}
+    fn started(&self, _pid: u32) {}
+    fn root_exited(&self, _pid: u32, _exit_code: Option<i32>) {}
     fn cancelled(&self) -> bool {
         false
+    }
+    /// Report a sink failure when the implementation can observe one. `None`
+    /// means no failure was reported; it does not claim durable persistence.
+    fn failure(&self) -> Option<String> {
+        None
     }
 }
 
@@ -65,8 +75,32 @@ pub struct CapabilityRequest {
     pub detail: String,
 }
 
+/// One requested use of a vaulted credential: which secret, sent where, and in
+/// what role. A grant covers exactly this triple, so approving a token as a
+/// bearer header for one origin never lets it travel to another origin or
+/// into a different header.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct CredentialSpend {
+    /// Normalized vault handle id (`ref-...`), never the raw value.
+    pub handle: String,
+    /// `scheme://host[:port]`, lowercased, default port elided.
+    pub origin: String,
+    /// Lowercased header name the value is placed in, or `BASIC_AUTH_ROLE`
+    /// for a `-u` password.
+    pub role: String,
+}
+
+/// The credential role a `curl -u` password is approved under.
+pub const BASIC_AUTH_ROLE: &str = "basic-auth";
+
 /// The narrow host interface Flint core executes against.
 pub trait FlintHost: Sync {
+    /// Backend-owned identity for the request that created this host, when
+    /// available. Flint still creates a distinct execution identity per run.
+    fn request_id(&self) -> Option<String> {
+        None
+    }
+
     /// Containment identity for a path: canonicalize existing components in
     /// OS order, resolve the nonexistent tail lexically, return a normalized
     /// comparison string (see `path_identity_standalone`).
@@ -90,6 +124,20 @@ pub trait FlintHost: Sync {
     /// handle. Production hosts leave this as a no-op; it deliberately carries
     /// no pathname so it cannot become another path-based operation.
     fn after_filesystem_authorized(&self) {}
+
+    /// Authorize a bound mutation that does not replace a whole file through
+    /// `commit_write_bound` — copy destinations and both sides of rename. The
+    /// core passes only already-resolved identity metadata; a host must not
+    /// reopen the logical path. Standalone hosts have no workspace boundary and
+    /// keep the default allow.
+    fn authorize_bound_path(
+        &self,
+        _identity: &str,
+        _logical_path: &Path,
+        _operation: &str,
+    ) -> std::io::Result<()> {
+        Ok(())
+    }
 
     /// Commit a write through an already-verified file handle. The handle is
     /// the operation target; the host must not reopen a pathname from it.
@@ -150,10 +198,36 @@ pub trait FlintHost: Sync {
         Err("host does not implement stable capability identity spawn".to_string())
     }
 
-    /// Authorize non-loopback HTTP egress for the `fetch` builtin. Loopback
-    /// never reaches this hook. Scheme and credential policy are enforced by
-    /// Flint's HTTP broker before this is consulted.
+    /// Legacy destination-only authorization for the `fetch` builtin.
     fn authorize_egress(&self, url: &str, url_host: &str) -> Result<(), String>;
+
+    /// Authorize the material that is about to leave through Flint HTTP.
+    /// Production hosts override this to apply the shared secret-egress DLP;
+    /// the default keeps legacy loopback and host-authorization behavior.
+    fn authorize_egress_request(
+        &self,
+        url: &str,
+        url_host: &str,
+        _inspectable: &str,
+    ) -> Result<(), String> {
+        if super::http::is_loopback_host(url_host) {
+            Ok(())
+        } else {
+            self.authorize_egress(url, url_host)
+        }
+    }
+
+    /// Resolve one vaulted credential handle for one authenticated `fetch`
+    /// (F3 Tier 1 use-API). The raw value is returned only to Flint's HTTP
+    /// broker, which places it in the outgoing request and nowhere else.
+    ///
+    /// The host owns authority: it must refuse unless the user has approved
+    /// this exact handle for this exact origin in this exact role. The default
+    /// refuses, so a host that has not implemented the boundary cannot spend.
+    fn resolve_credential(&self, spend: &CredentialSpend) -> Result<String, String> {
+        let _ = spend;
+        Err("this host cannot spend vaulted credentials".to_string())
+    }
 
     /// Deliver a typed capability request to the host's grant surface.
     fn capability_request(&self, request: &CapabilityRequest);
@@ -299,11 +373,6 @@ impl StandaloneHost {
             requests: Mutex::new(Vec::new()),
             path_entries: Some(paths.into_iter().collect()),
         }
-    }
-
-    /// Short alias for callers that model the controlled list as a PATH.
-    pub fn with_path(paths: Vec<PathBuf>) -> Self {
-        Self::with_effective_path(paths)
     }
 
     /// Capability requests emitted so far (embedder grant surface).

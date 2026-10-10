@@ -28,6 +28,20 @@ pub const EXTERNAL_IRREVERSIBLE: &str = "external_irreversible";
 pub const ARBITRARY_CODE_EVALUATION: &str = "arbitrary_code_evaluation";
 pub const PERMISSION_CONTROL_MUTATION: &str = "permission_control_mutation";
 
+/// Execution outside the configured containment boundary: running a command
+/// under the normal signed-in Windows account instead of the dedicated
+/// restricted-execution account.
+///
+/// This is a normal protected permission, not a one-off modal. It supports the
+/// same authority sources as every other protected action — explicit user
+/// approval, the configured permission boundary, allowlist/preapproval,
+/// autonomous/FAFO semantics under the existing permission rules, and explicit
+/// denial — precisely because containment bypass must never be reducible to
+/// "a human has to click yes every time". See
+/// [`crate::protected_boundary::is_hard_boundary_action_class`] for why it is
+/// deliberately excluded from the never-pre-approvable hard boundaries.
+pub const UNCONTAINED_EXECUTION: &str = "uncontained_execution";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PermissionKind {
@@ -66,6 +80,7 @@ pub const PROTECTED_ACTION_KEYS: &[&str] = &[
     UNKNOWN_EXECUTION,
     EXTERNAL_IRREVERSIBLE,
     ARBITRARY_CODE_EVALUATION,
+    UNCONTAINED_EXECUTION,
 ];
 
 pub const PROTECTED_LOCATIONS: &[PermissionDefinition] = &[
@@ -81,6 +96,7 @@ pub const PROTECTED_ACTIONS: &[PermissionDefinition] = &[
     PermissionDefinition { key: UNKNOWN_EXECUTION, label: "Unknown / opaque execution", description: "Execution whose effects Code Dweller genuinely cannot determine.", kind: PermissionKind::ProtectedAction, valid_policies: ACTION_POLICIES },
     PermissionDefinition { key: EXTERNAL_IRREVERSIBLE, label: "External irreversible actions", description: "Submissions, messages, purchases, transfers, and other external commitments.", kind: PermissionKind::ProtectedAction, valid_policies: ACTION_POLICIES },
     PermissionDefinition { key: ARBITRARY_CODE_EVALUATION, label: "Arbitrary code evaluation", description: "Evaluate arbitrary code in a browser or debug target.", kind: PermissionKind::ProtectedAction, valid_policies: ACTION_POLICIES },
+    PermissionDefinition { key: UNCONTAINED_EXECUTION, label: "Uncontained host execution", description: "Run a command under the normal signed-in Windows account when restricted execution (containment) is unavailable or off.", kind: PermissionKind::ProtectedAction, valid_policies: ACTION_POLICIES },
 ];
 
 pub fn capability(key: &str) -> Option<&'static PermissionDefinition> {
@@ -181,21 +197,33 @@ pub fn migrate_preapprovals(values: impl IntoIterator<Item = String>) -> Vec<Str
     next
 }
 
-#[derive(Debug, Default, Deserialize, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct PreApprovalFile {
     pre_approved: Vec<String>,
 }
 
-pub fn load_preapprovals(path: &Path) -> Result<Vec<String>, String> {
-    let original = match fs::read_to_string(path) {
-        Ok(body) => match serde_json::from_str::<PreApprovalFile>(&body) {
-            Ok(file) => file.pre_approved,
-            Err(_) => return Ok(Vec::new()),
-        },
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
+fn read_preapprovals(path: &Path) -> Result<Vec<String>, String> {
+    let body = match fs::read_to_string(path) {
+        Ok(body) => body,
+        Err(error)
+            if error.kind() == io::ErrorKind::NotFound
+                && matches!(
+                    fs::symlink_metadata(path),
+                    Err(missing) if missing.kind() == io::ErrorKind::NotFound
+                ) =>
+        {
+            return Ok(Vec::new());
+        }
         Err(error) => return Err(format!("read preapproval: {error}")),
     };
+    serde_json::from_str::<PreApprovalFile>(&body)
+        .map(|file| file.pre_approved)
+        .map_err(|error| format!("parse preapproval: {error}"))
+}
+
+pub fn load_preapprovals(path: &Path) -> Result<Vec<String>, String> {
+    let original = read_preapprovals(path)?;
     let migrated = migrate_preapprovals(original.clone());
     if migrated != original {
         save_preapprovals(path, &migrated)?;
@@ -204,6 +232,9 @@ pub fn load_preapprovals(path: &Path) -> Result<Vec<String>, String> {
 }
 
 pub fn save_preapprovals(path: &Path, pre_approved: &[String]) -> Result<(), String> {
+    // Validate before creating temp output so setters and migrations cannot
+    // overwrite corrupt or unreadable persisted state.
+    read_preapprovals(path)?;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|error| format!("create preapproval dir: {error}"))?;
     }
@@ -219,6 +250,126 @@ pub fn save_preapprovals(path: &Path, pre_approved: &[String]) -> Result<(), Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preapproval_missing_file_is_empty_without_creating_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("autonomous-preapproval.json");
+        assert_eq!(load_preapprovals(&path).unwrap(), Vec::<String>::new());
+        assert!(!path.exists());
+        assert!(!path.with_extension("json.tmp").exists());
+    }
+
+    #[test]
+    fn preapproval_current_file_loads_without_rewriting() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("autonomous-preapproval.json");
+        let bytes = br#"{ "preApproved": ["read", "run", "write"] }"#;
+        fs::write(&path, bytes).unwrap();
+        assert_eq!(load_preapprovals(&path).unwrap(), vec!["read", "run", "write"]);
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn preapproval_valid_legacy_file_migrates_after_parsing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("autonomous-preapproval.json");
+        fs::write(
+            &path,
+            br#"{"preApproved":["action:browser-read","action:browser-act","action:debug-read","action:debug-act","action:network-access"]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            load_preapprovals(&path).unwrap(),
+            vec!["browsing", "network_access"]
+        );
+        let bytes = fs::read(&path).unwrap();
+        let stored: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            stored,
+            serde_json::json!({"preApproved": ["browsing", "network_access"]})
+        );
+        assert_eq!(load_preapprovals(&path).unwrap(), vec!["browsing", "network_access"]);
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn preapproval_malformed_files_error_without_migration_or_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("autonomous-preapproval.json");
+        for bytes in [
+            b"".as_slice(),
+            b"{",
+            b"{}",
+            br#"{"preApproved":null}"#,
+            br#"{"preApproved":[true]}"#,
+            br#"{"preApproved":["action:network-access"]} trailing-corruption"#,
+        ] {
+            fs::write(&path, bytes).unwrap();
+            assert!(load_preapprovals(&path)
+                .unwrap_err()
+                .starts_with("parse preapproval:"));
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+            assert!(!path.with_extension("json.tmp").exists());
+        }
+    }
+
+    #[test]
+    fn preapproval_unreadable_path_errors_instead_of_becoming_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("autonomous-preapproval.json");
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join("evidence"), b"preserve").unwrap();
+        assert!(load_preapprovals(&path)
+            .unwrap_err()
+            .starts_with("read preapproval:"));
+        assert!(save_preapprovals(&path, &["read".to_string()])
+            .unwrap_err()
+            .starts_with("read preapproval:"));
+        assert_eq!(fs::read(path.join("evidence")).unwrap(), b"preserve");
+        assert!(!path.with_extension("json.tmp").exists());
+    }
+
+    #[test]
+    fn preapproval_invalid_utf8_errors_and_cannot_be_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("autonomous-preapproval.json");
+        let bytes = [0xff, 0xfe];
+        fs::write(&path, bytes).unwrap();
+        assert!(load_preapprovals(&path)
+            .unwrap_err()
+            .starts_with("read preapproval:"));
+        assert!(save_preapprovals(&path, &["read".to_string()])
+            .unwrap_err()
+            .starts_with("read preapproval:"));
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert!(!path.with_extension("json.tmp").exists());
+    }
+
+    #[test]
+    fn preapproval_save_refuses_corruption_before_touching_temp_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("autonomous-preapproval.json");
+        let bytes = br#"{"preApproved":["action:network-access"]"#;
+        fs::write(&path, bytes).unwrap();
+        let tmp = path.with_extension("json.tmp");
+        fs::write(&tmp, b"existing temp evidence").unwrap();
+        assert!(save_preapprovals(&path, &["run".to_string()])
+            .unwrap_err()
+            .starts_with("parse preapproval:"));
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert_eq!(fs::read(&tmp).unwrap(), b"existing temp evidence");
+    }
+
+    #[test]
+    fn preapproval_ordinary_save_creates_and_updates_valid_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config/autonomous-preapproval.json");
+        save_preapprovals(&path, &["read".to_string()]).unwrap();
+        assert_eq!(load_preapprovals(&path).unwrap(), vec!["read"]);
+        save_preapprovals(&path, &["run".to_string(), "write".to_string()]).unwrap();
+        assert_eq!(load_preapprovals(&path).unwrap(), vec!["run", "write"]);
+    }
 
     #[test]
     fn registry_keys_are_unique_and_action_policies_have_no_read_only() {

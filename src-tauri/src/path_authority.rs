@@ -257,6 +257,42 @@ fn question_text_mentions_path(question_text: &str, canonical_target: &str) -> b
         .contains(&crate::path_safety::normalize(canonical_target))
 }
 
+/// Consume every armed operation recorded for one tool, workspace, and source
+/// session, without narrowing on a target.
+///
+/// This exists for `run_command`, whose mutation target is not an argument: a
+/// Flint builtin reaches its target only at the final bound commit, so the
+/// dispatcher cannot recompute one canonical target the way a `path`
+/// argument lets it. These records are therefore a routing hint only — the
+/// permission broker still decides, and the exact-target test is made at the
+/// bound commit itself. Every mismatched field (tool, workspace, or session)
+/// matches nothing and leaves the records untouched.
+pub(crate) fn take_armed_for_tool_session(
+    tool: &str,
+    workspace_root_id: &str,
+    source_session: &str,
+) -> Vec<BlockedOperation> {
+    let Ok(mut records) = BLOCKED_OPERATIONS.lock() else {
+        return Vec::new();
+    };
+    purge_expired(&mut records, Instant::now());
+    let mut taken = Vec::new();
+    let mut retained = Vec::with_capacity(records.len());
+    for record in records.drain(..) {
+        if record.armed
+            && record.tool == tool
+            && record.workspace_root_id == workspace_root_id
+            && record.source_session == source_session
+        {
+            taken.push(record);
+        } else {
+            retained.push(record);
+        }
+    }
+    *records = retained;
+    taken
+}
+
 /// Consume an armed operation for a retried call. Consuming IS the start of a
 /// matching broker attempt: the caller must either complete the broker flow
 /// for this record or re-arm it. Every mismatched field returns None and

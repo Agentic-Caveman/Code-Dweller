@@ -1,11 +1,18 @@
 import { useEffect, useRef, useState } from "react";
-import { Check, Code2, FileText, FolderOpen, Globe, ListPlus, Loader2, MonitorPlay, RotateCcw, X } from "lucide-react";
+import { Check, Code2, ExternalLink, FileText, FolderOpen, Globe, ListPlus, Loader2, MonitorPlay, RotateCcw, X } from "lucide-react";
+import { modeExperiencePolicy, type ModeExperiencePolicy } from "../lib/interactionModePolicy";
+import { requestBrowserLocalOpen } from "../lib/browserLocalOpen";
+import { openPanelDocked } from "../panels/panelController";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import { planProjectionForSession, usePlanArtifactStore } from "../stores/planArtifactStore";
-import { useChatHistoryStoreForSurface } from "../stores/chatHistoryContext";
-import { useCodeModeStoreForSurface } from "../stores/codeModeContext";
+import { useChatHistoryStoreForSurface, useOptionalChatHistoryStore } from "../stores/chatHistoryContext";
 import { codeModeReadOutputArtifact } from "../ipc/codeMode";
+import type { AgentRunSource } from "../ipc/agentRuns";
 import { artifactOpenExternal, artifactPreviewOpen } from "../ipc/artifactPreview";
+import { resolveArtifactCitation } from "../lib/artifactCitation";
+import { CITATION_BASE_ORIGIN, parseSourceReference } from "../lib/sourceReference";
+import { openAgentRunSource } from "../lib/openAgentRunSource";
+import { openCodeSurface } from "../lib/openWorkspaceSurface";
 import {
   isDisplayableDeliverable,
   isHtmlDeliverable,
@@ -63,16 +70,71 @@ const STATUS_BADGES: Record<string, { label: string; className: string }> = {
 
 const MARKDOWN_EXTS = new Set(["md", "markdown"]);
 
+/** All Artifacts Markdown surfaces and the file header use the same source
+ * navigator as chat. A previewable document supplies its own base path;
+ * summaries and plans use the session's workspace-relative citation rules. */
+function openArtifactSourceLink(
+  href: string,
+  sessionId: string | null,
+  workspaceRoot: string | null,
+  documentPath: string | null,
+  onFailure: (message: string) => void,
+  options: { preferRawFile?: boolean } = {},
+): boolean {
+  const reference = documentPath
+    ? resolveArtifactCitation(href, documentPath)
+    : parseSourceReference(href);
+  if (!reference || !sessionId) {
+    if (href.startsWith(CITATION_BASE_ORIGIN)) {
+      onFailure("This local citation cannot be resolved from the artifact.");
+      return true;
+    }
+    return false;
+  }
+  const source: AgentRunSource = {
+    sourceId: `artifact-citation:${href}`,
+    toolCallId: `artifact-citation:${href}`,
+    toolName: "artifact_citation",
+    sourceKind: reference.url ? "web" : "repository",
+    label: href,
+    sourcePath: reference.path ?? null,
+    sourceUrl: reference.url ?? null,
+    viewKind: "citation",
+    lineStart: reference.lineStart ?? null,
+    lineEnd: reference.lineEnd ?? null,
+  };
+  onFailure("");
+  void openAgentRunSource(source, sessionId, workspaceRoot, openCodeSurface, options)
+    .catch((failure) => {
+      console.error("[artifacts] failed to open citation:", failure);
+      onFailure(`Could not open citation: ${String(failure)}`);
+    });
+  return true;
+}
+
 /** One produced file: header with reveal / open-in-editor, plus an inline
  *  preview of its content (best-effort — reveal always works even if the
  *  backend read is denied). */
-export function DeliverableCard({ artifact }: { artifact: DeliverableArtifact }) {
-  const codeMode = useCodeModeStoreForSurface();
-  const selectFile = codeMode((state) => state.selectFile);
-  const requestCodeTabFocus = codeMode((state) => state.requestCodeTabFocus);
+export function DeliverableCard({
+  artifact,
+  presentation = "full",
+}: {
+  artifact: DeliverableArtifact;
+  /**
+   * simple (Caveman): the result and how to look at it. workflow (Agentic):
+   * plus its type. full (Code): plus the system-browser escape hatch. The
+   * same file, the same preview; only the chrome differs.
+   */
+  presentation?: ModeExperiencePolicy["artifactPresentation"];
+}) {
+  // The card also renders outside a session surface; the Browser action then
+  // simply has no session to open in.
+  const ownerStore = useOptionalChatHistoryStore();
+  const ownerSessionId = ownerStore?.getState().sessionId ?? null;
   const displayable = isDisplayableDeliverable(artifact);
   const [content, setContent] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [linkError, setLinkError] = useState<string | null>(null);
   const [loading, setLoading] = useState(displayable);
 
   useEffect(() => {
@@ -99,15 +161,30 @@ export function DeliverableCard({ artifact }: { artifact: DeliverableArtifact })
 
   const reveal = () => void revealItemInDir(artifact.path).catch(() => undefined);
   const openInEditor = () => {
-    void selectFile(artifact.path);
-    requestCodeTabFocus();
+    // The header's Open action must navigate through the same workspace
+    // hydration/selection barrier as citations in chat and Artifacts.
+    openArtifactSourceLink(artifact.path, ownerSessionId,
+      ownerStore?.getState().workspaceRoot ?? null, null, setLinkError,
+      { preferRawFile: true });
   };
   const htmlPreviewable = isHtmlDeliverable(artifact);
   // Rendered preview lives in a dedicated window served by the sandboxed
   // artifactpreview:// protocol — the main webview's CSP (frame-src 'none',
   // script-src 'self') rightly refuses to run artifact scripts in-process.
   const openPreviewWindow = () => void artifactPreviewOpen(artifact.path).catch(() => undefined);
-  const openInBrowser = () => void artifactOpenExternal(artifact.path).catch(() => undefined);
+  const openInSystemBrowser = () => void artifactOpenExternal(artifact.path).catch(() => undefined);
+  // The internal Browser is the preferred viewer: authorized loopback, no
+  // server started for a static page.
+  const openInBrowser = () => {
+    if (!ownerSessionId) return;
+    requestBrowserLocalOpen(artifact.path, ownerSessionId);
+    void openPanelDocked("browser", ownerSessionId).catch(() => undefined);
+  };
+  const onSourceLink = (href: string): boolean => {
+    return openArtifactSourceLink(href, ownerSessionId,
+      ownerStore?.getState().workspaceRoot ?? null, artifact.path, setLinkError);
+  };
+  const full = presentation === "full";
 
   return (
     <div
@@ -120,12 +197,24 @@ export function DeliverableCard({ artifact }: { artifact: DeliverableArtifact })
         <span className="min-w-0 truncate text-xs font-semibold text-[var(--text-primary)]" title={artifact.path}>
           {artifact.filename}
         </span>
-        <span className="rounded border border-[var(--glass-border)] px-1.5 py-0.5 text-label uppercase tracking-wider text-[var(--text-secondary)]">
-          {artifact.ext || "file"}
-        </span>
+        {presentation !== "simple" && (
+          <span className="rounded border border-[var(--glass-border)] px-1.5 py-0.5 text-label uppercase tracking-wider text-[var(--text-secondary)]">
+            {artifact.ext || "file"}
+          </span>
+        )}
         <div className="ml-auto flex shrink-0 gap-1.5">
           {htmlPreviewable ? (
             <>
+              <button
+                type="button"
+                onClick={openInBrowser}
+                disabled={!ownerSessionId}
+                title="Open in the Browser"
+                data-testid="deliverable-open-internal-browser"
+                className="flex items-center gap-1 rounded-md border border-[var(--glass-border)] px-2 py-1 text-meta text-[var(--text-secondary)] hover:border-[var(--glass-border-hi)] hover:text-[var(--mode-accent)] disabled:opacity-50"
+              >
+                <Globe size={12} /> Open in Browser
+              </button>
               <button
                 type="button"
                 onClick={openPreviewWindow}
@@ -135,17 +224,21 @@ export function DeliverableCard({ artifact }: { artifact: DeliverableArtifact })
               >
                 <MonitorPlay size={12} /> Preview
               </button>
-              <button
-                type="button"
-                onClick={openInBrowser}
-                title="Open in your default browser"
-                data-testid="deliverable-open-browser"
-                className="flex items-center gap-1 rounded-md border border-[var(--glass-border)] px-2 py-1 text-meta text-[var(--text-secondary)] hover:border-[var(--glass-border-hi)] hover:text-[var(--mode-accent)]"
-              >
-                <Globe size={12} /> Browser
-              </button>
+              {full && (
+                <button
+                  type="button"
+                  onClick={openInSystemBrowser}
+                  title="Open in your default browser"
+                  data-testid="deliverable-open-browser"
+                  className="flex items-center gap-1 rounded-md border border-[var(--glass-border)] px-2 py-1 text-meta text-[var(--text-secondary)] hover:border-[var(--glass-border-hi)] hover:text-[var(--mode-accent)]"
+                >
+                  <ExternalLink size={12} /> System browser
+                </button>
+              )}
             </>
           ) : null}
+          {/* Not promoted is not forbidden: the Code viewer stays one click
+              away in every presentation. */}
           {displayable ? (
             <button
               type="button"
@@ -168,6 +261,7 @@ export function DeliverableCard({ artifact }: { artifact: DeliverableArtifact })
           </button>
         </div>
       </div>
+      {linkError ? <div role="alert" className="mb-2 text-xs text-[var(--accent-red,#d9534f)]">{linkError}</div> : null}
       {displayable ? (
         loading ? (
           <div className="flex items-center gap-2 py-3 text-xs text-[var(--text-secondary)]">
@@ -177,7 +271,7 @@ export function DeliverableCard({ artifact }: { artifact: DeliverableArtifact })
           <div className="py-2 text-xs text-[var(--text-secondary)] opacity-80">{error}</div>
         ) : content !== null ? (
           MARKDOWN_EXTS.has(artifact.ext) ? (
-            <MarkdownView markdown={content} />
+            <MarkdownView markdown={content} onSourceLink={onSourceLink} />
           ) : (
             <pre className="max-h-[420px] overflow-auto rounded-md bg-[rgba(12,12,14,0.5)] p-3 text-ui leading-[1.5] text-[var(--text-primary)]">
               {content}
@@ -206,6 +300,7 @@ export function ArtifactsTab() {
   // This panel renders inside one session's surface, so it projects that
   // session's plan rather than whichever session moved the cursor last.
   const activeSessionId = useChatHistoryStoreForSurface()((state) => state.sessionId);
+  const workspaceRoot = useChatHistoryStoreForSurface()((state) => state.workspaceRoot);
   const projection = usePlanArtifactStore((state) => planProjectionForSession(state, activeSessionId));
   const current = projection.current;
   const summary = projection.summary;
@@ -223,11 +318,17 @@ export function ArtifactsTab() {
   const selectPlan = usePlanArtifactStore((state) => state.selectPlan);
   const resumePlan = useChatHistoryStoreForSurface()((state) => state.resumePlan);
   const resumeError = useChatHistoryStoreForSurface()((state) => state.lastError);
+  // Produced files present by mode; the /plan gate below does not — plan
+  // acceptance, revision and resume are the same explicit workflow everywhere.
+  const artifactPresentation = modeExperiencePolicy(
+    useChatHistoryStoreForSurface()((state) => state.interactionMode),
+  ).artifactPresentation;
 
   const [noteOpen, setNoteOpen] = useState(false);
   const [note, setNote] = useState("");
   const [resuming, setResuming] = useState(false);
   const [reopenOpen, setReopenOpen] = useState(false);
+  const [navigationError, setNavigationError] = useState("");
   const reopenRef = useRef<HTMLDivElement | null>(null);
 
   // Close the reopen dropdown on an outside click.
@@ -261,7 +362,10 @@ export function ArtifactsTab() {
 
   if (allTabs.length === 0) {
     return (
-      <div className="flex h-full flex-col items-center justify-center gap-2 p-6 text-[var(--text-secondary)]">
+      // `w-full min-w-0`: the workspace mounts this as a flex item, so without
+      // it the tab is only as wide as its text and "centered" centres inside
+      // that narrow box rather than in the panel.
+      <div className="flex h-full w-full min-w-0 flex-col items-center justify-center gap-2 p-6 text-[var(--text-secondary)]">
         <FileText size={28} strokeWidth={1.5} />
         <div className="text-sm">No artifacts yet</div>
         <div className="max-w-[360px] text-center text-xs opacity-75">
@@ -279,7 +383,7 @@ export function ArtifactsTab() {
   const badge = current ? STATUS_BADGES[current.status] : null;
 
   return (
-    <div className="flex h-full flex-col overflow-hidden" data-testid="artifacts-tab">
+    <div className="flex h-full w-full min-w-0 flex-col overflow-hidden" data-testid="artifacts-tab">
       <div className="flex shrink-0 items-center gap-1 overflow-x-auto border-b border-[var(--glass-border)] px-2 py-1.5">
         {openTabs.map((tab) => {
           const isActive = activeTab?.key === tab.key;
@@ -389,7 +493,8 @@ export function ArtifactsTab() {
                 </span>
               ) : null}
             </div>
-            <MarkdownView markdown={current.markdown} />
+            <MarkdownView markdown={current.markdown} onSourceLink={(href) =>
+              openArtifactSourceLink(href, activeSessionId, workspaceRoot, null, setNavigationError)} />
           </div>
         ) : null}
         {activeTab?.kind === "summary" && summary ? (
@@ -400,14 +505,16 @@ export function ArtifactsTab() {
                 Work Summary
               </span>
             </div>
-            <MarkdownView markdown={summary} />
+            <MarkdownView markdown={summary} onSourceLink={(href) =>
+              openArtifactSourceLink(href, activeSessionId, workspaceRoot, null, setNavigationError)} />
           </div>
         ) : null}
         {activeTab?.kind === "deliverable" && activeTab.deliverable ? (
           <div data-testid="deliverables-section">
-            <DeliverableCard artifact={activeTab.deliverable} />
+            <DeliverableCard artifact={activeTab.deliverable} presentation={artifactPresentation} />
           </div>
         ) : null}
+        {navigationError ? <p role="alert" className="text-xs text-[var(--accent-red,#d9534f)]">{navigationError}</p> : null}
       </div>
 
       <PlanResumeSelector

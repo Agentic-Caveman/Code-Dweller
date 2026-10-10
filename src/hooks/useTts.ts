@@ -122,7 +122,12 @@ export function useTts() {
     void listen<VoiceInstallProgress>(VOICE_INSTALL_PROGRESS_EVENT, (event) => {
       const progress = event.payload;
       setInstallProgress((prev) => ({ ...prev, [progress.engine]: progress }));
-      if (progress.phase === "ready" || progress.phase === "failed") {
+      if (progress.phase === "ready") {
+        setStatusMessage(`${progress.engine} installed.`);
+        setError(null);
+        void refresh({ force: true });
+      } else if (progress.phase === "failed") {
+        setStatusMessage(null);
         void refresh({ force: true });
       }
     }).then((dispose) => {
@@ -192,13 +197,13 @@ export function useTts() {
 
   const installEngine = useCallback(async (engine: VoiceEngineId) => {
     try {
+      setStatusMessage(`Installing ${engine}…`);
+      setError(null);
       setInstallProgress((prev) => ({
         ...prev,
         [engine]: { engine, phase: "resolving", downloadedBytes: 0, message: "Starting install…" }
       }));
       await ttsInstallEngine(engine);
-      setStatusMessage(`Installing ${engine}…`);
-      setError(null);
     } catch (e) {
       setInstallProgress((prev) => {
         const next = { ...prev };

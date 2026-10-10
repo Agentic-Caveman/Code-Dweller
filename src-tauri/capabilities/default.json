@@ -4,10 +4,13 @@
   "description": "Capability for the main window",
   "webviews": [
     "main",
-    "panel-viewport",
-    "panel-browser",
-    "panel-agent-runs",
-    "panel-console"
+    "panel-files-*",
+    "panel-live-diff-*",
+    "panel-browser-*",
+    "panel-artifacts-*",
+    "panel-agent-runs-*",
+    "panel-console-*",
+    "panel-project-root-*"
   ],
   "permissions": [
     "core:default",

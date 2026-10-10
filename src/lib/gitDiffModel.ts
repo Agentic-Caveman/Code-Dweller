@@ -71,28 +71,21 @@ export function hunkContextLabel(text: string): string {
   return match?.[1]?.trim() ?? "";
 }
 
-// Metadata lines worth surfacing to a human: file lifecycle and mode changes.
-// The rest of a git file header (`diff --git`, `index <hash>..<hash>`, the
-// `---`/`+++` path echoes) is plumbing already conveyed by the file header and
-// its status badge, so it is filtered out of the disclosure.
-const MEANINGFUL_META_PREFIXES = [
-  "new file",
-  "deleted file",
-  "rename from",
-  "rename to",
-  "copy from",
-  "copy to",
-  "similarity index",
-  "old mode",
-  "new mode",
-  "Binary files",
-];
-
-/** Filters a file's raw metadata down to the lines a human benefits from. */
-export function meaningfulMetadata(metadata: GitDiffLine[]): GitDiffLine[] {
-  return metadata.filter((line) =>
-    MEANINGFUL_META_PREFIXES.some((prefix) => line.text.startsWith(prefix)),
-  );
+/**
+ * A file mode change, or null when the mode did not change.
+ *
+ * Git states a mode on several header lines, but only `old mode`/`new mode`
+ * describe a *change*: `new file mode 100644` merely restates that the file is
+ * new, which the status badge already says. Surfacing the change — and only
+ * the change — is what lets the raw header lines stay out of the UI instead of
+ * being dumped into a disclosure as plumbing.
+ */
+export function modeChange(metadata: GitDiffLine[]): { from: string; to: string } | null {
+  const read = (prefix: string) =>
+    metadata.find((line) => line.text.startsWith(prefix))?.text.slice(prefix.length).trim() ?? null;
+  const from = read("old mode ");
+  const to = read("new mode ");
+  return from && to && from !== to ? { from, to } : null;
 }
 
 export function classifyDiffLine(line: string): GitDiffLineType {
@@ -166,6 +159,27 @@ export function parseGitDiffLines(diff: string): GitDiffLine[] {
     .replace(/\r?\n$/, "")
     .split(/\r?\n/)
     .map((text) => ({ type: classifyDiffLine(text), text }));
+}
+
+/**
+ * Joins the pages of one file's body into a single renderable line stream.
+ *
+ * Each backend page is an independently valid patch fragment: it repeats the
+ * file preamble and opens its own hunk so it can be parsed on its own. Glued
+ * together as text that would render as the same file several times over, so
+ * the metadata is taken from the first page and only the hunk bodies are
+ * carried forward from the rest.
+ */
+export function joinGitDiffPages(pages: string[]): GitDiffLine[] {
+  const lines: GitDiffLine[] = [];
+  pages.forEach((page, index) => {
+    const parsed = parseGitDiffLines(page);
+    for (const line of parsed) {
+      if (line.type === "meta" && index > 0) continue;
+      lines.push(line);
+    }
+  });
+  return lines;
 }
 
 function decodeGitPath(raw: string): string | null {

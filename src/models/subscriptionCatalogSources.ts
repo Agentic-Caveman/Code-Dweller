@@ -20,6 +20,7 @@ export interface SubscriptionCatalogProvider {
 
 export const SUBSCRIPTION_CATALOG_PROVIDERS: readonly SubscriptionCatalogProvider[] = [
   { id: "chatgpt", label: "ChatGPT Subscription" },
+  { id: "cline-pass", label: "Cline Pass" },
   { id: "xai", label: "Grok Subscription" },
   { id: "claude-subscription", label: "Claude Pro/Max" },
 ];

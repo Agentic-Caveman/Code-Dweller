@@ -4,9 +4,9 @@
   "version": "0.1.0",
   "identifier": "com.ghost.code-dweller",
   "build": {
-    "beforeDevCommand": "bun run dev",
+    "beforeDevCommand": "bun run build:voice-runtime:debug && bun run dev",
     "devUrl": "http://localhost:1420",
-    "beforeBuildCommand": "bun run build",
+    "beforeBuildCommand": "bun run build:voice-runtime && bun run build",
     "frontendDist": "../dist"
   },
   "app": {
@@ -16,6 +16,7 @@
         "title": "Code Dweller",
         "width": 1280,
         "height": 820,
+        "maximized": true,
         "minWidth": 960,
         "minHeight": 640,
         "dragDropEnabled": false,
@@ -34,11 +35,11 @@
       "../NOTICE.md": "NOTICE.md",
       "../THIRD_PARTY_NOTICES.md": "THIRD_PARTY_NOTICES.md",
       "resources/bridge/server.mjs": "resources/bridge/server.mjs",
+      "resources/bridge/message-parts.mjs": "resources/bridge/message-parts.mjs",
       "resources/bridge/package.json": "resources/bridge/package.json",
       "resources/bridge/package-lock.json": "resources/bridge/package-lock.json",
       "resources/bridge/adapters": "resources/bridge/adapters",
-      "target/sherpa-onnx-prebuilt/sherpa-onnx-v1.13.6-win-x64-shared-MT-Release-lib/lib/sherpa-onnx-c-api.dll": "",
-      "target/sherpa-onnx-prebuilt/sherpa-onnx-v1.13.6-win-x64-shared-MT-Release-lib/lib/onnxruntime.dll": ""
+      "resources/voice-runtime": "resources/voice-runtime"
     },
     "icon": [
       "icons/32x32.png",

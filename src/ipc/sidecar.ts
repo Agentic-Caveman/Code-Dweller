@@ -51,6 +51,11 @@ export interface ModelProfile {
   specNgramModNMatch?: number | null;
   specNgramModNMin?: number | null;
   specNgramModNMax?: number | null;
+  // MoE hot-expert cache. Both are needed for either to take effect.
+  moeCacheProfile?: string | null;
+  moeCacheSlots?: number | null;
+  moeCacheMultiGpu?: boolean | null;
+  schedAsyncCpu?: boolean | null;
   repairLoad?: boolean;
   role?: string;
 }

@@ -148,6 +148,13 @@ pub struct HuggingFaceExplorerResult {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct HuggingFaceExplorerPage {
+    pub results: Vec<HuggingFaceExplorerResult>,
+    pub next_cursor: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ExplorerQuant {
     pub name: String,
     pub vram_gb: f64,
@@ -256,10 +263,12 @@ pub struct ModelControlState {
     pub mmproj_models: Vec<ModelLibraryEntry>,
     pub hardware: ModelHardwareSummary,
     pub runtime: RuntimeLaneState,
+    pub runtime_build_signature: String,
     pub inference_status: SidecarStatus,
     pub embedding_status: SidecarStatus,
     pub local_servers: Vec<sidecar::LocalServerStatus>,
     pub measured_placements: BTreeMap<String, Vec<MeasuredPlacement>>,
+    pub load_failures: BTreeMap<String, Vec<sidecar::ModelLoadFailure>>,
     pub explorer_results: Vec<HuggingFaceExplorerResult>,
     pub downloads: Vec<ModelDownloadProgress>,
     pub timestamp: String,
@@ -271,7 +280,7 @@ fn get_live_vram_cache() -> &'static Mutex<Vec<(u32, f64, f64)>> {
     LIVE_VRAM_CACHE.get_or_init(|| Mutex::new(Vec::new()))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn model_control_get_state(
     app: AppHandle,
     paths: State<'_, CodeDwellerPaths>,
@@ -294,21 +303,24 @@ pub async fn model_control_search_huggingface(
     paths: State<'_, CodeDwellerPaths>,
     query: String,
     fit_vram_only: bool,
-) -> CommandResult<Vec<HuggingFaceExplorerResult>> {
+    cursor: Option<String>,
+) -> CommandResult<HuggingFaceExplorerPage> {
     let runtime = runtime_lanes::detection_hardware_summary(&app, paths.inner())?;
     let hardware = hardware_from_runtime(&runtime);
-    let results = search_huggingface_or_curated(&query, fit_vram_only, &hardware).await?;
+    let page =
+        search_huggingface_or_curated(&query, fit_vram_only, &hardware, cursor.as_deref()).await?;
     write_json(
         &paths.cache.join("model-control-explorer-state.json"),
         &serde_json::json!({
             "query": query,
             "fitVramOnly": fit_vram_only,
-            "resultCount": results.len(),
-            "results": results,
+            "resultCount": page.results.len(),
+            "results": page.results,
+            "nextCursor": page.next_cursor,
             "timestamp": now(),
         }),
     )?;
-    Ok(results)
+    Ok(page)
 }
 
 #[tauri::command]
@@ -651,11 +663,17 @@ fn model_control_state(
         embedding_models,
         mmproj_models,
         hardware,
+        runtime_build_signature: sidecar::runtime_build_signature(
+            app,
+            runtime.resolved.lane,
+            &runtime_lanes::hardware_identity_signature(&runtime),
+        ),
         runtime,
         inference_status,
         embedding_status,
         local_servers: sidecar.local_server_statuses(),
         measured_placements: sidecar::read_measured_placements(paths),
+        load_failures: sidecar::read_model_load_failures(paths),
         timestamp: now(),
     })
 }
@@ -1449,9 +1467,8 @@ fn explorer_results(
     fit_vram_only: bool,
     hardware: &ModelHardwareSummary,
 ) -> Vec<HuggingFaceExplorerResult> {
-    let total_vram_gb = (hardware.total_vram_mb as f64) / 1024.0;
     let query = query.trim().to_ascii_lowercase();
-    curated_explorer_results(total_vram_gb)
+    curated_explorer_results(hardware)
         .into_iter()
         .filter(|model| {
             query.is_empty()
@@ -1467,13 +1484,26 @@ async fn search_huggingface_or_curated(
     query: &str,
     fit_vram_only: bool,
     hardware: &ModelHardwareSummary,
-) -> CommandResult<Vec<HuggingFaceExplorerResult>> {
+    cursor: Option<&str>,
+) -> CommandResult<HuggingFaceExplorerPage> {
     if query.trim().is_empty() {
-        return Ok(explorer_results(query, fit_vram_only, hardware));
+        return Ok(HuggingFaceExplorerPage {
+            results: explorer_results(query, fit_vram_only, hardware),
+            next_cursor: None,
+        });
     }
-    match search_huggingface_api(query, fit_vram_only, hardware).await {
-        Ok(results) if !results.is_empty() => Ok(results),
-        _ => Ok(explorer_results(query, fit_vram_only, hardware)),
+    match search_huggingface_api(query, fit_vram_only, hardware, cursor).await {
+        Ok(page)
+            if !page.results.is_empty() || page.next_cursor.is_some() || cursor.is_some() =>
+        {
+            Ok(page)
+        }
+        Ok(_) | Err(_) if cursor.is_none() => Ok(HuggingFaceExplorerPage {
+            results: explorer_results(query, fit_vram_only, hardware),
+            next_cursor: None,
+        }),
+        Err(error) => Err(error),
+        Ok(page) => Ok(page),
     }
 }
 
@@ -1481,21 +1511,50 @@ async fn search_huggingface_api(
     query: &str,
     fit_vram_only: bool,
     hardware: &ModelHardwareSummary,
-) -> CommandResult<Vec<HuggingFaceExplorerResult>> {
+    cursor: Option<&str>,
+) -> CommandResult<HuggingFaceExplorerPage> {
     let query = query.trim();
     if query.is_empty() {
-        return Ok(Vec::new());
+        return Ok(HuggingFaceExplorerPage {
+            results: Vec::new(),
+            next_cursor: None,
+        });
     }
     let client = hf_client();
-    let response = client
-        .get("https://huggingface.co/api/models")
-        .query(&[
-            ("search", query),
-            ("filter", "gguf"),
-            ("sort", "downloads"),
-            ("direction", "-1"),
-            ("limit", "20"),
-        ])
+    let request = if let Some(next_page) = cursor {
+        let url = reqwest::Url::parse(next_page).map_err(|error| {
+            CommandError::ModelControlFailed(format!("invalid HuggingFace next-page URL: {error}"))
+        })?;
+        let valid_page = url.scheme() == "https"
+            && url.host_str() == Some("huggingface.co")
+            && url.path() == "/api/models"
+            && url
+                .query_pairs()
+                .any(|(key, value)| key == "search" && value == query)
+            && url
+                .query_pairs()
+                .any(|(key, value)| key == "filter" && value == "gguf")
+            && url
+                .query_pairs()
+                .any(|(key, value)| key == "limit" && value == "20");
+        if !valid_page {
+            return Err(CommandError::ModelControlFailed(
+                "invalid HuggingFace next-page URL".to_string(),
+            ));
+        }
+        client.get(url)
+    } else {
+        client
+            .get("https://huggingface.co/api/models")
+            .query(&[
+                ("search", query),
+                ("filter", "gguf"),
+                ("sort", "downloads"),
+                ("direction", "-1"),
+                ("limit", "20"),
+            ])
+    };
+    let response = request
         .timeout(Duration::from_secs(8))
         .send()
         .await
@@ -1508,6 +1567,7 @@ async fn search_huggingface_api(
             response.status()
         )));
     }
+    let next_cursor = next_huggingface_page(&response);
     let body = response.json::<Value>().await.map_err(|error| {
         CommandError::ModelControlFailed(format!("parse HuggingFace search: {error}"))
     })?;
@@ -1532,11 +1592,28 @@ async fn search_huggingface_api(
         if !fit_vram_only || hardware.total_vram_mb == 0 || result.fits_detected_vram {
             results.push(result);
         }
-        if results.len() >= 20 {
-            break;
-        }
     }
-    Ok(results)
+    Ok(HuggingFaceExplorerPage { results, next_cursor })
+}
+
+fn next_huggingface_page(response: &reqwest::Response) -> Option<String> {
+    let link = response.headers().get(reqwest::header::LINK)?.to_str().ok()?;
+    let next = link
+        .split(',')
+        .find(|part| {
+            let lower = part.to_ascii_lowercase();
+            lower.contains("rel=\"next\"") || lower.contains("rel=next")
+        })?;
+    let start = next.find('<')? + 1;
+    let end = next[start..].find('>')? + start;
+    let url = reqwest::Url::parse(&next[start..end]).ok()?;
+    if url.scheme() != "https"
+        || url.host_str() != Some("huggingface.co")
+        || url.path() != "/api/models"
+    {
+        return None;
+    }
+    Some(url.to_string())
 }
 
 fn hf_model_repo(value: &Value) -> Option<String> {
@@ -1702,7 +1779,6 @@ fn hf_result_from_search_metadata(
     let family = infer_family(repo);
     // No resolved file yet — estimate VRAM from the repo name's parameter count.
     let required_vram_gb = required_vram_gb(0, repo);
-    let total_vram_gb = (hardware.total_vram_mb as f64) / 1024.0;
     let downloads = model.get("downloads").and_then(Value::as_u64).unwrap_or(0);
     let tags = model
         .get("tags")
@@ -1731,7 +1807,7 @@ fn hf_result_from_search_metadata(
         vision: tag_claims(&tags, VISION_TAGS) || repo_says(repo, &["llava", "vl", "vision"]),
         tools: tag_claims(&tags, TOOL_TAGS) || repo_says(repo, &["coder", "tools"]),
         reasoning: tag_claims(&tags, REASONING_TAGS) || repo_says(repo, &["reasoning", "thinking"]),
-        fits_detected_vram: total_vram_gb <= 0.0 || required_vram_gb <= total_vram_gb,
+        fits_detected_vram: fits_detected_vram(required_vram_gb, hardware),
         source: "search".to_string(),
         quantizations: Vec::new(),
         downloads,
@@ -1804,10 +1880,14 @@ fn posix_basename(path: &str) -> String {
 }
 
 fn load_recommended_models_raw() -> Vec<RecommendedModelRaw> {
-    serde_json::from_str::<Vec<RecommendedModelRaw>>(BUNDLED_RECOMMENDED_MODELS).unwrap_or_default()
+    serde_json::from_str::<Vec<RecommendedModelRaw>>(BUNDLED_RECOMMENDED_MODELS)
+        .expect("bundled recommended-models.json must be valid")
 }
 
-fn recommended_result(raw: &RecommendedModelRaw, total_vram_gb: f64) -> HuggingFaceExplorerResult {
+fn recommended_result(
+    raw: &RecommendedModelRaw,
+    hardware: &ModelHardwareSummary,
+) -> HuggingFaceExplorerResult {
     // Prefer the curated "recommended" quant, else the first listed quant.
     let chosen = raw
         .quantizations
@@ -1817,7 +1897,7 @@ fn recommended_result(raw: &RecommendedModelRaw, total_vram_gb: f64) -> HuggingF
     let required_vram_gb = chosen.map(|quant| quant.vram_gb).unwrap_or(0.0);
     let quantization = chosen
         .map(|quant| quant.name.clone())
-        .unwrap_or_else(|| "Q4_K_M".to_string());
+        .unwrap_or_else(|| "unknown".to_string());
     HuggingFaceExplorerResult {
         id: raw.id.clone(),
         name: raw.name.clone(),
@@ -1836,7 +1916,7 @@ fn recommended_result(raw: &RecommendedModelRaw, total_vram_gb: f64) -> HuggingF
         vision: raw.capabilities.vision,
         tools: raw.capabilities.tools,
         reasoning: raw.capabilities.reasoning,
-        fits_detected_vram: total_vram_gb <= 0.0 || required_vram_gb <= total_vram_gb,
+        fits_detected_vram: fits_detected_vram(required_vram_gb, hardware),
         source: "recommended".to_string(),
         quantizations: raw
             .quantizations
@@ -1855,11 +1935,33 @@ fn recommended_result(raw: &RecommendedModelRaw, total_vram_gb: f64) -> HuggingF
     }
 }
 
-fn curated_explorer_results(total_vram_gb: f64) -> Vec<HuggingFaceExplorerResult> {
+fn curated_explorer_results(hardware: &ModelHardwareSummary) -> Vec<HuggingFaceExplorerResult> {
     load_recommended_models_raw()
         .iter()
-        .map(|raw| recommended_result(raw, total_vram_gb))
+        .map(|raw| recommended_result(raw, hardware))
         .collect()
+}
+
+fn fits_detected_vram(required_vram_gb: f64, hardware: &ModelHardwareSummary) -> bool {
+    if hardware.gpus.is_empty() || hardware.total_vram_mb == 0 {
+        return true;
+    }
+    if !required_vram_gb.is_finite() || required_vram_gb <= 0.0 {
+        return false;
+    }
+    // A repository-level size estimate is split by physical VRAM; reserve room
+    // on every card for context and runtime buffers before calling it a likely fit.
+    let required_bytes = required_vram_gb * 1_000_000_000.0;
+    let reserve_bytes = 2.0 * 1024.0 * 1024.0 * 1024.0;
+    hardware.gpus.iter().all(|gpu| {
+        let share = gpu.vram_total_mb as f64 / hardware.total_vram_mb as f64;
+        let free_mb = if gpu.vram_free_mb == 0 && gpu.vram_used_mb == 0 {
+            gpu.vram_total_mb
+        } else {
+            gpu.vram_free_mb
+        };
+        required_bytes * share <= free_mb as f64 * 1024.0 * 1024.0 - reserve_bytes
+    })
 }
 
 /// Background download job registry. Each entry is a streaming HuggingFace
@@ -2401,6 +2503,9 @@ async fn stream_download(
 // Mirrors the curated CDN map in `provider_logo_url` one-for-one.
 fn bundled_provider_logo(name: &str) -> Option<&'static [u8]> {
     match name.to_ascii_lowercase().as_str() {
+        // MiMo is Xiaomi's model family, even when ggml-org publishes the
+        // downloadable GGUF. The image is XiaomiMiMo's official HF org avatar.
+        "xiaomimimo" | "mimo" => Some(include_bytes!("../resources/logos/xiaomimimo.webp")),
         "nvidia" | "nemotron" => Some(include_bytes!("../resources/logos/nvidia-color.png")),
         "alibaba" | "qwen" => Some(include_bytes!("../resources/logos/qwen-color.png")),
         "google deepmind" | "google" | "gemma" => {
@@ -2412,6 +2517,9 @@ fn bundled_provider_logo(name: &str) -> Option<&'static [u8]> {
         "anthropic" | "claude" => Some(include_bytes!("../resources/logos/claude-color.png")),
         // The ChatGPT Subscription card reuses the OpenAI logo.
         "openai" | "chatgpt" => Some(include_bytes!("../resources/logos/openai.png")),
+        "cline" | "cline-pass" | "clinepass" | "cline pass" => {
+            Some(include_bytes!("../../src/assets/cline.svg"))
+        }
         "googleai" => Some(include_bytes!("../resources/logos/google-color.png")),
         "openrouter" => Some(include_bytes!("../resources/logos/openrouter.png")),
         // The Grok Subscription card uses the xAI/Grok logo.
@@ -2631,6 +2739,13 @@ async fn fetch_provider_logo(
     provider: Option<&str>,
     family: Option<&str>,
 ) -> Option<String> {
+    // Use the bundled Cline mark even when an older cache contains an avatar
+    // or a recorded miss for this provider.
+    if [family, provider, Some(org)].into_iter().flatten().any(|candidate| {
+        matches!(candidate.to_ascii_lowercase().as_str(), "cline" | "cline-pass" | "clinepass" | "cline pass")
+    }) {
+        return bundled_provider_logo("cline").and_then(data_url_from_bytes);
+    }
     let key_source = [family, provider, Some(org)]
         .into_iter()
         .flatten()
@@ -3192,6 +3307,31 @@ mod logo_tests {
     }
 
     #[test]
+    fn xiaomi_mimo_brand_logo_is_bundled_and_valid_offline() {
+        let source = bundled_provider_logo("xiaomimimo").expect("official XiaomiMiMo avatar bundled");
+        assert_eq!(detect_image_mime(source), Some("image/webp"));
+        let data = data_url_from_bytes(source).expect("MiMo logo is a valid image");
+        assert!(data.starts_with("data:image/webp;base64,"));
+        assert_eq!(bundled_provider_logo("mimo"), Some(source));
+    }
+
+    #[tokio::test]
+    async fn cline_logo_aliases_ignore_cached_wrong_logos_and_misses() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = CodeDwellerPaths::for_data_root(root.path().to_path_buf());
+        let cache = paths.cache.join("logos");
+        fs::create_dir_all(&cache).unwrap();
+        let expected = data_url_from_bytes(bundled_provider_logo("cline").unwrap()).unwrap();
+        for alias in ["cline", "cline-pass", "clinepass", "cline pass"] {
+            let key = sanitize_logo_key(&format!("{LOGO_CACHE_KEY_VERSION}-provider-{alias}-{alias}"));
+            fs::write(cache.join(format!("{key}.png")), bundled_provider_logo("openai").unwrap()).unwrap();
+            fs::write(cache.join(format!("{key}.miss")), b"old miss").unwrap();
+            let logo = fetch_provider_logo(&paths, alias, Some(alias), Some("provider")).await;
+            assert_eq!(logo.as_deref(), Some(expected.as_str()), "{alias}");
+        }
+    }
+
+    #[test]
     fn unknown_keys_still_fall_through() {
         assert!(bundled_provider_logo("davidau").is_none());
         assert!(provider_logo_url("davidau").is_none());
@@ -3606,5 +3746,19 @@ Compact.",
         // No front matter is not an error.
         assert!(strip_front_matter("# Plain
 ").starts_with("# Plain"));
+    }
+}
+
+#[cfg(test)]
+mod recommended_catalog_tests {
+    #[test]
+    fn bundled_explorer_picks_deserialize_without_fabricated_quantization() {
+        let models = super::load_recommended_models_raw();
+        assert_eq!(models.len(), 15);
+        assert_eq!(models.first().unwrap().hf_repo, "ggml-org/MiMo-V2.6-Pro-RL-GGUF");
+        assert_eq!(models.last().unwrap().hf_repo, "ornith-ai/Ornith-1.5-9B-GGUF");
+        assert!(models.iter().all(|model| model.quantizations.is_empty()));
+        assert!(models.iter().all(|model| model.context_window == 0));
+        assert!(models.iter().all(|model| model.hf_repo.starts_with(&format!("{}/", model.hf_org))));
     }
 }

@@ -12,15 +12,23 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::{Mutex, MutexGuard, OnceLock};
 
-/// Provisional engineering defaults (spec §13.2). These are development
-/// starting points pending P10 measurement — NOT approved shipping limits.
-/// They must never be baked into UI copy, schemas, or the product contract.
+static APP_CONFIG_WRITE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+pub(crate) fn lock_app_config_write() -> Result<MutexGuard<'static, ()>, String> {
+    APP_CONFIG_WRITE_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .map_err(|_| "app config write lock poisoned".to_string())
+}
+
+/// Provisional non-execution resource defaults (spec §13.2). Execution
+/// capacity graduated to the validated P10 shipping policy below; the
+/// remaining values stay soft resource-policy defaults rather than quotas.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ProvisionalLimits {
-    pub active_execution_environments_per_host: u32,
-    pub active_execution_environments_per_project: u32,
     pub active_full_tree_preparations_per_host: u32,
     pub ordinary_copy_budget_bytes: u64,
     pub inheritance_inventory_limit_entries: u64,
@@ -32,8 +40,6 @@ pub(crate) struct ProvisionalLimits {
 impl Default for ProvisionalLimits {
     fn default() -> Self {
         Self {
-            active_execution_environments_per_host: 2,
-            active_execution_environments_per_project: 2,
             active_full_tree_preparations_per_host: 1,
             ordinary_copy_budget_bytes: 512 * 1024 * 1024,
             inheritance_inventory_limit_entries: 100_000,
@@ -41,6 +47,79 @@ impl Default for ProvisionalLimits {
             worker_storage_warning_bytes: 8 * 1024 * 1024 * 1024,
             managed_admission_threshold_bytes: 32 * 1024 * 1024 * 1024,
         }
+    }
+}
+
+/// P10 execution-capacity values. These are process-admission slots, not agent
+/// limits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct ExecutionCapacitySettings {
+    pub per_host: u32,
+    pub per_project: u32,
+}
+
+/// The shipped Default policy is intentionally simple: half the logical
+/// processors, rounded up, with no arbitrary cap. Auto calibration is a
+/// separate measured mode and must not be conflated with this heuristic.
+pub(crate) fn default_execution_capacity_for_logical_processors(
+    logical_processors: usize,
+) -> ExecutionCapacitySettings {
+    let logical_processors = u32::try_from(logical_processors).unwrap_or(u32::MAX).max(1);
+    let per_host = logical_processors.div_ceil(2);
+    ExecutionCapacitySettings {
+        per_host,
+        per_project: per_host,
+    }
+}
+
+pub(crate) fn default_execution_capacity_settings() -> ExecutionCapacitySettings {
+    let logical_processors = std::thread::available_parallelism()
+        .map(|count| count.get())
+        .unwrap_or(1);
+    default_execution_capacity_for_logical_processors(logical_processors)
+}
+
+impl Default for ExecutionCapacitySettings {
+    fn default() -> Self {
+        default_execution_capacity_settings()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct ExecutionCapacityCalibration {
+    pub logical_processors: u32,
+    pub processor_identifier: String,
+    pub total_memory_bytes: u64,
+    pub measured_at: String,
+}
+
+/// Persisted user intent for execution capacity. Default is a hardware-derived
+/// heuristic, Custom is explicit user input, and Auto is an applied measured
+/// recommendation. Pending Auto recommendations are runtime-only until Apply.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) enum ExecutionCapacityConfig {
+    Default,
+    Custom {
+        #[serde(rename = "perHost")]
+        per_host: u32,
+        #[serde(rename = "perProject")]
+        per_project: u32,
+    },
+    Auto {
+        #[serde(rename = "perHost")]
+        per_host: u32,
+        #[serde(rename = "perProject")]
+        per_project: u32,
+        calibration: ExecutionCapacityCalibration,
+    },
+}
+
+impl Default for ExecutionCapacityConfig {
+    fn default() -> Self {
+        Self::Default
     }
 }
 
@@ -70,6 +149,150 @@ pub(crate) struct ProjectEnvironmentSettings {
     /// Explicit larger ordinary-copy authorization. Never authorizes
     /// downloads or shared writes (spec §13.2).
     pub ordinary_copy_budget_bytes: Option<u64>,
+    /// Optional project-local execution-capacity ceiling. It may only lower
+    /// the global `executionCapacity.perProject` setting.
+    pub execution_capacity_per_project: Option<u32>,
+}
+
+pub(crate) fn validate_execution_capacity_settings(
+    settings: ExecutionCapacitySettings,
+) -> Result<ExecutionCapacitySettings, String> {
+    if settings.per_host == 0 {
+        return Err("executionCapacity.perHost must be at least 1".to_string());
+    }
+    if settings.per_project == 0 {
+        return Err("executionCapacity.perProject must be at least 1".to_string());
+    }
+    if settings.per_project > settings.per_host {
+        return Err(
+            "executionCapacity.perProject cannot exceed executionCapacity.perHost".to_string(),
+        );
+    }
+    Ok(settings)
+}
+
+pub(crate) fn validate_execution_capacity_config(
+    config: &ExecutionCapacityConfig,
+) -> Result<(), String> {
+    match config {
+        ExecutionCapacityConfig::Default => Ok(()),
+        ExecutionCapacityConfig::Custom {
+            per_host,
+            per_project,
+        }
+        | ExecutionCapacityConfig::Auto {
+            per_host,
+            per_project,
+            ..
+        } => validate_execution_capacity_settings(ExecutionCapacitySettings {
+            per_host: *per_host,
+            per_project: *per_project,
+        })
+        .map(|_| ()),
+    }
+}
+
+pub(crate) fn effective_execution_capacity_settings(
+    config: &ExecutionCapacityConfig,
+) -> Result<ExecutionCapacitySettings, String> {
+    validate_execution_capacity_config(config)?;
+    match config {
+        ExecutionCapacityConfig::Default => Ok(default_execution_capacity_settings()),
+        ExecutionCapacityConfig::Custom {
+            per_host,
+            per_project,
+        }
+        | ExecutionCapacityConfig::Auto {
+            per_host,
+            per_project,
+            ..
+        } => Ok(ExecutionCapacitySettings {
+            per_host: *per_host,
+            per_project: *per_project,
+        }),
+    }
+}
+
+pub(crate) fn load_execution_capacity_config(
+    paths: &crate::paths::CodeDwellerPaths,
+) -> Result<ExecutionCapacityConfig, String> {
+    let app_path = paths.config.join("app.json");
+    if !app_path.is_file() {
+        return Ok(ExecutionCapacityConfig::Default);
+    }
+    let body = std::fs::read(&app_path)
+        .map_err(|error| format!("read execution capacity settings: {error}"))?;
+    let value: serde_json::Value = serde_json::from_slice(&body)
+        .map_err(|error| format!("parse app.json for execution capacity settings: {error}"))?;
+    let config = match value.get("executionCapacity") {
+        Some(value) => serde_json::from_value(value.clone())
+            .map_err(|error| format!("parse executionCapacity settings: {error}"))?,
+        None => ExecutionCapacityConfig::Default,
+    };
+    validate_execution_capacity_config(&config)?;
+    Ok(config)
+}
+
+pub(crate) fn save_execution_capacity_config(
+    paths: &crate::paths::CodeDwellerPaths,
+    config: &ExecutionCapacityConfig,
+) -> Result<(), String> {
+    validate_execution_capacity_config(config)?;
+    let _guard = lock_app_config_write()?;
+    std::fs::create_dir_all(&paths.config)
+        .map_err(|error| format!("create config directory for execution capacity: {error}"))?;
+    let app_path = paths.config.join("app.json");
+    let mut document = if app_path.is_file() {
+        let body = std::fs::read(&app_path)
+            .map_err(|error| format!("read app.json for execution capacity update: {error}"))?;
+        match serde_json::from_slice::<serde_json::Value>(&body)
+            .map_err(|error| format!("parse app.json for execution capacity update: {error}"))?
+        {
+            serde_json::Value::Object(map) => map,
+            _ => return Err("app.json must contain a JSON object".to_string()),
+        }
+    } else {
+        serde_json::Map::new()
+    };
+    document.insert(
+        "executionCapacity".to_string(),
+        serde_json::to_value(config)
+            .map_err(|error| format!("serialize executionCapacity settings: {error}"))?,
+    );
+    let bytes = serde_json::to_vec_pretty(&serde_json::Value::Object(document))
+        .map_err(|error| format!("serialize app.json execution capacity update: {error}"))?;
+    std::fs::write(&app_path, bytes)
+        .map_err(|error| format!("write execution capacity config: {error}"))
+}
+
+/// Load the authoritative host policy from `config/app.json`, then apply an
+/// optional project-local ceiling. Malformed or nonsensical configured values
+/// fail loudly.
+pub(crate) fn load_execution_capacity_settings(
+    paths: &crate::paths::CodeDwellerPaths,
+    project_id: Option<&str>,
+) -> Result<ExecutionCapacitySettings, String> {
+    let global = effective_execution_capacity_settings(&load_execution_capacity_config(paths)?)?;
+
+    let project = load_project_environment_settings(paths, project_id)?;
+    let per_project = match project.execution_capacity_per_project {
+        Some(0) => {
+            return Err("executionCapacityPerProject must be at least 1".to_string())
+        }
+        Some(value) if value > global.per_project => {
+            return Err(format!(
+                "executionCapacityPerProject {value} cannot exceed global perProject {}",
+                global.per_project
+            ))
+        }
+        Some(value) => value,
+        None => global.per_project,
+    };
+
+    Ok(ExecutionCapacitySettings {
+        per_host: global.per_host,
+        per_project,
+    })
 }
 
 /// Why a selection is not part of the plan (spec §8.3: omissions are visible).
@@ -245,18 +468,16 @@ pub(crate) struct EnvironmentPlan {
     pub capture_consistency: CaptureConsistency,
 }
 
-fn read_git_text(repo: &Path, args: &[&str]) -> Option<String> {
-    let mut command = std::process::Command::new("git");
-    command
-        .arg("-C")
-        .arg(crate::paths::strip_windows_verbatim_prefix(repo.to_path_buf()))
-        .args(args);
-    crate::windows_spawn::mark_no_window(&mut command);
-    let output = command.output().ok()?;
+fn read_git_text(repo: &Path, args: &[&str]) -> Result<Option<String>, String> {
+    let mut command = crate::host_git::command(repo)?;
+    let output = command
+        .args(args)
+        .output()
+        .map_err(|error| format!("run Git environment inventory: {error}"))?;
     if output.status.success() {
-        Some(String::from_utf8_lossy(&output.stdout).to_string())
+        Ok(Some(String::from_utf8_lossy(&output.stdout).to_string()))
     } else {
-        None
+        Ok(None)
     }
 }
 
@@ -306,6 +527,9 @@ fn validate_settings(settings: &ProjectEnvironmentSettings) -> Result<(), String
     };
     check(&settings.required_inputs, "required")?;
     check(&settings.optional_inputs, "optional")?;
+    if settings.execution_capacity_per_project == Some(0) {
+        return Err("executionCapacityPerProject must be at least 1".to_string());
+    }
     Ok(())
 }
 
@@ -412,7 +636,7 @@ pub(crate) fn plan_environment(
                 .push("custom clean/smudge filters configured; untrusted filters are never run".to_string());
         }
     }
-    if read_git_text(repo_root, &["config", "--get", "core.sparseCheckout"])
+    if read_git_text(repo_root, &["config", "--get", "core.sparseCheckout"])?
         .map(|value| value.trim() == "true")
         .unwrap_or(false)
     {
@@ -423,7 +647,7 @@ pub(crate) fn plan_environment(
     // The tracked set: `ls-files --others --ignored` also lists
     // tracked-but-ignored files, but tracked content is never a hydration
     // candidate (spec §8.2). One metadata listing, no stats.
-    let tracked: std::collections::HashSet<String> = read_git_text(repo_root, &["ls-files", "-z"])
+    let tracked: std::collections::HashSet<String> = read_git_text(repo_root, &["ls-files", "-z"])?
         .map(|text| {
             text.split('\0')
                 .filter(|p| !p.is_empty())
@@ -445,7 +669,7 @@ pub(crate) fn plan_environment(
     if !scope.is_empty() {
         args.push(&scope_arg);
     }
-    let listed = read_git_text(repo_root, &args)
+    let listed = read_git_text(repo_root, &args)?
         .ok_or_else(|| "git ls-files failed while building the environment inventory".to_string())?;
 
     let mut required: BTreeMap<String, bool> = BTreeMap::new();
@@ -1060,17 +1284,13 @@ pub(crate) fn preparation_progress(run_id: &str) -> (u32, u32) {
 
 #[cfg(test)]
 fn test_instability_requested(run_id: &str) -> bool {
-    let mut flag = TEST_INSTABILITY_FOR
+    let flag = TEST_INSTABILITY_FOR
         .get_or_init(Default::default)
         .lock()
         .unwrap();
-    if flag.as_deref() == Some(run_id) {
-        // NOT cleared on use: the instability persists across retries, which
-        // is exactly the pathological case the type must report truthfully.
-        true
-    } else {
-        false
-    }
+    // NOT cleared on use: the instability persists across retries, which is
+    // exactly the pathological case the type must report truthfully.
+    flag.as_deref() == Some(run_id)
 }
 
 /// Reserve `needed_bytes` on `volume`. `free_space_override` exists ONLY for
@@ -1311,6 +1531,7 @@ pub(crate) fn plan_worker_environment_with(
         if matches!(
             assignment.placement,
             crate::workspace_assignment::WorkspacePlacement::MainDirect
+                | crate::workspace_assignment::WorkspacePlacement::MainIsolated
                 | crate::workspace_assignment::WorkspacePlacement::SharedParent
         ) {
             return in_place_workspace_environment_record(paths, &assignment);
@@ -1668,6 +1889,7 @@ fn prepare_environment_impl(
         if matches!(
             assignment.placement,
             crate::workspace_assignment::WorkspacePlacement::MainDirect
+                | crate::workspace_assignment::WorkspacePlacement::MainIsolated
                 | crate::workspace_assignment::WorkspacePlacement::SharedParent
         ) {
             return in_place_workspace_environment_record(paths, &assignment);
@@ -2847,6 +3069,7 @@ mod tests {
             required_inputs: required.iter().map(|s| s.to_string()).collect(),
             optional_inputs: optional.iter().map(|s| s.to_string()).collect(),
             ordinary_copy_budget_bytes: None,
+            execution_capacity_per_project: None,
         }
     }
 
@@ -4396,7 +4619,9 @@ mod tests {
     /// Build an interrupted all-copied/unpublished attempt with real staged
     /// content (hashes recorded), like a crash between copy and publication.
     fn stage_interrupted_attempt(paths: &CodeDwellerPaths, repo: &std::path::Path, run_id: &str) {
-        let meta = crate::worker_workspace::load_meta(paths, run_id).unwrap().unwrap();
+        crate::worker_workspace::load_meta(paths, run_id)
+            .unwrap()
+            .expect("worker metadata exists before staging an attempt");
         let env_dir = crate::worker_workspace::meta_dir(paths, run_id).join("environment");
         std::fs::create_dir_all(&env_dir).unwrap();
         let attempt_dir = env_dir.join("preparation-attempt-1");
@@ -4569,6 +4794,154 @@ mod tests {
         assert_eq!(settings, ProjectEnvironmentSettings::default());
     }
 
+    #[test]
+    fn execution_capacity_missing_global_settings_use_default_half_logical_processor_heuristic() {
+        let temp = TempDir::new().unwrap();
+        let paths = CodeDwellerPaths::from_roots(
+            temp.path().join("data"),
+            "capacity-default".to_string(),
+            temp.path().join("source"),
+        );
+        paths.ensure_directories().unwrap();
+
+        let expected = default_execution_capacity_settings();
+        assert_eq!(load_execution_capacity_settings(&paths, None).unwrap(), expected);
+        assert_eq!(expected.per_project, expected.per_host);
+    }
+
+    #[test]
+    fn execution_capacity_default_heuristic_is_half_logical_processors_without_a_cap() {
+        assert_eq!(
+            default_execution_capacity_for_logical_processors(1),
+            ExecutionCapacitySettings {
+                per_host: 1,
+                per_project: 1,
+            }
+        );
+        assert_eq!(
+            default_execution_capacity_for_logical_processors(4),
+            ExecutionCapacitySettings {
+                per_host: 2,
+                per_project: 2,
+            }
+        );
+        assert_eq!(
+            default_execution_capacity_for_logical_processors(8),
+            ExecutionCapacitySettings {
+                per_host: 4,
+                per_project: 4,
+            }
+        );
+        assert_eq!(
+            default_execution_capacity_for_logical_processors(16),
+            ExecutionCapacitySettings {
+                per_host: 8,
+                per_project: 8,
+            }
+        );
+        assert_eq!(
+            default_execution_capacity_for_logical_processors(32),
+            ExecutionCapacitySettings {
+                per_host: 16,
+                per_project: 16,
+            }
+        );
+    }
+
+    #[test]
+    fn execution_capacity_custom_values_may_exceed_the_default() {
+        let temp = TempDir::new().unwrap();
+        let paths = CodeDwellerPaths::from_roots(
+            temp.path().join("data"),
+            "capacity-custom".to_string(),
+            temp.path().join("source"),
+        );
+        paths.ensure_directories().unwrap();
+        std::fs::write(
+            paths.config.join("app.json"),
+            br#"{"executionCapacity":{"mode":"custom","perHost":32,"perProject":24}}"#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            load_execution_capacity_settings(&paths, None).unwrap(),
+            ExecutionCapacitySettings {
+                per_host: 32,
+                per_project: 24,
+            }
+        );
+    }
+
+    #[test]
+    fn execution_capacity_custom_and_project_lower_ceiling_are_authoritative() {
+        let temp = TempDir::new().unwrap();
+        let paths = CodeDwellerPaths::from_roots(
+            temp.path().join("data"),
+            "capacity-override".to_string(),
+            temp.path().join("source"),
+        );
+        paths.ensure_directories().unwrap();
+        std::fs::write(
+            paths.config.join("app.json"),
+            br#"{"executionCapacity":{"mode":"custom","perHost":12,"perProject":10}}"#,
+        )
+        .unwrap();
+        save_project_environment_settings(
+            &paths,
+            "project-capacity",
+            &ProjectEnvironmentSettings {
+                execution_capacity_per_project: Some(6),
+                ..ProjectEnvironmentSettings::default()
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            load_execution_capacity_settings(&paths, Some("project-capacity")).unwrap(),
+            ExecutionCapacitySettings {
+                per_host: 12,
+                per_project: 6,
+            }
+        );
+    }
+
+    #[test]
+    fn execution_capacity_invalid_global_or_widening_project_override_fails_loudly() {
+        let temp = TempDir::new().unwrap();
+        let paths = CodeDwellerPaths::from_roots(
+            temp.path().join("data"),
+            "capacity-invalid".to_string(),
+            temp.path().join("source"),
+        );
+        paths.ensure_directories().unwrap();
+        std::fs::write(
+            paths.config.join("app.json"),
+            br#"{"executionCapacity":{"mode":"custom","perHost":0,"perProject":1}}"#,
+        )
+        .unwrap();
+        assert!(load_execution_capacity_settings(&paths, None)
+            .unwrap_err()
+            .contains("perHost must be at least 1"));
+
+        std::fs::write(
+            paths.config.join("app.json"),
+            br#"{"executionCapacity":{"mode":"custom","perHost":2,"perProject":2}}"#,
+        )
+        .unwrap();
+        save_project_environment_settings(
+            &paths,
+            "project-capacity",
+            &ProjectEnvironmentSettings {
+                execution_capacity_per_project: Some(3),
+                ..ProjectEnvironmentSettings::default()
+            },
+        )
+        .unwrap();
+        assert!(load_execution_capacity_settings(&paths, Some("project-capacity"))
+            .unwrap_err()
+            .contains("cannot exceed global perProject 2"));
+    }
+
 
     #[test]
     fn workspace_environment_evidence_replaces_an_existing_generation() {
@@ -4700,34 +5073,70 @@ mod tests {
         assert_eq!(record.state, EnvironmentState::Planning);
     }
 
-    /// P10 measurement bench: full environment preparation (plan, reserve,
-    /// copy, publish, verify) and the R11 revalidation pass on the same
-    /// checkout. Run with `cargo test --lib -- --ignored p10_measure`.
+    /// Minimal P10 preparation-cost remeasurement. Correctness/FIFO serialization
+    /// is covered by normal tests; this opt-in bench retains only the realistic
+    /// 1000-small-files + 32 MiB copy-cost measurement behind the one-preparation
+    /// host default.
     #[test]
-    #[ignore = "P10 measurement bench"]
-    fn p10_measure_environment_preparation_latency() {
+    #[ignore = "P10 concurrent preparation measurement — explicit opt-in only"]
+    fn p10_measure_concurrent_preparation_small_files_and_large_binary() {
         use std::time::Instant;
-        let (_scope, _repo, paths) = preparation_fixture("p10-env-bench", "sess-p10-env-bench");
-        let started = Instant::now();
-        let record = prepare_environment_full(
-            &paths,
-            "sess-p10-env-bench",
-            &ProvisionalLimits::default(),
-            &InheritanceAuthorization::automatic(),
+
+        let (_scope, repo, paths) =
+            preparation_fixture("p10-env-concurrent-bench", "sess-p10-env-concurrent-a");
+        for index in 0..1000usize {
+            write(
+                &repo,
+                &format!("build/small/f{index:04}.dat"),
+                &"s".repeat(1024),
+            );
+        }
+        std::fs::create_dir_all(repo.join("build/large")).unwrap();
+        std::fs::write(
+            repo.join("build/large/blob.bin"),
+            vec![0x5au8; 32 * 1024 * 1024],
         )
         .unwrap();
-        println!("P10-MEASURE environment_preparation full {:?}", started.elapsed());
-        assert_eq!(record.state, EnvironmentState::Prepared, "{record:?}");
+
+        crate::worker_workspace::prepare_for_run_at(
+            &paths,
+            "sess-env-prep-parent",
+            repo.to_str().unwrap(),
+            "sess-p10-env-concurrent-b",
+            "CODING",
+            "CODING 2",
+            "work",
+        )
+        .unwrap();
 
         let started = Instant::now();
-        let reused = prepare_environment_full(
-            &paths,
-            "sess-p10-env-bench",
-            &ProvisionalLimits::default(),
-            &InheritanceAuthorization::automatic(),
-        )
-        .unwrap();
-        println!("P10-MEASURE environment_revalidation {:?}", started.elapsed());
-        assert_eq!(reused.state, EnvironmentState::Prepared, "{reused:?}");
+        let workers = ["sess-p10-env-concurrent-a", "sess-p10-env-concurrent-b"]
+            .into_iter()
+            .map(|run_id| {
+                let paths = paths.clone();
+                std::thread::spawn(move || {
+                    let one = Instant::now();
+                    let record = prepare_environment_full(
+                        &paths,
+                        run_id,
+                        &ProvisionalLimits::default(),
+                        &InheritanceAuthorization::automatic(),
+                    )
+                    .unwrap();
+                    assert_eq!(record.state, EnvironmentState::Prepared);
+                    (one.elapsed().as_millis(), record.estimated_bytes)
+                })
+            })
+            .collect::<Vec<_>>();
+
+        let results = workers
+            .into_iter()
+            .map(|worker| worker.join().unwrap())
+            .collect::<Vec<_>>();
+        println!(
+            "P10-MEASURE concurrent_preparation total_wall_ms={} runs={results:?}",
+            started.elapsed().as_millis(),
+        );
     }
+
 }

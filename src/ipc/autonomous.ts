@@ -6,6 +6,8 @@ export const AUTONOMOUS_COMMANDS = {
   setState: "autonomous_set_state",
   getSecurityState: "autonomous_get_security_state",
   acknowledgeTamper: "autonomous_acknowledge_tamper",
+  getActionLogRecoveryOptions: "autonomous_get_action_log_recovery_options",
+  resolveActionLogIncident: "autonomous_resolve_action_log_incident",
 } as const;
 
 export type AutonomousMode = "manual" | "autonomous" | "fafo";
@@ -27,6 +29,25 @@ export interface AutonomousSecurityState {
   source?: string | null;
   detail?: string | null;
   requiresAcknowledgement: boolean;
+}
+
+export interface ActionLogRecoveryOptions {
+  incidentId: string;
+  recoveryRequired: boolean;
+}
+
+export function autonomousGetActionLogRecoveryOptions(): Promise<ActionLogRecoveryOptions> {
+  return invoke<ActionLogRecoveryOptions>(AUTONOMOUS_COMMANDS.getActionLogRecoveryOptions);
+}
+
+export function autonomousResolveActionLogIncident(
+  expectedIncidentId: string,
+  allowUnverified: boolean,
+): Promise<AutonomousSecurityState> {
+  return invoke<AutonomousSecurityState>(AUTONOMOUS_COMMANDS.resolveActionLogIncident, {
+    expectedIncidentId,
+    allowUnverified,
+  });
 }
 
 function hasTauriRuntime() {

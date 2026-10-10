@@ -104,6 +104,13 @@ beforeEach(() => {
 });
 
 describe("AgentRunOperationalPanel", () => {
+  test("keeps operational diagnostics collapsed by default", () => {
+    const markup = renderPanel(sessionFixture());
+    expect(markup).toContain('data-run-operational-details="true"');
+    expect(markup).toContain("Run details");
+    expect(markup).not.toContain('data-run-operational-details="true" open');
+  });
+
   test("renders a private worker that is preparing its environment", () => {
     const markup = renderPanel(
       sessionFixture({
@@ -144,6 +151,65 @@ describe("AgentRunOperationalPanel", () => {
     );
     expect(markup).toContain("Source-only");
     expect(markup).not.toContain("prepared");
+  });
+
+  test("renders shared/private placement and result semantics from backend-owned projection", () => {
+    const shared = renderPanel(
+      sessionFixture({
+        detail: detailFixture({
+          workspace: {
+            kind: "shared_project_read_write",
+            selectedScope: null,
+            projectId: null,
+            placement: "shared_parent",
+            placementReason: "shared_default",
+            isolationRequest: "omitted",
+            sourceAccess: "read_write",
+          },
+          result: {
+            state: "ready_for_review",
+            latestRevision: 1,
+            gitDeltaPresent: false,
+            sourceDisposition: "already_in_effective_workspace",
+            retained: null,
+            disposition: null,
+            pendingArtifacts: 0,
+          },
+        }),
+      }),
+    );
+    expect(shared).toContain("Uses Main&#x27;s workspace; source changes apply immediately.");
+    expect(shared).toContain("review/acknowledgement only");
+    expect(shared).toContain('data-workspace-placement="shared_parent"');
+
+    const selectivePrivate = renderPanel(
+      sessionFixture({
+        detail: detailFixture({
+          workspace: {
+            kind: "private_worker",
+            selectedScope: null,
+            projectId: null,
+            placement: "private_child",
+            placementReason: "delegation_request",
+            isolationRequest: "required",
+            sourceAccess: "read_write",
+          },
+          result: {
+            state: "ready_for_review",
+            latestRevision: 1,
+            gitDeltaPresent: true,
+            sourceDisposition: "pending_private_integration",
+            retained: null,
+            disposition: null,
+            pendingArtifacts: 0,
+          },
+        }),
+      }),
+    );
+    expect(selectivePrivate).toContain("Private workspace; source changes require integration.");
+    expect(selectivePrivate).toContain("requested for this delegation");
+    expect(selectivePrivate).toContain("Private source changes remain behind an integration boundary.");
+    expect(selectivePrivate).toContain('data-workspace-placement-reason="delegation_request"');
   });
 
   test("renders ready for review with current passing validation", () => {

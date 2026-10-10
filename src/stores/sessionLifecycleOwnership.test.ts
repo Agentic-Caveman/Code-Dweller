@@ -11,6 +11,8 @@ const deleted: string[] = [];
 const forgottenAccounting: Array<string | null> = [];
 const adoptedWorkspaceCalls: Array<{ path: string; sessionId: string | null }> = [];
 const adoptedPolicyCalls: Array<{ policy: string; sessionId: string | null }> = [];
+let cancelSucceeds = false;
+let unreadFetches = 0;
 
 const actualSessions = await import("../ipc/sessions");
 mock.module("../ipc/sessions", () => ({
@@ -61,7 +63,7 @@ mock.module("../ipc/inference", () => ({
     forgottenAccounting.push(sessionId);
   },
   inferenceRebaseTokenCounter: async () => undefined,
-  inferenceCancel: async () => false,
+  inferenceCancel: async () => cancelSucceeds,
 }));
 
 const actualCodeMode = await import("../ipc/codeMode");
@@ -81,6 +83,15 @@ mock.module("../ipc/codeMode", () => ({
 
 const actualPlanGate = await import("../ipc/planGate");
 mock.module("../ipc/planGate", () => ({ ...actualPlanGate, plansForSession: async () => [] }));
+
+const actualSessionIpc = await import("../ipc/sessions");
+mock.module("../ipc/sessions", () => ({
+  ...actualSessionIpc,
+  fetchUnreadInput: async () => {
+    unreadFetches += 1;
+    return [];
+  },
+}));
 
 let created = 0;
 
@@ -205,6 +216,34 @@ describe("one store can never hold two sessions", () => {
     // That is not ownership, and scanning it used to return A as B's owner.
     storeA.setState({ detachedMessages: { "cache-b": [] } as never });
     expect(findChatHistoryStore("cache-b")).toBeNull();
+  });
+});
+
+describe("stopped sessions stay stopped", () => {
+  beforeEach(() => {
+    cancelSucceeds = true;
+    unreadFetches = 0;
+    resetChatHistoryRegistryForTests();
+    useSessionRuntimeStore.setState({ bySession: {} });
+  });
+
+  test("Stop blocks automatic successor scheduling until the user continues", async () => {
+    const store = createChatHistoryStore();
+    store.setState({
+      sessionId: "stopped-a",
+      workspaceSelection: "just_chatting",
+      activeRequestId: "req-stopped-a",
+      activeAssistantMessageId: "assistant-stopped-a",
+    });
+
+    expect(await store.getState().stopActive()).toBe(true);
+    expect(await store.getState().scheduleSuccessorTurnIfOwing("stopped-a")).toBe(false);
+    expect(unreadFetches).toBe(0);
+
+    store.setState({ activeRequestId: null, activeAssistantMessageId: null });
+    await store.getState().sendMessage("continue", { persist: false }).catch(() => undefined);
+    await store.getState().scheduleSuccessorTurnIfOwing("stopped-a");
+    expect(unreadFetches).toBeGreaterThan(0);
   });
 });
 
@@ -549,6 +588,35 @@ describe("blank Code Mode state becomes owned by the session that blank chat cre
     expect(adoptedPolicyCalls).toEqual([
       { policy: "staging", sessionId: "blank-adopt-a" },
     ]);
+  });
+});
+
+describe("file citation selection survives same-root workspace rehydration", () => {
+  test("reselecting the same Windows project root does not erase the file shown on first click", async () => {
+    const code = createCodeModeStore("citation-same-root");
+    code.setState({
+      workspaceRoot: "E:/project",
+      activeFilePath: "the_cave/2026-10-07-top-10-agent-harnesses-vs-code-dweller.md",
+      activeFileContent: "# Agent Harnesses Compared with Code Dweller",
+      refresh: async () => undefined,
+    });
+    // Same filesystem root in the spelling commonly returned by Windows Rust.
+    await code.getState().setWorkspaceRoot("E:\\project", { persistSession: false });
+    expect(code.getState().activeFilePath).toBe("the_cave/2026-10-07-top-10-agent-harnesses-vs-code-dweller.md");
+    expect(code.getState().activeFileContent).toBe("# Agent Harnesses Compared with Code Dweller");
+  });
+
+  test("a genuinely different project still discards old selected-file content", async () => {
+    const code = createCodeModeStore("citation-changed-root");
+    code.setState({
+      workspaceRoot: "E:/old-project",
+      activeFilePath: "README.md",
+      activeFileContent: "old workspace content",
+      refresh: async () => undefined,
+    });
+    await code.getState().setWorkspaceRoot("E:/new-project", { persistSession: false });
+    expect(code.getState().activeFilePath).toBeNull();
+    expect(code.getState().activeFileContent).toBe("");
   });
 });
 

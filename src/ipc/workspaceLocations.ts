@@ -18,6 +18,14 @@ export interface AdditionalWritableLocation {
   addedAt: string;
 }
 
+export const WRITABLE_LOCATIONS_CHANGED = "codedweller:writable-locations-changed";
+
+function notifyLocationsChanged(workspaceRoot: string) {
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(new CustomEvent(WRITABLE_LOCATIONS_CHANGED, { detail: workspaceRoot }));
+  }
+}
+
 export async function listAdditionalWritableLocations(
   workspaceRoot: string,
 ): Promise<AdditionalWritableLocation[]> {
@@ -30,18 +38,22 @@ export async function addAdditionalWritableLocation(
   workspaceRoot: string,
   path: string,
 ): Promise<AdditionalWritableLocation> {
-  return invoke<AdditionalWritableLocation>(WORKSPACE_LOCATIONS_COMMANDS.add, {
+  const location = await invoke<AdditionalWritableLocation>(WORKSPACE_LOCATIONS_COMMANDS.add, {
     workspaceRoot,
     path,
   });
+  notifyLocationsChanged(workspaceRoot);
+  return location;
 }
 
 export async function removeAdditionalWritableLocation(
   workspaceRoot: string,
   path: string,
 ): Promise<boolean> {
-  return invoke<boolean>(WORKSPACE_LOCATIONS_COMMANDS.remove, {
+  const removed = await invoke<boolean>(WORKSPACE_LOCATIONS_COMMANDS.remove, {
     workspaceRoot,
     path,
   });
+  notifyLocationsChanged(workspaceRoot);
+  return removed;
 }

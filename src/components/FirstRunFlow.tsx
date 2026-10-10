@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Check, Search, ShieldCheck, UserRound } from "lucide-react";
+import { Check, FolderOpen, Search, ShieldCheck, UserRound } from "lucide-react";
 import { invoke } from "../diagnostics/transitionInstrumentation";
 import {
   flintCapabilityInitialize,
@@ -14,6 +14,7 @@ import {
   INITIAL_PROGRAMS,
   type ProgramDefinition,
   type ProgramSource,
+  withAutomaticProgramChoice,
   withManualProgramChoice,
 } from "./firstRunProgramList";
 
@@ -29,6 +30,7 @@ export function FirstRunFlow() {
   const [choices, setChoices] = useState(() => blankProgramChoices("automatic"));
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [scanStatus, setScanStatus] = useState<string | null>(null);
 
   useEffect(() => {
     void loadPreferences().catch(() => undefined);
@@ -57,12 +59,17 @@ export function FirstRunFlow() {
   const findPrograms = async () => {
     setBusy(true);
     setError(null);
+    setScanStatus("Scanning installed programs…");
     try {
       const found = await flintCapabilityScan();
       setChoices(choicesFromScan(found));
       setMode("automatic");
+      const matched = found.filter((entry) => Boolean(entry.executable)).length;
+      setScanStatus(`Found ${matched} of ${INITIAL_PROGRAMS.length} programs on PATH.`);
     } catch (caught) {
-      setError(describeError(caught));
+      const message = describeError(caught);
+      setError(message);
+      setScanStatus(`Automatic scan failed: ${message}`);
     } finally {
       setBusy(false);
     }
@@ -72,6 +79,7 @@ export function FirstRunFlow() {
     setChoices(blankProgramChoices("manual"));
     setMode("manual");
     setError(null);
+    setScanStatus("Manual selection enabled. Choose an executable for each program you want Flint to use.");
   };
 
   const chooseExecutable = async (program: ProgramDefinition) => {
@@ -83,6 +91,7 @@ export function FirstRunFlow() {
           directory: false,
           multiple: false,
           title: `Choose ${program.label} program`,
+          defaultPath: choices[program.command]?.executable ?? undefined,
         },
       });
       const executable = Array.isArray(picked) ? picked[0] : picked;
@@ -104,6 +113,10 @@ export function FirstRunFlow() {
         [command]: { ...choice, selected: !choice.selected },
       };
     });
+  };
+
+  const chooseAutomaticCandidate = (command: string, executable: string) => {
+    setChoices((current) => withAutomaticProgramChoice(current, command, executable));
   };
 
   const completeSetup = async () => {
@@ -209,6 +222,15 @@ export function FirstRunFlow() {
               </button>
             </div>
 
+            {scanStatus && (
+              <p
+                className="mt-2 mb-0 text-ui text-[var(--text-secondary)]"
+                data-first-run-program-scan-status
+              >
+                {scanStatus}
+              </p>
+            )}
+
             <div className="mt-4 grid gap-2" data-first-run-program-list>
               {INITIAL_PROGRAMS.map((program) => {
                 const choice = choices[program.command];
@@ -223,15 +245,42 @@ export function FirstRunFlow() {
                       <div className="text-body font-semibold text-[var(--text-primary)]">{program.label}</div>
                       <div className="mono text-meta text-[var(--text-muted)]">{program.command}</div>
                     </div>
-                    <div
-                      className="min-w-0 break-all text-ui text-[var(--text-secondary)]"
-                      data-first-run-program-path={program.command}
-                    >
-                      {mode === null
-                        ? "Not checked yet"
-                        : choice?.executable ?? "Not found / not configured"}
+                    <div className="flex min-w-0 items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => void chooseExecutable(program)}
+                        disabled={busy || mode === null}
+                        title={`Choose ${program.label} executable`}
+                        aria-label={`Choose ${program.label} executable`}
+                        data-first-run-program-browse={program.command}
+                        className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-panel border border-[var(--border)] bg-[rgba(28,28,32,0.42)] text-[var(--text-secondary)] disabled:opacity-40"
+                      >
+                        <FolderOpen size={14} />
+                      </button>
+                      {mode === "automatic" && (choice?.candidates?.length ?? 0) > 1 ? (
+                        <select
+                          value={choice?.executable ?? ""}
+                          onChange={(event) => chooseAutomaticCandidate(program.command, event.currentTarget.value)}
+                          disabled={busy}
+                          data-first-run-program-candidate={program.command}
+                          className="min-w-0 flex-1 rounded-panel border border-[var(--border)] bg-[rgba(22,22,25,0.76)] px-2 py-1.5 mono text-meta text-[var(--text-secondary)] outline-none"
+                        >
+                          {(choice.candidates ?? []).map((candidate) => (
+                            <option key={candidate} value={candidate}>{candidate}</option>
+                          ))}
+                        </select>
+                      ) : (
+                        <div
+                          className="min-w-0 flex-1 break-all text-ui text-[var(--text-secondary)]"
+                          data-first-run-program-path={program.command}
+                        >
+                          {mode === null
+                            ? "Not checked yet"
+                            : choice?.executable ?? "Not found / not configured"}
+                        </div>
+                      )}
                     </div>
-                    {mode === "automatic" && found ? (
+                    {found ? (
                       <label className="flex items-center gap-2 text-ui font-semibold text-[var(--text-secondary)]">
                         <input
                           type="checkbox"
@@ -241,16 +290,6 @@ export function FirstRunFlow() {
                         />
                         Use
                       </label>
-                    ) : mode === "manual" ? (
-                      <button
-                        type="button"
-                        onClick={() => void chooseExecutable(program)}
-                        disabled={busy}
-                        data-first-run-program-choose={program.command}
-                        className="rounded-panel border border-[var(--border)] bg-[rgba(28,28,32,0.42)] px-3 py-1.5 text-ui font-semibold text-[var(--text-secondary)] disabled:opacity-60"
-                      >
-                        {found ? "Change" : "Choose"}
-                      </button>
                     ) : (
                       <span className="text-meta font-semibold uppercase tracking-[1px] text-[var(--text-muted)]">
                         {mode === "automatic" ? (found ? "Found" : "Not found") : ""}

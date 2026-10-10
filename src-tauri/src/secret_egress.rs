@@ -53,28 +53,76 @@ fn allowlist_config_path(config_dir: &std::path::Path) -> std::path::PathBuf {
     config_dir.join("egress-allowlist.json")
 }
 
-/// Resolve the tainted-session allowlist used at proxy startup: the configured
-/// override when it is present and parses to a non-empty host list, otherwise the
-/// default (loopback-only) allowlist.
-pub fn configured_allowlist(config_dir: &std::path::Path) -> Vec<String> {
-    let Ok(body) = std::fs::read_to_string(allowlist_config_path(config_dir)) else {
-        return default_allowlist();
-    };
-    match serde_json::from_str::<Vec<String>>(&body) {
-        Ok(hosts) => {
-            let hosts: Vec<String> = hosts
-                .into_iter()
-                .map(|host| host.trim().to_string())
-                .filter(|host| !host.is_empty())
-                .collect();
-            if hosts.is_empty() {
-                default_allowlist()
-            } else {
-                hosts
+#[derive(Debug)]
+pub enum EgressAllowlistError {
+    Unreadable {
+        path: std::path::PathBuf,
+        source: std::io::Error,
+    },
+    Malformed {
+        path: std::path::PathBuf,
+        source: serde_json::Error,
+    },
+}
+
+impl std::fmt::Display for EgressAllowlistError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unreadable { path, source } => {
+                write!(formatter, "secret_egress allowlist unreadable at {path:?}: {source}")
+            }
+            Self::Malformed { path, source } => {
+                write!(formatter, "secret_egress allowlist malformed at {path:?}: {source}")
             }
         }
-        Err(_) => default_allowlist(),
     }
+}
+
+impl std::error::Error for EgressAllowlistError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Unreadable { source, .. } => Some(source),
+            Self::Malformed { source, .. } => Some(source),
+        }
+    }
+}
+
+/// Resolve the tainted-session allowlist used at proxy startup: the configured
+/// override when it is present and parses to a non-empty host list, otherwise the
+/// default (loopback-only) allowlist. Existing unreadable or malformed state is
+/// an error rather than a default substitution.
+pub fn configured_allowlist(
+    config_dir: &std::path::Path,
+) -> Result<Vec<String>, EgressAllowlistError> {
+    let path = allowlist_config_path(config_dir);
+    let body = match std::fs::read_to_string(&path) {
+        Ok(body) => body,
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
+            match std::fs::symlink_metadata(&path) {
+                Err(metadata_error) if metadata_error.kind() == std::io::ErrorKind::NotFound => {
+                    return Ok(default_allowlist());
+                }
+                _ => return Err(EgressAllowlistError::Unreadable { path, source }),
+            }
+        }
+        Err(source) => return Err(EgressAllowlistError::Unreadable { path, source }),
+    };
+    let hosts = serde_json::from_str::<Vec<String>>(&body).map_err(|source| {
+        EgressAllowlistError::Malformed {
+            path: path.clone(),
+            source,
+        }
+    })?;
+    let hosts: Vec<String> = hosts
+        .into_iter()
+        .map(|host| host.trim().to_string())
+        .filter(|host| !host.is_empty())
+        .collect();
+    Ok(if hosts.is_empty() {
+        default_allowlist()
+    } else {
+        hosts
+    })
 }
 
 /// Shared, mutable proxy policy. Held behind an `Arc` so the running accept loop
@@ -111,6 +159,37 @@ impl EgressShared {
     }
     pub fn port(&self) -> u16 {
         self.port.load(Ordering::SeqCst)
+    }
+
+    /// Apply the same taint, destination, and fingerprint policy used by the
+    /// subprocess proxy to one in-process request.
+    pub fn evaluate_request(
+        &self,
+        host: &str,
+        inspectable: &str,
+        vault: &SecretVault,
+    ) -> EgressVerdict {
+        evaluate(host, inspectable, self.is_tainted(), &self.allowlist(), vault)
+    }
+
+    pub fn authorize_request(
+        &self,
+        host: &str,
+        inspectable: &str,
+        vault: &SecretVault,
+    ) -> Result<(), String> {
+        match self.evaluate_request(host, inspectable, vault) {
+            EgressVerdict::Allow => Ok(()),
+            EgressVerdict::BlockDestination => {
+                Err("secret_egress: destination blocked by tainted-session allowlist".into())
+            }
+            EgressVerdict::BlockFingerprint(_) => {
+                Err("secret_egress: known secret fingerprint matched".into())
+            }
+            EgressVerdict::BlockUnverifiedVault { .. } => {
+                Err("secret_egress: tainted-session secret vault is unverified".into())
+            }
+        }
     }
 
     /// Env vars to inject into ordinary agent/tool subprocesses. Empty until the
@@ -275,13 +354,7 @@ async fn handle_connect(
 ) -> std::io::Result<()> {
     let (host, port) = parse_authority(target, 443);
     let inspectable = format!("{target}\n{head_str}");
-    let verdict = evaluate(
-        &host,
-        &inspectable,
-        shared.is_tainted(),
-        &shared.allowlist(),
-        &vault,
-    );
+    let verdict = shared.evaluate_request(&host, &inspectable, &vault);
     if verdict != EgressVerdict::Allow {
         client.write_all(FORBIDDEN_CONNECT).await?;
         return Ok(());
@@ -363,13 +436,7 @@ async fn handle_http(
         inspectable.push('\n');
         inspectable.push_str(&String::from_utf8_lossy(&body));
     }
-    let verdict = evaluate(
-        &host,
-        &inspectable,
-        shared.is_tainted(),
-        &shared.allowlist(),
-        &vault,
-    );
+    let verdict = shared.evaluate_request(&host, &inspectable, &vault);
     if verdict != EgressVerdict::Allow {
         client.write_all(FORBIDDEN_HTTP).await?;
         return Ok(());
@@ -619,32 +686,111 @@ mod tests {
         assert!(!hostname_allowed("localhost", true, &shared.allowlist()));
     }
 
-    #[test]
-    fn configured_allowlist_prefers_override_else_default() {
-        let dir = std::env::temp_dir().join(format!("cd-egress-allow-{}", std::process::id()));
+    fn test_allowlist_dir(label: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "cd-egress-allow-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
         std::fs::create_dir_all(&dir).unwrap();
         let path = allowlist_config_path(&dir);
+        (dir, path)
+    }
 
-        // No override file → default loopback-only allowlist.
-        let _ = std::fs::remove_file(&path);
-        assert_eq!(configured_allowlist(&dir), default_allowlist());
+    #[test]
+    fn configured_allowlist_missing_uses_default() {
+        let (dir, path) = test_allowlist_dir("missing");
+        assert!(!path.exists());
+        assert_eq!(configured_allowlist(&dir).unwrap(), default_allowlist());
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
-        // Valid, non-empty override → applied verbatim.
+    #[test]
+    fn configured_allowlist_valid_non_empty_loads_normally() {
+        let (dir, path) = test_allowlist_dir("valid");
         std::fs::write(&path, br#"["api.internal.test"]"#).unwrap();
         assert_eq!(
-            configured_allowlist(&dir),
+            configured_allowlist(&dir).unwrap(),
             vec!["api.internal.test".to_string()]
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
-        // Empty array → falls back to the default.
+    #[test]
+    fn configured_allowlist_empty_array_preserves_loopback_default() {
+        let (dir, path) = test_allowlist_dir("empty");
         std::fs::write(&path, b"[]").unwrap();
-        assert_eq!(configured_allowlist(&dir), default_allowlist());
+        assert_eq!(configured_allowlist(&dir).unwrap(), default_allowlist());
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
-        // Invalid JSON → falls back to the default.
+    #[test]
+    fn malformed_allowlist_returns_typed_error_and_preserves_bytes() {
+        let (dir, path) = test_allowlist_dir("malformed");
         std::fs::write(&path, b"not json").unwrap();
-        assert_eq!(configured_allowlist(&dir), default_allowlist());
+        let before = std::fs::read(&path).unwrap();
+        let error = configured_allowlist(&dir).expect_err("malformed state must fail");
+        assert!(matches!(
+            error,
+            EgressAllowlistError::Malformed { path: actual, .. } if actual == path
+        ));
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
-        let _ = std::fs::remove_file(&path);
+    #[test]
+    fn unreadable_allowlist_returns_typed_error_instead_of_missing_default() {
+        let (dir, path) = test_allowlist_dir("unreadable");
+        std::fs::create_dir(&path).unwrap();
+        let error = configured_allowlist(&dir).expect_err("unreadable state must fail");
+        assert!(matches!(
+            error,
+            EgressAllowlistError::Unreadable { path: actual, .. } if actual == path
+        ));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn failed_allowlist_load_does_not_replace_existing_runtime_policy() {
+        let (dir, path) = test_allowlist_dir("policy");
+        std::fs::write(&path, b"not json").unwrap();
+        let shared = EgressShared::default();
+        shared.set_allowlist(vec!["approved.test".to_string()]);
+        let result = configured_allowlist(&dir);
+        if let Ok(hosts) = result {
+            shared.set_allowlist(hosts);
+        }
+        let vault = SecretVault::in_memory_for_test();
+        assert_eq!(
+            evaluate("approved.test", "GET /", true, &shared.allowlist(), &vault),
+            EgressVerdict::Allow
+        );
+        assert_eq!(
+            evaluate("localhost", "GET /", true, &shared.allowlist(), &vault),
+            EgressVerdict::BlockDestination
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn malformed_allowlist_repeats_failure_until_recovered() {
+        let (dir, path) = test_allowlist_dir("restart");
+        std::fs::write(&path, b"not json").unwrap();
+        for _ in 0..2 {
+            assert!(matches!(
+                configured_allowlist(&dir),
+                Err(EgressAllowlistError::Malformed { .. })
+            ));
+        }
+        std::fs::write(&path, br#"["recovered.test"]"#).unwrap();
+        assert_eq!(
+            configured_allowlist(&dir).unwrap(),
+            vec!["recovered.test".to_string()]
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

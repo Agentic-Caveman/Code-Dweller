@@ -171,7 +171,7 @@ pub struct CustomProtectedEntry {
 }
 
 /// Persisted policy configuration. Built-in categories default to `prompt` when
-/// absent from the map, so an empty file means "prompt for every boundary".
+/// absent from the map, so an empty configuration means "prompt for every boundary".
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProtectedPolicyConfig {
@@ -211,6 +211,7 @@ pub(crate) fn builtin_key_for(matched_boundary: &str) -> Option<&'static str> {
         "unknown-command" => Some(registry::UNKNOWN_EXECUTION),
         "external-irreversible" => Some(registry::EXTERNAL_IRREVERSIBLE),
         "arbitrary-code-evaluation" => Some(registry::ARBITRARY_CODE_EVALUATION),
+        "uncontained-execution" => Some(registry::UNCONTAINED_EXECUTION),
         _ => None,
     }
 }
@@ -463,14 +464,24 @@ fn policy_path(paths: &CodeDwellerPaths) -> PathBuf {
     paths.config.join("protected-boundary-policy.json")
 }
 
-/// Read the persisted policy config, tolerating a missing/corrupt file by
-/// returning defaults (every boundary prompts). Unknown built-in keys are
-/// dropped so the stored map only ever holds recognised categories.
-pub fn read_config(paths: &CodeDwellerPaths) -> ProtectedPolicyConfig {
-    let mut config = fs::read_to_string(policy_path(paths))
-        .ok()
-        .and_then(|body| serde_json::from_str::<ProtectedPolicyConfig>(&body).ok())
-        .unwrap_or_default();
+/// Only a missing policy file uses first-run defaults. Unreadable or malformed
+/// policy is an authority failure; preserve it and stop before routing or writes.
+/// Successfully parsed configurations retain the existing migration/sanitization.
+pub fn read_config(paths: &CodeDwellerPaths) -> CommandResult<ProtectedPolicyConfig> {
+    let body = match fs::read_to_string(policy_path(paths)) {
+        Ok(body) => body,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(ProtectedPolicyConfig::default());
+        }
+        Err(error) => {
+            return Err(CommandError::PermissionFailed(format!("read protected policy: {error}")));
+        }
+    };
+    // Policy files are objects. Serde's struct sequence form would otherwise
+    // accept an empty array as a default config, erasing persisted authority.
+    let mut config = serde_json::from_str::<serde_json::Map<String, Value>>(&body)
+        .and_then(|object| serde_json::from_value::<ProtectedPolicyConfig>(Value::Object(object)))
+        .map_err(|error| CommandError::PermissionFailed(format!("parse protected policy: {error}")))?;
     let old_builtins = config.builtins.clone();
     let old = &old_builtins;
     let merged = |new_key: &str, legacy_keys: &[&str]| {
@@ -501,9 +512,9 @@ pub fn read_config(paths: &CodeDwellerPaths) -> ProtectedPolicyConfig {
     }
     config.builtins = migrated;
     if config.builtins != old_builtins {
-        let _ = write_config(paths, &config);
+        write_config(paths, &config)?;
     }
-    config
+    Ok(config)
 }
 
 fn policy_rank(policy: ProtectedPolicy) -> u8 {
@@ -519,8 +530,8 @@ fn policy_rank(policy: ProtectedPolicy) -> u8 {
 /// persistence broker (`host_persistence.rs`) reads it through this accessor so it
 /// applies the same user-configured policy the protected-boundary layer would,
 /// without duplicating the built-in key or the default (`prompt`).
-pub fn host_persistence_policy(paths: &CodeDwellerPaths) -> ProtectedPolicy {
-    read_config(paths).builtin("host_persistence")
+pub fn host_persistence_policy(paths: &CodeDwellerPaths) -> CommandResult<ProtectedPolicy> {
+    Ok(read_config(paths)?.builtin("host_persistence"))
 }
 
 fn write_config(paths: &CodeDwellerPaths, config: &ProtectedPolicyConfig) -> CommandResult<()> {
@@ -610,12 +621,20 @@ fn build_view(config: &ProtectedPolicyConfig) -> PolicyStateView {
 pub fn protected_policy_get_state(
     paths: State<'_, CodeDwellerPaths>,
 ) -> CommandResult<PolicyStateView> {
-    Ok(build_view(&read_config(paths.inner())))
+    Ok(build_view(&read_config(paths.inner())?))
 }
 
 #[tauri::command]
 pub fn protected_policy_set_builtin(
     paths: State<'_, CodeDwellerPaths>,
+    key: String,
+    policy: ProtectedPolicy,
+) -> CommandResult<PolicyStateView> {
+    set_builtin(paths.inner(), key, policy)
+}
+
+fn set_builtin(
+    paths: &CodeDwellerPaths,
     key: String,
     policy: ProtectedPolicy,
 ) -> CommandResult<PolicyStateView> {
@@ -627,9 +646,9 @@ pub fn protected_policy_set_builtin(
     if !definition.valid_policies.contains(&policy.as_str()) {
         return Err(CommandError::PermissionFailed(format!("policy {} is invalid for {key}", policy.as_str())));
     }
-    let mut config = read_config(paths.inner());
+    let mut config = read_config(paths)?;
     config.builtins.insert(key, policy);
-    write_config(paths.inner(), &config)?;
+    write_config(paths, &config)?;
     Ok(build_view(&config))
 }
 
@@ -638,12 +657,19 @@ pub fn protected_policy_set_custom_entries(
     paths: State<'_, CodeDwellerPaths>,
     entries: Vec<CustomProtectedEntry>,
 ) -> CommandResult<PolicyStateView> {
-    let mut config = read_config(paths.inner());
+    set_custom_entries(paths.inner(), entries)
+}
+
+fn set_custom_entries(
+    paths: &CodeDwellerPaths,
+    entries: Vec<CustomProtectedEntry>,
+) -> CommandResult<PolicyStateView> {
+    let mut config = read_config(paths)?;
     config.custom = entries
         .into_iter()
         .filter(|entry| !entry.id.trim().is_empty() && !entry.path.trim().is_empty())
         .collect();
-    write_config(paths.inner(), &config)?;
+    write_config(paths, &config)?;
     Ok(build_view(&config))
 }
 
@@ -721,6 +747,226 @@ mod tests {
         let mut config = ProtectedPolicyConfig::default();
         config.builtins.insert(key.to_string(), policy);
         config
+    }
+
+    fn persisted_paths(root: &std::path::Path) -> CodeDwellerPaths {
+        CodeDwellerPaths::from_roots(
+            root.join("appdata"), "test".to_string(), root.join("project"),
+        )
+    }
+
+    fn route_persisted(
+        paths: &CodeDwellerPaths,
+        target: &std::path::Path,
+        mode: AutonomousMode,
+    ) -> CommandResult<PolicyRouting> {
+        let config = read_config(paths)?;
+        let args = write_args(&target.to_string_lossy());
+        let classified = classify_action("write_file", &args, paths);
+        Ok(route_action(
+            &classified,
+            "write_file",
+            &args,
+            mode,
+            ActionOrigin::AutonomousPreapproved,
+            &config,
+            paths,
+            ordinary_for_mode(mode),
+        ))
+    }
+
+    #[test]
+    fn missing_policy_keeps_first_run_defaults_and_routing() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = persisted_paths(temp.path());
+        let config = read_config(&paths).unwrap();
+        assert!(config.builtins.is_empty());
+        assert!(config.custom.is_empty());
+        assert!(build_view(&config).builtins.iter()
+            .all(|entry| entry.policy == ProtectedPolicy::Prompt));
+        for mode in [AutonomousMode::Manual, AutonomousMode::Autonomous, AutonomousMode::Fafo] {
+            let ordinary = route_persisted(&paths, &paths.source_root.join("notes.txt"), mode).unwrap();
+            assert_eq!(ordinary.policy_decision, ordinary_for_mode(mode));
+            let builtin = route_persisted(&paths, &paths.cavemen.join("alice.soul"), mode).unwrap();
+            assert_eq!(builtin.policy_decision, PolicyDecision::Prompt);
+        }
+        assert!(!policy_path(&paths).exists(), "a read must not create first-run policy");
+    }
+
+    #[test]
+    fn valid_persisted_policy_preserves_builtins_and_custom_entries() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = persisted_paths(temp.path());
+        set_builtin(&paths, registry::SOULS_BOOT.to_string(), ProtectedPolicy::AlwaysDeny).unwrap();
+        set_builtin(&paths, registry::HOST_PERSISTENCE.to_string(), ProtectedPolicy::AlwaysDeny).unwrap();
+        let entries = vec![CustomProtectedEntry {
+            id: "private".to_string(),
+            path: paths.source_root.join("private").to_string_lossy().to_string(),
+            kind: CustomKind::Folder,
+            policy: ProtectedPolicy::AlwaysDeny,
+        }];
+        set_custom_entries(&paths, entries.clone()).unwrap();
+        let before = fs::read(policy_path(&paths)).unwrap();
+        let loaded = read_config(&paths).unwrap();
+        assert_eq!(loaded.builtin(registry::SOULS_BOOT), ProtectedPolicy::AlwaysDeny);
+        assert_eq!(loaded.builtin(registry::HOST_PERSISTENCE), ProtectedPolicy::AlwaysDeny);
+        assert_eq!(loaded.custom, entries);
+        assert_eq!(host_persistence_policy(&paths).unwrap(), ProtectedPolicy::AlwaysDeny);
+        assert_eq!(fs::read(policy_path(&paths)).unwrap(), before);
+    }
+
+    #[test]
+    fn valid_empty_object_policy_keeps_supported_field_defaults() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = persisted_paths(temp.path());
+        fs::create_dir_all(&paths.config).unwrap();
+        fs::write(policy_path(&paths), b"{}").unwrap();
+        let config = read_config(&paths).unwrap();
+        assert!(config.builtins.is_empty());
+        assert!(config.custom.is_empty());
+        assert_eq!(config.builtin(registry::SOULS_BOOT), ProtectedPolicy::Prompt);
+        assert_eq!(fs::read(policy_path(&paths)).unwrap(), b"{}");
+    }
+
+    #[test]
+    fn malformed_existing_policy_returns_typed_failure_and_preserves_bytes() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = persisted_paths(temp.path());
+        fs::create_dir_all(&paths.config).unwrap();
+        for suspect in [b"{".as_slice(), b"", b"[]", b"{\"builtins\":{\"souls_boot\":\"invalid\"}}", b"\xff"] {
+            fs::write(policy_path(&paths), suspect).unwrap();
+            assert!(
+                matches!(read_config(&paths), Err(CommandError::PermissionFailed(_))),
+                "malformed policy was accepted: {suspect:?}",
+            );
+            assert!(matches!(host_persistence_policy(&paths), Err(CommandError::PermissionFailed(_))));
+            assert_eq!(fs::read(policy_path(&paths)).unwrap(), suspect);
+            assert!(!policy_path(&paths).with_extension("json.tmp").exists());
+        }
+    }
+
+    #[test]
+    fn unreadable_existing_policy_is_not_a_missing_policy() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = persisted_paths(temp.path());
+        let path = policy_path(&paths);
+        fs::create_dir_all(&path).unwrap();
+        fs::write(path.join("evidence"), b"suspect evidence").unwrap();
+        assert!(matches!(read_config(&paths), Err(CommandError::PermissionFailed(_))));
+        assert!(matches!(
+            set_builtin(&paths, registry::SOULS_BOOT.to_string(), ProtectedPolicy::AlwaysAllow),
+            Err(CommandError::PermissionFailed(_)),
+        ));
+        assert!(matches!(set_custom_entries(&paths, Vec::new()), Err(CommandError::PermissionFailed(_))));
+        assert!(matches!(host_persistence_policy(&paths), Err(CommandError::PermissionFailed(_))));
+        for mode in [AutonomousMode::Autonomous, AutonomousMode::Fafo] {
+            assert!(matches!(
+                route_persisted(&paths, &paths.source_root.join("notes.txt"), mode),
+                Err(CommandError::PermissionFailed(_)),
+            ));
+        }
+        assert!(path.is_dir());
+        assert_eq!(fs::read(path.join("evidence")).unwrap(), b"suspect evidence");
+        assert!(!path.with_extension("json.tmp").exists());
+    }
+
+    #[test]
+    fn persisted_builtin_deny_cannot_be_replaced_by_corruption_fallback() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = persisted_paths(temp.path());
+        set_builtin(&paths, registry::SOULS_BOOT.to_string(), ProtectedPolicy::AlwaysDeny).unwrap();
+        let target = paths.cavemen.join("alice.soul");
+        for mode in [AutonomousMode::Autonomous, AutonomousMode::Fafo] {
+            assert_eq!(route_persisted(&paths, &target, mode).unwrap().policy_decision, PolicyDecision::Deny);
+        }
+        fs::write(policy_path(&paths), b"corrupt policy").unwrap();
+        for mode in [AutonomousMode::Autonomous, AutonomousMode::Fafo] {
+            let result = route_persisted(&paths, &target, mode);
+            assert!(matches!(result, Err(CommandError::PermissionFailed(_))), "{result:?}");
+        }
+        assert_eq!(fs::read(policy_path(&paths)).unwrap(), b"corrupt policy");
+    }
+
+    #[test]
+    fn persisted_custom_deny_cannot_fall_through_to_ordinary_allow() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = persisted_paths(temp.path());
+        let target = paths.source_root.join("private/notes.txt");
+        let classified = classify_action("write_file", &write_args(&target.to_string_lossy()), &paths);
+        assert!(!classified.protected_boundary);
+        assert!(!classified.hard_deny);
+        set_custom_entries(&paths, vec![CustomProtectedEntry {
+            id: "private".to_string(),
+            path: paths.source_root.join("private").to_string_lossy().to_string(),
+            kind: CustomKind::Folder,
+            policy: ProtectedPolicy::AlwaysDeny,
+        }]).unwrap();
+        for mode in [AutonomousMode::Autonomous, AutonomousMode::Fafo] {
+            let routing = route_persisted(&paths, &target, mode).unwrap();
+            assert_eq!(routing.policy_decision, PolicyDecision::Deny);
+            assert_eq!(routing.matched_boundary.as_deref(), Some("custom:private"));
+        }
+        fs::write(policy_path(&paths), b"corrupt policy").unwrap();
+        for mode in [AutonomousMode::Autonomous, AutonomousMode::Fafo] {
+            let result = route_persisted(&paths, &target, mode);
+            assert!(matches!(result, Err(CommandError::PermissionFailed(_))), "{result:?}");
+        }
+        assert_eq!(fs::read(policy_path(&paths)).unwrap(), b"corrupt policy");
+    }
+
+    #[test]
+    fn protected_policy_set_builtin_rejects_corrupt_existing_bytes() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = persisted_paths(temp.path());
+        fs::create_dir_all(&paths.config).unwrap();
+        fs::write(policy_path(&paths), b"corrupt policy").unwrap();
+        let result = set_builtin(&paths, registry::SOULS_BOOT.to_string(), ProtectedPolicy::AlwaysAllow);
+        assert!(matches!(result, Err(CommandError::PermissionFailed(_))));
+        assert_eq!(fs::read(policy_path(&paths)).unwrap(), b"corrupt policy");
+        assert!(!policy_path(&paths).with_extension("json.tmp").exists());
+    }
+
+    #[test]
+    fn protected_policy_set_custom_entries_rejects_corrupt_existing_bytes() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = persisted_paths(temp.path());
+        fs::create_dir_all(&paths.config).unwrap();
+        fs::write(policy_path(&paths), b"corrupt policy").unwrap();
+        let result = set_custom_entries(&paths, Vec::new());
+        assert!(matches!(result, Err(CommandError::PermissionFailed(_))));
+        assert_eq!(fs::read(policy_path(&paths)).unwrap(), b"corrupt policy");
+        assert!(!policy_path(&paths).with_extension("json.tmp").exists());
+    }
+
+    #[test]
+    fn valid_legacy_policy_migrates_without_losing_denies_or_custom_entries() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = persisted_paths(temp.path());
+        fs::create_dir_all(&paths.config).unwrap();
+        let legacy = json!({
+            "builtins": {"soul_boot": "always_deny", "not_a_real_key": "always_allow"},
+            "custom": [{"id": "private", "path": "private.txt", "kind": "file", "policy": "always_deny"}],
+        });
+        fs::write(policy_path(&paths), serde_json::to_vec(&legacy).unwrap()).unwrap();
+        let loaded = read_config(&paths).unwrap();
+        assert_eq!(loaded.builtin(registry::SOULS_BOOT), ProtectedPolicy::AlwaysDeny);
+        assert_eq!(loaded.custom[0].policy, ProtectedPolicy::AlwaysDeny);
+        let persisted: ProtectedPolicyConfig = serde_json::from_slice(&fs::read(policy_path(&paths)).unwrap()).unwrap();
+        assert_eq!(persisted.builtins.len(), 1);
+        assert_eq!(persisted.builtins.get(registry::SOULS_BOOT), Some(&ProtectedPolicy::AlwaysDeny));
+        assert_eq!(persisted.custom, loaded.custom);
+    }
+
+    #[test]
+    fn trusted_migration_write_failure_is_surfaced_without_replacing_original_bytes() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = persisted_paths(temp.path());
+        fs::create_dir_all(&paths.config).unwrap();
+        let legacy = br#"{"builtins":{"soul_boot":"always_deny"},"custom":[]}"#;
+        fs::write(policy_path(&paths), legacy).unwrap();
+        fs::create_dir(policy_path(&paths).with_extension("json.tmp")).unwrap();
+        assert!(matches!(read_config(&paths), Err(CommandError::PermissionFailed(_))));
+        assert_eq!(fs::read(policy_path(&paths)).unwrap(), legacy);
     }
 
     // Manual mode keeps its ordinary prompt while still honoring a boundary's
@@ -988,6 +1234,31 @@ mod tests {
         let config = config_with_builtin(registry::SOULS_BOOT, ProtectedPolicy::AlwaysAllow);
         let routing = route_soul_write(&config, AutonomousMode::Fafo);
         assert_eq!(routing.policy_decision, PolicyDecision::Allow);
+    }
+
+    #[test]
+    fn fafo_sessions_audit_always_allow_authorizes_execution_log_reads() {
+        let paths = test_paths();
+        let log = paths.logs.join("execution-2026-10-09.log");
+        let config = config_with_builtin(registry::SESSIONS_AUDIT, ProtectedPolicy::AlwaysAllow);
+        for tool in ["read_file", "read_file_range", "read_large_file_range"] {
+            let args = read_args(&log.to_string_lossy());
+            let classified = classify_action(tool, &args, &paths);
+            assert!(classified.is_read, "{tool} must be read-only");
+            assert_eq!(classified.matched_boundary.as_deref(), Some("app-log"));
+            let routing = route_action(
+                &classified,
+                tool,
+                &args,
+                AutonomousMode::Fafo,
+                ActionOrigin::AgentSubprocess,
+                &config,
+                &paths,
+                PolicyDecision::Allow,
+            );
+            assert_eq!(routing.policy_decision, PolicyDecision::Allow, "{tool}");
+            assert_eq!(routing.protected_policy.as_deref(), Some("always_allow"));
+        }
     }
 
     // 13. Custom protected folder entry matches a descendant.
@@ -1554,8 +1825,68 @@ mod tests {
             policy_path(&paths),
             r#"{"builtins":{"messaging_bridge":"always_allow"},"custom":[]}"#,
         ).unwrap();
-        let migrated = read_config(&paths);
+        let migrated = read_config(&paths).unwrap();
         assert_eq!(migrated.builtin(registry::CODE_DWELLER_CONFIG), ProtectedPolicy::Prompt);
         assert_eq!(migrated.builtin(registry::CREDENTIALS_SECRETS), ProtectedPolicy::Prompt);
     }
+
+    // -- containment bypass as an ordinary protected boundary ----------------
+
+    fn route_uncontained(
+        config: &ProtectedPolicyConfig,
+        mode: AutonomousMode,
+        ordinary: PolicyDecision,
+    ) -> PolicyRouting {
+        let paths = test_paths();
+        let args = command_args("python script.py");
+        let mut classified = classify_action("run_command", &args, &paths);
+        crate::protected_boundary::require_uncontained_execution(&mut classified);
+        route_action(
+            &classified,
+            "run_command",
+            &args,
+            mode,
+            ActionOrigin::AgentSubprocess,
+            config,
+            &paths,
+            ordinary,
+        )
+    }
+
+    #[test]
+    fn configured_boundary_allows_uncontained_execution_without_a_prompt() {
+        // "Existing permission/allowlist authorizes uncontained execution" —
+        // no unnecessary prompt, and the call is routed as the containment
+        // boundary so the audit trail names the authority being used.
+        let config =
+            config_with_builtin(registry::UNCONTAINED_EXECUTION, ProtectedPolicy::AlwaysAllow);
+        let routing = route_uncontained(&config, AutonomousMode::Autonomous, PolicyDecision::Allow);
+        assert_eq!(routing.policy_decision, PolicyDecision::Allow);
+        assert!(routing.protected_boundary);
+        assert_eq!(
+            routing.matched_boundary.as_deref(),
+            Some("builtin:uncontained_execution")
+        );
+    }
+
+    #[test]
+    fn configured_boundary_denial_stops_uncontained_execution() {
+        let config =
+            config_with_builtin(registry::UNCONTAINED_EXECUTION, ProtectedPolicy::AlwaysDeny);
+        let routing = route_uncontained(&config, AutonomousMode::Autonomous, PolicyDecision::Allow);
+        assert_eq!(routing.policy_decision, PolicyDecision::Deny);
+    }
+
+    #[test]
+    fn explicit_approval_of_uncontained_execution_is_authoritative() {
+        // The permission prompt runs first; once the permission system allows,
+        // the routing decision is Allow. Nothing in the containment machinery
+        // gets a second veto after that approval.
+        let config = ProtectedPolicyConfig::default();
+        let pending = route_uncontained(&config, AutonomousMode::Manual, PolicyDecision::Prompt);
+        assert_eq!(pending.policy_decision, PolicyDecision::Prompt);
+        let approved = route_uncontained(&config, AutonomousMode::Manual, PolicyDecision::Allow);
+        assert_eq!(approved.policy_decision, PolicyDecision::Allow);
+    }
+
 }

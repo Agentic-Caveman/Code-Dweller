@@ -6,13 +6,9 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use tauri::State;
 
-/// WS8 continuity-anchor tier. Controls how aggressively the tool loop pauses
-/// long runs to synthesize a progress anchor. `Balanced` is the default and is
-/// also what any missing/legacy persisted setting resolves to (back-compat:
-/// settings files written before this field existed have no `continuityTier`
-/// key at all, and `#[serde(default)]` on the field plus this `Default` impl
-/// are what makes that resolve to `Balanced` rather than `Aggressive`, which
-/// was the previously-hardcoded, unconfigurable behavior).
+/// Legacy continuity-tier vocabulary retained for persisted-config
+/// compatibility and the anchor engine's repair/finalization mechanics.
+/// Active Local and Frontier scheduling is defined by explicit policy fields.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ContinuityTier {
@@ -28,8 +24,10 @@ impl Default for ContinuityTier {
     }
 }
 
-/// Resolved numeric thresholds for a `ContinuityTier`. `None` fields on the
-/// `Off` tier mean "the corresponding gate/pass is disabled", not "no limit".
+/// Legacy threshold shape retained by SegmentAnchorState. Active Local and
+/// Frontier synthesis schedules no longer use these old call/percentage
+/// values; the repair/finalization flags and enabled/disabled shape remain
+/// useful to the anchor engine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ContinuityThresholds {
     /// Call-count gate trigger, or `None` when periodic gating is off.
@@ -48,15 +46,6 @@ pub struct ContinuityThresholds {
 impl ContinuityTier {
     pub fn thresholds(self) -> ContinuityThresholds {
         match self {
-            // Cadence follows the spec table in
-            // docs/specs/tool-evidence-provenance-and-continuity.md §6.4
-            // (16 / 24 / 32 tool calls). That table was flagged "unverified"
-            // against this file; it was checked and the pressure/force
-            // percentages already matched, while the call intervals did not
-            // (8 / 16 / 32 — inherited from the previously-hardcoded WS8
-            // defaults). §6.3.1 measured creation cost at ~20x carry cost,
-            // which makes cadence the *only* real cost control in this
-            // design, so the intervals are the numbers that had to move.
             ContinuityTier::Aggressive => ContinuityThresholds {
                 gate_call_interval: Some(16),
                 gate_pressure_percent: Some(55),
@@ -92,23 +81,9 @@ impl ContinuityTier {
         }
     }
 
-    /// Route-aware resolution. The ladder above was designed for small local
-    /// windows (50-60k), where a call-count trigger is the only reliable
-    /// cadence: the window fills fast, local KV cache is process-owned (no
-    /// provider prefix cache to invalidate), and long tool loops cannot exist
-    /// without mid-turn compaction.
-    ///
-    /// On frontier routes neither premise holds. A 24-call interval fires
-    /// regardless of how much of a 272k window is in use, and every firing is
-    /// a mid-history rewrite: it invalidates the provider's cached prefix
-    /// (priced or rate-limit-relevant even when compaction is "free"), and it
-    /// erases the model's working observations, which measurably forces
-    /// full-tree re-orientation diffs on the next passes. So on frontier the
-    /// unconditional call-count trigger is disabled and gating becomes
-    /// pressure-driven: synthesis fires when the window is actually filling
-    /// (pressure/force tiers), not on a cadence. The anchored finalization
-    /// pass still guarantees a synthesis record exists at the boundary, which
-    /// is where boundary compaction — cheap across a cold cache — belongs.
+    /// Legacy route-aware threshold resolution retained by SegmentAnchorState.
+    /// Inference now supplies an enabled repair-capable tier internally while
+    /// Local/Frontier scheduling is handled by their explicit policy fields.
     pub fn thresholds_for_route(self, route_is_frontier: bool) -> ContinuityThresholds {
         let mut thresholds = self.thresholds();
         if route_is_frontier {
@@ -131,16 +106,14 @@ pub struct GenerationConfig {
     pub presence_penalty: f64,
     #[serde(default)]
     pub stop: Vec<String>,
-    /// Missing on any settings file persisted before this field existed —
-    /// `#[serde(default)]` resolves that (and any other unrecognized value at
-    /// the JSON layer) to `ContinuityTier::default()` == `Balanced`.
+    /// Legacy persisted tier retained for generation-config compatibility.
+    /// Local and Frontier now derive their active continuity policies from
+    /// explicit fields below; inference no longer uses this tier to schedule
+    /// synthesis.
     #[serde(default)]
     pub continuity_tier: ContinuityTier,
-    /// Spec §6.4 "Keep full tool transcript". Orthogonal to `continuity_tier`,
-    /// deliberately: the tier answers *how often synthesis runs*, this answers
-    /// *what the transcript carries*. Welding the two into one intensity dial
-    /// hid a second meaning inside a single label and made a reasonable want
-    /// (full transcript, rare synthesis) unreachable.
+    /// Local "Keep full tool transcript" policy. This answers what the active
+    /// history carries; synthesis cadence is configured independently below.
     ///
     /// Unchecked (the default) is **not** a discard: history carries the §6.1
     /// evidence index instead, and every output stays retrievable by
@@ -156,11 +129,54 @@ pub struct GenerationConfig {
     /// compaction frequency.
     #[serde(default)]
     pub keep_full_tool_transcript: bool,
-    /// Experimental Â§4 replace mode. A validated continuity synthesis may
-    /// replace all complete tool pairs it covers in the current segment.
-    /// Missing legacy fields resolve to `false` and append-only behavior.
+    /// Local same-turn tool-call compaction. A validated pressure synthesis
+    /// may replace all complete tool pairs it covers in the current segment.
+    /// New configs default to true as part of the Balanced Local preset;
+    /// explicitly persisted legacy values are preserved.
     #[serde(default)]
     pub tool_call_compaction: bool,
+    /// Local continuity mirrors Frontier structurally but uses two proactive
+    /// synthesis cadences because local inference has no provider cache-write
+    /// cost and often runs with much smaller context windows.
+    ///
+    /// The UI derives Aggressive/Balanced/Light/Off/Custom from these values
+    /// plus the existing Local transcript/compaction fields:
+    ///
+    /// Aggressive = full transcript, periodic synthesis (25% or 24 calls),
+    ///              no turn compaction
+    /// Balanced   = indexed transcript, periodic synthesis (25% or 24 calls),
+    ///              turn compaction
+    /// Light      = indexed transcript, no periodic synthesis, turn compaction
+    /// Off        = indexed transcript, no periodic synthesis, no turn compaction
+    #[serde(default = "default_local_periodic_synthesis")]
+    pub local_periodic_synthesis: bool,
+    #[serde(default = "default_local_periodic_context_enabled")]
+    pub local_periodic_context_enabled: bool,
+    #[serde(default = "default_local_periodic_context_percent")]
+    pub local_periodic_context_percent: u32,
+    #[serde(default = "default_local_periodic_tool_calls_enabled")]
+    pub local_periodic_tool_calls_enabled: bool,
+    #[serde(default = "default_local_periodic_tool_calls")]
+    pub local_periodic_tool_calls: u32,
+    /// Frontier continuity is deliberately separate from Local. Frontier
+    /// models pay provider/cache costs that local KV does not, so the Local
+    /// tier must never silently decide Frontier transcript retention.
+    ///
+    /// These three fields are the editable Frontier policy. The UI derives
+    /// Aggressive/Balanced/Light/Off/Custom from their combination:
+    ///
+    /// Aggressive = full transcript, no periodic synthesis, no turn compaction
+    /// Balanced   = indexed transcript, quarter-window work synthesis, turn compaction
+    /// Light      = indexed transcript, no periodic synthesis, turn compaction
+    /// Off        = indexed transcript, no periodic synthesis, no turn compaction
+    ///
+    /// Auto-compaction is session-wide and remains an independent preference.
+    #[serde(default)]
+    pub frontier_keep_full_tool_transcript: bool,
+    #[serde(default = "default_frontier_periodic_synthesis")]
+    pub frontier_periodic_synthesis: bool,
+    #[serde(default = "default_frontier_tool_call_compaction")]
+    pub frontier_tool_call_compaction: bool,
     /// Per-request llama.cpp thinking-token ceiling (`thinking_budget_tokens`)
     /// for local models. `None` = Auto (no explicit per-request budget; the
     /// server's unrestricted default applies), a positive integer caps
@@ -171,6 +187,34 @@ pub struct GenerationConfig {
     /// `None` (Auto), which is what those files always did.
     #[serde(default)]
     pub reasoning_budget: Option<i64>,
+}
+
+const fn default_frontier_periodic_synthesis() -> bool {
+    true
+}
+
+const fn default_frontier_tool_call_compaction() -> bool {
+    true
+}
+
+const fn default_local_periodic_synthesis() -> bool {
+    true
+}
+
+const fn default_local_periodic_context_enabled() -> bool {
+    true
+}
+
+const fn default_local_periodic_context_percent() -> u32 {
+    25
+}
+
+const fn default_local_periodic_tool_calls_enabled() -> bool {
+    true
+}
+
+const fn default_local_periodic_tool_calls() -> u32 {
+    24
 }
 
 impl Default for GenerationConfig {
@@ -186,7 +230,15 @@ impl Default for GenerationConfig {
             stop: vec![],
             continuity_tier: ContinuityTier::default(),
             keep_full_tool_transcript: false,
-            tool_call_compaction: false,
+            tool_call_compaction: true,
+            local_periodic_synthesis: true,
+            local_periodic_context_enabled: true,
+            local_periodic_context_percent: 25,
+            local_periodic_tool_calls_enabled: true,
+            local_periodic_tool_calls: 24,
+            frontier_keep_full_tool_transcript: false,
+            frontier_periodic_synthesis: true,
+            frontier_tool_call_compaction: true,
             reasoning_budget: None,
         }
     }
@@ -278,6 +330,45 @@ fn normalize(raw: serde_json::Value) -> GenerationConfig {
         .get("toolCallCompaction")
         .and_then(|v| v.as_bool())
         .unwrap_or(defaults.tool_call_compaction);
+    let local_periodic_synthesis = raw
+        .get("localPeriodicSynthesis")
+        .and_then(|v| v.as_bool())
+        .unwrap_or_else(|| {
+            matches!(
+                continuity_tier,
+                ContinuityTier::Aggressive | ContinuityTier::Balanced
+            )
+        });
+    let local_periodic_context_enabled = raw
+        .get("localPeriodicContextEnabled")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(defaults.local_periodic_context_enabled);
+    let local_periodic_context_percent = raw
+        .get("localPeriodicContextPercent")
+        .and_then(|v| v.as_u64())
+        .map(|v| (v as u32).clamp(1, 100))
+        .unwrap_or(defaults.local_periodic_context_percent);
+    let local_periodic_tool_calls_enabled = raw
+        .get("localPeriodicToolCallsEnabled")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(defaults.local_periodic_tool_calls_enabled);
+    let local_periodic_tool_calls = raw
+        .get("localPeriodicToolCalls")
+        .and_then(|v| v.as_u64())
+        .map(|v| (v as u32).clamp(1, 10_000))
+        .unwrap_or(defaults.local_periodic_tool_calls);
+    let frontier_keep_full_tool_transcript = raw
+        .get("frontierKeepFullToolTranscript")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(defaults.frontier_keep_full_tool_transcript);
+    let frontier_periodic_synthesis = raw
+        .get("frontierPeriodicSynthesis")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(defaults.frontier_periodic_synthesis);
+    let frontier_tool_call_compaction = raw
+        .get("frontierToolCallCompaction")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(defaults.frontier_tool_call_compaction);
     // Auto (absent/null) unless the value is a positive budget or llama.cpp's
     // explicit unlimited (-1). Anything else — 0, other negatives, non-numbers
     // — degrades to Auto rather than smuggling a disabled-reasoning meaning in.
@@ -297,6 +388,14 @@ fn normalize(raw: serde_json::Value) -> GenerationConfig {
         continuity_tier,
         keep_full_tool_transcript,
         tool_call_compaction,
+        local_periodic_synthesis,
+        local_periodic_context_enabled,
+        local_periodic_context_percent,
+        local_periodic_tool_calls_enabled,
+        local_periodic_tool_calls,
+        frontier_keep_full_tool_transcript,
+        frontier_periodic_synthesis,
+        frontier_tool_call_compaction,
         reasoning_budget,
     }
 }
@@ -432,9 +531,9 @@ mod tests {
     }
 
     #[test]
-    fn tool_call_compaction_defaults_off_on_legacy_settings() {
+    fn tool_call_compaction_defaults_on_for_new_balanced_local_policy() {
         let legacy = serde_json::json!({ "temperature": 0.7 });
-        assert!(!normalize(legacy).tool_call_compaction);
+        assert!(normalize(legacy).tool_call_compaction);
     }
 
     #[test]
@@ -444,6 +543,75 @@ mod tests {
         let raw = serde_json::to_value(&config).unwrap();
         assert_eq!(raw.get("toolCallCompaction"), Some(&serde_json::json!(true)));
         assert!(normalize(raw).tool_call_compaction);
+    }
+
+    #[test]
+    fn frontier_legacy_defaults_resolve_to_balanced_preset() {
+        let legacy = normalize(serde_json::json!({ "temperature": 0.7 }));
+        assert!(!legacy.frontier_keep_full_tool_transcript);
+        assert!(legacy.frontier_periodic_synthesis);
+        assert!(legacy.frontier_tool_call_compaction);
+    }
+
+    #[test]
+    fn frontier_continuity_controls_round_trip_independently() {
+        let mut config = GenerationConfig::default();
+        config.frontier_keep_full_tool_transcript = true;
+        config.frontier_periodic_synthesis = false;
+        config.frontier_tool_call_compaction = false;
+        let raw = serde_json::to_value(&config).unwrap();
+        assert_eq!(
+            raw.get("frontierKeepFullToolTranscript"),
+            Some(&serde_json::json!(true))
+        );
+        assert_eq!(
+            raw.get("frontierPeriodicSynthesis"),
+            Some(&serde_json::json!(false))
+        );
+        assert_eq!(
+            raw.get("frontierToolCallCompaction"),
+            Some(&serde_json::json!(false))
+        );
+        let normalized = normalize(raw);
+        assert!(normalized.frontier_keep_full_tool_transcript);
+        assert!(!normalized.frontier_periodic_synthesis);
+        assert!(!normalized.frontier_tool_call_compaction);
+    }
+
+    #[test]
+    fn local_legacy_defaults_resolve_to_balanced_preset() {
+        let legacy = normalize(serde_json::json!({
+            "temperature": 0.7,
+            "continuityTier": "balanced"
+        }));
+        assert!(!legacy.keep_full_tool_transcript);
+        assert!(legacy.local_periodic_synthesis);
+        assert!(legacy.local_periodic_context_enabled);
+        assert_eq!(legacy.local_periodic_context_percent, 25);
+        assert!(legacy.local_periodic_tool_calls_enabled);
+        assert_eq!(legacy.local_periodic_tool_calls, 24);
+        assert!(legacy.tool_call_compaction);
+    }
+
+    #[test]
+    fn local_continuity_controls_round_trip_independently() {
+        let mut config = GenerationConfig::default();
+        config.keep_full_tool_transcript = true;
+        config.local_periodic_synthesis = true;
+        config.local_periodic_context_enabled = false;
+        config.local_periodic_context_percent = 40;
+        config.local_periodic_tool_calls_enabled = true;
+        config.local_periodic_tool_calls = 12;
+        config.tool_call_compaction = false;
+        let raw = serde_json::to_value(&config).unwrap();
+        let normalized = normalize(raw);
+        assert!(normalized.keep_full_tool_transcript);
+        assert!(normalized.local_periodic_synthesis);
+        assert!(!normalized.local_periodic_context_enabled);
+        assert_eq!(normalized.local_periodic_context_percent, 40);
+        assert!(normalized.local_periodic_tool_calls_enabled);
+        assert_eq!(normalized.local_periodic_tool_calls, 12);
+        assert!(!normalized.tool_call_compaction);
     }
 
     #[test]

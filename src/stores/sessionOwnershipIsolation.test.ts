@@ -13,7 +13,6 @@ import {
 } from "./codeModeStore";
 import { usePermissionStore, permissionRequestsForSession } from "./permissionStore";
 import { planProjectionForSession, usePlanArtifactStore } from "./planArtifactStore";
-import { useViewportSessionEventStore, viewportEventsForSession } from "./viewportSessionEventStore";
 import { sessionUiSnapshotForSession, useSessionUiStore } from "./sessionUiStore";
 import { useSurfaceFocusStore } from "./surfaceFocusStore";
 
@@ -144,7 +143,6 @@ describe("session-owned state is not selected by focus", () => {
   beforeEach(() => {
     usePermissionStore.setState({ requests: [], requestsBySession: {}, sessionStandingBySession: {} });
     usePlanArtifactStore.setState({ projections: {}, activeProjectionBySession: {} });
-    useViewportSessionEventStore.setState({ eventsBySession: {} });
     useSurfaceFocusStore.setState({ sessionBySurface: {}, focusedSurfaceId: null });
   });
 
@@ -181,23 +179,13 @@ describe("session-owned state is not selected by focus", () => {
     expect(planProjectionForSession(state, "plan-b").tasks).toEqual([]);
   });
 
-  test("viewport events belong to the session that produced them", () => {
-    useViewportSessionEventStore.getState().ingestEvent(
-      { type: "toolStarted", sessionId: "vp-a", toolName: "read_file" } as never,
-      1,
-    );
-    const state = useViewportSessionEventStore.getState();
-    expect(viewportEventsForSession(state, "vp-a").length).toBe(1);
-    expect(viewportEventsForSession(state, "vp-b")).toEqual([]);
-  });
-
   test("panel UI for one session is not rewritten by another becoming focused", () => {
     useSessionUiStore.getState().setActiveSessionId("ui-a");
-    useSessionUiStore.getState().setPanelModeForSession("ui-a", "viewport", "docked");
+    useSessionUiStore.getState().setPanelModeForSession("ui-a", "files", "docked");
     useSurfaceFocusStore.getState().setSurfaceSession("probe-surface", "ui-b");
 
     const state = useSessionUiStore.getState();
-    expect(sessionUiSnapshotForSession(state, "ui-a").panels.viewport.mode).toBe("docked");
-    expect(sessionUiSnapshotForSession(state, "ui-b").panels.viewport.mode).not.toBe("docked");
+    expect(sessionUiSnapshotForSession(state, "ui-a").panels.files.mode).toBe("docked");
+    expect(sessionUiSnapshotForSession(state, "ui-b").panels.files.mode).not.toBe("docked");
   });
 });

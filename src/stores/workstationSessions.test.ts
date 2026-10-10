@@ -37,7 +37,7 @@ vi.mock("./codeModeStore", () => ({ createCodeModeStore: () => create(() => ({})
 
 import { focusedSessionId, useSurfaceFocusStore } from "./surfaceFocusStore";
 import { useSessionUiStore } from "./sessionUiStore";
-import { closeWorkstationView, createSessionInWorkstation, focusWorkstationView, initializeWorkstation, openSessionInWorkstation } from "./workstationSessions";
+import { closeWorkstationView, createSessionInCleanWorkstation, createSessionInWorkstation, focusWorkstationView, initializeWorkstation, openSessionInCleanWorkstation, openSessionInWorkstation } from "./workstationSessions";
 import {
   WORKSTATION_LAYOUT_ID,
   defaultWorkspaceLayout,
@@ -74,10 +74,60 @@ describe("ordinary workstation session views", () => {
     await createSessionInWorkstation();
     await createSessionInWorkstation();
     await createSessionInWorkstation();
-    expect(mainViews().map((surface) => surface.resourceId)).toEqual(["original", "created-1", "created-2", "created-3"]);
+    // Each gets its own space; where it tiles is placement, not identity.
+    expect(mainViews().map((surface) => surface.resourceId).sort()).toEqual(["created-1", "created-2", "created-3", "original"]);
+    expect(workspaceGroups(layout()).every((group) => group.tabs.length === 1)).toBe(true);
     expect(new Set(mainViews().map((surface) => surface.id)).size).toBe(4);
     expect(fixtures.creates).toHaveBeenCalledTimes(3);
     expect(useSurfaceFocusStore.getState().sessionBySurface["surface-1"]).toBe("original");
+  });
+
+  test("clean new-chat action replaces the whole workspace with only the new session", async () => {
+    await openSessionInWorkstation("saved");
+    openSessionWorkspaceSurface("saved", { id: "artifacts", kind: "artifacts", title: "Artifacts" });
+    const artifacts = workspaceSurfaces(layout()).find((surface) => surface.kind === "artifacts")!;
+    focusWorkstationView(artifacts);
+    const savedStore = fixtures.stores.get("saved");
+
+    await createSessionInCleanWorkstation();
+
+    expect(workspaceSurfaces(layout())).toHaveLength(1);
+    expect(mainViews()).toHaveLength(1);
+    expect(mainViews()[0]).toMatchObject({
+      id: "main",
+      kind: "main",
+      resourceId: "created-1",
+      title: "created-1",
+    });
+    expect(useSurfaceFocusStore.getState().sessionBySurface).toEqual({ "surface-1": "created-1" });
+    expect(useSurfaceFocusStore.getState().focusedSurfaceId).toBe("surface-1");
+    expect(useSessionUiStore.getState().activeSessionId).toBe("created-1");
+    expect(fixtures.stores.get("saved")).toBe(savedStore);
+    expect(savedStore.getState().messages).toEqual(["saved"]);
+    expect(fixtures.creates).toHaveBeenCalledTimes(1);
+  });
+
+  test("clean saved-session action replaces the whole workspace without changing saved session data", async () => {
+    await openSessionInWorkstation("saved");
+    openSessionWorkspaceSurface("saved", { id: "browser", kind: "browser", title: "Browser" });
+    const savedStore = fixtures.stores.get("saved");
+
+    await openSessionInCleanWorkstation("target");
+
+    expect(workspaceSurfaces(layout())).toHaveLength(1);
+    expect(mainViews()).toHaveLength(1);
+    expect(mainViews()[0]).toMatchObject({
+      id: "main",
+      kind: "main",
+      resourceId: "target",
+      title: "target",
+    });
+    expect(useSurfaceFocusStore.getState().sessionBySurface).toEqual({ "surface-1": "target" });
+    expect(useSurfaceFocusStore.getState().focusedSurfaceId).toBe("surface-1");
+    expect(useSessionUiStore.getState().activeSessionId).toBe("target");
+    expect(fixtures.stores.get("saved")).toBe(savedStore);
+    expect(savedStore.getState().messages).toEqual(["saved"]);
+    expect(fixtures.loads).toHaveBeenCalledWith("target");
   });
 
   test("existing-session opens hydrate once, focus their tab and never create or clone", async () => {

@@ -10,6 +10,7 @@ import {
   SORTABLE_PROVIDER_ID,
   type PickerSortMode,
 } from "./composer/composerModelPickerModel";
+import { FastModeToggle } from "../model/FastTierBadge";
 import { ProviderLogo } from "../model/ProviderLogo";
 
 export type ComposerModelRole = "caveman" | "subagent" | "both";
@@ -29,6 +30,10 @@ export interface ComposerModelPickerProps {
   onToggleFavorite: (model: CanonicalModel) => void;
   onCancelRoleChoice?: () => void;
   onChooseRole?: (role: ComposerModelRole) => void;
+  /** Whether this model is marked to run fast — per model, like a favourite. */
+  isModelFast?: (model: CanonicalModel) => boolean;
+  /** Flip one model's mark. Absent, fast-capable rows show no ⚡. */
+  onToggleFastMode?: (model: CanonicalModel) => void;
 }
 
 /**
@@ -77,6 +82,8 @@ export function ComposerModelPicker({
   onToggleFavorite,
   onCancelRoleChoice,
   onChooseRole,
+  isModelFast,
+  onToggleFastMode,
 }: ComposerModelPickerProps) {
   const [section, setSection] = useState<"favorites" | "local" | "frontier">("favorites");
   const [providerId, setProviderId] = useState<string | null>(null);
@@ -166,13 +173,22 @@ export function ComposerModelPicker({
               <span className="mono truncate text-micro text-[var(--text-muted)]">{model.detail}</span>
             )}
           </span>
-          {model.kind !== "local" && <AccessPathBadge kind={model.kind} />}
           {status && (
             <span className="mono shrink-0 text-micro font-semibold text-[var(--text-secondary)]">
               {status}
             </span>
           )}
         </button>
+        {/* Outside the row: the ⚡ is its own switch, and a button cannot sit
+            inside the row's select button. The access badge follows it so the
+            row still reads ⚡ SUB ☆. */}
+        {model.supportsFast && onToggleFastMode && (
+          <FastModeToggle
+            enabled={isModelFast?.(model) ?? false}
+            onToggle={() => onToggleFastMode(model)}
+          />
+        )}
+        {model.kind !== "local" && <AccessPathBadge kind={model.kind} isFree={model.isFree} />}
         {/* Its own column. Overlaying the row put the star on top of the
             status text. */}
         <button
@@ -292,7 +308,7 @@ export function ComposerModelPicker({
 
   return (
     <div className="relative" ref={ref}>
-      <button type="button" data-model-picker="true" aria-expanded={open} aria-haspopup="menu" onClick={onToggle} title="Choose model" className={`flex h-7 max-w-[180px] items-center gap-1.5 rounded-panel border border-transparent bg-transparent px-2 transition hover:bg-[rgba(var(--mode-accent-rgb),0.09)] ${compact ? "w-7 justify-center px-1" : ""}`}>
+      <button type="button" data-model-picker="true" aria-expanded={open} aria-haspopup="menu" onClick={onToggle} title="Choose model" className={`flex h-7 max-w-[260px] items-center gap-1.5 rounded-panel border border-transparent bg-transparent px-2 transition hover:bg-[rgba(var(--mode-accent-rgb),0.09)] ${compact ? "w-7 justify-center px-1" : ""}`}>
         {(() => {
           const active = models.find((model) => model.key === activeModelKey);
           // No model, no logo. The placeholder used to be the word "Model",
@@ -328,19 +344,21 @@ export function ComposerModelPicker({
  *
  *  Same vocabulary and same colours as the Model Control Center's row badge:
  *  two surfaces naming one distinction should not name it twice. */
-function AccessPathBadge({ kind }: { kind: "frontier" | "subscription" | string }) {
+function AccessPathBadge({ kind, isFree }: { kind: "frontier" | "subscription" | string; isFree?: boolean }) {
   const subscription = kind === "subscription";
   return (
     <span
       data-model-access-path={subscription ? "subscription" : "api-key"}
-      title={subscription ? "Reached through your subscription" : "Reached with an API key"}
+      title={isFree ? "Cline free promotion; usage limits apply" : subscription ? "Reached through your subscription" : "Reached with an API key"}
       className={`mono shrink-0 rounded-control px-1 py-[1px] text-micro font-semibold uppercase tracking-[0.8px] ${
-        subscription
+        isFree
+          ? "bg-[rgba(63,185,113,0.14)] text-[var(--status-green)]"
+          : subscription
           ? "bg-[rgba(212,175,55,0.14)] text-[var(--accent-gold)]"
           : "bg-[rgba(var(--mode-accent-rgb),0.14)] text-[var(--mode-accent)]"
       }`}
     >
-      {subscription ? "Sub" : "API"}
+      {isFree ? "Free" : subscription ? "Sub" : "API"}
     </span>
   );
 }

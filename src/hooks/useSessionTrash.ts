@@ -78,17 +78,29 @@ export function useSessionTrash() {
   }, [refresh]);
 
   const emptyTrash = useCallback(async () => {
-    const result = await emptySessionTrash(true);
-    setLastResult(`Emptied ${result.deletedCount} trashed sessions`);
-    setError(null);
-    await refresh();
-    return result;
+    try {
+      const result = await emptySessionTrash(true);
+      setLastResult(`Emptied ${result.deletedCount} trashed sessions`);
+      setError(null);
+      await refresh();
+      return result;
+    } catch (e) {
+      const message = errorMessage(e);
+      try {
+        await refresh();
+      } catch {
+        // Preserve the deletion error; it is the actionable failure here.
+      }
+      setError(message);
+      throw e;
+    }
   }, [refresh]);
 
   const setAutoPurge = useCallback(async (enabled: boolean, days: 7 | 30 | 90) => {
     const s = await setSessionTrashSettings(enabled, days);
     setSettings(s);
     setLastResult(s.autoPurgeEnabled ? `Auto-purge ${s.autoPurgeDays} days` : "Auto-purge off");
+    invalidateSessionCatalog();
     return s;
   }, []);
 

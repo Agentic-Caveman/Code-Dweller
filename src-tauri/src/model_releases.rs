@@ -26,7 +26,10 @@
 /// were the newest. Higher ranks list first; 0 is the default and is correct
 /// for anything that shipped alone.
 const RELEASE_DATES: &[(&str, &str, i8)] = &[
-    // OpenAI. Sol > Terra > Luna is the family's own capability order.
+    // OpenAI. Same-day family variants follow the lab's capability order.
+    ("gpt61sol", "2026-09-29", 0),
+    ("gpt6sol", "2026-09-22", 2),
+    ("gpt6luna", "2026-09-22", 1),
     ("gpt6astra", "2026-09-03", 0),
     ("gpt56sol", "2026-07-09", 3),
     ("gpt56terra", "2026-07-09", 2),
@@ -45,12 +48,17 @@ const RELEASE_DATES: &[(&str, &str, i8)] = &[
     ("opus46", "2026-02-05", 0),
     ("opus47", "2026-04-16", 0),
     ("opus48", "2026-05-28", 0),
+    ("opus55", "2026-09-22", 0),
     ("opus5", "2026-07-24", 0),
     ("sonnet45", "2025-09-29", 0),
     ("sonnet46", "2026-02-17", 0),
+    ("sonnet55", "2026-09-28", 0),
     ("sonnet5", "2026-06-30", 0),
     ("haiku45", "2025-10-15", 0),
+    // Google
+    ("gemini38flash", "2026-09-02", 0),
     // xAI
+    ("grok47", "2026-09-21", 0),
     ("grok46", "2026-08-12", 0),
     ("grok45", "2026-07-08", 0),
     ("grok43", "2026-04-17", 0),
@@ -154,5 +162,18 @@ mod tests {
     fn an_unknown_model_is_undated_rather_than_guessed() {
         assert_eq!(declared_release_date("some-model-nobody-has-heard-of"), None);
         assert_eq!(declared_release_date(""), None);
+    }
+
+    #[test]
+    fn newly_released_models_have_declared_dates_for_catalog_ordering() {
+        for (model_id, expected) in [
+            ("gpt-6-sol", "2026-09-22"),
+            ("gpt-6-luna", "2026-09-22"),
+            ("claude-opus-5-5", "2026-09-22"),
+            ("grok-4.7", "2026-09-21"),
+            ("gemini-3.8-flash", "2026-09-02"),
+        ] {
+            assert_eq!(date(model_id).as_deref(), Some(expected), "{model_id}");
+        }
     }
 }

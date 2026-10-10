@@ -6,7 +6,6 @@ import {
 } from "../src/stores/sessionRuntimeStore";
 import { useSessionUiStore } from "../src/stores/sessionUiStore";
 import { permissionRequestsForSession, usePermissionStore } from "../src/stores/permissionStore";
-import { useViewportSessionEventStore, viewportEventsForSession } from "../src/stores/viewportSessionEventStore";
 import {
   initialSessionAttentionState,
   routeAttention,
@@ -22,7 +21,7 @@ import { PANEL_IDS } from "../src/panels/types";
  * The failure this guards is not one store getting it wrong — it is the display
  * being treated as the owner. Every assertion below switches what is on screen
  * and then checks that the hidden session's runtime, board, permissions,
- * viewport and panels are exactly where they were left.
+ * code surfaces and panels are exactly where they were left.
  */
 
 afterEach(() => {
@@ -31,7 +30,6 @@ afterEach(() => {
   for (const panelId of PANEL_IDS) useSessionUiStore.getState().setPanelMode(panelId, "closed");
   useSessionUiStore.setState({ sessionStates: {}, openDrawer: null, noThink: false, incognito: false });
   usePermissionStore.setState({ requests: [], requestsBySession: {} });
-  useViewportSessionEventStore.setState({ eventsBySession: {}, subscribed: false });
   useSessionAttentionStore.setState(initialSessionAttentionState());
   __resetChatExecutionGateForTests();
 });
@@ -132,25 +130,17 @@ describe("two sessions, one display", () => {
 });
 
 describe("surfaces follow their owner across a display switch", () => {
-  test("agent runs, permissions and viewport all restore per session", () => {
+  test("agent runs and permissions restore per session", () => {
     usePermissionStore.getState().enqueueRequest(permission("session-a", "perm-a"));
-    useViewportSessionEventStore.getState().ingestEvent({
-      type: "tokenCount",
-      sessionId: "session-a",
-      requestId: "request-a",
-      tokenCount: 10,
-    });
 
     // Switch to B. A permission raised in B must not surface A's prompt, and
     // A's board must not be rendered under B.
     usePermissionStore.getState().enqueueRequest(permission("session-b", "perm-b"));
 
     expect(permissionRequestsForSession(usePermissionStore.getState(), "session-b").map((r) => r.requestId)).toEqual(["perm-b"]);
-    expect(viewportEventsForSession(useViewportSessionEventStore.getState(), "session-b")).toHaveLength(0);
 
     // A remains untouched while B receives its own owner-keyed state.
     expect(permissionRequestsForSession(usePermissionStore.getState(), "session-a").map((r) => r.requestId)).toEqual(["perm-a"]);
-    expect(viewportEventsForSession(useViewportSessionEventStore.getState(), "session-a")[0]?.sessionId).toBe("session-a");
   });
 
   test("a permission raised in a hidden session is queued, not shown", () => {
@@ -163,14 +153,14 @@ describe("surfaces follow their owner across a display switch", () => {
   test("panel state is per session and survives switching away and back", () => {
     useSessionUiStore.getState().setActiveSessionId("session-a");
     useSessionUiStore.getState().setPanelModeForSession("session-a", "agents", "detached");
-    useSessionUiStore.getState().setPanelModeForSession("session-a", "viewport", "docked");
+    useSessionUiStore.getState().setPanelModeForSession("session-a", "files", "docked");
 
     useSessionUiStore.getState().setActiveSessionId("session-b");
     expect(useSessionUiStore.getState().panels.agents.mode).not.toBe("detached");
 
     useSessionUiStore.getState().setActiveSessionId("session-a");
     expect(useSessionUiStore.getState().panels.agents.mode).toBe("detached");
-    expect(useSessionUiStore.getState().panels.viewport.mode).toBe("docked");
+    expect(useSessionUiStore.getState().panels.files.mode).toBe("docked");
   });
 });
 

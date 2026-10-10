@@ -3,15 +3,19 @@ import { createElement } from "react";
 import TestRenderer, { act } from "react-test-renderer";
 import { BrowserPanePanel } from "./BrowserPanePanel";
 import { suppressNativeSurfaces } from "../lib/nativeOverlaySuppression";
+import { requestBrowserLocalOpen } from "../lib/browserLocalOpen";
 
-const { invoke } = vi.hoisted(() => ({ invoke: vi.fn() }));
+const { invoke, ownerSession } = vi.hoisted(() => ({
+  invoke: vi.fn(),
+  ownerSession: { id: null as string | null },
+}));
 vi.mock("../diagnostics/transitionInstrumentation", () => ({ invoke }));
 vi.mock("@tauri-apps/api/webviewWindow", () => ({
   getCurrentWebviewWindow: () => ({ label: "main" }),
 }));
 vi.mock("@tauri-apps/api/event", () => ({ listen: async () => () => undefined }));
 vi.mock("../stores/chatHistoryContext", () => ({
-  useChatHistoryStoreForSurface: () => () => null,
+  useChatHistoryStoreForSurface: () => () => ownerSession.id,
 }));
 vi.mock("../stores/chatHistoryStore", () => ({ uiModelActionSessionId: () => null }));
 
@@ -30,8 +34,9 @@ beforeEach(() => {
   vi.stubGlobal("cancelAnimationFrame", () => undefined);
   invoke.mockReset();
   invoke.mockImplementation(async (command: string) =>
-    command === "browser_pane_open" ? paneState : undefined,
+    command === "browser_pane_open" || command === "browser_pane_state" ? paneState : undefined,
   );
+  ownerSession.id = null;
 });
 
 afterEach(async () => {
@@ -60,6 +65,24 @@ const visibility = () => invoke.mock.calls
   .map(([, args]) => args.visible);
 
 describe("browser workspace tab visibility", () => {
+  test("auto-opened HTML uses the isolated local preview route", async () => {
+    const path = String.raw`E:\project\page.html`;
+    ownerSession.id = "result-session";
+    requestBrowserLocalOpen(path, ownerSession.id, true);
+
+    await render(true);
+
+    expect(invoke.mock.calls.find(([command]) => command === "browser_pane_open")?.[1])
+      .toMatchObject({ paneId: ownerSession.id, windowLabel: "main" });
+    expect(invoke.mock.calls.find(([command]) => command === "browser_pane_open_local"))
+      .toEqual(["browser_pane_open_local", {
+        paneId: ownerSession.id,
+        path,
+        sessionId: ownerSession.id,
+        sandboxHtml: true,
+      }]);
+  });
+
   test("switching tabs hides the native surface and returning keeps its page", async () => {
     await render(true);
     expect(visibility().at(-1)).toBe(true);

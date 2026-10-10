@@ -1,5 +1,28 @@
 import { defaultRehypePlugins } from "streamdown";
-import { CITATION_BASE_ORIGIN } from "./sourceReference";
+import { CITATION_BASE_ORIGIN, parseSourceReference } from "./sourceReference";
+
+interface CitationNode {
+  tagName?: string;
+  properties?: { href?: unknown };
+  children?: CitationNode[];
+}
+
+// Windows drive letters look like URL schemes to the sanitizer. Encode local
+// destinations before sanitizing, preserving the href rather than its label.
+function preserveFileCitations() {
+  return (tree: CitationNode) => {
+    const visit = (node: CitationNode) => {
+      const href = node.properties?.href;
+      const reference = node.tagName === "a" && typeof href === "string" ? parseSourceReference(href) : null;
+      if (reference?.path) {
+        const location = reference.lineStart === undefined ? "" : `#L${reference.lineStart}-L${reference.lineEnd}`;
+        node.properties!.href = `${CITATION_BASE_ORIGIN}/${encodeURIComponent(reference.path + location)}`;
+      }
+      node.children?.forEach(visit);
+    };
+    visit(tree);
+  };
+}
 
 /** APPEND to Streamdown's defaults, never replace them.
  *
@@ -20,7 +43,7 @@ import { CITATION_BASE_ORIGIN } from "./sourceReference";
  */
 type RehypePlugin = (typeof defaultRehypePlugins)[string];
 
-export const REHYPE_PLUGINS: RehypePlugin[] = Object.entries(defaultRehypePlugins).map(
+export const REHYPE_PLUGINS: RehypePlugin[] = [preserveFileCitations, ...Object.entries(defaultRehypePlugins).map(
   ([name, plugin]) => {
     if (name !== "harden" || !Array.isArray(plugin)) return plugin;
     const [hardenPlugin, options] = plugin;
@@ -29,4 +52,4 @@ export const REHYPE_PLUGINS: RehypePlugin[] = Object.entries(defaultRehypePlugin
       { ...(options as Record<string, unknown>), defaultOrigin: CITATION_BASE_ORIGIN },
     ] as RehypePlugin;
   },
-);
+)];

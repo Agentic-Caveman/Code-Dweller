@@ -3,16 +3,22 @@ use super::{
     host::{FlintHost, FlintOutputSink},
 };
 use std::{
+    collections::HashMap,
     ffi::{OsStr, OsString},
     fs,
     io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU32, AtomicU64, Ordering},
         Arc, Mutex,
     },
+    thread::ThreadId,
     time::{Duration, Instant},
 };
+
+// C-08 defaults match the standalone runtime's ExecutionLimits::default().
+const REQUEST_PROCESS_COUNT_LIMIT: u32 = 32;
+const REQUEST_OBSERVED_OUTPUT_LIMIT: u64 = 64 * 1024 * 1024;
 
 /// Metadata handle returned by the broker, re-exported so builtin modules can
 /// name it without touching the filesystem API surface themselves.
@@ -48,7 +54,7 @@ impl FlintDirEntry {
         self.is_dir
     }
 
-    fn is_reparse(&self) -> bool {
+    pub(crate) fn is_reparse(&self) -> bool {
         self.is_reparse
     }
 
@@ -63,6 +69,189 @@ impl FlintDirEntry {
     pub fn followable(&self) -> bool {
         self.followable
     }
+}
+
+enum CopyTreeEntry {
+    Directory(PathBuf),
+    File(PathBuf),
+}
+
+impl CopyTreeEntry {
+    fn parts(&self) -> (&Path, bool) {
+        match self {
+            Self::Directory(path) => (path, true),
+            Self::File(path) => (path, false),
+        }
+    }
+}
+
+fn bound_read_tree_from_parts(
+    logical_root: PathBuf,
+    root: fs::File,
+    bound_root: PathBuf,
+) -> Result<FlintBoundReadTree, FlintError> {
+    if !root
+        .metadata()
+        .map_err(|error| io_error("inspect bound read root", &logical_root, error))?
+        .is_dir()
+    {
+        return Err(FlintError::runtime(
+            FlintErrorCode::IoDenied,
+            "bound read-tree root is not a directory",
+        ));
+    }
+    let directory_identity = bound_directory_instance_identity(&root)
+        .map_err(|error| io_error("identify bound read root", &bound_root, error))?;
+    Ok(FlintBoundReadTree {
+        root,
+        logical_root,
+        bound_root,
+        directory_identity,
+    })
+}
+
+fn partial_copy_error(mut error: FlintError, changed: Vec<PathBuf>) -> FlintError {
+    if changed.is_empty() {
+        return error;
+    }
+    error.message = format!(
+        "cp partially copied {} path(s) before failure: {}",
+        changed.len(),
+        error.message
+    );
+    error.with_partial_mutations(changed)
+}
+
+/// A read-only tree rooted at one already-opened directory instance.
+///
+/// Every descendant open is relative to this pinned directory handle and uses
+/// no-follow semantics. The caller may therefore compare `directory_identity`
+/// once with its durable authority record and know that later pathname swaps of
+/// the root cannot redirect reads into a replacement directory.
+pub(crate) struct FlintBoundReadTree {
+    root: fs::File,
+    logical_root: PathBuf,
+    bound_root: PathBuf,
+    directory_identity: String,
+}
+
+impl FlintBoundReadTree {
+    /// Canonical physical path reported by the same opened directory handle
+    /// whose `directory_identity` backs this capability.
+    pub(crate) fn bound_root(&self) -> &Path {
+        &self.bound_root
+    }
+
+    pub(crate) fn directory_identity(&self) -> &str {
+        &self.directory_identity
+    }
+
+    fn open_relative(&self, relative: &Path) -> Result<fs::File, FlintError> {
+        let mut current = self
+            .root
+            .try_clone()
+            .map_err(|error| io_error("clone bound read root", &self.logical_root, error))?;
+        let components = relative
+            .components()
+            .filter_map(|component| match component {
+                std::path::Component::CurDir => None,
+                std::path::Component::Normal(name) => Some(Ok(name.to_os_string())),
+                _ => Some(Err(FlintError::runtime(
+                    FlintErrorCode::IoDenied,
+                    "bound read-tree paths must be relative and cannot traverse parents",
+                ))),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        for (index, name) in components.iter().enumerate() {
+            let next = open_read_bound_child_handle(&current, name)
+                .map_err(|error| io_error("open bound read child", &self.logical_root.join(relative), error))?;
+            if bound_handle_is_reparse(&next).map_err(|error| {
+                io_error("inspect bound read child", &self.logical_root.join(relative), error)
+            })? {
+                return Err(FlintError::runtime(
+                    FlintErrorCode::IoDenied,
+                    format!(
+                        "FlintIo refused reparse traversal inside bound read tree at {}",
+                        self.logical_root.join(relative).display()
+                    ),
+                ));
+            }
+            if index + 1 < components.len()
+                && !next.metadata().map_err(|error| {
+                    io_error("inspect bound read child", &self.logical_root.join(relative), error)
+                })?.is_dir()
+            {
+                return Err(FlintError::runtime(
+                    FlintErrorCode::IoDenied,
+                    "bound read-tree intermediate component is not a directory",
+                ));
+            }
+            current = next;
+        }
+        Ok(current)
+    }
+
+    pub(crate) fn metadata(&self, relative: &Path) -> Result<fs::Metadata, FlintError> {
+        self.open_relative(relative)?
+            .metadata()
+            .map_err(|error| io_error("read bound metadata", &self.logical_root.join(relative), error))
+    }
+
+    pub(crate) fn open_read(&self, relative: &Path) -> Result<fs::File, FlintError> {
+        self.open_relative(relative)
+    }
+
+    pub(crate) fn read_dir(&self, relative: &Path) -> Result<Vec<FlintDirEntry>, FlintError> {
+        let directory = self.open_relative(relative)?;
+        if !directory.metadata().map_err(|error| {
+            io_error("inspect bound directory", &self.logical_root.join(relative), error)
+        })?.is_dir() {
+            return Err(FlintError::runtime(
+                FlintErrorCode::IoDenied,
+                "bound read-tree directory target is not a directory",
+            ));
+        }
+        let mut entries = read_directory_from_handle(&directory, relative)
+            .map_err(|error| io_error("read bound directory", &self.logical_root.join(relative), error))?;
+        for entry in &mut entries {
+            if entry.is_reparse {
+                entry.followable = false;
+            }
+        }
+        Ok(entries)
+    }
+}
+
+fn collect_copy_tree(
+    io: &FlintIo<'_>,
+    tree: &FlintBoundReadTree,
+    relative: &Path,
+    entries: &mut Vec<CopyTreeEntry>,
+) -> Result<(), FlintError> {
+    let mut children = io.read_copy_tree_directory(tree, relative)?;
+    children.sort_by_key(FlintDirEntry::file_name);
+    for entry in children {
+        let name = entry.file_name();
+        let child = relative.join(&name);
+        if entry.is_reparse() {
+            return Err(FlintError::runtime(
+                FlintErrorCode::IoDenied,
+                format!("cp refuses reparse entry {}", tree.logical_root.join(&child).display()),
+            ));
+        }
+        if entry.is_dir() {
+            entries.push(CopyTreeEntry::Directory(child.clone()));
+            collect_copy_tree(io, tree, &child, entries)?;
+        } else if io.read_copy_tree_metadata(tree, &child)?.is_file() {
+            entries.push(CopyTreeEntry::File(child));
+        } else {
+            return Err(FlintError::runtime(
+                FlintErrorCode::IoDenied,
+                format!("cp refuses a non-regular source entry {}", tree.logical_root.join(&child).display()),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// A live filesystem object plus the logical spelling used for evidence and
@@ -473,10 +662,36 @@ pub struct FlintIo<'h> {
     effects: Mutex<Vec<(AuthorizedPathEffect, String)>>,
     non_path_effects: Mutex<Vec<NonPathEffect>>,
     output_sink: Option<Arc<dyn FlintOutputSink>>,
-    outer_deadline: Option<Instant>,
-    /// Deadline for the builtin currently running under `timeout N`. Separate
-    /// from `outer_deadline` so the two can be reported differently.
-    command_deadline: Mutex<Option<Instant>>,
+    /// Shared by every pipeline stage and nested dispatch in this execution.
+    request_processes: AtomicU32,
+    request_observed_bytes: Arc<AtomicU64>,
+    /// The foreground execution budget. Behind a lock only so time spent
+    /// waiting on the user can be given back (`exclude_user_wait`). This one
+    /// IS request-wide: every pipeline sibling sees the same budget.
+    outer_deadline: Mutex<Option<Instant>>,
+    /// Active `timeout N` deadlines per execution branch — one branch is one
+    /// pipeline worker thread. Separate from `outer_deadline` so the two can
+    /// be reported differently, and per-thread so concurrent pipeline
+    /// siblings cannot widen, clear, or restore each other's scope. The last
+    /// entry is the tightest deadline currently in force on that branch.
+    command_deadlines: Mutex<HashMap<ThreadId, Vec<Instant>>>,
+}
+
+/// RAII scope for one `timeout N` command deadline on one execution branch.
+///
+/// Entering pushes `min(branch deadline, now + limit)`; dropping pops it, so
+/// the branch's previous deadline is restored without ever passing through an
+/// unbounded state. Early returns and `?` error paths release the scope
+/// through `Drop`, so a failure cannot leave a stale deadline behind.
+pub(super) struct CommandDeadlineScope<'a, 'h> {
+    io: &'a FlintIo<'h>,
+    thread: ThreadId,
+}
+
+impl Drop for CommandDeadlineScope<'_, '_> {
+    fn drop(&mut self) {
+        self.io.leave_command_deadline(self.thread);
+    }
 }
 
 impl<'h> FlintIo<'h> {
@@ -486,8 +701,10 @@ impl<'h> FlintIo<'h> {
             effects: Mutex::new(Vec::new()),
             non_path_effects: Mutex::new(Vec::new()),
             output_sink: None,
-            outer_deadline: None,
-            command_deadline: Mutex::new(None),
+            request_processes: AtomicU32::new(0),
+            request_observed_bytes: Arc::new(AtomicU64::new(0)),
+            outer_deadline: Mutex::new(None),
+            command_deadlines: Mutex::new(HashMap::new()),
         }
     }
 
@@ -501,8 +718,10 @@ impl<'h> FlintIo<'h> {
             effects: Mutex::new(Vec::new()),
             non_path_effects: Mutex::new(Vec::new()),
             output_sink,
-            outer_deadline: budget.map(|limit| Instant::now() + limit),
-            command_deadline: Mutex::new(None),
+            request_processes: AtomicU32::new(0),
+            request_observed_bytes: Arc::new(AtomicU64::new(0)),
+            outer_deadline: Mutex::new(budget.map(|limit| Instant::now() + limit)),
+            command_deadlines: Mutex::new(HashMap::new()),
         }
     }
 
@@ -510,24 +729,93 @@ impl<'h> FlintIo<'h> {
         self.host
     }
 
-    pub(super) fn output_sink(&self) -> Option<Arc<dyn FlintOutputSink>> {
-        self.output_sink.clone()
+    pub(super) fn output_sink(&self) -> Arc<RequestOutputSink> {
+        Arc::new(RequestOutputSink {
+            inner: self.output_sink.clone(),
+            request_observed_bytes: self.request_observed_bytes.clone(),
+            streamed_bytes: AtomicU64::new(0),
+        })
     }
 
+    pub(super) fn charge_process(&self) -> Result<(), FlintError> {
+        self.request_processes
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+                (count < REQUEST_PROCESS_COUNT_LIMIT).then_some(count + 1)
+            })
+            .map(|_| ())
+            .map_err(|_| {
+                FlintError::runtime(
+                    FlintErrorCode::ExecutionFailed,
+                    format!(
+                        "request process count limit exceeded ({REQUEST_PROCESS_COUNT_LIMIT})"
+                    ),
+                )
+            })
+    }
+
+    /// Debit collected bytes before they enter a pipeline or xargs aggregate.
+    pub(super) fn charge_observed_output(
+        &self,
+        stdout_bytes: usize,
+        stderr_bytes: usize,
+    ) -> Result<(), FlintError> {
+        let observed = u64::try_from(stdout_bytes)
+            .unwrap_or(u64::MAX)
+            .saturating_add(u64::try_from(stderr_bytes).unwrap_or(u64::MAX));
+        if debit_observed_bytes(&self.request_observed_bytes, observed)
+            <= REQUEST_OBSERVED_OUTPUT_LIMIT
+        {
+            Ok(())
+        } else {
+            Err(self.observed_output_limit_error())
+        }
+    }
+
+    pub(super) fn observed_output_limit_error(&self) -> FlintError {
+        FlintError::runtime(
+            FlintErrorCode::ExecutionFailed,
+            format!(
+                "request combined observed output limit exceeded \
+                 ({REQUEST_OBSERVED_OUTPUT_LIMIT} bytes)"
+            ),
+        )
+    }
+
+    /// The timeout a spawned child may actually run under: the requested cap
+    /// narrowed by every deadline still active on this execution branch. C-08:
+    /// nested work must not outlive the limits already in force. The `timeout
+    /// N` command deadline binds spawns reached through helpers that drop or
+    /// widen the requested duration (`xargs` grandchildren arrive with `None`,
+    /// `timeout 5 timeout 600 child` arrives with `Some(600s)`) exactly like
+    /// the foreground budget does; it is branch-scoped, so a concurrent
+    /// pipeline sibling's `timeout` cannot widen or clear it. The bool reports
+    /// whether the FOREGROUND budget was the binding constraint: only that
+    /// case gets the "retry with background: true" diagnostic, because an
+    /// expiry of an explicit `timeout N` is the author's own limit and stays
+    /// silent.
     pub(super) fn effective_timeout(
         &self,
         requested: Option<Duration>,
     ) -> (Option<Duration>, bool) {
-        let Some(deadline) = self.outer_deadline else {
-            return (requested, false);
-        };
-        let remaining = deadline
-            .saturating_duration_since(Instant::now())
-            .max(Duration::from_millis(1));
-        match requested {
-            Some(explicit) if explicit <= remaining => (Some(explicit), false),
-            _ => (Some(remaining), true),
+        let now = Instant::now();
+        let mut bound = requested;
+        let mut outer_timeout_won = false;
+        if let Some(deadline) = self.command_deadline() {
+            let remaining = deadline
+                .saturating_duration_since(now)
+                .max(Duration::from_millis(1));
+            bound = Some(bound.map_or(remaining, |current| current.min(remaining)));
         }
+        if let Some(deadline) = self.outer_deadline() {
+            let remaining = deadline
+                .saturating_duration_since(now)
+                .max(Duration::from_millis(1));
+            if !matches!(bound, Some(current) if current <= remaining) {
+                bound = Some(remaining);
+                outer_timeout_won = true;
+            }
+        }
+        (bound, outer_timeout_won)
     }
 
     /// Absolute form of `path` with its spelling intact. This is what gets
@@ -594,7 +882,7 @@ impl<'h> FlintIo<'h> {
         });
     }
 
-    pub(super) fn authorize_tree(&self, kind: EffectKind, path: &Path) {
+    pub(crate) fn authorize_tree(&self, kind: EffectKind, path: &Path) {
         self.authorize(AuthorizedPathEffect {
             kind,
             path: path.to_path_buf(),
@@ -698,14 +986,77 @@ impl<'h> FlintIo<'h> {
         self.check(EffectKind::Cwd, path)
     }
 
-    /// Bound the builtin about to run. Returns the previous deadline so the
-    /// caller can restore it -- `timeout 5 timeout 1 cmd` must not widen.
-    pub(super) fn set_command_deadline(&self, deadline: Option<Instant>) -> Option<Instant> {
+    fn outer_deadline(&self) -> Option<Instant> {
+        *self
+            .outer_deadline
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// The tightest `timeout N` deadline in force on the CURRENT execution
+    /// branch. A concurrent pipeline sibling's scope lives on its own worker
+    /// thread and is invisible here.
+    pub(super) fn command_deadline(&self) -> Option<Instant> {
+        let thread = std::thread::current().id();
+        self.command_deadlines
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&thread)
+            .and_then(|stack| stack.last().copied())
+    }
+
+    /// Give back time the script spent blocked on the user — a credential
+    /// approval prompt — so the rest of the script keeps the foreground budget
+    /// it had. Waiting for a person is not execution time. Only the harness
+    /// budget moves; an explicit `timeout N` is the author's own limit.
+    pub(super) fn exclude_user_wait(&self, waited: Duration) {
+        if waited.is_zero() {
+            return;
+        }
         let mut slot = self
-            .command_deadline
+            .outer_deadline
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        std::mem::replace(&mut *slot, deadline)
+        if let Some(deadline) = slot.as_mut() {
+            *deadline += waited;
+        }
+    }
+
+    /// Enter one `timeout N` scope on the current execution branch. The new
+    /// deadline is derived from the branch's current deadline in ONE step —
+    /// `min(current, now + limit)` — and pushed, so there is never a window in
+    /// which the branch is temporarily unbounded, and a nested `timeout` can
+    /// only narrow. The returned guard pops the scope when it is dropped.
+    pub(super) fn enter_command_deadline(&self, limit: Duration) -> CommandDeadlineScope<'_, 'h> {
+        let thread = std::thread::current().id();
+        let candidate = Instant::now() + limit;
+        {
+            let mut stacks = self
+                .command_deadlines
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let stack = stacks.entry(thread).or_default();
+            let effective = stack
+                .last()
+                .map_or(candidate, |current| (*current).min(candidate));
+            stack.push(effective);
+        }
+        CommandDeadlineScope { io: self, thread }
+    }
+
+    /// `CommandDeadlineScope::drop` — pop this branch's scope. Keyed by the
+    /// creating thread so unwinding on a worker cannot disturb a sibling.
+    fn leave_command_deadline(&self, thread: ThreadId) {
+        let mut stacks = self
+            .command_deadlines
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(stack) = stacks.get_mut(&thread) {
+            stack.pop();
+            if stack.is_empty() {
+                stacks.remove(&thread);
+            }
+        }
     }
 
     /// FLINT-TIMEOUT-001. `timeout N <builtin>` used to drop the duration
@@ -717,6 +1068,12 @@ impl<'h> FlintIo<'h> {
     /// only where a builtin asks — here, on every filesystem touch, which
     /// covers the tree-walking cases (`grep -r`, `find`, `du`), and in `sleep`,
     /// which asks between slices.
+    ///
+    /// It consults the active `timeout N` scope of the CURRENT execution branch
+    /// plus the request-wide foreground budget. A concurrent pipeline sibling's
+    /// `timeout` lives on its own worker thread and is never consulted here —
+    /// a sibling can neither widen nor clear this branch's command deadline —
+    /// while the foreground budget stays request-global for every sibling.
     ///
     /// It does **not** cover a builtin that spends time between checkpoints:
     /// CPU work, or processing stdin that is already in memory. `awk`, `sort`,
@@ -743,10 +1100,10 @@ impl<'h> FlintIo<'h> {
     }
 
     fn assert_within_deadline(&self) -> Result<(), FlintError> {
-        let command = *self
-            .command_deadline
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if self.output_sink.as_ref().is_some_and(|sink| sink.cancelled()) {
+            return Err(FlintError::runtime(FlintErrorCode::ExecutionFailed, "command cancelled"));
+        }
+        let command = self.command_deadline();
         let now = Instant::now();
         if command.is_some_and(|deadline| now >= deadline) {
             return Err(FlintError::runtime(
@@ -754,7 +1111,7 @@ impl<'h> FlintIo<'h> {
                 "command exceeded the requested limit",
             ));
         }
-        if self.outer_deadline.is_some_and(|deadline| now >= deadline) {
+        if self.outer_deadline().is_some_and(|deadline| now >= deadline) {
             return Err(FlintError::runtime(
                 FlintErrorCode::TimedOut,
                 "command exceeded the default foreground limit",
@@ -1169,6 +1526,82 @@ impl<'h> FlintIo<'h> {
         Ok(file)
     }
 
+    /// Bind one recursively-authorized read tree to the physical directory
+    /// instance selected by the OS. Descendant access through the returned
+    /// capability never reopens the root pathname and never follows reparse
+    /// entries.
+    pub(crate) fn bind_read_tree(&self, path: &Path) -> Result<FlintBoundReadTree, FlintError> {
+        let (requested, file, bound_path, _) = self.open_bound_read_entry(path)?;
+        bound_read_tree_from_parts(requested, file, bound_path)
+    }
+
+    fn open_bound_read_entry(
+        &self,
+        path: &Path,
+    ) -> Result<(PathBuf, fs::File, PathBuf, String), FlintError> {
+        let requested = self.check(EffectKind::Read, path)?;
+        let parent_path = requested.parent().ok_or_else(|| {
+            FlintError::runtime(
+                FlintErrorCode::IoDenied,
+                format!("FlintIo rejected a path without a parent: {}", requested.display()),
+            )
+        })?;
+        let name = requested.file_name().ok_or_else(|| {
+            FlintError::runtime(
+                FlintErrorCode::IoDenied,
+                format!("FlintIo rejected a path without a filename: {}", requested.display()),
+            )
+        })?;
+        let parent = open_bound_handle(parent_path, false)
+            .map_err(|error| io_error("open parent", &requested, error))?;
+        if !parent
+            .metadata()
+            .map_err(|error| io_error("inspect parent", &requested, error))?
+            .is_dir()
+        {
+            return Err(io_error(
+                "open parent",
+                &requested,
+                io::Error::new(io::ErrorKind::NotADirectory, "bound parent is not a directory"),
+            ));
+        }
+        let bound_parent = bound_path_for_handle(&parent)
+            .map_err(|error| io_error("resolve opened parent", &requested, error))?;
+        let bound_target = bound_parent.join(name);
+        if path_is_unsafe(&bound_target) {
+            return Err(unsafe_path_error(EffectKind::Read, &bound_target));
+        }
+        #[cfg(unix)]
+        if bound_child_metadata(&parent, name)
+            .map_err(|error| io_error("inspect read entry", &requested, error))?
+            .file_type()
+            .is_symlink()
+        {
+            return Err(unsafe_path_error(EffectKind::Read, &requested));
+        }
+        let file = open_read_bound_child_handle(&parent, name).map_err(|error| {
+            if is_reparse_open_error(&error) {
+                unsafe_path_error(EffectKind::Read, &requested)
+            } else {
+                io_error("open read entry", &requested, error)
+            }
+        })?;
+        if bound_handle_is_reparse(&file)
+            .map_err(|error| io_error("inspect read entry", &requested, error))?
+        {
+            return Err(unsafe_path_error(EffectKind::Read, &requested));
+        }
+        let bound_path = bound_path_for_handle(&file)
+            .map_err(|error| io_error("resolve opened path", &requested, error))?;
+        if path_is_unsafe(&bound_path) {
+            return Err(unsafe_path_error(EffectKind::Read, &bound_path));
+        }
+        let identity = self.identity_of(&bound_path);
+        self.check_identity(EffectKind::Read, &bound_path, &identity)?;
+        self.host.after_filesystem_authorized();
+        Ok((requested, file, bound_path, identity))
+    }
+
     /// Enumerate a directory: name every entry, follow only the ones this
     /// boundary can vouch for.
     ///
@@ -1255,6 +1688,19 @@ impl<'h> FlintIo<'h> {
         }
     }
 
+    /// Inspect an extraction target through the authorized bound-parent path.
+    /// `Some(true)` is a directory, `Some(false)` a regular file, and `None`
+    /// does not yet exist. Reparse traversal and objects outside the granted
+    /// write tree are refused by `bind_write_file` before this returns.
+    pub(crate) fn extraction_target_kind(&self, path: &Path) -> Result<Option<bool>, FlintError> {
+        let (_requested, bound, _bound_path, existed, _parent_existed, _missing) =
+            self.bind_target(EffectKind::Write, path)?;
+        if !existed { return Ok(None); }
+        bound.metadata()
+            .map(|metadata| Some(metadata.is_dir()))
+            .map_err(|error| io_error("inspect extraction target", path, error))
+    }
+
     /// Symlink target of `path`, or `None` when it is not a symlink.
     pub fn read_link(&self, path: &Path) -> Result<Option<PathBuf>, FlintError> {
         let binding = match self.bind_parent_target(EffectKind::Read, path) {
@@ -1289,6 +1735,18 @@ impl<'h> FlintIo<'h> {
             .map_err(|error| io_error("write", &requested, error))
     }
 
+    /// Write a Flint-owned runtime file without routing it through the host's
+    /// workspace mutation broker. The caller must derive the target from
+    /// Flint-owned configuration, never command input. Handle binding and the
+    /// normal Flint path authorization still apply.
+    pub(super) fn write_runtime_owned(&self, path: &Path, bytes: &[u8]) -> Result<(), FlintError> {
+        let mut target = self.bind_write_file(path)?;
+        let requested = target.logical_path().to_path_buf();
+        target
+            .replace_contents(bytes)
+            .map_err(|error| io_error("write runtime file", &requested, error))
+    }
+
     pub fn create_dir(&self, path: &Path) -> Result<(), FlintError> {
         let (requested, parent, _bound_path, existed, parent_existed, missing) =
             self.bind_target(EffectKind::Write, path)?;
@@ -1315,6 +1773,22 @@ impl<'h> FlintIo<'h> {
     }
 
     pub fn create_dir_all(&self, path: &Path) -> Result<(), FlintError> {
+        self.create_dir_all_inner(path, None)
+    }
+
+    fn create_dir_all_record(
+        &self,
+        path: &Path,
+        created: &mut Vec<PathBuf>,
+    ) -> Result<(), FlintError> {
+        self.create_dir_all_inner(path, Some(created))
+    }
+
+    fn create_dir_all_inner(
+        &self,
+        path: &Path,
+        mut created: Option<&mut Vec<PathBuf>>,
+    ) -> Result<(), FlintError> {
         let (requested, parent, _bound_path, existed, _parent_existed, missing) =
             self.bind_target(EffectKind::Write, path)?;
         if existed {
@@ -1331,10 +1805,21 @@ impl<'h> FlintIo<'h> {
                 io::Error::new(io::ErrorKind::AlreadyExists, "target is not a directory"),
             ));
         }
+        let mut current_path = created
+            .as_ref()
+            .map(|_| bound_path_for_handle(&parent))
+            .transpose()
+            .map_err(|error| io_error("resolve directory parent", &requested, error))?;
         let mut current = parent;
         for name in missing.iter().rev() {
             current = create_directory_child(&current, name)
                 .map_err(|error| io_error("create directory", &requested, error))?;
+            if let Some(path) = current_path.as_mut() {
+                path.push(name);
+                if let Some(created) = created.as_mut() {
+                    (**created).push(path.clone());
+                }
+            }
         }
         Ok(())
     }
@@ -1355,14 +1840,304 @@ impl<'h> FlintIo<'h> {
             .map_err(|error| io_error("remove", &requested, error))
     }
 
+    /// Remove one Flint-owned runtime file while retaining Flint's bound-path
+    /// checks. This intentionally bypasses the host workspace mutation broker
+    /// for runtime files such as generated command shims.
+    pub(super) fn remove_runtime_owned(&self, path: &Path) -> Result<(), FlintError> {
+        let mut target = self.bind_delete_file(path)?;
+        let requested = target.logical_path().to_path_buf();
+        target
+            .remove_bound()
+            .map_err(|error| io_error("remove runtime file", &requested, error))
+    }
+
+    pub fn copy_recursive(&self, from: &Path, to: &Path) -> Result<(), FlintError> {
+        let (requested, file, bound_path, identity) = self.open_bound_read_entry(from)?;
+        let source_metadata = file
+            .metadata()
+            .map_err(|error| io_error("inspect copy source", &requested, error))?;
+        if !source_metadata.is_dir() {
+            if !source_metadata.is_file() {
+                return Err(FlintError::runtime(
+                    FlintErrorCode::IoDenied,
+                    "cp refuses a non-regular source file",
+                ));
+            }
+            let source = FlintBoundFile::new(
+                file,
+                requested,
+                bound_path,
+                identity,
+                None,
+                None,
+                true,
+                false,
+            );
+            self.copy_bound_file_to_path(source, to)?;
+            return Ok(());
+        }
+
+        let tree = bound_read_tree_from_parts(requested, file, bound_path)?;
+        let mut entries = Vec::new();
+        collect_copy_tree(self, &tree, Path::new(""), &mut entries)?;
+
+        let (_, destination_anchor, _, existed, _, _) =
+            self.bind_target(EffectKind::Write, to)?;
+        let anchor_path = bound_path_for_handle(&destination_anchor)
+            .map_err(|error| io_error("resolve copy destination", to, error))?;
+        let anchor_identity = self.identity_of(&anchor_path);
+        let source_root_identity = self.identity_of(tree.bound_root());
+        if self
+            .host
+            .identity_within(&anchor_identity, &source_root_identity)
+            || (existed && path_is_same_or_descendant(&anchor_path, tree.bound_root()))
+            || path_is_same_or_descendant(to, tree.bound_root())
+        {
+            return Err(FlintError::runtime(
+                FlintErrorCode::IoDenied,
+                "cp refuses a destination inside its source tree",
+            ));
+        }
+        for entry in &entries {
+            let (relative, _) = entry.parts();
+            let target = to.join(relative);
+            if path_is_same_or_descendant(&target, tree.bound_root()) {
+                return Err(FlintError::runtime(
+                    FlintErrorCode::IoDenied,
+                    "cp refuses a destination that overlaps its source tree",
+                ));
+            }
+        }
+
+        let mut changed = Vec::new();
+        let result = (|| {
+            self.create_dir_all_record(to, &mut changed)?;
+            for entry in &entries {
+                let (relative, is_directory) = entry.parts();
+                let target = to.join(relative);
+                if is_directory {
+                    self.create_dir_all_record(&target, &mut changed)?;
+                } else {
+                    self.copy_read_tree_file(&tree, relative, &target)?;
+                    changed.push(target);
+                }
+            }
+            Ok(())
+        })();
+        if let Err(error) = result {
+            return Err(partial_copy_error(error, changed));
+        }
+        Ok(())
+    }
+
+    fn create_parent_dirs_for_target_record(
+        &self,
+        target: &Path,
+        created: &mut Vec<PathBuf>,
+    ) -> Result<(), FlintError> {
+        let requested = self.check(EffectKind::Write, target)?;
+        let parent_path = requested.parent().ok_or_else(|| {
+            FlintError::runtime(
+                FlintErrorCode::IoDenied,
+                format!("FlintIo rejected a path without a parent: {}", requested.display()),
+            )
+        })?;
+        let mut ancestor = parent_path.to_path_buf();
+        let mut missing = Vec::new();
+        let (mut current, mut current_path) = loop {
+            match open_bound_handle(&ancestor, false) {
+                Ok(parent) => {
+                    let bound_path = bound_path_for_handle(&parent)
+                        .map_err(|error| io_error("resolve directory parent", &requested, error))?;
+                    if path_is_unsafe(&bound_path)
+                        || bound_handle_is_reparse(&parent)
+                            .map_err(|error| io_error("inspect directory parent", &requested, error))?
+                    {
+                        return Err(unsafe_path_error(EffectKind::Write, &bound_path));
+                    }
+                    if !parent
+                        .metadata()
+                        .map_err(|error| io_error("inspect directory parent", &requested, error))?
+                        .is_dir()
+                    {
+                        return Err(io_error(
+                            "open parent",
+                            &requested,
+                            io::Error::new(
+                                io::ErrorKind::NotADirectory,
+                                "bound parent is not a directory",
+                            ),
+                        ));
+                    }
+                    break (parent, bound_path);
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    let Some(name) = ancestor.file_name() else {
+                        return Err(io_error("open parent", &requested, error));
+                    };
+                    missing.push(name.to_os_string());
+                    if !ancestor.pop() {
+                        return Err(io_error("open parent", &requested, error));
+                    }
+                }
+                Err(error) => return Err(io_error("open parent", &requested, error)),
+            }
+        };
+        if missing.is_empty() {
+            return Ok(());
+        }
+
+        let mut bound_target = current_path.clone();
+        for name in missing.iter().rev() {
+            bound_target.push(name);
+        }
+        bound_target.push(requested.file_name().ok_or_else(|| {
+            FlintError::runtime(
+                FlintErrorCode::IoDenied,
+                format!("FlintIo rejected a path without a filename: {}", requested.display()),
+            )
+        })?);
+        if path_is_unsafe(&bound_target) {
+            return Err(unsafe_path_error(EffectKind::Write, &bound_target));
+        }
+        let identity = self.identity_of(&bound_target);
+        self.check_identity(EffectKind::Write, &bound_target, &identity)?;
+        self.host.after_filesystem_authorized();
+        for name in missing.iter().rev() {
+            current = create_directory_child(&current, name)
+                .map_err(|error| io_error("create directory", &requested, error))?;
+            current_path.push(name);
+            created.push(current_path.clone());
+        }
+        Ok(())
+    }
+
+    fn read_copy_tree_directory(
+        &self,
+        tree: &FlintBoundReadTree,
+        relative: &Path,
+    ) -> Result<Vec<FlintDirEntry>, FlintError> {
+        let requested = tree.logical_root.join(relative);
+        self.check(EffectKind::Read, &requested)?;
+        let directory = tree.open_relative(relative)?;
+        let bound_path = bound_path_for_handle(&directory)
+            .map_err(|error| io_error("resolve copy directory", &requested, error))?;
+        let identity = self.identity_of(&bound_path);
+        self.check_identity(EffectKind::Read, &bound_path, &identity)?;
+        if !directory
+            .metadata()
+            .map_err(|error| io_error("inspect copy directory", &requested, error))?
+            .is_dir()
+        {
+            return Err(FlintError::runtime(
+                FlintErrorCode::IoDenied,
+                "cp source tree changed during traversal",
+            ));
+        }
+        let mut entries = read_directory_from_handle(&directory, relative)
+            .map_err(|error| io_error("read copy directory", &requested, error))?;
+        for entry in &mut entries {
+            if entry.is_reparse {
+                entry.followable = false;
+            }
+        }
+        Ok(entries)
+    }
+
+    fn read_copy_tree_metadata(
+        &self,
+        tree: &FlintBoundReadTree,
+        relative: &Path,
+    ) -> Result<fs::Metadata, FlintError> {
+        let requested = tree.logical_root.join(relative);
+        self.check(EffectKind::Read, &requested)?;
+        let file = tree.open_read(relative)?;
+        let bound_path = bound_path_for_handle(&file)
+            .map_err(|error| io_error("resolve copy source", &requested, error))?;
+        let identity = self.identity_of(&bound_path);
+        self.check_identity(EffectKind::Read, &bound_path, &identity)?;
+        file.metadata()
+            .map_err(|error| io_error("inspect copy source", &requested, error))
+    }
+
+    fn copy_read_tree_file(
+        &self,
+        tree: &FlintBoundReadTree,
+        relative: &Path,
+        to: &Path,
+    ) -> Result<u64, FlintError> {
+        let requested = tree.logical_root.join(relative);
+        self.check(EffectKind::Read, &requested)?;
+        let file = tree.open_read(relative)?;
+        let bound_path = bound_path_for_handle(&file)
+            .map_err(|error| io_error("resolve copy source", &requested, error))?;
+        let identity = self.identity_of(&bound_path);
+        self.check_identity(EffectKind::Read, &bound_path, &identity)?;
+        let source = FlintBoundFile::new(
+            file,
+            requested,
+            bound_path,
+            identity,
+            None,
+            None,
+            true,
+            false,
+        );
+        let destination = self.bind_write_file(to)?;
+        self.copy_bound_files(source, destination)
+    }
+
+    fn copy_bound_files(
+        &self,
+        mut source: FlintBoundFile,
+        mut destination: FlintBoundFile,
+    ) -> Result<u64, FlintError> {
+        if destination.is_directory() {
+            return Err(io_error(
+                "copy",
+                destination.logical_path(),
+                io::Error::new(io::ErrorKind::IsADirectory, "destination is a directory"),
+            ));
+        }
+        if source.identity() == destination.identity() {
+            return Err(FlintError::runtime(
+                FlintErrorCode::ExecutionFailed,
+                "FlintIo cannot copy a file onto itself",
+            ));
+        }
+        self.host
+            .authorize_bound_path(
+                destination.identity(),
+                destination.logical_path(),
+                "write",
+            )
+            .map_err(|error| {
+                io_error("authorize copy destination", destination.logical_path(), error)
+            })?;
+        source
+            .copy_contents_to(&mut destination)
+            .map_err(|error| io_error("copy", destination.logical_path(), error))
+    }
+
     pub fn copy(&self, from: &Path, to: &Path) -> Result<u64, FlintError> {
         let (requested_from, source_handle, bound_from, source_identity) =
-            self.open_verified_handle(EffectKind::Read, from, false)?;
-        let source_is_directory = source_handle
+            self.open_bound_read_entry(from)?;
+        let source_metadata = source_handle
             .metadata()
-            .map(|metadata| metadata.is_dir())
-            .unwrap_or(false);
-        let mut source = FlintBoundFile::new(
+            .map_err(|error| io_error("inspect copy source", &requested_from, error))?;
+        if source_metadata.is_dir() {
+            return Err(FlintError::runtime(
+                FlintErrorCode::IoDenied,
+                "directory copy requires -r",
+            ));
+        }
+        if !source_metadata.is_file() {
+            return Err(FlintError::runtime(
+                FlintErrorCode::IoDenied,
+                "cp refuses a non-regular source file",
+            ));
+        }
+        let source = FlintBoundFile::new(
             source_handle,
             requested_from,
             bound_from,
@@ -1370,23 +2145,43 @@ impl<'h> FlintIo<'h> {
             None,
             None,
             true,
-            source_is_directory,
+            false,
         );
-        let mut destination = self.bind_write_file(to)?;
-        if source.identity() == destination.identity() {
-            return Err(FlintError::runtime(
-                FlintErrorCode::ExecutionFailed,
-                "FlintIo cannot copy a file onto itself",
-            ));
+        self.copy_bound_file_to_path(source, to)
+    }
+
+    fn copy_bound_file_to_path(
+        &self,
+        source: FlintBoundFile,
+        to: &Path,
+    ) -> Result<u64, FlintError> {
+        let mut changed = Vec::new();
+        let result = (|| {
+            let destination = match self.bind_write_file(to) {
+                Ok(destination) => destination,
+                Err(error) if error.io_failure == Some(IoFailure::NotFound) => {
+                    self.create_parent_dirs_for_target_record(to, &mut changed)?;
+                    self.bind_write_file(to)?
+                }
+                Err(error) => return Err(error),
+            };
+            self.copy_bound_files(source, destination)
+        })();
+        match result {
+            Ok(bytes) => Ok(bytes),
+            Err(error) => Err(partial_copy_error(error, changed)),
         }
-        source
-            .copy_contents_to(&mut destination)
-            .map_err(|error| io_error("copy", destination.logical_path(), error))
     }
 
     pub fn rename(&self, from: &Path, to: &Path) -> Result<(), FlintError> {
         let source = self.bind_parent_target(EffectKind::Delete, from)?;
         let destination = self.bind_parent_target(EffectKind::Write, to)?;
+        self.host
+            .authorize_bound_path(&source.identity, &source.requested, "delete")
+            .map_err(|error| io_error("authorize rename source", &source.requested, error))?;
+        self.host
+            .authorize_bound_path(&destination.identity, &destination.requested, "write")
+            .map_err(|error| io_error("authorize rename destination", &destination.requested, error))?;
 
         #[cfg(windows)]
         {
@@ -1478,7 +2273,7 @@ impl<'h> FlintIo<'h> {
             }
         }
         let mut current = existing;
-        current.sort_by_key(|path| path.to_string_lossy().to_ascii_lowercase());
+        current.sort_by_key(|path| path.to_string_lossy().into_owned());
         Ok(current)
     }
 
@@ -1517,10 +2312,10 @@ impl<'h> FlintIo<'h> {
             .any(|character| matches!(character, '*' | '?' | '['))
         {
             // C04 REGRESSION FIX. This asked whether EVERY character of the
-            // pattern was mask-active. The mask marks only unquoted glob
-            // metacharacters -- `push_text` sets it as
-            // `glob && matches!(ch, '*' | '?' | '[' | ']')` -- so `/`, letters
-            // and dots are false even in a fully unquoted word. `sub/*/f.rs`
+            // pattern was mask-active. The mask marks unquoted glob syntax per
+            // character, including `-`, `!` and `^` when they can be class
+            // operators; `/`, letters and dots are false even in an unquoted
+            // word. `sub/*/f.rs`
             // could therefore never satisfy it, delegation never happened, and
             // the multi-component walker this branch exists to reach became
             // unreachable. Every wildcard-parent pattern came back literal, and
@@ -1538,10 +2333,7 @@ impl<'h> FlintIo<'h> {
             // literal result below, which is the existing narrow behaviour.
             // Expanding those correctly needs the mask-aware multi-component
             // walker, and that is C21's scope, not this correction's.
-            let delegation_cannot_reactivate = !pattern.chars().enumerate().any(|(index, ch)| {
-                matches!(ch, '*' | '?' | '[' | ']')
-                    && !mask.get(index).copied().unwrap_or(false)
-            });
+            let delegation_cannot_reactivate = !has_protected_glob_syntax(pattern, mask);
             return if delegation_cannot_reactivate {
                 self.glob(cwd, pattern)
             } else {
@@ -1570,7 +2362,7 @@ impl<'h> FlintIo<'h> {
             let matches_pattern = entry
                 .file_name()
                 .to_str()
-                .map(|value| glob_segment_matches_masked(name, name_mask, value, false))
+                .map(|value| glob_segment_matches_masked(name, name_mask, value, true))
                 .unwrap_or(false);
             if matches_pattern {
                 // A matching directory entry may itself be a symlink or
@@ -1585,9 +2377,90 @@ impl<'h> FlintIo<'h> {
                 }
             }
         }
-        matches.sort_by_key(|path| path.to_string_lossy().to_ascii_lowercase());
+        matches.sort_by_key(|path| path.to_string_lossy().into_owned());
         Ok(matches)
     }
+}
+
+/// Accounts host-streamed bytes before forwarding them and exposes the shared
+/// limit through the host's existing cancellation poll.
+pub(super) struct RequestOutputSink {
+    inner: Option<Arc<dyn FlintOutputSink>>,
+    request_observed_bytes: Arc<AtomicU64>,
+    streamed_bytes: AtomicU64,
+}
+
+impl RequestOutputSink {
+    pub(super) fn streamed_bytes(&self) -> u64 {
+        self.streamed_bytes.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn limit_exceeded(&self) -> bool {
+        self.request_observed_bytes.load(Ordering::Relaxed) > REQUEST_OBSERVED_OUTPUT_LIMIT
+    }
+
+    fn observe(&self, stdout: bool, bytes: &[u8]) {
+        let count = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        debit_observed_bytes(&self.streamed_bytes, count);
+        if debit_observed_bytes(&self.request_observed_bytes, count)
+            <= REQUEST_OBSERVED_OUTPUT_LIMIT
+        {
+            if let Some(inner) = &self.inner {
+                if stdout {
+                    inner.stdout(bytes);
+                } else {
+                    inner.stderr(bytes);
+                }
+            }
+        }
+    }
+}
+
+impl FlintOutputSink for RequestOutputSink {
+    fn command_started(&self) {
+        if let Some(inner) = &self.inner { inner.command_started(); }
+    }
+
+    fn command_resumed(&self) {
+        if let Some(inner) = &self.inner { inner.command_resumed(); }
+    }
+
+    fn command_settling(&self) {
+        if let Some(inner) = &self.inner { inner.command_settling(); }
+    }
+
+    fn started(&self, pid: u32) {
+        if let Some(inner) = &self.inner { inner.started(pid); }
+    }
+
+    fn root_exited(&self, pid: u32, exit_code: Option<i32>) {
+        if let Some(inner) = &self.inner { inner.root_exited(pid, exit_code); }
+    }
+
+    fn stdout(&self, bytes: &[u8]) {
+        self.observe(true, bytes);
+    }
+
+    fn stderr(&self, bytes: &[u8]) {
+        self.observe(false, bytes);
+    }
+
+    fn cancelled(&self) -> bool {
+        self.limit_exceeded() || self.inner.as_ref().is_some_and(|sink| sink.cancelled())
+    }
+
+    fn failure(&self) -> Option<String> {
+        self.inner.as_ref().and_then(|sink| sink.failure())
+    }
+}
+
+fn debit_observed_bytes(counter: &AtomicU64, bytes: u64) -> u64 {
+    counter
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+            Some(current.saturating_add(bytes))
+        })
+        .unwrap()
+        .saturating_add(bytes)
 }
 
 pub fn resolve_path(cwd: &Path, value: &str) -> PathBuf {
@@ -1630,7 +2503,7 @@ fn has_active_glob(value: &str, mask: &[bool]) -> bool {
         })
 }
 
-fn path_is_unsafe(path: &Path) -> bool {
+pub(crate) fn path_is_unsafe(path: &Path) -> bool {
     let raw = path.as_os_str().to_string_lossy();
     if raw.chars().any(|character| character == '\0') {
         return true;
@@ -1726,6 +2599,28 @@ fn path_is_unsafe(path: &Path) -> bool {
     false
 }
 
+fn path_is_same_or_descendant(path: &Path, root: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        let normalize = |path: &Path| {
+            path.to_string_lossy()
+                .replace('/', "\\")
+                .trim_end_matches('\\')
+                .to_ascii_lowercase()
+        };
+        let path = normalize(path);
+        let root = normalize(root);
+        path == root
+            || path
+                .strip_prefix(&root)
+                .is_some_and(|suffix| suffix.starts_with('\\'))
+    }
+    #[cfg(not(windows))]
+    {
+        path == root || path.starts_with(root)
+    }
+}
+
 fn unsafe_path_error(kind: EffectKind, path: &Path) -> FlintError {
     FlintError::runtime(
         FlintErrorCode::IoDenied,
@@ -1816,6 +2711,23 @@ fn open_write_bound_child_handle(parent: &fs::File, name: &OsStr) -> io::Result<
     )
 }
 
+#[cfg(windows)]
+fn open_read_bound_child_handle(parent: &fs::File, name: &OsStr) -> io::Result<fs::File> {
+    use windows_sys::Win32::Storage::FileSystem::{FILE_READ_ATTRIBUTES, FILE_READ_DATA, SYNCHRONIZE};
+    use windows_sys::Wdk::Storage::FileSystem::{
+        FILE_OPEN, FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT,
+    };
+
+    nt_open_child(
+        parent,
+        name,
+        FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+        FILE_OPEN,
+        FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
+        0,
+    )
+}
+
 #[cfg(unix)]
 fn open_write_bound_child_handle(parent: &fs::File, name: &OsStr) -> io::Result<fs::File> {
     use std::{
@@ -1839,11 +2751,42 @@ fn open_write_bound_child_handle(parent: &fs::File, name: &OsStr) -> io::Result<
     Ok(unsafe { fs::File::from_raw_fd(fd) })
 }
 
+#[cfg(unix)]
+fn open_read_bound_child_handle(parent: &fs::File, name: &OsStr) -> io::Result<fs::File> {
+    use std::{
+        ffi::CString,
+        os::unix::{ffi::OsStrExt, io::{AsRawFd, FromRawFd}},
+    };
+
+    let name = CString::new(name.as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in entry name"))?;
+    let fd = unsafe {
+        libc::openat(
+            parent.as_raw_fd(),
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+            0,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { fs::File::from_raw_fd(fd) })
+}
+
 #[cfg(not(any(unix, windows)))]
 fn open_write_bound_child_handle(_parent: &fs::File, name: &OsStr) -> io::Result<fs::File> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         format!("bound write is not implemented for {name:?}"),
+    ))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn open_read_bound_child_handle(_parent: &fs::File, name: &OsStr) -> io::Result<fs::File> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        format!("bound read is not implemented for {name:?}"),
     ))
 }
 
@@ -2215,8 +3158,10 @@ fn remove_tree_contents_unix(directory: &fs::File) -> io::Result<()> {
         ffi::CString,
         os::unix::{ffi::OsStrExt, io::{AsRawFd, FromRawFd}},
     };
-    for entry in fs::read_dir(descriptor_path(directory)?)? {
-        let entry = entry?;
+    let mut entries = fs::read_dir(descriptor_path(directory)?)?
+        .collect::<Result<Vec<_>, _>>()?;
+    entries.sort_by(|left, right| left.file_name().as_bytes().cmp(right.file_name().as_bytes()));
+    for entry in entries {
         let name = entry.file_name();
         let name_c = CString::new(name.as_os_str().as_bytes()).map_err(|_| {
             io::Error::new(io::ErrorKind::InvalidInput, "NUL in directory entry name")
@@ -2267,6 +3212,27 @@ fn handle_is_reparse(file: &fs::File) -> io::Result<bool> {
 }
 
 #[cfg(windows)]
+fn bound_handle_is_reparse(file: &fs::File) -> io::Result<bool> {
+    handle_is_reparse(file)
+}
+
+#[cfg(not(windows))]
+fn bound_handle_is_reparse(_file: &fs::File) -> io::Result<bool> {
+    // Unix child opens use O_NOFOLLOW; a symlink never reaches this point.
+    Ok(false)
+}
+
+#[cfg(unix)]
+fn is_reparse_open_error(error: &io::Error) -> bool {
+    error.raw_os_error() == Some(libc::ELOOP)
+}
+
+#[cfg(not(unix))]
+fn is_reparse_open_error(_error: &io::Error) -> bool {
+    false
+}
+
+#[cfg(windows)]
 fn remove_tree_bound_object(
     file: &fs::File,
     parent: Option<&fs::File>,
@@ -2276,7 +3242,13 @@ fn remove_tree_bound_object(
         (Some(parent), Some(name)) => open_delete_tree_child_handle(parent, name)?,
         _ => file.try_clone()?,
     };
-    let entries = read_directory_from_handle(&directory, Path::new("."))?;
+    let mut entries = read_directory_from_handle(&directory, Path::new("."))?;
+    entries.sort_by(|left, right| {
+        left.file_name
+            .to_string_lossy()
+            .as_bytes()
+            .cmp(right.file_name.to_string_lossy().as_bytes())
+    });
     for entry in entries {
         let child = open_delete_bound_child_handle(&directory, &entry.file_name)?;
         if entry.is_reparse() || !child.metadata()?.is_dir() {
@@ -2620,6 +3592,25 @@ fn bound_file_version_identity(
     })
 }
 
+#[cfg(windows)]
+fn bound_directory_instance_identity(file: &fs::File) -> io::Result<String> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+    };
+    let mut information = BY_HANDLE_FILE_INFORMATION::default();
+    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut information) };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let file_index = ((information.nFileIndexHigh as u64) << 32)
+        | information.nFileIndexLow as u64;
+    Ok(format!(
+        "win:{:08x}:{file_index:016x}",
+        information.dwVolumeSerialNumber
+    ))
+}
+
 #[cfg(unix)]
 fn bound_file_version_identity(
     file: &fs::File,
@@ -2640,6 +3631,17 @@ fn bound_file_version_identity(
     })
 }
 
+#[cfg(unix)]
+fn bound_directory_instance_identity(file: &fs::File) -> io::Result<String> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = file.metadata()?;
+    Ok(format!(
+        "unix:{:016x}:{:016x}",
+        metadata.dev(),
+        metadata.ino()
+    ))
+}
+
 #[cfg(not(any(unix, windows)))]
 fn bound_file_version_identity(
     _file: &fs::File,
@@ -2647,6 +3649,14 @@ fn bound_file_version_identity(
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "bound filesystem identity is not implemented for this target",
+    ))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn bound_directory_instance_identity(_file: &fs::File) -> io::Result<String> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "bound directory identity is not implemented for this target",
     ))
 }
 
@@ -2985,7 +3995,7 @@ enum GlobToken {
     /// `?` — exactly one character.
     AnyOne,
     /// `[…]` — one character from the set.
-    Set(Vec<char>),
+    Set(Vec<char>, Vec<bool>),
     /// Anything else, matched literally.
     Literal(char),
 }
@@ -3013,10 +4023,10 @@ fn glob_tokens_masked(pattern: &[char], mask: &[bool]) -> Vec<GlobToken> {
                 // a literal member, not the terminator: `[]a]` is the set
                 // `]` and `a`.
                 let mut scan = index + 1;
-                if matches!(pattern.get(scan), Some('!') | Some('^')) {
+                if matches!(pattern.get(scan), Some('!') | Some('^')) && is_active(scan) {
                     scan += 1;
                 }
-                if pattern.get(scan) == Some(&']') {
+                if pattern.get(scan) == Some(&']') && is_active(scan) {
                     scan += 1;
                 }
                 match pattern[scan..].iter().enumerate().position(|(offset, ch)| {
@@ -3024,7 +4034,10 @@ fn glob_tokens_masked(pattern: &[char], mask: &[bool]) -> Vec<GlobToken> {
                 }) {
                     Some(offset) => {
                         let close = scan + offset;
-                        tokens.push(GlobToken::Set(pattern[index + 1..close].to_vec()));
+                        tokens.push(GlobToken::Set(
+                            pattern[index + 1..close].to_vec(),
+                            mask.get(index + 1..close).unwrap_or(&[]).to_vec(),
+                        ));
                         index = close + 1;
                     }
                     None => {
@@ -3042,23 +4055,35 @@ fn glob_tokens_masked(pattern: &[char], mask: &[bool]) -> Vec<GlobToken> {
     tokens
 }
 
+fn has_protected_glob_syntax(pattern: &str, mask: &[bool]) -> bool {
+    let mut in_class = false;
+    for (index, ch) in pattern.chars().enumerate() {
+        let active = mask.get(index).copied().unwrap_or(false);
+        match ch {
+            '[' if !active => return true,
+            '[' => in_class = true,
+            ']' if !active => return true,
+            ']' => in_class = false,
+            '*' | '?' if !active => return true,
+            '-' | '!' | '^' if in_class && !active => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
 /// Shell pathname matching for one path segment.
 ///
-/// Case-INSENSITIVE in the literal arm, which is FLINT-CASE-002: a recorded
-/// pre-existing divergence from the reference, left alone here because
-/// changing it is not this pass's business.
+/// Shell pathname matching is case-sensitive, independent of Windows path
+/// lookup's case-insensitive component resolution.
 fn glob_segment_matches(pattern: &str, value: &str) -> bool {
-    glob_segment_matches_with(pattern, value, false)
+    glob_segment_matches_with(pattern, value, true)
 }
 
 /// The same matcher, with the case rule as a parameter.
 ///
-/// `grep --include` is case-SENSITIVE -- `--include='*.RS'` matches nothing
-/// against `a.rs` -- while the shell's pathname expansion here case-folds. The
-/// PRIMITIVE is identical (tokenise, then a DP over tokens) and is shared; the
-/// SEMANTIC differs and is not. Collapsing them would have made one of the two
-/// wrong, and grep's filters are not shell globbing even where they can borrow
-/// its machinery.
+/// The primitive is shared with filename filters; callers choose the case rule
+/// because shell globbing and those filters have separate contracts.
 pub(super) fn glob_segment_matches_with(pattern: &str, value: &str, case_sensitive: bool) -> bool {
     let mask = vec![true; pattern.chars().count()];
     glob_segment_matches_masked(pattern, &mask, value, case_sensitive)
@@ -3082,13 +4107,14 @@ fn glob_segment_matches_masked(
             table[i][j] = match &tokens[i - 1] {
                 GlobToken::AnyRun => table[i - 1][j] || table[i][j - 1],
                 GlobToken::AnyOne => table[i - 1][j - 1],
-                // Bracket expressions are case-SENSITIVE, matching the
-                // reference: `[A].rs` does not match `a.rs`. The literal arm
-                // below case-folds, which is a separate, pre-existing
-                // divergence (FLINT-CASE-002) and not one to propagate into
-                // new code.
-                GlobToken::Set(set) => {
-                    crate::flint::coreutils::char_set_matches(set, value[j - 1])
+                // Bracket expressions remain case-sensitive, matching the
+                // reference: `[A].rs` does not match `a.rs`.
+                GlobToken::Set(set, set_mask) => {
+                    crate::flint::coreutils::char_set_matches_masked(
+                        set,
+                        set_mask,
+                        value[j - 1],
+                    )
                         && table[i - 1][j - 1]
                 }
                 GlobToken::Literal(ch) => {
@@ -3243,6 +4269,175 @@ two
         let (effective, outer_won) = io.effective_timeout(Some(std::time::Duration::from_secs(60)));
         assert!(!outer_won);
         assert_eq!(effective, Some(std::time::Duration::from_secs(60)));
+    }
+
+    /// C17: the active `timeout N` command deadline narrows every spawn, not
+    /// just builtins. Before this batch `effective_timeout` consulted only the
+    /// foreground budget, so `timeout 5 timeout 600 child` handed the spawn
+    /// the inner 600s and `xargs` grandchildren (requested `None`) escaped the
+    /// wrapping timeout entirely. The bool stays `false` for a command-deadline
+    /// bound: an explicit `timeout N` expiry is silent, unlike Flint's own
+    /// foreground limit.
+    #[test]
+    fn c17_command_deadline_narrows_the_spawn_timeout() {
+        let host = StandaloneHost::new();
+
+        // A nested timeout cannot widen past the wrapping one.
+        let io = FlintIo::new(&host);
+        let _scope = io.enter_command_deadline(std::time::Duration::from_millis(200));
+        let (effective, outer_won) = io.effective_timeout(Some(std::time::Duration::from_secs(30)));
+        assert!(!outer_won, "the command deadline is not the foreground budget");
+        assert!(
+            effective.unwrap() <= std::time::Duration::from_secs(2),
+            "a nested timeout widened the active command deadline"
+        );
+
+        // Work that arrives with no requested timeout (xargs grandchildren)
+        // is still bounded by the active command deadline.
+        let (effective, outer_won) = io.effective_timeout(None);
+        assert!(!outer_won);
+        assert!(
+            effective.unwrap() <= std::time::Duration::from_secs(2),
+            "an unbounded child escaped the active command deadline"
+        );
+
+        // A tighter explicit request still wins over the command deadline.
+        let (effective, outer_won) =
+            io.effective_timeout(Some(std::time::Duration::from_millis(50)));
+        assert!(!outer_won);
+        assert_eq!(effective, Some(std::time::Duration::from_millis(50)));
+
+        // The foreground budget reports itself when it is the binding limit.
+        let io = FlintIo::with_execution_budget(
+            &host,
+            None,
+            Some(std::time::Duration::from_millis(200)),
+        );
+        let _scope = io.enter_command_deadline(std::time::Duration::from_secs(600));
+        let (effective, outer_won) = io.effective_timeout(Some(std::time::Duration::from_secs(30)));
+        assert!(outer_won);
+        assert!(effective.unwrap() <= std::time::Duration::from_secs(2));
+    }
+
+    /// C17: `timeout` scopes form a per-branch stack. Entering narrows to
+    /// `min(current, new)` in one step, leaving restores the ancestor deadline
+    /// (it does not clear it), and the last scope leaves the branch unbounded.
+    #[test]
+    fn c17_command_deadline_stack_narrows_and_restores() {
+        let host = StandaloneHost::new();
+        let io = FlintIo::new(&host);
+        let slack = std::time::Duration::from_millis(500);
+
+        let outer = io.enter_command_deadline(std::time::Duration::from_secs(10));
+        let outer_deadline = io.command_deadline().expect("outer scope is live");
+
+        let inner = io.enter_command_deadline(std::time::Duration::from_secs(1));
+        let inner_deadline = io.command_deadline().expect("inner scope is live");
+        assert!(
+            inner_deadline <= outer_deadline,
+            "entering a tighter scope must narrow"
+        );
+
+        // A wider nested scope cannot widen the branch.
+        let wide = io.enter_command_deadline(std::time::Duration::from_secs(30));
+        assert_eq!(
+            io.command_deadline(),
+            Some(inner_deadline),
+            "a wider nested timeout must not widen the branch"
+        );
+        drop(wide);
+        assert_eq!(
+            io.command_deadline(),
+            Some(inner_deadline),
+            "dropping the wider scope restores the inner one"
+        );
+
+        drop(inner);
+        let restored = io.command_deadline().expect("outer scope must be restored, not cleared");
+        assert_eq!(
+            restored, outer_deadline,
+            "restoration must return the ancestor deadline exactly"
+        );
+        assert!(restored > inner_deadline + std::time::Duration::from_millis(1) - slack);
+
+        drop(outer);
+        assert_eq!(
+            io.command_deadline(),
+            None,
+            "leaving the last scope leaves the branch unbounded"
+        );
+    }
+
+    /// C17: an early return (the `?` error path) must still pop the scope. A
+    /// leaked scope would bound later commands on the same branch.
+    #[test]
+    fn c17_command_deadline_scope_pops_on_early_return() {
+        fn fail_inside_scope(io: &FlintIo<'_>) -> Result<(), FlintError> {
+            let _scope = io.enter_command_deadline(std::time::Duration::from_secs(30));
+            Err(FlintError::runtime(FlintErrorCode::ExecutionFailed, "forced"))
+        }
+
+        let host = StandaloneHost::new();
+        let io = FlintIo::new(&host);
+        assert!(fail_inside_scope(&io).is_err());
+        assert_eq!(
+            io.command_deadline(),
+            None,
+            "an early return must not leave a stale command deadline"
+        );
+    }
+
+    /// C17: command deadlines are branch-scoped. A scope pushed on another
+    /// thread — the shape of a concurrent pipeline sibling — is invisible
+    /// here, and this branch's scope is invisible (and unmutated) there.
+    #[test]
+    fn c17_command_deadlines_are_isolated_between_threads() {
+        let host = StandaloneHost::new();
+        let io = FlintIo::new(&host);
+        let _scope = io.enter_command_deadline(std::time::Duration::from_secs(1));
+        let main_deadline = io.command_deadline().expect("branch scope is live");
+
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                assert_eq!(
+                    io.command_deadline(),
+                    None,
+                    "a sibling thread must not see this branch's deadline"
+                );
+                let sibling = io.enter_command_deadline(std::time::Duration::from_secs(30));
+                assert!(
+                    io.command_deadline().unwrap()
+                        >= std::time::Instant::now() + std::time::Duration::from_secs(25),
+                    "the sibling scope must not be narrowed by this branch"
+                );
+                drop(sibling);
+                assert_eq!(io.command_deadline(), None);
+            });
+        });
+
+        assert_eq!(
+            io.command_deadline(),
+            Some(main_deadline),
+            "the sibling scope exit must not clear or widen this branch"
+        );
+    }
+
+    /// A credential prompt blocks the script on the user. That wait is given
+    /// back, so the steps after it are not killed by a budget the user spent.
+    #[test]
+    fn user_wait_is_returned_to_the_foreground_budget() {
+        let host = StandaloneHost::new();
+        let io = FlintIo::with_execution_budget(&host, None, Some(std::time::Duration::from_millis(20)));
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        assert!(io.assert_within_deadline().is_err(), "the budget is spent");
+
+        io.exclude_user_wait(std::time::Duration::from_secs(60));
+        assert!(io.assert_within_deadline().is_ok(), "the waited time was given back");
+
+        // No budget, nothing to move.
+        let unbounded = FlintIo::new(&host);
+        unbounded.exclude_user_wait(std::time::Duration::from_secs(60));
+        assert_eq!(unbounded.effective_timeout(None), (None, false));
     }
 
 /// FLINT-CASE-001: the two jobs `check` does must stay separated. It hands
@@ -4825,5 +6020,36 @@ two
         if status.is_ok_and(|status| status.success()) {
             assert!(io.read(&target).is_err());
         }
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn bound_read_tree_pins_physical_root_across_same_path_replacement() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("tracked-root");
+        let replacement = temp.path().join("replacement-root");
+        let parked = temp.path().join("parked-original-root");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&replacement).unwrap();
+        fs::write(root.join("marker.txt"), b"original").unwrap();
+        fs::write(replacement.join("marker.txt"), b"replacement").unwrap();
+
+        let host = StandaloneHost::new();
+        let io = FlintIo::new(&host);
+        io.authorize_tree(EffectKind::Read, &root);
+        let tree = io.bind_read_tree(&root).unwrap();
+        assert_eq!(
+            tree.directory_identity(),
+            crate::worker_filesystem::directory_instance_identity(&root).unwrap()
+        );
+
+        fs::rename(&root, &parked).unwrap();
+        fs::rename(&replacement, &root).unwrap();
+
+        let mut bound = tree.open_read(Path::new("marker.txt")).unwrap();
+        let mut bound_text = String::new();
+        bound.read_to_string(&mut bound_text).unwrap();
+        assert_eq!(bound_text, "original");
+        assert_eq!(fs::read_to_string(root.join("marker.txt")).unwrap(), "replacement");
     }
 }

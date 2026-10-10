@@ -27,7 +27,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Durable provisioning schema. Bump on incompatible record changes.
 pub(crate) const SANDBOX_ACCOUNT_SCHEMA_VERSION: u32 = 1;
@@ -275,7 +275,7 @@ impl SandboxOrdinaryAccessHolder {
         }
     }
 
-    fn validate(&self) -> Result<(), String> {
+    pub(crate) fn validate(&self) -> Result<(), String> {
         if self.owner_session_id.trim().is_empty()
             || self.workspace_id.trim().is_empty()
             || self.workspace_incarnation.trim().is_empty()
@@ -293,6 +293,54 @@ enum SandboxOrdinaryAccessState {
     Established,
     RevokePending,
     Quarantined,
+}
+
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+enum SandboxSharedToolchainGrantScope {
+    #[default]
+    Recursive,
+    DirectoryOnly,
+}
+
+impl SandboxSharedToolchainGrantScope {
+    fn inherit_to_descendants(self) -> bool {
+        matches!(self, Self::Recursive)
+    }
+}
+
+fn required_shared_toolchain_grant_scope(path: &str) -> SandboxSharedToolchainGrantScope {
+    #[cfg(windows)]
+    {
+        let Some(profile) = std::env::var_os("USERPROFILE").map(PathBuf::from) else {
+            return SandboxSharedToolchainGrantScope::DirectoryOnly;
+        };
+        let rustup_home = std::env::var_os("RUSTUP_HOME")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| profile.join(".rustup"));
+        let toolchains = rustup_home.join("toolchains");
+        // AUTHORITY IDENTITY: this comparison decides ACL grant SCOPE.
+        // Matching the toolchains container yields the narrow
+        // `DirectoryOnly` grant; anything else yields `Recursive` over the
+        // whole subtree. A lexical fallback therefore fails OPEN — an
+        // unresolvable path stops matching and silently widens the grant.
+        // Treat an unresolvable path as the narrow case instead.
+        let toolchains_text = crate::worker_workspace::canonical_root_str_strict(
+            &toolchains.to_string_lossy(),
+        );
+        let path_text = crate::worker_workspace::canonical_root_str_strict(path);
+        match (path_text, toolchains_text) {
+            (Ok(path_text), Ok(toolchains_text)) => {
+                if path_text.eq_ignore_ascii_case(&toolchains_text) {
+                    return SandboxSharedToolchainGrantScope::DirectoryOnly;
+                }
+            }
+            // Either side unresolvable: refuse to widen.
+            _ => return SandboxSharedToolchainGrantScope::DirectoryOnly,
+        }
+    }
+    SandboxSharedToolchainGrantScope::Recursive
 }
 
 /// Durable ownership of the stable sandbox account's ordinary-access ACE on
@@ -337,6 +385,8 @@ struct SandboxSharedToolchainAccessRecord {
     directory_identity: String,
     account_sid: String,
     account_generation: u64,
+    #[serde(default)]
+    grant_scope: SandboxSharedToolchainGrantScope,
     provenance: SandboxOrdinaryAccessProvenance,
     state: SandboxOrdinaryAccessState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -386,8 +436,14 @@ fn sandbox_ordinary_access_path_key(path: &str) -> Result<String, String> {
     if path.trim().is_empty() || !raw.is_absolute() {
         return Err("sandbox ordinary access requires an absolute path".to_string());
     }
-    Ok(crate::worker_workspace::canonical_root_str(path)
-        .unwrap_or_else(|| crate::path_safety::normalize(path)))
+    // AUTHORITY IDENTITY: this key indexes the ordinary-access ledger, which
+    // records which paths the sandbox account has been granted and is the
+    // basis for revoking them again. A lexical fallback here would let a
+    // junction and its target key to two entries (a grant that release can
+    // never find) or two spellings collapse onto one (a release that revokes
+    // another holder's grant). Fail closed instead.
+    crate::worker_workspace::canonical_root_str_strict(path)
+        .map_err(|error| format!("sandbox ordinary access path is not resolvable: {error}"))
 }
 
 fn load_sandbox_ordinary_access_ledger_unlocked(
@@ -598,49 +654,182 @@ fn save_sandbox_shared_toolchain_ledger_unlocked(
     Ok(())
 }
 
-/// Trusted host-side discovery only. Never accepts a model/user-supplied path.
-/// `.cargo` itself is deliberately NOT shared because it may contain registry
-/// credentials/config; only executable/package-content subtrees are eligible.
 #[cfg(windows)]
-fn trusted_shared_toolchain_roots() -> Result<Vec<String>, String> {
+#[derive(Debug, Clone)]
+struct TrustedSharedToolchainDiscovery {
+    read_only_roots: Vec<String>,
+    cargo_bin: Option<PathBuf>,
+    rustup_root: Option<PathBuf>,
+}
+
+#[cfg(windows)]
+#[derive(Debug, Clone)]
+struct TrustedSharedToolchainDiscoveryInputs {
+    profile: PathBuf,
+    system_root: PathBuf,
+    program_files_roots: Vec<PathBuf>,
+    path_entries: Vec<PathBuf>,
+    cargo_home: Option<PathBuf>,
+    rustup_home: Option<PathBuf>,
+}
+
+/// Trusted host-side discovery only. Never accepts a model/user-supplied path.
+/// PATH participates in discovery, but only directories containing a supported
+/// developer-tool executable become authority roots. `CARGO_HOME` contributes
+/// only its executable `bin` subtree because the home may contain registry
+/// credentials/config. `RUSTUP_HOME` is retained only as the host-side lookup
+/// root; launch grants the selected toolchain beneath it, never Rustup's mutable
+/// downloads/tmp/settings surfaces. Machine-owned Windows / Program Files roots
+/// are borrowed through their host ACLs and never enter the durable RX broker.
+#[cfg(windows)]
+fn trusted_shared_toolchain_discovery() -> Result<TrustedSharedToolchainDiscovery, String> {
     let profile = std::env::var_os("USERPROFILE")
+        .map(PathBuf::from)
         .ok_or_else(|| "USERPROFILE is unavailable for shared-toolchain discovery".to_string())?;
-    let profile = PathBuf::from(profile);
-    let candidates = [
-        profile.join(".bun").join("bin"),
-        profile.join(".cargo").join("bin"),
-        profile.join(".cargo").join("registry"),
-        profile.join(".cargo").join("git"),
-        profile.join(".rustup"),
-    ];
-    let mut roots = Vec::new();
-    for candidate in candidates {
+    let system_root = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .ok_or_else(|| "SystemRoot is unavailable for shared-toolchain discovery".to_string())?;
+    let program_files_roots = ["ProgramFiles", "ProgramFiles(x86)"]
+        .iter()
+        .filter_map(|key| std::env::var_os(key).map(PathBuf::from))
+        .collect();
+    let path_entries = std::env::var_os("PATH")
+        .map(|path| std::env::split_paths(&path).collect())
+        .unwrap_or_default();
+    trusted_shared_toolchain_discovery_from_inputs(TrustedSharedToolchainDiscoveryInputs {
+        profile,
+        system_root,
+        program_files_roots,
+        path_entries,
+        cargo_home: std::env::var_os("CARGO_HOME")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from),
+        rustup_home: std::env::var_os("RUSTUP_HOME")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from),
+    })
+}
+
+#[cfg(windows)]
+fn trusted_shared_toolchain_discovery_from_inputs(
+    inputs: TrustedSharedToolchainDiscoveryInputs,
+) -> Result<TrustedSharedToolchainDiscovery, String> {
+    let system_root = inputs
+        .system_root
+        .canonicalize()
+        .map_err(|error| format!("canonicalize SystemRoot for shared-toolchain discovery: {error}"))?;
+    let mut machine_owned_roots = vec![system_root];
+    for root in inputs.program_files_roots {
+        let canonical = root.canonicalize().map_err(|error| {
+            format!(
+                "canonicalize Program Files root {} for shared-toolchain discovery: {error}",
+                root.display()
+            )
+        })?;
+        machine_owned_roots.push(canonical);
+    }
+    machine_owned_roots.sort_by_key(|path| path.to_string_lossy().to_ascii_lowercase());
+    machine_owned_roots.dedup_by(|left, right| {
+        left.to_string_lossy().eq_ignore_ascii_case(&right.to_string_lossy())
+    });
+    let is_machine_owned = |candidate: &std::path::Path| {
+        machine_owned_roots
+            .iter()
+            .any(|root| candidate.starts_with(root))
+    };
+
+    let profile = inputs.profile;
+    let configured_home = |key: &str,
+                           configured: Option<PathBuf>,
+                           fallback: PathBuf|
+     -> Result<Option<PathBuf>, String> {
+        let explicitly_configured = configured.is_some();
+        let candidate = configured.unwrap_or(fallback);
         if !candidate.exists() {
-            continue;
+            if explicitly_configured {
+                return Err(format!(
+                    "configured {key} does not exist: {}",
+                    candidate.display()
+                ));
+            }
+            return Ok(None);
         }
         if !candidate.is_dir() {
             return Err(format!(
-                "shared-toolchain root is not a directory: {}",
+                "configured {key} is not a directory: {}",
                 candidate.display()
             ));
         }
-        if crate::worker_filesystem::is_reparse_point(&candidate)
-            .map_err(|failure| format!("inspect shared-toolchain root {}: {}", candidate.display(), failure.detail()))?
-        {
-            return Err(format!(
-                "shared-toolchain root is a reparse point; refusing host ACL mutation: {}",
-                candidate.display()
-            ));
+        let canonical = candidate
+            .canonicalize()
+            .map_err(|error| format!("canonicalize {key} {}: {error}", candidate.display()))?;
+        if is_machine_owned(&canonical) {
+            return Ok(None);
         }
-        let text = candidate.to_string_lossy().to_string();
+        Ok(Some(crate::paths::strip_windows_verbatim_prefix(canonical)))
+    };
+
+    let cargo_home = configured_home("CARGO_HOME", inputs.cargo_home, profile.join(".cargo"))?;
+    let rustup_root = configured_home("RUSTUP_HOME", inputs.rustup_home, profile.join(".rustup"))?;
+    let cargo_bin = cargo_home
+        .as_ref()
+        .map(|home| home.join("bin"))
+        .filter(|path| path.is_dir())
+        .map(|path| path.canonicalize())
+        .transpose()
+        .map_err(|error| format!("canonicalize CARGO_HOME bin: {error}"))?
+        .map(crate::paths::strip_windows_verbatim_prefix);
+
+    let mut candidates = inputs.path_entries;
+    if let Some(cargo_bin) = cargo_bin.as_ref() {
+        candidates.push(cargo_bin.clone());
+    }
+    candidates.push(profile.join(".bun").join("bin"));
+
+    let mut roots = Vec::<String>::new();
+    for candidate in candidates {
+        if !candidate.is_dir() {
+            continue;
+        }
+        let canonical = candidate.canonicalize().map_err(|error| {
+            format!(
+                "canonicalize shared-toolchain PATH root {}: {error}",
+                candidate.display()
+            )
+        })?;
+        if is_machine_owned(&canonical) {
+            continue;
+        }
+        let contains_supported_tool = ["rustup.exe", "cargo.exe", "rustc.exe", "bun.exe"]
+            .iter()
+            .any(|name| canonical.join(name).is_file());
+        if !contains_supported_tool {
+            continue;
+        }
         roots.push(
-            crate::worker_workspace::canonical_root_str(&text)
-                .unwrap_or_else(|| crate::path_safety::normalize(&text)),
+            crate::paths::strip_windows_verbatim_prefix(canonical)
+                .to_string_lossy()
+                .to_string(),
         );
     }
-    roots.sort();
-    roots.dedup();
-    Ok(roots)
+    roots.sort_by_key(|path| path.to_ascii_lowercase());
+    roots.dedup_by(|left, right| left.eq_ignore_ascii_case(right));
+
+    Ok(TrustedSharedToolchainDiscovery {
+        read_only_roots: roots,
+        cargo_bin,
+        rustup_root,
+    })
+}
+
+#[cfg(windows)]
+fn trusted_shared_toolchain_roots() -> Result<Vec<String>, String> {
+    Ok(trusted_shared_toolchain_discovery()?.read_only_roots)
+}
+
+#[cfg(all(test, windows))]
+pub(crate) fn trusted_shared_toolchain_roots_for_test() -> Result<Vec<String>, String> {
+    trusted_shared_toolchain_roots()
 }
 
 #[cfg(not(windows))]
@@ -664,6 +853,55 @@ fn reconcile_shared_toolchain_record_live(
     index: usize,
 ) -> Result<bool, String> {
     let path = ledger.records[index].path.clone();
+    // Borrowed access is observation only: Code Dweller never created an ACE
+    // and therefore has no host authority to revoke or preserve. If the
+    // external ACL/path/identity changes, forget the observation and let normal
+    // launch admission rediscover the current state. Quarantining borrowed
+    // drift would wedge launch while retaining zero Code Dweller-owned cleanup
+    // authority.
+    if ledger.records[index].provenance == SandboxOrdinaryAccessProvenance::Borrowed {
+        if !std::path::Path::new(&path).exists() {
+            ledger.records.remove(index);
+            return Ok(false);
+        }
+        let identity = directory_identity_for_ordinary_access(&path)?;
+        if identity != ledger.records[index].directory_identity {
+            ledger.records.remove(index);
+            return Ok(false);
+        }
+        match ledger.records[index].state {
+            SandboxOrdinaryAccessState::Established => {
+                let preflight =
+                    crate::agent_subprocess::inspect_sandbox_shared_read_execute_checked(
+                        &ledger.records[index].account_sid,
+                        &path,
+                    )?;
+                if preflight
+                    != crate::agent_subprocess::SandboxOrdinaryAccessPreflight::SufficientExisting
+                {
+                    ledger.records.remove(index);
+                    return Ok(false);
+                }
+                return Ok(true);
+            }
+            SandboxOrdinaryAccessState::RevokePending
+            | SandboxOrdinaryAccessState::Quarantined => {
+                ledger.records.remove(index);
+                return Ok(false);
+            }
+            SandboxOrdinaryAccessState::GrantPending => {
+                quarantine_shared_toolchain_record(
+                    ledger,
+                    index,
+                    "borrowed shared-toolchain record cannot be grant-pending",
+                );
+                save_sandbox_shared_toolchain_ledger_unlocked(ledger_root, ledger)?;
+                return Err(format!(
+                    "borrowed shared-toolchain record has invalid grant-pending state for {path}"
+                ));
+            }
+        }
+    }
     if !std::path::Path::new(&path).exists() {
         let reason =
             "shared-toolchain path is missing; deletion versus rename/move is ambiguous, so RX ACL ownership cannot be retired safely";
@@ -684,6 +922,76 @@ fn reconcile_shared_toolchain_record_live(
         ));
     }
     let account_sid = ledger.records[index].account_sid.clone();
+    let required_scope = required_shared_toolchain_grant_scope(&path);
+    if ledger.records[index].grant_scope != required_scope {
+        match ledger.records[index].provenance {
+            SandboxOrdinaryAccessProvenance::CodeDwellerOwned => {
+                if crate::agent_subprocess::sandbox_shared_read_execute_owned_shape_present_scoped(
+                    &account_sid,
+                    &path,
+                    required_scope.inherit_to_descendants(),
+                )? {
+                    // Crash/manual-recovery convergence: the host ACL already
+                    // has the exact NEW scope while durable metadata still
+                    // describes the old one. Updating the ledger adds no
+                    // authority and is strictly safer than quarantining a
+                    // provably exact desired ACE.
+                    ledger.records[index].grant_scope = required_scope;
+                    ledger.records[index].state = SandboxOrdinaryAccessState::Established;
+                    ledger.records[index].quarantine_reason = None;
+                    ledger.records[index].updated_at =
+                        crate::worker_workspace::now_stamp_public();
+                    save_sandbox_shared_toolchain_ledger_unlocked(ledger_root, ledger)?;
+                } else {
+                let old_scope = ledger.records[index].grant_scope;
+                if !crate::agent_subprocess::sandbox_shared_read_execute_owned_shape_present_scoped(
+                    &account_sid,
+                    &path,
+                    old_scope.inherit_to_descendants(),
+                )? {
+                    quarantine_shared_toolchain_record(
+                        ledger,
+                        index,
+                        "shared-toolchain grant-scope migration refused because the old Code Dweller-owned ACE shape is no longer exact",
+                    );
+                    save_sandbox_shared_toolchain_ledger_unlocked(ledger_root, ledger)?;
+                    return Err(format!(
+                        "shared-toolchain grant-scope migration ownership is ambiguous for {path}"
+                    ));
+                }
+                // Preserve the OLD scope while RevokePending. A crash after
+                // this durable transition must resume revocation using the
+                // exact ACE shape that is still live. Once retired, normal
+                // launch admission creates the new required scope.
+                ledger.records[index].state = SandboxOrdinaryAccessState::RevokePending;
+                ledger.records[index].quarantine_reason = None;
+                ledger.records[index].updated_at = crate::worker_workspace::now_stamp_public();
+                save_sandbox_shared_toolchain_ledger_unlocked(ledger_root, ledger)?;
+                }
+            }
+            SandboxOrdinaryAccessProvenance::Borrowed => {
+                // No Code Dweller-owned ACE exists to mutate. Retire the
+                // observation and let launch admission rediscover the live
+                // access under the current scope contract.
+                ledger.records.remove(index);
+                return Ok(false);
+            }
+            SandboxOrdinaryAccessProvenance::UnknownPending => {
+                quarantine_shared_toolchain_record(
+                    ledger,
+                    index,
+                    "shared-toolchain grant-scope migration found unknown ownership provenance",
+                );
+                save_sandbox_shared_toolchain_ledger_unlocked(ledger_root, ledger)?;
+                return Err(format!(
+                    "shared-toolchain grant-scope migration provenance is unresolved for {path}"
+                ));
+            }
+        }
+    }
+    let inherit_to_descendants = ledger.records[index]
+        .grant_scope
+        .inherit_to_descendants();
     match ledger.records[index].state {
         SandboxOrdinaryAccessState::Established => {
             let preflight = crate::agent_subprocess::inspect_sandbox_shared_read_execute_checked(
@@ -693,9 +1001,10 @@ fn reconcile_shared_toolchain_record_live(
             match ledger.records[index].provenance {
                 SandboxOrdinaryAccessProvenance::CodeDwellerOwned => {
                     if preflight != crate::agent_subprocess::SandboxOrdinaryAccessPreflight::SufficientExisting
-                        || !crate::agent_subprocess::sandbox_shared_read_execute_owned_shape_present(
+                        || !crate::agent_subprocess::sandbox_shared_read_execute_owned_shape_present_scoped(
                             &account_sid,
                             &path,
+                            inherit_to_descendants,
                         )?
                     {
                         quarantine_shared_toolchain_record(
@@ -710,16 +1019,31 @@ fn reconcile_shared_toolchain_record_live(
                     }
                 }
                 SandboxOrdinaryAccessProvenance::Borrowed => {
-                    if preflight != crate::agent_subprocess::SandboxOrdinaryAccessPreflight::SufficientExisting {
-                        quarantine_shared_toolchain_record(
-                            ledger,
-                            index,
-                            "borrowed shared-toolchain RX is no longer sufficient",
-                        );
-                        save_sandbox_shared_toolchain_ledger_unlocked(ledger_root, ledger)?;
-                        return Err(format!(
-                            "borrowed shared-toolchain RX is no longer sufficient for {path}"
-                        ));
+                    match preflight {
+                        crate::agent_subprocess::SandboxOrdinaryAccessPreflight::SufficientExisting => {}
+                        crate::agent_subprocess::SandboxOrdinaryAccessPreflight::Absent => {
+                            // Borrowed provenance means Code Dweller owns no
+                            // ACE at this path. If inherited/group access
+                            // disappears (for example while migrating away
+                            // from a broader parent grant), there is nothing
+                            // external to revoke or quarantine. Retire the
+                            // stale claim and let current launch admission
+                            // decide whether this exact root now needs its own
+                            // checked RX grant.
+                            ledger.records.remove(index);
+                            return Ok(false);
+                        }
+                        crate::agent_subprocess::SandboxOrdinaryAccessPreflight::ConflictingExisting => {
+                            quarantine_shared_toolchain_record(
+                                ledger,
+                                index,
+                                "borrowed shared-toolchain RX was replaced by a conflicting direct ACE",
+                            );
+                            save_sandbox_shared_toolchain_ledger_unlocked(ledger_root, ledger)?;
+                            return Err(format!(
+                                "borrowed shared-toolchain RX became conflicting for {path}"
+                            ));
+                        }
                     }
                 }
                 SandboxOrdinaryAccessProvenance::UnknownPending => {
@@ -753,9 +1077,10 @@ fn reconcile_shared_toolchain_record_live(
             )?;
             let established = match preflight {
                 crate::agent_subprocess::SandboxOrdinaryAccessPreflight::Absent => {
-                    let report = crate::agent_subprocess::ensure_sandbox_shared_read_execute_checked(
+                    let report = crate::agent_subprocess::ensure_sandbox_shared_read_execute_checked_scoped(
                         &account_sid,
                         std::slice::from_ref(&path),
+                        inherit_to_descendants,
                     )?;
                     report.failures.is_empty()
                         && report.applied.len() == 1
@@ -763,9 +1088,10 @@ fn reconcile_shared_toolchain_record_live(
                         && report.applied[0].added_by_code_dweller
                 }
                 crate::agent_subprocess::SandboxOrdinaryAccessPreflight::SufficientExisting => {
-                    crate::agent_subprocess::sandbox_shared_read_execute_owned_shape_present(
+                    crate::agent_subprocess::sandbox_shared_read_execute_owned_shape_present_scoped(
                         &account_sid,
                         &path,
+                        inherit_to_descendants,
                     )?
                 }
                 crate::agent_subprocess::SandboxOrdinaryAccessPreflight::ConflictingExisting => false,
@@ -792,9 +1118,10 @@ fn reconcile_shared_toolchain_record_live(
                     return Ok(false);
                 }
                 SandboxOrdinaryAccessProvenance::CodeDwellerOwned => {
-                    let report = crate::agent_subprocess::revoke_owned_sandbox_shared_read_execute_checked(
+                    let report = crate::agent_subprocess::revoke_owned_sandbox_shared_read_execute_checked_scoped(
                         &account_sid,
                         std::slice::from_ref(&path),
+                        inherit_to_descendants,
                     )?;
                     if report.failures.is_empty() {
                         ledger.records.remove(index);
@@ -826,16 +1153,273 @@ fn reconcile_shared_toolchain_record_live(
             }
         }
         SandboxOrdinaryAccessState::Quarantined => {
-            return Err(format!(
-                "shared-toolchain RX record is quarantined for {path}: {}",
-                ledger.records[index]
-                    .quarantine_reason
-                    .as_deref()
-                    .unwrap_or("unknown reason")
-            ));
+            let preflight = crate::agent_subprocess::inspect_sandbox_shared_read_execute_checked(
+                &account_sid,
+                &path,
+            )?;
+            match ledger.records[index].provenance {
+                SandboxOrdinaryAccessProvenance::Borrowed => match preflight {
+                    crate::agent_subprocess::SandboxOrdinaryAccessPreflight::SufficientExisting => {
+                        ledger.records[index].state = SandboxOrdinaryAccessState::Established;
+                        ledger.records[index].quarantine_reason = None;
+                        ledger.records[index].updated_at =
+                            crate::worker_workspace::now_stamp_public();
+                    }
+                    crate::agent_subprocess::SandboxOrdinaryAccessPreflight::Absent => {
+                        ledger.records.remove(index);
+                        return Ok(false);
+                    }
+                    crate::agent_subprocess::SandboxOrdinaryAccessPreflight::ConflictingExisting => {
+                        return Err(format!(
+                            "borrowed shared-toolchain RX remains conflicting for {path}"
+                        ));
+                    }
+                },
+                SandboxOrdinaryAccessProvenance::CodeDwellerOwned => {
+                    if preflight == crate::agent_subprocess::SandboxOrdinaryAccessPreflight::Absent {
+                        // A failed/externally-removed owned grant leaves no
+                        // live authority to contract. Exact directory
+                        // identity was already revalidated above, so the
+                        // durable intent can be retired and re-admitted.
+                        ledger.records.remove(index);
+                        return Ok(false);
+                    }
+                    if preflight
+                        == crate::agent_subprocess::SandboxOrdinaryAccessPreflight::SufficientExisting
+                        && crate::agent_subprocess::sandbox_shared_read_execute_owned_shape_present_scoped(
+                            &account_sid,
+                            &path,
+                            inherit_to_descendants,
+                        )?
+                    {
+                        ledger.records[index].state = SandboxOrdinaryAccessState::Established;
+                        ledger.records[index].quarantine_reason = None;
+                        ledger.records[index].updated_at =
+                            crate::worker_workspace::now_stamp_public();
+                    } else {
+                        return Err(format!(
+                            "Code Dweller-owned shared-toolchain RX remains ambiguous for {path}"
+                        ));
+                    }
+                }
+                SandboxOrdinaryAccessProvenance::UnknownPending => {
+                    return Err(format!(
+                        "shared-toolchain RX record is quarantined with unknown provenance for {path}: {}",
+                        ledger.records[index]
+                            .quarantine_reason
+                            .as_deref()
+                            .unwrap_or("unknown reason")
+                    ));
+                }
+            }
         }
     }
     Ok(true)
+}
+
+#[cfg(windows)]
+fn shared_toolchain_record_is_obsolete(path: &str) -> bool {
+    if disposable_test_flint_broker_path(path) {
+        return true;
+    }
+    let candidate = PathBuf::from(path);
+    let canonical_candidate = candidate.canonicalize().unwrap_or(candidate);
+    if let Some(profile) = std::env::var_os("USERPROFILE").map(PathBuf::from) {
+        let cargo = profile.join(".cargo");
+        if canonical_candidate
+            == cargo
+                .join("registry")
+                .canonicalize()
+                .unwrap_or_else(|_| cargo.join("registry"))
+            || canonical_candidate
+                == cargo
+                    .join("git")
+                    .canonicalize()
+                    .unwrap_or_else(|_| cargo.join("git"))
+            || canonical_candidate
+                == profile
+                    .join(".rustup")
+                    .canonicalize()
+                    .unwrap_or_else(|_| profile.join(".rustup"))
+        {
+            return true;
+        }
+    }
+    ["ProgramFiles", "ProgramFiles(x86)", "SystemRoot"]
+        .iter()
+        .filter_map(|key| std::env::var_os(key).map(PathBuf::from))
+        .filter_map(|root| root.canonicalize().ok())
+        .any(|root| canonical_candidate.starts_with(root))
+}
+
+#[cfg(not(windows))]
+fn shared_toolchain_record_is_obsolete(_path: &str) -> bool {
+    false
+}
+
+#[cfg(windows)]
+fn disposable_test_flint_broker_path(path: &str) -> bool {
+    let candidate = PathBuf::from(path);
+    if !candidate
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case("flint-bin"))
+    {
+        return false;
+    }
+    let Some(config) = candidate.parent() else {
+        return false;
+    };
+    if !config
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case("config"))
+    {
+        return false;
+    }
+    let Some(data) = config.parent() else {
+        return false;
+    };
+    if !data
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case("data"))
+    {
+        return false;
+    }
+    let Some(temp_fixture) = data.parent() else {
+        return false;
+    };
+    if !temp_fixture
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.starts_with(".tmp"))
+    {
+        return false;
+    }
+    let Some(parent) = temp_fixture.parent() else {
+        return false;
+    };
+    crate::path_safety::normalize(&parent.to_string_lossy())
+        == crate::path_safety::normalize(&std::env::temp_dir().to_string_lossy())
+}
+
+#[cfg(not(windows))]
+fn disposable_test_flint_broker_path(_path: &str) -> bool {
+    false
+}
+
+fn retire_obsolete_shared_toolchain_record(
+    ledger_root: &std::path::Path,
+    ledger: &mut SandboxSharedToolchainAccessLedger,
+    index: usize,
+) -> Result<bool, String> {
+    let path = ledger.records[index].path.clone();
+    if !std::path::Path::new(&path).exists() {
+        if disposable_test_flint_broker_path(&path) {
+            // F3 library acceptance mirrors the installation binding into a
+            // TempDir. Older builds incorrectly journaled that fixture-local
+            // broker in the installation-lifetime shared-toolchain ledger.
+            // TempDir cleanup deletes the directory and its RX ACL together;
+            // the exact path shape above is reserved for that disposable test
+            // state, so there is no external host ACL left to contract.
+            ledger.records.remove(index);
+            return Ok(false);
+        }
+        let reason = "obsolete shared-toolchain path is missing; deletion versus rename/move is ambiguous, so RX ACL ownership cannot be retired safely";
+        quarantine_shared_toolchain_record(ledger, index, reason);
+        save_sandbox_shared_toolchain_ledger_unlocked(ledger_root, ledger)?;
+        return Err(format!("{reason}: {path}"));
+    }
+    let identity = directory_identity_for_ordinary_access(&path)?;
+    if identity != ledger.records[index].directory_identity {
+        quarantine_shared_toolchain_record(
+            ledger,
+            index,
+            "obsolete shared-toolchain path now names a different physical directory instance",
+        );
+        save_sandbox_shared_toolchain_ledger_unlocked(ledger_root, ledger)?;
+        return Err(format!(
+            "obsolete shared-toolchain path identity changed for {path}; ACL ownership is ambiguous"
+        ));
+    }
+    match ledger.records[index].provenance {
+        SandboxOrdinaryAccessProvenance::Borrowed => {
+            ledger.records.remove(index);
+            Ok(false)
+        }
+        SandboxOrdinaryAccessProvenance::UnknownPending => {
+            quarantine_shared_toolchain_record(
+                ledger,
+                index,
+                "obsolete shared-toolchain record has unknown ownership provenance",
+            );
+            save_sandbox_shared_toolchain_ledger_unlocked(ledger_root, ledger)?;
+            Err(format!(
+                "obsolete shared-toolchain ownership is ambiguous for {path}"
+            ))
+        }
+        SandboxOrdinaryAccessProvenance::CodeDwellerOwned => {
+            let account_sid = ledger.records[index].account_sid.clone();
+            let inherit_to_descendants = ledger.records[index]
+                .grant_scope
+                .inherit_to_descendants();
+            let preflight = crate::agent_subprocess::inspect_sandbox_shared_read_execute_checked(
+                &account_sid,
+                &path,
+            )?;
+            if preflight == crate::agent_subprocess::SandboxOrdinaryAccessPreflight::Absent {
+                // A failed GrantPending/Quarantined mutation can leave durable
+                // intent but no SID ACE at all. With the exact directory
+                // identity still pinned, absence proves there is no host ACL
+                // authority left to clean up.
+                ledger.records.remove(index);
+                return Ok(false);
+            }
+            if preflight
+                != crate::agent_subprocess::SandboxOrdinaryAccessPreflight::SufficientExisting
+                || !crate::agent_subprocess::sandbox_shared_read_execute_owned_shape_present_scoped(
+                    &account_sid,
+                    &path,
+                    inherit_to_descendants,
+                )?
+            {
+                quarantine_shared_toolchain_record(
+                    ledger,
+                    index,
+                    "obsolete shared-toolchain SID ACE does not match the exact Code Dweller-owned RX shape",
+                );
+                save_sandbox_shared_toolchain_ledger_unlocked(ledger_root, ledger)?;
+                return Err(format!(
+                    "obsolete shared-toolchain RX ownership is ambiguous for {path}"
+                ));
+            }
+            ledger.records[index].state = SandboxOrdinaryAccessState::RevokePending;
+            ledger.records[index].updated_at = crate::worker_workspace::now_stamp_public();
+            save_sandbox_shared_toolchain_ledger_unlocked(ledger_root, ledger)?;
+            let report =
+                crate::agent_subprocess::revoke_owned_sandbox_shared_read_execute_checked_scoped(
+                    &account_sid,
+                    std::slice::from_ref(&path),
+                    inherit_to_descendants,
+                )?;
+            if !report.failures.is_empty() {
+                let reason = report
+                    .failures
+                    .iter()
+                    .map(|failure| failure.detail.as_str())
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                quarantine_shared_toolchain_record(ledger, index, reason.clone());
+                save_sandbox_shared_toolchain_ledger_unlocked(ledger_root, ledger)?;
+                return Err(format!(
+                    "obsolete shared-toolchain RX revocation failed for {path}: {reason}"
+                ));
+            }
+            ledger.records.remove(index);
+            Ok(false)
+        }
+    }
 }
 
 /// Reconcile crash-interrupted shared-toolchain RX journal entries. This does
@@ -845,8 +1429,15 @@ pub(crate) fn reconcile_sandbox_shared_toolchain_access_after_restart(
     account: &SandboxAccountRecord,
 ) -> Result<(), String> {
     let ledger_root = sandbox_shared_toolchain_ledger_root(data_root, account);
+    reconcile_sandbox_shared_toolchain_access_at_root(&ledger_root, account)
+}
+
+fn reconcile_sandbox_shared_toolchain_access_at_root(
+    ledger_root: &std::path::Path,
+    account: &SandboxAccountRecord,
+) -> Result<(), String> {
     let _guard = sandbox_shared_toolchain_ledger_lock()?;
-    let mut ledger = load_sandbox_shared_toolchain_ledger_unlocked(&ledger_root)?;
+    let mut ledger = load_sandbox_shared_toolchain_ledger_unlocked(ledger_root)?;
     let mut index = 0usize;
     while index < ledger.records.len() {
         if ledger.records[index].account_sid != account.account_sid
@@ -857,14 +1448,24 @@ pub(crate) fn reconcile_sandbox_shared_toolchain_access_after_restart(
                 index,
                 "sandbox account identity changed while shared-toolchain RX remained recorded",
             );
-            save_sandbox_shared_toolchain_ledger_unlocked(&ledger_root, &mut ledger)?;
+            save_sandbox_shared_toolchain_ledger_unlocked(ledger_root, &mut ledger)?;
             return Err("shared-toolchain RX record belongs to a different sandbox account generation".to_string());
         }
-        if reconcile_shared_toolchain_record_live(&ledger_root, &mut ledger, index)? {
+        if shared_toolchain_record_is_obsolete(&ledger.records[index].path) {
+            if retire_obsolete_shared_toolchain_record(
+                ledger_root,
+                &mut ledger,
+                index,
+            )? {
+                index += 1;
+            }
+            continue;
+        }
+        if reconcile_shared_toolchain_record_live(ledger_root, &mut ledger, index)? {
             index += 1;
         }
     }
-    save_sandbox_shared_toolchain_ledger_unlocked(&ledger_root, &mut ledger)
+    save_sandbox_shared_toolchain_ledger_unlocked(ledger_root, &mut ledger)
 }
 
 /// Ensure the stable sandbox account has RX-only ordinary access to the fixed,
@@ -875,17 +1476,67 @@ pub(crate) fn ensure_sandbox_shared_toolchain_access_for_launch(
     data_root: &std::path::Path,
     account: &SandboxAccountRecord,
 ) -> Result<(), String> {
-    reconcile_sandbox_shared_toolchain_access_after_restart(data_root, account)?;
-    let desired = trusted_shared_toolchain_roots()?;
-    let ledger_root = sandbox_shared_toolchain_ledger_root(data_root, account);
+    ensure_sandbox_shared_toolchain_roots_for_launch(
+        data_root,
+        account,
+        trusted_shared_toolchain_roots()?,
+    )
+}
+
+fn ensure_sandbox_shared_toolchain_roots_for_launch(
+    data_root: &std::path::Path,
+    account: &SandboxAccountRecord,
+    desired: Vec<String>,
+) -> Result<(), String> {
+    ensure_sandbox_shared_toolchain_roots_for_launch_scoped(
+        data_root,
+        account,
+        desired
+            .into_iter()
+            .map(|path| (path, SandboxSharedToolchainGrantScope::Recursive))
+            .collect(),
+        false,
+    )
+}
+
+fn ensure_sandbox_shared_toolchain_roots_for_launch_with_scope(
+    data_root: &std::path::Path,
+    account: &SandboxAccountRecord,
+    desired: Vec<String>,
+    fixture_local: bool,
+) -> Result<(), String> {
+    ensure_sandbox_shared_toolchain_roots_for_launch_scoped(
+        data_root,
+        account,
+        desired
+            .into_iter()
+            .map(|path| (path, SandboxSharedToolchainGrantScope::Recursive))
+            .collect(),
+        fixture_local,
+    )
+}
+
+fn ensure_sandbox_shared_toolchain_roots_for_launch_scoped(
+    data_root: &std::path::Path,
+    account: &SandboxAccountRecord,
+    desired: Vec<(String, SandboxSharedToolchainGrantScope)>,
+    fixture_local: bool,
+) -> Result<(), String> {
+    let ledger_root = if fixture_local {
+        data_root.to_path_buf()
+    } else {
+        sandbox_shared_toolchain_ledger_root(data_root, account)
+    };
+    reconcile_sandbox_shared_toolchain_access_at_root(&ledger_root, account)?;
     let _guard = sandbox_shared_toolchain_ledger_lock()?;
     let mut ledger = load_sandbox_shared_toolchain_ledger_unlocked(&ledger_root)?;
-    for path in desired {
+    for (path, grant_scope) in desired {
         let identity = directory_identity_for_ordinary_access(&path)?;
         if let Some(index) = ledger.records.iter().position(|record| record.path == path) {
             if ledger.records[index].account_sid != account.account_sid
                 || ledger.records[index].account_generation != account.account_generation
                 || ledger.records[index].directory_identity != identity
+                || ledger.records[index].grant_scope != grant_scope
             {
                 quarantine_shared_toolchain_record(
                     &mut ledger,
@@ -918,6 +1569,7 @@ pub(crate) fn ensure_sandbox_shared_toolchain_access_for_launch(
             directory_identity: identity,
             account_sid: account.account_sid.clone(),
             account_generation: account.account_generation,
+            grant_scope,
             provenance: if borrowed {
                 SandboxOrdinaryAccessProvenance::Borrowed
             } else {
@@ -935,9 +1587,10 @@ pub(crate) fn ensure_sandbox_shared_toolchain_access_for_launch(
         if borrowed {
             continue;
         }
-        let report = crate::agent_subprocess::ensure_sandbox_shared_read_execute_checked(
+        let report = crate::agent_subprocess::ensure_sandbox_shared_read_execute_checked_scoped(
             &account.account_sid,
             std::slice::from_ref(&path),
+            grant_scope.inherit_to_descendants(),
         )?;
         let verified = report.failures.is_empty()
             && report.applied.len() == 1
@@ -972,74 +1625,429 @@ pub(crate) fn ensure_sandbox_shared_toolchain_access_for_launch(
     Ok(())
 }
 
-/// Overlay only the trusted read-only Rustup installation root onto an
-/// execution facade. The facade still owns HOME/USERPROFILE/AppData and
-/// CARGO_HOME, so Cargo credentials/config and writable caches are never
-/// exposed from the real profile. Rustup itself needs its installation home
-/// to resolve proxy executables to the already RX-projected toolchain.
+#[cfg(windows)]
+fn verified_shared_rustup_toolchain_root(
+    rustup_root: &std::path::Path,
+    cargo_bin: &std::path::Path,
+    workspace_root: &std::path::Path,
+) -> Result<Option<PathBuf>, String> {
+    let rustup = cargo_bin.join("rustup.exe");
+    if !rustup.is_file() {
+        return Ok(None);
+    }
+    let mut command = std::process::Command::new(&rustup);
+    crate::windows_spawn::mark_no_window(&mut command);
+    let output = command
+        .env("RUSTUP_HOME", rustup_root)
+        .env("RUSTUP_AUTO_INSTALL", "0")
+        .env_remove("RUSTUP_TOOLCHAIN")
+        .current_dir(workspace_root)
+        .args(["which", "rustc"])
+        .output()
+        .map_err(|error| format!("discover active shared Rust toolchain with {}: {error}", rustup.display()))?;
+    if !output.status.success() {
+        return Err(format!(
+            "discover active shared Rust toolchain failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    let rustc = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim().to_string())
+        .canonicalize()
+        .map_err(|error| format!("canonicalize shared rustc path: {error}"))?;
+    let toolchain = rustc
+        .parent()
+        .and_then(std::path::Path::parent)
+        .ok_or_else(|| format!("shared rustc path has no toolchain root: {}", rustc.display()))?
+        .to_path_buf();
+    let rustup_root = rustup_root
+        .canonicalize()
+        .map_err(|error| format!("canonicalize shared Rustup root: {error}"))?;
+    let toolchains_root = rustup_root.join("toolchains");
+    if !toolchain.starts_with(&toolchains_root) {
+        return Err(format!(
+            "active Rust toolchain escaped verified shared Rustup root: {}",
+            toolchain.display()
+        ));
+    }
+    Ok(Some(toolchain))
+}
+
+#[cfg(windows)]
+fn trusted_windows_build_environment() -> Result<Vec<(String, String)>, String> {
+    let Some(program_files_x86) = std::env::var_os("ProgramFiles(x86)") else {
+        return Ok(Vec::new());
+    };
+    let vswhere = PathBuf::from(program_files_x86)
+        .join("Microsoft Visual Studio")
+        .join("Installer")
+        .join("vswhere.exe");
+    if !vswhere.is_file() {
+        return Ok(Vec::new());
+    }
+    let mut discovery = std::process::Command::new(&vswhere);
+    crate::windows_spawn::mark_no_window(&mut discovery);
+    let output = discovery
+        .args([
+            "-latest",
+            "-products",
+            "*",
+            "-requires",
+            "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
+            "-property",
+            "installationPath",
+        ])
+        .output()
+        .map_err(|error| format!("run trusted Visual Studio discovery: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "trusted Visual Studio discovery failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    let installation = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if installation.is_empty() {
+        return Ok(Vec::new());
+    }
+    let installation = PathBuf::from(installation)
+        .canonicalize()
+        .map_err(|error| format!("canonicalize Visual Studio installation: {error}"))?;
+    let vcvars = installation
+        .join("VC")
+        .join("Auxiliary")
+        .join("Build")
+        .join("vcvars64.bat");
+    if !vcvars.is_file() {
+        return Ok(Vec::new());
+    }
+    let system_root = PathBuf::from(
+        std::env::var_os("SystemRoot")
+            .ok_or_else(|| "SystemRoot unavailable for MSVC environment discovery".to_string())?,
+    );
+    let cmd = system_root.join("System32").join("cmd.exe");
+    let vcvars_for_cmd = crate::paths::strip_windows_verbatim_prefix(vcvars.clone());
+    let mut capture = std::process::Command::new(&cmd);
+    crate::windows_spawn::mark_no_window(&mut capture);
+    use std::os::windows::process::CommandExt;
+    capture.raw_arg(format!(
+        "/d /s /c \"\"{}\" >nul && set\"",
+        vcvars_for_cmd.display()
+    ));
+    let output = capture
+        .output()
+        .map_err(|error| format!("capture trusted MSVC/SDK environment: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "trusted MSVC/SDK environment discovery failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    let mut captured = std::collections::BTreeMap::<String, String>::new();
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        captured.insert(key.to_ascii_uppercase(), value.to_string());
+    }
+    const BUILD_KEYS: &[&str] = &[
+        "VSINSTALLDIR",
+        "VCINSTALLDIR",
+        "VCTOOLSINSTALLDIR",
+        "VCTOOLSREDISTDIR",
+        "WINDOWSSDKDIR",
+        "WINDOWSSDKVERSION",
+        "WINDOWSSDKVERBINPATH",
+        "UNIVERSALCRTSDKDIR",
+        "UCRTVERSION",
+        "LIB",
+        "INCLUDE",
+        "LIBPATH",
+    ];
+    let mut projected = Vec::new();
+    for key in BUILD_KEYS {
+        if let Some(value) = captured.get(*key).filter(|value| !value.trim().is_empty()) {
+            projected.push(((*key).to_string(), value.clone()));
+        }
+    }
+
+    // `vcvars64.bat` prepends everything needed for link.exe and SDK tools to
+    // PATH, but also preserves the host's pre-existing PATH. Project only the
+    // vendor/system entries rooted in the discovered VS install, Windows Kits,
+    // or SystemRoot so a developer's arbitrary host PATH is not inherited by
+    // the dedicated process.
+    let sdk_root = captured
+        .get("WINDOWSSDKDIR")
+        .map(PathBuf::from)
+        .and_then(|path| path.canonicalize().ok());
+    let system_root = system_root.canonicalize().unwrap_or(system_root);
+    let installation = installation.canonicalize().unwrap_or(installation);
+    let mut trusted_path = Vec::<std::ffi::OsString>::new();
+    if let Some(path) = captured.get("PATH") {
+        for entry in std::env::split_paths(path) {
+            let Ok(canonical) = entry.canonicalize() else {
+                continue;
+            };
+            let trusted = canonical.starts_with(&installation)
+                || sdk_root.as_ref().is_some_and(|root| canonical.starts_with(root))
+                || canonical.starts_with(system_root.join("System32"))
+                || canonical.starts_with(system_root.join("Microsoft.NET"));
+            if trusted {
+                trusted_path.push(canonical.into_os_string());
+            }
+        }
+    }
+    if !trusted_path.is_empty() {
+        let joined = std::env::join_paths(trusted_path)
+            .map_err(|error| format!("join trusted MSVC/SDK PATH: {error}"))?;
+        projected.push(("PATH".to_string(), joined.to_string_lossy().to_string()));
+    }
+    Ok(projected)
+}
+
+/// Overlay host-trusted read/execute toolchain discovery onto an execution
+/// facade without making the real user's profile writable. Mutable Rustup
+/// state stays in the workspace-owned facade RUSTUP_HOME; only the selected
+/// installed toolchain is referenced through RUSTUP_TOOLCHAIN and remains
+/// shared RX. MSVC/SDK discovery is performed from trusted machine installs,
+/// so production does not depend on Code Dweller itself being launched from a
+/// Developer Command Prompt.
+fn flint_broker_path_from_env(envs: &[(String, String)]) -> Option<PathBuf> {
+    let path = envs
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case("PATH"))
+        .map(|(_, value)| value)?;
+    let entries = std::env::split_paths(path).collect::<Vec<_>>();
+    (entries.len() == 1
+        && entries[0]
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.eq_ignore_ascii_case("flint-bin")))
+    .then(|| entries[0].clone())
+}
+
+#[cfg(windows)]
+fn compose_sandbox_runtime_path(
+    flint_broker_path: Option<PathBuf>,
+    shared_roots: &[String],
+    toolchain: Option<&Path>,
+    system_root: Option<PathBuf>,
+    program_files: Option<PathBuf>,
+    trusted_build_path: Option<&str>,
+) -> Result<Option<String>, String> {
+    let mut path_entries = Vec::<PathBuf>::new();
+    let mut push_path = |candidate: PathBuf| {
+        if candidate.is_dir()
+            && !path_entries.iter().any(|existing| {
+                existing
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(&candidate.to_string_lossy())
+            })
+        {
+            path_entries.push(candidate);
+        }
+    };
+
+    // flint-bin is the root-command broker, not the complete runtime PATH for
+    // the already-authorized child process. Keep it first; everything appended
+    // after it is a host-vetted read/execute root.
+    if let Some(broker) = flint_broker_path {
+        push_path(broker);
+    }
+    for root in shared_roots {
+        let path = PathBuf::from(root);
+        if path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.eq_ignore_ascii_case("bin"))
+        {
+            push_path(path);
+        }
+    }
+    if let Some(toolchain) = toolchain {
+        push_path(toolchain.join("bin"));
+    }
+    if let Some(system_root) = system_root {
+        push_path(system_root.join("System32"));
+    }
+    if let Some(program_files) = program_files {
+        let git = program_files.join("Git");
+        for relative in ["cmd", "bin", r"usr\bin", r"mingw64\bin"] {
+            push_path(git.join(relative));
+        }
+    }
+    if let Some(path) = trusted_build_path {
+        for entry in std::env::split_paths(path) {
+            push_path(entry);
+        }
+    }
+
+    if path_entries.is_empty() {
+        return Ok(None);
+    }
+    let joined = std::env::join_paths(path_entries)
+        .map_err(|error| format!("join production toolchain PATH: {error}"))?;
+    Ok(Some(joined.to_string_lossy().to_string()))
+}
+
 pub(crate) fn apply_sandbox_shared_toolchain_env(
     data_root: &std::path::Path,
+    workspace_root: &std::path::Path,
     mut envs: Vec<(String, String)>,
 ) -> Result<Vec<(String, String)>, String> {
     #[cfg(windows)]
     {
+        #[cfg(test)]
+        if test_shared_toolchain_reconciliation_bypass_file(data_root).is_file() {
+            return Ok(envs);
+        }
         let account = load_sandbox_record(data_root)
             .map_err(|error| format!("shared-toolchain env sandbox record unavailable: {error}"))?
             .ok_or_else(|| "shared-toolchain env sandbox record is missing".to_string())?;
-        let rustup_root = trusted_shared_toolchain_roots()?
-            .into_iter()
-            .find(|path| {
-                std::path::Path::new(path)
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .is_some_and(|name| name.eq_ignore_ascii_case(".rustup"))
-            });
-        let Some(rustup_root) = rustup_root else {
-            return Ok(envs);
+        let flint_broker_path = flint_broker_path_from_env(&envs);
+        let discovery = trusted_shared_toolchain_discovery()?;
+        let shared_roots = discovery.read_only_roots;
+        let cargo_bin = discovery.cargo_bin;
+        let rustup_root = discovery.rustup_root;
+        let toolchain = match (rustup_root.as_deref(), cargo_bin.as_deref()) {
+            (Some(rustup_root), Some(cargo_bin)) if rustup_root.is_dir() => {
+                verified_shared_rustup_toolchain_root(rustup_root, cargo_bin, workspace_root)?
+            }
+            _ => None,
         };
-        let ledger_root = sandbox_shared_toolchain_ledger_root(data_root, &account);
-        let _guard = sandbox_shared_toolchain_ledger_lock()?;
-        let ledger = load_sandbox_shared_toolchain_ledger_unlocked(&ledger_root)?;
-        let record = ledger
-            .records
+        if let Some(toolchain) = toolchain.as_ref() {
+            let toolchains_root = rustup_root
+                .as_deref()
+                .ok_or_else(|| "verified Rust toolchain has no Rustup root".to_string())?
+                .join("toolchains")
+                .canonicalize()
+                .map_err(|error| {
+                    format!("canonicalize verified Rust toolchains container: {error}")
+                })?;
+            ensure_sandbox_shared_toolchain_roots_for_launch_scoped(
+                data_root,
+                &account,
+                vec![
+                    (
+                        crate::worker_workspace::canonical_root_str(
+                            &toolchains_root.to_string_lossy(),
+                        )
+                        .unwrap_or_else(|| {
+                            crate::path_safety::normalize(&toolchains_root.to_string_lossy())
+                        }),
+                        SandboxSharedToolchainGrantScope::DirectoryOnly,
+                    ),
+                    (
+                        crate::worker_workspace::canonical_root_str(
+                            &toolchain.to_string_lossy(),
+                        )
+                        .unwrap_or_else(|| {
+                            crate::path_safety::normalize(&toolchain.to_string_lossy())
+                        }),
+                        SandboxSharedToolchainGrantScope::Recursive,
+                    ),
+                ],
+                false,
+            )?;
+        }
+        envs.retain(|(key, _)| {
+            !key.eq_ignore_ascii_case("RUSTUP_TOOLCHAIN")
+                && !key.eq_ignore_ascii_case("RUSTUP_AUTO_INSTALL")
+        });
+        if let Some(toolchain) = toolchain.as_ref() {
+            envs.push((
+                "RUSTUP_TOOLCHAIN".to_string(),
+                toolchain.to_string_lossy().to_string(),
+            ));
+            envs.push(("RUSTUP_AUTO_INSTALL".to_string(), "0".to_string()));
+        }
+
+        let build_environment = trusted_windows_build_environment()?;
+        let mut extra_rx_roots = Vec::<String>::new();
+        // Visual Studio / Windows SDK installs live under machine-wide
+        // Program Files / Windows roots. Their standard read/execute ACLs are
+        // host-owned and intentionally borrowed as-is: a non-elevated Code
+        // Dweller process must never rewrite Program Files just to launch a
+        // compiler. We still resolve every compiler/linker path host-side and
+        // pass exact absolute bindings below. Explicit durable RX ACE ownership
+        // is reserved for private-profile roots (.cargo/.bun/.rustup) and the
+        // Code Dweller-owned Flint broker directory where the current user
+        // actually has authority to add/revoke it safely.
+        if let Some(broker) = flint_broker_path.as_ref() {
+            if broker.is_dir() {
+                let text = broker.to_string_lossy();
+                extra_rx_roots.push(
+                    crate::worker_workspace::canonical_root_str_strict(&text)?,
+                );
+            }
+        }
+        extra_rx_roots.sort();
+        extra_rx_roots.dedup();
+        if !extra_rx_roots.is_empty() {
+            ensure_sandbox_shared_toolchain_roots_for_launch_with_scope(
+                data_root,
+                &account,
+                extra_rx_roots,
+                true,
+            )?;
+        }
+        for (key, value) in build_environment.iter().filter(|(key, _)| key != "PATH") {
+            envs.retain(|(existing, _)| !existing.eq_ignore_ascii_case(key));
+            envs.push((key.clone(), value.clone()));
+        }
+
+        if let Some(toolchain) = toolchain.as_ref() {
+            for (key, executable) in [
+                ("RUSTC", toolchain.join("bin").join("rustc.exe")),
+                ("RUSTDOC", toolchain.join("bin").join("rustdoc.exe")),
+            ] {
+                if executable.is_file() {
+                    envs.retain(|(existing, _)| !existing.eq_ignore_ascii_case(key));
+                    envs.push((key.to_string(), executable.to_string_lossy().to_string()));
+                }
+            }
+        }
+
+        let trusted_build_path = build_environment
             .iter()
-            .find(|record| record.path.eq_ignore_ascii_case(&rustup_root))
-            .ok_or_else(|| {
-                format!(
-                    "shared Rustup root has no durable RX ownership record: {rustup_root}"
-                )
-            })?;
-        if record.account_sid != account.account_sid
-            || record.account_generation != account.account_generation
-            || record.state != SandboxOrdinaryAccessState::Established
-        {
-            return Err(format!(
-                "shared Rustup RX record is not established for the current sandbox account: {rustup_root}"
-            ));
+            .find(|(key, _)| key.eq_ignore_ascii_case("PATH"))
+            .map(|(_, value)| value.as_str());
+        let find_trusted_build_tool = |name: &str| -> Option<PathBuf> {
+            trusted_build_path.and_then(|path| {
+                std::env::split_paths(path)
+                    .map(|directory| directory.join(name))
+                    .find(|candidate| candidate.is_file())
+            })
+        };
+        if let Some(linker) = find_trusted_build_tool("link.exe") {
+            let key = "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER";
+            envs.retain(|(existing, _)| !existing.eq_ignore_ascii_case(key));
+            envs.push((key.to_string(), linker.to_string_lossy().to_string()));
         }
-        let identity = directory_identity_for_ordinary_access(&rustup_root)?;
-        if identity != record.directory_identity {
-            return Err(format!(
-                "shared Rustup root physical identity changed after RX reconciliation: {rustup_root}"
-            ));
+        if let Some(compiler) = find_trusted_build_tool("cl.exe") {
+            for key in ["CC", "CXX"] {
+                envs.retain(|(existing, _)| !existing.eq_ignore_ascii_case(key));
+                envs.push((key.to_string(), compiler.to_string_lossy().to_string()));
+            }
         }
-        let preflight = crate::agent_subprocess::inspect_sandbox_shared_read_execute_checked(
-            &account.account_sid,
-            &rustup_root,
-        )?;
-        if preflight
-            != crate::agent_subprocess::SandboxOrdinaryAccessPreflight::SufficientExisting
-        {
-            return Err(format!(
-                "shared Rustup RX is no longer sufficient at env projection time: {rustup_root}"
-            ));
+        if let Some(archiver) = find_trusted_build_tool("lib.exe") {
+            envs.retain(|(existing, _)| !existing.eq_ignore_ascii_case("AR"));
+            envs.push(("AR".to_string(), archiver.to_string_lossy().to_string()));
         }
-        envs.retain(|(key, _)| !key.eq_ignore_ascii_case("RUSTUP_HOME"));
-        envs.push(("RUSTUP_HOME".to_string(), rustup_root));
+
+        envs.retain(|(key, _)| !key.eq_ignore_ascii_case("PATH"));
+        if let Some(path) = compose_sandbox_runtime_path(
+            flint_broker_path,
+            &shared_roots,
+            toolchain.as_deref(),
+            std::env::var_os("SystemRoot").map(PathBuf::from),
+            std::env::var_os("ProgramFiles").map(PathBuf::from),
+            trusted_build_path,
+        )? {
+            envs.push(("PATH".to_string(), path));
+        }
     }
     #[cfg(not(windows))]
     {
-        let _ = data_root;
+        let _ = (data_root, workspace_root);
     }
     Ok(envs)
 }
@@ -1095,12 +2103,16 @@ pub(crate) fn revoke_all_sandbox_shared_toolchain_access(
                 ledger.records.remove(index);
             }
             SandboxOrdinaryAccessProvenance::CodeDwellerOwned => {
+                let inherit_to_descendants = ledger.records[index]
+                    .grant_scope
+                    .inherit_to_descendants();
                 ledger.records[index].state = SandboxOrdinaryAccessState::RevokePending;
                 ledger.records[index].updated_at = crate::worker_workspace::now_stamp_public();
                 save_sandbox_shared_toolchain_ledger_unlocked(&ledger_root, &mut ledger)?;
-                let report = crate::agent_subprocess::revoke_owned_sandbox_shared_read_execute_checked(
+                let report = crate::agent_subprocess::revoke_owned_sandbox_shared_read_execute_checked_scoped(
                     &account.account_sid,
                     std::slice::from_ref(&path),
+                    inherit_to_descendants,
                 )?;
                 if !report.failures.is_empty() {
                     let reason = report
@@ -1148,6 +2160,21 @@ pub(crate) fn load_sandbox_ordinary_access_record(
     let _guard = sandbox_ordinary_access_ledger_lock()?;
     let ledger = load_sandbox_ordinary_access_ledger_unlocked(data_root)?;
     Ok(ledger.records.into_iter().find(|record| record.path == key))
+}
+
+/// Read-only cleanup guard used by the runtime-facade reaper. A facade path
+/// with ANY durable ordinary-access record is still authority/cleanup evidence
+/// and must not be deleted merely because it is old. This deliberately works
+/// even when the path itself is already missing: key normalization does not
+/// require the target to exist.
+pub(crate) fn sandbox_ordinary_access_has_record_for_path(
+    data_root: &std::path::Path,
+    path: &std::path::Path,
+) -> Result<bool, String> {
+    let key = sandbox_ordinary_access_path_key(&path.to_string_lossy())?;
+    let _guard = sandbox_ordinary_access_ledger_lock()?;
+    let ledger = load_sandbox_ordinary_access_ledger_unlocked(data_root)?;
+    Ok(ledger.records.iter().any(|record| record.path == key))
 }
 
 pub(crate) fn acquire_sandbox_ordinary_access(
@@ -1988,7 +3015,8 @@ pub(crate) fn reconcile_sandbox_ordinary_access_after_restart(
                     }
                 };
                 let authorization =
-                    crate::workspace_assignment::WorkspaceGrantAuthorization::from_assignment(
+                    crate::workspace_assignment::WorkspaceGrantAuthorization::for_execution_containment(
+                        paths,
                         &assignment,
                     )
                     .map_err(|error| {
@@ -3278,16 +4306,12 @@ fn run_helper_via_uac(
             "elevated request dir create failed: {error}"
         ))
     })?;
-    let request_path = elevated_dir.join(format!("{}.request.json", request.request_nonce));
-    let bytes = serde_json::to_vec(request).map_err(|error| {
-        SandboxProvisionError::OsError(format!("elevated request serialize failed: {error}"))
-    })?;
-    std::fs::write(&request_path, &bytes).map_err(|error| {
-        SandboxProvisionError::OsError(format!("elevated request write failed: {error}"))
-    })?;
-    // Lock the request file to owner + System + Administrators; the
-    // password lives in it until the helper consumes it.
-    let _ = lock_elevated_request(&request_path);
+    // Secure creation (F3-033): the request is born behind the narrow
+    // protected DACL and verified before the handoff. The password lives
+    // in this file until the helper consumes it, so it is never on disk
+    // with inherited access and an unprovable DACL never reaches
+    // `ShellExecuteExW`.
+    let request_path = create_locked_elevated_request(&elevated_dir, request)?;
     // The elevated helper must be a binary that implements the helper
     // entry point. The Tauri app binary does; the headless trigger binary
     // does too (self-contained `--cdw-elevated-provision` handler). An
@@ -3364,12 +4388,587 @@ fn run_helper_via_uac(
     }
 }
 
-/// Restrict an elevated-request file to owner + System + Administrators.
-/// Best-effort hardening on top of the data-root location; failure is
-/// non-fatal (the file is short-lived and removed after the handoff).
+/// String SIDs for the two privileged identities the elevated request
+/// handoff needs. String SIDs ONLY: `BUILTIN\Administrators` is
+/// `Administratoren` on a German install and `Administrators` resolves to
+/// nothing there, so a localized-name lookup is not a security decision
+/// Code Dweller is allowed to make.
 #[cfg(windows)]
-fn lock_elevated_request(_path: &std::path::Path) -> Result<(), SandboxProvisionError> {
+const SID_LOCAL_SYSTEM: &str = "S-1-5-18";
+#[cfg(windows)]
+const SID_BUILTIN_ADMINISTRATORS: &str = "S-1-5-32-544";
+
+/// Identities that must NEVER appear on a password-bearing request file.
+/// The sandbox account is excluded structurally (the DACL carries exactly
+/// the three allowed SIDs and nothing else), so it needs no entry here;
+/// these are the broad SIDs whose accidental presence would be invisible.
+#[cfg(windows)]
+const ELEVATED_REQUEST_FORBIDDEN_SIDS: &[&str] = &[
+    "S-1-1-0",      // Everyone
+    "S-1-5-32-545", // BUILTIN\Users
+    "S-1-5-11",     // NT AUTHORITY\Authenticated Users
+    "S-1-5-32-546", // BUILTIN\Guests
+    "S-1-5-4",      // NT AUTHORITY\INTERACTIVE
+    "S-1-5-7",      // NT AUTHORITY\ANONYMOUS LOGON
+    "S-1-5-32-547", // BUILTIN\Power Users
+];
+
+/// FILE_ALL_ACCESS.
+#[cfg(windows)]
+const ELEVATED_REQUEST_OWNER_MASK: u32 = 0x001F_01FF;
+/// FILE_GENERIC_READ | DELETE — exactly what the elevated helper does with
+/// the request file: `std::fs::read` it, then `std::fs::remove_file` it
+/// once the secret has been consumed.
+#[cfg(windows)]
+const ELEVATED_REQUEST_HELPER_MASK: u32 = 0x0012_0089 | 0x0001_0000;
+
+/// Fail-closed scope guard: this module's DACL writer only ever touches
+/// Code Dweller's own `<data-root>/elevated/<nonce>.request.json` files.
+/// Host-ACL freeze: no caller can point it at a host surface.
+#[cfg(windows)]
+fn assert_elevated_request_path(path: &std::path::Path) -> Result<(), SandboxProvisionError> {
+    let named_ok = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.ends_with(".request.json"));
+    let parent_ok = path
+        .parent()
+        .and_then(|parent| parent.file_name())
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case("elevated"));
+    if named_ok && parent_ok {
+        return Ok(());
+    }
+    Err(SandboxProvisionError::OsError(format!(
+        "elevated-request DACL refuses non-request path {}",
+        path.display()
+    )))
+}
+
+/// Build the narrow SDDL for the password-bearing request file. `D:P`
+/// makes the DACL protected, so the permissive ACEs the data root inherits
+/// from the user profile do NOT apply to this file. Rights are written as
+/// explicit hex masks rather than SDDL abbreviations so the applied mask
+/// and the verified mask are literally the same number.
+///
+///   * `owner_sid` — FILE_ALL_ACCESS. The host writes the request, removes
+///     it on every failure path, and must retain WRITE_DAC to re-apply this
+///     protection. The elevated helper re-derives its own user SID and
+///     refuses any request that does not bind it (`validate_elevated_request`),
+///     so this is also the helper's own identity.
+///   * SYSTEM — FILE_ALL_ACCESS. Protecting the DACL drops the inherited
+///     SYSTEM ACE that every file under the data root already carries;
+///     removing it would break OS-level maintenance of the data root while
+///     buying nothing, because SYSTEM holds SeTakeOwnershipPrivilege and
+///     can restore its own access at will.
+///   * Administrators — FILE_GENERIC_READ | DELETE. The elevated helper
+///     runs with this group enabled; it reads the request and deletes it
+///     after consuming the password. Nothing more is granted.
+///
+/// Everyone, Users, Authenticated Users and the sandbox account are absent
+/// by construction: this is the complete ACE list.
+#[cfg(windows)]
+fn elevated_request_sddl(owner_sid: &str) -> Result<String, SandboxProvisionError> {
+    let owner = owner_sid.trim();
+    if owner.is_empty() || !owner.starts_with("S-1-") {
+        return Err(SandboxProvisionError::OsError(format!(
+            "elevated-request DACL needs an owner SID, got {owner_sid:?}"
+        )));
+    }
+    if ELEVATED_REQUEST_FORBIDDEN_SIDS
+        .iter()
+        .any(|forbidden| owner.eq_ignore_ascii_case(forbidden))
+    {
+        return Err(SandboxProvisionError::OsError(format!(
+            "elevated-request DACL refuses broad owner identity {owner}"
+        )));
+    }
+    Ok(format!(
+        "D:P(A;;0x{owner_mask:x};;;{owner})(A;;0x{owner_mask:x};;;{system})(A;;0x{helper_mask:x};;;{admins})",
+        owner_mask = ELEVATED_REQUEST_OWNER_MASK,
+        helper_mask = ELEVATED_REQUEST_HELPER_MASK,
+        system = SID_LOCAL_SYSTEM,
+        admins = SID_BUILTIN_ADMINISTRATORS,
+    ))
+}
+
+/// An owned self-relative security descriptor from `LocalAlloc`, freed on
+/// drop so no early return can leak it.
+#[cfg(windows)]
+struct OwnedSecurityDescriptor(windows_sys::Win32::Security::PSECURITY_DESCRIPTOR);
+
+#[cfg(windows)]
+impl Drop for OwnedSecurityDescriptor {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { windows_sys::Win32::Foundation::LocalFree(self.0) };
+        }
+    }
+}
+
+/// Convert `sddl` into a self-relative security descriptor and check that
+/// it really carries a DACL. `D:P` in the SDDL sets `SE_DACL_PROTECTED` in
+/// the descriptor's control, which is what stops the data root's
+/// inheritable ACEs from being merged into the object at creation time.
+#[cfg(windows)]
+fn build_security_descriptor(sddl: &str) -> Result<OwnedSecurityDescriptor, SandboxProvisionError> {
+    use windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
+    use windows_sys::Win32::Security::{
+        GetSecurityDescriptorDacl, ACL, PSECURITY_DESCRIPTOR,
+    };
+
+    let sddl_wide: Vec<u16> = sddl.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        let mut raw: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl_wide.as_ptr(),
+            1, // SDDL_REVISION_1
+            &mut raw,
+            std::ptr::null_mut(),
+        ) == 0
+            || raw.is_null()
+        {
+            return Err(SandboxProvisionError::OsError(format!(
+                "elevated-request SDDL conversion failed: {}",
+                windows_sys::Win32::Foundation::GetLastError()
+            )));
+        }
+        let owned = OwnedSecurityDescriptor(raw);
+        let mut dacl: *mut ACL = std::ptr::null_mut();
+        let mut present = 0i32;
+        let mut defaulted = 0i32;
+        if GetSecurityDescriptorDacl(owned.0, &mut present, &mut dacl, &mut defaulted) == 0
+            || present == 0
+            || dacl.is_null()
+        {
+            return Err(SandboxProvisionError::OsError(
+                "elevated-request SDDL produced no DACL".to_string(),
+            ));
+        }
+        Ok(owned)
+    }
+}
+
+/// One ACE as read back off the live descriptor.
+#[cfg(windows)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DaclAceSnapshot {
+    pub ace_type: u8,
+    pub flags: u8,
+    pub mask: u32,
+    pub sid: String,
+}
+
+/// Read the live DACL off an OPEN handle — the descriptor of the object
+/// this process is actually holding, with no path to re-resolve. Used to
+/// prove a freshly created request file BEFORE any secret is written into
+/// it.
+#[cfg(windows)]
+fn read_dacl_snapshot_for_handle(
+    handle: windows_sys::Win32::Foundation::HANDLE,
+) -> Result<(bool, Option<Vec<DaclAceSnapshot>>), SandboxProvisionError> {
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Authorization::GetSecurityInfo;
+    use windows_sys::Win32::Security::{ACL, DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR};
+
+    unsafe {
+        let mut dacl: *mut ACL = std::ptr::null_mut();
+        let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        let status = GetSecurityInfo(
+            handle,
+            1, // SE_FILE_OBJECT
+            DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut dacl,
+            std::ptr::null_mut(),
+            &mut sd,
+        );
+        if status != 0 || sd.is_null() {
+            return Err(SandboxProvisionError::OsError(format!(
+                "elevated-request GetSecurityInfo failed: {status}"
+            )));
+        }
+        let outcome = snapshot_descriptor(sd, dacl);
+        LocalFree(sd);
+        outcome
+    }
+}
+
+/// Read the live DACL back off `path`. Returns whether the descriptor is
+/// DACL-protected plus every ACE in order. A NULL (absent) DACL — which
+/// grants everyone everything — is reported as `None` so callers cannot
+/// mistake it for "no ACEs, therefore closed".
+#[cfg(windows)]
+fn read_dacl_snapshot(
+    path: &std::path::Path,
+) -> Result<(bool, Option<Vec<DaclAceSnapshot>>), SandboxProvisionError> {
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Authorization::GetNamedSecurityInfoW;
+    use windows_sys::Win32::Security::{ACL, DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR};
+
+    let path_wide: Vec<u16> = {
+        use std::os::windows::ffi::OsStrExt;
+        path.as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    };
+    unsafe {
+        let mut dacl: *mut ACL = std::ptr::null_mut();
+        let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        let status = GetNamedSecurityInfoW(
+            path_wide.as_ptr(),
+            1, // SE_FILE_OBJECT
+            DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut dacl,
+            std::ptr::null_mut(),
+            &mut sd,
+        );
+        if status != 0 || sd.is_null() {
+            return Err(SandboxProvisionError::OsError(format!(
+                "elevated-request GetNamedSecurityInfoW failed: {status}"
+            )));
+        }
+        let outcome = snapshot_descriptor(sd, dacl);
+        LocalFree(sd);
+        outcome
+    }
+}
+
+/// Shared descriptor decoder for both acquirers above. `sd` and `dacl`
+/// stay owned by the caller (which frees `sd`).
+///
+/// # Safety
+/// `sd` must be a live security descriptor and `dacl` either null or its
+/// DACL.
+#[cfg(windows)]
+unsafe fn snapshot_descriptor(
+    sd: windows_sys::Win32::Security::PSECURITY_DESCRIPTOR,
+    dacl: *mut windows_sys::Win32::Security::ACL,
+) -> Result<(bool, Option<Vec<DaclAceSnapshot>>), SandboxProvisionError> {
+    use windows_sys::Win32::Security::{
+        AclSizeInformation, GetAce, GetAclInformation, GetSecurityDescriptorControl, ACE_HEADER,
+        ACL_SIZE_INFORMATION, SE_DACL_PROTECTED,
+    };
+
+    let mut control = 0u16;
+    let mut revision = 0u32;
+    if GetSecurityDescriptorControl(sd, &mut control, &mut revision) == 0 {
+        return Err(SandboxProvisionError::OsError(format!(
+            "elevated-request GetSecurityDescriptorControl failed: {}",
+            windows_sys::Win32::Foundation::GetLastError()
+        )));
+    }
+    let protected = control & SE_DACL_PROTECTED != 0;
+    if dacl.is_null() {
+        return Ok((protected, None));
+    }
+    let mut info: ACL_SIZE_INFORMATION = std::mem::zeroed();
+    if GetAclInformation(
+        dacl,
+        &mut info as *mut _ as *mut _,
+        std::mem::size_of::<ACL_SIZE_INFORMATION>() as u32,
+        AclSizeInformation,
+    ) == 0
+    {
+        return Err(SandboxProvisionError::OsError(
+            "elevated-request GetAclInformation failed".to_string(),
+        ));
+    }
+    let mut aces = Vec::with_capacity(info.AceCount as usize);
+    for index in 0..info.AceCount {
+        let mut ace: *mut std::ffi::c_void = std::ptr::null_mut();
+        if GetAce(dacl, index as u32, &mut ace) == 0 || ace.is_null() {
+            return Err(SandboxProvisionError::OsError(format!(
+                "elevated-request GetAce({index}) failed"
+            )));
+        }
+        let header = std::ptr::read_unaligned(ace as *const ACE_HEADER);
+        // Classic ACE layout: 4-byte header, 4-byte access mask, then the
+        // SID inline (no pointer field).
+        let mask = std::ptr::read_unaligned((ace as *const u8).add(4) as *const u32);
+        let sid_ptr = (ace as *const u8).add(8) as *mut std::ffi::c_void;
+        let sid = sid_to_string(sid_ptr).ok_or_else(|| {
+            SandboxProvisionError::OsError(format!(
+                "elevated-request ACE {index} has an unreadable SID"
+            ))
+        })?;
+        aces.push(DaclAceSnapshot {
+            ace_type: header.AceType,
+            flags: header.AceFlags,
+            mask,
+            sid,
+        });
+    }
+    Ok((protected, Some(aces)))
+}
+
+/// Prove the OPEN handle's descriptor before a single secret byte is
+/// written into it. Same predicate as the path check below; the only
+/// difference is where the descriptor comes from.
+#[cfg(windows)]
+fn verify_elevated_request_dacl_for_handle(
+    handle: windows_sys::Win32::Foundation::HANDLE,
+    owner_sid: &str,
+    label: &str,
+) -> Result<(), SandboxProvisionError> {
+    let (protected, aces) = read_dacl_snapshot_for_handle(handle)?;
+    verify_dacl_snapshot(protected, aces, owner_sid.trim(), label)
+}
+
+/// Post-write proof, not a claim: re-read the security descriptor and
+/// refuse anything that is not exactly the intended narrow DACL. Success
+/// of the creating/ACL-setting call is never treated as evidence.
+#[cfg(windows)]
+fn verify_elevated_request_dacl(
+    path: &std::path::Path,
+    owner_sid: &str,
+) -> Result<(), SandboxProvisionError> {
+    let (protected, aces) = read_dacl_snapshot(path)?;
+    verify_dacl_snapshot(
+        protected,
+        aces,
+        owner_sid.trim(),
+        &path.display().to_string(),
+    )
+}
+
+/// The F3-033 predicate itself, unchanged: protected DACL, no NULL DACL,
+/// no inherited ACEs, no broad identity, exactly the three expected SIDs
+/// with exactly the expected masks.
+#[cfg(windows)]
+fn verify_dacl_snapshot(
+    protected: bool,
+    aces: Option<Vec<DaclAceSnapshot>>,
+    owner: &str,
+    label: &str,
+) -> Result<(), SandboxProvisionError> {
+    if !protected {
+        return Err(SandboxProvisionError::OsError(format!(
+            "elevated-request DACL on {label} is not protected: inherited access still applies"
+        )));
+    }
+    let Some(aces) = aces else {
+        return Err(SandboxProvisionError::OsError(format!(
+            "elevated-request {label} has a NULL DACL (grants everyone)"
+        )));
+    };
+    let expected: [(&str, u32); 3] = [
+        (owner, ELEVATED_REQUEST_OWNER_MASK),
+        (SID_LOCAL_SYSTEM, ELEVATED_REQUEST_OWNER_MASK),
+        (SID_BUILTIN_ADMINISTRATORS, ELEVATED_REQUEST_HELPER_MASK),
+    ];
+    for ace in &aces {
+        // ACCESS_ALLOWED_ACE_TYPE == 0; anything else (deny, audit,
+        // callback) is not what was applied.
+        if ace.ace_type != 0 {
+            return Err(SandboxProvisionError::OsError(format!(
+                "elevated-request DACL carries an unexpected ACE type {} for {}",
+                ace.ace_type, ace.sid
+            )));
+        }
+        // INHERITED_ACE (0x10): a protected DACL must carry none.
+        if ace.flags & 0x10 != 0 {
+            return Err(SandboxProvisionError::OsError(format!(
+                "elevated-request DACL carries an inherited ACE for {}",
+                ace.sid
+            )));
+        }
+        if ELEVATED_REQUEST_FORBIDDEN_SIDS
+            .iter()
+            .any(|forbidden| ace.sid.eq_ignore_ascii_case(forbidden))
+        {
+            return Err(SandboxProvisionError::OsError(format!(
+                "elevated-request DACL grants broad identity {}",
+                ace.sid
+            )));
+        }
+        let Some((_, mask)) = expected
+            .iter()
+            .find(|(sid, _)| ace.sid.eq_ignore_ascii_case(sid))
+        else {
+            return Err(SandboxProvisionError::OsError(format!(
+                "elevated-request DACL grants unexpected identity {}",
+                ace.sid
+            )));
+        };
+        if ace.mask != *mask {
+            return Err(SandboxProvisionError::OsError(format!(
+                "elevated-request DACL grants {} mask 0x{:08x}, expected 0x{mask:08x}",
+                ace.sid, ace.mask
+            )));
+        }
+    }
+    for (sid, _) in expected {
+        let count = aces
+            .iter()
+            .filter(|ace| ace.sid.eq_ignore_ascii_case(sid))
+            .count();
+        if count != 1 {
+            return Err(SandboxProvisionError::OsError(format!(
+                "elevated-request DACL has {count} ACEs for {sid}, expected exactly 1"
+            )));
+        }
+    }
     Ok(())
+}
+
+/// Remove a request file that must not survive, and say whether that
+/// actually happened. A failed delete is NEVER swallowed: the caller folds
+/// it into the refusal so an unremovable survivor is visible rather than
+/// silent. `NotFound` counts as removed.
+#[cfg(windows)]
+fn discard_elevated_request(path: &std::path::Path) -> Result<(), String> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("{} could not be removed: {error}", path.display())),
+    }
+}
+
+/// Create `<data-root>/elevated/<nonce>.request.json` with the narrow
+/// protected DACL ALREADY attached, prove the live descriptor on the open
+/// handle, and only then write the serialized request through it.
+///
+/// Ordering is the whole point (same publish-before-protect defect class
+/// as F3-025), and it is enforced twice:
+///
+///   * the descriptor is handed to `CreateFileW` in `SECURITY_ATTRIBUTES`,
+///     so the object is born with exactly this DACL — there is no
+///     create-then-tighten window to race, and `CREATE_NEW` + share mode 0
+///     stop the call adopting a pre-existing file whose descriptor would be
+///     ignored;
+///   * the live descriptor is then read back off the STILL-EMPTY handle
+///     with `GetSecurityInfo` and verified. If Windows did not produce the
+///     intended DACL, the file is discarded while it still holds no
+///     secret, so a verification failure can never expose the password.
+///
+/// A second, redundant verification runs by path after close, covering any
+/// change between the handle check and the handoff.
+///
+/// This is the ONLY creator of a request file, so provisioning, reset and
+/// cleanup handoffs all get the same protection. Fail-closed at every step
+/// — SDDL construction, descriptor conversion, `CreateFileW`, handle
+/// verification, write, flush, close and path verification: any failure
+/// discards the file and propagates the error instead of reaching
+/// `ShellExecuteExW`, and a discard that itself fails is reported.
+#[cfg(windows)]
+fn create_locked_elevated_request(
+    elevated_dir: &std::path::Path,
+    request: &ElevatedProvisionRequest,
+) -> Result<std::path::PathBuf, SandboxProvisionError> {
+    use std::io::Write;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle};
+    use windows_sys::Win32::Foundation::{GetLastError, GENERIC_WRITE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, READ_CONTROL,
+    };
+
+    let request_path = elevated_dir.join(format!("{}.request.json", request.request_nonce));
+    assert_elevated_request_path(&request_path)?;
+    let owner_sid = request.owner_user_sid.trim().to_string();
+    // Build and convert the descriptor BEFORE anything touches the disk, so
+    // a rejected owner identity never reaches the filesystem at all.
+    let sddl = elevated_request_sddl(&owner_sid)?;
+    let descriptor = build_security_descriptor(&sddl)?;
+
+    // Serialize in memory before anything touches the disk, so a
+    // serialization failure needs no cleanup at all.
+    let mut bytes = serde_json::to_vec(request).map_err(|error| {
+        SandboxProvisionError::OsError(format!("elevated request serialize failed: {error}"))
+    })?;
+    let written = bytes.len();
+
+    // Any survivor of an earlier interrupted handoff is a dead secret and
+    // would make `CREATE_NEW` fail; discard it before creating the new one.
+    // If it cannot be discarded, refuse rather than reuse it.
+    if let Err(detail) = discard_elevated_request(&request_path) {
+        zeroize_bytes(&mut bytes);
+        return Err(SandboxProvisionError::OsError(format!(
+            "stale elevated request {detail}"
+        )));
+    }
+
+    let path_wide: Vec<u16> = {
+        use std::os::windows::ffi::OsStrExt;
+        request_path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    };
+    let mut attributes: SECURITY_ATTRIBUTES = unsafe { std::mem::zeroed() };
+    attributes.nLength = std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32;
+    attributes.lpSecurityDescriptor = descriptor.0;
+    attributes.bInheritHandle = 0;
+    let handle = unsafe {
+        CreateFileW(
+            path_wide.as_ptr(),
+            GENERIC_WRITE | READ_CONTROL,
+            0, // no sharing while the secret is being written
+            &attributes,
+            CREATE_NEW,
+            FILE_ATTRIBUTE_NORMAL,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+        let code = unsafe { GetLastError() };
+        zeroize_bytes(&mut bytes);
+        return Err(SandboxProvisionError::OsError(format!(
+            "elevated request secure create failed (GetLastError {code})"
+        )));
+    }
+    // The wrapper owns the handle from here; dropping it closes the file.
+    let mut file = unsafe { std::fs::File::from_raw_handle(handle as *mut _) };
+
+    // Prove the descriptor while the file is still EMPTY. Nothing past
+    // this point can fail having already exposed a secret.
+    if let Err(error) = verify_elevated_request_dacl_for_handle(
+        file.as_raw_handle() as _,
+        &owner_sid,
+        "the new request handle",
+    ) {
+        zeroize_bytes(&mut bytes);
+        // Close before discarding: the file was opened with share mode 0.
+        drop(file);
+        let mut refusal = error.to_string();
+        if let Err(detail) = discard_elevated_request(&request_path) {
+            refusal.push_str(&format!("; empty request {detail}"));
+        }
+        return Err(SandboxProvisionError::OsError(refusal));
+    }
+
+    let finish = (|| -> Result<(), SandboxProvisionError> {
+        file.write_all(&bytes).map_err(|error| {
+            SandboxProvisionError::OsError(format!("elevated request write failed: {error}"))
+        })?;
+        // FlushFileBuffers, then close by dropping the handle wrapper.
+        file.sync_all().map_err(|error| {
+            SandboxProvisionError::OsError(format!("elevated request flush failed: {error}"))
+        })?;
+        Ok(())
+    })();
+    zeroize_bytes(&mut bytes);
+    drop(file);
+    // Redundant re-proof by path after close: the handoff is gated on the
+    // descriptor as it stands at this instant, not as it stood at create.
+    let finish = finish.and_then(|()| verify_elevated_request_dacl(&request_path, &owner_sid));
+    if let Err(error) = finish {
+        let mut refusal = error.to_string();
+        // The file may hold secret bytes at this point: overwrite before
+        // unlinking, and report the survivor if it cannot be removed.
+        let _ = std::fs::write(&request_path, vec![0u8; written]);
+        if let Err(detail) = discard_elevated_request(&request_path) {
+            refusal.push_str(&format!("; password-bearing request {detail}"));
+        }
+        return Err(SandboxProvisionError::OsError(refusal));
+    }
+    Ok(request_path)
 }
 
 /// Elevated-aware provisioning: try the in-process state machine first
@@ -4084,7 +5683,26 @@ pub(crate) fn plan_sandbox_uninstall(
     ];
     let facade_root = data_root.join("worker-runtime");
     if facade_root.exists() {
+        crate::runtime_facade::validate_runtime_root_for_uninstall(data_root, &facade_root)
+            .map_err(|error| {
+                SandboxProvisionError::RecordUnavailable(format!(
+                    "uninstall refused untrusted worker-runtime root: {error}"
+                ))
+            })?;
         removable.push(facade_root);
+    }
+    let workspace_cache_root = data_root.join("workspace-runtime-cache");
+    if workspace_cache_root.exists() {
+        crate::runtime_facade::validate_runtime_root_for_uninstall(
+            data_root,
+            &workspace_cache_root,
+        )
+        .map_err(|error| {
+            SandboxProvisionError::RecordUnavailable(format!(
+                "uninstall refused untrusted workspace-runtime-cache root: {error}"
+            ))
+        })?;
+        removable.push(workspace_cache_root);
     }
     Ok(removable)
 }
@@ -4151,15 +5769,16 @@ fn remove_uninstall_file(path: &std::path::Path, label: &str) -> Result<(), Sand
     }
 }
 
-fn remove_uninstall_runtime(path: &std::path::Path) -> Result<(), SandboxProvisionError> {
-    match fs::remove_dir_all(path) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(SandboxProvisionError::RecordUnavailable(format!(
-            "sandbox uninstall could not remove disposable runtime state {}: {error}",
+fn remove_uninstall_runtime(
+    data_root: &std::path::Path,
+    path: &std::path::Path,
+) -> Result<(), SandboxProvisionError> {
+    crate::runtime_facade::remove_runtime_root_for_uninstall(data_root, path).map_err(|error| {
+        SandboxProvisionError::RecordUnavailable(format!(
+            "sandbox uninstall could not safely remove runtime state {}: {error}",
             path.display()
-        ))),
-    }
+        ))
+    })
 }
 
 /// Testable core of the production F3 uninstall transaction. The deletion
@@ -4257,7 +5876,7 @@ where
         if *path == record_path || *path == credential_path {
             continue;
         }
-        remove_uninstall_runtime(path)?;
+        remove_uninstall_runtime(&paths.data_root, path)?;
     }
     remove_uninstall_file(&credential_path, "sandbox credential")?;
     remove_uninstall_file(&record_path, "sandbox account record")?;
@@ -4770,6 +6389,42 @@ pub fn run_pipe_security_checks(
     let owner = current_process_user_sid()?;
     let pipe = windows_pipe::create_rendezvous_pipe(&endpoint, &owner, &owner, &owner)
         .map_err(|error| SandboxProvisionError::OsError(format!("live pipe create: {error}")))?;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::Foundation::{
+        DuplicateHandle, GetLastError, HANDLE, DUPLICATE_SAME_ACCESS,
+    };
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, GetCurrentProcessId,
+    };
+    let current_pid = unsafe { GetCurrentProcessId() };
+    let current_process = unsafe { GetCurrentProcess() };
+    let mut real_current_process: HANDLE = std::ptr::null_mut();
+    if unsafe {
+        DuplicateHandle(
+            current_process,
+            current_process,
+            current_process,
+            &mut real_current_process,
+            0,
+            0,
+            DUPLICATE_SAME_ACCESS,
+        )
+    } == 0
+    {
+        return Err(SandboxProvisionError::OsError(format!(
+            "duplicate current process handle for live pipe check failed: {}",
+            unsafe { GetLastError() }
+        )));
+    }
+    let real_current_process =
+        unsafe { OwnedHandle::from_raw_handle(real_current_process as *mut std::ffi::c_void) };
+    let expected_runner = windows_pipe::RunnerProcessIdentity::from_process_handle(
+        current_pid,
+        real_current_process.as_raw_handle() as *mut std::ffi::c_void,
+    )
+    .map_err(|error| {
+        SandboxProvisionError::OsError(format!("live pipe expected-process identity: {error}"))
+    })?;
     match windows_pipe::create_rendezvous_pipe(&endpoint, &owner, &owner, &owner) {
         Err(crate::runner_ipc::RunnerIpcError::EndpointCollision(_)) => {}
         Err(other) => {
@@ -4785,6 +6440,7 @@ pub fn run_pipe_security_checks(
     }
     let client_endpoint = endpoint.clone();
     let client_nonce = nonce.clone();
+    let client_pid = current_pid;
     let client = std::thread::spawn(move || -> Result<(), String> {
         use windows_sys::Win32::Storage::FileSystem::{
             CreateFileW, ReadFile, WriteFile, OPEN_EXISTING,
@@ -4807,7 +6463,7 @@ pub fn run_pipe_security_checks(
             let handshake = RunnerHandshake {
                 protocol_version: RUNNER_IPC_PROTOCOL_VERSION,
                 nonce_hex: nonce_to_hex(&client_nonce),
-                runner_pid: 424242,
+                runner_pid: client_pid,
                 owner_id: "owner-1".to_string(),
                 owner_revision: 7,
                 permit_id: "permit-1".to_string(),
@@ -4859,13 +6515,13 @@ pub fn run_pipe_security_checks(
         3,
     )
     .map_err(|error| SandboxProvisionError::OsError(error.to_string()))?;
-    let validated = windows_pipe::accept_runner_handshake(&pipe, &mut rendezvous, 424242)
+    let validated = windows_pipe::accept_runner_handshake(&pipe, &mut rendezvous, expected_runner)
         .map_err(|error| SandboxProvisionError::OsError(format!("live handshake: {error}")))?;
     client
         .join()
         .map_err(|_| SandboxProvisionError::OsError("client thread panicked".to_string()))?
         .map_err(SandboxProvisionError::OsError)?;
-    if validated.runner_pid != 424242 {
+    if validated.runner_pid != current_pid {
         return Err(SandboxProvisionError::OsError(
             "live handshake PID mismatch".to_string(),
         ));
@@ -4893,12 +6549,12 @@ pub fn run_pipe_security_checks(
         assignment_revision: 3,
     })
     .map_err(|error| SandboxProvisionError::OsError(error.to_string()))?;
-    if validate_runner_handshake(&mut wrong_pid, &bad_frame, 424242).is_ok() {
+    if validate_runner_handshake(&mut wrong_pid, &bad_frame, current_pid).is_ok() {
         return Err(SandboxProvisionError::OsError(
             "wrong-PID handshake must refuse".to_string(),
         ));
     }
-    if validate_runner_handshake(&mut rendezvous, &bad_frame, 424242).is_ok() {
+    if validate_runner_handshake(&mut rendezvous, &bad_frame, current_pid).is_ok() {
         return Err(SandboxProvisionError::OsError(
             "consumed rendezvous must refuse".to_string(),
         ));
@@ -4917,7 +6573,7 @@ pub fn run_pipe_security_checks(
     if validate_runner_handshake(
         &mut big,
         &vec![0x41u8; RUNNER_IPC_MAX_FRAME_BYTES + 1],
-        424242,
+        current_pid,
     )
     .is_ok()
     {
@@ -5170,7 +6826,13 @@ pub(crate) fn sandbox_credential_path(data_root: &std::path::Path) -> PathBuf {
 /// cannot manufacture installation state as a side effect of a test gate.
 #[cfg(all(test, windows))]
 pub(crate) fn canonical_launch_state_available_for_test() -> bool {
-    canonical_launch_state_for_test().is_ok()
+    match canonical_launch_state_for_test() {
+        Ok(_) => true,
+        Err(error) => {
+            eprintln!("F3 canonical launch state unavailable: {error}");
+            false
+        }
+    }
 }
 
 #[cfg(all(test, windows))]
@@ -5191,11 +6853,115 @@ fn canonical_launch_state_for_test(
             ));
         }
     }
+    cleanup_missing_test_shared_toolchain_residue(&source)?;
 
     let (record, credential) = ensure_provisioned_for_canonical_launch(&source)
         .map_err(|error| format!("canonical sandbox launch state is unavailable: {error}"))?;
     drop(credential);
     Ok((source, record))
+}
+
+#[cfg(all(test, windows))]
+fn cleanup_missing_test_shared_toolchain_residue(data_root: &std::path::Path) -> Result<(), String> {
+    let Some(account) = load_sandbox_record(data_root)
+        .map_err(|error| format!("load sandbox record for test-ledger cleanup: {error}"))?
+    else {
+        return Ok(());
+    };
+    let ledger_root = sandbox_shared_toolchain_ledger_root(data_root, &account);
+    let _guard = sandbox_shared_toolchain_ledger_lock()?;
+    let mut ledger = load_sandbox_shared_toolchain_ledger_unlocked(&ledger_root)?;
+    let temp_root =
+        crate::path_safety::normalize(&std::env::temp_dir().to_string_lossy());
+    let before = ledger.records.len();
+    ledger.records.retain(|record| {
+        if record.account_sid != account.account_sid
+            || record.account_generation != account.account_generation
+        {
+            return true;
+        }
+        let path = PathBuf::from(&record.path);
+        let normalized = crate::path_safety::normalize(&record.path);
+        let under_temp = crate::path_safety::is_within(&normalized, &temp_root);
+        !(under_temp && !path.exists())
+    });
+    if ledger.records.len() != before {
+        save_sandbox_shared_toolchain_ledger_unlocked(&ledger_root, &mut ledger)?;
+    }
+    Ok(())
+}
+
+#[cfg(all(test, windows))]
+pub(crate) fn release_test_shared_toolchain_path(
+    data_root: &std::path::Path,
+    path: &std::path::Path,
+) -> Result<(), String> {
+    let account = load_sandbox_record(data_root)
+        .map_err(|error| format!("load sandbox record for test RX cleanup: {error}"))?
+        .ok_or_else(|| "sandbox record is missing for test RX cleanup".to_string())?;
+    let ledger_root = sandbox_shared_toolchain_ledger_root(data_root, &account);
+    let key = crate::worker_workspace::canonical_root_str(&path.to_string_lossy())
+        .unwrap_or_else(|| crate::path_safety::normalize(&path.to_string_lossy()));
+    let _guard = sandbox_shared_toolchain_ledger_lock()?;
+    let mut ledger = load_sandbox_shared_toolchain_ledger_unlocked(&ledger_root)?;
+    let Some(index) = ledger.records.iter().position(|record| record.path == key) else {
+        return Ok(());
+    };
+    if ledger.records[index].account_sid != account.account_sid
+        || ledger.records[index].account_generation != account.account_generation
+    {
+        return Err("test RX cleanup record belongs to a different sandbox account".to_string());
+    }
+    match ledger.records[index].provenance {
+        SandboxOrdinaryAccessProvenance::Borrowed => {
+            ledger.records.remove(index);
+        }
+        SandboxOrdinaryAccessProvenance::CodeDwellerOwned => {
+            let inherit_to_descendants = ledger.records[index]
+                .grant_scope
+                .inherit_to_descendants();
+            if !path.exists() {
+                return Err(format!(
+                    "test RX cleanup path disappeared before checked revocation: {}",
+                    path.display()
+                ));
+            }
+            let identity = directory_identity_for_ordinary_access(&key)?;
+            if identity != ledger.records[index].directory_identity {
+                return Err(format!(
+                    "test RX cleanup path identity changed before revocation: {}",
+                    path.display()
+                ));
+            }
+            ledger.records[index].state = SandboxOrdinaryAccessState::RevokePending;
+            ledger.records[index].updated_at = crate::worker_workspace::now_stamp_public();
+            save_sandbox_shared_toolchain_ledger_unlocked(&ledger_root, &mut ledger)?;
+            let report =
+                crate::agent_subprocess::revoke_owned_sandbox_shared_read_execute_checked_scoped(
+                    &account.account_sid,
+                    std::slice::from_ref(&key),
+                    inherit_to_descendants,
+                )?;
+            if !report.failures.is_empty() {
+                let reason = report
+                    .failures
+                    .iter()
+                    .map(|failure| failure.detail.as_str())
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                quarantine_shared_toolchain_record(&mut ledger, index, reason.clone());
+                save_sandbox_shared_toolchain_ledger_unlocked(&ledger_root, &mut ledger)?;
+                return Err(format!("test RX cleanup failed for {key}: {reason}"));
+            }
+            ledger.records.remove(index);
+        }
+        SandboxOrdinaryAccessProvenance::UnknownPending => {
+            return Err(format!(
+                "test RX cleanup has unknown ownership provenance for {key}"
+            ))
+        }
+    }
+    save_sandbox_shared_toolchain_ledger_unlocked(&ledger_root, &mut ledger)
 }
 
 /// Copy only the already-provisioned installation binding into a disposable
@@ -5207,7 +6973,27 @@ fn canonical_launch_state_for_test(
 pub(crate) fn mirror_canonical_launch_state_for_test(
     target_data_root: &std::path::Path,
 ) -> Result<(), String> {
-    let (source, source_record) = canonical_launch_state_for_test()?;
+    let user_profile = std::env::var_os("USERPROFILE")
+        .ok_or_else(|| "USERPROFILE is unavailable".to_string())?;
+    let source = PathBuf::from(user_profile).join(".codedweller");
+    for name in [
+        INSTALLATION_ID_FILE,
+        SANDBOX_RECORD_FILE,
+        SANDBOX_CREDENTIAL_FILE,
+    ] {
+        if !source.join(name).is_file() {
+            return Err(format!(
+                "canonical sandbox launch state is missing {}",
+                source.join(name).display()
+            ));
+        }
+    }
+    let source_record = load_sandbox_record(&source)
+        .map_err(|error| format!("read canonical sandbox record: {error}"))?
+        .ok_or_else(|| "canonical sandbox record is missing".to_string())?;
+    let source_credential = load_sandbox_credential(&source, &source_record)
+        .map_err(|error| format!("canonical sandbox credential is unavailable: {error}"))?;
+    drop(source_credential);
     fs::create_dir_all(target_data_root)
         .map_err(|error| format!("create sandbox test data root failed: {error}"))?;
 
@@ -5220,6 +7006,12 @@ pub(crate) fn mirror_canonical_launch_state_for_test(
             format!("copy sandbox test binding file {name} failed: {error}")
         })?;
     }
+
+    fs::write(
+        test_shared_toolchain_reconciliation_bypass_file(target_data_root),
+        b"test-only\n",
+    )
+    .map_err(|error| format!("enable fixture-local shared-toolchain bypass: {error}"))?;
 
     let (mirrored_record, mirrored_credential) =
         ensure_provisioned_for_canonical_launch(target_data_root)
@@ -5422,19 +7214,234 @@ fn dpapi_unprotect(ciphertext: &[u8]) -> Result<Vec<u8>, SandboxProvisionError> 
     }
 }
 
-/// Restrict the credential blob to owner + System + Administrators. Best
-/// effort on top of DPAPI (which already binds readability to the owning
-/// user): explicit denial is enforced by never granting the sandbox
-/// account, Users, or Everyone any access here.
+/// FILE_GENERIC_READ | DELETE | WRITE_DAC. The blob is already complete
+/// before this DACL is applied; the owning real user only needs to read it,
+/// rename/delete it during rotation or cleanup, and maintain its DACL.
+#[cfg(windows)]
+const CREDENTIAL_BLOB_OWNER_MASK: u32 = 0x0017_0089;
+/// FILE_ALL_ACCESS. SYSTEM retains normal OS maintenance authority.
+#[cfg(windows)]
+const CREDENTIAL_BLOB_SYSTEM_MASK: u32 = 0x001F_01FF;
+/// FILE_GENERIC_READ. Administrators may read the protected blob but receive
+/// no write, delete, ownership, or DACL authority from this policy.
+#[cfg(windows)]
+const CREDENTIAL_BLOB_ADMIN_MASK: u32 = 0x0012_0089;
+
+/// The DACL writer is private to the canonical credential lifecycle. Refuse
+/// any other filename so this cannot become an arbitrary host-file ACL API.
+#[cfg(windows)]
+fn assert_credential_blob_path(path: &std::path::Path) -> Result<(), SandboxProvisionError> {
+    let temp_name = std::path::Path::new(SANDBOX_CREDENTIAL_FILE)
+        .with_extension(SANDBOX_RECORD_TMP_EXTENSION);
+    let file_name = path.file_name();
+    if file_name == Some(std::ffi::OsStr::new(SANDBOX_CREDENTIAL_FILE))
+        || file_name == temp_name.file_name()
+    {
+        return Ok(());
+    }
+    Err(SandboxProvisionError::OsError(format!(
+        "credential-blob DACL refuses non-credential path {}",
+        path.display()
+    )))
+}
+
+/// Parse and round-trip the owner SID before embedding it into SDDL. This
+/// rejects malformed or injected SID text before any filesystem mutation.
+#[cfg(windows)]
+fn validate_credential_owner_sid(owner_sid: &str) -> Result<String, SandboxProvisionError> {
+    use windows_sys::Win32::Security::Authorization::ConvertStringSidToSidW;
+
+    let owner = owner_sid.trim();
+    if owner.is_empty() {
+        return Err(SandboxProvisionError::OsError(
+            "credential-blob DACL needs an owning real-user SID".to_string(),
+        ));
+    }
+    let owner_wide: Vec<u16> = owner.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        let mut sid: *mut std::ffi::c_void = std::ptr::null_mut();
+        if ConvertStringSidToSidW(owner_wide.as_ptr(), &mut sid) == 0 || sid.is_null() {
+            return Err(SandboxProvisionError::OsError(format!(
+                "credential-blob DACL received invalid owner SID {owner_sid:?}"
+            )));
+        }
+        let canonical = sid_to_string(sid).ok_or_else(|| {
+            SandboxProvisionError::OsError(
+                "credential-blob DACL could not canonicalize owner SID".to_string(),
+            )
+        });
+        windows_sys::Win32::Foundation::LocalFree(sid);
+        let canonical = canonical?;
+        if !canonical.eq_ignore_ascii_case(owner) {
+            return Err(SandboxProvisionError::OsError(format!(
+                "credential-blob DACL refuses non-canonical owner SID {owner_sid:?}"
+            )));
+        }
+        if canonical.eq_ignore_ascii_case(SID_LOCAL_SYSTEM)
+            || canonical.eq_ignore_ascii_case(SID_BUILTIN_ADMINISTRATORS)
+            || ELEVATED_REQUEST_FORBIDDEN_SIDS
+                .iter()
+                .any(|forbidden| canonical.eq_ignore_ascii_case(forbidden))
+        {
+            return Err(SandboxProvisionError::OsError(format!(
+                "credential-blob DACL refuses broad or privileged owner identity {canonical}"
+            )));
+        }
+        Ok(canonical)
+    }
+}
+
+#[cfg(windows)]
+fn credential_blob_sddl(owner_sid: &str) -> Result<(String, String), SandboxProvisionError> {
+    let owner = validate_credential_owner_sid(owner_sid)?;
+    Ok((
+        format!(
+            "D:P(A;;0x{owner_mask:x};;;{owner})(A;;0x{system_mask:x};;;{system})(A;;0x{admin_mask:x};;;{admins})",
+            owner_mask = CREDENTIAL_BLOB_OWNER_MASK,
+            system_mask = CREDENTIAL_BLOB_SYSTEM_MASK,
+            admin_mask = CREDENTIAL_BLOB_ADMIN_MASK,
+            system = SID_LOCAL_SYSTEM,
+            admins = SID_BUILTIN_ADMINISTRATORS,
+        ),
+        owner,
+    ))
+}
+
+/// F3-051's credential policy is deliberately separate from F3-033's UAC
+/// request policy: same descriptor decoder, different rights and lifecycle.
+#[cfg(windows)]
+fn verify_credential_blob_dacl_snapshot(
+    protected: bool,
+    aces: Option<Vec<DaclAceSnapshot>>,
+    owner: &str,
+    label: &str,
+) -> Result<(), SandboxProvisionError> {
+    if !protected {
+        return Err(SandboxProvisionError::OsError(format!(
+            "credential-blob DACL on {label} is not protected"
+        )));
+    }
+    let Some(aces) = aces else {
+        return Err(SandboxProvisionError::OsError(format!(
+            "credential-blob {label} has a NULL DACL"
+        )));
+    };
+    let expected: [(&str, u32); 3] = [
+        (owner, CREDENTIAL_BLOB_OWNER_MASK),
+        (SID_LOCAL_SYSTEM, CREDENTIAL_BLOB_SYSTEM_MASK),
+        (SID_BUILTIN_ADMINISTRATORS, CREDENTIAL_BLOB_ADMIN_MASK),
+    ];
+    for ace in &aces {
+        if ace.ace_type != 0 {
+            return Err(SandboxProvisionError::OsError(format!(
+                "credential-blob DACL carries unexpected ACE type {} for {}",
+                ace.ace_type, ace.sid
+            )));
+        }
+        if ace.flags & 0x10 != 0 {
+            return Err(SandboxProvisionError::OsError(format!(
+                "credential-blob DACL carries inherited ACE for {}",
+                ace.sid
+            )));
+        }
+        let Some((_, mask)) = expected
+            .iter()
+            .find(|(sid, _)| ace.sid.eq_ignore_ascii_case(sid))
+        else {
+            return Err(SandboxProvisionError::OsError(format!(
+                "credential-blob DACL grants unexpected identity {}",
+                ace.sid
+            )));
+        };
+        if ace.mask != *mask {
+            return Err(SandboxProvisionError::OsError(format!(
+                "credential-blob DACL grants {} mask 0x{:08x}, expected 0x{mask:08x}",
+                ace.sid, ace.mask
+            )));
+        }
+    }
+    for (sid, _) in expected {
+        let count = aces
+            .iter()
+            .filter(|ace| ace.sid.eq_ignore_ascii_case(sid))
+            .count();
+        if count != 1 {
+            return Err(SandboxProvisionError::OsError(format!(
+                "credential-blob DACL has {count} ACEs for {sid}, expected exactly 1"
+            )));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn verify_credential_blob_dacl(
+    path: &std::path::Path,
+    owner_sid: &str,
+) -> Result<(), SandboxProvisionError> {
+    let (protected, aces) = read_dacl_snapshot(path)?;
+    verify_credential_blob_dacl_snapshot(
+        protected,
+        aces,
+        owner_sid,
+        &path.display().to_string(),
+    )
+}
+
+/// Restrict the credential blob to the owning real user + System +
+/// Administrators. Current-user DPAPI protects decryption; this explicit,
+/// protected DACL separately protects filesystem access and tampering.
 #[cfg(windows)]
 fn lock_credential_blob(
-    _path: &std::path::Path,
-    _owner_sid: &str,
+    path: &std::path::Path,
+    owner_sid: &str,
 ) -> Result<(), SandboxProvisionError> {
-    // DACL projection reuses the existing F3 checked-grant machinery when
-    // the runner path is wired; until then DPAPI scoping (current user only)
-    // is the enforced barrier and this stays a no-op success.
-    Ok(())
+    use windows_sys::Win32::Security::Authorization::SetNamedSecurityInfoW;
+    use windows_sys::Win32::Security::{
+        GetSecurityDescriptorDacl, ACL, DACL_SECURITY_INFORMATION,
+        PROTECTED_DACL_SECURITY_INFORMATION,
+    };
+
+    assert_credential_blob_path(path)?;
+    let (sddl, owner) = credential_blob_sddl(owner_sid)?;
+    let descriptor = build_security_descriptor(&sddl)?;
+    let mut path_wide: Vec<u16> = {
+        use std::os::windows::ffi::OsStrExt;
+        path.as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    };
+    unsafe {
+        let mut dacl: *mut ACL = std::ptr::null_mut();
+        let mut present = 0i32;
+        let mut defaulted = 0i32;
+        if GetSecurityDescriptorDacl(descriptor.0, &mut present, &mut dacl, &mut defaulted) == 0
+            || present == 0
+            || dacl.is_null()
+        {
+            return Err(SandboxProvisionError::OsError(
+                "credential-blob descriptor produced no DACL".to_string(),
+            ));
+        }
+        let status = SetNamedSecurityInfoW(
+            path_wide.as_mut_ptr(),
+            1, // SE_FILE_OBJECT
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            dacl,
+            std::ptr::null(),
+        );
+        if status != 0 {
+            return Err(SandboxProvisionError::OsError(format!(
+                "credential-blob SetNamedSecurityInfoW failed: {status}"
+            )));
+        }
+    }
+    // API success is not proof. Re-read the live descriptor from Windows and
+    // accept only the exact protected allow list above.
+    verify_credential_blob_dacl(path, &owner)
 }
 
 #[cfg(not(windows))]
@@ -5467,6 +7474,17 @@ fn wide_null(value: &str) -> Vec<u16> {
         .collect()
 }
 
+#[cfg(all(test, windows))]
+const TEST_SHARED_TOOLCHAIN_RECONCILIATION_BYPASS_FILE: &str =
+    ".test-disable-shared-toolchain-reconciliation";
+
+#[cfg(all(test, windows))]
+pub(crate) fn test_shared_toolchain_reconciliation_bypass_file(
+    data_root: &std::path::Path,
+) -> PathBuf {
+    data_root.join(TEST_SHARED_TOOLCHAIN_RECONCILIATION_BYPASS_FILE)
+}
+
 /// Production execution entry point: reuse an already-provisioned sandbox
 /// account and gate on the DPAPI credential store. Ordinary execution never
 /// creates/resets/enables the Windows account and never triggers UAC; setup
@@ -5481,6 +7499,12 @@ pub(crate) fn ensure_provisioned_for_canonical_launch(
     let mut os = windows_os::WindowsSandboxOs::new(installation_id);
     let mut store = DpapiSandboxCredentialStore::new(data_root.to_path_buf());
     let (record, credential) = load_existing_for_launch_with_store(&mut os, data_root, &mut store)?;
+
+    #[cfg(all(test, windows))]
+    if test_shared_toolchain_reconciliation_bypass_file(data_root).is_file() {
+        return Ok((record, credential));
+    }
+
     ensure_sandbox_shared_toolchain_access_for_launch(data_root, &record).map_err(|error| {
         SandboxProvisionError::OsError(format!(
             "shared-toolchain RX launch reconciliation failed: {error}"
@@ -5916,21 +7940,39 @@ pub(crate) fn lookup_local_account(
     }
 }
 
-/// Membership gate: true when `account_name` is a member of the local
-/// Administrators group (or any other unexpected privileged local group).
+#[cfg(windows)]
+fn is_privileged_local_group_sid(sid: windows_sys::Win32::Security::PSID) -> bool {
+    use windows_sys::Win32::Security::{
+        IsWellKnownSid, WinBuiltinAdministratorsSid, WinBuiltinBackupOperatorsSid,
+        WinBuiltinPowerUsersSid,
+    };
+
+    unsafe {
+        IsWellKnownSid(sid, WinBuiltinAdministratorsSid) != 0
+            || IsWellKnownSid(sid, WinBuiltinBackupOperatorsSid) != 0
+            || IsWellKnownSid(sid, WinBuiltinPowerUsersSid) != 0
+    }
+}
+
+/// Membership gate: true when `account_name` is a member of one of the
+/// privileged built-in local groups identified by stable well-known SID.
 /// `net user` shows a fresh NetUserAdd/USER_PRIV_USER account with empty
 /// group memberships; USER_INFO_4.usri4_priv alone reports admin-shaped
 /// values for such accounts, so group membership is the enforced signal.
 /// Uses NetUserGetLocalGroups (per-user group enumeration, no admin rights
-/// needed for the query itself).
+/// needed for the query itself), then resolves each returned local-group
+/// name to a SID before classification. Display/localized names never decide
+/// whether a membership is privileged.
 #[cfg(windows)]
 pub(crate) fn is_account_privileged_by_membership(
     account_name: &str,
 ) -> Result<bool, String> {
+    use windows_sys::Win32::Foundation::{GetLastError, ERROR_INSUFFICIENT_BUFFER};
     use windows_sys::Win32::NetworkManagement::NetManagement::{
         NetApiBufferFree, NetUserGetLocalGroups, NERR_Success, LG_INCLUDE_INDIRECT,
         LOCALGROUP_USERS_INFO_0,
     };
+    use windows_sys::Win32::Security::{LookupAccountNameW, PSID, SID_NAME_USE};
 
     unsafe {
         let name_wide = wide_null(account_name);
@@ -5962,23 +8004,55 @@ pub(crate) fn is_account_privileged_by_membership(
                 if group.lgrui0_name.is_null() {
                     continue;
                 }
-                let mut length = 0usize;
-                while *group.lgrui0_name.add(length) != 0 {
-                    length += 1;
-                }
-                let name =
-                    String::from_utf16_lossy(std::slice::from_raw_parts(group.lgrui0_name, length));
-                let normalized = name.to_ascii_lowercase();
-                // Administrators in any locale spelling starts with the
-                // well-known RID-500 group name; also refuse Operator-class
-                // groups that carry backup/restore privilege.
-                if normalized == "administrators"
-                    || normalized == "administratoren"
-                    || normalized == "administrateurs"
-                    || normalized == "administradores"
-                    || normalized == "backup operators"
-                    || normalized == "power users"
+
+                let mut sid_size = 0u32;
+                let mut domain_size = 0u32;
+                let mut sid_use: SID_NAME_USE = 0;
+                let size_query = LookupAccountNameW(
+                    std::ptr::null(),
+                    group.lgrui0_name,
+                    std::ptr::null_mut(),
+                    &mut sid_size,
+                    std::ptr::null_mut(),
+                    &mut domain_size,
+                    &mut sid_use,
+                );
+                let size_error = GetLastError();
+                if size_query != 0
+                    || size_error != ERROR_INSUFFICIENT_BUFFER
+                    || sid_size == 0
                 {
+                    NetApiBufferFree(buffer as *const _);
+                    return Err(format!(
+                        "LookupAccountNameW size query failed for local group with error {size_error}"
+                    ));
+                }
+
+                let mut sid = vec![0u8; sid_size as usize];
+                let mut domain = vec![0u16; domain_size as usize];
+                let domain_ptr = if domain.is_empty() {
+                    std::ptr::null_mut()
+                } else {
+                    domain.as_mut_ptr()
+                };
+                if LookupAccountNameW(
+                    std::ptr::null(),
+                    group.lgrui0_name,
+                    sid.as_mut_ptr() as PSID,
+                    &mut sid_size,
+                    domain_ptr,
+                    &mut domain_size,
+                    &mut sid_use,
+                ) == 0
+                {
+                    let code = GetLastError();
+                    NetApiBufferFree(buffer as *const _);
+                    return Err(format!(
+                        "LookupAccountNameW failed for local group with error {code}"
+                    ));
+                }
+
+                if is_privileged_local_group_sid(sid.as_mut_ptr() as PSID) {
                     privileged = true;
                     break;
                 }
@@ -6246,12 +8320,22 @@ pub(crate) mod fake_os {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(windows)]
+    #[test]
+    fn f3_076_live_pipe_security_check_passes() {
+        let summary = super::run_pipe_security_checks(std::path::Path::new("."))
+            .expect("live runner-pipe security check passes");
+        assert!(summary.contains("live pipe"));
+    }
+
     use super::fake_os::FakeSandboxOs;
     use super::{
         build_elevated_request, ensure_provisioned_for_launch_with_store,
-        interpret_elevated_result, load_sandbox_record, provision_account_via_uac_with_launcher,
-        reconcile_sandbox_account, validate_elevated_request, SandboxAccountInfo, SandboxPendingState,
-        SandboxProvisionError, ELEVATED_EXIT_OK, ELEVATED_PROVISION_ACTION, SANDBOX_ACCOUNT_NAME,
+        compose_sandbox_runtime_path, flint_broker_path_from_env, interpret_elevated_result,
+        load_sandbox_record,
+        provision_account_via_uac_with_launcher, reconcile_sandbox_account,
+        validate_elevated_request, SandboxAccountInfo, SandboxPendingState, SandboxProvisionError,
+        ELEVATED_EXIT_OK, ELEVATED_PROVISION_ACTION, SANDBOX_ACCOUNT_NAME,
         SANDBOX_ACCOUNT_SCHEMA_VERSION,
     };
 
@@ -6326,11 +8410,250 @@ mod tests {
         std::env::temp_dir().join(format!("cd-sandbox-{label}-{nanos}"))
     }
 
+    #[test]
+    fn f3_flint_broker_path_is_only_one_exact_flint_bin_entry() {
+        let exact = vec![(
+            "PATH".to_string(),
+            std::path::Path::new("C:\\tmp")
+                .join("flint-bin")
+                .to_string_lossy()
+                .to_string(),
+        )];
+        assert!(flint_broker_path_from_env(&exact).is_some());
+
+        let widened = vec![(
+            "PATH".to_string(),
+            std::env::join_paths([
+                std::path::PathBuf::from("C:\\tmp\\flint-bin"),
+                std::path::PathBuf::from("C:\\Windows\\System32"),
+            ])
+            .unwrap()
+            .to_string_lossy()
+            .to_string(),
+        )];
+        assert!(
+            flint_broker_path_from_env(&widened).is_none(),
+            "a Flint child PATH with any second directory is no longer the broker boundary"
+        );
+        assert!(flint_broker_path_from_env(&[(
+            "PATH".to_string(),
+            "C:\\Windows\\System32".to_string(),
+        )])
+        .is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn contained_runtime_path_keeps_flint_broker_and_adds_only_trusted_child_tool_roots() {
+        let temp = tempfile::tempdir().unwrap();
+        let broker = temp.path().join("config").join("flint-bin");
+        let shared_bin = temp.path().join("profile").join(".cargo").join("bin");
+        let toolchain = temp.path().join("toolchain");
+        let system_root = temp.path().join("Windows");
+        let program_files = temp.path().join("Program Files");
+        let git_cmd = program_files.join("Git").join("cmd");
+        let build_bin = program_files.join("VS").join("bin");
+        let arbitrary = temp.path().join("arbitrary-user-bin");
+        for directory in [
+            &broker,
+            &shared_bin,
+            &toolchain.join("bin"),
+            &system_root.join("System32"),
+            &git_cmd,
+            &build_bin,
+            &arbitrary,
+        ] {
+            std::fs::create_dir_all(directory).unwrap();
+        }
+        let build_path = std::env::join_paths([build_bin.clone()])
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+
+        let path = compose_sandbox_runtime_path(
+            Some(broker.clone()),
+            &[shared_bin.to_string_lossy().to_string()],
+            Some(&toolchain),
+            Some(system_root.clone()),
+            Some(program_files.clone()),
+            Some(&build_path),
+        )
+        .unwrap()
+        .expect("trusted runtime PATH");
+        let entries = std::env::split_paths(&path).collect::<Vec<_>>();
+
+        assert_eq!(entries.first(), Some(&broker));
+        assert!(entries.contains(&shared_bin));
+        assert!(entries.contains(&toolchain.join("bin")));
+        assert!(entries.contains(&system_root.join("System32")));
+        assert!(entries.contains(&git_cmd));
+        assert!(entries.contains(&build_bin));
+        assert!(!entries.contains(&arbitrary));
+    }
+
+    #[test]
+    fn ordinary_access_authority_key_refuses_an_unresolvable_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let missing = temp.path().join("does-not-exist");
+        assert!(
+            super::sandbox_ordinary_access_path_key(missing.to_str().unwrap()).is_err(),
+            "the ACL ledger must not accept a lexical key when physical resolution fails"
+        );
+    }
+
+    #[test]
+    fn ordinary_access_authority_key_uses_one_physical_identity_for_aliases() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("ordinary-root");
+        std::fs::create_dir_all(&root).unwrap();
+        let alias = root.join(".");
+        assert_eq!(
+            super::sandbox_ordinary_access_path_key(alias.to_str().unwrap()).unwrap(),
+            super::sandbox_ordinary_access_path_key(root.to_str().unwrap()).unwrap()
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn shared_toolchain_discovery_excludes_machine_owned_tool_roots() {
+        let temp = tempfile::tempdir().unwrap();
+        let profile = temp.path().join("profile");
+        let system_root = temp.path().join("Windows");
+        let program_files = temp.path().join("Program Files");
+        let program_files_x86 = temp.path().join("Program Files (x86)");
+        let system_tools = system_root.join("tool-bin");
+        let program_tools = program_files.join("tool-bin");
+        let program_x86_tools = program_files_x86.join("tool-bin");
+        let private_tools = profile.join("private-tools").join("bin");
+        for directory in [
+            &profile,
+            &system_tools,
+            &program_tools,
+            &program_x86_tools,
+            &private_tools,
+        ] {
+            std::fs::create_dir_all(directory).unwrap();
+        }
+        std::fs::write(system_tools.join("rustc.exe"), b"test").unwrap();
+        std::fs::write(program_tools.join("cargo.exe"), b"test").unwrap();
+        std::fs::write(program_x86_tools.join("bun.exe"), b"test").unwrap();
+        std::fs::write(private_tools.join("rustup.exe"), b"test").unwrap();
+
+        let discovery = super::trusted_shared_toolchain_discovery_from_inputs(
+            super::TrustedSharedToolchainDiscoveryInputs {
+                profile,
+                system_root,
+                program_files_roots: vec![program_files, program_files_x86],
+                path_entries: vec![
+                    system_tools,
+                    program_tools,
+                    program_x86_tools,
+                    private_tools.clone(),
+                ],
+                cargo_home: None,
+                rustup_home: None,
+            },
+        )
+        .unwrap();
+
+        let private_tools = crate::paths::strip_windows_verbatim_prefix(
+            private_tools.canonicalize().unwrap(),
+        )
+        .to_string_lossy()
+        .to_string();
+        assert_eq!(
+            discovery.read_only_roots,
+            vec![private_tools],
+            "SystemRoot, ProgramFiles, and ProgramFiles(x86) tool directories must never enter the owned shared-toolchain RX set"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn shared_toolchain_discovery_keeps_private_root_and_deduplicates() {
+        let temp = tempfile::tempdir().unwrap();
+        let profile = temp.path().join("profile");
+        let system_root = temp.path().join("Windows");
+        let private_tools = profile.join("tools").join("bin");
+        std::fs::create_dir_all(&system_root).unwrap();
+        std::fs::create_dir_all(&private_tools).unwrap();
+        std::fs::write(private_tools.join("bun.exe"), b"test").unwrap();
+
+        let discovery = super::trusted_shared_toolchain_discovery_from_inputs(
+            super::TrustedSharedToolchainDiscoveryInputs {
+                profile,
+                system_root,
+                program_files_roots: Vec::new(),
+                path_entries: vec![private_tools.clone(), private_tools.clone()],
+                cargo_home: None,
+                rustup_home: None,
+            },
+        )
+        .unwrap();
+
+        let private_tools = crate::paths::strip_windows_verbatim_prefix(
+            private_tools.canonicalize().unwrap(),
+        )
+        .to_string_lossy()
+        .to_string();
+        assert_eq!(discovery.read_only_roots, vec![private_tools]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn shared_toolchain_discovery_does_not_promote_machine_owned_configured_homes() {
+        let temp = tempfile::tempdir().unwrap();
+        let profile = temp.path().join("profile");
+        let system_root = temp.path().join("Windows");
+        let program_files = temp.path().join("Program Files");
+        let cargo_home = program_files.join("cargo-home");
+        let rustup_home = program_files.join("rustup-home");
+        std::fs::create_dir_all(&profile).unwrap();
+        std::fs::create_dir_all(&system_root).unwrap();
+        std::fs::create_dir_all(cargo_home.join("bin")).unwrap();
+        std::fs::create_dir_all(rustup_home.join("toolchains")).unwrap();
+        std::fs::write(cargo_home.join("bin").join("rustup.exe"), b"test").unwrap();
+
+        let discovery = super::trusted_shared_toolchain_discovery_from_inputs(
+            super::TrustedSharedToolchainDiscoveryInputs {
+                profile,
+                system_root,
+                program_files_roots: vec![program_files],
+                path_entries: vec![cargo_home.join("bin")],
+                cargo_home: Some(cargo_home),
+                rustup_home: Some(rustup_home),
+            },
+        )
+        .unwrap();
+
+        assert!(discovery.read_only_roots.is_empty());
+        assert!(
+            discovery.cargo_bin.is_none(),
+            "machine-owned CARGO_HOME must not feed the owned RX path"
+        );
+        assert!(
+            discovery.rustup_root.is_none(),
+            "machine-owned RUSTUP_HOME must not feed selected-toolchain grants"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn shared_toolchain_scope_does_not_widen_when_path_is_unresolvable() {
+        let missing = std::env::temp_dir().join("cd-missing-shared-toolchain-scope");
+        assert_eq!(
+            super::required_shared_toolchain_grant_scope(missing.to_str().unwrap()),
+            super::SandboxSharedToolchainGrantScope::DirectoryOnly,
+            "uncertain toolchain identity must select the narrow grant scope"
+        );
+    }
+
     #[cfg(windows)]
     #[test]
     fn ordinary_access_ledger_keeps_shared_path_until_last_holder_releases() {
         let root = temp_data_root("ordinary-shared-holder");
         let data_root = root.join("state");
+        let paths = crate::paths::CodeDwellerPaths::for_data_root(data_root.clone());
         let workspace = root.join("workspace");
         std::fs::create_dir_all(&workspace).unwrap();
         let path = workspace.to_string_lossy().to_string();
@@ -6338,6 +8661,7 @@ mod tests {
             .expect("Windows must generate a disposable SID");
         let authorization =
             crate::workspace_assignment::WorkspaceGrantAuthorization::for_owned_or_disposable_state(
+                &root,
                 "sess-main",
                 std::slice::from_ref(&path),
             )
@@ -6354,7 +8678,7 @@ mod tests {
         );
 
         super::acquire_sandbox_ordinary_access(
-            &crate::paths::CodeDwellerPaths::for_data_root(data_root.clone()),
+            &paths,
             &sid,
             1,
             &main,
@@ -6363,7 +8687,7 @@ mod tests {
         )
         .unwrap();
         super::acquire_sandbox_ordinary_access(
-            &crate::paths::CodeDwellerPaths::for_data_root(data_root.clone()),
+            &paths,
             &sid,
             1,
             &child,
@@ -6371,6 +8695,24 @@ mod tests {
             &authorization,
         )
         .unwrap();
+
+        super::persist_sandbox_record(
+            &data_root,
+            &super::SandboxAccountRecord {
+                schema_version: super::SANDBOX_ACCOUNT_SCHEMA_VERSION,
+                installation_id: "install-ordinary-shared-holder".to_string(),
+                owner_user_sid: "S-1-5-21-test-owner".to_string(),
+                account_name: super::SANDBOX_ACCOUNT_NAME.to_string(),
+                account_sid: sid.clone(),
+                account_generation: 1,
+                credential_generation: 1,
+                pending: None,
+                updated_at: crate::worker_workspace::now_stamp_public(),
+            },
+        )
+        .unwrap();
+        super::reconcile_sandbox_ordinary_access_after_restart(&paths)
+            .expect("restart keeps both durable shared holders");
 
         let shared = super::load_sandbox_ordinary_access_record(&data_root, &path)
             .unwrap()
@@ -6383,6 +8725,12 @@ mod tests {
             .unwrap()
             .expect("child still owns shared ordinary access");
         assert_eq!(after_main.holders, vec![child.clone()]);
+        super::reconcile_sandbox_ordinary_access_after_restart(&paths)
+            .expect("restart does not revoke the sibling holder");
+        let after_restart = super::load_sandbox_ordinary_access_record(&data_root, &path)
+            .unwrap()
+            .expect("sibling holder remains durable after restart");
+        assert_eq!(after_restart.holders, vec![child.clone()]);
 
         super::release_sandbox_ordinary_access(&data_root, &sid, &child, &path).unwrap();
         assert!(
@@ -6426,6 +8774,7 @@ mod tests {
             .expect("Windows must generate a disposable SID");
         let authorization =
             crate::workspace_assignment::WorkspaceGrantAuthorization::for_owned_or_disposable_state(
+                &root,
                 "sess-main",
                 &[shared_path.clone(), main_only_path.clone()],
             )
@@ -6501,6 +8850,7 @@ mod tests {
             .expect("Windows must generate a disposable SID");
         let authorization =
             crate::workspace_assignment::WorkspaceGrantAuthorization::for_owned_or_disposable_state(
+                &root,
                 "sess-global-revalidate",
                 &[path_a.clone(), path_b.clone()],
             )
@@ -6541,10 +8891,12 @@ mod tests {
         super::revalidate_all_sandbox_ordinary_access_for_launch(&data_root, &account)
             .expect("both held paths begin safe");
 
-        std::env::set_var("CODE_DWELLER_DISPOSABLE_TEST_ROOT", &root);
-        super::grant_access_mask(&dir_b, "S-1-1-0", 0x1F01FF, 3)
-            .expect("grant Everyone only on disposable workspace B");
-        std::env::remove_var("CODE_DWELLER_DISPOSABLE_TEST_ROOT");
+        {
+            let _disposable_root =
+                crate::workspace_assignment::DisposableTestRootGuard::set(&root);
+            super::grant_access_mask(&dir_b, "S-1-1-0", 0x1F01FF, 3)
+                .expect("grant Everyone only on disposable workspace B");
+        }
 
         let error =
             super::revalidate_all_sandbox_ordinary_access_for_launch(&data_root, &account)
@@ -6584,6 +8936,7 @@ mod tests {
             .expect("Windows must generate a disposable SID");
         let authorization =
             crate::workspace_assignment::WorkspaceGrantAuthorization::for_owned_or_disposable_state(
+                &root,
                 "execution-owner-pending",
                 std::slice::from_ref(&path),
             )
@@ -6888,6 +9241,7 @@ mod tests {
             .expect("Windows must generate a disposable SID");
         let authorization =
             crate::workspace_assignment::WorkspaceGrantAuthorization::for_owned_or_disposable_state(
+                &root,
                 "sess-rename",
                 std::slice::from_ref(&old_path),
             )
@@ -6999,6 +9353,7 @@ mod tests {
                 directory_identity: super::directory_identity_for_ordinary_access(&old_path).unwrap(),
                 account_sid: sid.clone(),
                 account_generation: 1,
+                grant_scope: super::SandboxSharedToolchainGrantScope::Recursive,
                 provenance: super::SandboxOrdinaryAccessProvenance::CodeDwellerOwned,
                 state: super::SandboxOrdinaryAccessState::Established,
                 quarantine_reason: None,
@@ -7541,19 +9896,42 @@ mod tests {
         assert!(super::validate_record(&record).is_err());
     }
 
+    #[cfg(windows)]
     #[test]
-    fn privileged_membership_set_is_documented() {
-        // The production lookup must treat Administrators membership as
-        // privileged; the fake models the decision bit the state machine
-        // depends on.
-        let privileged = SandboxAccountInfo {
-            account_sid: "S-1-5-21-x".to_string(),
-            privileged: true,
-            disabled: false,
+    fn privileged_membership_classifier_uses_well_known_sids_not_names() {
+        use windows_sys::Win32::Security::{
+            CreateWellKnownSid, WinBuiltinAdministratorsSid, WinBuiltinBackupOperatorsSid,
+            WinBuiltinPowerUsersSid, WinBuiltinUsersSid, PSID, SECURITY_MAX_SID_SIZE,
         };
-        assert!(privileged.privileged);
-        let ordinary = account_info("S-1-5-21-x");
-        assert!(!ordinary.privileged);
+
+        let cases = [
+            ("Administratoren", WinBuiltinAdministratorsSid, true),
+            ("Opérateurs de sauvegarde", WinBuiltinBackupOperatorsSid, true),
+            ("Hauptbenutzer", WinBuiltinPowerUsersSid, true),
+            ("Administrators", WinBuiltinUsersSid, false),
+        ];
+
+        for (irrelevant_display_name, sid_type, expected) in cases {
+            let mut sid = [0u8; SECURITY_MAX_SID_SIZE as usize];
+            let mut sid_size = SECURITY_MAX_SID_SIZE;
+            let created = unsafe {
+                CreateWellKnownSid(
+                    sid_type,
+                    std::ptr::null_mut(),
+                    sid.as_mut_ptr() as PSID,
+                    &mut sid_size,
+                )
+            };
+            assert_ne!(
+                created, 0,
+                "CreateWellKnownSid failed for {irrelevant_display_name}"
+            );
+            assert_eq!(
+                super::is_privileged_local_group_sid(sid.as_mut_ptr() as PSID),
+                expected,
+                "display-name text must not decide privilege: {irrelevant_display_name}"
+            );
+        }
     }
 
     #[test]
@@ -7617,6 +9995,131 @@ mod tests {
         assert_no_debug::<SandboxCredential>();
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn f3_051_credential_blob_replaces_inherited_broad_access_with_exact_protected_dacl() {
+        let dir = temp_data_root("f3-051-narrow");
+        std::fs::create_dir_all(&dir).expect("credential test dir");
+        let owner = live_owner_sid();
+        let inherited_parent = format!(
+            "D:P(A;OICI;0x1f01ff;;;{owner})(A;OICI;0x1f01ff;;;{system})(A;OICI;0x120089;;;{admins})(A;OICI;0x120089;;;S-1-1-0)(A;OICI;0x120089;;;S-1-5-32-545)(A;OICI;0x120089;;;S-1-5-11)",
+            system = super::SID_LOCAL_SYSTEM,
+            admins = super::SID_BUILTIN_ADMINISTRATORS,
+        );
+        tamper_dacl(&dir, &inherited_parent);
+
+        let path = super::sandbox_credential_path(&dir);
+        std::fs::write(&path, b"dpapi-ciphertext-placeholder").expect("credential-like file");
+        let (before_protected, before_aces) =
+            super::read_dacl_snapshot(&path).expect("pre-lock descriptor readable");
+        let before_aces = before_aces.expect("pre-lock DACL must not be NULL");
+        assert!(!before_protected, "new child should still inherit parent access");
+        assert!(before_aces.iter().any(|ace| ace.flags & 0x10 != 0));
+        for sid in ["S-1-1-0", "S-1-5-32-545", "S-1-5-11"] {
+            assert!(
+                before_aces.iter().any(|ace| ace.sid.eq_ignore_ascii_case(sid)),
+                "control file should inherit {sid} before locking"
+            );
+        }
+
+        super::lock_credential_blob(&path, &owner).expect("credential DACL locks");
+        let (protected, aces) =
+            super::read_dacl_snapshot(&path).expect("locked descriptor readable");
+        assert!(protected, "credential DACL must be protected");
+        let aces = aces.expect("credential DACL must not be NULL");
+        assert_eq!(aces.len(), 3, "credential policy is an exact allow list");
+        assert!(aces.iter().all(|ace| ace.ace_type == 0));
+        assert!(aces.iter().all(|ace| ace.flags & 0x10 == 0));
+        for (sid, mask) in [
+            (owner.as_str(), super::CREDENTIAL_BLOB_OWNER_MASK),
+            (super::SID_LOCAL_SYSTEM, super::CREDENTIAL_BLOB_SYSTEM_MASK),
+            (
+                super::SID_BUILTIN_ADMINISTRATORS,
+                super::CREDENTIAL_BLOB_ADMIN_MASK,
+            ),
+        ] {
+            let matching: Vec<_> = aces
+                .iter()
+                .filter(|ace| ace.sid.eq_ignore_ascii_case(sid))
+                .collect();
+            assert_eq!(matching.len(), 1, "expected one explicit ACE for {sid}");
+            assert_eq!(matching[0].mask, mask, "wrong mask for {sid}");
+        }
+        for sid in ["S-1-1-0", "S-1-5-32-545", "S-1-5-11"] {
+            assert!(
+                aces.iter().all(|ace| !ace.sid.eq_ignore_ascii_case(sid)),
+                "broad identity {sid} must be absent"
+            );
+        }
+        let sandbox_sid = sandbox_account_sid_for_exclusion_check();
+        assert!(
+            aces.iter()
+                .all(|ace| !ace.sid.eq_ignore_ascii_case(&sandbox_sid)),
+            "sandbox identity must be absent"
+        );
+        super::verify_credential_blob_dacl(&path, &owner)
+            .expect("live readback verifier accepts exact policy");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn f3_051_credential_blob_verifier_observes_post_lock_widening() {
+        let dir = temp_data_root("f3-051-mutation");
+        std::fs::create_dir_all(&dir).expect("credential test dir");
+        let owner = live_owner_sid();
+        let path = super::sandbox_credential_path(&dir);
+        std::fs::write(&path, b"dpapi-ciphertext-placeholder").expect("credential-like file");
+        super::lock_credential_blob(&path, &owner).expect("credential DACL locks");
+
+        let widened = format!(
+            "D:P(A;;0x{owner_mask:x};;;{owner})(A;;0x{system_mask:x};;;{system})(A;;0x{admin_mask:x};;;{admins})(A;;0x120089;;;S-1-1-0)",
+            owner_mask = super::CREDENTIAL_BLOB_OWNER_MASK,
+            system_mask = super::CREDENTIAL_BLOB_SYSTEM_MASK,
+            admin_mask = super::CREDENTIAL_BLOB_ADMIN_MASK,
+            system = super::SID_LOCAL_SYSTEM,
+            admins = super::SID_BUILTIN_ADMINISTRATORS,
+        );
+        tamper_dacl(&path, &widened);
+        let error = super::verify_credential_blob_dacl(&path, &owner)
+            .expect_err("widened credential DACL must fail verification");
+        assert!(
+            error.to_string().contains("unexpected identity S-1-1-0"),
+            "{error}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn f3_051_credential_blob_refuses_invalid_or_broad_owner_sid_before_mutation() {
+        let dir = temp_data_root("f3-051-owner-validation");
+        std::fs::create_dir_all(&dir).expect("credential test dir");
+        let path = super::sandbox_credential_path(&dir);
+        std::fs::write(&path, b"dpapi-ciphertext-placeholder").expect("credential-like file");
+        let before = super::read_dacl_snapshot(&path).expect("descriptor readable before validation");
+
+        for invalid in [
+            "",
+            "not-a-sid",
+            "S-1-1-0",
+            "S-1-5-32-545",
+            "S-1-5-11",
+            super::SID_LOCAL_SYSTEM,
+            super::SID_BUILTIN_ADMINISTRATORS,
+        ] {
+            super::lock_credential_blob(&path, invalid)
+                .expect_err("invalid or broad owner SID must fail closed");
+            let after =
+                super::read_dacl_snapshot(&path).expect("descriptor readable after rejected owner");
+            assert_eq!(after, before, "rejected owner {invalid:?} mutated the DACL");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     fn elevated_request_fixture() -> super::ElevatedProvisionRequest {
         build_elevated_request(
             "install-1",
@@ -7626,6 +10129,480 @@ mod tests {
             &[0x41u16, 0x42u16, 0x43u16],
         )
         .expect("fixture request builds")
+    }
+
+    /// F3-033 fixture: a disposable `<tmp>/.../elevated/` directory standing
+    /// in for `<data-root>/elevated/`.
+    #[cfg(windows)]
+    fn temp_elevated_dir(label: &str) -> std::path::PathBuf {
+        let dir = temp_data_root(label).join("elevated");
+        std::fs::create_dir_all(&dir).expect("elevated dir");
+        dir
+    }
+
+    #[cfg(windows)]
+    fn live_owner_sid() -> String {
+        super::current_process_user_sid().expect("current process user SID")
+    }
+
+    /// The dedicated sandbox account's SID when the account exists on this
+    /// machine, otherwise a stand-in local-account SID. Either way it must
+    /// never appear on a request-file DACL.
+    #[cfg(windows)]
+    fn sandbox_account_sid_for_exclusion_check() -> String {
+        match super::lookup_local_account(SANDBOX_ACCOUNT_NAME) {
+            Ok(Some(info)) => info.account_sid,
+            _ => "S-1-5-21-1111111111-2222222222-3333333333-1001".to_string(),
+        }
+    }
+
+    /// Test instrument only: overwrite a file's DACL after the fact, the
+    /// way a tamperer would. Production never does this — the request is
+    /// born with its DACL — so this lives with the regression that proves
+    /// verification observes post-creation widening.
+    #[cfg(windows)]
+    fn tamper_dacl(path: &std::path::Path, sddl: &str) {
+        use windows_sys::Win32::Security::Authorization::SetNamedSecurityInfoW;
+        use windows_sys::Win32::Security::{
+            GetSecurityDescriptorDacl, ACL, DACL_SECURITY_INFORMATION,
+            PROTECTED_DACL_SECURITY_INFORMATION,
+        };
+
+        let descriptor =
+            super::build_security_descriptor(sddl).expect("tamper descriptor converts");
+        let path_wide: Vec<u16> = {
+            use std::os::windows::ffi::OsStrExt;
+            path.as_os_str()
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect()
+        };
+        unsafe {
+            let mut dacl: *mut ACL = std::ptr::null_mut();
+            let mut present = 0i32;
+            let mut defaulted = 0i32;
+            assert_ne!(
+                GetSecurityDescriptorDacl(descriptor.0, &mut present, &mut dacl, &mut defaulted),
+                0
+            );
+            let status = SetNamedSecurityInfoW(
+                path_wide.as_ptr(),
+                1, // SE_FILE_OBJECT
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                dacl,
+                std::ptr::null(),
+            );
+            assert_eq!(status, 0, "tamper SetNamedSecurityInfoW failed: {status}");
+        }
+    }
+
+    /// A provisioning request bound to this process's own user SID, so the
+    /// owner ACE the production path applies is a real, resolvable identity.
+    #[cfg(windows)]
+    fn live_owner_request(nonce: &str, password: &[u16]) -> super::ElevatedProvisionRequest {
+        build_elevated_request(
+            "install-1",
+            &live_owner_sid(),
+            nonce,
+            "2026-09-14T00:01:00+00:00",
+            password,
+        )
+        .expect("live-owner request builds")
+    }
+
+    /// F3-033: the request is CREATED behind the narrow protected DACL.
+    /// The descriptor is observed immediately after creation, with no
+    /// intervening ACL step — there is no moment at which the
+    /// password-bearing file exists with inherited access.
+    #[cfg(windows)]
+    #[test]
+    fn f3_033_elevated_request_is_created_with_the_narrow_protected_dacl() {
+        let dir = temp_elevated_dir("f3-033-narrow");
+        let owner = live_owner_sid();
+        let password = [0x41u16, 0x42u16, 0x43u16];
+        let request = live_owner_request("nonce-narrow", &password);
+
+        // Control: an ordinary file created the old way in this very
+        // directory DOES inherit permissive access. It is never a request
+        // and is never locked; it exists only to prove the directory hands
+        // inheritance down, so the protection observed on the request below
+        // is attributable to the creation path and not to a narrow temp dir.
+        let control = dir.join("inheritance-control.txt");
+        std::fs::write(&control, b"control").expect("control write");
+        let (control_protected, control_aces) =
+            super::read_dacl_snapshot(&control).expect("control descriptor readable");
+        assert!(
+            !control_protected,
+            "the elevated dir must hand down inherited access for this test to mean anything"
+        );
+        assert!(
+            control_aces
+                .expect("control DACL")
+                .iter()
+                .any(|ace| ace.flags & 0x10 != 0),
+            "the control file must carry inherited ACEs"
+        );
+        std::fs::remove_file(&control).expect("control cleanup");
+
+        let path = super::create_locked_elevated_request(&dir, &request)
+            .expect("secure creation applies and verifies the DACL");
+        assert_eq!(path, dir.join("nonce-narrow.request.json"));
+
+        // Read the descriptor back immediately: no separate ACL mutation
+        // step runs between creation and this observation.
+        let (protected, aces) =
+            super::read_dacl_snapshot(&path).expect("descriptor readable");
+        assert!(
+            protected,
+            "the request must be born DACL-protected: no inherited access"
+        );
+        let aces = aces.expect("a locked request must not carry a NULL DACL");
+        assert_eq!(
+            aces.len(),
+            3,
+            "exactly owner + SYSTEM + Administrators: {aces:?}"
+        );
+
+        let owner_ace = aces
+            .iter()
+            .find(|ace| ace.sid.eq_ignore_ascii_case(&owner))
+            .expect("owner ACE present");
+        assert_eq!(owner_ace.ace_type, 0, "owner ACE must be ACCESS_ALLOWED");
+        assert_eq!(owner_ace.mask, super::ELEVATED_REQUEST_OWNER_MASK);
+        let system_ace = aces
+            .iter()
+            .find(|ace| ace.sid == super::SID_LOCAL_SYSTEM)
+            .expect("SYSTEM ACE present");
+        assert_eq!(system_ace.mask, super::ELEVATED_REQUEST_OWNER_MASK);
+        let admin_ace = aces
+            .iter()
+            .find(|ace| ace.sid == super::SID_BUILTIN_ADMINISTRATORS)
+            .expect("Administrators ACE present");
+        assert_eq!(
+            admin_ace.mask,
+            super::ELEVATED_REQUEST_HELPER_MASK,
+            "the elevated helper gets FILE_GENERIC_READ | DELETE and nothing more"
+        );
+        // INHERITED_ACE (0x10): nothing survived from the data root.
+        assert!(aces.iter().all(|ace| ace.flags & 0x10 == 0), "{aces:?}");
+
+        // Everyone / builtin Users / Authenticated Users / the dedicated
+        // sandbox account get no access to the password-bearing request.
+        let sandbox_sid = sandbox_account_sid_for_exclusion_check();
+        for excluded in [
+            "S-1-1-0",
+            "S-1-5-32-545",
+            "S-1-5-11",
+            sandbox_sid.as_str(),
+        ] {
+            assert!(
+                !aces
+                    .iter()
+                    .any(|ace| ace.sid.eq_ignore_ascii_case(excluded)),
+                "{excluded} must not appear on the request DACL: {aces:?}"
+            );
+        }
+
+        super::verify_elevated_request_dacl(&path, &owner)
+            .expect("the applied DACL verifies against the live descriptor");
+
+        // The host / elevated-helper identity still opens the request with
+        // exactly the access the handoff needs. The helper re-derives its
+        // own user SID and refuses any request that does not bind it
+        // (`validate_elevated_request`), so the owner ACE IS the helper's
+        // user-identity ACE; the Administrators ACE covers its group.
+        use std::os::windows::fs::OpenOptionsExt;
+        let handle = std::fs::OpenOptions::new()
+            .read(true)
+            .access_mode(super::ELEVATED_REQUEST_HELPER_MASK)
+            .open(&path)
+            .expect("the handoff identity can open the request for read + delete");
+        drop(handle);
+        // The contents written through the protected handle are intact and
+        // still parse back into the exact request the helper will consume.
+        let bytes = std::fs::read(&path).expect("the request stays readable");
+        let round_tripped: super::ElevatedProvisionRequest =
+            serde_json::from_slice(&bytes).expect("the request parses back");
+        assert_eq!(round_tripped, request);
+        assert_eq!(round_tripped.password_utf16, password.to_vec());
+        std::fs::remove_file(&path).expect("the consumed request can still be deleted");
+
+        let _ = std::fs::remove_dir_all(dir.parent().expect("temp root"));
+    }
+
+    /// F3-033: verification reads the live descriptor instead of trusting
+    /// the intent it applied — a DACL widened after the lock is observed.
+    #[cfg(windows)]
+    #[test]
+    fn f3_033_dacl_verification_observes_mutation_after_the_lock() {
+        let dir = temp_elevated_dir("f3-033-mutation");
+        let owner = live_owner_sid();
+        let request = live_owner_request("nonce-mutated", &[0x41u16]);
+        let path = super::create_locked_elevated_request(&dir, &request)
+            .expect("secure creation applies and verifies the DACL");
+
+        let narrow = format!(
+            "D:P(A;;0x{owner_mask:x};;;{owner})(A;;0x{owner_mask:x};;;{system})(A;;0x{helper:x};;;{admins})",
+            owner_mask = super::ELEVATED_REQUEST_OWNER_MASK,
+            helper = super::ELEVATED_REQUEST_HELPER_MASK,
+            system = super::SID_LOCAL_SYSTEM,
+            admins = super::SID_BUILTIN_ADMINISTRATORS,
+        );
+
+        // Everyone appended behind the lock's back.
+        tamper_dacl(&path, &format!("{narrow}(A;;0x1f01ff;;;S-1-1-0)"));
+        let error = super::verify_elevated_request_dacl(&path, &owner)
+            .expect_err("a DACL that grants Everyone must fail verification");
+        assert!(error.to_string().contains("S-1-1-0"), "{error}");
+
+        // builtin Users appended.
+        tamper_dacl(&path, &format!("{narrow}(A;;0x1f01ff;;;S-1-5-32-545)"));
+        let error = super::verify_elevated_request_dacl(&path, &owner)
+            .expect_err("a DACL that grants builtin Users must fail verification");
+        assert!(error.to_string().contains("S-1-5-32-545"), "{error}");
+
+        // A dedicated-sandbox-shaped local account appended: refused as an
+        // unexpected identity, not just the hard-coded broad list.
+        let stranger = sandbox_account_sid_for_exclusion_check();
+        tamper_dacl(&path, &format!("{narrow}(A;;0x1f01ff;;;{stranger})"));
+        let error = super::verify_elevated_request_dacl(&path, &owner)
+            .expect_err("an extra identity must fail verification");
+        assert!(error.to_string().contains(&stranger), "{error}");
+
+        // A widened mask on an allowed identity is observed too.
+        tamper_dacl(
+            &path,
+            &format!(
+                "D:P(A;;0x{owner_mask:x};;;{owner})(A;;0x{owner_mask:x};;;{system})(A;;0x{owner_mask:x};;;{admins})",
+                owner_mask = super::ELEVATED_REQUEST_OWNER_MASK,
+                system = super::SID_LOCAL_SYSTEM,
+                admins = super::SID_BUILTIN_ADMINISTRATORS,
+            ),
+        );
+        assert!(
+            super::verify_elevated_request_dacl(&path, &owner).is_err(),
+            "Administrators must not silently gain FILE_ALL_ACCESS"
+        );
+
+        let _ = std::fs::remove_dir_all(dir.parent().expect("temp root"));
+    }
+
+    /// F3-033: the gate that stands between `CreateFileW` and the first
+    /// secret byte is a real gate. It runs on the open handle, so a
+    /// descriptor Windows did not produce as intended is caught while the
+    /// file is still empty.
+    #[cfg(windows)]
+    #[test]
+    fn f3_033_handle_gate_rejects_an_unprotected_descriptor_before_any_write() {
+        use std::os::windows::io::AsRawHandle;
+        let dir = temp_elevated_dir("f3-033-handle-gate");
+        let owner = live_owner_sid();
+
+        // An inherited-DACL file fails the same handle check the production
+        // path applies to the freshly created request.
+        let inherited = dir.join("inherited.txt");
+        std::fs::write(&inherited, b"").expect("control write");
+        let file = std::fs::File::open(&inherited).expect("control open");
+        let error = super::verify_elevated_request_dacl_for_handle(
+            file.as_raw_handle() as _,
+            &owner,
+            "control handle",
+        )
+        .expect_err("an inherited descriptor must fail the handle gate");
+        assert!(error.to_string().contains("not protected"), "{error}");
+        drop(file);
+        std::fs::remove_file(&inherited).expect("control cleanup");
+
+        // The request created by the production path passes that same gate
+        // on its own handle.
+        let request = live_owner_request("nonce-gate", &[0x41u16, 0x42u16]);
+        let path = super::create_locked_elevated_request(&dir, &request)
+            .expect("secure creation succeeds");
+        let file = std::fs::File::open(&path).expect("request open");
+        super::verify_elevated_request_dacl_for_handle(
+            file.as_raw_handle() as _,
+            &owner,
+            "request handle",
+        )
+        .expect("the created request passes the handle gate");
+        drop(file);
+
+        let _ = std::fs::remove_dir_all(dir.parent().expect("temp root"));
+    }
+
+    /// F3-033: a discard that fails is reported, never swallowed — and a
+    /// stale request that cannot be cleared stops the handoff before any
+    /// new password byte reaches the disk. (Serialization into memory has
+    /// already happened by then, by design; those bytes are zeroized on
+    /// this path and never written.)
+    #[cfg(windows)]
+    #[test]
+    fn f3_033_undiscardable_stale_request_refuses_before_the_password_is_written() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = temp_elevated_dir("f3-033-stale");
+        let path = dir.join("nonce-stale.request.json");
+        std::fs::write(&path, b"stale").expect("stale write");
+        // Share mode 0 makes the stale file undeletable for the duration.
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&path)
+            .expect("hold the stale request open");
+
+        let request = live_owner_request("nonce-stale", &[0x41u16, 0x42u16, 0x43u16]);
+        let error = super::create_locked_elevated_request(&dir, &request)
+            .expect_err("an undiscardable stale request must fail closed");
+        let text = error.to_string();
+        assert!(text.contains("stale elevated request"), "{text}");
+        assert!(text.contains("could not be removed"), "{text}");
+
+        drop(held);
+        // The new password never reached the disk: the stale bytes are
+        // exactly as they were.
+        assert_eq!(
+            std::fs::read(&path).expect("stale request still readable"),
+            b"stale".to_vec()
+        );
+        std::fs::remove_file(&path).expect("stale cleanup");
+
+        let _ = std::fs::remove_dir_all(dir.parent().expect("temp root"));
+    }
+
+    /// F3-033: when secure creation cannot complete, the request path
+    /// fails closed — no password-bearing file survives, at any step.
+    #[cfg(windows)]
+    #[test]
+    fn f3_033_secure_creation_fails_closed_and_leaves_no_request() {
+        let dir = temp_elevated_dir("f3-033-fail-closed");
+        let base = elevated_request_fixture();
+        assert!(
+            !base.password_utf16.is_empty(),
+            "the fixture must carry a password for this to mean anything"
+        );
+
+        // A broad owner identity is refused before anything touches disk.
+        let mut everyone = base.clone();
+        everyone.owner_user_sid = "S-1-1-0".to_string();
+        everyone.request_nonce = "nonce-everyone".to_string();
+        let error = super::create_locked_elevated_request(&dir, &everyone)
+            .expect_err("Everyone as owner must fail closed");
+        assert!(error.to_string().contains("broad owner identity"), "{error}");
+        assert!(
+            !dir.join("nonce-everyone.request.json").exists(),
+            "the password-bearing request must not survive a failed creation"
+        );
+
+        // A malformed SID reaches descriptor conversion and fails there —
+        // still before the file is created.
+        let mut malformed = base.clone();
+        malformed.owner_user_sid = "S-1-not-a-sid".to_string();
+        malformed.request_nonce = "nonce-malformed".to_string();
+        let error = super::create_locked_elevated_request(&dir, &malformed)
+            .expect_err("a malformed owner SID must fail closed");
+        assert!(error.to_string().contains("SDDL conversion"), "{error}");
+        assert!(!dir.join("nonce-malformed.request.json").exists());
+
+        // A non-SID (localized-name) owner is refused outright.
+        let mut named = base.clone();
+        named.owner_user_sid = "BUILTIN\\Administrators".to_string();
+        named.request_nonce = "nonce-named".to_string();
+        assert!(super::create_locked_elevated_request(&dir, &named).is_err());
+        assert!(!dir.join("nonce-named.request.json").exists());
+
+        // `CreateFileW` itself failing (the elevated dir does not exist)
+        // is fail-closed too: no handle, no file, no handoff.
+        let missing = dir.parent().expect("temp root").join("gone").join("elevated");
+        let mut create_failure = base.clone();
+        create_failure.owner_user_sid = live_owner_sid();
+        create_failure.request_nonce = "nonce-createfail".to_string();
+        let error = super::create_locked_elevated_request(&missing, &create_failure)
+            .expect_err("a failing CreateFileW must fail closed");
+        assert!(error.to_string().contains("secure create failed"), "{error}");
+        assert!(!missing.join("nonce-createfail.request.json").exists());
+
+        // The path guard refuses a request outside `<data-root>/elevated`,
+        // and that refusal also leaves nothing behind.
+        let stray = dir.parent().expect("temp root").join("not-elevated");
+        std::fs::create_dir_all(&stray).expect("stray dir");
+        let mut stray_request = base.clone();
+        stray_request.owner_user_sid = live_owner_sid();
+        stray_request.request_nonce = "nonce-stray".to_string();
+        let error = super::create_locked_elevated_request(&stray, &stray_request)
+            .expect_err("a request outside <data-root>/elevated must fail closed");
+        assert!(error.to_string().contains("non-request path"), "{error}");
+        assert!(!stray.join("nonce-stray.request.json").exists());
+
+        // Nothing at all was left in the elevated dir.
+        let survivors: Vec<_> = std::fs::read_dir(&dir)
+            .expect("elevated dir readable")
+            .filter_map(|entry| entry.ok().map(|entry| entry.file_name()))
+            .collect();
+        assert!(survivors.is_empty(), "unexpected survivors: {survivors:?}");
+
+        let _ = std::fs::remove_dir_all(dir.parent().expect("temp root"));
+    }
+
+    /// F3-033: provisioning and cleanup handoffs share the one secure
+    /// creation chokepoint, so both are born protected.
+    #[cfg(windows)]
+    #[test]
+    fn f3_033_provisioning_and_cleanup_requests_are_both_created_locked() {
+        let dir = temp_elevated_dir("f3-033-both-flows");
+        let owner = live_owner_sid();
+
+        let provision = build_elevated_request(
+            "install-1",
+            &owner,
+            "nonce-provision",
+            "2026-09-14T00:01:00+00:00",
+            &[0x41u16, 0x42u16, 0x43u16],
+        )
+        .expect("provision request builds");
+        assert!(!provision.password_utf16.is_empty());
+        let provision_path = super::create_locked_elevated_request(&dir, &provision)
+            .expect("provision request is created locked");
+        super::verify_elevated_request_dacl(&provision_path, &owner)
+            .expect("provision request DACL verified");
+
+        let record = super::SandboxAccountRecord {
+            schema_version: SANDBOX_ACCOUNT_SCHEMA_VERSION,
+            installation_id: "install-1".to_string(),
+            owner_user_sid: owner.clone(),
+            account_name: SANDBOX_ACCOUNT_NAME.to_string(),
+            account_sid: "S-1-5-21-1111111111-2222222222-3333333333-1001".to_string(),
+            account_generation: 3,
+            credential_generation: 3,
+            pending: Some(SandboxPendingState::Cleanup),
+            updated_at: "2026-09-14T00:00:00+00:00".to_string(),
+        };
+        let cleanup = super::build_elevated_cleanup_request(
+            &record,
+            "nonce-cleanup",
+            "2026-09-14T00:01:00+00:00",
+        )
+        .expect("cleanup request builds");
+        let cleanup_path = super::create_locked_elevated_request(&dir, &cleanup)
+            .expect("cleanup request is created locked");
+        super::verify_elevated_request_dacl(&cleanup_path, &owner)
+            .expect("cleanup request DACL verified");
+
+        for path in [&provision_path, &cleanup_path] {
+            let (protected, aces) =
+                super::read_dacl_snapshot(path).expect("descriptor readable");
+            assert!(protected, "{} must be DACL-protected", path.display());
+            let aces = aces.expect("no NULL DACL");
+            assert_eq!(aces.len(), 3, "{aces:?}");
+            assert!(
+                !aces
+                    .iter()
+                    .any(|ace| ace.sid.eq_ignore_ascii_case(&record.account_sid)),
+                "the sandbox account must not reach either request: {aces:?}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(dir.parent().expect("temp root"));
     }
 
     #[test]
@@ -7855,6 +10832,8 @@ mod tests {
                     capability_lease_fingerprint: digest('a'),
                     target_fingerprint: digest('b'),
                     workspace_candidate_fingerprint: digest('c'),
+                    workspace_projection_fingerprint: None,
+                    source_mutation_revision: None,
                     permission_fingerprint: digest('d'),
                     permission_revision: 1,
                     environment_identity: "ws-uninstall-live:inc-uninstall-live".to_string(),
@@ -8065,11 +11044,13 @@ mod tests {
         let credential = super::sandbox_credential_path(&root);
         std::fs::write(&credential, b"credential-evidence").unwrap();
         let runtime_root = root.join("worker-runtime");
-        std::fs::write(&runtime_root, b"not-a-directory").unwrap();
+        std::fs::create_dir_all(&runtime_root).unwrap();
 
         let first = super::run_sandbox_uninstall_with(&paths, &mut os, |os, expected| {
             assert_eq!(expected.account_sid, record.account_sid);
             os.accounts.remove(SANDBOX_ACCOUNT_NAME);
+            std::fs::remove_dir_all(&runtime_root).unwrap();
+            std::fs::write(&runtime_root, b"not-a-directory").unwrap();
             Ok(())
         });
 
@@ -8144,6 +11125,7 @@ mod tests {
         let sid = crate::agent_subprocess::generate_worker_workspace_sid().unwrap();
         let paths = crate::paths::CodeDwellerPaths::for_data_root(data_root.clone());
         let auth = crate::workspace_assignment::WorkspaceGrantAuthorization::for_owned_or_disposable_state(
+            &paths.data_root,
             "sess-uninstall-acl",
             &[owned.clone(), borrowed.clone()],
         )
@@ -8238,6 +11220,7 @@ mod tests {
                     path,
                     account_sid: sid.clone(),
                     account_generation: 1,
+                    grant_scope: super::SandboxSharedToolchainGrantScope::Recursive,
                     provenance,
                     state: super::SandboxOrdinaryAccessState::Established,
                     quarantine_reason: None,
@@ -8294,6 +11277,7 @@ mod tests {
                 path: path.clone(),
                 account_sid: sid.clone(),
                 account_generation: 1,
+                grant_scope: super::SandboxSharedToolchainGrantScope::Recursive,
                 provenance: super::SandboxOrdinaryAccessProvenance::CodeDwellerOwned,
                 state: super::SandboxOrdinaryAccessState::Quarantined,
                 quarantine_reason: Some("prior rename ambiguity".to_string()),
@@ -8328,6 +11312,7 @@ mod tests {
         let sid = crate::agent_subprocess::generate_worker_workspace_sid().unwrap();
         let paths = crate::paths::CodeDwellerPaths::for_data_root(data_root.clone());
         let auth = crate::workspace_assignment::WorkspaceGrantAuthorization::for_owned_or_disposable_state(
+            &paths.data_root,
             "sess-uninstall-rename",
             std::slice::from_ref(&old),
         )

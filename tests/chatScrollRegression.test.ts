@@ -3,7 +3,6 @@ import { readFileSync } from "node:fs";
 
 const appSource = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
 const chatTimelineBubbleSource = readFileSync(new URL("../src/components/chat/ChatTimelineBubble.tsx", import.meta.url), "utf8");
-const viewportSource = readFileSync(new URL("../src/components/AgentViewportPanel.tsx", import.meta.url), "utf8");
 const permissionSource = readFileSync(new URL("../src/components/PermissionPrompt.tsx", import.meta.url), "utf8");
 
 describe("chat and reasoning scroll ownership", () => {
@@ -14,11 +13,12 @@ describe("chat and reasoning scroll ownership", () => {
     expect(appSource).toContain("if (!userScrollIntentRef.current) return;");
   });
 
-  test("chat and viewport reasoning blocks re-follow only at the bottom", () => {
+  test("chat owns streaming follow while reasoning opens in the center stage", () => {
     expect(appSource).toContain("followStreamingBottomRef");
     expect(appSource).toContain("data-chat-timeline-scroll");
-    expect(chatTimelineBubbleSource).toContain("followReasoningBottomRef");
-    expect(viewportSource).toContain("data-reasoning-scroll");
+    expect(chatTimelineBubbleSource).toContain("data-chat-reasoning-expand");
+    expect(chatTimelineBubbleSource).not.toContain("followReasoningBottomRef");
+    expect(appSource).toContain("onExpandReasoning={openReasoningCenterStage}");
   });
 
   test("permission decisions restore the same chat anchor after the prompt leaves", () => {

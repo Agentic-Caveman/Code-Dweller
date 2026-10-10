@@ -40,6 +40,7 @@ export interface CompactRunResult {
   fallbackInstalled: boolean;
   continuationPayload: string;
   continuationInjectionOrderCorrect: boolean;
+  rawTailStartMessageId?: string | null;
   systemNotice: string;
   estimatedContextAfter: number;
   cumulativeInferredTokensBefore: number;

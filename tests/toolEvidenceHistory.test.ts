@@ -219,16 +219,13 @@ function verbatimPair(id: string, output: string) {
 }
 
 describe("full tool transcript replay (§6.4)", () => {
-  // "Frontier" is the provider, not the payment method: an API key and a
-  // subscription reach the same models and both replay the full transcript.
-  // This used to except subscription, so one model behaved differently
-  // depending on how it was paid for — captured, then ignored unless the user
-  // happened to have the checkbox on.
-  test("frontier routes force full transcript replay however they are paid for", () => {
-    expect(shouldKeepFullToolTranscriptForRoute("frontier", false)).toBe(true);
-    expect(shouldKeepFullToolTranscriptForRoute("subscription", false)).toBe(true);
-    expect(shouldKeepFullToolTranscriptForRoute("local", false)).toBe(false);
-    expect(shouldKeepFullToolTranscriptForRoute("local", true)).toBe(true);
+  test("frontier and local routes each obey their own transcript preference", () => {
+    expect(shouldKeepFullToolTranscriptForRoute("frontier", false, false)).toBe(false);
+    expect(shouldKeepFullToolTranscriptForRoute("subscription", false, false)).toBe(false);
+    expect(shouldKeepFullToolTranscriptForRoute("frontier", false, true)).toBe(true);
+    expect(shouldKeepFullToolTranscriptForRoute("subscription", false, true)).toBe(true);
+    expect(shouldKeepFullToolTranscriptForRoute("local", false, true)).toBe(false);
+    expect(shouldKeepFullToolTranscriptForRoute("local", true, false)).toBe(true);
   });
 
   const turn = assistant({

@@ -1,9 +1,14 @@
 import { listen, emit, type UnlistenFn } from "@tauri-apps/api/event";
-import { WebviewWindow, getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
+import { WebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { availableMonitors } from "@tauri-apps/api/window";
 import { load, type Store } from "@tauri-apps/plugin-store";
 import { panelGetRuntimePaths, type PanelRuntimePaths } from "../ipc/commands";
 import { useSessionUiStore, type PersistedSessionPanelState } from "../stores/sessionUiStore";
+import {
+  useWorkspaceDisclosureStore,
+  workspaceDisclosureFor,
+  type WorkspaceDisclosure,
+} from "../stores/workspaceDisclosureStore";
 import {
   openSessionWorkspaceSurface,
   closeSessionWorkspaceSurface,
@@ -208,16 +213,17 @@ function panelStateForSession(sessionId: string, panelId: PanelId) {
  * in-window shape of a panel is now always a grid surface, never an aside
  * floating over the conversation.
  *
- * The viewport maps onto the code surface it always drew: opening it means
- * "show me the files", which the grid already had a kind for.
+ * Code and Live Diff map directly to their real workspace surfaces. Detached
+ * windows render those same surfaces; there is no legacy multipurpose viewport.
  */
 const WORKSPACE_HOSTED_PANELS = {
+  files: "files",
+  diff: "diff",
   artifacts: "artifacts",
   browser: "browser",
   console: "console",
   agents: "agents",
   projectRoot: "projectRoot",
-  viewport: "files",
 } as const satisfies Partial<Record<PanelId, WorkspaceSurfaceKind>>;
 
 /** Whether the workspace split layout hosts this panel as a surface. */
@@ -257,6 +263,44 @@ export async function openPanelDocked(panelId: PanelId, explicitSessionId: strin
   }
   useSessionUiStore.getState().setPanelModeForSession(sessionId, panelId, "docked");
   await persistPanelSessionState(sessionId);
+}
+
+/**
+ * Return a detached workspace panel to the workstation that is on screen now.
+ *
+ * `parentSessionId` identifies the Main agent/session this panel belongs to.
+ * That relationship survives pop-out and controls what content the panel
+ * renders, but it does not identify a target position or private workspace.
+ * The application has one shared workstation layout that can host many Main
+ * surfaces at once, so `Caveman 25 · Diff` can dock into the layout even when
+ * Caveman 25 has moved, is tabbed elsewhere, or is not currently visible.
+ *
+ * The surface is inserted before the detached window is closed. If routing or
+ * persistence fails, the user keeps the live detached panel instead of losing
+ * it after a best-effort event.
+ */
+export async function dockDetachedPanelIntoCurrentWorkstation(
+  panelId: PanelId,
+  parentSessionId: string,
+): Promise<void> {
+  const parent = parentSessionId.trim();
+  if (!parent) throw new Error("Detached panels require a parent session.");
+  const hostedKind = workspaceHostedKind(panelId);
+  if (!hostedKind) {
+    await openPanelDocked(panelId, parent);
+    return;
+  }
+
+  openSessionWorkspaceSurface(parent, {
+    id: hostedKind,
+    kind: hostedKind,
+    title: PANEL_CONFIG[panelId].chromeTitle,
+  });
+  useSessionUiStore.getState().setPanelModeForSession(parent, panelId, "closed");
+  await persistPanelSessionState(parent);
+
+  const detached = await WebviewWindow.getByLabel(panelLabel(panelId, parent)).catch(() => null);
+  if (detached) await detached.close().catch(() => undefined);
 }
 
 export async function closePanel(panelId: PanelId, explicitSessionId: string): Promise<void> {
@@ -326,22 +370,50 @@ export async function detachPanel(panelId: PanelId, explicitSessionId: string): 
 }
 
 export async function requestDockFromDetached(panelId: PanelId, sessionId: string): Promise<void> {
-  const ownerSessionId = sessionId.trim();
-  if (!ownerSessionId) throw new Error("Detached panels require an owning session.");
+  const parentSessionId = sessionId.trim();
+  if (!parentSessionId) throw new Error("Detached panels require a parent session.");
   try {
-    await emit(PANEL_DOCK_REQUESTED_EVENT, { panelId, sessionId: ownerSessionId });
+    await emit(PANEL_DOCK_REQUESTED_EVENT, { panelId, parentSessionId });
   } catch (error) {
     console.warn("[panel] dock request emit failed", { panelId, error });
     throw error;
   }
-  await getCurrentWebviewWindow().close();
+  // The main window closes us only after it has inserted the panel into the
+  // current workstation layout. Closing here made Dock destructive on any
+  // routing failure: the detached panel vanished even though nothing docked.
 }
 
 export async function listenForPanelDockRequests(handler: (panelId: PanelId, sessionId: string) => void): Promise<UnlistenFn> {
-  return listen<{ panelId: PanelId; sessionId?: string | null }>(PANEL_DOCK_REQUESTED_EVENT, (event) => {
-    const ownerSessionId = event.payload.sessionId?.trim();
-    if (PANEL_IDS.includes(event.payload.panelId) && ownerSessionId) handler(event.payload.panelId, ownerSessionId);
+  return listen<{ panelId: PanelId; parentSessionId?: string | null }>(PANEL_DOCK_REQUESTED_EVENT, (event) => {
+    const parentSessionId = event.payload.parentSessionId?.trim();
+    if (PANEL_IDS.includes(event.payload.panelId) && parentSessionId) handler(event.payload.panelId, parentSessionId);
   });
+}
+
+function workspaceDisclosureKey(sessionId: string): string {
+  return `session.${sessionKey(sessionId)}.workspaceDisclosure`;
+}
+
+/** Workspace disclosure choices live beside the session's panel state. */
+export async function persistWorkspaceDisclosure(sessionId: string): Promise<void> {
+  const ownerSessionId = sessionId.trim();
+  if (!ownerSessionId) return;
+  const store = await getPanelStore();
+  if (!store) return;
+  await store.set(workspaceDisclosureKey(ownerSessionId), workspaceDisclosureFor(useWorkspaceDisclosureStore.getState(), ownerSessionId));
+  await store.save();
+}
+
+/** Restore one session's Workspace disclosure choices after a reload. */
+export async function loadWorkspaceDisclosure(sessionId: string): Promise<void> {
+  const ownerSessionId = sessionId.trim();
+  if (!ownerSessionId) return;
+  const store = await getPanelStore();
+  if (!store) return;
+  const disclosure = await store.get<WorkspaceDisclosure>(workspaceDisclosureKey(ownerSessionId));
+  if (disclosure && typeof disclosure === "object" && disclosure.sections && typeof disclosure.sections === "object") {
+    useWorkspaceDisclosureStore.getState().hydrate(ownerSessionId, disclosure);
+  }
 }
 
 export async function loadAllPanelBounds(sessionId: string): Promise<void> {
@@ -349,6 +421,7 @@ export async function loadAllPanelBounds(sessionId: string): Promise<void> {
   if (!ownerSessionId) return;
   const store = await getPanelStore();
   if (!store) return;
+  await loadWorkspaceDisclosure(ownerSessionId);
   const saved = await store.get<PersistedSessionPanelState>(panelStateKey(ownerSessionId));
   if (saved && saved.panels && Array.isArray(saved.dockOrder)) {
     useSessionUiStore.getState().hydratePanelStateForSession(ownerSessionId, {

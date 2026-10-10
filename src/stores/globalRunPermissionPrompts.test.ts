@@ -72,6 +72,30 @@ describe("global run permission prompts (B2)", () => {
     ).toBe(0);
   });
 
+  test("an open but unfocused worker surface owns its prompt instead of duplicating it globally", () => {
+    usePermissionStore.getState().enqueueRequest(
+      runRequest("sess-coding-2", "perm-1", "CODING 2", "sess-caveman"),
+    );
+
+    // Parent A is focused; worker B's surface is mounted but not focused. B
+    // renders the request in context, so the app-level layer must not add a
+    // second actionable card for the same request id.
+    expect(
+      globalRunPermissionPrompts(
+        usePermissionStore.getState(),
+        "sess-caveman",
+        new Set(["sess-coding-2"]),
+      ).length,
+    ).toBe(0);
+    expect(
+      globalRunPermissionPrompts(
+        usePermissionStore.getState(),
+        "sess-caveman",
+        new Set(["sess-other"]),
+      ).length,
+    ).toBe(1);
+  });
+
   test("multiple workers waiting simultaneously surface independently with their own labels", () => {
     const store = usePermissionStore.getState();
     store.enqueueRequest(runRequest("sess-coding-1", "perm-1", "CODING 1", "sess-caveman"));

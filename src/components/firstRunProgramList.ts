@@ -12,6 +12,7 @@ export type ProgramDefinition = {
 
 export type ProgramChoice = {
   executable: string | null;
+  candidates: string[];
   selected: boolean;
   source: ProgramSource;
 };
@@ -31,7 +32,7 @@ export function blankProgramChoices(source: ProgramSource): Record<string, Progr
   return Object.fromEntries(
     INITIAL_PROGRAMS.map(({ command }) => [
       command,
-      { executable: null, selected: false, source },
+      { executable: null, candidates: [], selected: false, source },
     ]),
   );
 }
@@ -39,16 +40,31 @@ export function blankProgramChoices(source: ProgramSource): Record<string, Progr
 export function choicesFromScan(
   entries: FlintCapabilityScanEntry[],
 ): Record<string, ProgramChoice> {
-  const byCommand = new Map(entries.map((entry) => [entry.command, entry.executable]));
+  const byCommand = new Map(entries.map((entry) => [entry.command, entry]));
   return Object.fromEntries(
     INITIAL_PROGRAMS.map(({ command }) => {
-      const executable = byCommand.get(command) ?? null;
+      const entry = byCommand.get(command);
+      const candidates = entry?.candidates ?? (entry?.executable ? [entry.executable] : []);
+      const executable = entry?.executable ?? candidates[0] ?? null;
       return [
         command,
-        { executable, selected: executable !== null, source: "automatic" as const },
+        { executable, candidates, selected: executable !== null, source: "automatic" as const },
       ];
     }),
   );
+}
+
+export function withAutomaticProgramChoice(
+  choices: Record<string, ProgramChoice>,
+  command: string,
+  executable: string,
+): Record<string, ProgramChoice> {
+  const choice = choices[command];
+  if (!choice?.candidates.includes(executable)) return choices;
+  return {
+    ...choices,
+    [command]: { ...choice, executable, source: "automatic" },
+  };
 }
 
 export function withManualProgramChoice(
@@ -58,7 +74,12 @@ export function withManualProgramChoice(
 ): Record<string, ProgramChoice> {
   return {
     ...choices,
-    [command]: { executable, selected: true, source: "manual" },
+    [command]: {
+      executable,
+      candidates: [executable, ...(choices[command]?.candidates ?? []).filter((candidate) => candidate !== executable)],
+      selected: true,
+      source: "manual",
+    },
   };
 }
 

@@ -8,10 +8,9 @@
 //!
 //! Two properties are structural rather than configurable:
 //!
-//! * **Streaming.** Files are read a line at a time, so memory is bounded by
-//!   the longest line and there is no file size at which searching stops being
-//!   possible. A file too large to hold in memory is not a file that may go
-//!   unsearched.
+//! * **Streaming.** Files are read a line at a time without a whole-file
+//!   allocation. A single pathological, newline-free line is explicitly
+//!   refused after the bounded line budget rather than exhausting memory.
 //! * **Deterministic order.** Directory entries are sorted before descending,
 //!   so repeated searches return identical results and a bounded result set is
 //!   a stable prefix rather than an accident of filesystem layout.
@@ -259,6 +258,7 @@ pub(crate) enum FileOutcome {
     /// wants to say "skipped a binary" must not pay to scan one.
     Binary { count: usize },
     Unreadable(String),
+    Interrupted(FlintError),
 }
 
 /// What a caller wants done about NUL-bearing input.
@@ -304,6 +304,30 @@ pub(crate) enum BinaryPolicy {
 /// Enough line numbers to aim several ranged reads, few enough that a file with
 /// thousands of matches cannot bloat the answer it is meant to keep small.
 const MAX_REPORTED_MATCH_LINES: usize = 32;
+// A .asar/other binary with no line breaks must not turn one grep invocation
+// into a gigabyte-scale allocation and regex match. Failure is explicit.
+const MAX_SEARCH_LINE_BYTES: usize = 16 * 1024 * 1024;
+
+fn read_bounded_search_line<R: std::io::BufRead>(
+    reader: &mut R,
+    buffer: &mut Vec<u8>,
+) -> std::io::Result<usize> {
+    use std::io::{BufRead, Read};
+    let read = reader
+        .take((MAX_SEARCH_LINE_BYTES + 1) as u64)
+        .read_until(b'\n', buffer)?;
+    if buffer.len() > MAX_SEARCH_LINE_BYTES
+        || (buffer.len() == MAX_SEARCH_LINE_BYTES
+            && buffer.last() != Some(&b'\n')
+            && !reader.fill_buf()?.is_empty())
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "search input has a line exceeding 16 MiB; extract the archive or search smaller source files",
+        ));
+    }
+    Ok(read)
+}
 
 /// Walk `absolute` depth-first in sorted order, collecting files. `display` is
 /// the reusable, non-verbatim caller-facing prefix; it is never used for I/O.
@@ -359,7 +383,7 @@ pub(crate) fn match_file(
     spec: ContextSpec,
     binary: BinaryPolicy,
 ) -> FileOutcome {
-    use std::io::{BufRead, BufReader, Read};
+    use std::io::{BufReader, Read};
 
     // The head probe is the CHEAP answer, and it is only cheap because it is
     // also incomplete: a NUL past the first kilobyte is invisible to it. That
@@ -404,11 +428,23 @@ pub(crate) fn match_file(
     let exact_count = matches!(binary, BinaryPolicy::Report { exact_count: true });
     let mut is_binary = false;
     loop {
+        if let Err(error) = io.assert_within_deadline_public() {
+            return FileOutcome::Interrupted(error);
+        }
         buffer.clear();
-        match reader.read_until(b'\n', &mut buffer) {
+        match read_bounded_search_line(&mut reader, &mut buffer) {
             Ok(0) => break,
             Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
+                return FileOutcome::Interrupted(FlintError::runtime(
+                    super::error::FlintErrorCode::ExecutionFailed,
+                    error.to_string(),
+                ));
+            }
             Err(error) => return FileOutcome::Unreadable(error.to_string()),
+        }
+        if let Err(error) = io.assert_within_deadline_public() {
+            return FileOutcome::Interrupted(error);
         }
         while matches!(buffer.last(), Some(b'\n') | Some(b'\r')) {
             buffer.pop();
@@ -436,6 +472,9 @@ pub(crate) fn match_file(
             hit.after.len() < context_lines
         });
         let selected = index > start_after_line && (pattern.is_match(&line) != invert);
+        if let Err(error) = io.assert_within_deadline_public() {
+            return FileOutcome::Interrupted(error);
+        }
         if spec.wanted() {
             if selected {
                 // Flush the before-window first, skipping anything already
@@ -796,6 +835,7 @@ pub(crate) fn search_tree(
                 class: SkipClass::MightMatch,
                 size_bytes: Some(size),
             }),
+            FileOutcome::Interrupted(error) => return Err(error),
         }
     }
     if representative {

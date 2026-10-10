@@ -1,4 +1,5 @@
 import type { PendingDiff } from "../ipc/codeMode";
+import type { GitDiffLine } from "./gitDiffModel";
 
 // Shared pure diff-row assembler used by both the Live Diff tab and the inline
 // chat diff cards. Kept framework-free so the row model is unit-testable and so
@@ -87,4 +88,30 @@ export function buildDiffRows(diff: Pick<PendingDiff, "oldContent" | "newContent
   }
 
   return rows;
+}
+
+/**
+ * Renders a staged edit through the same pipeline as a git diff.
+ *
+ * A pending edit arrives as whole old/new contents (or a precomputed preview)
+ * rather than as a patch, which is why it once had a renderer of its own —
+ * and that renderer drifted: one line-number column instead of two, no word
+ * or syntax highlighting, its own colour table. Emitting a unified patch here
+ * instead means the staged preview, the git body and the chat cards are the
+ * same rows with the same treatment.
+ */
+export function pendingDiffLines(
+  diff: Pick<PendingDiff, "oldContent" | "newContent" | "previewRows">,
+): GitDiffLine[] {
+  const rows = buildDiffRows(diff);
+  if (rows.length === 0) return [];
+  // A bounded preview can start partway down the file; anchor the synthetic
+  // hunk at its first row so the numbers stay the file's own.
+  const start = rows[0].lineNumber || 1;
+  const oldCount = rows.filter((row) => row.type !== "add").length;
+  const newCount = rows.filter((row) => row.type !== "rem").length;
+  return [
+    { type: "hunk", text: `@@ -${start},${oldCount} +${start},${newCount} @@` },
+    ...rows.map((row) => ({ type: row.type, text: `${row.prefix}${row.code}` })),
+  ];
 }

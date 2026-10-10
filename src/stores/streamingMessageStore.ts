@@ -1,4 +1,10 @@
 import { create } from "zustand";
+import {
+  clearUiStreamActivity,
+  recordUiStreamActivity,
+  recordUiStreamStarted,
+  recordUiStreamStopped,
+} from "../diagnostics/uiLagFlightRecorder";
 
 type StreamingListener = () => void;
 
@@ -226,6 +232,7 @@ function flushVisualState(messageId: string, animate = true): void {
   const contentChanged = nextContent !== record.displayedContent;
   const reasoningChanged = record.activeReasoningContent !== record.displayedReasoningContent;
   if (!contentChanged && !reasoningChanged) return;
+  recordUiStreamActivity("visualFlush");
 
   if (contentChanged) rebuildVisualContent(record, nextContent, animate);
   record.displayedReasoningContent = record.activeReasoningContent;
@@ -260,9 +267,13 @@ export function notifyStreamingMessage(
   record.activeContent = content;
   record.activeReasoningContent = reasoningContent ?? record.activeReasoningContent;
   record.status = "streaming";
+  recordUiStreamActivity("notify");
   // Straight through to the timeline, not batched with the visual frame: the
   // row is where this reasoning lives, so it has to grow as the tokens land.
-  if (record.activeReasoningContent !== previousReasoning) emitReasoningStream(messageId);
+  if (record.activeReasoningContent !== previousReasoning) {
+    recordUiStreamActivity("reasoningEmit");
+    emitReasoningStream(messageId);
+  }
   // The mirrored store fields are write-only for rendering: nothing subscribes to
   // this store with a selector, and every getState() consumer reads the record
   // through recordFor() instead. So the mirror only has to be correct when
@@ -304,6 +315,7 @@ export const useStreamingMessageStore = create<StreamingMessageStore>((set, get)
     const record = createRecord();
     record.status = "streaming";
     streams.set(messageId, record);
+    recordUiStreamStarted(messageId);
     set({
       activeMessageId: messageId,
       content: "",
@@ -434,6 +446,7 @@ export const useStreamingMessageStore = create<StreamingMessageStore>((set, get)
     cancelVisualFrame(record);
     flushVisualState(messageId, false);
     record.status = "stopped";
+    recordUiStreamStopped(messageId);
     syncActiveState(messageId);
   },
   clearStream: (messageId) => {
@@ -441,6 +454,7 @@ export const useStreamingMessageStore = create<StreamingMessageStore>((set, get)
       const record = recordFor(messageId);
       if (record) cancelVisualFrame(record);
       streams.delete(messageId);
+      recordUiStreamStopped(messageId);
       if (get().activeMessageId === messageId) {
         set({
           activeMessageId: null,
@@ -456,6 +470,7 @@ export const useStreamingMessageStore = create<StreamingMessageStore>((set, get)
     }
     for (const record of streams.values()) cancelVisualFrame(record);
     streams.clear();
+    clearUiStreamActivity();
     set({
       activeMessageId: null,
       content: "",

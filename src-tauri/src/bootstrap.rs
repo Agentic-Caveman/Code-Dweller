@@ -37,6 +37,8 @@ use tauri::AppHandle;
 pub struct BootstrapSummary {
     pub data_root: String,
     pub app_version: String,
+    pub build_commit: &'static str,
+    pub build_id: &'static str,
     pub seeded_preferences: bool,
     pub seeded_feature_flags: bool,
     pub seeded_oauth_providers: bool,
@@ -79,6 +81,9 @@ fn seed_default_files(
     paths: &CodeDwellerPaths,
 ) -> CommandResult<BootstrapSummary> {
     let app_version = app.package_info().version.to_string();
+    let build_commit = env!("CODE_DWELLER_BUILD_COMMIT");
+    let build_id = env!("CODE_DWELLER_BUILD_ID");
+    eprintln!("[code-dweller] version={app_version} build_commit={build_commit} build_id={build_id}");
 
     let seeded_preferences = seed_preferences(&app_version, paths)?;
     let seeded_feature_flags = seed_feature_flags(paths)?;
@@ -99,6 +104,8 @@ fn seed_default_files(
     Ok(BootstrapSummary {
         data_root: paths.data_root.to_string_lossy().to_string(),
         app_version,
+        build_commit,
+        build_id,
         seeded_preferences,
         seeded_feature_flags,
         seeded_oauth_providers,
@@ -176,15 +183,9 @@ fn seed_preferences(app_version: &str, paths: &CodeDwellerPaths) -> CommandResul
         "userName": "User",
         "accentColor": "orange",
         "density": "balanced",
-        "viewportDefaultOpen": false,
-        "viewportOpen": false,
         "agentsOpen": false,
-        "viewportDetached": false,
-        "viewportDetachedBounds": { "x": 120, "y": 120, "width": 520, "height": 460 },
         "agentsDetached": false,
         "agentsDetachedBounds": { "x": 660, "y": 120, "width": 460, "height": 600 },
-        "rightColumnSplit": 0.5,
-        "rightColumnTopPanel": "viewport",
         "autoCompactEnabled": true,
         "knowledgeBookmarkThreshold": 5,
         "chatgptSubscriptionReasoningEffort": "medium",
@@ -195,6 +196,7 @@ fn seed_preferences(app_version: &str, paths: &CodeDwellerPaths) -> CommandResul
         "version": app_version,
         "wslRuntimeEnabled": false,
         "wslMigrationNoticeShown": false,
+        "executionCapacity": { "mode": "default" },
     });
     seed_json_if_missing(&paths.config.join("app.json"), &preferences)
 }
@@ -457,6 +459,7 @@ mod tests {
         assert_eq!(prefs["knowledgeBookmarkThreshold"], 5);
         assert_eq!(prefs["chatgptSubscriptionReasoningEffort"], "medium");
         assert_eq!(prefs["xaiSubscriptionReasoningEffort"], "medium");
+        assert_eq!(prefs["executionCapacity"]["mode"], "default");
 
         assert!(seed_feature_flags(&paths).unwrap());
         assert!(!seed_feature_flags(&paths).unwrap());
@@ -517,11 +520,15 @@ mod tests {
         assert!(caveman.contains("# Session Context"));
         assert!(caveman.contains("{{agentName}}"));
         assert!(caveman.contains("## Where to find things"));
-        assert!(caveman.contains("The cave:"));
-        assert!(caveman.contains("Project source root:"));
-        // Task artifact rule: three-case form — default to the_cave, explicit
-        // destination uses the permission system, permission-control is hard deny.
+        assert!(caveman.contains("Current task workspace: defined by the live session"));
+        assert!(!caveman.contains("The cave: `"));
+        assert!(!caveman.contains("Project source root:"));
+        assert!(!caveman.contains(&paths.source_root.to_string_lossy().as_ref()));
+        assert!(!caveman.contains(&paths.the_cave.to_string_lossy().as_ref()));
+        // Task artifact defaults are relative to the live effective workspace;
+        // explicit destinations still use the normal permission system.
         assert!(caveman.contains("when the user does not specify an output location"));
+        assert!(caveman.contains("`the_cave` directory beneath the live effective workspace"));
         assert!(
             caveman.contains("Only permission/security-control mutation is an absolute hard deny")
         );

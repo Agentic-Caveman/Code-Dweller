@@ -26,11 +26,19 @@ use uuid::Uuid;
 
 const OAUTH_CONFIG_FILE: &str = "oauth-providers.json";
 const PENDING_XAI_OAUTH_FILE: &str = "xai-oauth-pending.json";
+const SUBSCRIPTION_STATE_FILE: &str = "subscription-state.json";
 const BUNDLED_OAUTH_PROVIDERS: &str = include_str!("../../config/oauth-providers.json");
 const DEFAULT_SUBSCRIPTION_PROVIDER: &str = "chatgpt";
+const CLINE_PASS_SUBSCRIPTION_PROVIDER: &str = "cline-pass";
+const CLINE_PASS_PLAN_REQUIRED_ERROR: &str =
+    "Your Cline account has no active Cline Pass plan. Subscribe at https://app.cline.bot/dashboard/subscription?personal=true.";
+const CLINE_PASS_ORGANIZATION_ERROR: &str =
+    "Cline Pass inference requires a personal Cline account. Switch away from the organization account and reconnect.";
+const CLINE_PASS_CATALOG_ERROR_PREFIX: &str = "Cline Pass model catalog unavailable:";
+const CLINE_PASS_ACCOUNT_ERROR_PREFIX: &str = "Cline Pass account check failed:";
 const XAI_SUBSCRIPTION_PROVIDER: &str = "xai";
 const CLAUDE_SUBSCRIPTION_PROVIDER: &str = "claude-subscription";
-const CODEX_CATALOG_COMPAT_VERSION: &str = "0.153.0";
+const CODEX_CATALOG_COMPAT_VERSION: &str = "0.155.1";
 
 const ACCESS_TOKEN_SAFETY_WINDOW_MS: u64 = 60_000;
 const MODEL_CATALOG_CACHE_TTL_MS: u64 = 15 * 60 * 1000;
@@ -59,6 +67,7 @@ struct ProviderSubscriptionInner {
     claude_oauth_flow: Option<ClaudeOAuthFlowState>,
     model_catalog: Option<CachedSubscriptionModelCatalog>,
     catalog_refresh: Arc<tokio::sync::Mutex<()>>,
+    cline_token_refresh: Arc<tokio::sync::Mutex<()>>,
 }
 
 #[derive(Clone)]
@@ -133,6 +142,12 @@ pub struct SubscriptionModel {
     /// catalogs do not send one, so this is what actually orders these lists.
     #[serde(default)]
     declared_release_at: Option<i64>,
+    /// Whether Fast mode is available for this subscription model. Usually
+    /// derived from the live catalog, with documented public-model fallbacks.
+    #[serde(default)]
+    supports_fast: bool,
+    #[serde(default)]
+    is_free: bool,
 }
 
 impl SubscriptionModel {
@@ -164,9 +179,14 @@ pub struct SubscriptionProviderConfig {
     token_endpoint: String,
     device_redirect_uri: String,
     verification_uri: String,
-    responses_endpoint: String,
+    #[serde(alias = "responses_endpoint")]
+    inference_endpoint: String,
     #[serde(default)]
     models_endpoint: Option<String>,
+    #[serde(default)]
+    registration_endpoint: Option<String>,
+    #[serde(default)]
+    current_plan_endpoint: Option<String>,
     default_model: String,
     available_models: Vec<SubscriptionModel>,
     default_poll_interval_seconds: u64,
@@ -249,6 +269,13 @@ struct SubscriptionConfigLoad {
     source: String,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SubscriptionDurableState {
+    #[serde(default)]
+    reauth_required: BTreeMap<String, bool>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SubscriptionPendingStatus {
@@ -308,22 +335,66 @@ struct TokenResponse {
     expires_in: Option<u64>,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ClineTokenEnvelope {
+    success: bool,
+    data: Option<ClineTokenData>,
+    error: Option<String>,
+    message: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ClineTokenData {
+    access_token: String,
+    refresh_token: Option<String>,
+    expires_at: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct WorkOsDeviceAuthorizationResponse {
+    device_code: String,
+    user_code: String,
+    verification_uri: String,
+    verification_uri_complete: Option<String>,
+    expires_in: Option<u64>,
+    interval: Option<u64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct WorkOsTokenResponse {
+    access_token: Option<String>,
+    refresh_token: Option<String>,
+    error: Option<String>,
+    error_description: Option<String>,
+}
+
 impl SubscriptionState {
-    pub fn initialize(_paths: &CodeDwellerPaths) -> Self {
+    pub fn initialize(paths: &CodeDwellerPaths) -> Self {
+        let durable = load_subscription_durable_state(paths);
         let mut providers = BTreeMap::new();
         for provider_id in [
             DEFAULT_SUBSCRIPTION_PROVIDER,
+            CLINE_PASS_SUBSCRIPTION_PROVIDER,
             XAI_SUBSCRIPTION_PROVIDER,
             CLAUDE_SUBSCRIPTION_PROVIDER,
         ] {
-            let connected = secure_keyring::get(&credential_target(provider_id))
+            let has_credentials = secure_keyring::get(&credential_target(provider_id))
                 .ok()
                 .flatten()
                 .is_some();
+            let needs_reauth = has_credentials
+                && durable
+                    .reauth_required
+                    .get(provider_id)
+                    .copied()
+                    .unwrap_or(false);
             providers.insert(
                 provider_id.to_string(),
                 ProviderSubscriptionInner {
-                    connected,
+                    connected: has_credentials && !needs_reauth,
+                    needs_reauth,
                     ..ProviderSubscriptionInner::default()
                 },
             );
@@ -380,6 +451,15 @@ pub fn subscription_provider_for_model(paths: &CodeDwellerPaths, model_id: &str)
     if model_id.is_empty() {
         return None;
     }
+    // Cline Pass IDs carry a provider namespace, and its live catalog changes
+    // independently of the bundled OAuth config. The exact prefix is an
+    // unambiguous provider identity during session rehydration.
+    if ["cline-pass/", "cline-free/"].iter().any(|prefix| {
+        model_id.strip_prefix(prefix).is_some_and(|slug| !slug.is_empty())
+    })
+    {
+        return Some(CLINE_PASS_SUBSCRIPTION_PROVIDER.to_string());
+    }
     let config = load_subscription_config(paths).ok()?;
     config
         .providers
@@ -394,11 +474,11 @@ pub fn subscription_provider_for_model(paths: &CodeDwellerPaths, model_id: &str)
         .map(|(provider_id, _)| provider_id.clone())
 }
 
-pub fn subscription_responses_endpoint_for_provider(
+pub fn subscription_endpoint_for_provider(
     paths: &CodeDwellerPaths,
     provider_id: &str,
 ) -> CommandResult<String> {
-    Ok(subscription_provider_config(paths, provider_id)?.responses_endpoint)
+    Ok(subscription_provider_config(paths, provider_id)?.inference_endpoint)
 }
 
 /// Resolve a subscription model id (empty → the configured default) to its
@@ -414,6 +494,19 @@ pub fn subscription_model_target_for_provider(
     } else {
         model_id.to_string()
     };
+    if provider_id == CLINE_PASS_SUBSCRIPTION_PROVIDER
+        && resolved.starts_with("cline-pass/")
+    {
+        return Ok((
+            resolved.clone(),
+            effective_subscription_context_window_for_provider(
+                provider_id,
+                &resolved,
+                128_000,
+            ),
+            Some(8_192),
+        ));
+    }
     let model = config
         .available_models
         .iter()
@@ -437,12 +530,25 @@ pub(crate) async fn subscription_model_target_for_provider_live(
     model_id: &str,
 ) -> CommandResult<(String, u32, Option<u32>, Option<Vec<String>>, Option<String>)> {
     let config = subscription_provider_config(paths, provider_id)?;
+    let models = subscription_models_for_provider(app, paths, state, provider_id).await?;
     let resolved = if model_id.trim().is_empty() {
-        config.default_model.clone()
+        let configured = models.iter().find(|model| model.id == config.default_model);
+        if provider_id == CLINE_PASS_SUBSCRIPTION_PROVIDER {
+            configured
+                .or_else(|| models.first())
+                .map(|model| model.id.clone())
+                .unwrap_or_default()
+        } else {
+            config.default_model.clone()
+        }
     } else {
         model_id.to_string()
     };
-    let models = subscription_models_for_provider(app, paths, state, provider_id).await?;
+    if resolved.is_empty() {
+        return Err(CommandError::SubscriptionFailed(format!(
+            "No eligible models are available for {provider_id}."
+        )));
+    }
     let model = models.iter().find(|model| model.id == resolved).ok_or_else(|| {
         CommandError::SubscriptionFailed(format!(
             "Model '{resolved}' is not present in the current {provider_id} subscription catalog."
@@ -477,6 +583,41 @@ pub(crate) fn subscription_model_reasoning_for_provider(
         model.supported_reasoning_efforts.clone(),
         model.default_reasoning_effort.clone(),
     )
+}
+
+/// Whether the subscription route supports Fast for `model_id`. The live
+/// account catalog is preferred; configured public-model fallbacks cover rows
+/// whose provider listing has not caught up.
+pub(crate) fn subscription_model_supports_fast(
+    paths: &CodeDwellerPaths,
+    state: Option<&SubscriptionState>,
+    provider_id: &str,
+    model_id: &str,
+) -> bool {
+    let live = state.and_then(|state| {
+        state
+            .inner
+            .lock()
+            .unwrap()
+            .providers
+            .get(provider_id)
+            .and_then(|provider| provider.model_catalog.as_ref())
+            .and_then(|catalog| catalog.models.iter().find(|model| model.id == model_id))
+            .map(|model| model.supports_fast)
+    });
+    if let Some(live) = live {
+        return live;
+    }
+    subscription_provider_config(paths, provider_id)
+        .ok()
+        .and_then(|config| {
+            config
+                .available_models
+                .iter()
+                .find(|model| model.id == model_id)
+                .map(|model| model.supports_fast)
+        })
+        .unwrap_or(false)
 }
 
 /// Provider-owned context ceilings for subscription routes. The catalog may
@@ -523,9 +664,9 @@ pub async fn subscription_list_models(
 }
 
 /// Resolve a subscription catalog through the provider credential Code Dweller
-/// already owns. A fresh live catalog outranks bundled declarations; a bounded
-/// in-memory cache avoids a metadata GET on every generation. If the provider
-/// does not expose/authorize a catalog for this credential, the explicit
+/// already owns. A fresh live catalog is primary; only explicitly public model
+/// rollouts fill omissions, while all other models remain account-gated. If the
+/// provider does not expose/authorize a catalog for this credential, the
 /// provider-specific declarations remain the fallback.
 pub(crate) async fn subscription_models_for_provider(
     app: &AppHandle,
@@ -533,11 +674,86 @@ pub(crate) async fn subscription_models_for_provider(
     state: &SubscriptionState,
     provider_id: &str,
 ) -> CommandResult<Vec<SubscriptionModel>> {
-    let mut models = subscription_catalog_cached_or_fetch(
+    let provider_id = normalize_provider_id(Some(provider_id));
+    if provider_id == CLINE_PASS_SUBSCRIPTION_PROVIDER {
+        if !state.is_provider_connected(paths, &provider_id) {
+            return Ok(Vec::new());
+        }
+        if state.inner.lock().unwrap().providers.get(&provider_id)
+            .is_some_and(|provider| provider.pending.is_some())
+        {
+            return Ok(Vec::new());
+        }
+        let eligibility_error = match cline_pass_eligibility_error(app, paths, state).await {
+            Ok(error) => error,
+            Err(error) => {
+                let changed = update_cline_pass_status_error(
+                    state,
+                    Some(format!("{CLINE_PASS_ACCOUNT_ERROR_PREFIX} {error:?}")),
+                );
+                if changed {
+                    emit_status_changed(app, paths, state, &provider_id)?;
+                }
+                return Err(error);
+            }
+        };
+        let changed = if let Some(message) = eligibility_error {
+            let changed = update_cline_pass_status_error(state, Some(message.to_string()));
+            let mut inner = state.inner.lock().unwrap();
+            invalidate_model_catalog(
+                inner
+                    .providers
+                    .entry(provider_id.clone())
+                    .or_default(),
+            );
+            changed
+        } else {
+            update_cline_pass_status_error(state, None)
+        };
+        if changed {
+            emit_status_changed(app, paths, state, &provider_id)?;
+        }
+        if eligibility_error.is_some() {
+            return Ok(Vec::new());
+        }
+    }
+
+    let models_result = subscription_catalog_cached_or_fetch(
         state,
-        provider_id,
-        subscription_models_for_provider_inner(app, paths, state, provider_id),
-    ).await?;
+        &provider_id,
+        subscription_models_for_provider_inner(app, paths, state, &provider_id),
+    )
+    .await;
+    let mut models = match models_result {
+        Ok(models) => models,
+        Err(error) => {
+            if provider_id == CLINE_PASS_SUBSCRIPTION_PROVIDER {
+                let message = format!("{CLINE_PASS_CATALOG_ERROR_PREFIX} {error:?}");
+                if update_cline_pass_status_error(state, Some(message)) {
+                    emit_status_changed(app, paths, state, &provider_id)?;
+                }
+            }
+            return Err(error);
+        }
+    };
+
+    let public_fallback_id = match provider_id.as_str() {
+        DEFAULT_SUBSCRIPTION_PROVIDER => Some("gpt-6.1-sol"),
+        CLAUDE_SUBSCRIPTION_PROVIDER => Some("claude-sonnet-5-5"),
+        _ => None,
+    };
+    if let Some(fallback_id) = public_fallback_id {
+        if !models.iter().any(|model| model.id == fallback_id) {
+            if let Some(fallback) = subscription_provider_config(paths, &provider_id)?
+                .available_models
+                .into_iter()
+                .find(|model| model.id == fallback_id)
+            {
+                models.push(fallback);
+            }
+        }
+    }
+
     // Stamp the release date here rather than at each origin. A model can
     // arrive from the live catalog, the in-memory catalog cache, or the
     // bundled declarations deserialized straight out of the config file, and
@@ -549,7 +765,121 @@ pub(crate) async fn subscription_models_for_provider(
     for model in &mut models {
         model.declared_release_at = crate::model_releases::declared_release_date(&model.id);
     }
+    if provider_id == CLINE_PASS_SUBSCRIPTION_PROVIDER {
+        let _ = update_cline_pass_status_error(state, None);
+        emit_status_changed(app, paths, state, &provider_id)?;
+    }
     Ok(models)
+}
+
+async fn cline_pass_eligibility_error(
+    app: &AppHandle,
+    paths: &CodeDwellerPaths,
+    state: &SubscriptionState,
+) -> CommandResult<Option<&'static str>> {
+    let config = subscription_provider_config(paths, CLINE_PASS_SUBSCRIPTION_PROVIDER)?;
+    let endpoint = config.current_plan_endpoint.as_deref().ok_or_else(|| {
+        CommandError::SubscriptionFailed("Cline Pass plan endpoint is not configured.".to_string())
+    })?;
+    let mut token = subscription_access_token(
+        app,
+        paths,
+        state,
+        CLINE_PASS_SUBSCRIPTION_PROVIDER,
+        false,
+    )
+    .await?;
+    let client = subscription_client()?;
+    let plan_request = |token: &str| {
+        apply_cline_pass_headers(client.get(endpoint), None)
+            .bearer_auth(cline_pass_api_key(token))
+            .header("content-type", "application/json")
+            .header("accept", "application/json")
+    };
+    let mut response = plan_request(&token).send().await.map_err(|error| {
+        CommandError::SubscriptionFailed(format!("fetch Cline account plan: {error}"))
+    })?;
+    if response.status() == reqwest::StatusCode::UNAUTHORIZED {
+        token = subscription_access_token(app, paths, state, CLINE_PASS_SUBSCRIPTION_PROVIDER, true).await?;
+        response = plan_request(&token).send().await.map_err(|error| {
+            CommandError::SubscriptionFailed(format!("retry Cline account plan: {error}"))
+        })?;
+    }
+    let status = response.status();
+    let body = response.text().await.unwrap_or_default();
+    let lower = body.to_ascii_lowercase();
+    if lower.contains("organization accounts cannot use individual model inference subscriptions") {
+        return Ok(Some(CLINE_PASS_ORGANIZATION_ERROR));
+    }
+    if status.as_u16() == 401 {
+        handle_subscription_unauthorized(app, paths, state, CLINE_PASS_SUBSCRIPTION_PROVIDER)?;
+        return Err(CommandError::SubscriptionFailed(
+            "Your Cline account connection needs refreshing. Sign in again.".to_string(),
+        ));
+    }
+    if status == reqwest::StatusCode::NOT_FOUND || lower.contains("no plan found for user") {
+        return Ok(Some(CLINE_PASS_PLAN_REQUIRED_ERROR));
+    }
+    if !status.is_success() {
+        let detail = redact_token_like_values(&body);
+        return Err(CommandError::SubscriptionFailed(format!(
+            "Cline account plan request failed: HTTP {status}: {}",
+            detail.chars().take(240).collect::<String>()
+        )));
+    }
+    let mut value = serde_json::from_str::<Value>(&body).map_err(|error| {
+        CommandError::SubscriptionFailed(format!("parse Cline account plan: {error}"))
+    })?;
+    match value.get("success").and_then(Value::as_bool) {
+        Some(true) => value = value.get("data").cloned().unwrap_or(Value::Null),
+        Some(false) => {
+            let detail = value
+                .get("error")
+                .or_else(|| value.get("message"))
+                .and_then(Value::as_str)
+                .unwrap_or("Cline account plan request failed.");
+            return Err(CommandError::SubscriptionFailed(format!(
+                "Cline account plan request failed: {detail}"
+            )));
+        }
+        None => {}
+    }
+    let Some(plan) = value.get("plan").filter(|plan| !plan.is_null()) else {
+        return Ok(Some(CLINE_PASS_PLAN_REQUIRED_ERROR));
+    };
+    if plan
+        .get("type")
+        .and_then(Value::as_str)
+        .is_some_and(|kind| matches!(kind.to_ascii_lowercase().as_str(), "team" | "teams" | "organization"))
+    {
+        return Ok(Some(CLINE_PASS_ORGANIZATION_ERROR));
+    }
+    Ok(None)
+}
+
+fn update_cline_pass_status_error(state: &SubscriptionState, message: Option<String>) -> bool {
+    let mut inner = state.inner.lock().unwrap();
+    let provider = inner
+        .providers
+        .entry(CLINE_PASS_SUBSCRIPTION_PROVIDER.to_string())
+        .or_default();
+    match message {
+        Some(message) => {
+            let changed = provider.last_error.as_deref() != Some(message.as_str());
+            provider.last_error = Some(message);
+            changed
+        }
+        None if provider.last_error.as_deref().is_some_and(|current| {
+            current == CLINE_PASS_PLAN_REQUIRED_ERROR
+                || current == CLINE_PASS_ORGANIZATION_ERROR
+                || current.starts_with(CLINE_PASS_CATALOG_ERROR_PREFIX)
+                || current.starts_with(CLINE_PASS_ACCOUNT_ERROR_PREFIX)
+        }) => {
+            provider.last_error = None;
+            true
+        }
+        None => false,
+    }
 }
 
 async fn subscription_catalog_cached_or_fetch(
@@ -597,7 +927,9 @@ async fn subscription_models_for_provider_inner(
         .providers
         .get(&provider_id)
         .and_then(|provider| provider.model_catalog.as_ref())
-        .and_then(|catalog| catalog.etag.clone());
+        .and_then(|catalog| catalog.etag.clone())
+        // Capabilities can change without the recommendation feed changing.
+        .filter(|_| provider_id != CLINE_PASS_SUBSCRIPTION_PROVIDER);
     let client = subscription_client()?;
     let mut token = subscription_access_token(app, paths, state, &provider_id, false).await?;
     let mut response = fetch_subscription_model_catalog(
@@ -641,6 +973,11 @@ async fn subscription_models_for_provider_inner(
         // Catalog authorization is a capability distinction, not a request to
         // expose or replace credentials. Keep the declared model-specific
         // fallback for that route and never print the token.
+        if provider_id == CLINE_PASS_SUBSCRIPTION_PROVIDER {
+            return Err(CommandError::SubscriptionFailed(format!(
+                "Cline Pass model catalog is unavailable (HTTP {status}). Check your Cline account and refresh later."
+            )));
+        }
         if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
             return Ok(config.available_models);
         }
@@ -655,10 +992,49 @@ async fn subscription_models_for_provider_inner(
         .get(reqwest::header::ETAG)
         .and_then(|value| value.to_str().ok())
         .map(str::to_string);
-    let body = response.json::<Value>().await.map_err(|error| {
+    let mut body = response.json::<Value>().await.map_err(|error| {
         CommandError::SubscriptionFailed(format!("parse {provider_id} model catalog: {error}"))
     })?;
+    if provider_id == CLINE_PASS_SUBSCRIPTION_PROVIDER {
+        // The recommendation feed controls availability; the full catalog
+        // supplies capabilities, without adding models the feed did not offer.
+        let catalog_endpoint = reqwest::Url::parse(endpoint)
+            .and_then(|url| url.join("models"))
+            .map_err(|error| CommandError::SubscriptionFailed(format!("Cline model catalog URL: {error}")))?;
+        let fetch_catalog = |url| {
+            let request = apply_cline_pass_headers(client.get(url), None);
+            async move { request.send().await
+                .and_then(reqwest::Response::error_for_status)
+                .map_err(|error| CommandError::SubscriptionFailed(format!("fetch Cline model capabilities: {error}")))?
+                .json::<Value>().await
+                .map_err(|error| CommandError::SubscriptionFailed(format!("parse Cline model capabilities: {error}")))
+            }
+        };
+        // Cline's catalog omits the router's per-model reasoning declaration.
+        // Keep Cline's context limits and overlay only that declaration.
+        let (mut catalog, reasoning_catalog) = tokio::try_join!(
+            fetch_catalog(catalog_endpoint.as_str()),
+            fetch_catalog("https://openrouter.ai/api/v1/models"),
+        )?;
+        if let Some(rows) = catalog.get_mut("data").and_then(Value::as_array_mut) {
+            for row in rows {
+                if let Some(reasoning) = reasoning_catalog.get("data").and_then(Value::as_array)
+                    .into_iter().flatten()
+                    .find(|candidate| candidate.get("id") == row.get("id"))
+                    .and_then(|candidate| candidate.get("reasoning"))
+                {
+                    row["reasoning"] = reasoning.clone();
+                }
+            }
+        }
+        body = enrich_cline_pass_model_catalog(&body, &catalog);
+    }
     let models = normalize_subscription_model_catalog(&provider_id, &body);
+    if provider_id == CLINE_PASS_SUBSCRIPTION_PROVIDER && models.is_empty() {
+        return Err(CommandError::SubscriptionFailed(
+            "Cline's model feed returned no Cline Pass models. Refresh the catalog later or check your Cline Pass account.".to_string(),
+        ));
+    }
     // A successful live catalog is the entitlement authority for this account.
     // Do not union/fill it from bundled rows: that would expose Pro, preview,
     // Spark or special-access models to an account that was not offered them.
@@ -709,6 +1085,9 @@ async fn fetch_subscription_model_catalog(
                 .header("user-agent", "claude-cli/2.1.75")
                 .header("x-app", "cli");
         }
+        CLINE_PASS_SUBSCRIPTION_PROVIDER => {
+            request = apply_cline_pass_headers(request, None);
+        }
         _ => {
             request = request.bearer_auth(access_token);
         }
@@ -718,8 +1097,113 @@ async fn fetch_subscription_model_catalog(
     })
 }
 
+pub(crate) fn cline_pass_api_key(token: &str) -> String {
+    if token.to_ascii_lowercase().starts_with("workos:") {
+        token.to_string()
+    } else {
+        format!("workos:{token}")
+    }
+}
+
+pub(crate) fn apply_cline_pass_headers(
+    request: reqwest::RequestBuilder,
+    task_id: Option<&str>,
+) -> reqwest::RequestBuilder {
+    let request = request
+        .header("HTTP-Referer", "https://cline.bot")
+        .header("X-Title", "Code Dweller")
+        .header("X-IS-MULTIROOT", "false")
+        .header("X-CLIENT-TYPE", "code-dweller")
+        .header("X-CLIENT-VERSION", env!("CARGO_PKG_VERSION"))
+        .header("X-PLATFORM", std::env::consts::OS)
+        .header("X-PLATFORM-VERSION", std::env::consts::ARCH)
+        .header("X-CORE-VERSION", env!("CARGO_PKG_VERSION"))
+        .header("User-Agent", format!("CodeDweller/{}", env!("CARGO_PKG_VERSION")));
+    if let Some(task_id) = task_id {
+        request.header("X-Task-ID", task_id)
+    } else {
+        request
+    }
+}
+
+pub(crate) fn cline_pass_error_message(body: &str) -> Option<String> {
+    let lower = body.to_ascii_lowercase();
+    if lower.contains("organization accounts cannot use individual model inference subscriptions") {
+        return Some(CLINE_PASS_ORGANIZATION_ERROR.to_string());
+    }
+    if lower.contains("the user is not subscribed to required model plan")
+        || lower.contains("no access to clinepass subscription models yet")
+    {
+        return Some(CLINE_PASS_PLAN_REQUIRED_ERROR.to_string());
+    }
+    if lower.contains("clinepass limit")
+        && lower.contains("you have reached your")
+        && lower.contains("please try again later")
+    {
+        return Some(
+            "Your Cline Pass usage limit has been reached. Please try again later.".to_string(),
+        );
+    }
+    let redacted = redact_token_like_values(body)
+        .chars()
+        .take(240)
+        .collect::<String>();
+    (!redacted.is_empty()).then_some(redacted)
+}
+
+fn enrich_cline_pass_model_catalog(feed: &Value, catalog: &Value) -> Value {
+    let feed = feed.get("data").filter(|_| feed.get("success").and_then(Value::as_bool) == Some(true)).unwrap_or(feed);
+    let catalog = catalog.get("data").unwrap_or(catalog).as_array();
+    let mut models = Vec::new();
+    for (bucket, is_free) in [("clinePass", false), ("free", true)] {
+        for entry in feed.get(bucket).and_then(Value::as_array).into_iter().flatten() {
+            let Some(id) = entry.get("id").or_else(|| entry.get("slug")).and_then(Value::as_str) else { continue };
+            let slug = id.rsplit('/').next().unwrap_or(id);
+            let exact = catalog.into_iter().flatten().find(|row| row.get("id").and_then(Value::as_str) == Some(id));
+            let mut matches = catalog.into_iter().flatten().filter(|row| {
+                row.get("id").and_then(Value::as_str).and_then(|id| id.rsplit('/').next()) == Some(slug)
+            });
+            let first = matches.next();
+            let metadata = exact.or_else(|| if matches.next().is_none() { first } else { None });
+            let mut row = metadata.cloned().unwrap_or_else(|| entry.clone());
+            // Qwen's stable alias is absent from the router catalog. Cline's
+            // Qwen provider catalog advertises 1M context / 128K output.
+            if metadata.is_none() && slug == "qwen3.8-max" {
+                row["context_length"] = serde_json::json!(1_000_000);
+                row["max_output_tokens"] = serde_json::json!(131_072);
+                row["reasoning"] = serde_json::json!({
+                    "mandatory": false, "supported_efforts": ["low", "medium", "xhigh"],
+                    "default_enabled": true
+                });
+            }
+            row["id"] = Value::String(id.to_string());
+            row["slug"] = Value::String(id.to_string());
+            row["is_free"] = Value::Bool(is_free);
+            // Explicit route limits take precedence over the underlying model.
+            for (key, aliases) in [
+                ("context_window", &["context_window", "contextWindow"][..]),
+                ("max_context_window", &["max_context_window", "maxContextWindow"][..]),
+                ("max_tokens", &["max_tokens", "max_output_tokens", "maxOutputTokens"][..]),
+                ("reasoning", &["reasoning"][..]),
+            ] {
+                if let Some(value) = aliases.iter().find_map(|alias| entry.get(*alias)) {
+                    row[key] = value.clone();
+                }
+            }
+            models.push(row);
+        }
+    }
+    serde_json::json!({"clinePass": models})
+}
+
 fn normalize_subscription_model_catalog(provider_id: &str, body: &Value) -> Vec<SubscriptionModel> {
-    let raw_models = if provider_id == CLAUDE_SUBSCRIPTION_PROVIDER {
+    let cline_body = body
+        .get("data")
+        .filter(|_| body.get("success").and_then(Value::as_bool) == Some(true))
+        .unwrap_or(body);
+    let raw_models = if provider_id == CLINE_PASS_SUBSCRIPTION_PROVIDER {
+        cline_body.get("clinePass").and_then(Value::as_array)
+    } else if provider_id == CLAUDE_SUBSCRIPTION_PROVIDER {
         body.get("data").and_then(Value::as_array)
     } else {
         body.get("models")
@@ -736,6 +1220,17 @@ fn normalize_subscription_model_catalog(provider_id: &str, body: &Value) -> Vec<
                 .or_else(|| raw.get("model"))
                 .and_then(Value::as_str)?
                 .to_string();
+            let is_free = provider_id == CLINE_PASS_SUBSCRIPTION_PROVIDER
+                && raw.get("is_free").and_then(Value::as_bool) == Some(true);
+            let id = if provider_id == CLINE_PASS_SUBSCRIPTION_PROVIDER && !is_free {
+                let slug = id.strip_prefix("cline-pass/").unwrap_or(&id);
+                if slug.trim().is_empty() {
+                    return None;
+                }
+                format!("cline-pass/{slug}")
+            } else {
+                id
+            };
             if provider_id == DEFAULT_SUBSCRIPTION_PROVIDER {
                 let explicitly_hidden = raw
                     .get("hidden")
@@ -764,7 +1259,15 @@ fn normalize_subscription_model_catalog(provider_id: &str, body: &Value) -> Vec<
                 .and_then(Value::as_str)
                 .unwrap_or(&id)
                 .to_string();
-            let context_window = if provider_id == CLAUDE_SUBSCRIPTION_PROVIDER {
+            let context_window = if provider_id == CLINE_PASS_SUBSCRIPTION_PROVIDER {
+                raw.get("context_window")
+                    .or_else(|| raw.get("contextWindow"))
+                    .or_else(|| raw.get("max_context_window"))
+                    .or_else(|| raw.get("maxContextWindow"))
+                    .or_else(|| raw.get("context_length"))
+                    .and_then(Value::as_u64)
+                    .or(Some(128_000))
+            } else if provider_id == CLAUDE_SUBSCRIPTION_PROVIDER {
                 raw.get("max_input_tokens")
                     .or_else(|| raw.get("context_window"))
                     .and_then(Value::as_u64)
@@ -781,6 +1284,7 @@ fn normalize_subscription_model_catalog(provider_id: &str, body: &Value) -> Vec<
             .filter(|value| *value > 0)?;
             let max_context_window = raw
                 .get("max_context_window")
+                .or_else(|| raw.get("maxContextWindow"))
                 .and_then(Value::as_u64)
                 .and_then(|value| u32::try_from(value).ok())
                 .filter(|value| *value > 0);
@@ -794,9 +1298,12 @@ fn normalize_subscription_model_catalog(provider_id: &str, body: &Value) -> Vec<
             let max_output_tokens = raw
                 .get("max_tokens")
                 .or_else(|| raw.get("max_output_tokens"))
+                .or_else(|| raw.get("maxOutputTokens"))
+                .or_else(|| raw.get("top_provider").and_then(|provider| provider.get("max_completion_tokens")))
                 .and_then(Value::as_u64)
                 .and_then(|value| u32::try_from(value).ok())
-                .filter(|value| *value > 0);
+                .filter(|value| *value > 0)
+                .or_else(|| (provider_id == CLINE_PASS_SUBSCRIPTION_PROVIDER).then_some(8_192));
             let mut supported_reasoning_efforts = raw
                 .get("supported_reasoning_levels")
                 .or_else(|| raw.get("supported_reasoning_efforts"))
@@ -821,6 +1328,42 @@ fn normalize_subscription_model_catalog(provider_id: &str, body: &Value) -> Vec<
                 .filter(|effort| is_reasoning_effort_vocabulary(effort))
                 .map(str::to_string);
 
+            if provider_id == CLINE_PASS_SUBSCRIPTION_PROVIDER {
+                if let Some(reasoning) = raw.get("reasoning").filter(|value| value.is_object()) {
+                    let mandatory = reasoning.get("mandatory").and_then(Value::as_bool) == Some(true);
+                    let mut choices = reasoning.get("supported_efforts").and_then(Value::as_array)
+                        .map(|efforts| efforts.iter().filter_map(Value::as_str)
+                            .filter(|effort| is_reasoning_effort_vocabulary(effort) && *effort != "none")
+                            .map(str::to_string).collect::<Vec<_>>())
+                        .unwrap_or_default();
+                    if reasoning.get("supported_efforts") == Some(&Value::Null) {
+                        choices = ["minimal", "low", "medium", "high", "xhigh", "max"]
+                            .iter().map(|effort| (*effort).to_string()).collect();
+                    }
+                    // Cline exposes a portable effort scale even where the
+                    // underlying router catalog only records a toggle.
+                    if choices.is_empty() {
+                        choices = ["low", "medium", "high", "xhigh"]
+                            .iter().map(|effort| (*effort).to_string()).collect();
+                    }
+                    if !mandatory {
+                        choices.insert(0, "none".to_string());
+                    }
+                    default_reasoning_effort = if !mandatory && (
+                        reasoning.get("default_enabled").and_then(Value::as_bool) == Some(false)
+                        || reasoning.get("default_effort").and_then(Value::as_str) == Some("none")
+                    ) {
+                        Some("none".to_string())
+                    } else {
+                        reasoning.get("default_effort").and_then(Value::as_str)
+                            .filter(|effort| choices.iter().any(|choice| choice == effort))
+                            .map(str::to_string)
+                            .or_else(|| choices.iter().find(|choice| choice.as_str() == "medium").cloned())
+                    };
+                    supported_reasoning_efforts = Some(choices);
+                }
+            }
+
             // xAI's model list currently reports model identity/context but not
             // the effort vocabulary, so keep the provider-documented fallback
             // on the normalized live row rather than throwing the capability
@@ -838,6 +1381,15 @@ fn normalize_subscription_model_catalog(provider_id: &str, body: &Value) -> Vec<
             // Filled in for every route at the `subscription_models_for_provider`
             // boundary; a normalized row need not carry it.
             let declared_release_at = None;
+            // Prefer the account catalog. Anthropic's model list and the new
+            // GPT-6.1 Codex row can omit its speed-tier marker, so retain their
+            // documented per-model support as a fallback.
+            let supports_fast = catalog_row_advertises_fast(raw)
+                || (provider_id == CLAUDE_SUBSCRIPTION_PROVIDER
+                    && crate::fast_mode::api_model_supports_fast(CLAUDE_SUBSCRIPTION_PROVIDER, &id))
+                || (provider_id == DEFAULT_SUBSCRIPTION_PROVIDER
+                    && id == "gpt-6.1-sol"
+                    && crate::fast_mode::api_model_supports_fast("openai", &id));
             Some(SubscriptionModel {
                 id,
                 label,
@@ -848,6 +1400,8 @@ fn normalize_subscription_model_catalog(provider_id: &str, body: &Value) -> Vec<
                 supported_reasoning_efforts,
                 default_reasoning_effort,
                 declared_release_at,
+                supports_fast,
+                is_free,
             })
         })
         .collect()
@@ -865,6 +1419,30 @@ fn verified_chatgpt_context_override(model_id: &str) -> Option<u32> {
         }
         _ => None,
     }
+}
+
+/// Whether a live catalog row advertises Fast directly or through its service
+/// tier metadata.
+fn catalog_row_advertises_fast(raw: &Value) -> bool {
+    let explicit = raw
+        .get("supports_fast")
+        .or_else(|| raw.get("supportsFast"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let service_tier = raw
+        .get("service_tiers")
+        .and_then(Value::as_array)
+        .is_some_and(|tiers| {
+            tiers.iter().any(|tier| {
+                let id = tier.as_str().or_else(|| tier.get("id").and_then(Value::as_str));
+                crate::fast_mode::served_fast(id)
+            })
+        });
+    let speed_tier = raw
+        .get("additional_speed_tiers")
+        .and_then(Value::as_array)
+        .is_some_and(|tiers| tiers.iter().any(|tier| tier.as_str() == Some("fast")));
+    explicit || service_tier || speed_tier
 }
 
 fn is_reasoning_effort_vocabulary(effort: &str) -> bool {
@@ -904,6 +1482,9 @@ pub async fn subscription_start_device_flow(
     }
     let config = subscription_provider_config(paths.inner(), &provider_id)?;
     let client = subscription_client()?;
+    if provider_id == CLINE_PASS_SUBSCRIPTION_PROVIDER {
+        return start_cline_pass_oauth_flow(app, paths, state, provider_id, config, client).await;
+    }
     if provider_id == XAI_SUBSCRIPTION_PROVIDER {
         return start_xai_oauth_flow(app, paths, state, provider_id, config, client).await;
     }
@@ -1067,6 +1648,7 @@ pub async fn subscription_complete_manual_code(
             provider.last_error = None;
             provider.pending = None;
         }
+        persist_reauth_required(paths.inner(), &provider_id, false);
         emit_status_changed(&app, paths.inner(), &state, &provider_id)?;
         return state.snapshot(paths.inner(), Some(&provider_id));
     }
@@ -1127,6 +1709,7 @@ pub async fn subscription_complete_manual_code(
                     provider.last_error = None;
                     provider.pending = None;
                 }
+                persist_reauth_required(paths.inner(), &provider_id, false);
                 emit_status_changed(&app, paths.inner(), &state, &provider_id)?;
                 return state.snapshot(paths.inner(), Some(&provider_id));
             }
@@ -1197,6 +1780,7 @@ async fn complete_claude_manual_code(
         ));
     }
     let persisted = persist_claude_tokens_for_active_flow(
+        paths,
         state.inner.clone(),
         CLAUDE_SUBSCRIPTION_PROVIDER,
         &flow.flow_id,
@@ -1220,9 +1804,11 @@ pub fn subscription_disconnect(
     provider_id: Option<String>,
 ) -> CommandResult<SubscriptionStatus> {
     let provider_id = normalize_provider_id(provider_id.as_deref());
-    secure_keyring::delete(&credential_target(&provider_id)).map_err(|error| {
-        CommandError::SubscriptionFailed(format!("delete refresh token: {error}"))
-    })?;
+    if provider_id != CLINE_PASS_SUBSCRIPTION_PROVIDER {
+        secure_keyring::delete(&credential_target(&provider_id)).map_err(|error| {
+            CommandError::SubscriptionFailed(format!("delete refresh token: {error}"))
+        })?;
+    }
     if provider_id == XAI_SUBSCRIPTION_PROVIDER {
         clear_pending_xai_oauth(paths.inner());
     } else if provider_id == CLAUDE_SUBSCRIPTION_PROVIDER {
@@ -1231,6 +1817,11 @@ pub fn subscription_disconnect(
     {
         let mut inner = state.inner.lock().unwrap();
         let provider = inner.providers.entry(provider_id.clone()).or_default();
+        if provider_id == CLINE_PASS_SUBSCRIPTION_PROVIDER {
+            secure_keyring::delete(&credential_target(&provider_id)).map_err(|error| {
+                CommandError::SubscriptionFailed(format!("delete refresh token: {error}"))
+            })?;
+        }
         provider.connected = false;
         provider.needs_reauth = false;
         provider.last_error = None;
@@ -1241,6 +1832,7 @@ pub fn subscription_disconnect(
         provider.claude_oauth_flow = None;
         invalidate_model_catalog(provider);
     }
+    persist_reauth_required(paths.inner(), &provider_id, false);
     emit_status_changed(&app, paths.inner(), &state, &provider_id)?;
     state.snapshot(paths.inner(), Some(&provider_id))
 }
@@ -1266,6 +1858,15 @@ pub(crate) async fn subscription_access_token(
     force_refresh: bool,
 ) -> CommandResult<String> {
     let provider_id = normalize_provider_id(Some(provider_id));
+    let cline_refresh = (provider_id == CLINE_PASS_SUBSCRIPTION_PROVIDER).then(|| {
+        state.inner.lock().unwrap().providers
+            .entry(provider_id.clone()).or_default().cline_token_refresh.clone()
+    });
+    let _cline_refresh_guard = if let Some(lock) = cline_refresh.as_ref() {
+        Some(lock.lock().await)
+    } else {
+        None
+    };
     {
         let inner = state.inner.lock().unwrap();
         if !force_refresh {
@@ -1304,7 +1905,15 @@ pub(crate) async fn subscription_access_token(
     };
 
     let client = subscription_client()?;
-    let request = if provider_id == CLAUDE_SUBSCRIPTION_PROVIDER {
+    let request = if provider_id == CLINE_PASS_SUBSCRIPTION_PROVIDER {
+        client
+            .post(&config.token_endpoint)
+            .header("content-type", "application/json")
+            .json(&json!({
+                "refreshToken": refresh.as_str(),
+                "grantType": "refresh_token",
+            }))
+    } else if provider_id == CLAUDE_SUBSCRIPTION_PROVIDER {
         claude_token_request(
             &client,
             &config.token_endpoint,
@@ -1335,9 +1944,27 @@ pub(crate) async fn subscription_access_token(
     let response = request.send().await.map_err(|error| {
         CommandError::SubscriptionFailed(format!("refresh access token: {error}"))
     })?;
+    if provider_id == CLINE_PASS_SUBSCRIPTION_PROVIDER {
+        let inner = state.inner.lock().unwrap();
+        let provider = inner.providers.get(&provider_id);
+        let current = provider.and_then(|provider| provider.volatile_refresh_token.clone())
+            .or_else(|| secure_keyring::get(&credential_target(&provider_id)).ok().flatten());
+        if provider.is_some_and(|provider| provider.pending.is_some())
+            || current.as_deref() != Some(refresh.as_str())
+        {
+            return Err(CommandError::SubscriptionFailed(
+                "Cline token refresh was cancelled or superseded.".to_string(),
+            ));
+        }
+    }
     if !response.status().is_success() {
         let status = response.status();
         let detail = response.text().await.unwrap_or_default();
+        let detail = if provider_id == CLINE_PASS_SUBSCRIPTION_PROVIDER {
+            redact_token_like_values(&detail)
+        } else {
+            detail
+        };
         if status.as_u16() == 400 || status.as_u16() == 401 {
             handle_subscription_unauthorized(app, paths, state, &provider_id)?;
         }
@@ -1346,12 +1973,29 @@ pub(crate) async fn subscription_access_token(
             detail.chars().take(240).collect::<String>()
         )));
     }
-    let tokens = response.json::<TokenResponse>().await.map_err(|error| {
-        CommandError::SubscriptionFailed(format!("parse token response: {error}"))
-    })?;
+    let tokens = if provider_id == CLINE_PASS_SUBSCRIPTION_PROVIDER {
+        let envelope = response.json::<ClineTokenEnvelope>().await.map_err(|error| {
+            CommandError::SubscriptionFailed(format!("parse Cline token refresh: {error}"))
+        })?;
+        cline_token_response(envelope, Some(refresh.clone()))?
+    } else {
+        response.json::<TokenResponse>().await.map_err(|error| {
+            CommandError::SubscriptionFailed(format!("parse token response: {error}"))
+        })?
+    };
     let access_token = tokens.access_token.clone();
-    persist_tokens(app, paths, state.inner.clone(), &provider_id, tokens)
-        .map_err(CommandError::SubscriptionFailed)?;
+    if provider_id == CLINE_PASS_SUBSCRIPTION_PROVIDER {
+        if !persist_cline_tokens(paths, &state.inner, tokens, None, Some(&refresh))
+            .map_err(CommandError::SubscriptionFailed)?
+        {
+            return Err(CommandError::SubscriptionFailed(
+                "Cline token refresh was cancelled or superseded.".to_string(),
+            ));
+        }
+    } else {
+        persist_tokens(app, paths, state.inner.clone(), &provider_id, tokens)
+            .map_err(CommandError::SubscriptionFailed)?;
+    }
     emit_status_changed(app, paths, state, &provider_id)?;
     Ok(access_token)
 }
@@ -1363,6 +2007,21 @@ pub(crate) fn handle_subscription_unauthorized(
     provider_id: &str,
 ) -> CommandResult<()> {
     let provider_id = normalize_provider_id(Some(provider_id));
+
+    // A stale Claude credential may still be in flight when the user starts a
+    // replacement browser OAuth flow. Those old-token 400/401 responses must
+    // not cancel the newly-created localhost callback listener or clear its
+    // pending PKCE state.
+    if provider_id == CLAUDE_SUBSCRIPTION_PROVIDER && claude_oauth_is_pending(&state.inner) {
+        return Ok(());
+    }
+    if provider_id == CLINE_PASS_SUBSCRIPTION_PROVIDER
+        && state.inner.lock().unwrap().providers.get(&provider_id)
+            .is_some_and(|provider| provider.pending.is_some())
+    {
+        return Ok(());
+    }
+
     let label = subscription_provider_config(paths, &provider_id)
         .map(|config| config.label)
         .unwrap_or_else(|_| provider_id.clone());
@@ -1384,6 +2043,7 @@ fn spawn_device_poll(
     pending: PendingAuthInternal,
 ) {
     async_runtime::spawn(async move {
+        let flow_nonce = pending.nonce.clone();
         if let Err(error) = poll_for_authorization(
             &app,
             &paths,
@@ -1394,6 +2054,24 @@ fn spawn_device_poll(
         )
         .await
         {
+            if provider_id == CLINE_PASS_SUBSCRIPTION_PROVIDER {
+                let mut inner = state.lock().unwrap();
+                let provider = inner.providers.entry(provider_id.clone()).or_default();
+                if !provider.pending.as_ref().is_some_and(|pending| pending.nonce == flow_nonce) {
+                    return;
+                }
+                let has_credentials = provider.volatile_refresh_token.is_some()
+                    || secure_keyring::get(&credential_target(&provider_id)).ok().flatten().is_some();
+                provider.pending = None;
+                provider.connected = false;
+                provider.needs_reauth = has_credentials;
+                provider.last_error = Some(error);
+                invalidate_model_catalog(provider);
+                drop(inner);
+                persist_reauth_required(&paths, &provider_id, has_credentials);
+                let _ = emit_status_changed_for_inner(&app, &paths, &state, &provider_id);
+                return;
+            }
             let _ = mark_reauth_required(&app, &paths, state, &provider_id, &error);
         }
     });
@@ -1426,6 +2104,92 @@ async fn start_xai_oauth_flow(
         provider_id.clone(),
         config,
         oauth,
+    );
+    state.snapshot(paths.inner(), Some(&provider_id))
+}
+
+async fn start_cline_pass_oauth_flow(
+    app: AppHandle,
+    paths: State<'_, CodeDwellerPaths>,
+    state: State<'_, SubscriptionState>,
+    provider_id: String,
+    config: SubscriptionProviderConfig,
+    client: Client,
+) -> CommandResult<SubscriptionStatus> {
+    validate_cline_pass_oauth_config(&config)?;
+    let response = client
+        .post(&config.device_authorization_endpoint)
+        .header("content-type", "application/x-www-form-urlencoded")
+        .form(&[("client_id", config.client_id.as_str())])
+        .send()
+        .await
+        .map_err(|error| {
+            CommandError::SubscriptionFailed(format!("Cline device authorization request: {error}"))
+        })?;
+    if !response.status().is_success() {
+        let status = response.status();
+        let detail = response.text().await.unwrap_or_default();
+        return Err(CommandError::SubscriptionFailed(format!(
+            "Cline device authorization failed: HTTP {status}: {}",
+            detail.chars().take(240).collect::<String>()
+        )));
+    }
+    let body = response
+        .json::<WorkOsDeviceAuthorizationResponse>()
+        .await
+        .map_err(|error| {
+            CommandError::SubscriptionFailed(format!("parse Cline device authorization: {error}"))
+        })?;
+    if body.device_code.trim().is_empty()
+        || body.user_code.trim().is_empty()
+        || body.verification_uri.trim().is_empty()
+    {
+        return Err(CommandError::SubscriptionFailed(
+            "Cline device authorization returned an invalid payload.".to_string(),
+        ));
+    }
+    let interval = body
+        .interval
+        .unwrap_or(config.default_poll_interval_seconds)
+        .max(1);
+    let expires_in = body
+        .expires_in
+        .unwrap_or(config.default_expires_in_seconds)
+        .max(1);
+    let verification_uri_complete = body.verification_uri_complete.unwrap_or_else(|| {
+        format!(
+            "{}?user_code={}",
+            body.verification_uri,
+            encode_query_component(&body.user_code)
+        )
+    });
+    let pending = PendingAuthInternal {
+        device_auth_id: body.device_code,
+        user_code: body.user_code,
+        verification_uri: body.verification_uri,
+        verification_uri_complete,
+        expires_at_ms: now_ms() + expires_in * 1000,
+        poll_interval_seconds: interval,
+        nonce: Uuid::new_v4().to_string(),
+        manual_token_endpoint: None,
+        manual_redirect_uri: None,
+        manual_code_verifier: None,
+    };
+    {
+        let mut inner = state.inner.lock().unwrap();
+        let provider = inner.providers.entry(provider_id.clone()).or_default();
+        provider.pending = Some(pending.clone());
+        provider.needs_reauth = false;
+        provider.last_error = None;
+    }
+    emit_status_changed(&app, paths.inner(), &state, &provider_id)?;
+    spawn_device_poll(
+        app.clone(),
+        paths.inner().clone(),
+        state.inner().inner.clone(),
+        provider_id.clone(),
+        config,
+        pending,
     );
     state.snapshot(paths.inner(), Some(&provider_id))
 }
@@ -1466,7 +2230,7 @@ fn validate_claude_oauth_config(config: &SubscriptionProviderConfig) -> CommandR
         ("client_id", config.client_id.as_str()),
         ("scope", config.scope.as_str()),
         ("token_endpoint", config.token_endpoint.as_str()),
-        ("responses_endpoint", config.responses_endpoint.as_str()),
+        ("responses_endpoint", config.inference_endpoint.as_str()),
         ("default_model", config.default_model.as_str()),
     ]
     .iter()
@@ -1680,6 +2444,7 @@ fn spawn_claude_oauth_callback(
                                 return;
                             }
                             match persist_claude_tokens_for_active_flow(
+                                &paths,
                                 state.clone(),
                                 &provider_id,
                                 &flow_id,
@@ -1974,6 +2739,25 @@ fn claude_flow_is_active(state: &Arc<Mutex<SubscriptionInner>>, flow_id: &str) -
                 .get(CLAUDE_SUBSCRIPTION_PROVIDER)
                 .and_then(|provider| provider.claude_oauth_flow.as_ref())
                 .map(|flow| flow.flow_id == flow_id && flow.deadline_ms > now_ms())
+        })
+        .unwrap_or(false)
+}
+
+fn claude_oauth_is_pending(state: &Arc<Mutex<SubscriptionInner>>) -> bool {
+    state
+        .lock()
+        .ok()
+        .and_then(|inner| {
+            inner
+                .providers
+                .get(CLAUDE_SUBSCRIPTION_PROVIDER)
+                .map(|provider| {
+                    provider.pending.is_some()
+                        && provider
+                            .claude_oauth_flow
+                            .as_ref()
+                            .is_some_and(|flow| flow.deadline_ms > now_ms())
+                })
         })
         .unwrap_or(false)
 }
@@ -2292,6 +3076,17 @@ async fn poll_for_authorization(
     config: SubscriptionProviderConfig,
     pending: PendingAuthInternal,
 ) -> Result<(), String> {
+    if provider_id == CLINE_PASS_SUBSCRIPTION_PROVIDER {
+        return poll_cline_workos_authorization(
+            app,
+            paths,
+            state,
+            provider_id,
+            config,
+            pending,
+        )
+        .await;
+    }
     let client = subscription_client().map_err(|error| format!("{error:?}"))?;
     while now_ms() < pending.expires_at_ms {
         std::thread::sleep(Duration::from_secs(pending.poll_interval_seconds));
@@ -2341,6 +3136,177 @@ async fn poll_for_authorization(
     Err("Device authorization timed out before sign-in completed.".to_string())
 }
 
+async fn poll_cline_workos_authorization(
+    app: &AppHandle,
+    paths: &CodeDwellerPaths,
+    state: Arc<Mutex<SubscriptionInner>>,
+    provider_id: String,
+    config: SubscriptionProviderConfig,
+    pending: PendingAuthInternal,
+) -> Result<(), String> {
+    let client = subscription_client().map_err(|error| format!("{error:?}"))?;
+    let mut interval = pending.poll_interval_seconds.max(1);
+    while now_ms() < pending.expires_at_ms {
+        tokio::time::sleep(Duration::from_secs(interval)).await;
+        if state
+            .lock()
+            .unwrap()
+            .providers
+            .get(&provider_id)
+            .and_then(|provider| provider.pending.as_ref())
+            .map(|current| current.nonce.as_str() != pending.nonce.as_str())
+            .unwrap_or(true)
+        {
+            return Ok(());
+        }
+
+        let response = client
+            .post(&config.token_poll_endpoint)
+            .header("content-type", "application/x-www-form-urlencoded")
+            .form(&[
+                ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
+                ("device_code", pending.device_auth_id.as_str()),
+                ("client_id", config.client_id.as_str()),
+            ])
+            .send()
+            .await
+            .map_err(|error| format!("Cline device token poll: {error}"))?;
+        let status = response.status();
+        let body = response
+            .json::<WorkOsTokenResponse>()
+            .await
+            .map_err(|error| format!("parse Cline device token poll: {error}"))?;
+        if status.is_success() {
+            let workos_access = body
+                .access_token
+                .filter(|token| !token.trim().is_empty())
+                .ok_or_else(|| "Cline sign-in returned no access token.".to_string())?;
+            let workos_refresh = body
+                .refresh_token
+                .filter(|token| !token.trim().is_empty())
+                .ok_or_else(|| "Cline sign-in returned no refresh token.".to_string())?;
+            let tokens = register_cline_workos_tokens(
+                &client,
+                &config,
+                &workos_access,
+                &workos_refresh,
+            )
+            .await
+            .map_err(|error| format!("{error:?}"))?;
+            if !persist_cline_tokens(paths, &state, tokens, Some(&pending.nonce), None)? {
+                return Ok(());
+            }
+            emit_status_changed_for_inner(app, paths, &state, &provider_id)
+                .map_err(|error| format!("{error:?}"))?;
+            return Ok(());
+        }
+
+        match body.error.as_deref() {
+            Some("authorization_pending") => continue,
+            Some("slow_down") => {
+                interval = interval.saturating_add(1);
+                continue;
+            }
+            Some("access_denied") => {
+                return Err("Cline account authorization was denied.".to_string());
+            }
+            Some("expired_token") | Some("invalid_grant") => {
+                return Err("Cline sign-in code expired. Start the connection again.".to_string());
+            }
+            _ => {
+                let detail = body
+                    .error_description
+                    .unwrap_or_else(|| format!("HTTP {status}"));
+                return Err(format!("Cline device token poll failed: {detail}"));
+            }
+        }
+    }
+    Err("Cline device authorization timed out before sign-in completed.".to_string())
+}
+
+async fn register_cline_workos_tokens(
+    client: &Client,
+    config: &SubscriptionProviderConfig,
+    workos_access_token: &str,
+    workos_refresh_token: &str,
+) -> CommandResult<TokenResponse> {
+    let endpoint = config.registration_endpoint.as_deref().ok_or_else(|| {
+        CommandError::SubscriptionFailed("Cline token registration is not configured.".to_string())
+    })?;
+    let response = client
+        .post(endpoint)
+        .header("content-type", "application/json")
+        .json(&json!({
+            "accessToken": workos_access_token,
+            "refreshToken": workos_refresh_token,
+        }))
+        .send()
+        .await
+        .map_err(|error| {
+            CommandError::SubscriptionFailed(format!("Cline token registration request: {error}"))
+        })?;
+    if !response.status().is_success() {
+        let status = response.status();
+        let detail = redact_token_like_values(&response.text().await.unwrap_or_default());
+        return Err(CommandError::SubscriptionFailed(format!(
+            "Cline token registration failed: HTTP {status}: {}",
+            detail.chars().take(240).collect::<String>()
+        )));
+    }
+    let envelope = response.json::<ClineTokenEnvelope>().await.map_err(|error| {
+        CommandError::SubscriptionFailed(format!("parse Cline token registration: {error}"))
+    })?;
+    cline_token_response(envelope, None)
+}
+
+fn cline_token_response(
+    envelope: ClineTokenEnvelope,
+    fallback_refresh_token: Option<String>,
+) -> CommandResult<TokenResponse> {
+    if !envelope.success {
+        return Err(CommandError::SubscriptionFailed(
+            envelope
+                .error
+                .or(envelope.message)
+                .unwrap_or_else(|| "Cline token exchange was unsuccessful.".to_string()),
+        ));
+    }
+    let data = envelope.data.ok_or_else(|| {
+        CommandError::SubscriptionFailed("Cline token exchange returned no credentials.".to_string())
+    })?;
+    let access_token = data.access_token.trim().to_string();
+    if access_token.is_empty() {
+        return Err(CommandError::SubscriptionFailed(
+            "Cline token exchange returned an empty access token.".to_string(),
+        ));
+    }
+    let refresh_token = data
+        .refresh_token
+        .filter(|token| !token.trim().is_empty())
+        .or(fallback_refresh_token)
+        .ok_or_else(|| {
+            CommandError::SubscriptionFailed("Cline token exchange returned no refresh token.".to_string())
+        })?;
+    let expires_at = chrono::DateTime::parse_from_rfc3339(&data.expires_at).map_err(|error| {
+        CommandError::SubscriptionFailed(format!("parse Cline token expiry: {error}"))
+    })?;
+    let expires_in = expires_at
+        .with_timezone(&chrono::Utc)
+        .signed_duration_since(chrono::Utc::now())
+        .num_seconds()
+        .max(0) as u64;
+    if expires_in == 0 {
+        return Err(CommandError::SubscriptionFailed(
+            "Cline returned an expired access token.".to_string(),
+        ));
+    }
+    Ok(TokenResponse {
+        access_token,
+        refresh_token: Some(refresh_token),
+        expires_in: Some(expires_in),
+    })
+}
+
 async fn exchange_authorization_code(
     client: &Client,
     config: &SubscriptionProviderConfig,
@@ -2376,9 +3342,62 @@ async fn exchange_authorization_code(
         .map_err(|error| CommandError::SubscriptionFailed(format!("parse token response: {error}")))
 }
 
+fn persist_cline_tokens(
+    paths: &CodeDwellerPaths,
+    state: &Arc<Mutex<SubscriptionInner>>,
+    tokens: TokenResponse,
+    expected_nonce: Option<&str>,
+    expected_refresh: Option<&str>,
+) -> Result<bool, String> {
+    let mut inner = state.lock().unwrap();
+    let provider = inner.providers
+        .entry(CLINE_PASS_SUBSCRIPTION_PROVIDER.to_string()).or_default();
+    if let Some(nonce) = expected_nonce {
+        if !provider.pending.as_ref().is_some_and(|pending| {
+            pending.nonce == nonce && pending.expires_at_ms > now_ms()
+        }) {
+            return Ok(false);
+        }
+    }
+    if let Some(expected) = expected_refresh {
+        let current = provider.volatile_refresh_token.clone().or_else(|| {
+            secure_keyring::get(&credential_target(CLINE_PASS_SUBSCRIPTION_PROVIDER))
+                .ok().flatten()
+        });
+        if provider.pending.is_some() || current.as_deref() != Some(expected) {
+            return Ok(false);
+        }
+    }
+    let refresh = tokens.refresh_token.ok_or("Cline returned no refresh token.")?;
+    provider.access_token = Some(CachedAccessToken {
+        token: tokens.access_token,
+        expires_at_ms: now_ms() + tokens.expires_in.unwrap_or(0)
+            .saturating_mul(1000).saturating_sub(ACCESS_TOKEN_SAFETY_WINDOW_MS),
+    });
+    provider.volatile_refresh_token = Some(refresh.clone());
+    match secure_keyring::set(&credential_target(CLINE_PASS_SUBSCRIPTION_PROVIDER), &refresh) {
+        Ok(()) => {
+            provider.volatile_refresh_token = None;
+            provider.persistence_degraded = false;
+            provider.last_error = None;
+        }
+        Err(error) => {
+            provider.persistence_degraded = true;
+            provider.last_error = Some(format!("refresh token persistence failed: {error}"));
+        }
+    }
+    provider.connected = true;
+    provider.needs_reauth = false;
+    provider.pending = None;
+    invalidate_model_catalog(provider);
+    drop(inner);
+    persist_reauth_required(paths, CLINE_PASS_SUBSCRIPTION_PROVIDER, false);
+    Ok(true)
+}
+
 fn persist_tokens(
     _app: &AppHandle,
-    _paths: &CodeDwellerPaths,
+    paths: &CodeDwellerPaths,
     state: Arc<Mutex<SubscriptionInner>>,
     provider_id: &str,
     tokens: TokenResponse,
@@ -2417,14 +3436,17 @@ fn persist_tokens(
         }
     }
     let mut inner = state.lock().unwrap();
-    let provider = inner.providers.entry(provider_id).or_default();
+    let provider = inner.providers.entry(provider_id.clone()).or_default();
     provider.connected = true;
     provider.needs_reauth = false;
     provider.pending = None;
+    drop(inner);
+    persist_reauth_required(paths, &provider_id, false);
     Ok(())
 }
 
 fn persist_claude_tokens_for_active_flow(
+    paths: &CodeDwellerPaths,
     state: Arc<Mutex<SubscriptionInner>>,
     provider_id: &str,
     flow_id: &str,
@@ -2472,6 +3494,8 @@ fn persist_claude_tokens_for_active_flow(
     provider.connected = true;
     provider.needs_reauth = false;
     provider.pending = None;
+    drop(inner);
+    persist_reauth_required(paths, &provider_id, false);
     Ok(true)
 }
 
@@ -2526,6 +3550,7 @@ fn mark_reauth_required(
             let _ = flow.cancellation.send(true);
         }
     }
+    persist_reauth_required(paths, &provider_id, has_credentials);
     if !should_announce_reauth(already_flagged, has_credentials) {
         return emit_status_changed_for_inner(app, paths, &state, &provider_id);
     }
@@ -2634,7 +3659,7 @@ fn status_from_inner(
         config_source: config
             .map(|config| config.source.clone())
             .unwrap_or_else(|| "unavailable".to_string()),
-        responses_endpoint: provider_config.map(|config| config.responses_endpoint.clone()),
+        responses_endpoint: provider_config.map(|config| config.inference_endpoint.clone()),
         default_model: provider_config.map(|config| config.default_model.clone()),
         model_count: inner
             .model_catalog
@@ -2659,6 +3684,35 @@ fn load_subscription_config(paths: &CodeDwellerPaths) -> CommandResult<Subscript
         }
     }
     parse_subscription_config(BUNDLED_OAUTH_PROVIDERS, "bundled")
+}
+
+fn subscription_durable_state_path(paths: &CodeDwellerPaths) -> std::path::PathBuf {
+    paths.config.join(SUBSCRIPTION_STATE_FILE)
+}
+
+fn load_subscription_durable_state(paths: &CodeDwellerPaths) -> SubscriptionDurableState {
+    let path = subscription_durable_state_path(paths);
+    let Ok(raw) = fs::read_to_string(path) else {
+        return SubscriptionDurableState::default();
+    };
+    serde_json::from_str(&raw).unwrap_or_default()
+}
+
+fn persist_reauth_required(paths: &CodeDwellerPaths, provider_id: &str, required: bool) {
+    let mut state = load_subscription_durable_state(paths);
+    let provider_id = normalize_provider_id(Some(provider_id));
+    if required {
+        state.reauth_required.insert(provider_id, true);
+    } else {
+        state.reauth_required.remove(&provider_id);
+    }
+    if fs::create_dir_all(&paths.config).is_err() {
+        return;
+    }
+    let Ok(raw) = serde_json::to_vec_pretty(&state) else {
+        return;
+    };
+    let _ = fs::write(subscription_durable_state_path(paths), raw);
 }
 
 fn ensure_subscription_oauth_cache(paths: &CodeDwellerPaths) -> CommandResult<()> {
@@ -2838,6 +3892,39 @@ fn validate_device_flow_config(config: &SubscriptionProviderConfig) -> CommandRe
     )))
 }
 
+fn validate_cline_pass_oauth_config(config: &SubscriptionProviderConfig) -> CommandResult<()> {
+    let missing = [
+        ("client_id", config.client_id.as_str()),
+        (
+            "device_authorization_endpoint",
+            config.device_authorization_endpoint.as_str(),
+        ),
+        ("token_poll_endpoint", config.token_poll_endpoint.as_str()),
+        (
+            "registration_endpoint",
+            config.registration_endpoint.as_deref().unwrap_or_default(),
+        ),
+        ("token_endpoint", config.token_endpoint.as_str()),
+        (
+            "current_plan_endpoint",
+            config.current_plan_endpoint.as_deref().unwrap_or_default(),
+        ),
+        ("models_endpoint", config.models_endpoint.as_deref().unwrap_or_default()),
+        ("inference_endpoint", config.inference_endpoint.as_str()),
+    ]
+    .iter()
+    .filter_map(|(field, value)| value.trim().is_empty().then_some(*field))
+    .collect::<Vec<_>>();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    Err(CommandError::SubscriptionFailed(format!(
+        "{} OAuth is not configured yet. Missing: {}",
+        config.label,
+        missing.join(", ")
+    )))
+}
+
 fn validate_xai_oauth_config(config: &SubscriptionProviderConfig) -> CommandResult<()> {
     let missing = [
         ("client_id", config.client_id.as_str()),
@@ -2846,7 +3933,7 @@ fn validate_xai_oauth_config(config: &SubscriptionProviderConfig) -> CommandResu
             "discovery_endpoint",
             config.discovery_endpoint.as_deref().unwrap_or_default(),
         ),
-        ("responses_endpoint", config.responses_endpoint.as_str()),
+        ("responses_endpoint", config.inference_endpoint.as_str()),
         ("default_model", config.default_model.as_str()),
     ]
     .iter()
@@ -3018,6 +4105,7 @@ fn normalize_provider_id(provider_id: Option<&str>) -> String {
 fn credential_target(provider_id: &str) -> String {
     match normalize_provider_id(Some(provider_id)).as_str() {
         "chatgpt" => "CodeDweller_Subscription_ChatGPT".to_string(),
+        "cline-pass" => "CodeDweller_Subscription_ClinePass".to_string(),
         "xai" => "CodeDweller_Subscription_XAI".to_string(),
         "claude-subscription" => "CodeDweller_Subscription_Claude".to_string(),
         other => format!("CodeDweller_Subscription_{other}"),
@@ -3081,8 +4169,116 @@ fn ms_to_rfc3339(ms: u64) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn cline_pass_keyring_targets_are_valid_and_shared_with_pending_auth() {
+        assert_eq!(credential_target("cline-pass"), "CodeDweller_Subscription_ClinePass");
+        for target in [credential_target("cline-pass"), pending_credential_target("cline-pass")] {
+            assert!(secure_keyring::validate_target(&target).is_ok(), "{target}");
+        }
+    }
+
+    #[test]
+    fn cline_pass_catalog_joins_capabilities_and_preserves_free_route_ids() {
+        let feed = serde_json::json!({
+            "clinePass": [{"id": "cline-pass/glm-5.3"}, {"id": "cline-pass/qwen3.8-max"}],
+            "free": [{"id": "cline-free/mimo-v2.6-flash"}]
+        });
+        let catalog = serde_json::json!({"data": [
+            {"id": "z-ai/glm-5.3", "name": "GLM 5.3", "context_length": 1048576,
+             "top_provider": {"max_completion_tokens": 943718}},
+            {"id": "xiaomi/mimo-v2.6-flash", "name": "MiMo Flash", "context_length": 1050000,
+             "top_provider": {"max_completion_tokens": 131072}},
+            {"id": "unoffered/model", "context_length": 1000000}
+        ]});
+        let models = normalize_subscription_model_catalog("cline-pass", &enrich_cline_pass_model_catalog(&feed, &catalog));
+        assert_eq!(models.len(), 3);
+        assert_eq!(models[0].context_window, 1048576);
+        assert_eq!(models[0].max_output_tokens, Some(943718));
+        assert_eq!(models[0].label, "GLM 5.3");
+        assert!(!models[0].is_free);
+        assert_eq!(models[1].context_window, 1000000);
+        assert_eq!(models[2].id, "cline-free/mimo-v2.6-flash");
+        assert_eq!(models[2].context_window, 1050000);
+        assert_eq!(models[2].max_output_tokens, Some(131072));
+        assert!(models[2].is_free);
+        let root = tempfile::tempdir().unwrap();
+        let paths = CodeDwellerPaths::for_data_root(root.path().to_path_buf());
+        assert_eq!(subscription_provider_for_model(&paths, &models[2].id).as_deref(), Some("cline-pass"));
+    }
+
+    #[test]
+    fn cline_reasoning_catalog_preserves_effort_levels_and_mandatory_controls() {
+        let models = normalize_subscription_model_catalog("cline-pass", &serde_json::json!({"clinePass": [
+            {"id": "cline-pass/mimo-v2.6-flash", "reasoning": {"mandatory": false}},
+            {"id": "cline-pass/glm-5.3", "reasoning": {
+                "mandatory": true, "supported_efforts": ["max", "high", "low", "none"], "default_effort": "max"
+            }},
+            {"id": "cline-pass/deepseek-v4.1-flash", "reasoning": {
+                "mandatory": false, "supported_efforts": ["max", "high", "low"], "default_effort": "high"
+            }},
+            {"id": "cline-pass/model", "reasoning": {"mandatory": true}},
+            {"id": "cline-pass/disabled", "reasoning": {"mandatory": false, "default_enabled": false}},
+            {"id": "cline-pass/gateway", "reasoning": {"mandatory": true, "supported_efforts": null}}
+        ]}));
+        let choices = |index: usize| models[index].supported_reasoning_efforts.clone().unwrap();
+        assert_eq!(choices(0), ["none", "low", "medium", "high", "xhigh"]);
+        assert_eq!(models[0].default_reasoning_effort.as_deref(), Some("medium"));
+        assert_eq!(choices(1), ["max", "high", "low"]);
+        assert_eq!(models[1].default_reasoning_effort.as_deref(), Some("max"));
+        assert_eq!(choices(2), ["none", "max", "high", "low"]);
+        assert_eq!(models[2].default_reasoning_effort.as_deref(), Some("high"));
+        assert_eq!(choices(3), ["low", "medium", "high", "xhigh"]);
+        assert_eq!(models[4].default_reasoning_effort.as_deref(), Some("none"));
+        assert_eq!(choices(5), ["minimal", "low", "medium", "high", "xhigh", "max"]);
+    }
+
+    #[test]
+    fn cline_pass_catalog_prefers_explicit_route_limits_and_avoids_ambiguous_slugs() {
+        let feed = serde_json::json!({"clinePass": [
+            {"id": "cline-pass/shared", "contextWindow": 200000, "maxOutputTokens": 32000},
+            {"id": "cline-pass/exact"}
+        ]});
+        let catalog = serde_json::json!({"data": [
+            {"id": "lab-a/shared", "context_length": 1000000},
+            {"id": "lab-b/shared", "context_length": 500000},
+            {"id": "cline-pass/exact", "context_length": 262144},
+            {"id": "lab-a/exact", "context_length": 1000000}
+        ]});
+        let models = normalize_subscription_model_catalog("cline-pass", &enrich_cline_pass_model_catalog(&feed, &catalog));
+        assert_eq!(models[0].context_window, 200000);
+        assert_eq!(models[0].max_output_tokens, Some(32000));
+        assert_eq!(models[1].context_window, 262144);
+    }
+
     fn bundled_value() -> Value {
         serde_json::from_str::<Value>(BUNDLED_OAUTH_PROVIDERS).unwrap()
+    }
+
+    #[test]
+    fn fast_support_is_answered_by_the_live_catalog_the_picker_showed() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = CodeDwellerPaths::for_data_root(root.path().to_path_buf());
+        let state = SubscriptionState::default();
+        // Nothing fetched yet: no row anywhere says the account may run fast.
+        assert!(!subscription_model_supports_fast(&paths, Some(&state), "chatgpt", "gpt-5.6-sol"));
+
+        let models = normalize_subscription_model_catalog(
+            DEFAULT_SUBSCRIPTION_PROVIDER,
+            &json!({ "models": [
+                {"slug":"gpt-5.6-sol", "display_name":"GPT-5.6-Sol", "context_window":272000,
+                 "service_tiers":[{"id":"priority","name":"Fast"}]},
+                {"slug":"gpt-daybreak-blue-latest", "display_name":"Daybreak Blue", "context_window":272000}
+            ]}),
+        );
+        state.inner.lock().unwrap().providers.entry("chatgpt".into())
+            .or_default().model_catalog = Some(CachedSubscriptionModelCatalog {
+                models, fetched_at_ms: now_ms(), etag: Some("live".into()),
+            });
+        assert!(subscription_model_supports_fast(&paths, Some(&state), "chatgpt", "gpt-5.6-sol"));
+        assert!(!subscription_model_supports_fast(&paths, Some(&state), "chatgpt", "gpt-daybreak-blue-latest"));
+        // The live catalog is in memory only; without the state, the declared
+        // config has no such row.
+        assert!(!subscription_model_supports_fast(&paths, None, "chatgpt", "gpt-5.6-sol"));
     }
 
     #[tokio::test]
@@ -3304,40 +4500,56 @@ mod tests {
         let bundled = bundled_value();
         let claude = &bundled["providers"][CLAUDE_SUBSCRIPTION_PROVIDER];
         assert!(
-            oauth_catalog_version(claude) >= 3,
-            "adding Fable 5.1 to the fallback catalog must bump Claude's catalog version so existing caches receive it"
+            oauth_catalog_version(claude) >= 4,
+            "adding Claude Opus 5.5 to the fallback catalog must bump Claude's catalog version so existing caches receive it"
         );
     }
 
     #[test]
-    fn current_subscription_fallback_catalogs_cover_astra_fable_5_1_and_grok_4_6() {
+    fn current_subscription_fallback_catalogs_cover_latest_models_from_each_lab() {
         let bundled = bundled_value();
         let providers = bundled["providers"].as_object().unwrap();
 
         let chatgpt = &providers[DEFAULT_SUBSCRIPTION_PROVIDER];
-        assert!(oauth_catalog_version(chatgpt) >= 5);
-        assert!(chatgpt["available_models"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|model| model["id"] == "gpt-6-astra"));
+        assert!(oauth_catalog_version(chatgpt) >= 6);
+        for model_id in ["gpt-6-astra", "gpt-6-sol", "gpt-6-luna"] {
+            assert!(
+                chatgpt["available_models"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|model| model["id"] == model_id),
+                "ChatGPT fallback is missing {model_id}"
+            );
+        }
 
         let claude = &providers[CLAUDE_SUBSCRIPTION_PROVIDER];
-        assert!(claude["available_models"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|model| model["id"] == "claude-fable-5-1"));
+        assert!(oauth_catalog_version(claude) >= 4);
+        for model_id in ["claude-fable-5-1", "claude-opus-5-5"] {
+            assert!(
+                claude["available_models"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|model| model["id"] == model_id),
+                "Claude fallback is missing {model_id}"
+            );
+        }
 
         let xai = &providers[XAI_SUBSCRIPTION_PROVIDER];
-        assert!(oauth_catalog_version(xai) >= 2);
+        assert!(oauth_catalog_version(xai) >= 3);
         assert_eq!(xai["default_model"], "grok-4.6");
         assert_eq!(xai["models_endpoint"], "https://api.x.ai/v1/models");
-        assert!(xai["available_models"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|model| model["id"] == "grok-4.6"));
+        for model_id in ["grok-4.6", "grok-4.7"] {
+            assert!(
+                xai["available_models"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|model| model["id"] == model_id),
+                "xAI fallback is missing {model_id}"
+            );
+        }
     }
 
     #[test]
@@ -3354,6 +4566,8 @@ mod tests {
                 supported_reasoning_efforts: None,
                 default_reasoning_effort: None,
                 declared_release_at: None,
+                supports_fast: false,
+                is_free: false,
             }],
             fetched_at_ms: now_ms(),
             etag: Some("etag-old-account".to_string()),
@@ -3413,6 +4627,59 @@ mod tests {
             Some(&["low".to_string(), "medium".to_string(), "high".to_string(), "xhigh".to_string(), "max".to_string()][..])
         );
         assert_eq!(models[0].default_reasoning_effort.as_deref(), Some("low"));
+    }
+
+    #[test]
+    fn codex_catalog_fast_tier_is_read_from_the_row_not_assumed() {
+        // Shapes copied from a live Codex `models` response.
+        let models = normalize_subscription_model_catalog(
+            DEFAULT_SUBSCRIPTION_PROVIDER,
+            &serde_json::json!({
+                "models": [
+                    {"slug":"gpt-5.6-sol", "display_name":"GPT-5.6-Sol", "context_window":272000,
+                     "service_tiers":[{"id":"priority","name":"Fast","description":"1.5x speed, increased usage"}],
+                     "additional_speed_tiers":["fast"]},
+                    {"slug":"gpt-5.5", "display_name":"GPT-5.5", "context_window":272000,
+                     "service_tiers":[], "additional_speed_tiers":["fast"]},
+                    {"slug":"gpt-daybreak-blue-latest", "display_name":"Daybreak Blue", "context_window":272000,
+                     "service_tiers":[], "additional_speed_tiers":[]},
+                    {"slug":"gpt-6-sol", "display_name":"GPT-6-Sol", "context_window":272000}
+                ]
+            }),
+        );
+        let fast = models
+            .iter()
+            .map(|model| (model.id.as_str(), model.supports_fast))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            fast,
+            vec![
+                ("gpt-5.6-sol", true),
+                ("gpt-5.5", true),
+                ("gpt-daybreak-blue-latest", false),
+                // No tier on the row means no fast mode, even for a model the
+                // API offers it on: the account catalog is the authority.
+                ("gpt-6-sol", false),
+            ]
+        );
+    }
+
+    #[test]
+    fn claude_subscription_fast_support_falls_back_to_the_documented_models() {
+        let models = normalize_subscription_model_catalog(
+            CLAUDE_SUBSCRIPTION_PROVIDER,
+            &serde_json::json!({
+                "data": [
+                    {"id":"claude-opus-5-5", "display_name":"Claude Opus 5.5", "max_input_tokens":1000000},
+                    {"id":"claude-sonnet-5", "display_name":"Claude Sonnet 5", "max_input_tokens":1000000}
+                ]
+            }),
+        );
+        let fast = models
+            .iter()
+            .map(|model| (model.id.as_str(), model.supports_fast))
+            .collect::<Vec<_>>();
+        assert_eq!(fast, vec![("claude-opus-5-5", true), ("claude-sonnet-5", false)]);
     }
 
     #[test]
@@ -3561,7 +4828,7 @@ mod tests {
         assert!(chatgpt.contains("originator: codex_cli_rs"));
         assert!(chatgpt.contains("chatgpt-account-id: acct-test"));
         assert!(chatgpt.contains("if-none-match: \"catalog-v1\""));
-        assert!(chatgpt.contains("client_version=0.153.0"));
+        assert!(chatgpt.contains("client_version=0.155.1"));
 
         let claude = capture_catalog_request(
             CLAUDE_SUBSCRIPTION_PROVIDER,
@@ -3743,6 +5010,36 @@ mod tests {
         assert!(!claude_flow_is_active(&state.inner, "flow-b"));
     }
 
+    #[test]
+    fn active_pending_claude_oauth_is_protected_from_stale_credential_reauth() {
+        let state = SubscriptionState::default();
+        install_test_claude_flow(&state, "flow-a", "state-a");
+        {
+            let mut inner = state.inner.lock().unwrap();
+            inner
+                .providers
+                .entry(CLAUDE_SUBSCRIPTION_PROVIDER.to_string())
+                .or_default()
+                .pending = Some(PendingAuthInternal {
+                device_auth_id: "flow-a".to_string(),
+                user_code: "Browser OAuth".to_string(),
+                verification_uri: "https://claude.ai/oauth/authorize".to_string(),
+                verification_uri_complete: "https://claude.ai/oauth/authorize?state=state-a"
+                    .to_string(),
+                expires_at_ms: now_ms() + 60_000,
+                poll_interval_seconds: 1,
+                nonce: "nonce".to_string(),
+                manual_token_endpoint: Some("https://platform.claude.com/v1/oauth/token".to_string()),
+                manual_redirect_uri: Some("http://localhost:53692/callback".to_string()),
+                manual_code_verifier: Some("verifier".to_string()),
+            });
+        }
+
+        assert!(claude_oauth_is_pending(&state.inner));
+        cancel_claude_flow(&state.inner);
+        assert!(!claude_oauth_is_pending(&state.inner));
+    }
+
     #[tokio::test]
     async fn claude_listener_survives_invalid_request_then_accepts_valid_callback() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3794,10 +5091,17 @@ mod tests {
 
     #[test]
     fn cancelled_or_superseded_claude_flow_cannot_persist_exchange_result() {
+        let data_root = std::env::temp_dir().join(format!("subscription-flow-{}", Uuid::new_v4()));
+        let paths = CodeDwellerPaths::from_roots(
+            data_root.clone(),
+            "test".to_string(),
+            data_root.clone(),
+        );
         let state = SubscriptionState::default();
         install_test_claude_flow(&state, "flow-a", "state-a");
         cancel_claude_flow(&state.inner);
         let cancelled = persist_claude_tokens_for_active_flow(
+            &paths,
             state.inner.clone(),
             CLAUDE_SUBSCRIPTION_PROVIDER,
             "flow-a",
@@ -3813,6 +5117,7 @@ mod tests {
         install_test_claude_flow(&state, "flow-a", "state-a");
         install_test_claude_flow(&state, "flow-b", "state-b");
         let superseded = persist_claude_tokens_for_active_flow(
+            &paths,
             state.inner.clone(),
             CLAUDE_SUBSCRIPTION_PROVIDER,
             "flow-a",
@@ -3829,6 +5134,32 @@ mod tests {
         let provider = &inner.providers[CLAUDE_SUBSCRIPTION_PROVIDER];
         assert!(!provider.connected);
         assert!(provider.access_token.is_none());
+        let _ = fs::remove_dir_all(data_root);
+    }
+
+    #[test]
+    fn reauth_required_marker_survives_restart_state_without_reannouncing() {
+        let data_root = std::env::temp_dir().join(format!("subscription-reauth-{}", Uuid::new_v4()));
+        let paths = CodeDwellerPaths::from_roots(
+            data_root.clone(),
+            "test".to_string(),
+            data_root.clone(),
+        );
+
+        persist_reauth_required(&paths, CLAUDE_SUBSCRIPTION_PROVIDER, true);
+        let durable = load_subscription_durable_state(&paths);
+        assert_eq!(
+            durable.reauth_required.get(CLAUDE_SUBSCRIPTION_PROVIDER),
+            Some(&true)
+        );
+        assert!(!should_announce_reauth(true, true));
+
+        persist_reauth_required(&paths, CLAUDE_SUBSCRIPTION_PROVIDER, false);
+        assert!(load_subscription_durable_state(&paths)
+            .reauth_required
+            .get(CLAUDE_SUBSCRIPTION_PROVIDER)
+            .is_none());
+        let _ = fs::remove_dir_all(data_root);
     }
 
     #[test]

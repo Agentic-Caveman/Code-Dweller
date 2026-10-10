@@ -42,6 +42,14 @@ export interface DependencyState {
   path: string;
 }
 
+// React StrictMode deliberately remounts effects in dev, and MCC sections can
+// also unmount/remount quickly while the user switches between Integration
+// categories. Dependency state may perform a full component integrity walk, so
+// share one in-flight request per component instead of launching duplicate disk
+// scans for the same id. The entry disappears as soon as the request settles;
+// later explicit refreshes still revalidate the component normally.
+const dependencyStateInFlight = new Map<string, Promise<DependencyState>>();
+
 export interface DepAttribution {
   component: string;
   name: string;
@@ -96,7 +104,17 @@ export async function checkDependencyUpdate(id: string): Promise<DependencyUpdat
 }
 
 export async function dependencyState(id: string): Promise<DependencyState> {
-  if (hasTauriRuntime()) return invoke<DependencyState>(DEPS_COMMANDS.state, { id });
+  if (hasTauriRuntime()) {
+    const existing = dependencyStateInFlight.get(id);
+    if (existing) return existing;
+
+    const request = invoke<DependencyState>(DEPS_COMMANDS.state, { id });
+    const shared = request.finally(() => {
+      if (dependencyStateInFlight.get(id) === shared) dependencyStateInFlight.delete(id);
+    });
+    dependencyStateInFlight.set(id, shared);
+    return shared;
+  }
   return { id, installed: true, version: "dev", path: "" };
 }
 

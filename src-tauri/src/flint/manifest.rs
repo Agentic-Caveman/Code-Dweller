@@ -3,11 +3,22 @@ use super::{
     error::{FlintError, FlintErrorCode},
     host::{CapabilityRequest, CapabilityRequestKind, FlintHost},
     io::{EffectKind, FlintIo},
-    registry, steer,
+    preference, registry, steer,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{collections::BTreeMap, env, path::{Path, PathBuf}};
+use std::{collections::BTreeMap, env, path::{Path, PathBuf}, sync::Mutex};
+
+/// Serializes the sanitized-`PATH` shim refresh.
+///
+/// The refresh rewrites Flint-owned shim files in place. Pipeline stages
+/// dispatch concurrently, so two stages could otherwise replace the same shim
+/// path at the same moment; the identity-bound write authorization then
+/// refuses whichever replacement sees its authorized identity invalidated by
+/// the sibling's replace ("undeclared Write effect"), failing one branch's
+/// nested work for no semantic reason. The refresh is idempotent, so mutual
+/// exclusion is all that is needed.
+static SHIM_REFRESH_LOCK: Mutex<()> = Mutex::new(());
 
 pub(crate) const INITIAL_CAPABILITIES: &[&str] = &[
     "git", "cargo", "rustc", "bun", "node", "python", "python3", "rg",
@@ -22,6 +33,16 @@ pub struct CapabilityManifest {
     pub denied: BTreeMap<String, DeniedCapability>,
     config_dir: PathBuf,
     pub(crate) invalid_commands: BTreeMap<String, InvalidCapability>,
+    /// C15: the trusted preference context for this execution.
+    ///
+    /// It lives on the PER-EXECUTION manifest on purpose. A manifest is loaded
+    /// afresh for each `preflight`, and it is constructed by the runtime rather
+    /// than parsed from a payload, so the value is unforgeable. Storing it here
+    /// also means every actual external-command resolution — direct, pipeline,
+    /// list, substitution, an expanded command head, `xargs`, `env`/`timeout` —
+    /// reads the same trusted context without each call site having to thread
+    /// it, so trusted intent cannot be lost after preflight.
+    preferences: preference::PreferenceContext,
 }
 
 #[derive(Debug, Clone)]
@@ -306,6 +327,7 @@ impl CapabilityManifest {
             denied: wire.denied,
             config_dir: config_dir.to_path_buf(),
             invalid_commands,
+            preferences: preference::PreferenceContext::none(),
         })
     }
 
@@ -329,7 +351,14 @@ impl CapabilityManifest {
             denied: BTreeMap::new(),
             config_dir: config_dir.to_path_buf(),
             invalid_commands: BTreeMap::new(),
+            preferences: preference::PreferenceContext::none(),
         }
+    }
+
+    /// C15: attach the trusted preference context for this execution.
+    pub(crate) fn with_preferences(mut self, preferences: preference::PreferenceContext) -> Self {
+        self.preferences = preferences;
+        self
     }
 
     pub fn health(
@@ -373,9 +402,16 @@ impl CapabilityManifest {
             };
         }
         if !valid_digest(&capability.sha256) {
+            let detail = if capability.sha256.trim().is_empty() {
+                format!(
+                    "approved capability '{command}' predates executable fingerprinting; re-authorize it once to pin the current executable identity"
+                )
+            } else {
+                format!("approved capability '{command}' has an invalid executable fingerprint")
+            };
             return CapabilityHealthReport {
                 health: CapabilityHealth::Invalid,
-                detail: format!("capability digest missing or invalid for '{command}'"),
+                detail,
             };
         }
         let io = FlintIo::new(host);
@@ -441,17 +477,76 @@ impl CapabilityManifest {
     /// WS-C + WS-D: resolve an external command, or produce a denial that
     /// teaches. Every branch out of here carries a steer (I1/I2) — after this
     /// build no denial is an unexplained dead end.
-    pub fn resolve(
-        &self,
-        command: &str,
-        host: &dyn FlintHost,
-    ) -> Result<&Capability, FlintError> {
+    ///
+    /// The trusted preference context travels on this per-execution manifest, so
+    /// this one method carries it to every actual resolution — including a
+    /// command head that only becomes known at execution time.
+    pub fn resolve(&self, command: &str, host: &dyn FlintHost) -> Result<&Capability, FlintError> {
+        let command = super::canonical_executable_name(command);
+        let command = command.as_str();
         // Command heads that are recognized shell syntax must never be
         // interpreted as external programs, regardless of manifest contents or
         // PATH state. Parser-level checks cover the first command; this resolver
         // check covers later pipeline/&&/|| positions and direct callers.
         if let Some(error) = compatibility::refusal(command, 0) {
             return Err(error);
+        }
+        // WS-D deny-always is a user decision about this executable, and it
+        // outranks every steer. C15 never alters it.
+        if let Some(denied) = self.denied.get(command) {
+            return Err(FlintError {
+                code: FlintErrorCode::PolicyDenied,
+                message: format!("'{command}' was permanently denied by the user"),
+                io_failure: None,
+                offset: 0,
+                construct: None,
+                retryable: false,
+                steer: Some(
+                    super::error::Steer::new("user_denied")
+                        .use_instead("a different approach")
+                        .note(format!("user's reason: {}", denied.reason)),
+                ),
+                partial_mutations: Vec::new(),
+                execution_result: None,
+                partial_output: None,
+            });
+        }
+        // C15 ordering, from strongest claim to weakest:
+        //
+        // 1. an UNCONDITIONAL compatibility classification (`alias_steer`) —
+        //    its destination is a Flint-owned path, so no preference can make the
+        //    original form correct;
+        // 2. a PREFERENCE steer (`preference_steer`), which is skipped when
+        //    trusted user or project evidence says this tool belongs here, and
+        //    which is only emitted when its destination is ACTIONABLE;
+        // 3. the capability path: grant, then PATH/acquisition evidence, then an
+        //    honest unknown.
+        //
+        // Step 2 deliberately runs BEFORE the grant check. A grant answers "may
+        // npm run?", not "should the agent be choosing npm here?", so a durable
+        // global grant must not by itself suppress the preference.
+        if let Some(alias) = steer::alias_steer(command) {
+            return Err(FlintError::runtime(
+                FlintErrorCode::UnsupportedConstruct,
+                format!("Flint redirects unsupported command '{command}' to a supported path"),
+            )
+            .with_steer(alias));
+        }
+        if let Some(preference) = steer::preference_steer(command, &self.preferences) {
+            if let Some(head) = steer::preference_destination_head(command) {
+                if self.destination_is_actionable(head, host) {
+                    return Err(FlintError::runtime(
+                        FlintErrorCode::PreferenceRedirect,
+                        format!(
+                            "Code Dweller prefers a different package manager than '{command}' here"
+                        ),
+                    )
+                    .with_steer(preference));
+                }
+            }
+            // The advertised destination is not provably reachable, so steering
+            // toward it would be a dead end. Fall through and classify the
+            // original tool on its own evidence instead.
         }
         if let Some(capability) = self.commands.get(command) {
             let report = self.health_for(command, capability, host);
@@ -535,17 +630,19 @@ impl CapabilityManifest {
                         .use_instead("a different approach")
                         .note(format!("user's reason: {}", denied.reason)),
                 ),
+                partial_mutations: Vec::new(),
+                execution_result: None,
+                partial_output: None,
             });
         }
-        if let Some(alias) = steer::alias_steer(command) {
-            return Err(FlintError::runtime(
-                FlintErrorCode::CapabilityDenied,
-                format!(
-                    "external command is not present in the Flint capability manifest: {command}"
-                ),
-            )
-            .with_steer(alias));
-        }
+        // (C15 note: the unconditional `alias_steer` and the `preference_steer`
+        // were both already decided ABOVE, before this grant check. An
+        // unconditional compatibility form wins outright. A preference steer is
+        // bypassed by trusted intent, and when it is not bypassed it only fires
+        // if its destination is actionable — otherwise it deliberately falls
+        // through to here, because steering toward an unreachable tool would be
+        // a dead end. A grant is NOT preference evidence, so it is consulted
+        // only after those two decisions, never to suppress them.)
         validate_capability_name(command)?;
 
         if let Some(path) = host.find_executable_on_path(command) {
@@ -559,7 +656,7 @@ impl CapabilityManifest {
             ) {
                 host.capability_request(&request);
                 return Err(FlintError::runtime(
-                    FlintErrorCode::CapabilityDenied,
+                    FlintErrorCode::CapabilityRequired,
                     format!(
                         "external command is not present in the Flint capability manifest: {command}"
                     ),
@@ -576,7 +673,7 @@ impl CapabilityManifest {
             ) {
                 host.capability_request(&request);
                 return Err(FlintError::runtime(
-                    FlintErrorCode::CapabilityDenied,
+                    FlintErrorCode::CapabilityRequired,
                     format!(
                         "external command is not present in the Flint capability manifest: {command}"
                     ),
@@ -586,10 +683,94 @@ impl CapabilityManifest {
         }
 
         Err(FlintError::runtime(
-            FlintErrorCode::ExecutionFailed,
+            FlintErrorCode::CapabilityUnknown,
             format!("unknown or unsupported command: {command}"),
         )
         .with_steer(steer::unknown_command_steer(command)))
+    }
+
+    /// Resolve a user-supplied executable path through the same pinned program
+    /// approvals as a bare command. The path itself is never a projection name
+    /// and must never become an unverified process launch.
+    pub(crate) fn resolve_invocation(
+        &self,
+        head: &str,
+        host: &dyn FlintHost,
+    ) -> Result<(String, &Capability), FlintError> {
+        let path = Path::new(head);
+        if !path.is_absolute() {
+            return self.resolve(head, host)
+                .map(|capability| (super::canonical_executable_name(head), capability));
+        }
+        let identity = host.path_identity(path);
+        // A manifested executable may use a different alias from its filename.
+        // Exact host path identity is the only authority to use that alias.
+        if let Some((alias, _)) = self.commands.iter().find(|(_, capability)| {
+            host.path_identity(&capability.executable) == identity
+        }) {
+            return self.resolve(alias, host).map(|capability| (alias.clone(), capability));
+        }
+        let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
+            return Err(FlintError::runtime(
+                FlintErrorCode::CapabilityDenied,
+                "qualified executable has no valid program name",
+            ));
+        };
+        let alias = stem.to_ascii_lowercase();
+        validate_capability_name(&alias)?;
+        if self.denied.contains_key(&alias) {
+            return self.resolve(&alias, host).map(|capability| (alias, capability));
+        }
+        if let Some(capability) = self.commands.get(&alias) {
+            return Err(FlintError::runtime(
+                FlintErrorCode::CapabilityDenied,
+                format!("'{alias}' is approved for {}, not {}; approve the requested executable explicitly before running it", capability.executable.display(), path.display()),
+            ));
+        }
+        let io = FlintIo::new(host);
+        // Do not manufacture a permission prompt from a nonexistent path,
+        // directory, or an executable whose bytes cannot be verified.
+        validate_grant_target(path, &io)?;
+        if let Some(request) = new_capability_request(
+            &alias, Some(path),
+            format!("Explicit executable {} requires user approval and a pinned SHA-256 before it can run", path.display()),
+        ) {
+            host.capability_request(&request);
+            return Err(FlintError::runtime(
+                FlintErrorCode::CapabilityRequired,
+                format!("unapproved executable path: {}; approve '{alias}' for this exact executable", path.display()),
+            ).with_steer(steer::grant_steer(&alias)));
+        }
+        Err(FlintError::runtime(
+            FlintErrorCode::CapabilityDenied,
+            format!("executable path cannot be approved as a Flint capability: {}", path.display()),
+        ))
+    }
+
+    /// C15: is a preference row's destination something the agent could actually
+    /// reach if it followed the advice?
+    ///
+    /// A preference steer that names an unreachable tool is itself a dead end, so
+    /// it may only be emitted when the destination is genuinely actionable:
+    ///
+    /// - a Flint builtin (a first-party path), or
+    /// - already granted, or
+    /// - a validated executable on the effective PATH, or
+    /// - present in the capability registry (real acquisition metadata).
+    ///
+    /// Every probe here is SIDE-EFFECT FREE. It calls no `capability_request`, so
+    /// checking the destination never manufactures the grant card that would
+    /// otherwise have to come from the agent actually running the destination.
+    fn destination_is_actionable(&self, head: &str, host: &dyn FlintHost) -> bool {
+        let head = super::canonical_executable_name(head);
+        let head = head.as_str();
+        if self.denied.contains_key(head) {
+            return false;
+        }
+        super::builtins::is_builtin(head)
+            || self.commands.contains_key(head)
+            || host.find_executable_on_path(head).is_some()
+            || registry::lookup(head).is_some()
     }
 
     /// WS-D grant: pin an absolute executable path (never a runtime PATH
@@ -602,6 +783,21 @@ impl CapabilityManifest {
         io: &FlintIo<'_>,
     ) -> Result<(), FlintError> {
         self.insert_grant(command, executable, method, io)?;
+        self.persist(io)
+    }
+
+    pub(crate) fn grant_expected(
+        &mut self, command: &str, executable: PathBuf, method: &str,
+        io: &FlintIo<'_>, expected_sha256: &str,
+    ) -> Result<(), FlintError> {
+        // insert_grant computes the identity once. Validate that exact value
+        // before persisting; a second hash cannot silently approve new bytes.
+        let before = self.clone();
+        self.insert_grant(command, executable, method, io)?;
+        if self.commands.get(command).map(|c| c.sha256.as_str()) != Some(expected_sha256) {
+            *self = before;
+            return Err(FlintError::runtime(FlintErrorCode::CapabilityDenied, "program changed after review; refresh the approval request"));
+        }
         self.persist(io)
     }
 
@@ -717,6 +913,13 @@ impl CapabilityManifest {
                 values.insert(key.to_string(), value);
             }
         }
+        // One refresh at a time: see `SHIM_REFRESH_LOCK`. Held across the
+        // directory creation, the per-command shim writes, and the root
+        // projection so no concurrent branch can interleave a replace of the
+        // same Flint-owned path.
+        let _refresh = SHIM_REFRESH_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let shim_dir = self.config_dir.join("flint-bin");
         super::host::check_reparse_safe(&shim_dir)
             .map_err(|err| FlintError::runtime(FlintErrorCode::CapabilityDenied, err))?;
@@ -736,7 +939,7 @@ impl CapabilityManifest {
                 let shim = shim_dir.join(format!("{name}.cmd"));
                 io.authorize_path(EffectKind::Write, &shim);
                 let target = capability.executable.to_string_lossy().replace('"', "\"\"");
-                io.write(&shim, format!("@echo off\r\n\"{target}\" %*\r\n").as_bytes(), false)?;
+                io.write_runtime_owned(&shim, format!("@echo off\r\n\"{target}\" %*\r\n").as_bytes())?;
             }
         }
 
@@ -835,7 +1038,7 @@ fn remove_projection_files(
         io.authorize_path(EffectKind::Read, &path);
         io.authorize_path(EffectKind::Delete, &path);
         if io.exists(&path)? {
-            io.remove(&path, false)?;
+            io.remove_runtime_owned(&path)?;
         }
     }
     Ok(())
@@ -844,7 +1047,52 @@ fn remove_projection_files(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::flint::host::StandaloneHost;
+    use crate::flint::host::{CapabilityRequest, FlintHost, StandaloneHost};
+
+    #[cfg(windows)]
+    struct WorkspaceRejectingHost {
+        inner: StandaloneHost,
+    }
+
+    #[cfg(windows)]
+    impl FlintHost for WorkspaceRejectingHost {
+        fn path_identity(&self, path: &Path) -> String {
+            self.inner.path_identity(path)
+        }
+
+        fn normalize_path(&self, raw: &str) -> String {
+            self.inner.normalize_path(raw)
+        }
+
+        fn identity_within(&self, target: &str, root: &str) -> bool {
+            self.inner.identity_within(target, root)
+        }
+
+        fn commit_write_bound(
+            &self,
+            _target: &mut crate::flint::io::FlintBoundFile,
+            _bytes: &[u8],
+        ) -> std::io::Result<()> {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "workspace mutation broker rejected runtime file",
+            ))
+        }
+
+        fn authorize_egress(&self, _url: &str, _url_host: &str) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn capability_request(&self, _request: &CapabilityRequest) {}
+
+        fn disk_space(&self, path: &Path) -> Result<(u64, u64), String> {
+            self.inner.disk_space(path)
+        }
+
+        fn project_executable(&self, source: &Path, destination: &Path) -> Result<(), String> {
+            self.inner.project_executable(source, destination)
+        }
+    }
 
     #[test]
     fn sanitized_path_exposes_only_broker_shim_directory() {
@@ -892,13 +1140,23 @@ mod tests {
         let io = FlintIo::new(&host);
         let manifest = CapabilityManifest::load(temp.path(), &io).unwrap();
 
-        // Alias steer: package managers name their sanctioned replacement.
-        let npm = manifest.resolve("npm", &host).unwrap_err();
-        assert_eq!(npm.steer.as_ref().unwrap().use_instead.as_deref(), Some("bun"));
+        // Alias steer: a shell-host wrapper names its sanctioned replacement,
+        // and the destination is a path Flint actually takes.
+        //
+        // C15: this row is an UNCONDITIONAL compatibility classification —
+        // `run_command` already is the shell, so dropping the wrapper is always
+        // correct and no preference context can change it.
+        let bash = manifest.resolve("bash", &host).unwrap_err();
+        assert_eq!(bash.code, FlintErrorCode::UnsupportedConstruct);
+        assert_eq!(
+            bash.steer.as_ref().unwrap().use_instead.as_deref(),
+            Some("the command directly")
+        );
 
         // Registry recognition: denial + a typed capability request.
         let ffmpeg = manifest.resolve("ffmpeg", &host).unwrap_err();
-        assert_eq!(ffmpeg.steer.as_ref().unwrap().kind, "capability_grant");
+        assert_eq!(ffmpeg.code, FlintErrorCode::CapabilityRequired);
+        assert_eq!(ffmpeg.steer.as_ref().unwrap().kind, "request_capability");
         let requests = host.drain_capability_requests();
         assert_eq!(requests.len(), 1);
         assert_eq!(requests[0].command, "ffmpeg");
@@ -908,10 +1166,96 @@ mod tests {
         // Unknown-but-safe and not present: ordinary command failure, no
         // capability request, and no capability-grant steer.
         let unknown = manifest.resolve("no-such-tool-xyz", &host).unwrap_err();
-        assert_eq!(unknown.code, FlintErrorCode::ExecutionFailed);
+        assert_eq!(unknown.code, FlintErrorCode::CapabilityUnknown);
         assert_eq!(unknown.steer.as_ref().unwrap().kind, "unknown_command");
+
+        // C15: the package-manager family is a PREFERENCE steer, not an alias. It
+        // fires only when the preferred destination is ACTIONABLE, so this test
+        // provides a real Bun on the effective PATH. (The destinations ARE
+        // reachable capabilities — `INITIAL_CAPABILITIES` seeds `bun`, and the
+        // production host resolves real executables on `mcp::effective_path()`.)
+        let bin = temp.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let bun = if cfg!(windows) {
+            bin.join("bun.exe")
+        } else {
+            bin.join("bun")
+        };
+        std::fs::write(&bun, b"bun fixture").unwrap();
+        let host = StandaloneHost::with_effective_path([bin]);
+
+        let npm = manifest.resolve("npm", &host).unwrap_err();
+        assert_eq!(npm.code, FlintErrorCode::PreferenceRedirect);
+        assert_eq!(npm.steer.as_ref().unwrap().kind, "preference");
+        assert_eq!(npm.steer.as_ref().unwrap().use_instead.as_deref(), Some("bun"));
+        assert!(
+            host.drain_capability_requests().is_empty(),
+            "a preference steer must not fabricate a grant card"
+        );
+
+        // C15: trusted preference evidence removes the steer entirely and
+        // restores ordinary classification, which with no evidence is an honest
+        // unknown.
+        let bypassed = manifest
+            .clone()
+            .with_preferences(preference::PreferenceContext::with_user_tool(
+                preference::PackageTool::Npm,
+            ))
+            .resolve("npm", &host)
+            .unwrap_err();
+        assert_eq!(bypassed.code, FlintErrorCode::CapabilityUnknown, "{bypassed:?}");
+        assert_eq!(
+            bypassed.steer.as_ref().map(|steer| steer.kind.as_str()),
+            Some("unknown_command")
+        );
+
+        // C15: the installer family has no special steer. With no evidence it is
+        // an honest unknown; the removed "capability airlock" row pointed at a
+        // bespoke steer that C15's converged known-external contract replaces.
+        for command in ["apt-get", "apt", "brew", "winget", "choco", "scoop"] {
+            let error = manifest.resolve(command, &host).unwrap_err();
+            assert_eq!(error.code, FlintErrorCode::CapabilityUnknown, "{command}");
+            assert_eq!(
+                error.steer.as_ref().map(|steer| steer.kind.as_str()),
+                Some("unknown_command"),
+                "{command}"
+            );
+        }
         let requests = host.drain_capability_requests();
-        assert!(requests.is_empty());
+        assert!(
+            requests.is_empty(),
+            "no installer has evidence here, so none may produce a grant card"
+        );
+    }
+
+    #[test]
+    fn c15_public_resolution_canonicalizes_case_and_exe_before_classification() {
+        let temp = tempfile::tempdir().unwrap();
+        let host = StandaloneHost::with_effective_path(Vec::<PathBuf>::new());
+        let io = FlintIo::new(&host);
+        let manifest = CapabilityManifest::load(temp.path(), &io).unwrap();
+
+        for command in [
+            "frobnicate-3000",
+            "Frobnicate-3000",
+            "FROBNICATE-3000.EXE",
+            "NewTool",
+            "nEwToOl.ExE",
+        ] {
+            let error = manifest.resolve(command, &host).unwrap_err();
+            assert_eq!(error.code, FlintErrorCode::CapabilityUnknown, "{command}");
+            assert_eq!(error.steer.as_ref().unwrap().kind, "unknown_command", "{command}");
+            assert!(host.drain_capability_requests().is_empty(), "{command}");
+        }
+
+        let error = manifest.resolve("FFMPEG.EXE", &host).unwrap_err();
+        assert_eq!(error.code, FlintErrorCode::CapabilityRequired);
+        assert_eq!(error.steer.as_ref().unwrap().kind, "request_capability");
+        let requests = host.drain_capability_requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].command, "ffmpeg");
+        assert_eq!(requests[0].kind, CapabilityRequestKind::New);
+        assert_eq!(requests[0].winget_id.as_deref(), Some("Gyan.FFmpeg"));
     }
 
     #[test]
@@ -937,8 +1281,8 @@ mod tests {
         let io = FlintIo::new(&host);
         let manifest = CapabilityManifest::load(temp.path(), &io).unwrap();
         let error = manifest.resolve("controlled-tool", &host).unwrap_err();
-        assert_eq!(error.code, FlintErrorCode::CapabilityDenied);
-        assert_eq!(error.steer.as_ref().unwrap().kind, "capability_grant");
+        assert_eq!(error.code, FlintErrorCode::CapabilityRequired);
+        assert_eq!(error.steer.as_ref().unwrap().kind, "request_capability");
 
         let requests = host.drain_capability_requests();
         assert_eq!(requests.len(), 1);
@@ -948,6 +1292,42 @@ mod tests {
         assert_eq!(request.approved_path.as_deref(), Some(executable.to_string_lossy().as_ref()));
         assert!(Path::new(request.approved_path.as_deref().unwrap()).is_absolute());
         assert!(request.winget_id.is_none());
+    }
+
+    #[test]
+    fn c15_denied_preference_destination_is_not_actionable_even_when_on_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let bin_dir = temp.path().join("bin");
+        std::fs::create_dir(&bin_dir).unwrap();
+        let bun = if cfg!(windows) {
+            bin_dir.join("bun.exe")
+        } else {
+            bin_dir.join("bun")
+        };
+        std::fs::write(&bun, b"controlled bun fixture").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut permissions = std::fs::metadata(&bun).unwrap().permissions();
+            permissions.set_mode(0o755);
+            std::fs::set_permissions(&bun, permissions).unwrap();
+        }
+
+        let host = StandaloneHost::with_effective_path([bin_dir]);
+        let io = FlintIo::new(&host);
+        let mut manifest = CapabilityManifest::load(temp.path(), &io).unwrap();
+        manifest
+            .deny_always("bun", "do not use bun", &io)
+            .unwrap();
+
+        let error = manifest.resolve("npm", &host).unwrap_err();
+        assert_eq!(error.code, FlintErrorCode::CapabilityUnknown);
+        assert_eq!(
+            error.steer.as_ref().map(|steer| steer.kind.as_str()),
+            Some("unknown_command"),
+            "a durable deny-always on Bun must prevent npm from steering to Bun"
+        );
+        assert!(host.drain_capability_requests().is_empty());
     }
 
     /// The category regression, driven by the real mined corpus rather than by
@@ -1074,7 +1454,7 @@ mod tests {
         let manifest = CapabilityManifest::load(temp.path(), &io).unwrap();
         let error = manifest.resolve("controlled-data", &host).unwrap_err();
 
-        assert_eq!(error.code, FlintErrorCode::ExecutionFailed);
+        assert_eq!(error.code, FlintErrorCode::CapabilityUnknown);
         assert_eq!(error.steer.as_ref().unwrap().kind, "unknown_command");
         assert!(
             host.drain_capability_requests().is_empty(),
@@ -1083,17 +1463,59 @@ mod tests {
     }
 
     #[test]
-    fn invalid_unknown_commands_are_denied_without_capability_requests() {
+    fn projection_unsafe_unknown_commands_are_denied_without_capability_requests() {
         let temp = tempfile::tempdir().unwrap();
         let host = StandaloneHost::new();
         let io = FlintIo::new(&host);
         let manifest = CapabilityManifest::load(temp.path(), &io).unwrap();
 
-        for command in ["../tool", "tools\\tool", "", "NewTool", "tool.exe", "tool.cmd"] {
+        for command in ["../tool", "tools\\tool", "", "tool.cmd"] {
             let error = manifest.resolve(command, &host).unwrap_err();
             assert_eq!(error.code, FlintErrorCode::CapabilityDenied, "{command:?}");
             assert!(error.message.contains("invalid capability name"), "{error:?}");
         }
+        assert!(host.drain_capability_requests().is_empty());
+    }
+
+    #[test]
+    fn absolute_executable_invocations_require_matching_pinned_capability() {
+        let temp = tempfile::tempdir().unwrap();
+        let host = StandaloneHost::new();
+        let io = FlintIo::new(&host);
+        let executable = std::env::current_exe().unwrap();
+        let path = executable.to_string_lossy().to_string();
+        let mut manifest = CapabilityManifest::load(temp.path(), &io).unwrap();
+
+        let pending = manifest.resolve_invocation(&path, &host).unwrap_err();
+        assert_eq!(pending.code, FlintErrorCode::CapabilityRequired, "{pending:?}");
+        let requests = host.drain_capability_requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].approved_path.as_deref(), Some(path.as_str()));
+        assert_eq!(requests[0].kind, CapabilityRequestKind::New);
+
+        // The manifest can use any approved logical name; the path is matched
+        // to its exact executable identity and is never used as a shim name.
+        manifest.grant("approved-probe", executable.clone(), "test", &io).unwrap();
+        let (name, capability) = manifest.resolve_invocation(&path, &host).unwrap();
+        assert_eq!(name, "approved-probe");
+        assert_eq!(capability.executable, executable);
+        assert!(host.drain_capability_requests().is_empty());
+    }
+
+    #[test]
+    fn unapproved_qualified_path_does_not_inherit_another_executable_grant() {
+        let temp = tempfile::tempdir().unwrap();
+        let host = StandaloneHost::new();
+        let io = FlintIo::new(&host);
+        let exe = std::env::current_exe().unwrap();
+        let stem = exe.file_stem().unwrap().to_string_lossy().to_ascii_lowercase();
+        let other = temp.path().join(exe.file_name().unwrap());
+        std::fs::copy(&exe, &other).unwrap();
+        let mut manifest = CapabilityManifest::load(temp.path(), &io).unwrap();
+        manifest.grant(&stem, exe.clone(), "test", &io).unwrap();
+        let error = manifest.resolve_invocation(&other.to_string_lossy(), &host).unwrap_err();
+        assert_eq!(error.code, FlintErrorCode::CapabilityDenied);
+        assert!(error.message.contains("not"), "{error:?}");
         assert!(host.drain_capability_requests().is_empty());
     }
 
@@ -1172,6 +1594,23 @@ mod tests {
         );
         let after = std::fs::read_to_string(temp.path().join("flint-capabilities.json")).unwrap();
         assert_eq!(persisted, after, "digest drift must not rewrite authorization");
+    }
+
+    #[test]
+    fn reviewed_digest_cannot_authorize_replacement_bytes() {
+        let temp = tempfile::tempdir().unwrap();
+        let host = StandaloneHost::new();
+        let io = FlintIo::new(&host);
+        let executable = temp.path().join("reviewed.bin");
+        std::fs::write(&executable, b"reviewed").unwrap();
+        let digest = validate_grant_target(&executable, &io).unwrap();
+        let mut manifest = CapabilityManifest::load(temp.path(), &io).unwrap();
+        std::fs::write(&executable, b"replaced").unwrap();
+        assert!(manifest.grant_expected("fixture", executable.clone(), "bridge", &io, &digest).is_err());
+        assert!(!manifest.commands.contains_key("fixture"));
+        std::fs::write(&executable, b"reviewed").unwrap();
+        manifest.grant_expected("fixture", executable, "bridge", &io, &digest).unwrap();
+        assert_eq!(manifest.commands["fixture"].sha256, digest);
     }
 
     #[test]
@@ -1350,7 +1789,36 @@ mod tests {
             .resolve("legacy", &host)
             .expect_err("a legacy capability without a pinned digest must not run");
         assert_eq!(error.code, FlintErrorCode::CapabilityDenied);
-        assert!(error.message.contains("regrant") || error.message.contains("invalid"));
+        assert!(
+            error.message.contains("predates executable fingerprinting"),
+            "legacy re-authorization should explain why it is required: {error:?}"
+        );
+        let requests = host.drain_capability_requests();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0]
+            .detail
+            .contains("re-authorize it once to pin the current executable identity"));
+
+        let mut loaded = loaded;
+        loaded
+            .grant("legacy", executable.clone(), "legacy-fingerprint-upgrade", &io)
+            .unwrap();
+        assert_eq!(
+            loaded
+                .health("legacy", &host)
+                .expect("upgraded grant")
+                .health,
+            CapabilityHealth::Ready
+        );
+        assert!(host.drain_capability_requests().is_empty());
+        assert_eq!(
+            loaded.resolve("legacy", &host).unwrap().executable,
+            executable
+        );
+        assert!(
+            host.drain_capability_requests().is_empty(),
+            "a successful one-time fingerprint upgrade must not prompt again until executable identity changes"
+        );
     }
 
     #[test]
@@ -1435,6 +1903,28 @@ mod tests {
         assert!(!shim_dir.join("unrelated-runtime.exe").exists());
         assert!(shim_dir.join("root-runtime.cmd").is_file());
         assert!(shim_dir.join("unrelated-runtime.cmd").is_file());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn sanitized_environment_runtime_shims_bypass_workspace_mutation_broker() {
+        let temp = tempfile::tempdir().unwrap();
+        let setup_host = StandaloneHost::new();
+        let setup_io = FlintIo::new(&setup_host);
+        let target = std::env::current_exe().unwrap();
+        let mut manifest = CapabilityManifest::load(temp.path(), &setup_io).unwrap();
+        manifest.grant("runtime", target, "test", &setup_io).unwrap();
+
+        let host = WorkspaceRejectingHost {
+            inner: StandaloneHost::new(),
+        };
+        let io = FlintIo::new(&host);
+        manifest
+            .sanitized_environment_for("runtime", &[], &io)
+            .expect("Flint-owned shims must not be treated as workspace mutations");
+
+        assert!(temp.path().join("flint-bin/runtime.cmd").is_file());
+        assert!(temp.path().join("flint-bin/runtime.exe").is_file());
     }
 
     #[cfg(windows)]

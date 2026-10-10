@@ -73,7 +73,19 @@ fn classify_io_error(error: std::io::Error) -> RemovalFailure {
 /// behaves like a link). Never follows the link to answer.
 pub(crate) fn is_reparse_point(path: &Path) -> Result<bool, RemovalFailure> {
     let metadata = fs::symlink_metadata(path).map_err(RemovalFailure::from)?;
-    Ok(metadata.file_type().is_symlink())
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        return Ok(
+            metadata.file_type().is_symlink()
+                || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0,
+        );
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(metadata.file_type().is_symlink())
+    }
 }
 
 /// Remove a file symlink OR a directory junction/symlink as an entry. The
@@ -141,12 +153,70 @@ pub(crate) fn remove_tree_no_follow(root: &Path) -> Result<(), RemovalFailure> {
     fs::remove_dir(root).map_err(RemovalFailure::from)
 }
 
+fn repository_common_git_dir(repo_root: &Path) -> Result<PathBuf, RemovalFailure> {
+    let dot_git = repo_root.join(".git");
+    if dot_git.is_dir() {
+        return dot_git
+            .canonicalize()
+            .map_err(|error| RemovalFailure::AmbiguousOwnership(format!(
+                "repository Git directory {} is not canonicalizable: {error}",
+                dot_git.display()
+            )));
+    }
+    let marker = fs::read_to_string(&dot_git).map_err(|error| {
+        RemovalFailure::AmbiguousOwnership(format!(
+            "repository {} has no readable worktree Git marker: {error}",
+            repo_root.display()
+        ))
+    })?;
+    let gitdir = marker
+        .lines()
+        .find_map(|line| line.strip_prefix("gitdir: "))
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .ok_or_else(|| {
+            RemovalFailure::AmbiguousOwnership(format!(
+                "repository {} Git marker carries no gitdir",
+                repo_root.display()
+            ))
+        })?;
+    let gitdir = if gitdir.is_absolute() {
+        gitdir
+    } else {
+        repo_root.join(gitdir)
+    };
+    let gitdir = gitdir.canonicalize().map_err(|error| {
+        RemovalFailure::AmbiguousOwnership(format!(
+            "repository worktree admin {} is not canonicalizable: {error}",
+            gitdir.display()
+        ))
+    })?;
+    let common_dir = gitdir.join("commondir");
+    if let Ok(relative) = fs::read_to_string(&common_dir) {
+        let relative = relative.trim();
+        if !relative.is_empty() {
+            return gitdir.join(relative).canonicalize().map_err(|error| {
+                RemovalFailure::AmbiguousOwnership(format!(
+                    "repository common Git directory {} is not canonicalizable: {error}",
+                    gitdir.join(relative).display()
+                ))
+            });
+        }
+    }
+    // A `.git` file in a submodule points at that repository's common Git
+    // directory and normally has no `commondir` file. A linked worktree does
+    // have `commondir`, so returning this directory is the safe fallback.
+    Ok(gitdir)
+}
+
 /// Verify that `checkout` is really the Git worktree it claims to be for
 /// `repo_root`, before anything deletes it. The binding is bidirectional:
-/// the checkout's `.git` file must point into the repository's worktree
+/// the checkout's `.git` file must point into the repository's common worktree
 /// administration, and that admin entry must point back at this checkout.
 /// A replaced, copied, or foreign directory fails this check and is never
-/// deleted by cleanup.
+/// deleted by cleanup. `repo_root` may itself be a managed worktree; in that
+/// case its `commondir` identifies the primary repository administration.
 fn verified_worktree_admin_dir(
     repo_root: &Path,
     checkout: &Path,
@@ -182,8 +252,9 @@ fn verified_worktree_admin_dir(
     } else {
         checkout.join(gitdir_path)
     };
-    // The admin dir must live inside THIS repository's worktrees directory.
-    let admin_root = repo_root.join(".git").join("worktrees");
+    // The admin dir must live inside THIS repository's common worktrees
+    // directory, including when repo_root is itself a managed worktree.
+    let admin_root = repository_common_git_dir(repo_root)?.join("worktrees");
     let admin_root = crate::paths::strip_windows_verbatim_prefix(admin_root);
     let gitdir_stripped = crate::paths::strip_windows_verbatim_prefix(gitdir_path.clone());
     let inside_admin = gitdir_stripped
@@ -222,6 +293,79 @@ fn verified_worktree_admin_dir(
         )));
     }
     Ok(gitdir_path)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct VerifiedPrivateGitMetadata {
+    pub repository_root: PathBuf,
+    pub admin_dir: PathBuf,
+    pub common_dir: PathBuf,
+    pub objects_dir: PathBuf,
+    pub read_paths: Vec<PathBuf>,
+}
+
+pub(crate) fn verified_private_git_metadata(
+    repo_root: &Path,
+    checkout: &Path,
+    run_session_id: &str,
+) -> Result<VerifiedPrivateGitMetadata, RemovalFailure> {
+    verify_worktree_owner(repo_root, checkout, run_session_id)?;
+    let admin = verified_worktree_admin_dir(repo_root, checkout)?;
+    let common = repository_common_git_dir(repo_root)?;
+    let objects = common.join("objects");
+    for path in [&admin, &objects] {
+        let metadata = fs::symlink_metadata(path).map_err(|error| {
+            RemovalFailure::AmbiguousOwnership(format!(
+                "Git metadata root {} is unavailable: {error}",
+                path.display()
+            ))
+        })?;
+        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            return Err(RemovalFailure::AmbiguousOwnership(format!(
+                "Git metadata root {} is not a real directory",
+                path.display()
+            )));
+        }
+    }
+    let mut read_paths = vec![admin.clone(), objects.clone()];
+    for relative in ["refs", "hooks", "info"] {
+        let path = common.join(relative);
+        if path.exists() {
+            let metadata = fs::symlink_metadata(&path).map_err(RemovalFailure::from)?;
+            if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                return Err(RemovalFailure::AmbiguousOwnership(format!(
+                    "Git metadata read directory {} is not a real directory",
+                    path.display()
+                )));
+            }
+            read_paths.push(path);
+        }
+    }
+    for relative in ["config", "packed-refs", "shallow", "HEAD"] {
+        let path = common.join(relative);
+        if path.exists() {
+            let metadata = fs::symlink_metadata(&path).map_err(RemovalFailure::from)?;
+            if metadata.file_type().is_symlink() || !metadata.is_file() {
+                return Err(RemovalFailure::AmbiguousOwnership(format!(
+                    "Git metadata read file {} is not a real file",
+                    path.display()
+                )));
+            }
+            read_paths.push(path);
+        }
+    }
+    read_paths.sort();
+    read_paths.dedup();
+    Ok(VerifiedPrivateGitMetadata {
+        repository_root: repo_root
+            .canonicalize()
+            .map(crate::paths::strip_windows_verbatim_prefix)
+            .map_err(RemovalFailure::from)?,
+        admin_dir: admin,
+        common_dir: common,
+        objects_dir: objects,
+        read_paths,
+    })
 }
 
 /// Test adapter over [`verified_worktree_admin_dir`]: production callers use
@@ -315,17 +459,42 @@ pub(crate) fn directory_instance_identity(path: &Path) -> Result<String, Removal
             path.display()
         )));
     }
+    path_instance_identity(path)
+}
+
+/// Stable physical identity for an existing file OR directory. Temporary Git
+/// ACL cleanup uses this to refuse a same-path replacement instead of revoking
+/// authority from a different object while leaving the original moved object
+/// untracked.
+pub(crate) fn path_instance_identity(path: &Path) -> Result<String, RemovalFailure> {
+    let metadata = fs::symlink_metadata(path).map_err(RemovalFailure::from)?;
+    if metadata.file_type().is_symlink() {
+        return Err(RemovalFailure::AmbiguousOwnership(format!(
+            "owned path {} is a reparse/symlink",
+            path.display()
+        )));
+    }
     #[cfg(windows)]
     {
-        use std::os::windows::{ffi::OsStrExt, io::{AsRawHandle, FromRawHandle}};
+        use std::os::windows::{
+            ffi::OsStrExt,
+            fs::MetadataExt,
+            io::{AsRawHandle, FromRawHandle},
+        };
         use windows_sys::Win32::{
             Foundation::{GENERIC_READ, INVALID_HANDLE_VALUE},
             Storage::FileSystem::{
                 CreateFileW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
-                FILE_ATTRIBUTE_NORMAL, FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE,
-                FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+                FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
             },
         };
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(RemovalFailure::AmbiguousOwnership(format!(
+                "owned path {} is a reparse point",
+                path.display()
+            )));
+        }
         let wide = path
             .as_os_str()
             .encode_wide()

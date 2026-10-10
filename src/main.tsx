@@ -8,10 +8,13 @@ import { ensureToolTimelineSubscription } from "./stores/toolTimelineStore";
 import { usePlanArtifactStore } from "./stores/planArtifactStore";
 import { ensureSessionAttentionSubscription } from "./stores/sessionAttentionStore";
 import { ensureBrowserPaneOpenRequests } from "./lib/browserPaneOpenRequest";
-import { ensureArtifactPanelOpener } from "./lib/artifactPanelOpener";
+import { ensureResultArrivalPresenter } from "./lib/resultArrivalPresenter";
 import { installPerformanceMeasureCloneGuard } from "./diagnostics/performanceMeasureGuard";
+import { installUiLagFlightRecorder } from "./diagnostics/uiLagFlightRecorder";
+import { findCodeModeStore } from "./stores/codeModeStore";
 
 if (import.meta.env.DEV) installPerformanceMeasureCloneGuard();
+if (import.meta.env.DEV && "__TAURI_INTERNALS__" in globalThis) installUiLagFlightRecorder();
 
 // Subscribe the workflow coordinator store before any panel mounts so status
 // events and completed-message delivery pokes are never lost. Listen-only.
@@ -23,13 +26,8 @@ ensureBrowserPaneOpenRequests();
 
 // A file the agent wrote, or a plan waiting on a decision, brings the
 // Artifacts panel in. A filename it merely mentioned does not.
-ensureArtifactPanelOpener();
+ensureResultArrivalPresenter();
 
-// Browser-only dev fixture for the Puppeteer lifecycle verification harness.
-// Never installed under the Tauri runtime.
-if (import.meta.env.DEV && !("__TAURI_INTERNALS__" in globalThis)) {
-  void import("./devVerificationFixture").then((module) => module.installVerificationFixture());
-}
 if (import.meta.env.DEV && "__TAURI_INTERNALS__" in globalThis) {
   void import("@tauri-apps/api/core").then(({ invoke }) => {
     Object.defineProperty(globalThis, "probeChatgptSubscriptionImageGeneration", {
@@ -41,6 +39,20 @@ if (import.meta.env.DEV && "__TAURI_INTERNALS__" in globalThis) {
       value: (toolOverrides?: Record<string, unknown>, prompt?: string) =>
         invoke("probe_chatgpt_subscription_image_generation", { toolOverrides, prompt }),
     });
+    Object.defineProperty(globalThis, "probeCodeModeSourceState", {
+      configurable: true,
+      value: (sessionId: string) => {
+        const store = findCodeModeStore(sessionId);
+        if (!store) throw new Error(`Code Mode store is unavailable for ${sessionId}`);
+        const state = store.getState();
+        return {
+          observedReadKeys: Object.keys(state.observedReads).sort(),
+          pendingDiffPaths: state.pendingDiffs.map((diff) => diff.path).sort(),
+          appliedDiffPaths: state.appliedDiffs.map((diff) => diff.path).sort(),
+          activeFileObservationPath: state.activeFileObservation?.path ?? null,
+        };
+      },
+    });
   });
 }
 
@@ -49,7 +61,7 @@ if (import.meta.env.DEV && "__TAURI_INTERNALS__" in globalThis) {
 void ensureToolTimelineSubscription();
 
 // Subscribe the plan-gate artifact store for the app's whole lifetime. It used
-// to subscribe on viewport-panel mount, which dropped planArtifactCreated
+// to subscribe on a secondary-panel mount, which dropped planArtifactCreated
 // events (no replay) whenever the panel was closed during planning — leaving
 // the paused run with no acceptance UI anywhere.
 // Boot only opens the event subscription; there is no session yet, so there is

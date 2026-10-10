@@ -84,7 +84,7 @@ export function SectionLabel({ children, tone = "accent" }: { children: ReactNod
   return <span className="mono text-meta font-semibold uppercase tracking-[1.3px]" style={{ color: toneVar[tone] }}>{children}</span>;
 }
 
-export function Meter({ label, value, pct, tone = "gold" }: { label: string; value: string; pct: number; tone?: "gold" | "red" }) {
+export function Meter({ label, value, pct, tone = "gold" }: { label: string; value: string; pct: number; tone?: "gold" | "amber" | "red" | "muted" }) {
   return (
     <div>
       <div className="mono mb-1.5 flex items-center justify-between text-meta text-[var(--text-secondary)]">
