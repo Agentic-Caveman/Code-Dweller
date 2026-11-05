@@ -2,21 +2,26 @@
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
   "description": "Capability for the main window",
-  "windows": [
+  "webviews": [
     "main",
-    "panel-viewport",
-    "panel-task-board",
-    "panel-task-details",
-    "panel-console"
+    "panel-files-*",
+    "panel-live-diff-*",
+    "panel-browser-*",
+    "panel-artifacts-*",
+    "panel-agent-runs-*",
+    "panel-console-*",
+    "panel-project-root-*"
   ],
   "permissions": [
     "core:default",
     "core:webview:allow-create-webview-window",
+    "core:webview:allow-set-webview-zoom",
     "core:window:allow-create",
     "core:window:allow-close",
     "core:window:allow-set-always-on-top",
     "core:window:allow-set-focus",
     "dialog:default",
+    "notification:default",
     "store:default",
     "opener:default",
     {
@@ -54,12 +59,6 @@
           "cmd": "binaries/llama-server",
           "args": true,
           "sidecar": true
-        },
-        {
-          "name": "chromium-headless-shell",
-          "cmd": "binaries/chrome-headless-shell-win64/chromium-headless-shell",
-          "args": true,
-          "sidecar": true
         }
       ]
     },
@@ -69,12 +68,6 @@
         {
           "name": "llama-server",
           "cmd": "binaries/llama-server",
-          "args": true,
-          "sidecar": true
-        },
-        {
-          "name": "chromium-headless-shell",
-          "cmd": "binaries/chrome-headless-shell-win64/chromium-headless-shell",
           "args": true,
           "sidecar": true
         }

@@ -1,167 +1,137 @@
 [
   {
-    "id": "nemotron-3-nano-omni-30b",
-    "name": "Nemotron 3 Nano Omni 30B",
-    "family": "Nemotron",
-    "provider": "NVIDIA",
-    "hf_org": "nvidia",
-    "hf_repo": "unsloth/NVIDIA-Nemotron-3-Nano-Omni-30B-A3B-Reasoning-GGUF",
-    "release_date": "2026-04-28",
-    "description": "NVIDIA's omni model — text, image, audio, and video in one. 30B total, 3B active. Built for agentic workflows. 256K context. Brand new.",
-    "capabilities": { "vision": true, "tools": true, "reasoning": true },
-    "context_window": 256000,
-    "quantizations": [
-      { "name": "UD-Q4_K_XL", "vram_gb": 25.0, "recommended": true },
-      { "name": "Q8_0", "vram_gb": 36.0, "recommended": false }
-    ]
+    "id": "mimo-v2.6-pro-rl",
+    "name": "MiMo V2.6 Pro RL",
+    "family": "MiMo",
+    "provider": "Xiaomi",
+    "hf_org": "ggml-org",
+    "hf_repo": "ggml-org/MiMo-V2.6-Pro-RL-GGUF",
+    "description": "GGUF conversion of Xiaomi MiMo V2.6 Pro RL; large multi-shard weights."
   },
   {
-    "id": "qwen3.6-35b-moe",
-    "name": "Qwen3.6 35B-A3B",
-    "family": "Qwen3.6",
-    "provider": "Alibaba",
-    "hf_org": "Qwen",
-    "hf_repo": "unsloth/Qwen3.6-35B-A3B-GGUF",
-    "release_date": "2026-04-16",
-    "description": "Alibaba's latest MoE with vision. 35B total, 3B active. Agentic coding and repo-level reasoning. Thinking preservation across turns. 262K context.",
-    "capabilities": { "vision": true, "tools": true, "reasoning": true },
-    "context_window": 262144,
-    "quantizations": [
-      { "name": "UD-Q4_K_XL", "vram_gb": 22.2, "recommended": true },
-      { "name": "Q5_K_M", "vram_gb": 26.2, "recommended": false },
-      { "name": "Q8_0", "vram_gb": 36.9, "recommended": false }
-    ]
+    "id": "swift-1.5-qwen3.8-27b-gsq-rco",
+    "name": "Swift 1.5 Qwen3.8 27B GSQ RCO",
+    "family": "Qwen3.8",
+    "provider": "ukisai",
+    "hf_org": "ukisai",
+    "hf_repo": "ukisai/Swift-1.5-Qwen3.8-27B-GSQ-RCO-GGUF",
+    "description": "Swift 1.5 Qwen3.8 27B community GGUF repository."
   },
   {
-    "id": "qwen3.6-27b",
-    "name": "Qwen3.6 27B",
-    "family": "Qwen3.6",
-    "provider": "Alibaba",
-    "hf_org": "Qwen",
-    "hf_repo": "unsloth/Qwen3.6-27B-GGUF",
-    "release_date": "2026-04-22",
-    "description": "Alibaba's dense coding king with vision. 27B. Beats Qwen3.5-397B on coding benchmarks. Thinking preservation across turns. 262K context.",
-    "capabilities": { "vision": true, "tools": true, "reasoning": true },
-    "context_window": 262144,
-    "quantizations": [
-      { "name": "UD-Q4_K_XL", "vram_gb": 18.0, "recommended": true },
-      { "name": "Q6_K", "vram_gb": 21.0, "recommended": false }
-    ]
-  },
-  {
-    "id": "qwen3.5-35b-moe",
-    "name": "Qwen3.5 35B-A3B",
-    "family": "Qwen3.5",
-    "provider": "Alibaba",
-    "hf_org": "Qwen",
-    "hf_repo": "unsloth/Qwen3.5-35B-A3B-GGUF",
-    "release_date": "2026-02-16",
-    "description": "Multimodal MoE powerhouse. 35B total, 3B active. Vision built-in via early fusion. Strong across agents, coding, and long-context. 262K context. 201 languages.",
-    "capabilities": { "vision": true, "tools": true, "reasoning": true },
-    "context_window": 262144,
-    "quantizations": [
-      { "name": "UD-Q4_K_XL", "vram_gb": 22.2, "recommended": true },
-      { "name": "Q5_K_M", "vram_gb": 26.2, "recommended": false },
-      { "name": "Q8_0", "vram_gb": 36.9, "recommended": false }
-    ]
-  },
-  {
-    "id": "qwen3.5-9b",
-    "name": "Qwen3.5 9B",
-    "family": "Qwen3.5",
-    "provider": "Alibaba",
-    "hf_org": "Qwen",
-    "hf_repo": "unsloth/Qwen3.5-9B-GGUF",
-    "release_date": "2026-02-16",
-    "description": "The accessible multimodal pick. Vision, tools, reasoning in under 6GB. 262K context. Over 1M downloads last month. Runs on almost anything.",
-    "capabilities": { "vision": true, "tools": true, "reasoning": true },
-    "context_window": 262144,
-    "quantizations": [
-      { "name": "Q4_K_M", "vram_gb": 5.68, "recommended": true },
-      { "name": "Q6_K", "vram_gb": 7.46, "recommended": false },
-      { "name": "Q8_0", "vram_gb": 9.53, "recommended": false }
-    ]
-  },
-  {
-    "id": "gemma-4-26b",
-    "name": "Gemma 4 26B",
-    "family": "Gemma 4",
-    "provider": "Google DeepMind",
-    "hf_org": "google",
-    "hf_repo": "unsloth/gemma-4-26B-A4B-it-GGUF",
-    "release_date": "2025-04-01",
-    "description": "Google's flagship local model. 26B MoE, 4B active. Multimodal. 256K context. Benchmarks above its weight class across reasoning, coding, and agents.",
-    "capabilities": { "vision": true, "tools": true, "reasoning": true },
-    "context_window": 256000,
-    "quantizations": [
-      { "name": "Q4_K_M", "vram_gb": 18.0, "recommended": true },
-      { "name": "Q8_0", "vram_gb": 28.0, "recommended": false }
-    ]
-  },
-  {
-    "id": "gemma-4-e4b",
-    "name": "Gemma 4 E4B",
-    "family": "Gemma 4",
-    "provider": "Google DeepMind",
-    "hf_org": "google",
-    "hf_repo": "unsloth/gemma-4-E4B-it-GGUF",
-    "release_date": "2025-04-01",
-    "description": "Google's compact multimodal model. Image and audio support. Designed for laptops and low-VRAM systems. Runs anywhere with a GPU.",
-    "capabilities": { "vision": true, "tools": true, "reasoning": true },
-    "context_window": 128000,
-    "quantizations": [
-      { "name": "Q4_K_M", "vram_gb": 3.5, "recommended": true },
-      { "name": "Q8_0", "vram_gb": 5.0, "recommended": false }
-    ]
-  },
-  {
-    "id": "glm-4.7-flash-30b",
-    "name": "GLM-4.7 Flash",
+    "id": "glm-5.3",
+    "name": "GLM-5.3",
     "family": "GLM",
-    "provider": "Zhipu AI",
-    "hf_org": "zai-org",
-    "hf_repo": "unsloth/GLM-4.7-Flash-GGUF",
-    "release_date": "2026-01-01",
-    "description": "30B MoE, 3B active. Zhipu's fastest deployment model. Strong tool use and coding. Excellent agent model for 16GB+ systems.",
-    "capabilities": { "vision": false, "tools": true, "reasoning": true },
-    "context_window": 131072,
-    "quantizations": [
-      { "name": "Q4_K_M", "vram_gb": 10.0, "recommended": true },
-      { "name": "Q5_K_M", "vram_gb": 12.0, "recommended": false },
-      { "name": "Q8_0", "vram_gb": 18.1, "recommended": false }
-    ]
+    "provider": "Z.ai",
+    "hf_org": "unsloth",
+    "hf_repo": "unsloth/GLM-5.3-GGUF",
+    "description": "Unsloth GGUF conversions of Z.ai GLM-5.3, including split quantizations."
   },
   {
-    "id": "lfm2-24b",
-    "name": "LFM2 24B",
-    "family": "LFM2",
-    "provider": "Liquid AI",
-    "hf_org": "LiquidAI",
-    "hf_repo": "LiquidAI/LFM2-24B-A2B-GGUF",
-    "release_date": "2026-02-25",
-    "description": "Liquid AI's hybrid architecture. 24B total, 2B active. Insanely efficient — 112 tok/s on CPU. Designed for edge and on-device. Strong tool use.",
-    "capabilities": { "vision": false, "tools": true, "reasoning": false },
-    "context_window": 32768,
-    "quantizations": [
-      { "name": "Q4_K_M", "vram_gb": 14.4, "recommended": true },
-      { "name": "Q5_K_M", "vram_gb": 16.9, "recommended": false },
-      { "name": "Q8_0", "vram_gb": 25.4, "recommended": false }
-    ]
+    "id": "glm-5.3-flash",
+    "name": "GLM-5.3 Flash",
+    "family": "GLM",
+    "provider": "Z.ai",
+    "hf_org": "unsloth",
+    "hf_repo": "unsloth/GLM-5.3-Flash-GGUF",
+    "description": "Unsloth GGUF conversions of Z.ai GLM-5.3 Flash, with multiple split quantizations."
   },
   {
-    "id": "nemotron-3-nano-4b",
-    "name": "Nemotron 3 Nano 4B",
+    "id": "mimo-v2.6-flash-rl",
+    "name": "MiMo V2.6 Flash RL",
+    "family": "MiMo",
+    "provider": "Xiaomi",
+    "hf_org": "ggml-org",
+    "hf_repo": "ggml-org/MiMo-V2.6-Flash-RL-GGUF",
+    "description": "GGUF conversion of Xiaomi MiMo V2.6 Flash RL with split weights."
+  },
+  {
+    "id": "deepseek-v4-flash-0731",
+    "name": "DeepSeek V4 Flash 0731",
+    "family": "DeepSeek",
+    "provider": "DeepSeek",
+    "hf_org": "ggml-org",
+    "hf_repo": "ggml-org/DeepSeek-V4-Flash-0731-GGUF",
+    "description": "GGUF of DeepSeek V4 Flash 0731. This is not V4.1 Flash: V4.1 uses an architecture unsupported by Code Dweller's llama.cpp v0.6.0 runtime."
+  },
+  {
+    "id": "kimi-k3-gguf",
+    "name": "Kimi K3 (GGUF)",
+    "family": "Kimi",
+    "provider": "Moonshot AI",
+    "hf_org": "unsloth",
+    "hf_repo": "unsloth/Kimi-K3-GGUF",
+    "description": "Unsloth GGUF of the base Kimi K3. Not the ISTA-DASLab P48NVFP4 MoESQ quantization; requires a compatible Kimi K3 llama.cpp build."
+  },
+  {
+    "id": "qwen3.8-flash-next-gsq-rco",
+    "name": "Qwen3.8 Flash Next GSQ RCO",
+    "family": "Qwen3.8",
+    "provider": "ISTA-DASLab",
+    "hf_org": "ISTA-DASLab",
+    "hf_repo": "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF",
+    "description": "ISTA-DASLab Qwen3.8 Flash Next community GGUF repository."
+  },
+  {
+    "id": "qwen3.6-27b-fable-fusion-711",
+    "name": "Qwen3.6 27B Fable Fusion 711",
+    "family": "Qwen3.6",
+    "provider": "DavidAU",
+    "hf_org": "DavidAU",
+    "hf_repo": "DavidAU/Qwen3.6-27B-Fable-Fusion-711-Uncensored-Heretic-NM-DAU-NEO-MAX-MTP-GGUF",
+    "description": "DavidAU's Qwen3.6 27B Fable Fusion 711 Uncensored Heretic GGUF, including standard and MTP variants."
+  },
+  {
+    "id": "qwen3.8-9b-distill",
+    "name": "Qwen3.8 9B Distill",
+    "family": "Qwen3.8",
+    "provider": "empero-ai",
+    "hf_org": "empero-ai",
+    "hf_repo": "empero-ai/Qwen3.8-9B-Distill-GGUF",
+    "description": "Qwen3.8 9B Distill community GGUF repository."
+  },
+  {
+    "id": "ornith-1.5-35b-a3b-gsq-rco",
+    "name": "Ornith 1.5 35B A3B GSQ RCO",
+    "family": "Ornith",
+    "provider": "pfeifferj",
+    "hf_org": "pfeifferj",
+    "hf_repo": "pfeifferj/Ornith-1.5-35B-A3B-GSQ-RCO-GGUF",
+    "description": "Ornith 1.5 35B A3B community GGUF repository."
+  },
+  {
+    "id": "gemma-4-12b-agentic-fable",
+    "name": "Gemma 4 12B Agentic Fable5 Composer2.5",
+    "family": "Gemma 4",
+    "provider": "yuxinlu1",
+    "hf_org": "yuxinlu1",
+    "hf_repo": "yuxinlu1/gemma-4-12B-agentic-fable5-composer2.5-v2-3.5x-tau2-GGUF",
+    "description": "Gemma 4 12B Agentic Fable5 Composer2.5 community GGUF repository."
+  },
+  {
+    "id": "gemma-4-e4b-deckard-heretic",
+    "name": "Gemma 4 E4B DECKARD Expresso HERETIC",
+    "family": "Gemma 4",
+    "provider": "DavidAU",
+    "hf_org": "DavidAU",
+    "hf_repo": "DavidAU/gemma-4-E4B-it-The-DECKARD-Expresso-Universe-HERETIC-UNCENSORED-Thinking-GGUF",
+    "description": "Gemma 4 E4B DECKARD Expresso Universe HERETIC community GGUF repository."
+  },
+  {
+    "id": "nemotron-3.5-lightning-30b-a3b",
+    "name": "Nemotron 3.5 Lightning 30B A3B",
     "family": "Nemotron",
     "provider": "NVIDIA",
-    "hf_org": "nvidia",
-    "hf_repo": "unsloth/NVIDIA-Nemotron-3-Nano-4B-GGUF",
-    "release_date": "2025-03-01",
-    "description": "NVIDIA's compact reasoning model. 4B dense. Strong agentic and reasoning performance for its size. Runs on anything with a GPU.",
-    "capabilities": { "vision": false, "tools": true, "reasoning": true },
-    "context_window": 32768,
-    "quantizations": [
-      { "name": "Q4_K_M", "vram_gb": 3.0, "recommended": true },
-      { "name": "Q8_0", "vram_gb": 5.0, "recommended": false }
-    ]
+    "hf_org": "ggml-org",
+    "hf_repo": "ggml-org/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-GGUF",
+    "description": "NVIDIA Nemotron 3.5 Lightning 30B A3B GGUF repository published by ggml-org."
+  },
+  {
+    "id": "ornith-1.5-9b",
+    "name": "Ornith 1.5 9B",
+    "family": "Ornith",
+    "provider": "ornith-ai",
+    "hf_org": "ornith-ai",
+    "hf_repo": "ornith-ai/Ornith-1.5-9B-GGUF",
+    "description": "Ornith 1.5 9B GGUF repository."
   }
 ]

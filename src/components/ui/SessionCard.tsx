@@ -34,6 +34,7 @@ export function SessionCard({
   compact = false,
   showPreview,
   onLoad,
+  onOpenWorkstation,
   onDelete,
   className = "",
 }: {
@@ -42,6 +43,7 @@ export function SessionCard({
   compact?: boolean;
   showPreview?: boolean;
   onLoad: () => void;
+  onOpenWorkstation?: () => void;
   onDelete?: (event: MouseEvent<HTMLButtonElement>) => void;
   className?: string;
 }) {
@@ -76,22 +78,22 @@ export function SessionCard({
               boxShadow: active ? `0 0 0 4px ${toneAlpha("accent", 0.11)}` : "none",
             }}
           />
-          <span className="mono text-[var(--font-label)] font-semibold uppercase tracking-[0.7px] text-[var(--text-muted)]">
+          <span className="mono text-meta font-semibold uppercase tracking-[0.7px] text-[var(--text-muted)]">
             Session
           </span>
           {session.contextSize > 0 && !compact && (
-            <span className="mono rounded-[var(--r-sm)] bg-[rgba(224,130,48,0.14)] px-[5px] py-px text-[var(--font-label)] font-semibold tracking-[0.5px] text-[var(--status-amber)]">
+            <span className="mono rounded-[var(--r-sm)] bg-[rgba(224,130,48,0.14)] px-[5px] py-px text-meta font-semibold tracking-[0.5px] text-[var(--status-amber)]">
               {formatSessionTokenCount(session.contextSize)} ctx
             </span>
           )}
           <span className="flex-1" />
-          <span title={session.updatedAt} className="mono shrink-0 text-[var(--font-label)] text-[var(--text-muted)]">
+          <span title={session.updatedAt} className="mono shrink-0 text-meta text-[var(--text-muted)]">
             {formatSessionTimestamp(session.updatedAt)}
           </span>
         </div>
         <div
           className={[
-            compact ? "truncate text-[var(--font-ui)]" : "line-clamp-2 text-[13px]",
+            compact ? "truncate text-body" : "line-clamp-2 text-subhead",
             "font-semibold leading-[1.4] text-[var(--text-primary)]",
           ].join(" ")}
         >
@@ -99,7 +101,7 @@ export function SessionCard({
         </div>
         <div
           className={[
-            "mono text-[var(--font-label)] leading-[1.45] tracking-[0.3px] text-[var(--text-muted)]",
+            "mono text-meta leading-[1.45] tracking-[0.3px] text-[var(--text-muted)]",
             previewVisible ? "line-clamp-2" : "truncate",
           ].join(" ")}
         >
@@ -109,15 +111,20 @@ export function SessionCard({
       <div className="mt-auto flex items-center gap-1.5 pt-2">
         {previewVisible && (
           <>
-            <span className="mono rounded-[var(--r-sm)] border border-[var(--border)] px-1.5 py-px text-[var(--font-label)] tracking-[0.3px] text-[var(--text-muted)]">
+            <span className="mono rounded-[var(--r-sm)] border border-[var(--border)] px-1.5 py-px text-meta tracking-[0.3px] text-[var(--text-muted)]">
               {session.messageCount} msgs
             </span>
-            <span className="mono rounded-[var(--r-sm)] border border-[var(--border)] px-1.5 py-px text-[var(--font-label)] tracking-[0.3px] text-[var(--text-muted)]">
+            <span className="mono rounded-[var(--r-sm)] border border-[var(--border)] px-1.5 py-px text-meta tracking-[0.3px] text-[var(--text-muted)]">
               {formatSessionTokenCount(session.tokenCount)} tokens
             </span>
           </>
         )}
         <span className="flex-1" />
+        {onOpenWorkstation && (
+          <button type="button" onClick={onOpenWorkstation} data-session-open-workstation className="rounded-control px-2 py-1 text-meta text-[var(--text-secondary)] hover:bg-[rgba(255,255,255,0.06)]">
+            Open in Workstation
+          </button>
+        )}
         {onDelete && (
           <button
             title="Delete session"

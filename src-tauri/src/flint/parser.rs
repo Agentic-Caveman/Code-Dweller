@@ -1,5 +1,6 @@
 use super::{
     ast::{AndOrList, AndOrOp, Pipeline, Redirection, RedirectionKind, Script, SimpleCommand, Word},
+    compatibility,
     error::FlintError,
     lexer::{lex, Token, TokenKind},
 };
@@ -16,7 +17,8 @@ pub fn parse(input: &str) -> Result<Script, FlintError> {
 
 #[cfg(test)]
 mod tests {
-    use super::normalize_backticks;
+    use super::super::ast::RedirectionKind;
+    use super::{normalize_backticks, parse};
 
     #[test]
     fn backticks_normalize_without_touching_literals_or_escapes() {
@@ -32,6 +34,91 @@ mod tests {
             normalize_backticks(r"echo \`literal\`").unwrap(),
             r"echo \`literal\`"
         );
+        assert_eq!(
+            normalize_backticks("# `unterminated").unwrap(),
+            "# `unterminated"
+        );
+        assert_eq!(
+            normalize_backticks("# `unterminated\necho `printf nested`").unwrap(),
+            "# `unterminated\necho $(printf nested)"
+        );
+    }
+
+    #[test]
+    fn comments_and_empty_scripts_follow_flint_contract() {
+        for source in ["", "   ", "\t\r\n", "# comment", "  # comment\n"] {
+            let script = parse(source)
+                .unwrap_or_else(|error| panic!("{source:?} must be a no-op: {}", error.message));
+            assert!(script.lists.is_empty(), "{source:?} must execute no commands");
+        }
+        let cases = [
+            ("echo foo#bar", vec!["echo", "foo#bar"]),
+            ("echo foo #bar", vec!["echo", "foo"]),
+            ("echo '#x'", vec!["echo", "'#x'"]),
+            ("echo \"#x\"", vec!["echo", "\"#x\""]),
+            (r"echo \#x", vec!["echo", r"\#x"]),
+            ("# leading\necho x", vec!["echo", "x"]),
+            ("echo x; # trailing", vec!["echo", "x"]),
+            ("echo x;# adjacent", vec!["echo", "x"]),
+        ];
+        for (source, expected) in cases {
+            let script = parse(source)
+                .unwrap_or_else(|error| panic!("{source:?} must parse: {}", error.message));
+            let first = &script.lists[0].first.commands[0];
+            let actual = first.words.iter().map(|word| word.raw.as_str()).collect::<Vec<_>>();
+            assert_eq!(actual, expected, "source={source:?}");
+        }
+        for source in [
+            "true &&# adjacent\n",
+            "false ||# adjacent\n",
+            "echo x |# adjacent\n",
+        ] {
+            assert!(parse(source).is_err(), "{source:?} must remain incomplete after its comment");
+        }
+    }
+
+    #[test]
+    fn c02_parses_negation_and_owned_redirect_forms() {
+        let script = parse("! true 2>err 2>>append &>both 2>&1").unwrap();
+        let pipeline = &script.lists[0].first;
+        assert!(pipeline.negated);
+        let redirections = &pipeline.commands[0].redirections;
+        assert_eq!(redirections.len(), 4);
+        assert_eq!(redirections[0].fd, Some(2));
+        assert_eq!(redirections[0].kind, RedirectionKind::Write);
+        assert_eq!(redirections[1].fd, Some(2));
+        assert_eq!(redirections[1].kind, RedirectionKind::Append);
+        assert_eq!(redirections[2].fd, None);
+        assert_eq!(redirections[2].kind, RedirectionKind::WriteBoth);
+        assert_eq!(redirections[3].fd, Some(2));
+        assert_eq!(redirections[3].kind, RedirectionKind::StderrToStdout);
+        assert!(parse("echo x 3>&1").is_err());
+        assert!(parse("cat 0<&1").is_err());
+    }
+
+    #[test]
+    fn c03_escaped_shell_tokens_remain_argv_text() {
+        let script = parse(r"echo \| \& \; \( \) \#").unwrap();
+        let command = &script.lists[0].first.commands[0];
+        let words: Vec<&str> = command.words.iter().map(|word| word.raw.as_str()).collect();
+        assert_eq!(words, vec!["echo", r"\|", r"\&", r"\;", r"\(", r"\)", r"\#"]);
+
+        let find = parse(r"find . \( -name '*.rs' \)").unwrap();
+        let words: Vec<&str> = find.lists[0].first.commands[0]
+            .words
+            .iter()
+            .map(|word| word.raw.as_str())
+            .collect();
+        assert_eq!(words, vec!["find", ".", r"\(", "-name", "'*.rs'", r"\)"]);
+
+        let windows = parse(r"echo C:\Program Files\x").unwrap();
+        let words: Vec<&str> = windows.lists[0].first.commands[0]
+            .words
+            .iter()
+            .map(|word| word.raw.as_str())
+            .collect();
+        assert_eq!(words, vec!["echo", r"C:\Program", r"Files\x"]);
+        assert_eq!(parse("echo # comment").unwrap().lists[0].first.commands[0].words.len(), 1);
     }
 }
 
@@ -62,6 +149,19 @@ fn normalize_backticks(input: &str) -> Result<String, FlintError> {
                 normalized.push(ch);
             }
             index += 1;
+            continue;
+        }
+
+        if quote.is_none() && ch == '#' && is_comment_start(input.as_bytes(), offset) {
+            normalized.push(ch);
+            index += 1;
+            while let Some((_, comment_char)) = chars.get(index) {
+                normalized.push(*comment_char);
+                index += 1;
+                if *comment_char == '\n' {
+                    break;
+                }
+            }
             continue;
         }
 
@@ -114,6 +214,18 @@ fn normalize_backticks(input: &str) -> Result<String, FlintError> {
     Ok(normalized)
 }
 
+fn is_comment_start(bytes: &[u8], offset: usize) -> bool {
+    offset == 0
+        || bytes
+            .get(offset.saturating_sub(1))
+            .is_some_and(|previous| {
+                matches!(
+                    previous,
+                    b' ' | b'\t' | b'\r' | b'\n' | b';' | b'|' | b'&' | b'<' | b'>'
+                )
+            })
+}
+
 struct Parser {
     tokens: Vec<Token>,
     cursor: usize,
@@ -133,9 +245,6 @@ impl Parser {
                 return Err(FlintError::parse("expected command separator", self.peek().offset));
             }
         }
-        if lists.is_empty() {
-            return Err(FlintError::parse("empty command", 0));
-        }
         Ok(Script { lists })
     }
 
@@ -147,20 +256,8 @@ impl Parser {
         else {
             return Ok(());
         };
-        let plain = word.trim_matches(['\'', '"']);
-        let construct = match plain {
-            "if" | "elif" | "else" | "fi" => Some("if/elif control flow"),
-            "for" | "select" => Some("for/select control flow"),
-            "while" | "until" | "do" | "done" => Some("while/until control flow"),
-            "case" | "esac" => Some("case control flow"),
-            "function" => Some("shell functions"),
-            _ if word.starts_with("$'") => Some("ANSI-C quoted strings"),
-            _ if plain.contains("=(") => Some("shell arrays"),
-            _ if plain.contains("()") => Some("shell functions"),
-            _ => None,
-        };
-        match construct {
-            Some(construct) => Err(FlintError::unsupported(construct, *offset)),
+        match compatibility::refusal(word, *offset) {
+            Some(error) => Err(error),
             None => Ok(()),
         }
     }
@@ -232,6 +329,33 @@ impl Parser {
                         _ => unreachable!(),
                     };
                     redirections.push(Redirection { fd, kind, target });
+                }
+                TokenKind::RedirectDuplicateInput(fd)
+                | TokenKind::RedirectDuplicateOutput(fd) => {
+                    let input = matches!(&token.kind, TokenKind::RedirectDuplicateInput(_));
+                    self.cursor += 1;
+                    let target = self.take_word("descriptor duplication target")?;
+                    let fd = fd.unwrap_or(if input { 0 } else { 1 });
+                    let valid = if input {
+                        fd == 0 && matches!(target.raw.as_str(), "0" | "-")
+                    } else {
+                        matches!(fd, 1 | 2) && matches!(target.raw.as_str(), "1" | "2" | "-")
+                    };
+                    if !valid {
+                        return Err(compatibility::refusal_for_construct(
+                            "descriptor duplication outside Flint's 0/1/2 subset",
+                            target.offset,
+                        ));
+                    }
+                    redirections.push(Redirection {
+                        fd: Some(fd),
+                        kind: if input {
+                            RedirectionKind::DuplicateInput
+                        } else {
+                            RedirectionKind::DuplicateOutput
+                        },
+                        target,
+                    });
                 }
                 TokenKind::StderrToStdout => {
                     self.cursor += 1;

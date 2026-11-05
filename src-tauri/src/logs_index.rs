@@ -25,11 +25,9 @@ use std::{
 };
 use tauri::State;
 
-const SCHEMA_VERSION: &str = "2";
+const SCHEMA_VERSION: &str = "3";
 const PREVIEW_CAP_CHARS: usize = 512;
 const DETAIL_CAP_CHARS: usize = 4096;
-/// Upper bound on events materialized for activity derivation in one call.
-const ACTIVITY_EVENT_CAP: usize = 20_000;
 /// Upper bound on rows returned by the related-events query.
 const RELATED_EVENT_CAP: usize = 500;
 const WARNING_RESPONSE_CAP: usize = 100;
@@ -219,6 +217,10 @@ pub struct LogsActivityQuery {
     pub log_file: Option<String>,
     #[serde(default)]
     pub limit: Option<usize>,
+    #[serde(default)]
+    pub cursor: Option<String>,
+    #[serde(default)]
+    pub status: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
@@ -229,7 +231,41 @@ pub enum RuntimeActivityKind {
     Error,
     ModelRun,
     FinalAnswer,
+    RequestFinalization,
     RawEvent,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct EvidenceCoverage {
+    pub complete: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub through: Option<String>,
+    pub event_count: usize,
+    pub truncated: bool,
+    #[serde(default)]
+    pub missing_sources: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuntimeRelatedAttempt {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
+    pub relationship: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuntimeNavigationTarget {
+    pub kind: String,
+    pub target: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -268,6 +304,30 @@ pub struct RuntimeActivityItem {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub severity: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_severity: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_outcome: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_outcome: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attention_state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub known_cause: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consequence: Option<String>,
+    #[serde(default)]
+    pub related_attempts: Vec<RuntimeRelatedAttempt>,
+    #[serde(default)]
+    pub navigation_targets: Vec<RuntimeNavigationTarget>,
+    #[serde(default)]
+    pub technical_evidence: Vec<RuntimeRawEventRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finished_at: Option<String>,
@@ -278,6 +338,34 @@ pub struct RuntimeActivityItem {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub primary_value: Option<String>,
     pub raw_event_refs: Vec<RuntimeRawEventRef>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionTaskSummary {
+    pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_result: Option<String>,
+    #[serde(default)]
+    pub unresolved_incidents: Vec<String>,
+    #[serde(default)]
+    pub recovered_incidents: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub validation_summary: Option<Value>,
+    pub attention_state: String,
+    #[serde(default)]
+    pub current_attention: Vec<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub final_turn_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_event_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recorded_from: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recorded_through: Option<String>,
+    pub coverage: EvidenceCoverage,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -297,9 +385,14 @@ pub struct LogsActivityResponse {
     pub count: usize,
     pub limit: usize,
     pub has_more: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
     pub facets: LogsActivityFacets,
     pub warnings: Vec<LogIndexWarning>,
     pub index_path: String,
+    pub coverage: EvidenceCoverage,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<SessionTaskSummary>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -667,17 +760,24 @@ fn ingest_file_from(
                     }
                 }
                 Err(error) => {
-                    tx.execute(
-                        "INSERT OR REPLACE INTO warnings(warning_id, message, log_file, line_number)
-                         VALUES(?1, ?2, ?3, ?4)",
-                        params![
-                            format!("logs-warning-{file_ref}-{line_number}"),
-                            format!("malformed JSONL line skipped: {error}"),
-                            file_ref,
-                            line_number as i64
-                        ],
-                    )
-                    .map_err(db_error("record ingest warning"))?;
+                    // Execution logs written before the JSONL migration use:
+                    // [timestamp] [event] [component] {payload}
+                    // They are an intentionally unsupported legacy format, not
+                    // corrupt JSONL, so exclude them without polluting index
+                    // health warnings shown by the Runtime Logs UI.
+                    if !is_legacy_execution_log_line(trimmed) {
+                        tx.execute(
+                            "INSERT OR REPLACE INTO warnings(warning_id, message, log_file, line_number)
+                             VALUES(?1, ?2, ?3, ?4)",
+                            params![
+                                format!("logs-warning-{file_ref}-{line_number}"),
+                                format!("malformed JSONL line skipped: {error}"),
+                                file_ref,
+                                line_number as i64
+                            ],
+                        )
+                        .map_err(db_error("record ingest warning"))?;
+                    }
                 }
             }
         }
@@ -685,6 +785,23 @@ fn ingest_file_from(
     }
     tx.commit().map_err(db_error("commit ingest transaction"))?;
     Ok((byte_offset, line_number))
+}
+
+fn is_legacy_execution_log_line(line: &str) -> bool {
+    let Some(after_timestamp) = line.strip_prefix('[').and_then(|line| line.split_once("] [")) else {
+        return false;
+    };
+    let Some(after_event) = after_timestamp.1.split_once("] [") else {
+        return false;
+    };
+    let Some(after_component) = after_event.1.split_once("] ") else {
+        return false;
+    };
+
+    !after_timestamp.0.is_empty()
+        && !after_event.0.is_empty()
+        && !after_component.0.is_empty()
+        && after_component.1.trim_start().starts_with('{')
 }
 
 fn insert_event(tx: &rusqlite::Transaction<'_>, record: &LogEventRecord) -> CommandResult<()> {
@@ -762,20 +879,15 @@ fn storage_category(event_type: &str) -> &'static str {
         || lower.starts_with("finalsynthesis")
     {
         "model_reasoning"
-    } else if lower.starts_with("plan")
-        || lower.starts_with("task")
-        || lower.starts_with("queue")
-        || lower.starts_with("intake")
-        || lower.starts_with("review")
-        || lower.starts_with("failurelane")
-        || lower.starts_with("subtask")
-        || lower.starts_with("subagent")
-        || lower.starts_with("phase")
+    } else if lower == "rundelegated"
+        || lower.starts_with("plan")
         || lower.starts_with("benchmark")
         || lower.starts_with("autonomous")
-        || lower.starts_with("parentpending")
-        || lower.starts_with("agentic")
     {
+        // Delegated runs and Code Mode plans. Matched exactly rather than by a
+        // "run" prefix, which would swallow runtime events like
+        // runStatusChanged. The board/queue/intake/review prefixes went with
+        // the events that carried them.
         "planner"
     } else {
         "runtime"
@@ -828,7 +940,7 @@ fn category_predicate(category: &str) -> Option<&'static str> {
         "permissions" => Some("category = 'permissions'"),
         "errors" => Some("severity = 'error'"),
         "model_reasoning" | "model_inference" => Some("category = 'model_reasoning'"),
-        "planner_task_board" | "planner" => Some("category = 'planner'"),
+        "planner" => Some("category = 'planner'"),
         _ => None,
     }
 }
@@ -1071,7 +1183,15 @@ pub fn query_logs_index_for_paths(
         .into_iter()
         .map(row_without_detail)
         .collect::<Vec<_>>();
-    let warnings = load_warnings(&conn)?;
+    let warnings = if query
+        .session_id
+        .as_ref()
+        .is_some_and(|value| !value.trim().is_empty())
+    {
+        Vec::new()
+    } else {
+        load_warnings(&conn)?
+    };
     Ok(LogsQueryResult {
         events,
         warnings,
@@ -1125,7 +1245,15 @@ pub fn list_log_facets_for_paths(
         statuses: distinct("status")?,
         causes: distinct("cause")?,
         log_files: distinct("log_file")?,
-        warnings: load_warnings(&conn)?,
+        warnings: if query
+            .session_id
+            .as_ref()
+            .is_some_and(|value| !value.trim().is_empty())
+        {
+            Vec::new()
+        } else {
+            load_warnings(&conn)?
+        },
         index_path: db_path(paths).to_string_lossy().to_string(),
     })
 }
@@ -1221,6 +1349,250 @@ pub fn query_related_logs_for_paths(
     })
 }
 
+fn evidence_coverage(
+    events: &[LogEventRecord],
+    warnings: &[LogIndexWarning],
+    selected_session: bool,
+    session_linkable: bool,
+) -> EvidenceCoverage {
+    let from = events.iter().filter_map(|event| event.timestamp.clone()).min();
+    let through = events.iter().filter_map(|event| event.timestamp.clone()).max();
+    let mut missing_sources = warnings
+        .iter()
+        .filter_map(|warning| warning.log_file_ref.clone())
+        .collect::<Vec<_>>();
+    if selected_session && !session_linkable {
+        missing_sources.push("session-correlation".to_string());
+    }
+    missing_sources.sort();
+    missing_sources.dedup();
+    EvidenceCoverage {
+        complete: missing_sources.is_empty(),
+        from,
+        through,
+        event_count: events.len(),
+        truncated: false,
+        missing_sources,
+    }
+}
+
+fn encode_activity_cursor(item: &RuntimeActivityItem) -> String {
+    let raw = format!("{}\n{}", item.started_at.as_deref().unwrap_or_default(), item.id);
+    let encoded = raw
+        .as_bytes()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    format!("v1:{encoded}")
+}
+
+fn decode_activity_cursor(cursor: &str) -> Option<(String, String)> {
+    let encoded = cursor.strip_prefix("v1:")?;
+    if encoded.len() % 2 != 0 {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(encoded.len() / 2);
+    for index in (0..encoded.len()).step_by(2) {
+        bytes.push(u8::from_str_radix(&encoded[index..index + 2], 16).ok()?);
+    }
+    let raw = String::from_utf8(bytes).ok()?;
+    let (timestamp, id) = raw.split_once('\n')?;
+    Some((timestamp.to_string(), id.to_string()))
+}
+
+fn activity_matches_text(
+    item: &RuntimeActivityItem,
+    events: &[LogEventRecord],
+    text: &str,
+) -> bool {
+    let needle = text.trim().to_ascii_lowercase();
+    if needle.is_empty() {
+        return true;
+    }
+    let direct = [
+        Some(item.title.as_str()),
+        Some(item.summary.as_str()),
+        item.action.as_deref(),
+        item.target.as_deref(),
+        item.known_cause.as_deref(),
+        item.consequence.as_deref(),
+        item.primary_value.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|value| value.to_ascii_lowercase().contains(&needle));
+    if direct {
+        return true;
+    }
+    item.raw_event_refs.iter().any(|reference| {
+        let Some(event_id) = reference.event_id.as_deref() else {
+            return false;
+        };
+        events.iter().find(|event| event.event_id == event_id).is_some_and(|event| {
+            event.summary.to_ascii_lowercase().contains(&needle)
+                || event.raw_preview.to_ascii_lowercase().contains(&needle)
+                || event.safe_detail.to_string().to_ascii_lowercase().contains(&needle)
+        })
+    })
+}
+
+fn activity_matches_status(item: &RuntimeActivityItem, status: &str) -> bool {
+    let status = status.trim();
+    if status.is_empty() {
+        return true;
+    }
+    [
+        item.task_outcome.as_deref(),
+        item.recovery_outcome.as_deref(),
+        item.attention_state.as_deref(),
+        item.status.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|value| value.eq_ignore_ascii_case(status))
+}
+
+fn current_attention_for_session(paths: &CodeDwellerPaths, session_id: &str) -> Vec<Value> {
+    crate::sessions::read_session_attention(paths, session_id)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|record| record.resolved_at.is_none())
+        .filter_map(|record| serde_json::to_value(record).ok())
+        .collect()
+}
+
+fn attention_requires_action(record: &Value) -> bool {
+    record
+        .get("kind")
+        .and_then(Value::as_str)
+        .is_some_and(|kind| matches!(kind, "workWaiting" | "workFailed" | "permissionRequired"))
+}
+
+fn validation_summary_for_session(paths: &CodeDwellerPaths, session_id: &str) -> Option<Value> {
+    let mut candidate_roots = Vec::new();
+    if let Ok(Some(state)) = crate::sessions::read_session_workspace_state(paths, session_id) {
+        if let Some(root) = state
+            .workspace_root
+            .as_deref()
+            .and_then(crate::sessions::canonical_session_root)
+        {
+            candidate_roots.push(root);
+        }
+    }
+    crate::tool_loop::run_validation_evidence_projection(paths, &candidate_roots, session_id)
+        .ok()
+        .flatten()
+        .and_then(|projection| serde_json::to_value(projection).ok())
+}
+
+fn payload_strings(event: &LogEventRecord, key: &str) -> Vec<String> {
+    event
+        .safe_detail
+        .get("payload")
+        .and_then(|payload| payload.get(key))
+        .and_then(Value::as_array)
+        .map(|values| {
+            values
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn build_session_task_summary(
+    paths: &CodeDwellerPaths,
+    session_id: &str,
+    events: &[LogEventRecord],
+    coverage: &EvidenceCoverage,
+) -> SessionTaskSummary {
+    let terminal = events
+        .iter()
+        .rev()
+        .find(|event| event.event_type.eq_ignore_ascii_case("requestFinalized"));
+    let current_attention = current_attention_for_session(paths, session_id);
+    let current_validation = validation_summary_for_session(paths, session_id);
+    let terminal_validation = terminal.and_then(|event| {
+        event
+            .safe_detail
+            .get("payload")
+            .and_then(|payload| payload.get("validationSummary"))
+            .cloned()
+            .filter(|value| !value.is_null())
+    });
+    let mut unresolved_incidents = terminal
+        .map(|event| payload_strings(event, "unresolvedIncidents"))
+        .unwrap_or_default();
+    for attention_id in current_attention.iter().filter_map(|record| {
+        attention_requires_action(record)
+            .then(|| record.get("attentionId").and_then(Value::as_str).map(str::to_string))
+            .flatten()
+    }) {
+        if !unresolved_incidents.contains(&attention_id) {
+            unresolved_incidents.push(attention_id);
+        }
+    }
+    let mut recovered_incidents = terminal
+        .map(|event| payload_strings(event, "recoveredIncidents"))
+        .unwrap_or_default();
+    for recovered_tool_call in events.iter().filter_map(|event| {
+        (repairs_tool_call_id(event).is_some() && event_succeeded(event))
+            .then(|| repairs_tool_call_id(event))
+            .flatten()
+    }) {
+        if !recovered_incidents.contains(&recovered_tool_call) {
+            recovered_incidents.push(recovered_tool_call);
+        }
+    }
+    let validation_summary = current_validation.or(terminal_validation);
+    let validation_requires_attention = validation_summary
+        .as_ref()
+        .and_then(|summary| summary.get("state"))
+        .and_then(Value::as_str)
+        .is_some_and(|state| matches!(state, "failed" | "blocked" | "unsettled"));
+    if validation_requires_attention && !unresolved_incidents.iter().any(|value| value == "validation") {
+        unresolved_incidents.push("validation".to_string());
+    }
+    let attention_requires_action_now = current_attention.iter().any(attention_requires_action);
+    let state = terminal
+        .and_then(|event| detail_string(event, &[&["payload", "state"]]))
+        .unwrap_or_else(|| "unknown".to_string());
+    let terminal_task_result = terminal
+        .and_then(|event| detail_string(event, &[&["payload", "taskResult"]]));
+    let task_result = if state == "completed"
+        && (validation_requires_attention || attention_requires_action_now)
+    {
+        Some("unknown".to_string())
+    } else {
+        terminal_task_result
+    };
+    SessionTaskSummary {
+        state,
+        reason: terminal
+            .and_then(|event| detail_string(event, &[&["payload", "reason"]]))
+            .or_else(|| Some("outcome_not_recorded".to_string())),
+        task_result,
+        unresolved_incidents,
+        recovered_incidents,
+        validation_summary,
+        attention_state: if !attention_requires_action_now && !validation_requires_attention {
+            terminal
+                .and_then(|event| detail_string(event, &[&["payload", "attentionState"]]))
+                .unwrap_or_else(|| "none".to_string())
+        } else {
+            "needs_attention".to_string()
+        },
+        current_attention,
+        final_turn_id: terminal
+            .and_then(|event| detail_string(event, &[&["payload", "finalTurnId"]])),
+        terminal_event_id: terminal.map(|event| event.event_id.clone()),
+        recorded_from: coverage.from.clone(),
+        recorded_through: coverage.through.clone(),
+        coverage: coverage.clone(),
+    }
+}
+
 pub fn list_session_activity_for_paths(
     paths: &CodeDwellerPaths,
     query: LogsActivityQuery,
@@ -1238,15 +1610,19 @@ pub fn list_session_activity_for_paths(
     {
         filter.push("log_file = ?", normalize_ref(log_file));
     }
-    push_text_search(&mut filter, &query.text, true);
-
-    let events = load_records(&conn, &filter, Some(ACTIVITY_EVENT_CAP))?;
+    // Hydrate the complete known lifecycle first. Readable search/filtering is
+    // applied to derived activities so a matching start record never discards
+    // its result, duration, or explicitly linked repair.
+    let events = load_records(&conn, &filter, None)?;
     let session_id = query
         .session_id
         .as_ref()
         .filter(|value| !value.trim().is_empty())
         .cloned();
-    let mut items = derive_activity_items(&events, session_id);
+    let mut items = derive_activity_items(&events, session_id.clone());
+    if let Some(text) = query.text.as_deref().filter(|value| !value.trim().is_empty()) {
+        items.retain(|item| activity_matches_text(item, &events, text));
+    }
     let facets = activity_facets(&items);
     if let Some(category) = query
         .category
@@ -1255,16 +1631,72 @@ pub fn list_session_activity_for_paths(
     {
         items.retain(|item| matches_activity_category(item, category));
     }
+    if let Some(status) = query.status.as_deref().filter(|value| !value.trim().is_empty()) {
+        items.retain(|item| activity_matches_status(item, status));
+    }
     items.sort_by(|left, right| {
-        left.started_at
-            .cmp(&right.started_at)
-            .then_with(|| left.id.cmp(&right.id))
+        right
+            .started_at
+            .cmp(&left.started_at)
+            .then_with(|| right.id.cmp(&left.id))
     });
     let count = items.len();
     let limit = query.limit.unwrap_or(50).max(1);
-    let has_more = count > limit;
-    items.truncate(limit);
-    let mut warnings = load_warnings(&conn)?;
+    if let Some((cursor_timestamp, cursor_id)) = query
+        .cursor
+        .as_deref()
+        .and_then(decode_activity_cursor)
+    {
+        if let Some(position) = items.iter().position(|item| {
+            item.started_at.as_deref().unwrap_or_default() == cursor_timestamp
+                && item.id == cursor_id
+        }) {
+            items.drain(..=position);
+        } else {
+            items.retain(|item| {
+                let key = (
+                    item.started_at.as_deref().unwrap_or_default(),
+                    item.id.as_str(),
+                );
+                key < (cursor_timestamp.as_str(), cursor_id.as_str())
+            });
+        }
+    }
+    let mut page_end = limit.min(items.len());
+    let mut request_ids = items[..page_end]
+        .iter()
+        .filter_map(|item| item.request_id.clone())
+        .collect::<HashSet<_>>();
+    loop {
+        let prior_end = page_end;
+        for (index, item) in items.iter().enumerate().skip(page_end) {
+            if item
+                .request_id
+                .as_ref()
+                .is_some_and(|request_id| request_ids.contains(request_id))
+            {
+                page_end = index + 1;
+            }
+        }
+        for item in &items[prior_end..page_end] {
+            if let Some(request_id) = &item.request_id {
+                request_ids.insert(request_id.clone());
+            }
+        }
+        if page_end == prior_end {
+            break;
+        }
+    }
+    let has_more = page_end < items.len();
+    items.truncate(page_end);
+    let next_cursor = has_more.then(|| items.last().map(encode_activity_cursor)).flatten();
+    let selected_session = session_id.is_some();
+    let all_index_warnings = load_warnings(&conn)?;
+    let mut warnings = if selected_session {
+        Vec::new()
+    } else {
+        all_index_warnings.clone()
+    };
     if count == 0 && !session_linkable {
         warnings.push(LogIndexWarning {
             warning_id: "logs-session-unlinkable".to_string(),
@@ -1276,14 +1708,26 @@ pub fn list_session_activity_for_paths(
             line_number: None,
         });
     }
+    let coverage = evidence_coverage(
+        &events,
+        &all_index_warnings,
+        selected_session,
+        session_linkable,
+    );
+    let summary = session_id
+        .as_deref()
+        .map(|session_id| build_session_task_summary(paths, session_id, &events, &coverage));
     Ok(LogsActivityResponse {
         items,
         count,
         limit,
         has_more,
+        next_cursor,
         facets,
         warnings,
         index_path: db_path(paths).to_string_lossy().to_string(),
+        coverage,
+        summary,
     })
 }
 
@@ -1303,14 +1747,67 @@ pub fn get_activity_detail_for_paths(
     let group = match prefix {
         "tool" => {
             if let Some(key) = tool_group_key(&anchor) {
-                let mut filter = SqlFilter::default();
-                filter
-                    .clauses
-                    .push("(tool_call_id = ? OR candidate_id = ? OR candidate_id = ?)".to_string());
-                filter.params.push(key.clone());
-                filter.params.push(key.clone());
-                filter.params.push(format!("candidate-{key}"));
-                load_records(&conn, &filter, Some(RELATED_EVENT_CAP))?
+                let request_events = if let Some(request_id) = anchor.request_id.as_ref() {
+                    let mut filter = SqlFilter::default();
+                    filter.push("request_id = ?", request_id.clone());
+                    load_records(&conn, &filter, None)?
+                } else {
+                    let mut filter = SqlFilter::default();
+                    filter.clauses.push(
+                        "(tool_call_id = ? OR candidate_id = ? OR candidate_id = ?)".to_string(),
+                    );
+                    filter.params.push(key.clone());
+                    filter.params.push(key.clone());
+                    filter.params.push(format!("candidate-{key}"));
+                    load_records(&conn, &filter, None)?
+                };
+                let mut linked_keys = HashSet::from([key]);
+                loop {
+                    let before = linked_keys.len();
+                    for event in &request_events {
+                        let event_key = tool_group_key(event);
+                        let repairs = repairs_tool_call_id(event);
+                        let repaired_by = repaired_by_tool_call_id(event);
+                        let links_known = repairs
+                            .as_ref()
+                            .is_some_and(|value| linked_keys.contains(value))
+                            || repaired_by
+                                .as_ref()
+                                .is_some_and(|value| linked_keys.contains(value))
+                            || event_key
+                                .as_ref()
+                                .is_some_and(|value| linked_keys.contains(value));
+                        if links_known {
+                            if let Some(value) = event_key {
+                                linked_keys.insert(value);
+                            }
+                            if let Some(value) = repairs {
+                                linked_keys.insert(value);
+                            }
+                            if let Some(value) = repaired_by {
+                                linked_keys.insert(value);
+                            }
+                        }
+                    }
+                    if linked_keys.len() == before {
+                        break;
+                    }
+                }
+                request_events
+                    .into_iter()
+                    .filter(|event| {
+                        storage_category(&event.event_type) == "tools"
+                            && (tool_group_key(event)
+                                .as_ref()
+                                .is_some_and(|value| linked_keys.contains(value))
+                                || repairs_tool_call_id(event)
+                                    .as_ref()
+                                    .is_some_and(|value| linked_keys.contains(value))
+                                || repaired_by_tool_call_id(event)
+                                    .as_ref()
+                                    .is_some_and(|value| linked_keys.contains(value)))
+                    })
+                    .collect()
             } else {
                 vec![anchor.clone()]
             }
@@ -1346,6 +1843,13 @@ pub fn get_activity_detail_for_paths(
             RuntimeActivityKind::FinalAnswer,
             "Overview",
             "Final answer",
+        ),
+        "request-final" => single_event_activity(
+            &anchor,
+            session_id,
+            RuntimeActivityKind::RequestFinalization,
+            "Overview",
+            "Request finalized",
         ),
         "model" => single_event_activity(
             &anchor,
@@ -1467,6 +1971,15 @@ fn session_correlation_ids(
 /// of megabytes, so this never parses the whole JSON document — it reads in
 /// chunks with a small carry-over and extracts `"<key>" : "<value>"` pairs.
 fn scan_session_correlation_ids(path: &Path) -> CommandResult<HashSet<String>> {
+    // Historical runtime-log scans can keep a session file open across
+    // multiple 4 MiB reads. They must participate in the same short-lived
+    // read/replace gate as normal session loads; otherwise these background
+    // readers can make MoveFileExW(REPLACE_EXISTING) fail with Windows error 5.
+    crate::sessions::with_session_file_read(path, || scan_session_correlation_ids_open(path))
+        .map_err(|error| CommandError::LogsFailed(format!("lock session file scan: {error}")))?
+}
+
+fn scan_session_correlation_ids_open(path: &Path) -> CommandResult<HashSet<String>> {
     const CHUNK_BYTES: usize = 4 * 1024 * 1024;
     const CARRY_BYTES: usize = 512;
     let mut handle = File::open(path)
@@ -1545,6 +2058,96 @@ fn tool_group_key(event: &LogEventRecord) -> Option<String> {
         })
 }
 
+fn detail_string(event: &LogEventRecord, paths: &[&[&str]]) -> Option<String> {
+    paths
+        .iter()
+        .find_map(|path| string_at(&event.safe_detail, path))
+        .filter(|value| !value.trim().is_empty())
+}
+
+fn repairs_tool_call_id(event: &LogEventRecord) -> Option<String> {
+    detail_string(
+        event,
+        &[
+            &["payload", "repairsToolCallId"],
+            &["repairsToolCallId"],
+        ],
+    )
+}
+
+fn repaired_by_tool_call_id(event: &LogEventRecord) -> Option<String> {
+    detail_string(
+        event,
+        &[
+            &["payload", "repairedByToolCallId"],
+            &["repairedByToolCallId"],
+        ],
+    )
+}
+
+fn attempt_id(event: &LogEventRecord) -> Option<String> {
+    detail_string(
+        event,
+        &[
+            &["payload", "attemptId"],
+            &["attemptId"],
+        ],
+    )
+}
+
+fn event_failed(event: &LogEventRecord) -> bool {
+    event
+        .safe_detail
+        .get("payload")
+        .and_then(|payload| payload.get("ok"))
+        .and_then(Value::as_bool)
+        .is_some_and(|ok| !ok)
+        || event
+            .status
+            .as_deref()
+            .is_some_and(|status| severity_for_status(status) == "error")
+        || detail_string(
+            event,
+            &[
+                &["payload", "status"],
+                &["payload", "executionStatus"],
+            ],
+        )
+        .is_some_and(|status| severity_for_status(&status) == "error")
+}
+
+fn event_succeeded(event: &LogEventRecord) -> bool {
+    event
+        .safe_detail
+        .get("payload")
+        .and_then(|payload| payload.get("ok"))
+        .and_then(Value::as_bool)
+        == Some(true)
+        || detail_string(event, &[&["payload", "status"]])
+            .is_some_and(|status| matches!(status.as_str(), "success" | "completed" | "passed"))
+}
+
+fn navigation_targets(
+    session_id: Option<&str>,
+    request_id: Option<&str>,
+    target: Option<&str>,
+) -> Vec<RuntimeNavigationTarget> {
+    let mut targets = Vec::new();
+    if let Some(session_id) = session_id {
+        targets.push(RuntimeNavigationTarget {
+            kind: "conversation".to_string(),
+            target: request_id.unwrap_or(session_id).to_string(),
+        });
+    }
+    if let Some(target) = target.filter(|value| !value.trim().is_empty()) {
+        targets.push(RuntimeNavigationTarget {
+            kind: "target".to_string(),
+            target: target.to_string(),
+        });
+    }
+    targets
+}
+
 fn derive_activity_items(
     events: &[LogEventRecord],
     session_id: Option<String>,
@@ -1565,7 +2168,27 @@ fn derive_activity_items(
         consumed.insert(event.event_id.clone());
         tool_groups.entry(key).or_default().push(event.clone());
     }
-    for group in tool_groups.values() {
+    let repair_links = events
+        .iter()
+        .filter_map(|event| {
+            Some((repairs_tool_call_id(event)?, event.tool_call_id.clone()?))
+        })
+        .collect::<Vec<_>>();
+    for (original, repaired) in repair_links {
+        if original == repaired {
+            continue;
+        }
+        if let Some(mut repaired_group) = tool_groups.remove(&repaired) {
+            tool_groups.entry(original).or_default().append(&mut repaired_group);
+        }
+    }
+    for group in tool_groups.values_mut() {
+        group.sort_by(|left, right| {
+            left.timestamp
+                .cmp(&right.timestamp)
+                .then_with(|| left.sequence.cmp(&right.sequence))
+                .then_with(|| left.event_id.cmp(&right.event_id))
+        });
         items.push(tool_activity_from_events(group, session_id.clone()));
     }
 
@@ -1605,6 +2228,15 @@ fn derive_activity_items(
                 RuntimeActivityKind::FinalAnswer,
                 "Overview",
                 "Final answer",
+            ));
+        } else if event.event_type.eq_ignore_ascii_case("requestFinalized") {
+            consumed.insert(event.event_id.clone());
+            items.push(single_event_activity(
+                event,
+                session_id.clone(),
+                RuntimeActivityKind::RequestFinalization,
+                "Overview",
+                "Request finalized",
             ));
         } else if storage_severity(
             &event.event_type,
@@ -1689,8 +2321,57 @@ fn tool_activity_from_events(
     let result = activity_result(events)
         .or_else(|| exit_code(events).map(|code| format!("exited {code}")))
         .unwrap_or_else(|| "result not recorded".to_string());
+    let had_failure = events.iter().any(event_failed);
+    let explicitly_recovered = events
+        .iter()
+        .any(|event| repairs_tool_call_id(event).is_some() && event_succeeded(event));
+    let recovery_outcome = if explicitly_recovered {
+        Some("recovered".to_string())
+    } else if had_failure {
+        Some("unresolved".to_string())
+    } else {
+        Some("not_applicable".to_string())
+    };
+    let known_cause = first_activity_string(
+        events,
+        &[
+            &["payload", "structuredFailure", "cause"],
+            &["payload", "errorKind"],
+            &["payload", "cause"],
+        ],
+    );
+    let mut related_attempts = Vec::new();
+    for event in events {
+        let relationship = if repairs_tool_call_id(event).is_some() {
+            "repair"
+        } else if repaired_by_tool_call_id(event).is_some() {
+            "repaired_by"
+        } else {
+            "attempt"
+        };
+        let attempt = RuntimeRelatedAttempt {
+            attempt_id: attempt_id(event),
+            tool_call_id: event.tool_call_id.clone(),
+            relationship: relationship.to_string(),
+            outcome: event
+                .status
+                .clone()
+                .or_else(|| detail_string(event, &[&["payload", "status"]])),
+        };
+        if attempt.attempt_id.is_some()
+            || repairs_tool_call_id(event).is_some()
+            || repaired_by_tool_call_id(event).is_some()
+        {
+            related_attempts.push(attempt);
+        }
+    }
+    related_attempts.dedup_by(|left, right| {
+        left.attempt_id == right.attempt_id
+            && left.tool_call_id == right.tool_call_id
+            && left.relationship == right.relationship
+    });
     let summary = format!(
-        "{}{} · Permission: {} · Status: {} · Result: {}",
+        "{}{} · Permission: {} · Status: {} · Result: {}{}",
         tool_name,
         primary_value
             .as_ref()
@@ -1698,20 +2379,28 @@ fn tool_activity_from_events(
             .unwrap_or_default(),
         permission.unwrap_or_else(|| "not needed".to_string()),
         status.clone().unwrap_or_else(|| "recorded".to_string()),
-        result
+        result,
+        if explicitly_recovered {
+            " · A linked retry succeeded"
+        } else {
+            ""
+        }
     );
     let started_at = events.iter().find_map(|event| event.timestamp.clone());
     let finished_at = events
         .iter()
         .rev()
         .find_map(|event| event.timestamp.clone());
+    let raw_event_refs = events.iter().map(raw_event_ref).collect::<Vec<_>>();
+    let request_id = first.request_id.clone().or_else(|| last.request_id.clone());
+    let activity_session_id = session_id.clone();
     RuntimeActivityItem {
         id: format!("tool|{}", first.event_id),
         kind: RuntimeActivityKind::ToolExecution,
         category: "Tools".to_string(),
         session_id,
         run_id: first.run_id.clone().or_else(|| last.run_id.clone()),
-        request_id: first.request_id.clone().or_else(|| last.request_id.clone()),
+        request_id: request_id.clone(),
         tool_call_id: tool_group_key(first).or_else(|| tool_group_key(last)),
         runtime,
         title: if tool_name == "Tool execution" {
@@ -1720,16 +2409,42 @@ fn tool_activity_from_events(
             format!("Tool executed: {tool_name}")
         },
         summary,
-        severity: status
-            .as_ref()
-            .map(|status| severity_for_status(status).to_string()),
+        severity: Some(if had_failure {
+            "error".to_string()
+        } else {
+            status
+                .as_ref()
+                .map(|status| severity_for_status(status).to_string())
+                .unwrap_or_else(|| "info".to_string())
+        }),
+        event_severity: Some(if had_failure { "error" } else { "info" }.to_string()),
+        recovery_outcome,
+        task_outcome: None,
+        attention_state: Some(if had_failure && !explicitly_recovered {
+            "unknown"
+        } else {
+            "none"
+        }
+        .to_string()),
+        actor: first.source.clone().or_else(|| Some("runtime".to_string())),
+        action: Some(tool_name.clone()),
+        target: primary_value.clone(),
+        known_cause,
+        consequence: Some(result.clone()),
+        related_attempts,
+        navigation_targets: navigation_targets(
+            activity_session_id.as_deref(),
+            request_id.as_deref(),
+            primary_value.as_deref(),
+        ),
+        technical_evidence: raw_event_refs.clone(),
         status,
         duration_ms: duration_ms(started_at.as_deref(), finished_at.as_deref()),
         started_at,
         finished_at,
         primary_label: primary_value.as_ref().map(|_| "Command".to_string()),
         primary_value,
-        raw_event_refs: events.iter().map(raw_event_ref).collect(),
+        raw_event_refs,
     }
 }
 
@@ -1782,13 +2497,17 @@ fn permission_activity_from_events(
         .iter()
         .rev()
         .find_map(|event| event.timestamp.clone());
+    let raw_event_refs = events.iter().map(raw_event_ref).collect::<Vec<_>>();
+    let request_id = first.request_id.clone().or_else(|| last.request_id.clone());
+    let activity_session_id = session_id.clone();
+    let waiting = decision.is_none();
     RuntimeActivityItem {
         id: format!("permission|{}", first.event_id),
         kind: RuntimeActivityKind::PermissionDecision,
         category: "Permissions".to_string(),
         session_id,
         run_id: first.run_id.clone().or_else(|| last.run_id.clone()),
-        request_id: first.request_id.clone().or_else(|| last.request_id.clone()),
+        request_id: request_id.clone(),
         tool_call_id: first
             .tool_call_id
             .clone()
@@ -1799,13 +2518,38 @@ fn permission_activity_from_events(
         severity: decision
             .as_ref()
             .map(|decision| severity_for_status(decision).to_string()),
+        event_severity: decision
+            .as_ref()
+            .map(|decision| severity_for_status(decision).to_string()),
+        recovery_outcome: None,
+        task_outcome: None,
+        attention_state: Some(if waiting { "needs_attention" } else { "none" }.to_string()),
+        actor: first.source.clone().or_else(|| Some("runtime".to_string())),
+        action: Some(action.clone()),
+        target: Some(action.clone()),
+        known_cause: first_activity_string(
+            events,
+            &[
+                &["payload", "appAssessmentText"],
+                &["payload", "reason"],
+                &["reason"],
+            ],
+        ),
+        consequence: decision.clone(),
+        related_attempts: Vec::new(),
+        navigation_targets: navigation_targets(
+            activity_session_id.as_deref(),
+            request_id.as_deref(),
+            None,
+        ),
+        technical_evidence: raw_event_refs.clone(),
         status: decision,
         duration_ms: duration_ms(started_at.as_deref(), finished_at.as_deref()),
         started_at,
         finished_at,
         primary_label: Some("Action".to_string()),
         primary_value: Some(action),
-        raw_event_refs: events.iter().map(raw_event_ref).collect(),
+        raw_event_refs,
     }
 }
 
@@ -1838,9 +2582,31 @@ fn single_event_activity(
         _ => format!("{title_prefix}: {}", clean_event_title(event)),
     };
     let prefix = kind_prefix(&kind);
+    let event_severity = storage_severity(
+        &event.event_type,
+        event.status.as_deref(),
+        event.cause.as_deref(),
+    )
+    .to_string();
+    let task_outcome = if kind == RuntimeActivityKind::RequestFinalization {
+        detail_string(event, &[&["payload", "taskResult"], &["payload", "state"]])
+    } else {
+        None
+    };
+    let attention_state = if kind == RuntimeActivityKind::RequestFinalization {
+        detail_string(event, &[&["payload", "attentionState"]])
+    } else {
+        None
+    };
+    let raw_event_refs = vec![raw_event_ref(event)];
+    let navigation = navigation_targets(
+        session_id.as_deref(),
+        event.request_id.as_deref(),
+        None,
+    );
     RuntimeActivityItem {
         id: format!("{prefix}|{}", event.event_id),
-        kind,
+        kind: kind.clone(),
         category: category.to_string(),
         session_id,
         run_id: event.run_id.clone(),
@@ -1850,20 +2616,38 @@ fn single_event_activity(
         title,
         summary: clean_event_title(event),
         status: event.status.clone(),
-        severity: Some(
-            storage_severity(
-                &event.event_type,
-                event.status.as_deref(),
-                event.cause.as_deref(),
-            )
-            .to_string(),
-        ),
+        severity: Some(event_severity.clone()),
+        event_severity: Some(event_severity),
+        recovery_outcome: None,
+        task_outcome,
+        attention_state,
+        actor: event.source.clone().or_else(|| Some("runtime".to_string())),
+        action: Some(if kind == RuntimeActivityKind::RequestFinalization {
+            "finalized_request".to_string()
+        } else if kind == RuntimeActivityKind::FinalAnswer {
+            "answered".to_string()
+        } else {
+            event.event_type.clone()
+        }),
+        target: None,
+        known_cause: event
+            .cause
+            .clone()
+            .or_else(|| detail_string(event, &[&["payload", "reason"]])),
+        consequence: if kind == RuntimeActivityKind::RequestFinalization {
+            detail_string(event, &[&["payload", "taskResult"], &["payload", "state"]])
+        } else {
+            None
+        },
+        related_attempts: Vec::new(),
+        navigation_targets: navigation,
+        technical_evidence: raw_event_refs.clone(),
         started_at: event.timestamp.clone(),
         finished_at: event.timestamp.clone(),
         duration_ms: None,
         primary_label: Some("Event type".to_string()),
         primary_value: Some(event.event_type.clone()),
-        raw_event_refs: vec![raw_event_ref(event)],
+        raw_event_refs,
     }
 }
 
@@ -1874,6 +2658,7 @@ fn kind_prefix(kind: &RuntimeActivityKind) -> &'static str {
         RuntimeActivityKind::Error => "error",
         RuntimeActivityKind::ModelRun => "model",
         RuntimeActivityKind::FinalAnswer => "final",
+        RuntimeActivityKind::RequestFinalization => "request-final",
         RuntimeActivityKind::RawEvent => "raw",
     }
 }
@@ -1887,6 +2672,15 @@ fn activity_facets(items: &[RuntimeActivityItem]) -> LogsActivityFacets {
         categories.insert(item.category.clone());
         *category_counts.entry(item.category.clone()).or_default() += 1;
         if let Some(status) = &item.status {
+            statuses.insert(status.clone());
+        }
+        if let Some(status) = &item.recovery_outcome {
+            statuses.insert(status.clone());
+        }
+        if let Some(status) = &item.task_outcome {
+            statuses.insert(status.clone());
+        }
+        if let Some(status) = &item.attention_state {
             statuses.insert(status.clone());
         }
         kinds.insert(item.kind.clone());
@@ -2129,9 +2923,9 @@ fn activity_timeline_lines(
     if tool_event_count > 0 {
         lines.push(format!("Tool events: {tool_event_count} raw events"));
     }
-    if lines.is_empty() {
-        lines.push("No related timeline records were found.".to_string());
-    }
+    // An empty list stays empty. "No related timeline records were found" is a
+    // sentence that fills a panel with the fact that there is nothing to say,
+    // and the reader has to read it to discover that.
     lines
 }
 
@@ -2139,15 +2933,17 @@ fn activity_technical_lines(activity: &RuntimeActivityItem) -> Vec<String> {
     let mut lines = vec![
         format!("Activity id: {}", activity.id),
         format!("Kind: {:?}", activity.kind),
-        format!(
-            "Status: {}",
-            activity.status.as_deref().unwrap_or("not recorded")
-        ),
-        format!("Raw events: {}", activity.raw_event_refs.len()),
     ];
     if let Some(runtime) = &activity.runtime {
-        lines.insert(2, format!("Runtime: {runtime}"));
+        lines.push(format!("Runtime: {runtime}"));
     }
+    // Only when there is one. This printed "Status: not recorded" directly
+    // beside a badge reading "Recorded", which is the panel disagreeing with
+    // itself about the same field.
+    if let Some(status) = &activity.status {
+        lines.push(format!("Status: {status}"));
+    }
+    lines.push(format!("Raw events: {}", activity.raw_event_refs.len()));
     lines
 }
 
@@ -2625,6 +3421,63 @@ mod tests {
     }
 
     #[test]
+    fn one_error_written_to_two_files_is_one_row() {
+        // Every `errorOccurred` is durable, so it lands in the daily execution
+        // log AND in errors.log. With no eventId the index minted a synthetic
+        // one from the file and line, so the same error arrived twice under two
+        // ids — the duplicated row the Runtime Logs timeline showed. The events
+        // table already keys on event_id with INSERT OR REPLACE; a real id is
+        // the whole fix.
+        let paths = temp_paths("double-write");
+        let error = json!({
+            "type": "errorOccurred",
+            "eventId": "evt-1755577600000000000-7",
+            "timestamp": "2026-08-19T04:06:40-04:00",
+            "sessionId": "sess-1",
+            "requestId": "chat-1",
+            "code": "MODEL_LOAD_FAILED",
+            "message": "llama-server did not become ready",
+        });
+        write_jsonl(&paths.logs.join("execution-2026-08-19.log"), &[error.clone()]);
+        write_jsonl(&paths.logs.join("errors.log"), &[error]);
+
+        rebuild_logs_index_for_paths(&paths).unwrap();
+        let results = query_logs_index_for_paths(&paths, LogsQuery::default()).unwrap();
+        assert_eq!(results.events.len(), 1, "one error, one row");
+        assert_eq!(results.events[0].event_id, "evt-1755577600000000000-7");
+        assert_eq!(
+            results.events[0].timestamp.as_deref(),
+            Some("2026-08-19T04:06:40-04:00"),
+        );
+    }
+
+    #[test]
+    fn two_crashes_that_read_alike_stay_two_rows() {
+        // The trap on the other side: 56 llama-server crashes in one file, each
+        // a separate process, differing only in the pid inside the message. An
+        // index that collapsed them by content would report one blip and hide
+        // 55 real crashes. Distinct ids keep them distinct.
+        let paths = temp_paths("distinct-crashes");
+        let crash = |id: &str, pid: u32| {
+            json!({
+                "type": "errorOccurred",
+                "eventId": id,
+                "timestamp": "2026-08-19T04:06:40-04:00",
+                "code": "MODEL_LOAD_FAILED",
+                "message": format!("llama-server exited unexpectedly (pid={pid})"),
+            })
+        };
+        write_jsonl(
+            &paths.logs.join("errors.log"),
+            &[crash("evt-a", 21052), crash("evt-b", 21331), crash("evt-c", 21874)],
+        );
+
+        rebuild_logs_index_for_paths(&paths).unwrap();
+        let results = query_logs_index_for_paths(&paths, LogsQuery::default()).unwrap();
+        assert_eq!(results.events.len(), 3);
+    }
+
+    #[test]
     fn query_ingests_incrementally_without_manual_rebuild() {
         let paths = temp_paths("incremental");
         let log = paths.logs.join("execution-2026-06-26.log");
@@ -2747,6 +3600,29 @@ mod tests {
         assert_eq!(report.warning_count, 1);
         assert_eq!(results.warnings.len(), 1);
         assert!(results.warnings[0].message.contains("malformed"));
+    }
+
+    #[test]
+    fn index_rebuild_silently_excludes_legacy_execution_log_lines() {
+        let paths = temp_paths("legacy-excluded");
+        let path = paths.logs.join("execution-2026-06-04.log");
+        fs::write(
+            &path,
+            format!(
+                "[2026-06-04T21:33:49.698-04:00] [securityTamperDetected] [ExecutionStream] {{\"legacy\":true}}\n{}\n",
+                sample_runtime_event("event-a", "ToolResult")
+            ),
+        )
+        .unwrap();
+
+        let report = rebuild_logs_index_for_paths(&paths).unwrap();
+        let results = query_logs_index_for_paths(&paths, LogsQuery::default()).unwrap();
+
+        assert_eq!(report.indexed_records, 1);
+        assert_eq!(report.warning_count, 0);
+        assert!(results.warnings.is_empty());
+        assert_eq!(results.events.len(), 1);
+        assert_eq!(results.events[0].event_id, "event-a");
     }
 
     #[test]
@@ -2980,9 +3856,9 @@ mod tests {
     #[test]
     fn tool_activity_groups_related_raw_tool_events_into_one_readable_item() {
         let paths = temp_paths("tool-activity");
-        let criterion = json!({
-            "eventId": "event-criterion",
-            "eventType": "ToolCriterionDeclared",
+        let tool_start = json!({
+            "eventId": "event-start",
+            "eventType": "ToolCallStarted",
             "timestamp": "2026-06-26T12:00:00Z",
             "requestId": "request-a",
             "runId": "run-a",
@@ -3019,7 +3895,7 @@ mod tests {
         });
         write_jsonl(
             &paths.logs.join("execution-2026-06-26.log"),
-            &[criterion, resumed, result],
+            &[tool_start, resumed, result],
         );
         rebuild_logs_index_for_paths(&paths).unwrap();
 
@@ -3471,10 +4347,344 @@ mod tests {
         assert_eq!(results.events[0].event_type, "ToolResult");
     }
 
+    fn finalized_event(
+        event_id: &str,
+        session_id: &str,
+        request_id: &str,
+        timestamp: &str,
+        state: &str,
+    ) -> Value {
+        json!({
+            "schemaVersion": 1,
+            "eventId": event_id,
+            "eventType": "requestFinalized",
+            "timestamp": timestamp,
+            "sessionId": session_id,
+            "requestId": request_id,
+            "runId": request_id,
+            "sequence": 9,
+            "source": "runtime",
+            "visibility": "timeline",
+            "payload": {
+                "state": state,
+                "reason": format!("{state}_reason"),
+                "taskResult": state,
+                "unresolvedIncidents": [],
+                "recoveredIncidents": [],
+                "attentionState": "none",
+                "currentAttention": [],
+                "finalTurnId": request_id
+            },
+            "provenance": { "kind": "notAppIntervention", "reason": "runtimeStatus" }
+        })
+    }
+
     #[test]
-    #[ignore = "manual probe against the local production data root"]
+    fn activity_pagination_is_newest_first_and_cursor_reaches_older_history() {
+        let paths = temp_paths("activity-pagination-newest");
+        write_jsonl(
+            &paths.logs.join("execution-2026-08-01.log"),
+            &[
+                finalized_event("old", "sess-page", "req-old", "2026-08-01T10:00:00Z", "completed"),
+                finalized_event("new", "sess-page", "req-new", "2026-08-01T11:00:00Z", "completed"),
+            ],
+        );
+
+        let first = list_session_activity_for_paths(
+            &paths,
+            LogsActivityQuery {
+                session_id: Some("sess-page".to_string()),
+                limit: Some(1),
+                ..LogsActivityQuery::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(first.items.len(), 1);
+        assert_eq!(first.items[0].request_id.as_deref(), Some("req-new"));
+        assert!(first.has_more);
+        let cursor = first.next_cursor.clone().expect("older page cursor");
+
+        let second = list_session_activity_for_paths(
+            &paths,
+            LogsActivityQuery {
+                session_id: Some("sess-page".to_string()),
+                limit: Some(1),
+                cursor: Some(cursor),
+                ..LogsActivityQuery::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(second.items.len(), 1);
+        assert_eq!(second.items[0].request_id.as_deref(), Some("req-old"));
+        assert!(!second.has_more);
+    }
+
+    #[test]
+    fn default_page_of_193_activities_starts_at_true_latest_activity() {
+        let paths = temp_paths("activity-193-latest");
+        let values = (1..=193)
+            .map(|index| {
+                let zero = index - 1;
+                finalized_event(
+                    &format!("terminal-{index:03}"),
+                    "sess-193",
+                    &format!("req-{index:03}"),
+                    &format!(
+                        "2026-08-01T10:{:02}:{:02}Z",
+                        (zero / 60) % 60,
+                        zero % 60
+                    ),
+                    "completed",
+                )
+            })
+            .collect::<Vec<_>>();
+        write_jsonl(&paths.logs.join("execution-2026-08-01.log"), &values);
+
+        let response = list_session_activity_for_paths(
+            &paths,
+            LogsActivityQuery {
+                session_id: Some("sess-193".to_string()),
+                ..LogsActivityQuery::default()
+            },
+        )
+        .unwrap();
+
+        assert_eq!(response.count, 193);
+        assert_eq!(response.items.len(), 50);
+        assert_eq!(response.items[0].request_id.as_deref(), Some("req-193"));
+        assert_eq!(response.items[0].id, "request-final|terminal-193");
+        assert!(response.has_more);
+        assert!(response.next_cursor.is_some());
+    }
+
+    #[test]
+    fn page_boundary_expands_to_keep_one_request_lifecycle_together() {
+        let paths = temp_paths("activity-page-request-boundary");
+        let assistant = json!({
+            "eventId": "answer-a",
+            "eventType": "assistantFinalized",
+            "timestamp": "2026-08-02T11:00:00Z",
+            "sessionId": "sess-boundary",
+            "requestId": "req-a",
+            "runId": "req-a",
+            "sequence": 8,
+            "source": "runtime",
+            "visibility": "chat",
+            "payload": { "status": "finalized", "content": "done" }
+        });
+        write_jsonl(
+            &paths.logs.join("execution-2026-08-02.log"),
+            &[
+                finalized_event("older", "sess-boundary", "req-b", "2026-08-02T10:00:00Z", "completed"),
+                assistant,
+                finalized_event("terminal-a", "sess-boundary", "req-a", "2026-08-02T11:00:01Z", "completed"),
+            ],
+        );
+        let page = list_session_activity_for_paths(
+            &paths,
+            LogsActivityQuery {
+                session_id: Some("sess-boundary".to_string()),
+                limit: Some(1),
+                ..LogsActivityQuery::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(page.items.len(), 2, "request lifecycle should not split at page limit");
+        assert!(page.items.iter().all(|item| item.request_id.as_deref() == Some("req-a")));
+        assert!(page.has_more);
+    }
+
+    #[test]
+    fn readable_search_hydrates_linked_repair_and_status_filter_uses_recovery_outcome() {
+        let paths = temp_paths("activity-search-repair");
+        let values = [
+            json!({
+                "eventId": "repair-start", "eventType": "toolCallStarted",
+                "timestamp": "2026-08-03T10:00:00Z", "sessionId": "sess-repair",
+                "requestId": "req-repair", "runId": "req-repair", "sequence": 1,
+                "source": "runtime", "payload": {"toolCallId":"call-original","toolName":"edit_file","command":"replace NEEDLE in auth.rs","attemptId":"attempt-1"}
+            }),
+            json!({
+                "eventId": "repair-failed", "eventType": "toolExecuted",
+                "timestamp": "2026-08-03T10:00:01Z", "sessionId": "sess-repair",
+                "requestId": "req-repair", "runId": "req-repair", "sequence": 2,
+                "source": "runtime", "payload": {"toolCallId":"call-original","toolName":"edit_file","ok":false,"status":"failed","attemptId":"attempt-1","repairedByToolCallId":"call-repair","structuredFailure":{"cause":"expected_text_changed"}}
+            }),
+            json!({
+                "eventId": "repair-success", "eventType": "toolExecuted",
+                "timestamp": "2026-08-03T10:00:02Z", "sessionId": "sess-repair",
+                "requestId": "req-repair", "runId": "req-repair", "sequence": 3,
+                "source": "runtime", "payload": {"toolCallId":"call-repair","toolName":"edit_file","ok":true,"status":"success","attemptId":"attempt-2","parentAttemptId":"attempt-1","repairsToolCallId":"call-original","result":"updated auth.rs"}
+            }),
+        ];
+        write_jsonl(&paths.logs.join("execution-2026-08-03.log"), &values);
+        let response = list_session_activity_for_paths(
+            &paths,
+            LogsActivityQuery {
+                session_id: Some("sess-repair".to_string()),
+                text: Some("NEEDLE".to_string()),
+                status: Some("recovered".to_string()),
+                ..LogsActivityQuery::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(response.items.len(), 1);
+        let item = &response.items[0];
+        assert_eq!(item.recovery_outcome.as_deref(), Some("recovered"));
+        assert_eq!(item.event_severity.as_deref(), Some("error"));
+        assert_eq!(item.attention_state.as_deref(), Some("none"));
+        assert_eq!(item.raw_event_refs.len(), 3);
+        assert!(item.related_attempts.iter().any(|attempt| attempt.attempt_id.as_deref() == Some("attempt-2")));
+        assert!(response
+            .summary
+            .as_ref()
+            .unwrap()
+            .recovered_incidents
+            .iter()
+            .any(|incident| incident == "call-original"));
+
+        let detail = get_activity_detail_for_paths(&paths, &item.id).unwrap().unwrap();
+        assert_eq!(detail.activity.recovery_outcome.as_deref(), Some("recovered"));
+        assert!(detail.raw_events.iter().any(|event| event.event.event_id == "repair-success"));
+    }
+
+    #[test]
+    fn unrelated_success_does_not_mark_failed_tool_recovered() {
+        let paths = temp_paths("activity-unrelated-success");
+        write_jsonl(
+            &paths.logs.join("execution-2026-08-04.log"),
+            &[
+                json!({
+                    "eventId":"failed-a","eventType":"toolExecuted","timestamp":"2026-08-04T10:00:00Z",
+                    "sessionId":"sess-unrelated","requestId":"req-u","runId":"req-u","sequence":1,"source":"runtime",
+                    "payload":{"toolCallId":"call-a","toolName":"edit_file","ok":false,"status":"failed","attemptId":"attempt-a"}
+                }),
+                json!({
+                    "eventId":"success-b","eventType":"toolExecuted","timestamp":"2026-08-04T10:00:01Z",
+                    "sessionId":"sess-unrelated","requestId":"req-u","runId":"req-u","sequence":2,"source":"runtime",
+                    "payload":{"toolCallId":"call-b","toolName":"read_file","ok":true,"status":"success","attemptId":"attempt-b"}
+                }),
+            ],
+        );
+        let response = list_session_activity_for_paths(
+            &paths,
+            LogsActivityQuery { session_id: Some("sess-unrelated".into()), ..Default::default() },
+        )
+        .unwrap();
+        let failed = response.items.iter().find(|item| item.tool_call_id.as_deref() == Some("call-a")).unwrap();
+        assert_eq!(failed.recovery_outcome.as_deref(), Some("unresolved"));
+        assert!(!failed.related_attempts.iter().any(|attempt| attempt.tool_call_id.as_deref() == Some("call-b")));
+    }
+
+    #[test]
+    fn session_summary_uses_terminal_record_and_missing_terminal_is_unknown() {
+        let completed_paths = temp_paths("summary-terminal");
+        write_jsonl(
+            &completed_paths.logs.join("execution-2026-08-05.log"),
+            &[finalized_event("terminal", "sess-summary", "req-summary", "2026-08-05T10:00:00Z", "cancelled")],
+        );
+        let completed = list_session_activity_for_paths(
+            &completed_paths,
+            LogsActivityQuery { session_id: Some("sess-summary".into()), ..Default::default() },
+        )
+        .unwrap();
+        let summary = completed.summary.unwrap();
+        assert_eq!(summary.state, "cancelled");
+        assert_eq!(summary.task_result.as_deref(), Some("cancelled"));
+        assert_eq!(summary.final_turn_id.as_deref(), Some("req-summary"));
+        assert!(summary.coverage.complete);
+
+        let missing_paths = temp_paths("summary-missing-terminal");
+        write_jsonl(
+            &missing_paths.logs.join("execution-2026-08-05.log"),
+            &[json!({
+                "eventId":"answer-only","eventType":"assistantFinalized","timestamp":"2026-08-05T11:00:00Z",
+                "sessionId":"sess-missing-terminal","requestId":"req-answer","runId":"req-answer","sequence":1,"source":"runtime",
+                "payload":{"status":"finalized"}
+            })],
+        );
+        let missing = list_session_activity_for_paths(
+            &missing_paths,
+            LogsActivityQuery { session_id: Some("sess-missing-terminal".into()), ..Default::default() },
+        )
+        .unwrap();
+        let summary = missing.summary.unwrap();
+        assert_eq!(summary.state, "unknown");
+        assert_eq!(summary.reason.as_deref(), Some("outcome_not_recorded"));
+        assert!(summary.task_result.is_none());
+    }
+
+    #[test]
+    fn global_parser_warning_does_not_become_selected_session_failure_or_incomplete_coverage() {
+        let paths = temp_paths("warning-scope");
+        let path = paths.logs.join("execution-2026-08-06.log");
+        let good = finalized_event("terminal", "sess-warning", "req-warning", "2026-08-06T10:00:00Z", "completed");
+        fs::write(&path, format!("{good}\n{{broken-json\n")).unwrap();
+
+        let selected = list_session_activity_for_paths(
+            &paths,
+            LogsActivityQuery { session_id: Some("sess-warning".into()), ..Default::default() },
+        )
+        .unwrap();
+        assert!(selected.warnings.is_empty());
+        assert!(!selected.coverage.complete);
+        assert!(selected
+            .coverage
+            .missing_sources
+            .iter()
+            .any(|source| source.contains("execution-2026-08-06.log")));
+
+        let global = list_session_activity_for_paths(&paths, LogsActivityQuery::default()).unwrap();
+        assert!(!global.warnings.is_empty());
+        assert!(!global.coverage.complete);
+        assert!(global.coverage.missing_sources.iter().any(|source| source.contains("execution-2026-08-06.log")));
+    }
+
+    #[test]
+    fn request_finalization_detail_keeps_terminal_kind_and_large_history_is_reachable() {
+        let paths = temp_paths("large-history");
+        let values = (0..2_000)
+            .map(|index| {
+                finalized_event(
+                    &format!("terminal-{index}"),
+                    "sess-large",
+                    &format!("req-{index}"),
+                    &format!("2026-08-07T{:02}:{:02}:{:02}Z", (index / 3600) % 24, (index / 60) % 60, index % 60),
+                    "completed",
+                )
+            })
+            .collect::<Vec<_>>();
+        write_jsonl(&paths.logs.join("execution-2026-08-07.log"), &values);
+        let started = std::time::Instant::now();
+        let response = list_session_activity_for_paths(
+            &paths,
+            LogsActivityQuery { session_id: Some("sess-large".into()), limit: Some(50), ..Default::default() },
+        )
+        .unwrap();
+        assert_eq!(response.count, 2_000);
+        assert_eq!(response.coverage.event_count, 2_000);
+        assert!(response.has_more);
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+        let detail = get_activity_detail_for_paths(&paths, &response.items[0].id).unwrap().unwrap();
+        assert_eq!(detail.activity.kind, RuntimeActivityKind::RequestFinalization);
+    }
+
+    /// Manual timing probe. Point it at a real data root with
+    /// `CODE_DWELLER_PROBE_ROOT=<path>`; it defaults to `~/.codedweller` on the
+    /// machine running it and does nothing when that root is absent. Set
+    /// `CODE_DWELLER_PROBE_SESSION` to time a specific session's tools query.
+    #[test]
+    #[ignore = "manual probe against a local production data root"]
     fn real_data_probe() {
-        let root = std::path::PathBuf::from("C:/Users/munii/.codedweller");
+        let root = match std::env::var("CODE_DWELLER_PROBE_ROOT") {
+            Ok(value) if !value.trim().is_empty() => std::path::PathBuf::from(value.trim()),
+            _ => match std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
+                Ok(home) if !home.trim().is_empty() => {
+                    std::path::PathBuf::from(home.trim()).join(".codedweller")
+                }
+                _ => return,
+            },
+        };
         if !root.exists() {
             return;
         }
@@ -3490,24 +4700,26 @@ mod tests {
             report.warning_count
         );
 
-        let start = std::time::Instant::now();
-        let response = list_session_activity_for_paths(
-            &paths,
-            LogsActivityQuery {
-                session_id: Some("sess-1783144413046032300".to_string()),
-                category: Some("tools".to_string()),
-                ..LogsActivityQuery::default()
-            },
-        )
-        .unwrap();
-        eprintln!(
-            "session tools query: {} items (count {}) in {:?}",
-            response.items.len(),
-            response.count,
-            start.elapsed()
-        );
-        for item in response.items.iter().take(5) {
-            eprintln!("  - {} | {} | {:?}", item.title, item.summary, item.status);
+        if let Ok(session_id) = std::env::var("CODE_DWELLER_PROBE_SESSION") {
+            let start = std::time::Instant::now();
+            let response = list_session_activity_for_paths(
+                &paths,
+                LogsActivityQuery {
+                    session_id: Some(session_id),
+                    category: Some("tools".to_string()),
+                    ..LogsActivityQuery::default()
+                },
+            )
+            .unwrap();
+            eprintln!(
+                "session tools query: {} items (count {}) in {:?}",
+                response.items.len(),
+                response.count,
+                start.elapsed()
+            );
+            for item in response.items.iter().take(5) {
+                eprintln!("  - {} | {} | {:?}", item.title, item.summary, item.status);
+            }
         }
 
         let start = std::time::Instant::now();
@@ -3538,7 +4750,7 @@ mod tests {
     fn category_mapping_is_typed_not_substring_based() {
         // A planner event whose *summary text* mentions tools must not land in
         // the tools category — the event name decides.
-        assert_eq!(storage_category("taskBoardUpdated"), "planner");
+        assert_eq!(storage_category("runDelegated"), "planner");
         assert_eq!(storage_category("toolCallStarted"), "tools");
         assert_eq!(storage_category("permissionGranted"), "permissions");
         assert_eq!(storage_category("modelRequestPrepared"), "model_reasoning");
@@ -3546,10 +4758,6 @@ mod tests {
         assert_eq!(storage_category("errorOccurred"), "errors");
         assert_eq!(storage_category("runStatusChanged"), "runtime");
         assert_eq!(storage_category("browserNavigated"), "tools");
-        assert_eq!(
-            storage_severity("toolCriterionDeclarationFailed", None, None),
-            "error"
-        );
         assert_eq!(
             storage_severity("toolResult", Some("failed"), None),
             "error"

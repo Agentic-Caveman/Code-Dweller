@@ -1,5 +1,6 @@
 use crate::{
     commands::{CommandError, CommandResult},
+    compaction_plan,
     execution_stream::{
         emit_execution_event, emit_runtime_event, next_run_seq, ExecutionEvent, ExecutionEventType,
         ProvenanceDecision, ProvenanceEnvelope, ProvenanceSourceComponent, ProvenanceTrigger,
@@ -10,11 +11,8 @@ use crate::{
 };
 use chrono::Local;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
-use std::{
-    fs::{self, OpenOptions},
-    io::Write,
-};
+use serde_json::{json, Value};
+use std::fs;
 use tauri::{AppHandle, State};
 
 const AUTO_TRIGGER_RATIO: f64 = 0.75;
@@ -33,6 +31,42 @@ pub struct CompactMessage {
     role: String,
     content: String,
     timestamp: Option<String>,
+    /// Provider-native call ids on an assistant message. Present so a tool
+    /// group can be recognised and kept whole; the tail keeps the most recent
+    /// calls uncompressed, which it cannot do for calls it never receives.
+    #[serde(default)]
+    tool_calls: Option<Vec<CompactToolCallRef>>,
+    /// The call this `role: "tool"` message answers.
+    #[serde(default)]
+    tool_call_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompactToolCallRef {
+    id: String,
+}
+
+/// A synthesis anchor already written in this session.
+///
+/// Read from `sessions/anchors/<sessionId>.jsonl` rather than sent by the
+/// frontend: the persisted record carries the rendered text, and the frontend's
+/// hydrated view carries only metadata.
+#[derive(Debug, Clone)]
+pub struct CompactAnchorInput {
+    anchor_id: String,
+    /// Rendered anchor text, both sized and fingerprinted from this.
+    rendered: String,
+}
+
+fn session_anchor_inputs(paths: &CodeDwellerPaths, session_id: &str) -> Vec<CompactAnchorInput> {
+    crate::tool_segment_anchors::load_session_anchors(paths, Some(session_id), session_id)
+        .iter()
+        .map(|record| CompactAnchorInput {
+            anchor_id: record.anchor_id.clone(),
+            rendered: crate::tool_segment_anchors::render_anchor_message(record),
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -46,7 +80,6 @@ pub struct CompactRunRequest {
     context_max: u32,
     cumulative_inferred_tokens: u32,
     force_validation_failures: Option<u8>,
-    active_task_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -163,6 +196,11 @@ pub struct CompactRunResult {
     fallback_installed: bool,
     continuation_payload: String,
     continuation_injection_order_correct: bool,
+    /// First retained raw-tail message in the compactor's expanded input.
+    /// Native tool transcript entries use `<timeline-id>:native:<n>`; the
+    /// frontend maps that back to the owning timeline message so the same
+    /// compaction boundary remains authoritative on the next user turn.
+    raw_tail_start_message_id: Option<String>,
     system_notice: String,
     estimated_context_after: u32,
     cumulative_inferred_tokens_before: u32,
@@ -231,75 +269,67 @@ fn latest_user(messages: &[CompactMessage]) -> Option<(usize, &CompactMessage)> 
         .find(|(_, message)| message.role == "user" && !message.content.trim().is_empty())
 }
 
+/// Build the retained tail from the compaction plan.
+///
+/// This used to keep a fixed eight user/assistant messages and drop every tool
+/// call on the floor. Both were wrong. Eight messages is not a budget — the
+/// same count is a sliver of a 1M window and more than a 16k one can hold — and
+/// the most recent tool calls are precisely what tells the model where it got
+/// to and what it was part-way through. An anchor records what was learned; it
+/// does not put the model back where it was standing.
 fn compact_tail(
     session_id: &str,
     created_at: &str,
     messages: &[CompactMessage],
     context_max: u32,
+    anchors: &[CompactAnchorInput],
 ) -> TailBuild {
-    let model_messages = messages
+    let values: Vec<Value> = messages.iter().map(compact_message_value).collect();
+    let units = compaction_plan::units_from_messages(&values, |value| {
+        estimate_tokens(value.get("content").and_then(Value::as_str).unwrap_or(""))
+    });
+    let anchor_entries: Vec<compaction_plan::AnchorEntry> = anchors
+        .iter()
+        .map(|anchor| compaction_plan::AnchorEntry {
+            anchor_id: anchor.anchor_id.clone(),
+            tokens: estimate_tokens(&anchor.rendered),
+            fingerprint: anchor.rendered.trim().to_string(),
+        })
+        .collect();
+    let plan = compaction_plan::plan_compaction(
+        &units,
+        &anchor_entries,
+        context_max,
+        compaction_plan::ContinuityMode {
+            // The compaction itself is identical across the quadrants; the mode
+            // decides the run-up, which happens before we are called.
+            continuity: true,
+            full_transcript: true,
+        },
+    );
+
+    let latest_assistant = messages
         .iter()
         .enumerate()
-        .filter(|(_, message)| {
-            (message.role == "user" || message.role == "assistant")
-                && !message.content.trim().is_empty()
-        })
-        .collect::<Vec<_>>();
-    let start = model_messages.len().saturating_sub(8);
-    let old_middle_tokens = model_messages[..start]
-        .iter()
-        .map(|(_, message)| estimate_tokens(&message.content))
-        .sum::<u32>();
-    let raw_tail_tokens = model_messages[start..]
-        .iter()
-        .map(|(_, message)| estimate_tokens(&message.content))
-        .sum::<u32>();
-    let latest_assistant = model_messages[start..]
-        .iter()
         .rev()
-        .find(|(_, message)| message.role == "assistant")
-        .map(|(source_index, message)| {
-            (message_id(message, *source_index), message.content.clone())
-        });
-    let should_bound = context_max > 0
-        && old_middle_tokens < 800
-        && raw_tail_tokens > ((context_max as f64) * 0.35).floor() as u32;
-    let latest_assistant_id = latest_assistant.as_ref().map(|(id, _)| id.clone());
-    let tail = model_messages[start..]
+        .find(|(_, message)| message.role == "assistant" && !message.content.trim().is_empty())
+        .map(|(index, message)| (message_id(message, index), message.content.clone()));
+
+    let tail = messages
         .iter()
         .enumerate()
-        .map(|(order, (source_index, message))| {
-            let id = message_id(message, *source_index);
-            let compress = should_bound
-                && message.role == "assistant"
-                && latest_assistant_id.as_deref() != Some(id.as_str())
-                && message.content.chars().count() > 1600;
-            CompactTailMessage {
-                id: id.clone(),
-                role: message.role.clone(),
-                content: if compress {
-                    format!(
-                        "[Bounded-tail summary]\nOriginal message id: {id}\nOriginal chars: {}\nHead: {}\nTail: {}",
-                        message.content.chars().count(),
-                        message.content.chars().take(220).collect::<String>(),
-                        message
-                            .content
-                            .chars()
-                            .rev()
-                            .take(420)
-                            .collect::<String>()
-                            .chars()
-                            .rev()
-                            .collect::<String>(),
-                    )
-                } else {
-                    message.content.clone()
-                },
-                timestamp: message.timestamp.clone(),
-                order,
-            }
+        .skip(plan.tail_start_message)
+        .filter(|(_, message)| !message.content.trim().is_empty())
+        .enumerate()
+        .map(|(order, (source_index, message))| CompactTailMessage {
+            id: message_id(message, source_index),
+            role: message.role.clone(),
+            content: message.content.clone(),
+            timestamp: message.timestamp.clone(),
+            order,
         })
         .collect::<Vec<_>>();
+
     let most_recent_assistant_preserved = latest_assistant
         .map(|(id, content)| {
             tail.iter()
@@ -308,6 +338,7 @@ fn compact_tail(
                 .unwrap_or(false)
         })
         .unwrap_or(true);
+
     TailBuild {
         tail: CompactTailFile {
             version: "1.0",
@@ -318,8 +349,231 @@ fn compact_tail(
             end_message_id: tail.last().map(|message| message.id.clone()),
             messages: tail,
         },
-        bounded_tail_applied: should_bound,
+        // The tail is bounded by budget now rather than by a conditional
+        // char trim, so this reports whether the budget actually bit.
+        bounded_tail_applied: plan.tail_start_message > 0,
         most_recent_assistant_preserved,
+    }
+}
+
+/// The provider-native shape the unit grouper reads.
+fn compact_message_value(message: &CompactMessage) -> Value {
+    let mut value = json!({
+        "role": message.role,
+        "content": message.content,
+    });
+    if let Some(calls) = message.tool_calls.as_ref() {
+        value["tool_calls"] = Value::Array(
+            calls
+                .iter()
+                .map(|call| json!({ "id": call.id }))
+                .collect(),
+        );
+    }
+    if let Some(id) = message.tool_call_id.as_ref() {
+        value["tool_call_id"] = Value::String(id.clone());
+    }
+    value
+}
+
+#[cfg(test)]
+mod continuation_payload_tests {
+    use super::*;
+
+    fn tail_file() -> CompactTailFile {
+        CompactTailFile {
+            version: "1.0",
+            session_id: "session-a".to_string(),
+            created_at: "2026-08-10T00:00:00Z".to_string(),
+            message_count: 1,
+            start_message_id: Some("m1".to_string()),
+            end_message_id: Some("m1".to_string()),
+            messages: vec![CompactTailMessage {
+                id: "m1".to_string(),
+                role: "assistant".to_string(),
+                content: "where I got to".to_string(),
+                timestamp: None,
+                order: 0,
+            }],
+        }
+    }
+
+    fn state_file() -> CompactStateFile {
+        CompactStateFile {
+            version: "1.0",
+            session_id: "session-a".to_string(),
+            created_at: "2026-08-10T00:00:00Z".to_string(),
+            trigger: "auto".to_string(),
+            reason: "context_compaction".to_string(),
+            context_before: 100,
+            context_max: 200_000,
+            compact_mode: "conversational",
+            current_user_request: Some(CompactCurrentUserRequest {
+                content: "carry on".to_string(),
+                message_id: Some("u1".to_string()),
+                timestamp: None,
+            }),
+            latest_user_message_id: Some("u1".to_string()),
+            raw_tail_start_message_id: Some("m1".to_string()),
+            raw_tail_message_count: 1,
+            continuation_target: Some("u1".to_string()),
+        }
+    }
+
+    fn anchor(rendered: &str) -> CompactAnchorInput {
+        CompactAnchorInput {
+            anchor_id: "anchor-1".to_string(),
+            rendered: rendered.to_string(),
+        }
+    }
+
+    #[test]
+    fn the_summary_is_the_anchor_chain_not_a_template() {
+        let payload = continuation_payload(
+            &state_file(),
+            &[anchor("[PERIODIC SYNTHESIS 1]
+Findings: the bug is in the middleware")],
+            &tail_file(),
+            12,
+        );
+        assert!(payload.contains("the bug is in the middleware"));
+        assert!(payload.contains("where I got to"), "the tail is carried raw");
+        // The fabricated sections are gone.
+        assert!(!payload.contains("[compact.md]"));
+        assert!(!payload.contains("[compact-state.json]"));
+        assert!(!payload.contains("deterministic checkpoint"));
+    }
+
+    #[test]
+    fn with_no_anchors_it_says_so_instead_of_inventing_a_summary() {
+        let payload = continuation_payload(&state_file(), &[], &tail_file(), 12);
+        assert!(payload.contains("No synthesis anchors were recorded"));
+        assert!(payload.contains("12 earlier message(s) are omitted"));
+        assert!(payload.contains("remain in the session transcript on disk"));
+    }
+
+    #[test]
+    fn the_order_check_follows_the_sections_it_actually_emits() {
+        let payload = continuation_payload(&state_file(), &[anchor("x")], &tail_file(), 0);
+        assert!(continuation_order_is_correct(&payload));
+        // A payload naming the previous sections is not "correct by default".
+        assert!(!continuation_order_is_correct(
+            "[compact-state.json]
+[compact.md]
+[raw-tail]
+[next-user-message]"
+        ));
+        assert!(!continuation_order_is_correct("[recent-tail]
+[checkpoint-summary]"));
+    }
+}
+
+#[cfg(test)]
+mod tail_plan_tests {
+    use super::*;
+
+    fn message(role: &str, content: &str) -> CompactMessage {
+        CompactMessage {
+            id: Some(format!("{role}-{}", content.len())),
+            role: role.to_string(),
+            content: content.to_string(),
+            timestamp: None,
+            tool_calls: None,
+            tool_call_id: None,
+        }
+    }
+
+    fn assistant_call(id: &str) -> CompactMessage {
+        CompactMessage {
+            id: Some(format!("assistant-{id}")),
+            role: "assistant".to_string(),
+            content: "calling".to_string(),
+            timestamp: None,
+            tool_calls: Some(vec![CompactToolCallRef { id: id.to_string() }]),
+            tool_call_id: None,
+        }
+    }
+
+    fn tool_answer(id: &str, content: &str) -> CompactMessage {
+        CompactMessage {
+            id: Some(format!("tool-{id}")),
+            role: "tool".to_string(),
+            content: content.to_string(),
+            timestamp: None,
+            tool_calls: None,
+            tool_call_id: Some(id.to_string()),
+        }
+    }
+
+    /// The tail used to be eight user/assistant messages with every tool call
+    /// discarded. It is now a share of the window, and tool calls are exactly
+    /// what the most recent part of it should hold.
+    #[test]
+    fn recent_tool_calls_survive_into_the_tail() {
+        let messages = vec![
+            message("user", "start"),
+            assistant_call("call-1"),
+            tool_answer("call-1", "the file contents"),
+            message("assistant", "done"),
+        ];
+        let build = compact_tail("session-a", "2026-08-10T00:00:00Z", &messages, 200_000, &[]);
+
+        let roles: Vec<&str> = build.tail.messages.iter().map(|m| m.role.as_str()).collect();
+        assert!(roles.contains(&"tool"), "roles were {roles:?}");
+        assert!(build
+            .tail
+            .messages
+            .iter()
+            .any(|m| m.content == "the file contents"));
+    }
+
+    #[test]
+    fn a_long_conversation_is_cut_by_budget_rather_than_by_message_count() {
+        // 16k window → survivors 4,800, floor 3,200. Forty messages of ~250
+        // tokens each is far past that, so the tail is a budgeted slice and not
+        // a fixed eight.
+        let body = "x".repeat(1_000);
+        let messages: Vec<CompactMessage> = (0..40)
+            .map(|index| message(if index % 2 == 0 { "user" } else { "assistant" }, &body))
+            .collect();
+        let build = compact_tail("session-a", "2026-08-10T00:00:00Z", &messages, 16_000, &[]);
+
+        assert!(build.bounded_tail_applied, "the budget should have bitten");
+        assert!(build.tail.messages.len() < 40);
+        let kept: u32 = build
+            .tail
+            .messages
+            .iter()
+            .map(|m| estimate_tokens(&m.content))
+            .sum();
+        assert!(
+            kept <= compaction_plan::survivor_budget(16_000).survivors,
+            "kept {kept} tokens",
+        );
+    }
+
+    #[test]
+    fn a_short_conversation_is_kept_whole() {
+        let messages = vec![message("user", "hello"), message("assistant", "hi")];
+        let build = compact_tail("session-a", "2026-08-10T00:00:00Z", &messages, 200_000, &[]);
+        assert_eq!(build.tail.messages.len(), 2);
+        assert!(!build.bounded_tail_applied);
+        assert!(build.most_recent_assistant_preserved);
+    }
+
+    #[test]
+    fn the_newest_assistant_answer_is_never_the_one_dropped() {
+        let body = "y".repeat(2_000);
+        let mut messages: Vec<CompactMessage> = (0..30)
+            .map(|index| message(if index % 2 == 0 { "user" } else { "assistant" }, &body))
+            .collect();
+        messages.push(message("assistant", "the final answer"));
+        let build = compact_tail("session-a", "2026-08-10T00:00:00Z", &messages, 16_000, &[]);
+        assert!(build.most_recent_assistant_preserved);
+        assert_eq!(
+            build.tail.messages.last().map(|m| m.content.as_str()),
+            Some("the final answer"),
+        );
     }
 }
 
@@ -493,32 +747,90 @@ fn validate_compact(
     (ok, passed, failed, reason)
 }
 
+/// The rebuilt prompt: System Prompt + Checkpoint Summary + Recent Tail.
+///
+/// The checkpoint summary is the **anchor chain** — what the model itself wrote
+/// about its own work, including the anchor fired immediately before this
+/// compaction. It is not written here.
+///
+/// What this used to emit instead was `compact-state.json` plus a `compact.md`
+/// built from fixed strings — "Older context was compressed into this
+/// deterministic checkpoint", "Preserve explicit user decisions and current
+/// constraints" — boilerplate occupying the position a summary was supposed to
+/// hold. It described nothing, because nothing had summarized anything: the
+/// compactor never called a model and never saw a tool call.
+///
+/// A run with no anchors yet still gets a truthful header rather than an
+/// invented summary. Saying which messages were dropped is worth something;
+/// pretending to have condensed them is not.
 fn continuation_payload(
     state: &CompactStateFile,
-    compact_content: &str,
+    anchors: &[CompactAnchorInput],
     tail: &CompactTailFile,
+    dropped_before_tail: usize,
 ) -> String {
-    let raw_tail = tail
-        .messages
-        .iter()
-        .map(|message| format!("{}: {}", message.role, message.content))
-        .collect::<Vec<_>>()
-        .join("\n");
-    [
-        "[compact-state.json]",
-        &serde_json::to_string(state).unwrap_or_default(),
-        "[compact.md]",
-        compact_content,
-        "[raw-tail]",
-        &raw_tail,
-        "[next-user-message]",
+    let mut sections: Vec<String> = Vec::new();
+
+    sections.push("[checkpoint-summary]".to_string());
+    if anchors.is_empty() {
+        sections.push(format!(
+            "No synthesis anchors were recorded for this session. {dropped_before_tail} earlier message(s) are omitted from this context and remain in the session transcript on disk."
+        ));
+    } else {
+        sections.push(
+            anchors
+                .iter()
+                .map(|anchor| anchor.rendered.trim())
+                .filter(|rendered| !rendered.is_empty())
+                .collect::<Vec<_>>()
+                .join("
+
+"),
+        );
+    }
+
+    sections.push("[recent-tail]".to_string());
+    sections.push(
+        tail.messages
+            .iter()
+            .map(|message| format!("{}: {}", message.role, message.content))
+            .collect::<Vec<_>>()
+            .join("
+"),
+    );
+
+    sections.push("[next-user-message]".to_string());
+    sections.push(
         state
             .current_user_request
             .as_ref()
-            .map(|request| request.content.as_str())
-            .unwrap_or(""),
-    ]
-    .join("\n\n")
+            .map(|request| request.content.clone())
+            .unwrap_or_default(),
+    );
+
+    sections.join("
+
+")
+}
+
+/// Summary before tail, tail before the next user message.
+///
+/// Deliberately a named function with its own test rather than a chain of
+/// `find` comparisons inline: when the payload sections were renamed, the old
+/// inline check went on comparing markers that no longer existed. Every lookup
+/// returned `None`, `None < None` is false, and the field reported the order as
+/// wrong on every compaction without anything failing.
+fn continuation_order_is_correct(payload: &str) -> bool {
+    let Some(summary) = payload.find("[checkpoint-summary]") else {
+        return false;
+    };
+    let Some(tail) = payload.find("[recent-tail]") else {
+        return false;
+    };
+    let Some(next) = payload.find("[next-user-message]") else {
+        return false;
+    };
+    summary < tail && tail < next
 }
 
 fn write_json<T: Serialize>(path: &std::path::Path, value: &T) -> CommandResult<()> {
@@ -531,38 +843,6 @@ fn write_json<T: Serialize>(path: &std::path::Path, value: &T) -> CommandResult<
     .map_err(|error| CommandError::CompactFailed(format!("write {}: {error}", path.display())))
 }
 
-fn append_compact_observation(
-    paths: &CodeDwellerPaths,
-    task_id: &str,
-    compact_path: &str,
-) -> CommandResult<bool> {
-    let dir = paths.tasks.join("observations");
-    fs::create_dir_all(&dir).map_err(|error| {
-        CommandError::CompactFailed(format!("create observations dir: {error}"))
-    })?;
-    let path = dir.join(format!("{task_id}.jsonl"));
-    let mut file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
-        .map_err(|error| {
-            CommandError::CompactFailed(format!("open {}: {error}", path.display()))
-        })?;
-    writeln!(
-        file,
-        "{}",
-        serde_json::to_string(&json!({
-            "type": "compact_checkpoint",
-            "compactPath": compact_path,
-            "timestamp": now(),
-        }))
-        .map_err(|error| CommandError::CompactFailed(format!(
-            "serialize compact checkpoint: {error}"
-        )))?
-    )
-    .map_err(|error| CommandError::CompactFailed(format!("write {}: {error}", path.display())))?;
-    Ok(path.is_file())
-}
 
 fn run_compact_inner(
     app: &AppHandle,
@@ -593,11 +873,15 @@ fn run_compact_inner(
     let created_at = now();
     let input_tokens = estimate_messages(&request.messages).max(request.context_before);
     let budget = output_budget(input_tokens, request.context_max);
+    // The chain the model wrote about its own work. It sizes the tail budget
+    // and then becomes the checkpoint summary in the rebuilt prompt.
+    let anchors = session_anchor_inputs(paths, &request.session_id);
     let tail_build = compact_tail(
         &request.session_id,
         &created_at,
         &request.messages,
         request.context_max,
+        &anchors,
     );
     let tail = tail_build.tail;
     let state = build_state(&request, &created_at, &tail);
@@ -719,6 +1003,8 @@ fn run_compact_inner(
                 role: message.role.clone(),
                 content: message.content.clone(),
                 timestamp: message.timestamp.clone(),
+                tool_calls: None,
+                tool_call_id: None,
             })
             .collect::<Vec<_>>(),
     ));
@@ -764,12 +1050,7 @@ fn run_compact_inner(
     fs::write(&compact_path, &content).map_err(|error| {
         CommandError::CompactFailed(format!("write {}: {error}", compact_path.display()))
     })?;
-    let compact_checkpoint_observation_appended = match request.active_task_id.as_deref() {
-        Some(task_id) => {
-            append_compact_observation(paths, task_id, &compact_path.to_string_lossy())?
-        }
-        None => false,
-    };
+    let compact_checkpoint_observation_appended = false;
 
     // F3 taint lifecycle: a tainted session's taint clears ONLY after a successful
     // compact whose replacement context provably holds no vaulted-secret raw value.
@@ -806,7 +1087,11 @@ fn run_compact_inner(
         },
     )?;
 
-    let payload = continuation_payload(&state, &content, &tail);
+    let dropped_before_tail = request
+        .messages
+        .len()
+        .saturating_sub(tail.messages.len());
+    let payload = continuation_payload(&state, &anchors, &tail, dropped_before_tail);
     let threshold = ((request.context_max as f64) * AUTO_TRIGGER_RATIO).floor() as u32;
     Ok(CompactRunResult {
         chunk: "T-13",
@@ -827,11 +1112,9 @@ fn run_compact_inner(
         validation_passed,
         retry_used,
         fallback_installed: fallback_used,
-        continuation_injection_order_correct: payload.find("[compact-state.json]")
-            < payload.find("[compact.md]")
-            && payload.find("[compact.md]") < payload.find("[raw-tail]")
-            && payload.find("[raw-tail]") < payload.find("[next-user-message]"),
+        continuation_injection_order_correct: continuation_order_is_correct(&payload),
         continuation_payload: payload,
+        raw_tail_start_message_id: tail.start_message_id.clone(),
         system_notice: if fallback_used {
             "Compact checkpoint installed with deterministic fallback.".to_string()
         } else {

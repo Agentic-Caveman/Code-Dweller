@@ -22,6 +22,7 @@ import {
   type MessagingState,
   type MessagingTaskResult,
 } from "../ipc/messaging";
+import { listen } from "@tauri-apps/api/event";
 
 const MESSAGING_REFRESH_STALE_MS = 30_000;
 let refreshInFlight: Promise<MessagingState> | null = null;
@@ -33,8 +34,7 @@ function bindUpdateListener(refresh: () => Promise<unknown>) {
   if (updateListenerBound) return;
   updateListenerBound = true;
   if (!(globalThis as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__) return;
-  void import("@tauri-apps/api/event")
-    .then(({ listen }) => listen(MESSAGING_UPDATED_EVENT, () => void refresh().catch(() => undefined)))
+  void listen(MESSAGING_UPDATED_EVENT, () => void refresh().catch(() => undefined))
     .catch(() => {
       updateListenerBound = false;
     });
@@ -63,8 +63,8 @@ interface MessagingStore {
   receiveMessage: (bridge: MessagingBridgeId, account: string, text: string, voiceNote?: boolean, attachmentKind?: string) => Promise<MessagingMessageResult>;
   sendMessage: (bridge: MessagingBridgeId, text: string, voiceNote?: boolean) => Promise<MessagingSendResult>;
   assignTask: (bridge: MessagingBridgeId, account: string, description: string) => Promise<MessagingTaskResult>;
-  checkTaskStatus: (bridge: MessagingBridgeId, account: string, taskId: string) => Promise<MessagingTaskResult>;
-  reviewTask: (bridge: MessagingBridgeId, account: string, taskId: string, decision: MessagingReviewDecision, reason?: string) => Promise<MessagingTaskResult>;
+  checkTaskStatus: (bridge: MessagingBridgeId, account: string, runId: string) => Promise<MessagingTaskResult>;
+  reviewTask: (bridge: MessagingBridgeId, account: string, runId: string, decision: MessagingReviewDecision, reason?: string) => Promise<MessagingTaskResult>;
   sendProactive: (text: string) => Promise<void>;
 }
 
@@ -258,14 +258,14 @@ export const useMessagingStore = create<MessagingStore>((set, get) => ({
     return result;
   },
 
-  checkTaskStatus: async (bridge, account, taskId) => {
-    const result = await messagingCheckTaskStatus(bridge, account, taskId);
+  checkTaskStatus: async (bridge, account, runId) => {
+    const result = await messagingCheckTaskStatus(bridge, account, runId);
     set({ lastTask: result, statusMessage: `Task ${result.status}`, error: null });
     return result;
   },
 
-  reviewTask: async (bridge, account, taskId, decision, reason) => {
-    const result = await messagingReviewTask(bridge, account, taskId, decision, reason);
+  reviewTask: async (bridge, account, runId, decision, reason) => {
+    const result = await messagingReviewTask(bridge, account, runId, decision, reason);
     set({ lastTask: result, statusMessage: `Task ${result.status}`, error: null });
     void get().refresh({ force: true }).catch(() => undefined);
     return result;

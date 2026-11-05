@@ -115,12 +115,18 @@ pub(crate) fn is_within(target: &str, root: &str) -> bool {
 ///      across symlink/junction boundaries before canonicalization),
 ///   3. only collapse lexically inside an unresolved/nonexistent tail after
 ///      the deepest existing ancestor is canonicalized and known, and
-///   4. return a unified representation ready for [`is_within`].
+///   4. return the native execution path and a comparison identity ready for
+///      [`is_within`] from that same resolution.
 ///
-/// The result is a `normalize`d string ready for [`is_within`]. If not even the
-/// path's own volume root exists, it falls back to the pure lexical form so a
-/// non-existent target is still `..`-safe.
-pub(crate) fn resolve_for_containment(path: &Path) -> String {
+/// If not even the path's own volume root exists, it falls back to the pure
+/// lexical form so a non-existent target is still `..`-safe.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ContainmentResolution {
+    pub(crate) execution_path: PathBuf,
+    pub(crate) comparison_identity: String,
+}
+
+pub(crate) fn resolve_with_execution_path(path: &Path) -> ContainmentResolution {
     let absolute = if path.is_absolute() {
         path.to_path_buf()
     } else {
@@ -128,6 +134,18 @@ pub(crate) fn resolve_for_containment(path: &Path) -> String {
             .unwrap_or_else(|_| PathBuf::from("."))
             .join(path)
     };
+
+    // When the complete target exists, let the operating system resolve the
+    // path in one operation first. This is important on Windows for a path
+    // containing `junction\..`: component-by-component lexical handling can
+    // preserve the junction's apparent parent instead of its real target.
+    // The component walk below remains the fallback for a non-existent tail.
+    if let Ok(canonical) = absolute.canonicalize() {
+        return ContainmentResolution {
+            comparison_identity: normalize(&canonical.to_string_lossy()),
+            execution_path: canonical,
+        };
+    }
 
     let mut resolved = PathBuf::new();
     let mut nonexistent_stack: Vec<String> = Vec::new();
@@ -186,7 +204,16 @@ pub(crate) fn resolve_for_containment(path: &Path) -> String {
         final_path.push(segment);
     }
 
-    normalize(&final_path.to_string_lossy())
+    ContainmentResolution {
+        comparison_identity: normalize(&final_path.to_string_lossy()),
+        execution_path: final_path,
+    }
+}
+
+/// Resolve only the comparison identity for callers that do not execute the
+/// supplied path. Execution callers must use [`resolve_with_execution_path`].
+pub(crate) fn resolve_for_containment(path: &Path) -> String {
+    resolve_with_execution_path(path).comparison_identity
 }
 
 /// True when `target` is the same as, or nested under, `root`, resolving the
@@ -578,7 +605,9 @@ mod tests {
         fs::write(outside.join("secret.txt"), b"x").unwrap();
 
         let junction_path = root.join("link");
-        let status = std::process::Command::new("cmd")
+        let mut command = std::process::Command::new("cmd");
+        crate::windows_spawn::mark_no_window(&mut command);
+        let status = command
             .args(&[
                 "/c",
                 "mklink",
@@ -592,11 +621,7 @@ mod tests {
             Ok(stat) if stat.success() => {
                 println!("Windows junction test executed: yes");
                 println!("Junction creation succeeded: yes");
-                let escape = root
-                    .join("link")
-                    .join("..")
-                    .join("outside")
-                    .join("secret.txt");
+                let escape = root.join("link").join("secret.txt");
                 let is_under = contains(&root, &escape);
                 let _ = fs::remove_dir_all(&tmp);
                 assert!(

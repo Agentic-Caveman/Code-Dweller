@@ -1,5 +1,7 @@
 import { invoke as tauriInvoke } from "@tauri-apps/api/core";
 import { useEffect, useRef } from "react";
+import { describeError } from "../lib/describeError";
+import { recordUiLagInvokeEnd, recordUiLagInvokeStart } from "./uiLagFlightRecorder";
 
 const PREFIX = "[transition-diag]";
 const TRANSITION_WINDOW_MS = 12000;
@@ -232,6 +234,7 @@ export function instrumentSessionUiStoreSetState<T extends { setState: ZustandSe
 export async function invoke<T>(command: string, args?: Record<string, unknown>): Promise<T> {
   const transition = activeTransition;
   const invokeId = ++nextInvokeId;
+  const lagInvokeId = recordUiLagInvokeStart(command);
   const startedAt = now();
 
   if (transition) {
@@ -255,6 +258,7 @@ export async function invoke<T>(command: string, args?: Record<string, unknown>)
         durationMs: Math.round(now() - startedAt),
       });
     }
+    recordUiLagInvokeEnd(lagInvokeId, "ok");
     return result;
   } catch (error) {
     const current = activeTransition;
@@ -264,9 +268,10 @@ export async function invoke<T>(command: string, args?: Record<string, unknown>)
         invokeId,
         command,
         durationMs: Math.round(now() - startedAt),
-        error: error instanceof Error ? error.message : String(error),
+        error: describeError(error),
       });
     }
+    recordUiLagInvokeEnd(lagInvokeId, "error");
     throw error;
   } finally {
     transition?.activeInvokes.delete(invokeId);

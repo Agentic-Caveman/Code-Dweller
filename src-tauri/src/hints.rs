@@ -16,9 +16,7 @@ use tauri::{AppHandle, State};
 
 const HINTS_FILE: &str = "hints.json";
 const HINT_IDS: &[&str] = &[
-    "task_board_opened",
     "model_loaded",
-    "task_completed",
     "context_compact",
     "frontier_connected",
     "autonomous_enabled",

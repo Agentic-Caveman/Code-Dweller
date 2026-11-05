@@ -1,78 +1,48 @@
-import { Check, ChevronDown, ChevronRight, Diff, Maximize2, RotateCcw, X } from "lucide-react";
-import { useEffect, useState } from "react";
-import type { DiffCardLifecycle } from "../../lib/toolTimeline";
-import { buildDiffRows } from "../../lib/diffRowsModel";
-import { parseGitDiffLines, type GitDiffLine, type GitDiffLineType } from "../../lib/gitDiffModel";
-import { codeModeAppliedDiffPreview, type PendingDiff } from "../../ipc/codeMode";
-import { useCodeModeStore } from "../../stores/codeModeStore";
-import { useCenterStageStore } from "../../stores/centerStageStore";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { PendingDiff, TurnEditDiffPage } from "../../ipc/codeMode";
+import { codeModeTurnEditDiffPage } from "../../ipc/codeMode";
+import { pendingDiffLines } from "../../lib/diffRowsModel";
+import { parseGitDiffLines, type GitDiffLine } from "../../lib/gitDiffModel";
+import {
+  applyEvidencePage,
+  beginEvidencePage,
+  diffCardBodySource,
+  EVIDENCE_DIFF_PAGE_BYTES,
+  emptyEvidenceBody,
+  failEvidencePage,
+  hasMoreEvidence,
+  matchLiveStagedDiff,
+  type DiffCardItem,
+  type EvidenceBodyState,
+} from "../../lib/turnEditEvidence";
+import { DiffRowsView } from "../diff/DiffRowsView";
+import { useCodeModeStoreForSurface } from "../../stores/codeModeContext";
+import { useChatHistoryStoreForSurface } from "../../stores/chatHistoryContext";
+import { describeError } from "../../lib/describeError";
+import { ChangeCounts, ChangePathLabel } from "./ChangeSummaryCard";
 
-// Inline diff rows for the staged-edit preview. Mirrors the Live Diff tab's
-// pending renderer (same buildDiffRows source), scaled down for chat.
+/**
+ * The staged-edit preview, rendered by the one diff body.
+ *
+ * It used to be a fourth hand-rolled renderer — one line-number column, its
+ * own colour table, no syntax or word-level highlighting — which is how the
+ * chat preview and the Live Diff panel drifted into looking like two different
+ * products showing the same change.
+ */
 function InlineDiffPreview({ diff }: { diff: PendingDiff }) {
-  const rows = buildDiffRows(diff);
-  return (
-    <div className="mono min-w-full overflow-x-auto py-1 text-[10px] leading-[1.55]">
-      {rows.map((row) => (
-        <div
-          key={row.key}
-          data-diff-row-type={row.type}
-          className={`grid w-max min-w-full grid-cols-[40px_14px_max-content] px-0 pr-3 ${
-            row.type === "add"
-              ? "bg-[rgba(61,186,110,0.1)] text-[rgba(155,220,182,0.9)]"
-              : row.type === "rem"
-                ? "bg-[rgba(217,85,85,0.1)] text-[rgba(232,165,165,0.9)]"
-                : "text-[var(--text-secondary)]"
-          }`}
-        >
-          <span className="select-none pr-2 text-right text-[var(--text-muted)] opacity-65">{row.lineNumber}</span>
-          <span
-            className={`select-none ${
-              row.type === "add"
-                ? "text-[var(--status-green)]"
-                : row.type === "rem"
-                  ? "text-[var(--status-red)]"
-                  : "text-[var(--text-muted)]"
-            }`}
-          >
-            {row.prefix}
-          </span>
-          <span className="whitespace-pre">{row.code}</span>
-        </div>
-      ))}
-    </div>
-  );
+  return <DiffRowsView lines={pendingDiffLines(diff)} path={diff.path} />;
 }
 
-function gitLineClass(type: GitDiffLineType): string {
-  if (type === "add") return "bg-[rgba(61,186,110,0.1)] text-[rgba(155,220,182,0.9)]";
-  if (type === "rem") return "bg-[rgba(217,85,85,0.1)] text-[rgba(232,165,165,0.9)]";
-  if (type === "hunk") return "bg-[rgba(231,229,224,0.09)] text-[var(--mode-accent)]";
-  if (type === "meta") return "text-[var(--text-muted)]";
-  return "text-[var(--text-secondary)]";
-}
-
-// Bounded unified-diff body rendered with the shared git-diff parser. Used by
-// the applied/ledger preview here and by the tool timeline's file-edit rows.
+// Bounded unified-diff body rendered by the shared row renderer (real file
+// line numbers, separated +/- marker, word-level highlighting).
+// Used by the applied/ledger preview here and by the tool timeline's
+// file-edit rows.
 export function GitDiffBody({ lines }: { lines: GitDiffLine[] }) {
-  return (
-    <div className="mono min-w-full overflow-x-auto py-1 text-[10px] leading-[1.55]">
-      {lines.map((line, index) => (
-        <div key={`${index}-${line.text}`} className={`w-max min-w-full whitespace-pre px-3 ${gitLineClass(line.type)}`}>
-          {line.text}
-        </div>
-      ))}
-    </div>
-  );
+  return <DiffRowsView lines={lines} />;
 }
-
-// "Keep" is a UI acknowledgment of an applied ledger edit — the edit stays on
-// disk (Undo is the real backend action). Remembered at module scope so the
-// acknowledgment survives the remount that finalizing a streaming turn causes.
-const keptCards = new Set<string>();
 
 const TERMINAL_META: Record<
-  Exclude<DiffCardLifecycle, "pending" | "applied">,
+  Exclude<DiffCardItem["lifecycle"], "pending" | "applied">,
   { label: string; className: string }
 > = {
   undone: { label: "Undone", className: "text-[var(--text-muted)]" },
@@ -81,221 +51,205 @@ const TERMINAL_META: Record<
 
 export function DiffTimelineCard({
   item,
+  turnId = null,
+  defaultOpen = false,
+  initialEvidencePage = null,
 }: {
-  item: { id: string; path: string; added: number; removed: number; lifecycle: DiffCardLifecycle };
+  item: DiffCardItem;
+  /** Durable assistant-turn id. Lets a later turn's staging on the same path
+   *  never be read as this card's own pending edit. */
+  turnId?: string | null;
+  /** Render seam: open the body without a click (harnesses). */
+  defaultOpen?: boolean;
+  /** Render seam: seed the evidence body so a render-only harness can assert
+   *  the historical diff without running the lazy load. */
+  initialEvidencePage?: TurnEditDiffPage | null;
 }) {
-  const pendingDiffs = useCodeModeStore((state) => state.pendingDiffs);
-  const appliedDiffs = useCodeModeStore((state) => state.appliedDiffs);
-  const acceptDiff = useCodeModeStore((state) => state.acceptDiff);
-  const rejectDiff = useCodeModeStore((state) => state.rejectDiff);
-  const undoAppliedDiff = useCodeModeStore((state) => state.undoAppliedDiff);
-  const [open, setOpen] = useState(false);
-  const [busy, setBusy] = useState(false);
-  const [kept, setKept] = useState(() => keptCards.has(item.id));
-  const [appliedPreview, setAppliedPreview] = useState<GitDiffLine[] | null>(null);
-  const [previewError, setPreviewError] = useState<string | null>(null);
+  // This card lives in a session transcript, so its diff state is that
+  // session's — not whichever workspace the app last opened.
+  const codeMode = useCodeModeStoreForSurface();
+  const pendingDiffs = codeMode((state) => state.pendingDiffs);
+  const chatStore = useChatHistoryStoreForSurface();
+  const sessionId = chatStore((state) => state.sessionId);
+  const [open, setOpen] = useState(defaultOpen);
+  const [body, setBody] = useState<EvidenceBodyState>(() =>
+    initialEvidencePage ? applyEvidencePage(emptyEvidenceBody(), initialEvidencePage) : emptyEvidenceBody(),
+  );
 
-  // The Code Mode store is the single source of truth for the diff lifecycle:
-  // a live pending diff means the edit is staged (Accept/Reject); a live applied
-  // diff means it landed with undo tracking (Keep/Undo). Neither present means
-  // the card reached a terminal state (undone/rejected/accepted-and-cleared).
-  const pending = pendingDiffs.find((diff) => diff.path === item.path) ?? null;
-  const applied = [...appliedDiffs].reverse().find((diff) => diff.path === item.path) ?? null;
-  const state: "staged" | "applied" | "terminal" = pending ? "staged" : applied ? "applied" : "terminal";
-  const expandable = state === "staged" || state === "applied";
+  // The one live diff this card is still allowed to read. Path equality is
+  // deliberately not enough: once the card has left the `pending` lifecycle it
+  // is history, and anything now staged under the same path is a later edit.
+  const staged = matchLiveStagedDiff(item.path, item.lifecycle, turnId, pendingDiffs);
+  const bodySource = diffCardBodySource({
+    lifecycle: item.lifecycle,
+    evidenceId: item.evidenceId,
+    liveStaged: staged,
+  });
+  const evidenceId = bodySource === "evidence" ? (item.evidenceId ?? null) : null;
+  // The evidence page is session-scoped, so without a session there is nothing
+  // honest to fetch and the card says so rather than substituting a live diff.
+  // The evidence page is session-scoped, so without a session there is nothing
+  // honest to go and fetch — unless a page was already handed to the card, in
+  // which case the body is in hand and this is not a question.
+  const evidenceUnscoped = Boolean(evidenceId) && !sessionId && body.pages === 0;
 
-  const added = pending?.added ?? applied?.added ?? item.added;
-  const removed = pending?.removed ?? applied?.removed ?? item.removed;
-  const Chevron = open ? ChevronDown : ChevronRight;
+  // One request in flight at a time. A ref rather than a `loading` read in the
+  // effect's own guard: writing `loading` from inside the effect re-arms the
+  // effect, which tears down the request it just started and leaves the body
+  // loading forever.
+  const inFlight = useRef(false);
+  const loadPage = useCallback(
+    async (cursor: string | null, reset: boolean) => {
+      if (!evidenceId || !sessionId || inFlight.current) return;
+      inFlight.current = true;
+      setBody((state) => beginEvidencePage(state, reset));
+      try {
+        const result = await codeModeTurnEditDiffPage(evidenceId, item.path, sessionId, {
+          ...(cursor ? { cursor } : {}),
+          maxBytes: EVIDENCE_DIFF_PAGE_BYTES,
+        });
+        setBody((state) => applyEvidencePage(state, result));
+      } catch (error: unknown) {
+        setBody((state) => failEvidencePage(state, describeError(error)));
+      } finally {
+        inFlight.current = false;
+      }
+    },
+    [evidenceId, item.path, sessionId],
+  );
 
-  // Lazy-load the applied preview the first time an applied card is expanded.
+  // Lazy: nothing is fetched until the reader opens the card. The first page
+  // is the whole story for a normal file; the rest arrive only on request, so
+  // opening a transcript does not pull every large diff in it. A body that
+  // already holds a page, or that failed and is waiting on Retry, is left
+  // alone — `pages` and `error` are the only things that re-arm this.
   useEffect(() => {
-    if (!open || state !== "applied" || appliedPreview !== null || previewError !== null) return;
-    let cancelled = false;
-    void codeModeAppliedDiffPreview(item.path)
-      .then((preview) => {
-        if (cancelled) return;
-        setAppliedPreview(parseGitDiffLines(preview.diff));
-      })
-      .catch((error) => {
-        if (!cancelled) setPreviewError(error instanceof Error ? error.message : String(error));
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [open, state, appliedPreview, previewError, item.path]);
+    if (!open) return;
+    if (body.pages > 0 || body.error) return;
+    void loadPage(null, true);
+  }, [open, loadPage, body.pages, body.error]);
 
-  async function run(action: () => Promise<void>) {
-    setBusy(true);
-    try {
-      await action();
-    } finally {
-      setBusy(false);
-    }
-  }
+  const loadMore = () => {
+    if (!hasMoreEvidence(body)) return;
+    void loadPage(body.nextCursor, false);
+  };
 
-  function keep() {
-    keptCards.add(item.id);
-    setKept(true);
-  }
+  const retry = () => {
+    inFlight.current = false;
+    setBody(emptyEvidenceBody());
+  };
 
-  // Keyboard review for the focused card: A accept / R reject on staged edits,
-  // K keep / U undo on applied edits, E toggles the preview. Handled on the card
-  // element so the bindings only fire while it is focused (never global).
+  // The pages are byte slices of one diff, so they join as text and are parsed
+  // once at the end rather than page by page.
+  const lines = useMemo(() => parseGitDiffLines(body.text), [body.text]);
+
+  // Header counts come from the card's own record. Reading them off the live
+  // stores was the same borrow-the-present mistake as the body.
+  const added = staged?.added ?? item.added;
+  const removed = staged?.removed ?? item.removed;
+  // The transcript row is inspection-only. Mutating review actions live in the
+  // Live Diff surface, so the chat card stays a compact "what changed?" view.
   function onKeyDown(event: React.KeyboardEvent<HTMLElement>) {
-    if (busy) return;
-    const key = event.key.toLowerCase();
-    if (key === "e" && expandable) {
+    if (event.key.toLowerCase() === "e") {
       event.preventDefault();
       setOpen((v) => !v);
-      return;
-    }
-    if (state === "staged") {
-      if (key === "a") {
-        event.preventDefault();
-        void run(() => acceptDiff(item.path));
-      } else if (key === "r") {
-        event.preventDefault();
-        void run(() => rejectDiff(item.path));
-      }
-    } else if (state === "applied" && !kept) {
-      if (key === "k") {
-        event.preventDefault();
-        keep();
-      } else if (key === "u") {
-        event.preventDefault();
-        void run(() => undoAppliedDiff(item.path));
-      }
     }
   }
 
-  const shortcutHint =
-    state === "staged"
-      ? "A accept · R reject · E preview"
-      : state === "applied" && !kept
-        ? "K keep · U undo · E preview"
-        : undefined;
+  const shortcutHint = "E preview";
 
   return (
     <article
       data-diff-timeline-card={item.path}
-      data-diff-card-state={state}
-      tabIndex={expandable ? 0 : -1}
+      data-diff-card-state={bodySource}
+      data-diff-card-lifecycle={item.lifecycle}
+      data-diff-card-coverage={item.coverage ?? "unknown"}
+      tabIndex={0}
       role="group"
-      aria-label={`Diff for ${item.path}${shortcutHint ? ` — ${shortcutHint}` : ""}`}
-      aria-keyshortcuts={
-        state === "staged" ? "A R E" : state === "applied" && !kept ? "K U E" : undefined
-      }
+      aria-label={`Diff for ${item.path} — ${shortcutHint}`}
+      aria-keyshortcuts="E"
       onKeyDown={onKeyDown}
-      className="overflow-hidden rounded-[8px] border border-[rgba(201,168,76,0.28)] bg-[rgba(201,168,76,0.05)] outline-none focus-visible:border-[var(--mode-accent)] focus-visible:ring-1 focus-visible:ring-[var(--mode-accent)]"
+      className="w-full min-w-0 outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-[var(--mode-accent)]"
     >
-      <div className="flex min-w-0 items-center gap-2 px-3 py-2">
+      <div className="change-summary-file-row flex min-w-0 items-center gap-2 px-3 py-1.5 transition">
         <button
           type="button"
           onClick={() => setOpen((v) => !v)}
-          disabled={!expandable}
-          className="flex min-w-0 flex-1 items-center gap-2 text-left disabled:cursor-default"
-          title={expandable ? shortcutHint ?? "Toggle diff preview" : undefined}
+          className="flex min-w-0 flex-1 items-center text-left"
+          title={shortcutHint}
         >
-          <Chevron size={11} className={`shrink-0 text-[var(--text-muted)] ${expandable ? "" : "opacity-0"}`} />
-          <Diff size={12} className="shrink-0 text-[var(--accent-gold)]" />
-          <span className="mono min-w-0 flex-1 truncate text-[11px] font-semibold text-[var(--text-primary)]">
-            {item.path}
-          </span>
+          <ChangePathLabel path={item.path} />
         </button>
-        <span className="mono shrink-0 text-[10px] text-[var(--status-green)]">+{added}</span>
-        <span className="mono shrink-0 text-[10px] text-[var(--status-red)]">-{removed}</span>
-        {state === "staged" && (
-          <div className="flex shrink-0 items-center gap-1">
-            <button
-              type="button"
-              data-center-stage-expand="diff"
-              title="Expand"
-              onClick={() =>
-                pending &&
-                useCenterStageStore.getState().openCenterStage({
-                  kind: "diff",
-                  path: item.path,
-                  diff: buildDiffRows(pending)
-                    .map((row) => `${row.prefix}${row.code}`)
-                    .join("\n"),
-                })
-              }
-              className="flex h-5 w-5 shrink-0 items-center justify-center rounded-[5px] border border-transparent text-[var(--text-secondary)] transition hover:border-[var(--glass-border-hi)] hover:text-[var(--mode-accent)]"
-            >
-              <Maximize2 size={9} />
-            </button>
-            <button
-              type="button"
-              data-diff-card-action="accept"
-              disabled={busy}
-              onClick={() => void run(() => acceptDiff(item.path))}
-              className="mono inline-flex items-center gap-1 rounded-[6px] border border-[rgba(78,201,139,0.34)] bg-[rgba(78,201,139,0.08)] px-2 py-0.5 text-[9px] font-semibold uppercase tracking-[0.3px] text-[var(--status-green)] transition hover:border-[rgba(78,201,139,0.6)] disabled:opacity-45"
-            >
-              <Check size={10} /> Accept
-            </button>
-            <button
-              type="button"
-              data-diff-card-action="reject"
-              disabled={busy}
-              onClick={() => void run(() => rejectDiff(item.path))}
-              className="mono inline-flex items-center gap-1 rounded-[6px] border border-[rgba(217,85,85,0.36)] bg-[rgba(217,85,85,0.08)] px-2 py-0.5 text-[9px] font-semibold uppercase tracking-[0.3px] text-[var(--status-red)] transition hover:border-[rgba(217,85,85,0.6)] disabled:opacity-45"
-            >
-              <X size={10} /> Reject
-            </button>
-          </div>
-        )}
-        {state === "applied" && !kept && (
-          <div className="flex shrink-0 items-center gap-1">
-            <button
-              type="button"
-              data-diff-card-action="keep"
-              disabled={busy}
-              onClick={keep}
-              className="mono inline-flex items-center gap-1 rounded-[6px] border border-[rgba(78,201,139,0.34)] bg-[rgba(78,201,139,0.08)] px-2 py-0.5 text-[9px] font-semibold uppercase tracking-[0.3px] text-[var(--status-green)] transition hover:border-[rgba(78,201,139,0.6)] disabled:opacity-45"
-            >
-              <Check size={10} /> Keep
-            </button>
-            <button
-              type="button"
-              data-diff-card-action="undo"
-              disabled={busy}
-              onClick={() => void run(() => undoAppliedDiff(item.path))}
-              className="mono inline-flex items-center gap-1 rounded-[6px] border border-[rgba(224,130,48,0.38)] bg-[rgba(224,130,48,0.1)] px-2 py-0.5 text-[9px] font-semibold uppercase tracking-[0.3px] text-[var(--status-amber)] transition hover:border-[rgba(224,130,48,0.6)] disabled:opacity-45"
-            >
-              <RotateCcw size={10} /> Undo
-            </button>
-          </div>
-        )}
-        {state === "applied" && kept && (
-          <span className="mono shrink-0 text-[9px] font-semibold uppercase tracking-[0.4px] text-[var(--status-green)]">
-            Kept
-          </span>
-        )}
-        {state === "terminal" && item.lifecycle !== "pending" && item.lifecycle !== "applied" && (
+        <ChangeCounts added={added} removed={removed} />
+        {item.lifecycle !== "pending" && item.lifecycle !== "applied" && (
           <span
-            className={`mono shrink-0 text-[9px] font-semibold uppercase tracking-[0.4px] ${TERMINAL_META[item.lifecycle].className}`}
+            className={`mono shrink-0 text-label font-semibold uppercase tracking-[0.4px] ${TERMINAL_META[item.lifecycle].className}`}
           >
             {TERMINAL_META[item.lifecycle].label}
           </span>
         )}
       </div>
-      {open && state === "staged" && pending && (
-        <div className="border-t border-[rgba(201,168,76,0.2)]">
-          <InlineDiffPreview diff={pending} />
+      {open && bodySource === "staged" && staged && (
+        <div className="max-h-96 overflow-auto border-y border-[var(--glass-border)] bg-[rgba(0,0,0,0.28)]">
+          <InlineDiffPreview diff={staged} />
         </div>
       )}
-      {open && state === "applied" && (
-        <div data-diff-card-applied-preview="true" className="border-t border-[rgba(201,168,76,0.2)]">
-          {previewError ? (
-            <div className="px-3 py-2 text-[10px] text-[var(--status-red)]">Preview unavailable: {previewError}</div>
-          ) : appliedPreview === null ? (
-            <div className="px-3 py-2 text-[10px] text-[var(--text-muted)]">Loading preview…</div>
-          ) : appliedPreview.length === 0 ? (
-            <div className="px-3 py-2 text-[10px] text-[var(--text-muted)]">No line-level changes to preview.</div>
+      {open && bodySource === "evidence" && (
+        <div
+          data-diff-card-evidence-body="true"
+          className="max-h-96 overflow-auto border-y border-[var(--glass-border)] bg-[rgba(0,0,0,0.28)]"
+        >
+          {evidenceUnscoped ? (
+            <div className="px-3 py-2 text-meta text-[var(--text-muted)]">
+              Historical evidence unavailable — no session is open to scope the evidence read to.
+            </div>
+          ) : body.error ? (
+            <div className="flex flex-wrap items-center gap-2 px-3 py-2 text-meta text-[var(--status-red)]">
+              <span>Historical evidence unavailable: {body.error}</span>
+              <button
+                type="button"
+                data-diff-card-evidence-retry="true"
+                onClick={retry}
+                className="underline underline-offset-2"
+              >
+                Retry
+              </button>
+            </div>
+          ) : body.pages === 0 ? (
+            // Also the tick before the lazy fetch arms itself, so the card
+            // never flashes "no changes" for a body it has not asked for.
+            <div className="px-3 py-2 text-meta text-[var(--text-muted)]">Loading historical evidence…</div>
+          ) : lines.length === 0 ? (
+            <div className="px-3 py-2 text-meta text-[var(--text-muted)]">
+              No recorded line-level changes for this file.
+            </div>
           ) : (
-            <GitDiffBody lines={appliedPreview} />
+            <GitDiffBody lines={lines} />
           )}
+          {body.capped && (
+            <div className="px-3 py-2 text-meta text-[var(--text-muted)]">
+              This diff is larger than the recorded evidence page limit — showing the recorded prefix.
+            </div>
+          )}
+          {hasMoreEvidence(body) && (
+            <button
+              type="button"
+              data-diff-card-evidence-more="true"
+              disabled={body.loading}
+              onClick={loadMore}
+              className="w-full border-t border-[var(--glass-border)] px-3 py-1.5 text-left text-meta text-[var(--text-secondary)] transition hover:text-[var(--text-primary)] disabled:opacity-50"
+            >
+              {body.loading ? "Loading…" : "Load more of this diff"}
+            </button>
+          )}
+        </div>
+      )}
+      {open && bodySource === "unavailable" && (
+        <div
+          data-diff-card-evidence-unavailable="true"
+          className="px-3 py-2 text-meta text-[var(--text-muted)]"
+        >
+          Historical diff unavailable — this change has no exact recorded diff body.
         </div>
       )}
     </article>

@@ -28,10 +28,10 @@ export function BrowserViewportPanel() {
       <div className="flex h-10 items-center gap-2 border-b border-[var(--glass-border)] px-3">
         <ScreenShare size={14} className="text-[var(--mode-accent)]" />
         <div className="min-w-0 flex-1">
-          <div className="mono truncate text-[10px] font-semibold uppercase tracking-[1px] text-[var(--mode-accent)]">
+          <div className="mono truncate text-meta font-semibold uppercase tracking-[1px] text-[var(--mode-accent)]">
             Browser
           </div>
-          <div className="truncate text-[11px] text-[var(--text-secondary)]">
+          <div className="truncate text-ui text-[var(--text-secondary)]">
             {browserState?.title || browserState?.url || "No browser activity yet"}
           </div>
         </div>
@@ -39,7 +39,7 @@ export function BrowserViewportPanel() {
           type="button"
           title="Refresh browser state"
           onClick={() => void load().catch(() => undefined)}
-          className="flex h-7 w-7 items-center justify-center rounded-[7px] border border-[var(--glass-border)] bg-[rgba(28,28,32,0.42)] text-[var(--text-secondary)]"
+          className="flex h-7 w-7 items-center justify-center rounded-panel border border-[var(--glass-border)] bg-[rgba(28,28,32,0.42)] text-[var(--text-secondary)]"
         >
           <RefreshCw size={12} />
         </button>
@@ -53,12 +53,12 @@ export function BrowserViewportPanel() {
             className="h-full w-full object-contain"
           />
         ) : (
-          <div className="mono text-[10px] uppercase tracking-[1.5px] text-[var(--text-muted)]">
+          <div className="mono text-meta uppercase tracking-[1.5px] text-[var(--text-muted)]">
             Passive screenshot surface
           </div>
         )}
       </div>
-      <div className="mono flex h-8 items-center gap-3 border-t border-[var(--glass-border)] px-3 text-[10px] text-[var(--text-secondary)]">
+      <div className="mono flex h-8 items-center gap-3 border-t border-[var(--glass-border)] px-3 text-meta text-[var(--text-secondary)]">
         <span>{browserState?.status ?? "idle"}</span>
         <span>{browserState?.screenshotCount ?? 0} shots</span>
         <span>{browserState?.actionCount ?? 0} acts</span>

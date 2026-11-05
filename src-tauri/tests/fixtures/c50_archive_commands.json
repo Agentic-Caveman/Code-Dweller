@@ -1,0 +1,30 @@
+{
+  "version": 1,
+  "cases": [
+    {"id": "tar-create-cluster", "command": "tar -czvf c50.tgz one.txt two.txt", "outcome": "success", "stdout": ""},
+    {"id": "tar-dash-named-member", "command": "tar -cf dash.tar -- -", "outcome": "success", "stdout": ""},
+    {"id": "tar-list-cluster", "command": "tar -tzvf c50.tgz", "outcome": "success", "stdout": "one.txt\ntwo.txt\n"},
+    {"id": "tar-extract-C", "command": "tar -xzf c50.tgz -C tar-out", "outcome": "success", "stdout": ""},
+    {"id": "zip-create-cluster", "command": "zip -rq c50.zip one.txt two.txt", "outcome": "success", "stdout": ""},
+    {"id": "zip-dash-named-member", "command": "zip -q dash.zip -- -", "outcome": "success", "stdout": ""},
+    {"id": "zip-create-secondary", "command": "zip other.zip two.txt", "outcome": "success", "stdout": ""},
+    {"id": "unzip-list-cluster", "command": "unzip -lq c50.zip -d c50-list-out", "outcome": "success", "stdout": "one.txt\ntwo.txt\n"},
+    {"id": "unzip-verbose-list", "command": "unzip -vq c50.zip -d c50-list-out", "outcome": "success", "stdout": "one.txt\ntwo.txt\n"},
+    {"id": "unzip-overwrite-cluster", "command": "unzip -oq c50.zip -d zip-out", "outcome": "success", "stdout": ""},
+    {"id": "tar-conflicting-modes", "command": "tar -cxf rejected.tar one.txt", "outcome": "failure", "stdout": ""},
+    {"id": "tar-extra-extract-operand", "command": "tar -xf c50.tgz extra.txt", "outcome": "failure", "stdout": ""},
+    {"id": "tar-missing-create-members", "command": "tar -cf rejected.tar", "outcome": "failure", "stdout": ""},
+    {"id": "tar-missing-C-operand", "command": "tar -xf c50.tgz -C", "outcome": "failure", "stdout": ""},
+    {"id": "zip-unsupported-option", "command": "zip -X rejected.zip one.txt", "outcome": "failure", "stdout": ""},
+    {"id": "zip-missing-source", "command": "zip rejected-missing.zip", "outcome": "failure", "stdout": ""},
+    {"id": "unzip-extra-archive", "command": "unzip c50.zip other.zip -d rejected-out", "outcome": "failure", "stdout": ""},
+    {"id": "unzip-duplicate-destination", "command": "unzip -d first -d second c50.zip", "outcome": "failure", "stdout": ""},
+    {"id": "unzip-unsupported-option-cluster", "command": "unzip -lx c50.zip", "outcome": "failure", "stdout": ""},
+    {"id": "unzip-missing-d-operand", "command": "unzip c50.zip -d", "outcome": "failure", "stdout": ""},
+    {"id": "unzip-option-as-destination", "command": "unzip -d -q c50.zip", "outcome": "failure", "stdout": ""},
+    {"id": "tar-malformed-list", "command": "tar -tzf malformed.tgz", "outcome": "failure", "stdout": ""},
+    {"id": "tar-malformed-extract", "command": "tar -xzf malformed.tgz -C malformed-out", "outcome": "failure", "stdout": ""},
+    {"id": "unzip-malformed-list", "command": "unzip -l malformed.zip", "outcome": "failure", "stdout": ""},
+    {"id": "unzip-malformed-extract", "command": "unzip malformed.zip -d malformed-out", "outcome": "failure", "stdout": ""}
+  ]
+}

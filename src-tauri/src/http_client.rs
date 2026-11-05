@@ -52,6 +52,19 @@ pub(crate) fn shared_client() -> &'static reqwest::Client {
     })
 }
 
+/// Build a one-shot client whose pool cannot contain a connection from an
+/// earlier request. Used only for the bounded ChatGPT subscription reconnect
+/// after a pre-response transport failure.
+pub(crate) fn fresh_connection_client() -> Result<reqwest::Client, reqwest::Error> {
+    reqwest::Client::builder()
+        .connect_timeout(HTTP_CONNECT_TIMEOUT)
+        .pool_max_idle_per_host(0)
+        // The application owns the one permitted replay. Do not let this fresh
+        // attempt add reqwest's protocol-NACK retries on top of it.
+        .retry(reqwest::retry::never())
+        .build()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -71,5 +84,11 @@ mod tests {
         assert!(HTTP_CONNECT_TIMEOUT > Duration::ZERO);
         assert!(HTTP_REQUEST_TIMEOUT >= HTTP_CONNECT_TIMEOUT);
         assert!(STREAM_IDLE_TIMEOUT >= HTTP_REQUEST_TIMEOUT);
+    }
+
+    #[test]
+    fn fresh_connection_client_can_be_built_without_touching_the_shared_pool() {
+        fresh_connection_client().expect("fresh one-shot HTTP client should build");
+        assert!(std::ptr::eq(shared_client(), shared_client()));
     }
 }

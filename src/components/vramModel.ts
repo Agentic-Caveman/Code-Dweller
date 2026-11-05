@@ -1,5 +1,41 @@
 // ---------------------------------------------------------------------------
 // vramModel — KV metadata helpers plus legacy diagnostic estimators.
+import type { ModelProfile } from "../ipc/sidecar";
+
+export type KvMode = "unified" | "reserved";
+
+export interface ResolvedKvContext {
+  mode: KvMode;
+  parallel: number;
+  totalContext: number;
+  contextPerSlot?: number;
+}
+
+/** Resolve the server-level KV budget used by both the UI projection and launch. */
+export function resolveKvContext(profile: Pick<ModelProfile, "kvMode" | "contextPerSlot" | "ctxSize" | "parallel" | "parallelSlots">): ResolvedKvContext {
+  const mode = profile.kvMode ?? "unified";
+  const rawParallel = Number(profile.parallel ?? profile.parallelSlots ?? 4);
+  const parallel = Math.floor(rawParallel);
+  if (!Number.isSafeInteger(parallel) || parallel <= 0) {
+    throw new Error("KV parallel slot count must be greater than zero.");
+  }
+  if (mode === "reserved") {
+    const rawContextPerSlot = Number(profile.contextPerSlot ?? profile.ctxSize ?? 4096);
+    const contextPerSlot = Math.floor(rawContextPerSlot);
+    if (!Number.isSafeInteger(contextPerSlot) || contextPerSlot <= 0) {
+      throw new Error("Reserved KV context per slot must be greater than zero.");
+    }
+    const totalContext = contextPerSlot * parallel;
+    if (!Number.isSafeInteger(totalContext)) throw new Error("Reserved KV context exceeds the supported limit.");
+    return { mode, parallel, contextPerSlot, totalContext };
+  }
+  const rawTotalContext = Number(profile.ctxSize ?? 4096);
+  const totalContext = Math.floor(rawTotalContext);
+  if (!Number.isSafeInteger(totalContext) || totalContext <= 0) {
+    throw new Error("Unified KV context size must be greater than zero.");
+  }
+  return { mode: "unified", parallel, totalContext };
+}
 // ---------------------------------------------------------------------------
 
 export const BYTES_PER_MIB = 1024 * 1024;

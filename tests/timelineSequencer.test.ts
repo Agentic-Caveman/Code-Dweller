@@ -1,4 +1,4 @@
-import { describe, expect, test, beforeEach } from "bun:test";
+import { afterEach, describe, expect, test, beforeEach } from "bun:test";
 import {
   submitOrdered,
   resetTimelineSequencer,
@@ -12,7 +12,10 @@ import {
   type ToolTimelineHost,
 } from "../src/lib/toolTimeline";
 import type { ExecutionEvent } from "../src/ipc/executionStream";
-import { useChatHistoryStore } from "../src/stores/chatHistoryStore";
+import {
+  chatHistoryStoreForSessionId,
+  resetChatHistoryRegistryForTests,
+} from "../src/stores/chatHistoryStore";
 import { useStreamingMessageStore } from "../src/stores/streamingMessageStore";
 import {
   ingestExecutionEvent,
@@ -24,6 +27,8 @@ beforeEach(() => {
   resetToolTimelineAssemblerState();
   useStreamingMessageStore.getState().clearStream();
 });
+
+afterEach(() => resetChatHistoryRegistryForTests());
 
 // --- 3. processes by seq, not arrival order --------------------------------
 
@@ -76,8 +81,9 @@ describe("PROOF 4: pre-tool prose cannot miss the flush under cross-channel reor
     const hostId = "assistant-order-1";
     const runId = "order-req-1";
     const prose = "Let me check the directory first.";
+    const chatStore = chatHistoryStoreForSessionId(hostId);
     useStreamingMessageStore.getState().startStream(hostId);
-    useChatHistoryStore.setState({
+    chatStore.setState({
       messages: [{ id: hostId, role: "assistant", content: "", status: "streaming", createdAt: 1 }],
       interactionMode: "caveman",
     });
@@ -97,13 +103,13 @@ describe("PROOF 4: pre-tool prose cannot miss the flush under cross-channel reor
     submitOrdered(runId, toolEvent.seq as number, () => ingestExecutionEvent(toolEvent));
     // Held by the sequencer — nothing applied yet, so the row does not exist and
     // the prose has not yet been (incorrectly) skipped.
-    expect(useChatHistoryStore.getState().messages[0].toolTimeline).toBeUndefined();
+    expect(chatStore.getState().messages[0].toolTimeline).toBeUndefined();
 
     // The preceding content token (seq 1) arrives second — mirrors appendToken.
     submitOrdered(runId, 1, () => useStreamingMessageStore.getState().appendContent(prose));
 
     // Now both have run in seq order: content first, THEN the tool flush.
-    const timeline = useChatHistoryStore.getState().messages[0].toolTimeline!;
+    const timeline = chatStore.getState().messages[0].toolTimeline!;
     expect(timeline.items[0].kind).toBe("progress");
     expect(progressItems(timeline)[0].content).toBe(prose);
     expect(findToolCall(timeline, "order-call-1")!.status).toBe("pending");

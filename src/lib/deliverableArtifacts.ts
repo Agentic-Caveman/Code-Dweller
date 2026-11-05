@@ -22,10 +22,13 @@ const DISPLAYABLE_EXTS = new Set([
   "sh", "bash", "sql", "svg", "vue", "svelte",
 ]);
 
-// Absolute Windows (X:\...) or POSIX (/...) paths ending in a file extension.
+// Absolute Windows (X:\... or X:/...) or POSIX (/...) paths ending in a file
+// extension. Windows accepts either separator: models write `E:/project/x.md`
+// as readily as `E:\project\x.md`, and a parser that only knew one of them saw
+// half the paths in an answer as ordinary prose.
 // Path segments exclude whitespace and the shell/markdown delimiters that would
 // never appear inside a real path, so backtick/paren wrapping is stripped.
-const WINDOWS_PATH = /[A-Za-z]:\\(?:[^\\/\s<>"|?*`)\]]+[\\/])*[^\\/\s<>"|?*`)\]]+\.[A-Za-z0-9]+/g;
+const WINDOWS_PATH = /[A-Za-z]:[\\/](?:[^\\/\s<>"|?*`)\]]+[\\/])*[^\\/\s<>"|?*`)\]]+\.[A-Za-z0-9]+/g;
 const POSIX_PATH = /(?:^|[\s(`["'])(\/(?:[^/\s<>"|?*`)\]]+\/)*[^/\s<>"|?*`)\]]+\.[A-Za-z0-9]+)/g;
 
 function basename(path: string): string {
@@ -39,9 +42,83 @@ function extOf(path: string): string {
   return dot >= 0 ? name.slice(dot + 1).toLowerCase() : "";
 }
 
+/**
+ * One file, one identity, however the path was written.
+ *
+ * `E:\project\report.md` and `E:/project/report.md` are the same file, and the
+ * two arrive from different places: the write tool reports the OS form, while
+ * the model's prose uses whichever separator it felt like. Comparing the raw
+ * strings makes a file the agent just created look like one it only mentioned.
+ *
+ * Drive-letter paths fold case too, because Windows does.
+ */
+export function pathIdentity(path: string): string {
+  const normalized = path.trim().replace(/[\\/]+/g, "/");
+  return /^[A-Za-z]:\//.test(normalized) ? normalized.toLowerCase() : normalized;
+}
+
+/** Never turn a model-provided relative path into a filesystem location.
+ * Only the successful tool's absolute target can establish that location. */
+export function absoluteArtifactPath(path: string): boolean {
+  return /^(?:[A-Za-z]:[\\/]|\/)/.test(path);
+}
+
+/** A final-answer link such as `the_cave/report.md` can identify a file whose
+ * successful write reported an absolute target. Require an exact path-segment
+ * suffix, not just the basename, to avoid selecting an unrelated report. */
+export function createdDeliverablesLinkedInAnswer(
+  markdown: string | null | undefined,
+  createdPaths: readonly string[],
+): DeliverableArtifact[] {
+  if (!markdown) return [];
+  const paths = new Set<string>();
+  for (const match of markdown.matchAll(/\]\(<?([^\s)<>]+)>?\)/g)) {
+    const href = match[1].split(/[?#]/, 1)[0];
+    let decoded = href;
+    try { decoded = decodeURIComponent(href); } catch { continue; }
+    if (decoded.startsWith("./")) decoded = decoded.slice(2);
+    if (!decoded || decoded.startsWith("../") || decoded.includes("/../") || decoded.includes("\\..\\")) continue;
+    paths.add(pathIdentity(decoded));
+  }
+  const out: DeliverableArtifact[] = [];
+  for (const raw of createdPaths) {
+    if (!absoluteArtifactPath(raw)) continue;
+    const identity = pathIdentity(raw);
+    if (![...paths].some((linked) => identity === linked || (!absoluteArtifactPath(linked) && identity.endsWith(`/${linked}`)))) continue;
+    const artifact = deliverableFromPath(raw);
+    if (artifact) out.push(artifact);
+  }
+  return out;
+}
+
+/**
+ * A deliverable from a path the app already knows about — a tool's own report
+ * of what it wrote, rather than a path scraped out of prose.
+ *
+ * Nothing to recognise here: the write happened, and the file exists. Returns
+ * nothing only for a path with no extension, which cannot be displayed or
+ * named sensibly.
+ */
+export function deliverableFromPath(path: string): DeliverableArtifact | null {
+  const trimmed = path.trim();
+  if (!trimmed) return null;
+  const ext = extOf(trimmed);
+  if (!ext) return null;
+  return { path: trimmed, filename: basename(trimmed), ext };
+}
+
 /** True when the file can be previewed inline (vs. reveal-only). */
 export function isDisplayableDeliverable(artifact: DeliverableArtifact): boolean {
   return DISPLAYABLE_EXTS.has(artifact.ext);
+}
+
+// A document someone asked for, as opposed to source code or data the work
+// produced on its way. Only these may arrive without being handed over by name.
+const DOCUMENT_EXTS = new Set(["md", "markdown", "txt", "text", "html", "htm", "csv", "tsv", "svg"]);
+
+/** True when the file reads as a document (report, page, table), not code. */
+export function isDocumentDeliverable(artifact: DeliverableArtifact): boolean {
+  return DOCUMENT_EXTS.has(artifact.ext);
 }
 
 const HTML_EXTS = new Set(["html", "htm"]);
@@ -64,10 +141,12 @@ export function parseDeliverables(markdown: string | null | undefined, limit = 6
 
   const push = (raw: string) => {
     const path = raw.trim().replace(/[.,;:]+$/, "");
-    if (!path || seen.has(path)) return;
+    if (!path) return;
+    const identity = pathIdentity(path);
+    if (seen.has(identity)) return;
     const ext = extOf(path);
     if (!ext) return;
-    seen.add(path);
+    seen.add(identity);
     out.push({ path, filename: basename(path), ext });
   };
 

@@ -65,6 +65,7 @@ export function createTelegramAdapter(ctx) {
         if (!message.text && !voiceNotePath && !attachmentKind) return;
         ctx.emitInbound({
           bridge: "telegram",
+          providerMessageId: String(message.message_id),
           senderId: String(message.from.id),
           senderDisplay: [message.from.first_name, message.from.last_name].filter(Boolean).join(" ") || message.from.username || String(message.from.id),
           chatId: String(message.chat.id),

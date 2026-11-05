@@ -53,7 +53,7 @@ export function SttWaveIndicator({
           );
         })}
       </span>
-      <span className="text-[11px] font-semibold uppercase tracking-[0.6px] opacity-80">
+      <span className="text-ui font-semibold uppercase tracking-[0.6px] opacity-80">
         {label}
       </span>
     </div>

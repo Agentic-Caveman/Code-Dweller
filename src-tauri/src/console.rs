@@ -80,6 +80,11 @@ pub struct ConsoleStartInput {
     #[serde(alias = "wslEnabled")]
     pub wsl_opt_in: Option<bool>,
     pub cwd: Option<String>,
+    /// Owning Main/session context. When present, the backend resolves cwd
+    /// from the authoritative workspace assignment rather than trusting the
+    /// renderer's physical path.
+    #[serde(default)]
+    pub session_id: Option<String>,
     pub cols: Option<u16>,
     pub rows: Option<u16>,
 }
@@ -88,12 +93,16 @@ pub struct ConsoleStartInput {
 #[serde(rename_all = "camelCase")]
 pub struct ConsoleWriteInput {
     pub data: String,
+    #[serde(default)]
+    pub session_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConsoleSubmitInput {
     pub command: String,
+    #[serde(default)]
+    pub session_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -169,9 +178,17 @@ struct ConsoleSession {
     id: String,
     shell: ConsoleShell,
     cwd: PathBuf,
+    owner: Option<ConsoleOwner>,
     master: Box<dyn MasterPty + Send>,
     writer: Box<dyn Write + Send>,
     child: Box<dyn Child + Send + Sync>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ConsoleOwner {
+    session_id: String,
+    workspace: Option<crate::workspace_assignment::WorkspaceRef>,
+    effective_root: PathBuf,
 }
 
 #[tauri::command]
@@ -217,6 +234,7 @@ pub fn console_start(
 
 #[tauri::command]
 pub fn console_write(
+    paths: State<'_, CodeDwellerPaths>,
     state: State<'_, ConsoleState>,
     input: ConsoleWriteInput,
 ) -> CommandResult<()> {
@@ -229,6 +247,7 @@ pub fn console_write(
             "console session is not running".to_string(),
         ));
     };
+    validate_console_access(paths.inner(), session, input.session_id.as_deref())?;
     session
         .writer
         .write_all(input.data.as_bytes())
@@ -247,11 +266,21 @@ pub fn console_submit_command(
     state: State<'_, ConsoleState>,
     input: ConsoleSubmitInput,
 ) -> CommandResult<ConsoleCommandRecord> {
-    let snapshot = state.snapshot(paths.inner())?;
-    let Some(session_id) = snapshot.session_id else {
-        return Err(CommandError::ConsoleFailed(
-            "console session is not running".to_string(),
-        ));
+    let (session_id, cwd) = {
+        let inner = state
+            .inner
+            .lock()
+            .map_err(|_| CommandError::ConsoleFailed("console lock poisoned".to_string()))?;
+        let Some(session) = inner.session.as_ref() else {
+            return Err(CommandError::ConsoleFailed(
+                "console session is not running".to_string(),
+            ));
+        };
+        validate_console_access(paths.inner(), session, input.session_id.as_deref())?;
+        (
+            session.id.clone(),
+            session.cwd.to_string_lossy().to_string(),
+        )
     };
     record_user_command(
         &app,
@@ -259,7 +288,7 @@ pub fn console_submit_command(
         &state.commands,
         &session_id,
         &input.command,
-        &snapshot.cwd,
+        &cwd,
     )
 }
 
@@ -344,20 +373,11 @@ fn console_start_inner(
     state: &ConsoleState,
     input: Option<ConsoleStartInput>,
 ) -> CommandResult<ConsoleStateSnapshot> {
-    if state
-        .inner
-        .lock()
-        .map_err(|_| CommandError::ConsoleFailed("console lock poisoned".to_string()))?
-        .session
-        .is_some()
-    {
-        return state.snapshot(paths);
-    }
-
     let input = input.unwrap_or(ConsoleStartInput {
         preferred_shell: None,
         wsl_opt_in: None,
         cwd: None,
+        session_id: None,
         cols: None,
         rows: None,
     });
@@ -373,12 +393,91 @@ fn console_start_inner(
     let wsl_is_available = wsl_available();
     let (selected_shell, fallback_reason) =
         select_shell(requested_shell, preferences.wsl_opt_in, wsl_is_available);
-    let cwd = input
+    let owner_session_id = input
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    let requested_cwd = input
         .cwd
         .as_deref()
         .filter(|value| !value.trim().is_empty())
-        .map(|value| PathBuf::from(value.trim()))
-        .unwrap_or_else(|| paths.source_root.clone());
+        .map(|value| value.trim().to_string())
+        .or_else(|| {
+            owner_session_id.as_deref().and_then(|session_id| {
+                crate::sessions::session_workspace_root(paths, session_id)
+                    .ok()
+                    .flatten()
+            })
+        });
+    let owner = if let Some(owner_session_id) = owner_session_id.as_deref() {
+        if let Some(requested) = requested_cwd.as_deref() {
+            crate::workspace_assignment::bind_session_for_project_operation(
+                paths,
+                owner_session_id,
+                Some(requested),
+                crate::workspace_assignment::ProjectOperation::MainTurn,
+            )
+            .map_err(|error| CommandError::ConsoleFailed(format!("bind console workspace: {error}")))?;
+        }
+        match crate::workspace_assignment::resolve_effective_workspace(paths, owner_session_id, None)
+            .map_err(|error| CommandError::ConsoleFailed(format!("resolve console workspace: {error}")))?
+        {
+            crate::workspace_assignment::EffectiveWorkspace::Assigned(resolved) => Some(ConsoleOwner {
+                session_id: owner_session_id.to_string(),
+                workspace: Some(resolved.effective_workspace),
+                effective_root: PathBuf::from(resolved.effective_root),
+            }),
+            crate::workspace_assignment::EffectiveWorkspace::Rootless
+            | crate::workspace_assignment::EffectiveWorkspace::NotApplicable => Some(ConsoleOwner {
+                session_id: owner_session_id.to_string(),
+                workspace: None,
+                effective_root: paths.source_root.clone(),
+            }),
+            crate::workspace_assignment::EffectiveWorkspace::Unassigned(reason) => {
+                return Err(CommandError::ConsoleFailed(format!(
+                    "console workspace is not assigned ({reason:?}); refusing renderer cwd"
+                )));
+            }
+        }
+    } else {
+        None
+    };
+    let cwd = owner
+        .as_ref()
+        .map(|owner| owner.effective_root.clone())
+        .unwrap_or_else(|| {
+            requested_cwd
+                .map(PathBuf::from)
+                .unwrap_or_else(|| paths.source_root.clone())
+        });
+
+    let should_reuse = {
+        let inner = state
+            .inner
+            .lock()
+            .map_err(|_| CommandError::ConsoleFailed("console lock poisoned".to_string()))?;
+        inner
+            .session
+            .as_ref()
+            .is_some_and(|session| console_context_matches(session, owner.as_ref(), &cwd))
+    };
+    if should_reuse {
+        return state.snapshot(paths);
+    }
+    let has_existing = state
+        .inner
+        .lock()
+        .map_err(|_| CommandError::ConsoleFailed("console lock poisoned".to_string()))?
+        .session
+        .is_some();
+    if has_existing {
+        // A singleton console may only be reused by the same authoritative
+        // owner/workspace. Re-home it deliberately instead of allowing an
+        // unowned utility or another Main to inherit the old shell.
+        console_stop_inner(app, paths, state)?;
+    }
     let session_id = format!("console-{}", Uuid::new_v4());
     let cols = input.cols.unwrap_or(96).max(20);
     let rows = input.rows.unwrap_or(26).max(8);
@@ -389,6 +488,7 @@ fn console_start_inner(
         state,
         &session_id,
         selected_shell,
+        owner.clone(),
         cwd.clone(),
         cols,
         rows,
@@ -479,6 +579,7 @@ fn spawn_console_session(
     state: &ConsoleState,
     session_id: &str,
     shell: ConsoleShell,
+    owner: Option<ConsoleOwner>,
     cwd: PathBuf,
     cols: u16,
     rows: u16,
@@ -527,10 +628,94 @@ fn spawn_console_session(
         id: session_id.to_string(),
         shell,
         cwd,
+        owner,
         master: pair.master,
         writer,
         child,
     })
+}
+
+fn console_context_matches(
+    session: &ConsoleSession,
+    requested_owner: Option<&ConsoleOwner>,
+    requested_cwd: &std::path::Path,
+) -> bool {
+    console_context_values_match(
+        session.owner.as_ref(),
+        &session.cwd,
+        requested_owner,
+        requested_cwd,
+    )
+}
+
+fn console_context_values_match(
+    existing_owner: Option<&ConsoleOwner>,
+    existing_cwd: &std::path::Path,
+    requested_owner: Option<&ConsoleOwner>,
+    requested_cwd: &std::path::Path,
+) -> bool {
+    existing_owner == requested_owner && existing_cwd == requested_cwd
+}
+
+fn validate_console_access(
+    paths: &CodeDwellerPaths,
+    session: &ConsoleSession,
+    requested_session_id: Option<&str>,
+) -> CommandResult<()> {
+    let requested_session_id = requested_session_id
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    match (session.owner.as_ref(), requested_session_id) {
+        (None, None) => Ok(()),
+        (None, Some(requested)) => Err(CommandError::ConsoleFailed(format!(
+            "console is unowned; refusing access from Main session {requested}"
+        ))),
+        (Some(owner), None) => Err(CommandError::ConsoleFailed(format!(
+            "console belongs to Main session {}; refusing unowned access",
+            owner.session_id
+        ))),
+        (Some(owner), Some(requested)) if owner.session_id != requested => {
+            Err(CommandError::ConsoleFailed(format!(
+                "console belongs to Main session {}; refusing access from {requested}",
+                owner.session_id
+            )))
+        }
+        (Some(owner), Some(requested)) => {
+            let current = match crate::workspace_assignment::resolve_effective_workspace(
+                paths,
+                requested,
+                None,
+            )
+            .map_err(|error| {
+                CommandError::ConsoleFailed(format!(
+                    "revalidate console workspace for {requested}: {error}"
+                ))
+            })? {
+                crate::workspace_assignment::EffectiveWorkspace::Assigned(resolved) => ConsoleOwner {
+                    session_id: requested.to_string(),
+                    workspace: Some(resolved.effective_workspace),
+                    effective_root: PathBuf::from(resolved.effective_root),
+                },
+                crate::workspace_assignment::EffectiveWorkspace::Rootless
+                | crate::workspace_assignment::EffectiveWorkspace::NotApplicable => ConsoleOwner {
+                    session_id: requested.to_string(),
+                    workspace: None,
+                    effective_root: paths.source_root.clone(),
+                },
+                crate::workspace_assignment::EffectiveWorkspace::Unassigned(reason) => {
+                    return Err(CommandError::ConsoleFailed(format!(
+                        "console workspace for {requested} is not assigned ({reason:?})"
+                    )));
+                }
+            };
+            if &current != owner || current.effective_root != session.cwd {
+                return Err(CommandError::ConsoleFailed(format!(
+                    "console workspace ownership changed for {requested}; refusing stale shell access"
+                )));
+            }
+            Ok(())
+        }
+    }
 }
 
 fn read_console_output(
@@ -707,7 +892,9 @@ fn shell_command(shell: ConsoleShell) -> CommandBuilder {
 }
 
 fn wsl_available() -> bool {
-    Command::new("wsl.exe")
+    let mut command = Command::new("wsl.exe");
+    crate::windows_spawn::mark_no_window(&mut command);
+    command
         .arg("--status")
         .output()
         .map(|output| output.status.success())
@@ -749,5 +936,50 @@ fn trim_vec<T>(entries: &mut Vec<T>, max_len: usize) {
     if entries.len() > max_len {
         let overflow = entries.len() - max_len;
         entries.drain(0..overflow);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn owner(session_id: &str, workspace_id: &str, root: &str) -> ConsoleOwner {
+        ConsoleOwner {
+            session_id: session_id.to_string(),
+            workspace: Some(crate::workspace_assignment::WorkspaceRef {
+                workspace_id: workspace_id.to_string(),
+                incarnation: format!("{workspace_id}-incarnation"),
+            }),
+            effective_root: PathBuf::from(root),
+        }
+    }
+
+    #[test]
+    fn f4_console_reuse_rejects_unowned_root_for_isolated_main() {
+        let requested_owner = owner("main-a", "workspace-main-a", "M_A");
+        assert!(!console_context_values_match(
+            None,
+            std::path::Path::new("R"),
+            Some(&requested_owner),
+            std::path::Path::new("M_A"),
+        ));
+    }
+
+    #[test]
+    fn f4_console_reuse_rejects_other_main_workspace() {
+        let existing_owner = owner("main-a", "workspace-main-a", "M_A");
+        let requested_owner = owner("main-b", "workspace-main-b", "M_B");
+        assert!(!console_context_values_match(
+            Some(&existing_owner),
+            std::path::Path::new("M_A"),
+            Some(&requested_owner),
+            std::path::Path::new("M_B"),
+        ));
+        assert!(console_context_values_match(
+            Some(&existing_owner),
+            std::path::Path::new("M_A"),
+            Some(&existing_owner),
+            std::path::Path::new("M_A"),
+        ));
     }
 }

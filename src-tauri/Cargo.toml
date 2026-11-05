@@ -4,6 +4,7 @@ version = "0.1.0"
 description = "A Tauri App"
 authors = ["you"]
 edition = "2021"
+default-run = "code-dweller"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
@@ -14,22 +15,47 @@ edition = "2021"
 name = "code_dweller_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
+[features]
+# Flint's heavyweight acceptance bank: the full oracle differential, the
+# generalization certificates and the shell transformation certificates. Each
+# case runs the command through GNU bash AND through Flint and compares stdout,
+# stderr, exit status and the resulting file tree, so the bank costs ~14 minutes
+# and is dominated by process spawns.
+#
+# In the internal development tree, the repo-root `.cargo/config.toml` sets
+# `CODE_DWELLER_INTERNAL_FLINT_ORACLE=1`; `build.rs` then verifies the complete
+# `src-tauri/flint-oracle/` corpus and exposes its tests through
+# `code_dweller_internal_flint_oracle`. The heavy bank is NOT part of ordinary
+# `cargo test --lib`: `cfg_attr(..., ignore)` controls its execution so normal
+# Code Dweller work does not re-certify Flint semantics.
+#
+# The public mirror intentionally omits both that Cargo config and the oracle
+# corpus. `build.rs` therefore does not expose those internal tests there, and
+# Cargo features -- including `--all-features` -- cannot re-enable references to
+# files the public tree does not contain.
+#
+#     cargo test --lib --features flint-heavy      # the full bank
+#
+# See `heavy_flint_acceptance_stays_out_of_the_default_test_gate`, which fails
+# if a heavy test loses its gate or a new one is added without it.
+flint-heavy = []
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-tauri = { version = "2", features = [] }
-tauri-plugin-opener = "2"
-tauri-plugin-fs = "2"
-tauri-plugin-shell = "2"
-tauri-plugin-dialog = "2"
+tauri = { version = "=2.12.1", features = ["unstable"] }
+tauri-plugin-opener = "2.7.0"
+tauri-plugin-fs = "2.6.0"
+tauri-plugin-shell = "2.4.1"
+tauri-plugin-dialog = "2.8.1"
+tauri-plugin-notification = "2.5.1"
 chrono = { version = "0.4", features = ["clock", "serde"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls", "blocking"] }
 tokio = { version = "1", features = ["macros", "process", "rt", "rt-multi-thread", "sync", "time", "net", "io-util"] }
-tauri-plugin-store = "2.4.3"
-keyring = "3"
+tauri-plugin-store = "2.5.0"
 hmac = "0.12"
 sha2 = "0.10"
 uuid = { version = "1", features = ["v4"] }
@@ -45,39 +71,65 @@ ignore = "0.4"
 regex = "1"
 # Runtime Logs index: incremental on-disk event store queried by the Logs workspace.
 rusqlite = { version = "0.32", features = ["bundled"] }
-# Voice engines: sherpa-onnx bindings (Parakeet STT, Kokoro TTS, Silero VAD),
-# audio playback, realtime cloud voice, and model-bundle unpacking.
-sherpa-rs = { version = "0.6", default-features = false, features = ["download-binaries", "tts"] }
+# Local Parakeet/Kokoro inference lives in the separately-built
+# `voice-runtime/` helper. The main app deliberately has NO sherpa-onnx Cargo
+# dependency: users who never install local Voice never download or load the
+# native engine. `voice_models` and `voice_sidecar` keep only the installer,
+# transport, playback and model-bundle logic here.
 rodio = { version = "0.20", default-features = false, features = ["wav"] }
 tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
 tar = "0.4"
 bzip2 = "0.5"
-
-[dev-dependencies]
 tempfile = "3"
+# Flint heavyweight coreutils: first-party tar -z / zip / hash builtins operate
+# on in-memory buffers so every filesystem effect still flows through FlintIo.
+flate2 = "1"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+md-5 = "0.10"
+# Frontier Cache and Token Accounting Spec v0.2: exact decimal money/billing
+# quantities. Persisted cost must never be f64 (spec §17.1).
+rust_decimal = { version = "1.43.0", features = ["serde-str"] }
 
 [target.'cfg(windows)'.dependencies]
 # MCP server spawning re-reads Path from the registry so a runtime installed
 # mid-session (winget Node/uv) is visible without an app relaunch.
 winreg = "0.55"
-# Pinned to the versions tauri 2.11's wry already links, so the WebView2
+# Pinned to the versions tauri 2.12's wry already links, so the WebView2
 # capture path shares the same COM bindings instead of duplicating them.
-webview2-com = "0.38"
-windows = { version = "0.61", features = [
+webview2-com = "0.39"
+windows = { version = "0.62.2", features = [
   "Win32_Foundation",
   "Win32_System_Com",
   "Win32_System_Com_StructuredStorage",
   "Win32_Security_Cryptography",
+  # Composition-hosting probe only (see composition_probe.rs). Remove with the
+  # probe if the approach is rejected.
+  "Win32_Graphics_DirectComposition",
+  "Win32_Graphics_Direct3D",
+  "Win32_Graphics_Direct3D11",
+  "Win32_Graphics_Dxgi",
+  "Win32_Graphics_Dxgi_Common",
+  "Win32_System_LibraryLoader",
+  "Win32_UI_WindowsAndMessaging",
+  "Win32_Graphics_Dwm",
 ] }
 keyring-core = "1"
 windows-native-keyring-store = { version = "1", default-features = false }
 windows-sys = { version = "0.61.2", features = [
+  "Wdk_Foundation",
+  "Wdk_Storage_FileSystem",
   "Win32_Foundation",
+  "Win32_Globalization",
+  "Win32_NetworkManagement_NetManagement",
   "Win32_Security",
+  "Win32_Security_Authentication_Identity",
   "Win32_Security_Authorization",
+  "Win32_Security_Cryptography",
   "Win32_Storage_FileSystem",
+  "Win32_System_Diagnostics_ToolHelp",
   "Win32_System_Environment",
   "Win32_System_IO",
+  "Win32_System_Ioctl",
   "Win32_System_JobObjects",
   "Win32_System_Pipes",
   "Win32_System_Registry",
@@ -85,4 +137,35 @@ windows-sys = { version = "0.61.2", features = [
   "Win32_System_SystemServices",
   "Win32_System_Threading",
   "Win32_UI_Shell",
+  "Win32_UI_Shell",
 ] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# `keyring` 3.6.3 defines NO `default` feature, so a bare `keyring = "3"` compiles
+# ZERO store backends. On Linux that makes `keyring`'s `default` module alias the
+# in-memory `mock` store (keyring-3.6.3/src/lib.rs:269), whose own docs say it
+# "provides no persistence". Writes then silently vanish at process exit, so the
+# permission broker finds `CodeDweller_PermissionBrokerKey` missing on the next
+# launch while `config/permissions.json` still exists on disk — which trips
+# `permissions.rs`'s `fresh_install` guard and degrades the broker permanently.
+#
+# `linux-native-sync-persistent` = kernel keyutils (fast, session-scoped cache)
+# with a D-Bus Secret Service fallback for durability. `get_secret` falls back to
+# Secret Service whenever keyutils misses, so a cold keyutils cache still
+# resolves. `crypto-rust` supplies the DH key exchange Secret Service requires.
+#
+# Host prerequisite: an unlocked Secret Service provider (gnome-keyring or
+# KWallet). Without one, keyutils still works for the running session but the
+# credential does not survive reboot.
+keyring = { version = "3", default-features = false, features = [
+  "linux-native-sync-persistent",
+  "crypto-rust",
+] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# Same no-default-feature trap as Linux: without `apple-native` the crate falls
+# back to the non-persistent `mock` store and the vault silently loses secrets.
+keyring = { version = "3", default-features = false, features = ["apple-native"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

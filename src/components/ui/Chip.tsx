@@ -17,7 +17,7 @@ export function Chip({
     <Tag
       type={onClick ? "button" : undefined}
       onClick={onClick}
-      className="mono inline-flex items-center gap-1.5 rounded-[var(--r-sm)] border px-2 py-1 text-[var(--font-label)] font-semibold uppercase tracking-[1px]"
+      className="mono inline-flex items-center gap-1.5 rounded-[var(--r-sm)] border px-2 py-1 text-meta font-semibold uppercase tracking-[1px]"
       style={{ borderColor: toneAlpha(tone, 0.32), background: toneAlpha(tone, 0.08), color: toneVar[tone] }}
     >
       {icon}

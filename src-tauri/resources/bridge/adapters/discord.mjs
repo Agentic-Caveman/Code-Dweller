@@ -72,6 +72,7 @@ export function createDiscordAdapter(ctx) {
         if (!message.content && !voiceNotePath && !attachmentKind) return;
         ctx.emitInbound({
           bridge: "discord",
+          providerMessageId: message.id,
           senderId: message.author.id,
           senderDisplay: message.author.tag ?? message.author.username,
           chatId: message.channelId,

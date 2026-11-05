@@ -44,6 +44,8 @@ use crate::paths::CodeDwellerPaths;
 use crate::protected_boundary::ClassifiedAction;
 use crate::protected_policy::{self, ActionOrigin, ProtectedPolicy};
 use crate::secret_egress::EgressProxyState;
+use crate::session_attention::{self, AttentionKind, AttentionRecord};
+use crate::session_identity::OwnerIdentity;
 
 /// The classifier `matched_boundary` that means "host persistence". The raw-shell
 /// interception in `tools.rs` keys on this so any command the classifier already
@@ -540,7 +542,9 @@ pub async fn execute_plan(
 ) -> PersistenceExecResult {
     match plan {
         PersistencePlan::Process { program, args } => {
-            match tokio::process::Command::new(program)
+            let mut command = tokio::process::Command::new(program);
+            crate::windows_spawn::mark_tokio_no_window(&mut command);
+            match command
                 .args(args)
                 .envs(proxy_env)
                 .output()
@@ -679,6 +683,7 @@ pub fn resolved_event_payload(
 #[serde(rename_all = "camelCase")]
 pub struct PendingPersistence {
     pub request_id: String,
+    pub session_id: Option<String>,
     #[serde(flatten)]
     pub request: PersistenceRequest,
     pub origin: String,
@@ -718,19 +723,31 @@ pub struct HostPersistenceState {
 
 impl HostPersistenceState {
     /// Record a request for review and return its registry id.
-    pub fn register(&self, request_id: String, request: PersistenceRequest, origin: ActionOrigin) {
+    pub fn register(
+        &self,
+        request_id: String,
+        request: PersistenceRequest,
+        origin: ActionOrigin,
+        session_id: Option<String>,
+    ) {
         let mut pending = self.pending.lock().unwrap();
         pending.push(PendingPersistence {
             request_id,
+            session_id,
             request,
             origin: origin.as_str().to_string(),
             created_at: chrono::Local::now().to_rfc3339(),
         });
     }
 
-    /// Snapshot of pending requests for the review UI.
-    pub fn list(&self) -> Vec<PendingPersistence> {
-        self.pending.lock().unwrap().clone()
+    pub fn list_for_session(&self, session_id: Option<&str>) -> Vec<PendingPersistence> {
+        self.pending
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|entry| same_session(entry.session_id.as_deref(), session_id))
+            .cloned()
+            .collect()
     }
 
     /// Snapshot a pending request by id *without* consuming it. The resolve path
@@ -743,6 +760,15 @@ impl HostPersistenceState {
             .iter()
             .find(|entry| entry.request_id == request_id)
             .cloned()
+    }
+
+    pub fn owner_matches(&self, request_id: &str, session_id: Option<&str>) -> Option<bool> {
+        self.pending
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|entry| entry.request_id == request_id)
+            .map(|entry| same_session(entry.session_id.as_deref(), session_id))
     }
 
     /// Remove and return a pending request by id (consumed on resolution).
@@ -809,6 +835,83 @@ impl HostPersistenceState {
     #[cfg(test)]
     pub fn len(&self) -> usize {
         self.pending.lock().unwrap().len()
+    }
+}
+
+fn normalized_session_id(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|value| !value.is_empty())
+}
+
+fn same_session(expected: Option<&str>, requested: Option<&str>) -> bool {
+    normalized_session_id(expected) == normalized_session_id(requested)
+}
+
+fn persistence_attention_id(request_id: &str) -> String {
+    format!("permission-required:{request_id}")
+}
+
+fn append_persistence_attention(
+    app: &AppHandle,
+    paths: &CodeDwellerPaths,
+    session_id: Option<&str>,
+    request_id: &str,
+    request: &PersistenceRequest,
+    reason: &str,
+) {
+    let Some(session_id) = normalized_session_id(session_id) else {
+        return;
+    };
+    let record = AttentionRecord {
+        attention_id: persistence_attention_id(request_id),
+        owner: OwnerIdentity {
+            session_id: session_id.to_string(),
+            project_id: None,
+            request_id: Some(request_id.to_string()),
+            run_id: Some(request_id.to_string()),
+            subagent_id: None,
+            server_id: None,
+            parent_session_id: None,
+        },
+        kind: AttentionKind::PermissionRequired,
+        title: "Permission required".to_string(),
+        body_preview: format!("{} requires approval. {reason}", request.kind.label()),
+        target_panel: Some("chat".to_string()),
+        created_at: chrono::Local::now().to_rfc3339(),
+        read_at: None,
+        resolved_at: None,
+    };
+    match session_attention::append_attention_with_status(paths, record) {
+        Ok((record, true)) => {
+            if let Err(error) = crate::session_attention::emit_session_attention_updated(app, &record) {
+                eprintln!("[host-persistence] attention event failed: {error:?}");
+            }
+        }
+        Ok((_record, false)) => {}
+        Err(error) => eprintln!("[host-persistence] attention persistence failed: {error:?}"),
+    }
+}
+
+fn resolve_persistence_attention(
+    app: &AppHandle,
+    paths: &CodeDwellerPaths,
+    session_id: Option<&str>,
+    request_id: &str,
+) {
+    let Some(session_id) = normalized_session_id(session_id) else {
+        return;
+    };
+    match session_attention::resolve_attention_with_record(
+        paths,
+        session_id,
+        &persistence_attention_id(request_id),
+    ) {
+        Ok(Some(record)) => {
+            if let Err(error) = crate::session_attention::emit_session_attention_updated(app, &record) {
+                eprintln!("[host-persistence] resolved attention event failed: {error:?}");
+            }
+        }
+        Ok(None) => {}
+        Err(error) => eprintln!("[host-persistence] attention resolution failed: {error:?}"),
     }
 }
 
@@ -883,27 +986,40 @@ pub fn host_persistence_request(
     paths: State<'_, CodeDwellerPaths>,
     state: State<'_, HostPersistenceState>,
     request: PersistenceRequest,
+    session_id: Option<String>,
 ) -> CommandResult<PersistenceDecisionView> {
     let paths = paths.inner();
     // SEC-ORIGIN-001: the wire cannot declare a user origin; resolve to an agent
     // origin (the fail-safe) unless trusted backend code says otherwise.
     let origin = ActionOrigin::default();
-    let policy = protected_policy::host_persistence_policy(paths);
+    let policy = protected_policy::host_persistence_policy(paths)?;
     let disposition = decide(origin, policy);
     let request_id = format!("persist-{}", Uuid::new_v4());
     let reason = disposition_reason(disposition, origin);
 
+    let mut requested_payload = requested_event_payload(&request_id, &request, origin, disposition, &reason);
+    if let Some(object) = requested_payload.as_object_mut() {
+        object.insert("sessionId".to_string(), json!(session_id));
+    }
     let _ = emit_execution_event(
         &app,
         paths,
         &ExecutionEvent {
             event_type: ExecutionEventType::PersistenceRequested,
-            payload: requested_event_payload(&request_id, &request, origin, disposition, &reason),
+            payload: requested_payload,
         },
     );
 
     if disposition == BrokerDisposition::PendingUserReview {
-        state.register(request_id.clone(), request.clone(), origin);
+        state.register(request_id.clone(), request.clone(), origin, session_id.clone());
+        append_persistence_attention(
+            &app,
+            paths,
+            session_id.as_deref(),
+            &request_id,
+            &request,
+            &reason,
+        );
     }
 
     Ok(PersistenceDecisionView {
@@ -918,8 +1034,9 @@ pub fn host_persistence_request(
 #[tauri::command]
 pub fn host_persistence_list_pending(
     state: State<'_, HostPersistenceState>,
+    session_id: Option<String>,
 ) -> CommandResult<Vec<PendingPersistence>> {
-    Ok(state.list())
+    Ok(state.list_for_session(session_id.as_deref()))
 }
 
 /// Resolve a pending persistence review. This is the trusted approval channel: an
@@ -934,8 +1051,15 @@ pub async fn host_persistence_resolve(
     egress: State<'_, EgressProxyState>,
     request_id: String,
     approved: bool,
+    session_id: Option<String>,
 ) -> CommandResult<PersistenceResolveView> {
     let paths = paths.inner();
+
+    if state.owner_matches(&request_id, session_id.as_deref()) == Some(false) {
+        return Err(CommandError::PermissionFailed(
+            "persistence request belongs to a different session".to_string(),
+        ));
+    }
 
     // Denial is terminal: consume the pending request and record the decision.
     if !approved {
@@ -945,20 +1069,26 @@ pub async fn host_persistence_resolve(
             )));
         };
         let request = entry.request;
+        let entry_session_id = entry.session_id;
+        let mut resolved_payload = resolved_event_payload(
+            &request_id,
+            &request,
+            ActionOrigin::UserApprovedBroker,
+            false,
+            None,
+        );
+        if let Some(object) = resolved_payload.as_object_mut() {
+            object.insert("sessionId".to_string(), json!(entry_session_id));
+        }
         let _ = emit_execution_event(
             &app,
             paths,
             &ExecutionEvent {
                 event_type: ExecutionEventType::PersistenceResolved,
-                payload: resolved_event_payload(
-                    &request_id,
-                    &request,
-                    ActionOrigin::UserApprovedBroker,
-                    false,
-                    None,
-                ),
+                payload: resolved_payload,
             },
         );
+        resolve_persistence_attention(&app, paths, session_id.as_deref(), &request_id);
         let detail = "User denied the persistence request.".to_string();
         // Wake any blocked interception so the agent reports the denial.
         state.signal(
@@ -988,25 +1118,33 @@ pub async fn host_persistence_resolve(
         )));
     };
     let request = entry.request;
+    let entry_session_id = entry.session_id.clone();
 
     // Helper to emit the resolved record and return a structured view. A failed
     // plan/execution returns `ok: false` (not an IPC rejection) so the frontend
     // reliably receives the failure detail instead of an unhandled throw.
     let emit_and_view = |exec: &PersistenceExecResult, executed: bool| {
+        let mut resolved_payload = resolved_event_payload(
+            &request_id,
+            &request,
+            ActionOrigin::UserApprovedBroker,
+            true,
+            Some(exec),
+        );
+        if let Some(object) = resolved_payload.as_object_mut() {
+            object.insert("sessionId".to_string(), json!(entry_session_id));
+        }
         let _ = emit_execution_event(
             &app,
             paths,
             &ExecutionEvent {
                 event_type: ExecutionEventType::PersistenceResolved,
-                payload: resolved_event_payload(
-                    &request_id,
-                    &request,
-                    ActionOrigin::UserApprovedBroker,
-                    true,
-                    Some(exec),
-                ),
+                payload: resolved_payload,
             },
         );
+        if exec.ok {
+            resolve_persistence_attention(&app, paths, session_id.as_deref(), &request_id);
+        }
         PersistenceResolveView {
             request_id: request_id.clone(),
             approved: true,
@@ -1331,6 +1469,7 @@ mod tests {
             "persist-x".to_string(),
             request(PersistenceKind::Service),
             ActionOrigin::AgentSubprocess,
+            None,
         );
         assert_eq!(state.len(), 1);
         let taken = state.take("persist-x").expect("entry present");
@@ -1616,6 +1755,7 @@ mod tests {
             "persist-peek".to_string(),
             request(PersistenceKind::ScheduledTask),
             ActionOrigin::AgentSubprocess,
+            None,
         );
         // Peeking does not consume — a retry still finds the pending request.
         assert!(state.get("persist-peek").is_some());
@@ -1625,6 +1765,22 @@ mod tests {
         assert!(state.take("persist-peek").is_some());
         assert_eq!(state.len(), 0);
         assert!(state.get("persist-peek").is_none());
+    }
+
+    #[test]
+    fn pending_registry_rejects_cross_session_resolution() {
+        let state = HostPersistenceState::default();
+        state.register(
+            "persist-owner".to_string(),
+            request(PersistenceKind::Service),
+            ActionOrigin::AgentSubprocess,
+            Some("session-a".to_string()),
+        );
+        assert_eq!(state.list_for_session(Some("session-a")).len(), 1);
+        assert!(state.list_for_session(Some("session-b")).is_empty());
+        assert_eq!(state.owner_matches("persist-owner", Some("session-b")), Some(false));
+        assert_eq!(state.owner_matches("persist-owner", Some("session-a")), Some(true));
+        assert!(state.get("persist-owner").is_some());
     }
 
     // A failed execution result maps to ok:false with the detail carried as the

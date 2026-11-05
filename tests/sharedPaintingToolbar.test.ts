@@ -40,9 +40,9 @@ describe("shared painting toolbar metadata", () => {
     expect(TOOLBAR_SHELL.buttonClass).toContain("h-8");
     expect(TOOLBAR_SHELL.buttonClass).toContain("w-8");
     expect(TOOLBAR_SHELL.activeClass).toContain("mode-accent");
-    expect(TOOLBAR_SHELL.shortcutClass).toContain("text-[8px]");
+    expect(TOOLBAR_SHELL.shortcutClass).toContain("text-micro");
     expect(TOOLBAR_SHELL.separatorClass).toContain("w-px");
-    expect(TOOLBAR_SHELL.trayClass).toContain("rounded-[12px]");
+    expect(TOOLBAR_SHELL.trayClass).toContain("rounded-surface");
     expect(TOOLBAR_SHELL.hintClass).toContain("mono");
     // Mathematical horizontal center independent of title width
     expect(TOOLBAR_SHELL.centerColumnClass).toContain("left-1/2");

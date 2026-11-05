@@ -114,4 +114,73 @@ describe("buildLiveDiffRenderState", () => {
     expect(refreshing.kind === "git" && refreshing.refreshing).toBe(true);
     expect(failedRefresh.kind).toBe("git");
   });
+  // The empty scope needs the same treatment the populated one gets above:
+  // once a scope has answered, a re-poll must not flip the message back to
+  // "Loading". The workspace watcher fires on any build output or git
+  // operation, so this reads as a flicker rather than a single flash.
+  test("an already-loaded empty scope stays empty while a refresh is in flight", () => {
+    const empty: WorkspaceGitDiff = { scopeKind: "all", path: null, diff: "" };
+    const refreshing = buildLiveDiffRenderState({
+      pendingDiffs: [],
+      scope: null,
+      gitDiff: empty,
+      gitDiffLoading: true,
+      gitDiffError: null,
+    });
+
+    expect(refreshing.kind).toBe("empty");
+    expect(refreshing.kind === "empty" && refreshing.message).toBe(
+      "No pending or git changes in All changes.",
+    );
+  });
+
+  test("still reports loading when nothing is known for the scope yet", () => {
+    // A genuine first load, and a scope switch (the store drops the previous
+    // result when it belongs to a different scope) must both still say so.
+    const firstLoad = buildLiveDiffRenderState({
+      pendingDiffs: [],
+      scope: null,
+      gitDiff: null,
+      gitDiffLoading: true,
+      gitDiffError: null,
+    });
+
+    expect(firstLoad.kind).toBe("loading");
+  });
+
+  test("keeps a large-file index visible without pretending its body was loaded", () => {
+    const state = buildLiveDiffRenderState({
+      pendingDiffs: [],
+      scope: null,
+      gitDiff: {
+        scopeKind: "all",
+        path: null,
+        diff: "",
+        fileIndex: [{
+          path: "large.json",
+          status: "added",
+          addedLines: 100_000,
+          removedLines: 0,
+          sizeBytes: 100_000,
+          diffBytes: null,
+          summary: "added file: 100000 bytes; +100000 -0 lines. Exact diff text is available through file-scoped bounded pages.",
+          bodyOmitted: true,
+          contentAvailable: false,
+          contentComplete: false,
+        }],
+        complete: false,
+        returnedBytes: 0,
+      },
+      gitDiffLoading: false,
+      gitDiffError: null,
+    });
+
+    expect(state.kind).toBe("git");
+    expect(state.kind === "git" && state.complete).toBe(false);
+    expect(state.kind === "git" && state.files[0]).toMatchObject({
+      path: "large.json",
+      bodyOmitted: true,
+      contentAvailable: false,
+    });
+  });
 });

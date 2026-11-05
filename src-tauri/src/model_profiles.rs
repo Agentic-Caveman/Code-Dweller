@@ -1,8 +1,7 @@
 use crate::{
     commands::{CommandError, CommandResult},
     paths::CodeDwellerPaths,
-    sidecar::ModelProfile,
-    snapshot,
+    sidecar::{resolve_kv_settings, ModelProfile},
 };
 use chrono::Local;
 use serde::Serialize;
@@ -21,6 +20,16 @@ const DEFAULT_CACHE_TYPE: &str = "f16";
 const DEFAULT_BATCH_SIZE: u32 = 2048;
 const DEFAULT_UBATCH_SIZE: u32 = 512;
 const DEFAULT_MMAP: bool = true;
+const DEFAULT_GPU_LAYERS_MODE: &str = "manual";
+const DEFAULT_SPLIT_MODE: &str = "layer";
+const DEFAULT_MAIN_GPU: u32 = 0;
+const DEFAULT_FIT: bool = true;
+const DEFAULT_FIT_TARGET: u32 = 1024;
+const DEFAULT_CACHE_PROMPT: bool = true;
+const DEFAULT_CACHE_REUSE: u32 = 0;
+const DEFAULT_CACHE_RAM: i32 = 8192;
+const DEFAULT_WARMUP: bool = false;
+const DEFAULT_PERF: bool = false;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -28,7 +37,7 @@ pub struct ModelProfileSaveResult {
     pub model_id: String,
     pub profile: ModelProfile,
     pub profile_path: String,
-    pub snapshot_id: String,
+    pub snapshot_id: Option<String>,
     pub atomic_write: bool,
     pub data_root: String,
     pub timestamp: String,
@@ -68,17 +77,25 @@ pub(crate) fn load_model_profile_sync(
             CommandError::ModelProfileFailed(format!("parse profile {model_id}: {error}"))
         })?
         .unwrap_or_default();
-    Ok(normalize_profile(profile))
+    validate_kv_profile(&profile)?;
+    let normalized = normalize_profile(profile);
+    Ok(normalized)
 }
 
 pub(crate) fn save_model_profile_sync(
-    app: &AppHandle,
+    _app: &AppHandle,
     paths: &CodeDwellerPaths,
     model_id: String,
     profile: ModelProfile,
 ) -> CommandResult<ModelProfileSaveResult> {
     validate_model_id(&model_id)?;
-    let snapshot = snapshot::create_snapshot_sync(app, paths, "model-profile-save")?;
+    validate_kv_profile(&profile)?;
+    // Model profiles are a few hundred bytes of JSON, written atomically below.
+    // This routine auto-persist path fires on every debounced UI mutation, so it
+    // must NOT snapshot the entire data root — that was writing a full copy of
+    // sessions/knowledge on every slider drag (see the sibling probe patch, which
+    // deliberately avoids snapshotting for the same reason). Snapshots are
+    // reserved for the genuinely destructive/meaningful triggers in snapshot.rs.
     let mut profiles = read_profiles(paths)?;
     let normalized = normalize_profile(profile);
     profiles.insert(
@@ -92,7 +109,7 @@ pub(crate) fn save_model_profile_sync(
         model_id,
         profile: normalized,
         profile_path: profiles_path(paths).to_string_lossy().to_string(),
-        snapshot_id: snapshot.id,
+        snapshot_id: None,
         atomic_write,
         data_root: paths.data_root.to_string_lossy().to_string(),
         timestamp: Local::now().to_rfc3339(),
@@ -144,6 +161,11 @@ pub(crate) fn patch_tool_transport_probe_sync(
 fn normalize_profile(profile: ModelProfile) -> ModelProfile {
     ModelProfile {
         n_gpu_layers: Some(profile.n_gpu_layers.unwrap_or(0)),
+        gpu_layers_mode: Some(
+            non_empty(profile.gpu_layers_mode)
+                .filter(|value| matches!(value.as_str(), "manual" | "auto" | "all"))
+                .unwrap_or_else(|| DEFAULT_GPU_LAYERS_MODE.to_string()),
+        ),
         tensor_split: profile
             .tensor_split
             .map(|values| {
@@ -153,6 +175,12 @@ fn normalize_profile(profile: ModelProfile) -> ModelProfile {
                     .collect::<Vec<_>>()
             })
             .filter(|values| !values.is_empty()),
+        split_mode: Some(
+            non_empty(profile.split_mode)
+                .filter(|value| matches!(value.as_str(), "none" | "layer" | "row" | "tensor"))
+                .unwrap_or_else(|| DEFAULT_SPLIT_MODE.to_string()),
+        ),
+        main_gpu: Some(profile.main_gpu.unwrap_or(DEFAULT_MAIN_GPU)),
         ctx_size: Some(profile.ctx_size.unwrap_or(DEFAULT_CONTEXT_SIZE)),
         threads: profile.threads,
         mmproj: non_empty(profile.mmproj),
@@ -179,13 +207,41 @@ fn normalize_profile(profile: ModelProfile) -> ModelProfile {
                 .max(1),
         ),
         parallel_slots: None,
-        spec_type: Some(
-            non_empty(profile.spec_type)
-                .filter(|value| value == "draft-mtp" || value == "draft-simple")
-                .unwrap_or_else(|| "disabled".to_string()),
-        ),
+        kv_mode: profile.kv_mode,
+        context_per_slot: profile.context_per_slot,
+        fit: Some(profile.fit.unwrap_or(DEFAULT_FIT)),
+        fit_target: Some(profile.fit_target.unwrap_or(DEFAULT_FIT_TARGET)),
+        cache_prompt: Some(profile.cache_prompt.unwrap_or(DEFAULT_CACHE_PROMPT)),
+        cache_reuse: Some(profile.cache_reuse.unwrap_or(DEFAULT_CACHE_REUSE)),
+        cache_ram: Some(profile.cache_ram.unwrap_or(DEFAULT_CACHE_RAM).max(-1)),
+        warmup: Some(profile.warmup.unwrap_or(DEFAULT_WARMUP)),
+        perf: Some(profile.perf.unwrap_or(DEFAULT_PERF)),
+        // Several speculative types can run together, stored comma-separated.
+        // This MUST use the same parser the launcher uses: when it enforced a
+        // single value while the launcher accepted a list, picking a second
+        // type normalized the whole field back to "disabled" on save and the
+        // UI silently lost both selections.
+        spec_type: Some({
+            let types = crate::sidecar::parse_spec_types(profile.spec_type.as_deref());
+            if types.is_empty() {
+                "disabled".to_string()
+            } else {
+                types.join(",")
+            }
+        }),
         spec_draft_n_max: Some(profile.spec_draft_n_max.unwrap_or(2).clamp(1, 20)),
         spec_draft_model: non_empty(profile.spec_draft_model),
+        // Left as None when unset so the launcher omits the flag and
+        // llama.cpp's own default stands. Clamped, not defaulted: writing a
+        // number here would freeze today's upstream default into every saved
+        // profile and hide a future change to it.
+        spec_ngram_mod_n_match: profile.spec_ngram_mod_n_match.map(|v| v.clamp(1, 4096)),
+        spec_ngram_mod_n_min: profile.spec_ngram_mod_n_min.map(|v| v.clamp(1, 4096)),
+        spec_ngram_mod_n_max: profile.spec_ngram_mod_n_max.map(|v| v.clamp(1, 4096)),
+        moe_cache_profile: non_empty(profile.moe_cache_profile),
+        moe_cache_slots: profile.moe_cache_slots.map(|v| v.min(4096)),
+        moe_cache_multi_gpu: profile.moe_cache_multi_gpu,
+        sched_async_cpu: profile.sched_async_cpu,
         repair_load: profile.repair_load,
         tool_transport: normalize_tool_transport_probe(profile.tool_transport),
         tool_transport_policy: normalize_tool_transport_policy_string(
@@ -198,6 +254,21 @@ fn normalize_profile(profile: ModelProfile) -> ModelProfile {
         role: non_empty(profile.role)
             .filter(|r| matches!(r.as_str(), "caveman" | "subagent" | "both")),
     }
+}
+
+pub(crate) fn validate_kv_profile(profile: &ModelProfile) -> CommandResult<()> {
+    resolve_kv_settings(
+        profile,
+        profile.ctx_size.unwrap_or(DEFAULT_CONTEXT_SIZE),
+        profile
+            .parallel
+            .or(profile.parallel_slots)
+            .unwrap_or(DEFAULT_PARALLEL),
+    )
+    .map(|_| ())
+    .map_err(|error| {
+        CommandError::ModelProfileFailed(format!("invalid {:?} KV profile: {error:?}", profile.kv_mode))
+    })
 }
 
 fn normalize_tool_transport_probe(value: Option<String>) -> Option<String> {
@@ -377,6 +448,171 @@ mod tests {
             profile.last_tool_probe_model_id.as_deref(),
             Some("models/local.gguf")
         );
+    }
+
+    #[test]
+    fn normalize_profile_defaults_to_unified_kv_and_preserves_reserved_settings() {
+        let unified = normalize_profile(ModelProfile::default());
+        assert_eq!(unified.kv_mode, crate::sidecar::KvCacheMode::Unified);
+        assert_eq!(unified.context_per_slot, None);
+        assert_eq!(unified.gpu_layers_mode.as_deref(), Some("manual"));
+        assert_eq!(unified.split_mode.as_deref(), Some("layer"));
+        assert_eq!(unified.fit_target, Some(1024));
+        assert_eq!(unified.cache_ram, Some(8192));
+        assert_eq!(unified.warmup, Some(false));
+
+        let reserved = normalize_profile(ModelProfile {
+            kv_mode: crate::sidecar::KvCacheMode::Reserved,
+            parallel: Some(3),
+            context_per_slot: Some(4096),
+            ..ModelProfile::default()
+        });
+        assert_eq!(reserved.kv_mode, crate::sidecar::KvCacheMode::Reserved);
+        assert_eq!(reserved.context_per_slot, Some(4096));
+    }
+
+    #[test]
+    fn normalize_profile_rejects_unknown_optimization_modes() {
+        let profile = normalize_profile(ModelProfile {
+            gpu_layers_mode: Some("unsupported".to_string()),
+            split_mode: Some("unsupported".to_string()),
+            cache_ram: Some(-100),
+            ..ModelProfile::default()
+        });
+
+        assert_eq!(profile.gpu_layers_mode.as_deref(), Some("manual"));
+        assert_eq!(profile.split_mode.as_deref(), Some("layer"));
+        assert_eq!(profile.cache_ram, Some(-1));
+    }
+
+    #[test]
+    fn normalize_profile_preserves_combined_speculation() {
+        // Regression: normalize_profile enforced a single spec type while the
+        // launcher accepted a comma-separated list. Selecting a second type in
+        // the UI produced "draft-mtp,draft-dflash", failed the single-value
+        // check on save, and was rewritten to "disabled" -- so picking a second
+        // option silently cleared the first as well.
+        let profile = normalize_profile(ModelProfile {
+            spec_type: Some("draft-mtp,draft-dflash".to_string()),
+            ..ModelProfile::default()
+        });
+        assert_eq!(profile.spec_type.as_deref(), Some("draft-mtp,draft-dflash"));
+
+        // unknown entries are dropped, known ones survive
+        let mixed = normalize_profile(ModelProfile {
+            spec_type: Some("draft-mtp,draft-bogus".to_string()),
+            ..ModelProfile::default()
+        });
+        assert_eq!(mixed.spec_type.as_deref(), Some("draft-mtp"));
+
+        // ngram-mod survives normalization, and its window stays None when the
+        // user never set it so the launcher leaves llama.cpp's default alone.
+        let ngram = normalize_profile(ModelProfile {
+            spec_type: Some("ngram-mod".to_string()),
+            ..ModelProfile::default()
+        });
+        assert_eq!(ngram.spec_type.as_deref(), Some("ngram-mod"));
+        assert_eq!(ngram.spec_ngram_mod_n_match, None);
+        assert_eq!(ngram.spec_ngram_mod_n_min, None);
+        assert_eq!(ngram.spec_ngram_mod_n_max, None);
+
+        let tuned = normalize_profile(ModelProfile {
+            spec_type: Some("ngram-mod".to_string()),
+            spec_ngram_mod_n_match: Some(0),
+            spec_ngram_mod_n_min: Some(48),
+            ..ModelProfile::default()
+        });
+        assert_eq!(tuned.spec_ngram_mod_n_match, Some(1));
+        assert_eq!(tuned.spec_ngram_mod_n_min, Some(48));
+
+        // an all-unknown value still normalizes to disabled
+        let bogus = normalize_profile(ModelProfile {
+            spec_type: Some("draft-bogus".to_string()),
+            ..ModelProfile::default()
+        });
+        assert_eq!(bogus.spec_type.as_deref(), Some("disabled"));
+    }
+
+    #[test]
+    fn normalize_profile_preserves_dflash_speculation() {
+        let profile = normalize_profile(ModelProfile {
+            spec_type: Some("draft-dflash".to_string()),
+            spec_draft_model: Some("models/dflash-kquant.gguf".to_string()),
+            ..ModelProfile::default()
+        });
+
+        assert_eq!(profile.spec_type.as_deref(), Some("draft-dflash"));
+        assert_eq!(
+            profile.spec_draft_model.as_deref(),
+            Some("models/dflash-kquant.gguf")
+        );
+    }
+
+    #[test]
+    fn normalize_profile_preserves_dspark_speculation() {
+        let profile = normalize_profile(ModelProfile {
+            spec_type: Some("draft-dspark".to_string()),
+            spec_draft_model: Some("models/dspark-qwen3-block7.gguf".to_string()),
+            ..ModelProfile::default()
+        });
+
+        assert_eq!(profile.spec_type.as_deref(), Some("draft-dspark"));
+        assert_eq!(
+            profile.spec_draft_model.as_deref(),
+            Some("models/dspark-qwen3-block7.gguf")
+        );
+    }
+
+    #[test]
+    fn optional_expert_features_preserve_off_and_round_trip() {
+        let off = normalize_profile(ModelProfile::default());
+        assert_eq!(off.moe_cache_profile, None);
+        assert_eq!(off.moe_cache_slots, None);
+        assert!(!off.moe_cache_multi_gpu.unwrap_or(false));
+        assert!(!off.sched_async_cpu.unwrap_or(false));
+
+        let zero = normalize_profile(ModelProfile {
+            moe_cache_profile: Some(" routing.csv ".to_string()),
+            moe_cache_slots: Some(0),
+            moe_cache_multi_gpu: Some(false),
+            sched_async_cpu: Some(false),
+            ..ModelProfile::default()
+        });
+        assert_eq!(zero.moe_cache_profile.as_deref(), Some("routing.csv"));
+        assert_eq!(zero.moe_cache_slots, Some(0));
+        let restored: ModelProfile = serde_json::from_value(serde_json::to_value(&zero).unwrap()).unwrap();
+        assert_eq!(restored.moe_cache_slots, Some(0));
+        assert_eq!(restored.moe_cache_multi_gpu, Some(false));
+        assert_eq!(restored.sched_async_cpu, Some(false));
+
+        let enabled = normalize_profile(ModelProfile {
+            moe_cache_slots: Some(u32::MAX),
+            moe_cache_multi_gpu: Some(true),
+            sched_async_cpu: Some(true),
+            ..ModelProfile::default()
+        });
+        assert_eq!(enabled.moe_cache_slots, Some(4096));
+        assert_eq!(enabled.moe_cache_multi_gpu, Some(true));
+        assert_eq!(enabled.sched_async_cpu, Some(true));
+    }
+
+    #[test]
+    fn reject_invalid_reserved_kv_profile_values() {
+        let zero_slot_context = ModelProfile {
+            kv_mode: crate::sidecar::KvCacheMode::Reserved,
+            parallel: Some(2),
+            context_per_slot: Some(0),
+            ..ModelProfile::default()
+        };
+        assert!(validate_kv_profile(&zero_slot_context).is_err());
+
+        let overflow = ModelProfile {
+            kv_mode: crate::sidecar::KvCacheMode::Reserved,
+            parallel: Some(u32::MAX),
+            context_per_slot: Some(2),
+            ..ModelProfile::default()
+        };
+        assert!(validate_kv_profile(&overflow).is_err());
     }
 
     #[test]

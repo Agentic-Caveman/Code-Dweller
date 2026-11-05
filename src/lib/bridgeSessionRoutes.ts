@@ -70,9 +70,9 @@ function writeRoute(route: BridgeSessionRoute): BridgeSessionRoute {
 }
 
 export function bridgeConversationKey(
-  payload: Pick<MessagingAgentInboundPayload, "bridge" | "chatId">,
+  payload: Pick<MessagingAgentInboundPayload, "bridge" | "chatId"> & Partial<Pick<MessagingAgentInboundPayload, "senderId">>,
 ): string {
-  return `${payload.bridge}:${payload.chatId}`;
+  return payload.senderId ? JSON.stringify([payload.bridge, payload.chatId, payload.senderId]) : `${payload.bridge}:${payload.chatId}`;
 }
 
 export function getBridgeSessionRoute(conversationKey: string): BridgeSessionRoute | null {

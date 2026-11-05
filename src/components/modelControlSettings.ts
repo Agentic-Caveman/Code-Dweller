@@ -1,4 +1,5 @@
 import type { ModelProfile } from "../ipc/sidecar";
+export { resolveKvContext, type KvMode, type ResolvedKvContext } from "./vramModel";
 
 export const localMccLayoutSections = [
   "vram",
@@ -60,7 +61,54 @@ export const advancedSettingSections: AdvancedSettingSection[] = [
   },
 ];
 
-export const SPEC_TYPE_OPTIONS = ["disabled", "draft-simple", "draft-mtp"] as const;
+export const SPEC_TYPE_OPTIONS = ["disabled", "draft-simple", "draft-mtp", "draft-dflash", "draft-dspark", "ngram-mod"] as const;
+
+/** The types that can actually be selected. "disabled" is not one of them --
+ *  it is the empty selection, so it cannot be combined with anything. */
+export const SPEC_TYPE_SELECTABLE = ["draft-simple", "draft-mtp", "draft-dflash", "draft-dspark", "ngram-mod"] as const;
+
+export const SPEC_TYPE_LABELS: Record<string, string> = {
+  "draft-simple": "Draft Simple",
+  "draft-mtp": "Draft MTP",
+  "draft-dflash": "Draft DFlash",
+  "draft-dspark": "Draft DSpark",
+  // Proposes from ngrams already in the context, so it needs no draft model
+  // and ignores the draft-n-max knob the four draft types share.
+  "ngram-mod": "Ngram Mod",
+};
+
+/** The one spec type tuned by its own window rather than by a draft model. */
+export const SPEC_TYPE_NGRAM_MOD = "ngram-mod";
+
+/** llama.cpp's own defaults for the ngram-mod window (common/common.h), shown
+ *  as placeholders so an untouched field reads as "upstream's default" rather
+ *  than as a number this app chose. `--spec-default` sets these same three. */
+export const SPEC_NGRAM_MOD_DEFAULTS = { nMatch: 24, nMin: 48, nMax: 64 } as const;
+
+/** llama.cpp takes `--spec-type` as a comma-separated list and APPENDS each one
+ *  (common/arg.cpp: `params.speculative.types.insert(...)`), so several
+ *  implementations run together. It is also the single argument exempted from
+ *  the "specified multiple times" deprecation warning.
+ *
+ *  Stored as that same comma-separated string rather than an array, so existing
+ *  saved profiles holding a bare "draft-mtp" keep working with no migration. */
+export function parseSpecTypes(value: string | null | undefined): string[] {
+  if (!value) return [];
+  const allowed = SPEC_TYPE_SELECTABLE as readonly string[];
+  const seen = new Set<string>();
+  return value
+    .split(",")
+    .map((part) => part.trim())
+    .filter((part) => allowed.includes(part) && !seen.has(part) && seen.add(part));
+}
+
+/** Serializes back to storage. Empty selection is "disabled", not "", so the
+ *  stored value stays a meaningful state rather than an absent one. */
+export function serializeSpecTypes(types: readonly string[]): string {
+  const allowed = SPEC_TYPE_SELECTABLE as readonly string[];
+  const ordered = allowed.filter((t) => types.includes(t));
+  return ordered.length ? ordered.join(",") : "disabled";
+}
 export const MIN_SPEC_DRAFT_N_MAX = 1;
 export const MAX_SPEC_DRAFT_N_MAX = 20;
 

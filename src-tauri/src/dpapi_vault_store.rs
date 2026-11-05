@@ -54,6 +54,23 @@ impl DpapiVaultStore {
         }
     }
 
+    /// Recovery-only inspection. Uses a fresh decrypt rather than a cached
+    /// snapshot; callers keep all raw values inside the backend and expose
+    /// only validated metadata and counts to the renderer.
+    pub(crate) fn recovery_snapshot(blob_path: PathBuf) -> Result<HashMap<String, String>, String> {
+        if !blob_path.is_file() {
+            return Err("encrypted secret store is missing; verified recovery unavailable".to_string());
+        }
+        Self::new(blob_path).load()
+    }
+
+    /// Only an explicit unverified reset may replace a damaged store. Recovery
+    /// first archives the original encrypted bytes; this installs an empty,
+    /// still-DPAPI-encrypted store so new credentials can be vaulted safely.
+    pub(crate) fn initialize_empty_after_recovery(blob_path: PathBuf) -> Result<(), String> {
+        Self::new(blob_path).persist(&HashMap::new())
+    }
+
     /// Encrypt and atomically replace the blob (temp file + rename).
     fn persist(&self, map: &HashMap<String, String>) -> Result<(), String> {
         let plaintext = serde_json::to_vec(map)

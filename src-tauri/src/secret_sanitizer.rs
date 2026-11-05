@@ -119,6 +119,14 @@ pub fn detect(text: &str) -> DetectionResult {
         "stripe-secret-key",
         &mut raw,
     );
+    scan_prefix_min(
+        bytes,
+        b"sk-ant-",
+        |b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-',
+        16,
+        "anthropic-token",
+        &mut raw,
+    );
     scan_github(bytes, &mut raw);
     scan_slack(bytes, &mut raw);
     scan_prefix_exact(
@@ -363,6 +371,11 @@ const KEYWORD_ASSIGNMENT_KEYS: &[&str] = &[
     "access_token",
     "refresh_token",
     "connection_string",
+    "code",
+    "authorization_code",
+    "code_verifier",
+    "token",
+    "x-api-key",
 ];
 
 /// True when `token` (case-insensitive, exact) is a secret assignment key.
@@ -370,6 +383,62 @@ fn is_secret_assignment_key(token: &str) -> bool {
     KEYWORD_ASSIGNMENT_KEYS
         .iter()
         .any(|key| token.eq_ignore_ascii_case(key))
+}
+
+/// `code` is both an OAuth authorization code and the most common word in a
+/// diagnostic line: `exit code: 101`, `status code: 404`, `error code: 0x80070005`.
+/// Vaulting the diagnostic form is not a harmless false positive — it removes
+/// the one value a failing agent needs, and it did: a build failure reached the
+/// model as `Last exit code: {{secret:ref-…}}` and the run looped without ever
+/// seeing why.
+///
+/// The two forms are cleanly separable by value. An exit/status code is a small
+/// integer or an `0x` literal; a real authorization code is long and opaque.
+/// Only the bare `code` key is ambiguous — `authorization_code` and
+/// `code_verifier` are unconditional and unaffected.
+fn is_diagnostic_code(key: &str, value: &str) -> bool {
+    if !key.eq_ignore_ascii_case("code") {
+        return false;
+    }
+    let value = value
+        .trim()
+        .trim_matches(|ch| matches!(ch, '"' | '\'' | ')' | ']' | '.' | ','));
+    let digits = match value.strip_prefix("0x").or_else(|| value.strip_prefix("0X")) {
+        Some(hex) => return !hex.is_empty() && hex.chars().all(|ch| ch.is_ascii_hexdigit()),
+        None => value.strip_prefix('-').unwrap_or(value),
+    };
+    !digits.is_empty() && digits.chars().all(|ch| ch.is_ascii_digit())
+}
+
+/// `Debug` output from Flint uses named, non-secret error variants:
+/// `FlintError { code: ExecutionFailed, message: ... }`. The bare `code`
+/// assignment is also used for OAuth credentials, so never allowlist these
+/// words outside this exact diagnostic structure.
+fn is_flint_error_diagnostic_code(prefix: &str, key: &str, value: &str) -> bool {
+    key.eq_ignore_ascii_case("code")
+        && prefix.trim_end().ends_with("FlintError {")
+        && matches!(
+            value,
+            "ParseFailed"
+                | "UnsupportedConstruct"
+                | "PreferenceRedirect"
+                | "ExpansionFailed"
+                | "PolicyDenied"
+                | "IoDenied"
+                | "CapabilityRequired"
+                | "CapabilityUnknown"
+                | "CapabilityDenied"
+                | "ExecutionFailed"
+                | "TimedOut"
+        )
+}
+
+/// Key and value together decide a keyword assignment, so an ambiguous key can
+/// be resolved by what it was assigned.
+fn is_secret_assignment(key: &str, value: &str) -> bool {
+    is_secret_assignment_key(key)
+        && is_vaultable_assignment_value(value)
+        && !is_diagnostic_code(key, value)
 }
 
 /// True when an assignment value is real material worth vaulting — filters
@@ -449,7 +518,8 @@ fn scan_keyword_assignment_line(line: &str, line_start: usize, out: &mut Vec<Sec
         {
             k -= 1;
         }
-        if !is_secret_assignment_key(&line[k..token_end]) {
+        let assignment_key = &line[k..token_end];
+        if !is_secret_assignment_key(assignment_key) {
             i += 1;
             continue;
         }
@@ -479,7 +549,15 @@ fn scan_keyword_assignment_line(line: &str, line_start: usize, out: &mut Vec<Sec
             }
             (v, end)
         };
-        if value_end > value_start && is_vaultable_assignment_value(&line[value_start..value_end]) {
+        if value_end > value_start
+            && is_vaultable_assignment_value(&line[value_start..value_end])
+            && !is_diagnostic_code(assignment_key, &line[value_start..value_end])
+            && !is_flint_error_diagnostic_code(
+                &line[..k],
+                assignment_key,
+                &line[value_start..value_end],
+            )
+        {
             out.push(SecretMatch {
                 start: line_start + value_start,
                 end: line_start + value_end,
@@ -594,6 +672,37 @@ fn shannon_entropy(bytes: &[u8]) -> f64 {
 
 /// Sort by start (then longer first), drop matches fully contained in an earlier
 /// match, and skip anything inside an existing secret handle.
+/// The body of a `{{secret:` handle whose closing braces are missing.
+///
+/// `find_handles` only reports well-formed handles, so a handle cut mid-token —
+/// which happens whenever vaulted text is length-capped, as carried WS8 anchors
+/// are — is invisible to the containment guard above. Its `ref-<uuid>` body is
+/// then a 36-character high-entropy token, so the entropy detector vaults it and
+/// emits `{{secret:{{secret:ref-…}}`. Carried forward, that compounds once per
+/// turn.
+///
+/// Deliberately narrow. It matches only a `ref-` body of hex digits and dashes
+/// sitting immediately after the opener — the shape this vault itself mints, and
+/// one no credential takes. A broader "skip anything after a stray `{{secret:`"
+/// rule would let `{{secret:AKIA…` carry a live key straight to the model, which
+/// is the Tier-1 invariant this module exists to hold.
+fn is_orphaned_handle_body(text: &str, m: &SecretMatch) -> bool {
+    const OPEN: &str = "{{secret:";
+    if !text[..m.start].ends_with(OPEN) {
+        return false;
+    }
+    let body = &text[m.start..m.end];
+    body.starts_with(HANDLE_REF_PREFIX)
+        && body.len() > HANDLE_REF_PREFIX.len()
+        && body[HANDLE_REF_PREFIX.len()..]
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() || c == '-')
+}
+
+/// Mirrors `secret_vault`'s handle prefix; kept local so this guard cannot drift
+/// into accepting a shape the vault never mints.
+const HANDLE_REF_PREFIX: &str = "ref-";
+
 fn dedup_and_filter(text: &str, mut raw: Vec<SecretMatch>) -> DetectionResult {
     raw.sort_by(|a, b| a.start.cmp(&b.start).then(b.end.cmp(&a.end)));
     let handles = find_handles(text);
@@ -602,6 +711,9 @@ fn dedup_and_filter(text: &str, mut raw: Vec<SecretMatch>) -> DetectionResult {
     let mut kept: Vec<SecretMatch> = Vec::new();
     for m in raw {
         if inside_handle(m.start, m.end) {
+            continue;
+        }
+        if is_orphaned_handle_body(text, &m) {
             continue;
         }
         if kept.iter().any(|p| m.start >= p.start && m.end <= p.end) {
@@ -679,6 +791,51 @@ pub fn commit_json_value(
     Ok(vaulted)
 }
 
+/// Rewrite an object's KEYS that carry secret spans, preserving every value.
+///
+/// Tool-call `arguments` are model-authored JSON, so a key is model-controlled
+/// and a secret hides in a key as easily as in a value; value-only recursion
+/// would leave it on disk. Rewriting keys can make two distinct keys collide
+/// (two keys differing only by the secret), so a collision is disambiguated
+/// with a deterministic suffix instead of silently dropping a field.
+///
+/// Returns an error so the vault path fails closed rather than leaving a raw
+/// key behind; the redaction path is infallible and returns `Ok`.
+fn map_object_keys(
+    obj: &mut serde_json::Map<String, Value>,
+    mut sanitize_key: impl FnMut(&str) -> Result<Option<String>, String>,
+) -> Result<(), String> {
+    let mut replacements: Vec<(String, String)> = Vec::new();
+    for key in obj.keys() {
+        if let Some(sanitized) = sanitize_key(key)? {
+            replacements.push((key.clone(), sanitized));
+        }
+    }
+    if replacements.is_empty() {
+        return Ok(());
+    }
+    // Keys that are not being rewritten already own their name.
+    let rewritten: Vec<&String> = replacements.iter().map(|(original, _)| original).collect();
+    let mut taken: Vec<String> = obj
+        .keys()
+        .filter(|key| !rewritten.contains(&key))
+        .cloned()
+        .collect();
+    for (original, sanitized) in replacements {
+        let mut candidate = sanitized.clone();
+        let mut suffix = 1usize;
+        while taken.contains(&candidate) {
+            candidate = format!("{sanitized}#{suffix}");
+            suffix += 1;
+        }
+        taken.push(candidate.clone());
+        if let Some(value) = obj.remove(&original) {
+            obj.insert(candidate, value);
+        }
+    }
+    Ok(())
+}
+
 fn commit_json_inner(
     value: &mut Value,
     vault: &SecretVault,
@@ -701,6 +858,11 @@ fn commit_json_inner(
             }
         }
         Value::Object(obj) => {
+            // Model-authored argument keys are sanitized too, fail-closed.
+            map_object_keys(obj, |key| {
+                let outcome = commit(key, vault)?;
+                Ok(outcome.had_secrets.then_some(outcome.text))
+            })?;
             for (key, child) in obj.iter_mut() {
                 if is_image_payload_key(key) && child.is_string() {
                     continue;
@@ -709,7 +871,7 @@ fn commit_json_inner(
                 // keyword key is vaulted whole (low entropy or not), so the
                 // model only ever sees a reversible handle.
                 if let Value::String(s) = child {
-                    if is_secret_assignment_key(key) && is_vaultable_assignment_value(s) {
+                    if is_secret_assignment(key, s) {
                         let handle = vault.vault(s, "keyword-assignment")?;
                         *s = handle.token.clone();
                         vaulted.push(handle);
@@ -737,12 +899,11 @@ pub fn detect_json_value(value: &Value) -> bool {
             } else if let Value::String(s) = child {
                 // Mirror the commit path's object-key rule so the fail-closed
                 // re-check flags exactly what the committer would vault.
-                (is_secret_assignment_key(key) && is_vaultable_assignment_value(s))
-                    || detect_json_value(child)
+                is_secret_assignment(key, s) || detect_json_value(child)
             } else {
                 detect_json_value(child)
             }
-        }),
+        }) || obj.keys().any(|key| detect(key).has_secret()),
         _ => false,
     }
 }
@@ -779,13 +940,18 @@ pub fn redact_detected_json_value(value: &mut Value) {
             }
         }
         Value::Object(obj) => {
+            // Mirror the commit path: a model-authored key can carry a secret.
+            map_object_keys(obj, |key| {
+                Ok(Some(redact_detected(key)).filter(|redacted| redacted != key))
+            })
+            .expect("key redaction is infallible");
             for (key, child) in obj.iter_mut() {
                 if is_image_payload_key(key) && child.is_string() {
                     continue;
                 }
                 // Fail-closed fallback mirrors the commit path's object-key rule.
                 if let Value::String(s) = child {
-                    if is_secret_assignment_key(key) && is_vaultable_assignment_value(s) {
+                    if is_secret_assignment(key, s) {
                         *s = "[REDACTED SECRET]".to_string();
                         continue;
                     }
@@ -876,6 +1042,127 @@ mod tests {
             "https://fonts.googleapis.com/css2?family=Orbitron:wght@400;700&display=swap"
         )
         .is_empty());
+    }
+
+    #[test]
+    fn committing_already_vaulted_text_does_not_nest_handles() {
+        // WS8 anchors are vaulted, persisted, then replayed through the same
+        // payload sanitizer on every later turn. A second commit that re-vaulted
+        // its own handle would produce `{{secret:{{secret:ref-…}}` and compound
+        // once per turn for as long as the anchor is carried, so idempotency is
+        // a durability property here, not just tidiness.
+        let vault = SecretVault::in_memory_for_test();
+        let first = commit("aws key AKIAIOSFODNN7EXAMPLE in use", &vault).unwrap();
+        assert!(first.had_secrets, "fixture must actually vault something");
+        assert!(first.text.contains("{{secret:ref-"));
+
+        let second = commit(&first.text, &vault).unwrap();
+        assert_eq!(second.text, first.text, "re-commit rewrote a vaulted handle");
+        assert!(!second.text.contains("{{secret:{{secret:"));
+
+        // And again, since the reported shape only appears after repeated carry.
+        let third = commit(&second.text, &vault).unwrap();
+        assert_eq!(third.text, first.text);
+    }
+
+    #[test]
+    fn a_truncated_handle_is_not_re_vaulted_into_a_nested_one() {
+        // Anchors are length-capped, so a carried one can be cut mid-handle.
+        // `find_handles` only accepts a closed `{{secret:ref-…}}`, so a cut one
+        // is invisible to the skip guard and its body is a high-entropy token —
+        // exactly the shape that would nest.
+        let vault = SecretVault::in_memory_for_test();
+        let full = commit("token AKIAIOSFODNN7EXAMPLE", &vault).unwrap();
+        let truncated = &full.text[..full.text.len() - 2];
+
+        let out = commit(truncated, &vault).unwrap();
+        assert!(
+            !out.text.contains("{{secret:{{secret:"),
+            "truncated handle nested: {}",
+            out.text,
+        );
+    }
+
+    #[test]
+    fn a_stray_handle_opener_cannot_smuggle_a_real_secret_past_the_vault() {
+        // The orphaned-body guard must stay narrow: text can arrive containing a
+        // literal `{{secret:` from anywhere, and if that were enough to suppress
+        // detection, prefixing a key with it would hand the raw value to the
+        // model. Only the vault's own `ref-<hex>` shape is exempt.
+        let vault = SecretVault::in_memory_for_test();
+        for line in [
+            "{{secret:AKIAIOSFODNN7EXAMPLE",
+            "{{secret:sk-ant-0123456789abcdefghij",
+            "{{secret:refAKIAIOSFODNN7EXAMPLE",
+        ] {
+            let out = commit(line, &vault).unwrap();
+            assert!(out.had_secrets, "secret survived behind a stray opener: {line}");
+            assert!(
+                !out.text.contains("AKIAIOSFODNN7EXAMPLE") && !out.text.contains("sk-ant-0123"),
+                "raw secret reached the output: {}",
+                out.text,
+            );
+        }
+    }
+
+    #[test]
+    fn diagnostic_exit_codes_survive_the_keyword_pass() {
+        // Regression: `code` is a keyword assignment key, so `exit code: 101`
+        // was vaulted and a failing build reached the model as
+        // `Last exit code: {{secret:ref-…}}` — the one value it needed to
+        // recover, removed. Numeric and 0x codes are never credentials.
+        let vault = SecretVault::in_memory_for_test();
+        for line in [
+            "process didn't exit successfully (exit code: 101)",
+            "status code: 404",
+            "error code: 0x80070005",
+            "code: -1",
+        ] {
+            let out = commit(line, &vault).unwrap();
+            assert_eq!(out.text, line, "diagnostic redacted: {line}");
+            assert!(!out.had_secrets);
+        }
+    }
+
+    #[test]
+    fn flint_error_diagnostic_codes_survive_without_exposing_oauth_codes() {
+        let vault = SecretVault::in_memory_for_test();
+        for code in [
+            "ParseFailed", "UnsupportedConstruct", "PreferenceRedirect",
+            "ExpansionFailed", "PolicyDenied", "IoDenied",
+            "CapabilityRequired", "CapabilityUnknown", "CapabilityDenied",
+            "ExecutionFailed", "TimedOut",
+        ] {
+            let diagnostic = format!(
+                "FlintError {{ code: {code}, message: \"execution permit became stale while queued; changed fields: workspaceCandidateFingerprint\", retryable: true }}"
+            );
+            let out = commit(&diagnostic, &vault).unwrap();
+            assert_eq!(out.text, diagnostic, "Flint code was wrongly vaulted: {code}");
+            assert!(!out.had_secrets);
+        }
+        // The same word outside Flint's error structure remains a potentially
+        // sensitive authorization code, as does an unknown value inside it.
+        for secret in [
+            "code: ExecutionFailed",
+            "FlintError { code: realOpaqueAuthCode123, message: denied }",
+        ] {
+            let out = commit(secret, &vault).unwrap();
+            assert!(out.had_secrets, "unexpected secret exception: {secret}");
+            assert!(!out.text.contains("realOpaqueAuthCode123"));
+        }
+    }
+
+    #[test]
+    fn opaque_authorization_codes_are_still_vaulted() {
+        // The narrowing is by value shape, not by dropping the key: a real
+        // OAuth code is opaque, and the dedicated keys stay unconditional.
+        let vault = SecretVault::in_memory_for_test();
+        let out = commit("code=4wA0xRfQ7bTn2LmZ9pKd", &vault).unwrap();
+        assert!(out.text.starts_with("code={{secret:ref-"), "got: {}", out.text);
+        let out = commit("authorization_code: 0451", &vault).unwrap();
+        assert!(out.text.starts_with("authorization_code: {{secret:ref-"));
+        let out = commit("code_verifier: 12345", &vault).unwrap();
+        assert!(out.text.starts_with("code_verifier: {{secret:ref-"));
     }
 
     #[test]
@@ -1056,5 +1343,40 @@ mod tests {
             "note": "key AKIAIOSFODNN7EXAMPLE",
         });
         assert!(detect_json_value(&value));
+    }
+
+    #[test]
+    fn claude_oauth_secret_redaction_and_vaulting_pass_verifies_removal() {
+        let access_token = "sk-ant-oat-test-access-token-secret-12345678";
+        let refresh_token = "sk-ant-oat-test-refresh-token-secret-87654321";
+        let code = "auth_code_secret_abc12345678901234567890";
+        let verifier = "verifier_secret_xyz789012345678901234567890";
+        let callback_url = format!("http://localhost:53692/callback?code={code}&state=state123");
+        let header = format!("x-api-key: {access_token}");
+        let code_assignment = format!("authorization_code = {code}");
+        let verifier_assignment = format!("code_verifier = {verifier}");
+        let error_body = format!(r#"{{"error":"invalid_grant","access_token":"{access_token}","refresh_token":"{refresh_token}"}}"#);
+
+        let inputs = vec![
+            access_token.to_string(),
+            refresh_token.to_string(),
+            callback_url,
+            header,
+            code_assignment,
+            verifier_assignment,
+            error_body,
+        ];
+
+        let vault = SecretVault::in_memory_for_test();
+        for input in &inputs {
+            assert!(detect(input).has_secret(), "Expected detection for: {input}");
+            let outcome = commit(input, &vault).unwrap();
+            assert!(outcome.had_secrets);
+            assert!(!outcome.text.contains(access_token));
+            assert!(!outcome.text.contains(refresh_token));
+            assert!(!outcome.text.contains(code));
+            assert!(!outcome.text.contains(verifier));
+            assert!(outcome.text.contains("{{secret:ref-"));
+        }
     }
 }

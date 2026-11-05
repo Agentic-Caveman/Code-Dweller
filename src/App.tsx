@@ -1,37 +1,48 @@
 import { AnimatePresence, motion } from "framer-motion";
-import clsx, { type ClassValue } from "clsx";
 import {
+  Activity,
   useCallback,
   useEffect,
   useLayoutEffect,
+  memo,
   useMemo,
   useRef,
   useState,
   useSyncExternalStore,
-  memo,
   type ButtonHTMLAttributes,
   type ChangeEvent,
   type CSSProperties,
-  type ClipboardEvent,
   type DragEvent,
   type FormEvent,
   type KeyboardEvent,
   type MouseEvent,
   type PointerEvent as ReactPointerEvent,
+  type MutableRefObject,
+  type RefObject,
   type ReactNode,
 } from "react";
 import { createPortal } from "react-dom";
-import ReactMarkdown, { type Components } from "react-markdown";
-import remarkGfm from "remark-gfm";
+import { useShallow } from "zustand/react/shallow";
+import { emit, listen as listenTauriEvent } from "@tauri-apps/api/event";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import { openPath } from "@tauri-apps/plugin-opener";
+import { ChatTimelineBubble, type ChatTimelineBubblePart } from "./components/chat/ChatTimelineBubble";
+import { openReasoningCenterStage } from "./stores/centerStageStore";
+import { ChatMessageMarkdown } from "./components/chat/ChatMessageMarkdown";
+import { MessageTimestamp } from "./components/chat/MessageTimestamp";
+import { ChatComposerEditor, type ChatComposerEditorHandle } from "./components/chat/composer/ChatComposerEditor";
+import { activeAgentMention, type MentionAgent } from "./lib/agentMentions";
 import {
+  ArrowDown,
   ArrowUp,
   ArchiveRestore,
-  Box,
+  ArrowLeftRight,
   Brain,
   Check,
   ClipboardPaste,
   ChevronDown,
   ChevronRight,
+  ChevronUp,
   CircleHelp,
   Clock,
   Code2,
@@ -39,31 +50,30 @@ import {
   Cpu,
   Diff,
   Download,
-  Eye,
   ExternalLink,
   FileText,
   Folder,
+  Globe,
   FolderPlus,
   GitBranch,
-  GitFork,
   Ghost,
   Grid2X2,
   History,
-  KeyRound,
   Layers,
+  LayoutList,
   ListTree,
+  Lock,
   Mic,
   Minus,
   Pause,
   PenLine,
   Play,
+  MoreHorizontal,
+  MoreVertical,
   Plus,
   Pencil,
-  QrCode,
   RefreshCw,
-  RotateCcw,
   Search,
-  Send,
   Settings,
   Shield,
   Sparkles,
@@ -75,100 +85,253 @@ import {
   Volume2,
   VolumeX,
   X,
+  Zap,
   type LucideIcon,
 } from "lucide-react";
-import { clampPanelWidth, useSessionUiStore } from "./stores/sessionUiStore";
+import { clampPanelWidth, sessionUiSnapshotForSession, useSessionUiStore } from "./stores/sessionUiStore";
+import { useSessionRuntimeStore } from "./stores/sessionRuntimeStore";
+import {
+  attachSessionContext,
+  useSessionContextEntry,
+} from "./stores/sessionContextStore";
 import { useWorkshopStore } from "./stores/workshopStore";
 import { ensurePulseSubscription, usePulseStore } from "./stores/pulseStore";
 import type { SoulView } from "./ipc/souls";
 import { skillsList, skillsRead, type SkillSummary } from "./ipc/skills";
 import type { Pulse as PulseRecord, PulseBehaviorDescriptor, PulseCreateInput, PulseUpdateInput } from "./ipc/pulse";
+import { sessionLoopCreate, sessionLoopList, sessionLoopStop } from "./ipc/sessionLoops";
+import {
+  NEW_SESSION_DRAFT_KEY,
+  useComposerDraftStore,
+} from "./stores/composerDraftStore";
+import { useFastModelsStore } from "./stores/fastModelsStore";
 import { useFavoritesStore } from "./stores/favoritesStore";
 import { useZoomStore } from "./stores/zoomStore";
+import {
+  clampMeasuredMenuPosition,
+  getPortalCoordinateSystem,
+  getVisualViewportBounds,
+  normalizeViewportCoordinates,
+} from "./utils/contextMenuGeometry";
+import { createOwnedSurfaceFocusRegistry } from "./lib/ownedSurfaceFocus";
+import { WorkFinishedElsewhereToast } from "./components/WorkFinishedElsewhereToast";
+import { routeForAttention, type AttentionRoute } from "./lib/attentionRouting";
+import { isAgentRunEvidenceArtifact } from "./components/chat/AgentRunEvidenceCard";
+import {
+  listSessionAttention,
+  listSessionAttentionMany,
+  markSessionAttentionRead,
+} from "./ipc/sessionAttention";
+import { useSessionAttentionStore } from "./stores/sessionAttentionStore";
+import {
+  focusMainWindow,
+  listenForCompletionNotificationActions,
+  notifyCompletion,
+} from "./lib/completionNotifications";
 
 import {
   addProject,
+  discardMainWorktree,
+  integrateMainChanges,
+  loadSession,
   listProjects,
+  getSessionTrashSettings,
+  removeProject,
+  reorderProjects,
   pickProjectRootFolder,
+  sessionWorkspaceStatus,
+  setSessionWorkspacePolicy,
   updateSessionOrganization,
+  type MainFinalizationOutcome,
   type ProjectRecord,
   type SessionMetadata,
+  type SessionWorkspaceStatus,
   type TrashSessionMetadata,
+  listenSessionInboxChanged,
 } from "./ipc/sessions";
 import { useTts } from "./hooks/useTts";
 import { useTtsPlaybackStore, initTtsPlaybackFinishedListener } from "./stores/ttsPlaybackStore";
 import { getSpokenText } from "./lib/speechRewrite";
+import { withoutReasoning } from "./lib/toolTimeline";
 import { startMicCapture, type MicCapture } from "./lib/micCapture";
 import { initBridgeChatRouter } from "./lib/bridgeChatRouter";
 import { describeError } from "./lib/describeError";
 import { SttWaveIndicator } from "./components/chat/SttWaveIndicator";
+import { ModelChangeGateModal } from "./components/chat/ModelChangeGateModal";
 import { useSessionTrash } from "./hooks/useSessionTrash";
 import { useDataPortability } from "./hooks/useDataPortability";
 
-import { twMerge } from "tailwind-merge";
+import { cx as cxShared } from "./lib/cn";
 import { ErrorNotification } from "./components/ErrorNotification";
-import { PlanTasksPanel } from "./components/PlanTasksPanel";
-import { PlanDagSurface } from "./components/PlanDagSurface";
+import { PlanResumeSelector, resumablePlanCandidates } from "./components/PlanResumeSelector";
 
 import { FirstRunFlow } from "./components/FirstRunFlow";
 import { HelpTooltipLayer } from "./components/HelpTooltipLayer";
+import { TitleTooltipLayer } from "./components/TitleTooltipLayer";
 import { HintEngine } from "./components/HintEngine";
 import { AutonomousPreApprovalPanel } from "./components/AutonomousPreApprovalPanel";
 import { ProtectedBoundaryPolicyPanel } from "./components/ProtectedBoundaryPolicyPanel";
 import { AccessibilityRuntime } from "./components/AccessibilityRuntime";
-import { AgentViewportPanel } from "./components/AgentViewportPanel";
+import { BrowserPanePanel } from "./components/BrowserPanePanel";
+import { suppressNativeSurfaces } from "./lib/nativeOverlaySuppression";
 import { CenterStageCard } from "./components/CenterStageCard";
 import { PaintOverlay } from "./components/paintings/PaintOverlay";
 import { CaveWallView } from "./components/paintings/CaveWallView";
 import { BuiltInConsolePanel } from "./components/BuiltInConsolePanel";
-import { PermissionPrompt } from "./components/PermissionPrompt";
+import { PermissionPrompt, PermissionPromptCard } from "./components/PermissionPrompt";
+import { AskUserPrompt } from "./components/AskUserPrompt";
+import { AdditionalWritableLocationsDialog } from "./components/AdditionalWritableLocationsDialog";
+import { TRACKED_FOLDER_ADD_TITLE, TrackedFoldersSection, useTrackedFolders } from "./components/TrackedFoldersSection";
+import { addAdditionalWritableLocation, listAdditionalWritableLocations, removeAdditionalWritableLocation, WRITABLE_LOCATIONS_CHANGED, type AdditionalWritableLocation } from "./ipc/workspaceLocations";
+import { WorkspaceIsolationControls } from "./components/WorkspaceIsolationControls";
+import { ContainmentSetting, CONTAINMENT_SETTING_COPY } from "./components/ContainmentSetting";
+import {
+  containmentGetState,
+  containmentSetEnabled,
+  type ContainmentState,
+} from "./ipc/containment";
+import {
+  requestCaptureClear,
+  requestCaptureGetState,
+  requestCaptureUpdateSettings,
+  type RequestCaptureRetention,
+  type RequestCaptureState,
+} from "./ipc/requestCapture";
+import { FlintGrantCard } from "./components/FlintGrantCard";
 import { PulsePanel as LivePulsePanel } from "./components/PulsePanel";
 import { SecurityTamperBanner } from "./components/SecurityTamperBanner";
+import { SecretVaultRecoveryBanner } from "./components/SecretVaultRecoveryBanner";
+import { WorkspaceAuthorityRecoveryBanner } from "./components/WorkspaceAuthorityRecoveryBanner";
 import { SessionSecurityBanner } from "./components/SessionSecurityBanner";
-import { SubAgentLanePanel } from "./components/SubAgentLanePanel";
+import { PlaintextSecretConfirmHost } from "./components/PlaintextSecretConfirm";
+import { AgentRunSurface } from "./components/agents/AgentRunSurface";
+import { WorkspaceCard } from "./components/WorkspaceCard";
+import { WorkspaceGitModal, useWorkspaceGitEntry } from "./components/WorkspaceGitModal";
+import { AgentRunOperationalPanel } from "./components/agents/AgentRunOperationalPanel";
+import { agentRunRosterFor, agentRunsFor, useAgentRunStore } from "./stores/agentRunStore";
+import {
+  acceptAgentRun,
+  canStopRun,
+  canTakeoverRun,
+  completeTakeoverAgentRun,
+  discardAgentRun,
+  discardStoppedAgentRun,
+  discardTakeoverAgentRun,
+  isActivelyRunningRun,
+  loadAgentRunContext,
+  loadSessionWorkspaceContext,
+  messageAgentRun,
+  runStatusLabel,
+  stopAgentRun,
+  takeoverDependencyBlockers,
+  settleTakeoverFailedChild,
+  takeoverAgentRun,
+  type AgentRunContext,
+  type AgentRunSession,
+  type RunStatus,
+  type TakeoverDependencyBlocker,
+} from "./ipc/agentRuns";
+import { failedSharedTakeoverChildren, takeoverActionErrorGroupId } from "./lib/takeoverRecovery";
 import { LogsWorkspace } from "./components/LogsWorkspace";
 import { ActiveModelIndicator, shortModelId } from "./components/ActiveModelIndicator";
+import { ProviderLogo } from "./components/model/ProviderLogo";
+import emptyChatLogo from "../docs/assets/readme/code-dweller-logo.png";
+import emptyChatWordmark from "../docs/assets/readme/code-dweller-wordmark.png";
+import { useModelPresentation, activeModelLogo } from "./models/modelPresentation";
 import { ModelControlCenter } from "./components/ModelControlCenter";
+import { ComposerModelPicker, type ComposerModelRole } from "./components/chat/ComposerModelPicker";
+import { canonicalModelKey, type CanonicalModel } from "./models/modelCatalog";
+import { SUBSCRIPTION_CATALOG_PROVIDERS, subscriptionCatalogSources, subscriptionConfirmedSources } from "./models/subscriptionCatalogSources";
+import { useModelCatalogStore } from "./models/modelCatalogStore";
+import { modeForWidth, type ComposerControlLayoutMode } from "./components/chat/composer/composerControlLayout";
 import { contextRingMetrics } from "./components/chat/contextMetrics";
-import { ToolTimelineBlock } from "./components/chat/ToolTimelineBlock";
+
+// Parse the backend-delivered workflow milestone artifact into the generic
+// chat artifact descriptor. Malformed payloads render nothing rather than a
+// broken row.
 import { TokenCounter } from "./components/chat/TokenCounter";
+import { resolveContextProjection } from "./components/chat/contextOccupancy";
 import { Button } from "./components/ui/Button";
 import { Card } from "./components/ui/Card";
-import { Chip } from "./components/ui/Chip";
+import { ArtifactsTab } from "./components/ArtifactsTab";
 import { Dropdown } from "./components/ui/Dropdown";
-import { CodeBlock } from "./components/ui/CodeBlock";
 import { Menu } from "./components/ui/Menu";
 import { PanelHeader } from "./components/ui/PanelHeader";
-import { WhatsappQrCanvas } from "./components/messaging/WhatsappQrCanvas";
 import { PopMotion } from "./components/ui/PopMotion";
 import { SessionCard } from "./components/ui/SessionCard";
 import { toneAlpha, toneVar, type Tone } from "./components/ui/tones";
-import type { AppAccentColor } from "./ipc/boot";
+import type { AppAccentColor, AppDensity, AutoCompactThreshold } from "./ipc/boot";
 import {
+  DEFAULT_THEME_PRESET,
+  THEME_PRESETS,
+  THEME_TOKEN_NAMES,
+  isThemePresetId,
+  loadThemePreset,
+} from "./lib/themePresets";
+import {
+  displayLocalReasoningChoice,
   displayReasoningEffort,
-  REASONING_EFFORT_LABELS,
+  localReasoningChoices,
+  localReasoningLabel,
+  reasoningEffortLabel,
   reasoningEffortsForRoute,
+  type LocalReasoningCapability,
   type ReasoningEffort,
 } from "./lib/reasoningEfforts";
-import { buildToolsDrawerItems, type ToolsDrawerAction } from "./components/toolsDrawerModel";
-import { buildWorkspaceTreeNodes, filterWorkspaceTreeNodes, isFolderExpanded, toggleFolderExpansion, type WorkspaceTreeFileNode, type WorkspaceTreeNode } from "./lib/workspaceTreeModel";
+import {
+  buildWorkstationMenuItems,
+  type WorkstationMenuAction,
+} from "./components/workstationMenuModel";
+import { buildWorkspaceTreeNodes, filterWorkspaceTreeNodes, isFolderExpanded, toggleFolderExpansion, workspaceDirectoryEntriesToNodes, type WorkspaceTreeFileNode, type WorkspaceTreeNode } from "./lib/workspaceTreeModel";
 import { branchEntries, canOfferCreateBranch, checkoutTargetFor, filterBranches, type BranchListEntry } from "./lib/gitBranchModel";
 import { modeTheme } from "./lib/modeTheme";
-import { stripPlanDelimitedRegion } from "./lib/agenticPlanParser";
-import { agenticPlanRequest } from "./ipc/agenticPlanner";
-import { formatGenerationDuration } from "./lib/chatGenerationMetrics";
+import { modeExperiencePolicy } from "./lib/interactionModePolicy";
+import {
+  classifyRun,
+  projectInputs,
+  projectSources,
+  projectWorkspacePanel,
+  evidenceDisposition,
+  toWorkspaceRunInput,
+  workspaceMenuActions,
+  type LoadState,
+  type WorkspaceMenuAction,
+  type WorkspaceMenuActionId,
+  type WorkspacePanelSection,
+  type WorkspaceRowAction,
+  type WorkspaceTruthInput,
+} from "./lib/workspacePanelProjection";
+import { deliverableFromPath, isDocumentDeliverable, pathIdentity } from "./lib/deliverableArtifacts";
+import { folderSourceLabel, folderSourceText } from "./lib/folderSource";
+import { hasTauriRuntime } from "./ipc/tts";
+import { useWorkspaceDisclosureStore, workspaceDisclosureFor } from "./stores/workspaceDisclosureStore";
+import { formatGenerationDuration, formatTokenCount } from "./lib/chatGenerationMetrics";
+import { formatTurnPerformanceFooter, turnPerformanceFooter } from "./lib/turnPerformanceModel";
+import { metricsForSession, useLiveGenerationMetricsStore } from "./stores/liveGenerationMetricsStore";
 import { userMessageDisplay } from "./lib/chatMessageDisplay";
 import {
   closePanel,
   detachPanel,
+  dockDetachedPanelIntoCurrentWorkstation,
   listenForPanelDockRequests,
+  loadAllPanelBounds,
   openPanelDocked,
+  isWorkspaceHostedPanel,
+  workspaceHostedKind,
+  persistPanelSessionState,
+  persistWorkspaceDisclosure,
+  loadWorkspaceDisclosure,
   requestDockFromDetached,
+  restoreDetachedPanels,
 } from "./panels/panelController";
 import { PANEL_CONFIG, PANEL_IDS, isPanelId, type PanelId } from "./panels/types";
 import {
   dispatchSlashCommand,
+  extractActiveSlashToken,
   filterSlashCommands,
+  findEmbeddedSlashCommands,
+  replaceActiveSlashToken,
+  resolveSlashCommand,
   skillSlashCommandDefinitions,
   type SlashCommandContext,
   type SlashCommandDefinition,
@@ -176,62 +339,167 @@ import {
   type SlashSkillEntry,
 } from "./lib/slashCommands";
 import { slashRecordRuntimeEvent } from "./ipc/slash";
-import { fafoWarningText } from "./lib/fafoWarning";
 
-import { usePermissionStore } from "./stores/permissionStore";
+import { globalRunPermissionPrompts, permissionRequestsForSession, usePermissionStore, type PermissionRequestEvent } from "./stores/permissionStore";
+import { usePermissionSurfaceRegistry } from "./stores/permissionSurfaceRegistry";
 import { usePreferencesStore } from "./stores/preferencesStore";
-import { usePlanArtifactStore } from "./stores/planArtifactStore";
-import { useCodeModeStore } from "./stores/codeModeStore";
+import { planProjectionForSession, usePlanArtifactStore } from "./stores/planArtifactStore";
+import { CodeModeStoreProvider, useCodeModeStoreForSurface, useOwnedCodeModeStore } from "./stores/codeModeContext";
+import { useWorkspaceCodeHydration } from "./hooks/useWorkspaceCodeHydration";
+import { sameWorkspacePath } from "./lib/workspacePathIdentity";
+import { adoptBlankCodeModeStore, findCodeModeStore } from "./stores/codeModeStore";
+import type { WorkspaceGitBranches } from "./ipc/codeMode";
+import { openSessionStore } from "./stores/chatHistoryStore";
+import {
+  focusedSessionId,
+  allLiveChatHistoryStores,
+  subscribeToLiveChatHistoryStores,
+  useFocusedSessionId,
+  useFocusedSessionStore,
+  useSurfaceChatStore,
+  useSurfaceFocusStore,
+} from "./stores/surfaceFocusStore";
+import {
+  createSessionInFocusedSurface,
+  assertCanCreateOrdinarySessionFromSurface,
+  deleteAllSessionsFromCatalog,
+  deleteSessionFromCatalog,
+  listSessionCatalog,
+  openSessionInFocusedSurface,
+  useSessionListRefreshToken,
+} from "./stores/sessionCatalog";
+import { workspaceRootForNewSession } from "./lib/sessionWorkspaceRoot";
+import { rootLabel, workspacePrimaryLabel } from "./lib/workspaceIdentity";
+import { recentProjects, type RecentProject } from "./lib/recentProjects";
+import { attentionSessionLabel } from "./lib/attentionSessionLabel";
+import { closeWorkstationView, createSessionInCleanWorkstation, createSessionInWorkstation, focusWorkstationView, initializeWorkstation, openSessionInCleanWorkstation, openSessionInWorkstation } from "./stores/workstationSessions";
 import {
   codeModeReadWorkspaceFile,
   codeModeRevealWorkspacePath,
   codeModeWorkspaceAbsolutePath,
+  codeModeWorkspaceDirectory,
+  codeModeWorkspaceFileSearch,
+  type WorkspaceDirectoryEntry,
   type WorkspaceFileEntry,
+  type WorkspaceFileSearchResult,
 } from "./ipc/codeMode";
 import { consoleCdCommand } from "./lib/consoleCommands";
 import { invoke, measureSetActiveView, useTransitionLifecycle } from "./diagnostics/transitionInstrumentation";
 
-import { ensureTaskBoardSubscription, useTaskBoardStore } from "./stores/taskBoardStore";
-import { useMessagingStore } from "./stores/messagingStore";
 import {
+  finalAssistantContent,
   getStreamingMessageProvider,
+  notifyStreamingMessage,
   useStreamingMessageStore,
-  type StreamTailChunk,
 } from "./stores/streamingMessageStore";
+import { useInferenceStreamStore } from "./stores/inferenceStreamStore";
+import {
+  listenForAssistantRenderSegmentRoll,
+} from "./lib/assistantRenderSegments";
+import {
+  rollAttachedAssistantMessages,
+  settleAssistantMessageList,
+} from "./lib/assistantTurnLifecycle";
+
 
 
 
 import {
+  createChatHistoryStore,
+  rememberInteractionMode,
+  createChatMessageId,
+  buildQueuedAttachmentModelContent,
+  persistImageAttachmentsForSession,
+  rollbackImageAttachmentsForSession,
+  serializeSmartPasteAttachment,
+  allChatHistoryStores,
   PAINTING_NEEDS_VISION_MESSAGE,
   SMART_PASTE_NO_MODEL_SUMMARY_ERROR,
   SMART_PASTE_THRESHOLD,
-  useChatHistoryStore,
+  findChatHistoryStore,
+  type ChatHistoryStoreHook,
   type InteractionMode,
   type ChatTimelineMessage,
   type SmartPasteAttachment,
+  ensureUiModelActionSessionId,
+  uiModelActionSessionId,
 } from "./stores/chatHistoryStore";
-import type { MessagingBridgeId } from "./ipc/messaging";
-
-import type { EvidenceKind, TaskBoardTask, TaskCancellationScope, TaskStatus } from "./ipc/taskBoard";
-import { EVIDENCE_KIND_OPTIONS } from "./ipc/taskBoard";
+import { workstationPanelLabel, workstationSurfaceDisplayName } from "./stores/workstationSurfaceLabels";
+import { LiveDiffPanel } from "./components/LiveDiffPanel";
+import { CodePanel } from "./components/CodePanel";
 import {
-  isStalledTask,
-  repairReplacedStaleCard,
-  taskCardControls,
-  taskDisplayTitle,
-  taskReviewDetails,
-  taskStatusMeta,
-  taskStatusOrder,
-} from "./components/taskBoardModel";
-import { inferenceGetStatus, listenTokenCount, type TokenCountPayload } from "./ipc/inference";
-import { listenExecutionEvents } from "./ipc/executionStream";
-import { useAutonomousModeStore, deriveMode, type PermissionMode } from "./stores/autonomousModeStore";
+  loadCatalogMainDisplayNames,
+  resolveWorkstationSurfaceRunOwners,
+} from "./stores/workstationOwnershipHydration";
+import { prepareAttachmentsForSend } from "./lib/ragUtils";
+import {
+  ChatHistoryStoreProvider,
+  useChatHistoryStoreForSurface,
+} from "./stores/chatHistoryContext";
+import {
+  FocusedSurfacePanelProviders,
+  SessionPanelProviders,
+} from "./stores/surfacePanelProviders";
+import {
+  WORKSTATION_LAYOUT_ID,
+  closeSessionWorkspaceSurface,
+  openSessionWorkspaceSurface,
+  sessionPanelSurfaceId,
+  sessionSurfaceRoutingId,
+  sessionWorkspaceHasSurface,
+  defaultWorkspaceLayout,
+  useWorkspaceLayoutStore,
+  workspaceLayoutGeometry,
+  workspaceSurfaces,
+  type WorkspaceDropZone,
+  type WorkspaceSurfaceKind,
+} from "./stores/workspaceLayoutStore";
+import { openAgentRunSource } from "./lib/openAgentRunSource";
+
+import { isStreamResetToken } from "./ipc/inference";
+import { useAutonomousModeStore, deriveMode, autonomousSnapshotForSession } from "./stores/autonomousModeStore";
+import { PermissionsChip, FafoConfirmModal } from "./components/chat/PermissionsChip";
+import { StatusDot } from "./components/ui/StatusDot";
+import { useDismissableMenu } from "./lib/useDismissableMenu";
+import { WorkerAuthorityProvider } from "./stores/workerAuthorityContext";
 import { useModelControlStore } from "./stores/modelControlStore";
-import { useActiveModelStore, useActiveModelPoller } from "./stores/activeModelStore";
-import { useSubscriptionStore } from "./stores/subscriptionStore";
+import { useActiveModelStore, useActiveModelPoller, useActiveModelStatus } from "./stores/activeModelStore";
+import { ensureSubscriptionStatusSubscription, useSubscriptionStore } from "./stores/subscriptionStore";
 import { useFrontierStore } from "./stores/frontierStore";
 import { inferenceActivateFrontierModel, inferenceActivateSubscriptionModel } from "./ipc/inference";
 import "./App.css";
+
+/**
+ * Opens the Live Diff surface for a session.
+ *
+ * Every "take me to the changes" affordance — the composer's review chip, the
+ * project tree's scope action — routes through here. They used to open the
+ * viewport and then nudge it onto a Live Diff tab, which meant the reader lost
+ * whatever the viewport was showing; Live Diff is its own surface now, so it
+ * opens beside the rest instead of replacing it.
+ */
+function openLiveDiffSurface(sessionId: string): void {
+  openSessionWorkspaceSurface(sessionId, {
+    id: "diff",
+    kind: "diff",
+    title: workstationPanelLabel("diff"),
+  });
+}
+
+/**
+ * Opens the Code surface for a session.
+ *
+ * Selecting a file used to open the agent viewport and switch it to a Code
+ * tab, bringing the run binding, the task list and four unrelated tabs with
+ * it. Reading a file is its own surface now, so the file opens in that.
+ */
+function openCodeSurface(sessionId: string): void {
+  openSessionWorkspaceSurface(sessionId, {
+    id: "files",
+    kind: "files",
+    title: workstationPanelLabel("files"),
+  });
+}
 
 type ViewId =
   | "dashboard"
@@ -245,7 +513,20 @@ type ViewId =
 
 type ChatMode = InteractionMode;
 
-const cn = (...inputs: ClassValue[]) => twMerge(clsx(inputs));
+interface ChatSurfaceAdapter {
+  kind: "subagent";
+  label: string;
+  sendMessage: (content: string) => Promise<unknown>;
+  stopActive: () => Promise<boolean>;
+  steerActive: (content: string) => Promise<boolean>;
+  sendSkillMessage?: (
+    skill: { id: string; name: string; content: string },
+    args: string,
+    visible?: string,
+  ) => Promise<void>;
+}
+
+const cn = cxShared;
 const EMPTY_SUBSCRIPTION_MODELS: [] = [];
 
 const modeIcons: Record<ChatMode, LucideIcon> = {
@@ -254,12 +535,11 @@ const modeIcons: Record<ChatMode, LucideIcon> = {
   code: Code2,
 };
 
-// Single persistent rail used everywhere. Tools is a drawer toggle in chat,
-// a no-op elsewhere (kept in list so the icon never disappears between views).
+// Single persistent rail used everywhere. Tools is gone: it had been reduced
+// to one entry, Sessions, which the rail already offers a tab of its own.
 const navItems = [
   { id: "dashboard", icon: Grid2X2, label: "Dashboard" },
   { id: "chat", icon: MessageCircle, label: "Chat" },
-  { id: "tools", icon: Box, label: "Tools" },
   { id: "sessions", icon: History, label: "Sessions" },
   { id: "logs", icon: ListTree, label: "Runtime Logs" },
   { id: "models", icon: Cpu, label: "Model Control Center" },
@@ -285,12 +565,363 @@ function AppearanceSync() {
     root.setAttribute("data-density", preferences?.density ?? "balanced");
   }, [preferences?.theme, preferences?.accentColor, preferences?.density]);
 
+  // The palette is applied as inline custom properties rather than a stylesheet
+  // block per theme: the values come from a Shiki theme loaded on demand, so
+  // there is nothing to author ahead of time. Clearing the properties first is
+  // what makes "Code Dweller" work — with nothing set, :root's own tokens show
+  // through, so the app's palette is the absence of an override rather than a
+  // copy of it that could drift.
+  const colorTheme = preferences?.colorTheme ?? DEFAULT_THEME_PRESET;
+  useEffect(() => {
+    let cancelled = false;
+    const root = document.documentElement;
+    const clear = () => THEME_TOKEN_NAMES.forEach((name) => root.style.removeProperty(name));
+    root.setAttribute("data-color-theme", colorTheme);
+    if (!isThemePresetId(colorTheme) || colorTheme === DEFAULT_THEME_PRESET) {
+      clear();
+      return;
+    }
+    void loadThemePreset(colorTheme)
+      .then((tokens) => {
+        if (cancelled || !tokens) return;
+        clear();
+        for (const [name, value] of Object.entries(tokens)) root.style.setProperty(name, value);
+      })
+      .catch((error) => {
+        console.error("[theme] failed to load palette:", colorTheme, error);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [colorTheme]);
+
   return null;
+}
+
+const ownedSurfaceFocus = createOwnedSurfaceFocusRegistry();
+
+/// B2: prompts raised by delegated runs, actionable from anywhere. The
+/// permission's owner is still the run session - approvals resolve against
+/// it - but a worker should not have to be the on-screen tab for its prompt
+/// to be answerable. The active session's own prompts keep rendering in
+/// context, so one pending permission is exactly one visible prompt.
+function GlobalRunPermissionPrompts() {
+  const requestsBySession = usePermissionStore((state) => state.requestsBySession);
+  const respondToPermission = usePermissionStore((state) => state.respond);
+  // App-level prompt layer: it renders prompts only for sessions with no
+  // mounted in-context surface. A worker pane can be open without focused, and
+  // its own PermissionPrompt still renders there; excluding only the focused
+  // session would show the same request twice.
+  const sessionId = useFocusedSessionId();
+  const mountedBySession = usePermissionSurfaceRegistry(
+    (state) => state.mountedBySession,
+  );
+  const sessionsWithMountedPrompt = useMemo(
+    () => new Set(Object.keys(mountedBySession)),
+    [mountedBySession],
+  );
+  const prompts = useMemo(
+    () => globalRunPermissionPrompts(
+      { requestsBySession },
+      sessionId,
+      sessionsWithMountedPrompt,
+    ),
+    [requestsBySession, sessionId, sessionsWithMountedPrompt],
+  );
+  if (prompts.length === 0) return null;
+  return createPortal(
+    <div
+      data-global-run-permissions="true"
+      className="pointer-events-auto fixed bottom-4 left-1/2 z-[95] flex w-[min(560px,92vw)] -translate-x-1/2 flex-col gap-2"
+    >
+      {prompts.map((request: PermissionRequestEvent) => (
+        <div
+          key={request.requestId}
+          data-run-permission-session={request.sessionId}
+          className="rounded-overlay border border-[rgba(var(--mode-accent-rgb),0.35)] bg-[rgba(12,12,14,0.92)] px-4 py-3 shadow-[0_10px_28px_rgba(0,0,0,0.24)]"
+        >
+          <div className="mb-1 flex items-center gap-2">
+            <span className="mono text-label font-semibold uppercase tracking-[1px] text-[var(--mode-accent)]">
+              {request.runDisplayName}
+            </span>
+            <span className="text-meta text-[var(--text-muted)]">delegated run — waiting for your approval</span>
+          </div>
+          <PermissionPromptCard
+            activeRequest={request}
+            respondToPermission={respondToPermission}
+            queuePosition={1}
+            queueTotal={1}
+          />
+        </div>
+      ))}
+    </div>,
+    document.body,
+  );
+}
+
+/**
+ * One app-wide durable-inbox driver.
+ *
+ * A worker completion may target a Main chat that is not currently mounted,
+ * and a Main->worker correction may target a run pane that is visible but not
+ * focused. Delivery therefore cannot depend on one particular ChatTimeline
+ * component being alive. Resolve the owning per-session store, reconcile any
+ * transcript append, then let that store's ordinary visible chat lifecycle
+ * execute the queued turn.
+ */
+function SessionInboxRuntime() {
+  useEffect(() => {
+    const pending = listenSessionInboxChanged(({ sessionId, transcriptChanged, wakeMain }) => {
+      if (!sessionId) return;
+      if (transcriptChanged) {
+        // Main -> Subagent messages were already persisted by the backend.
+        // Reconcile a pane/store that is actually mounted; never create a
+        // phantom ordinary-chat store for a delegated-run session.
+        const store = findChatHistoryStore(sessionId);
+        if (!store) return;
+        void store.getState().reconcileSession(sessionId).catch((error) =>
+          console.error("[session-inbox] failed to reconcile delivered run message:", error));
+        return;
+      }
+
+      const existing = findChatHistoryStore(sessionId);
+      const resolveStore = wakeMain
+        ? openSessionStore(sessionId)
+        : existing
+          ? Promise.resolve(existing)
+          : null;
+      if (!resolveStore) return;
+      void resolveStore
+        .then(async (store) => {
+          await store.getState().refreshUnreadInput();
+          await store.getState().scheduleSuccessorTurnIfOwing(sessionId);
+        })
+        .catch((error) => console.error("[session-inbox] failed to redrive session:", error));
+    });
+    return () => {
+      void pending.then((unlisten) => unlisten());
+    };
+  }, []);
+  return null;
+}
+
+function SessionAttentionRuntime({
+  onOpenSession,
+  onOpenRunSurface,
+}: {
+  onOpenSession?: (sessionId: string) => Promise<void> | void;
+  onOpenRunSurface?: (parentSessionId: string, runId: string) => Promise<void> | void;
+}) {
+  // B2: run-owned attention routes to the run's split-screen surface through
+  // `workspace-open-subagent` - NEVER through loadSessionById, which renders
+  // a run session as an empty phantom chat. Non-run records keep the chat
+  // route; legacy records without the trusted parent/run pair fall back too.
+  const openAttention = (route: AttentionRoute, _ownerSessionId: string) => {
+    if (route.kind === "runSurface") {
+      return Promise.resolve(onOpenRunSurface?.(route.parentSessionId, route.runId)).catch(() => undefined);
+    }
+    return Promise.resolve(onOpenSession?.(route.sessionId)).catch(() => undefined);
+  };
+  const sessionId = useFocusedSessionId();
+  const displayedSessionId = useSessionAttentionStore((state) => state.displayedSessionId);
+  const recordsBySession = useSessionAttentionStore((state) => state.recordsBySession);
+  const appFocused = useSessionAttentionStore((state) => state.appFocused);
+  const setDisplayedSessionId = useSessionAttentionStore((state) => state.setDisplayedSessionId);
+  const setDisplayedRuntimeSessionId = useSessionRuntimeStore((state) => state.setDisplayedSessionId);
+  const setAppFocused = useSessionAttentionStore((state) => state.setAppFocused);
+  const markRead = useSessionAttentionStore((state) => state.markRead);
+  const [dismissed, setDismissed] = useState<Set<string>>(() => new Set());
+
+  useEffect(() => {
+    setDisplayedSessionId(sessionId);
+    setDisplayedRuntimeSessionId(sessionId);
+    if (!sessionId) return undefined;
+    const dispose = ownedSurfaceFocus.register("main-chat", sessionId, "chat");
+    setAppFocused(document.hasFocus());
+    ownedSurfaceFocus.setFocused("main-chat", document.hasFocus());
+    void listSessionAttention(sessionId).then((records) => {
+      if (focusedSessionId() !== sessionId) return;
+      useSessionAttentionStore.getState().seedSession(sessionId, records);
+    }).catch(() => undefined);
+    return dispose;
+  }, [sessionId, setDisplayedSessionId, setDisplayedRuntimeSessionId]);
+
+  useEffect(() => {
+    const onFocus = () => {
+      setAppFocused(true);
+      if (sessionId) ownedSurfaceFocus.setFocused("main-chat", true);
+    };
+    const onBlur = () => {
+      setAppFocused(false);
+      ownedSurfaceFocus.setFocused("main-chat", false);
+    };
+    window.addEventListener("focus", onFocus);
+    window.addEventListener("blur", onBlur);
+    return () => {
+      window.removeEventListener("focus", onFocus);
+      window.removeEventListener("blur", onBlur);
+    };
+  }, [sessionId, setAppFocused]);
+
+  useEffect(() => {
+    let active = true;
+    let dispose: (() => void) | undefined;
+    void listenForCompletionNotificationActions((ownerSessionId, attentionId) => {
+      if (!active) return;
+      // Acknowledge only once the target surface is actually on screen. Marking
+      // read beside the navigation cleared the badge even when opening the
+      // session failed, which is the one case the user still needs the badge for.
+      void (async () => {
+        await focusMainWindow().catch(() => undefined);
+        // B2: run-owned records open the run surface; everything else opens
+        // the owner chat session.
+        const record = useSessionAttentionStore
+          .getState()
+          .recordsBySession[ownerSessionId]?.find((item) => item.attentionId === attentionId);
+        if (record) {
+          await openAttention(routeForAttention(record), ownerSessionId);
+        } else {
+          await onOpenSession?.(ownerSessionId);
+        }
+        useSessionAttentionStore.getState().markRead(ownerSessionId, attentionId);
+        await markSessionAttentionRead(ownerSessionId, attentionId).catch(() => false);
+      })().catch(() => undefined);
+    }).then((nextDispose) => {
+      if (!active) nextDispose();
+      else dispose = nextDispose;
+    });
+    return () => {
+      active = false;
+      dispose?.();
+    };
+  }, [onOpenSession]);
+
+  const records = Object.values(recordsBySession)
+    .flat()
+    .filter((record) => !record.readAt && !record.resolvedAt && !dismissed.has(record.attentionId));
+
+  useEffect(() => {
+    if (appFocused) return;
+    for (const record of records) {
+      // Deliberately not skipping the displayed session. With the app
+      // unfocused the user is not looking at it, so being the session on
+      // screen is not the same as having been seen. A focused owned surface
+      // still suppresses the notification — that one really has been seen.
+      if (ownedSurfaceFocus.isOwnerFocused(record.owner.sessionId)) continue;
+      void notifyCompletion({
+        attentionId: record.attentionId,
+        sessionId: record.owner.sessionId,
+        title: record.title,
+        bodyPreview: record.bodyPreview,
+      });
+    }
+  }, [appFocused, records]);
+  const toast = records.find((record) => {
+    if (record.owner.sessionId === displayedSessionId) return false;
+    return !ownedSurfaceFocus.isOwnerFocused(record.owner.sessionId) && appFocused;
+  });
+  // P9.1: the toast headlines a logical session label; raw session ids stay
+  // internal/diagnostic and are never the normal headline.
+  const [toastSessionLabel, setToastSessionLabel] = useState<string | null>(null);
+  useEffect(() => {
+    if (!toast) {
+      setToastSessionLabel(null);
+      return;
+    }
+    let cancelled = false;
+    setToastSessionLabel(null);
+    void attentionSessionLabel(toast.owner, { getCatalog: listSessionCatalog }).then((label) => {
+      if (!cancelled) setToastSessionLabel(label);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [toast]);
+
+  if (!toast) return null;
+  return createPortal(
+    <div className="pointer-events-none fixed right-4 top-4 z-[100]">
+      <WorkFinishedElsewhereToast
+        record={toast}
+        sessionLabel={toastSessionLabel ?? undefined}
+        onDismiss={(attentionId) => setDismissed((current) => new Set(current).add(attentionId))}
+        onOpen={(record) => {
+          setDismissed((current) => {
+            const next = new Set(current);
+            next.delete(record.attentionId);
+            return next;
+          });
+          void (async () => {
+            const route = routeForAttention(record);
+            await openAttention(route, record.owner.sessionId);
+            markRead(record.owner.sessionId, record.attentionId);
+            await markSessionAttentionRead(record.owner.sessionId, record.attentionId).catch(() => false);
+          })().catch(() => undefined);
+        }}
+      />
+    </div>,
+    document.body,
+  );
 }
 
 function App() {
   const [activeView, setActiveView] = useStoredView();
+  const [workstationReady, setWorkstationReady] = useState(false);
+  // Routing, not ownership: which session each surface shows. The store for a
+  // session comes from the session registry, so a surface can be re-pointed
+  // without any session losing its state.
+  // The first surface starts blank and adopts a session when one is created or
+  // opened; the routing store is where that lands, so the shell reads it rather
+  // than keeping a second copy that could disagree.
+  useEffect(() => {
+    if (getDetachedPanelRoute()) return;
+    void initializeWorkstation().then(() => setWorkstationReady(true)).catch(console.error);
+  }, []);
+  // The model catalog is fetched at boot rather than the first time the model
+  // picker is opened. Favourites are restored from localStorage immediately,
+  // so a catalog that only starts loading on open guarantees that the first
+  // paint of the picker has favourites and nothing to resolve them against.
+  // Each source marks itself answered when it answers, so nothing here has to
+  // declare the catalog settled on everyone's behalf -- and a source that
+  // never answers leaves its own favourites pending forever, which is the
+  // truth, instead of condemning the whole catalog once.
+  useEffect(() => {
+    const subscription = useSubscriptionStore.getState();
+    // Register before refreshing: token/catalog requests can publish a newer
+    // connection status than the initial status snapshot.
+    void ensureSubscriptionStatusSubscription().then(() => Promise.allSettled([
+      useModelControlStore.getState().refresh(false),
+      useFrontierStore.getState().refresh(),
+      ...SUBSCRIPTION_CATALOG_PROVIDERS.flatMap((provider) => [
+        subscription.refresh({ providerId: provider.id }),
+        subscription.refreshModels({ providerId: provider.id }),
+      ]),
+    ]));
+  }, []);
+  // The shell routes surfaces; it does not hold any session's store.
+  const activeSessionId = useFocusedSessionId();
+  const focusedModeStore = useFocusedSessionStore();
+  const focusedInteractionMode = focusedModeStore((state) => state.interactionMode);
+  const focusedMainOrdinal = focusedModeStore((state) => state.mainAgentOrdinal);
+  useEffect(() => {
+    if (activeSessionId && focusedMainOrdinal != null && !getDetachedPanelRoute()) {
+      rememberInteractionMode(focusedInteractionMode);
+    }
+  }, [activeSessionId, focusedInteractionMode, focusedMainOrdinal]);
+  const openAttentionSession = useCallback(async (sessionId: string) => {
+    setActiveView("chat");
+    await openSessionInFocusedSurface(sessionId);
+  }, [setActiveView]);
+  // B2: run-owned attention opens the run's split-screen surface. The
+  // workspace split mounts inside the chat view, so switch first, give its
+  // listener a beat to register when it was not on screen, then emit.
+  const openRunSurface = useCallback(async (parentSessionId: string, runId: string) => {
+    setActiveView("chat");
+    await new Promise((resolve) => window.setTimeout(resolve, 60));
+    await emit("workspace-open-subagent", { parentSessionId, runId }).catch(() => undefined);
+  }, [setActiveView]);
   const panelRoute = getDetachedPanelRoute();
+  const panelSessionId = getDetachedPanelSessionId();
   // Messaging bridges: route accepted inbound messages through the live chat
   // session and reply on the originating channel. Idempotent; main window only.
   useEffect(() => {
@@ -301,61 +932,33 @@ function App() {
   useEffect(() => {
     if (!panelRoute) initTtsPlaybackFinishedListener();
   }, [panelRoute]);
-  useEffect(() => {
-    if (panelRoute) return;
-    let active = true;
-    let unlisten: (() => void) | undefined;
-    void listenExecutionEvents((event) => {
-      // Cancelling board work cannot stop a live chat-lane run — surface the
-      // backend's warning as a visible error toast so the user knows the
-      // unbound run continues until they hit Stop.
-      if (event.type === "planSurface" && event.kind === "unbound_run_survives_cancellation") {
-        const warning = typeof event.message === "string"
-          ? event.message
-          : "Task cancellation does not stop the live chat run. Use Stop to halt it.";
-        useCodeModeStore.setState({ lastError: warning });
-        return;
-      }
-      const isPlanSurface = event.type === "planSurface" && event.kind === "agentic_plan_ready";
-      const isParentReview = event.type === "parentPendingUserReview";
-      if (!isPlanSurface && !isParentReview) return;
-      const taskId = typeof event.taskId === "string" ? event.taskId : "";
-      const hostMessageId = typeof event.hostMessageId === "string" ? event.hostMessageId : null;
-      const message = typeof event.message === "string"
-        ? event.message
-        : typeof event.summary === "string"
-          ? event.summary
-          : "";
-      void useChatHistoryStore
-        .getState()
-        .appendAgenticCompletion(taskId, hostMessageId, message);
-    }).then((nextUnlisten) => {
-      if (!active) {
-        nextUnlisten();
-        return;
-      }
-      unlisten = nextUnlisten;
-    });
-    return () => {
-      active = false;
-      unlisten?.();
-    };
-  }, [panelRoute]);
   useConsoleShortcut(panelRoute);
   useZoomShortcuts();
   useNewSessionShortcut(panelRoute);
-  // Tool panels are only meaningful inside chat, where each mode restores the
-  // panels it needs on entry. Leaving chat for any other section auto-closes
-  // every open panel so they don't overlay the section being viewed; switching
-  // between non-chat sections keeps them closed. They can be re-opened from the
-  // Tools rail, and re-entering chat restores that mode's default panels.
+  // Docked panels live inside the chat layout, so leaving chat closes them
+  // rather than letting them overlay another view.
+  //
+  // Detached panels are their own windows and are never touched. Closing them
+  // here also persisted their mode as "closed", and `restoreDetachedPanels`
+  // only reopens what is persisted as "detached" — so visiting Settings
+  // permanently un-detached the displayed session's windows while another
+  // session's identical windows survived, because the loop only ever reached
+  // one session. Detached means detached.
   useEffect(() => {
     if (panelRoute) return;
     if (activeView === "chat") return;
+    if (!activeSessionId) return;
+    const panels = useSessionUiStore.getState().panels;
     for (const panelId of PANEL_IDS) {
-      void closePanel(panelId).catch(() => undefined);
+      if (panels[panelId]?.mode !== "docked") continue;
+      void closePanel(panelId, activeSessionId).catch(() => undefined);
     }
-  }, [activeView, panelRoute]);
+  }, [activeSessionId, activeView, panelRoute]);
+  useEffect(() => {
+    if (!activeSessionId) return;
+    if (activeView !== "chat") return;
+    void restoreDetachedPanels(activeSessionId).catch(() => undefined);
+  }, [activeSessionId, activeView]);
   // Publish the chat reflow insets at the app root so global overlays (e.g. the
   // permission prompt) share the exact horizontal coordinate system as the
   // composer — keeping the modal centered on the composer through panel reflow.
@@ -365,53 +968,83 @@ function App() {
     return (
       <>
         <AppearanceSync />
-        <DetachedPanelShell panelId={panelRoute} />
+        <DetachedPanelShell panelId={panelRoute} sessionId={panelSessionId} />
       </>
     );
   }
 
   return (
     <main
+      data-chat-reflow-host
       className="relative h-full w-full overflow-hidden bg-[var(--bg-base)] text-[var(--text-primary)]"
       style={reflowStyle}
     >
       <AppearanceSync />
+      <SessionInboxRuntime />
+      <SessionAttentionRuntime onOpenSession={openAttentionSession} onOpenRunSurface={openRunSurface} />
+      <GlobalRunPermissionPrompts />
       <AccessibilityRuntime />
       <ErrorNotification />
       <SecurityTamperBanner />
+      <SecretVaultRecoveryBanner />
+      <WorkspaceAuthorityRecoveryBanner />
       <SessionSecurityBanner />
-      <PermissionPrompt />
-      <PlanTasksPanel />
-      <PlanDagSurface />
+      <PlaintextSecretConfirmHost />
+      <FlintGrantCard />
 
       <HintEngine />
+      <TitleTooltipLayer />
       <HelpTooltipLayer />
       <CenterStageCard />
       <PaintOverlay />
       <VisionWarningDialog />
-      <FirstRunFlow setActiveView={setActiveView} />
-      {activeView === "chat" ? (
-        <ChatSurface setActiveView={setActiveView} />
-      ) : (
+      <ModelChangeGateModal />
+      <FirstRunFlow />
+      <Activity mode={activeView === "chat" ? "visible" : "hidden"}>
+        {workstationReady ? <SessionWorkspaceLayout setActiveView={setActiveView} /> : <div role="status">Opening workstation…</div>}
+      </Activity>
+      <Activity mode={activeView === "chat" ? "hidden" : "visible"}>
         <Frame activeView={activeView} setActiveView={setActiveView}>
           <ViewContent view={activeView} setActiveView={setActiveView} />
         </Frame>
-      )}
-      {/* Tool panels (viewports, task board, project root, terminal) overlay
-          every view, so they open no matter which section is being viewed. */}
-      <PanelOverlay />
+      </Activity>
+      {/* Tool panels (viewports, agent roster, project root, terminal) overlay
+          every view, so they open no matter which section is being viewed.
+          They read chat and Code Mode through the surface hooks, so they are
+          re-attached to the runtimes the focused surface is rendering — the
+          overlay is outside every surface, and inheriting nothing is what made
+          the drawer throw. */}
+      <FocusedSurfacePanelProviders>
+        <PanelOverlay setActiveView={setActiveView} />
+      </FocusedSurfacePanelProviders>
     </main>
   );
 }
 
-function PanelOverlay() {
-  const projectRootOpen = useSessionUiStore((state) => state.panels.projectRoot.mode === "docked");
+function PanelOverlay({ setActiveView }: { setActiveView: (view: ViewId) => void }) {
+  const setActiveViewRef = useRef(setActiveView);
+  useEffect(() => {
+    setActiveViewRef.current = setActiveView;
+  }, [setActiveView]);
 
   useEffect(() => {
     let unlisten: (() => void) | undefined;
     let active = true;
-    void listenForPanelDockRequests((panelId) => {
-      void openPanelDocked(panelId);
+    void listenForPanelDockRequests((panelId, parentSessionId) => {
+      // A detached panel keeps its parent Main session even while it is outside
+      // the workstation. Parentage decides what the panel renders; it does not
+      // decide where in the shared workstation layout the panel returns.
+      void (async () => {
+        setActiveViewRef.current("chat");
+        if (!findChatHistoryStore(parentSessionId)) await openSessionStore(parentSessionId);
+        await dockDetachedPanelIntoCurrentWorkstation(panelId, parentSessionId);
+      })().catch((error) => {
+        console.error("[panel] failed to dock detached panel into current workstation", {
+          panelId,
+          parentSessionId,
+          error,
+        });
+      });
     }).then((nextUnlisten) => {
       if (!active) {
         nextUnlisten();
@@ -425,17 +1058,23 @@ function PanelOverlay() {
     };
   }, []);
 
-  return (
-    <>
-      {projectRootOpen && <CodeFilesDrawer />}
-      <PanelDockLayer />
-    </>
-  );
+  // Nothing floats over the chat any more: the project tree is a workspace
+  // tile like every other panel. What is left here is the bridge that converts
+  // layouts saved while panels were still asides.
+  return <PanelDockLayer />;
 }
 
 function getDetachedPanelRoute(): PanelId | null {
-  const panel = new URLSearchParams(window.location.search).get("panel");
+  const params = new URLSearchParams(window.location.search);
+  const sessionId = params.get("sessionId")?.trim();
+  if (!sessionId) return null;
+  const panel = params.get("panel");
   return isPanelId(panel) ? panel : null;
+}
+
+function getDetachedPanelSessionId(): string | null {
+  const sessionId = new URLSearchParams(window.location.search).get("sessionId");
+  return sessionId?.trim() || null;
 }
 
 function useStoredView(): [ViewId, (view: ViewId) => void] {
@@ -453,8 +1092,11 @@ function useConsoleShortcut(panelRoute: PanelId | null) {
       if (!event.ctrlKey || event.altKey || event.shiftKey) return;
       if (event.key !== "`" && event.code !== "Backquote") return;
       event.preventDefault();
-      const mode = useSessionUiStore.getState().panels.console.mode;
-      void (mode === "closed" ? openPanelDocked("console") : closePanel("console"));
+      const ui = useSessionUiStore.getState();
+      const sessionId = ui.activeSessionId;
+      if (!sessionId) return;
+      const mode = ui.panels.console.mode;
+      void (mode === "closed" ? openPanelDocked("console", sessionId) : closePanel("console", sessionId));
     };
     window.addEventListener("keydown", handler);
     return () => window.removeEventListener("keydown", handler);
@@ -483,7 +1125,8 @@ function useNewSessionShortcut(panelRoute: PanelId | null) {
       const isNewSessionShortcut = event.key.toLowerCase() === "n";
       if (!isNewSessionShortcut) return;
       event.preventDefault();
-      void useChatHistoryStore.getState().createNewSession();
+      const root = workspaceRootForNewSession(undefined);
+      void createSessionInFocusedSurface(root);
       useSessionUiStore.getState().setOpenDrawer(null);
     };
     window.addEventListener("keydown", handler);
@@ -491,11 +1134,84 @@ function useNewSessionShortcut(panelRoute: PanelId | null) {
   }, [panelRoute]);
 }
 
-// Most panels are independent open/closed states. The two viewport identities
-// share one dock slot, so opening one closes the other.
-async function togglePanelDocked(panelId: PanelId): Promise<void> {
-  const mode = useSessionUiStore.getState().panels[panelId].mode;
-  await (mode === "closed" ? openPanelDocked(panelId) : closePanel(panelId));
+// Every workspace panel owns an independent open/closed state.
+async function togglePanelDocked(panelId: PanelId, ownerSessionId?: string | null): Promise<void> {
+  // A caller that owns a session names it: a workspace's own chrome must toggle
+  // its own panel, not the focused surface's. The tools drawer and Ctrl+` name
+  // nothing and mean "whatever is on screen", which is the focused session.
+  const sessionId = ownerSessionId ?? (await sessionForPanel());
+  if (!sessionId) return;
+  // A grid-hosted panel is open when the workspace holds its surface — closing
+  // it is closing that tab, not clearing a panel mode. Only a panel that has
+  // left the window still has a mode worth reading.
+  const hostedKind = workspaceHostedKind(panelId);
+  if (hostedKind) {
+    if (workspaceHostsSurface(sessionId, hostedKind)) {
+      closeSessionWorkspaceSurface(sessionId, hostedKind);
+    } else {
+      await openPanelDocked(panelId, sessionId);
+    }
+    return;
+  }
+  const mode = sessionUiSnapshotForSession(useSessionUiStore.getState(), sessionId).panels[panelId].mode;
+  await (mode === "closed" ? openPanelDocked(panelId, sessionId) : closePanel(panelId, sessionId));
+}
+
+/**
+ * The panel a workspace tile came from, for tiles that can leave the window.
+ *
+ * `main` and `subagent` are conversations, not panels: they have no detached
+ * window to open, which is why this returns null for them.
+ */
+function detachablePanelForSurface(kind: WorkspaceSurfaceKind): PanelId | null {
+  switch (kind) {
+    case "diff":
+      return "diff";
+    case "files":
+      return "files";
+    case "artifacts":
+      return "artifacts";
+    case "browser":
+      return "browser";
+    case "console":
+      return "console";
+    case "agents":
+      return "agents";
+    case "projectRoot":
+      return "projectRoot";
+    default:
+      return null;
+  }
+}
+
+/** Whether this session's workspace currently holds a surface with this id. */
+function workspaceHostsSurface(sessionId: string | null, surfaceId: string): boolean {
+  return sessionWorkspaceHasSurface(sessionId, surfaceId);
+}
+
+/**
+ * The session a panel belongs to, minting one if the screen has none yet.
+ *
+ * Panels are session-owned presentation state, so a tool opened before the
+ * first message had nothing to attach to: every entry point — the tools
+ * drawer, Ctrl+`, the browser toggle — silently did nothing on the new-session
+ * screen. The click now mints the session that first message would have
+ * created. The in-flight promise is shared because minting is async and a
+ * control that looks dead invites a second press; without it two clicks would
+ * leave two sessions behind.
+ */
+let pendingPanelSession: Promise<string | null> | null = null;
+
+function sessionForPanel(): Promise<string | null> {
+  const active = useSessionUiStore.getState().activeSessionId;
+  if (active) return Promise.resolve(active);
+  pendingPanelSession ??= createSessionInFocusedSurface()
+    .catch(() => false)
+    .then(() => useSessionUiStore.getState().activeSessionId)
+    .finally(() => {
+      pendingPanelSession = null;
+    });
+  return pendingPanelSession;
 }
 
 function Frame({
@@ -533,25 +1249,23 @@ function Ambient() {
 function LeftRail({
   activeView,
   setActiveView,
-  chatChrome = false,
 }: {
   activeView: ViewId;
   setActiveView: (view: ViewId) => void;
-  chatChrome?: boolean;
 }) {
   const activeDrawer = useSessionUiStore((state) => state.openDrawer);
   const setOpenDrawer = useSessionUiStore((state) => state.setOpenDrawer);
   const toggleOpenDrawer = useSessionUiStore((state) => state.toggleOpenDrawer);
   const helpMode = useSessionUiStore((state) => state.helpMode);
   const toggleHelpMode = useSessionUiStore((state) => state.toggleHelpMode);
+  const unreadSessionCount = useSessionAttentionStore((state) => state.unreadSessionCount());
 
   return (
     <>
       <aside
         data-left-rail
         className={cn(
-          "absolute bottom-0 left-0 top-0 z-20 flex w-[60px] flex-col items-center border-r border-[var(--glass-border)] bg-[rgba(16,16,18,0.5)] pb-3 pt-3 backdrop-blur-[20px]",
-          chatChrome && "z-30",
+          "absolute bottom-0 left-0 top-0 z-[120] flex w-[60px] flex-col items-center border-r border-[var(--glass-border)] bg-[rgba(16,16,18,0.5)] pb-3 pt-3 backdrop-blur-[20px]",
         )}
       >
         <div className="flex h-12 w-full items-center justify-center">
@@ -566,28 +1280,21 @@ function LeftRail({
           {navItems.map((item) => {
             const Icon = item.icon;
             const inChatView = activeView === "chat";
-            // Tools always toggles its drawer from any view. Chat toggles the
-            // sessions drawer only when you're already in chat; from anywhere
-            // else the chat button navigates you into chat.
-            const isToolsItem = item.id === "tools";
+            // Chat toggles the sessions drawer only when you're already in
+            // chat; from anywhere else the chat button navigates into chat.
             const chatActsAsDrawer = item.id === "chat" && inChatView;
             const isActive =
-              isToolsItem
-                ? activeDrawer === "tools"
-                : item.id === "chat"
-                  ? inChatView || activeDrawer === "chat"
-                  : item.id === activeView;
+              item.id === "chat"
+                ? inChatView || activeDrawer === "chat"
+                : item.id === activeView;
             const isRealView = ["dashboard", "chat", "models", "logs", "sessions", "workshop", "paintings"].includes(item.id);
 
             return (
               <button
                 key={item.id}
                 title={item.label}
+                aria-label={item.label}
                 onClick={() => {
-                  if (isToolsItem) {
-                    toggleOpenDrawer("tools");
-                    return;
-                  }
                   if (chatActsAsDrawer) {
                     toggleOpenDrawer("chat");
                     return;
@@ -598,13 +1305,21 @@ function LeftRail({
                   }
                 }}
                 className={cn(
-                  "relative flex h-10 w-10 items-center justify-center rounded-[11px] border border-transparent bg-transparent text-[var(--text-muted)] transition",
+                  "relative flex h-10 w-10 items-center justify-center rounded-surface border border-transparent bg-transparent text-[var(--text-muted)] transition",
                   "hover:bg-[rgba(231,229,224,0.09)] hover:text-[var(--mode-accent)]",
                   isActive &&
                     "bg-[rgba(var(--mode-accent-rgb),0.13)] text-[var(--mode-accent)] shadow-[inset_0_0_0_1px_rgba(var(--mode-accent-rgb),0.27)]",
                 )}
               >
                 <Icon size={16} strokeWidth={1.7} />
+                {item.id === "chat" && unreadSessionCount > 0 && (
+                  <span
+                    className="absolute right-1 top-1 min-w-3.5 rounded-full bg-[var(--status-red)] px-0.5 text-center text-micro font-bold leading-3 text-white"
+                    aria-label={`${unreadSessionCount} sessions with unread work`}
+                  >
+                    {unreadSessionCount > 9 ? "9+" : unreadSessionCount}
+                  </span>
+                )}
                 {isActive && (
                   <motion.span
                     layoutId="rail-active"
@@ -624,7 +1339,7 @@ function LeftRail({
           aria-pressed={helpMode}
           onClick={toggleHelpMode}
           className={cn(
-            "relative mb-1 flex h-10 w-10 items-center justify-center rounded-[11px] bg-transparent text-[var(--text-muted)] transition hover:bg-[rgba(231,229,224,0.09)]",
+            "relative mb-1 flex h-10 w-10 items-center justify-center rounded-surface bg-transparent text-[var(--text-muted)] transition hover:bg-[rgba(231,229,224,0.09)]",
             helpMode && "bg-[rgba(201,168,76,0.13)] text-[var(--accent-gold)] shadow-[inset_0_0_0_1px_rgba(201,168,76,0.26)]",
           )}
         >
@@ -640,7 +1355,7 @@ function LeftRail({
           title="Settings"
           onClick={() => setActiveView("settings")}
           className={cn(
-            "flex h-10 w-10 items-center justify-center rounded-[11px] bg-transparent text-[var(--text-muted)] transition hover:bg-[rgba(231,229,224,0.09)]",
+            "flex h-10 w-10 items-center justify-center rounded-surface bg-transparent text-[var(--text-muted)] transition hover:bg-[rgba(231,229,224,0.09)]",
             activeView === "settings" && "bg-[rgba(var(--mode-accent-rgb),0.13)] text-[var(--mode-accent)]",
           )}
         >
@@ -650,13 +1365,13 @@ function LeftRail({
       {activeDrawer === "chat" && (
         <ChatSessionsDrawer
           onClose={() => setOpenDrawer(null)}
+          onOpenWorkstation={() => { setOpenDrawer(null); setActiveView("chat"); }}
           onOpenLibrary={() => {
             setOpenDrawer(null);
             setActiveView("sessions");
           }}
         />
       )}
-      {activeDrawer === "tools" && <ToolsDrawer onClose={() => setOpenDrawer(null)} setActiveView={setActiveView} />}
     </>
   );
 }
@@ -667,24 +1382,42 @@ function TopStrip({
   titleMeta,
   right,
   showActiveModel = true,
+  leftInset = "60px",
 }: {
   title: string;
   subtitle?: string;
   titleMeta?: ReactNode;
   right?: ReactNode;
   showActiveModel?: boolean;
+  leftInset?: string;
 }) {
   return (
-    <header className="absolute left-[60px] right-0 top-0 z-10 flex h-12 items-center justify-between bg-[rgba(16,16,18,0.35)] px-6 backdrop-blur-[20px]">
-      <div className="flex items-center gap-3">
-        <span data-session-title={title} className="text-[var(--font-body)] font-semibold text-[var(--text-primary)]">
+    // The rail carried its own translucent slab, which read as a separate
+    // surface on a light theme. It sits on the page, so it takes the page's
+    // colour.
+    <header
+      style={{ left: leftInset }}
+      className="absolute right-0 top-0 z-10 flex h-12 items-center justify-between bg-[var(--bg-base)] px-6"
+    >
+      {/* `min-w-0` so the title can shrink instead of pushing the row wider
+          than the header, and the truncate below keeps a long session name on
+          one line. Without both, a title like "Spawn a sub agent to build a
+          playable Asteroids game" wrapped to a second line and ran underneath
+          the absolutely-positioned session controls, which paint at z-30
+          over this header. */}
+      <div className="flex min-w-0 items-center gap-3">
+        <span
+          data-session-title={title}
+          title={title}
+          className="truncate text-title font-semibold text-[var(--text-primary)]"
+        >
           {title}
         </span>
         {titleMeta}
-        {subtitle && <span className="mono text-[var(--font-label)] text-[var(--dashboard-muted,var(--text-muted))]">{subtitle}</span>}
+        {subtitle && <span className="mono text-meta text-[var(--dashboard-muted,var(--text-muted))]">{subtitle}</span>}
       </div>
       <div className="flex items-center gap-2.5">
-        {showActiveModel && <ActiveModelIndicator />}
+        {showActiveModel && <ActiveModelIndicator sessionId={useFocusedSessionId()} />}
         {right}
       </div>
     </header>
@@ -701,13 +1434,13 @@ function ViewContent({
   useTransitionLifecycle("ViewContent", { view });
   return (
     <>
-      <div className={view === "models" ? "contents" : "hidden"}>
+      <Activity mode={view === "models" ? "visible" : "hidden"}>
         <ModelCenter />
-      </div>
+      </Activity>
       {view === "dashboard" && <Dashboard />}
       {view === "logs" && (
         <>
-          <TopStrip title="Runtime Logs" subtitle="indexed local event store" />
+          <TopStrip title="Runtime Logs" subtitle="What happened, what changed, and what needs attention." />
           <LogsWorkspace />
         </>
       )}
@@ -719,28 +1452,11 @@ function ViewContent({
   );
 }
 
-function StatusDot({ tone = "green", pulse = false, size = 6, dim = false }: { tone?: Tone; pulse?: boolean; size?: number; dim?: boolean }) {
-  return (
-    <motion.span
-      className="inline-block shrink-0 rounded-full"
-      animate={pulse ? { opacity: [1, 0.45, 1] } : undefined}
-      transition={pulse ? { duration: 2, repeat: Infinity, ease: "easeInOut" } : undefined}
-      style={{
-        width: size,
-        height: size,
-        background: toneVar[tone],
-        boxShadow: dim ? "none" : `0 0 ${size}px ${toneVar[tone]}`,
-        opacity: dim ? 0.22 : 1,
-      }}
-    />
-  );
-}
-
 function IncognitoBadge() {
   return (
     <div
       data-chat-incognito-badge
-      className="mono flex h-7 items-center gap-1.5 rounded-[7px] border border-[rgba(var(--mode-accent-rgb),0.28)] bg-[rgba(231,229,224,0.09)] px-2 text-[10px] font-semibold uppercase tracking-[1px] text-[var(--mode-accent)]"
+      className="mono flex h-7 items-center gap-1.5 rounded-panel border border-[rgba(var(--mode-accent-rgb),0.28)] bg-[rgba(231,229,224,0.09)] px-2 text-meta font-semibold uppercase tracking-[1px] text-[var(--mode-accent)]"
     >
       <Ghost size={12} />
       private
@@ -751,7 +1467,7 @@ function IncognitoBadge() {
 function SectionLabel({ children, tone = "muted" }: { children: ReactNode; tone?: Tone }) {
   return (
     <span
-      className="mono text-[10px] font-semibold uppercase tracking-[1.4px]"
+      className="mono text-meta font-semibold uppercase tracking-[1.4px]"
       style={{ color: tone === "muted" ? "var(--dashboard-muted, var(--text-muted))" : toneVar[tone] }}
     >
       {children}
@@ -759,20 +1475,1840 @@ function SectionLabel({ children, tone = "muted" }: { children: ReactNode; tone?
   );
 }
 
-function ChatSurface({ setActiveView }: { setActiveView: (view: ViewId) => void }) {
-  useTransitionLifecycle("ChatSurface");
-  const [showContextDetails, setShowContextDetails] = useState(false);
-  const sessionTitle = useChatHistoryStore((state) => state.sessionTitle);
-  const incognito = useChatHistoryStore((state) => state.incognito);
-  const interactionMode = useChatHistoryStore((state) => state.interactionMode);
-  const setInteractionMode = useChatHistoryStore((state) => state.setInteractionMode);
-  const messages = useChatHistoryStore((state) => state.messages);
-  const agentViewportOpenByDefault = usePreferencesStore(
-    (state) => state.preferences?.agentViewportOpenByDefault ?? true,
+/**
+ * One Workspace section. A title and a quiet summary; the body discloses only
+ * when there is a body. No uppercase rule-separated accordion rows: every
+ * concept used to have the same visual rank as every other, which is what
+ * made an idle panel look busy.
+ */
+
+
+/**
+ * A bare icon in the chat surface's top-right chrome row.
+ * It lights up while the thing it opens is on screen.
+ */
+function SurfaceChromeToggle({
+  kind,
+  icon: Icon,
+  label,
+  open,
+  onToggle,
+  hasContent = false,
+}: {
+  kind: string;
+  icon: LucideIcon;
+  label: string;
+  open: boolean;
+  onToggle: () => void;
+  /** Something is waiting behind a closed toggle: a dot says so, the panel
+   *  itself stays where the user left it. */
+  hasContent?: boolean;
+}) {
+  const action = `${open ? "Close" : "Open"} ${label}`;
+  return (
+    <button
+      type="button"
+      data-surface-toggle={kind}
+      data-surface-toggle-open={open}
+      data-surface-toggle-has-content={hasContent}
+      aria-expanded={open}
+      aria-label={action}
+      title={action}
+      onClick={onToggle}
+      className={cn(
+        "relative flex h-[30px] w-[30px] items-center justify-center rounded-panel transition",
+        open
+          ? "bg-[rgba(231,229,224,0.09)] text-[var(--mode-accent)] hover:bg-[rgba(231,229,224,0.16)]"
+          : "text-[var(--text-muted)] hover:bg-[rgba(231,229,224,0.09)] hover:text-[var(--text-secondary)]",
+      )}
+    >
+      <Icon size={14} />
+      {hasContent && !open && (
+        <span aria-hidden className="absolute right-[5px] top-[5px] h-1.5 w-1.5 rounded-full bg-[var(--mode-accent)]" />
+      )}
+    </button>
   );
+}
+
+/**
+ * Opens and closes one session's browser tile.
+ *
+ * The browser is a surface in this session's workspace, so the lit state is
+ * read from that layout rather than kept locally — a browser opened from
+ * anywhere else (the Workspace header menu, a restored layout) shows
+ * as on here too, and closing its tab turns the light off. It is read for the
+ * owning session, so another session's browser does not light up this control.
+ */
+function BrowserToggle({ sessionId }: { sessionId: string | null }) {
+  const open = useWorkspaceLayoutStore((state) => {
+    const layout = state.layoutsBySession[WORKSTATION_LAYOUT_ID];
+    return Boolean(sessionId && layout && workspaceSurfaces(layout).some((surface) => surface.id === sessionPanelSurfaceId(sessionId, "browser")));
+  });
+  return (
+    <SurfaceChromeToggle
+      kind="browser"
+      icon={Globe}
+      label="Browser"
+      open={open}
+      onToggle={() => void togglePanelDocked("browser", sessionId)}
+    />
+  );
+}
+
+/**
+ * Ways to add context from the Sources header. Connectors and plugins join
+ * this list; they do not become more permanent Workspace sections.
+ */
+const WORKSPACE_SOURCE_ACTIONS: Array<{ id: "attach-files" | "attach-folder"; label: string }> = [
+  { id: "attach-files", label: "Attach files" },
+  { id: "attach-folder", label: "Attach a folder" },
+];
+
+
+
+
+/** The Workspace header's "…": every surface, in the mode's order, plus the
+ *  layout management that used to be a permanent Workstation section. */
+function WorkspacePaneMenu({
+  actions,
+  onAction,
+}: {
+  actions: WorkspaceMenuAction[];
+  onAction: (action: WorkspaceMenuActionId) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
+  const menuRef = useDismissableMenu<HTMLDivElement>(
+    open,
+    () => setOpen(false),
+    "[data-workspace-menu-toggle]",
+  );
+  const [menuPosition, setMenuPosition] = useState({ left: -9999, top: -9999 });
+
+  useLayoutEffect(() => {
+    if (!open) return undefined;
+    const update = () => {
+      const trigger = triggerRef.current;
+      const menu = menuRef.current;
+      if (!trigger || !menu) return;
+      const triggerRect = trigger.getBoundingClientRect();
+      const width = menu.offsetWidth || 196;
+      const height = menu.offsetHeight || 160;
+      const margin = 8;
+      const gap = 6;
+      const left = Math.min(
+        Math.max(margin, triggerRect.right - width),
+        Math.max(margin, window.innerWidth - width - margin),
+      );
+      const below = triggerRect.bottom + gap;
+      const top = below + height <= window.innerHeight - margin
+        ? below
+        : Math.max(margin, triggerRect.top - height - gap);
+      setMenuPosition({ left, top });
+    };
+
+    update();
+    const frame = window.requestAnimationFrame(update);
+    window.addEventListener("resize", update);
+    window.addEventListener("scroll", update, true);
+    return () => {
+      window.cancelAnimationFrame(frame);
+      window.removeEventListener("resize", update);
+      window.removeEventListener("scroll", update, true);
+    };
+  }, [menuRef, open]);
+
+  return (
+    <div data-workspace-menu className="relative shrink-0">
+      <button
+        ref={triggerRef}
+        type="button"
+        data-workspace-menu-toggle
+        title="Workspace actions"
+        aria-label="Workspace actions"
+        aria-haspopup="menu"
+        aria-expanded={open}
+        onClick={() => setOpen((value) => !value)}
+        className="flex h-6 w-6 items-center justify-center rounded-control text-[var(--text-muted)] transition hover:bg-[rgba(231,229,224,0.09)] hover:text-[var(--text-secondary)]"
+      >
+        <MoreHorizontal size={13} />
+      </button>
+      {open && createPortal(
+        <div
+          ref={menuRef}
+          role="menu"
+          data-workspace-menu-popup
+          style={{ left: menuPosition.left, top: menuPosition.top }}
+          className="fixed z-[80] min-w-[196px] overflow-hidden rounded-overlay border border-[var(--glass-border-hi)] bg-[rgba(28,28,32,0.98)] py-1 shadow-[0_18px_44px_rgba(0,0,0,0.5)] backdrop-blur-[24px]"
+        >
+          {actions.map((action) => (
+            <button
+              key={action.id}
+              type="button"
+              role="menuitem"
+              data-workspace-menu-action={action.id}
+              onClick={() => {
+                setOpen(false);
+                onAction(action.id);
+              }}
+              className={cn(
+                "flex w-full items-center px-3 py-1.5 text-left text-meta text-[var(--text-secondary)] transition hover:bg-[rgba(255,255,255,0.06)] hover:text-[var(--text-primary)]",
+                action.id === "resetLayout" && "mt-1 border-t border-[var(--glass-border)] pt-2",
+              )}
+            >
+              {action.label}
+            </button>
+          ))}
+          <div className="px-3 pb-1 pt-0.5 text-micro text-[var(--text-muted)]">
+            Drag a tab to a center or edge to arrange.
+          </div>
+        </div>,
+        document.body,
+      )}
+    </div>
+  );
+}
+
+function ParentWorkspacePane({
+  parentSessionId,
+  onOpenSubagent,
+  onOpenSurface,
+}: {
+  parentSessionId: string | null;
+  onOpenSubagent: (runId: string) => void;
+  onOpenSurface: (kind: Exclude<WorkspaceSurfaceKind, "main" | "subagent">) => void;
+}) {
+  const surfaceCodeMode = useCodeModeStoreForSurface();
+  const chatStore = useChatHistoryStoreForSurface();
+  const mode = chatStore((state) => state.interactionMode);
+  const policy = modeExperiencePolicy(mode);
+  const workspaceRoot = chatStore((state) => state.workspaceRoot);
+  const paneSessionId = chatStore((state) => state.sessionId);
+  const paneSessionRef = useRef(paneSessionId);
+  paneSessionRef.current = paneSessionId;
+  // P9.1: takeover custody lives on the parent chat; when this pane's chat
+  // operates inside a run's private checkout, the run name is the identity.
+  const activeTakeoverRunId = chatStore((state) => state.activeTakeoverRunId);
+  const loadRuns = useAgentRunStore((state) => state.load);
+  const runs = useAgentRunStore((state) => agentRunsFor(state, paneSessionId));
+  const takeoverRunLabel = activeTakeoverRunId
+    ? runs.find((session) => session.sessionId === activeTakeoverRunId)?.run.displayName ?? null
+    : null;
+  // A failed read is "unavailable"; a failed refresh over a good read keeps it
+  // but marks it stale. Neither is ever shown as zero.
+  const [workspaceStatus, setWorkspaceStatus] = useState<{ state: LoadState; value: SessionWorkspaceStatus | null }>({ state: "loading", value: null });
+  const statusValue = workspaceStatus.value;
+  const projectRoot = statusValue ? statusValue.projectRoot : workspaceRoot;
+  const effectiveWorkspaceRoot = statusValue?.assignment?.effectiveRoot ?? workspaceRoot;
+  // The overview is another consumer of the existing session-owned hydration/watch.
+  useWorkspaceCodeHydration(Boolean(projectRoot));
+  // Three different things, never conflated: proposals awaiting a decision,
+  // edits this session already applied, and what git actually sees in the
+  // working tree. Counted as distinct files, not edit events.
+  const pendingFiles = surfaceCodeMode((state) => new Set(state.pendingDiffs.map((diff) => diff.path)).size);
+  const appliedFiles = surfaceCodeMode((state) => new Set(state.appliedDiffs.map((diff) => diff.path)).size);
+  const addedLines = surfaceCodeMode((state) =>
+    [...state.pendingDiffs, ...state.appliedDiffs].reduce((sum, diff) => sum + (diff.added || 0), 0),
+  );
+  const removedLines = surfaceCodeMode((state) =>
+    [...state.pendingDiffs, ...state.appliedDiffs].reduce((sum, diff) => sum + (diff.removed || 0), 0),
+  );
+  const workingTreeChanges = surfaceCodeMode((state) =>
+    state.gitStatus ? state.gitStatus.stagedCount + state.gitStatus.unstagedCount + state.gitStatus.untrackedCount : null,
+  );
+  const gitStatusError = surfaceCodeMode((state) => state.gitStatusError);
+  const gitStatus = surfaceCodeMode((state) => state.gitStatus);
+  const branch = gitStatus?.currentBranch || null;
+  const [branchPickerOpen, setBranchPickerOpen] = useState(false);
+  const gitEntry = useWorkspaceGitEntry({ sessionId: paneSessionId, mode, ensureSession: chatStore.getState().ensureSession });
+  const gitBranches = surfaceCodeMode((state) => state.gitBranches);
+  const gitBranchLoading = surfaceCodeMode((state) => state.gitBranchLoading);
+  const gitBranchError = surfaceCodeMode((state) => state.gitBranchError);
+  const refreshGitBranches = surfaceCodeMode((state) => state.refreshGitBranches);
+  const checkoutBranch = surfaceCodeMode((state) => state.checkoutBranch);
+  const createAndCheckoutBranch = surfaceCodeMode((state) => state.createAndCheckoutBranch);
+  const refreshWorkspaceGitStatus = surfaceCodeMode((state) => state.refreshGitStatus);
+  // The effective working tree is part of change truth in every mode — a
+  // direct Main's project changes, an isolated Main's unapplied work — so it
+  // is read whenever a project exists, not only where Git is promoted.
+  useEffect(() => {
+    if (projectRoot) void refreshWorkspaceGitStatus();
+  }, [refreshWorkspaceGitStatus, effectiveWorkspaceRoot, projectRoot]);
+  useEffect(() => {
+    if (!branchPickerOpen) return;
+    void refreshWorkspaceGitStatus();
+    void refreshGitBranches();
+  }, [branchPickerOpen, refreshWorkspaceGitStatus, refreshGitBranches]);
+  useEffect(() => {
+    setBranchPickerOpen(false);
+  }, [policy.promoteGit, paneSessionId]);
+  const resetWorkspaceLayout = useWorkspaceLayoutStore((state) => state.resetLayout);
+  const disclosure = useWorkspaceDisclosureStore((state) => workspaceDisclosureFor(state, parentSessionId));
+  const rosterLoaded = useAgentRunStore((state) => Boolean(paneSessionId && state.rostersBySession[paneSessionId]));
+  const rosterError = useAgentRunStore((state) => agentRunRosterFor(state, paneSessionId).lastError);
+  // Outputs are files this session's tools created — never a path the answer
+  // only mentioned — plus the plan and its summary. During code work a new
+  // source file is implementation, not an output. A string, not a list: an
+  // absent projection is a fresh object on every read, which a selector must
+  // never return.
+  const outputSignature = usePlanArtifactStore((state) => {
+    if (!parentSessionId) return "";
+    const projection = planProjectionForSession(state, parentSessionId);
+    const created = new Set(projection.createdPaths.map(pathIdentity));
+    return [
+      projection.current ? "plan" : "",
+      projection.summary ? "summary" : "",
+      ...projection.deliverables
+        .filter((artifact) => created.has(pathIdentity(artifact.path)))
+        .filter((artifact) => !policy.promoteCode || isDocumentDeliverable(artifact))
+        .map((artifact) => `file:${artifact.path}`),
+    ].filter(Boolean).join("\n");
+  });
+  // Structured plan tasks, when a real task list exists.
+  const planTasks = usePlanArtifactStore((state) => planProjectionForSession(state, parentSessionId).tasks);
+  const currentTaskId = usePlanArtifactStore((state) => planProjectionForSession(state, parentSessionId).current?.currentTaskId ?? null);
+  const [contexts, setContexts] = useState<{ state: LoadState; value: Record<string, AgentRunContext> }>({ state: "loading", value: {} });
+  const anchorRef = useRef<HTMLDivElement>(null);
+  // The pane is opt-in — the layout mounts it only while the top-right toggle
+  // is on. `compact` no longer gates visibility, it only narrows the pane.
+  const [compact, setCompact] = useState(false);
+  const [sourceBusy, setSourceBusy] = useState<string | null>(null);
+  const runContextSignature = useMemo(
+    () => runs.map((session) => `${session.sessionId}:${JSON.stringify(session.run)}`).join("|"),
+    [runs],
+  );
+  const citationSignature = chatStore((state) =>
+    state.messages
+      .filter((message) => message.role === "assistant" && message.status !== "streaming" && message.content.trim())
+      .map((message) => `${message.id}:${message.content}`)
+      .join("\u001f"),
+  );
+
+  useEffect(() => {
+    void loadRuns(parentSessionId ?? "");
+  }, [loadRuns, parentSessionId]);
+
+  useEffect(() => {
+    if (!paneSessionId) {
+      // No session yet: nothing to read, which is not the same as unreadable.
+      setWorkspaceStatus({ state: "ready", value: null });
+      return;
+    }
+    let cancelled = false;
+    void sessionWorkspaceStatus(paneSessionId).then((next) => {
+      if (!cancelled) setWorkspaceStatus({ state: "ready", value: next });
+    }).catch(() => {
+      if (!cancelled) {
+        setWorkspaceStatus((previous) => previous.value?.sessionId === paneSessionId
+          ? { state: "stale", value: previous.value }
+          : { state: "unavailable", value: null });
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [paneSessionId, activeTakeoverRunId, runContextSignature]);
+
+  useEffect(() => {
+    if (!parentSessionId) {
+      setContexts({ state: "ready", value: {} });
+      return;
+    }
+    let cancelled = false;
+    void Promise.all(
+      [
+        loadSessionWorkspaceContext(parentSessionId).then((context) => [parentSessionId, context] as const),
+        ...runs.map(async (session) => [
+          session.sessionId,
+          await loadAgentRunContext(session.sessionId, parentSessionId),
+        ] as const),
+      ],
+    ).then((entries) => {
+      if (!cancelled) setContexts({ state: "ready", value: Object.fromEntries(entries) });
+    }).catch(() => {
+      // Keep what was read before, marked stale; with nothing read, say so.
+      if (!cancelled) {
+        setContexts((previous) => Object.keys(previous.value).length > 0
+          ? { state: "stale", value: previous.value }
+          : { state: "unavailable", value: {} });
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [parentSessionId, runContextSignature, citationSignature]);
+
+  useLayoutEffect(() => {
+    const host = anchorRef.current?.closest<HTMLElement>("[data-chat-surface]");
+    if (!host) return undefined;
+    const update = () => setCompact(host.getBoundingClientRect().width < 680);
+    update();
+    const observer = new ResizeObserver(update);
+    observer.observe(host);
+    return () => observer.disconnect();
+  }, []);
+
+  const contextValues = Object.values(contexts.value);
+  const citations = Array.from(new Map(
+    contextValues.flatMap((context) => context.sources).map((source) => [source.sourceId, source]),
+  ).values()).filter((source) => source.viewKind === "citation");
+  const citationById = new Map(citations.map((source) => [source.sourceId, source]));
+  const inputs = Array.from(new Map(
+    contextValues.flatMap((context) => context.inputs).map((input) => [input.inputId, input]),
+  ).values());
+  const outputs = useMemo(
+    () => outputSignature.split("\n").filter(Boolean).map((key) => {
+      if (key === "plan") return { key, label: "Plan" };
+      if (key === "summary") return { key, label: "Work summary" };
+      const path = key.slice("file:".length);
+      return { key, label: deliverableFromPath(path)?.filename ?? path };
+    }),
+    [outputSignature],
+  );
+  // The authoritative workspace facts (§4.4): placement from the assignment,
+  // finalization from the backend's Main-workspace projection.
+  const assignment = statusValue?.assignment ?? null;
+  const mainWorkspace = statusValue?.mainWorkspace ?? null;
+  const workspaceTruth: WorkspaceTruthInput | null = statusValue
+    ? {
+        placement: assignment?.custodyRunSessionId
+          ? "takeover"
+          : assignment?.placement === "main_isolated"
+            ? "isolated"
+            : assignment?.placement === "main_direct"
+              ? "direct"
+              : "unassigned",
+        takeoverRunName: takeoverRunLabel,
+        finalization: mainWorkspace
+          ? {
+              state: mainWorkspace.finalizationState,
+              canIntegrate: mainWorkspace.canIntegrate,
+              conflictPaths: mainWorkspace.conflictPaths,
+              blockers: mainWorkspace.blockers.map((blocker) => blocker.detail),
+            }
+          : null,
+      }
+    : null;
+  const model = projectWorkspacePanel({
+    mode,
+    project: { label: projectRoot ? workspacePrimaryLabel(projectRoot, null).label : null, branch },
+    workspace: { state: workspaceStatus.state, value: workspaceTruth },
+    runs: {
+      state: !paneSessionId
+        ? "ready"
+        : rosterError
+          ? runs.length > 0 ? "stale" : "unavailable"
+          : rosterLoaded ? "ready" : "loading",
+      value: runs.map(toWorkspaceRunInput),
+    },
+    edits: { pendingFiles, appliedFiles, added: addedLines, removed: removedLines },
+    git: !projectRoot
+      ? { state: "ready", value: { changedFiles: 0 } }
+      : gitStatusError
+        ? { state: "unavailable", value: null }
+        : workingTreeChanges === null
+          ? { state: "loading", value: null }
+          : { state: "ready", value: { changedFiles: workingTreeChanges } },
+    inputs: projectInputs(inputs),
+    sources: { state: contexts.state, value: projectSources(citations) },
+    outputs,
+    plan: planTasks.length > 0 ? { tasks: planTasks, currentTaskId } : null,
+    progressExpanded: disclosure.progressExpanded ?? false,
+    expandedSections: disclosure.expandedSections,
+    liveDiff: gitStatusError
+      ? { state: "unavailable", value: null }
+      : !gitStatus
+        ? { state: "loading", value: null }
+        : gitStatus.addedLines === undefined || gitStatus.removedLines === undefined
+          ? { state: "unavailable", value: null }
+          : { state: "ready", value: { added: gitStatus.addedLines, removed: gitStatus.removedLines } },
+  }, policy);
+  const hasPanelContent = model.sections.length > 0 || Boolean(model.escalation);
+
+  // Disclosure choices belong to this session and survive reload; the mode
+  // never writes them.
+  const disclosureKey = parentSessionId ?? "";
+  const remember = (change: (store: ReturnType<typeof useWorkspaceDisclosureStore.getState>) => void) => {
+    change(useWorkspaceDisclosureStore.getState());
+    if (parentSessionId) void persistWorkspaceDisclosure(parentSessionId).catch(() => undefined);
+  };
+  const sectionOpen = (section: WorkspacePanelSection) => section.id === "sources" && sourceActionsOpen
+    ? true
+    : disclosure.sections[section.id] ?? section.defaultOpen;
+  // Expanded Progress keeps the current task in view as it advances, without
+  // moving anything else.
+  useEffect(() => {
+    if (!disclosure.progressExpanded || !currentTaskId) return;
+    anchorRef.current
+      ?.closest<HTMLElement>("[data-chat-surface]")
+      ?.querySelector<HTMLElement>(`[data-workspace-task-current="true"]`)
+      ?.scrollIntoView({ block: "nearest" });
+  }, [currentTaskId, disclosure.progressExpanded]);
+
+  const openOutput = (key: string) => {
+    if (!parentSessionId) return;
+    const store = usePlanArtifactStore.getState();
+    if (planProjectionForSession(store, parentSessionId).closedArtifactKeys.includes(key)) {
+      store.reopenArtifact(parentSessionId, key);
+    } else {
+      store.setActiveArtifact(parentSessionId, key);
+    }
+    onOpenSurface("artifacts");
+  };
+  const openSource = (sourceId: string) => {
+    const source = citationById.get(sourceId);
+    if (!source || !parentSessionId) return;
+    setSourceBusy(sourceId);
+    void openAgentRunSource(source, parentSessionId, workspaceRoot, (ownerSessionId) => {
+      if (ownerSessionId === parentSessionId) onOpenSurface("files");
+      else openCodeSurface(ownerSessionId);
+    })
+      .finally(() => setSourceBusy(null));
+  };
+  // Adding a source goes through this chat's own composer, so it lands in the
+  // same place a paperclip click would.
+  const [sourceActionsOpen, setSourceActionsOpen] = useState(false);
+  const runSourceAction = (actionId: string) => {
+    setSourceActionsOpen(false);
+    const surface = anchorRef.current?.closest<HTMLElement>("[data-chat-surface]");
+    const selector = actionId === "attach-folder" ? "[data-composer-folder-attach]" : "input[data-composer-file-input]";
+    surface?.querySelector<HTMLElement>(selector)?.click();
+  };
+
+  const onRowAction = (action: WorkspaceRowAction) => {
+    if (action.kind === "open_run") onOpenSubagent(action.runId);
+    else if (action.kind === "open_diff") onOpenSurface("diff");
+    else if (action.kind === "open_source") openSource(action.sourceId);
+    else if (action.kind === "expand_sources") remember((store) => {
+      store.setSectionOpen(disclosureKey, "sources", true);
+      store.setSectionExpanded(disclosureKey, "sources", true);
+    });
+    else if (action.kind === "open_output") openOutput(action.key);
+    else if (action.kind === "open_branch") setBranchPickerOpen((open) => !open);
+    else if (action.kind === "open_git") {
+      void gitEntry.open();
+    }
+  };
+  const workspaceLabel = workspaceTruth?.placement === "takeover"
+    ? workspacePrimaryLabel(effectiveWorkspaceRoot, takeoverRunLabel).label
+    : workspaceTruth?.placement === "isolated" ? "Isolated Main workspace" : null;
+  const rowButton = "flex h-10 w-full items-center gap-2 rounded-lg px-2 text-left text-[14px] text-[var(--text-secondary)] hover:bg-white/5";
+  const refreshGitWorkspace = async () => {
+    await surfaceCodeMode.getState().refresh();
+    if (!paneSessionId) return;
+    try {
+      const value = await sessionWorkspaceStatus(paneSessionId);
+      if (paneSessionRef.current === paneSessionId) setWorkspaceStatus({ state: "ready", value });
+    } catch (error) {
+      if (paneSessionRef.current === paneSessionId) setWorkspaceStatus((previous) => ({
+        state: previous.value?.sessionId === paneSessionId ? "stale" : "unavailable",
+        value: previous.value?.sessionId === paneSessionId ? previous.value : null,
+      }));
+      throw error;
+    }
+  };
+  const branchAction = async (action: () => Promise<void>) => {
+    try {
+      await action(); await refreshGitWorkspace();
+      if (paneSessionRef.current === paneSessionId) setBranchPickerOpen(false);
+    } catch (error) {
+      await refreshGitWorkspace().catch(() => undefined);
+      surfaceCodeMode.setState({ gitBranchError: describeError(error) });
+      throw error;
+    }
+  };
+  if (!hasPanelContent) return null;
+
+  return (
+    <div ref={anchorRef} className="contents">
+      <WorkspaceCard
+        model={model}
+        mode={mode}
+        compact={compact}
+        projectLabel={projectRoot ? workspacePrimaryLabel(projectRoot, null).label : null}
+        workspaceLabel={workspaceLabel}
+        currentTaskId={currentTaskId}
+        menu={<WorkspacePaneMenu
+          actions={workspaceMenuActions(policy, Boolean(projectRoot))}
+          onAction={(action) => {
+            if (action === "resetLayout") resetWorkspaceLayout(WORKSTATION_LAYOUT_ID);
+            else onOpenSurface(action);
+          }}
+        />}
+        sectionOpen={sectionOpen}
+        onToggleSection={(id, open) => {
+          if (id === "sources" && !open) setSourceActionsOpen(false);
+          remember((store) => store.setSectionOpen(disclosureKey, id, open));
+        }}
+        onExpandSection={(id, expanded) => remember((store) => {
+          if (id === "progress") store.setProgressExpanded(disclosureKey, expanded);
+          else store.setSectionExpanded(disclosureKey, id, expanded);
+        })}
+        historyOpen={disclosure.historyOpen ?? false}
+        onToggleHistory={(open) => remember((store) => store.setHistoryOpen(disclosureKey, open))}
+        onEscalate={() => void chatStore.getState().setInteractionMode("agentic").catch(() => undefined)}
+        onRowAction={onRowAction}
+        isSourceBusy={(id) => sourceBusy === id}
+        sourceActionsOpen={sourceActionsOpen}
+        onAddSource={() => {
+          if (!sourceActionsOpen) remember((store) => store.setSectionOpen(disclosureKey, "sources", true));
+          setSourceActionsOpen((open) => !open);
+        }}
+        sourceActions={WORKSPACE_SOURCE_ACTIONS.map((action) => (
+          <button key={action.id} type="button" data-workspace-source-action={action.id}
+            onClick={() => runSourceAction(action.id)} className={rowButton}>
+            <Plus size={16} /><span>{action.label}</span>
+          </button>
+        ))}
+        branchPicker={branchPickerOpen && policy.promoteGit ? <BranchPicker
+          branches={gitBranches} loading={gitBranchLoading} error={gitBranchError}
+          onClose={() => setBranchPickerOpen(false)}
+          onCheckout={(name) => branchAction(() => checkoutBranch(name))}
+          onCreate={(name) => branchAction(() => createAndCheckoutBranch(name))}
+        /> : undefined}
+      />
+      {gitEntry.error && <div role="alert" className="absolute right-4 top-12 z-30 rounded-lg bg-[var(--glass-bg-strong)] p-3 text-[14px] text-[var(--status-red)]">{gitEntry.error}</div>}
+      {gitEntry.owner && <WorkspaceGitModal
+        key={gitEntry.owner}
+        sessionId={gitEntry.owner}
+        onClose={gitEntry.close}
+        onChanged={refreshGitWorkspace}
+      />}
+    </div>
+  );
+}
+
+async function sendSubagentSurfaceMessage(
+  store: ChatHistoryStoreHook,
+  session: AgentRunSession,
+  content: string,
+  extraAttachments: SmartPasteAttachment[] = [],
+): Promise<boolean> {
+  const trimmed = content.trim();
+  const state = store.getState();
+  const composerAttachments = state.smartPasteAttachments;
+  const pendingAttachments = [...composerAttachments, ...extraAttachments];
+  const visibleContent = trimmed || (pendingAttachments.length > 0 ? "Attached context." : "");
+  if (!visibleContent) throw new Error("Cannot send an empty chat message.");
+  const prepared = await prepareAttachmentsForSend(pendingAttachments, trimmed);
+  const persisted = await persistImageAttachmentsForSession(session.sessionId, prepared);
+  const messageId = createChatMessageId("user");
+  const modelContent = persisted.length > 0
+    ? buildQueuedAttachmentModelContent(visibleContent, persisted)
+    : undefined;
+  const userMessage: ChatTimelineMessage = {
+    id: messageId,
+    role: "user",
+    content: visibleContent,
+    attachments: persisted.length > 0 ? persisted : undefined,
+    status: "ready",
+    createdAt: Date.now(),
+  };
+  const currentMessages = store.getState().messages;
+  // A direct Human message to a live Subagent is the NEXT conversation turn.
+  // The active assistant shell is already the durable chronology fence for A,
+  // so B belongs after it, never before the response it is waiting behind.
+  const nextMessages = [...currentMessages, userMessage];
+  store.setState({
+    messages: nextMessages,
+    smartPasteAttachments: [],
+    smartPasteError: null,
+    pendingAnchorUserMessageId: messageId,
+  });
+  try {
+    const live = await messageAgentRun(
+      session.sessionId,
+      session.run.parentSessionId,
+      visibleContent,
+      session.run.status === "ready_for_review",
+      {
+        messageId,
+        // Inline image bytes are a renderer cache only. The asset reference is
+        // the durable representation stored in the run session.
+        attachments: persisted.length > 0
+          ? persisted.map(serializeSmartPasteAttachment)
+          : undefined,
+        modelContent,
+      },
+    );
+    await useAgentRunStore.getState().load(session.run.parentSessionId);
+    return live;
+  } catch (error) {
+    store.setState((current) => ({
+      messages: current.messages.filter((message) => message.id !== messageId),
+      smartPasteAttachments: composerAttachments,
+    }));
+    await rollbackImageAttachmentsForSession(session.sessionId, prepared, persisted).catch(() => undefined);
+    throw error;
+  }
+}
+
+function SubagentChatSurface({
+  session,
+  setActiveView,
+}: {
+  session: AgentRunSession;
+  setActiveView: (view: ViewId) => void;
+}) {
+  const run = session.run;
+  const runId = session.sessionId;
+  // A run session's own store, resolved from its id like every other session.
+  const store = useSurfaceChatStore(`run:${runId}`, runId);
+  const parentSessionId = run.parentSessionId;
+  // P9.3 recovery-action failures surface as a bounded local message; the
+  // roster reload carries the durable state either way.
+  const [operationalActionError, setOperationalActionError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    let unregisterRenderRoll: (() => void) | null = null;
+    let attachedRequestId: string | null = null;
+    const synchronize = async () => {
+      if (store.getState().sessionId !== runId) {
+        await store.getState().loadSessionById(runId);
+      } else {
+        await store.getState().reconcileSession(runId);
+      }
+      if (cancelled) return;
+      // The pane may open after the backend already rolled A1 -> A2 while no
+      // renderer was mounted. Refresh the authoritative roster before choosing
+      // what request/message to attach to; the prop can legitimately be one
+      // event behind during that reopen race.
+      await useAgentRunStore.getState().load(parentSessionId).catch(() => undefined);
+      if (cancelled) return;
+      const latestRun = agentRunsFor(useAgentRunStore.getState(), parentSessionId)
+        .find((candidate) => candidate.sessionId === runId)?.run ?? run;
+      const requestId = latestRun.activeRequestId?.trim();
+      const messageId = latestRun.activeAssistantMessageId?.trim();
+      if (!requestId || !messageId) {
+        const attached = useInferenceStreamStore.getState().runsBySession[runId];
+        if (attached) useInferenceStreamStore.getState().retireAttachedStream(runId, attached.requestId);
+        if (messageId) useStreamingMessageStore.getState().stopStream(messageId);
+        await store.getState().loadSessionById(runId);
+        return;
+      }
+
+      let liveMessageId = messageId;
+      const current = store.getState();
+      const durableSession = await loadSession(runId).catch(() => null);
+      if (cancelled) return;
+      const durableHost = durableSession?.messages.find((message) => message.id === messageId);
+      const heldHost = current.messages.find((message) => message.id === messageId);
+      let segmentContent = durableHost?.content ?? heldHost?.content ?? "";
+      let segmentReasoning = durableHost?.reasoningContent ?? heldHost?.reasoningContent ?? "";
+      const shell: ChatTimelineMessage = {
+        id: messageId,
+        role: "assistant",
+        content: "",
+        reasoningContent: "",
+        status: "streaming",
+        requestId,
+        answerStarted: false,
+        createdAt: Date.now(),
+      };
+      store.setState({
+        messages: current.messages.some((message) => message.id === messageId)
+          ? current.messages.map((message) => message.id === messageId ? { ...message, status: "streaming", requestId } : message)
+          : [...current.messages, shell],
+        activeAssistantMessageId: messageId,
+      });
+      const streaming = useStreamingMessageStore.getState();
+      if (!streaming.hasStream(messageId)) {
+        streaming.startStream(messageId);
+        if (segmentContent || segmentReasoning) {
+          notifyStreamingMessage(messageId, segmentContent, segmentReasoning);
+        }
+      } else {
+        streaming.activateStream(messageId);
+        const attachedSnapshot = streaming.getStreamSnapshot(messageId);
+        segmentContent = attachedSnapshot?.content ?? segmentContent;
+        segmentReasoning = attachedSnapshot?.reasoningContent ?? segmentReasoning;
+      }
+
+      const settleLiveSegment = (status: "ready" | "stopped" | "error") => {
+        const snapshot = streaming.getStreamSnapshot(liveMessageId);
+        const finalContent = finalAssistantContent(
+          streaming.modelFacingContent(liveMessageId),
+          (snapshot?.flushedContentLength ?? 0) > 0,
+          segmentContent,
+        );
+        const finalReasoning = snapshot?.reasoningContent || segmentReasoning;
+        // The transcript message becomes self-sufficient BEFORE the live stream
+        // is retired. This is the same invariant Main relies on: switching the
+        // renderer from live stream -> message.content can never expose an empty
+        // assistant shell while the durable backend commit catches up.
+        store.setState((state) => ({
+          messages: settleAssistantMessageList(
+            state.messages,
+            liveMessageId,
+            {
+              requestId,
+              content: finalContent,
+              reasoningContent: finalReasoning,
+              status,
+            },
+          ),
+          isStreaming: false,
+          activeRequestId: state.activeRequestId === requestId ? null : state.activeRequestId,
+          activeAssistantMessageId:
+            state.activeAssistantMessageId === liveMessageId ? null : state.activeAssistantMessageId,
+        }));
+        streaming.stopStream(liveMessageId);
+      };
+
+      const hydrateCommittedTranscript = () => {
+        void (async () => {
+          // InferenceDone precedes the backend-owned run/session commit. Keep
+          // rendering the locally settled answer while the backend crosses that
+          // boundary, then replace the transcript from durable truth only after
+          // the roster proves this request no longer owns the worker.
+          for (let attempt = 0; attempt < 12; attempt += 1) {
+            await new Promise((resolve) => window.setTimeout(resolve, attempt === 0 ? 75 : 50));
+            if (cancelled) return;
+            await useAgentRunStore.getState().load(parentSessionId).catch(() => undefined);
+            if (cancelled) return;
+            const latest = agentRunsFor(useAgentRunStore.getState(), parentSessionId)
+              .find((candidate) => candidate.sessionId === runId)?.run;
+            if (!latest || latest.activeRequestId?.trim() !== requestId) {
+              await store.getState().loadSessionById(runId);
+              return;
+            }
+          }
+          // Bounded fallback: keep the already-settled local answer and merge
+          // whatever durable state is available rather than ever blanking it.
+          await store.getState().reconcileSession(runId);
+        })();
+      };
+
+      unregisterRenderRoll = listenForAssistantRenderSegmentRoll(requestId, (roll) => {
+        if (roll.sessionId && roll.sessionId !== runId) return;
+        const priorSnapshot = streaming.getStreamSnapshot(roll.hostMessageId);
+        const priorContent = finalAssistantContent(
+          streaming.modelFacingContent(roll.hostMessageId),
+          (priorSnapshot?.flushedContentLength ?? 0) > 0,
+          segmentContent,
+        );
+        const priorReasoning = priorSnapshot?.reasoningContent || segmentReasoning;
+
+        store.setState((state) => ({
+          messages: rollAttachedAssistantMessages(
+            state.messages,
+            roll,
+            priorContent,
+            priorReasoning,
+          ),
+          activeAssistantMessageId: roll.segmentId,
+          isStreaming: true,
+        }));
+        streaming.stopStream(roll.hostMessageId);
+        liveMessageId = roll.segmentId;
+        segmentContent = "";
+        segmentReasoning = "";
+        if (!streaming.hasStream(liveMessageId)) streaming.startStream(liveMessageId);
+        else streaming.activateStream(liveMessageId);
+        useInferenceStreamStore.getState().rerouteStreamHost(requestId, liveMessageId);
+        useSessionRuntimeStore.getState().applyEvent({
+          sessionId: runId,
+          requestId,
+          status: "streaming",
+          streamingMessageId: liveMessageId,
+        });
+
+        // The peer message is persisted before it is injected, but the mounted
+        // worker surface can learn about the rollover event before its own
+        // transcript has reconciled that message. Reconcile, then re-run the
+        // idempotent placement so chronology converges to A1 -> Agent -> A2
+        // without duplicating or clearing the live continuation.
+        void store.getState().reconcileSession(runId).then(() => {
+          store.setState((state) => ({
+            messages: rollAttachedAssistantMessages(
+              state.messages,
+              roll,
+              priorContent,
+              priorReasoning,
+            ),
+          }));
+        });
+      });
+
+      attachedRequestId = requestId;
+      await useInferenceStreamStore.getState().attachStream(runId, requestId, {
+        hostMessageId: messageId,
+        onToken: (payload) => {
+          // streamReset is control state: the attached run was already
+          // rewound to the committed boundary inside attachStream; sync the
+          // visible surface (and fire the reasoning rollback) instead of
+          // notifying with stale accumulated content.
+          if (isStreamResetToken(payload)) {
+            streaming.resetToCommittedBoundary(liveMessageId);
+            const snapshot = streaming.getStreamSnapshot(liveMessageId);
+            segmentContent = snapshot?.content ?? "";
+            segmentReasoning = snapshot?.reasoningContent ?? "";
+            return;
+          }
+          const kind = payload.kind ?? "content";
+          if (kind === "reasoning") segmentReasoning += payload.token;
+          else if (kind === "content") segmentContent += payload.token;
+          notifyStreamingMessage(liveMessageId, segmentContent, segmentReasoning);
+        },
+        onDone: (payload) => {
+          settleLiveSegment(payload.finishReason === "abort" ? "stopped" : "ready");
+          hydrateCommittedTranscript();
+        },
+        onError: () => {
+          settleLiveSegment("error");
+          hydrateCommittedTranscript();
+        },
+      });
+    };
+    void synchronize().catch((error) => {
+      console.error("[workspace] failed to attach Subagent ChatSurface", error);
+    });
+    return () => {
+      cancelled = true;
+      unregisterRenderRoll?.();
+      if (attachedRequestId) {
+        useInferenceStreamStore.getState().detachAttachedStream(runId, attachedRequestId);
+      }
+    };
+  }, [parentSessionId, runId, store]);
+
+  const adapter = useMemo<ChatSurfaceAdapter>(() => ({
+    kind: "subagent",
+    label: run.displayName,
+    sendMessage: (content) => sendSubagentSurfaceMessage(store, session, content),
+    steerActive: (content) => sendSubagentSurfaceMessage(store, session, content),
+    sendSkillMessage: async (skill, args, visible) => {
+      const attachment: SmartPasteAttachment = {
+        id: createChatMessageId("skill-attachment"),
+        filename: `skill:${skill.id}`,
+        text: skill.content,
+        characterCount: skill.content.length,
+        mode: "context",
+        createdAt: Date.now(),
+        kind: "document",
+        displayLabel: `▶ skill: ${skill.name}`,
+      };
+      const trimmedArgs = args.trim();
+      await sendSubagentSurfaceMessage(
+        store,
+        session,
+        visible?.trim() || trimmedArgs || `Apply the "${skill.name}" skill.`,
+        [attachment],
+      );
+    },
+    stopActive: async () => {
+      await stopAgentRun(runId, parentSessionId);
+      const attached = useInferenceStreamStore.getState().runsBySession[runId];
+      if (attached) useInferenceStreamStore.getState().retireAttachedStream(runId, attached.requestId);
+      await useAgentRunStore.getState().load(parentSessionId);
+      await store.getState().loadSessionById(runId);
+      return true;
+    },
+  }), [parentSessionId, run.displayName, runId, session, store]);
+
+  // P9.3: the run's operational truth panel rides above the chat timeline, so
+  // workspace/capability/result/environment/validation truth and real recovery
+  // actions are visible without opening any log.
+  return (
+    <div className="flex h-full min-h-0 flex-col">
+      {run.detail && (
+        <div className="shrink-0 px-3 pt-2">
+          <AgentRunOperationalPanel
+            session={session}
+            onError={setOperationalActionError}
+          />
+          {operationalActionError && (
+            <div className="mt-1 rounded-control border border-[rgba(201,76,76,0.5)] bg-[rgba(120,32,32,0.2)] px-2.5 py-1.5 text-label text-[var(--status-red)]">
+              {operationalActionError}
+            </div>
+          )}
+        </div>
+      )}
+      <div className="min-h-0 flex-1">
+        <WorkerAuthorityProvider
+          value={{
+            // The worker surface must represent the authority actually controlling
+            // execution: the parent session's effective posture, which run_turn
+            // derives on every turn. Displaying the run's own (never-configured)
+            // autonomous state used to show "Ask Permission" over an
+            // Autonomous-executing worker.
+            parentSessionId: run.parentSessionId,
+            runLabel: run.displayName,
+          }}
+        >
+          <ChatSurface
+            surfaceId={`run:${runId}`}
+            sessionId={runId}
+            setActiveView={setActiveView}
+            sessionAdapter={adapter}
+          />
+        </WorkerAuthorityProvider>
+      </div>
+    </div>
+  );
+}
+
+/**
+ * The shared workstation tree. Every main-agent session is just another
+ * ordinary surface in this tree, with its own session-owned panels and runs.
+ * There is no separate multi-session mode or two-session ceiling.
+ */
+function SessionWorkspaceLayout({ setActiveView }: { setActiveView: (view: ViewId) => void }) {
+  const sessionBySurface = useSurfaceFocusStore((state) => state.sessionBySurface);
+  const rosters = useAgentRunStore((state) => state.rostersBySession);
+  const runs = useMemo(() => Object.values(rosters).flatMap((roster) => roster.runs), [rosters]);
+  const byId = useMemo(() => new Map(runs.map((session) => [session.sessionId, session])), [runs]);
+  const runIdentities = useMemo(() => new Map(runs.map((session) => [session.sessionId, {
+    parentSessionId: session.run.parentSessionId,
+    displayName: session.run.displayName,
+  }])), [runs]);
+  const sessionListRefreshToken = useSessionListRefreshToken();
+  const [catalogMainDisplayNames, setCatalogMainDisplayNames] = useState<Record<string, string>>({});
+  useEffect(() => {
+    let cancelled = false;
+    void loadCatalogMainDisplayNames().then((names) => {
+      if (cancelled) return;
+      setCatalogMainDisplayNames(Object.fromEntries(names));
+    }).catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [sessionListRefreshToken]);
+  const mainDisplayNames = useMemo(() => {
+    const names = new Map<string, string>(Object.entries(catalogMainDisplayNames));
+    for (const store of allChatHistoryStores()) {
+      const state = store.getState();
+      if (state.sessionId && state.mainAgentDisplayName) names.set(state.sessionId, state.mainAgentDisplayName);
+    }
+    return names;
+  }, [catalogMainDisplayNames, sessionListRefreshToken]);
+  const [runActionError, setRunActionError] = useState<{ runId: string; message: string } | null>(null);
+  // P9.1: durable cleanup truth returned by complete-takeover — non-null means
+  // the private workspace is retained despite finalization.
+  const [takeoverCleanupWarning, setTakeoverCleanupWarning] = useState<{
+    runId: string;
+    message: string;
+  } | null>(null);
+  const storedLayout = useWorkspaceLayoutStore((state) => state.layoutsBySession[WORKSTATION_LAYOUT_ID]);
+  const moveSurface = useWorkspaceLayoutStore((state) => state.moveSurface);
+  const resizeSplit = useWorkspaceLayoutStore((state) => state.resizeSplit);
+  const fallbackLayout = useMemo(() => defaultWorkspaceLayout(), []);
+  const layout = storedLayout ?? fallbackLayout;
+  const geometry = useMemo(() => workspaceLayoutGeometry(layout), [layout]);
+  // Split ratios and active tabs change geometry, not surface ownership. Keep
+  // this list stable so dragging a divider cannot restart catalog hydration.
+  const surfaces = useWorkspaceLayoutStore(useShallow((state) =>
+    workspaceSurfaces(state.layoutsBySession[WORKSTATION_LAYOUT_ID] ?? fallbackLayout),
+  ));
+  useEffect(() => {
+    void resolveWorkstationSurfaceRunOwners(
+      surfaces,
+      sessionBySurface,
+      mainDisplayNames,
+      runIdentities,
+    );
+  }, [mainDisplayNames, runIdentities, sessionBySurface, surfaces]);
+  const containerRef = useRef<HTMLDivElement>(null);
+  const [draggingSurfaceId, setDraggingSurfaceId] = useState<string | null>(null);
+  const [dropTarget, setDropTarget] = useState<{ groupId: string; zone: WorkspaceDropZone } | null>(null);
+
+  const openCompatibleSurface = useCallback((parentSessionId: string | null, kind: Exclude<WorkspaceSurfaceKind, "main" | "subagent">) => {
+    if (!parentSessionId) return;
+    openSessionWorkspaceSurface(parentSessionId, { id: kind, kind, title: workstationPanelLabel(kind) });
+  }, []);
+
+  const openSubagent = useCallback(async (parentSessionId: string | null, runId: string) => {
+    if (!parentSessionId) return;
+    const session = byId.get(runId);
+    if (!session || session.run.parentSessionId !== parentSessionId) return;
+    // A run session gets its own persistent store, hydrated once.
+    //
+    // Hydration failing must not be the same as the user not clicking. Both
+    // callers discard this promise, so a throw in the load left the click with
+    // no surface and no message — the whole visible symptom of a crash inside
+    // `loadSessionById` was a chip that did nothing.
+    try {
+      await openSessionStore(runId);
+    } catch (error) {
+      console.error("[workspace] failed to open Subagent session", runId, error);
+      return;
+    }
+    openSessionWorkspaceSurface(parentSessionId, {
+      id: `subagent:${runId}`,
+      kind: "subagent",
+      title: session.run.displayName,
+      resourceId: runId,
+    });
+  }, [byId]);
+
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    let disposed = false;
+    void listenTauriEvent<{ parentSessionId?: string; runId?: string }>(
+      "workspace-open-subagent",
+      (event) => {
+        if (!event.payload.parentSessionId || !event.payload.runId) return;
+        void openSubagent(event.payload.parentSessionId, event.payload.runId);
+      },
+    ).then((next) => {
+      if (disposed) next();
+      else unlisten = next;
+    }).catch(() => undefined);
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [openSubagent]);
+
+  const beginResize = (splitId: string, axis: "row" | "column", rect: { x: number; y: number; width: number; height: number }, event: ReactPointerEvent) => {
+    event.preventDefault();
+    const move = (pointer: globalThis.PointerEvent) => {
+      const bounds = containerRef.current?.getBoundingClientRect();
+      if (!bounds || bounds.width <= 0 || bounds.height <= 0) return;
+      const position = axis === "row"
+        ? (pointer.clientX - bounds.left) / bounds.width
+        : (pointer.clientY - bounds.top) / bounds.height;
+      const start = axis === "row" ? rect.x : rect.y;
+      const size = axis === "row" ? rect.width : rect.height;
+      resizeSplit(WORKSTATION_LAYOUT_ID, splitId, (position - start) / size);
+    };
+    const stop = () => {
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", stop);
+    };
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", stop, { once: true });
+  };
+
+  const dropZone = (event: DragEvent<HTMLElement>): WorkspaceDropZone => {
+    const bounds = event.currentTarget.getBoundingClientRect();
+    const x = (event.clientX - bounds.left) / Math.max(1, bounds.width);
+    const y = (event.clientY - bounds.top) / Math.max(1, bounds.height);
+    if (x < 0.24) return "left";
+    if (x > 0.76) return "right";
+    if (y < 0.24) return "top";
+    if (y > 0.76) return "bottom";
+    return "center";
+  };
+
+  const showGroupChrome = surfaces.length > 1;
+  const displayNameForSurface = useCallback((surface: (typeof surfaces)[number]) => {
+    const mainSessionId = surface.kind === "main"
+      ? sessionBySurface[sessionSurfaceRoutingId(surface.id)] ?? surface.resourceId ?? null
+      : null;
+    return workstationSurfaceDisplayName(surface, mainSessionId, mainDisplayNames, runIdentities);
+  }, [mainDisplayNames, runIdentities, sessionBySurface]);
+
+  return (
+    <div
+      data-session-workspace
+      data-layout-groups={geometry.groups.length}
+      className="relative h-full w-full overflow-hidden bg-[var(--bg-base)]"
+    >
+      <LeftRail activeView="chat" setActiveView={setActiveView} />
+      <div
+        ref={containerRef}
+        data-workstation-surface-region
+        className="absolute bottom-0 left-[60px] right-0 top-0 overflow-hidden"
+      >
+      {surfaces.map((surface) => {
+        const surfaceId = sessionSurfaceRoutingId(surface.id);
+        const parentSessionId = surface.kind === "main"
+          ? sessionBySurface[surfaceId] ?? surface.resourceId ?? null
+          : surface.ownerSessionId ?? null;
+        const placement = geometry.groups.find(({ group }) => group.tabs.some((tab) => tab.id === surface.id));
+        if (!placement) return null;
+        const active = placement.group.activeId === surface.id;
+        const run = surface.kind === "subagent" && surface.resourceId ? byId.get(surface.resourceId) ?? null : null;
+        return (
+          <motion.section
+            key={surface.id}
+            data-workspace-surface={surface.id}
+            data-workspace-surface-kind={surface.kind}
+            data-workspace-surface-active={active}
+            initial={surface.kind === "main" ? false : { x: 28, opacity: 0 }}
+            animate={{ x: 0, opacity: active ? 1 : 0 }}
+            transition={{ duration: 0.18, ease: "easeOut" }}
+            aria-hidden={!active}
+            className={cn(
+              "absolute min-h-0 min-w-0 overflow-hidden border border-[var(--glass-border)] bg-[var(--bg-base)]",
+              !active && "invisible pointer-events-none",
+            )}
+            style={{
+              left: `${placement.rect.x * 100}%`,
+              top: `${placement.rect.y * 100}%`,
+              width: `${placement.rect.width * 100}%`,
+              height: `${placement.rect.height * 100}%`,
+              paddingTop: showGroupChrome ? 36 : 0,
+            }}
+          >
+            <Activity mode={active ? "visible" : "hidden"}>
+            <div className="relative h-full min-h-0 overflow-hidden">
+              {surface.kind === "main" && (
+                <MainSessionPanel
+                  surfaceId={surfaceId}
+                  parentSessionId={parentSessionId}
+                  setActiveView={setActiveView}
+                  onOpenSubagent={(runId) => void openSubagent(parentSessionId, runId)}
+                  onOpenSurface={(kind) => openCompatibleSurface(parentSessionId, kind)}
+                />
+              )}
+              {surface.kind === "subagent" && run && surface.resourceId && (
+                <SubagentChatSurface
+                  session={run}
+                  setActiveView={setActiveView}
+                />
+              )}
+              {/* Grid-hosted panels are siblings of the main pane, not children
+                  of it, so they are outside its providers exactly as the docked
+                  ones are. They belong to this workspace's own surface rather
+                  than to whichever surface has focus — clicking into a subagent
+                  pane must not repoint the parent's diff view. */}
+              {surface.kind === "diff" && (
+                <SessionPanelProviders sessionId={parentSessionId}>
+                  <div className="flex h-full min-h-0 overflow-hidden">
+                    <LiveDiffPanel />
+                  </div>
+                </SessionPanelProviders>
+              )}
+              {surface.kind === "files" && (
+                <SessionPanelProviders sessionId={parentSessionId}>
+                  <div className="flex h-full min-h-0 overflow-hidden">
+                    <CodePanel />
+                  </div>
+                </SessionPanelProviders>
+              )}
+              {surface.kind === "artifacts" && (
+                <SessionPanelProviders sessionId={parentSessionId}>
+                  <div className="flex h-full min-h-0 w-full overflow-hidden"><ArtifactsTab /></div>
+                </SessionPanelProviders>
+              )}
+              {surface.kind === "browser" && (
+                <SessionPanelProviders sessionId={parentSessionId}>
+                  <div className="flex h-full min-h-0 flex-col overflow-hidden">
+                    <BrowserPanePanel
+                      isActive={active}
+                      onPopOut={() => parentSessionId && void detachPanel("browser", parentSessionId)}
+                      onClose={() => closeWorkstationView(surface)}
+                    />
+                  </div>
+                </SessionPanelProviders>
+              )}
+              {surface.kind === "console" && (
+                <SessionPanelProviders sessionId={parentSessionId}>
+                  <div className="flex h-full min-h-0 flex-col overflow-hidden">
+                    <BuiltInConsolePanel mode="docked" PanelChrome={({ children }) => <>{children}</>} />
+                  </div>
+                </SessionPanelProviders>
+              )}
+              {surface.kind === "agents" && (
+                <SessionPanelProviders sessionId={parentSessionId}>
+                  <div className="flex h-full min-h-0 overflow-hidden">
+                    <AgentRunSurface parentSessionId={parentSessionId} />
+                  </div>
+                </SessionPanelProviders>
+              )}
+              {surface.kind === "projectRoot" && (
+                <SessionPanelProviders sessionId={parentSessionId}>
+                  <div className="flex h-full min-h-0 overflow-hidden">
+                    <CodeFilesDrawer />
+                  </div>
+                </SessionPanelProviders>
+              )}
+            </div>
+            </Activity>
+          </motion.section>
+        );
+      })}
+
+      {showGroupChrome && geometry.groups.map(({ group, rect }) => {
+        const activeSurface = group.tabs.find((tab) => tab.id === group.activeId) ?? group.tabs[0];
+        const activeRun = activeSurface?.kind === "subagent" && activeSurface.resourceId
+          ? byId.get(activeSurface.resourceId) ?? null
+          : null;
+        return (
+          <div
+            key={group.id}
+            data-workspace-tab-group={group.id}
+            className="absolute z-50 flex h-9 min-w-0 items-center border border-[var(--glass-border)] bg-[rgba(24,24,28,0.94)] px-1 backdrop-blur-[24px]"
+            style={{ left: `${rect.x * 100}%`, top: `${rect.y * 100}%`, width: `${rect.width * 100}%` }}
+          >
+            <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto">
+              {group.tabs.map((surface) => {
+                const run = surface.kind === "subagent" && surface.resourceId ? byId.get(surface.resourceId) ?? null : null;
+                const displayName = displayNameForSurface(surface);
+                return (
+                  <div
+                    key={surface.id}
+                    draggable
+                    data-workspace-tab={surface.id}
+                    data-active={surface.id === group.activeId}
+                    onDragStart={(event) => {
+                      event.dataTransfer.effectAllowed = "move";
+                      event.dataTransfer.setData("application/x-codedweller-workspace-surface", surface.id);
+                      // Deferred a frame ON PURPOSE. Setting this synchronously
+                      // re-renders during `dragstart`, which mounts the drop
+                      // overlays and disturbs the node the drag began on --
+                      // and Chromium cancels a drag whose source is replaced
+                      // mid-flight. Measured over CDP with a real mouse
+                      // gesture: `dragstart` fired, `dragend` followed with no
+                      // `dragover` between, and the drop overlays never
+                      // mounted. So the whole docking layer -- split zones,
+                      // moveSurface, the overlays themselves -- was reachable
+                      // only by a gesture that killed itself on contact.
+                      requestAnimationFrame(() => setDraggingSurfaceId(surface.id));
+                    }}
+                    onDragEnd={() => {
+                      setDraggingSurfaceId(null);
+                      setDropTarget(null);
+                    }}
+                    className={cn(
+                      "flex h-8 shrink-0 items-center rounded-control border border-[var(--glass-border)] text-label text-[var(--text-muted)]",
+                      surface.id === group.activeId && "bg-[rgba(255,255,255,0.05)] text-[var(--text-primary)]",
+                    )}
+                  >
+                    <button type="button" onClick={() => focusWorkstationView(surface)} className="flex h-full items-center gap-2 px-3">
+                      <span>{displayName}</span>
+                      {run && <span className="text-micro">{runStatusLabel(run.run)}</span>}
+                    </button>
+                    {(
+                        <button
+                          type="button"
+                          aria-label={`Close ${displayName} view`}
+                        onClick={() => closeWorkstationView(surface)}
+                        className="mr-1 rounded p-0.5 hover:bg-[rgba(255,255,255,0.08)]"
+                      >
+                        <X size={11} />
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+            {activeRun && <WorkstationRunActions activeRun={activeRun} onError={(message) => setRunActionError(message ? { runId: activeRun.sessionId, message } : null)} onCleanupWarning={setTakeoverCleanupWarning} />}
+            {activeRun && activeRun.run.integrationState === "conflict" && activeRun.run.conflictPaths && activeRun.run.conflictPaths.length > 0 && (
+              <div className="pointer-events-none absolute right-2 top-10 z-[70] max-w-md rounded-control border border-[var(--glass-border)] bg-[rgba(20,20,24,0.92)] px-3 py-2 text-label text-[var(--text-primary)] shadow-lg">
+                Integration conflict — nothing was integrated. Conflicting files: {activeRun.run.conflictPaths.join(", ")}
+              </div>
+            )}
+            {activeRun && activeRun.run.cleanup && activeRun.run.cleanup.status !== "not_requested" && activeRun.run.cleanup.status !== "removed" && (
+              <div className="pointer-events-none absolute right-2 top-10 z-[70] mt-9 max-w-md rounded-control border border-[var(--glass-border)] bg-[rgba(20,20,24,0.92)] px-3 py-2 text-label text-[var(--text-primary)] shadow-lg">
+                {activeRun.run.cleanup.status === "failed"
+                  ? activeRun.run.cleanup.failure?.retryable
+                    ? "Workspace cleanup failed — the private workspace is retained. Retry cleanup from the run panel."
+                    : "Workspace cleanup failed — the private workspace is retained and requires manual recovery."
+                  : "Workspace cleanup in progress — the private workspace has not been removed yet."}
+              </div>
+            )}
+            {activeRun && activeRun.run.fallout?.disposition === "unresolved" && (
+              <div className="pointer-events-none absolute right-2 top-10 z-[70] mt-[72px] max-w-md rounded-control border border-[var(--glass-border)] bg-[rgba(20,20,24,0.92)] px-3 py-2 text-label text-[var(--text-primary)] shadow-lg">
+                Unresolved command fallout (Worker Result r{activeRun.run.fallout.resultRevision}) — the private workspace is retained until the fallout receives an explicit disposition.
+              </div>
+            )}
+            {activeRun && activeRun.run.workerTruthUnavailable && (
+              <div className="pointer-events-none absolute right-2 top-10 z-[70] mt-[108px] max-w-md rounded-control border border-[var(--glass-border)] bg-[rgba(20,20,24,0.92)] px-3 py-2 text-label text-[var(--text-primary)] shadow-lg">
+                Worker state unavailable — Code Dweller could not read this run&apos;s durable workspace metadata.
+              </div>
+            )}
+            {activeRun && takeoverCleanupWarning?.runId === activeRun.sessionId && (
+              <div className="pointer-events-none absolute right-2 top-10 z-[70] max-w-md rounded-control border border-[rgba(201,168,76,0.45)] bg-[rgba(20,20,24,0.92)] px-3 py-2 text-label text-[var(--text-primary)] shadow-lg">
+                {takeoverCleanupWarning.message}
+              </div>
+            )}
+            {activeRun && runActionError?.runId === activeRun.sessionId && takeoverActionErrorGroupId(geometry.groups, runActionError.runId) === group.id && (
+              <div data-takeover-action-error-run={activeRun.sessionId} className="pointer-events-none absolute right-2 top-10 z-[70] max-w-md rounded-control border border-[var(--glass-border)] bg-[rgba(20,20,24,0.96)] px-3 py-2 text-label text-[var(--text-primary)] shadow-lg">
+                {runActionError.message}
+              </div>
+            )}
+            {/* Every tile that came from a panel can leave the window again,
+                so the detach affordance follows the tab rather than being
+                special-cased to the two kinds that used to have it. */}
+            {activeSurface && detachablePanelForSurface(activeSurface.kind) && (
+              <button
+                type="button"
+                title={`Detach ${displayNameForSurface(activeSurface)}`}
+                onClick={() => {
+                  const panelId = detachablePanelForSurface(activeSurface.kind);
+                  if (activeSurface.ownerSessionId && panelId) void detachPanel(panelId, activeSurface.ownerSessionId);
+                }}
+                className="rounded p-1 text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+              >
+                <ExternalLink size={12} />
+              </button>
+            )}
+          </div>
+        );
+      })}
+
+      {geometry.splits.map(({ split, rect }) => (
+        <button
+          key={split.id}
+          type="button"
+          aria-label={split.axis === "row" ? "Resize vertical workspace divider" : "Resize horizontal workspace divider"}
+          data-workspace-divider={split.id}
+          data-workspace-divider-axis={split.axis}
+          onPointerDown={(event) => beginResize(split.id, split.axis, rect, event)}
+          className={cn(
+            "absolute z-[60] bg-transparent transition hover:bg-[rgba(var(--mode-accent-rgb),0.32)]",
+            split.axis === "row" ? "w-1.5 cursor-col-resize" : "h-1.5 cursor-row-resize",
+          )}
+          style={split.axis === "row" ? {
+            left: `calc(${(rect.x + rect.width * split.ratio) * 100}% - 3px)`,
+            top: `${rect.y * 100}%`,
+            height: `${rect.height * 100}%`,
+          } : {
+            left: `${rect.x * 100}%`,
+            top: `calc(${(rect.y + rect.height * split.ratio) * 100}% - 3px)`,
+            width: `${rect.width * 100}%`,
+          }}
+        />
+      ))}
+
+      {draggingSurfaceId && geometry.groups.map(({ group, rect }) => (
+        <div
+          key={`drop-${group.id}`}
+          data-workspace-drop-group={group.id}
+          data-workspace-drop-zone={dropTarget?.groupId === group.id ? dropTarget.zone : undefined}
+          onDragOver={(event) => {
+            event.preventDefault();
+            event.dataTransfer.dropEffect = "move";
+            setDropTarget({ groupId: group.id, zone: dropZone(event) });
+          }}
+          onDrop={(event) => {
+            event.preventDefault();
+            const surfaceId = event.dataTransfer.getData("application/x-codedweller-workspace-surface") || draggingSurfaceId;
+            const zone = dropZone(event);
+            const movedSurface = surfaces.find((surface) => surface.id === surfaceId);
+            moveSurface(WORKSTATION_LAYOUT_ID, surfaceId, group.id, zone);
+            if (movedSurface) focusWorkstationView(movedSurface);
+            setDraggingSurfaceId(null);
+            setDropTarget(null);
+          }}
+          className="absolute z-[80] border border-dashed border-[rgba(var(--mode-accent-rgb),0.3)] bg-[rgba(var(--mode-accent-rgb),0.04)]"
+          style={{
+            left: `${rect.x * 100}%`,
+            top: `${rect.y * 100}%`,
+            width: `${rect.width * 100}%`,
+            height: `${rect.height * 100}%`,
+          }}
+        >
+          {dropTarget?.groupId === group.id && (
+            <div
+              // `pointer-events-none` is load-bearing, not cosmetic. This
+              // highlight mounts on the FIRST dragover, directly under the
+              // cursor. Without this it becomes the hit-test target, and a
+              // freshly mounted node under a live drag breaks the sequence:
+              // measured as dragstart -> dragenter -> dragover -> dragenter ->
+              // dragend, with no second dragover and no drop at all. A drop
+              // only occurs if `dragover` called `preventDefault()`, so losing
+              // dragover means the browser rejects the drop and the tab springs
+              // back. The whole docking layer was unreachable because its own
+              // feedback swallowed the events that would have completed it.
+              className={cn(
+                "pointer-events-none absolute rounded border border-[var(--mode-accent)] bg-[rgba(var(--mode-accent-rgb),0.14)]",
+                dropTarget.zone === "center" && "inset-[18%]",
+                dropTarget.zone === "left" && "inset-y-2 left-2 w-[38%]",
+                dropTarget.zone === "right" && "inset-y-2 right-2 w-[38%]",
+                dropTarget.zone === "top" && "inset-x-2 top-2 h-[38%]",
+                dropTarget.zone === "bottom" && "inset-x-2 bottom-2 h-[38%]",
+              )}
+            />
+          )}
+        </div>
+      ))}
+      </div>
+    </div>
+  );
+}
+
+function WorkstationRunActions({ activeRun, onError, onCleanupWarning }: { activeRun: AgentRunSession; onError: (error: string | null) => void; onCleanupWarning: (warning: { runId: string; message: string } | null) => void }) {
+  const parentStore = findChatHistoryStore(activeRun.run.parentSessionId)!;
+  const activeTakeoverRunId = parentStore((state) => state.activeTakeoverRunId);
+  const refreshRuns = () => useAgentRunStore.getState().load(activeRun.run.parentSessionId);
+  const setTakeoverCustody = (runId: string | null) => parentStore.setState({ activeTakeoverRunId: runId });
+  const setRunActionError = onError;
+  const onErrorRef = useRef(onError);
+  onErrorRef.current = onError;
+  const parentRuns = useAgentRunStore((state) => agentRunsFor(state, activeRun.run.parentSessionId));
+  const [takeoverBlockers, setTakeoverBlockers] = useState<TakeoverDependencyBlocker[]>([]);
+  const [settlingChildId, setSettlingChildId] = useState<string | null>(null);
+  const isCurrentTakeover = activeRun.run.status === "taken_over" && activeRun.sessionId === activeTakeoverRunId;
+  const refreshTakeoverBlockers = useCallback(async () => {
+    if (!isCurrentTakeover) return;
+    try {
+      setTakeoverBlockers(await takeoverDependencyBlockers(activeRun.sessionId, activeRun.run.parentSessionId));
+    } catch (error) {
+      onErrorRef.current(`Could not inspect takeover dependencies: ${describeError(error)}`);
+    }
+  }, [activeRun.sessionId, activeRun.run.parentSessionId, isCurrentTakeover]);
+  useEffect(() => {
+    if (!isCurrentTakeover) {
+      setTakeoverBlockers([]);
+      return;
+    }
+    void refreshTakeoverBlockers();
+  }, [isCurrentTakeover, refreshTakeoverBlockers]);
+  const failedSharedChildren = failedSharedTakeoverChildren(parentRuns, takeoverBlockers, activeRun.sessionId);
+  const settleFailedChild = async (child: AgentRunSession) => {
+    if (settlingChildId || !isCurrentTakeover) return;
+    setSettlingChildId(child.sessionId);
+    setRunActionError(null);
+    try {
+      await settleTakeoverFailedChild(child.sessionId, activeRun.run.parentSessionId, activeRun.sessionId);
+      await refreshRuns();
+      await refreshTakeoverBlockers();
+    } catch (error) {
+      setRunActionError(`Failed child ${child.run.displayName} could not be settled: ${describeError(error)}`);
+    } finally {
+      setSettlingChildId(null);
+    }
+  };
+  const sourceDisposition = activeRun.run.detail?.result.sourceDisposition ?? null;
+  const reviewActionCopy = sourceDisposition === "pending_private_integration"
+    ? { accept: "Integrate & accept", discard: "Discard private result" }
+    : sourceDisposition === "already_in_effective_workspace" || sourceDisposition === "no_source_changes"
+      ? { accept: "Acknowledge", discard: "Dismiss review" }
+      : null;
+  return (
+              <div className="flex shrink-0 items-center gap-1 px-1">
+                {activeRun.run.status === "ready_for_review" && reviewActionCopy && (
+                  <>
+                    <button
+                      type="button"
+                      data-worker-result-review-action="accept"
+                      data-worker-result-source-disposition={sourceDisposition}
+                      onClick={() => {
+                        setRunActionError(null);
+                        void acceptAgentRun(activeRun.sessionId, activeRun.run.parentSessionId)
+                          .then(refreshRuns)
+                          .catch(() => setRunActionError(
+                            sourceDisposition === "pending_private_integration"
+                              ? "Private result could not be integrated and accepted. Review its integration and retained-output state."
+                              : "Worker Result could not be acknowledged. Review its retained-output state.",
+                          ));
+                      }}
+                      className="rounded-control px-2 py-1 text-label text-[var(--status-green)] hover:bg-[rgba(255,255,255,0.05)]"
+                    >
+                      {reviewActionCopy.accept}
+                    </button>
+                    <button
+                      type="button"
+                      data-worker-result-review-action="discard"
+                      data-worker-result-source-disposition={sourceDisposition}
+                      onClick={() => {
+                        setRunActionError(null);
+                        void discardAgentRun(activeRun.sessionId, activeRun.run.parentSessionId)
+                          .then(refreshRuns)
+                          .catch(() => setRunActionError(
+                            sourceDisposition === "pending_private_integration"
+                              ? "Private result could not be discarded safely."
+                              : "Worker Result review could not be dismissed.",
+                          ));
+                      }}
+                      className="rounded-control px-2 py-1 text-label text-[var(--text-muted)] hover:bg-[rgba(255,255,255,0.05)]"
+                    >
+                      {reviewActionCopy.discard}
+                    </button>
+                  </>
+                )}
+                {activeRun.run.status === "ready_for_review" && !reviewActionCopy && (
+                  <span className="px-2 py-1 text-label text-[var(--status-red)]">
+                    Result source disposition unavailable
+                  </span>
+                )}
+                {isCurrentTakeover && (
+                  <>
+                    {failedSharedChildren.map((child) => (
+                      <button
+                        key={child.sessionId}
+                        type="button"
+                        data-takeover-settle-failed-child={child.sessionId}
+                        disabled={settlingChildId !== null}
+                        title={`Settle ${child.run.status} shared reviewer ${child.run.displayName}: discard its pending review, preserve edits already in this takeover workspace. Does not discard the taken-over workspace.`}
+                        onClick={() => void settleFailedChild(child)}
+                        className="rounded-control px-2 py-1 text-label text-[var(--status-amber)] hover:bg-[rgba(255,255,255,0.05)] disabled:opacity-50"
+                      >
+                        {settlingChildId === child.sessionId ? "Settling…" : `Settle failed ${child.run.displayName}`}
+                      </button>
+                    ))}
+                    <button type="button" title="Refresh takeover dependencies" onClick={() => void refreshTakeoverBlockers()} className="rounded-control px-2 py-1 text-label text-[var(--text-muted)] hover:bg-[rgba(255,255,255,0.05)]">Refresh blockers</button>
+                    <button type="button" onClick={() => {
+                      setRunActionError(null);
+                      onCleanupWarning(null);
+                      void completeTakeoverAgentRun(activeRun.sessionId, activeRun.run.parentSessionId)
+                        .then((result) => {
+                          // P9.1: non-null cleanupWarning means the integrated
+                          // result is complete but the private workspace was
+                          // NOT cleanly removed — surface it, never as success.
+                          onCleanupWarning(result.cleanupWarning
+                            ? {
+                                runId: activeRun.sessionId,
+                                message: "Takeover completed, but private workspace cleanup did not finish. The workspace was retained.",
+                              }
+                            : null);
+                          return refreshRuns();
+                        })
+                        .then(() => setTakeoverCustody(null))
+                        .catch((error) => {
+                          setRunActionError(`Takeover could not be completed: ${describeError(error)}`);
+                          void refreshTakeoverBlockers();
+                        });
+                    }} className="rounded-control px-2 py-1 text-label text-[var(--status-green)] hover:bg-[rgba(255,255,255,0.05)]">Complete takeover</button>
+                    <button type="button" onClick={() => {
+                      setRunActionError(null);
+                      onCleanupWarning(null);
+                      void discardTakeoverAgentRun(activeRun.sessionId, activeRun.run.parentSessionId)
+                        .then(refreshRuns).then(() => setTakeoverCustody(null))
+                        .catch(() => setRunActionError("Taken-over work could not be discarded safely."));
+                    }} className="rounded-control px-2 py-1 text-label text-[var(--text-muted)] hover:bg-[rgba(255,255,255,0.05)]">Discard</button>
+                  </>
+                )}
+                {canStopRun(activeRun.run.status) && (
+                  <button type="button" onClick={() => void stopAgentRun(activeRun.sessionId, activeRun.run.parentSessionId).then(refreshRuns)} className="rounded-control px-2 py-1 text-label text-[var(--text-muted)] hover:bg-[rgba(255,255,255,0.05)]">Stop</button>
+                )}
+                {canTakeoverRun(activeRun.run.status) && (
+                  <button type="button" onClick={() => {
+                    setRunActionError(null);
+                    void takeoverAgentRun(activeRun.sessionId, activeRun.run.parentSessionId)
+                      .then(refreshRuns).then(() => setTakeoverCustody(activeRun.sessionId))
+                      .catch(() => setRunActionError("Run custody could not be transferred."));
+                  }} className="rounded-control px-2 py-1 text-label text-[var(--text-secondary)] hover:bg-[rgba(255,255,255,0.05)]">Take over</button>
+                )}
+              </div>
+            );
+}
+
+function MainSessionPanel({ surfaceId, parentSessionId, setActiveView, onOpenSubagent, onOpenSurface }: {
+  surfaceId: string;
+  parentSessionId: string | null;
+  setActiveView: (view: ViewId) => void;
+  onOpenSubagent: (runId: string) => void;
+  onOpenSurface: (kind: Exclude<WorkspaceSurfaceKind, "main" | "subagent">) => void;
+}) {
+  // One Workspace in every mode. Caveman projects the ZCode Office interface;
+  // Agentic Caveman and Code Dweller project the Coding interface. Precedence
+  // (plan §4.5): the user's own persisted choice for this session, then automatic
+  // arrival. Arrival is something new happening in the foreground session —
+  // a delegated run or an output in Agentic/Code (Caveman's panel is on
+  // demand), a plan's task list in every mode — never a mode switch, and
+  // never a background session.
+  const mode = useSurfaceChatStore(surfaceId, parentSessionId)((state) => state.interactionMode);
+  const policy = modeExperiencePolicy(mode);
+  const paneChoice = useWorkspaceDisclosureStore((state) => workspaceDisclosureFor(state, parentSessionId).pane);
+  // Every visible Main surface restores its own session's choices, not only
+  // the focused one.
+  useEffect(() => {
+    if (parentSessionId) void loadWorkspaceDisclosure(parentSessionId).catch(() => undefined);
+  }, [parentSessionId]);
+  const foreground = useFocusedSessionId() === parentSessionId;
+  const runCount = useAgentRunStore((state) =>
+    agentRunsFor(state, parentSessionId)
+      .map(toWorkspaceRunInput)
+      .filter((run) => classifyRun(run).lifecycle !== "historical")
+      .length
+  );
+  const outputCount = usePlanArtifactStore((state) => {
+    if (!parentSessionId) return 0;
+    const projection = planProjectionForSession(state, parentSessionId);
+    return (projection.current ? 1 : 0) + (projection.summary ? 1 : 0) + projection.deliverables.length;
+  });
+  const taskCount = usePlanArtifactStore((state) => planProjectionForSession(state, parentSessionId).tasks.length);
+  const [arrived, setArrived] = useState(false);
+  const arrivalRef = useRef({ sessionId: parentSessionId, runs: runCount, outputs: outputCount, tasks: taskCount });
+  useEffect(() => {
+    const previous = arrivalRef.current;
+    arrivalRef.current = { sessionId: parentSessionId, runs: runCount, outputs: outputCount, tasks: taskCount };
+    if (previous.sessionId !== parentSessionId) {
+      // A different session in this surface: its history is not an arrival.
+      setArrived(false);
+      return;
+    }
+    if (!foreground) return;
+    const tasksArrived = previous.tasks === 0 && taskCount > 0;
+    const workArrived = policy.promoteSubagents && (runCount > previous.runs || outputCount > previous.outputs);
+    if (tasksArrived || workArrived) setArrived(true);
+    // The policy is read at arrival time on purpose: a mode switch is not an
+    // arrival and must not re-run this.
+  }, [parentSessionId, runCount, outputCount, taskCount, foreground]);
+  const meaningful = runCount > 0 || outputCount > 0 || taskCount > 0;
+  const workspaceOpen = paneChoice ?? arrived;
+  const [workstationMenuOpen, setWorkstationMenuOpen] = useState(false);
+  const setWorkspaceChoice = (open: boolean) => {
+    if (!parentSessionId) {
+      setArrived(open);
+      return;
+    }
+    useWorkspaceDisclosureStore.getState().setPaneOpen(parentSessionId, open);
+    void persistWorkspaceDisclosure(parentSessionId).catch(() => undefined);
+  };
+  return (
+    <ChatSurface
+      surfaceId={surfaceId}
+      sessionId={parentSessionId}
+      setActiveView={setActiveView}
+      chromeToggles={<>
+        <BrowserToggle sessionId={parentSessionId} />
+        <SurfaceChromeToggle
+          kind="workspace"
+          icon={LayoutList}
+          label={policy.workspaceTitle}
+          open={workspaceOpen}
+          hasContent={meaningful}
+          onToggle={() => setWorkspaceChoice(!workspaceOpen)}
+        />
+        <WorkstationMenuControl open={workstationMenuOpen} onOpenChange={setWorkstationMenuOpen} />
+      </>}
+      workspace={workspaceOpen && !workstationMenuOpen && <ParentWorkspacePane parentSessionId={parentSessionId} onOpenSubagent={onOpenSubagent} onOpenSurface={onOpenSurface} />}
+    />
+  );
+}
+
+/**
+ * The workstation overflow menu.
+ *
+ * Replaces a bare "+" that could only do one thing. Adding a session panel is
+ * still here, alongside the destinations that used to be a second entrance in
+ * the Tools drawer. Cave Painting dispatches the same event the Ctrl+Alt+P
+ * shortcut does rather than reaching into the overlay a second way.
+ */
+function WorkstationMenuControl({
+  open,
+  onOpenChange,
+}: {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+}) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const items = buildWorkstationMenuItems(true);
+
+  useEffect(() => {
+    if (!open) return;
+    const onPointerDown = (event: Event) => {
+      const target = event.target;
+      if (target instanceof Element && !target.closest("[data-workstation-menu]")) onOpenChange(false);
+    };
+    const onKeyDown = (event: Event) => {
+      if ((event as globalThis.KeyboardEvent).key === "Escape") onOpenChange(false);
+    };
+    window.addEventListener("mousedown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("mousedown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [onOpenChange, open]);
+
+  const run = (action: WorkstationMenuAction) => {
+    onOpenChange(false);
+    if (action === "newSessionPanel") {
+      setBusy(true);
+      setError(null);
+      void createSessionInWorkstation()
+        .catch((reason) => setError(describeError(reason)))
+        .finally(() => setBusy(false));
+      return;
+    }
+    if (action === "cavePainting") {
+      window.dispatchEvent(new CustomEvent("cave-paintings:open"));
+      return;
+    }
+    void togglePanelDocked(action).catch(() => undefined);
+  };
+
+  return (
+    <div data-workstation-menu className="relative">
+      <button
+        type="button"
+        data-workstation-menu-toggle
+        title="More"
+        aria-label="More"
+        aria-expanded={open}
+        disabled={busy}
+        onClick={() => onOpenChange(!open)}
+        className="flex h-[30px] w-[30px] items-center justify-center rounded-panel text-[var(--text-muted)] transition hover:bg-[rgba(231,229,224,0.09)] hover:text-[var(--text-secondary)] disabled:opacity-50"
+      >
+        <MoreVertical size={14} />
+      </button>
+      {open && (
+        <div
+          role="menu"
+          className="absolute right-0 top-9 z-50 min-w-[196px] overflow-hidden rounded-overlay border border-[var(--glass-border-hi)] bg-[rgba(28,28,32,0.94)] py-1 shadow-[0_18px_44px_rgba(0,0,0,0.5)] backdrop-blur-[24px]"
+        >
+          {items.map((item) => (
+            <button
+              key={item.action}
+              type="button"
+              role="menuitem"
+              data-workstation-menu-action={item.action}
+              onClick={() => run(item.action)}
+              className="flex w-full items-center gap-3 px-3 py-1.5 text-left text-meta text-[var(--text-secondary)] transition hover:bg-[rgba(255,255,255,0.06)] hover:text-[var(--text-primary)]"
+            >
+              <span className="min-w-0 flex-1 truncate">{item.title}</span>
+              {item.keyHint && (
+                <span className="mono shrink-0 text-micro text-[var(--text-muted)]">{item.keyHint}</span>
+              )}
+            </button>
+          ))}
+        </div>
+      )}
+      {error && <span role="alert" className="absolute right-0 top-9 rounded-panel bg-[var(--bg-base)] p-2 text-meta text-[var(--status-red)]">{error}</span>}
+    </div>
+  );
+}
+
+function ChatSurface({
+  surfaceId,
+  sessionId,
+  setActiveView,
+  sessionAdapter,
+  workspace,
+  chromeToggles,
+}: {
+  /** Opaque routing identity. A third surface is another id, nothing more. */
+  surfaceId: string;
+  /** The session this surface displays. Its store is resolved from this id. */
+  sessionId: string | null;
+  setActiveView: (view: ViewId) => void;
+  sessionAdapter?: ChatSurfaceAdapter;
+  workspace?: ReactNode;
+  /** Session and panel controls in the top-right row. */
+  chromeToggles?: ReactNode;
+}) {
+  useTransitionLifecycle("ChatSurface");
+  // A surface renders the store belonging to the session it is routed to. It
+  // does not hold a store of its own, so switching what it shows changes which
+  // store it renders rather than replacing one store's contents.
+  const chatStore = useSurfaceChatStore(surfaceId, sessionId);
+  const surfaceSessionId = chatStore((state) => state.sessionId);
+  const codeModeStore = useOwnedCodeModeStore(surfaceId, sessionId, surfaceSessionId);
+  const setSurfaceSession = useSurfaceFocusStore((state) => state.setSurfaceSession);
+  const focusSurface = useSurfaceFocusStore((state) => state.focusSurface);
+  const registerPermissionSurface = usePermissionSurfaceRegistry(
+    (state) => state.register,
+  );
+  // Routing is presentation: it records which session this surface shows so
+  // app-level chrome can describe it. Nothing session-owned reads it.
+  useEffect(() => {
+    setSurfaceSession(surfaceId, surfaceSessionId);
+  }, [setSurfaceSession, surfaceId, surfaceSessionId]);
+  useEffect(
+    () => registerPermissionSurface(surfaceSessionId),
+    [registerPermissionSurface, surfaceSessionId],
+  );
+  const [showContextDetails, setShowContextDetails] = useState(false);
+  const sessionTitle = chatStore((state) => state.sessionTitle);
+  useEffect(() => {
+    useWorkspaceLayoutStore.getState().bindSessionSurface(surfaceId, surfaceSessionId, sessionTitle || "New session");
+  }, [surfaceId, surfaceSessionId, sessionTitle]);
+  const incognito = chatStore((state) => state.incognito);
+  const interactionMode = chatStore((state) => state.interactionMode);
+  const setInteractionMode = chatStore((state) => state.setInteractionMode);
+  const messages = chatStore((state) => state.messages);
   const theme = modeTheme[interactionMode];
-  const ModeIcon = modeIcons[interactionMode];
   const reflowStyle = useChatReflowStyle();
+  const contentLeft = "var(--chat-reflow-left)";
   const modeStyle = {
     "--mode-accent": theme.accentVar,
     "--mode-accent-rgb": theme.accentRgb,
@@ -782,26 +3318,13 @@ function ChatSurface({ setActiveView }: { setActiveView: (view: ViewId) => void 
     void setInteractionMode(mode).catch(() => undefined);
   };
 
-  // Mode changes open the panels that mode needs. There is a single unified
-  // viewport panel; only the side panel (task board vs project root) differs.
-  useEffect(() => {
-    if (interactionMode === "agentic") {
-      // Task board opens first so the viewport (the wider panel) takes the
-      // rightmost slot and the board sits to its left.
-      void openPanelDocked("taskBoard");
-      if (agentViewportOpenByDefault) void openPanelDocked("viewport");
-    }
-    if (interactionMode === "code") {
-      if (agentViewportOpenByDefault) void openPanelDocked("viewport");
-      void openPanelDocked("projectRoot");
-      // The built-in console stays opt-in via the tools rail; code mode no
-      // longer auto-opens or auto-starts it.
-    }
-  }, [agentViewportOpenByDefault, interactionMode]);
-
   return (
+    <ChatHistoryStoreProvider store={chatStore}>
+    <CodeModeStoreProvider store={codeModeStore}>
     <div
+      onPointerDownCapture={() => focusSurface(surfaceId)}
       data-chat-surface="true"
+      data-chat-reflow-host
       data-interaction-mode={interactionMode}
       style={modeStyle}
       className="relative h-full w-full overflow-hidden bg-[var(--bg-base)]"
@@ -809,66 +3332,87 @@ function ChatSurface({ setActiveView }: { setActiveView: (view: ViewId) => void 
       <Ambient />
       <div
         aria-hidden
-        className="pointer-events-none absolute left-[60px] right-0 top-0 z-20 h-[2px] bg-[linear-gradient(90deg,transparent,rgba(var(--mode-accent-rgb),0.55),transparent)] transition-[background] duration-[250ms] ease-in-out"
+        style={{ left: contentLeft }}
+        className="pointer-events-none absolute right-0 top-0 z-20 h-[2px] bg-[linear-gradient(90deg,transparent,rgba(var(--mode-accent-rgb),0.55),transparent)] transition-[background] duration-[250ms] ease-in-out"
       />
-      <LeftRail activeView="chat" setActiveView={setActiveView} chatChrome />
+      {chromeToggles && (
+        <div className="absolute right-3 top-2 z-30 flex items-center gap-1">
+          {chromeToggles}
+        </div>
+      )}
+      {workspace}
       {messages.length === 0 ? (
-        <NewSessionEmptyState />
+        <NewSessionEmptyState contentLeft={contentLeft} />
       ) : (
         <>
+          {/* No mode chip: the composer already carries the mode, and no
+              "active" either — every open session reported it, including ones
+              untouched since yesterday, so it distinguished nothing. Private
+              still shows, because that one is a real state. */}
           <TopStrip
             title={sessionTitle || "New session"}
-            titleMeta={
-              <span data-mode-topstrip-chip="true">
-                <Chip tone={theme.tone} icon={<ModeIcon size={11} />} label={theme.label} />
-              </span>
-            }
-            subtitle={incognito ? "· private" : "· active"}
+            subtitle={incognito ? "· private" : undefined}
             right={incognito ? <IncognitoBadge /> : undefined}
             showActiveModel={false}
+            leftInset={contentLeft}
           />
-          <ActiveCavemanSession />
+          <ActiveCavemanSession contentLeft={contentLeft} agentLabel={sessionAdapter?.label} />
         </>
       )}
       <ChatBubble
+        contentLeft={contentLeft}
         mode={interactionMode}
         isEmptySession={messages.length === 0}
         contextOpen={showContextDetails}
         onContextToggle={() => setShowContextDetails((value) => !value)}
         onModeChange={handleModeChange}
         onOpenModelCenter={() => setActiveView("models")}
+        sessionAdapter={sessionAdapter}
       />
+      <PermissionPrompt />
+      <AskUserPrompt />
     </div>
+    </CodeModeStoreProvider>
+    </ChatHistoryStoreProvider>
   );
 }
 
+/**
+ * What is left of the floating dock: the bridge off it.
+ *
+ * Every panel is a workspace surface now, so this draws nothing. Sessions
+ * saved while panels were still asides still carry `mode: "docked"`, and
+ * re-opening through `openPanelDocked` is the conversion — it routes the panel
+ * into the split tree and clears the stale mode, once, on the load that finds
+ * it. Without this they would come back as panels with nowhere to be drawn.
+ */
 function PanelDockLayer() {
   useTransitionLifecycle("PanelDockLayer");
   const panels = useSessionUiStore((state) => state.panels);
-  const dockOrder = useSessionUiStore((state) => state.dockOrder);
-  const panelDockWidth = useSessionUiStore((state) => state.panelDockWidth);
-  // Project Root docks on the left edge (rendered by PanelOverlay); every other
-  // docked panel stacks against the right edge. The most recently opened panel
-  // takes the rightmost slot and earlier ones shift left, so e.g. Task Board
-  // and Viewport sit side by side.
-  const ordered = [...dockOrder];
-  for (const panelId of PANEL_IDS) {
-    if (panels[panelId].mode === "docked" && !ordered.includes(panelId)) ordered.push(panelId);
-  }
-  const rightDocked = ordered
-    .reverse()
-    .filter((panelId) => panelId !== "projectRoot" && panels[panelId].mode === "docked");
-  let rightOffset = 0;
+  const activeSessionId = useSessionUiStore((state) => state.activeSessionId);
+  useEffect(() => {
+    if (!activeSessionId) return;
+    for (const panelId of PANEL_IDS) {
+      if (panels[panelId].mode === "docked" && isWorkspaceHostedPanel(panelId)) {
+        void openPanelDocked(panelId, activeSessionId);
+      }
+    }
+  }, [activeSessionId, panels]);
+  return null;
+}
 
-  return (
-    <AnimatePresence initial={false}>
-      {rightDocked.map((panelId) => {
-        const currentOffset = rightOffset;
-        rightOffset += panelDockWidth(panelId);
-        return <DockedPanel key={panelId} panelId={panelId} rightOffset={currentOffset} />;
-      })}
-    </AnimatePresence>
-  );
+/**
+ * How far the chat gives way to the docked panels.
+ *
+ * The chat yields until it would be squeezed below a readable column, and past
+ * that point the panel simply overlaps it. Widening the browser to most of the
+ * window should not leave the conversation as a sliver.
+ */
+const MIN_CHAT_COLUMN_PX = 520;
+
+function chatReflowInset(rawInset: number): number {
+  const available = typeof window === "undefined" ? Number.POSITIVE_INFINITY : window.innerWidth;
+  return Math.max(0, Math.min(rawInset, available - MIN_CHAT_COLUMN_PX));
 }
 
 function useChatReflowStyle(): CSSProperties {
@@ -880,7 +3424,10 @@ function useChatReflowStyle(): CSSProperties {
     if (panels[panelId].mode === "docked" && !ordered.includes(panelId)) ordered.push(panelId);
   }
   const rightDocked = ordered.filter((panelId) => panelId !== "projectRoot" && panels[panelId].mode === "docked");
-  const rightInset = rightDocked.length > 0 ? rightDocked.reduce((sum, panelId) => sum + panelDockWidth(panelId), 24) : 0;
+  const rightInset =
+    rightDocked.length > 0
+      ? chatReflowInset(rightDocked.reduce((sum, panelId) => sum + panelDockWidth(panelId), 24))
+      : 0;
   const leftInset = panels.projectRoot.mode === "docked" ? 288 : 0;
   return {
     "--chat-reflow-left": `${leftInset}px`,
@@ -888,26 +3435,75 @@ function useChatReflowStyle(): CSSProperties {
   } as CSSProperties;
 }
 
-function DockedPanel({ panelId, rightOffset }: { panelId: PanelId; rightOffset: number }) {
-  if (panelId === "viewport") return <AgentViewportPanel panelId="viewport" mode="docked" rightOffset={rightOffset} PanelChrome={PanelChrome} />;
-  if (panelId === "taskBoard") return <TaskBoardDrawer mode="docked" rightOffset={rightOffset} />;
-  if (panelId === "console") return <BuiltInConsolePanel mode="docked" rightOffset={rightOffset} PanelChrome={PanelChrome} />;
-  return <TaskDetailsPanel mode="docked" rightOffset={rightOffset} />;
-}
+function DetachedPanelShell({ panelId, sessionId }: { panelId: PanelId; sessionId: string | null }) {
+  // A detached panel is its own window showing exactly one session, named in
+  // its URL. It owns a real store for that session like any other surface,
+  // rather than borrowing a module-scope one and calling it "current".
+  const chatStore = useMemo(() => createChatHistoryStore(), []);
+  // A detached panel window is its own logical surface: one window, one
+  // session, its own providers. It renders no global overlay, so the
+  // registration is only ever read back by itself.
+  const codeModeStore = useOwnedCodeModeStore(`detached:${panelId}`, sessionId);
+  const loadSessionById = chatStore((state) => state.loadSessionById);
+  const mainAgentDisplayName = chatStore((state) => state.mainAgentDisplayName);
+  const detachedPanelTitle = mainAgentDisplayName?.trim()
+    ? `${mainAgentDisplayName.trim()} · ${workstationPanelLabel(panelId)}`
+    : workstationPanelLabel(panelId);
 
-function DetachedPanelShell({ panelId }: { panelId: PanelId }) {
+  useEffect(() => {
+    if (!sessionId) return;
+    useSessionUiStore.getState().setActiveSessionId(sessionId);
+    void (async () => {
+      await loadAllPanelBounds(sessionId).catch(() => undefined);
+      useSessionUiStore.getState().setPanelModeForSession(sessionId, panelId, "detached");
+      await persistPanelSessionState(sessionId).catch(() => undefined);
+      await loadSessionById(sessionId).catch(() => undefined);
+    })();
+  }, [loadSessionById, panelId, sessionId]);
+
+  useEffect(() => {
+    void getCurrentWindow().setTitle(`${detachedPanelTitle} - Code Dweller`).catch(() => undefined);
+  }, [detachedPanelTitle]);
+
   return (
+    <ChatHistoryStoreProvider store={chatStore}>
+    <CodeModeStoreProvider store={codeModeStore}>
     <main
       data-detached-panel-shell={panelId}
+      data-session-id={sessionId ?? ""}
       className="relative h-full w-full overflow-hidden bg-[var(--bg-base)] text-[var(--text-primary)]"
     >
       <AccessibilityRuntime />
       <Ambient />
-      {panelId === "viewport" && <AgentViewportPanel panelId="viewport" mode="detached" PanelChrome={PanelChrome} />}
-      {panelId === "taskBoard" && <TaskBoardDrawer mode="detached" />}
-      {panelId === "taskDetails" && <TaskDetailsPanel mode="detached" />}
+      {panelId === "files" && (
+        <PanelChrome panelId="files" mode="detached" ownerSessionId={sessionId} chromeTitle={detachedPanelTitle}>
+          <CodePanel />
+        </PanelChrome>
+      )}
+      {panelId === "diff" && (
+        <PanelChrome panelId="diff" mode="detached" ownerSessionId={sessionId} chromeTitle={detachedPanelTitle}>
+          <LiveDiffPanel />
+        </PanelChrome>
+      )}
+      {panelId === "artifacts" && (
+        <PanelChrome panelId="artifacts" mode="detached" ownerSessionId={sessionId} chromeTitle={detachedPanelTitle}>
+          <ArtifactsTab />
+        </PanelChrome>
+      )}
+      {panelId === "browser" && (
+        <PanelChrome panelId="browser" mode="detached" headerless>
+          <BrowserPanePanel onDock={() => sessionId && void requestDockFromDetached("browser", sessionId)} />
+        </PanelChrome>
+      )}
+      {panelId === "agents" && (
+        <PanelChrome panelId="agents" mode="detached" ownerSessionId={sessionId} chromeTitle={detachedPanelTitle}>
+          <AgentRunSurface />
+        </PanelChrome>
+      )}
       {panelId === "console" && <BuiltInConsolePanel mode="detached" PanelChrome={PanelChrome} />}
     </main>
+    </CodeModeStoreProvider>
+    </ChatHistoryStoreProvider>
   );
 }
 
@@ -915,25 +3511,47 @@ function PanelChrome({
   panelId,
   mode,
   rightOffset = 0,
+  headerless = false,
+  ownerSessionId,
+  chromeTitle,
   children,
 }: {
   panelId: PanelId;
   mode: "docked" | "detached";
   rightOffset?: number;
+  /** The panel supplies its own title row; see the browser's tab strip. */
+  headerless?: boolean;
+  /** Detached panels know their owner from the URL before shared UI state hydrates. */
+  ownerSessionId?: string | null;
+  /** Detached workspace surfaces keep the same owner · panel identity as their tab. */
+  chromeTitle?: string;
   children: ReactNode;
 }) {
+  const surfaceCodeMode = useCodeModeStoreForSurface();
   const config = PANEL_CONFIG[panelId];
   const Icon = config.icon;
   const panelRef = useRef<HTMLElement | null>(null);
-  const codeActiveFilePath = useCodeModeStore((state) => state.activeFilePath);
+  const codeActiveFilePath = surfaceCodeMode((state) => state.activeFilePath);
+  const activePanelSessionId = useSessionUiStore((state) => state.activeSessionId);
+  const panelSessionId = ownerSessionId ?? activePanelSessionId;
+  const displayedChromeTitle = chromeTitle ?? config.chromeTitle;
   const panelWidth = useSessionUiStore((state) => state.panelDockWidth(panelId));
   const setPanelWidth = useSessionUiStore((state) => state.setPanelWidth);
-  const showViewportCodePath = panelId === "viewport" && Boolean(codeActiveFilePath);
+  const setPanelWidthForSession = useSessionUiStore((state) => state.setPanelWidthForSession);
+  const showCodePath = panelId === "files" && Boolean(codeActiveFilePath);
   const panelStyle = mode === "docked" ? { right: 24 + rightOffset, width: panelWidth } : undefined;
   const dockedInset =
-    panelId === "taskBoard" || panelId === "viewport" || panelId === "console"
-      ? "absolute bottom-4 top-4 rounded-[18px]"
-      : "absolute bottom-6 top-[60px] rounded-[18px]";
+    panelId === "agents" || panelId === "files" || panelId === "diff" || panelId === "console"
+      // `top-4` put these under the workspace tab strip. The strip is `h-9` at
+      // z-50 and these asides are z-20, so the strip painted straight over the
+      // panel's own header -- the console title rendered as a clipped "CONSOLE"
+      // with its top third missing. `top-12` is the same value the browser
+      // panel already uses to clear the top rail.
+      ? "absolute bottom-4 top-12 rounded-overlay"
+      // Flush with the bottom of the top rail (h-12), no gap above it.
+      : panelId === "browser"
+        ? "absolute bottom-6 top-12 rounded-overlay"
+        : "absolute bottom-6 top-[60px] rounded-overlay";
   const startPanelResize = (event: ReactPointerEvent<HTMLDivElement>) => {
     if (mode !== "docked") return;
     event.preventDefault();
@@ -941,6 +3559,9 @@ function PanelChrome({
 
     const startX = event.clientX;
     const startWidth = panelWidth;
+    // Without capture the drag dies the moment the pointer crosses onto the
+    // browser's own surface, which is exactly where it is heading.
+    event.currentTarget.setPointerCapture?.(event.pointerId);
     const aside = panelRef.current;
     // Drag writes styles directly and commits to the store once on release;
     // routing every pointermove through Zustand re-renders the panel subtree
@@ -952,6 +3573,18 @@ function PanelChrome({
       const right = Number.parseFloat(el.style.right);
       if (Number.isFinite(right) && right > myRight) leftSiblings.push({ el, right });
     });
+    // The drag writes width directly, so the reflow variable has to be written
+    // directly too — otherwise the chat only catches up once the drag ends,
+    // which reads as the panel overlapping instead of pushing.
+    const reflowHosts = Array.from(
+      document.querySelectorAll<HTMLElement>("[data-chat-reflow-host]"),
+    );
+    const baseInset = reflowHosts[0]
+      ? Number.parseFloat(
+          getComputedStyle(reflowHosts[0]).getPropertyValue("--chat-reflow-right"),
+        ) || 0
+      : 0;
+
     const previousUserSelect = document.body.style.userSelect;
     const previousCursor = document.body.style.cursor;
     document.body.style.userSelect = "none";
@@ -965,13 +3598,24 @@ function PanelChrome({
       for (const sibling of leftSiblings) {
         sibling.el.style.right = `${sibling.right + delta}px`;
       }
+      const inset = chatReflowInset(baseInset + delta);
+      for (const host of reflowHosts) {
+        host.style.setProperty("--chat-reflow-right", `${inset}px`);
+      }
     };
     const onPointerUp = () => {
       document.removeEventListener("pointermove", onPointerMove);
       document.removeEventListener("pointerup", onPointerUp);
+      // Hand the variable back to React, which recomputes it from the store.
+      for (const host of reflowHosts) host.style.removeProperty("--chat-reflow-right");
       document.body.style.userSelect = previousUserSelect;
       document.body.style.cursor = previousCursor;
-      setPanelWidth(panelId, latestWidth);
+      if (panelSessionId) {
+        setPanelWidthForSession(panelSessionId, panelId, latestWidth);
+        void persistPanelSessionState(panelSessionId);
+      } else {
+        setPanelWidth(panelId, latestWidth);
+      }
     };
 
     document.addEventListener("pointermove", onPointerMove);
@@ -984,7 +3628,11 @@ function PanelChrome({
       data-panel-id={panelId}
       data-panel-mode={mode}
       data-anchored-flex-column={mode === "docked" ? "true" : "false"}
-      initial={false}
+      // Artifacts is the one panel that arrives on its own — a file the agent
+      // wrote, or a plan waiting on a decision — so it slides in from the right
+      // edge rather than appearing. The rest are opened deliberately and would
+      // only be slowed down by an entrance.
+      initial={mode === "docked" && panelId === "artifacts" ? { x: 28, opacity: 0 } : false}
       animate={mode === "docked" ? { x: 0, opacity: 1 } : undefined}
       exit={mode === "docked" ? { x: 24, opacity: 0 } : undefined}
       transition={{ duration: 0.18, ease: "easeOut" }}
@@ -994,21 +3642,29 @@ function PanelChrome({
         mode === "docked" ? dockedInset : "absolute inset-0 rounded-none border-l-0",
       )}
     >
-      {mode === "docked" && (panelId === "viewport" || panelId === "taskBoard") && (
+      {mode === "docked" &&
+        (panelId === "files" ||
+          panelId === "diff" ||
+          panelId === "agents" ||
+          panelId === "browser" ||
+          panelId === "artifacts") && (
         <div
           aria-hidden
           data-panel-resize-edge="left"
           onPointerDown={startPanelResize}
-          className="absolute bottom-0 left-[-4px] top-0 z-10 w-2 cursor-ew-resize bg-transparent"
+          // Wide enough to hit without aiming. A 2px edge next to a native
+          // browser surface is a target you miss more often than you hit.
+          className="absolute bottom-0 left-[-7px] top-0 z-30 w-3.5 cursor-ew-resize touch-none bg-transparent"
         />
       )}
+      {!headerless && (
       <div className="flex h-11 shrink-0 items-center gap-2 border-b border-[var(--glass-border)] px-3.5">
         <Icon size={13} style={{ color: toneVar[config.tone] }} />
-        <span className="mono min-w-0 shrink-0 truncate text-[10px] font-semibold uppercase tracking-[2px] text-[var(--text-secondary)]">
-          {config.chromeTitle}
+        <span className="mono min-w-0 shrink-0 truncate text-meta font-semibold uppercase tracking-[2px] text-[var(--text-secondary)]">
+          {displayedChromeTitle}
         </span>
-        {showViewportCodePath ? (
-          <span className="mono min-w-0 flex-1 truncate text-[10px] font-semibold tracking-[0.3px] text-[var(--text-muted)]">
+        {showCodePath ? (
+          <span className="mono min-w-0 flex-1 truncate text-meta font-semibold tracking-[0.3px] text-[var(--text-muted)]">
             &middot; {codeActiveFilePath}
           </span>
         ) : (
@@ -1017,72 +3673,185 @@ function PanelChrome({
         {mode === "docked" ? (
           <button
             data-panel-popout={panelId}
-            title={`Pop out ${config.chromeTitle}`}
-            onClick={() => void detachPanel(panelId)}
-            className="flex h-[22px] w-[22px] items-center justify-center rounded-[6px] border border-transparent text-[var(--text-secondary)] transition hover:border-[var(--glass-border-hi)] hover:text-[var(--mode-accent)]"
+            title={`Pop out ${displayedChromeTitle}`}
+            onClick={() => panelSessionId && void detachPanel(panelId, panelSessionId)}
+            className="flex h-[22px] w-[22px] items-center justify-center rounded-control border border-transparent text-[var(--text-secondary)] transition hover:border-[var(--glass-border-hi)] hover:text-[var(--mode-accent)]"
           >
             <ExternalLink size={11} />
           </button>
         ) : (
           <button
             data-panel-dock={panelId}
-            title={`Dock ${config.chromeTitle}`}
-            onClick={() => void requestDockFromDetached(panelId)}
-            className="mono rounded-[7px] border border-[rgba(var(--mode-accent-rgb),0.28)] bg-[rgba(231,229,224,0.09)] px-2 py-1 text-[10px] font-semibold uppercase text-[var(--mode-accent)]"
+            title={`Dock ${displayedChromeTitle}`}
+            onClick={() => panelSessionId && void requestDockFromDetached(panelId, panelSessionId)}
+            className="mono rounded-panel border border-[rgba(var(--mode-accent-rgb),0.28)] bg-[rgba(231,229,224,0.09)] px-2 py-1 text-meta font-semibold uppercase text-[var(--mode-accent)]"
           >
             Dock
           </button>
         )}
-        <button
-          data-panel-close={panelId}
-          title={`Close ${config.chromeTitle}`}
-          onClick={() => void closePanel(panelId)}
-          className="flex h-[22px] w-[22px] items-center justify-center rounded-[6px] border border-transparent text-[var(--text-secondary)] transition hover:border-[var(--glass-border-hi)] hover:text-[var(--status-red)]"
-        >
-          <X size={11} />
-        </button>
+        {mode === "docked" && (
+          <button
+            data-panel-close={panelId}
+            title={`Close ${displayedChromeTitle}`}
+            onClick={() => panelSessionId && void closePanel(panelId, panelSessionId)}
+            className="flex h-[22px] w-[22px] items-center justify-center rounded-control border border-transparent text-[var(--text-secondary)] transition hover:border-[var(--glass-border-hi)] hover:text-[var(--status-red)]"
+          >
+            <X size={11} />
+          </button>
+        )}
       </div>
+      )}
       {children}
     </motion.aside>
   );
 }
 
 function CodeFilesDrawer() {
+  const surfaceCodeMode = useCodeModeStoreForSurface();
+  const surfaceChatStore = useChatHistoryStoreForSurface();
   useTransitionLifecycle("CodeFilesDrawer");
-  const interactionMode = useChatHistoryStore((state) => state.interactionMode);
-  const sessionWorkspaceRoot = useChatHistoryStore((state) => state.workspaceRoot);
-  const workspaceRoot = useCodeModeStore((state) => state.workspaceRoot);
-  const tree = useCodeModeStore((state) => state.tree);
-  const activeFilePath = useCodeModeStore((state) => state.activeFilePath);
-  const loadWorkspace = useCodeModeStore((state) => state.loadWorkspace);
-  const selectFile = useCodeModeStore((state) => state.selectFile);
-  const setDiffScope = useCodeModeStore((state) => state.setDiffScope);
-  const pickWorkspaceRoot = useCodeModeStore((state) => state.pickWorkspaceRoot);
-  const editPolicy = useCodeModeStore((state) => state.editPolicy);
-  const setEditPolicy = useCodeModeStore((state) => state.setEditPolicy);
-  const gitStatus = useCodeModeStore((state) => state.gitStatus);
-  const gitBranches = useCodeModeStore((state) => state.gitBranches);
-  const gitBranchError = useCodeModeStore((state) => state.gitBranchError);
-  const gitBranchLoading = useCodeModeStore((state) => state.gitBranchLoading);
-  const refreshGitStatus = useCodeModeStore((state) => state.refreshGitStatus);
-  const refreshGitBranches = useCodeModeStore((state) => state.refreshGitBranches);
-  const checkoutBranch = useCodeModeStore((state) => state.checkoutBranch);
-  const createAndCheckoutBranch = useCodeModeStore((state) => state.createAndCheckoutBranch);
-  const lastError = useCodeModeStore((state) => state.lastError);
-  const files = tree?.files ?? [];
-  const nodes = useMemo(
-    () => buildWorkspaceTreeNodes(files, tree?.directoryStats),
-    [files, tree?.directoryStats],
+  useWorkspaceCodeHydration(true);
+  const interactionMode = surfaceChatStore((state) => state.interactionMode);
+  const surfaceSessionId = surfaceChatStore((state) => state.sessionId);
+  const ensureSession = surfaceChatStore((state) => state.ensureSession);
+  const panelSessionId = surfaceChatStore(uiModelActionSessionId);
+  // P9.1: takeover custody reroutes this surface's root into a run's private
+  // checkout; the run's backend display name is the primary identity there.
+  const takeoverRunId = surfaceChatStore((state) => state.activeTakeoverRunId);
+  const loadRuns = useAgentRunStore((state) => state.load);
+  const runs = useAgentRunStore((state) => agentRunsFor(state, panelSessionId));
+  useEffect(() => {
+    if (panelSessionId) void loadRuns(panelSessionId);
+  }, [loadRuns, panelSessionId]);
+  const takeoverRunLabel = takeoverRunId
+    ? runs.find((session) => session.sessionId === takeoverRunId)?.run.displayName ?? null
+    : null;
+  const workspaceRoot = surfaceCodeMode((state) => state.workspaceRoot);
+  const tree = surfaceCodeMode((state) => state.tree);
+  const [workspaceStatus, setWorkspaceStatus] = useState<SessionWorkspaceStatus | null>(null);
+  useEffect(() => {
+    if (!surfaceSessionId) {
+      setWorkspaceStatus(null);
+      return;
+    }
+    let cancelled = false;
+    void sessionWorkspaceStatus(surfaceSessionId).then((next) => {
+      if (!cancelled) setWorkspaceStatus(next);
+    }).catch(() => {
+      if (!cancelled) setWorkspaceStatus(null);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [surfaceSessionId, takeoverRunId, tree?.root]);
+  const projectedAssignment = workspaceStatus?.assignment ?? null;
+  const effectiveRoot = projectedAssignment?.effectiveRoot ?? tree?.root ?? workspaceRoot;
+  const effectiveKind = projectedAssignment?.custodyRunSessionId
+    ? "W"
+    : projectedAssignment?.placement === "main_isolated"
+      ? "M"
+      : projectedAssignment?.placement === "private_child"
+        ? "W"
+        : projectedAssignment?.placement === "shared_parent"
+          ? "shared"
+          : effectiveRoot
+            ? "R"
+            : "none";
+  // User-owned R may expose its physical path. Managed M/W roots stay logical:
+  // backend assignment identity chooses the label, not the shape of an internal
+  // checkout path.
+  const codeModeWorkspaceLabel = effectiveKind === "W"
+    ? (takeoverRunLabel ?? "Private workspace")
+    : effectiveKind === "M"
+      ? "Isolated Main workspace"
+      : effectiveKind === "shared"
+        ? "Main workspace"
+        : effectiveRoot
+          ? workspacePrimaryLabel(effectiveRoot, null).label
+          : "No workspace";
+  const codeModeWorkspaceTitle = effectiveKind === "R" && effectiveRoot
+    ? displayPath(effectiveRoot)
+    : undefined;
+  const trackedFoldersVisible = Boolean(
+    workspaceRoot && surfaceSessionId && workspaceStatus?.ownerKind === "main_session",
   );
+  const trackedFolders = useTrackedFolders(trackedFoldersVisible ? surfaceSessionId : null);
+  const [addingWritableFolder, setAddingWritableFolder] = useState(false);
+  const activeFilePath = surfaceCodeMode((state) => state.activeFilePath);
+  const selectFile = surfaceCodeMode((state) => state.selectFile);
+  const setDiffScope = surfaceCodeMode((state) => state.setDiffScope);
+  const pickWorkspaceRoot = surfaceCodeMode((state) => state.pickWorkspaceRoot);
+  const editPolicy = surfaceCodeMode((state) => state.editPolicy);
+  const setEditPolicy = surfaceCodeMode((state) => state.setEditPolicy);
+  const gitStatus = surfaceCodeMode((state) => state.gitStatus);
+  const gitBranches = surfaceCodeMode((state) => state.gitBranches);
+  const gitBranchError = surfaceCodeMode((state) => state.gitBranchError);
+  const gitBranchLoading = surfaceCodeMode((state) => state.gitBranchLoading);
+  const refreshGitStatus = surfaceCodeMode((state) => state.refreshGitStatus);
+  const refreshGitBranches = surfaceCodeMode((state) => state.refreshGitBranches);
+  const checkoutBranch = surfaceCodeMode((state) => state.checkoutBranch);
+  const createAndCheckoutBranch = surfaceCodeMode((state) => state.createAndCheckoutBranch);
+  const lastError = surfaceCodeMode((state) => state.lastError);
   const branchLabel = gitStatus?.currentBranch || gitBranches?.current || tree?.branch || "no-root";
   // Folders start collapsed: the set holds only folders the user opened, so a
   // tree refresh can never re-expand anything the user didn't open themselves.
   const [expandedFolders, setExpandedFolders] = useState<ReadonlySet<string>>(new Set());
   const [branchPickerOpen, setBranchPickerOpen] = useState(false);
   const [treeSearch, setTreeSearch] = useState("");
+  const [directoryEntriesByPath, setDirectoryEntriesByPath] = useState<Record<string, WorkspaceDirectoryEntry[]>>({});
+  const [loadingDirectories, setLoadingDirectories] = useState<ReadonlySet<string>>(new Set());
+  const [treeBrowserError, setTreeBrowserError] = useState<string | null>(null);
+  const [writableLocationsState, setWritableLocationsState] = useState<{ root: string; locations: AdditionalWritableLocation[] } | null>(null);
+  const writableLocations = writableLocationsState?.root === workspaceRoot ? writableLocationsState.locations : [];
+  useEffect(() => {
+    if (!workspaceRoot || !trackedFoldersVisible) return;
+    let cancelled = false;
+    let revision = 0;
+    const refresh = async () => {
+      const request = ++revision;
+      try {
+        const locations = await listAdditionalWritableLocations(workspaceRoot);
+        if (!cancelled && request === revision) setWritableLocationsState({ root: workspaceRoot, locations });
+      } catch (error) {
+        if (!cancelled && request === revision) setTreeBrowserError(describeError(error));
+      }
+    };
+    const changed = (event: Event) => {
+      if ((event as CustomEvent<string>).detail === workspaceRoot) void refresh();
+    };
+    window.addEventListener(WRITABLE_LOCATIONS_CHANGED, changed);
+    void refresh();
+    return () => {
+      cancelled = true;
+      window.removeEventListener(WRITABLE_LOCATIONS_CHANGED, changed);
+    };
+  }, [workspaceRoot, trackedFoldersVisible]);
+  const [treeSearchResult, setTreeSearchResult] = useState<WorkspaceFileSearchResult | null>(null);
+  const [treeSearchLoading, setTreeSearchLoading] = useState(false);
+  const loadedDirectoryPathsRef = useRef<Set<string>>(new Set());
+  const nodes = useMemo(
+    () => workspaceDirectoryEntriesToNodes(
+      directoryEntriesByPath[""] ?? [],
+      tree?.files,
+      tree?.directoryStats,
+    ),
+    [directoryEntriesByPath, tree?.directoryStats, tree?.files],
+  );
+  const childrenByFolder = useMemo(() => {
+    const children: Record<string, WorkspaceTreeNode[]> = {};
+    for (const [path, entries] of Object.entries(directoryEntriesByPath)) {
+      if (!path) continue;
+      children[path] = workspaceDirectoryEntriesToNodes(entries, tree?.files, tree?.directoryStats);
+    }
+    return children;
+  }, [directoryEntriesByPath, tree?.directoryStats, tree?.files]);
+  const searchNodes = useMemo(
+    () => buildWorkspaceTreeNodes(treeSearchResult?.files ?? [], treeSearchResult?.directoryStats ?? []),
+    [treeSearchResult],
+  );
   const { nodes: searchedNodes, matchedFolders } = useMemo(
-    () => filterWorkspaceTreeNodes(nodes, treeSearch),
-    [nodes, treeSearch],
+    () => filterWorkspaceTreeNodes(searchNodes, treeSearch),
+    [searchNodes, treeSearch],
   );
   const visibleNodes = treeSearch.trim() ? searchedNodes : nodes;
   const effectiveExpandedFolders = treeSearch.trim()
@@ -1090,15 +3859,87 @@ function CodeFilesDrawer() {
     : expandedFolders;
   const [treeContextMenu, setTreeContextMenu] = useState<TreeContextMenuState | null>(null);
 
-  useEffect(() => {
-    void loadWorkspace(sessionWorkspaceRoot);
-  }, [loadWorkspace, sessionWorkspaceRoot]);
+  const loadDirectoryPath = useCallback(async (path: string) => {
+    if (!workspaceRoot) return;
+    const expectedRoot = workspaceRoot;
+    setLoadingDirectories((current) => {
+      const next = new Set(current);
+      next.add(path);
+      return next;
+    });
+    try {
+      const listing = await codeModeWorkspaceDirectory(path, surfaceSessionId);
+      if (surfaceCodeMode.getState().workspaceRoot !== expectedRoot) return;
+      loadedDirectoryPathsRef.current.add(path);
+      setDirectoryEntriesByPath((current) => ({ ...current, [path]: listing.entries }));
+      setTreeBrowserError(null);
+    } catch (error) {
+      if (surfaceCodeMode.getState().workspaceRoot === expectedRoot) {
+        setTreeBrowserError(describeError(error));
+      }
+    } finally {
+      if (surfaceCodeMode.getState().workspaceRoot === expectedRoot) {
+        setLoadingDirectories((current) => {
+          const next = new Set(current);
+          next.delete(path);
+          return next;
+        });
+      }
+    }
+  }, [surfaceCodeMode, surfaceSessionId, workspaceRoot]);
 
   useEffect(() => {
     // A different root is a different tree; the previous root's expansion
     // paths are not user intent for this one.
     setExpandedFolders(new Set());
-  }, [workspaceRoot]);
+    loadedDirectoryPathsRef.current = new Set();
+    setDirectoryEntriesByPath({});
+    setLoadingDirectories(new Set());
+    setTreeBrowserError(null);
+    setTreeSearch("");
+    setTreeSearchResult(null);
+    if (workspaceRoot) void loadDirectoryPath("");
+  }, [loadDirectoryPath, workspaceRoot]);
+
+  useEffect(() => {
+    if (!workspaceRoot || !tree) return;
+    for (const path of loadedDirectoryPathsRef.current) {
+      void loadDirectoryPath(path);
+    }
+  }, [loadDirectoryPath, tree, workspaceRoot]);
+
+  useEffect(() => {
+    const query = treeSearch.trim();
+    if (!workspaceRoot || !query) {
+      setTreeSearchResult(null);
+      setTreeSearchLoading(false);
+      return;
+    }
+    let cancelled = false;
+    setTreeSearchLoading(true);
+    const timer = window.setTimeout(() => {
+      void codeModeWorkspaceFileSearch(query, surfaceSessionId)
+        .then((result) => {
+          if (!cancelled) {
+            setTreeSearchResult(result);
+            setTreeBrowserError(null);
+          }
+        })
+        .catch((error) => {
+          if (!cancelled) {
+            setTreeSearchResult(null);
+            setTreeBrowserError(describeError(error));
+          }
+        })
+        .finally(() => {
+          if (!cancelled) setTreeSearchLoading(false);
+        });
+    }, 120);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [surfaceSessionId, tree, treeSearch, workspaceRoot]);
 
   useEffect(() => {
     if (!branchPickerOpen) return;
@@ -1107,19 +3948,60 @@ function CodeFilesDrawer() {
   }, [branchPickerOpen, refreshGitBranches, refreshGitStatus]);
 
   const handleFolderClick = (path: string) => {
+    const opening = !expandedFolders.has(path);
     setExpandedFolders((current) => toggleFolderExpansion(current, path));
+    if (opening && !treeSearch.trim() && !loadedDirectoryPathsRef.current.has(path)) {
+      void loadDirectoryPath(path);
+    }
     // Selecting a folder scopes the diff area to the combined diffs of every
     // changed file beneath it; selecting a file narrows to that file alone.
     setDiffScope({ path, kind: "folder" });
   };
 
-  const requestCodeTabFocus = useCodeModeStore((state) => state.requestCodeTabFocus);
+  const selectProjectRoot = async () => {
+    const picked = await pickWorkspaceRoot();
+    if (!picked) return;
+    let ownerSessionId = surfaceChatStore.getState().sessionId;
+    if (!ownerSessionId) {
+      ownerSessionId = await ensureSession();
+      await adoptBlankCodeModeStore(surfaceCodeMode, ownerSessionId);
+    }
+  };
+
+  const addWritableFolder = async () => {
+    if (!workspaceRoot || addingWritableFolder) return;
+    const targetRoot = workspaceRoot;
+    setAddingWritableFolder(true);
+    try {
+      const path = await pickProjectRootFolder("Add read/write folder to this workspace");
+      if (!path || surfaceCodeMode.getState().workspaceRoot !== targetRoot) return;
+      await addAdditionalWritableLocation(targetRoot, path);
+      setTreeBrowserError(null);
+    } catch (error) {
+      setTreeBrowserError(describeError(error));
+    } finally {
+      setAddingWritableFolder(false);
+    }
+  };
 
   const handleFileClick = (path: string) => {
     setDiffScope({ path, kind: "file" });
     void selectFile(path);
-    void openPanelDocked("viewport").catch(() => undefined);
-    requestCodeTabFocus();
+    if (panelSessionId) openCodeSurface(panelSessionId);
+  };
+
+  const removeWritableFolder = async (path: string) => {
+    if (!workspaceRoot || addingWritableFolder) return;
+    const targetRoot = workspaceRoot;
+    setAddingWritableFolder(true);
+    try {
+      await removeAdditionalWritableLocation(targetRoot, path);
+      if (surfaceCodeMode.getState().workspaceRoot === targetRoot) setTreeBrowserError(null);
+    } catch (error) {
+      if (surfaceCodeMode.getState().workspaceRoot === targetRoot) setTreeBrowserError(describeError(error));
+    } finally {
+      setAddingWritableFolder(false);
+    }
   };
 
   return (
@@ -1130,61 +4012,111 @@ function CodeFilesDrawer() {
       data-code-files-drawer="true"
       data-panel-id="projectRoot"
       data-workspace-root={workspaceRoot ?? ""}
+      data-effective-workspace-kind={effectiveKind}
       data-branch={tree?.branch ?? ""}
       data-aggregate-added={tree?.aggregateAdded ?? 0}
       data-aggregate-removed={tree?.aggregateRemoved ?? 0}
-      className="absolute bottom-4 left-[60px] top-10 z-20 flex w-[288px] flex-col overflow-hidden rounded-[18px] border border-[var(--glass-border-hi)] bg-[rgba(28,28,32,0.66)] shadow-[0_22px_52px_rgba(0,0,0,0.44),0_0_0_1px_rgba(201,168,76,0.04)] backdrop-blur-[34px]"
+      // The tree fills the tile it was opened into; the grid's own border and
+      // tab are its chrome, so it carries no geometry of its own any more.
+      className="flex h-full min-h-0 w-full flex-col overflow-hidden bg-[rgba(28,28,32,0.66)] backdrop-blur-[34px]"
     >
-      <div className="flex items-center gap-2 border-b border-[var(--glass-border)] px-4 py-3">
-        <Folder size={12} className="text-[var(--mode-accent)]" />
-        <span className="mono min-w-0 flex-1 truncate text-[10px] font-semibold uppercase tracking-[2px] text-[var(--text-secondary)]">
-          Project Root
-        </span>
-        <button
-          data-panel-close="projectRoot"
-          title="Close Project Root"
-          onClick={() => void closePanel("projectRoot")}
-          className="flex h-[22px] w-[22px] items-center justify-center rounded-[6px] border border-transparent text-[var(--text-secondary)] transition hover:border-[var(--glass-border-hi)] hover:text-[var(--status-red)]"
-        >
-          <X size={11} />
-        </button>
-      </div>
-      {workspaceRoot && interactionMode === "code" && (
+      {workspaceRoot && modeExperiencePolicy(interactionMode).promoteCode && (
         <div
           data-project-root-path={workspaceRoot}
-          title={workspaceRoot}
-          className="mono flex items-center gap-2 border-b border-[var(--glass-border)] px-4 py-2 text-[10.5px] text-[var(--accent-gold)]"
+          title={codeModeWorkspaceTitle}
+          className="mono flex items-center gap-2 border-b border-[var(--glass-border)] px-4 py-2 text-meta text-[var(--accent-gold)]"
         >
           <Folder size={11} style={{ color: toneVar.gold }} />
-          <span className="min-w-0 flex-1 truncate font-semibold">{rootLabel(workspaceRoot)}</span>
+          <span className="min-w-0 flex-1 truncate font-semibold">{codeModeWorkspaceLabel}</span>
+          {trackedFoldersVisible && (
+            <div className="flex shrink-0 items-center gap-1">
+              <button
+                type="button"
+                data-tracked-folder-add="true"
+                data-help={TRACKED_FOLDER_ADD_TITLE}
+                aria-label={TRACKED_FOLDER_ADD_TITLE}
+                disabled={trackedFolders.busy}
+                onClick={() => void trackedFolders.add()}
+                className="inline-flex h-6 shrink-0 items-center gap-1 rounded-control border border-[var(--glass-border-hi)] px-2 text-label font-semibold text-[var(--text-secondary)] transition hover:text-[var(--mode-accent)] disabled:opacity-50"
+              >
+                <FolderPlus size={13} aria-hidden />
+                Read
+              </button>
+              <button
+                type="button"
+                data-writable-folder-add="true"
+                data-help="Add read/write folder to this workspace"
+                aria-label="Add read/write folder to this workspace"
+                disabled={addingWritableFolder}
+                onClick={() => void addWritableFolder()}
+                className="inline-flex h-6 shrink-0 items-center gap-1 rounded-control border border-[var(--glass-border-hi)] px-2 text-label font-semibold text-[var(--text-secondary)] transition hover:text-[var(--mode-accent)] disabled:opacity-50"
+              >
+                <FolderPlus size={13} aria-hidden />
+                Write
+              </button>
+            </div>
+          )}
         </div>
+      )}
+      {trackedFoldersVisible && (
+        <TrackedFoldersSection
+          folders={trackedFolders.folders}
+          busy={trackedFolders.busy}
+          error={trackedFolders.error}
+          onRemove={(folderId) => void trackedFolders.remove(folderId)}
+        />
+      )}
+      {trackedFoldersVisible && writableLocations.length > 0 && (
+        <section data-writable-folders-section="true" aria-label="Write folders" className="border-b border-[var(--glass-border)] px-4 py-2.5">
+          <div className="mono mb-2 text-micro font-semibold uppercase tracking-[1px] text-[var(--text-muted)]">Write folders</div>
+          <ul className="grid max-h-40 gap-1.5 overflow-auto">
+            {writableLocations.map((location) => (
+              <li key={location.path} data-writable-folder-path={location.path} className="rounded-panel border border-[var(--glass-border)] bg-[rgba(16,16,18,0.3)] px-2.5 py-2">
+                <div className="mb-1 flex items-center justify-between gap-2">
+                  <span className="mono rounded-control border border-[var(--glass-border)] px-1.5 py-0.5 text-micro text-[var(--mode-accent)]">Read/write</span>
+                  <button type="button" disabled={addingWritableFolder} aria-label={`Remove write access to ${displayPath(location.path)}`} onClick={() => void removeWritableFolder(location.path)} className="shrink-0 rounded-control text-label font-semibold text-[var(--text-muted)] hover:text-[var(--status-red)] disabled:opacity-50">Remove</button>
+                </div>
+                <div className="mono break-all text-meta text-[var(--text-primary)]">{displayPath(location.path)}</div>
+              </li>
+            ))}
+          </ul>
+        </section>
       )}
       {workspaceRoot && (
         <div
           data-edit-policy-control="true"
           data-edit-policy={editPolicy}
-          className="mono flex items-center gap-1 border-b border-[var(--glass-border)] px-4 py-2"
+          className="mono flex flex-col gap-1.5 border-b border-[var(--glass-border)] px-4 py-2"
         >
-          {(["ledger", "staging"] as const).map((policy) => (
-            <button
-              key={policy}
-              type="button"
-              data-edit-policy-option={policy}
-              data-active={editPolicy === policy}
-              title={policy === "ledger" ? "Apply edits with undo tracking." : "Stage edits for review before writing."}
-              onClick={() => void setEditPolicy(policy).catch(() => undefined)}
-              className={`h-6 flex-1 rounded-[7px] border px-2 text-[9px] font-semibold uppercase tracking-[0.5px] transition ${
-                editPolicy === policy
-                  ? "border-[rgba(var(--mode-accent-rgb),0.38)] bg-[rgba(231,229,224,0.12)] text-[var(--mode-accent)]"
-                  : "border-[var(--glass-border)] bg-[rgba(16,16,18,0.28)] text-[var(--text-secondary)] hover:border-[var(--glass-border-hi)]"
-              }`}
-            >
-              {policy}
-            </button>
-          ))}
+          <span className="text-micro font-semibold uppercase tracking-[1px] text-[var(--text-muted)]">
+            Edit mode
+          </span>
+          <div className="flex items-center gap-1">
+            {(["ledger", "staging"] as const).map((policy) => (
+              <button
+                key={policy}
+                type="button"
+                data-edit-policy-option={policy}
+                data-active={editPolicy === policy}
+                title={
+                  policy === "ledger"
+                    ? "Auto-apply: edits are written to disk immediately, with undo tracking (they appear under Applied)."
+                    : "Stage: edits are held for your review before writing (they appear under Pending for accept/reject)."
+                }
+                onClick={() => void setEditPolicy(policy).catch(() => undefined)}
+                className={`h-6 flex-1 rounded-panel border px-2 text-label font-semibold uppercase tracking-[0.5px] transition ${
+                  editPolicy === policy
+                    ? "border-[rgba(var(--mode-accent-rgb),0.38)] bg-[rgba(231,229,224,0.12)] text-[var(--mode-accent)]"
+                    : "border-[var(--glass-border)] bg-[rgba(16,16,18,0.28)] text-[var(--text-secondary)] hover:border-[var(--glass-border-hi)]"
+                }`}
+              >
+                {policy === "ledger" ? "Auto-apply" : "Stage"}
+              </button>
+            ))}
+          </div>
         </div>
       )}
-      {workspaceRoot && nodes.length > 0 && (
+      {workspaceRoot && (
         <div className="border-b border-[var(--glass-border)] px-3 py-2">
           <div className="relative">
             <Search size={11} className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-[var(--text-muted)]" />
@@ -1193,42 +4125,50 @@ function CodeFilesDrawer() {
               value={treeSearch}
               onChange={(event) => setTreeSearch(event.currentTarget.value)}
               placeholder="Search files"
-              className="mono h-7 w-full rounded-[7px] border border-[var(--glass-border)] bg-[rgba(16,16,18,0.4)] pl-7 pr-2 text-[10px] text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)]"
+              className="mono h-7 w-full rounded-panel border border-[var(--glass-border)] bg-[rgba(16,16,18,0.4)] pl-7 pr-2 text-meta text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)]"
             />
           </div>
         </div>
       )}
-      {tree?.truncated && (
-        <div data-project-root-truncated="true" className="mono border-b border-[rgba(201,168,76,0.24)] bg-[rgba(201,168,76,0.06)] px-3 py-1.5 text-[9.5px] text-[var(--accent-gold)]">
-          Showing {tree.files.length} of {tree.totalFiles} files
-        </div>
-      )}
       <div className="flex-1 overflow-auto px-3 py-3">
         {lastError && (
-          <div className="mb-2 rounded-[7px] border border-[rgba(217,85,85,0.28)] bg-[rgba(217,85,85,0.08)] px-2 py-1.5 text-[10px] font-semibold text-[var(--status-red)]">
+          <div className="mb-2 rounded-panel border border-[rgba(217,85,85,0.28)] bg-[rgba(217,85,85,0.08)] px-2 py-1.5 text-meta font-semibold text-[var(--status-red)]">
             {lastError}
           </div>
         )}
+        {treeBrowserError && (
+          <div className="mb-2 rounded-panel border border-[rgba(217,85,85,0.28)] bg-[rgba(217,85,85,0.08)] px-2 py-1.5 text-meta font-semibold text-[var(--status-red)]">
+            {treeBrowserError}
+          </div>
+        )}
         {!workspaceRoot ? (
-          <div data-project-root-empty-state="true" className="flex flex-col gap-2.5 rounded-[10px] border border-[var(--glass-border)] bg-[rgba(16,16,18,0.35)] px-3 py-3">
-            <span className="text-[11.5px] font-semibold leading-[1.5] text-[var(--text-secondary)]">
+          <div data-project-root-empty-state="true" className="flex flex-col gap-2.5 rounded-surface border border-[var(--glass-border)] bg-[rgba(16,16,18,0.35)] px-3 py-3">
+            <span className="text-ui font-semibold leading-[1.5] text-[var(--text-secondary)]">
               Select a project root folder to begin.
             </span>
             <button
               type="button"
               data-project-root-select="true"
-              onClick={() => void pickWorkspaceRoot().catch(() => undefined)}
-              className="mono self-start rounded-[8px] border border-[rgba(201,168,76,0.32)] bg-[rgba(201,168,76,0.08)] px-2.5 py-1.5 text-[10px] font-semibold uppercase tracking-[0.5px] text-[var(--accent-gold)] transition hover:border-[rgba(201,168,76,0.52)]"
+              onClick={() => void selectProjectRoot().catch(() => undefined)}
+              className="mono self-start rounded-panel border border-[rgba(201,168,76,0.32)] bg-[rgba(201,168,76,0.08)] px-2.5 py-1.5 text-meta font-semibold uppercase tracking-[0.5px] text-[var(--accent-gold)] transition hover:border-[rgba(201,168,76,0.52)]"
             >
-              Select root
+              Select project
             </button>
           </div>
-        ) : nodes.length === 0 ? (
-          <div className="mono rounded-[7px] border border-[var(--glass-border)] bg-[rgba(16,16,18,0.35)] px-2.5 py-2 text-[10px] text-[var(--text-muted)]">
+        ) : loadingDirectories.has("") && nodes.length === 0 ? (
+          <div className="mono rounded-panel border border-[var(--glass-border)] bg-[rgba(16,16,18,0.35)] px-2.5 py-2 text-meta text-[var(--text-muted)]">
+            Loading project files…
+          </div>
+        ) : treeSearch.trim() && treeSearchLoading ? (
+          <div className="mono rounded-panel border border-[var(--glass-border)] bg-[rgba(16,16,18,0.35)] px-2.5 py-2 text-meta text-[var(--text-muted)]">
+            Searching project files…
+          </div>
+        ) : !treeSearch.trim() && nodes.length === 0 ? (
+          <div className="mono rounded-panel border border-[var(--glass-border)] bg-[rgba(16,16,18,0.35)] px-2.5 py-2 text-meta text-[var(--text-muted)]">
             This folder has no files to show.
           </div>
         ) : visibleNodes.length === 0 ? (
-          <div className="mono rounded-[7px] border border-[var(--glass-border)] bg-[rgba(16,16,18,0.35)] px-2.5 py-2 text-[10px] text-[var(--text-muted)]">
+          <div className="mono rounded-panel border border-[var(--glass-border)] bg-[rgba(16,16,18,0.35)] px-2.5 py-2 text-meta text-[var(--text-muted)]">
             No files match "{treeSearch}".
           </div>
         ) : (
@@ -1237,6 +4177,9 @@ function CodeFilesDrawer() {
             depth={0}
             expandedFolders={effectiveExpandedFolders}
             activeFilePath={activeFilePath}
+            childrenByFolder={childrenByFolder}
+            loadingFolders={loadingDirectories}
+            useLazyChildren={!treeSearch.trim()}
             onFolderClick={handleFolderClick}
             onFileClick={handleFileClick}
             onContextMenu={(event, node) => {
@@ -1252,8 +4195,7 @@ function CodeFilesDrawer() {
           onClose={() => setTreeContextMenu(null)}
           onScopeLiveDiff={(node) => {
             setDiffScope({ path: node.path, kind: node.kind === "folder" ? "folder" : "file" });
-            void openPanelDocked("viewport").catch(() => undefined);
-            useCodeModeStore.getState().requestLiveDiffFocus();
+            if (panelSessionId) openLiveDiffSurface(panelSessionId);
           }}
         />
       )}
@@ -1273,7 +4215,7 @@ function CodeFilesDrawer() {
           }}
         />
       )}
-      <div className="mono flex items-center gap-2 border-t border-[var(--glass-border)] px-4 py-3 text-[10px] text-[var(--text-secondary)]">
+      <div className="mono flex items-center gap-2 border-t border-[var(--glass-border)] px-4 py-3 text-meta text-[var(--text-secondary)]">
         <GitBranch size={11} />
         <button
           type="button"
@@ -1281,7 +4223,7 @@ function CodeFilesDrawer() {
           data-branch-picker-open={branchPickerOpen}
           disabled={!workspaceRoot}
           onClick={() => setBranchPickerOpen((open) => !open)}
-          className="min-w-0 flex-1 truncate rounded-[5px] text-left font-semibold text-[var(--text-secondary)] transition hover:text-[var(--mode-accent)] disabled:cursor-default disabled:hover:text-[var(--text-secondary)]"
+          className="min-w-0 flex-1 truncate rounded-control text-left font-semibold text-[var(--text-secondary)] transition hover:text-[var(--mode-accent)] disabled:cursor-default disabled:hover:text-[var(--text-secondary)]"
           title={branchLabel}
         >
           {branchLabel}
@@ -1304,6 +4246,9 @@ function WorkspaceTreeRows({
   depth,
   expandedFolders,
   activeFilePath,
+  childrenByFolder,
+  loadingFolders,
+  useLazyChildren,
   onFolderClick,
   onFileClick,
   onContextMenu,
@@ -1312,50 +4257,68 @@ function WorkspaceTreeRows({
   depth: number;
   expandedFolders: ReadonlySet<string>;
   activeFilePath: string | null;
+  childrenByFolder: Readonly<Record<string, WorkspaceTreeNode[]>>;
+  loadingFolders: ReadonlySet<string>;
+  useLazyChildren: boolean;
   onFolderClick: (path: string) => void;
   onFileClick: (path: string) => void;
   onContextMenu: (event: MouseEvent<HTMLElement>, node: WorkspaceTreeNode) => void;
 }) {
   return (
     <>
-      {nodes.map((node) =>
-        node.kind === "folder" ? (
+      {nodes.map((node) => {
+        if (node.kind === "folder") {
+          const expanded = isFolderExpanded(expandedFolders, node.path);
+          const children = useLazyChildren ? (childrenByFolder[node.path] ?? []) : node.children;
+          return (
           <div key={node.path}>
             <button
               type="button"
               data-code-mode-folder={node.path}
-              data-folder-collapsed={!isFolderExpanded(expandedFolders, node.path)}
+              data-folder-collapsed={!expanded}
               onClick={() => onFolderClick(node.path)}
               onContextMenu={(event) => onContextMenu(event, node)}
-              className="mono flex h-7 w-full items-center gap-1.5 rounded-[6px] px-2 text-left text-[11px] font-semibold text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+              className="mono flex h-7 w-full items-center gap-1.5 rounded-control px-2 text-left text-ui font-semibold text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
               style={{ paddingLeft: 8 + depth * 14 }}
             >
               <ChevronDown
                 size={9}
-                className={cn("shrink-0 text-[var(--text-muted)] transition-transform", !isFolderExpanded(expandedFolders, node.path) && "-rotate-90")}
+                className={cn("shrink-0 text-[var(--text-muted)] transition-transform", !expanded && "-rotate-90")}
               />
               <Folder size={11} className="shrink-0 text-[var(--mode-accent)]" />
               <span className="min-w-0 flex-1 truncate">{node.name}</span>
-              {(node.added > 0 || node.removed > 0) && !isFolderExpanded(expandedFolders, node.path) && (
-                <span className="shrink-0 text-[10px]">
+              {(node.added > 0 || node.removed > 0) && !expanded && (
+                <span className="shrink-0 text-meta">
                   <span className="text-[var(--status-green)]">+{node.added}</span>{" "}
                   <span className="text-[var(--status-red)]">-{node.removed}</span>
                 </span>
               )}
             </button>
-            {isFolderExpanded(expandedFolders, node.path) && (
+            {expanded && loadingFolders.has(node.path) && useLazyChildren ? (
+              <div
+                className="mono h-6 text-meta text-[var(--text-muted)]"
+                style={{ paddingLeft: 22 + depth * 14 }}
+              >
+                Loading…
+              </div>
+            ) : expanded ? (
               <WorkspaceTreeRows
-                nodes={node.children}
+                nodes={children}
                 depth={depth + 1}
                 expandedFolders={expandedFolders}
                 activeFilePath={activeFilePath}
+                childrenByFolder={childrenByFolder}
+                loadingFolders={loadingFolders}
+                useLazyChildren={useLazyChildren}
                 onFolderClick={onFolderClick}
                 onFileClick={onFileClick}
                 onContextMenu={onContextMenu}
               />
-            )}
+            ) : null}
           </div>
-        ) : (
+          );
+        }
+        return (
           <FileRow
             key={node.path}
             node={node}
@@ -1364,8 +4327,8 @@ function WorkspaceTreeRows({
             onSelect={() => onFileClick(node.path)}
             onContextMenu={(event) => onContextMenu(event, node)}
           />
-        ),
-      )}
+        );
+      })}
     </>
   );
 }
@@ -1402,7 +4365,7 @@ function FileRow({
         event.dataTransfer.effectAllowed = "copy";
       }}
       className={cn(
-        "mono flex h-7 w-full items-center gap-2 rounded-[6px] px-2 text-left text-[11px] font-semibold",
+        "mono flex h-7 w-full items-center gap-2 rounded-control px-2 text-left text-ui font-semibold",
         active ? "bg-[rgba(231,229,224,0.09)] text-[var(--text-primary)]" : "text-[var(--text-secondary)]",
       )}
       style={{ paddingLeft: 8 + (depth + 1) * 14 }}
@@ -1411,7 +4374,7 @@ function FileRow({
     >
       <FileText size={10} style={{ color: toneVar[tone] }} />
       <span className="min-w-0 flex-1 truncate">{node.name}</span>
-      {node.untracked && !delta && <span className="text-[9px] uppercase tracking-[0.4px]" style={{ color: toneVar.accent }}>U</span>}
+      {node.untracked && !delta && <span className="text-label uppercase tracking-[0.4px]" style={{ color: toneVar.accent }}>U</span>}
       {delta && <span style={{ color: toneVar[tone] }}>{delta}</span>}
     </button>
   );
@@ -1426,8 +4389,43 @@ function TreeRowContextMenu({
   onClose: () => void;
   onScopeLiveDiff: (node: WorkspaceTreeNode) => void;
 }) {
+  const surfaceCodeMode = useCodeModeStoreForSurface();
+  const surfaceChatStore = useChatHistoryStoreForSurface();
   const { node } = state;
+  const sessionId = surfaceChatStore(uiModelActionSessionId);
   const [busyAction, setBusyAction] = useState<string | null>(null);
+  const menuRef = useRef<HTMLDivElement | null>(null);
+  const [menuPosition, setMenuPosition] = useState(() =>
+    normalizeViewportCoordinates(
+      { x: state.x, y: state.y },
+      getPortalCoordinateSystem(document.body, document.documentElement),
+    ),
+  );
+
+  useLayoutEffect(() => {
+    const menu = menuRef.current;
+    if (!menu) return;
+
+    const coordinateSystem = getPortalCoordinateSystem(document.body, document.documentElement);
+    const viewport = getVisualViewportBounds(window.visualViewport ?? null, {
+      width: window.innerWidth,
+      height: window.innerHeight,
+    });
+    const renderedMenu = menu.getBoundingClientRect();
+    setMenuPosition((currentPosition) => {
+      const nextPosition = clampMeasuredMenuPosition({
+        pointer: { x: state.x, y: state.y },
+        currentPosition,
+        renderedMenu,
+        viewport,
+        coordinateSystem,
+      });
+      return Math.abs(nextPosition.left - currentPosition.left) < 0.01 &&
+        Math.abs(nextPosition.top - currentPosition.top) < 0.01
+        ? currentPosition
+        : nextPosition;
+    });
+  }, [menuPosition.left, menuPosition.top, state.x, state.y]);
 
   useEffect(() => {
     const dismiss = () => onClose();
@@ -1443,11 +4441,11 @@ function TreeRowContextMenu({
     setBusyAction("terminal");
     try {
       const targetDir = node.kind === "folder" ? node.path : node.path.split("/").slice(0, -1).join("/");
-      const absolute = await codeModeWorkspaceAbsolutePath(targetDir || ".");
+      const absolute = await codeModeWorkspaceAbsolutePath(targetDir || ".", sessionId);
       const uiState = useSessionUiStore.getState();
-      await openPanelDocked("console").catch(() => undefined);
+      if (sessionId) await openPanelDocked("console", sessionId).catch(() => undefined);
       if (!uiState.consoleSnapshot?.running) {
-        await uiState.startConsole().catch(() => undefined);
+        await uiState.startConsole(surfaceCodeMode).catch(() => undefined);
       }
       const shell = useSessionUiStore.getState().consoleSnapshot?.shell ?? "wslBash";
       await uiState.submitConsole(consoleCdCommand(shell, absolute)).catch(() => undefined);
@@ -1460,7 +4458,7 @@ function TreeRowContextMenu({
   async function copyPath() {
     setBusyAction("copy-path");
     try {
-      const absolute = await codeModeWorkspaceAbsolutePath(node.path);
+      const absolute = await codeModeWorkspaceAbsolutePath(node.path, sessionId);
       await navigator.clipboard.writeText(absolute).catch(() => undefined);
     } finally {
       setBusyAction(null);
@@ -1476,8 +4474,8 @@ function TreeRowContextMenu({
     setBusyAction("mention");
     try {
       await navigator.clipboard.writeText(`@${node.path}`).catch(() => undefined);
-      const file = await codeModeReadWorkspaceFile(node.path);
-      await useChatHistoryStore.getState().addSmartPasteAttachment(file.content, node.name);
+      const file = await codeModeReadWorkspaceFile(node.path, sessionId);
+      await surfaceChatStore.getState().addSmartPasteAttachment(file.content, node.name);
     } finally {
       setBusyAction(null);
       onClose();
@@ -1487,7 +4485,7 @@ function TreeRowContextMenu({
   async function revealInExplorer() {
     setBusyAction("reveal");
     try {
-      await codeModeRevealWorkspacePath(node.path);
+      await codeModeRevealWorkspacePath(node.path, sessionId);
     } finally {
       setBusyAction(null);
       onClose();
@@ -1504,10 +4502,16 @@ function TreeRowContextMenu({
 
   return createPortal(
     <div
+      ref={menuRef}
       data-tree-context-menu="true"
       onClick={(event) => event.stopPropagation()}
-      style={{ position: "fixed", left: Math.min(state.x, window.innerWidth - 220), top: Math.min(state.y, window.innerHeight - 200), zIndex: 300 }}
-      className="flex w-[210px] flex-col gap-0.5 rounded-[10px] border border-[var(--glass-border-hi)] bg-[rgba(24,24,27,0.96)] p-1.5 shadow-[0_16px_40px_rgba(0,0,0,0.5)] backdrop-blur-[24px]"
+      style={{
+        position: "fixed",
+        left: menuPosition.left,
+        top: menuPosition.top,
+        zIndex: 300,
+      }}
+      className="flex w-[210px] flex-col gap-0.5 rounded-surface border border-[var(--glass-border-hi)] bg-[rgba(24,24,27,0.96)] p-1.5 shadow-[0_16px_40px_rgba(0,0,0,0.5)] backdrop-blur-[24px]"
     >
       {items.map((item) => (
         <button
@@ -1516,7 +4520,7 @@ function TreeRowContextMenu({
           data-tree-context-menu-item={item.key}
           disabled={busyAction !== null}
           onClick={item.run}
-          className="mono flex h-7 items-center gap-2 rounded-[6px] px-2 text-left text-[10.5px] font-semibold text-[var(--text-secondary)] transition hover:bg-[rgba(231,229,224,0.11)] hover:text-[var(--text-primary)] disabled:opacity-50"
+          className="mono flex h-7 items-center gap-2 rounded-control px-2 text-left text-meta font-semibold text-[var(--text-secondary)] transition hover:bg-[rgba(231,229,224,0.11)] hover:text-[var(--text-primary)] disabled:opacity-50"
         >
           <item.icon size={11} />
           <span className="min-w-0 flex-1 truncate">{item.label}</span>
@@ -1535,7 +4539,7 @@ function BranchPicker({
   onCheckout,
   onCreate,
 }: {
-  branches: ReturnType<typeof useCodeModeStore.getState>["gitBranches"];
+  branches: WorkspaceGitBranches | null;
   loading: boolean;
   error: string | null;
   onClose: () => void;
@@ -1571,20 +4575,20 @@ function BranchPicker({
             value={query}
             onChange={(event) => setQuery(event.currentTarget.value)}
             placeholder="Search branches"
-            className="mono h-8 w-full rounded-[7px] border border-[var(--glass-border)] bg-[rgba(28,28,32,0.56)] pl-8 pr-2 text-[10.5px] text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)]"
+            className="mono h-8 w-full rounded-panel border border-[var(--glass-border)] bg-[rgba(28,28,32,0.56)] pl-8 pr-2 text-meta text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)]"
           />
         </div>
         <button
           type="button"
           title="Close branch picker"
           onClick={onClose}
-          className="flex h-8 w-8 shrink-0 items-center justify-center rounded-[7px] border border-transparent text-[var(--text-secondary)] transition hover:border-[var(--glass-border-hi)] hover:text-[var(--status-red)]"
+          className="flex h-8 w-8 shrink-0 items-center justify-center rounded-panel border border-transparent text-[var(--text-secondary)] transition hover:border-[var(--glass-border-hi)] hover:text-[var(--status-red)]"
         >
           <X size={12} />
         </button>
       </div>
       {error && (
-        <div data-branch-error="true" className="mb-2 rounded-[7px] border border-[rgba(217,85,85,0.28)] bg-[rgba(217,85,85,0.08)] px-2 py-1.5 text-[10px] font-semibold text-[var(--status-red)]">
+        <div data-branch-error="true" className="mb-2 rounded-panel border border-[rgba(217,85,85,0.28)] bg-[rgba(217,85,85,0.08)] px-2 py-1.5 text-meta font-semibold text-[var(--status-red)]">
           {error}
         </div>
       )}
@@ -1599,7 +4603,7 @@ function BranchPicker({
             disabled={entry.isCurrent || loading}
             onClick={() => void runCheckout(entry)}
             className={cn(
-              "grid h-8 grid-cols-[14px_minmax(0,1fr)_auto] items-center gap-2 rounded-[7px] border px-2 text-left text-[10.5px] transition",
+              "grid h-8 grid-cols-[14px_minmax(0,1fr)_auto] items-center gap-2 rounded-panel border px-2 text-left text-meta transition",
               entry.isCurrent
                 ? "border-[rgba(var(--mode-accent-rgb),0.36)] bg-[rgba(231,229,224,0.11)] text-[var(--mode-accent)]"
                 : "border-[var(--glass-border)] bg-[rgba(28,28,32,0.36)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]",
@@ -1608,13 +4612,13 @@ function BranchPicker({
           >
             {entry.isCurrent ? <Check size={11} /> : <GitBranch size={11} />}
             <span className="min-w-0 truncate">{entry.name}</span>
-            <span className="text-[9px] uppercase tracking-[0.6px] text-[var(--text-muted)]">
+            <span className="text-label uppercase tracking-[0.6px] text-[var(--text-muted)]">
               {entry.isCurrent ? "current" : entry.isRemote ? "remote" : ""}
             </span>
           </button>
         ))}
         {filtered.length === 0 && !offerCreate && (
-          <div className="rounded-[7px] border border-[var(--glass-border)] bg-[rgba(28,28,32,0.32)] px-2 py-2 text-[10px] text-[var(--text-muted)]">
+          <div className="rounded-panel border border-[var(--glass-border)] bg-[rgba(28,28,32,0.32)] px-2 py-2 text-meta text-[var(--text-muted)]">
             No matching branches.
           </div>
         )}
@@ -1624,7 +4628,7 @@ function BranchPicker({
             data-branch-create={createName}
             disabled={loading}
             onClick={() => void runCreate()}
-            className="grid h-8 grid-cols-[14px_minmax(0,1fr)] items-center gap-2 rounded-[7px] border border-[rgba(201,168,76,0.34)] bg-[rgba(201,168,76,0.08)] px-2 text-left text-[10.5px] font-semibold text-[var(--accent-gold)] transition hover:border-[rgba(201,168,76,0.52)] disabled:opacity-60"
+            className="grid h-8 grid-cols-[14px_minmax(0,1fr)] items-center gap-2 rounded-panel border border-[rgba(201,168,76,0.34)] bg-[rgba(201,168,76,0.08)] px-2 text-left text-meta font-semibold text-[var(--accent-gold)] transition hover:border-[rgba(201,168,76,0.52)] disabled:opacity-60"
           >
             <Plus size={11} />
             <span className="min-w-0 truncate">Create {createName}</span>
@@ -1635,9 +4639,15 @@ function BranchPicker({
   );
 }
 
-function rootLabel(path: string) {
-  const parts = path.split(/[\\/]/).filter(Boolean);
-  return parts.length > 0 ? parts[parts.length - 1] : path;
+// rootLabel moved to src/lib/workspaceIdentity.ts (P9.1): the same readable
+// leaf label serves both the user's own projects and, demoted correctly, taken
+// over worker checkouts.
+
+// A workspace root as a human should read it. Canonicalised roots carry Windows'
+/// `\\?\` extended-length prefix, which is correct for identity and meaningless to
+/// the person hovering a tooltip.
+function displayPath(path: string) {
+  return path.replace(/^\\\\\?\\UNC\\/, "\\\\").replace(/^\\\\\?\\/, "");
 }
 
 function projectKey(path: string) {
@@ -1679,38 +4689,106 @@ function formatSessionTokenCount(tokens: number): string {
   return String(tokens);
 }
 
-function ChatSessionsDrawer({ onClose, onOpenLibrary }: { onClose: () => void; onOpenLibrary?: () => void }) {
-  const activeSessionId = useChatHistoryStore((state) => state.sessionId);
-  const isStreaming = useChatHistoryStore((state) => state.isStreaming);
-  const refreshToken = useChatHistoryStore((state) => state.sessionListRefreshToken);
-  const createNewSession = useChatHistoryStore((state) => state.createNewSession);
-  const loadSessionById = useChatHistoryStore((state) => state.loadSessionById);
-  const deleteSessionById = useChatHistoryStore((state) => state.deleteSessionById);
-  const listSessions = useChatHistoryStore((state) => state.listSessions);
+function sessionWithinRecencyDays(session: SessionMetadata, days: number): boolean {
+  const updated = Date.parse(session.updatedAt);
+  if (!Number.isFinite(updated)) return true;
+  return Date.now() - updated < days * 24 * 60 * 60 * 1000;
+}
+
+type SessionTab = "recent" | "projects";
+
+const SESSION_TAB_ORDER_KEY = "cd_ui_session_tab_order";
+const SESSION_TAB_LABELS: Record<SessionTab, string> = { recent: "Recent", projects: "Projects" };
+
+/// Which tab sits on the left, and therefore which one the drawer opens on.
+/// Whether you think in recency or in projects is a working style, not a default
+/// worth arguing about, so it is a preference and it persists.
+function loadSessionTabOrder(): SessionTab[] {
+  try {
+    return localStorage.getItem(SESSION_TAB_ORDER_KEY) === "projects"
+      ? ["projects", "recent"]
+      : ["recent", "projects"];
+  } catch {
+    return ["recent", "projects"];
+  }
+}
+
+function ChatSessionsDrawer({ onClose, onOpenLibrary, onOpenWorkstation }: { onClose: () => void; onOpenLibrary?: () => void; onOpenWorkstation: () => void }) {
+  useEffect(() => suppressNativeSurfaces(), []);
+  const activeSessionId = useFocusedSessionId();
+  const runtimeBySession = useSessionRuntimeStore((state) => state.bySession);
+  const refreshToken = useSessionListRefreshToken();
+  const createNewSession = createSessionInFocusedSurface;
+  const deleteSessionById = deleteSessionFromCatalog;
+  const listSessions = listSessionCatalog;
   const [sessions, setSessions] = useState<SessionMetadata[]>([]);
   const [registeredProjects, setRegisteredProjects] = useState<ProjectRecord[]>([]);
+  const [recentDays, setRecentDays] = useState(30);
   const [query, setQuery] = useState("");
-  const [tab, setTab] = useState<"chats" | "projects">("chats");
+  const [tabOrder, setTabOrder] = useState<SessionTab[]>(loadSessionTabOrder);
+  const [tab, setTab] = useState<SessionTab>(() => loadSessionTabOrder()[0]);
   const [collapsedProjects, setCollapsedProjects] = useState<Set<string>>(() => new Set());
+  const [openProjectMenu, setOpenProjectMenu] = useState<string | null>(null);
   const [addingProject, setAddingProject] = useState(false);
   const [projectError, setProjectError] = useState<string | null>(null);
 
   useEffect(() => {
     let cancelled = false;
-    void Promise.all([listSessions(), listProjects()]).then(([nextSessions, nextProjects]) => {
+    void Promise.all([
+      listSessions(),
+      listProjects(),
+      getSessionTrashSettings().catch(() => ({ autoPurgeEnabled: false, autoPurgeDays: 30 as const })),
+    ]).then(([nextSessions, nextProjects, trashSettings]) => {
       if (cancelled) return;
       setSessions(nextSessions);
       setRegisteredProjects(nextProjects);
+      setRecentDays(trashSettings.autoPurgeDays);
     });
     return () => {
       cancelled = true;
     };
   }, [listSessions, refreshToken]);
 
+  // Keyed on the session ids rather than the array, because `sessions` is
+  // rebuilt on every refresh and the identity change alone used to re-seed. One
+  // batched command instead of one invoke per session: at 216 sessions the
+  // fan-out put hundreds of concurrent round-trips on the IPC channel each time.
+  const attentionSeedKey = useMemo(
+    () => sessions.map((session) => session.sessionId).join("\u0000"),
+    [sessions],
+  );
+
+  useEffect(() => {
+    const sessionIds = attentionSeedKey ? attentionSeedKey.split("\u0000") : [];
+    if (sessionIds.length === 0) return undefined;
+    let cancelled = false;
+    void listSessionAttentionMany(sessionIds)
+      .then((listed) => {
+        if (cancelled) return;
+        for (const [sessionId, records] of Object.entries(listed)) {
+          useSessionAttentionStore.getState().seedSession(sessionId, records);
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [attentionSeedKey]);
+
   const filtered = filterSessions(sessions, query)
-    .filter((session) => !session.archived)
     .sort((left, right) => Number(right.pinned) - Number(left.pinned));
-  const chats = filtered.filter((session) => !session.workspaceRoot);
+  // Every session, project-bound or not. This list used to exclude anything with a
+  // workspaceRoot, which split the drawer into two views that disagreed: a session
+  // started inside a project was invisible here no matter how recently it ran, so
+  // "most recent" was only true for one half of the sessions. Projects group the
+  // same sessions; they do not own them.
+  const recent = filtered
+    .filter((session) => !session.archived && sessionWithinRecencyDays(session, recentDays))
+    .sort(
+    (left, right) =>
+      Number(right.pinned) - Number(left.pinned)
+      || Date.parse(right.updatedAt) - Date.parse(left.updatedAt),
+  );
   const projectGroups = new Map<string, { workspaceRoot: string; sessions: SessionMetadata[] }>();
   for (const project of registeredProjects) {
     projectGroups.set(projectKey(project.workspaceRoot), {
@@ -1737,24 +4815,48 @@ function ChatSessionsDrawer({ onClose, onOpenLibrary }: { onClose: () => void; o
     .sort((left, right) => rootLabel(left.workspaceRoot).localeCompare(rootLabel(right.workspaceRoot)));
 
   const handleNewSession = async (workspaceRoot?: string) => {
-    await createNewSession(workspaceRoot ?? null);
+    await createNewSession(workspaceRootForNewSession(workspaceRoot));
+    setSessions(await listSessions());
+    onClose();
+  };
+
+  const handleNewChat = async () => {
+    await createSessionInCleanWorkstation(workspaceRootForNewSession(undefined));
     setSessions(await listSessions());
     onClose();
   };
 
   const handleLoad = async (sessionId: string) => {
-    await loadSessionById(sessionId);
+    await openSessionInCleanWorkstation(sessionId);
+    const unread = useSessionAttentionStore.getState().unreadForSession(sessionId);
+    for (const record of unread) {
+      useSessionAttentionStore.getState().markRead(sessionId, record.attentionId);
+      await markSessionAttentionRead(sessionId, record.attentionId).catch(() => false);
+    }
     onClose();
+  };
+
+  const handleOpenWorkstation = async (sessionId: string) => {
+    try {
+      await openSessionInWorkstation(sessionId);
+      onOpenWorkstation();
+    } catch (error) {
+      setProjectError(describeError(error));
+    }
   };
 
   const handleUpdate = async (patch: Parameters<typeof updateSessionOrganization>[0]) => {
     const updated = await updateSessionOrganization(patch);
     if (patch.sessionId === activeSessionId && patch.setWorkspaceRoot) {
-      await useChatHistoryStore.getState().setWorkspaceRootForSession(
+      await findChatHistoryStore(patch.sessionId)?.getState().setWorkspaceRootForSession(
         updated.workspaceRoot ?? null,
         { persist: false },
       );
-      await useCodeModeStore.getState().loadWorkspace(updated.workspaceRoot ?? null);
+      // The drawer is rail chrome, not surface content: the left rail also
+      // draws on Models and Settings, where there is no surface to inherit
+      // from. It names the session it means, exactly as the chat line above
+      // does, rather than reading whichever surface happens to be provided.
+      await findCodeModeStore(patch.sessionId)?.getState().loadWorkspace(updated.workspaceRoot ?? null);
     }
     setSessions(await listSessions());
     setRegisteredProjects(await listProjects());
@@ -1776,6 +4878,49 @@ function ChatSessionsDrawer({ onClose, onOpenLibrary }: { onClose: () => void; o
     }
   };
 
+  /// Two outcomes, and the confirm names which one is about to happen. "Remove"
+  /// keeps every session — they detach and stay in Recent — so it needs no scary
+  /// wording. "Delete" names the exact number of sessions it will trash, because a
+  /// count is the one thing the user cannot recover by re-adding the folder.
+  const handleRemoveProject = async (
+    workspaceRoot: string,
+    sessionCount: number,
+    deleteSessions: boolean,
+  ) => {
+    const label = rootLabel(workspaceRoot);
+    const question = deleteSessions
+      ? sessionCount > 0
+        ? `Delete project "${label}" and move its ${sessionCount} session${sessionCount === 1 ? "" : "s"} to the trash?\n\nTrashed sessions can still be restored.`
+        : `Delete project "${label}"? It has no sessions.`
+      : `Remove project "${label}" from the list?\n\nIts ${sessionCount} session${sessionCount === 1 ? "" : "s"} will stay in Recent, no longer grouped under a project.`;
+    if (!window.confirm(question)) return;
+    setProjectError(null);
+    try {
+      await removeProject(workspaceRoot, deleteSessions);
+      setSessions(await listSessions());
+      setRegisteredProjects(await listProjects());
+    } catch (error) {
+      setProjectError(describeError(error));
+    }
+  };
+
+  /// Up/down rather than drag: keyboard reachable, no pointer precision needed,
+  /// and it cannot half-complete the way an interrupted drag can.
+  const handleMoveProject = async (workspaceRoot: string, direction: -1 | 1) => {
+    const order = projects.map((project) => project.workspaceRoot);
+    const from = order.indexOf(workspaceRoot);
+    const to = from + direction;
+    if (from < 0 || to < 0 || to >= order.length) return;
+    [order[from], order[to]] = [order[to], order[from]];
+    setRegisteredProjects(order.map((root) => ({ workspaceRoot: root, createdAt: "" })));
+    try {
+      setRegisteredProjects(await reorderProjects(order));
+    } catch (error) {
+      setProjectError(describeError(error));
+      setRegisteredProjects(await listProjects());
+    }
+  };
+
   const handleDelete = async (session: SessionMetadata) => {
     if (!window.confirm(`Delete session "${session.title}"?`)) return;
     await deleteSessionById(session.sessionId);
@@ -1788,13 +4933,13 @@ function ChatSessionsDrawer({ onClose, onOpenLibrary }: { onClose: () => void; o
       animate={{ x: 0, opacity: 1 }}
       transition={{ duration: 0.2, ease: "easeOut" }}
       data-session-sidebar="chat"
-      className="absolute bottom-4 left-[60px] top-4 z-40 flex w-[clamp(340px,32vw,380px)] flex-col overflow-hidden rounded-[var(--r-lg)] border border-[var(--glass-border-hi)] bg-[var(--glass-bg-strong)] shadow-[0_20px_52px_rgba(0,0,0,0.48),0_0_0_1px_rgba(231,229,224,0.06)] backdrop-blur-[36px]"
+      className="absolute bottom-4 left-[60px] top-4 z-[110] flex w-[clamp(340px,32vw,380px)] flex-col overflow-hidden rounded-[var(--r-lg)] border border-[var(--glass-border-hi)] bg-[var(--glass-bg-strong)] shadow-[0_20px_52px_rgba(0,0,0,0.48),0_0_0_1px_rgba(231,229,224,0.06)] backdrop-blur-[36px]"
     >
       <div className="flex items-center gap-3 px-4 pb-3 pt-4">
         <MessageCircle size={15} className="text-[var(--mode-accent)]" />
-        <span className="text-[var(--font-label)] font-semibold uppercase tracking-[1.5px] text-[var(--text-secondary)]">Sessions</span>
+        <span className="text-meta font-semibold uppercase tracking-[1.5px] text-[var(--text-secondary)]">Sessions</span>
         {onOpenLibrary && (
-          <button type="button" data-open-chat-library onClick={onOpenLibrary} className="mono ml-auto text-[9px] uppercase tracking-[1px] text-[var(--text-muted)] hover:text-[var(--mode-accent)]">
+          <button type="button" data-open-chat-library onClick={onOpenLibrary} className="mono ml-auto text-label uppercase tracking-[1px] text-[var(--text-muted)] hover:text-[var(--mode-accent)]">
             Library
           </button>
         )}
@@ -1802,16 +4947,30 @@ function ChatSessionsDrawer({ onClose, onOpenLibrary }: { onClose: () => void; o
           <X size={18} />
         </button>
       </div>
-      <div className="grid grid-cols-2 border-y border-[var(--glass-border)] px-3">
-        {(["chats", "projects"] as const).map((value) => (
-          <button key={value} type="button" onClick={() => setTab(value)} className={cn("h-9 border-b text-[10px] font-semibold uppercase tracking-[1.2px]", tab === value ? "border-[var(--mode-accent)] text-[var(--mode-accent)]" : "border-transparent text-[var(--text-muted)]")}>
-            {value === "chats" ? "Chats" : "Projects"}
+      <div className="flex items-center border-y border-[var(--glass-border)] px-3">
+        {tabOrder.map((value) => (
+          <button key={value} type="button" onClick={() => setTab(value)} data-session-tab={value} className={cn("h-9 flex-1 border-b text-meta font-semibold uppercase tracking-[1.2px]", tab === value ? "border-[var(--mode-accent)] text-[var(--mode-accent)]" : "border-transparent text-[var(--text-muted)]")}>
+            {SESSION_TAB_LABELS[value]}
           </button>
         ))}
+        <button
+          type="button"
+          data-session-tab-swap
+          title={`Open on ${SESSION_TAB_LABELS[tabOrder[1]]}`}
+          aria-label={`Swap tab order — open on ${SESSION_TAB_LABELS[tabOrder[1]]}`}
+          onClick={() => {
+            const next: SessionTab[] = [tabOrder[1], tabOrder[0]];
+            setTabOrder(next);
+            try { localStorage.setItem(SESSION_TAB_ORDER_KEY, next[0]); } catch { /* preference is optional */ }
+          }}
+          className="ml-1 flex h-9 w-7 shrink-0 items-center justify-center border-b border-transparent text-[var(--text-muted)] hover:text-[var(--mode-accent)]"
+        >
+          <ArrowLeftRight size={12} />
+        </button>
       </div>
       <div className="flex-1 overflow-auto px-3 py-3">
-        {tab === "chats" && (
-          <button onClick={() => void handleNewSession()} data-session-new className="mb-3 flex h-10 w-full items-center gap-2 rounded-[8px] border border-[rgba(201,168,76,0.28)] bg-[rgba(201,168,76,0.04)] px-3 text-left text-[11px] font-semibold text-[var(--text-primary)]">
+        {tab === "recent" && (
+          <button onClick={() => void handleNewChat()} data-session-new className="mb-3 flex h-10 w-full items-center gap-2 rounded-panel border border-[rgba(201,168,76,0.28)] bg-[rgba(201,168,76,0.04)] px-3 text-left text-ui font-semibold text-[var(--text-primary)]">
             <Plus size={13} className="text-[var(--accent-gold)]" /> New chat
           </button>
         )}
@@ -1821,55 +4980,97 @@ function ChatSessionsDrawer({ onClose, onOpenLibrary }: { onClose: () => void; o
             onClick={() => void handleAddProject()}
             disabled={addingProject}
             data-project-add
-            className="mb-3 flex h-10 w-full items-center gap-2 rounded-[8px] border border-[rgba(201,168,76,0.28)] bg-[rgba(201,168,76,0.04)] px-3 text-left text-[11px] font-semibold text-[var(--text-primary)] disabled:opacity-50"
+            className="mb-3 flex h-10 w-full items-center gap-2 rounded-panel border border-[rgba(201,168,76,0.28)] bg-[rgba(201,168,76,0.04)] px-3 text-left text-ui font-semibold text-[var(--text-primary)] disabled:opacity-50"
           >
             <FolderPlus size={13} className="text-[var(--accent-gold)]" />
             {addingProject ? "Selecting project folder..." : "Add project"}
           </button>
         )}
-        {tab === "projects" && projectError && (
-          <div className="mb-3 rounded-[8px] border border-[rgba(217,85,85,0.28)] bg-[rgba(217,85,85,0.08)] px-3 py-2 text-[10px] font-semibold text-[var(--status-red)]">
+        {projectError && (
+          <div className="mb-3 rounded-panel border border-[rgba(217,85,85,0.28)] bg-[rgba(217,85,85,0.08)] px-3 py-2 text-meta font-semibold text-[var(--status-red)]">
             {projectError}
           </div>
         )}
-        <div className="mb-2 flex h-9 items-center rounded-[8px] border border-[rgba(168,166,158,0.28)] bg-[rgba(16,16,18,0.28)] px-3">
+        <div className="mb-2 flex h-9 items-center rounded-panel border border-[rgba(168,166,158,0.28)] bg-[rgba(16,16,18,0.28)] px-3">
           <Search size={15} className="text-[var(--text-secondary)]" />
           <input
             value={query}
             onChange={(event) => setQuery(event.currentTarget.value)}
-            placeholder={tab === "chats" ? "Filter chats" : "Filter projects"}
-            className="mono ml-2 min-w-0 flex-1 border-0 bg-transparent text-[10px] tracking-[0.5px] text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)]"
+            placeholder={tab === "recent" ? "Filter sessions" : "Filter projects"}
+            className="mono ml-2 min-w-0 flex-1 border-0 bg-transparent text-meta tracking-[0.5px] text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)]"
           />
         </div>
         <div className="flex flex-col gap-1.5" data-session-list="drawer">
-          {tab === "chats" && chats.map((session) => (
-            <CompactSessionRow key={session.sessionId} session={session} active={session.sessionId === activeSessionId} running={session.sessionId === activeSessionId && isStreaming} onLoad={() => void handleLoad(session.sessionId)} onUpdate={handleUpdate} onDelete={() => handleDelete(session)} />
+          {tab === "recent" && recent.map((session) => (
+            <CompactSessionRow key={session.sessionId} session={session} active={session.sessionId === activeSessionId} running={Boolean(runtimeBySession[session.sessionId]?.foregroundRequestId)} projectLabel={session.run ? null : session.workspaceRoot ? rootLabel(session.workspaceRoot) : null} onLoad={() => void handleLoad(session.sessionId)} onOpenWorkstation={() => void handleOpenWorkstation(session.sessionId)} onUpdate={handleUpdate} onDelete={() => handleDelete(session)} />
           ))}
-          {tab === "projects" && projects.map(({ workspaceRoot, sessions: projectSessions }) => {
+          {tab === "projects" && projects.map(({ workspaceRoot, sessions: projectSessions }, index) => {
             const collapsed = collapsedProjects.has(workspaceRoot);
             return (
-              <div key={workspaceRoot} className="mb-1 rounded-[8px] border border-[var(--glass-border)] bg-[rgba(255,255,255,0.015)]">
+              <div key={workspaceRoot} className="group/project relative mb-1 rounded-panel border border-[var(--glass-border)] bg-[rgba(255,255,255,0.015)]">
                 <div className="flex h-10 items-center px-2">
                   <button type="button" onClick={() => setCollapsedProjects((current) => { const next = new Set(current); if (next.has(workspaceRoot)) next.delete(workspaceRoot); else next.add(workspaceRoot); return next; })} className="flex min-w-0 flex-1 items-center gap-2 text-left">
                     <ChevronRight size={12} className={cn("shrink-0 transition", !collapsed && "rotate-90")} />
-                    <span className="min-w-0 flex-1 truncate text-[10px] font-bold text-[var(--text-primary)]" title={workspaceRoot}>{rootLabel(workspaceRoot)}</span>
+                    <span className="min-w-0 flex-1 truncate text-meta font-bold text-[var(--text-primary)]" title={displayPath(workspaceRoot)}>{rootLabel(workspaceRoot)}</span>
                   </button>
-                  <button type="button" title="New session in project" onClick={() => void handleNewSession(workspaceRoot)} className="flex h-6 w-6 items-center justify-center rounded-[5px] text-[var(--text-muted)] hover:bg-[rgba(255,255,255,0.06)] hover:text-[var(--mode-accent)]"><Plus size={12} /></button>
+                  <button type="button" title="Move project up" disabled={index === 0} onClick={() => void handleMoveProject(workspaceRoot, -1)} data-project-move="up" className="flex h-6 w-5 items-center justify-center rounded-control text-[var(--text-muted)] opacity-0 hover:bg-[rgba(255,255,255,0.06)] hover:text-[var(--mode-accent)] disabled:pointer-events-none disabled:opacity-0 group-hover/project:opacity-100"><ChevronUp size={11} /></button>
+                  <button type="button" title="Move project down" disabled={index === projects.length - 1} onClick={() => void handleMoveProject(workspaceRoot, 1)} data-project-move="down" className="flex h-6 w-5 items-center justify-center rounded-control text-[var(--text-muted)] opacity-0 hover:bg-[rgba(255,255,255,0.06)] hover:text-[var(--mode-accent)] disabled:pointer-events-none disabled:opacity-0 group-hover/project:opacity-100"><ChevronDown size={11} /></button>
+                  <button type="button" title="New session in project" onClick={() => void handleNewSession(workspaceRoot)} className="flex h-6 w-6 items-center justify-center rounded-control text-[var(--text-muted)] hover:bg-[rgba(255,255,255,0.06)] hover:text-[var(--mode-accent)]"><Plus size={12} /></button>
+                  <button
+                    type="button"
+                    data-project-menu
+                    aria-label={`Project actions for ${rootLabel(workspaceRoot)}`}
+                    onClick={(event) => { event.stopPropagation(); setOpenProjectMenu((current) => (current === workspaceRoot ? null : workspaceRoot)); }}
+                    className="flex h-6 w-6 items-center justify-center rounded-control text-subhead text-[var(--text-muted)] hover:bg-[rgba(255,255,255,0.06)] hover:text-[var(--mode-accent)]"
+                  >
+                    ...
+                  </button>
                 </div>
+                {openProjectMenu === workspaceRoot && (
+                  <div className="absolute right-2 z-30 w-60 rounded-panel border border-[var(--glass-border-hi)] bg-[rgba(24,24,28,0.99)] p-1 shadow-[0_12px_34px_rgba(0,0,0,0.46)]">
+                    <button type="button" onClick={() => { setOpenProjectMenu(null); void handleRemoveProject(workspaceRoot, projectSessions.length, false); }} className="block w-full rounded-control px-2 py-1.5 text-left text-meta font-semibold hover:bg-[rgba(255,255,255,0.06)]">
+                      Remove from list
+                      <span className="mono block text-micro font-normal text-[var(--text-muted)]">sessions stay in Recent</span>
+                    </button>
+                    <button type="button" onClick={() => { setOpenProjectMenu(null); void handleRemoveProject(workspaceRoot, projectSessions.length, true); }} className="block w-full rounded-control px-2 py-1.5 text-left text-meta font-semibold text-[var(--status-red)] hover:bg-[rgba(217,85,85,0.08)]">
+                      Delete project and sessions
+                      <span className="mono block text-micro font-normal text-[var(--text-muted)]">{projectSessions.length} to trash · restorable</span>
+                    </button>
+                  </div>
+                )}
                 {!collapsed && projectSessions.map((session) => (
-                  <CompactSessionRow key={session.sessionId} session={session} active={session.sessionId === activeSessionId} running={session.sessionId === activeSessionId && isStreaming} nested onLoad={() => void handleLoad(session.sessionId)} onUpdate={handleUpdate} onDelete={() => handleDelete(session)} />
+                  <CompactSessionRow key={session.sessionId} session={session} active={session.sessionId === activeSessionId} running={Boolean(runtimeBySession[session.sessionId]?.foregroundRequestId)} nested onLoad={() => void handleLoad(session.sessionId)} onOpenWorkstation={() => void handleOpenWorkstation(session.sessionId)} onUpdate={handleUpdate} onDelete={() => handleDelete(session)} />
                 ))}
               </div>
             );
           })}
-          {((tab === "chats" && chats.length === 0) || (tab === "projects" && projects.length === 0)) && (
-            <div className="mono rounded-[10px] border border-[var(--glass-border)] px-4 py-5 text-center text-[12px] tracking-[1px] text-[var(--text-secondary)]">
-              {tab === "chats" ? "No chats found" : "No project sessions found"}
+          {((tab === "recent" && recent.length === 0) || (tab === "projects" && projects.length === 0)) && (
+            <div className="mono rounded-surface border border-[var(--glass-border)] px-4 py-5 text-center text-body tracking-[1px] text-[var(--text-secondary)]">
+              {tab === "recent" ? "No sessions found" : "No project sessions found"}
             </div>
           )}
         </div>
       </div>
     </motion.aside>
+  );
+}
+
+/** The store of whichever session is waiting on a vision confirmation. */
+function useSessionRaisingVisionWarning(): ChatHistoryStoreHook | null {
+  return useSyncExternalStore(
+    (onChange) => {
+      let unsubscribes = allLiveChatHistoryStores().map((store) => store.subscribe(onChange));
+      const unsubscribeRegistry = subscribeToLiveChatHistoryStores(() => {
+        unsubscribes.forEach((unsubscribe) => unsubscribe());
+        unsubscribes = allLiveChatHistoryStores().map((store) => store.subscribe(onChange));
+        onChange();
+      });
+      return () => {
+        unsubscribeRegistry();
+        unsubscribes.forEach((unsubscribe) => unsubscribe());
+      };
+    },
+    () => allLiveChatHistoryStores().find((store) => store.getState().visionWarning) ?? null,
   );
 }
 
@@ -1879,29 +5080,34 @@ function ChatSessionsDrawer({ onClose, onOpenLibrary }: { onClose: () => void; o
  * manifest only; Cancel returns to the composer with the attachment intact.
  */
 function VisionWarningDialog() {
-  const warning = useChatHistoryStore((state) => state.visionWarning);
-  const confirmSend = useChatHistoryStore((state) => state.confirmVisionWarningSend);
-  const cancel = useChatHistoryStore((state) => state.cancelVisionWarning);
-  if (!warning) return null;
+  // An app-level modal over one session's pending send. Whichever session
+  // raised the warning owns it, so the dialog finds that session rather than
+  // assuming the one on screen raised it — the same shape the model-change
+  // gate uses for the same reason.
+  const owner = useSessionRaisingVisionWarning();
+  const warning = owner?.getState().visionWarning ?? null;
+  if (!owner || !warning) return null;
+  const confirmSend = owner.getState().confirmVisionWarningSend;
+  const cancel = owner.getState().cancelVisionWarning;
   return (
     <div className="fixed inset-0 z-[420] flex items-center justify-center bg-[rgba(11,11,13,0.7)]">
-      <div data-vision-warning className="max-w-[460px] rounded-[14px] border border-[rgba(217,144,58,0.4)] bg-[rgba(22,22,25,0.97)] p-5">
-        <div className="mono mb-2 text-[11px] font-semibold uppercase tracking-[1.5px] text-[var(--accent-gold)]">
+      <div data-vision-warning className="max-w-[460px] rounded-overlay border border-[rgba(217,144,58,0.4)] bg-[rgba(22,22,25,0.97)] p-5">
+        <div className="mono mb-2 text-ui font-semibold uppercase tracking-[1.5px] text-[var(--accent-gold)]">
           Model may not see this image
         </div>
-        <p className="mb-4 text-[12px] leading-[1.6] text-[var(--text-secondary)]">{PAINTING_NEEDS_VISION_MESSAGE}</p>
+        <p className="mb-4 text-body leading-[1.6] text-[var(--text-secondary)]">{PAINTING_NEEDS_VISION_MESSAGE}</p>
         <div className="flex justify-end gap-2">
           <button
             type="button"
             onClick={cancel}
-            className="mono rounded-[8px] border border-[var(--glass-border)] px-3 py-1.5 text-[11px] text-[var(--text-secondary)]"
+            className="mono rounded-panel border border-[var(--glass-border)] px-3 py-1.5 text-ui text-[var(--text-secondary)]"
           >
             Cancel
           </button>
           <button
             type="button"
             onClick={() => void confirmSend()}
-            className="mono rounded-[8px] border border-[rgba(217,144,58,0.5)] bg-[rgba(217,144,58,0.12)] px-3 py-1.5 text-[11px] font-semibold text-[var(--status-amber)]"
+            className="mono rounded-panel border border-[rgba(217,144,58,0.5)] bg-[rgba(217,144,58,0.12)] px-3 py-1.5 text-ui font-semibold text-[var(--status-amber)]"
           >
             Send Anyway
           </button>
@@ -1911,1279 +5117,26 @@ function VisionWarningDialog() {
   );
 }
 
-function ToolsDrawer({ onClose, setActiveView }: { onClose: () => void; setActiveView: (view: ViewId) => void }) {
-  const drawerRef = useRef<HTMLElement | null>(null);
-  // Click-outside to collapse. Clicks on the left rail are ignored so the rail's
-  // own Tools toggle keeps working; content clicks pass through (capture phase,
-  // no stopPropagation) so a single click both closes the drawer and hits its
-  // target. Escape also closes.
-  useEffect(() => {
-    const handlePointer = (event: globalThis.PointerEvent) => {
-      const target = event.target as Element | null;
-      if (!target) return;
-      if (drawerRef.current?.contains(target)) return;
-      if (target.closest?.("[data-left-rail]")) return;
-      onClose();
-    };
-    const handleKey = (event: globalThis.KeyboardEvent) => {
-      if (event.key === "Escape") onClose();
-    };
-    document.addEventListener("pointerdown", handlePointer, true);
-    document.addEventListener("keydown", handleKey);
-    return () => {
-      document.removeEventListener("pointerdown", handlePointer, true);
-      document.removeEventListener("keydown", handleKey);
-    };
-  }, [onClose]);
-  const tools = buildToolsDrawerItems(false).map((tool) => ({
-    ...tool,
-    icon:
-      tool.action === "viewport"
-        ? Eye
-        : tool.action === "taskBoard"
-          ? Grid2X2
-          : tool.action === "console"
-            ? Terminal
-            : tool.action === "projectRoot"
-              ? Folder
-              : tool.action === "cavePainting"
-                ? PenLine
-                : History,
-  }));
-  // Every action closes the drawer first — selecting a tool never leaves the
-  // drawer hanging over it.
-  const handleToolAction = (action: ToolsDrawerAction) => {
-    onClose();
-    if (action === "sessions") {
-      setActiveView("sessions");
-      return;
-    }
-    if (action === "cavePainting") {
-      window.dispatchEvent(new CustomEvent("cave-paintings:open"));
-      return;
-    }
-    void togglePanelDocked(action).catch(() => undefined);
-  };
-
-  return (
-    <motion.aside
-      ref={drawerRef}
-      initial={false}
-      animate={{ x: 0, opacity: 1 }}
-      transition={{ duration: 0.2, ease: "easeOut" }}
-      className="absolute left-[60px] top-4 z-40 flex w-[390px] flex-col overflow-hidden rounded-[18px] border border-[var(--glass-border-hi)] bg-[rgba(28,28,32,0.82)] shadow-[0_20px_52px_rgba(0,0,0,0.48),0_0_0_1px_rgba(231,229,224,0.06)] backdrop-blur-[36px]"
-    >
-      <div className="flex items-center gap-3 border-b border-[var(--glass-border)] px-4 py-4">
-        <Box size={15} className="text-[var(--mode-accent)]" />
-        <span className="mono text-[12px] font-semibold uppercase tracking-[4px] text-[var(--text-secondary)]">Tools</span>
-        <button title="Close tools" onClick={onClose} className="ml-auto text-[var(--text-secondary)] hover:text-[var(--mode-accent)]">
-          <X size={18} />
-        </button>
-      </div>
-      <div className="flex flex-col gap-3 px-5 py-5">
-        {tools.map((tool) => {
-          const Icon = tool.icon;
-          return (
-            <button
-              key={tool.title}
-              type="button"
-              data-tools-drawer-action={tool.action}
-              onClick={() => handleToolAction(tool.action)}
-              className="flex min-w-0 items-center gap-4 rounded-[12px] px-1.5 py-2 text-left transition hover:bg-[rgba(255,255,255,0.035)]"
-            >
-              <span
-                className="flex h-10 w-10 shrink-0 items-center justify-center rounded-[11px] border"
-                style={{ borderColor: toneAlpha(tool.tone as Tone, 0.28), background: toneAlpha(tool.tone as Tone, 0.08), color: toneVar[tool.tone as Tone] }}
-              >
-                <Icon size={16} />
-              </span>
-              <span className="min-w-0 flex-1">
-                <span className="block truncate text-[15px] font-extrabold text-[var(--text-primary)]">{tool.title}</span>
-                <span className="mono mt-0.5 block truncate text-[11px] leading-[1.25] tracking-[1px] text-[var(--text-secondary)]">{tool.meta}</span>
-              </span>
-              {tool.keyHint && <span className="mono ml-auto shrink-0 text-[10px] text-[var(--text-secondary)]">{tool.keyHint}</span>}
-            </button>
-          );
-        })}
-      </div>
-    </motion.aside>
-  );
-}
-
-// Task Board state presentation + per-card control model lives in
-// components/taskBoardModel.ts (TASKBOARD-POLISH-001) so it is unit-testable.
-
-type NormalizedTaskObservation =
-  | { kind: "reasoning-group"; key: string; content: string; count: number }
-  | { kind: "tool-pair"; key: string; command: Record<string, unknown>; tool: Record<string, unknown> }
-  | { kind: "event"; key: string; event: Record<string, unknown> };
-
-function asRecord(value: unknown): Record<string, unknown> {
-  return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
-}
-
-function stringValue(value: unknown): string {
-  return typeof value === "string" ? value : "";
-}
-
-function numberValue(value: unknown): number | null {
-  return typeof value === "number" && Number.isFinite(value) ? value : null;
-}
-
-function commandExitCode(output: Record<string, unknown>): number | null {
-  return numberValue(output.exitCode) ?? numberValue(output.status);
-}
-
-function stableObservationKey(value: unknown, index: number): string {
-  const text = JSON.stringify(value) || String(value);
-  let hash = 2166136261;
-  for (let i = 0; i < text.length; i += 1) {
-    hash ^= text.charCodeAt(i);
-    hash = Math.imul(hash, 16777619);
-  }
-  return `observation-${index}-${(hash >>> 0).toString(36)}`;
-}
-
-function compactObservationText(value: unknown, max = 520): string {
-  const text = typeof value === "string" ? value : JSON.stringify(value, null, 2);
-  const compact = String(text ?? "").replace(/\s+/g, " ").trim();
-  return compact.length > max ? `${compact.slice(0, max - 14)}...[truncated]` : compact;
-}
-
-function isRunCommandTool(record: Record<string, unknown>, command: string): boolean {
-  if (record.type !== "toolExecuted" && record.type !== "tool_executed") return false;
-  if (stringValue(record.toolName) !== "run_command") return false;
-  const input = asRecord(record.input);
-  const argumentsRecord = asRecord(record.arguments);
-  return stringValue(input.command) === command || stringValue(argumentsRecord.command) === command;
-}
-
-function normalizeTaskObservations(observations: unknown[]): NormalizedTaskObservation[] {
-  const normalized: NormalizedTaskObservation[] = [];
-  for (let index = 0; index < observations.length; index += 1) {
-    const record = asRecord(observations[index]);
-    if (record.type === "reasoningStep") {
-      const start = index;
-      const pieces: string[] = [];
-      while (index < observations.length) {
-        const next = asRecord(observations[index]);
-        if (next.type !== "reasoningStep") break;
-        pieces.push(stringValue(next.content));
-        index += 1;
-      }
-      index -= 1;
-      normalized.push({
-        kind: "reasoning-group",
-        key: `reasoning-${start}-${index}`,
-        content: pieces.join("").trim(),
-        count: pieces.length,
-      });
-      continue;
-    }
-
-    if (record.type === "commandRan") {
-      const command = stringValue(record.command);
-      const next = asRecord(observations[index + 1]);
-      const afterNext = asRecord(observations[index + 2]);
-      if (
-        command &&
-        stringValue(record.status) === "running" &&
-        next.type === "commandRan" &&
-        stringValue(next.command) === command &&
-        isRunCommandTool(afterNext, command)
-      ) {
-        normalized.push({
-          kind: "tool-pair",
-          key: `tool-pair-${index}`,
-          command: next,
-          tool: afterNext,
-        });
-        index += 2;
-        continue;
-      }
-      if (command && isRunCommandTool(next, command)) {
-        normalized.push({
-          kind: "tool-pair",
-          key: `tool-pair-${index}`,
-          command: record,
-          tool: next,
-        });
-        index += 1;
-        continue;
-      }
-    }
-
-    normalized.push({ kind: "event", key: stableObservationKey(record, index), event: record });
-  }
-  return normalized;
-}
-
-function TaskBoardDrawer({
-  mode,
-  rightOffset,
-}: {
-  mode: "docked" | "detached";
-  rightOffset?: number;
-}) {
-  useTransitionLifecycle("TaskBoardDrawer", { mode });
-  const tasks = useTaskBoardStore((state) => state.tasks);
-  const bindings = useTaskBoardStore((state) => state.bindings);
-  const loading = useTaskBoardStore((state) => state.loading);
-  const lastError = useTaskBoardStore((state) => state.lastError);
-  const createTask = useTaskBoardStore((state) => state.createTask);
-  const [newTaskText, setNewTaskText] = useState("");
-  const sortedTasks = [...tasks].sort((left, right) => {
-    const order = taskStatusOrder(left.status) - taskStatusOrder(right.status);
-    return order === 0 ? left.created.localeCompare(right.created) : order;
-  });
-  const sections: Array<{
-    id: string;
-    label: string;
-    statuses: TaskStatus[];
-    empty: string;
-    filter?: (task: TaskBoardTask) => boolean;
-    hideWhenEmpty?: boolean;
-  }> = [
-    { id: "active", label: "Active", statuses: ["active"], empty: "No active task." },
-    {
-      // Derived projection: queued tasks whose blocker outlived the stall
-      // threshold. Surfaced above QUEUED so a stalled pipeline reads as
-      // stalled, not patient.
-      id: "stalled",
-      label: "Stalled",
-      statuses: ["queued"],
-      filter: (task) => isStalledTask(task),
-      empty: "",
-      hideWhenEmpty: true,
-    },
-    {
-      id: "queued",
-      label: "Queued",
-      statuses: ["queued"],
-      filter: (task) => !isStalledTask(task),
-      empty: "Queue empty.",
-    },
-    { id: "interrupted", label: "Interrupted", statuses: ["interrupted"], empty: "No interrupted tasks." },
-    {
-      id: "needs_planning_review",
-      label: "Planning Review",
-      statuses: ["needs_planning_review"],
-      empty: "No plans awaiting review.",
-    },
-    {
-      id: "pending_agent_review",
-      label: "Pending Agent Review",
-      statuses: ["pending_agent_review"],
-      empty: "No tasks awaiting agent review.",
-    },
-    {
-      id: "failed_pending_review",
-      label: "Failure Triage",
-      statuses: ["failed_pending_review"],
-      empty: "Nothing in automated failure triage.",
-    },
-    {
-      id: "awaiting_user_review",
-      label: "Incomplete · Pending User Review",
-      statuses: ["awaiting_user_review"],
-      empty: "No incomplete tasks awaiting your decision.",
-    },
-    {
-      id: "pending_user_review",
-      label: "Completed · Pending User Review",
-      statuses: ["pending_user_review"],
-      empty: "No tasks awaiting your review.",
-    },
-    {
-      id: "blocked_pending_external_read_grant",
-      label: "Awaiting External-Read Grant",
-      statuses: ["blocked_pending_external_read_grant"],
-      empty: "No tasks awaiting external-read approval.",
-    },
-    {
-      id: "terminal",
-      label: "Completed / Failed / Cancelled",
-      statuses: ["completed", "failed", "cancelled"],
-      empty: "No terminal tasks.",
-    },
-  ];
-
-  useEffect(() => {
-    ensureTaskBoardSubscription();
-    window.setTimeout(() => {
-      void useSessionUiStore.getState().triggerHint("task_board_opened", "surface:task-board");
-    }, 120);
-  }, []);
-
-  const handleCreate = async () => {
-    const description = newTaskText.trim() || "New task board item";
-    await createTask({
-      description,
-      status: "queued",
-      source: "user-direct",
-      priority: "normal",
-    });
-    setNewTaskText("");
-  };
-
-  return (
-    <PanelChrome panelId="taskBoard" mode={mode} rightOffset={rightOffset}>
-      <div className="flex h-10 items-center gap-2 border-b border-[var(--glass-border)] px-4">
-        <span className="mono text-[10px] font-semibold uppercase tracking-[1.5px] text-[var(--text-secondary)]">
-          Tasks
-        </span>
-        <span
-          data-task-board-binding-count={Object.values(bindings.byAgent).filter(Boolean).length}
-          className="mono ml-auto text-[9px] text-[var(--text-muted)]"
-        >
-          {Object.values(bindings.byAgent).filter(Boolean).length} bound
-        </span>
-        <button aria-label="Add task" data-help="Add task" onClick={() => void handleCreate()} className="text-[var(--text-secondary)] hover:text-[var(--mode-accent)]">
-          <Plus size={13} />
-        </button>
-      </div>
-      <form
-        data-task-add-form
-        onSubmit={(event) => {
-          event.preventDefault();
-          void handleCreate();
-        }}
-        className="flex items-center gap-2 border-b border-[var(--glass-border)] px-3 py-2"
-      >
-        <input
-          data-task-add-input
-          value={newTaskText}
-          onChange={(event) => setNewTaskText(event.currentTarget.value)}
-          placeholder="Add task"
-          className="min-w-0 flex-1 rounded-[8px] border border-[var(--glass-border)] bg-[rgba(16,16,18,0.36)] px-2.5 py-1.5 text-[11.5px] font-semibold text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)]"
-        />
-        <button
-          type="submit"
-          aria-label="Add task"
-          data-help="Add task"
-          className="flex h-8 w-8 items-center justify-center rounded-[8px] border border-[rgba(201,168,76,0.28)] text-[var(--accent-gold)] hover:bg-[rgba(201,168,76,0.08)]"
-        >
-          <Plus size={13} />
-        </button>
-      </form>
-      <div data-task-board-list className="flex flex-1 flex-col gap-2 overflow-auto p-2.5">
-        {loading && tasks.length === 0 ? (
-          <div className="mono rounded-[8px] border border-[var(--glass-border)] px-3 py-3 text-[10px] text-[var(--text-secondary)]">
-            loading tasks
-          </div>
-        ) : sortedTasks.length === 0 ? (
-          <div className="flex min-h-[210px] flex-col justify-center gap-3 rounded-[var(--r-md)] border border-[var(--glass-border)] bg-[var(--glass-bg-faint)] px-3 py-4">
-            <article
-              data-placeholder="true"
-              className="opacity-40 rounded-[var(--r-md)] border border-dashed border-[var(--glass-border-hi)] bg-[rgba(28,28,32,0.44)] px-3 py-3"
-            >
-              <div className="mono mb-2 text-[var(--font-label)] font-semibold uppercase tracking-[1px] text-[var(--status-amber)]">
-                PLACEHOLDER — example task
-              </div>
-              <div className="text-[var(--font-ui)] font-semibold text-[var(--text-primary)]">Audit repo state and propose next action</div>
-              <div className="mono mt-2 text-[var(--font-label)] text-[var(--text-muted)]">queued → running → review → done</div>
-            </article>
-            <div className="text-[var(--font-ui)] text-[var(--text-secondary)]">
-              Task lifecycle: queued → running → review → done
-            </div>
-          </div>
-        ) : (
-          sections.map((section) => {
-            const sectionTasks = sortedTasks.filter(
-              (task) => section.statuses.includes(task.status) && (section.filter?.(task) ?? true),
-            );
-            if (section.hideWhenEmpty && sectionTasks.length === 0) return null;
-            return (
-              <section key={section.id} data-task-section={section.id} className="flex flex-col gap-1.5">
-                <div className="mono flex items-center justify-between px-1 text-[9px] font-semibold uppercase tracking-[1.4px] text-[var(--text-muted)]">
-                  <span>{section.label}</span>
-                  <span>{sectionTasks.length}</span>
-                </div>
-                {sectionTasks.length === 0 ? (
-                  <div className="rounded-[7px] border border-[var(--glass-border)] bg-[rgba(16,16,18,0.24)] px-3 py-2 text-[10.5px] font-semibold text-[var(--text-secondary)]">
-                    {section.empty}
-                  </div>
-                ) : (
-                  sectionTasks.map((task) => <TaskBoardCard key={task.taskId} task={task} />)
-                )}
-              </section>
-            );
-          })
-        )}
-        {lastError && <div className="text-[10px] font-semibold text-[var(--status-red)]">{lastError}</div>}
-      </div>
-      <div className="border-t border-[var(--glass-border)] px-4 py-3">
-        <div
-          aria-label="Reactive via Tauri events"
-          className="mono mb-2 flex items-center justify-between text-[9.5px] font-semibold tracking-[1.2px] text-[var(--text-secondary)]"
-        >
-          <span>{tasks.length} tasks · live</span>
-          <span data-task-board-live="true" className="text-[var(--status-green)]">live</span>
-        </div>
-      </div>
-    </PanelChrome>
-  );
-}
-
-type FailureDecisionMode = "retry" | "accept_partial" | "abandon" | "insert_prerequisite";
-
-function taskStateStripeClass(status: TaskStatus): string {
-  switch (status) {
-    case "active":
-      return "bg-[var(--accent-blue)]";
-    case "interrupted":
-      return "bg-[var(--mode-accent)]";
-    case "needs_planning_review":
-    case "pending_agent_review":
-      return "bg-[var(--accent-gold)]";
-    case "failed_pending_review":
-    case "awaiting_user_review":
-    case "failed":
-      return "bg-[var(--status-red)]";
-    case "pending_user_review":
-    case "blocked_pending_external_read_grant":
-      return "bg-[var(--status-amber)]";
-    case "completed":
-      return "bg-[var(--status-green)]";
-    case "cancelled":
-      return "bg-[var(--text-muted)]";
-    case "queued":
-    default:
-      return "bg-[var(--text-secondary)]";
-  }
-}
-
-function taskStateActionClass(status: TaskStatus): string {
-  switch (status) {
-    case "active":
-      return "border-[rgba(79,157,217,0.38)] text-[var(--accent-blue)] hover:bg-[rgba(79,157,217,0.1)]";
-    case "interrupted":
-      return "border-[rgba(var(--mode-accent-rgb),0.36)] text-[var(--mode-accent)] hover:bg-[rgba(231,229,224,0.11)]";
-    case "needs_planning_review":
-    case "pending_agent_review":
-      return "border-[rgba(201,168,76,0.34)] text-[var(--accent-gold)] hover:bg-[rgba(201,168,76,0.1)]";
-    case "failed_pending_review":
-    case "awaiting_user_review":
-    case "failed":
-      return "border-[rgba(217,85,85,0.36)] text-[var(--status-red)] hover:bg-[rgba(217,85,85,0.1)]";
-    case "pending_user_review":
-    case "blocked_pending_external_read_grant":
-      return "border-[rgba(217,144,58,0.36)] text-[var(--status-amber)] hover:bg-[rgba(217,144,58,0.1)]";
-    case "completed":
-      return "border-[rgba(61,186,110,0.32)] text-[var(--status-green)] hover:bg-[rgba(61,186,110,0.1)]";
-    case "cancelled":
-      return "border-[var(--glass-border)] text-[var(--text-muted)] hover:bg-[rgba(255,255,255,0.05)]";
-    case "queued":
-    default:
-      return "border-[var(--glass-border)] text-[var(--text-secondary)] hover:bg-[rgba(255,255,255,0.05)]";
-  }
-}
-
-function compactTaskCardDetail(value: string | null | undefined, limit = 118): string | null {
-  const text = value?.replace(/\s+/g, " ").trim();
-  if (!text) return null;
-  return text.length > limit ? `${text.slice(0, limit - 1).trimEnd()}...` : text;
-}
-
-function taskCardInlineDetail(task: TaskBoardTask): { label: string; value: string; tone: "normal" | "warning" | "danger" } | null {
-  const review = taskReviewDetails(task);
-  if (
-    task.status === "failed" ||
-    task.status === "failed_pending_review" ||
-    task.status === "awaiting_user_review"
-  ) {
-    const value = compactTaskCardDetail(review.error || review.blockedReason || review.reviewerNotes || review.reviewVerdict);
-    const label =
-      task.status === "failed_pending_review"
-        ? "Triage"
-        : task.status === "awaiting_user_review"
-          ? "Needs decision"
-          : "Error";
-    return value ? { label, value, tone: "danger" } : null;
-  }
-  if (task.status === "pending_agent_review") {
-    const value = compactTaskCardDetail(review.agentSummary || review.reviewVerdict || "Awaiting reviewer judgment.");
-    return value ? { label: "Submitted", value, tone: "warning" } : null;
-  }
-  if (task.status === "pending_user_review") {
-    const value = compactTaskCardDetail(review.agentSummary || review.reviewerNotes || "Awaiting user verification.");
-    return value ? { label: "Ready", value, tone: "warning" } : null;
-  }
-  if (task.status === "needs_planning_review") {
-    const value = compactTaskCardDetail(review.error || review.planningRepairContext?.parseError || "Planner output needs repair.");
-    return value ? { label: "Plan", value, tone: "warning" } : null;
-  }
-  const blocked = compactTaskCardDetail(review.blockedReason);
-  return blocked ? { label: "Blocked", value: blocked, tone: "warning" } : null;
-}
-
-function taskCardNextStep(task: TaskBoardTask): string | null {
-  if (task.status === "needs_planning_review") {
-    if (task.agentic?.planningRepairContext) {
-      return "Next: use Repair plan to regenerate a corrected executable plan, or open details to inspect the schema error.";
-    }
-    return "Next: open details to inspect why planning stopped, then re-run the request with a clearer instruction.";
-  }
-  if (task.status === "failed_pending_review") {
-    return "Automated failure triage is deciding; no action needed unless you want to override.";
-  }
-  if (task.status === "awaiting_user_review") {
-    return "Next: automated options are exhausted — choose Retry, Accept partial, Abandon, or Add prerequisite.";
-  }
-  if (task.status === "pending_user_review") {
-    return "Next: open details, then verify or reject with notes.";
-  }
-  if (task.status === "blocked_pending_external_read_grant") {
-    return "Next: grant or deny the requested external-read access.";
-  }
-  return null;
-}
-
-function repairPromptSection(prompt: string, heading: string, stopHeadings: string[]): string | null {
-  const marker = `${heading}:`;
-  const start = prompt.indexOf(marker);
-  if (start < 0) return null;
-  const bodyStart = start + marker.length;
-  let end = prompt.length;
-  for (const stopHeading of stopHeadings) {
-    const stop = prompt.indexOf(`\n${stopHeading}:`, bodyStart);
-    if (stop >= 0 && stop < end) end = stop;
-  }
-  const value = prompt.slice(bodyStart, end).trim();
-  return value.length > 0 ? value : null;
-}
-
-// Must match the heading emitted below in submitPlanningRepair's
-// agenticPlanRequest call. If either side changes, replayablePlanningRepairContext
-// silently stops unwrapping and a repaired-again card would recursively wrap
-// the repair prompt around itself.
-const PLANNING_REPAIR_PROMPT_HEADING = "Repair and replan this malformed task-board plan.";
-
-function replayablePlanningRepairContext(context: NonNullable<NonNullable<TaskBoardTask["agentic"]>["planningRepairContext"]>) {
-  const nestedPrompt = context.originalUserRequest;
-  if (!nestedPrompt.trimStart().startsWith(PLANNING_REPAIR_PROMPT_HEADING)) {
-    return context;
-  }
-  const stopHeadings = [
-    "Parse/intake error",
-    "Failed field/path",
-    "Actionable schema correction",
-    "Raw failed planner response",
-  ];
-  const originalUserRequest = repairPromptSection(nestedPrompt, "Original user request", stopHeadings);
-  const rawResponse = repairPromptSection(nestedPrompt, "Raw failed planner response", []);
-  return {
-    ...context,
-    originalUserRequest: originalUserRequest ?? context.originalUserRequest,
-    rawResponse: rawResponse ?? context.rawResponse,
-  };
-}
+// Agent Runs state presentation lives in AgentRunSurface and its child-session
+// pane so the roster and transcript share one persisted-session path.
 
 
-function TaskBoardCard({ task }: { task: TaskBoardTask }) {
-  const [open, setOpen] = useState(false);
-  const [cancelling, setCancelling] = useState(false);
-  const [recoveringResult, setRecoveringResult] = useState(false);
-  const [recoveredSummary, setRecoveredSummary] = useState("");
-  const [nowMs, setNowMs] = useState(() => Date.now());
-  const [rejecting, setRejecting] = useState(false);
-  const [rejectReason, setRejectReason] = useState("");
-  const [failureMode, setFailureMode] = useState<FailureDecisionMode | null>(null);
-  const [failureReason, setFailureReason] = useState("");
-  const [prerequisiteTitle, setPrerequisiteTitle] = useState("");
-  const [prerequisiteCriteria, setPrerequisiteCriteria] = useState("");
-  const [prerequisiteKinds, setPrerequisiteKinds] = useState<EvidenceKind[]>([]);
-  const [remainderTitle, setRemainderTitle] = useState("");
-  const [remainderKinds, setRemainderKinds] = useState<EvidenceKind[]>([]);
-  const [repairingPlan, setRepairingPlan] = useState(false);
-  const removeTask = useTaskBoardStore((state) => state.removeTask);
-  const verifyTask = useTaskBoardStore((state) => state.verifyTask);
-  const rejectTask = useTaskBoardStore((state) => state.rejectTask);
-  const failureDecision = useTaskBoardStore((state) => state.failureDecision);
-  const grantExternalRead = useTaskBoardStore((state) => state.grantExternalRead);
-  const denyExternalRead = useTaskBoardStore((state) => state.denyExternalRead);
-  const externalReadGrantHistory = useTaskBoardStore((state) => state.externalReadGrantHistory);
-  const startTask = useTaskBoardStore((state) => state.startTask);
-  const cancelTask = useTaskBoardStore((state) => state.cancelTask);
-  const retryInterrupted = useTaskBoardStore((state) => state.retryInterrupted);
-  const submitInterruptedResult = useTaskBoardStore((state) => state.submitInterruptedResult);
-  const allTasks = useTaskBoardStore((state) => state.tasks);
-  const currentAttempt = useTaskBoardStore((state) => state.currentAttempts[task.taskId]);
-  const meta = taskStatusMeta[task.status];
-  const controls = taskCardControls(task);
-  const live = task.status === "active";
-  const StateIcon = meta.icon;
-  const inlineDetail = taskCardInlineDetail(task);
-  const nextStep = taskCardNextStep(task);
-  const taskExternalReadHistory = externalReadGrantHistory.filter((record) => record.taskId === task.taskId);
-  const timing = taskTimingLabel(task, nowMs);
-  const title = taskDisplayTitle(task);
-  const parent = task.agentic?.parentTaskId
-    ? allTasks.find((candidate) => candidate.taskId === task.agentic?.parentTaskId)
-    : undefined;
-  const phaseEntries = parent?.phaseRegistry ? Object.values(parent.phaseRegistry) : [];
-  const phaseIndex = phaseEntries.findIndex((phase) => phase.id === task.agentic?.phaseId);
-  const phase = phaseIndex >= 0 ? phaseEntries[phaseIndex] : undefined;
-  const attemptNumber = currentAttempt?.attemptNumber
-    ?? Math.max(1, (task.agentic?.attemptLedger?.filter((entry) => entry.actor !== "REVIEWER").length ?? 0) + 1);
-  const reworkReason = attemptNumber > 1
-    ? task.agentic?.retryConstraints?.reason || task.error || "Previous attempt required changes"
-    : null;
-  const dependencySummary = task.waitingForPrerequisite
-    ? `Waiting for ${task.waitingForPrerequisite}`
-    : task.agentic?.blockedReason
-      ? task.agentic.blockedReason.replace(/_/g, " ")
-      : phase?.dependsOn?.length
-        ? `After ${phase.dependsOn.join(", ")}`
-        : null;
 
-  useEffect(() => {
-    if (!(["active", "queued", "interrupted"] as TaskStatus[]).includes(task.status)) return;
-    const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
-    return () => window.clearInterval(timer);
-  }, [task.status]);
 
-  const submitReject = () => {
-    void rejectTask(task.taskId, rejectReason.trim() || "Rejected from task card");
-    setRejecting(false);
-    setRejectReason("");
-  };
-  const submitFailureDecision = () => {
-    if (!failureMode) return;
-    const reason = failureReason.trim() || "Resolved from failure review";
-    if (failureMode === "insert_prerequisite") {
-      const title = prerequisiteTitle.trim();
-      const criteria = prerequisiteCriteria.trim();
-      if (!title || !criteria) return;
-      void failureDecision(task.taskId, {
-        decision: failureMode,
-        reason,
-        blockerType: "dependency_missing",
-        prerequisite: {
-          blockedTaskId: task.taskId,
-          reason,
-          requiredEvidence: [criteria],
-          prerequisiteTitle: title,
-          successCriteria: [criteria],
-          // The prerequisite's worker + tools derive from these (spec D3/I3).
-          evidenceKinds: prerequisiteKinds,
-        },
-      });
-    } else if (failureMode === "accept_partial" && remainderTitle.trim()) {
-      // D4: the unmet portion becomes a visible queued task, never prose.
-      void failureDecision(task.taskId, {
-        decision: failureMode,
-        reason,
-        remainder: {
-          title: remainderTitle.trim(),
-          successCriteria: [],
-          evidenceKinds: remainderKinds,
-        },
-      });
-    } else {
-      void failureDecision(task.taskId, { decision: failureMode, reason });
-    }
-    setFailureMode(null);
-    setFailureReason("");
-    setPrerequisiteTitle("");
-    setPrerequisiteCriteria("");
-    setPrerequisiteKinds([]);
-    setRemainderTitle("");
-    setRemainderKinds([]);
-  };
-  const toggleKind = (
-    kind: EvidenceKind,
-    kinds: EvidenceKind[],
-    setKinds: (next: EvidenceKind[]) => void,
-  ) => {
-    setKinds(kinds.includes(kind) ? kinds.filter((k) => k !== kind) : [...kinds, kind]);
-  };
-  const submitPlanningRepair = async () => {
-    const context = task.agentic?.planningRepairContext;
-    if (!context || repairingPlan) return;
-    const repairContext = replayablePlanningRepairContext(context);
-    setRepairingPlan(true);
-    try {
-      const hostMessageId = task.hostMessageId ?? task.taskId;
-      // Repair always goes back through CAVEMAN with the failure reason —
-      // never a silent deterministic re-intake of the failed raw response,
-      // which materialized plans with no visible planner involvement.
-      const response = await agenticPlanRequest({
-        userRequest: [
-          PLANNING_REPAIR_PROMPT_HEADING,
-          "",
-          "Original user request:",
-          repairContext.originalUserRequest,
-          "",
-          "Parse/intake error:",
-          context.parseError,
-          "",
-          context.failedFieldPath ? `Failed field/path: ${context.failedFieldPath}` : "",
-          "",
-          "Actionable schema correction:",
-          context.actionableSchemaCorrection,
-          "",
-          "Raw failed planner response:",
-          repairContext.rawResponse,
-        ].filter(Boolean).join("\n"),
-        displayUserRequest: repairContext.originalUserRequest,
-        hostMessageId,
-        mode: "agentic",
-        sessionId: useChatHistoryStore.getState().sessionId ?? undefined,
-        repairedFromTaskId: task.taskId,
-      });
-      await useTaskBoardStore.getState().loadSnapshot();
-      if (repairReplacedStaleCard(useTaskBoardStore.getState().tasks, task.taskId, response)) {
-        await removeTask(task.taskId);
-      }
-    } finally {
-      setRepairingPlan(false);
-    }
-  };
 
-  return (
-    <>
-    <div
-      data-task-card
-      data-task-id={task.taskId}
-      data-task-status={task.status}
-      data-task-stalled={isStalledTask(task) || undefined}
-      className={cn(
-        "relative overflow-hidden rounded-[8px] border py-3 pl-4 pr-3",
-        meta.cardClass,
-        isStalledTask(task) &&
-          "border-[rgba(217,85,85,0.4)] shadow-[inset_3px_0_0_0_var(--status-red)]",
-      )}
-    >
-      <span
-        data-task-state-stripe={task.status}
-        className={cn("absolute bottom-0 left-0 top-0 w-[4px]", taskStateStripeClass(task.status))}
-      />
-      <div className="mb-2 flex items-center gap-2">
-        <span data-task-state-icon={task.status} className={cn("flex shrink-0 items-center", meta.accentClass)}>
-          <StateIcon size={12} className={live ? "animate-pulse" : undefined} />
-        </span>
-        {task.status === "active" && (
-          <span
-            data-active-task-dot="true"
-            className="h-2 w-2 rounded-full bg-[var(--mode-accent)] shadow-[0_0_10px_rgba(var(--mode-accent-rgb),0.75)]"
-          />
-        )}
-        <span className="mono min-w-0 flex-1 truncate text-[9.5px] font-semibold tracking-[0.5px] text-[var(--text-muted)]">{task.taskId}</span>
-        <span className={cn("mono shrink-0 rounded-[4px] border border-current bg-[color-mix(in_srgb,currentColor_10%,transparent)] px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-[0.8px]", meta.accentClass)}>
-          {meta.label}
-        </span>
-      </div>
-      <div data-task-title className="line-clamp-2 text-[13px] font-bold leading-[1.3] text-[var(--text-primary)]">{title}</div>
-      {(parent || phase || task.agentic?.soulId) && (
-        <div className="mono mt-1.5 flex flex-wrap gap-1 text-[8.5px] font-semibold text-[var(--text-secondary)]">
-          {parent && <span className="rounded-[4px] border border-[var(--glass-border)] px-1.5 py-0.5">{taskDisplayTitle(parent)}</span>}
-          {phase && <span className="rounded-[4px] border border-[var(--glass-border)] px-1.5 py-0.5">Phase {phaseIndex + 1} of {phaseEntries.length} · {phase.description}</span>}
-          {(currentAttempt?.soulId || task.agentic?.soulId) && <span className="rounded-[4px] border border-[var(--glass-border)] px-1.5 py-0.5">{currentAttempt?.soulId || task.agentic?.soulId}</span>}
-        </div>
-      )}
-      <div className="mono mt-1 text-[9px] font-semibold text-[var(--text-muted)]">
-        {attemptNumber > 1 ? `Attempt ${attemptNumber}` : "First attempt"}
-        {reworkReason ? ` · Rework: ${reworkReason}` : ""}
-      </div>
-      {dependencySummary && <div className="mt-1 line-clamp-1 text-[10px] font-semibold text-[var(--status-amber)]">{dependencySummary}</div>}
-      {timing && (
-        <div title={new Date(timing.exact).toLocaleString()} className="mono mt-1 text-[9.5px] font-semibold text-[var(--text-muted)]">
-          {timing.text}
-        </div>
-      )}
-      {task.agentic?.derivedFromTaskId && (
-        <div
-          data-task-follow-up-chip
-          className="mono mt-1.5 inline-flex rounded-[4px] border border-[var(--glass-border)] px-1.5 py-0.5 text-[9px] font-semibold text-[var(--text-secondary)]"
-        >
-          follow-up of {task.agentic.derivedFromTaskId}
-        </div>
-      )}
-      {task.phaseRegistry && (() => {
-        // Spec §7.7 — split progress counters. "Implemented" and "verified"
-        // are different facts; compressing them into one N/N reads as done
-        // while verification work is still outstanding.
-        const children = allTasks.filter(
-          (candidate) => candidate.agentic?.parentTaskId === task.taskId,
-        );
-        if (children.length === 0) return null;
-        const verified = children.filter((child) => child.status === "completed").length;
-        const inReview = children.filter((child) => child.status === "pending_agent_review").length;
-        // `awaiting_user_review` means the failure lane exhausted its options
-        // with the work incomplete — it awaits the user, but is not implemented.
-        const pendingUserChecks = children.filter((child) =>
-          child.status === "pending_user_review" ||
-          child.status === "awaiting_user_review" ||
-          child.status === "needs_planning_review",
-        ).length;
-        const implemented = verified + inReview +
-          children.filter((child) => child.status === "pending_user_review").length;
-        const blocked = children.filter((child) =>
-          child.status === "blocked_pending_external_read_grant" ||
-          child.status === "interrupted" ||
-          (child.status === "queued" &&
-            Boolean(child.waitingForPrerequisite || child.agentic?.blockedReason)),
-        ).length;
-        const failed = children.filter(
-          (child) => child.status === "failed" || child.status === "failed_pending_review",
-        ).length;
-        return (
-          <div
-            data-task-progress-split
-            className="mono mt-1.5 flex flex-wrap gap-2 text-[9px] font-semibold text-[var(--text-muted)]"
-          >
-            <span>Implemented {implemented}/{children.length}</span>
-            <span className="text-[var(--status-green)]">Verified {verified}/{children.length}</span>
-            {blocked > 0 && <span className="text-[var(--status-amber)]">Blocked {blocked}</span>}
-            {pendingUserChecks > 0 && (
-              <span className="text-[var(--status-amber)]">Pending user checks {pendingUserChecks}</span>
-            )}
-            {inReview > 0 && <span className="text-[var(--accent-gold)]">In review {inReview}</span>}
-            {failed > 0 && <span className="text-[var(--status-red)]">Failed {failed}</span>}
-          </div>
-        );
-      })()}
-      {task.agentic?.repairedFromTaskId && (
-        <div
-          data-task-repair-lineage-chip
-          className="mono mt-1.5 inline-flex rounded-[4px] border border-[rgba(201,168,76,0.32)] px-1.5 py-0.5 text-[9px] font-semibold text-[var(--accent-gold)]"
-        >
-          repaired from {task.agentic.repairedFromTaskId}
-        </div>
-      )}
-      {inlineDetail && (
-        <div
-          data-task-inline-detail
-          className={cn(
-            "mt-1.5 line-clamp-2 text-[11px] font-semibold leading-[1.35]",
-            inlineDetail.tone === "danger"
-              ? "text-[var(--status-red)]"
-              : inlineDetail.tone === "warning"
-                ? "text-[var(--status-amber)]"
-                : "text-[var(--text-secondary)]",
-          )}
-        >
-          <span className="mono text-[9px] uppercase tracking-[0.8px] opacity-80">{inlineDetail.label}</span>{" "}
-          {inlineDetail.value}
-        </div>
-      )}
-      {nextStep && (
-        <div
-          data-task-next-step
-          className="mt-2 rounded-[6px] border border-[rgba(201,168,76,0.24)] bg-[rgba(201,168,76,0.07)] px-2 py-1.5 text-[10.5px] font-semibold leading-[1.35] text-[var(--text-secondary)]"
-        >
-          {nextStep}
-        </div>
-      )}
-      {task.status === "blocked_pending_external_read_grant" && (
-        <div
-          data-task-external-read-grant-notice
-          className="mono mt-2 rounded-[6px] border border-[rgba(217,144,58,0.34)] bg-[rgba(217,144,58,0.08)] px-2 py-1 text-[9.5px] font-semibold leading-[1.4] text-[var(--status-amber)]"
-        >
-          Waiting for external-read approval
-          {task.agentic?.externalReadRequests?.length
-            ? `: ${task.agentic.externalReadRequests.join(", ")}`
-            : ""}
-        </div>
-      )}
-      {taskExternalReadHistory.length > 0 && (
-        <div
-          data-task-external-read-grant-history
-          className="mono mt-2 space-y-1 rounded-[6px] border border-[var(--glass-border)] bg-[rgba(16,16,18,0.28)] px-2 py-1.5 text-[9px] leading-[1.35] text-[var(--text-secondary)]"
-        >
-          {taskExternalReadHistory.map((record) => (
-            <div key={`${record.taskId}-${record.root}-${record.at}`} className="flex min-w-0 items-center gap-1.5">
-              <span
-                className={cn(
-                  "font-semibold uppercase",
-                  record.decision === "granted" ? "text-[var(--status-green)]" : "text-[var(--status-red)]",
-                )}
-              >
-                {record.decision}
-              </span>
-              <span className="min-w-0 flex-1 truncate">{record.root}</span>
-              {record.approvedThisSession && <span className="text-[var(--status-green)]">session</span>}
-            </div>
-          ))}
-        </div>
-      )}
-      <div className="mt-2 flex items-center gap-2">
-        <span className="mono min-w-0 flex-1 truncate text-[9.5px] font-semibold tracking-[0.5px] text-[var(--text-secondary)]">
-          {task.assignedAgent ? `${task.assignedAgent} · ` : ""}
-          {task.agentic?.soulId && task.agentic.soulId !== task.assignedAgent ? `${task.agentic.soulId} · ` : ""}
-          {new Date(task.created).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}
-        </span>
-        <button
-          type="button"
-          aria-label="Task activity and review details"
-          data-help="Task activity and review details"
-          data-task-activity-button
-          onClick={() => setOpen(true)}
-          className={cn("relative flex h-6 w-6 shrink-0 items-center justify-center rounded-[6px] border", taskStateActionClass(task.status))}
-        >
-          <History size={12} />
-          {task.hasUnreadActivity && (
-            <span
-              data-task-activity-dot="true"
-              className={cn("absolute right-0.5 top-0.5 h-1.5 w-1.5 rounded-full shadow-[0_0_8px_currentColor]", taskStateStripeClass(task.status))}
-            />
-          )}
-        </button>
-        {controls.start && (
-          <button
-            type="button"
-            aria-label="Start task"
-            data-help="Start task"
-            data-task-start-button
-            onClick={() => void startTask(task.taskId)}
-            className="flex h-6 w-6 items-center justify-center rounded-[6px] border border-[rgba(61,186,110,0.3)] text-[var(--status-green)] hover:bg-[rgba(61,186,110,0.08)]"
-          >
-            <Play size={12} />
-          </button>
-        )}
-        {controls.cancel && (
-          <button
-            type="button"
-            aria-label="Cancel task"
-            data-help="Cancel task"
-            data-task-cancel-button
-            onClick={() => setCancelling(true)}
-            className="flex h-6 w-6 items-center justify-center rounded-[6px] border border-[rgba(217,85,85,0.28)] text-[var(--status-red)] hover:bg-[rgba(217,85,85,0.08)]"
-          >
-            <X size={12} />
-          </button>
-        )}
-        {controls.retryInterrupted && (
-          <button
-            type="button"
-            aria-label="Retry interrupted task"
-            data-help="Retry interrupted task"
-            onClick={() => void retryInterrupted(task.taskId)}
-            className="mono inline-flex h-6 items-center gap-1 rounded-[6px] border border-[rgba(79,157,217,0.34)] px-1.5 text-[9px] font-semibold uppercase text-[var(--accent-blue)]"
-          >
-            <RefreshCw size={11} /> Retry
-          </button>
-        )}
-        {controls.submitInterruptedResult && (
-          <button
-            type="button"
-            aria-label="Send recovered result for review"
-            data-help="Send recovered result for review"
-            onClick={() => setRecoveringResult((value) => !value)}
-            className="mono inline-flex h-6 items-center gap-1 rounded-[6px] border border-[rgba(201,168,76,0.34)] px-1.5 text-[9px] font-semibold uppercase text-[var(--accent-gold)]"
-          >
-            <Send size={11} /> Review result
-          </button>
-        )}
-        {controls.verify && (
-          <button
-            type="button"
-            aria-label="Verify task"
-            data-help="Verify task"
-            data-task-verify-button
-            onClick={() => void verifyTask(task.taskId)}
-            className="flex h-6 w-6 items-center justify-center rounded-[6px] border border-[rgba(61,186,110,0.3)] text-[var(--status-green)] hover:bg-[rgba(61,186,110,0.08)]"
-          >
-            <Check size={12} />
-          </button>
-        )}
-        {controls.rejectWithNotes && (
-          <button
-            type="button"
-            aria-label="Reject task with notes"
-            data-help="Reject task with notes"
-            data-task-reject-button
-            onClick={() => setRejecting((prev) => !prev)}
-            className="flex h-6 w-6 items-center justify-center rounded-[6px] border border-[rgba(217,85,85,0.28)] text-[var(--status-red)] hover:bg-[rgba(217,85,85,0.08)]"
-          >
-            <X size={12} />
-          </button>
-        )}
-        {controls.retryFailure && (
-          <button
-            type="button"
-            aria-label="Retry failed task"
-            data-help="Re-run this task with the reviewer's correction packet"
-            data-task-failure-retry-button
-            onClick={() => setFailureMode("retry")}
-            className="mono inline-flex h-6 shrink-0 items-center gap-1 rounded-[6px] border border-[rgba(var(--mode-accent-rgb),0.32)] px-1.5 text-[9px] font-semibold uppercase tracking-[0.6px] text-[var(--mode-accent)] hover:bg-[rgba(231,229,224,0.09)]"
-          >
-            <RefreshCw size={11} />
-            <span>Retry</span>
-          </button>
-        )}
-        {controls.acceptPartialFailure && (
-          <button
-            type="button"
-            aria-label="Accept partial result"
-            data-help="Mark the finished portion complete; anything you name as remaining becomes a new queued task"
-            data-task-failure-accept-partial-button
-            onClick={() => setFailureMode("accept_partial")}
-            className="mono inline-flex h-6 shrink-0 items-center gap-1 rounded-[6px] border border-[rgba(61,186,110,0.3)] px-1.5 text-[9px] font-semibold uppercase tracking-[0.6px] text-[var(--status-green)] hover:bg-[rgba(61,186,110,0.08)]"
-          >
-            <Check size={11} />
-            <span>Accept partial</span>
-          </button>
-        )}
-        {controls.abandonFailure && (
-          <button
-            type="button"
-            aria-label="Abandon failed task"
-            data-help="Give up on this task permanently"
-            data-task-failure-abandon-button
-            onClick={() => setFailureMode("abandon")}
-            className="mono inline-flex h-6 shrink-0 items-center gap-1 rounded-[6px] border border-[rgba(217,85,85,0.28)] px-1.5 text-[9px] font-semibold uppercase tracking-[0.6px] text-[var(--status-red)] hover:bg-[rgba(217,85,85,0.08)]"
-          >
-            <X size={11} />
-            <span>Abandon</span>
-          </button>
-        )}
-        {controls.insertPrerequisite && (
-          <button
-            type="button"
-            aria-label="Insert prerequisite task"
-            data-help="Park this task behind a new prerequisite that acquires what it was missing"
-            data-task-failure-insert-prerequisite-button
-            onClick={() => setFailureMode("insert_prerequisite")}
-            className="mono inline-flex h-6 shrink-0 items-center gap-1 rounded-[6px] border border-[rgba(201,168,76,0.32)] px-1.5 text-[9px] font-semibold uppercase tracking-[0.6px] text-[var(--accent-gold)] hover:bg-[rgba(201,168,76,0.08)]"
-          >
-            <Plus size={11} />
-            <span>Prerequisite</span>
-          </button>
-        )}
-        {controls.repairPlan && (
-          <button
-            type="button"
-            aria-label="Repair and replan"
-            data-help="Repair and replan"
-            data-task-planning-repair-button
-            disabled={repairingPlan}
-            onClick={() => void submitPlanningRepair()}
-            className="mono inline-flex h-6 shrink-0 items-center gap-1 rounded-[6px] border border-[rgba(var(--mode-accent-rgb),0.32)] px-2 text-[9px] font-semibold uppercase tracking-[0.7px] text-[var(--mode-accent)] hover:bg-[rgba(231,229,224,0.09)] disabled:cursor-not-allowed disabled:opacity-50"
-          >
-            <RefreshCw size={12} />
-            <span>Repair</span>
-          </button>
-        )}
-        {controls.grantExternalRead && (
-          <button
-            type="button"
-            aria-label="Grant external-read access and resume"
-            data-help="Grant external-read access and resume"
-            data-task-grant-external-read-button
-            onClick={() => void grantExternalRead(task.taskId)}
-            className="flex h-6 w-6 items-center justify-center rounded-[6px] border border-[rgba(61,186,110,0.3)] text-[var(--status-green)] hover:bg-[rgba(61,186,110,0.08)]"
-          >
-            <Check size={12} />
-          </button>
-        )}
-        {controls.denyExternalRead && (
-          <button
-            type="button"
-            aria-label="Deny external-read access"
-            data-help="Deny external-read access"
-            data-task-deny-external-read-button
-            onClick={() => void denyExternalRead(task.taskId, "External-read access denied by user")}
-            className="flex h-6 w-6 items-center justify-center rounded-[6px] border border-[rgba(217,85,85,0.28)] text-[var(--status-red)] hover:bg-[rgba(217,85,85,0.08)]"
-          >
-            <X size={12} />
-          </button>
-        )}
-        {controls.archive && (
-          <button
-            type="button"
-            aria-label="Archive task"
-            data-help="Archive task"
-            data-task-archive-button
-            onClick={() => void removeTask(task.taskId)}
-            className="flex h-6 w-6 items-center justify-center rounded-[6px] border border-[rgba(201,168,76,0.28)] text-[var(--accent-gold)] hover:bg-[rgba(201,168,76,0.08)]"
-          >
-            <Check size={12} />
-          </button>
-        )}
-      </div>
-      {rejecting && (
-        <form
-          data-task-reject-form
-          onSubmit={(event) => {
-            event.preventDefault();
-            submitReject();
-          }}
-          className="mt-2 flex items-center gap-1.5"
-        >
-          <input
-            data-task-reject-reason-input
-            autoFocus
-            value={rejectReason}
-            onChange={(event) => setRejectReason(event.currentTarget.value)}
-            placeholder="Rejection notes"
-            className="min-w-0 flex-1 rounded-[6px] border border-[rgba(217,85,85,0.28)] bg-[rgba(16,16,18,0.36)] px-2 py-1 text-[10.5px] font-semibold text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)]"
-          />
-          <button
-            type="submit"
-            aria-label="Confirm rejection"
-            data-help="Confirm rejection"
-            className="mono rounded-[6px] border border-[rgba(217,85,85,0.32)] px-2 py-1 text-[9px] font-semibold uppercase tracking-[1px] text-[var(--status-red)] hover:bg-[rgba(217,85,85,0.08)]"
-          >
-            Reject
-          </button>
-        </form>
-      )}
-      {failureMode && (
-        <form
-          data-task-failure-decision-form
-          onSubmit={(event) => {
-            event.preventDefault();
-            submitFailureDecision();
-          }}
-          className="mt-2 flex flex-col gap-1.5"
-        >
-          <input
-            data-task-failure-reason-input
-            value={failureReason}
-            onChange={(event) => setFailureReason(event.currentTarget.value)}
-            placeholder="Failure decision notes"
-            className="min-w-0 rounded-[6px] border border-[var(--glass-border)] bg-[rgba(16,16,18,0.36)] px-2 py-1 text-[10.5px] font-semibold text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)]"
-          />
-          {failureMode === "insert_prerequisite" && (
-            <>
-              <input
-                data-task-prerequisite-title-input
-                value={prerequisiteTitle}
-                onChange={(event) => setPrerequisiteTitle(event.currentTarget.value)}
-                placeholder="Prerequisite task"
-                className="min-w-0 rounded-[6px] border border-[rgba(201,168,76,0.28)] bg-[rgba(16,16,18,0.36)] px-2 py-1 text-[10.5px] font-semibold text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)]"
-              />
-              <input
-                data-task-prerequisite-criteria-input
-                value={prerequisiteCriteria}
-                onChange={(event) => setPrerequisiteCriteria(event.currentTarget.value)}
-                placeholder="Success criteria"
-                className="min-w-0 rounded-[6px] border border-[rgba(201,168,76,0.28)] bg-[rgba(16,16,18,0.36)] px-2 py-1 text-[10.5px] font-semibold text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)]"
-              />
-              <div data-task-prerequisite-kinds className="flex flex-wrap gap-1">
-                {EVIDENCE_KIND_OPTIONS.map((option) => (
-                  <button
-                    key={option.value}
-                    type="button"
-                    data-task-evidence-kind={option.value}
-                    data-help={`Evidence the prerequisite must produce — its worker is derived from these: ${option.label}`}
-                    onClick={() => toggleKind(option.value, prerequisiteKinds, setPrerequisiteKinds)}
-                    className={cn(
-                      "mono rounded-[6px] border px-1.5 py-0.5 text-[9px] font-semibold tracking-[0.4px]",
-                      prerequisiteKinds.includes(option.value)
-                        ? "border-[rgba(201,168,76,0.55)] bg-[rgba(201,168,76,0.14)] text-[var(--accent-gold)]"
-                        : "border-[var(--glass-border)] text-[var(--text-muted)] hover:text-[var(--text-secondary)]",
-                    )}
-                  >
-                    {option.label}
-                  </button>
-                ))}
-              </div>
-            </>
-          )}
-          {failureMode === "accept_partial" && (
-            <>
-              <input
-                data-task-remainder-title-input
-                value={remainderTitle}
-                onChange={(event) => setRemainderTitle(event.currentTarget.value)}
-                placeholder="What remains undone (kept as a new queued task; leave empty to drop it)"
-                className="min-w-0 rounded-[6px] border border-[rgba(61,186,110,0.28)] bg-[rgba(16,16,18,0.36)] px-2 py-1 text-[10.5px] font-semibold text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)]"
-              />
-              {remainderTitle.trim() && (
-                <div data-task-remainder-kinds className="flex flex-wrap gap-1">
-                  {EVIDENCE_KIND_OPTIONS.map((option) => (
-                    <button
-                      key={option.value}
-                      type="button"
-                      data-task-evidence-kind={option.value}
-                      data-help={`Evidence the remainder task must produce: ${option.label}`}
-                      onClick={() => toggleKind(option.value, remainderKinds, setRemainderKinds)}
-                      className={cn(
-                        "mono rounded-[6px] border px-1.5 py-0.5 text-[9px] font-semibold tracking-[0.4px]",
-                        remainderKinds.includes(option.value)
-                          ? "border-[rgba(61,186,110,0.5)] bg-[rgba(61,186,110,0.12)] text-[var(--status-green)]"
-                          : "border-[var(--glass-border)] text-[var(--text-muted)] hover:text-[var(--text-secondary)]",
-                      )}
-                    >
-                      {option.label}
-                    </button>
-                  ))}
-                </div>
-              )}
-            </>
-          )}
-          <div className="flex items-center justify-end gap-1.5">
-            <button
-              type="button"
-              onClick={() => setFailureMode(null)}
-              className="mono rounded-[6px] border border-[var(--glass-border)] px-2 py-1 text-[9px] font-semibold uppercase tracking-[1px] text-[var(--text-secondary)] hover:bg-[rgba(255,255,255,0.04)]"
-            >
-              Cancel
-            </button>
-            <button
-              type="submit"
-              title="Apply failure decision"
-              disabled={
-                failureMode === "insert_prerequisite" &&
-                (!prerequisiteTitle.trim() || !prerequisiteCriteria.trim())
-              }
-              className="mono rounded-[6px] border border-[rgba(var(--mode-accent-rgb),0.32)] px-2 py-1 text-[9px] font-semibold uppercase tracking-[1px] text-[var(--mode-accent)] hover:bg-[rgba(231,229,224,0.09)] disabled:cursor-not-allowed disabled:opacity-50"
-            >
-              Apply
-            </button>
-          </div>
-        </form>
-      )}
-    </div>
-      {open && <TaskActivityModal task={task} onClose={() => setOpen(false)} />}
-      {cancelling && (
-        <TaskCancellationModal
-          task={task}
-          onClose={() => setCancelling(false)}
-          onConfirm={(scope) => {
-            void cancelTask(task.taskId, scope, "Cancelled by user");
-            setCancelling(false);
-          }}
-        />
-      )}
-      {recoveringResult && (
-        <form
-          onSubmit={(event) => {
-            event.preventDefault();
-            const summary = recoveredSummary.trim();
-            if (!summary) return;
-            void submitInterruptedResult(task.taskId, summary);
-            setRecoveredSummary("");
-            setRecoveringResult(false);
-          }}
-          className="mt-2 flex flex-col gap-1.5"
-        >
-          <textarea
-            autoFocus
-            value={recoveredSummary}
-            onChange={(event) => setRecoveredSummary(event.currentTarget.value)}
-            placeholder="Describe the result recovered from the interrupted run"
-            className="min-h-[72px] resize-y rounded-[6px] border border-[rgba(201,168,76,0.28)] bg-[rgba(16,16,18,0.36)] px-2 py-1.5 text-[10.5px] font-semibold text-[var(--text-primary)] outline-none"
-          />
-          <div className="flex justify-end gap-1.5">
-            <button type="button" onClick={() => setRecoveringResult(false)} className="rounded-[6px] border border-[var(--glass-border)] px-2 py-1 text-[9px] font-semibold text-[var(--text-secondary)]">Close</button>
-            <button type="submit" className="rounded-[6px] border border-[rgba(201,168,76,0.34)] px-2 py-1 text-[9px] font-semibold text-[var(--accent-gold)]">Send for review</button>
-          </div>
-        </form>
-      )}
-    </>
-  );
-}
+
+
+
+
 
 function CompactSessionRow({
   session,
   active,
   running,
   nested = false,
+  projectLabel,
   onLoad,
+  onOpenWorkstation,
   onUpdate,
   onDelete,
 }: {
@@ -3191,11 +5144,17 @@ function CompactSessionRow({
   active: boolean;
   running: boolean;
   nested?: boolean;
+  /// Shown only in the Recent list, where project and non-project sessions sit
+  /// side by side. Inside a project group it would repeat the header above it.
+  projectLabel?: string | null;
   onLoad: () => void;
+  onOpenWorkstation: () => void;
   onUpdate: (patch: Parameters<typeof updateSessionOrganization>[0]) => Promise<void>;
   onDelete: () => Promise<void>;
 }) {
   const [menuOpen, setMenuOpen] = useState(false);
+  const [showAdditionalLocations, setShowAdditionalLocations] = useState(false);
+  const unreadCount = useSessionAttentionStore((state) => state.unreadForSession(session.sessionId).length);
   const rename = async () => {
     const title = window.prompt("Session title", session.title)?.trim();
     if (title) await onUpdate({ sessionId: session.sessionId, title });
@@ -3216,11 +5175,24 @@ function CompactSessionRow({
     setMenuOpen(false);
   };
   return (
-    <div className={cn("group relative flex h-12 items-center rounded-[7px] px-2", nested && "ml-4", active ? "bg-[rgba(var(--mode-accent-rgb),0.11)]" : "hover:bg-[rgba(255,255,255,0.035)]")}>
+    <div className={cn("group relative flex h-12 items-center rounded-panel px-2", nested && "ml-4", active ? "bg-[rgba(var(--mode-accent-rgb),0.11)]" : "hover:bg-[rgba(255,255,255,0.035)]")}>
       <button type="button" onClick={onLoad} className="flex min-w-0 flex-1 items-center gap-2 text-left">
         <span className={cn("h-1.5 w-1.5 shrink-0 rounded-full", running ? "animate-pulse bg-[var(--status-green)]" : active ? "bg-[var(--mode-accent)]" : "bg-transparent")} />
-        <span className="min-w-0 flex-1 truncate text-[11px] font-semibold text-[var(--text-primary)]">{session.title}</span>
-        <span className="mono shrink-0 text-[9px] text-[var(--text-muted)]">{formatSessionTimestamp(session.updatedAt)}</span>
+        <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+          <span className="truncate text-ui font-semibold text-[var(--text-primary)]">{session.title}</span>
+          {projectLabel && (
+            <span className="mono truncate text-micro uppercase tracking-[0.6px] text-[var(--text-muted)]" title={session.workspaceRoot ? displayPath(session.workspaceRoot) : undefined}>{projectLabel}</span>
+          )}
+        </span>
+        {unreadCount > 0 && (
+          <span
+            className="mono min-w-4 rounded-full bg-[var(--mode-accent)] px-1 text-center text-micro font-bold text-[var(--bg-base)]"
+            aria-label={`${unreadCount} unread session updates`}
+          >
+            {unreadCount > 9 ? "9+" : unreadCount}
+          </span>
+        )}
+        <span className="mono shrink-0 text-label text-[var(--text-muted)]">{formatSessionTimestamp(session.updatedAt)}</span>
       </button>
       <button
         type="button"
@@ -3229,419 +5201,51 @@ function CompactSessionRow({
           event.stopPropagation();
           setMenuOpen((open) => !open);
         }}
-        className="ml-1 w-6 shrink-0 rounded-[5px] text-[13px] text-[var(--text-muted)] opacity-0 hover:bg-[rgba(255,255,255,0.06)] group-hover:opacity-100 focus:opacity-100"
+        className="ml-1 w-6 shrink-0 rounded-control text-subhead text-[var(--text-muted)] opacity-0 hover:bg-[rgba(255,255,255,0.06)] group-hover:opacity-100 focus:opacity-100"
       >
         ...
       </button>
       {menuOpen && (
-        <div className="absolute right-1 top-10 z-20 w-44 rounded-[8px] border border-[var(--glass-border-hi)] bg-[rgba(24,24,28,0.99)] p-1 shadow-[0_12px_34px_rgba(0,0,0,0.46)]">
-          <button type="button" onClick={() => void rename()} className="block w-full rounded-[5px] px-2 py-1.5 text-left text-[10px] font-semibold hover:bg-[rgba(255,255,255,0.06)]">Rename</button>
-          <button type="button" onClick={() => void move()} className="block w-full rounded-[5px] px-2 py-1.5 text-left text-[10px] font-semibold hover:bg-[rgba(255,255,255,0.06)]">{session.workspaceRoot ? "Move to project..." : "Attach to project..."}</button>
-          {session.workspaceRoot && <button type="button" onClick={() => void onUpdate({ sessionId: session.sessionId, workspaceRoot: null, setWorkspaceRoot: true }).then(() => setMenuOpen(false))} className="block w-full rounded-[5px] px-2 py-1.5 text-left text-[10px] font-semibold hover:bg-[rgba(255,255,255,0.06)]">Detach to Chats</button>}
-          <button type="button" onClick={() => void onUpdate({ sessionId: session.sessionId, pinned: !session.pinned }).then(() => setMenuOpen(false))} className="block w-full rounded-[5px] px-2 py-1.5 text-left text-[10px] font-semibold hover:bg-[rgba(255,255,255,0.06)]">{session.pinned ? "Unpin" : "Pin"}</button>
-          <button type="button" onClick={() => void onUpdate({ sessionId: session.sessionId, archived: true }).then(() => setMenuOpen(false))} className="block w-full rounded-[5px] px-2 py-1.5 text-left text-[10px] font-semibold hover:bg-[rgba(255,255,255,0.06)]">Archive</button>
-          <button type="button" onClick={() => void onDelete().then(() => setMenuOpen(false))} className="block w-full rounded-[5px] px-2 py-1.5 text-left text-[10px] font-semibold text-[var(--status-red)] hover:bg-[rgba(217,85,85,0.08)]">Delete</button>
+        <div className="absolute right-1 top-10 z-20 w-44 rounded-panel border border-[var(--glass-border-hi)] bg-[rgba(24,24,28,0.99)] p-1 shadow-[0_12px_34px_rgba(0,0,0,0.46)]">
+          <button type="button" onClick={() => { setMenuOpen(false); onOpenWorkstation(); }} data-session-open-workstation className="block w-full rounded-control px-2 py-1.5 text-left text-meta font-semibold hover:bg-[rgba(255,255,255,0.06)]">Open in Workstation</button>
+          <button type="button" onClick={() => void rename()} className="block w-full rounded-control px-2 py-1.5 text-left text-meta font-semibold hover:bg-[rgba(255,255,255,0.06)]">Rename</button>
+          {session.workspaceRoot && <button type="button" onClick={() => { setMenuOpen(false); setShowAdditionalLocations(true); }} className="block w-full rounded-control px-2 py-1.5 text-left text-meta font-semibold hover:bg-[rgba(255,255,255,0.06)]">Additional writable locations…</button>}
+          <button type="button" onClick={() => void move()} className="block w-full rounded-control px-2 py-1.5 text-left text-meta font-semibold hover:bg-[rgba(255,255,255,0.06)]">{session.workspaceRoot ? "Move to project..." : "Attach to project..."}</button>
+          {session.workspaceRoot && <button type="button" onClick={() => void onUpdate({ sessionId: session.sessionId, workspaceRoot: null, setWorkspaceRoot: true }).then(() => setMenuOpen(false))} className="block w-full rounded-control px-2 py-1.5 text-left text-meta font-semibold hover:bg-[rgba(255,255,255,0.06)]">Detach to Chats</button>}
+          <button type="button" onClick={() => void onUpdate({ sessionId: session.sessionId, pinned: !session.pinned }).then(() => setMenuOpen(false))} className="block w-full rounded-control px-2 py-1.5 text-left text-meta font-semibold hover:bg-[rgba(255,255,255,0.06)]">{session.pinned ? "Unpin" : "Pin"}</button>
+          <button type="button" onClick={() => void onUpdate({ sessionId: session.sessionId, archived: true }).then(() => setMenuOpen(false))} className="block w-full rounded-control px-2 py-1.5 text-left text-meta font-semibold hover:bg-[rgba(255,255,255,0.06)]">Archive</button>
+          <button type="button" onClick={() => void onDelete().then(() => setMenuOpen(false))} className="block w-full rounded-control px-2 py-1.5 text-left text-meta font-semibold text-[var(--status-red)] hover:bg-[rgba(217,85,85,0.08)]">Delete</button>
         </div>
+      )}
+      {showAdditionalLocations && session.workspaceRoot && (
+        <AdditionalWritableLocationsDialog
+          workspaceRoot={session.workspaceRoot}
+          onClose={() => setShowAdditionalLocations(false)}
+        />
       )}
     </div>
   );
 }
 
-function compactElapsed(milliseconds: number): string {
-  const seconds = Math.max(0, Math.floor(milliseconds / 1000));
-  if (seconds < 60) return `${seconds}s`;
-  if (seconds < 3600) return `${Math.floor(seconds / 60)}m`;
-  const hours = Math.floor(seconds / 3600);
-  const minutes = Math.floor((seconds % 3600) / 60);
-  return `${hours}h ${minutes}m`;
-}
 
-function taskTimingLabel(task: TaskBoardTask, nowMs: number): { text: string; exact: string } | null {
-  const latestForStatus = [...task.stateHistory]
-    .reverse()
-    .find((transition) => transition.to === task.status)?.at;
-  const anchor = task.status === "active"
-    ? task.lockedAt ?? latestForStatus
-    : latestForStatus ?? task.created;
-  if (!anchor) return null;
-  const parsed = Date.parse(anchor);
-  if (!Number.isFinite(parsed)) return null;
-  const elapsed = compactElapsed(nowMs - parsed);
-  if (task.status === "active") return { text: `Active for ${elapsed}`, exact: anchor };
-  if (task.status === "queued") return { text: `Queued for ${elapsed}`, exact: anchor };
-  if (task.status === "interrupted") return { text: `Interrupted ${elapsed} ago`, exact: anchor };
-  return { text: `${elapsed} in current state`, exact: anchor };
-}
-
-function TaskCancellationModal({
-  task,
-  onClose,
-  onConfirm,
+function ActiveCavemanSession({
+  contentLeft = "calc(60px + var(--chat-reflow-left))",
+  agentLabel,
 }: {
-  task: TaskBoardTask;
-  onClose: () => void;
-  onConfirm: (scope: TaskCancellationScope) => void;
+  contentLeft?: string;
+  agentLabel?: string;
 }) {
-  const [scope, setScope] = useState<TaskCancellationScope>("this_task");
-  const options: Array<{ value: TaskCancellationScope; label: string; detail: string }> = [
-    { value: "this_task", label: "This task", detail: "Stop only this task." },
-    {
-      value: "task_and_dependents",
-      label: "Task and dependents",
-      detail: "Also stop tasks that rely on this work.",
-    },
-    {
-      value: "entire_workflow",
-      label: "Entire workflow",
-      detail: "Stop every unfinished task in this workflow.",
-    },
-  ];
-  return createPortal(
-    <div
-      role="dialog"
-      aria-modal="true"
-      aria-label={`Cancel ${task.description}`}
-      className="fixed inset-0 z-[170] flex items-center justify-center bg-[rgba(10,10,12,0.72)] p-4"
-    >
-      <div className="w-[min(470px,calc(100vw-32px))] rounded-[12px] border border-[var(--glass-border-hi)] bg-[rgba(22,22,25,0.98)] p-5 shadow-[0_24px_70px_rgba(0,0,0,0.54)]">
-        <div className="flex items-start gap-3">
-          <div>
-            <h3 className="m-0 text-[15px] font-extrabold text-[var(--text-primary)]">Cancel task</h3>
-            <p className="mt-1 line-clamp-2 text-[11px] font-semibold text-[var(--text-secondary)]">{task.description}</p>
-          </div>
-          <button type="button" aria-label="Close cancellation dialog" onClick={onClose} className="ml-auto text-[var(--text-secondary)] hover:text-[var(--text-primary)]">
-            <X size={16} />
-          </button>
-        </div>
-        <div className="mt-4 flex flex-col gap-2">
-          {options.map((option) => (
-            <label key={option.value} className="flex cursor-pointer gap-3 rounded-[8px] border border-[var(--glass-border)] p-3 hover:bg-[rgba(255,255,255,0.03)]">
-              <input type="radio" name="cancel-scope" checked={scope === option.value} onChange={() => setScope(option.value)} />
-              <span>
-                <span className="block text-[11px] font-bold text-[var(--text-primary)]">{option.label}</span>
-                <span className="mt-0.5 block text-[10px] font-semibold text-[var(--text-muted)]">{option.detail}</span>
-              </span>
-            </label>
-          ))}
-        </div>
-        <p className="mt-4 rounded-[8px] border border-[rgba(217,144,58,0.28)] bg-[rgba(217,144,58,0.08)] p-3 text-[10px] font-semibold leading-[1.45] text-[var(--status-amber)]">
-          Cancellation stops work but does not automatically revert completed file changes.
-        </p>
-        <div className="mt-4 flex justify-end gap-2">
-          <button type="button" onClick={onClose} className="rounded-[7px] border border-[var(--glass-border)] px-3 py-1.5 text-[10px] font-bold text-[var(--text-secondary)]">Keep running</button>
-          <button type="button" onClick={() => onConfirm(scope)} className="rounded-[7px] border border-[rgba(217,85,85,0.36)] bg-[rgba(217,85,85,0.1)] px-3 py-1.5 text-[10px] font-bold text-[var(--status-red)]">Cancel work</button>
-        </div>
-      </div>
-    </div>,
-    document.body,
-  );
-}
-
-function ReviewDetailRow({ label, value, tone }: { label: string; value: string | null; tone?: "red" }) {
-  if (!value) return null;
-  return (
-    <div data-review-detail-row={label}>
-      <div className="mono mb-0.5 text-[9px] uppercase tracking-[1.1px] text-[var(--text-muted)]">{label}</div>
-      <div className={cn("text-[10.5px] font-semibold leading-[1.4]", tone === "red" ? "text-[var(--status-red)]" : "text-[var(--text-secondary)]")}>
-        {value}
-      </div>
-    </div>
-  );
-}
-
-function TaskActivityModal({ task, onClose }: { task: TaskBoardTask; onClose: () => void }) {
-  const meta = taskStatusMeta[task.status];
-  const review = taskReviewDetails(task);
-  const loadObservations = useTaskBoardStore((state) => state.loadObservations);
-  const attempt = useTaskBoardStore((state) => state.currentAttempts[task.taskId]);
-  const [observations, setObservations] = useState<unknown[]>([]);
-  const normalizedObservations = normalizeTaskObservations(observations);
-  const taskDescription = task.description.trim();
-
-  useEffect(() => {
-    let cancelled = false;
-    void loadObservations(task.taskId).then((nextObservations) => {
-      if (!cancelled) setObservations(nextObservations);
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [loadObservations, task.taskId]);
-
-  return createPortal(
-    <div
-      data-task-activity-modal
-      role="dialog"
-      aria-label={`Task activity details: ${taskDescription}`}
-      className="fixed inset-0 z-[160] flex items-center justify-center bg-[rgba(10,10,12,0.66)] p-3 sm:p-5"
-    >
-      <div className="flex max-h-[min(86vh,880px)] w-[min(760px,calc(100vw-24px))] min-w-0 flex-col overflow-hidden rounded-[12px] border border-[var(--glass-border-hi)] bg-[rgba(22,22,25,0.97)] shadow-[0_24px_70px_rgba(0,0,0,0.54)]">
-        <div className="flex shrink-0 items-center gap-2 border-b border-[var(--glass-border)] bg-[rgba(22,22,25,0.98)] px-4 py-3 sm:px-5">
-          <StatusDot tone={meta.tone} size={6} />
-          <span className="mono text-[10px] font-semibold uppercase tracking-[1.4px] text-[var(--text-secondary)]">{meta.label}</span>
-          <button aria-label="Close task activity details" data-help="Close task activity details" onClick={onClose} className="ml-auto text-[var(--text-secondary)] hover:text-[var(--mode-accent)]">
-            <X size={16} />
-          </button>
-        </div>
-        <div className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden p-4 sm:p-5">
-        <h3 className="m-0 line-clamp-2 text-[15px] font-extrabold leading-[1.25] text-[var(--text-primary)] sm:text-[16px]">{taskDescription}</h3>
-        <div className="mono mt-3 grid grid-cols-[74px_minmax(0,1fr)] gap-x-3 gap-y-2 text-[10px] text-[var(--text-secondary)] sm:grid-cols-[120px_minmax(0,1fr)]">
-          <span>task</span><span className="min-w-0 truncate text-[var(--text-primary)]">{task.taskId}</span>
-          <span>source</span><span className="min-w-0 break-words">{task.source}</span>
-          <span>created</span><span className="min-w-0 break-words">{new Date(task.created).toLocaleString()}</span>
-          <span>state changed</span><span className="min-w-0 break-words">{task.stateHistory[task.stateHistory.length - 1]?.at ? new Date(task.stateHistory[task.stateHistory.length - 1].at).toLocaleString() : "at creation"}</span>
-          <span>agent</span><span className="min-w-0 break-words">{task.assignedAgent ?? "unbound"}</span>
-          <span>attempt</span><span className="min-w-0 break-words">{attempt ? `${attempt.attemptNumber} · ${attempt.status}` : "not started"}</span>
-          <span>runtime</span><span className="min-w-0 break-words">{attempt?.runtimeSubstate?.replace(/_/g, " ") ?? "none"}</span>
-          {review.soulId && (<><span>soul</span><span className="min-w-0 break-words">{review.soulId}</span></>)}
-          {review.phaseId && (<><span>phase</span><span className="min-w-0 break-words">{review.phaseId}</span></>)}
-          {review.parentTaskId && (<><span>parent</span><span className="min-w-0 truncate">{review.parentTaskId}</span></>)}
-        </div>
-        <div
-          data-task-prompt
-          className="mt-3 rounded-[8px] border border-[var(--glass-border)] bg-[rgba(16,16,18,0.34)] p-3"
-        >
-          <div className="mono mb-1 text-[9px] uppercase tracking-[1.2px] text-[var(--text-muted)]">Task prompt</div>
-          <div className="max-h-[132px] overflow-y-auto overscroll-contain pr-1 text-[11px] font-semibold leading-[1.45] text-[var(--text-secondary)]">
-            {taskDescription}
-          </div>
-        </div>
-        <div
-          data-task-review-details
-          className="mt-3 flex flex-col gap-2 rounded-[8px] border border-[var(--glass-border)] bg-[rgba(16,16,18,0.42)] p-3"
-        >
-          <div className="mono text-[9px] uppercase tracking-[1.2px] text-[var(--text-muted)]">Review details</div>
-          <ReviewDetailRow label="Completion criteria" value={review.completionCriteria} />
-          <ReviewDetailRow label="Agent summary" value={review.agentSummary} />
-          <ReviewDetailRow label="Review verdict" value={review.reviewVerdict} />
-          {review.reviewFindings.length > 0 && (
-            <div data-review-findings>
-              <div className="mono mb-0.5 text-[9px] uppercase tracking-[1.1px] text-[var(--accent-gold)]">Findings</div>
-              {review.reviewFindings.map((finding, index) => (
-                <div key={index} className="text-[10.5px] font-semibold text-[var(--text-secondary)]">- {finding}</div>
-              ))}
-            </div>
-          )}
-          <ReviewDetailRow label="Reviewer notes" value={review.reviewerNotes} />
-          <ReviewDetailRow label="Error" value={review.error} tone="red" />
-          <ReviewDetailRow label="Blocked reason" value={review.blockedReason} tone="red" />
-          {review.planningRepairContext && (
-            <div data-planning-repair-context>
-              <div className="mono mb-0.5 text-[9px] uppercase tracking-[1.1px] text-[var(--accent-gold)]">Planning repair</div>
-              <div className="text-[10.5px] font-semibold leading-[1.45] text-[var(--text-secondary)]">
-                {review.planningRepairContext.parseError}
-              </div>
-              {review.planningRepairContext.failedFieldPath && (
-                <div className="mono mt-1 text-[10px] text-[var(--text-muted)]">
-                  {review.planningRepairContext.failedFieldPath}
-                </div>
-              )}
-              <pre className="mt-1 max-h-[180px] overflow-auto overscroll-contain whitespace-pre-wrap rounded-[6px] border border-[var(--glass-border)] bg-[rgba(10,10,12,0.32)] p-2 text-[10px] leading-[1.45] text-[var(--text-secondary)]">
-                {review.planningRepairContext.actionableSchemaCorrection}
-              </pre>
-            </div>
-          )}
-          {review.expectedDeliverables.length > 0 && (
-            <div data-review-deliverables>
-              <div className="mono mb-0.5 text-[9px] uppercase tracking-[1.1px] text-[var(--mode-accent)]">Expected deliverables</div>
-              {review.expectedDeliverables.map((deliverable) => (
-                <div key={deliverable.id} className="mono break-all text-[10px] text-[var(--text-secondary)]">
-                  {deliverable.id} ({deliverable.kind}){deliverable.path ? ` — ${deliverable.path}` : ""}
-                </div>
-              ))}
-            </div>
-          )}
-          {review.evidenceChecks.length > 0 && (
-            <div data-review-evidence-checks>
-              <div className="mono mb-0.5 text-[9px] uppercase tracking-[1.1px] text-[var(--mode-accent)]">Evidence checks</div>
-              {review.evidenceChecks.map((check) => (
-                <div key={check.id} className="mono break-words text-[10px] text-[var(--text-secondary)]">
-                  <span className={check.satisfied ? "text-[var(--status-green)]" : "text-[var(--status-amber)]"}>
-                    {check.satisfied ? "✓" : "·"}
-                  </span>{" "}
-                  {check.id} [{check.severity}]{check.description ? ` — ${check.description}` : ""}
-                </div>
-              ))}
-            </div>
-          )}
-          {review.rejectionHistory.length > 0 && (
-            <div data-review-rejection-history>
-              <div className="mono mb-0.5 text-[9px] uppercase tracking-[1.1px] text-[var(--status-red)]">Rejection history</div>
-              {review.rejectionHistory.map((entry, index) => (
-                <div key={index} className="text-[10.5px] font-semibold text-[var(--text-secondary)]">
-                  {new Date(entry.rejectedAt).toLocaleString()} · {entry.rejectedBy}: {entry.reason}
-                </div>
-              ))}
-            </div>
-          )}
-          {review.attemptLedger.length > 0 && (
-            <div data-review-attempt-ledger>
-              <div className="mono mb-0.5 text-[9px] uppercase tracking-[1.1px] text-[var(--accent-gold)]">Attempt ledger</div>
-              {review.attemptLedger.map((entry, index) => (
-                <div key={`${entry.at}-${index}`} className="mb-1.5 text-[10.5px] font-semibold text-[var(--text-secondary)]">
-                  <div className="mono break-all text-[10px]">
-                    {entry.actor} {entry.decision}
-                    {entry.rejectionClass ? ` | ${entry.rejectionClass}` : ""}
-                    {entry.deltaFingerprint ? ` | ${entry.deltaFingerprint}` : ""}
-                  </div>
-                  {entry.correctionPacket?.requiredDelta?.length ? (
-                    <div className="mt-0.5 break-words text-[10px] text-[var(--text-muted)]">
-                      {entry.correctionPacket.requiredDelta.join(" | ")}
-                    </div>
-                  ) : null}
-                </div>
-              ))}
-            </div>
-          )}
-          <ReviewDetailRow label="Evidence fingerprint" value={review.lastEvidenceFingerprint} />
-          {!review.completionCriteria && !review.agentSummary && !review.reviewVerdict && !review.reviewerNotes &&
-            !review.error && !review.blockedReason && review.expectedDeliverables.length === 0 &&
-            review.evidenceChecks.length === 0 && review.rejectionHistory.length === 0 && review.attemptLedger.length === 0 &&
-            !review.planningRepairContext && (
-            <div data-review-empty className="text-[10.5px] font-semibold text-[var(--text-muted)]">
-              No review details recorded for this task yet.
-            </div>
-          )}
-        </div>
-        {normalizedObservations.length > 0 && (
-          <div
-            data-observation-list
-            data-no-raw-jsonl="true"
-            className="mt-4 flex max-h-[260px] flex-col gap-2 overflow-y-auto overscroll-contain rounded-[8px] border border-[var(--glass-border)] bg-[rgba(16,16,18,0.42)] p-3"
-          >
-            <div className="mono text-[9px] uppercase tracking-[1.2px] text-[var(--text-muted)]">Observations</div>
-            {normalizedObservations.map((entry) => {
-              if (entry.kind === "reasoning-group") {
-                return (
-                  <div key={entry.key} data-observation-kind="reasoning-group" className="rounded-[7px] border border-[var(--glass-border)] bg-[rgba(22,22,25,0.48)] p-2">
-                    <div className="mono mb-1 text-[9px] font-semibold uppercase tracking-[1.1px] text-[var(--mode-accent)]">Reasoning · {entry.count} steps</div>
-                    <p className="m-0 text-[11px] font-semibold leading-[1.45] text-[var(--text-secondary)]">{entry.content}</p>
-                  </div>
-                );
-              }
-              if (entry.kind === "tool-pair") {
-                const command =
-                  stringValue(entry.command.command) ||
-                  stringValue(asRecord(entry.tool.input).command) ||
-                  stringValue(asRecord(entry.tool.arguments).command);
-                const output = asRecord(entry.tool.output);
-                const exitCode = commandExitCode(output);
-                const commandFailed = entry.tool.ok === false || (exitCode !== null && exitCode !== 0);
-                const hasToolOutput = entry.tool.output !== undefined && entry.tool.output !== null;
-                const toolErrored = entry.tool.ok === false && !hasToolOutput;
-                const statusLabel = exitCode !== null
-                  ? commandFailed
-                    ? "Command Failed"
-                    : "Success"
-                  : toolErrored
-                    ? "Tool Error"
-                    : entry.tool.ok === false
-                      ? "Tool Failed"
-                      : "Success";
-                return (
-                  <div
-                    key={entry.key}
-                    data-observation-kind="tool-pair"
-                    className={`rounded-[7px] border p-2 ${commandFailed ? "border-[rgba(217,85,85,0.28)] bg-[rgba(217,85,85,0.08)]" : "border-[rgba(79,157,217,0.28)] bg-[rgba(79,157,217,0.08)]"}`}
-                  >
-                    <div className={`mono mb-1 text-[9px] font-semibold uppercase tracking-[1.1px] ${commandFailed ? "text-[var(--status-red)]" : "text-[var(--accent-blue)]"}`}>
-                      {commandFailed ? "Command Failed" : "Command + Tool"}
-                    </div>
-                    <div className="mono break-all text-[10px] text-[var(--text-secondary)]">{command}</div>
-                    <div className="mono mt-1 text-[9.5px] text-[var(--text-muted)]">
-                      status <span className={commandFailed ? "text-[var(--status-red)]" : "text-[var(--status-green)]"}>{statusLabel}</span>
-                      {exitCode !== null ? ` · exit ${String(exitCode)}` : ""}
-                    </div>
-                    {output.stdout !== undefined && (
-                      <div className="mt-1 break-words text-[10px] font-semibold text-[var(--text-secondary)]">{compactObservationText(output.stdout, 180)}</div>
-                    )}
-                    {output.stderr !== undefined && stringValue(output.stderr).trim() !== "" && (
-                      <div className="mt-1 break-words text-[10px] font-semibold text-[var(--status-red)]">{compactObservationText(output.stderr, 220)}</div>
-                    )}
-                  </div>
-                );
-              }
-              return (
-                <div key={entry.key} data-observation-kind="event-card" className="rounded-[7px] border border-[var(--glass-border)] bg-[rgba(16,16,18,0.36)] p-2">
-                  <div className="mono mb-1 text-[9px] font-semibold uppercase tracking-[1.1px] text-[var(--text-muted)]">
-                    {stringValue(entry.event.type) || "Event"}
-                  </div>
-                  <div className="break-words text-[10px] font-semibold leading-[1.45] text-[var(--text-secondary)]">{compactObservationText(entry.event, 220)}</div>
-                </div>
-              );
-            })}
-          </div>
-        )}
-        <div className="mt-4 rounded-[8px] border border-[var(--glass-border)] bg-[rgba(16,16,18,0.42)] p-3">
-          <div className="mono mb-2 text-[9px] uppercase tracking-[1.2px] text-[var(--text-muted)]">State history</div>
-          {task.stateHistory.length === 0 ? (
-            <div className="text-[11px] font-semibold text-[var(--text-secondary)]">No transitions recorded.</div>
-          ) : (
-            <div className="flex flex-col gap-1.5">
-              {task.stateHistory.map((entry) => (
-                <div key={`${entry.at}-${entry.to}`} className="mono text-[10px] text-[var(--text-secondary)]">
-                  {entry.from} → <span className="text-[var(--text-primary)]">{entry.to}</span>
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
-        </div>
-      </div>
-    </div>,
-    document.body,
-  );
-}
-
-function TaskDetailsPanel({
-  mode,
-  rightOffset,
-}: {
-  mode: "docked" | "detached";
-  rightOffset?: number;
-}) {
-  return (
-    <PanelChrome panelId="taskDetails" mode={mode} rightOffset={rightOffset}>
-      <div className="flex-1 overflow-auto px-5 py-5">
-        <div className="mb-4 flex items-center gap-2">
-          <StatusDot tone="blue" pulse size={6} />
-          <span className="mono text-[10px] font-semibold uppercase tracking-[2px] text-[var(--text-secondary)]">T-02b</span>
-          <Badge tone="gold">DETAILS</Badge>
-        </div>
-        <h2 className="m-0 text-[18px] font-extrabold leading-[1.2] text-[var(--text-primary)]">
-          Detachable panel system
-        </h2>
-        <p className="m-0 mt-3 text-[12.5px] font-semibold leading-[1.6] text-[var(--text-secondary)]">
-          Port the panel lifecycle to Tauri windows while keeping panel intent in the renderer: dock first, pop out from
-          an already docked panel, persist bounds, then return cleanly to the main surface.
-        </p>
-        <div className="mt-5 flex flex-col gap-2">
-          {[
-            "Header buttons dock first",
-            "Popout creates always-on-top WebviewWindow",
-            "Bounds persist under the override data root",
-            "Task board uses an anchored column",
-          ].map((item) => (
-            <div key={item} className="flex items-center gap-2 rounded-[9px] border border-[var(--glass-border)] bg-[rgba(22,22,25,0.44)] px-3 py-2.5">
-              <StatusDot tone="green" size={5} />
-              <span className="text-[12px] font-semibold text-[var(--text-primary)]">{item}</span>
-            </div>
-          ))}
-        </div>
-        <div className="mono mt-5 rounded-[10px] border border-[rgba(201,168,76,0.18)] bg-[rgba(201,168,76,0.05)] p-3 text-[10.5px] leading-[1.6] text-[var(--accent-gold)]">
-          Position store: config/panel-state.json under the active data root
-        </div>
-      </div>
-    </PanelChrome>
-  );
-}
-
-function ActiveCavemanSession() {
-  const messages = useChatHistoryStore((state) => state.messages);
-  const isStreaming = useChatHistoryStore((state) => state.isStreaming);
-  const activeAssistantMessageId = useChatHistoryStore((state) => state.activeAssistantMessageId);
-  const pendingAnchorUserMessageId = useChatHistoryStore((state) => state.pendingAnchorUserMessageId);
-  const clearPendingAnchor = useChatHistoryStore((state) => state.clearPendingAnchor);
+  const chatStore = useChatHistoryStoreForSurface();
+  const messages = chatStore((state) => state.messages);
+  const chatSessionId = chatStore((state) => state.sessionId);
+  const runtimeSessionId = chatSessionId;
+  const isStreaming = useSessionRuntimeStore((state) => {
+    const runtime = runtimeSessionId ? state.bySession[runtimeSessionId] : undefined;
+    return Boolean(runtime?.foregroundRequestId && runtime.status !== "idle");
+  });
+  const activeAssistantMessageId = chatStore((state) => state.activeAssistantMessageId);
+  const pendingAnchorUserMessageId = chatStore((state) => state.pendingAnchorUserMessageId);
+  const clearPendingAnchor = chatStore((state) => state.clearPendingAnchor);
   const visibleMessages = messages;
 
   const timelineRef = useRef<HTMLDivElement | null>(null);
@@ -3650,6 +5254,9 @@ function ActiveCavemanSession() {
   const stickToBottomRef = useRef(true);
   // Once the streaming response reaches the bottom edge we lock and follow it.
   const followStreamingBottomRef = useRef(false);
+  // `scroll` fires for both user movement and our own anchoring/follow writes.
+  // Only explicit input is allowed to release bottom-follow state.
+  const userScrollIntentRef = useRef(false);
   // While set, the timeline is positioning a freshly-sent user message near the
   // top; normal bottom-snapping is suppressed until the anchor is released.
   const pendingScrollTargetIdRef = useRef<string | null>(null);
@@ -3661,20 +5268,44 @@ function ActiveCavemanSession() {
   // finished. Released only when the response fills the viewport or the user
   // manually returns to the bottom.
   const [spacerActive, setSpacerActive] = useState(false);
+  const [showJumpToBottom, setShowJumpToBottom] = useState(false);
 
   const scrollToBottom = (behavior: ScrollBehavior = "smooth") => {
     bottomRef.current?.scrollIntoView({ block: "end", behavior });
   };
 
+  const markUserScroll = () => {
+    userScrollIntentRef.current = true;
+  };
+
   const handleScroll = () => {
     const element = timelineRef.current;
     if (!element) return;
+    if (!userScrollIntentRef.current) return;
+    userScrollIntentRef.current = false;
     const distanceFromBottom = element.scrollHeight - element.scrollTop - element.clientHeight;
     stickToBottomRef.current = distanceFromBottom < 48;
+    setShowJumpToBottom(!stickToBottomRef.current);
+    if (!stickToBottomRef.current) {
+      // Explicit user movement away from the tail owns the viewport until they
+      // deliberately return. Streaming may continue, but it must not pull them
+      // back down while they are reading earlier content.
+      followStreamingBottomRef.current = false;
+      return;
+    }
+    // Returning to the tail re-attaches live follow immediately. This is
+    // intentionally driven by user input rather than by a later token, so a
+    // quiet tool phase still leaves the viewport in the correct sticky state.
+    if (isStreaming) {
+      followStreamingBottomRef.current = true;
+      requestAnimationFrame(() => {
+        const current = timelineRef.current;
+        if (current && stickToBottomRef.current) current.scrollTop = current.scrollHeight;
+      });
+    }
     // User manually returned to the bottom — release the anchor and the spacer.
     if (stickToBottomRef.current && pendingScrollTargetIdRef.current) {
       pendingScrollTargetIdRef.current = null;
-      followStreamingBottomRef.current = false;
       setSpacerActive(false);
     }
   };
@@ -3719,7 +5350,12 @@ function ActiveCavemanSession() {
 
   const scrollUserMessageToTop = useCallback((userId: string) => {
     followStreamingBottomRef.current = false;
-    stickToBottomRef.current = false;
+    setShowJumpToBottom(false);
+    // A fresh send starts in follow-ready state. The message is still anchored
+    // near the top while the response is short; once the response reaches the
+    // viewport bottom, streamingScrollTick can transition into sticky follow.
+    // Only an explicit user scroll upward may revoke that state.
+    stickToBottomRef.current = true;
     pendingScrollTargetIdRef.current = userId;
     // Give the spacer a full viewport of slack so the user message can reach the
     // top. Without this the scroll target clamps to the bottom (looks like the
@@ -3753,10 +5389,24 @@ function ActiveCavemanSession() {
     requestAnimationFrame(settle);
   }, []);
 
+  const jumpToLatestInference = () => {
+    userScrollIntentRef.current = false;
+    stickToBottomRef.current = true;
+    followStreamingBottomRef.current = isStreaming;
+    pendingScrollTargetIdRef.current = null;
+    setSpacerActive(false);
+    setShowJumpToBottom(false);
+    requestAnimationFrame(() => scrollToBottom("smooth"));
+  };
+
   // Keep the streaming-follow tick's view of the active assistant id current.
   useEffect(() => {
     activeAssistantIdRef.current = activeAssistantMessageId;
   }, [activeAssistantMessageId]);
+
+  useEffect(() => {
+    setShowJumpToBottom(false);
+  }, [chatSessionId]);
 
   // Anchor a freshly-sent user message near the top, driven by an explicit
   // store signal set synchronously at send time (matching the Electron build).
@@ -3831,6 +5481,11 @@ function ActiveCavemanSession() {
         scrollUserMessageToTop(pendingScrollTargetIdRef.current);
       }
     }
+    if (prevStreamingRef.current && !isStreaming) {
+      // A turn this renderer started just ended. Backend-started turns are
+      // covered by the inbox-changed event instead — see the effect below.
+      void chatStore.getState().refreshUnreadInput();
+    }
     prevStreamingRef.current = isStreaming;
   }, [isStreaming, scrollUserMessageToTop]);
 
@@ -3839,65 +5494,52 @@ function ActiveCavemanSession() {
   return (
     <section
       data-chat-timeline
-      className="absolute bottom-[178px] left-[calc(60px+var(--chat-reflow-left))] right-[var(--chat-reflow-right)] top-14 z-10 overflow-hidden pt-6 transition-[left,right] duration-200 ease-in-out"
+      style={{ left: contentLeft }}
+      className="absolute bottom-[164px] right-[var(--chat-reflow-right)] top-12 z-10 overflow-hidden"
     >
-      <div ref={timelineRef} onScroll={handleScroll} className="chat-timeline-scroll h-full overflow-y-auto overflow-x-hidden px-8 pb-8 pt-24">
-        <div className="mx-auto flex w-full max-w-[760px] flex-col gap-5">
-          {visibleMessages.map((message) => <ChatTimelineBubble key={message.id} message={message} />)}
+      <div
+        ref={timelineRef}
+        data-chat-timeline-scroll
+        onScroll={handleScroll}
+        onWheel={markUserScroll}
+        onTouchMove={markUserScroll}
+        onPointerDown={markUserScroll}
+        className="chat-timeline-scroll h-full overflow-y-auto overflow-x-hidden px-8 pb-4 pt-8"
+      >
+        {/* 988px is 30% wider than the former 760px cap; the column still
+            shrinks with its workspace pane when other surfaces are open. */}
+        <div data-chat-content-column className="mx-auto flex w-full max-w-[988px] flex-col gap-5">
+          {visibleMessages.map((message) => (
+            <MemoizedInteractiveChatTimelineBubble key={message.id} message={message} agentLabel={agentLabel} />
+          ))}
           {spacerActive && scrollSpacerHeight > 0 && (
             <div data-chat-scroll-spacer aria-hidden className="shrink-0" style={{ minHeight: scrollSpacerHeight }} />
           )}
           <div ref={bottomRef} />
         </div>
       </div>
+      {showJumpToBottom && (
+        <button
+          type="button"
+          aria-label="Jump to latest inference"
+          title="Jump to latest inference"
+          data-chat-jump-to-bottom
+          onClick={jumpToLatestInference}
+          className="absolute bottom-10 left-1/2 z-30 flex h-10 w-10 -translate-x-1/2 items-center justify-center rounded-full border border-[var(--border)] bg-[var(--bg-base)] text-[var(--text-primary)] shadow-lg transition hover:bg-[rgba(231,229,224,0.12)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--mode-accent)]"
+        >
+          <ArrowDown size={16} />
+        </button>
+      )}
     </section>
   );
 }
 
-function ReasoningBlock({ content, streaming }: { content: string; streaming: boolean }) {
-  // Auto-expand while streaming, auto-collapse once on completion, then leave it
-  // user-toggleable — mirrors Electron's persistent reasoning block.
-  const [open, setOpen] = useState(streaming);
-  const wasStreamingRef = useRef(streaming);
-  useEffect(() => {
-    if (streaming) {
-      wasStreamingRef.current = true;
-      setOpen(true);
-    } else if (wasStreamingRef.current) {
-      wasStreamingRef.current = false;
-      setOpen(false);
-    }
-  }, [streaming]);
-
-  return (
-    <div
-      data-chat-reasoning-block
-      className="mb-2 overflow-hidden rounded-[10px] border border-[rgba(var(--mode-accent-rgb),0.18)] bg-[rgba(231,229,224,0.07)]"
-    >
-      <button
-        type="button"
-        data-chat-reasoning-toggle
-        aria-expanded={open}
-        onClick={() => setOpen((value) => !value)}
-        className="mono flex w-full items-center gap-2 px-3 py-2 text-left text-[10px] font-semibold uppercase tracking-[1px] text-[var(--mode-accent)]"
-      >
-        <ChevronDown size={11} className={cn("transition-transform", !open && "-rotate-90")} />
-        <span>Reasoning</span>
-        {streaming && <span className="text-[var(--text-muted)]">thinking…</span>}
-      </button>
-      {open && (
-        <div className="max-h-[260px] overflow-auto whitespace-pre-wrap border-t border-[rgba(var(--mode-accent-rgb),0.14)] px-3 py-2 text-[12px] leading-[1.6] text-[var(--text-secondary)]">
-          {content}
-        </div>
-      )}
-    </div>
-  );
-}
-
-function NewSessionEmptyState() {
-  const refreshToken = useChatHistoryStore((state) => state.sessionListRefreshToken);
-  const listSessions = useChatHistoryStore((state) => state.listSessions);
-  const loadSessionById = useChatHistoryStore((state) => state.loadSessionById);
+function NewSessionEmptyState({ contentLeft = "calc(60px + var(--chat-reflow-left))" }: { contentLeft?: string }) {
+  const chatStore = useChatHistoryStoreForSurface();
+  const refreshToken = chatStore((state) => state.sessionListRefreshToken);
+  const listSessions = chatStore((state) => state.listSessions);
+  const loadSessionById = openSessionInFocusedSurface;
+  const setOpenDrawer = useSessionUiStore((state) => state.setOpenDrawer);
   const [sessions, setSessions] = useState<SessionMetadata[]>([]);
 
   useEffect(() => {
@@ -3913,17 +5555,25 @@ function NewSessionEmptyState() {
   const recentSessions = sessions.slice(0, 3);
 
   return (
-    <section className="absolute inset-y-0 left-[calc(60px+var(--chat-reflow-left))] right-[var(--chat-reflow-right)] z-10 flex items-center justify-center px-8 pb-[220px] pt-10 transition-[left,right] duration-200 ease-in-out max-[700px]:px-4 max-[700px]:pb-[190px]">
-      <div className="flex w-full max-w-[760px] flex-col items-center">
+    <section
+      style={{ left: contentLeft }}
+      className="absolute inset-y-0 right-[var(--chat-reflow-right)] z-10 flex items-center justify-center px-8 pb-[220px] pt-10 max-[700px]:px-4 max-[700px]:pb-[190px]"
+    >
+      <div className="flex w-full max-w-[988px] flex-col items-center">
         <img
-          src="/code-dweller-logo.png"
+          src={emptyChatLogo}
           alt=""
-          className="h-auto w-[440px] object-contain brightness-110 drop-shadow-[0_0_30px_rgba(var(--mode-accent-rgb),0.18)] max-[700px]:w-[320px]"
+          className="h-auto w-[440px] object-contain max-[700px]:w-[320px]"
         />
-        <p className="mono m-0 mt-4 text-center text-[14px] tracking-[1.3px] text-[var(--text-secondary)] max-[700px]:text-[11px] max-[700px]:tracking-[0.6px]">
+        <img
+          src={emptyChatWordmark}
+          alt=""
+          className="mt-1 h-auto w-[440px] object-contain max-[700px]:w-[320px]"
+        />
+        <p className="mono m-0 mt-4 text-center text-title tracking-[1.3px] text-[var(--text-secondary)] max-[700px]:text-ui max-[700px]:tracking-[0.6px]">
           Build shit. Break shit. Build it again.
         </p>
-        <div className="mono mt-7 text-center text-[10px] font-semibold uppercase tracking-[3px] text-[var(--text-secondary)] max-[700px]:tracking-[1.4px]">
+        <div className="mono mt-7 text-center text-meta font-semibold uppercase tracking-[3px] text-[var(--text-secondary)] max-[700px]:tracking-[1.4px]">
           -- continue where you left off --
         </div>
         <div className="mt-4 grid w-full grid-cols-[repeat(3,minmax(0,1fr))_120px] gap-2.5 max-[860px]:grid-cols-2 max-[560px]:grid-cols-1">
@@ -3934,7 +5584,11 @@ function NewSessionEmptyState() {
               onLoad={() => void loadSessionById(session.sessionId)}
             />
           ))}
-          <button className="mono flex min-h-[64px] items-center justify-center rounded-[10px] border border-dashed border-[var(--glass-border-hi)] bg-[rgba(22,22,25,0.2)] px-4 text-[11px] tracking-[0.8px] text-[var(--text-secondary)] transition hover:border-[var(--mode-accent)] hover:bg-[rgba(231,229,224,0.07)] hover:text-[var(--mode-accent)]">
+          <button
+            type="button"
+            onClick={() => setOpenDrawer("chat")}
+            className="mono flex min-h-[64px] items-center justify-center rounded-surface border border-dashed border-[var(--glass-border-hi)] bg-[rgba(22,22,25,0.2)] px-4 text-ui tracking-[0.8px] text-[var(--text-secondary)] transition hover:border-[var(--mode-accent)] hover:bg-[rgba(231,229,224,0.07)] hover:text-[var(--mode-accent)]"
+          >
             <History size={12} className="mr-2" />
             all {sessions.length} -&gt;
           </button>
@@ -3956,28 +5610,133 @@ function RecentSessionChip({ session, onLoad }: { session: SessionMetadata; onLo
   );
 }
 
-function ChatTimelineBubble({ message }: { message: ChatTimelineMessage }) {
+/**
+ * The turn's clock and generation speed, live while it runs.
+ *
+ * A settled turn shows the backend-measured per-turn performance footer
+ * (rounds | Model · Tools | TTFT | tok/s — wall-clock buckets, never summed
+ * per-operation). A running one reads the clock off its own tick — not off
+ * chunk arrivals — so it keeps counting through tool execution and permission
+ * prompts, where nothing streams for long stretches and a chunk-driven clock
+ * would sit frozen and look dead.
+ */
+function ChatTurnMetrics({ message }: { message: ChatTimelineMessage }) {
+  const chatStore = useChatHistoryStoreForSurface();
+  const chatSessionId = chatStore((state) => state.sessionId);
+  const runtimeSessionId = chatSessionId;
+  const live = useLiveGenerationMetricsStore((state) =>
+    metricsForSession(state, runtimeSessionId, message.id),
+  );
+  const streaming = message.status === "streaming" && live !== null;
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (!streaming) return;
+    const timer = setInterval(() => setNow(Date.now()), 1_000);
+    return () => clearInterval(timer);
+  }, [streaming]);
+
+  const settled = message.status === "ready" || message.status === "stopped";
+  const elapsedMs = streaming
+    ? Math.max(0, now - live.startedAt)
+    : settled
+      ? message.generationElapsedMs
+      : undefined;
+  const rate = streaming ? live.tokensPerSecond : message.tokensPerSecond;
+  const tokens = streaming ? live.outputTokens : message.outputTokens;
+
+  const footer = settled
+    ? turnPerformanceFooter(message.turnPerformance, {
+        tokensPerSecond: message.tokensPerSecond,
+        outputTokens: message.outputTokens,
+      })
+    : null;
+  const footerLine = footer ? formatTurnPerformanceFooter(footer) : null;
+  // The backend-measured footer stands on its own. It used to be unreachable
+  // whenever `generationElapsedMs` was missing, because the legacy elapsed
+  // figure guarded the whole component — so a turn with a complete, measured
+  // TurnPerformance rendered nothing at all if one unrelated legacy field had
+  // not survived. The legacy line still needs its own figure; the new one does
+  // not depend on it.
+  if (footerLine === null && elapsedMs === undefined) return null;
+
+  return (
+    <div
+      data-chat-turn-metrics={streaming ? "running" : "final"}
+      className="mono mt-2 text-meta font-normal text-[var(--text-muted)] tabular-nums"
+    >
+      {footerLine ??
+        (elapsedMs === undefined ? null : (
+          <>
+            {formatGenerationDuration(elapsedMs)}
+            {tokens !== undefined && tokens > 0 ? ` · ${formatTokenCount(tokens)}` : null}
+            {rate !== undefined && rate > 0 ? ` · ${rate.toFixed(1)} tok/s` : null}
+          </>
+        ))}
+    </div>
+  );
+}
+
+
+export function InteractiveChatTimelineBubble({
+  message,
+  agentLabel: agentLabelOverride,
+}: {
+  message: ChatTimelineMessage;
+  agentLabel?: string;
+}) {
   const isUser = message.role === "user";
+  const chatStore = useChatHistoryStoreForSurface();
+  // Unread state comes from the backend inbox, rebuilt wholesale — an entry
+  // here means the message genuinely has not been read by a model yet.
+  const queuedItemId = chatStore((state) => state.unreadInputByMessageId[message.id]);
+  const interruptQueuedInput = chatStore((state) => state.interruptQueuedInput);
   const agentName = usePreferencesStore((state) => state.preferences?.agentName);
-  const agentLabel = agentName?.trim() || "Caveman";
-  const streamingActiveMessageId = useStreamingMessageStore((state) => state.activeMessageId);
+  const agentLabel = agentLabelOverride?.trim() || agentName?.trim() || "Caveman";
   const streamingProvider = useMemo(() => getStreamingMessageProvider(message.id), [message.id]);
   const streamingContent = useSyncExternalStore(
     streamingProvider.subscribe,
     streamingProvider.getContent,
     streamingProvider.getContent,
   );
-  const streamingReasoningContent = useSyncExternalStore(
-    streamingProvider.subscribe,
-    streamingProvider.getReasoningContent,
-    streamingProvider.getReasoningContent,
+  const copyMessage = chatStore((state) => state.copyMessage);
+
+  const resumePlan = chatStore((state) => state.resumePlan);
+  const planProjections = usePlanArtifactStore((state) => state.projections);
+  const planSessionId = chatStore((state) => state.sessionId);
+  const selectPlan = usePlanArtifactStore((state) => state.selectPlan);
+  const editUserMessage = chatStore((state) => state.editUserMessage);
+  const regenerateAssistantMessage = chatStore((state) => state.regenerateAssistantMessage);
+  const chatSessionId = chatStore((state) => state.sessionId);
+  // The turn renders in its session's mode; the same durable turn reads
+  // differently after a switch, and nothing about it is recomputed.
+  const interactionMode = chatStore((state) => state.interactionMode);
+  const runName = useCallback(
+    (runId: string) =>
+      agentRunsFor(useAgentRunStore.getState(), chatSessionId).find((session) => session.sessionId === runId)?.run.displayName ?? null,
+    [chatSessionId],
   );
-  const streamingStableContent = streamingProvider.getStableContent();
-  const streamingTailChunks = streamingProvider.getTailChunks();
-  const copyMessage = useChatHistoryStore((state) => state.copyMessage);
-  const editUserMessage = useChatHistoryStore((state) => state.editUserMessage);
-  const regenerateAssistantMessage = useChatHistoryStore((state) => state.regenerateAssistantMessage);
-  const isStreaming = useChatHistoryStore((state) => state.isStreaming);
+  // Where each delegated run's changes stand, kept live: a result moving from
+  // "ready to review" to "applied" re-renders its evidence card.
+  const runDispositionSignature = useAgentRunStore((state) =>
+    agentRunsFor(state, chatSessionId)
+      .map((session) => `${session.sessionId}=${evidenceDisposition(toWorkspaceRunInput(session)) ?? ""}`)
+      .join("|"),
+  );
+  const runDisposition = useMemo(() => {
+    const byRun = new Map(runDispositionSignature.split("|").filter(Boolean).map((entry) => {
+      const [runId, disposition] = entry.split("=");
+      return [runId, (disposition || null) as ReturnType<typeof evidenceDisposition>];
+    }));
+    return (runId: string) => byRun.get(runId) ?? null;
+  }, [runDispositionSignature]);
+  const runtimeSessionId = chatSessionId;
+  const isStreaming = useSessionRuntimeStore((state) => {
+    const runtime = runtimeSessionId ? state.bySession[runtimeSessionId] : undefined;
+    return Boolean(runtime?.foregroundRequestId && runtime.status !== "idle");
+  });
+  const streamingActiveMessageId = useSessionRuntimeStore((state) =>
+    runtimeSessionId ? state.bySession[runtimeSessionId]?.streamingMessageId ?? null : null,
+  );
   const speakText = useTtsPlaybackStore((state) => state.speakText);
   const stopVoice = useTtsPlaybackStore((state) => state.stop);
   const isSpeakingThisMessage = useTtsPlaybackStore((state) => state.speakingMessageId === message.id);
@@ -3989,13 +5748,15 @@ function ChatTimelineBubble({ message }: { message: ChatTimelineMessage }) {
     }
     if (readAloudPreparing) return;
     // The main model must be free — the spoken rewrite is its own inference pass.
-    if (useChatHistoryStore.getState().isStreaming) {
+    const runtimeState = useSessionRuntimeStore.getState();
+    const activeRuntime = runtimeSessionId ? runtimeState.bySession[runtimeSessionId] : undefined;
+    if (activeRuntime?.foregroundRequestId && activeRuntime.status !== "idle") {
       setActionError("Wait for the current response to finish before reading aloud.");
       return;
     }
     setReadAloudPreparing(true);
     try {
-      const spoken = await getSpokenText(message.content);
+      const spoken = await getSpokenText(message.content, runtimeSessionId);
       if (spoken.trim()) await speakText(spoken, message.id);
     } catch {
       setActionError("Couldn't generate the spoken version.");
@@ -4004,6 +5765,7 @@ function ChatTimelineBubble({ message }: { message: ChatTimelineMessage }) {
     }
   };
   const [editing, setEditing] = useState(false);
+  const [recoveringPlan, setRecoveringPlan] = useState(false);
   const [userMessageExpanded, setUserMessageExpanded] = useState(false);
   const [draft, setDraft] = useState(message.content);
   const [actionError, setActionError] = useState<string | null>(null);
@@ -4018,26 +5780,103 @@ function ChatTimelineBubble({ message }: { message: ChatTimelineMessage }) {
           : message.status === "error"
             ? "error"
             : "";
-  // While a promoted turn streams, the model may emit its plan JSON wrapped in
-  // %%PLAN_START%% / %%PLAN_END%% delimiters. Strip that region from the live
-  // bubble so raw JSON never flashes; the final routed content replaces it.
   const liveContent =
     streamingActiveMessageId === message.id
-      ? stripPlanDelimitedRegion(streamingContent)
+      ? streamingContent
       : message.content;
-  const liveReasoningContent =
-    streamingActiveMessageId === message.id
-      ? streamingReasoningContent || message.reasoningContent || ""
-      : message.reasoningContent || "";
-  const useChunkedStreamingContent =
-    streamingActiveMessageId === message.id && liveContent === streamingContent;
+  // No block above the turn. Reasoning is written into the timeline where it
+  // happens, as it happens — including for a turn that calls nothing, whose
+  // timeline then holds its thinking and nothing else.
+  // E1: a run's evidence artifact (exact per-file diffs) renders as its own
+  // card. The message's plain content - the bounded projection - is what the
+  // model sees; the exact diffs here are the human consumer.
+  const evidenceArtifact = isAgentRunEvidenceArtifact(message.workflowArtifact)
+    ? message.workflowArtifact
+    : undefined;
+  // Reasoning suppression hides this session's reasoning rows and nothing
+  // else: narration between rounds and the tool calls stay in place.
+  const reasoningOwnerSessionId = chatStore((state) => uiModelActionSessionId(state));
+  const hideReasoning = useSessionUiStore(
+    (state) => sessionUiSnapshotForSession(state, reasoningOwnerSessionId).noThink,
+  );
+  const shownTimeline = useMemo(
+    () => (message.toolTimeline && hideReasoning ? withoutReasoning(message.toolTimeline) : message.toolTimeline),
+    [message.toolTimeline, hideReasoning],
+  );
+  const presentationParts: ChatTimelineBubblePart[] = !isUser && !message.noModel
+    ? [
+        ...(evidenceArtifact ? [{ kind: "evidence" as const, id: `${message.id}:evidence`, artifact: evidenceArtifact }] : []),
+        ...(shownTimeline ? [{ kind: "tools" as const, id: `${message.id}:tools`, timeline: shownTimeline, answerStarted: message.answerStarted }] : []),
+        ...(liveContent ? [{ kind: "markdown" as const, id: `${message.id}:content`, content: liveContent }] : []),
+        ...(message.toolTimeline ? [{ kind: "diffs" as const, id: `${message.id}:diffs`, timeline: message.toolTimeline }] : []),
+      ]
+    : [];
   const userDisplay = isUser
     ? userMessageDisplay(message.content, userMessageExpanded)
     : null;
+  // Recovery is driven by the durable intake record, never by whether the
+  // bubble still looks like plan JSON. Content shape cannot distinguish an
+  // interrupted intake from a completed one, and it cannot know why the app
+  // restarted.
+  const recoveryCandidates = resumablePlanCandidates(planProjections, planSessionId);
+  const selectedRecoveryCandidate = recoveryCandidates.find(
+    (candidate) => candidate.plan.planId === message.planRecovery?.planId,
+  ) ?? (recoveryCandidates.length === 1 ? recoveryCandidates[0] : null);
+  const handleResumePlan = async () => {
+    const recovery = message.planRecovery;
+    if (!recovery?.resumable || recoveringPlan) return;
+    const candidates = resumablePlanCandidates(planProjections, planSessionId);
+    const selected = candidates.find((candidate) => candidate.plan.planId === recovery.planId)
+      ?? (candidates.length === 1 ? candidates[0] : null);
+    if (candidates.length > 1 && !selected) {
+      setActionError("Select which interrupted plan to continue from the planner or Artifacts tab.");
+      return;
+    }
+    const targetPlanId = selected?.plan.planId ?? recovery.planId;
+    setActionError(null);
+    setRecoveringPlan(true);
+    try {
+      const resumed = await resumePlan(targetPlanId);
+      if (!resumed) {
+        setActionError(chatStore.getState().lastError || "Plan resume failed.");
+      }
+    } finally {
+      setRecoveringPlan(false);
+    }
+  };
 
   useEffect(() => {
     if (!editing) setDraft(message.content);
   }, [editing, message.content]);
+
+  // C0 Case B: host-recovered evidence is NOT worker-authored output. It gets
+  // a dedicated, visually distinct presentation so provenance survives the
+  // UI — it must never render as an ordinary worker/user bubble.
+  if (message.recordKind === "hostRecoveredEvidence") {
+    return (
+      <motion.article
+        data-chat-message-id={message.id}
+        data-chat-message-role="host"
+        data-chat-record-kind="hostRecoveredEvidence"
+        initial={{ opacity: 0, y: 6 }}
+        animate={{ opacity: 1, y: 0 }}
+        transition={{ duration: 0.16, ease: "easeOut" }}
+        className="flex flex-col items-start"
+      >
+        <div className="w-full max-w-[min(936px,92%)] rounded-overlay border border-dashed border-[var(--glass-border)] bg-[rgba(16,16,18,0.45)] px-4 py-3">
+          <div className="mb-2 flex items-center gap-2">
+            <span className="mono text-label font-semibold uppercase tracking-[1px] text-[var(--text-muted)]">
+              Host-recovered evidence
+            </span>
+          </div>
+          {message.recordNote && (
+            <p className="mb-2 text-meta text-[var(--text-muted)]">{message.recordNote}</p>
+          )}
+          <ChatMessageMarkdown content={message.content} streaming={false} />
+        </div>
+      </motion.article>
+    );
+  }
 
   if (message.status === "notice") {
     // Two notice presentations: local command output (e.g. /skills, /help)
@@ -4055,8 +5894,8 @@ function ChatTimelineBubble({ message }: { message: ChatTimelineMessage }) {
           data-chat-system-notice="panel"
           className="flex justify-start"
         >
-          <div className="w-full max-w-[min(720px,92%)] rounded-[14px] border border-[var(--glass-border)] bg-[rgba(16,16,18,0.45)] px-4 py-3">
-            <MemoizedMarkdown content={message.content} />
+          <div className="w-full max-w-[min(936px,92%)] rounded-overlay border border-[var(--glass-border)] bg-[rgba(16,16,18,0.45)] px-4 py-3">
+            <ChatMessageMarkdown content={message.content} streaming={false} />
           </div>
         </article>
       );
@@ -4069,7 +5908,7 @@ function ChatTimelineBubble({ message }: { message: ChatTimelineMessage }) {
         data-chat-system-notice="true"
         className="flex justify-center"
       >
-        <div className="mono max-w-[640px] rounded-[var(--r-sm)] border border-[rgba(var(--mode-accent-rgb),0.28)] bg-[rgba(var(--mode-accent-rgb),0.08)] px-3 py-2 text-center text-[var(--font-label)] font-semibold uppercase tracking-[1px] text-[var(--mode-accent)] transition-colors duration-[250ms] ease-in-out">
+        <div className="mono max-w-[640px] rounded-[var(--r-sm)] border border-[rgba(var(--mode-accent-rgb),0.28)] bg-[rgba(var(--mode-accent-rgb),0.08)] px-3 py-2 text-center text-meta font-semibold uppercase tracking-[1px] text-[var(--mode-accent)] transition-colors duration-[250ms] ease-in-out">
           {message.content}
         </div>
       </article>
@@ -4114,29 +5953,42 @@ function ChatTimelineBubble({ message }: { message: ChatTimelineMessage }) {
       initial={{ opacity: 0, y: 6 }}
       animate={{ opacity: 1, y: 0 }}
       transition={{ duration: 0.16, ease: "easeOut" }}
-      className={cn("flex flex-col", isUser ? "items-end" : "items-start")}
+      className={cn("chat-timeline-message flex flex-col", isUser ? "items-end" : "items-start")}
     >
       {!isUser && (
         <div className="mb-2 flex items-center gap-2">
-          <div className="flex h-4 w-4 items-center justify-center rounded-full border border-[rgba(var(--mode-accent-rgb),0.25)] bg-[rgba(231,229,224,0.09)]">
-            <StatusDot tone={message.noModel ? "amber" : "accent"} size={5} />
-          </div>
-          <span className="mono text-[9.5px] font-semibold tracking-[2px] text-[var(--text-secondary)]">{agentLabel}</span>
-          {statusText && <span className="mono text-[9px] font-semibold uppercase tracking-[1px] text-[var(--text-muted)]">{statusText}</span>}
+          <span className="mono text-label font-semibold tracking-[2px] text-[var(--text-secondary)]">{agentLabel}</span>
+          {statusText && <span className="mono text-label font-semibold uppercase tracking-[1px] text-[var(--text-muted)]">{statusText}</span>}
+          {message.recordKind === "partialModelOutput" && (
+            <span
+              data-chat-record-kind="partialModelOutput"
+              title={message.recordNote ?? undefined}
+              className="mono text-label font-semibold uppercase tracking-[1px] text-[rgba(217,144,58,0.9)]"
+            >
+              partial — interrupted
+            </span>
+          )}
         </div>
       )}
       <div
         className={cn(
-          "max-w-[min(720px,92%)] rounded-[14px] px-4 py-3 text-[13.5px] font-semibold leading-[1.6] shadow-[0_10px_28px_rgba(0,0,0,0.14)]",
+          "max-w-[min(936px,92%)] rounded-overlay px-4 py-3 text-subhead font-semibold leading-[1.6] shadow-[0_10px_28px_rgba(0,0,0,0.14)]",
           isUser
             ? "bg-[rgba(28,28,32,0.62)] text-[var(--text-primary)]"
             : message.noModel
               ? "border border-[rgba(217,144,58,0.35)] bg-[rgba(217,144,58,0.08)] text-[var(--text-primary)]"
-              : "bg-transparent px-0 text-[var(--text-primary)] shadow-none",
+              : "w-full bg-transparent px-0 text-[var(--text-primary)] shadow-none",
         )}
       >
-        {!isUser && liveReasoningContent && (
-          <ReasoningBlock content={liveReasoningContent} streaming={message.status === "streaming"} />
+        {!isUser && !message.noModel && (
+          <ChatTimelineBubble
+            parts={presentationParts}
+            streaming={message.status === "streaming"}
+            onExpandReasoning={openReasoningCenterStage}
+            interactionMode={interactionMode}
+            runName={runName}
+            runDisposition={runDisposition}
+          />
         )}
         {editing && isUser ? (
           <div className="flex min-w-[min(560px,74vw)] flex-col gap-2">
@@ -4145,7 +5997,7 @@ function ChatTimelineBubble({ message }: { message: ChatTimelineMessage }) {
               value={draft}
               rows={4}
               onChange={(event) => setDraft(event.currentTarget.value)}
-              className="min-h-[104px] w-full resize-none rounded-[10px] border border-[var(--glass-border)] bg-[rgba(16,16,18,0.58)] px-3 py-2 text-[13px] font-semibold leading-[1.5] text-[var(--text-primary)] outline-none focus:border-[rgba(var(--mode-accent-rgb),0.42)]"
+              className="min-h-[104px] w-full resize-none rounded-surface border border-[var(--glass-border)] bg-[rgba(16,16,18,0.58)] px-3 py-2 text-subhead font-semibold leading-[1.5] text-[var(--text-primary)] outline-none focus:border-[rgba(var(--mode-accent-rgb),0.42)]"
             />
             <div className="flex justify-end gap-1.5">
               <button
@@ -4156,7 +6008,7 @@ function ChatTimelineBubble({ message }: { message: ChatTimelineMessage }) {
                   setDraft(message.content);
                   setEditing(false);
                 }}
-                className="flex h-7 w-7 items-center justify-center rounded-[7px] border border-[var(--glass-border)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                className="flex h-7 w-7 items-center justify-center rounded-panel border border-[var(--glass-border)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
               >
                 <X size={13} />
               </button>
@@ -4166,7 +6018,7 @@ function ChatTimelineBubble({ message }: { message: ChatTimelineMessage }) {
                 data-chat-edit-confirm
                 disabled={isStreaming}
                 onClick={() => void handleEditConfirm()}
-                className="flex h-7 w-7 items-center justify-center rounded-[7px] border border-[rgba(var(--mode-accent-rgb),0.35)] bg-[rgba(231,229,224,0.12)] text-[var(--mode-accent)] disabled:cursor-not-allowed disabled:opacity-45"
+                className="flex h-7 w-7 items-center justify-center rounded-panel border border-[rgba(var(--mode-accent-rgb),0.35)] bg-[rgba(231,229,224,0.12)] text-[var(--mode-accent)] disabled:cursor-not-allowed disabled:opacity-45"
               >
                 <Check size={13} />
               </button>
@@ -4181,33 +6033,40 @@ function ChatTimelineBubble({ message }: { message: ChatTimelineMessage }) {
                 type="button"
                 data-chat-user-message-toggle="true"
                 onClick={() => setUserMessageExpanded((value) => !value)}
-                className="mt-1.5 block border-0 bg-transparent p-0 text-[11px] font-semibold text-[var(--mode-accent)] opacity-75 hover:opacity-100"
+                className="mt-1.5 block border-0 bg-transparent p-0 text-ui font-semibold text-[var(--mode-accent)] opacity-75 hover:opacity-100"
               >
                 {userMessageExpanded ? "Show less" : "Show more"}
               </button>
             ) : null}
           </div>
         ) : message.noModel ? (
-          <span className="whitespace-pre-wrap">{liveContent}</span>
-        ) : (
-          <>
-            <ToolTimelineBlock
-              timeline={message.toolTimeline}
-              streaming={message.status === "streaming"}
-              answerStarted={message.answerStarted === true}
-            />
-            <StreamingAwareMarkdown
-              content={liveContent}
-              streaming={message.status === "streaming"}
-              stableContent={useChunkedStreamingContent ? streamingStableContent : undefined}
-              tailChunks={useChunkedStreamingContent ? streamingTailChunks : undefined}
-            />
-          </>
-        )}
+          <span className="whitespace-pre-wrap break-words">{liveContent}</span>
+        ) : null}
         {isUser && message.attachments && message.attachments.length > 0 && (
           <SmartPasteTimelineCards attachments={message.attachments} />
         )}
-        {!isUser && message.status === "streaming" && (
+        {/* Present only while the message is genuinely unread. It is a
+            temporary affordance on a live state, not a delivery receipt: once
+            a turn has read the message it disappears and the bubble is an
+            ordinary one again. The send time lives with the actions under the
+            bubble, not as a line inside it. */}
+        {isUser && queuedItemId ? (
+          <div className="mt-1 flex items-center gap-2">
+            <span data-chat-message-queued="true" className="text-meta text-[var(--text-muted)]">
+              queued
+            </span>
+            <button
+              type="button"
+              data-chat-interrupt-queued={queuedItemId}
+              title="Stop what the agent is doing and answer this message now"
+              onClick={() => void interruptQueuedInput(queuedItemId)}
+              className="border-0 bg-transparent p-0 text-meta font-semibold text-[var(--mode-accent)] opacity-80 transition-opacity duration-150 hover:opacity-100 focus-visible:opacity-100"
+            >
+              Interrupt
+            </button>
+          </div>
+        ) : null}
+        {!isUser && message.noModel && message.status === "streaming" && (
           <span
             data-chat-stream-cursor="true"
             aria-hidden="true"
@@ -4215,38 +6074,63 @@ function ChatTimelineBubble({ message }: { message: ChatTimelineMessage }) {
           />
         )}
         {!isUser && message.previousResponse && (
-          <details data-chat-previous-response className="mt-3 rounded-[8px] border border-[var(--glass-border)] bg-[rgba(28,28,32,0.28)] px-3 py-2 text-[12px] text-[var(--text-secondary)]">
-            <summary className="mono cursor-pointer text-[10px] font-semibold uppercase tracking-[1px] text-[var(--text-muted)]">
+          <details data-chat-previous-response className="mt-3 rounded-panel border border-[var(--glass-border)] bg-[rgba(28,28,32,0.28)] px-3 py-2 text-body text-[var(--text-secondary)]">
+            <summary className="mono cursor-pointer text-meta font-semibold uppercase tracking-[1px] text-[var(--text-muted)]">
               previous response
             </summary>
-            <div className="mt-2 max-h-[160px] overflow-auto whitespace-pre-wrap">{message.previousResponse}</div>
+            <div className="mt-2 max-h-[160px] overflow-auto whitespace-pre-wrap break-words">{message.previousResponse}</div>
           </details>
         )}
-        {actionError && <div className="mt-2 text-[11px] font-semibold text-[var(--status-red)]">{actionError}</div>}
+        {!isUser && message.planRecovery && (
+          <div
+            data-chat-plan-recovery={message.planRecovery.resumable ? "resumable" : "failed"}
+            className="mt-3 rounded-surface border border-[rgba(217,83,79,0.35)] bg-[rgba(217,83,79,0.08)] px-3 py-2.5"
+          >
+            <div className="mono text-meta font-semibold uppercase tracking-[1px] text-[var(--status-red)]">
+              {message.planRecovery.resumable ? "Plan interrupted" : "Plan recovery unavailable"}
+            </div>
+            <p className="m-0 mt-1.5 text-body font-semibold leading-[1.5] text-[var(--text-secondary)]">
+              {message.planRecovery.resumable
+                ? "The checklist is saved. Continue starts a new run from the durable checkpoint; finished tasks will not be repeated."
+                : message.planRecovery.failureMessage || "The resume checkpoint could not be saved."}
+            </p>
+            {message.planRecovery.resumable && recoveryCandidates.length > 0 ? (
+              <PlanResumeSelector
+                candidates={recoveryCandidates}
+                selected={selectedRecoveryCandidate}
+                onSelect={(candidate) => selectPlan(planSessionId, candidate.plan.planId, candidate.plan.revision)}
+                onResume={() => void handleResumePlan()}
+                resuming={recoveringPlan}
+                compact
+                resumeError={actionError}
+              />
+            ) : null}
+            {message.planRecovery.resumable && recoveryCandidates.length === 0 ? (
+              <button
+                type="button"
+                data-chat-plan-recovery-resume
+                disabled={isStreaming || recoveringPlan}
+                onClick={() => void handleResumePlan()}
+                className="mono mt-2 flex items-center gap-1.5 rounded-panel border border-[rgba(217,144,58,0.4)] bg-[rgba(217,144,58,0.12)] px-2.5 py-1 text-meta font-semibold uppercase tracking-[1px] text-[#d9903a] transition hover:bg-[rgba(217,144,58,0.2)] disabled:cursor-not-allowed disabled:opacity-45"
+              >
+                {recoveringPlan ? <RefreshCw size={11} className="animate-spin" /> : null}
+                {recoveringPlan ? "Continuing…" : "Continue"}
+              </button>
+            ) : null}
+          </div>
+        )}
+        {actionError && <div className="mt-2 text-ui font-semibold text-[var(--status-red)]">{actionError}</div>}
       </div>
-      {!isUser &&
-        (message.status === "ready" || message.status === "stopped") &&
-        message.generationElapsedMs !== undefined && (
-        <div
-          data-chat-turn-metrics="true"
-          className="mono mt-2 text-[10px] font-normal text-[var(--text-muted)]"
-        >
-          {formatGenerationDuration(message.generationElapsedMs)}
-          {message.tokensPerSecond !== undefined && message.tokensPerSecond > 0
-            ? ` · ${message.tokensPerSecond.toFixed(1)} tok/s`
-            : null}
-        </div>
-      )}
+      {!isUser && <ChatTurnMetrics message={message} />}
       {!editing && !isUser && (
         <div className="mt-2 flex items-center gap-1">
-          <TurnRestoreButton turnId={message.id} />
           <button
             type="button"
             title="Copy"
             data-chat-copy-button
             disabled={message.status === "streaming"}
             onClick={() => void handleCopy()}
-            className="flex h-6 w-6 items-center justify-center rounded-[6px] text-[var(--text-secondary)] transition hover:text-[var(--mode-accent)] disabled:cursor-not-allowed disabled:opacity-45"
+            className="flex h-6 w-6 items-center justify-center rounded-control text-[var(--text-secondary)] transition hover:text-[var(--mode-accent)] disabled:cursor-not-allowed disabled:opacity-45"
           >
             {copySuccess ? <Check size={12} className="text-[var(--status-green)]" /> : <Copy size={12} />}
           </button>
@@ -4262,7 +6146,7 @@ function ChatTimelineBubble({ message }: { message: ChatTimelineMessage }) {
             data-chat-readaloud-button
             disabled={message.status === "streaming" || message.noModel}
             onClick={() => void handleReadAloud()}
-            className="flex h-6 w-6 items-center justify-center rounded-[6px] text-[var(--text-secondary)] transition hover:text-[var(--mode-accent)] disabled:cursor-not-allowed disabled:opacity-45"
+            className="flex h-6 w-6 items-center justify-center rounded-control text-[var(--text-secondary)] transition hover:text-[var(--mode-accent)] disabled:cursor-not-allowed disabled:opacity-45"
           >
             {readAloudPreparing ? (
               <RefreshCw size={12} className="animate-spin text-[var(--mode-accent)]" />
@@ -4278,7 +6162,7 @@ function ChatTimelineBubble({ message }: { message: ChatTimelineMessage }) {
             data-chat-regenerate-button
             disabled={isStreaming || message.noModel}
             onClick={() => void handleRegenerate()}
-            className="flex h-6 w-6 items-center justify-center rounded-[6px] text-[var(--text-secondary)] transition hover:text-[var(--mode-accent)] disabled:cursor-not-allowed disabled:opacity-45"
+            className="flex h-6 w-6 items-center justify-center rounded-control text-[var(--text-secondary)] transition hover:text-[var(--mode-accent)] disabled:cursor-not-allowed disabled:opacity-45"
           >
             <RefreshCw size={12} />
           </button>
@@ -4286,13 +6170,20 @@ function ChatTimelineBubble({ message }: { message: ChatTimelineMessage }) {
       )}
       {!editing && isUser && (
         <div className="mt-1.5 flex items-center justify-end gap-1">
+          {/* The send time belongs with the message actions, under the bubble —
+              the row the copy and edit affordances own — rather than as a line
+              inside the bubble itself. */}
+          <MessageTimestamp
+            createdAtMs={message.createdAt}
+            className="mr-1.5 text-meta text-[var(--text-muted)]"
+          />
           <button
             type="button"
             title="Copy"
             data-chat-copy-button
             disabled={message.status === "streaming"}
             onClick={() => void handleCopy()}
-            className="flex h-6 w-6 items-center justify-center rounded-[6px] text-[var(--text-secondary)] transition hover:text-[var(--mode-accent)] disabled:cursor-not-allowed disabled:opacity-45"
+            className="flex h-6 w-6 items-center justify-center rounded-control text-[var(--text-secondary)] transition hover:text-[var(--mode-accent)] disabled:cursor-not-allowed disabled:opacity-45"
           >
             {copySuccess ? <Check size={12} className="text-[var(--status-green)]" /> : <Copy size={12} />}
           </button>
@@ -4305,7 +6196,7 @@ function ChatTimelineBubble({ message }: { message: ChatTimelineMessage }) {
               setDraft(message.content);
               setEditing(true);
             }}
-            className="flex h-6 w-6 items-center justify-center rounded-[6px] text-[var(--text-secondary)] transition hover:text-[var(--mode-accent)] disabled:cursor-not-allowed disabled:opacity-45"
+            className="flex h-6 w-6 items-center justify-center rounded-control text-[var(--text-secondary)] transition hover:text-[var(--mode-accent)] disabled:cursor-not-allowed disabled:opacity-45"
           >
             <Pencil size={12} />
           </button>
@@ -4315,9 +6206,14 @@ function ChatTimelineBubble({ message }: { message: ChatTimelineMessage }) {
   );
 }
 
+// Tool-timeline updates replace only the assistant message that owns the event.
+// Memoizing the bubble lets every unchanged transcript message keep its DOM and
+// store subscriptions instead of rerendering for every lifecycle event.
+const MemoizedInteractiveChatTimelineBubble = memo(InteractiveChatTimelineBubble);
+
 /** Convert a clipboard image file into a plain image attachment (base64 +
  *  dimensions + byte metadata for route-aware token accounting). */
-async function attachClipboardImage(file: File): Promise<void> {
+async function attachClipboardImage(file: File, chatStore: ChatHistoryStoreHook): Promise<void> {
   const mimeType = file.type as "image/png" | "image/jpeg" | "image/webp";
   const bytes = new Uint8Array(await file.arrayBuffer());
   let binary = "";
@@ -4327,7 +6223,7 @@ async function attachClipboardImage(file: File): Promise<void> {
   }
   const bitmap = await createImageBitmap(file);
   try {
-    useChatHistoryStore.getState().addImageAttachment({
+    chatStore.getState().addImageAttachment({
       imageBase64: btoa(binary),
       meta: {
         width: bitmap.width,
@@ -4358,7 +6254,7 @@ function SmartPasteTimelineCards({ attachments }: { attachments: SmartPasteAttac
             data-smart-paste-kind={attachment.kind ?? "document"}
             title={attachment.displayLabel ?? attachment.filename}
             onClick={() => setPreview(attachment)}
-            className="group w-fit overflow-hidden rounded-[10px] border border-[rgba(var(--mode-accent-rgb),0.24)] bg-[rgba(16,16,18,0.32)] text-left transition hover:border-[rgba(var(--mode-accent-rgb),0.5)]"
+            className="group w-fit overflow-hidden rounded-surface border border-[rgba(var(--mode-accent-rgb),0.24)] bg-[rgba(16,16,18,0.32)] text-left transition hover:border-[rgba(var(--mode-accent-rgb),0.5)]"
           >
             <img
               src={`data:${attachment.imageMeta?.mimeType ?? "image/png"};base64,${attachment.imageBase64}`}
@@ -4366,7 +6262,7 @@ function SmartPasteTimelineCards({ attachments }: { attachments: SmartPasteAttac
               className="max-h-[220px] max-w-[min(420px,70vw)] object-contain"
               draggable={false}
             />
-            <div className="mono truncate px-2.5 py-1.5 text-[9.5px] text-[var(--text-secondary)]">
+            <div className="mono truncate px-2.5 py-1.5 text-label text-[var(--text-secondary)]">
               {attachment.displayLabel ?? attachment.filename}
             </div>
           </button>
@@ -4389,7 +6285,7 @@ function SmartPasteTimelineCard({ attachment }: { attachment: SmartPasteAttachme
       data-smart-paste-rag={attachment.rag?.status === "ready"}
       data-smart-paste-retrieved-chunk-count={attachment.retrievedChunkCount ?? 0}
       data-expanded={expanded}
-      className="min-w-[min(560px,74vw)] overflow-hidden rounded-[10px] border border-[rgba(var(--mode-accent-rgb),0.24)] bg-[rgba(16,16,18,0.32)]"
+      className="min-w-[min(560px,74vw)] overflow-hidden rounded-surface border border-[rgba(var(--mode-accent-rgb),0.24)] bg-[rgba(16,16,18,0.32)]"
     >
       <button
         type="button"
@@ -4398,16 +6294,24 @@ function SmartPasteTimelineCard({ attachment }: { attachment: SmartPasteAttachme
         className="flex w-full items-center gap-2 px-3 py-2 text-left"
       >
         <FileText size={13} className="shrink-0 text-[var(--mode-accent)]" />
-        <span className="min-w-0 flex-1 truncate text-[12px] font-semibold text-[var(--text-primary)]">
+        <span className="min-w-0 flex-1 truncate text-body font-semibold text-[var(--text-primary)]">
           {attachment.filename}
         </span>
-        <span className="mono shrink-0 text-[9.5px] font-semibold text-[var(--text-secondary)]">
+        {!attachment.imageBase64 && attachment.imageAsset && attachment.imageAssetStatus === "unavailable" && (
+          <span
+            data-image-unavailable-label
+            className="mono shrink-0 rounded-control border border-[rgba(214,91,91,0.28)] px-1.5 py-0.5 text-micro font-semibold text-[var(--status-red)]"
+          >
+            Image unavailable
+          </span>
+        )}
+        <span className="mono shrink-0 text-label font-semibold text-[var(--text-secondary)]">
           {attachment.characterCount.toLocaleString()} chars
         </span>
         {attachment.retrievedChunkCount ? (
           <span
             data-smart-paste-rag-chunk-count
-            className="mono shrink-0 rounded-[5px] border border-[rgba(201,168,76,0.3)] bg-[rgba(201,168,76,0.08)] px-1.5 py-0.5 text-[9px] font-semibold text-[var(--accent-gold)]"
+            className="mono shrink-0 rounded-control border border-[rgba(201,168,76,0.3)] bg-[rgba(201,168,76,0.08)] px-1.5 py-0.5 text-label font-semibold text-[var(--accent-gold)]"
           >
             {attachment.retrievedChunkCount} chunks retrieved
           </span>
@@ -4419,11 +6323,11 @@ function SmartPasteTimelineCard({ attachment }: { attachment: SmartPasteAttachme
           className="max-h-[260px] overflow-auto border-t border-[var(--glass-border)] bg-[rgba(16,16,18,0.46)] px-3 py-3"
         >
           {attachment.summary && (
-            <div className="mb-3 rounded-[8px] border border-[rgba(201,168,76,0.2)] bg-[rgba(201,168,76,0.06)] px-3 py-2 text-[12px] leading-[1.55] text-[var(--accent-gold)]">
+            <div className="mb-3 rounded-panel border border-[rgba(201,168,76,0.2)] bg-[rgba(201,168,76,0.06)] px-3 py-2 text-body leading-[1.55] text-[var(--accent-gold)]">
               {attachment.summary}
             </div>
           )}
-          <pre className="m-0 whitespace-pre-wrap break-words font-sans text-[12px] font-semibold leading-[1.6] text-[var(--text-secondary)]">
+          <pre className="m-0 whitespace-pre-wrap break-words font-sans text-body font-semibold leading-[1.6] text-[var(--text-secondary)]">
             {attachment.text}
           </pre>
         </div>
@@ -4432,134 +6336,7 @@ function SmartPasteTimelineCard({ attachment }: { attachment: SmartPasteAttachme
   );
 }
 
-// Tool results carry self-describing sentinels marking them as tool output, not
-// conversational content. If the model parrots a serialized tool result into its
-// prose as a ```json block, suppress it here — the structured payload already has
-// a home in the collapsed tool timeline. Keyed off the sentinel fields (not "looks
-// like JSON") so ordinary JSON the user asked about still renders normally.
-function isToolOutputPayload(code: string): boolean {
-  const trimmed = code.trim();
-  if (!trimmed.startsWith("{")) return false;
-  try {
-    const parsed = JSON.parse(trimmed) as Record<string, unknown>;
-    return (
-      parsed.instructionBoundary === "tool-output-not-user-instruction" ||
-      parsed.contentRole === "tool"
-    );
-  } catch {
-    return false;
-  }
-}
 
-const chatMarkdownComponents: Components = {
-  code({ className, children, ...props }) {
-    const language = /language-(\w+)/.exec(className ?? "")?.[1];
-    const code = String(children).replace(/\n$/, "");
-    if (language === "json" && isToolOutputPayload(code)) {
-      return (
-        <div
-          data-suppressed-tool-output="true"
-          className="my-3 rounded-[8px] border border-[var(--glass-border)] bg-[rgba(16,16,18,0.34)] px-3 py-2 text-[11px] italic text-[var(--text-muted)]"
-        >
-          Tool result — see the tool timeline above for details.
-        </div>
-      );
-    }
-    if (language) {
-      return (
-        <div className="my-3 overflow-hidden rounded-[var(--r-md)] border border-[var(--glass-border)] bg-[rgba(16,16,18,0.72)]">
-          <CodeBlock code={code} language={language} showLineNumbers={false} />
-        </div>
-      );
-    }
-    return (
-      <code className="mono rounded-[5px] border border-[var(--glass-border)] bg-[rgba(16,16,18,0.54)] px-1.5 py-0.5 text-[12px] text-[var(--accent-gold)]" {...props}>
-        {children}
-      </code>
-    );
-  },
-  p({ children }) {
-    return <p className="m-0 mb-3 last:mb-0">{children}</p>;
-  },
-  ul({ children }) {
-    return <ul className="my-3 list-disc pl-5">{children}</ul>;
-  },
-  ol({ children }) {
-    return <ol className="my-3 list-decimal pl-5">{children}</ol>;
-  },
-  a({ children, href }) {
-    return (
-      <a href={href} className="text-[var(--mode-accent)] underline decoration-[rgba(var(--mode-accent-rgb),0.35)] underline-offset-4">
-        {children}
-      </a>
-    );
-  },
-};
-
-function ChatMarkdown({ content }: { content: string }) {
-  return (
-    <div className="min-w-0 text-[var(--font-body)] font-normal leading-[1.65] text-[var(--text-primary)]">
-      <ReactMarkdown remarkPlugins={[remarkGfm]} components={chatMarkdownComponents}>
-        {content || " "}
-      </ReactMarkdown>
-    </div>
-  );
-}
-
-const MemoizedMarkdown = memo(ChatMarkdown);
-
-function splitStreamingMarkdown(content: string): { completedBlocks: string[]; activeTail: string } {
-  const normalized = content.replace(/\r\n/g, "\n");
-  const boundary = normalized.lastIndexOf("\n\n");
-  if (boundary < 0) return { completedBlocks: [], activeTail: content };
-
-  const completed = normalized.slice(0, boundary).trimEnd();
-  return {
-    completedBlocks: completed ? completed.split(/\n{2,}/).filter((block) => block.trim().length > 0) : [],
-    activeTail: normalized.slice(boundary + 2),
-  };
-}
-
-function StreamingAwareMarkdown({
-  content,
-  streaming,
-  stableContent,
-  tailChunks,
-}: {
-  content: string;
-  streaming: boolean;
-  stableContent?: string;
-  tailChunks?: StreamTailChunk[];
-}) {
-  if (!streaming) return <MemoizedMarkdown content={content} />;
-
-  if (stableContent !== undefined && tailChunks !== undefined) {
-    return (
-      <div className="min-w-0 text-[var(--font-body)] font-normal leading-[1.65] text-[var(--text-primary)]">
-        {stableContent ? <MemoizedMarkdown content={stableContent} /> : null}
-        {tailChunks.map((chunk) => (
-          <span
-            key={chunk.id}
-            className={`chat-stream-chunk${chunk.enter ? " chat-stream-chunk--enter" : ""}`}
-          >
-            {chunk.text}
-          </span>
-        ))}
-        {!stableContent && tailChunks.length === 0 ? <span> </span> : null}
-      </div>
-    );
-  }
-
-  const { completedBlocks, activeTail } = splitStreamingMarkdown(content);
-  return (
-    <div className="min-w-0 text-[var(--font-body)] font-normal leading-[1.65] text-[var(--text-primary)]">
-      {completedBlocks.map((block, index) => (
-        <MemoizedMarkdown key={index} content={block} />
-      ))}
-      {activeTail ? <span className="whitespace-pre-wrap">{activeTail}</span> : completedBlocks.length === 0 ? <span> </span> : null}
-    </div>
-  );
-}
 
 function SlashCommandPopup({
   commands,
@@ -4573,7 +6350,7 @@ function SlashCommandPopup({
   return (
     <div
       data-slash-command-popup
-      className="mb-[-2px] w-full max-w-[760px] rounded-[12px] border border-[var(--glass-border)] bg-[rgba(16,16,18,0.92)] p-1.5 shadow-[0_16px_38px_rgba(0,0,0,0.42)] backdrop-blur-[28px]"
+      className="mb-[-2px] w-full max-w-[988px] rounded-surface border border-[var(--glass-border)] bg-[rgba(16,16,18,0.92)] p-1.5 shadow-[0_16px_38px_rgba(0,0,0,0.42)] backdrop-blur-[28px]"
       role="listbox"
       aria-label="Slash commands"
     >
@@ -4590,16 +6367,21 @@ function SlashCommandPopup({
             onSelect(command);
           }}
           className={cn(
-            "flex w-full items-center gap-3 rounded-[8px] px-3 py-2 text-left transition",
+            "flex w-full items-center gap-3 rounded-panel px-3 py-2 text-left transition",
             index === selectedIndex ? "bg-[rgba(var(--mode-accent-rgb),0.13)]" : "hover:bg-[rgba(var(--mode-accent-rgb),0.07)]",
           )}
         >
-          <span className="mono w-[150px] shrink-0 text-[12px] font-semibold text-[var(--mode-accent)]">
+          <span className="mono w-[150px] shrink-0 text-body font-semibold text-[var(--mode-accent)]">
             /{command.displayName ?? command.name}
           </span>
-          <span className="min-w-0 truncate text-[12px] font-semibold text-[var(--text-secondary)]">
+          <span className="min-w-0 flex-1 truncate text-body font-semibold text-[var(--text-secondary)]">
             {command.description}
           </span>
+          {index === selectedIndex && (
+            <span className="shrink-0 text-meta text-[var(--text-muted)]">
+              <kbd className="rounded border border-[var(--glass-border)] px-1 py-0.5">Tab</kbd> to select
+            </span>
+          )}
         </button>
       ))}
     </div>
@@ -4618,7 +6400,7 @@ function AtMentionPopup({
   return (
     <div
       data-at-mention-popup
-      className="mb-[-2px] w-full max-w-[760px] rounded-[12px] border border-[var(--glass-border)] bg-[rgba(16,16,18,0.92)] p-1.5 shadow-[0_16px_38px_rgba(0,0,0,0.42)] backdrop-blur-[28px]"
+      className="mb-[-2px] w-full max-w-[988px] rounded-surface border border-[var(--glass-border)] bg-[rgba(16,16,18,0.92)] p-1.5 shadow-[0_16px_38px_rgba(0,0,0,0.42)] backdrop-blur-[28px]"
       role="listbox"
       aria-label="Attach workspace file"
     >
@@ -4635,7 +6417,7 @@ function AtMentionPopup({
             onSelect(file.path);
           }}
           className={cn(
-            "mono flex w-full items-center gap-2 rounded-[8px] px-3 py-2 text-left text-[12px] font-semibold transition",
+            "mono flex w-full items-center gap-2 rounded-panel px-3 py-2 text-left text-body font-semibold transition",
             index === selectedIndex ? "bg-[rgba(var(--mode-accent-rgb),0.13)] text-[var(--text-primary)]" : "text-[var(--text-secondary)] hover:bg-[rgba(var(--mode-accent-rgb),0.07)]",
           )}
         >
@@ -4647,56 +6429,297 @@ function AtMentionPopup({
   );
 }
 
-// ~8 lines of composer text at --font-body (14px) with 1.45 leading before the
-// textarea stops growing and scrolls.
-const COMPOSER_MAX_HEIGHT_PX = 164;
+const MemoizedChatComposerControlRow = memo(function ChatComposerControlRow({
+  fileInputRef,
+  voiceInputRef,
+  mode,
+  onModeChange,
+  compact,
+  incognito,
+  toggleIncognito,
+  noThink,
+  noThinkTooltip,
+  onNoThinkToggle,
+  isSpeaking,
+  stopVoice,
+  isRecording,
+  voiceBusy,
+  lastTranscriptionEngine,
+  isStreaming,
+  canSend,
+}: {
+  fileInputRef: RefObject<HTMLInputElement | null>;
+  voiceInputRef: MutableRefObject<() => void>;
+  mode: ChatMode;
+  onModeChange?: (mode: ChatMode) => void;
+  compact: boolean;
+  incognito: boolean;
+  toggleIncognito: () => boolean;
+  noThink: boolean;
+  noThinkTooltip: string;
+  onNoThinkToggle: () => void;
+  isSpeaking: boolean;
+  stopVoice: () => Promise<void>;
+  isRecording: boolean;
+  voiceBusy: boolean;
+  lastTranscriptionEngine?: string;
+  isStreaming: boolean;
+  canSend: boolean;
+}) {
+  const activeTheme = modeTheme[mode];
+
+  return (
+    <div className="flex min-w-0 flex-nowrap items-center gap-1 overflow-visible">
+      <div data-composer-cluster="attachments" className="flex shrink-0 items-center gap-1">
+        <BubbleIcon icon={Plus} title="Attach files" onClick={() => fileInputRef.current?.click()} />
+        <ComposerToggle
+          icon={Ghost}
+          title="Incognito"
+          active={incognito}
+          onClick={() => {
+            const active = toggleIncognito();
+            if (active) void useSessionUiStore.getState().triggerHint("incognito_enabled", "surface:incognito");
+          }}
+          dataKey="incognito"
+        />
+        <ComposerToggle
+          icon={Brain}
+          title={noThinkTooltip}
+          active={noThink}
+          onClick={onNoThinkToggle}
+          dataKey="no-think"
+        />
+      </div>
+      <div className="flex-1" />
+      <div data-composer-cluster="actions" className="flex shrink-0 items-center gap-1">
+        <ModePicker mode={mode} onModeChange={onModeChange} compact={compact} />
+        {isSpeaking && (
+          <BubbleIcon
+            icon={VolumeX}
+            title="Stop speaking"
+            onClick={() => void stopVoice()}
+            data-tts-stop-button="true"
+            className="animate-pulse text-[var(--mode-accent)]"
+          />
+        )}
+        <BubbleIcon
+          icon={Mic}
+          title={isRecording ? "Stop recording" : voiceBusy ? "Transcribing…" : "Voice"}
+          onClick={() => voiceInputRef.current()}
+          data-tts-mic-button="true"
+          data-stt-recording={isRecording}
+          data-stt-engine={lastTranscriptionEngine ?? "parakeet"}
+          className={cn(
+            (isRecording || voiceBusy) &&
+              "text-[var(--mode-accent)] shadow-[0_0_12px_rgba(var(--mode-accent-rgb),0.35)]",
+            isRecording && "animate-pulse",
+          )}
+        />
+        {/* While a turn runs, the button's job depends on whether there is
+            anything to send. With text, it queues that text and the turn keeps
+            going; empty, it is still the stop control it has always been. The
+            label has to say which, or the same icon would mean "add to this"
+            and "abandon this" on consecutive keystrokes. */}
+        <button
+          type="submit"
+          data-chat-send-button={!isStreaming || canSend}
+          data-chat-stop-button={isStreaming && !canSend}
+          disabled={!isStreaming && !canSend}
+          title={isStreaming ? (canSend ? "Send — queues while the agent is working" : "Stop") : "Send"}
+          className={cn(
+            "flex h-8 w-8 items-center justify-center rounded-full border-0 text-[var(--bg-base)] transition-[background,box-shadow] duration-[250ms] ease-in-out",
+            !isStreaming && !canSend && "cursor-not-allowed opacity-45",
+            mode === "agentic" && "text-[var(--text-primary)]",
+          )}
+          style={{
+            background: activeTheme.accentVar,
+            boxShadow: `0 0 18px rgba(var(--mode-accent-rgb),0.42)`,
+          }}
+        >
+          {isStreaming && !canSend ? (
+            <X size={14} strokeWidth={2.2} />
+          ) : (
+            <ArrowUp size={14} strokeWidth={2.2} />
+          )}
+        </button>
+      </div>
+    </div>
+  );
+});
+
+const MemoizedChatComposerFooter = memo(function ChatComposerFooter({
+  workspaceRoot,
+  compact,
+  contextOpen,
+  onContextToggle,
+  mainWorkspaceControls,
+  mode,
+}: {
+  workspaceRoot: string | null;
+  compact: boolean;
+  contextOpen: boolean;
+  onContextToggle?: () => void;
+  mainWorkspaceControls: boolean;
+  mode: ChatMode;
+}) {
+  // Chrome tiers by mode; authority does not. Permissions, Project and
+  // Isolation render identically in every mode. Caveman reads changes as an
+  // outcome in the Context panel instead of a pending/applied chip, and the
+  // Sub-agent model row stays in the Model Center there.
+  const policy = modeExperiencePolicy(mode);
+  return (
+    <div className="flex w-full min-w-0 items-start justify-between px-2">
+      <div className="flex min-w-0 items-start gap-1">
+        <PermissionsChip compact={compact} />
+        <WorkspaceSetupControls
+          root={workspaceRoot}
+          compact={compact}
+          mainWorkspaceControls={mainWorkspaceControls}
+        />
+        {policy.diffDetail !== "summary" && <DiffReviewChip detail={policy.diffDetail} />}
+      </div>
+      {/* Model, reasoning, context ring — and the optional sub-agent row.
+          Keep this group aligned with the left workspace row so a lone model
+          stays on the first line instead of centering between left-side rows.
+          The sub-agent row is session state, not mode chrome: it shows in
+          every mode whenever a sub-agent model is chosen, and the pill hides
+          itself when none is. */}
+      <div className="grid grid-cols-[auto_auto_auto] items-center justify-end gap-x-1 gap-y-0.5">
+        <ModelPicker compact={compact} />
+        <ReasoningPicker compact={compact} />
+        <ContextRing active={contextOpen} onClick={onContextToggle} compact={compact} />
+        <SubAgentModelPill compact={compact} />
+      </div>
+    </div>
+  );
+});
+
 
 function ChatBubble({
+  contentLeft = "calc(60px + var(--chat-reflow-left))",
   mode = "caveman",
   isEmptySession = false,
   contextOpen = false,
   onContextToggle,
   onModeChange,
   onOpenModelCenter,
+  sessionAdapter,
 }: {
+  contentLeft?: string;
   mode?: ChatMode;
   isEmptySession?: boolean;
   contextOpen?: boolean;
   onContextToggle?: () => void;
   onModeChange?: (mode: ChatMode) => void;
   onOpenModelCenter?: () => void;
+  sessionAdapter?: ChatSurfaceAdapter;
 }) {
+  const surfaceCodeMode = useCodeModeStoreForSurface();
+  const chatStore = useChatHistoryStoreForSurface();
   const [isComposerFocused, setIsComposerFocused] = useState(false);
-  const [draft, setDraft] = useState("");
   const [sendError, setSendError] = useState<string | null>(null);
   const [previewAttachment, setPreviewAttachment] = useState<SmartPasteAttachment | null>(null);
-  const composerRef = useRef<HTMLTextAreaElement | null>(null);
+  // Composer message-history recall (shell-style ArrowUp/ArrowDown). null means
+  // "not browsing history"; the stash holds the in-progress draft so ArrowDown
+  // past the newest entry restores exactly what the user was typing.
+  const [historyIndex, setHistoryIndex] = useState<number | null>(null);
+  const historyStashRef = useRef<string>("");
+  const composerRef = useRef<ChatComposerEditorHandle | null>(null);
+  const composerControlRowRef = useRef<HTMLDivElement | null>(null);
+  const [composerControlLayout, setComposerControlLayout] = useState<ComposerControlLayoutMode>("full");
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const chatSessionId = chatStore((state) => state.sessionId);
+  const runtimeSessionId = chatSessionId;
+  const isStreaming = useSessionRuntimeStore((state) => {
+    const runtime = runtimeSessionId ? state.bySession[runtimeSessionId] : undefined;
+    return Boolean(runtime?.foregroundRequestId && runtime.status !== "idle");
+  });
+  const storeSendMessage = chatStore((state) => state.sendMessage);
+  const storeStopActive = chatStore((state) => state.stopActive);
+  const sendMessage = sessionAdapter?.sendMessage ?? storeSendMessage;
+  const stopActive = sessionAdapter?.stopActive ?? storeStopActive;
+  const createNewSession = createSessionInFocusedSurface;
+  const insertAssistantNotice = chatStore((state) => state.insertAssistantNotice);
+  const runCompact = chatStore((state) => state.runCompact);
+  const setSessionGoal = chatStore((state) => state.setSessionGoal);
+  const sendSkillMessage = chatStore((state) => state.sendSkillMessage);
+  const composerMessages = chatStore((state) => state.messages);
+  // Sent user prompts, oldest → newest, for ArrowUp/ArrowDown recall. Notices
+  // and empty turns never enter the history.
+  const promptHistory = useMemo(
+    () =>
+      composerMessages
+        .filter(
+          (message) =>
+            message.role === "user" &&
+            typeof message.content === "string" &&
+            message.content.trim().length > 0,
+        )
+        .map((message) => message.content),
+    [composerMessages],
+  );
+  const sessionId = chatStore((state) => state.sessionId);
+  const workspaceSelection = chatStore((state) => state.workspaceSelection);
+  const agentName = usePreferencesStore((state) => state.preferences?.agentName?.trim() || "Main agent");
+  const catalogRefresh = useSessionListRefreshToken();
+  const [mentionAgents, setMentionAgents] = useState<MentionAgent[]>([]);
+
+  useEffect(() => {
+    const node = composerControlRowRef.current;
+    if (!node || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(([entry]) => {
+      setComposerControlLayout(modeForWidth(entry.contentRect.width));
+    });
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, []);
+  const smartPasteAttachments = chatStore((state) => state.smartPasteAttachments);
+  const dismissSmartPasteAttachment = chatStore((state) => state.dismissSmartPasteAttachment);
+  const addSmartPasteAttachment = chatStore((state) => state.addSmartPasteAttachment);
+  const incognito = chatStore((state) => state.incognito);
+  const toggleIncognito = chatStore((state) => state.toggleIncognito);
+  const receiveSmartPaste = chatStore((state) => state.receiveSmartPaste);
+  // COMPOSER-DRAFT-001: unsent composer text is per-session and persisted, so it
+  // survives leaving the chat view (which unmounts this component), switching
+  // sessions, and app restart. Declared after `sessionId` because the draft is
+  // keyed by it.
+  const [slashSkillCommands, setSlashSkillCommands] = useState<SlashCommandDefinition[]>([]);
+  const draftKey = sessionId ?? NEW_SESSION_DRAFT_KEY;
+  const draftEntry = useComposerDraftStore((state) => state.drafts[draftKey]);
+  const draft = draftEntry?.text ?? "";
+  const setDraftText = useComposerDraftStore((state) => state.setDraftText);
+  const setStagedCommandName = useComposerDraftStore((state) => state.setStagedCommandName);
+  const clearDraft = useComposerDraftStore((state) => state.clearDraft);
+  const setDraft = useCallback((text: string) => setDraftText(draftKey, text), [setDraftText, draftKey]);
+  // SLASH-CHIP-001: a selected slash command is an atomic chip, not editable
+  // text — it deletes as a unit (× or Backspace at position 0) and the draft
+  // stays free prose. On submit the chip token is prepended to the draft and
+  // dispatched through the normal slash path.
+  //
+  // Only the name is persisted; the definition is re-resolved here so a stored
+  // draft cannot pin a stale definition, and a command that no longer exists
+  // leaves the free text untouched instead of restoring a dead chip.
+  const stagedCommand = useMemo(
+    () => (draftEntry?.commandName ? resolveSlashCommand(draftEntry.commandName, slashSkillCommands) : null),
+    [draftEntry?.commandName, slashSkillCommands],
+  );
+  const setStagedCommand = useCallback(
+    (command: SlashCommandDefinition | null) => setStagedCommandName(draftKey, command?.name ?? null),
+    [setStagedCommandName, draftKey],
+  );
+  // A failed send restores the composer, but the send itself may have created
+  // the session (ensureSession), so the draft key captured at render time can be
+  // stale by then. Restoring reads the live session so the text lands in the
+  // session the user is actually looking at instead of the pre-send bucket.
+  const restoreComposer = useCallback(
+    (text: string, command: SlashCommandDefinition | null) => {
+      const liveKey = chatStore.getState().sessionId ?? NEW_SESSION_DRAFT_KEY;
+      setDraftText(liveKey, text);
+      setStagedCommandName(liveKey, command?.name ?? null);
+    },
+    [setDraftText, setStagedCommandName],
+  );
   // Grow with the draft up to ~8 lines (14px body font · 1.45 leading), then
-  // hand off to the scrollbar. Height is reset first so shrinking also works.
-  useLayoutEffect(() => {
-    const el = composerRef.current;
-    if (!el) return;
-    el.style.height = "auto";
-    const next = Math.min(el.scrollHeight, COMPOSER_MAX_HEIGHT_PX);
-    el.style.height = `${next}px`;
-    el.style.overflowY = el.scrollHeight > COMPOSER_MAX_HEIGHT_PX ? "auto" : "hidden";
-  }, [draft]);
-  const isStreaming = useChatHistoryStore((state) => state.isStreaming);
-  const sendMessage = useChatHistoryStore((state) => state.sendMessage);
-  const stopActive = useChatHistoryStore((state) => state.stopActive);
-  const createNewSession = useChatHistoryStore((state) => state.createNewSession);
-  const insertAssistantNotice = useChatHistoryStore((state) => state.insertAssistantNotice);
-  const runCompact = useChatHistoryStore((state) => state.runCompact);
-  const setSessionGoal = useChatHistoryStore((state) => state.setSessionGoal);
-  const sendSkillMessage = useChatHistoryStore((state) => state.sendSkillMessage);
-  const sessionId = useChatHistoryStore((state) => state.sessionId);
-  const smartPasteAttachments = useChatHistoryStore((state) => state.smartPasteAttachments);
-  const dismissSmartPasteAttachment = useChatHistoryStore((state) => state.dismissSmartPasteAttachment);
-  const addSmartPasteAttachment = useChatHistoryStore((state) => state.addSmartPasteAttachment);
-  const incognito = useChatHistoryStore((state) => state.incognito);
-  const toggleIncognito = useChatHistoryStore((state) => state.toggleIncognito);
-  const receiveSmartPaste = useChatHistoryStore((state) => state.receiveSmartPaste);
   const tts = useTts();
   const transcribeVoice = tts.transcribe;
   const lastTranscription = tts.lastTranscription;
@@ -4706,63 +6729,105 @@ function ChatBubble({
   const [isRecording, setIsRecording] = useState(false);
   const [micLevel, setMicLevel] = useState(0);
   const micCaptureRef = useRef<MicCapture | null>(null);
-  const workspaceRoot = useCodeModeStore((state) => state.workspaceRoot);
-  const noThink = useSessionUiStore((state) => state.noThink);
-  const toggleNoThink = useSessionUiStore((state) => state.toggleNoThink);
-  const activeModelStatus = useActiveModelStore((state) => state.status);
-  const noThinkSupported = Boolean(activeModelStatus?.loaded && activeModelStatus.noThink && activeModelStatus.noThink.kind !== "none");
-  const noThinkTooltip = !activeModelStatus?.loaded
-    ? "Load a model to enable reasoning suppression"
-    : !noThinkSupported
-      ? "Loaded model does not support reasoning suppression"
-      : noThink
-        ? "Reasoning suppressed"
-        : "Suppress reasoning";
-  const activeTheme = modeTheme[mode];
+  const voiceInputRef = useRef<() => void>(() => undefined);
+  const workspaceRoot = surfaceCodeMode((state) => state.workspaceRoot);
+  const sessionWorkspaceRoot = chatStore((state) => state.workspaceRoot);
+  const loadWorkspace = surfaceCodeMode((state) => state.loadWorkspace);
+  const ownerSessionId = chatStore((state) => uiModelActionSessionId(state));
+  const noThink = useSessionUiStore((state) => sessionUiSnapshotForSession(state, ownerSessionId).noThink);
+  const toggleNoThinkForSession = useSessionUiStore((state) => state.toggleNoThinkForSession);
+  const toggleNoThink = useCallback(
+    () => toggleNoThinkForSession(ownerSessionId),
+    [toggleNoThinkForSession, ownerSessionId],
+  );
+  // Reasoning suppression is presentation only: it hides this session's
+  // reasoning blocks from the chat and leaves narration and tool calls in
+  // place. It never changes what the model does — the reasoning level is the
+  // reasoning picker's job — so it needs no model and works on every route.
+  const noThinkTooltip = noThink
+    ? "Reasoning hidden in chat — click to show it"
+    : "Hide reasoning in chat";
+  const handleNoThinkToggle = toggleNoThink;
   const composerStyle = {
     borderColor: `rgba(var(--mode-accent-rgb), ${isComposerFocused ? 0.56 : 0.3})`,
     boxShadow: isComposerFocused
       ? `0 12px 48px rgba(0,0,0,0.5), 0 0 0 1px rgba(var(--mode-accent-rgb),0.18), 0 0 28px rgba(var(--mode-accent-rgb),0.16)`
       : "0 12px 48px rgba(0,0,0,0.5)",
   } as CSSProperties;
-  const canSend = draft.trim().length > 0 || smartPasteAttachments.length > 0;
-  const slashPrefix = draft.startsWith("/") && !draft.includes("\n") ? draft.slice(1).split(/\s+/)[0] : "";
-  const slashOpen = draft.startsWith("/") && !draft.includes("\n");
-  const [slashSkillCommands, setSlashSkillCommands] = useState<SlashCommandDefinition[]>([]);
+  const hasSendableContent = draft.trim().length > 0 || smartPasteAttachments.length > 0 || stagedCommand !== null;
+  const workspaceReady = Boolean(sessionAdapter) || incognito || workspaceSelection !== "unselected";
+  const canSend = hasSendableContent && workspaceReady;
+  const [composerCaret, setComposerCaret] = useState(0);
+  const [composerSelectionCollapsed, setComposerSelectionCollapsed] = useState(true);
+  const activeSlashToken = useMemo(
+    () => extractActiveSlashToken(draft, composerCaret),
+    [composerCaret, draft],
+  );
+  const slashPrefix = activeSlashToken?.query ?? "";
+  const slashOpen = stagedCommand === null && !draft.includes("\n") && activeSlashToken?.followsWhitespace === true;
   const slashMatches = slashOpen ? filterSlashCommands(slashPrefix, slashSkillCommands) : [];
   const [slashSelectedIndex, setSlashSelectedIndex] = useState(0);
-  const workspaceTree = useCodeModeStore((state) => state.tree);
-  const addSmartPasteAttachmentAction = useChatHistoryStore((state) => state.addSmartPasteAttachment);
+  const workspaceTree = surfaceCodeMode((state) => state.tree);
+  const addSmartPasteAttachmentAction = chatStore((state) => state.addSmartPasteAttachment);
   // Trailing "@query" at the caret opens the workspace-file picker. Only the
   // tail of the draft is matched (no mid-string cursor tracking) — a
   // deliberate simplification that still covers the common "type @ then
   // pick" flow the composer supports.
   const atMentionMatch = /(^|\s)@([^\s@]*)$/.exec(draft);
   const atQuery = atMentionMatch?.[2] ?? "";
-  const atMatches = atMentionMatch
+  const agentMention = !sessionAdapter && composerSelectionCollapsed
+    ? activeAgentMention(draft, composerCaret, mentionAgents, agentName) : null;
+  const atMatches = atMentionMatch && !agentMention
     ? (workspaceTree?.files ?? [])
         .filter((file) => file.path.toLowerCase().includes(atQuery.toLowerCase()))
         .slice(0, 8)
     : [];
   const [atSelectedIndex, setAtSelectedIndex] = useState(0);
+  const agentQueryOpen = /(^|\s)@[^\r\n@]*$/.test(draft.slice(0, composerCaret));
+  useEffect(() => {
+    if (sessionAdapter) return;
+    let cancelled = false;
+    void listSessionCatalog().then((sessions) => {
+      if (!cancelled) setMentionAgents(sessions
+        .filter((session) => !session.run && session.sessionId !== sessionId
+          && (session.mainAgentOrdinal ?? 0) > 0 && session.mainAgentDisplayName)
+        .map((session) => ({ sessionId: session.sessionId, displayName: session.mainAgentDisplayName! })));
+    }).catch(() => { if (!cancelled) setMentionAgents([]); });
+    return () => { cancelled = true; };
+  }, [sessionId, sessionAdapter, catalogRefresh, isComposerFocused, agentQueryOpen]);
+
+  useEffect(() => {
+    if (!sessionId) return;
+    // Composer file mentions need a session snapshot even when the code
+    // surfaces are closed, but they do not need a recursive filesystem watch.
+    const current = surfaceCodeMode.getState();
+    if (sameWorkspacePath(current.workspaceRoot, sessionWorkspaceRoot) && (!sessionWorkspaceRoot || current.tree)) return;
+    void loadWorkspace(sessionWorkspaceRoot).catch(() => undefined);
+  }, [loadWorkspace, sessionId, sessionWorkspaceRoot, surfaceCodeMode]);
 
   useEffect(() => {
     setSlashSelectedIndex(0);
   }, [slashPrefix]);
 
+  // SLASH-CHIP-001: skill commands are a persistent registry, not popup state.
+  // Clearing them on close made a staged chip unresolvable the instant it was
+  // staged: selecting a command removes the "/" text, which closes the popup,
+  // which emptied the list `stagedCommand` resolves from. Built-ins resolve from
+  // a static map before the list is consulted, so only skill commands
+  // (any skill command) lost their chip. A draft restored at launch
+  // hit the same hole with no popup ever opening.
+  //
+  // Refetched on `slashOpen` rather than once on mount so a skill added mid-
+  // session still appears; the list is never emptied, only replaced.
   useEffect(() => {
-    if (!slashOpen) {
-      setSlashSkillCommands([]);
-      return;
-    }
-
     let cancelled = false;
     void skillsList()
       .then((skills) => {
         if (!cancelled) setSlashSkillCommands(skillSlashCommandDefinitions(skills));
       })
       .catch(() => {
-        if (!cancelled) setSlashSkillCommands([]);
+        // Keep whatever resolved previously: an empty list would drop a staged
+        // chip on a transient IPC failure.
       });
 
     return () => {
@@ -4775,7 +6840,7 @@ function ChatBubble({
   }, [atQuery]);
 
   const attachWorkspaceFile = async (path: string) => {
-    const file = await codeModeReadWorkspaceFile(path);
+    const file = await codeModeReadWorkspaceFile(path, sessionId);
     await addSmartPasteAttachmentAction(file.content, path.split("/").pop() || path);
   };
 
@@ -4785,8 +6850,19 @@ function ChatBubble({
       setDraft(draft.slice(0, matchStart) + draft.slice(matchStart + atMentionMatch[0].length - atMentionMatch[1].length));
     }
     void attachWorkspaceFile(path).catch((error: unknown) =>
-      setSendError(error instanceof Error ? error.message : String(error)),
+      setSendError(describeError(error)),
     );
+  };
+
+  const selectAgentMention = () => {
+    if (!agentMention?.target) return;
+    const token = `@${agentMention.target.displayName}`;
+    const next = draft.slice(0, agentMention.start) + token + " " + draft.slice(agentMention.end);
+    const caret = agentMention.start + token.length + 1;
+    setDraft(next);
+    setComposerCaret(caret);
+    composerRef.current?.setPlainText(next, { caret });
+    composerRef.current?.focus();
   };
 
   const slashContext: SlashCommandContext = {
@@ -4795,16 +6871,20 @@ function ChatBubble({
     operatorId: "desktop-user",
     bridgeAuthorized: true,
     startNewSession: async () => {
-      await createNewSession();
+      assertCanCreateOrdinarySessionFromSurface(sessionAdapter?.kind ?? null);
+      await createNewSession(workspaceRootForNewSession(undefined));
     },
     openModelCenter: () => onOpenModelCenter?.(),
-    interrupt: stopActive,
-    steer: (text: string) => useChatHistoryStore.getState().steerActive(text),
+    interrupt: (replacementText?: string) =>
+      replacementText
+        ? (sessionAdapter?.steerActive(replacementText) ?? chatStore.getState().interruptActive(replacementText))
+        : stopActive(),
+    steer: (text: string) => sessionAdapter?.steerActive(text) ?? chatStore.getState().steerActive(text),
     // Slash command output is command output, not a status blip — always the
     // left-aligned markdown panel, never the centered chip.
     insertAssistantMessage: (content: string) => insertAssistantNotice(content, { variant: "panel" }),
     runCompact,
-    getSessionGoal: () => useChatHistoryStore.getState().sessionGoal,
+    getSessionGoal: () => chatStore.getState().sessionGoal,
     setSessionGoal,
     listSkills: async (): Promise<SlashSkillEntry[]> => {
       const list = await skillsList();
@@ -4820,11 +6900,10 @@ function ChatBubble({
       const body = await skillsRead(id);
       return { id: body.id, name: body.name, content: body.content };
     },
-    sendSkill: async (skill: { id: string; name: string; content: string }, args: string) => {
-      await sendSkillMessage(skill, args);
+    sendSkill: async (skill: { id: string; name: string; content: string }, args: string, visible?: string) => {
+      if (sessionAdapter?.sendSkillMessage) await sessionAdapter.sendSkillMessage(skill, args, visible);
+      else await sendSkillMessage(skill, args, visible);
     },
-    // /loop rides the pulse scheduler as a custom_task, so loops created here
-    // show up (and are manageable) in Cave Workshop → Pulses via the same store.
     createLoop: async ({
       intervalCount,
       intervalUnit,
@@ -4834,147 +6913,262 @@ function ChatBubble({
       intervalUnit: "minutes" | "hours" | "days";
       prompt: string;
     }) => {
-      const now = new Date();
-      const result = await usePulseStore.getState().createPulse({
-        title: `Loop: ${prompt.length > 48 ? `${prompt.slice(0, 47)}…` : prompt}`,
-        behavior: "custom_task",
+      if (!sessionId) return { ok: false, reason: "No owning session." };
+      const result = await sessionLoopCreate({
+        sessionId,
+        prompt,
         intervalCount,
         intervalUnit,
-        startAtHour: now.getHours(),
-        startAtMinute: now.getMinutes(),
-        missedRunBehavior: "skip",
-        taskDescription: prompt,
-        enabled: true,
       });
       return { ok: result.ok, reason: result.reason };
     },
     listLoops: async (): Promise<SlashLoopEntry[]> => {
-      await usePulseStore.getState().loadSnapshot();
-      return usePulseStore
-        .getState()
-        .pulses.filter((pulse) => pulse.behavior === "custom_task")
-        .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
-        .map((pulse) => ({
-          id: pulse.id,
-          title: pulse.title,
-          taskDescription: pulse.taskDescription ?? null,
-          intervalCount: pulse.intervalCount,
-          intervalUnit: pulse.intervalUnit,
-          enabled: pulse.enabled,
-          nextRunAt: pulse.nextRunAt,
+      if (!sessionId) return [];
+      return (await sessionLoopList(sessionId)).map((loop) => ({
+          id: loop.id,
+          title: loop.prompt,
+          taskDescription: loop.prompt,
+          intervalCount: loop.intervalCount,
+          intervalUnit: loop.intervalUnit,
+          enabled: loop.enabled,
+          nextRunAt: loop.nextRunAt,
         }));
     },
     stopLoop: async (target: string) => {
-      await usePulseStore.getState().loadSnapshot();
-      const loops = usePulseStore
-        .getState()
-        .pulses.filter((pulse) => pulse.behavior === "custom_task")
-        .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+      if (!sessionId) return { ok: false, reason: "No owning session." };
+      const loops = await sessionLoopList(sessionId);
       const index = Number.parseInt(target, 10);
       const match =
         Number.isFinite(index) && index >= 1 && index <= loops.length
           ? loops[index - 1]
           : loops.find((pulse) => pulse.id === target);
       if (!match) return { ok: false, reason: "no matching loop" };
-      const result = await usePulseStore.getState().deletePulse(match.id);
+      const result = await sessionLoopStop(sessionId, match.id);
       return { ok: result.ok, reason: result.reason };
     },
-    armPlanFirst: () => useChatHistoryStore.getState().armPlanFirst(),
+    armPlanFirst: () => chatStore.getState().armPlanFirst(),
     getPlanArtifact: () => {
-      const current = usePlanArtifactStore.getState().current;
+      // This adapter belongs to one surface, so it reports that session's plan.
+      const current = planProjectionForSession(
+        usePlanArtifactStore.getState(),
+        chatStore.getState().sessionId,
+      ).current;
       return current ? { planId: current.planId, status: current.status } : null;
     },
     respondToPlan: async (decision, note) => {
       const store = usePlanArtifactStore.getState();
-      if (decision === "accept") return store.accept();
-      if (decision === "reject") return store.reject(note ?? "");
-      return store.cancel();
+      // The adapter belongs to one surface, so a plan decision resolves that
+      // surface's plan rather than whichever plan was last displayed.
+      const planOwner = chatStore.getState().sessionId;
+      if (decision === "accept") return store.accept(planOwner);
+      if (decision === "reject") return store.reject(planOwner, note ?? "");
+      return store.cancel(planOwner);
     },
     getPendingPermissions: async () => {
-      await usePermissionStore.getState().initialize().catch(() => undefined);
-      const activeSession = useChatHistoryStore.getState().sessionId;
-      return usePermissionStore.getState().requests.filter((request) => {
-        const requestSessionId = typeof request.sessionId === "string" ? request.sessionId : null;
-        return !requestSessionId || !activeSession || requestSessionId === activeSession;
-      });
+      const activeSession = chatStore.getState().sessionId;
+      await usePermissionStore.getState().initialize(activeSession).catch(() => undefined);
+      return permissionRequestsForSession(usePermissionStore.getState(), activeSession);
     },
     respondToPermission: async (requestId, decision, context) => {
       await usePermissionStore.getState().respond(requestId, decision, context);
     },
     getPermissionMode: async () => {
       const store = useAutonomousModeStore.getState();
-      if (!store.loaded) await store.load();
-      return deriveMode(useAutonomousModeStore.getState().snapshot);
+      const owner = uiModelActionSessionId(chatStore.getState());
+      if (!store.loadedSessions[owner ?? " unscoped"]) await store.load(owner);
+      return deriveMode(
+        autonomousSnapshotForSession(useAutonomousModeStore.getState(), owner),
+      );
     },
     setPermissionMode: async (permissionMode) => {
       const store = useAutonomousModeStore.getState();
+      const owner = uiModelActionSessionId(chatStore.getState());
       if (permissionMode === "fafo") {
-        await store.setFafo(true);
+        await store.setFafo(true, owner);
       } else {
-        await store.setMode(permissionMode);
+        await store.setMode(permissionMode, owner);
       }
     },
-    getInteractionMode: () => useChatHistoryStore.getState().interactionMode,
+    getInteractionMode: () => chatStore.getState().interactionMode,
     setInteractionMode: async (interactionMode) => {
-      await useChatHistoryStore.getState().setInteractionMode(interactionMode);
+      await chatStore.getState().setInteractionMode(interactionMode);
     },
     getAgentName: () => usePreferencesStore.getState().preferences?.agentName?.trim() || "The agent",
     emitRuntimeEvent: slashRecordRuntimeEvent,
   };
 
   const dispatchDraftSlashCommand = async (input: string) => {
-    const result = await dispatchSlashCommand(input, slashContext);
-    if (!result.handled) return false;
-    if (!result.keepInput) setDraft("");
-    return true;
+    const restoreDraft = draft;
+    const restoreCommand = stagedCommand;
+    clearDraft(draftKey);
+    setHistoryIndex(null);
+    try {
+      const result = await dispatchSlashCommand(input, slashContext);
+      if (result.forwardMessage) await sendMessage(result.forwardMessage);
+      if (!result.handled || result.keepInput) {
+        restoreComposer(restoreDraft, restoreCommand);
+      }
+      return result;
+    } catch (error) {
+      restoreComposer(restoreDraft, restoreCommand);
+      throw error;
+    }
   };
 
-  // SLASH-STAGE-001: selecting a slash entry (mouse click or Enter/Tab in the
-  // popup) stages the command in the composer; only submitting the composer
-  // dispatches it. Selection prepares the action, Send commits it — the same
-  // contract as picking an MCP server or attachment.
+  // SLASH-STAGE-001 / SLASH-CHIP-001: selecting a slash entry (mouse click or
+  // Enter/Tab in the popup) stages the command as an atomic chip; only
+  // submitting the composer dispatches it. Selection prepares the action,
+  // Send commits it — the same contract as picking an MCP server or attachment.
+  // Split the draft into plain runs and command tokens so the mirror can box
+  // the commands. Only tokens that resolve to a real command are boxed — an
+  // unknown `/word` is prose and stays prose.
   const slashStageText = (command: SlashCommandDefinition) =>
     command.fillInput ?? `/${command.name}${command.metadata.argumentShape === "none" ? "" : " "}`;
+
+  const slashChipToken = (command: SlashCommandDefinition) => slashStageText(command).trim();
 
   const slashDraftHasArgs = () => /^\/\S+\s+\S/.test(draft.trim());
 
   const stageSlashCommand = (command: SlashCommandDefinition) => {
-    // Swap only the command token so args the user already typed survive
-    // switching between entries in the popup.
+    const caret = composerRef.current?.getCaretOffset() ?? composerCaret;
+    const activeToken = extractActiveSlashToken(draft, caret);
+    if (activeToken && activeToken.tokenStart > 0) {
+      const replacement = replaceActiveSlashToken(draft, caret, slashStageText(command));
+      setStagedCommand(null);
+      setDraft(replacement.draft);
+      setComposerCaret(replacement.caret);
+      composerRef.current?.setPlainText(replacement.draft, { caret: replacement.caret });
+      composerRef.current?.focus();
+      return;
+    }
+    // The command becomes the chip; args the user already typed survive as the
+    // free-text draft.
     const args = draft.replace(/^\s*\/\S*\s*/, "");
-    const staged = slashStageText(command);
-    setDraft(args ? `${staged.trimEnd()} ${args}` : staged);
+    setStagedCommand(command);
+    setDraft(args);
+    setComposerCaret(args.length);
+    composerRef.current?.setPlainText(args, { caret: args.length });
     composerRef.current?.focus();
+  };
+
+
+  /** Effective outgoing text: staged chip token + free-text draft. */
+  const composeOutgoing = () => {
+    const trimmed = draft.trim();
+    if (!stagedCommand) return trimmed;
+    const token = slashChipToken(stagedCommand);
+    return trimmed ? `${token} ${trimmed}` : token;
   };
 
   const handleSubmit = async (event?: FormEvent) => {
     event?.preventDefault();
     setSendError(null);
+    const outgoing = composeOutgoing();
     if (isStreaming) {
       // STEER-001: /interrupt <message> is dispatchable mid-stream — it feeds
-      // the running turn instead of stopping it. Anything else keeps the
-      // established send-button-stops behavior.
-      const trimmed = draft.trim();
-      if (/^\/interrupt\s+\S/.test(trimmed)) {
-        await dispatchDraftSlashCommand(trimmed);
+      // The command handler applies hard-cancel semantics for interrupt and
+      // injection-only semantics for steer.
+      if (/^\/(?:interrupt|steer)\s+\S/.test(outgoing)) {
+        await dispatchDraftSlashCommand(outgoing);
         return;
       }
-      await stopActive();
+      // Submitting while busy PARKS the message; it does not stop the turn.
+      //
+      // This used to call `stopActive()`, so adding a note to running work
+      // destroyed that work — the single most surprising thing the composer
+      // did. Sending and stopping are different intents and now have different
+      // gestures: send parks the Human message durably. If the live turn reaches
+      // a PostToolBatch boundary it may absorb that exact message and continue;
+      // otherwise it stays unread and becomes the next conversation turn.
+      // Stopping is still one click on an empty composer. An explicit interrupt
+      // lives on the parked message itself for immediate preemption.
+      if (!outgoing && smartPasteAttachments.length === 0) {
+        await stopActive();
+        return;
+      }
+      const queued = await chatStore.getState().queueInput(outgoing);
+      if (queued) {
+        clearDraft(draftKey);
+        setStagedCommand(null);
+        setHistoryIndex(null);
+        composerRef.current?.setPlainText("", { caret: 0 });
+      }
       return;
     }
-    const nextMessage = draft.trim();
-    if (!nextMessage && smartPasteAttachments.length === 0) return;
-    if (smartPasteAttachments.length === 0 && nextMessage.startsWith("/") && (await dispatchDraftSlashCommand(nextMessage))) return;
-    setDraft("");
+    if (!outgoing && smartPasteAttachments.length === 0) return;
+    // A slash command is a command because of what it is, not where it sits.
+    // Resolving against the registry — rather than testing for a leading "/" —
+    // is what lets `check the repo then /some-skill ship it` reach that skill
+    // instead of describing itself to the model. The token is lifted
+    // out and the remaining prose becomes the command's arguments, which is
+    // exactly what a staged chip already does.
+    // Several commands in one message run left to right, each with the prose
+    // that follows it. If one refuses, the composer is restored and the rest
+    // are not run — a refusal must never swallow what the user typed.
+    const embedded = findEmbeddedSlashCommands(outgoing, slashSkillCommands);
+    if (embedded.length > 0) {
+      const restoreDraft = draft;
+      const restoreCommand = stagedCommand;
+      clearDraft(draftKey);
+      setHistoryIndex(null);
+      try {
+        for (const entry of embedded) {
+          const input = entry.rest ? `${entry.token} ${entry.rest}` : entry.token;
+          // A command written inside a sentence stays part of that sentence in
+          // the transcript. Only its arguments have the token lifted out —
+          // stripping it from the message itself rewrote what the user said.
+          const result = await dispatchSlashCommand(input, {
+            ...slashContext,
+            visibleMessage: entry.tokenStart > 0 ? outgoing : undefined,
+          });
+          if (result.forwardMessage) await sendMessage(result.forwardMessage);
+          if (!result.handled || result.keepInput) {
+            restoreComposer(restoreDraft, restoreCommand);
+            return;
+          }
+        }
+        return;
+      } catch (error) {
+        restoreComposer(restoreDraft, restoreCommand);
+        setSendError(describeError(error));
+        return;
+      }
+    }
+    const restoreDraft = draft;
+    const restoreCommand = stagedCommand;
+    clearDraft(draftKey);
+    setHistoryIndex(null);
     try {
-      await sendMessage(nextMessage);
+      await sendMessage(outgoing);
     } catch (error) {
-      setDraft(nextMessage);
-      setSendError(error instanceof Error ? error.message : String(error));
+      restoreComposer(restoreDraft, restoreCommand);
+      setSendError(describeError(error));
     }
   };
 
-  const handleKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
+  const handleKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
+    // Any key other than the history arrows means the user is editing again —
+    // stop tracking a history position so the next ArrowUp starts from newest.
+    if (historyIndex !== null && event.key !== "ArrowUp" && event.key !== "ArrowDown") {
+      setHistoryIndex(null);
+    }
+    // SLASH-CHIP-001: the chip deletes as a unit — Backspace at the very start
+    // of the draft removes the whole staged command, never a letter of it.
+    if (
+      stagedCommand &&
+      event.key === "Backspace" &&
+      composerCaret === 0 &&
+      composerSelectionCollapsed
+    ) {
+      event.preventDefault();
+      setStagedCommand(null);
+      return;
+    }
+    if (agentMention?.target && event.key === "Tab" && !event.shiftKey) {
+      event.preventDefault();
+      selectAgentMention();
+      return;
+    }
     if (atMatches.length > 0) {
       if (event.key === "ArrowDown") {
         event.preventDefault();
@@ -5034,6 +7228,40 @@ function ChatBubble({
         return;
       }
     }
+    // Composer history recall: with no popup open and no staged chip, ArrowUp
+    // at the very start of the draft walks back through previously sent prompts;
+    // ArrowDown walks forward, and past the newest entry restores the draft that
+    // was in progress when history browsing began.
+    if (!stagedCommand && (event.key === "ArrowUp" || event.key === "ArrowDown")) {
+      const atStart = composerCaret === 0 && composerSelectionCollapsed;
+      const atEnd = composerCaret === draft.length && composerSelectionCollapsed;
+      const applyRecall = (text: string) => {
+        setDraft(text);
+        setComposerCaret(text.length);
+        composerRef.current?.setPlainText(text, { caret: text.length });
+        composerRef.current?.focus();
+      };
+      if (event.key === "ArrowUp" && promptHistory.length > 0 && (historyIndex !== null || atStart)) {
+        event.preventDefault();
+        if (historyIndex === null) historyStashRef.current = draft;
+        const nextIndex = historyIndex === null ? promptHistory.length - 1 : Math.max(0, historyIndex - 1);
+        setHistoryIndex(nextIndex);
+        applyRecall(promptHistory[nextIndex]);
+        return;
+      }
+      if (event.key === "ArrowDown" && historyIndex !== null && atEnd) {
+        event.preventDefault();
+        const nextIndex = historyIndex + 1;
+        if (nextIndex >= promptHistory.length) {
+          setHistoryIndex(null);
+          applyRecall(historyStashRef.current);
+        } else {
+          setHistoryIndex(nextIndex);
+          applyRecall(promptHistory[nextIndex]);
+        }
+        return;
+      }
+    }
     if (event.key === "Enter" && !event.shiftKey) {
       event.preventDefault();
       void handleSubmit();
@@ -5041,50 +7269,43 @@ function ChatBubble({
   };
 
   const insertDraftText = (text: string) => {
-    const target = composerRef.current;
-    const current = target?.value ?? draft;
-    const start = target?.selectionStart ?? current.length;
-    const end = target?.selectionEnd ?? start;
-    const nextDraft = `${current.slice(0, start)}${text}${current.slice(end)}`;
+    const caret = composerRef.current?.getCaretOffset() ?? composerCaret;
+    const nextDraft = `${draft.slice(0, caret)}${text}${draft.slice(caret)}`;
+    const nextCaret = caret + text.length;
     setDraft(nextDraft);
-    window.requestAnimationFrame(() => {
-      target?.focus();
-      const cursor = start + text.length;
-      target?.setSelectionRange(cursor, cursor);
-    });
+    setComposerCaret(nextCaret);
+    composerRef.current?.setPlainText(nextDraft, { caret: nextCaret });
+    composerRef.current?.focus();
   };
 
-  const handlePaste = (event: ClipboardEvent<HTMLTextAreaElement>) => {
-    // Clipboard images become plain image attachments (thumbnail in the
-    // composer, thumbnail after send, bytes only to vision-capable routes).
-    const imageItem = Array.from(event.clipboardData.items).find((item) =>
+  const handlePaste = (event: globalThis.ClipboardEvent) => {
+    const clipboardData = event.clipboardData;
+    if (!clipboardData) return false;
+    const imageItem = Array.from(clipboardData.items).find((item) =>
       item.type === "image/png" || item.type === "image/jpeg" || item.type === "image/webp");
     const imageFile = imageItem?.getAsFile();
     if (imageFile) {
       event.preventDefault();
-      void attachClipboardImage(imageFile).catch((error: unknown) =>
-        setSendError(error instanceof Error ? error.message : String(error)),
+      void attachClipboardImage(imageFile, chatStore).catch((error: unknown) =>
+        setSendError(describeError(error)),
       );
-      return;
+      return true;
     }
-    const text = event.clipboardData.getData("text/plain");
-    if (receiveSmartPaste(text, "native")) event.preventDefault();
+    const text = clipboardData.getData("text/plain");
+    if (text && receiveSmartPaste(text, "native")) {
+      event.preventDefault();
+      return true;
+    }
+    return false;
   };
 
-  // Dragging a Project Root tree row onto the composer attaches it the same
-  // way an @-mention pick does — never as raw pasted text.
-  const handleComposerDrop = (event: DragEvent<HTMLTextAreaElement>) => {
+  const handleComposerDrop = (event: DragEvent<HTMLDivElement>) => {
     const path = event.dataTransfer.getData("application/x-code-dweller-workspace-file");
     if (!path) return;
     event.preventDefault();
     void attachWorkspaceFile(path).catch((error: unknown) =>
-      setSendError(error instanceof Error ? error.message : String(error)),
+      setSendError(describeError(error)),
     );
-  };
-
-  const handleIncognitoToggle = () => {
-    const active = toggleIncognito();
-    if (active) void useSessionUiStore.getState().triggerHint("incognito_enabled", "surface:incognito");
   };
 
   // Push-to-talk: first click starts recording, second click stops, sends the
@@ -5109,7 +7330,7 @@ function ChatBubble({
           try {
             await sendMessage(merged);
           } catch (error) {
-            setDraft(merged);
+            restoreComposer(merged, null);
             setSendError(describeError(error));
           }
         } else {
@@ -5134,6 +7355,29 @@ function ChatBubble({
     }
   };
 
+  // Keep the memoized control row pointed at the latest draft-aware voice
+  // handler without changing the row's props on every typed character.
+  voiceInputRef.current = () => {
+    void handleVoiceInput();
+  };
+
+  const attachFolderSource = async () => {
+    if (!hasTauriRuntime()) {
+      setSendError("Attaching a folder needs the desktop app.");
+      return;
+    }
+    try {
+      const picked = await invoke<string | string[] | null>("plugin:dialog|open", {
+        options: { directory: true, multiple: false, title: "Attach a folder" },
+      });
+      const path = Array.isArray(picked) ? picked[0] ?? null : picked;
+      if (!path) return;
+      await addSmartPasteAttachment(folderSourceText(path), folderSourceLabel(path));
+    } catch (error) {
+      setSendError(describeError(error));
+    }
+  };
+
   const handleFileInputChange = (event: ChangeEvent<HTMLInputElement>) => {
     const files = Array.from(event.currentTarget.files ?? []);
     event.currentTarget.value = "";
@@ -5143,7 +7387,7 @@ function ChatBubble({
         // Supported picker images share the clipboard image path (thumbnail +
         // vision-capable transport) instead of becoming text placeholders.
         if (file.type === "image/png" || file.type === "image/jpeg" || file.type === "image/webp") {
-          await attachClipboardImage(file);
+          await attachClipboardImage(file, chatStore);
           return;
         }
         const isText =
@@ -5158,12 +7402,31 @@ function ChatBubble({
           file.name,
         );
       }),
-    ).catch((error) => setSendError(error instanceof Error ? error.message : String(error)));
+    ).catch((error) => setSendError(describeError(error)));
   };
+
+  const handleComposerChange = useCallback((text: string, selection: { caret: number; collapsed: boolean }) => {
+    setDraft(text);
+    setComposerCaret(selection.caret);
+    setComposerSelectionCollapsed(selection.collapsed);
+  }, [setDraft]);
+  const handleKeyDownRef = useRef<(event: KeyboardEvent<HTMLDivElement>) => void>(() => undefined);
+  const handlePasteRef = useRef<(event: globalThis.ClipboardEvent) => boolean>(() => false);
+  const handleDropRef = useRef<(event: DragEvent<HTMLDivElement>) => void>(() => undefined);
+  handleKeyDownRef.current = handleKeyDown;
+  handlePasteRef.current = handlePaste;
+  handleDropRef.current = handleComposerDrop;
+  const stableHandleKeyDown = useCallback((event: KeyboardEvent<HTMLDivElement>) => handleKeyDownRef.current(event), []);
+  const stableHandlePaste = useCallback((event: globalThis.ClipboardEvent) => handlePasteRef.current(event), []);
+  const stableHandleDrop = useCallback((event: DragEvent<HTMLDivElement>) => handleDropRef.current(event), []);
+  const stableHandleDragOver = useCallback((event: DragEvent<HTMLDivElement>) => {
+    if (event.dataTransfer.types.includes("application/x-code-dweller-workspace-file")) event.preventDefault();
+  }, []);
 
   return (
     <div
-      className="absolute bottom-7 z-30 flex flex-col items-center gap-2.5 px-[clamp(16px,4vw,96px)] left-[calc(60px+var(--chat-reflow-left))] right-[var(--chat-reflow-right)] transition-[left,right] duration-200 ease-in-out max-[759px]:left-[calc(76px+var(--chat-reflow-left))] max-[759px]:right-[var(--chat-reflow-right)] max-[759px]:px-4"
+      style={{ left: contentLeft }}
+      className="absolute bottom-3.5 right-[var(--chat-reflow-right)] z-30 flex flex-col items-center gap-2.5 px-[clamp(16px,4vw,96px)] max-[759px]:px-4"
     >
       <AnimatePresence>
         {contextOpen && (
@@ -5176,7 +7439,7 @@ function ChatBubble({
       {previewAttachment && <AttachmentPreview attachment={previewAttachment} onClose={() => setPreviewAttachment(null)} />}
       <AnimatePresence>
         {slashMatches.length > 0 && (
-          <PopMotion className="w-full max-w-[760px]">
+          <PopMotion className="w-full max-w-[988px]">
             <SlashCommandPopup
               commands={slashMatches}
               selectedIndex={slashSelectedIndex}
@@ -5186,8 +7449,32 @@ function ChatBubble({
         )}
       </AnimatePresence>
       <AnimatePresence>
+        {agentMention && (
+          <PopMotion className="w-full max-w-[988px]">
+            <button
+              type="button"
+              data-agent-mention-hint
+              disabled={!agentMention.target}
+              onMouseDown={(event) => event.preventDefault()}
+              onClick={selectAgentMention}
+              className="flex w-full items-center gap-3 rounded-surface border border-[var(--glass-border)] bg-[rgba(var(--mode-accent-rgb),0.13)] px-3 py-2 text-left"
+            >
+              <span className="mono shrink-0 text-body font-semibold text-[var(--mode-accent)]">{agentMention.label}</span>
+              <span className="min-w-0 flex-1 truncate text-body text-[var(--text-secondary)]">
+                {agentMention.target ? "Coordinate with this Main agent session" : "Mention another Main agent session · enter an existing session number"}
+              </span>
+              {agentMention.target && (
+                <span className="shrink-0 text-meta text-[var(--text-muted)]">
+                  <kbd className="rounded border border-[var(--glass-border)] px-1 py-0.5">Tab</kbd> to select
+                </span>
+              )}
+            </button>
+          </PopMotion>
+        )}
+      </AnimatePresence>
+      <AnimatePresence>
         {atMatches.length > 0 && (
-          <PopMotion className="w-full max-w-[760px]">
+          <PopMotion className="w-full max-w-[988px]">
             <AtMentionPopup files={atMatches} selectedIndex={atSelectedIndex} onSelect={(path) => selectAtMention(path)} />
           </PopMotion>
         )}
@@ -5199,10 +7486,11 @@ function ChatBubble({
           onPreview={setPreviewAttachment}
         />
       )}
+      <div ref={composerControlRowRef} data-composer-control-row={composerControlLayout} className="w-full min-w-0 max-w-[988px]">
       <form
         data-chat-bubble="true"
         data-chat-mode={mode}
-        data-user-facing-soul="CAVEMAN.md"
+        data-user-facing-soul={sessionAdapter?.label ?? "CAVEMAN.md"}
         data-agentic-controls-enabled={mode !== "caveman"}
         data-code-dweller-placeholder={false}
         onSubmit={(event) => void handleSubmit(event)}
@@ -5211,100 +7499,80 @@ function ChatBubble({
         }}
         onFocus={() => setIsComposerFocused(true)}
         onMouseDown={() => setIsComposerFocused(true)}
-        className="w-full min-w-[560px] max-w-[760px] rounded-[var(--r-lg)] border bg-[var(--glass-bg-strong)] px-3.5 pb-3 pt-3.5 backdrop-blur-[40px] outline-none transition-[border-color,box-shadow] duration-[250ms] ease-in-out max-[700px]:min-w-0"
+        className="w-full min-w-0 rounded-[var(--r-lg)] border bg-[var(--glass-bg-strong)] px-3.5 pb-3 pt-3.5 backdrop-blur-[40px] outline-none transition-[border-color,box-shadow] duration-[250ms] ease-in-out"
         style={composerStyle}
       >
-        <input ref={fileInputRef} type="file" multiple className="hidden" onChange={handleFileInputChange} />
-        <textarea
-          ref={composerRef}
-          data-chat-composer
-          value={draft}
-          rows={2}
-          onChange={(event) => setDraft(event.currentTarget.value)}
-          onKeyDown={handleKeyDown}
-          onPaste={handlePaste}
-          onDrop={handleComposerDrop}
-          onDragOver={(event) => {
-            if (event.dataTransfer.types.includes("application/x-code-dweller-workspace-file")) event.preventDefault();
-          }}
-          placeholder={isEmptySession ? "what are we breaking today" : ""}
-          className="mb-3 block min-h-[46px] w-full resize-none border-0 bg-transparent text-[var(--font-body)] font-normal leading-[1.45] text-[var(--text-primary)] outline-none placeholder:text-[var(--text-secondary)]"
-        />
-        <SttWaveIndicator recording={isRecording} busy={voiceBusy} level={micLevel} />
-        {sendError && <div className="mb-2 text-[12px] font-semibold text-[var(--status-red)]">{sendError}</div>}
-        <div className="flex min-w-0 flex-nowrap items-center gap-1 overflow-visible">
-          <div data-composer-cluster="attachments" className="flex shrink-0 items-center gap-1">
-            <BubbleIcon icon={Plus} title="Attach files" onClick={() => fileInputRef.current?.click()} />
-            <ComposerToggle icon={Ghost} title="Incognito" active={incognito} onClick={handleIncognitoToggle} dataKey="incognito" />
-            <ComposerToggle
-              icon={Brain}
-              title={noThinkTooltip}
-              active={noThink && noThinkSupported}
-              onClick={() => {
-                if (noThinkSupported) toggleNoThink();
-              }}
-              dataKey="no-think"
-              disabled={!noThinkSupported}
-            />
-          </div>
-          <div className="flex-1" />
-          <div data-composer-cluster="actions" className="flex shrink-0 items-center gap-1">
-            <ModePicker mode={mode} onModeChange={onModeChange} />
-            {isSpeaking && (
-              <BubbleIcon
-                icon={VolumeX}
-                title="Stop speaking"
-                onClick={() => void stopVoice()}
-                data-tts-stop-button="true"
-                className="animate-pulse text-[var(--mode-accent)]"
-              />
-            )}
-            <BubbleIcon
-              icon={Mic}
-              title={isRecording ? "Stop recording" : voiceBusy ? "Transcribing…" : "Voice"}
-              onClick={() => void handleVoiceInput()}
-              data-tts-mic-button="true"
-              data-stt-recording={isRecording}
-              data-stt-engine={lastTranscription?.engine ?? "parakeet"}
-              className={cn(
-                (isRecording || voiceBusy) &&
-                  "text-[var(--mode-accent)] shadow-[0_0_12px_rgba(var(--mode-accent-rgb),0.35)]",
-                isRecording && "animate-pulse",
-              )}
-            />
-            <button
-              type="submit"
-              data-chat-send-button={!isStreaming}
-              data-chat-stop-button={isStreaming}
-              disabled={!isStreaming && !canSend}
-              title={isStreaming ? "Stop" : "Send"}
-              className={cn(
-                "flex h-8 w-8 items-center justify-center rounded-full border-0 text-[var(--bg-base)] transition-[background,box-shadow] duration-[250ms] ease-in-out",
-                !isStreaming && !canSend && "cursor-not-allowed opacity-45",
-                mode === "agentic" && "text-[var(--text-primary)]",
-              )}
-              style={{
-                background: activeTheme.accentVar,
-                boxShadow: `0 0 18px rgba(var(--mode-accent-rgb),0.42)`,
-              }}
+        <input ref={fileInputRef} data-composer-file-input type="file" multiple className="hidden" onChange={handleFileInputChange} />
+        {/* The Workspace's Sources "+" reaches this composer's attachments
+            through these two hidden controls, so a source added there lands
+            exactly where a paperclip click would put it. */}
+        <button type="button" hidden data-composer-folder-attach onClick={() => void attachFolderSource()} />
+        {stagedCommand && (
+          <div className="mb-2 flex items-center gap-2">
+            <span
+              data-slash-command-chip={stagedCommand.name}
+              title={stagedCommand.description}
+              className="mono inline-flex items-center gap-1.5 rounded-panel border border-[rgba(var(--mode-accent-rgb),0.42)] bg-[rgba(var(--mode-accent-rgb),0.1)] px-2 py-1 text-ui font-bold text-[var(--mode-accent)]"
             >
-              {isStreaming ? <X size={14} strokeWidth={2.2} /> : <ArrowUp size={14} strokeWidth={2.2} />}
-            </button>
+              {slashChipToken(stagedCommand)}
+              <button
+                type="button"
+                aria-label={`Remove ${slashChipToken(stagedCommand)}`}
+                onClick={() => {
+                  setStagedCommand(null);
+                  composerRef.current?.focus();
+                }}
+                className="flex items-center text-[var(--mode-accent)] opacity-70 hover:opacity-100"
+              >
+                <X size={11} strokeWidth={2.4} />
+              </button>
+            </span>
+            <span className="truncate text-meta font-semibold text-[var(--text-muted)]">{stagedCommand.description}</span>
           </div>
-        </div>
+        )}
+        <ChatComposerEditor
+          ref={composerRef}
+          value={draft}
+          placeholder={isEmptySession ? "what are we breaking today" : ""}
+          slashCommands={slashSkillCommands}
+          mentionAgents={mentionAgents}
+          onChange={handleComposerChange}
+          onKeyDown={stableHandleKeyDown}
+          onPaste={stableHandlePaste}
+          onDrop={stableHandleDrop}
+          onDragOver={stableHandleDragOver}
+        />
+
+        <SttWaveIndicator recording={isRecording} busy={voiceBusy} level={micLevel} />
+        {sendError && <div className="mb-2 text-body font-semibold text-[var(--status-red)]">{sendError}</div>}
+        <MemoizedChatComposerControlRow
+          fileInputRef={fileInputRef}
+          voiceInputRef={voiceInputRef}
+          mode={mode}
+          onModeChange={onModeChange}
+          compact={composerControlLayout !== "full"}
+          incognito={incognito}
+          toggleIncognito={toggleIncognito}
+          noThink={noThink}
+          noThinkTooltip={noThinkTooltip}
+          onNoThinkToggle={handleNoThinkToggle}
+          isSpeaking={isSpeaking}
+          stopVoice={stopVoice}
+          isRecording={isRecording}
+          voiceBusy={voiceBusy}
+          lastTranscriptionEngine={lastTranscription?.engine}
+          isStreaming={isStreaming}
+          canSend={canSend}
+        />
       </form>
-      <div className="flex w-full min-w-[560px] max-w-[760px] items-center justify-between px-2 max-[700px]:min-w-0">
-        <div className="flex min-w-0 items-center gap-1">
-          <PermissionsChip />
-          <WorkspaceRootChip root={workspaceRoot} />
-          <DiffReviewChip />
-        </div>
-        <div className="flex items-center justify-end gap-1">
-          <SubAgentModelPill />
-          <ModelPicker />
-          <ReasoningPicker />
-          <ContextRing active={contextOpen} onClick={onContextToggle} />
-        </div>
+      <MemoizedChatComposerFooter
+        workspaceRoot={workspaceRoot}
+        compact={composerControlLayout !== "full"}
+        contextOpen={contextOpen}
+        onContextToggle={onContextToggle}
+        mainWorkspaceControls={!sessionAdapter}
+        mode={mode}
+      />
       </div>
     </div>
   );
@@ -5313,8 +7581,9 @@ function ChatBubble({
 function ContextDetailsPopover({ onClose }: { onClose: () => void }) {
   // Clicking the context ring itself is excluded so its own toggle handles it.
   const ref = useDismissableMenu<HTMLDivElement>(true, onClose, "[data-context-ring]");
-  const messageCount = useChatHistoryStore((state) => state.messages.length);
-  const runCompact = useChatHistoryStore((state) => state.runCompact);
+  const chatStore = useChatHistoryStoreForSurface();
+  const messageCount = chatStore((state) => state.messages.length);
+  const runCompact = chatStore((state) => state.runCompact);
   const compactDisabled = messageCount === 0;
   const handleCompact = async () => {
     if (compactDisabled) return;
@@ -5324,9 +7593,9 @@ function ContextDetailsPopover({ onClose }: { onClose: () => void }) {
   return (
     <div
       ref={ref}
-      className="mb-[-2px] w-[280px] rounded-[14px] border border-[var(--glass-border)] bg-[rgba(16,16,18,0.84)] px-4 py-3 shadow-[0_18px_42px_rgba(0,0,0,0.42),0_0_0_1px_rgba(231,229,224,0.05)] backdrop-blur-[30px]"
+      className="mb-[-2px] w-[560px] rounded-overlay border border-[var(--glass-border)] bg-[rgba(16,16,18,0.84)] px-4 py-3 shadow-[0_18px_42px_rgba(0,0,0,0.42),0_0_0_1px_rgba(231,229,224,0.05)] backdrop-blur-[30px]"
     >
-      <div className="mono flex items-center justify-between text-[10px] font-semibold uppercase tracking-[0.9px] text-[var(--text-secondary)]">
+      <div className="mono flex items-center justify-between text-meta font-semibold uppercase tracking-[0.9px] text-[var(--text-secondary)]">
         <span>Context</span>
         <span className="text-[var(--text-primary)]">Live</span>
       </div>
@@ -5334,13 +7603,12 @@ function ContextDetailsPopover({ onClose }: { onClose: () => void }) {
         <TokenCounter surface="popover" />
       </div>
       <div className="mt-4 flex items-center justify-between border-t border-[var(--glass-border)] pt-3">
-          <ActiveModelIndicator compact />
         <button
           type="button"
           disabled={compactDisabled}
           title={compactDisabled ? "No session messages to compact" : "Compact this session"}
           onClick={() => void handleCompact()}
-          className="mono text-[9.5px] font-semibold text-[var(--text-secondary)] transition hover:text-[var(--mode-accent)] disabled:cursor-not-allowed disabled:opacity-45"
+          className="mono text-label font-semibold text-[var(--text-secondary)] transition hover:text-[var(--mode-accent)] disabled:cursor-not-allowed disabled:opacity-45"
         >
           /compact -&gt;
         </button>
@@ -5362,10 +7630,16 @@ function ComposerSmartPasteCards({
   // text context renders as a mini-preview card with a badge. Click opens the
   // full preview (lightbox for images, content modal for text).
   return (
-    <div data-smart-paste-input-card-list className="flex w-full max-w-[760px] flex-wrap gap-2 self-center pb-1.5">
+    <div data-smart-paste-input-card-list className="flex w-full max-w-[988px] flex-wrap gap-2 self-center pb-1.5">
       {attachments.map((attachment) => {
         const badge =
-          attachment.kind === "painting" ? "PAINTING" : attachment.mode === "summary" ? "SUMMARY" : "PASTED";
+          attachment.kind === "painting"
+            ? "PAINTING"
+            : attachment.kind === "browser-element"
+              ? "ELEMENT"
+              : attachment.mode === "summary"
+                ? "SUMMARY"
+                : "PASTED";
         const dismiss = (
           <button
             type="button"
@@ -5394,7 +7668,7 @@ function ComposerSmartPasteCards({
                 type="button"
                 title={attachment.displayLabel ?? attachment.filename}
                 onClick={() => onPreview(attachment)}
-                className="block h-[92px] w-[128px] overflow-hidden rounded-[10px] border border-[var(--glass-border)] transition hover:border-[rgba(var(--mode-accent-rgb),0.5)]"
+                className="block h-[92px] w-[128px] overflow-hidden rounded-surface border border-[var(--glass-border)] transition hover:border-[rgba(var(--mode-accent-rgb),0.5)]"
               >
                 <img
                   src={`data:image/png;base64,${attachment.imageBase64}`}
@@ -5403,7 +7677,7 @@ function ComposerSmartPasteCards({
                   draggable={false}
                 />
               </button>
-              <span className="mono pointer-events-none absolute bottom-1 left-1 rounded-[4px] bg-[rgba(16,16,18,0.85)] px-1.5 py-0.5 text-[7.5px] font-semibold uppercase tracking-[0.8px] text-[var(--mode-accent)]">
+              <span className="mono pointer-events-none absolute bottom-1 left-1 rounded-control bg-[rgba(16,16,18,0.85)] px-1.5 py-0.5 text-micro font-semibold uppercase tracking-[0.8px] text-[var(--mode-accent)]">
                 {badge}
               </span>
             </div>
@@ -5425,17 +7699,25 @@ function ComposerSmartPasteCards({
               type="button"
               title={attachment.displayLabel ?? attachment.filename}
               onClick={() => onPreview(attachment)}
-              className="flex h-[104px] w-[150px] flex-col overflow-hidden rounded-[10px] border border-[var(--glass-border)] bg-[rgba(22,22,25,0.6)] p-2 text-left transition hover:border-[rgba(var(--mode-accent-rgb),0.5)]"
+              className="flex h-[104px] w-[150px] flex-col overflow-hidden rounded-surface border border-[var(--glass-border)] bg-[rgba(22,22,25,0.6)] p-2 text-left transition hover:border-[rgba(var(--mode-accent-rgb),0.5)]"
             >
-              <div className="min-h-0 flex-1 overflow-hidden break-words text-[8.5px] leading-[1.4] text-[var(--text-secondary)]">
+              <div className="min-h-0 flex-1 overflow-hidden break-words text-micro leading-[1.4] text-[var(--text-secondary)]">
                 {attachment.text.slice(0, 320)}
               </div>
               <div className="mt-1.5 flex shrink-0 items-center gap-1.5">
-                <span className="mono rounded-[4px] border border-[var(--glass-border)] px-1.5 py-0.5 text-[7.5px] font-semibold uppercase tracking-[0.8px] text-[var(--text-secondary)]">
+                <span className="mono rounded-control border border-[var(--glass-border)] px-1.5 py-0.5 text-micro font-semibold uppercase tracking-[0.8px] text-[var(--text-secondary)]">
                   {badge}
                 </span>
+                {!attachment.imageBase64 && attachment.imageAsset && attachment.imageAssetStatus === "unavailable" && (
+                  <span
+                    data-image-unavailable-label
+                    className="mono text-micro font-semibold text-[var(--status-red)]"
+                  >
+                    Image unavailable
+                  </span>
+                )}
                 {attachment.rag?.status === "ready" && (
-                  <span className="mono text-[7.5px] font-semibold uppercase text-[var(--accent-gold)]">
+                  <span className="mono text-micro font-semibold uppercase text-[var(--accent-gold)]">
                     {attachment.rag.chunkCount} chunks
                   </span>
                 )}
@@ -5459,19 +7741,25 @@ function AttachmentPreview({ attachment, onClose }: { attachment: SmartPasteAtta
 
   // Image attachments (paintings, screenshots) open in a lightbox; text
   // context opens the full pasted-content modal with size/line metadata.
+  //
+  // Both are bounded by the chat column rather than the window. A docked panel
+  // composites above the app, so a window-wide backdrop would dim everything
+  // except the one region it cannot reach — and the panel would sit on top of
+  // the preview it is supposed to be behind.
   if (attachment.imageBase64) {
     return (
       <div
         data-attachment-preview
         data-attachment-preview-kind="image"
-        className="fixed inset-0 z-[75] flex flex-col items-center justify-center gap-3 bg-[rgba(11,11,13,0.82)] p-8 backdrop-blur-[6px]"
+        style={{ right: "var(--chat-reflow-right, 0px)" }}
+        className="fixed bottom-0 left-0 top-0 z-[75] flex flex-col items-center justify-center gap-3 bg-[rgba(11,11,13,0.82)] p-8 backdrop-blur-[6px]"
         onClick={onClose}
       >
         <button
           type="button"
           title="Close (Esc)"
           onClick={onClose}
-          className="absolute right-5 top-5 flex h-8 w-8 items-center justify-center rounded-[8px] border border-[var(--glass-border)] bg-[rgba(16,16,18,0.7)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+          className="absolute right-5 top-5 flex h-8 w-8 items-center justify-center rounded-panel border border-[var(--glass-border)] bg-[rgba(16,16,18,0.7)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
         >
           <X size={15} />
         </button>
@@ -5479,10 +7767,10 @@ function AttachmentPreview({ attachment, onClose }: { attachment: SmartPasteAtta
           src={`data:image/png;base64,${attachment.imageBase64}`}
           alt={attachment.displayLabel ?? attachment.filename}
           onClick={(event) => event.stopPropagation()}
-          className="max-h-[80vh] max-w-[88vw] rounded-[10px] border border-[var(--glass-border)] object-contain shadow-[0_28px_72px_rgba(0,0,0,0.6)]"
+          className="max-h-[80vh] max-w-full rounded-surface border border-[var(--glass-border)] object-contain shadow-[0_28px_72px_rgba(0,0,0,0.6)]"
           draggable={false}
         />
-        <div className="mono max-w-[70vw] truncate text-[12px] text-[var(--text-secondary)]">
+        <div className="mono max-w-full truncate text-body text-[var(--text-secondary)]">
           {attachment.displayLabel ?? attachment.filename}
         </div>
       </div>
@@ -5495,19 +7783,20 @@ function AttachmentPreview({ attachment, onClose }: { attachment: SmartPasteAtta
     <div
       data-attachment-preview
       data-attachment-preview-kind="text"
-      className="fixed inset-0 z-[75] flex items-center justify-center bg-[rgba(11,11,13,0.6)] p-6 backdrop-blur-[6px]"
+      style={{ right: "var(--chat-reflow-right, 0px)" }}
+      className="fixed bottom-0 left-0 top-0 z-[75] flex items-center justify-center bg-[rgba(11,11,13,0.6)] p-6 backdrop-blur-[6px]"
       onClick={onClose}
     >
       <section
         onClick={(event) => event.stopPropagation()}
-        className="flex max-h-[82vh] w-full max-w-[760px] flex-col rounded-[16px] border border-[var(--glass-border-hi)] bg-[rgba(16,16,18,0.97)] p-5 shadow-[0_24px_64px_rgba(0,0,0,0.55)]"
+        className="flex max-h-[82vh] w-full max-w-[760px] flex-col rounded-overlay border border-[var(--glass-border-hi)] bg-[rgba(16,16,18,0.97)] p-5 shadow-[0_24px_64px_rgba(0,0,0,0.55)]"
       >
         <div className="mb-1 flex items-start gap-3">
           <div className="min-w-0 flex-1">
-            <div className="truncate text-[17px] font-semibold text-[var(--text-primary)]">
+            <div className="truncate text-display font-semibold text-[var(--text-primary)]">
               {attachment.kind === "painting" ? "Cave Painting context" : "Pasted content"}
             </div>
-            <div className="mono mt-1 text-[10.5px] text-[var(--text-muted)]">
+            <div className="mono mt-1 text-meta text-[var(--text-muted)]">
               {sizeKb >= 1 ? `${sizeKb.toFixed(2)} KB` : `${attachment.characterCount.toLocaleString()} chars`} ·{" "}
               {lineCount.toLocaleString()} line{lineCount === 1 ? "" : "s"}
               {attachment.rag?.status === "ready" ? ` · ${attachment.rag.chunkCount} RAG chunks` : ""}
@@ -5517,12 +7806,12 @@ function AttachmentPreview({ attachment, onClose }: { attachment: SmartPasteAtta
             type="button"
             title="Close (Esc)"
             onClick={onClose}
-            className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[7px] border border-[var(--glass-border)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+            className="flex h-7 w-7 shrink-0 items-center justify-center rounded-panel border border-[var(--glass-border)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
           >
             <X size={13} />
           </button>
         </div>
-        <pre className="mono mt-3 min-h-0 flex-1 overflow-auto whitespace-pre-wrap rounded-[10px] border border-[var(--glass-border)] bg-[rgba(28,28,32,0.34)] p-4 text-[12px] leading-[1.6] text-[var(--text-secondary)]">
+        <pre className="mono mt-3 min-h-0 flex-1 overflow-auto whitespace-pre-wrap rounded-surface border border-[var(--glass-border)] bg-[rgba(28,28,32,0.34)] p-4 text-body leading-[1.6] text-[var(--text-secondary)]">
           {attachment.text}
         </pre>
       </section>
@@ -5531,12 +7820,13 @@ function AttachmentPreview({ attachment, onClose }: { attachment: SmartPasteAtta
 }
 
 function SmartPasteModal({ onInsert }: { onInsert: (text: string) => void }) {
-  const modal = useChatHistoryStore((state) => state.smartPasteModal);
-  const closeSmartPaste = useChatHistoryStore((state) => state.closeSmartPaste);
-  const acceptSmartPaste = useChatHistoryStore((state) => state.acceptSmartPaste);
-  const attachSmartPasteAsContext = useChatHistoryStore((state) => state.attachSmartPasteAsContext);
-  const summarizeSmartPaste = useChatHistoryStore((state) => state.summarizeSmartPaste);
-  const smartPasteError = useChatHistoryStore((state) => state.smartPasteError);
+  const chatStore = useChatHistoryStoreForSurface();
+  const modal = chatStore((state) => state.smartPasteModal);
+  const closeSmartPaste = chatStore((state) => state.closeSmartPaste);
+  const acceptSmartPaste = chatStore((state) => state.acceptSmartPaste);
+  const attachSmartPasteAsContext = chatStore((state) => state.attachSmartPasteAsContext);
+  const summarizeSmartPaste = chatStore((state) => state.summarizeSmartPaste);
+  const smartPasteError = chatStore((state) => state.smartPasteError);
   const [summarizing, setSummarizing] = useState(false);
 
   if (!modal) return null;
@@ -5562,15 +7852,15 @@ function SmartPasteModal({ onInsert }: { onInsert: (text: string) => void }) {
         data-smart-paste-source={modal.source}
         data-smart-paste-sink={modal.sink}
         data-smart-paste-threshold={SMART_PASTE_THRESHOLD}
-        className="w-full max-w-[520px] rounded-[14px] border border-[rgba(var(--mode-accent-rgb),0.28)] bg-[rgba(16,16,18,0.94)] p-4 shadow-[0_18px_52px_rgba(0,0,0,0.48)]"
+        className="w-full max-w-[520px] rounded-overlay border border-[rgba(var(--mode-accent-rgb),0.28)] bg-[rgba(16,16,18,0.94)] p-4 shadow-[0_18px_52px_rgba(0,0,0,0.48)]"
       >
         <div className="mb-3 flex items-center gap-2">
-          <div className="flex h-8 w-8 items-center justify-center rounded-[8px] border border-[rgba(var(--mode-accent-rgb),0.26)] bg-[rgba(231,229,224,0.09)] text-[var(--mode-accent)]">
+          <div className="flex h-8 w-8 items-center justify-center rounded-panel border border-[rgba(var(--mode-accent-rgb),0.26)] bg-[rgba(231,229,224,0.09)] text-[var(--mode-accent)]">
             <ClipboardPaste size={15} />
           </div>
           <div className="min-w-0 flex-1">
-            <div className="text-[13px] font-semibold text-[var(--text-primary)]">Smart Paste</div>
-            <div className="mono mt-0.5 text-[10px] font-semibold uppercase tracking-[1px] text-[var(--text-secondary)]">
+            <div className="text-subhead font-semibold text-[var(--text-primary)]">Smart Paste</div>
+            <div className="mono mt-0.5 text-meta font-semibold uppercase tracking-[1px] text-[var(--text-secondary)]">
               {modal.characterCount.toLocaleString()} chars · {modal.source}
             </div>
           </div>
@@ -5579,12 +7869,12 @@ function SmartPasteModal({ onInsert }: { onInsert: (text: string) => void }) {
             title="Close smart paste"
             data-smart-paste-action="close"
             onClick={closeSmartPaste}
-            className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[7px] border border-[var(--glass-border)] text-[var(--text-secondary)] hover:text-[var(--mode-accent)]"
+            className="flex h-7 w-7 shrink-0 items-center justify-center rounded-panel border border-[var(--glass-border)] text-[var(--text-secondary)] hover:text-[var(--mode-accent)]"
           >
             <X size={13} />
           </button>
         </div>
-        <div className="max-h-[120px] overflow-hidden rounded-[8px] border border-[var(--glass-border)] bg-[rgba(28,28,32,0.36)] px-3 py-2 text-[12px] font-semibold leading-[1.55] text-[var(--text-secondary)]">
+        <div className="max-h-[120px] overflow-hidden rounded-panel border border-[var(--glass-border)] bg-[rgba(28,28,32,0.36)] px-3 py-2 text-body font-semibold leading-[1.55] text-[var(--text-secondary)]">
           {modal.text.slice(0, 360)}
           {modal.text.length > 360 ? "..." : ""}
         </div>
@@ -5592,7 +7882,7 @@ function SmartPasteModal({ onInsert }: { onInsert: (text: string) => void }) {
           <div
             data-smart-paste-error
             data-smart-paste-no-model-error={smartPasteError === SMART_PASTE_NO_MODEL_SUMMARY_ERROR}
-            className="mt-3 rounded-[8px] border border-[rgba(217,144,58,0.28)] bg-[rgba(217,144,58,0.08)] px-3 py-2 text-[11.5px] font-semibold text-[var(--status-amber)]"
+            className="mt-3 rounded-panel border border-[rgba(217,144,58,0.28)] bg-[rgba(217,144,58,0.08)] px-3 py-2 text-ui font-semibold text-[var(--status-amber)]"
           >
             {smartPasteError}
           </div>
@@ -5602,7 +7892,7 @@ function SmartPasteModal({ onInsert }: { onInsert: (text: string) => void }) {
             type="button"
             data-smart-paste-action="paste-as-is"
             onClick={handleInsert}
-            className="h-8 rounded-[7px] border border-[rgba(var(--mode-accent-rgb),0.34)] bg-[rgba(231,229,224,0.12)] px-3 text-[11px] font-semibold text-[var(--mode-accent)]"
+            className="h-8 rounded-panel border border-[rgba(var(--mode-accent-rgb),0.34)] bg-[rgba(231,229,224,0.12)] px-3 text-ui font-semibold text-[var(--mode-accent)]"
           >
             Paste as-is
           </button>
@@ -5610,7 +7900,7 @@ function SmartPasteModal({ onInsert }: { onInsert: (text: string) => void }) {
             type="button"
             data-smart-paste-action="attach-context"
             onClick={() => void attachSmartPasteAsContext()}
-            className="h-8 rounded-[7px] border border-[rgba(var(--mode-accent-rgb),0.34)] bg-[rgba(231,229,224,0.12)] px-3 text-[11px] font-semibold text-[var(--mode-accent)]"
+            className="h-8 rounded-panel border border-[rgba(var(--mode-accent-rgb),0.34)] bg-[rgba(231,229,224,0.12)] px-3 text-ui font-semibold text-[var(--mode-accent)]"
           >
             Attach as context
           </button>
@@ -5619,7 +7909,7 @@ function SmartPasteModal({ onInsert }: { onInsert: (text: string) => void }) {
             data-smart-paste-action="summarize-first"
             disabled={summarizing}
             onClick={() => void handleSummarize()}
-            className="h-8 rounded-[7px] border border-[rgba(201,168,76,0.34)] bg-[rgba(201,168,76,0.12)] px-3 text-[11px] font-semibold text-[var(--accent-gold)] disabled:cursor-wait disabled:opacity-60"
+            className="h-8 rounded-panel border border-[rgba(201,168,76,0.34)] bg-[rgba(201,168,76,0.12)] px-3 text-ui font-semibold text-[var(--accent-gold)] disabled:cursor-wait disabled:opacity-60"
           >
             {summarizing ? "Summarizing" : "Summarize first"}
           </button>
@@ -5690,81 +7980,756 @@ function ComposerToggle({
   );
 }
 
-function WorkspaceRootChip({ root }: { root: string | null }) {
-  const pickWorkspaceRoot = useCodeModeStore((state) => state.pickWorkspaceRoot);
-  const label = root ? rootLabel(root) : "select root";
-  const handleClick = async () => {
-    // Picking a folder makes it the active project root: the Project Root
-    // panel and workspace tree follow this selection.
-    const picked = await pickWorkspaceRoot().catch(() => null);
-    if (picked) await openPanelDocked("projectRoot").catch(() => undefined);
-  };
-  return (
-    <button
-      type="button"
-      data-workspace-root-chip="true"
-      data-workspace-root={root ?? ""}
-      title={root ?? "Select project root folder"}
-      onClick={() => void handleClick()}
-      className="mono flex shrink-0 items-center gap-1 rounded-[9px] border border-transparent bg-transparent px-1.5 py-1 text-[10.5px] text-[var(--accent-gold)] transition hover:bg-[rgba(201,168,76,0.09)] hover:shadow-[0_0_14px_rgba(201,168,76,0.12)]"
-    >
-      <Folder size={11} style={{ color: toneVar.gold }} />
-      <span className="truncate" style={{ maxWidth: 112 }}>{label}</span>
-    </button>
-  );
+function selectedWorkspaceModeDescription(
+  isolateMainAgent: boolean,
+  isolateMutatingSubagents: boolean,
+): string {
+  if (!isolateMainAgent && !isolateMutatingSubagents) {
+    return "Main works directly in your project. File-changing subagents share it by default, so shared changes appear immediately; a delegation can still request a private workspace.";
+  }
+  if (!isolateMainAgent && isolateMutatingSubagents) {
+    return "Main works directly in your project. File-changing subagents work separately, and their changes stay separate until you or Main accepts them.";
+  }
+  if (isolateMainAgent && !isolateMutatingSubagents) {
+    return "Main works in a private workspace instead of changing your project directly. Subagents share Main's workspace by default; a delegation can still request its own private workspace. Your project changes only when you apply Main's work back to it.";
+  }
+  return "Main works in a private workspace. File-changing subagents get their own private workspaces; accepted subagent changes go into Main's workspace. Your project changes only when you apply Main's work back to it.";
 }
 
-// "Restore workspace to before this turn" — composes the Phase 1 per-file undo
-// over every applied (ledger) diff correlated to this assistant turn. Only
-// ledger-mode edits carry a turn id (accept_diff threads none), so the button
-// appears only when this turn actually has undoable applied diffs.
-function TurnRestoreButton({ turnId }: { turnId: string }) {
-  const matchingCount = useCodeModeStore(
-    (state) => state.appliedDiffs.filter((diff) => diff.turnId === turnId).length,
-  );
-  const restoreTurn = useCodeModeStore((state) => state.restoreTurn);
+function workspaceModeChipLabel(
+  isolateMainAgent: boolean,
+  isolateMutatingSubagents: boolean,
+): string {
+  if (!isolateMainAgent && !isolateMutatingSubagents) return "Direct · Shared";
+  if (!isolateMainAgent && isolateMutatingSubagents) return "Direct · Isolated";
+  if (isolateMainAgent && !isolateMutatingSubagents) return "Private · Shared";
+  return "Private · Isolated";
+}
+
+function workspaceSetupErrorMessage(error: unknown): string {
+  const message = describeError(error);
+  if (message.includes("workspace_already_bound") || message.includes("policy_already_bound")) {
+    return "This project is locked because work has already started. Start a new session to choose a different project or isolation mode.";
+  }
+  if (message.includes("stale_policy_revision")) {
+    return "Workspace settings changed while this menu was open. Close it, reopen it, and try again.";
+  }
+  return message;
+}
+
+function workspaceAssignmentLabel(status: SessionWorkspaceStatus | null, fallbackRoot: string | null): string {
+  const assignment = status?.assignment;
+  if (!assignment) {
+    return fallbackRoot ? workspacePrimaryLabel(fallbackRoot, null).label : "select project";
+  }
+  if (assignment.custodyRunSessionId) return "Subagent · takeover";
+  switch (assignment.placement) {
+    case "main_isolated":
+      return "Main · private";
+    case "main_direct":
+      return workspacePrimaryLabel(assignment.effectiveRoot, null).label;
+    case "private_child":
+      return "Subagent · private";
+    case "shared_parent":
+      return "Main · shared";
+    default:
+      return "workspace";
+  }
+}
+
+function WorkspaceSetupControls({
+  root,
+  compact = false,
+  mainWorkspaceControls,
+}: {
+  root: string | null;
+  compact?: boolean;
+  mainWorkspaceControls: boolean;
+}) {
+  const surfaceCodeMode = useCodeModeStoreForSurface();
+  const chipChatStore = useChatHistoryStoreForSurface();
+  const surfaceSessionId = chipChatStore((state) => state.sessionId);
+  const workspaceSelection = chipChatStore((state) => state.workspaceSelection);
+  const activeTakeoverRunId = chipChatStore((state) => state.activeTakeoverRunId);
+  const ensureSession = chipChatStore((state) => state.ensureSession);
+  const panelSessionId = chipChatStore(uiModelActionSessionId);
+  const pickWorkspaceRoot = surfaceCodeMode((state) => state.pickWorkspaceRoot);
+  const setWorkspaceRoot = surfaceCodeMode((state) => state.setWorkspaceRoot);
+  const selectJustChatting = surfaceCodeMode((state) => state.selectJustChatting);
+  const [status, setStatus] = useState<SessionWorkspaceStatus | null>(null);
+  const [statusError, setStatusError] = useState<string | null>(null);
+  const [modeOpen, setModeOpen] = useState(false);
+  const [projectPickerOpen, setProjectPickerOpen] = useState(false);
+  const [recentProjectChoices, setRecentProjectChoices] = useState<RecentProject[]>([]);
+  const [projectPickerLoading, setProjectPickerLoading] = useState(false);
   const [busy, setBusy] = useState(false);
-  if (matchingCount === 0) return null;
-  const handleClick = async () => {
-    setBusy(true);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [rootError, setRootError] = useState<string | null>(null);
+  const [finalizationOutcome, setFinalizationOutcome] = useState<MainFinalizationOutcome | null>(null);
+  const blockerRuns = useAgentRunStore((state) => agentRunsFor(state, surfaceSessionId));
+  // The project picker and the workspace-isolation popover are anchored menus
+  // that share this controls container with their trigger chips. Dismiss on an
+  // outside pointerdown or on Escape so neither can be left trapped open. The
+  // two are mutually exclusive — each trigger already closes the other — so a
+  // single combined dismissable menu covers both.
+  const controlsRef = useDismissableMenu<HTMLDivElement>(projectPickerOpen || modeOpen, () => {
+    setProjectPickerOpen(false);
+    setModeOpen(false);
+  });
+
+  const refreshStatus = useCallback(async (sessionId: string) => {
+    const next = await sessionWorkspaceStatus(sessionId);
+    setStatus(next);
+    setStatusError(null);
+    return next;
+  }, []);
+
+  useEffect(() => {
+    setRootError(null);
+    if (!surfaceSessionId) {
+      setStatus(null);
+      setStatusError(null);
+      return;
+    }
+    let cancelled = false;
+    void sessionWorkspaceStatus(surfaceSessionId).then((next) => {
+      if (!cancelled) {
+        setStatus(next);
+        setStatusError(null);
+      }
+    }).catch((error) => {
+      if (!cancelled) {
+        setStatus(null);
+        setStatusError(describeError(error));
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [surfaceSessionId, root]);
+
+  useEffect(() => {
+    if (!projectPickerOpen) return;
+    let cancelled = false;
+    setProjectPickerLoading(true);
+    void Promise.all([listProjects(), listSessionCatalog()])
+      .then(([projects, sessions]) => {
+        if (!cancelled) setRecentProjectChoices(recentProjects(projects, sessions, 6));
+      })
+      .catch((error) => {
+        if (!cancelled) setRootError(describeError(error));
+      })
+      .finally(() => {
+        if (!cancelled) setProjectPickerLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [projectPickerOpen]);
+
+  // Main-finalization blockers are authoritative backend state, but their
+  // explicit Stop/Discard controls also need the owning run's live status.
+  // Hydrate this roster here so a cold reload does not depend on some other
+  // agent-run panel having been opened first.
+  useEffect(() => {
+    if (
+      !surfaceSessionId ||
+      !mainWorkspaceControls ||
+      status?.ownerKind !== "main_session"
+    ) {
+      return;
+    }
+    void useAgentRunStore.getState().load(surfaceSessionId);
+  }, [mainWorkspaceControls, status?.ownerKind, surfaceSessionId]);
+
+  const policy = status?.policy ?? null;
+  // A blank Main surface has not minted its durable session yet. Render the
+  // backend's documented new-session compatibility defaults (OFF/ON) only as
+  // pre-session presentation; the first mutation calls ensureSession(), reads
+  // that newly-created backend policy, and then performs the CAS update.
+  const visiblePolicy = policy ?? (!surfaceSessionId && mainWorkspaceControls
+    ? {
+        isolateMainAgent: false,
+        isolateMutatingSubagents: false,
+        revision: 0,
+        bound: false,
+        boundWorkspaceId: null,
+        provenance: "new_session_compatibility" as const,
+      }
+    : null);
+  const bound = Boolean(policy?.bound);
+  const authoritativeMain = mainWorkspaceControls && (!surfaceSessionId || status?.ownerKind === "main_session");
+  const statusKnown = !surfaceSessionId || status !== null;
+  const canPickRoot = authoritativeMain && statusKnown && !bound;
+  const projectRoot = status ? status.projectRoot : root;
+  const label = workspaceSelection === "just_chatting"
+    ? "Just Chatting"
+    : projectRoot
+      ? workspacePrimaryLabel(projectRoot, null).label
+      : workspaceAssignmentLabel(status, root);
+
+  const ensureProjectOwner = async () => {
+    let ownerSessionId = chipChatStore.getState().sessionId ?? panelSessionId;
+    if (!ownerSessionId) {
+      ownerSessionId = await ensureSession();
+      await adoptBlankCodeModeStore(surfaceCodeMode, ownerSessionId);
+    }
+    await refreshStatus(ownerSessionId);
+  };
+
+  const handleRootClick = () => {
+    if (!canPickRoot) {
+      setRootError(
+        bound
+          ? "This project is locked because work has already started. Start a new session to choose a different project."
+          : "Project selection is temporarily unavailable while workspace state is loading.",
+      );
+      return;
+    }
+    setRootError(null);
+    setActionError(null);
+    setModeOpen(false);
+    setProjectPickerOpen((value) => !value);
+  };
+
+  const handleOpenProjectFolder = async () => {
+    if (!canPickRoot) return;
+    setRootError(null);
+    setActionError(null);
     try {
-      await restoreTurn(turnId);
+      setProjectPickerOpen(false);
+      const picked = await pickWorkspaceRoot();
+      if (picked) {
+        await ensureProjectOwner();
+      }
+    } catch (error) {
+      setRootError(workspaceSetupErrorMessage(error));
+    }
+  };
+
+  const handleRecentProject = async (workspaceRoot: string) => {
+    if (!canPickRoot) return;
+    setRootError(null);
+    setActionError(null);
+    setProjectPickerOpen(false);
+    try {
+      await setWorkspaceRoot(workspaceRoot);
+      await ensureProjectOwner();
+    } catch (error) {
+      setRootError(workspaceSetupErrorMessage(error));
+    }
+  };
+
+  const handleJustChatting = async () => {
+    if (!canPickRoot) return;
+    setRootError(null);
+    setActionError(null);
+    setProjectPickerOpen(false);
+    try {
+      let ownerSessionId = chipChatStore.getState().sessionId ?? panelSessionId;
+      if (!ownerSessionId) {
+        ownerSessionId = await ensureSession();
+        await adoptBlankCodeModeStore(surfaceCodeMode, ownerSessionId);
+      }
+      await selectJustChatting();
+      await refreshStatus(ownerSessionId);
+    } catch (error) {
+      setRootError(workspaceSetupErrorMessage(error));
+    }
+  };
+
+  const updatePolicyFlag = async (
+    field: "isolateMainAgent" | "isolateMutatingSubagents",
+    value: boolean,
+  ) => {
+    setBusy(true);
+    setActionError(null);
+    try {
+      const sessionId = surfaceSessionId ?? await ensureSession();
+      const current = status?.sessionId === sessionId ? status : await sessionWorkspaceStatus(sessionId);
+      const currentPolicy = current.policy;
+      if (current.ownerKind !== "main_session" || !currentPolicy) {
+        throw new Error("Workspace policy is unavailable for this Main session.");
+      }
+      const next = await setSessionWorkspacePolicy({
+        sessionId,
+        expectedRevision: currentPolicy.revision,
+        isolateMainAgent: field === "isolateMainAgent" ? value : currentPolicy.isolateMainAgent,
+        isolateMutatingSubagents:
+          field === "isolateMutatingSubagents" ? value : currentPolicy.isolateMutatingSubagents,
+      });
+      setStatus(next);
+    } catch (error) {
+      setActionError(workspaceSetupErrorMessage(error));
+      const liveSessionId = chipChatStore.getState().sessionId;
+      if (liveSessionId) {
+        try {
+          await refreshStatus(liveSessionId);
+        } catch {
+          // Keep the real mutation error visible. A refresh failure does not
+          // manufacture a successful renderer state.
+        }
+      }
     } finally {
       setBusy(false);
     }
   };
+
+  const runMainFinalization = async (action: "integrate" | "discard") => {
+    const sessionId = chipChatStore.getState().sessionId;
+    if (!sessionId) return;
+    setBusy(true);
+    setActionError(null);
+    setFinalizationOutcome(null);
+    try {
+      const outcome = action === "integrate"
+        ? await integrateMainChanges(sessionId)
+        : await discardMainWorktree(sessionId);
+      setFinalizationOutcome(outcome);
+      await refreshStatus(sessionId).catch(() => undefined);
+    } catch (error) {
+      setActionError(describeError(error));
+      await refreshStatus(sessionId).catch(() => undefined);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const runBlockerAction = async (
+    action: "stop" | "discard_result" | "discard_stopped" | "discard_takeover",
+    runId: string,
+  ) => {
+    const parentSessionId = chipChatStore.getState().sessionId;
+    if (!parentSessionId) return;
+    setBusy(true);
+    setActionError(null);
+    try {
+      if (action === "stop") {
+        await stopAgentRun(runId, parentSessionId);
+      } else if (action === "discard_result") {
+        await discardAgentRun(runId, parentSessionId);
+      } else if (action === "discard_stopped") {
+        await discardStoppedAgentRun(runId, parentSessionId);
+      } else {
+        await discardTakeoverAgentRun(runId, parentSessionId);
+        chipChatStore.setState({ activeTakeoverRunId: null });
+      }
+      await useAgentRunStore.getState().load(parentSessionId);
+      await refreshStatus(parentSessionId);
+    } catch (error) {
+      setActionError(describeError(error));
+      await refreshStatus(parentSessionId).catch(() => undefined);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const projectTitle = projectRoot ? displayPath(projectRoot) : "No project selected";
+  const assignment = status?.assignment ?? null;
+  const mainWorkspace = status?.mainWorkspace ?? null;
+  const modeDescription = visiblePolicy
+    ? selectedWorkspaceModeDescription(
+        visiblePolicy.isolateMainAgent,
+        visiblePolicy.isolateMutatingSubagents,
+      )
+    : "Workspace policy is loading.";
+  const lockedMessage = bound
+    ? "These settings are locked after work starts. Start a new session to change the project or isolation settings."
+    : null;
+  const effectiveKind = assignment?.custodyRunSessionId
+    ? "W"
+    : assignment?.placement === "main_isolated"
+      ? "M"
+      : assignment?.placement === "private_child"
+        ? "W"
+        : assignment?.placement === "shared_parent"
+          ? "shared"
+          : assignment
+            ? "R"
+            : "";
+  const safeEffectiveTitle = effectiveKind === "R"
+    ? projectTitle
+    : effectiveKind === "M"
+      ? "Main's private workspace"
+      : effectiveKind === "W"
+        ? "a private subagent workspace"
+        : effectiveKind === "shared"
+          ? "Main's shared workspace"
+          : "unassigned";
+
   return (
-    <button
-      type="button"
-      data-turn-restore-button="true"
-      data-turn-id={turnId}
-      disabled={busy}
-      title={`Restore workspace to before this turn (${matchingCount} ${matchingCount === 1 ? "edit" : "edits"})`}
-      onClick={() => void handleClick()}
-      className="mono flex h-6 items-center gap-1 rounded-[6px] px-1.5 text-[10px] text-[var(--text-secondary)] transition hover:text-[var(--status-amber)] disabled:cursor-not-allowed disabled:opacity-45"
+    <div
+      ref={controlsRef}
+      className={cn(
+        "relative flex shrink-0 gap-0.5",
+        mainWorkspaceControls ? "flex-col items-start" : "items-center",
+      )}
+      data-workspace-setup-controls={mainWorkspaceControls ? "main" : "subagent"}
     >
-      <RotateCcw size={12} />
-      <span>Restore ({matchingCount})</span>
-    </button>
+      <button
+        type="button"
+        data-workspace-root-chip="true"
+        data-workspace-root={projectRoot ?? ""}
+        data-workspace-effective-kind={effectiveKind}
+        data-workspace-placement={assignment?.placement ?? ""}
+        aria-expanded={projectPickerOpen}
+        title={
+          canPickRoot
+            ? `Project: ${projectTitle}. Select a project.`
+            : bound
+              ? `Project: ${projectTitle}. Locked after work starts.`
+              : assignment
+                ? `Project: ${projectTitle}. Working in: ${safeEffectiveTitle}.`
+                : projectTitle
+        }
+        onClick={handleRootClick}
+        className={cn(
+          "mono flex shrink-0 items-center gap-1 rounded-panel border border-transparent bg-transparent py-1 text-meta text-[var(--accent-gold)] transition hover:bg-[rgba(201,168,76,0.09)] hover:shadow-[0_0_14px_rgba(201,168,76,0.12)]",
+          compact ? "h-7 w-7 justify-center px-1 [&>span]:hidden" : "px-1.5",
+          !canPickRoot && "cursor-default",
+        )}
+      >
+        <Folder size={11} style={{ color: toneVar.gold }} />
+        <span className="truncate" style={{ maxWidth: 160 }}>{label}</span>
+      </button>
+      {projectPickerOpen && canPickRoot && (
+        <div
+          data-project-picker="true"
+          className="absolute bottom-9 left-0 z-[95] w-[360px] overflow-hidden rounded-overlay border border-[var(--glass-border)] bg-[rgba(16,16,18,0.97)] p-2 shadow-[0_18px_42px_rgba(0,0,0,0.5)] backdrop-blur-[30px]"
+        >
+          <div className="px-2 pb-1.5 pt-1 text-micro font-semibold uppercase tracking-[1px] text-[var(--text-muted)]">
+            Recent projects
+          </div>
+          <div className="flex max-h-[250px] flex-col gap-0.5 overflow-y-auto">
+            {recentProjectChoices.map((project) => {
+              const selected = Boolean(projectRoot)
+                && projectRoot!.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase()
+                  === project.workspaceRoot.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+              return (
+                <button
+                  key={project.workspaceRoot}
+                  type="button"
+                  data-project-picker-recent={project.workspaceRoot}
+                  onClick={() => void handleRecentProject(project.workspaceRoot)}
+                  className="flex w-full items-center gap-2 rounded-control px-2 py-2 text-left transition hover:bg-[rgba(255,255,255,0.06)]"
+                >
+                  <Folder size={14} className="shrink-0 text-[var(--text-muted)]" />
+                  <span className="min-w-0 flex-1">
+                    <span className="block truncate text-body font-semibold text-[var(--text-primary)]">
+                      {rootLabel(project.workspaceRoot)}
+                    </span>
+                    <span className="mono block truncate text-micro text-[var(--text-muted)]">
+                      {displayPath(project.workspaceRoot)}
+                    </span>
+                  </span>
+                  {selected && <Check size={14} className="shrink-0 text-[var(--mode-accent)]" />}
+                </button>
+              );
+            })}
+            {projectPickerLoading && recentProjectChoices.length === 0 && (
+              <div className="px-2 py-2 text-meta text-[var(--text-muted)]">Loading recent projects…</div>
+            )}
+            {!projectPickerLoading && recentProjectChoices.length === 0 && (
+              <div className="px-2 py-2 text-meta text-[var(--text-muted)]">No recent projects yet.</div>
+            )}
+          </div>
+          <div className="mt-1 border-t border-[var(--glass-border)] pt-1">
+            <button
+              type="button"
+              data-project-picker-open-folder="true"
+              onClick={() => void handleOpenProjectFolder()}
+              className="flex w-full items-center gap-2 rounded-control px-2 py-2 text-left text-body font-semibold text-[var(--text-primary)] transition hover:bg-[rgba(255,255,255,0.06)]"
+            >
+              <FolderPlus size={14} className="text-[var(--text-muted)]" />
+              Open folder…
+            </button>
+            <button
+              type="button"
+              data-project-picker-just-chatting="true"
+              onClick={() => void handleJustChatting()}
+              className="flex w-full items-center gap-2 rounded-control px-2 py-2 text-left text-body font-semibold text-[var(--text-primary)] transition hover:bg-[rgba(255,255,255,0.06)]"
+            >
+              <MessageCircle size={14} className="text-[var(--text-muted)]" />
+              Just Chatting
+            </button>
+          </div>
+        </div>
+      )}
+      {rootError && (
+        <div role="alert" className="max-w-[320px] text-micro text-[var(--status-red)]">
+          {rootError}
+        </div>
+      )}
+      {mainWorkspaceControls && (
+        <button
+          type="button"
+          data-workspace-mode-chip="true"
+          data-workspace-policy-bound={bound ? "true" : "false"}
+          aria-expanded={modeOpen}
+          title="Workspace isolation"
+          onClick={() => {
+            setProjectPickerOpen(false);
+            setModeOpen((value) => !value);
+          }}
+          className={cn(
+            "flex h-7 shrink-0 items-center gap-1 rounded-panel border border-transparent px-1.5 text-meta transition hover:bg-[rgba(231,229,224,0.08)]",
+            bound ? "text-[var(--text-muted)]" : "text-[var(--mode-accent)]",
+          )}
+        >
+          <Shield size={11} />
+          {!compact && (
+            <span>
+              {visiblePolicy
+                ? workspaceModeChipLabel(
+                    visiblePolicy.isolateMainAgent,
+                    visiblePolicy.isolateMutatingSubagents,
+                  )
+                : "Workspace"}
+            </span>
+          )}
+        </button>
+      )}
+      {modeOpen && (
+        <div
+          data-workspace-mode-popover="true"
+          className="absolute bottom-9 left-0 z-[90] w-[390px] rounded-overlay border border-[var(--glass-border)] bg-[rgba(16,16,18,0.96)] p-3 shadow-[0_18px_42px_rgba(0,0,0,0.48)] backdrop-blur-[30px]"
+        >
+          <div className="flex items-start justify-between gap-3">
+            <div>
+              <div className="text-ui font-semibold text-[var(--text-primary)]">How agents edit your project</div>
+              <div className="mt-0.5 text-meta text-[var(--text-muted)]">{modeDescription}</div>
+            </div>
+            <button type="button" aria-label="Close workspace settings" onClick={() => setModeOpen(false)} className="text-[var(--text-muted)] hover:text-[var(--text-primary)]">
+              <X size={13} />
+            </button>
+          </div>
+
+          {authoritativeMain && visiblePolicy && (
+            <div data-workspace-policy-revision={visiblePolicy.revision}>
+              <WorkspaceIsolationControls
+                policy={visiblePolicy}
+                busy={busy}
+                bound={bound}
+                onChange={(field, value) => void updatePolicyFlag(field, value)}
+              />
+            </div>
+          )}
+
+          {!surfaceSessionId && authoritativeMain && (
+            <div className="mt-3 text-meta text-[var(--text-muted)]">
+              Changing either setting creates this session and saves your choice.
+            </div>
+          )}
+          {lockedMessage && <div className="mt-3 rounded-control border border-[var(--glass-border)] px-2 py-1.5 text-meta text-[var(--text-secondary)]">{lockedMessage}</div>}
+
+          <div className="mt-3 border-t border-[var(--glass-border)] pt-2 text-meta text-[var(--text-secondary)]">
+            <div><span className="text-[var(--text-muted)]">Project: </span>{projectTitle}</div>
+            {assignment && (
+              <>
+                <div data-workspace-base-kind={assignment.placement === "main_isolated" ? "M" : "R"}>
+                  <span className="text-[var(--text-muted)]">Main workspace: </span>
+                  {assignment.placement === "main_isolated"
+                    ? "Private workspace"
+                    : assignment.placement === "main_direct"
+                      ? "Your project"
+                      : assignment.placement === "private_child"
+                        ? "Private subagent workspace"
+                        : assignment.placement === "shared_parent"
+                          ? "Main's shared workspace"
+                          : "Assigned workspace"}
+                </div>
+                <div data-workspace-effective-kind-detail={effectiveKind}>
+                  <span className="text-[var(--text-muted)]">Working in now: </span>
+                  {assignment.custodyRunSessionId
+                    ? "Taken-over subagent workspace"
+                    : assignment.placement === "main_isolated"
+                      ? "Main's private workspace"
+                      : assignment.placement === "main_direct"
+                        ? "Your project"
+                        : assignment.placement === "private_child"
+                          ? "Private subagent workspace"
+                          : assignment.placement === "shared_parent"
+                            ? "Main's shared workspace"
+                            : "Assigned workspace"}
+                </div>
+              </>
+            )}
+            {status?.resolution === "blocked" && (
+              <div className="mt-1 text-[var(--status-red)]">Workspace assignment blocked: {status.reason ?? "unknown backend refusal"}</div>
+            )}
+            {statusError && <div className="mt-1 text-[var(--status-red)]">{statusError}</div>}
+          </div>
+
+          {mainWorkspace && (
+            <div className="mt-3 border-t border-[var(--glass-border)] pt-2" data-main-finalization-state={mainWorkspace.finalizationState}>
+              <div className="text-label font-semibold text-[var(--text-primary)]">Main's private workspace</div>
+              <div className="text-meta text-[var(--text-muted)]">
+                {mainWorkspace.finalizationState === "completed"
+                  ? mainWorkspace.finalizationAction === "discard"
+                    ? "Main's private changes were discarded."
+                    : "Main's changes were applied to your project."
+                  : mainWorkspace.finalizationState === "conflict"
+                    ? "Some Main changes conflict with your project. Resolve the listed files, then try again."
+                    : mainWorkspace.finalizationState === "in_progress"
+                      ? mainWorkspace.finalizationAction === "discard"
+                        ? "Discarding Main's private changes is in progress. Retrying will resume it."
+                        : "Applying Main's changes is in progress. Retrying will resume it."
+                      : "When you're ready, apply Main's changes to your project or discard them. Code Dweller will stop you if unfinished subagent work still depends on this workspace."}
+              </div>
+              {mainWorkspace.conflictPaths.length > 0 && (
+                <div className="mt-1 text-meta text-[var(--status-red)]">
+                  Conflicts: {mainWorkspace.conflictPaths.join(", ")}
+                </div>
+              )}
+              {mainWorkspace.blockers.length > 0 && (
+                <div className="mt-2 rounded-control border border-[rgba(201,76,76,0.5)] px-2 py-1.5 text-meta text-[var(--status-red)]">
+                  {mainWorkspace.blockers.map((blocker) => {
+                    const ownerRun = blocker.ownerSessionId
+                      ? blockerRuns.find((run) => run.sessionId === blocker.ownerSessionId)
+                      : null;
+                    const canStop = ownerRun ? canStopRun(ownerRun.run.status) : false;
+                    const canDiscardResult = ownerRun?.run.status === "ready_for_review";
+                    const canDiscardStopped =
+                      ownerRun?.run.status === "stopped" || ownerRun?.run.status === "failed";
+                    const canDiscardTakeover =
+                      blocker.kind === "takeover_custody" && Boolean(activeTakeoverRunId);
+                    return (
+                      <div
+                        key={`${blocker.kind}:${blocker.ownerSessionId ?? ""}:${blocker.resultRevision ?? ""}`}
+                        className="flex items-start justify-between gap-2 py-0.5"
+                      >
+                        <span>{blocker.detail}</span>
+                        {(canStop || canDiscardResult || canDiscardStopped || canDiscardTakeover) && (
+                          <span className="flex shrink-0 gap-1">
+                            {canStop && ownerRun && (
+                              <button
+                                type="button"
+                                data-main-blocker-action="stop"
+                                disabled={busy}
+                                onClick={() => void runBlockerAction("stop", ownerRun.sessionId)}
+                                className="rounded-control px-1.5 py-0.5 text-[var(--text-secondary)] hover:bg-[rgba(255,255,255,0.06)]"
+                              >
+                                Stop subagent
+                              </button>
+                            )}
+                            {canDiscardResult && ownerRun && (
+                              <button
+                                type="button"
+                                data-main-blocker-action="discard-result"
+                                disabled={busy}
+                                onClick={() => void runBlockerAction("discard_result", ownerRun.sessionId)}
+                                className="rounded-control px-1.5 py-0.5 text-[var(--text-secondary)] hover:bg-[rgba(255,255,255,0.06)]"
+                              >
+                                Discard result
+                              </button>
+                            )}
+                            {canDiscardStopped && ownerRun && (
+                              <button
+                                type="button"
+                                data-main-blocker-action="discard-stopped"
+                                disabled={busy}
+                                onClick={() => void runBlockerAction("discard_stopped", ownerRun.sessionId)}
+                                className="rounded-control px-1.5 py-0.5 text-[var(--text-secondary)] hover:bg-[rgba(255,255,255,0.06)]"
+                              >
+                                Discard stopped work
+                              </button>
+                            )}
+                            {canDiscardTakeover && activeTakeoverRunId && (
+                              <button
+                                type="button"
+                                data-main-blocker-action="discard-takeover"
+                                disabled={busy}
+                                onClick={() => void runBlockerAction("discard_takeover", activeTakeoverRunId)}
+                                className="rounded-control px-1.5 py-0.5 text-[var(--text-secondary)] hover:bg-[rgba(255,255,255,0.06)]"
+                              >
+                                Discard takeover
+                              </button>
+                            )}
+                          </span>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+              {(mainWorkspace.canIntegrate || mainWorkspace.canDiscard) && (
+                <div className="mt-2 flex gap-2">
+                  {mainWorkspace.canIntegrate && (
+                    <button type="button" data-main-finalization-action="integrate" disabled={busy} onClick={() => void runMainFinalization("integrate")} className="rounded-control px-2 py-1 text-label text-[var(--status-green)] hover:bg-[rgba(255,255,255,0.05)]">
+                      Apply Main changes to project
+                    </button>
+                  )}
+                  {mainWorkspace.canDiscard && (
+                    <button type="button" data-main-finalization-action="discard" disabled={busy} onClick={() => void runMainFinalization("discard")} className="rounded-control px-2 py-1 text-label text-[var(--text-muted)] hover:bg-[rgba(255,255,255,0.05)]">
+                      Discard Main changes
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+
+          {finalizationOutcome?.status === "blocked" && finalizationOutcome.blockers.length > 0 && (
+            <div className="mt-2 rounded-control border border-[rgba(201,76,76,0.5)] px-2 py-1.5 text-meta text-[var(--status-red)]">
+              {finalizationOutcome.blockers.map((blocker) => <div key={`${blocker.kind}:${blocker.ownerSessionId ?? ""}:${blocker.resultRevision ?? ""}`}>{blocker.detail}</div>)}
+            </div>
+          )}
+          {finalizationOutcome?.status === "conflict" && finalizationOutcome.conflictPaths.length > 0 && (
+            <div className="mt-2 text-meta text-[var(--status-red)]">Conflicts: {finalizationOutcome.conflictPaths.join(", ")}</div>
+          )}
+          {actionError && <div role="alert" className="mt-2 text-meta text-[var(--status-red)]">{actionError}</div>}
+        </div>
+      )}
+    </div>
   );
 }
 
-function DiffReviewChip() {
-  const pendingCount = useCodeModeStore((state) => state.pendingDiffs.length);
-  const isStreaming = useChatHistoryStore((state) => state.isStreaming);
+/**
+ * The composer's change chip. `full` is the technical pending/applied form;
+ * `compact` says the same thing as an outcome — "7 files changed" — because
+ * the automation view supervises results, not the edit ledger. Both open
+ * Live Diff, where the full detail always is.
+ */
+function DiffReviewChip({ detail = "full" }: { detail?: "compact" | "full" }) {
+  const surfaceCodeMode = useCodeModeStoreForSurface();
+  const pendingCount = surfaceCodeMode((state) => state.pendingDiffs.length);
+  const chatStore = useChatHistoryStoreForSurface();
+  const chatSessionId = chatStore(uiModelActionSessionId);
+  const runtimeSessionId = chatSessionId;
+  const isStreaming = useSessionRuntimeStore((state) => {
+    const runtime = runtimeSessionId ? state.bySession[runtimeSessionId] : undefined;
+    return Boolean(runtime?.foregroundRequestId && runtime.status !== "idle");
+  });
   // Applied counts churn per intermediate rewrite while a run is live; the
   // review chip only reports them once the turn settles into its summary.
-  const appliedCount = useCodeModeStore((state) =>
+  const appliedCount = surfaceCodeMode((state) =>
     isStreaming ? 0 : state.appliedDiffs.length,
   );
-  const requestLiveDiffFocus = useCodeModeStore((state) => state.requestLiveDiffFocus);
+  const changedFiles = surfaceCodeMode((state) =>
+    new Set([...state.pendingDiffs, ...(isStreaming ? [] : state.appliedDiffs)].map((diff) => diff.path)).size,
+  );
   if (pendingCount === 0 && appliedCount === 0) return null;
-  const handleClick = async () => {
-    // Surface the review surface: open the viewport and pull it onto Live
-    // Diff (the panel honors the focus nonce even if it was already open).
-    await openPanelDocked("viewport").catch(() => undefined);
-    requestLiveDiffFocus();
+  const handleClick = () => {
+    // Live Diff is its own workspace surface: open it directly rather than
+    // opening the viewport and steering it onto a tab that no longer exists.
+    if (!chatSessionId) return;
+    openLiveDiffSurface(chatSessionId);
   };
+  if (detail === "compact") {
+    return (
+      <button
+        type="button"
+        data-diff-review-chip="compact"
+        data-changed-files={changedFiles}
+        title="Review changes in Live Diff"
+        onClick={handleClick}
+        className="flex shrink-0 items-center gap-1 rounded-panel border border-transparent bg-transparent px-1.5 py-1 text-meta text-[var(--mode-accent)] transition hover:bg-[rgba(var(--mode-accent-rgb),0.09)]"
+      >
+        <Diff size={11} className="text-[var(--mode-accent)]" />
+        <span>{changedFiles} {changedFiles === 1 ? "file" : "files"} changed</span>
+      </button>
+    );
+  }
   return (
     <button
       type="button"
@@ -5772,8 +8737,8 @@ function DiffReviewChip() {
       data-pending-count={pendingCount}
       data-applied-count={appliedCount}
       title="Review pending and applied changes in Live Diff"
-      onClick={() => void handleClick()}
-      className="mono flex shrink-0 items-center gap-1 rounded-[9px] border border-transparent bg-transparent px-1.5 py-1 text-[10.5px] text-[var(--mode-accent)] transition hover:bg-[rgba(var(--mode-accent-rgb),0.09)] hover:shadow-[0_0_14px_rgba(231,229,224,0.12)]"
+      onClick={handleClick}
+      className="mono flex shrink-0 items-center gap-1 rounded-panel border border-transparent bg-transparent px-1.5 py-1 text-meta text-[var(--mode-accent)] transition hover:bg-[rgba(var(--mode-accent-rgb),0.09)] hover:shadow-[0_0_14px_rgba(231,229,224,0.12)]"
     >
       <Diff size={11} className="text-[var(--mode-accent)]" />
       {pendingCount > 0 && <span className="text-[var(--accent-gold)]">{pendingCount} pending</span>}
@@ -5783,146 +8748,7 @@ function DiffReviewChip() {
   );
 }
 
-function PermissionsChip() {
-  const snapshot = useAutonomousModeStore((store) => store.snapshot);
-  const load = useAutonomousModeStore((store) => store.load);
-  const setMode = useAutonomousModeStore((store) => store.setMode);
-  const setFafo = useAutonomousModeStore((store) => store.setFafo);
-  const agentName = usePreferencesStore((store) => store.preferences?.agentName)?.trim() || "The agent";
-  const [isOpen, setIsOpen] = useState(false);
-  const [confirmFafo, setConfirmFafo] = useState(false);
-  const mode = deriveMode(snapshot);
-  const menuRef = useDismissableMenu<HTMLDivElement>(isOpen, () => setIsOpen(false));
-
-  useEffect(() => {
-    void load();
-  }, [load]);
-
-  const options = [
-    { mode: "ask", label: "Ask Permission", description: "prompt before each action", tone: "green" },
-    { mode: "autonomous", label: "Autonomous", description: "pre-approved actions run", tone: "amber" },
-    { mode: "fafo", label: "FAFO", description: "no prompts for ordinary actions", tone: "red" },
-  ] as const;
-
-  const choose = (next: PermissionMode) => {
-    setIsOpen(false);
-    if (next === "fafo") {
-      // FAFO always requires the same explicit confirmation as Settings.
-      if (mode !== "fafo") setConfirmFafo(true);
-      return;
-    }
-    void setMode(next);
-  };
-
-  return (
-    <div className="relative" ref={menuRef}>
-      <button
-        type="button"
-        data-permissions-chip="true"
-        data-permission-mode={mode}
-        aria-expanded={isOpen}
-        aria-haspopup="menu"
-        title="Permission mode"
-        onClick={() => setIsOpen((value) => !value)}
-        className="mono flex shrink-0 items-center gap-1.5 rounded-[10px] border border-transparent bg-transparent px-2 py-1.5 text-[13px] text-[var(--text-primary)] transition hover:bg-[rgba(255,255,255,0.06)] hover:shadow-[0_0_14px_rgba(255,255,255,0.08)]"
-      >
-        <Shield size={14} className="text-[var(--text-secondary)]" />
-        <span className="flex gap-1">
-          <StatusDot tone="green" size={6} dim={mode !== "ask"} />
-          <StatusDot tone="amber" size={6} dim={mode !== "autonomous"} />
-          <StatusDot tone="red" size={6} dim={mode !== "fafo"} />
-        </span>
-      </button>
-      {isOpen && (
-        <div
-          role="menu"
-          className="absolute bottom-[calc(100%+8px)] left-0 z-50 w-[232px] overflow-hidden rounded-[14px] border border-[var(--glass-border-hi)] bg-[rgba(16,16,18,0.92)] p-1.5 shadow-[0_18px_46px_rgba(0,0,0,0.48)] backdrop-blur-[28px]"
-        >
-          {options.map((option) => {
-            const selected = option.mode === mode;
-            return (
-              <button
-                type="button"
-                key={option.mode}
-                role="menuitemradio"
-                aria-checked={selected}
-                data-permission-option={option.mode}
-                onClick={() => choose(option.mode)}
-                className={cn(
-                  "flex w-full items-center gap-3 rounded-[10px] px-3 py-2.5 text-left transition hover:bg-[rgba(255,255,255,0.04)]",
-                  selected && "bg-[rgba(255,255,255,0.045)]",
-                )}
-              >
-                <span
-                  className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[9px] border"
-                  style={{
-                    borderColor: toneAlpha(option.tone as Tone, selected ? 0.42 : 0.24),
-                    background: toneAlpha(option.tone as Tone, selected ? 0.12 : 0.06),
-                  }}
-                >
-                  <StatusDot tone={option.tone as Tone} size={7} />
-                </span>
-                <span className="min-w-0 flex-1">
-                  <span className="block text-[12px] font-extrabold text-[var(--text-primary)]">{option.label}</span>
-                  <span className="mono mt-0.5 block truncate text-[9.5px] tracking-[0.6px] text-[var(--text-secondary)]">
-                    {option.description}
-                  </span>
-                </span>
-                {selected && <StatusDot tone={option.tone as Tone} size={6} />}
-              </button>
-            );
-          })}
-        </div>
-      )}
-      {confirmFafo && (
-        <FafoConfirmModal
-          agentName={agentName}
-          onConfirm={() => {
-            setConfirmFafo(false);
-            void setFafo(true);
-          }}
-          onCancel={() => setConfirmFafo(false)}
-        />
-      )}
-    </div>
-  );
-}
-
-/// Close a floating menu/popover when the user clicks outside it or presses
-/// Escape. The returned ref must wrap a container that includes BOTH the trigger
-/// and the menu so toggling the trigger is treated as "inside". `ignoreSelector`
-/// lets an external trigger (rendered outside the ref) be excluded from the
-/// outside-click test. Deliberately NOT used for permission allow/deny prompts
-/// or the FAFO confirmation, which must only close via an explicit choice.
-function useDismissableMenu<T extends HTMLElement>(
-  isOpen: boolean,
-  onClose: () => void,
-  ignoreSelector?: string,
-) {
-  const ref = useRef<T | null>(null);
-  useEffect(() => {
-    if (!isOpen) return;
-    const onPointerDown = (event: PointerEvent) => {
-      const target = event.target as HTMLElement | null;
-      if (!target) return;
-      if (ignoreSelector && target.closest(ignoreSelector)) return;
-      const node = ref.current;
-      if (node && !node.contains(target)) onClose();
-    };
-    const onKey = (event: globalThis.KeyboardEvent) => {
-      if (event.key === "Escape") onClose();
-    };
-    document.addEventListener("pointerdown", onPointerDown, true);
-    document.addEventListener("keydown", onKey);
-    return () => {
-      document.removeEventListener("pointerdown", onPointerDown, true);
-      document.removeEventListener("keydown", onKey);
-    };
-  }, [isOpen, onClose, ignoreSelector]);
-  return ref;
-}
-
-function ModePicker({ mode = "code", onModeChange }: { mode?: ChatMode; onModeChange?: (mode: ChatMode) => void }) {
+function ModePicker({ mode = "code", onModeChange, compact = false }: { mode?: ChatMode; onModeChange?: (mode: ChatMode) => void; compact?: boolean }) {
   const [isOpen, setIsOpen] = useState(false);
   const menuRef = useDismissableMenu<HTMLDivElement>(isOpen, () => setIsOpen(false));
   const options = (["caveman", "agentic", "code"] as const).map((optionMode) => ({
@@ -5946,7 +8772,7 @@ function ModePicker({ mode = "code", onModeChange }: { mode?: ChatMode; onModeCh
         aria-expanded={isOpen}
         aria-haspopup="menu"
         onClick={() => setIsOpen((value) => !value)}
-        className="flex w-max max-w-none items-center gap-1.5 rounded-[var(--r-md)] border px-2 py-1.5 text-left transition"
+        className={cn("flex w-max max-w-none items-center gap-1.5 rounded-[var(--r-md)] border px-2 py-1.5 text-left transition", compact && "h-8 w-8 justify-center px-1")}
         style={{
           borderColor: toneAlpha(activeTheme.tone, 0.34),
           background: toneAlpha(activeTheme.tone, 0.1),
@@ -5954,13 +8780,21 @@ function ModePicker({ mode = "code", onModeChange }: { mode?: ChatMode; onModeCh
         }}
       >
         <Icon size={13} />
-        <span className="whitespace-nowrap text-[var(--font-ui)] font-semibold">{activeTheme.label}</span>
-        <ChevronDown size={10} className={cn("transition-transform", isOpen && "rotate-180")} />
+        {!compact && <span className="whitespace-nowrap text-body font-semibold">{activeTheme.label}</span>}
+        {!compact && <ChevronDown size={10} className={cn("transition-transform", isOpen && "rotate-180")} />}
       </button>
       <AnimatePresence>
         {isOpen && (
           <PopMotion className="absolute bottom-[calc(100%+8px)] right-0 z-50">
-            <Menu role="menu" className="w-[258px] overflow-hidden p-1.5">
+            {/* The shared Menu is a glass surface (--glass-bg-strong, 0.72),
+                which puts the chat behind it straight through the mode
+                descriptions. The other composer pickers all sit on a near-opaque
+                panel; an inline background wins over the class either way. */}
+            <Menu
+              role="menu"
+              className="w-[258px] overflow-hidden p-1.5"
+              style={{ background: "rgba(16,16,18,0.96)" }}
+            >
               {options.map((option) => {
                 const OptionIcon = option.icon;
                 const selected = option.mode === mode;
@@ -5988,12 +8822,11 @@ function ModePicker({ mode = "code", onModeChange }: { mode?: ChatMode; onModeCh
                       <OptionIcon size={14} />
                     </span>
                     <span className="min-w-0 flex-1">
-                      <span className="block text-[var(--font-ui)] font-semibold text-[var(--text-primary)]">{option.label}</span>
-                      <span className="mt-0.5 block text-[var(--font-label)] leading-[1.35] text-[var(--text-secondary)]">
+                      <span className="block text-body font-semibold text-[var(--text-primary)]">{option.label}</span>
+                      <span className="mt-0.5 block text-meta leading-[1.35] text-[var(--text-secondary)]">
                         {option.description}
                       </span>
                     </span>
-                    {selected && <StatusDot tone={option.tone} size={6} />}
                   </button>
                 );
               })}
@@ -6005,40 +8838,84 @@ function ModePicker({ mode = "code", onModeChange }: { mode?: ChatMode; onModeCh
   );
 }
 
-// Shared composer reasoning control for one agent role. The options come from
-// the per-model catalog (lib/reasoningEfforts.ts): each model exposes exactly
-// the efforts its provider documents, and models with no reasoning control
-// render nothing. The selection persists into the role's own preference
-// (cavemanReasoningEffort / subagentReasoningEffort), which the backend stamps
-// onto requests for that role and clamps per model at send time.
+// Shared composer reasoning control for one agent role. Frontier/subscription
+// options come from the per-model catalog (lib/reasoningEfforts.ts); local
+// models use the capability their loaded chat template exposes, so each model
+// offers exactly what it can honor — native effort values, On/Off for
+// boolean-thinking templates, or nothing at all. The selection persists on
+// this session's role binding; preferences are only the default until that
+// session chooses its own value.
 function ReasoningEffortControl({
   role,
   route,
   providerId,
   modelId,
+  localCapability = null,
+  compact = false,
 }: {
   role: "caveman" | "subagent";
   route: string;
   providerId: string;
   modelId: string;
+  /** Loaded local template's reasoning control; ignored for non-local routes. */
+  localCapability?: LocalReasoningCapability | null;
+  compact?: boolean;
 }) {
   const [isOpen, setIsOpen] = useState(false);
   const menuRef = useDismissableMenu<HTMLDivElement>(isOpen, () => setIsOpen(false));
+  const chatStore = useChatHistoryStoreForSurface();
   const preferences = usePreferencesStore((store) => store.preferences);
-  const updatePreferences = usePreferencesStore((store) => store.updatePreferences);
+  const storedForSession = chatStore((state) =>
+    role === "subagent" ? state.subagentReasoningEffort : state.cavemanReasoningEffort,
+  );
+  const setReasoningEffort = chatStore((state) => state.setReasoningEffort);
 
-  const efforts = reasoningEffortsForRoute(route, providerId, modelId);
-  if (efforts.length === 0) return null;
+  const isLocalRoute = route === "local";
+  // OpenRouter models can carry a provider-recorded effort set (the catalog
+  // mirror of what the backend clamps the wire to); narrow the generic set to
+  // exactly what this model honors so the picker never offers a level the
+  // provider would reject.
+  const catalog = useModelCatalogStore((state) => state.catalog);
+  const catalogModel = isLocalRoute
+    ? null
+    : catalog.modelsByKey[
+        canonicalModelKey(
+          route === "subscription" ? "subscription" : "frontier",
+          providerId,
+          modelId,
+        )
+      ] ?? null;
+  const supportedEfforts = catalogModel?.supportedReasoningEfforts ?? null;
+  const efforts = isLocalRoute ? [] : reasoningEffortsForRoute(route, providerId, modelId, supportedEfforts);
+  const options: string[] = isLocalRoute
+    ? (localCapability ? localReasoningChoices(localCapability) : [])
+    : efforts;
+  if (options.length === 0) return null;
 
-  const stored = role === "subagent" ? preferences?.subagentReasoningEffort : preferences?.cavemanReasoningEffort;
-  const effort = displayReasoningEffort(efforts, stored, modelId);
-  const setEffort = (value: ReasoningEffort) => {
+  const stored = storedForSession ?? (
+    role === "subagent" ? preferences?.subagentReasoningEffort : preferences?.cavemanReasoningEffort
+  );
+  // Resolve the stored value against the ACTIVE model's capability before any
+  // display: a selection made under a different model can never leak here —
+  // the same resolution runs again on the wire.
+  const effort: string = isLocalRoute && localCapability
+    ? displayLocalReasoningChoice(localCapability, stored)
+    : displayReasoningEffort(
+        efforts,
+        stored as ReasoningEffort | undefined,
+        modelId,
+        catalogModel?.defaultReasoningEffort,
+      );
+  // Unknown values fall back to the capitalized raw string (mirroring
+  // localReasoningLabel), so a custom model's configured levels are offered
+  // exactly as configured.
+  const labelOf = (value: string): string =>
+    isLocalRoute ? localReasoningLabel(value) : reasoningEffortLabel(value, providerId);
+  const setEffort = (value: string) => {
     setIsOpen(false);
-    void updatePreferences(
-      role === "subagent" ? { subagentReasoningEffort: value } : { cavemanReasoningEffort: value },
-    ).catch(() => undefined);
+    void setReasoningEffort(role, value).catch(() => undefined);
   };
-  const activeLabel = REASONING_EFFORT_LABELS[effort];
+  const activeLabel = labelOf(effort);
 
   return (
     <div className="relative" ref={menuRef}>
@@ -6050,22 +8927,22 @@ function ReasoningEffortControl({
         aria-haspopup="menu"
         onClick={() => setIsOpen((open) => !open)}
         title={`Reasoning effort — ${activeLabel}`}
-        className="flex h-7 items-center gap-1.5 rounded-[8px] border border-transparent bg-transparent px-2 transition hover:bg-[rgba(var(--mode-accent-rgb),0.09)] hover:shadow-[0_0_14px_rgba(var(--mode-accent-rgb),0.14)]"
+        className={cn("flex h-7 items-center gap-1.5 rounded-panel border border-transparent bg-transparent px-2 transition hover:bg-[rgba(var(--mode-accent-rgb),0.09)] hover:shadow-[0_0_14px_rgba(var(--mode-accent-rgb),0.14)]", compact && "w-7 justify-center px-1")}
       >
         <Brain size={12} className="shrink-0 text-[var(--text-secondary)]" />
-        <span className="mono text-[10.5px] font-semibold text-[var(--text-secondary)]">{activeLabel}</span>
+        {!compact && <span className="mono text-meta font-semibold text-[var(--text-secondary)]">{activeLabel}</span>}
       </button>
       <AnimatePresence>
         {isOpen && (
           <PopMotion className="absolute bottom-[calc(100%+8px)] right-0 z-50">
             <div
               role="menu"
-              className="w-[150px] rounded-[12px] border border-[var(--glass-border-hi)] bg-[rgba(16,16,18,0.92)] p-1.5 shadow-[0_18px_46px_rgba(0,0,0,0.48),0_0_0_1px_rgba(231,229,224,0.06)] backdrop-blur-[28px]"
+              className="w-[150px] rounded-surface border border-[var(--glass-border-hi)] bg-[rgba(16,16,18,0.92)] p-1.5 shadow-[0_18px_46px_rgba(0,0,0,0.48),0_0_0_1px_rgba(231,229,224,0.06)] backdrop-blur-[28px]"
             >
-              <div className="mono px-2 py-1 text-[9px] font-semibold uppercase tracking-[1.2px] text-[var(--text-muted)]">
+              <div className="mono px-2 py-1 text-label font-semibold uppercase tracking-[1.2px] text-[var(--text-muted)]">
                 Reasoning
               </div>
-              {efforts.map((value) => {
+              {options.map((value) => {
                 const selected = value === effort;
                 return (
                   <button
@@ -6076,11 +8953,11 @@ function ReasoningEffortControl({
                     data-reasoning-option={value}
                     onClick={() => setEffort(value)}
                     className={cn(
-                      "flex w-full items-center justify-between rounded-[8px] px-2.5 py-1.5 text-left text-[11px] font-semibold transition hover:bg-[rgba(255,255,255,0.04)]",
+                      "flex w-full items-center justify-between rounded-panel px-2.5 py-1.5 text-left text-ui font-semibold transition hover:bg-[rgba(255,255,255,0.04)]",
                       selected ? "text-[var(--mode-accent)]" : "text-[var(--text-secondary)]",
                     )}
                   >
-                    {REASONING_EFFORT_LABELS[value]}
+                    {labelOf(value)}
                     {selected && <StatusDot tone="green" size={5} />}
                   </button>
                 );
@@ -6093,65 +8970,296 @@ function ReasoningEffortControl({
   );
 }
 
-// Main-agent reasoning control next to the model picker.
-function ReasoningPicker() {
-  const status = useActiveModelStore((state) => state.status);
-  if (!status?.loaded || !status.modelId) return null;
+// Fast-mode indicator: shown beside the reasoning control only while fast mode
+// is actually running — the bound model is marked and its route has a tier.
+// The switch itself is the ⚡ on that model's picker row. Clicking this unmarks
+// the model, the one action that makes sense from a lit indicator.
+function FastModeIndicator({ model }: { model: CanonicalModel }) {
+  const toggleFastModel = useFastModelsStore((state) => state.toggleModel);
+  const label = "Fast mode on — faster output at a higher per-token price. Click to turn off.";
   return (
+    <button
+      type="button"
+      data-composer-fast-mode="on"
+      aria-label={label}
+      title={label}
+      onClick={() => void toggleFastModel(model)}
+      className="flex h-7 w-5 items-center justify-center text-[var(--accent-gold)]"
+    >
+      <Zap size={12} className="shrink-0" fill="currentColor" />
+    </button>
+  );
+}
+
+// Main-agent reasoning control next to the model picker, with the fast-mode
+// indicator beside it while fast mode is running.
+function ReasoningPicker({ compact = false }: { compact?: boolean }) {
+  const chatStore = useChatHistoryStoreForSurface();
+  const ownerSessionId = chatStore((state) => uiModelActionSessionId(state));
+  const status = useActiveModelStatus(ownerSessionId);
+  const route = status?.route ?? "local";
+  const fastModel = useRunningFastModel(route, status?.providerId, status?.modelId);
+  if (!status?.loaded || !status.modelId) return null;
+  // A delegated run INHERITS its reasoning at creation and OWNS it afterwards.
+  // The control used to render read-only on every worker surface, on the
+  // grounds that the parent's sub-agent configuration was the authority. It is
+  // the authority for the initial value only — the spawn seeds the run's own
+  // `cavemanReasoningEffort`/`subagentReasoningEffort` and the run is an
+  // ordinary session from there. Locking it left the user unable to change a
+  // value that is already stored on, and read from, this session alone.
+  //
+  // Permission posture is genuinely inherited and stays read-only; that is a
+  // different contract and lives on its own control.
+  const reasoning = (
     <ReasoningEffortControl
       role="caveman"
-      route={status.route ?? "local"}
+      route={route}
       providerId={status.providerId ?? ""}
       modelId={status.modelId}
+      localCapability={status.localReasoning ?? null}
+      compact={compact}
     />
+  );
+  return <WithFastModeIndicator model={fastModel}>{reasoning}</WithFastModeIndicator>;
+}
+
+/** The catalog model a role's route is bound to, when that model is marked
+ *  fast and its route has a tier — i.e. when fast mode is actually running
+ *  for that role. Main agent and sub-agent each ask about their own model. */
+function useRunningFastModel(
+  route: string,
+  providerId: string | null | undefined,
+  modelId: string | null | undefined,
+): CanonicalModel | undefined {
+  const catalog = useModelCatalogStore((state) => state.catalog);
+  const fastModels = useFastModelsStore((state) => state.fastModels);
+  if (route === "local" || !modelId) return undefined;
+  const model = catalog.modelsByKey[
+    canonicalModelKey(route === "subscription" ? "subscription" : "frontier", providerId ?? "", modelId)
+  ];
+  return model?.supportsFast === true && fastModels.has(model.key) ? model : undefined;
+}
+
+/** A role's reasoning control, with the lit ⚡ beside it while that role's
+ *  model runs fast. One grid cell either way, so the row keeps its columns. */
+function WithFastModeIndicator({ model, children }: { model: CanonicalModel | undefined; children: ReactNode }) {
+  if (!model) return <>{children}</>;
+  return (
+    <div className="flex items-center">
+      {children}
+      <FastModeIndicator model={model} />
+    </div>
   );
 }
 
 // Sub-agent model pill: appears left of the model picker whenever sub-agents
 // run on their own model (mirrors the top-right role-aware indicator), with
 // its own reasoning control when that route accepts reasoning effort.
-function SubAgentModelPill() {
-  const status = useActiveModelStore((state) => state.status);
+function SubAgentModelPill({ compact = false }: { compact?: boolean }) {
+  const chatStore = useChatHistoryStoreForSurface();
+  const ownerSessionId = chatStore((state) => uiModelActionSessionId(state));
+  const status = useActiveModelStatus(ownerSessionId);
   const subagentModelId = status?.subagentModelId ?? null;
-  if (!subagentModelId) return null;
+  // One canonical presentation for label and logo — a local route is not a
+  // brand, so the sub-agent shows the same mark as everywhere else.
+  const presentation = useModelPresentation(subagentModelId);
   const subagentRoute = status?.subagentRoute ?? "local";
   const subagentProviderId = status?.subagentProviderId ?? "";
+  const subagentFastModel = useRunningFastModel(subagentRoute, subagentProviderId, subagentModelId);
+  if (!subagentModelId) return null;
+  const subagentLogo = activeModelLogo(presentation, subagentRoute, subagentProviderId || null, "Local");
   return (
     <>
+      {/* The sub-agent runs beneath the main agent, so its pill sits under the
+          picker rather than beside it, indented by the width of a logo. */}
       <div
         data-composer-subagent-model-id={subagentModelId}
         data-composer-subagent-model-route={subagentRoute}
         title={subagentModelId}
-        className="flex h-7 max-w-[180px] items-center gap-1.5 rounded-[8px] border border-transparent bg-transparent px-2"
+        className={cn("flex h-7 max-w-[260px] items-center justify-end gap-1.5 justify-self-end rounded-panel border border-transparent bg-transparent px-2", compact && "w-7 justify-center px-1")}
       >
-        <GitFork size={12} className="shrink-0" style={{ color: "var(--status-green)" }} />
-        <span className="mono shrink-0 text-[9.5px] font-semibold uppercase tracking-[0.6px] text-[var(--text-muted)]">
-          sub-agent
-        </span>
-        <span className="mono min-w-0 truncate text-[10.5px] font-semibold" style={{ color: "var(--status-green)" }}>
-          {shortModelId(subagentModelId)}
-        </span>
+        <ProviderLogo
+          logoKey={subagentLogo.logoKey}
+          providerLabel={subagentLogo.providerLabel}
+          size="sm"
+        />
+        {!compact && <span className="mono shrink-0 text-label font-semibold uppercase tracking-[0.6px] text-[var(--text-muted)]">sub-agent</span>}
+        {!compact && (
+          <span className="mono min-w-0 truncate text-meta font-semibold text-[var(--text-secondary)]">
+            {presentation?.label}
+          </span>
+        )}
       </div>
-      <ReasoningEffortControl
-        role="subagent"
-        route={subagentRoute}
-        providerId={subagentProviderId}
-        modelId={subagentModelId}
-      />
+      <WithFastModeIndicator model={subagentFastModel}>
+        <ReasoningEffortControl
+          role="subagent"
+          route={subagentRoute}
+          providerId={subagentProviderId}
+          modelId={subagentModelId}
+          localCapability={status?.subagentLocalReasoning ?? null}
+          compact={compact}
+        />
+      </WithFastModeIndicator>
+      {/* Keeps the context ring's column empty on this row. */}
+      <span aria-hidden />
     </>
   );
 }
 
-// Composer model picker: the active chat model (local sidecar or an activated
-// frontier/subscription route) plus a popover to switch between local GGUF
-// models and connected ChatGPT Subscription models. Selecting a subscription
-// model sets the inference route so chat stops reporting "no model loaded".
-function ModelPicker() {
+// Composer model picker: one canonical catalog drives the composer and MCC.
+// The catalog is global, while the selected model binding remains owned by the
+// visible chat session in the existing inference route.
+function ModelPicker({ compact = false }: { compact?: boolean }) {
+  const [isOpen, setIsOpen] = useState(false);
+  const [busyKey, setBusyKey] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [roleChoice, setRoleChoice] = useState<{ model: CanonicalModel; kind: "local" | "frontier" } | null>(null);
+  const chatStore = useChatHistoryStoreForSurface();
+  const ownerSessionId = chatStore((state) => uiModelActionSessionId(state));
+  const fastModels = useFastModelsStore((state) => state.fastModels);
+  const toggleFastModel = useFastModelsStore((state) => state.toggleModel);
+  const hydrateFastModels = useFastModelsStore((state) => state.hydrate);
+  useEffect(() => {
+    void hydrateFastModels();
+  }, [hydrateFastModels]);
+  useActiveModelPoller(ownerSessionId);
+
+  const status = useActiveModelStatus(ownerSessionId);
+  const refreshActive = useActiveModelStore((state) => state.refresh);
+  const localState = useModelControlStore((state) => state.state);
+  const refreshLocal = useModelControlStore((state) => state.refresh);
+  const selectLocalModel = useModelControlStore((state) => state.selectModel);
+  const loadSelectedModel = useModelControlStore((state) => state.loadSelectedModel);
+  const updateProfile = useModelControlStore((state) => state.updateProfile);
+  const frontierProviders = useFrontierStore((state) => state.providers);
+  const frontierHydrated = useFrontierStore((state) => state.hydrated);
+  const refreshFrontier = useFrontierStore((state) => state.refresh);
+  const subscriptionState = useSubscriptionStore((state) => state);
+  const refreshSubscription = useSubscriptionStore((state) => state.refresh);
+  const refreshSubscriptionModels = useSubscriptionStore((state) => state.refreshModels);
+  const favorites = useFavoritesStore((state) => state.favorites);
+  const toggleModelFavorite = useFavoritesStore((state) => state.toggleModel);
+  const agentName = usePreferencesStore((store) => store.preferences?.agentName?.trim() || "Caveman");
+
+  // The picker reads the shared catalog rather than building a second one. It
+  // used to do both — a local memo it rendered from, plus a write into the
+  // store the MCC also writes — so the two could describe different worlds, and
+  // a provider only one of them knew about appeared and disappeared depending
+  // on which component rendered last.
+  const catalog = useModelCatalogStore((state) => state.catalog);
+
+  useEffect(() => {
+    useModelCatalogStore.getState().setSources({
+      localModels: localState?.models ?? [],
+      localServers: localState?.localServers ?? [],
+      frontierProviders,
+      subscriptionProviders: subscriptionCatalogSources(subscriptionState),
+      favorites,
+      // Each source vouches for itself. A local library scan or a frontier
+      // provider list that has landed makes its own favourites resolvable;
+      // neither says anything about a subscription catalog still in flight.
+      confirmedSources: new Set([
+        ...(localState ? ["local"] : []),
+        ...(frontierHydrated ? ["frontier"] : []),
+        ...subscriptionConfirmedSources(subscriptionState),
+      ]),
+    });
+  }, [favorites, frontierHydrated, frontierProviders, localState, localState?.localServers, localState?.models, subscriptionState]);
+
+  const activeModelKey = status?.loaded && status.modelId
+    ? status.route === "local"
+      ? canonicalModelKey("local", "local", status.modelId)
+      : status.route === "subscription"
+        ? canonicalModelKey("subscription", status.providerId ?? "chatgpt", status.modelId)
+        : canonicalModelKey("frontier", status.providerId ?? "openai", status.modelId)
+    : null;
+
+  const toggle = () => {
+    const next = !isOpen;
+    setIsOpen(next);
+    setRoleChoice(null);
+    setError(null);
+    if (next) {
+      if (!localState) void refreshLocal(false).catch(() => undefined);
+      void refreshFrontier().catch(() => undefined);
+      void refreshSubscription().catch(() => undefined);
+      void refreshSubscriptionModels().catch(() => undefined);
+      void refreshSubscription({ providerId: "xai" }).catch(() => undefined);
+      void refreshSubscriptionModels({ providerId: "xai" }).catch(() => undefined);
+      void refreshSubscription({ providerId: "claude-subscription" }).catch(() => undefined);
+      void refreshSubscriptionModels({ providerId: "claude-subscription" }).catch(() => undefined);
+      void refreshActive(ownerSessionId);
+    }
+  };
+
+  const chooseModel = (model: CanonicalModel) => {
+    if (model.availability !== "available") {
+      setError(`${model.label} is ${model.availability}; connect or load it before selecting it.`);
+      return;
+    }
+    setError(null);
+    setRoleChoice({ model, kind: model.kind === "local" ? "local" : "frontier" });
+  };
+
+  const chooseRole = async (role: ComposerModelRole) => {
+    if (!roleChoice) return;
+    const model = roleChoice.model;
+    setBusyKey(model.key);
+    setError(null);
+    try {
+      const actionSessionId = await ensureUiModelActionSessionId(chatStore);
+      if (model.kind === "local") {
+        await selectLocalModel(model.modelId);
+        updateProfile({ role });
+        await loadSelectedModel(actionSessionId);
+      } else if (model.kind === "subscription") {
+        await inferenceActivateSubscriptionModel(model.modelId, role, model.providerId, actionSessionId);
+      } else {
+        await inferenceActivateFrontierModel(model.providerId, model.modelId, model.contextMax ?? 128000, role, actionSessionId);
+      }
+      await refreshActive(actionSessionId);
+      setRoleChoice(null);
+      setIsOpen(false);
+    } catch (caught) {
+      setError(describeError(caught));
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  return (
+    <ComposerModelPicker
+      models={catalog.models}
+      compact={compact}
+      activeModelKey={activeModelKey}
+      open={isOpen}
+      error={error}
+      busyKey={busyKey}
+      roleChoice={roleChoice}
+      roleLabels={{ caveman: agentName, subagent: "Sub-agent" }}
+      onToggle={toggle}
+      onClose={() => { setIsOpen(false); setRoleChoice(null); }}
+      onSelect={chooseModel}
+      onToggleFavorite={toggleModelFavorite}
+      onCancelRoleChoice={() => setRoleChoice(null)}
+      onChooseRole={(role) => void chooseRole(role)}
+      isModelFast={(model) => fastModels.has(model.key)}
+      onToggleFastMode={(model) => void toggleFastModel(model)}
+    />
+  );
+}
+
+// Kept temporarily as a source-compatible fallback for callers outside the
+// composer while the canonical picker is rolled through the rest of the UI.
+function LegacyModelPicker() {
+  const pickerStore = useFocusedSessionStore();
   const [isOpen, setIsOpen] = useState(false);
   const menuRef = useDismissableMenu<HTMLDivElement>(isOpen, () => setIsOpen(false));
-  useActiveModelPoller();
+  // App chrome: it shows and rebinds the model of the session on screen.
+  const pickerSessionId = pickerStore((state) => uiModelActionSessionId(state));
+  useActiveModelPoller(pickerSessionId);
 
-  const status = useActiveModelStore((state) => state.status);
+  const status = useActiveModelStatus(pickerSessionId);
   const refreshActive = useActiveModelStore((state) => state.refresh);
 
   const models = useModelControlStore((state) => state.state?.models) ?? [];
@@ -6164,6 +9272,8 @@ function ModelPicker() {
   const subModels = useSubscriptionStore((state) => state.models);
   const xaiSubModels = useSubscriptionStore((state) => state.modelsByProvider.xai ?? EMPTY_SUBSCRIPTION_MODELS);
   const xaiSubStatus = useSubscriptionStore((state) => state.statusesByProvider.xai ?? null);
+  const claudeSubModels = useSubscriptionStore((state) => state.modelsByProvider["claude-subscription"] ?? EMPTY_SUBSCRIPTION_MODELS);
+  const claudeSubStatus = useSubscriptionStore((state) => state.statusesByProvider["claude-subscription"] ?? null);
   const refreshSub = useSubscriptionStore((state) => state.refresh);
   const refreshSubModels = useSubscriptionStore((state) => state.refreshModels);
 
@@ -6180,6 +9290,7 @@ function ModelPicker() {
   const [frontierRoleFor, setFrontierRoleFor] = useState<{
     fmId: string; kind: "api-key" | "subscription"; providerId: string; modelId: string; contextWindow: number; name: string;
   } | null>(null);
+  const [pickerQuery, setPickerQuery] = useState("");
 
   const favoritesStore = useFavoritesStore();
   const { favorites, toggle: toggleFavorite } = favoritesStore;
@@ -6196,6 +9307,7 @@ function ModelPicker() {
   });
   const subscriptionConnected = Boolean(subStatus?.connected);
   const xaiSubscriptionConnected = Boolean(xaiSubStatus?.connected);
+  const claudeSubscriptionConnected = Boolean(claudeSubStatus?.connected);
 
   // API-key frontier models (connected providers, excluding chatgpt which uses subscription).
   const apiFrontierModels = frontierProviders.flatMap((p) =>
@@ -6227,6 +9339,7 @@ function ModelPicker() {
     setIsOpen(next);
     setRoleChoiceFor(null);
     setFrontierRoleFor(null);
+    setPickerQuery("");
     if (next) {
       setError(null);
       if (models.length === 0) void refreshModels(false).catch(() => undefined);
@@ -6234,7 +9347,9 @@ function ModelPicker() {
       void refreshSubModels();
       void refreshSub({ providerId: "xai" });
       void refreshSubModels({ providerId: "xai" });
-      void refreshActive();
+      void refreshSub({ providerId: "claude-subscription" });
+      void refreshSubModels({ providerId: "claude-subscription" });
+      void refreshActive(pickerSessionId);
       void refreshFrontier();
     }
   };
@@ -6244,11 +9359,12 @@ function ModelPicker() {
     setError(null);
     setRoleChoiceFor(null);
     try {
+      const actionSessionId = await ensureUiModelActionSessionId(pickerStore);
       await selectModel(id);
       // Persist the chosen role into the profile before launching, same as the MCC.
       updateProfile({ role });
-      await loadSelectedModel();
-      await refreshActive();
+      await loadSelectedModel(actionSessionId);
+      await refreshActive(actionSessionId);
       setIsOpen(false);
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : "Failed to load model.");
@@ -6266,15 +9382,18 @@ function ModelPicker() {
     if (!frontierRoleFor) return;
     const frf = frontierRoleFor;
     setFrontierRoleFor(null);
+    // This picker acts on the session the focused surface is showing.
+    const modelActionSessionId = uiModelActionSessionId(pickerStore.getState());
     setBusy(frf.fmId);
     setError(null);
     try {
+      const actionSessionId = modelActionSessionId ?? await ensureUiModelActionSessionId(pickerStore);
       if (frf.kind === "subscription") {
-        await inferenceActivateSubscriptionModel(frf.modelId, role, frf.providerId);
+        await inferenceActivateSubscriptionModel(frf.modelId, role, frf.providerId, actionSessionId);
       } else {
-        await inferenceActivateFrontierModel(frf.providerId, frf.modelId, frf.contextWindow, role);
+        await inferenceActivateFrontierModel(frf.providerId, frf.modelId, frf.contextWindow, role, actionSessionId);
       }
-      await refreshActive();
+      await refreshActive(actionSessionId);
       setIsOpen(false);
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : "Failed to activate model.");
@@ -6282,6 +9401,24 @@ function ModelPicker() {
       setBusy(null);
     }
   };
+
+  const normalizedPickerQuery = pickerQuery.trim().toLowerCase();
+  const matchesPickerQuery = (...names: string[]) =>
+    !normalizedPickerQuery || names.some((name) => name.toLowerCase().includes(normalizedPickerQuery));
+  const filteredLocalModels = localModels.filter((m) => matchesPickerQuery(m.name, m.id));
+  const filteredSubModels = sortedSubModels.filter((m) => matchesPickerQuery(m.label));
+  const filteredXaiSubModels = xaiSubModels.filter((m) => matchesPickerQuery(m.label));
+  const filteredClaudeSubModels = claudeSubModels.filter((m) => matchesPickerQuery(m.label));
+  const filteredApiFrontierModels = apiFrontierModels.filter((m) => matchesPickerQuery(m.name));
+
+  // Pull favorited entries out of their per-section lists into one pinned
+  // group at the top, instead of just bubbling them to the top *within* each
+  // section — mirrors what "Favorites" should mean across a mixed picker.
+  const favoriteLocalModels = filteredLocalModels.filter((m) => favorites.has(m.id));
+  const nonFavoriteLocalModels = filteredLocalModels.filter((m) => !favorites.has(m.id));
+  const favoriteSubModels = filteredSubModels.filter((m) => favorites.has(`sub:${m.id}`));
+  const nonFavoriteSubModels = filteredSubModels.filter((m) => !favorites.has(`sub:${m.id}`));
+  const hasFavorites = favoriteLocalModels.length > 0 || favoriteSubModels.length > 0;
 
   return (
     <div className="relative" ref={menuRef}>
@@ -6294,15 +9431,15 @@ function ModelPicker() {
         aria-haspopup="menu"
         onClick={toggle}
         title={loaded ? activeId : "No model loaded — pick one"}
-        className="flex h-7 max-w-[180px] items-center gap-1.5 rounded-[8px] border border-transparent bg-transparent px-2 transition hover:bg-[rgba(var(--mode-accent-rgb),0.09)] hover:shadow-[0_0_14px_rgba(var(--mode-accent-rgb),0.14)]"
+        className="flex h-7 max-w-[180px] items-center gap-1.5 rounded-panel border border-transparent bg-transparent px-2 transition hover:bg-[rgba(var(--mode-accent-rgb),0.09)] hover:shadow-[0_0_14px_rgba(var(--mode-accent-rgb),0.14)]"
       >
         <Cpu size={12} className="shrink-0" style={{ color: tone }} />
         {mainExclusive && (
-          <span className="mono shrink-0 text-[9.5px] font-semibold uppercase tracking-[0.6px] text-[var(--text-muted)]">
+          <span className="mono shrink-0 text-label font-semibold uppercase tracking-[0.6px] text-[var(--text-muted)]">
             {agentName}
           </span>
         )}
-        <span className="mono min-w-0 truncate text-[10.5px] font-semibold" style={{ color: tone }}>
+        <span className="mono min-w-0 truncate text-meta font-semibold" style={{ color: tone }}>
           {label}
         </span>
       </button>
@@ -6311,20 +9448,20 @@ function ModelPicker() {
           <PopMotion className="absolute bottom-[calc(100%+8px)] left-0 z-50">
             <div
               role="menu"
-              className="max-h-[360px] w-[280px] overflow-auto rounded-[14px] border border-[var(--glass-border-hi)] bg-[rgba(16,16,18,0.92)] p-1.5 shadow-[0_18px_46px_rgba(0,0,0,0.48),0_0_0_1px_rgba(231,229,224,0.06)] backdrop-blur-[28px]"
+              className="max-h-[360px] w-[280px] overflow-auto rounded-overlay border border-[var(--glass-border-hi)] bg-[rgba(16,16,18,0.92)] p-1.5 shadow-[0_18px_46px_rgba(0,0,0,0.48),0_0_0_1px_rgba(231,229,224,0.06)] backdrop-blur-[28px]"
             >
-          {error && <div className="px-3 py-2 text-[10.5px] font-semibold text-[var(--status-red)]">{error}</div>}
+          {error && <div className="px-3 py-2 text-meta font-semibold text-[var(--status-red)]">{error}</div>}
 
           {roleChoiceFor && (
             <div className="p-1.5">
               <button
                 type="button"
                 onClick={() => setRoleChoiceFor(null)}
-                className="mono mb-1 flex items-center gap-1 px-2 py-1 text-[9px] font-semibold uppercase tracking-[1.2px] text-[var(--text-muted)] hover:text-[var(--text-secondary)]"
+                className="mono mb-1 flex items-center gap-1 px-2 py-1 text-label font-semibold uppercase tracking-[1.2px] text-[var(--text-muted)] hover:text-[var(--text-secondary)]"
               >
                 ‹ Load for…
               </button>
-              <div className="mono truncate px-2 pb-2 text-[10.5px] text-[var(--text-secondary)]">
+              <div className="mono truncate px-2 pb-2 text-meta text-[var(--text-secondary)]">
                 {localModels.find((m) => m.id === roleChoiceFor)?.name ?? roleChoiceFor}
               </div>
               {[
@@ -6337,13 +9474,13 @@ function ModelPicker() {
                   type="button"
                   disabled={Boolean(busy)}
                   onClick={() => void loadLocalWithRole(roleChoiceFor, opt.value)}
-                  className="mb-1 w-full rounded-[10px] px-3 py-2 text-left transition hover:bg-[rgba(255,255,255,0.04)] disabled:opacity-50"
+                  className="mb-1 w-full rounded-surface px-3 py-2 text-left transition hover:bg-[rgba(255,255,255,0.04)] disabled:opacity-50"
                 >
                   <div className="flex items-center gap-2">
-                    <span className="text-[11px] font-semibold text-[var(--text-primary)]">{opt.label}</span>
-                    {busy === roleChoiceFor && <span className="mono text-[9px] text-[var(--text-muted)]">loading…</span>}
+                    <span className="text-ui font-semibold text-[var(--text-primary)]">{opt.label}</span>
+                    {busy === roleChoiceFor && <span className="mono text-label text-[var(--text-muted)]">loading…</span>}
                   </div>
-                  <div className="mono mt-0.5 text-[9.5px] text-[var(--text-muted)]">{opt.desc}</div>
+                  <div className="mono mt-0.5 text-label text-[var(--text-muted)]">{opt.desc}</div>
                 </button>
               ))}
             </div>
@@ -6354,11 +9491,11 @@ function ModelPicker() {
               <button
                 type="button"
                 onClick={() => setFrontierRoleFor(null)}
-                className="mono mb-1 flex items-center gap-1 px-2 py-1 text-[9px] font-semibold uppercase tracking-[1.2px] text-[var(--text-muted)] hover:text-[var(--text-secondary)]"
+                className="mono mb-1 flex items-center gap-1 px-2 py-1 text-label font-semibold uppercase tracking-[1.2px] text-[var(--text-muted)] hover:text-[var(--text-secondary)]"
               >
                 ‹ Activate for…
               </button>
-              <div className="mono truncate px-2 pb-2 text-[10.5px] text-[var(--text-secondary)]">
+              <div className="mono truncate px-2 pb-2 text-meta text-[var(--text-secondary)]">
                 {frontierRoleFor.name}
               </div>
               {[
@@ -6371,26 +9508,115 @@ function ModelPicker() {
                   type="button"
                   disabled={Boolean(busy)}
                   onClick={() => void activateFrontierWithRole(opt.value)}
-                  className="mb-1 w-full rounded-[10px] px-3 py-2 text-left transition hover:bg-[rgba(255,255,255,0.04)] disabled:opacity-50"
+                  className="mb-1 w-full rounded-surface px-3 py-2 text-left transition hover:bg-[rgba(255,255,255,0.04)] disabled:opacity-50"
                 >
                   <div className="flex items-center gap-2">
-                    <span className="text-[11px] font-semibold text-[var(--text-primary)]">{opt.label}</span>
-                    {busy === frontierRoleFor.fmId && <span className="mono text-[9px] text-[var(--text-muted)]">activating…</span>}
+                    <span className="text-ui font-semibold text-[var(--text-primary)]">{opt.label}</span>
+                    {busy === frontierRoleFor.fmId && <span className="mono text-label text-[var(--text-muted)]">activating…</span>}
                   </div>
-                  <div className="mono mt-0.5 text-[9.5px] text-[var(--text-muted)]">{opt.desc}</div>
+                  <div className="mono mt-0.5 text-label text-[var(--text-muted)]">{opt.desc}</div>
                 </button>
               ))}
             </div>
           )}
 
           {!roleChoiceFor && !frontierRoleFor && (<>
-          <div className="mono px-3 pb-1 pt-2 text-[9px] font-semibold uppercase tracking-[1.2px] text-[var(--text-muted)]">
+          <label className="mx-1.5 mb-1.5 flex h-8 items-center gap-2 rounded-panel border border-[var(--border)] bg-[rgba(16,16,18,0.34)] px-2.5">
+            <Search size={11} className="shrink-0 text-[var(--text-muted)]" />
+            <input
+              value={pickerQuery}
+              onChange={(event) => setPickerQuery(event.currentTarget.value)}
+              onClick={(e) => e.stopPropagation()}
+              placeholder="Search models..."
+              className="mono min-w-0 flex-1 border-0 bg-transparent text-meta text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)]"
+            />
+          </label>
+          {hasFavorites && (
+            <>
+              <div className="mono px-3 pb-1 pt-1 text-label font-semibold uppercase tracking-[1.2px] text-[var(--accent-gold)] opacity-80">
+                Favorites
+              </div>
+              {favoriteLocalModels.map((model) => {
+                const selected = activeRoute === "local" && loaded && activeId.replace(/\\/g, "/") === model.id.replace(/\\/g, "/");
+                const isBusy = busy === model.id;
+                return (
+                  <div key={`fav-local-${model.id}`} className="group relative flex items-center">
+                    <button
+                      type="button"
+                      role="menuitemradio"
+                      aria-checked={selected}
+                      disabled={Boolean(busy)}
+                      onClick={() => setRoleChoiceFor(model.id)}
+                      className={cn(
+                        "flex min-w-0 flex-1 items-center gap-2 rounded-surface px-3 py-2 text-left transition hover:bg-[rgba(255,255,255,0.04)] disabled:opacity-50",
+                        selected && "bg-[rgba(255,255,255,0.045)]",
+                      )}
+                    >
+                      <Cpu size={13} className="shrink-0" style={{ color: toneVar.gold }} />
+                      <span className="mono min-w-0 flex-1 truncate text-ui font-semibold text-[var(--text-primary)]">{model.name}</span>
+                      {isBusy ? (
+                        <span className="mono text-label text-[var(--text-muted)]">loading…</span>
+                      ) : (
+                        selected && <StatusDot tone="green" size={6} />
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={(e) => { e.stopPropagation(); toggleFavorite(model.id); }}
+                      className="absolute right-2 flex h-5 w-5 shrink-0 items-center justify-center rounded-control opacity-100 transition"
+                      title="Remove from favorites"
+                    >
+                      <Star size={11} fill="var(--accent-gold)" stroke="var(--accent-gold)" />
+                    </button>
+                  </div>
+                );
+              })}
+              {favoriteSubModels.map((model) => {
+                const selected = activeRoute === "subscription" && status?.providerId === "chatgpt" && loaded && activeId === model.id;
+                const isBusy = busy === `sub:chatgpt:${model.id}`;
+                return (
+                  <div key={`fav-sub-${model.id}`} className="group relative flex items-center">
+                    <button
+                      type="button"
+                      role="menuitemradio"
+                      aria-checked={selected}
+                      disabled={Boolean(busy)}
+                      onClick={() => selectSubscription("chatgpt", model.id, model.label, model.context_window ?? 128000)}
+                      className={cn(
+                        "flex min-w-0 flex-1 items-center gap-2 rounded-surface px-3 py-2 text-left transition hover:bg-[rgba(255,255,255,0.04)] disabled:opacity-50",
+                        selected && "bg-[rgba(255,255,255,0.045)]",
+                      )}
+                    >
+                      <MessageCircle size={13} className="shrink-0" style={{ color: toneVar.accent }} />
+                      <span className="mono min-w-0 flex-1 truncate text-ui font-semibold text-[var(--text-primary)]">{model.label}</span>
+                      {isBusy ? (
+                        <span className="mono text-label text-[var(--text-muted)]">activating…</span>
+                      ) : (
+                        selected && <StatusDot tone="accent" size={6} />
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={(e) => { e.stopPropagation(); toggleFavorite(`sub:${model.id}`); }}
+                      className="absolute right-2 flex h-5 w-5 shrink-0 items-center justify-center rounded-control opacity-100 transition"
+                      title="Remove from favorites"
+                    >
+                      <Star size={11} fill="var(--accent-gold)" stroke="var(--accent-gold)" />
+                    </button>
+                  </div>
+                );
+              })}
+            </>
+          )}
+          <div className="mono px-3 pb-1 pt-2 text-label font-semibold uppercase tracking-[1.2px] text-[var(--text-muted)]">
             Local Models
           </div>
-          {localModels.length === 0 ? (
-            <div className="px-3 pb-2 text-[10.5px] text-[var(--text-muted)]">No local GGUF models found.</div>
+          {nonFavoriteLocalModels.length === 0 ? (
+            <div className="px-3 pb-2 text-meta text-[var(--text-muted)]">
+              {localModels.length === 0 ? "No local GGUF models found." : favoriteLocalModels.length > 0 ? "All matches favorited above." : "No matches."}
+            </div>
           ) : (
-            localModels.map((model) => {
+            nonFavoriteLocalModels.map((model) => {
               const selected = activeRoute === "local" && loaded && activeId.replace(/\\/g, "/") === model.id.replace(/\\/g, "/");
               const isBusy = busy === model.id;
               const isFav = favorites.has(model.id);
@@ -6404,14 +9630,14 @@ function ModelPicker() {
                     disabled={Boolean(busy)}
                     onClick={() => setRoleChoiceFor(model.id)}
                     className={cn(
-                      "flex min-w-0 flex-1 items-center gap-2 rounded-[10px] px-3 py-2 text-left transition hover:bg-[rgba(255,255,255,0.04)] disabled:opacity-50",
+                      "flex min-w-0 flex-1 items-center gap-2 rounded-surface px-3 py-2 text-left transition hover:bg-[rgba(255,255,255,0.04)] disabled:opacity-50",
                       selected && "bg-[rgba(255,255,255,0.045)]",
                     )}
                   >
                     <Cpu size={13} className="shrink-0" style={{ color: toneVar.gold }} />
-                    <span className="mono min-w-0 flex-1 truncate text-[11px] font-semibold text-[var(--text-primary)]">{model.name}</span>
+                    <span className="mono min-w-0 flex-1 truncate text-ui font-semibold text-[var(--text-primary)]">{model.name}</span>
                     {isBusy ? (
-                      <span className="mono text-[9px] text-[var(--text-muted)]">loading…</span>
+                      <span className="mono text-label text-[var(--text-muted)]">loading…</span>
                     ) : (
                       selected && <StatusDot tone="green" size={6} />
                     )}
@@ -6420,7 +9646,7 @@ function ModelPicker() {
                     type="button"
                     onClick={(e) => { e.stopPropagation(); toggleFavorite(model.id); }}
                     className={cn(
-                      "absolute right-2 flex h-5 w-5 shrink-0 items-center justify-center rounded-[5px] transition",
+                      "absolute right-2 flex h-5 w-5 shrink-0 items-center justify-center rounded-control transition",
                       isFav ? "opacity-100" : "opacity-0 group-hover:opacity-60 hover:!opacity-100",
                     )}
                     title={isFav ? "Remove from favorites" : "Add to favorites"}
@@ -6434,13 +9660,15 @@ function ModelPicker() {
 
           {subscriptionConnected && (
             <>
-              <div className="mono px-3 pb-1 pt-3 text-[9px] font-semibold uppercase tracking-[1.2px] text-[var(--text-muted)]">
+              <div className="mono px-3 pb-1 pt-3 text-label font-semibold uppercase tracking-[1.2px] text-[var(--text-muted)]">
                 ChatGPT Subscription
               </div>
-              {subModels.length === 0 ? (
-                <div className="px-3 pb-2 text-[10.5px] text-[var(--text-muted)]">No subscription models available.</div>
+              {nonFavoriteSubModels.length === 0 ? (
+                <div className="px-3 pb-2 text-meta text-[var(--text-muted)]">
+                  {subModels.length === 0 ? "No subscription models available." : favoriteSubModels.length > 0 ? "All matches favorited above." : "No matches."}
+                </div>
               ) : (
-                sortedSubModels.map((model) => {
+                nonFavoriteSubModels.map((model) => {
                   const selected = activeRoute === "subscription" && status?.providerId === "chatgpt" && loaded && activeId === model.id;
                   const isBusy = busy === `sub:chatgpt:${model.id}`;
                   const isFav = favorites.has(`sub:${model.id}`);
@@ -6454,14 +9682,14 @@ function ModelPicker() {
                         disabled={Boolean(busy)}
                         onClick={() => selectSubscription("chatgpt", model.id, model.label, model.context_window ?? 128000)}
                         className={cn(
-                          "flex min-w-0 flex-1 items-center gap-2 rounded-[10px] px-3 py-2 text-left transition hover:bg-[rgba(255,255,255,0.04)] disabled:opacity-50",
+                          "flex min-w-0 flex-1 items-center gap-2 rounded-surface px-3 py-2 text-left transition hover:bg-[rgba(255,255,255,0.04)] disabled:opacity-50",
                           selected && "bg-[rgba(255,255,255,0.045)]",
                         )}
                       >
                         <MessageCircle size={13} className="shrink-0" style={{ color: toneVar.accent }} />
-                        <span className="mono min-w-0 flex-1 truncate text-[11px] font-semibold text-[var(--text-primary)]">{model.label}</span>
+                        <span className="mono min-w-0 flex-1 truncate text-ui font-semibold text-[var(--text-primary)]">{model.label}</span>
                         {isBusy ? (
-                          <span className="mono text-[9px] text-[var(--text-muted)]">activating…</span>
+                          <span className="mono text-label text-[var(--text-muted)]">activating…</span>
                         ) : (
                           selected && <StatusDot tone="accent" size={6} />
                         )}
@@ -6470,7 +9698,7 @@ function ModelPicker() {
                         type="button"
                         onClick={(e) => { e.stopPropagation(); toggleFavorite(`sub:${model.id}`); }}
                         className={cn(
-                          "absolute right-2 flex h-5 w-5 shrink-0 items-center justify-center rounded-[5px] transition",
+                          "absolute right-2 flex h-5 w-5 shrink-0 items-center justify-center rounded-control transition",
                           isFav ? "opacity-100" : "opacity-0 group-hover:opacity-60 hover:!opacity-100",
                         )}
                         title={isFav ? "Remove from favorites" : "Add to favorites"}
@@ -6483,12 +9711,12 @@ function ModelPicker() {
               )}
             </>
           )}
-          {xaiSubscriptionConnected && xaiSubModels.length > 0 && (
+          {xaiSubscriptionConnected && filteredXaiSubModels.length > 0 && (
             <>
-              <div className="mono px-3 pb-1 pt-3 text-[9px] font-semibold uppercase tracking-[1.2px] text-[var(--text-muted)]">
+              <div className="mono px-3 pb-1 pt-3 text-label font-semibold uppercase tracking-[1.2px] text-[var(--text-muted)]">
                 Grok Subscription
               </div>
-              {xaiSubModels.map((model) => {
+              {filteredXaiSubModels.map((model) => {
                 const selected = activeRoute === "subscription" && status?.providerId === "xai" && loaded && activeId === model.id;
                 const isBusy = busy === `sub:xai:${model.id}`;
                 return (
@@ -6501,26 +9729,58 @@ function ModelPicker() {
                     disabled={Boolean(busy)}
                     onClick={() => selectSubscription("xai", model.id, model.label, model.context_window ?? 128000)}
                     className={cn(
-                      "mb-0.5 w-full rounded-[10px] px-3 py-2 text-left transition hover:bg-[rgba(255,255,255,0.04)] disabled:opacity-50",
+                      "mb-0.5 w-full rounded-surface px-3 py-2 text-left transition hover:bg-[rgba(255,255,255,0.04)] disabled:opacity-50",
                       selected && "bg-[rgba(255,255,255,0.045)]",
                     )}
                   >
                     <div className="flex items-center gap-2">
                       <MessageCircle size={13} className="shrink-0" style={{ color: toneVar.gold }} />
-                      <span className="mono min-w-0 flex-1 truncate text-[11px] font-semibold text-[var(--text-primary)]">{model.label}</span>
-                      {isBusy ? <span className="mono text-[9px] text-[var(--text-muted)]">activating...</span> : selected && <StatusDot tone="gold" size={6} />}
+                      <span className="mono min-w-0 flex-1 truncate text-ui font-semibold text-[var(--text-primary)]">{model.label}</span>
+                      {isBusy ? <span className="mono text-label text-[var(--text-muted)]">activating...</span> : selected && <StatusDot tone="gold" size={6} />}
                     </div>
                   </button>
                 );
               })}
             </>
           )}
-          {apiFrontierModels.length > 0 && (
+          {claudeSubscriptionConnected && filteredClaudeSubModels.length > 0 && (
             <>
-              <div className="mono px-3 pb-1 pt-3 text-[9px] font-semibold uppercase tracking-[1.2px] text-[var(--mode-accent)] opacity-80">
+              <div className="mono px-3 pb-1 pt-3 text-label font-semibold uppercase tracking-[1.2px] text-[var(--text-muted)]">
+                Claude Pro/Max
+              </div>
+              {filteredClaudeSubModels.map((model) => {
+                const selected = activeRoute === "subscription" && status?.providerId === "claude-subscription" && loaded && activeId === model.id;
+                const isBusy = busy === `sub:claude-subscription:${model.id}`;
+                return (
+                  <button
+                    key={`claude-subscription:${model.id}`}
+                    type="button"
+                    data-model-picker-subscription={model.id}
+                    role="menuitemradio"
+                    aria-checked={selected}
+                    disabled={Boolean(busy)}
+                    onClick={() => selectSubscription("claude-subscription", model.id, model.label, model.context_window ?? 1000000)}
+                    className={cn(
+                      "mb-0.5 w-full rounded-surface px-3 py-2 text-left transition hover:bg-[rgba(255,255,255,0.04)] disabled:opacity-50",
+                      selected && "bg-[rgba(255,255,255,0.045)]",
+                    )}
+                  >
+                    <div className="flex items-center gap-2">
+                      <MessageCircle size={13} className="shrink-0" style={{ color: toneVar.amber }} />
+                      <span className="mono min-w-0 flex-1 truncate text-ui font-semibold text-[var(--text-primary)]">{model.label}</span>
+                      {isBusy ? <span className="mono text-label text-[var(--text-muted)]">activating...</span> : selected && <StatusDot tone="amber" size={6} />}
+                    </div>
+                  </button>
+                );
+              })}
+            </>
+          )}
+          {filteredApiFrontierModels.length > 0 && (
+            <>
+              <div className="mono px-3 pb-1 pt-3 text-label font-semibold uppercase tracking-[1.2px] text-[var(--mode-accent)] opacity-80">
                 Frontier API
               </div>
-              {apiFrontierModels.map((model) => {
+              {filteredApiFrontierModels.map((model) => {
                 const selected = activeRoute === "frontier" && loaded && activeId === model.id;
                 const isBusy = busy === model.fmId;
                 return (
@@ -6533,20 +9793,20 @@ function ModelPicker() {
                     disabled={Boolean(busy)}
                     onClick={() => setFrontierRoleFor({ fmId: model.fmId, kind: "api-key", providerId: model.providerId, modelId: model.id, contextWindow: model.contextWindow, name: model.name })}
                     className={cn(
-                      "mb-0.5 w-full rounded-[10px] px-3 py-2 text-left transition hover:bg-[rgba(255,255,255,0.04)] disabled:opacity-50",
+                      "mb-0.5 w-full rounded-surface px-3 py-2 text-left transition hover:bg-[rgba(255,255,255,0.04)] disabled:opacity-50",
                       selected && "bg-[rgba(255,255,255,0.045)]",
                     )}
                   >
                     <div className="flex items-center gap-2">
                       <Sparkles size={13} className="shrink-0" style={{ color: toneVar.accent }} />
-                      <span className="mono min-w-0 flex-1 truncate text-[11px] font-semibold text-[var(--text-primary)]">{model.name}</span>
+                      <span className="mono min-w-0 flex-1 truncate text-ui font-semibold text-[var(--text-primary)]">{model.name}</span>
                       {isBusy ? (
-                        <span className="mono text-[9px] text-[var(--text-muted)]">activating…</span>
+                        <span className="mono text-label text-[var(--text-muted)]">activating…</span>
                       ) : (
                         selected && <StatusDot tone="accent" size={6} />
                       )}
                     </div>
-                    <div className="mono text-[9.5px] text-[var(--text-muted)]">{model.providerLabel}</div>
+                    <div className="mono text-label text-[var(--text-muted)]">{model.providerLabel}</div>
                   </button>
                 );
               })}
@@ -6561,41 +9821,24 @@ function ModelPicker() {
   );
 }
 
-function ContextRing({ active = false, onClick }: { active?: boolean; onClick?: () => void }) {
-  const [tokenData, setTokenData] = useState<TokenCountPayload | null>(null);
+void LegacyModelPicker;
 
-  useEffect(() => {
-    let cancelled = false;
-    let unlisten: (() => void) | null = null;
+function ContextRing({ active = false, onClick, compact = false }: { active?: boolean; onClick?: () => void; compact?: boolean }) {
+  const sessionId = useChatHistoryStoreForSurface()((state) => state.sessionId);
 
-    void inferenceGetStatus()
-      .then((status) => {
-        if (cancelled || status.contextMax <= 0) return;
-        setTokenData({
-          current: status.cumulativeInferredTokens ?? 0,
-          max: status.contextMax,
-          context_size: status.contextUsed,
-          frontier_cost_usd: status.frontierCostUsd ?? 0,
-        });
-      })
-      .catch(() => undefined);
+  // The SAME per-session state the popover reads. This used to keep its own
+  // `useState` and replace it wholesale on every event, so a payload that
+  // omitted the working request (every streamed token does) erased it here
+  // while the popover's merge preserved it — one instrument, two readings.
+  const entry = useSessionContextEntry(sessionId);
+  useEffect(() => attachSessionContext(sessionId), [sessionId]);
 
-    void listenTokenCount((payload) => {
-      if (!cancelled) setTokenData(payload);
-    })
-      .then((nextUnlisten) => {
-        if (cancelled) nextUnlisten();
-        else unlisten = nextUnlisten;
-      })
-      .catch(() => undefined);
-
-    return () => {
-      cancelled = true;
-      unlisten?.();
-    };
-  }, []);
-
-  const metrics = contextRingMetrics(Number(tokenData?.context_size ?? 0), Number(tokenData?.max ?? 0));
+  const metrics = useMemo(() => {
+    const data = entry?.data ?? null;
+    const view = data ? resolveContextProjection(data) : null;
+    if (!view) return contextRingMetrics(0, 0);
+    return contextRingMetrics(view.used, view.max);
+  }, [entry]);
 
   return (
     <button
@@ -6607,6 +9850,7 @@ function ContextRing({ active = false, onClick }: { active?: boolean; onClick?: 
       onClick={onClick}
       className={cn(
         "relative flex h-[30px] w-[30px] items-center justify-center rounded-full transition hover:bg-[rgba(61,186,110,0.09)] hover:shadow-[0_0_14px_rgba(61,186,110,0.14)]",
+        compact && "h-7 w-7",
         active && "bg-[rgba(61,186,110,0.07)] shadow-[0_0_14px_rgba(61,186,110,0.16)]",
       )}
     >
@@ -6617,14 +9861,14 @@ function ContextRing({ active = false, onClick }: { active?: boolean; onClick?: 
           cy="12"
           r="10.75"
           fill="none"
-          stroke="var(--status-green)"
+          stroke={metrics.color}
           strokeWidth="2.5"
           strokeDasharray={metrics.strokeDasharray}
           strokeDashoffset={metrics.strokeDashoffset}
           strokeLinecap="round"
           transform="rotate(-90 12 12)"
         />
-        <text x="50%" y="50%" textAnchor="middle" dominantBaseline="central" fill="var(--status-green)" fontSize="8" fontFamily="JetBrains Mono" fontWeight="600">
+        <text x="50%" y="50%" textAnchor="middle" dominantBaseline="central" fill={metrics.color} fontSize="8" fontFamily="JetBrains Mono" fontWeight="600">
           {metrics.label}
         </text>
       </svg>
@@ -6640,22 +9884,36 @@ function dashboardGreeting(date = new Date()) {
   return "Good evening";
 }
 
+function runTone(status: RunStatus): Tone {
+  if (status === "failed") return "red";
+  if (status === "completed") return "green";
+  if (status === "ready_for_review" || status === "waiting_for_parent") return "gold";
+  if (status === "working" || status === "correcting") return "accent";
+  return "muted";
+}
+
 function Dashboard() {
   const preferences = usePreferencesStore((store) => store.preferences);
-  const tasks = useTaskBoardStore((store) => store.tasks);
-  const isStreaming = useChatHistoryStore((store) => store.isStreaming);
-  const refreshToken = useChatHistoryStore((store) => store.sessionListRefreshToken);
-  const listSessions = useChatHistoryStore((store) => store.listSessions);
-  const loadSessionById = useChatHistoryStore((store) => store.loadSessionById);
+  const chatSessionId = useFocusedSessionId();
+  const runs = useAgentRunStore((store) => agentRunsFor(store, chatSessionId));
+  const displayedRuntimeSessionId = useSessionRuntimeStore((state) => state.displayedSessionId);
+  const runtimeSessionId = displayedRuntimeSessionId ?? chatSessionId;
+  const isStreaming = useSessionRuntimeStore((state) => {
+    const runtime = runtimeSessionId ? state.bySession[runtimeSessionId] : undefined;
+    return Boolean(runtime?.foregroundRequestId && runtime.status !== "idle");
+  });
+  const refreshToken = useSessionListRefreshToken();
+  const listSessions = listSessionCatalog;
+  const loadSessionById = openSessionInFocusedSurface;
   const [sessions, setSessions] = useState<SessionMetadata[]>([]);
   const userName = preferences?.userName?.trim() ?? "";
   const agentName = preferences?.agentName?.trim() || "Caveman";
-  const queuedTaskCount = tasks.filter((task) => task.status === "queued").length;
-  const taskClause =
-    queuedTaskCount > 0 ? ` · ${queuedTaskCount} task${queuedTaskCount === 1 ? "" : "s"} queued` : "";
+  const queuedRunCount = runs.filter((session) => isActivelyRunningRun(session.run.status)).length;
+  const runClause =
+    queuedRunCount > 0 ? ` · ${queuedRunCount} agent${queuedRunCount === 1 ? "" : "s"} working` : "";
   const greeting = dashboardGreeting();
   const recentSession = sessions[0] ?? null;
-  const topTasks = tasks.slice(0, 3);
+  const topRuns = runs.slice(0, 3);
 
   useEffect(() => {
     let cancelled = false;
@@ -6679,53 +9937,50 @@ function Dashboard() {
     >
       <TopStrip
         title={userName ? `${greeting}, ${userName}` : greeting}
-        subtitle={`· ${agentName} is ${isStreaming ? "working" : "idle"}${taskClause}`}
+        subtitle={`· ${agentName} is ${isStreaming ? "working" : "idle"}${runClause}`}
       />
       <div className="absolute bottom-0 left-[60px] right-0 top-12 grid grid-cols-[1fr_360px] gap-6 overflow-hidden p-6">
         <div className="flex min-w-0 flex-col gap-4 overflow-auto pr-1">
           <section className="rounded-[var(--r-md)] border border-[var(--glass-border)] bg-[var(--glass-bg-faint)] p-4" data-dashboard-resume>
-            <PanelHeader label="resume" right={<ActiveModelIndicator compact />} />
+            <PanelHeader label="resume" right={<ActiveModelIndicator compact sessionId={chatSessionId} />} />
             {recentSession ? (
               <SessionCard session={recentSession} onLoad={() => void loadSessionById(recentSession.sessionId)} />
             ) : (
-              <div className="mono rounded-[var(--r-md)] border border-[var(--glass-border)] bg-[rgba(28,28,32,0.28)] px-3 py-5 text-center text-[var(--font-ui)] text-[var(--text-muted)]">
+              <div className="mono rounded-[var(--r-md)] border border-[var(--glass-border)] bg-[rgba(28,28,32,0.28)] px-3 py-5 text-center text-body text-[var(--text-muted)]">
                 No saved sessions
               </div>
             )}
             <div className="mt-3 flex items-center justify-between rounded-[var(--r-sm)] border border-[var(--glass-border)] bg-[rgba(16,16,18,0.28)] px-3 py-2">
-              <span className="text-[var(--font-ui)] font-semibold text-[var(--text-primary)]">Model status</span>
-              <ActiveModelIndicator compact />
+              <span className="text-body font-semibold text-[var(--text-primary)]">Model status</span>
+              <ActiveModelIndicator compact sessionId={chatSessionId} />
             </div>
           </section>
-          <section className="rounded-[var(--r-md)] border border-[var(--glass-border)] bg-[var(--glass-bg-faint)] p-4" data-dashboard-task-preview>
-            <PanelHeader label="top tasks" right={<span className="mono text-[var(--font-label)] text-[var(--text-muted)]">{tasks.length} total</span>} />
+          <section className="rounded-[var(--r-md)] border border-[var(--glass-border)] bg-[var(--glass-bg-faint)] p-4" data-dashboard-agent-runs>
+            <PanelHeader label="agent runs" right={<span className="mono text-meta text-[var(--text-muted)]">{runs.length} total</span>} />
             <div className="flex flex-col gap-2">
-              {topTasks.length > 0 ? (
-                topTasks.map((task) => {
-                  const meta = taskStatusMeta[task.status];
+              {topRuns.length > 0 ? (
+                topRuns.map((runSession) => {
+                  const meta = { tone: runTone(runSession.run.status), label: runStatusLabel(runSession.run) };
                   return (
-                    <div key={task.taskId} className="rounded-[var(--r-sm)] border border-[var(--glass-border)] bg-[rgba(28,28,32,0.34)] px-3 py-2">
+                    <div key={runSession.sessionId} className="rounded-[var(--r-sm)] border border-[var(--glass-border)] bg-[rgba(28,28,32,0.34)] px-3 py-2">
                       <div className="flex items-center gap-2">
                         <span className="h-1.5 w-1.5 rounded-full" style={{ background: toneVar[meta.tone] }} />
-                        <span className="min-w-0 flex-1 truncate text-[var(--font-ui)] font-semibold text-[var(--text-primary)]">{task.description}</span>
-                        <span className="mono text-[var(--font-label)] uppercase tracking-[0.6px]" style={{ color: toneVar[meta.tone] }}>{meta.label}</span>
+                        <span className="min-w-0 flex-1 truncate text-body font-semibold text-[var(--text-primary)]">{runSession.run.displayName}</span>
+                        <span className="mono text-meta uppercase tracking-[0.6px]" style={{ color: toneVar[meta.tone] }}>{meta.label}</span>
                       </div>
                     </div>
                   );
                 })
               ) : (
-                <div className="rounded-[var(--r-sm)] border border-dashed border-[var(--glass-border)] px-3 py-4 text-[var(--font-ui)] text-[var(--text-muted)]">
-                  No active task rows yet
+                <div className="rounded-[var(--r-sm)] border border-dashed border-[var(--glass-border)] px-3 py-4 text-body text-[var(--text-muted)]">
+                  No child sessions yet
                 </div>
               )}
-            </div>
-            <div data-placeholder="true" className="mono mt-3 rounded-[var(--r-sm)] border border-dashed border-[var(--glass-border-hi)] px-3 py-3 text-center text-[var(--font-label)] uppercase tracking-[0.8px] text-[var(--status-amber)]">
-              Active tasks render here · PLACEHOLDER
             </div>
           </section>
         </div>
         <div className="ml-[-4px] flex min-w-0 flex-col gap-5 overflow-hidden border-l border-[var(--glass-border)] pl-6">
-          <SubAgentLanePanel />
+          <AgentRunSurface />
           <LivePulsePanel />
           <RecentSessions />
         </div>
@@ -6753,16 +10008,25 @@ function SmallButton({
 }
 
 function RecentSessions() {
-  const refreshToken = useChatHistoryStore((state) => state.sessionListRefreshToken);
-  const listSessions = useChatHistoryStore((state) => state.listSessions);
-  const loadSessionById = useChatHistoryStore((state) => state.loadSessionById);
+  const refreshToken = useSessionListRefreshToken();
+  const listSessions = listSessionCatalog;
+  const loadSessionById = openSessionInFocusedSurface;
   const setOpenDrawer = useSessionUiStore((state) => state.setOpenDrawer);
   const [sessions, setSessions] = useState<SessionMetadata[]>([]);
 
   useEffect(() => {
     let cancelled = false;
-    void listSessions().then((nextSessions) => {
-      if (!cancelled) setSessions(nextSessions.slice(0, 3));
+    void Promise.all([
+      listSessions(),
+      getSessionTrashSettings().catch(() => ({ autoPurgeEnabled: false, autoPurgeDays: 30 as const })),
+    ]).then(([nextSessions, trashSettings]) => {
+      if (!cancelled) {
+        setSessions(
+          nextSessions
+            .filter((session) => !session.archived && sessionWithinRecencyDays(session, trashSettings.autoPurgeDays))
+            .slice(0, 3),
+        );
+      }
     });
     return () => {
       cancelled = true;
@@ -6781,7 +10045,7 @@ function RecentSessions() {
         />
       ))}
       {sessions.length === 0 && (
-        <div className="mono rounded-lg border border-[var(--glass-border)] bg-[rgba(28,28,32,0.24)] px-3 py-4 text-center text-[10.5px] tracking-[0.6px] text-[var(--text-muted)]">
+        <div className="mono rounded-lg border border-[var(--glass-border)] bg-[rgba(28,28,32,0.24)] px-3 py-4 text-center text-meta tracking-[0.6px] text-[var(--text-muted)]">
           No saved sessions
         </div>
       )}
@@ -6810,12 +10074,12 @@ function PanelBlock({
           <button
             type="button"
             onClick={onRightClick}
-            className="mono text-[10px] text-[var(--text-muted)] transition hover:text-[var(--mode-accent)]"
+            className="mono text-meta text-[var(--text-muted)] transition hover:text-[var(--mode-accent)]"
           >
             {right}
           </button>
         ) : (
-          <span className="mono text-[10px] text-[var(--text-muted)]">{right}</span>
+          <span className="mono text-meta text-[var(--text-muted)]">{right}</span>
         ))}
     </>
   );
@@ -6834,21 +10098,25 @@ function ModelCenter() {
 }
 
 function SessionsView({ setActiveView }: { setActiveView: (view: ViewId) => void }) {
-  const activeSessionId = useChatHistoryStore((state) => state.sessionId);
-  const refreshToken = useChatHistoryStore((state) => state.sessionListRefreshToken);
-  const createNewSession = useChatHistoryStore((state) => state.createNewSession);
-  const loadSessionById = useChatHistoryStore((state) => state.loadSessionById);
-  const deleteSessionById = useChatHistoryStore((state) => state.deleteSessionById);
-  const deleteAllSessions = useChatHistoryStore((state) => state.deleteAllSessions);
-  const listSessions = useChatHistoryStore((state) => state.listSessions);
-  const trashedSessions = useSessionTrash().trashedSessions;
-  const refreshTrash = useSessionTrash().refresh;
-  const restoreTrash = useSessionTrash().restore;
-  const permanentlyDeleteTrash = useSessionTrash().permanentlyDelete;
-  const emptyTrash = useSessionTrash().emptyTrash;
+  const activeSessionId = useFocusedSessionId();
+  const refreshToken = useSessionListRefreshToken();
+  const createNewSession = createSessionInWorkstation;
+  const loadSessionById = openSessionInFocusedSurface;
+  const deleteSessionById = deleteSessionFromCatalog;
+  const deleteAllSessions = deleteAllSessionsFromCatalog;
+  const listSessions = listSessionCatalog;
+  const {
+    trashedSessions,
+    error: trashError,
+    refresh: refreshTrash,
+    restore: restoreTrash,
+    permanentlyDelete: permanentlyDeleteTrash,
+    emptyTrash,
+  } = useSessionTrash();
   const [sessions, setSessions] = useState<SessionMetadata[]>([]);
   const [query, setQuery] = useState("");
   const [trashOpen, setTrashOpen] = useState(false);
+  const [openError, setOpenError] = useState<string | null>(null);
 
   const reloadSessions = async () => {
     setSessions(await listSessions());
@@ -6888,30 +10156,60 @@ function SessionsView({ setActiveView }: { setActiveView: (view: ViewId) => void
   };
 
   const handleNewSession = async () => {
-    await createNewSession();
+    await createNewSession(workspaceRootForNewSession(undefined));
     await reloadSessions();
     setActiveView("chat");
   };
 
   const handleLoadSession = async (sessionId: string) => {
     await loadSessionById(sessionId);
+    const unread = useSessionAttentionStore.getState().unreadForSession(sessionId);
+    for (const record of unread) {
+      useSessionAttentionStore.getState().markRead(sessionId, record.attentionId);
+      await markSessionAttentionRead(sessionId, record.attentionId).catch(() => false);
+    }
     setActiveView("chat");
   };
 
+  const handleOpenWorkstation = async (sessionId: string) => {
+    setOpenError(null);
+    try {
+      await openSessionInWorkstation(sessionId);
+      setActiveView("chat");
+    } catch (error) {
+      setOpenError(describeError(error));
+    }
+  };
+
   const handleRestoreTrash = async (trashId: string) => {
-    await restoreTrash(trashId);
-    await reloadSessions();
+    setOpenError(null);
+    try {
+      await restoreTrash(trashId);
+      await reloadSessions();
+    } catch (error) {
+      setOpenError(describeError(error));
+    }
   };
 
   const handlePermanentDeleteTrash = async (session: TrashSessionMetadata) => {
     if (!window.confirm(`Permanently delete "${session.title}"? This cannot be undone.`)) return;
-    await permanentlyDeleteTrash(session.trashId);
+    setOpenError(null);
+    try {
+      await permanentlyDeleteTrash(session.trashId);
+    } catch (error) {
+      setOpenError(describeError(error));
+    }
   };
 
   const handleEmptyTrash = async () => {
     if (!trashedSessions.length) return;
     if (!window.confirm(`Permanently delete all ${trashedSessions.length} trashed sessions?`)) return;
-    await emptyTrash();
+    setOpenError(null);
+    try {
+      await emptyTrash();
+    } catch {
+      // useSessionTrash owns the actionable error and refreshes the visible list.
+    }
   };
 
   return (
@@ -6925,7 +10223,7 @@ function SessionsView({ setActiveView }: { setActiveView: (view: ViewId) => void
               onClick={handleDeleteAll}
               data-session-delete-all
               data-requires-confirmation="true"
-              className="rounded-[7px] border border-[rgba(255,91,91,0.34)] px-3 py-1.5 text-[11px] font-semibold tracking-[0.2px] text-[var(--status-red)]"
+              className="rounded-panel border border-[rgba(255,91,91,0.34)] px-3 py-1.5 text-ui font-semibold tracking-[0.2px] text-[var(--status-red)]"
             >
               Delete All
             </button>
@@ -6937,13 +10235,13 @@ function SessionsView({ setActiveView }: { setActiveView: (view: ViewId) => void
       />
       <div className="absolute bottom-0 left-[60px] right-0 top-12 overflow-auto px-6 py-5" data-session-library>
         <div className="mb-[22px] flex items-center gap-3.5">
-          <div className="flex h-[38px] w-80 items-center gap-2 rounded-[9px] border border-[var(--glass-border)] bg-[rgba(22,22,25,0.6)] px-3">
+          <div className="flex h-[38px] w-80 items-center gap-2 rounded-panel border border-[var(--glass-border)] bg-[rgba(22,22,25,0.6)] px-3">
             <Search size={12} className="text-[var(--text-muted)]" />
             <input
               value={query}
               onChange={(event) => setQuery(event.currentTarget.value)}
               placeholder="Search sessions..."
-              className="min-w-0 flex-1 border-0 bg-transparent text-[12px] text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)]"
+              className="min-w-0 flex-1 border-0 bg-transparent text-body text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)]"
             />
           </div>
           <div className="flex gap-1.5">
@@ -6951,13 +10249,14 @@ function SessionsView({ setActiveView }: { setActiveView: (view: ViewId) => void
           </div>
           <div className="flex-1" />
           <div className="flex items-center gap-1.5">
-            <span className="mono text-[10.5px] tracking-[0.4px] text-[var(--text-muted)]">SORT</span>
-            <button className="flex items-center gap-1.5 rounded-[7px] border border-[var(--border)] bg-[rgba(22,22,25,0.6)] px-2.5 py-1.5 text-[11.5px] text-[var(--text-secondary)]">
+            <span className="mono text-meta tracking-[0.4px] text-[var(--text-muted)]">SORT</span>
+            <button className="flex items-center gap-1.5 rounded-panel border border-[var(--border)] bg-[rgba(22,22,25,0.6)] px-2.5 py-1.5 text-ui text-[var(--text-secondary)]">
               Recent <ChevronDown size={9} />
             </button>
           </div>
         </div>
 
+        {openError && <div role="alert" className="mb-3 text-ui text-[var(--status-red)]">{openError}</div>}
         <section>
           <div className="mb-2.5 flex items-center gap-2">
             <SectionLabel>all sessions · {filtered.length}</SectionLabel>
@@ -6970,12 +10269,13 @@ function SessionsView({ setActiveView }: { setActiveView: (view: ViewId) => void
                 session={session}
                 active={session.sessionId === activeSessionId}
                 onLoad={() => void handleLoadSession(session.sessionId)}
+                onOpenWorkstation={() => void handleOpenWorkstation(session.sessionId)}
                 onDelete={(event) => void handleDelete(session, event)}
               />
             ))}
           </div>
           {filtered.length === 0 && (
-            <div className="mono rounded-[10px] border border-[var(--glass-border)] px-4 py-8 text-center text-[12px] tracking-[1px] text-[var(--text-secondary)]">
+            <div className="mono rounded-surface border border-[var(--glass-border)] px-4 py-8 text-center text-body tracking-[1px] text-[var(--text-secondary)]">
               No sessions found
             </div>
           )}
@@ -6983,6 +10283,7 @@ function SessionsView({ setActiveView }: { setActiveView: (view: ViewId) => void
         <SessionTrashSection
           open={trashOpen}
           trashedSessions={trashedSessions}
+          error={trashError}
           onToggle={() => setTrashOpen((current) => !current)}
           onRestore={(trashId) => void handleRestoreTrash(trashId)}
           onPermanentDelete={(session) => void handlePermanentDeleteTrash(session)}
@@ -6996,7 +10297,7 @@ function SessionsView({ setActiveView }: { setActiveView: (view: ViewId) => void
 function SessionFilterPill({ children, active }: { children: ReactNode; active?: boolean }) {
   return (
     <button
-      className="mono rounded-[7px] border px-3 py-1.5 text-[10.5px] font-semibold tracking-[0.4px]"
+      className="mono rounded-panel border px-3 py-1.5 text-meta font-semibold tracking-[0.4px]"
       style={{
         borderColor: active ? toneVar.accent : toneAlpha("accent", 0.34),
         background: active ? "rgba(var(--mode-accent-rgb),0.13)" : "rgba(22,22,25,0.4)",
@@ -7011,6 +10312,7 @@ function SessionFilterPill({ children, active }: { children: ReactNode; active?:
 function SessionTrashSection({
   open,
   trashedSessions,
+  error,
   onToggle,
   onRestore,
   onPermanentDelete,
@@ -7018,6 +10320,7 @@ function SessionTrashSection({
 }: {
   open: boolean;
   trashedSessions: TrashSessionMetadata[];
+  error: string | null;
   onToggle: () => void;
   onRestore: (trashId: string) => void;
   onPermanentDelete: (session: TrashSessionMetadata) => void;
@@ -7039,7 +10342,7 @@ function SessionTrashSection({
           data-session-trash-toggle
           aria-expanded={open}
           onClick={onToggle}
-          className="flex items-center gap-2 rounded-[7px] border border-[var(--glass-border)] bg-[rgba(16,16,18,0.35)] px-2.5 py-1.5 text-left"
+          className="flex items-center gap-2 rounded-panel border border-[var(--glass-border)] bg-[rgba(16,16,18,0.35)] px-2.5 py-1.5 text-left"
         >
           <ChevronDown
             size={11}
@@ -7054,11 +10357,19 @@ function SessionTrashSection({
           data-requires-confirmation="true"
           disabled={trashedSessions.length === 0}
           onClick={onEmpty}
-          className="inline-flex h-8 items-center gap-1.5 rounded-[7px] border border-[rgba(255,91,91,0.32)] bg-[rgba(255,91,91,0.06)] px-2.5 text-[11px] font-semibold text-[var(--status-red)] disabled:cursor-not-allowed disabled:opacity-45"
+          className="inline-flex h-8 items-center gap-1.5 rounded-panel border border-[rgba(255,91,91,0.32)] bg-[rgba(255,91,91,0.06)] px-2.5 text-ui font-semibold text-[var(--status-red)] disabled:cursor-not-allowed disabled:opacity-45"
         >
           <Trash2 size={12} /> Empty
         </button>
       </div>
+      {error && (
+        <div
+          role="alert"
+          className="mono mb-2.5 rounded-panel border border-[rgba(255,91,91,0.28)] bg-[rgba(255,91,91,0.05)] px-3 py-2 text-meta text-[var(--status-red)]"
+        >
+          {error}
+        </div>
+      )}
       {open && (
         <div className="grid grid-cols-3 gap-2.5" data-session-trash-list="library">
           {trashedSessions.map((session) => (
@@ -7070,7 +10381,7 @@ function SessionTrashSection({
             />
           ))}
           {trashedSessions.length === 0 && (
-            <div className="mono col-span-3 rounded-[10px] border border-[var(--glass-border)] px-4 py-7 text-center text-[12px] tracking-[1px] text-[var(--text-secondary)]">
+            <div className="mono col-span-3 rounded-surface border border-[var(--glass-border)] px-4 py-7 text-center text-body tracking-[1px] text-[var(--text-secondary)]">
               Trash is empty
             </div>
           )}
@@ -7098,28 +10409,28 @@ function SessionTrashCard({
       data-deleted-at={session.deletedAt}
       data-size-bytes={session.sizeBytes}
       data-approximate-size={session.approximateSize}
-      className="flex min-h-[118px] flex-col gap-[7px] rounded-[11px] border border-[rgba(255,91,91,0.2)] bg-[rgba(54,20,24,0.22)] px-3.5 py-3"
+      className="flex min-h-[118px] flex-col gap-[7px] rounded-surface border border-[rgba(255,91,91,0.2)] bg-[rgba(54,20,24,0.22)] px-3.5 py-3"
     >
       <div className="flex items-center gap-2">
-        <span className="mono text-[9px] font-semibold uppercase tracking-[0.7px] text-[var(--status-red)]">
+        <span className="mono text-label font-semibold uppercase tracking-[0.7px] text-[var(--status-red)]">
           Trashed
         </span>
-        <span className="mono rounded-[3px] border border-[rgba(255,91,91,0.22)] px-1.5 py-px text-[8.5px] tracking-[0.3px] text-[var(--text-muted)]">
+        <span className="mono rounded-hairline border border-[rgba(255,91,91,0.22)] px-1.5 py-px text-micro tracking-[0.3px] text-[var(--text-muted)]">
           {session.approximateSize}
         </span>
         <span className="flex-1" />
-        <span title={session.deletedAt} className="mono text-[9.5px] text-[var(--text-muted)]">
+        <span title={session.deletedAt} className="mono text-label text-[var(--text-muted)]">
           {formatSessionTimestamp(session.deletedAt)}
         </span>
       </div>
-      <div className="line-clamp-2 text-[13px] font-medium leading-[1.4] text-[var(--text-primary)]">{session.title}</div>
-      <div className="mono line-clamp-2 text-[10px] leading-[1.45] tracking-[0.3px] text-[var(--text-muted)]">{session.preview}</div>
+      <div className="line-clamp-2 text-subhead font-medium leading-[1.4] text-[var(--text-primary)]">{session.title}</div>
+      <div className="mono line-clamp-2 text-meta leading-[1.45] tracking-[0.3px] text-[var(--text-muted)]">{session.preview}</div>
       <div className="mt-auto flex items-center gap-1.5">
         <button
           type="button"
           data-trash-restore
           onClick={onRestore}
-          className="inline-flex h-7 items-center gap-1.5 rounded-[7px] border border-[rgba(var(--mode-accent-rgb),0.28)] bg-[rgba(231,229,224,0.09)] px-2 text-[10.5px] font-semibold text-[var(--mode-accent)]"
+          className="inline-flex h-7 items-center gap-1.5 rounded-panel border border-[rgba(var(--mode-accent-rgb),0.28)] bg-[rgba(231,229,224,0.09)] px-2 text-meta font-semibold text-[var(--mode-accent)]"
         >
           <ArchiveRestore size={12} /> Restore
         </button>
@@ -7130,7 +10441,7 @@ function SessionTrashCard({
           data-trash-permanent-delete
           data-requires-confirmation="true"
           onClick={onPermanentDelete}
-          className="flex h-7 w-7 items-center justify-center rounded-[7px] text-[var(--status-red)] transition hover:bg-[rgba(255,91,91,0.12)]"
+          className="flex h-7 w-7 items-center justify-center rounded-panel text-[var(--status-red)] transition hover:bg-[rgba(255,91,91,0.12)]"
         >
           <Trash2 size={13} />
         </button>
@@ -7182,11 +10493,16 @@ function WorkshopView() {
           const target = event.target as HTMLElement;
           if (!target.closest("[data-dropdown]")) setOpenDropdown(null);
         }}
-        className="absolute bottom-6 top-[60px] flex flex-col gap-[18px] overflow-auto pr-1 transition-[right] duration-300 ease-out"
+        // Capped rather than page-wide. A soul card is a filename, one line of
+        // description and a tools row; stretched across a 2000px window the
+        // description ended a third of the way in and the Edit button sat a
+        // screen away from the name it belongs to. The cap is inert once the
+        // editor opens and the column is already half the window.
+        className="absolute bottom-6 top-[60px] flex max-w-[1180px] flex-col gap-[18px] overflow-auto pr-1 transition-[right] duration-300 ease-out"
         style={{ left: 92, right: editorOpen ? "calc(50% + 18px)" : 24 }}
       >
         {lastError && (
-          <div className="rounded-[10px] border border-[rgba(255,91,91,0.35)] bg-[rgba(255,91,91,0.07)] px-3 py-2 text-[12px] text-[var(--status-red)]">
+          <div className="rounded-surface border border-[rgba(255,91,91,0.35)] bg-[rgba(255,91,91,0.07)] px-3 py-2 text-body text-[var(--status-red)]">
             {lastError}
           </div>
         )}
@@ -7226,20 +10542,20 @@ function WorkshopSectionHeader({
 
   return (
     <div className="mb-3 flex items-end gap-3.5">
-      <div className="flex h-8 w-8 items-center justify-center rounded-[9px] border" style={{ borderColor: toneAlpha(tone, 0.25), background: toneAlpha(tone, 0.08), boxShadow: `0 0 14px ${color}22` }}>
+      <div className="flex h-8 w-8 items-center justify-center rounded-panel border" style={{ borderColor: toneAlpha(tone, 0.25), background: toneAlpha(tone, 0.08), boxShadow: `0 0 14px ${color}22` }}>
         <Icon size={14} style={{ color }} />
       </div>
       <div className="flex-1">
         <div className="flex items-baseline gap-2.5">
-          <span className="text-[16px] font-semibold tracking-[0.2px] text-[var(--text-primary)]">{title}</span>
-          <span className="mono text-[11px] tracking-[0.4px]" style={{ color }}>
+          <span className="text-display font-semibold tracking-[0.2px] text-[var(--text-primary)]">{title}</span>
+          <span className="mono text-ui tracking-[0.4px]" style={{ color }}>
             {count}
           </span>
         </div>
-        <div className="mono mt-0.5 text-[10.5px] tracking-[0.25px] text-[var(--text-muted)]">{subtitle}</div>
+        <div className="mono mt-0.5 text-meta tracking-[0.25px] text-[var(--text-muted)]">{subtitle}</div>
       </div>
       {newLabel && (
-        <button onClick={onNew} className="flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-[11.5px] font-semibold tracking-[0.2px]" style={{ borderColor: toneAlpha(tone, 0.3), background: toneAlpha(tone, 0.06), color }}>
+        <button onClick={onNew} className="flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-ui font-semibold tracking-[0.2px]" style={{ borderColor: toneAlpha(tone, 0.3), background: toneAlpha(tone, 0.06), color }}>
           <Plus size={11} strokeWidth={2.2} />
           {newLabel}
         </button>
@@ -7299,25 +10615,25 @@ function SoulsSection({
         />
       </div>
       {creating && (
-        <div className="mb-2.5 flex flex-col gap-2 rounded-[14px] border border-[rgba(201,168,76,0.3)] bg-[rgba(22,22,25,0.45)] px-4 py-3">
+        <div className="mb-2.5 flex flex-col gap-2 rounded-overlay border border-[rgba(201,168,76,0.3)] bg-[rgba(22,22,25,0.45)] px-4 py-3">
           <input
             value={newName}
             onChange={(event) => setNewName(event.target.value)}
             placeholder="soul name (becomes NAME.md in cavemen/)"
-            className="rounded-[8px] border border-[var(--border)] bg-[rgba(22,22,25,0.55)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)] outline-none"
+            className="rounded-panel border border-[var(--border)] bg-[rgba(22,22,25,0.55)] px-2.5 py-1.5 text-body text-[var(--text-primary)] outline-none"
           />
           <input
             value={newDescription}
             onChange={(event) => setNewDescription(event.target.value)}
             placeholder="one-line description (optional)"
-            className="rounded-[8px] border border-[var(--border)] bg-[rgba(22,22,25,0.55)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)] outline-none"
+            className="rounded-panel border border-[var(--border)] bg-[rgba(22,22,25,0.55)] px-2.5 py-1.5 text-body text-[var(--text-primary)] outline-none"
           />
           <div className="flex justify-end gap-2">
-            <button onClick={() => setCreating(false)} className="rounded-lg border border-[var(--border)] bg-transparent px-3 py-1.5 text-[11.5px] text-[var(--text-secondary)]">Cancel</button>
+            <button onClick={() => setCreating(false)} className="rounded-lg border border-[var(--border)] bg-transparent px-3 py-1.5 text-ui text-[var(--text-secondary)]">Cancel</button>
             <button
               onClick={() => void submitCreate()}
               disabled={!newName.trim() || createBusy}
-              className="rounded-lg border-0 bg-[var(--accent-gold)] px-3 py-1.5 text-[11.5px] font-semibold text-[var(--bg-base)] disabled:opacity-40"
+              className="rounded-lg border-0 bg-[var(--accent-gold)] px-3 py-1.5 text-ui font-semibold text-[var(--bg-base)] disabled:opacity-40"
             >
               Create soul
             </button>
@@ -7335,7 +10651,7 @@ function SoulsSection({
           />
         ))}
         {loaded && souls.length === 0 && (
-          <div className="rounded-[14px] border border-dashed border-[var(--glass-border)] px-4 py-4 text-[12px] text-[var(--text-muted)]">
+          <div className="rounded-overlay border border-dashed border-[var(--glass-border)] px-4 py-4 text-body text-[var(--text-muted)]">
             No souls on disk yet — bootstrap seeds the defaults on next launch.
           </div>
         )}
@@ -7358,14 +10674,12 @@ function SoulCard({
   const editingThis = useWorkshopStore((state) => state.editor?.soulId === soul.id);
   const openEditor = useWorkshopStore((state) => state.openEditor);
   const setSoulTools = useWorkshopStore((state) => state.setSoulTools);
-  const setSoulEnabled = useWorkshopStore((state) => state.setSoulEnabled);
   const dropdownOpen = openDropdown === `${soul.id}:tools`;
-  const canToggle = !soul.canonical && !soul.structural;
   const description = soul.description.trim() || `${soul.promptFile} — no description in manifest yet.`;
 
   return (
     <div
-      className="rounded-[14px] border px-4 py-3.5 backdrop-blur-[20px] transition"
+      className="rounded-overlay border px-4 py-3.5 backdrop-blur-[20px] transition"
       style={{
         background: soul.canonical ? "linear-gradient(180deg, rgba(201,168,76,0.055), rgba(22,22,25,0.45))" : "rgba(22,22,25,0.45)",
         borderColor: editingThis ? "rgba(201,168,76,0.44)" : soul.canonical ? "rgba(201,168,76,0.22)" : "var(--glass-border)",
@@ -7378,42 +10692,33 @@ function SoulCard({
       }}
     >
       <div className="mb-2 flex items-center gap-2.5">
-        <FileText size={13} style={{ color: soul.canonical ? toneVar.gold : soul.enabled ? "var(--text-secondary)" : "var(--text-muted)" }} />
-        <span className="mono text-[13px] font-semibold text-[var(--text-primary)]">{soul.promptFile}</span>
-        {soul.canonical && <Badge tone="gold">CANON</Badge>}
+        <FileText size={13} style={{ color: soul.canonical ? toneVar.gold : "var(--text-secondary)" }} />
+        <span className="mono text-subhead font-semibold text-[var(--text-primary)]">{soul.promptFile}</span>
+        {soul.canonical && <Badge tone="gold">MAIN AGENT</Badge>}
         {!soul.canonical && soul.structural && <Badge tone="blue">SYSTEM</Badge>}
         {!soul.promptExists && <Badge tone="gold">NO PROMPT FILE</Badge>}
         {soul.memoryAccess && (
           <span className="flex items-center gap-1">
             <Layers size={10} className="text-[var(--accent-blue)]" />
-            <span className="mono text-[9.5px] font-semibold tracking-[0.4px] text-[var(--accent-blue)]">MEMORY</span>
+            <span className="mono text-label font-semibold tracking-[0.4px] text-[var(--accent-blue)]">MEMORY</span>
           </span>
         )}
         <span className="flex-1" />
-        <button
-          onClick={() => {
-            if (canToggle) void setSoulEnabled(soul.id, !soul.enabled);
-          }}
-          disabled={!canToggle}
-          title={canToggle ? (soul.enabled ? "Disable for delegation" : "Enable for delegation") : "Always active"}
-          className={cn("flex items-center gap-1.5 rounded-[7px] border-0 bg-transparent px-1", canToggle && "cursor-pointer")}
-        >
-          <StatusDot tone={soul.enabled ? "green" : "muted"} size={5} pulse={soul.enabled} />
-          <span className="mono text-[9.5px] font-semibold tracking-[0.4px]" style={{ color: soul.enabled ? toneVar.green : toneVar.muted }}>
-            {soul.enabled ? "ACTIVE" : "DISABLED"}
-          </span>
-        </button>
-        <button onClick={() => void openEditor(soul.id)} className="ml-2.5 flex items-center gap-1 rounded-[7px] border-0 bg-[var(--accent-gold)] px-2.5 py-1.5 text-[11px] font-semibold text-[var(--bg-base)] shadow-[0_0_10px_rgba(201,168,76,0.25)]">
+        {/* Every card read ACTIVE with a pulsing green dot, on a list where
+            nothing was ever anything else -- and the toggle underneath it did
+            not gate delegation either. A status light that cannot report a
+            second state is decoration. */}
+        <button onClick={() => void openEditor(soul.id)} className="flex items-center gap-1 rounded-panel border-0 bg-[var(--accent-gold)] px-2.5 py-1.5 text-ui font-semibold text-[var(--bg-base)] shadow-[0_0_10px_rgba(201,168,76,0.25)]">
           <PenLine size={10} strokeWidth={2.2} />
           Edit
         </button>
       </div>
-      <div className="mb-3 pl-[23px] text-[12px] leading-[1.55] text-[var(--text-secondary)]">{description}</div>
+      <div className="mb-3 pl-[23px] text-body leading-[1.55] text-[var(--text-secondary)]">{description}</div>
       <div className={cn("grid gap-2.5 pl-[23px] transition-[grid-template-columns] duration-300", stacked ? "grid-cols-1" : "grid-cols-2")}>
         {soul.canonical ? (
-          <div className="mono flex items-center gap-2 rounded-[9px] border border-[var(--border)] bg-[rgba(22,22,25,0.55)] px-2.5 py-2 text-[11px] text-[var(--text-muted)]">
+          <div className="mono flex items-center gap-2 rounded-panel border border-[var(--border)] bg-[rgba(22,22,25,0.55)] px-2.5 py-2 text-ui text-[var(--text-muted)]">
             <Cpu size={11} className="shrink-0 text-[var(--mode-accent)]" />
-            main agent · full toolset · edits gated by the permission layer
+            full toolset · edits gated by the permission layer
           </div>
         ) : (
           <WorkshopDropdown
@@ -7472,7 +10777,7 @@ function WorkshopDropdown({
           event.stopPropagation();
           setOpenDropdown(open ? null : ddKey);
         }}
-        className="flex w-full items-center gap-2 rounded-[9px] border px-2.5 py-2 text-left transition"
+        className="flex w-full items-center gap-2 rounded-panel border px-2.5 py-2 text-left transition"
         style={{
           borderColor: open ? toneAlpha(tone, 0.38) : "var(--border)",
           background: open ? toneAlpha(tone, 0.07) : "rgba(22,22,25,0.55)",
@@ -7484,15 +10789,15 @@ function WorkshopDropdown({
           <Icon size={11} />
         </span>
         <span className="min-w-0 flex-1">
-          <span className="mono mb-[3px] block text-[8.5px] uppercase leading-none tracking-[0.5px] text-[var(--text-muted)]">{label}</span>
-          <span className="mono block truncate text-[11px] font-medium leading-none text-[var(--text-primary)]">{value}</span>
+          <span className="mono mb-[3px] block text-micro uppercase leading-none tracking-[0.5px] text-[var(--text-muted)]">{label}</span>
+          <span className="mono block truncate text-ui font-medium leading-none text-[var(--text-primary)]">{value}</span>
         </span>
         <ChevronDown size={11} style={{ color, transform: open ? "rotate(180deg)" : undefined }} />
       </button>
       {open && (
-        <div className="absolute left-0 right-0 top-[calc(100%+6px)] z-30 max-h-[260px] overflow-auto rounded-[10px] border bg-[rgba(21,21,24,0.96)] p-1.5 shadow-[0_18px_40px_rgba(0,0,0,0.55)] backdrop-blur-[24px]" style={{ borderColor: toneAlpha(tone, 0.25) }}>
+        <div className="absolute left-0 right-0 top-[calc(100%+6px)] z-30 max-h-[260px] overflow-auto rounded-surface border bg-[rgba(21,21,24,0.96)] p-1.5 shadow-[0_18px_40px_rgba(0,0,0,0.55)] backdrop-blur-[24px]" style={{ borderColor: toneAlpha(tone, 0.25) }}>
           {options.length === 0 && (
-            <div className="mono px-2.5 py-2 text-[11px] text-[var(--text-muted)]">no options available</div>
+            <div className="mono px-2.5 py-2 text-ui text-[var(--text-muted)]">no options available</div>
           )}
           {options.map((option) => {
             const isSelected = selected.includes(option);
@@ -7506,10 +10811,10 @@ function WorkshopDropdown({
                 className="flex w-full cursor-pointer items-center gap-2 rounded-md border-0 px-2.5 py-2 text-left"
                 style={{ background: isSelected ? toneAlpha(tone, 0.1) : "transparent" }}
               >
-                <span className="flex h-3 w-3 items-center justify-center rounded-[3px] border" style={{ borderColor: isSelected ? color : "var(--border)", background: isSelected ? color : "transparent" }}>
-                  {isSelected && <span className="h-[5px] w-[5px] rounded-[1px] bg-[var(--bg-base)]" />}
+                <span className="flex h-3 w-3 items-center justify-center rounded-hairline border" style={{ borderColor: isSelected ? color : "var(--border)", background: isSelected ? color : "transparent" }}>
+                  {isSelected && <span className="h-[5px] w-[5px] rounded-hairline bg-[var(--bg-base)]" />}
                 </span>
-                <span className={cn("mono flex-1 text-[11px]", isSelected ? "font-semibold text-[var(--text-primary)]" : "text-[var(--text-secondary)]")}>{option}</span>
+                <span className={cn("mono flex-1 text-ui", isSelected ? "font-semibold text-[var(--text-primary)]" : "text-[var(--text-secondary)]")}>{option}</span>
               </button>
             );
           })}
@@ -7521,7 +10826,7 @@ function WorkshopDropdown({
 
 function Badge({ children, tone }: { children: ReactNode; tone: Tone }) {
   return (
-    <span className="mono rounded-[3px] px-[7px] py-0.5 text-[9px] font-bold tracking-[0.5px]" style={{ background: toneAlpha(tone, 0.14), color: toneVar[tone] }}>
+    <span className="mono rounded-hairline px-[7px] py-0.5 text-label font-bold tracking-[0.5px]" style={{ background: toneAlpha(tone, 0.14), color: toneVar[tone] }}>
       {children}
     </span>
   );
@@ -7536,6 +10841,8 @@ interface PulseFormState {
   startAtMinute: number;
   missedRunBehavior: PulseRecord["missedRunBehavior"];
   taskDescription: string;
+  modelKey: string;
+  permissionMode: "" | "ask" | "autonomous" | "fafo";
 }
 
 function pulseFormFrom(pulse: PulseRecord): PulseFormState {
@@ -7548,6 +10855,8 @@ function pulseFormFrom(pulse: PulseRecord): PulseFormState {
     startAtMinute: pulse.startAtMinute,
     missedRunBehavior: pulse.missedRunBehavior,
     taskDescription: pulse.taskDescription ?? "",
+    modelKey: "",
+    permissionMode: "",
   };
 }
 
@@ -7559,6 +10868,7 @@ function PulseForm({
   submitLabel,
   onSubmit,
   onCancel,
+  creation,
 }: {
   form: PulseFormState;
   setForm: (next: PulseFormState) => void;
@@ -7567,13 +10877,15 @@ function PulseForm({
   submitLabel: string;
   onSubmit: () => void;
   onCancel: () => void;
+  creation?: boolean;
 }) {
-  const fieldClass = "rounded-[8px] border border-[var(--border)] bg-[rgba(22,22,25,0.55)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)] outline-none";
-  const labelClass = "mono text-[9px] uppercase tracking-[0.5px] text-[var(--text-muted)]";
+  const catalog = useModelCatalogStore((state) => state.catalog);
+  const fieldClass = "rounded-panel border border-[var(--border)] bg-[rgba(22,22,25,0.55)] px-2.5 py-1.5 text-body text-[var(--text-primary)] outline-none";
+  const labelClass = "mono text-label uppercase tracking-[0.5px] text-[var(--text-muted)]";
   const needsDescription = form.behavior === "custom_task";
 
   return (
-    <div className="flex flex-col gap-2 rounded-[14px] border border-[rgba(79,157,217,0.3)] bg-[rgba(22,22,25,0.45)] px-4 py-3">
+    <div className="flex flex-col gap-2 rounded-overlay border border-[rgba(79,157,217,0.3)] bg-[rgba(22,22,25,0.45)] px-4 py-3">
       <div className="grid grid-cols-2 gap-2">
         <label className="flex flex-col gap-1">
           <span className={labelClass}>title</span>
@@ -7644,12 +10956,44 @@ function PulseForm({
           />
         </label>
       )}
+      {creation && (
+        <div className="grid grid-cols-2 gap-2">
+          <label className="flex flex-col gap-1">
+            <span className={labelClass}>model</span>
+            <Dropdown
+              value={form.modelKey}
+              placeholder="Select a model"
+              onChange={(value) => setForm({ ...form, modelKey: value })}
+              triggerClassName={fieldClass}
+              options={catalog.models.map((model) => ({
+                value: model.key,
+                label: `${model.label} · ${model.providerLabel}`,
+                disabled: model.availability !== "available" || model.missing === true,
+              }))}
+            />
+          </label>
+          <label className="flex flex-col gap-1">
+            <span className={labelClass}>permission mode</span>
+            <Dropdown
+              value={form.permissionMode}
+              placeholder="Select permission mode"
+              onChange={(value) => setForm({ ...form, permissionMode: value as PulseFormState["permissionMode"] })}
+              triggerClassName={fieldClass}
+              options={[
+                { value: "ask", label: "Ask — unavailable for Pulse", disabled: true },
+                { value: "autonomous", label: "Autonomous" },
+                { value: "fafo", label: "FAFO" },
+              ]}
+            />
+          </label>
+        </div>
+      )}
       <div className="flex justify-end gap-2">
-        <button onClick={onCancel} className="rounded-lg border border-[var(--border)] bg-transparent px-3 py-1.5 text-[11.5px] text-[var(--text-secondary)]">Cancel</button>
+        <button onClick={onCancel} className="rounded-lg border border-[var(--border)] bg-transparent px-3 py-1.5 text-ui text-[var(--text-secondary)]">Cancel</button>
         <button
           onClick={onSubmit}
-          disabled={busy || !form.title.trim() || (needsDescription && !form.taskDescription.trim())}
-          className="rounded-lg border-0 bg-[var(--accent-blue)] px-3 py-1.5 text-[11.5px] font-semibold text-[var(--bg-base)] disabled:opacity-40"
+          disabled={busy || !form.title.trim() || (needsDescription && !form.taskDescription.trim()) || (creation && (!form.modelKey || !form.permissionMode))}
+          className="rounded-lg border-0 bg-[var(--accent-blue)] px-3 py-1.5 text-ui font-semibold text-[var(--bg-base)] disabled:opacity-40"
         >
           {submitLabel}
         </button>
@@ -7667,6 +11011,8 @@ const NEW_PULSE_FORM: PulseFormState = {
   startAtMinute: 0,
   missedRunBehavior: "skip",
   taskDescription: "",
+  modelKey: "",
+  permissionMode: "",
 };
 
 function PulsesSection() {
@@ -7681,6 +11027,8 @@ function PulsesSection() {
   const running = pulses.filter((pulse) => pulse.enabled).length;
 
   async function submitCreate() {
+    const model = useModelCatalogStore.getState().catalog.modelsByKey[createForm.modelKey];
+    if (!model || !["autonomous", "fafo"].includes(createForm.permissionMode)) return;
     setBusy(true);
     try {
       const input: PulseCreateInput = {
@@ -7692,6 +11040,13 @@ function PulsesSection() {
         startAtMinute: createForm.startAtMinute,
         missedRunBehavior: createForm.missedRunBehavior,
         taskDescription: createForm.taskDescription.trim() || undefined,
+        modelBinding: {
+          kind: model.kind,
+          providerId: model.providerId,
+          modelId: model.modelId,
+          contextMax: model.contextMax ?? 1,
+        },
+        permissionMode: createForm.permissionMode as "autonomous" | "fafo",
         deferWhenBusy: true,
         enabled: true,
       };
@@ -7716,7 +11071,7 @@ function PulsesSection() {
         newLabel="New pulse"
         onNew={() => setCreating((value) => !value)}
       />
-      {lastError && <div className="mb-2 text-[11.5px] text-[var(--status-red)]">{lastError}</div>}
+      {lastError && <div className="mb-2 text-ui text-[var(--status-red)]">{lastError}</div>}
       {creating && (
         <div className="mb-2.5">
           <PulseForm
@@ -7727,6 +11082,7 @@ function PulsesSection() {
             submitLabel="Create pulse"
             onSubmit={() => void submitCreate()}
             onCancel={() => setCreating(false)}
+            creation
           />
         </div>
       )}
@@ -7735,8 +11091,8 @@ function PulsesSection() {
           <WorkshopPulseCard key={pulse.id} pulse={pulse} behaviors={behaviors} lastRun={runs.find((run) => run.pulseId === pulse.id) ?? null} />
         ))}
         {pulses.length === 0 && !creating && (
-          <div className="rounded-[14px] border border-dashed border-[var(--glass-border)] px-4 py-4 text-[12px] text-[var(--text-muted)]">
-            No pulses yet. Create one here or with /loop in chat.
+          <div className="rounded-overlay border border-dashed border-[var(--glass-border)] px-4 py-4 text-body text-[var(--text-muted)]">
+            No pulses yet. Create a dedicated scheduled CAVEMAN session here.
           </div>
         )}
       </div>
@@ -7751,12 +11107,13 @@ function WorkshopPulseCard({
 }: {
   pulse: PulseRecord;
   behaviors: PulseBehaviorDescriptor[];
-  lastRun: { status: string; summary: string | null; error: string | null } | null;
+  lastRun: { status: string; summary: string | null; error: string | null; deferReason: string | null } | null;
 }) {
   const setEnabled = usePulseStore((state) => state.setEnabled);
   const runNow = usePulseStore((state) => state.runNow);
   const deletePulse = usePulseStore((state) => state.deletePulse);
   const updatePulse = usePulseStore((state) => state.updatePulse);
+  const loadSessionById = openSessionInFocusedSurface;
   const [editing, setEditing] = useState(false);
   const [form, setForm] = useState<PulseFormState>(() => pulseFormFrom(pulse));
   const [busy, setBusy] = useState(false);
@@ -7784,21 +11141,21 @@ function WorkshopPulseCard({
   }
 
   return (
-    <div className="rounded-[14px] border bg-[rgba(22,22,25,0.45)] px-4 py-3 transition" style={{ borderColor: editing ? "rgba(79,157,217,0.44)" : "var(--glass-border)", boxShadow: editing ? "0 0 0 1px rgba(79,157,217,0.13), 0 0 28px rgba(79,157,217,0.12)" : "none" }}>
+    <div className="rounded-overlay border bg-[rgba(22,22,25,0.45)] px-4 py-3 transition" style={{ borderColor: editing ? "rgba(79,157,217,0.44)" : "var(--glass-border)", boxShadow: editing ? "0 0 0 1px rgba(79,157,217,0.13), 0 0 28px rgba(79,157,217,0.12)" : "none" }}>
       <div className="mb-1.5 flex items-center gap-2.5">
         <Clock size={13} style={{ color: pulse.enabled ? toneVar.blue : toneVar.muted }} />
-        <span className="text-[13px] font-semibold" style={{ color: pulse.enabled ? "var(--text-primary)" : "var(--text-muted)" }}>{pulse.title}</span>
-        <span className="mono rounded-[3px] bg-[rgba(79,157,217,0.11)] px-[7px] py-[1.5px] text-[9.5px] font-semibold tracking-[0.4px] text-[var(--accent-blue)]">{workshopPulseSchedule(pulse)}</span>
+        <span className="text-subhead font-semibold" style={{ color: pulse.enabled ? "var(--text-primary)" : "var(--text-muted)" }}>{pulse.title}</span>
+        <span className="mono rounded-hairline bg-[rgba(79,157,217,0.11)] px-[7px] py-[1.5px] text-label font-semibold tracking-[0.4px] text-[var(--accent-blue)]">{workshopPulseSchedule(pulse)}</span>
         {pulse.pausedReason && <Badge tone="gold">{pulse.pausedReason}</Badge>}
         <span className="flex-1" />
         {pulse.enabled && <StatusDot tone="blue" pulse size={5} />}
-        <span className="mono text-[10px] tracking-[0.3px]" style={{ color: pulse.enabled ? toneVar.blue : toneVar.muted }}>
+        <span className="mono text-meta tracking-[0.3px]" style={{ color: pulse.enabled ? toneVar.blue : toneVar.muted }}>
           {pulse.enabled ? `next ${workshopRelativeTime(pulse.nextRunAt)}` : "paused"}
         </span>
         <button
           title={pulse.enabled ? "Pause" : "Resume"}
           onClick={() => void setEnabled(pulse.id, !pulse.enabled)}
-          className="ml-1.5 flex h-[26px] w-[26px] items-center justify-center rounded-[7px] border border-[var(--border)] bg-transparent text-[var(--text-secondary)]"
+          className="ml-1.5 flex h-[26px] w-[26px] items-center justify-center rounded-panel border border-[var(--border)] bg-transparent text-[var(--text-secondary)]"
         >
           {pulse.enabled ? <Pause size={11} /> : <Play size={11} />}
         </button>
@@ -7806,25 +11163,27 @@ function WorkshopPulseCard({
           title="Run now"
           onClick={() => void runNow(pulse.id)}
           disabled={!pulse.enabled}
-          className="flex h-[26px] w-[26px] items-center justify-center rounded-[7px] border border-[var(--border)] bg-transparent text-[var(--text-secondary)] disabled:opacity-40"
+          className="flex h-[26px] w-[26px] items-center justify-center rounded-panel border border-[var(--border)] bg-transparent text-[var(--text-secondary)] disabled:opacity-40"
         >
           <RefreshCw size={11} />
         </button>
         <button
           title="Delete"
           onClick={() => void deletePulse(pulse.id)}
-          className="flex h-[26px] w-[26px] items-center justify-center rounded-[7px] border border-[var(--border)] bg-transparent text-[var(--status-red)]"
+          className="flex h-[26px] w-[26px] items-center justify-center rounded-panel border border-[var(--border)] bg-transparent text-[var(--status-red)]"
         >
           <Trash2 size={11} />
         </button>
         <OutlineAction tone="blue" onClick={() => { setForm(pulseFormFrom(pulse)); setEditing((value) => !value); }}>Edit</OutlineAction>
+        <OutlineAction tone="blue" onClick={() => void loadSessionById(pulse.sessionId)}>Open session</OutlineAction>
       </div>
-      {description && <div className="pl-[23px] text-[12px] leading-[1.5] text-[var(--text-secondary)]">{description}</div>}
+      {description && <div className="pl-[23px] text-body leading-[1.5] text-[var(--text-secondary)]">{description}</div>}
       {lastRun && (
-        <div className="mono mt-1 pl-[23px] text-[10px] tracking-[0.3px] text-[var(--text-muted)]">
+        <div className="mono mt-1 pl-[23px] text-meta tracking-[0.3px] text-[var(--text-muted)]">
           last run: {lastRun.status}
           {lastRun.summary ? ` · ${lastRun.summary}` : ""}
           {lastRun.error ? ` · ${lastRun.error}` : ""}
+          {lastRun.deferReason ? ` · ${lastRun.deferReason}` : ""}
         </div>
       )}
       {editing && (
@@ -7880,25 +11239,25 @@ function SkillsSection() {
         onNew={() => setCreating((value) => !value)}
       />
       {creating && (
-        <div className="mb-2.5 flex flex-col gap-2 rounded-[14px] border border-[rgba(var(--mode-accent-rgb),0.3)] bg-[rgba(22,22,25,0.45)] px-4 py-3">
+        <div className="mb-2.5 flex flex-col gap-2 rounded-overlay border border-[rgba(var(--mode-accent-rgb),0.3)] bg-[rgba(22,22,25,0.45)] px-4 py-3">
           <input
             value={newName}
             onChange={(event) => setNewName(event.target.value)}
             placeholder="skill name (becomes name.md in skills/)"
-            className="rounded-[8px] border border-[var(--border)] bg-[rgba(22,22,25,0.55)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)] outline-none"
+            className="rounded-panel border border-[var(--border)] bg-[rgba(22,22,25,0.55)] px-2.5 py-1.5 text-body text-[var(--text-primary)] outline-none"
           />
           <input
             value={newDescription}
             onChange={(event) => setNewDescription(event.target.value)}
             placeholder="trigger conditions — when should this skill be used? (optional)"
-            className="rounded-[8px] border border-[var(--border)] bg-[rgba(22,22,25,0.55)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)] outline-none"
+            className="rounded-panel border border-[var(--border)] bg-[rgba(22,22,25,0.55)] px-2.5 py-1.5 text-body text-[var(--text-primary)] outline-none"
           />
           <div className="flex justify-end gap-2">
-            <button onClick={() => setCreating(false)} className="rounded-lg border border-[var(--border)] bg-transparent px-3 py-1.5 text-[11.5px] text-[var(--text-secondary)]">Cancel</button>
+            <button onClick={() => setCreating(false)} className="rounded-lg border border-[var(--border)] bg-transparent px-3 py-1.5 text-ui text-[var(--text-secondary)]">Cancel</button>
             <button
               onClick={() => void submitCreate()}
               disabled={!newName.trim() || createBusy}
-              className="rounded-lg border-0 bg-[var(--mode-accent)] px-3 py-1.5 text-[11.5px] font-semibold text-[var(--bg-base)] disabled:opacity-40"
+              className="rounded-lg border-0 bg-[var(--mode-accent)] px-3 py-1.5 text-ui font-semibold text-[var(--bg-base)] disabled:opacity-40"
             >
               Create skill
             </button>
@@ -7910,7 +11269,7 @@ function SkillsSection() {
           <SkillCard key={`${skill.origin}:${skill.id}`} skill={skill} />
         ))}
         {loaded && skills.length === 0 && (
-          <div className="rounded-[14px] border border-dashed border-[var(--glass-border)] px-4 py-4 text-[12px] leading-[1.6] text-[var(--text-muted)]">
+          <div className="rounded-overlay border border-dashed border-[var(--glass-border)] px-4 py-4 text-body leading-[1.6] text-[var(--text-muted)]">
             No skills on disk yet. Skills are markdown files in the data root&apos;s <span className="mono">skills/</span> directory — write one from the
             template there, or ask the agent to author one (they land in <span className="mono">skills/sandbox/</span> until promoted).
           </div>
@@ -7925,22 +11284,22 @@ function SkillCard({ skill }: { skill: SkillSummary }) {
   const invocable = skill.origin !== "sandbox";
 
   return (
-    <div className="rounded-[14px] border bg-[rgba(22,22,25,0.45)] px-4 py-3 transition" style={{ borderColor: "var(--glass-border)" }}>
+    <div className="rounded-overlay border bg-[rgba(22,22,25,0.45)] px-4 py-3 transition" style={{ borderColor: "var(--glass-border)" }}>
       <div className="mb-1.5 flex items-center gap-2.5">
         <Sparkles size={13} style={{ color: invocable ? toneVar.accent : toneVar.muted }} />
-        <span className="mono text-[13px] font-semibold text-[var(--text-primary)]">{skill.name}</span>
+        <span className="mono text-subhead font-semibold text-[var(--text-primary)]">{skill.name}</span>
         <Badge tone={tone}>{skill.origin.toUpperCase()}</Badge>
         {skill.confidence !== null && (
-          <span className="mono text-[9.5px] tracking-[0.4px] text-[var(--text-muted)]">conf {skill.confidence.toFixed(2)}</span>
+          <span className="mono text-label tracking-[0.4px] text-[var(--text-muted)]">conf {skill.confidence.toFixed(2)}</span>
         )}
         <span className="flex-1" />
-        <span className="mono text-[10px] tracking-[0.3px] text-[var(--text-muted)]">
+        <span className="mono text-meta tracking-[0.3px] text-[var(--text-muted)]">
           {invocable ? `/${skill.id}` : "sandboxed · not invocable until promoted"}
         </span>
       </div>
-      {skill.description && <div className="pl-[23px] text-[12px] leading-[1.5] text-[var(--text-secondary)]">{skill.description}</div>}
+      {skill.description && <div className="pl-[23px] text-body leading-[1.5] text-[var(--text-secondary)]">{skill.description}</div>}
       {skill.shadowsDuplicate && (
-        <div className="mono mt-1 pl-[23px] text-[10px] text-[var(--status-amber)]">
+        <div className="mono mt-1 pl-[23px] text-meta text-[var(--status-amber)]">
           shadows a same-name skill in a lower-priority directory
         </div>
       )}
@@ -7950,7 +11309,7 @@ function SkillCard({ skill }: { skill: SkillSummary }) {
 
 function OutlineAction({ tone, children, onClick }: { tone: Tone; children: ReactNode; onClick: () => void }) {
   return (
-    <button onClick={onClick} className="ml-2.5 flex items-center gap-1 rounded-[7px] border bg-transparent px-2.5 py-1.5 text-[11px] font-semibold" style={{ borderColor: toneAlpha(tone, 0.31), color: toneVar[tone] }}>
+    <button onClick={onClick} className="ml-2.5 flex items-center gap-1 rounded-panel border bg-transparent px-2.5 py-1.5 text-ui font-semibold" style={{ borderColor: toneAlpha(tone, 0.31), color: toneVar[tone] }}>
       <PenLine size={10} strokeWidth={2.2} />
       {children}
     </button>
@@ -7970,7 +11329,7 @@ function SoulEditorPanel() {
 
   return (
     <div
-      className="absolute bottom-6 right-6 top-[60px] z-30 flex flex-col overflow-hidden rounded-[18px] border bg-[rgba(20,20,23,0.86)] shadow-[0_24px_60px_rgba(0,0,0,0.55)] backdrop-blur-[40px] transition-transform duration-300 ease-out"
+      className="absolute bottom-6 right-6 top-[60px] z-30 flex flex-col overflow-hidden rounded-overlay border bg-[rgba(20,20,23,0.86)] shadow-[0_24px_60px_rgba(0,0,0,0.55)] backdrop-blur-[40px] transition-transform duration-300 ease-out"
       style={{
         width: "calc(50% - 42px)",
         transform: open ? "translateX(0)" : "translateX(calc(100% + 24px))",
@@ -7981,33 +11340,33 @@ function SoulEditorPanel() {
         <>
           <div className="flex items-center gap-2.5 border-b border-[var(--glass-border)] px-[18px] py-3.5">
             <FileText size={13} style={{ color: toneVar.gold }} />
-            <span className="text-[14px] font-semibold text-[var(--text-primary)]">{soul?.promptFile ?? editor.soulId}</span>
+            <span className="text-title font-semibold text-[var(--text-primary)]">{soul?.promptFile ?? editor.soulId}</span>
             <Badge tone="gold">{canonical ? "CANONICAL" : "SOUL"}</Badge>
             <span className="flex-1" />
-            <span className="mono flex items-center gap-1 truncate text-[10px] text-[var(--text-muted)]" title={editor.path}>
+            <span className="mono flex items-center gap-1 truncate text-meta text-[var(--text-muted)]" title={editor.path}>
               <Shield size={10} className={canonical ? "text-[var(--status-amber)]" : undefined} />
               {editor.path || "resolving path"}
             </span>
-            <button onClick={closeEditor} className="ml-1.5 flex h-[26px] w-[26px] items-center justify-center rounded-[7px] border border-[var(--border)] bg-transparent text-[var(--text-secondary)]">
+            <button onClick={closeEditor} className="ml-1.5 flex h-[26px] w-[26px] items-center justify-center rounded-panel border border-[var(--border)] bg-transparent text-[var(--text-secondary)]">
               <X size={14} />
             </button>
           </div>
           {editor.error && (
-            <div className="border-b border-[var(--glass-border)] px-[18px] py-2 text-[11.5px] text-[var(--status-amber)]">{editor.error}</div>
+            <div className="border-b border-[var(--glass-border)] px-[18px] py-2 text-ui text-[var(--status-amber)]">{editor.error}</div>
           )}
           {soul && !soul.canonical && <SoulManifestEditor key={soul.id} soul={soul} />}
           {editor.loading ? (
-            <div className="mono flex-1 px-[22px] py-4 text-[11.5px] text-[var(--text-muted)]">loading prompt from disk…</div>
+            <div className="mono flex-1 px-[22px] py-4 text-ui text-[var(--text-muted)]">loading prompt from disk…</div>
           ) : (
             <textarea
               value={editor.draft}
               onChange={(event) => setEditorDraft(event.target.value)}
               spellCheck={false}
-              className="mono flex-1 resize-none border-0 bg-transparent px-[22px] py-4 text-[11.5px] leading-[1.7] tracking-[0.15px] text-[var(--text-primary)] outline-none"
+              className="mono flex-1 resize-none border-0 bg-transparent px-[22px] py-4 text-ui leading-[1.7] tracking-[0.15px] text-[var(--text-primary)] outline-none"
             />
           )}
           <div className="flex items-center gap-2.5 border-t border-[var(--glass-border)] px-[18px] py-3">
-            <span className="mono text-[10px] tracking-[0.3px] text-[var(--text-muted)]">
+            <span className="mono text-meta tracking-[0.3px] text-[var(--text-muted)]">
               {dirty ? "unsaved changes" : canonical ? "saved prompts apply to every new conversation" : "saved prompts apply to every new delegation"}
             </span>
             <span className="flex-1" />
@@ -8016,14 +11375,14 @@ function SoulEditorPanel() {
                 if (editor) setEditorDraft(editor.original);
                 closeEditor();
               }}
-              className="rounded-lg border border-[var(--border)] bg-transparent px-3.5 py-1.5 text-[11.5px] font-medium text-[var(--text-secondary)]"
+              className="rounded-lg border border-[var(--border)] bg-transparent px-3.5 py-1.5 text-ui font-medium text-[var(--text-secondary)]"
             >
               Cancel
             </button>
             <button
               onClick={() => void saveEditor()}
               disabled={!dirty || editor.saving || editor.loading}
-              className="rounded-lg border-0 px-3.5 py-1.5 text-[11.5px] font-semibold text-[var(--bg-base)] disabled:opacity-40"
+              className="rounded-lg border-0 px-3.5 py-1.5 text-ui font-semibold text-[var(--bg-base)] disabled:opacity-40"
               style={{ background: toneVar.gold, boxShadow: `0 0 14px ${toneVar.gold}44` }}
             >
               {editor.saving ? "Saving…" : "Save soul"}
@@ -8055,7 +11414,7 @@ function SoulManifestEditor({ soul }: { soul: SoulView }) {
 
   return (
     <div className="flex flex-col gap-2 border-b border-[var(--glass-border)] bg-[rgba(22,22,25,0.3)] px-[18px] py-3">
-      <div className="mono flex items-center gap-2 text-[9px] uppercase tracking-[0.5px] text-[var(--text-muted)]">
+      <div className="mono flex items-center gap-2 text-label uppercase tracking-[0.5px] text-[var(--text-muted)]">
         <Layers size={10} className="text-[var(--accent-gold)]" />
         Manifest — description &amp; tags
       </div>
@@ -8064,21 +11423,21 @@ function SoulManifestEditor({ soul }: { soul: SoulView }) {
         onChange={(event) => setDescription(event.target.value)}
         rows={2}
         placeholder="one-line description shown on the soul card and delegation menu"
-        className="resize-none rounded-[8px] border border-[var(--border)] bg-[rgba(22,22,25,0.55)] px-2.5 py-1.5 text-[11.5px] leading-[1.5] text-[var(--text-primary)] outline-none"
+        className="resize-none rounded-panel border border-[var(--border)] bg-[rgba(22,22,25,0.55)] px-2.5 py-1.5 text-ui leading-[1.5] text-[var(--text-primary)] outline-none"
       />
       <input
         value={tagsText}
         onChange={(event) => setTagsText(event.target.value)}
         placeholder="comma, separated, tags"
-        className="mono rounded-[8px] border border-[var(--border)] bg-[rgba(22,22,25,0.55)] px-2.5 py-1.5 text-[11px] text-[var(--text-primary)] outline-none"
+        className="mono rounded-panel border border-[var(--border)] bg-[rgba(22,22,25,0.55)] px-2.5 py-1.5 text-ui text-[var(--text-primary)] outline-none"
       />
       <div className="flex items-center gap-2">
-        <span className="mono text-[9.5px] tracking-[0.3px] text-[var(--text-muted)]">{dirty ? "unsaved manifest changes" : "manifest saved"}</span>
+        <span className="mono text-label tracking-[0.3px] text-[var(--text-muted)]">{dirty ? "unsaved manifest changes" : "manifest saved"}</span>
         <span className="flex-1" />
         <button
           onClick={() => void save()}
           disabled={!dirty || busy}
-          className="rounded-lg border px-3 py-1 text-[11px] font-semibold disabled:opacity-40"
+          className="rounded-lg border px-3 py-1 text-ui font-semibold disabled:opacity-40"
           style={{ borderColor: toneAlpha("gold", 0.32), background: toneAlpha("gold", 0.08), color: toneVar.gold }}
         >
           {busy ? "Saving…" : "Save details"}
@@ -8088,39 +11447,76 @@ function SoulManifestEditor({ soul }: { soul: SoulView }) {
   );
 }
 
+type SettingsSectionId =
+  | "personalization"
+  | "workspace"
+  | "containment"
+  | "session-trash"
+  | "request-capture"
+  | "data-portability"
+  | "permissions"
+  | "danger";
+
+const SETTINGS_SECTIONS: Array<{
+  id: SettingsSectionId;
+  label: string;
+  icon: LucideIcon;
+  danger?: boolean;
+}> = [
+  { id: "personalization", label: "Personalization", icon: PenLine },
+  { id: "workspace", label: "Workspace", icon: Grid2X2 },
+  { id: "containment", label: "Containment", icon: Lock },
+  { id: "session-trash", label: "Session Trash", icon: Trash2 },
+  { id: "request-capture", label: "Request Capture", icon: FileText },
+  { id: "data-portability", label: "Data Portability", icon: ArchiveRestore },
+  { id: "permissions", label: "Permissions", icon: Shield },
+  { id: "danger", label: "Danger Zone", icon: X, danger: true },
+];
+
 function SettingsView() {
+  const [activeSection, setActiveSection] = useState<SettingsSectionId>("personalization");
+
   return (
     <>
       <TopStrip title="Settings" subtitle="· lives in the gear, not the rail" />
       <div className="absolute bottom-0 left-[60px] right-0 top-12 grid grid-cols-[220px_1fr] overflow-hidden">
-        <SettingsNav />
-        <SettingsBody />
+        <SettingsNav activeSection={activeSection} onSelect={setActiveSection} />
+        <SettingsBody activeSection={activeSection} />
       </div>
     </>
   );
 }
 
-function SettingsNav() {
-  const items = [
-    { id: "personal", label: "Personalization", icon: PenLine, active: true, danger: false },
-    { id: "memory", label: "What you know", icon: Layers, active: false, danger: false },
-    { id: "perms", label: "Permissions", icon: Shield, active: false, danger: false },
-    { id: "danger", label: "Danger Zone", icon: X, active: false, danger: true },
-  ] as const;
-
+function SettingsNav({
+  activeSection,
+  onSelect,
+}: {
+  activeSection: SettingsSectionId;
+  onSelect: (section: SettingsSectionId) => void;
+}) {
   return (
-    <div className="flex flex-col gap-0.5 border-r border-[var(--glass-border)] px-3 py-5">
-      {items.map((item) => {
+    <nav
+      aria-label="Settings sections"
+      className="flex flex-col gap-0.5 border-r border-[var(--glass-border)] px-3 py-5"
+      data-settings-nav
+    >
+      {SETTINGS_SECTIONS.map((item) => {
         const Icon = item.icon;
+        const active = item.id === activeSection;
         return (
           <button
             key={item.id}
-            className="flex items-center gap-2.5 rounded-lg border px-3 py-2 text-left text-[12px]"
+            type="button"
+            data-settings-nav-item={item.id}
+            data-active={active}
+            aria-current={active ? "page" : undefined}
+            onClick={() => onSelect(item.id)}
+            className="flex items-center gap-2.5 rounded-lg border px-3 py-2 text-left text-body"
             style={{
-              background: item.active ? "rgba(var(--mode-accent-rgb),0.07)" : "transparent",
-              borderColor: item.active ? "rgba(var(--mode-accent-rgb),0.25)" : "transparent",
-              color: item.active ? toneVar.accent : item.danger ? toneVar.red : "var(--text-secondary)",
-              fontWeight: item.active ? 600 : 500,
+              background: active ? "rgba(var(--mode-accent-rgb),0.07)" : "transparent",
+              borderColor: active ? "rgba(var(--mode-accent-rgb),0.25)" : "transparent",
+              color: active ? toneVar.accent : item.danger ? toneVar.red : "var(--text-secondary)",
+              fontWeight: active ? 600 : 500,
             }}
           >
             <Icon size={12} />
@@ -8128,368 +11524,219 @@ function SettingsNav() {
           </button>
         );
       })}
-    </div>
+    </nav>
   );
 }
 
 function ZoomSettingsRow() {
   const zoom = useZoomStore((s) => s.zoom);
+  const displayScale = useZoomStore((s) => s.displayScale);
+  const effectiveZoom = useZoomStore((s) => s.effectiveZoom);
+  const normalizationReady = useZoomStore((s) => s.normalizationReady);
   const { step, reset } = useZoomStore.getState();
   const pct = Math.round(zoom * 100);
+  const displayPct = Math.round(displayScale * 100);
+  const effectivePct = Math.round(effectiveZoom * 100);
   return (
-    <SettingsRow label="Zoom" desc="Ctrl + / Ctrl − to adjust, Ctrl 0 to reset.">
-      <div className="flex items-center gap-1.5">
-        <button
-          type="button"
-          onClick={() => step(-1)}
-          className="flex h-7 w-7 items-center justify-center rounded-[7px] border border-[var(--glass-border-hi)] bg-[rgba(255,255,255,0.03)] text-[var(--text-secondary)] hover:bg-[rgba(255,255,255,0.07)] hover:text-[var(--text-primary)] transition"
-          title="Zoom out (Ctrl -)"
-        >
-          <Minus size={12} />
-        </button>
-        <button
-          type="button"
-          onClick={reset}
-          className="mono flex h-7 min-w-[46px] items-center justify-center rounded-[7px] border border-[var(--glass-border-hi)] bg-[rgba(255,255,255,0.03)] text-[10.5px] font-semibold text-[var(--text-secondary)] hover:bg-[rgba(255,255,255,0.07)] hover:text-[var(--text-primary)] transition"
-          title="Reset zoom (Ctrl 0)"
-        >
-          {pct}%
-        </button>
-        <button
-          type="button"
-          onClick={() => step(1)}
-          className="flex h-7 w-7 items-center justify-center rounded-[7px] border border-[var(--glass-border-hi)] bg-[rgba(255,255,255,0.03)] text-[var(--text-secondary)] hover:bg-[rgba(255,255,255,0.07)] hover:text-[var(--text-primary)] transition"
-          title="Zoom in (Ctrl +)"
-        >
-          <Plus size={12} />
-        </button>
+    <SettingsRow
+      label="UI zoom"
+      desc="Your preference relative to the current display. Ctrl + / Ctrl − adjusts it; Ctrl 0 resets to 100%."
+    >
+      <div className="flex flex-col items-end gap-1.5">
+        <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => step(-1)}
+            className="flex h-7 w-7 items-center justify-center rounded-panel border border-[var(--glass-border-hi)] bg-[rgba(255,255,255,0.03)] text-[var(--text-secondary)] hover:bg-[rgba(255,255,255,0.07)] hover:text-[var(--text-primary)] transition"
+            title="Zoom out (Ctrl -)"
+          >
+            <Minus size={12} />
+          </button>
+          <button
+            type="button"
+            onClick={reset}
+            className="mono flex h-7 min-w-[52px] items-center justify-center rounded-panel border border-[var(--glass-border-hi)] bg-[rgba(255,255,255,0.03)] text-meta font-semibold text-[var(--text-secondary)] hover:bg-[rgba(255,255,255,0.07)] hover:text-[var(--text-primary)] transition"
+            title="Reset zoom preference (Ctrl 0)"
+          >
+            {pct}%
+          </button>
+          <button
+            type="button"
+            onClick={() => step(1)}
+            className="flex h-7 w-7 items-center justify-center rounded-panel border border-[var(--glass-border-hi)] bg-[rgba(255,255,255,0.03)] text-[var(--text-secondary)] hover:bg-[rgba(255,255,255,0.07)] hover:text-[var(--text-primary)] transition"
+            title="Zoom in (Ctrl +)"
+          >
+            <Plus size={12} />
+          </button>
+        </div>
+        <div className="mono text-micro text-[var(--text-muted)]">
+          {normalizationReady
+            ? `Auto display ${displayPct}% · effective ${effectivePct}%`
+            : "Detecting display…"}
+        </div>
       </div>
     </SettingsRow>
   );
 }
 
-function SettingsBody() {
+function SettingsBody({ activeSection }: { activeSection: SettingsSectionId }) {
   const preferences = usePreferencesStore((store) => store.preferences);
   const updatePreferences = usePreferencesStore((store) => store.updatePreferences);
   const agentName = usePreferencesStore((store) => store.preferences?.agentName)?.trim() || "the agent";
-  const agentViewportOpenByDefault = preferences?.agentViewportOpenByDefault ?? true;
-  const autoCompactAt75 = preferences?.autoCompactAt75 ?? false;
+  const autoCompactThreshold: AutoCompactThreshold =
+    preferences?.autoCompactThreshold ?? (preferences?.autoCompactAt75 ? "75" : "off");
   const accentColor = preferences?.accentColor ?? "orange";
   const density = preferences?.density ?? "balanced";
-  const densityOptions: Array<"Compact" | "Balanced"> = ["Compact", "Balanced"];
+  const densityOptions: Array<"Compact" | "Balanced" | "Comfortable" | "Large"> = [
+    "Compact",
+    "Balanced",
+    "Comfortable",
+    "Large",
+  ];
+  const densityLabel = { compact: "Compact", balanced: "Balanced", comfortable: "Comfortable", large: "Large" } as const;
+  const densityValue: Record<string, AppDensity> = {
+    Compact: "compact",
+    Balanced: "balanced",
+    Comfortable: "comfortable",
+    Large: "large",
+  };
+
   return (
-    <div className="overflow-auto p-6">
-      <SettingsCard title="Personalization" sub="Identity, theme, density. Live-edits - they ripple immediately.">
-        <SettingsRow label="Agent name" desc="Updates sidebar label, dashboard greeting, chat header.">
-          <PreferenceNameInput field="agentName" label="Agent name" placeholder="Name your agent" />
-        </SettingsRow>
-        <SettingsRow label="Your name" desc="How the agent addresses you.">
-          <PreferenceNameInput field="userName" label="Your name" placeholder="Your name" />
-        </SettingsRow>
-        <SettingsRow label="Accent" desc="Active accent ripples across all views.">
-          <SwatchGroup
-            active={accentColor}
-            onChange={(next) => void updatePreferences({ accentColor: next })}
-          />
-        </SettingsRow>
-        <SettingsRow label="Information density">
-          <Segmented
-            options={densityOptions}
-            active={density === "compact" ? "Compact" : "Balanced"}
-            onChange={(option) =>
-              void updatePreferences({ density: option === "Compact" ? "compact" : "balanced" })
-            }
-          />
-        </SettingsRow>
-        <ZoomSettingsRow />
-        <SettingsRow label="Agent Viewport open by default">
-          <Toggle
-            on={agentViewportOpenByDefault}
-            onClick={() => void updatePreferences({ agentViewportOpenByDefault: !agentViewportOpenByDefault })}
-            dataKey="agentViewportOpenByDefault"
-            label="Agent Viewport open by default"
-          />
-        </SettingsRow>
-        <SettingsRow label="Auto-compact at 75% context">
-          <Toggle
-            on={autoCompactAt75}
-            onClick={() => void updatePreferences({ autoCompactAt75: !autoCompactAt75 })}
-            dataKey="autoCompactAt75"
-            label="Auto-compact at 75% context"
-          />
-        </SettingsRow>
-        <SettingsRow label="Hints" desc="Contextual hints appear only on first encounter.">
-          <HintsSettingsToggle />
-        </SettingsRow>
-      </SettingsCard>
-      <TtsSettingsCard />
-      <MessagingSettingsCard />
-      <SessionTrashSettingsCard />
-      <DataPortabilitySettingsCard />
-      <SettingsCard title="Permissions" sub={`Standing permissions ${agentName} has been granted.`}>
-        <PermsList />
-        <AutonomousPreApprovalPanel />
-        <ProtectedBoundaryPolicyPanel />
-      </SettingsCard>
-      <SettingsCard title="Danger Zone" danger sub="Confirmations required. Effects are real.">
-        <AutonomousModeRows />
-        <SettingsRow label="Clear all sessions" desc="Wipes session history. The knowledge graph is unaffected.">
-          <DangerButton filled>Wipe</DangerButton>
-        </SettingsRow>
-      </SettingsCard>
+    <div className="overflow-auto p-6" data-settings-section={activeSection}>
+      {activeSection === "personalization" && (
+        <SettingsCard title="Personalization" sub="Identity, theme, density. Live-edits - they ripple immediately.">
+          <SettingsRow label="Agent name" desc="Updates sidebar label, dashboard greeting, chat header.">
+            <PreferenceNameInput field="agentName" label="Agent name" placeholder="Name your agent" />
+          </SettingsRow>
+          <SettingsRow label="Your name" desc="How the agent addresses you.">
+            <PreferenceNameInput field="userName" label="Your name" placeholder="Your name" />
+          </SettingsRow>
+          <SettingsRow label="Theme" desc="Palette for backgrounds, borders and text. Derived from the editor themes the app already ships.">
+            <select
+              value={preferences?.colorTheme ?? DEFAULT_THEME_PRESET}
+              onChange={(event) => void updatePreferences({ colorTheme: event.target.value })}
+              aria-label="Colour theme"
+              className="mono rounded-panel border border-[var(--border)] bg-[rgba(16,16,18,0.5)] px-2 py-1 text-label text-[var(--text-primary)]"
+            >
+              {THEME_PRESETS.map((preset) => (
+                <option key={preset.id} value={preset.id}>
+                  {preset.label}
+                </option>
+              ))}
+            </select>
+          </SettingsRow>
+          <SettingsRow label="Accent" desc="Active accent ripples across all views.">
+            <SwatchGroup
+              active={accentColor}
+              onChange={(next) => void updatePreferences({ accentColor: next })}
+            />
+          </SettingsRow>
+          <SettingsRow label="Information density" desc="Scales every text size in the app, not just a few.">
+            <Segmented
+              options={densityOptions}
+              active={densityLabel[density]}
+              onChange={(option) => {
+                const next = densityValue[option];
+                if (next) void updatePreferences({ density: next });
+              }}
+            />
+          </SettingsRow>
+          <ZoomSettingsRow />
+          <SettingsRow
+            label="Auto Compact"
+            desc="Session-wide context rebuild threshold."
+          >
+            <div className="w-[132px]" data-auto-compact-threshold>
+              <Dropdown
+                value={autoCompactThreshold}
+                onChange={(value) =>
+                  void updatePreferences({ autoCompactThreshold: value as AutoCompactThreshold })
+                }
+                triggerClassName="h-9 rounded-panel px-3 text-body"
+                options={[
+                  { value: "off", label: "Off" },
+                  { value: "75", label: "75%" },
+                  { value: "85", label: "85%" },
+                  { value: "95", label: "95%" },
+                ]}
+              />
+            </div>
+          </SettingsRow>
+          <SettingsRow label="Hints" desc="Contextual hints appear only on first encounter.">
+            <HintsSettingsToggle />
+          </SettingsRow>
+        </SettingsCard>
+      )}
+
+      {activeSection === "workspace" && (
+        <SettingsCard title="Workspace" sub="Choose how session-owned tabs and splits behave when Code Dweller starts.">
+          <WorkspaceRestoreRows />
+        </SettingsCard>
+      )}
+
+      {activeSection === "containment" && <ContainmentSettingsCard />}
+
+      {activeSection === "session-trash" && <SessionTrashSettingsCard />}
+      {activeSection === "request-capture" && <RequestCaptureSettingsCard />}
+      {activeSection === "data-portability" && <DataPortabilitySettingsCard />}
+
+      {activeSection === "permissions" && (
+        <SettingsCard title="Permissions" sub={`Standing permissions ${agentName} has been granted.`}>
+          <DefaultPermissionModeRow />
+          <PermsList />
+          <AutonomousPreApprovalPanel />
+          <ProtectedBoundaryPolicyPanel />
+        </SettingsCard>
+      )}
+
+      {activeSection === "danger" && (
+        <SettingsCard title="Danger Zone" danger sub="Confirmations required. Effects are real.">
+          <SettingsRow label="Clear all sessions" desc="Wipes session history. The knowledge graph is unaffected.">
+            <DangerButton filled>Wipe</DangerButton>
+          </SettingsRow>
+        </SettingsCard>
+      )}
     </div>
   );
 }
 
-// Friendly names for the kokoro-multi-lang-v1_0 speaker ids (voice strings
-// are "kokoro-<n>", n = 0..52), per the sherpa-onnx speaker table
-// (af_alloy .. zm_yunyang). The id is kept in the label so a slightly-off
-// name still disambiguates against the underlying speaker.
-const KOKORO_VOICE_LABELS: Record<string, string> = {
-  "kokoro-0": "0 · Alloy (US F)",
-  "kokoro-1": "1 · Aoede (US F)",
-  "kokoro-2": "2 · Bella (US F)",
-  "kokoro-3": "3 · Heart (US F)",
-  "kokoro-4": "4 · Jessica (US F)",
-  "kokoro-5": "5 · Kore (US F)",
-  "kokoro-6": "6 · Nicole (US F)",
-  "kokoro-7": "7 · Nova (US F)",
-  "kokoro-8": "8 · River (US F)",
-  "kokoro-9": "9 · Sarah (US F)",
-  "kokoro-10": "10 · Sky (US F)",
-  "kokoro-11": "11 · Adam (US M)",
-  "kokoro-12": "12 · Echo (US M)",
-  "kokoro-13": "13 · Eric (US M)",
-  "kokoro-14": "14 · Fenrir (US M)",
-  "kokoro-15": "15 · Liam (US M)",
-  "kokoro-16": "16 · Michael (US M)",
-  "kokoro-17": "17 · Onyx (US M)",
-  "kokoro-18": "18 · Puck (US M)",
-  "kokoro-19": "19 · Santa (US M)",
-  "kokoro-20": "20 · Alice (UK F)",
-  "kokoro-21": "21 · Emma (UK F)",
-  "kokoro-22": "22 · Isabella (UK F)",
-  "kokoro-23": "23 · Lily (UK F)",
-  "kokoro-24": "24 · Daniel (UK M)",
-  "kokoro-25": "25 · Fable (UK M)",
-  "kokoro-26": "26 · George (UK M)",
-  "kokoro-27": "27 · Lewis (UK M)",
-  "kokoro-28": "28 · Dora (ES F)",
-  "kokoro-29": "29 · Alex (ES M)",
-  "kokoro-30": "30 · Siwis (FR F)",
-  "kokoro-31": "31 · Alpha (HI F)",
-  "kokoro-32": "32 · Beta (HI F)",
-  "kokoro-33": "33 · Omega (HI M)",
-  "kokoro-34": "34 · Psi (HI M)",
-  "kokoro-35": "35 · Sara (IT F)",
-  "kokoro-36": "36 · Nicola (IT M)",
-  "kokoro-37": "37 · Alpha (JA F)",
-  "kokoro-38": "38 · Gongitsune (JA F)",
-  "kokoro-39": "39 · Nezumi (JA F)",
-  "kokoro-40": "40 · Tebukuro (JA F)",
-  "kokoro-41": "41 · Kumo (JA M)",
-  "kokoro-42": "42 · Dora (PT F)",
-  "kokoro-43": "43 · Alex (PT M)",
-  "kokoro-44": "44 · Santa (PT M)",
-  "kokoro-45": "45 · Xiaobei (ZH F)",
-  "kokoro-46": "46 · Xiaoni (ZH F)",
-  "kokoro-47": "47 · Xiaoxiao (ZH F)",
-  "kokoro-48": "48 · Xiaoyi (ZH F)",
-  "kokoro-49": "49 · Yunjian (ZH M)",
-  "kokoro-50": "50 · Yunxi (ZH M)",
-  "kokoro-51": "51 · Yunxia (ZH M)",
-  "kokoro-52": "52 · Yunyang (ZH M)",
-};
-
-function kokoroVoiceLabel(voice: string): string {
-  return KOKORO_VOICE_LABELS[voice] ?? voice;
-}
-
-function fileBaseName(path?: string | null): string {
-  if (!path) return "";
-  return path.split(/[\\/]/).filter(Boolean).pop() ?? path;
-}
-
-function TtsSettingsCard() {
-  const tts = useTts();
-  const autoReadAloud = useTtsPlaybackStore((store) => store.autoReadAloud);
-  const setAutoReadAloud = useTtsPlaybackStore((store) => store.setAutoReadAloud);
-  const agentName = usePreferencesStore((store) => store.preferences?.agentName)?.trim() || "the agent";
-  const {
-    state,
-    ttsProviders,
-    lastVoiceCheck,
-    refresh,
-    setSystemVoice,
-    setSttAutoSend,
-    setVoice,
-    selectEngine,
-    importVoiceReference,
-    preview,
-    statusMessage,
-    error,
-  } = tts;
-
-  useEffect(() => {
-    void refresh().catch(() => undefined);
-  }, [refresh]);
-
-  const settings = state?.settings;
-  const selectedTtsEngine = settings?.selectedTtsEngine ?? "kokoro";
-  const kokoroVoices = ttsProviders.find((provider) => provider.id === "kokoro")?.voices ?? [];
-  const selectedVoice = settings?.selectedVoice ?? "kokoro-0";
-  const voiceReferenceName = fileBaseName(settings?.refAudioPath);
-  const chooseVoiceReference = async () => {
-    const picked = await invoke<string | string[] | null>("plugin:dialog|open", {
-      options: {
-        directory: false,
-        multiple: false,
-        title: "Choose OmniVoice reference audio",
-        filters: [{ name: "Audio", extensions: ["wav", "mp3", "m4a", "flac", "ogg", "webm"] }],
-      },
-    });
-    const path = Array.isArray(picked) ? picked[0] : picked;
-    if (path) await importVoiceReference(path);
-  };
-
+function WorkspaceRestoreRows() {
+  const policy = useWorkspaceLayoutStore((state) => state.restorePolicy);
+  const setPolicy = useWorkspaceLayoutStore((state) => state.setRestorePolicy);
   return (
-    <SettingsCard title="Voice" sub={state?.hardwareRecommendation ?? "Voice output and speech input."}>
-      <span
-        className="hidden"
-        data-tts-settings-section="true"
-        data-chat-tts-enabled={settings?.chatTtsEnabled ?? false}
-        data-system-voice-enabled={settings?.systemVoiceEnabled ?? false}
-        data-selected-stt-engine={settings?.selectedSttEngine ?? "parakeet"}
-        data-selected-tts-engine={selectedTtsEngine}
-        data-voice-profile-saved={settings?.voiceProfileSaved ?? false}
-        data-ref-audio-path={settings?.refAudioPath ?? ""}
-        data-ref-text={settings?.refText ?? ""}
-        data-ffmpeg-available={state?.ffmpegAvailable ?? false}
-      />
-      {(error || statusMessage || state?.lastSynthError || state?.synthStatus) && (
-        <div
-          data-tts-settings-status
-          data-tone={error || state?.lastSynthError ? "error" : "info"}
-          className={cn(
-            "mb-3 rounded-[7px] border px-3 py-2 text-[11px]",
-            error || state?.lastSynthError
-              ? "border-[rgba(255,99,99,0.32)] bg-[rgba(255,99,99,0.08)] text-[var(--status-red)]"
-              : "border-[rgba(var(--mode-accent-rgb),0.28)] bg-[rgba(var(--mode-accent-rgb),0.08)] text-[var(--mode-accent)]",
-          )}
-        >
-          {error || state?.lastSynthError || state?.synthStatus || statusMessage}
-        </div>
-      )}
-      <SettingsRow label="Auto read aloud" desc={`${agentName} automatically reads each finished response aloud as a spoken-prose version (a separate quick model pass). Off by default — use the Read Aloud button on any message for on-demand playback.`}>
-        <Toggle
-          on={autoReadAloud}
-          dataKey="tts-chat"
-          label="Auto read aloud"
-          onClick={() => setAutoReadAloud(!autoReadAloud)}
-        />
-      </SettingsRow>
-      <SettingsRow label="System voice" desc={`Notifications and completion events use ${agentName}'s voice.`}>
-        <Toggle
-          on={settings?.systemVoiceEnabled ?? false}
-          dataKey="tts-system"
-          label="System voice"
-          onClick={() => void setSystemVoice(!(settings?.systemVoiceEnabled ?? false))}
-        />
-      </SettingsRow>
-      <SettingsRow label="Send speech straight to agent" desc="On: mic transcripts are sent immediately. Off: the transcript drops into the composer so you can review and edit before sending.">
-        <Toggle
-          on={settings?.sttAutoSend ?? false}
-          dataKey="tts-stt-auto-send"
-          label="Send speech straight to agent"
-          onClick={() => void setSttAutoSend(!(settings?.sttAutoSend ?? false))}
-        />
-      </SettingsRow>
-      <SettingsRow label="TTS engine" desc="STT and install management live in the Model Control Center Integrations tab.">
-        <div className="flex gap-1" data-tts-engine-selector>
-          {(["kokoro", "omnivoice", "gpt-realtime-2"] as const).map((engine) => (
-            <button
-              key={engine}
-              type="button"
-              data-tts-engine-option={engine}
-              data-active={selectedTtsEngine === engine}
-              onClick={() => void selectEngine(engine, "tts")}
-              className={cn(
-                "rounded-[7px] border px-2.5 py-1.5 text-[11px] font-semibold",
-                selectedTtsEngine === engine
-                  ? "border-[rgba(var(--mode-accent-rgb),0.34)] bg-[rgba(231,229,224,0.12)] text-[var(--mode-accent)]"
-                  : "border-[var(--border)] bg-[rgba(16,16,18,0.35)] text-[var(--text-secondary)]",
-              )}
-            >
-              {engine}
-            </button>
-          ))}
-        </div>
-      </SettingsRow>
-      {selectedTtsEngine === "kokoro" && (
-        <SettingsRow label="Kokoro voice" desc="Choose which Kokoro speaker is used for chat and system speech. Preview plays the selected voice.">
-          <div className="flex items-center gap-2">
-            <div data-tts-kokoro-voice={selectedVoice}>
-              <Dropdown
-                value={selectedVoice}
-                onChange={(value) => void setVoice(value)}
-                options={(kokoroVoices.length > 0 ? kokoroVoices : [selectedVoice]).map((voice) => ({
-                  value: voice,
-                  label: kokoroVoiceLabel(voice),
-                }))}
-              />
-            </div>
-            <button
-              type="button"
-              data-tts-kokoro-voice-preview
-              onClick={() => void preview(`Hi, this is ${agentName} speaking with the ${kokoroVoiceLabel(selectedVoice)} voice.`)}
-              className="rounded-[7px] border border-[rgba(201,168,76,0.28)] bg-[rgba(201,168,76,0.08)] px-2.5 py-1.5 text-[11px] font-semibold text-[var(--accent-gold)]"
-            >
-              Preview
-            </button>
-          </div>
-        </SettingsRow>
-      )}
-      {selectedTtsEngine === "omnivoice" && (
-      <SettingsRow
-        label="OmniVoice clone"
-        desc={
-          lastVoiceCheck?.message ??
-          (voiceReferenceName
-            ? `${voiceReferenceName}${settings?.refText ? " · transcript ready" : " · transcript missing"}`
-            : "Choose a reference audio file. Code Dweller will normalize it and derive the transcript with Parakeet.")
-        }
-      >
-        <div className="flex items-center gap-2">
-          <span className="rounded-[7px] border border-[var(--border)] bg-[rgba(16,16,18,0.35)] px-2.5 py-1.5 text-[11px] font-semibold text-[var(--text-secondary)]">
-            clone
-          </span>
+    <SettingsRow
+      label="Startup layout"
+      desc="Layout persistence never changes or deletes the sessions, changes, files, or artifacts behind a view."
+    >
+      <div className="flex rounded-panel border border-[var(--border)] bg-[rgba(16,16,18,0.35)] p-1">
+        {([
+          ["restore", "Restore previous workspace"],
+          ["clean", "Start clean"],
+        ] as const).map(([value, label]) => (
           <button
+            key={value}
             type="button"
-            data-tts-clone-reference-picker
-            onClick={() => void chooseVoiceReference()}
-            className="rounded-[7px] border border-[rgba(var(--mode-accent-rgb),0.28)] bg-[rgba(231,229,224,0.09)] px-2.5 py-1.5 text-[11px] font-semibold text-[var(--mode-accent)]"
+            data-workspace-restore-policy={value}
+            data-active={policy === value}
+            onClick={() => setPolicy(value)}
+            className={cn(
+              "rounded-control px-3 py-1.5 text-label text-[var(--text-secondary)]",
+              policy === value && "bg-[rgba(255,255,255,0.08)] text-[var(--text-primary)]",
+            )}
           >
-            <span className="inline-flex items-center gap-1">
-              <Upload size={12} /> Reference
-            </span>
+            {label}
           </button>
-          <button
-            type="button"
-            data-tts-system-speak
-            onClick={() => void preview(`Hi, this is ${agentName} speaking with the ${selectedTtsEngine} voice engine.`)}
-            className="rounded-[7px] border border-[rgba(201,168,76,0.28)] bg-[rgba(201,168,76,0.08)] px-2.5 py-1.5 text-[11px] font-semibold text-[var(--accent-gold)]"
-          >
-            Preview
-          </button>
-          <span className="mono text-[10px] text-[var(--text-muted)]">
-            {settings?.voiceProfileSaved ? "clone saved" : "no reference"}
-          </span>
-        </div>
-      </SettingsRow>
-      )}
-    </SettingsCard>
+        ))}
+      </div>
+    </SettingsRow>
   );
 }
+
+
+
+
+
+
 
 function SessionTrashSettingsCard() {
   const { settings, trashedSessions, lastResult, setAutoPurge, runAutoPurge } = useSessionTrash();
@@ -8522,7 +11769,7 @@ function SessionTrashSettingsCard() {
               data-active={days === option}
               onClick={() => void setAutoPurge(settings.autoPurgeEnabled, option)}
               className={cn(
-                "rounded-[7px] border px-2.5 py-1.5 text-[11px] font-semibold",
+                "rounded-panel border px-2.5 py-1.5 text-ui font-semibold",
                 days === option
                   ? "border-[rgba(var(--mode-accent-rgb),0.34)] bg-[rgba(231,229,224,0.12)] text-[var(--mode-accent)]"
                   : "border-[var(--border)] bg-[rgba(16,16,18,0.35)] text-[var(--text-secondary)]",
@@ -8538,11 +11785,158 @@ function SessionTrashSettingsCard() {
           type="button"
           data-session-trash-run-auto-purge
           onClick={() => void runAutoPurge()}
-          className="inline-flex h-8 items-center gap-1.5 rounded-[7px] border border-[rgba(201,168,76,0.28)] bg-[rgba(201,168,76,0.08)] px-2.5 text-[11px] font-semibold text-[var(--accent-gold)]"
+          className="inline-flex h-8 items-center gap-1.5 rounded-panel border border-[rgba(201,168,76,0.28)] bg-[rgba(201,168,76,0.08)] px-2.5 text-ui font-semibold text-[var(--accent-gold)]"
         >
           <RefreshCw size={11} /> Run
         </button>
       </SettingsRow>
+    </SettingsCard>
+  );
+}
+
+const REQUEST_CAPTURE_RETENTION_OPTIONS: Array<{
+  value: RequestCaptureRetention;
+  label: string;
+}> = [
+  { value: "session", label: "Until session deleted" },
+  { value: "7_days", label: "7 days" },
+  { value: "30_days", label: "30 days" },
+  { value: "90_days", label: "90 days" },
+  { value: "forever", label: "Forever" },
+];
+
+function formatRequestCaptureBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+  const units = ["B", "KB", "MB", "GB", "TB"] as const;
+  let value = bytes;
+  let unit = 0;
+  while (value >= 1024 && unit < units.length - 1) {
+    value /= 1024;
+    unit += 1;
+  }
+  const digits = unit === 0 || value >= 100 ? 0 : value >= 10 ? 1 : 2;
+  return `${value.toFixed(digits)} ${units[unit]}`;
+}
+
+function RequestCaptureSettingsCard() {
+  const [state, setState] = useState<RequestCaptureState | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    requestCaptureGetState()
+      .then((next) => {
+        if (!cancelled) setState(next);
+      })
+      .catch((failure: unknown) => {
+        if (!cancelled) setError(String(failure));
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const persist = (enabled: boolean, retention: RequestCaptureRetention) => {
+    if (busy) return;
+    setBusy(true);
+    setError(null);
+    requestCaptureUpdateSettings(enabled, retention)
+      .then((next) => setState(next))
+      .catch((failure: unknown) => setError(String(failure)))
+      .finally(() => setBusy(false));
+  };
+
+  const clear = () => {
+    if (busy) return;
+    setBusy(true);
+    setError(null);
+    requestCaptureClear()
+      .then((next) => setState(next))
+      .catch((failure: unknown) => setError(String(failure)))
+      .finally(() => setBusy(false));
+  };
+
+  const enabled = state?.settings.enabled ?? false;
+  const retention = state?.settings.retention ?? "7_days";
+  const artifactCount = state?.artifactCount ?? 0;
+  const storageBytes = state?.storageBytes ?? 0;
+
+  return (
+    <SettingsCard
+      title="Request Capture"
+      sub="Opt-in provider request evidence. Complete serialized JSON bodies can consume significant disk space."
+    >
+      <div
+        data-request-capture-settings
+        data-request-capture-enabled={enabled}
+        data-request-capture-retention={retention}
+        data-request-capture-count={artifactCount}
+      >
+        <SettingsRow
+          label="Capture exact requests"
+          desc="Off by default. Saves the serialized JSON body at the final outbound provider boundary for local, hosted, and subscription inference. Secrets are processed by Code Dweller's credential rules before anything is written to disk."
+        >
+          <Toggle
+            on={enabled}
+            dataKey="request-capture-enabled"
+            label="Capture exact model requests"
+            onClick={() => persist(!enabled, retention)}
+          />
+        </SettingsRow>
+        <SettingsRow
+          label="Retention"
+          desc="Choose how long captures remain on disk. Deleting a session always deletes that session's captures, regardless of this setting."
+        >
+          <div className="w-[190px]" data-request-capture-retention>
+            <Dropdown<RequestCaptureRetention>
+              value={retention}
+              disabled={busy || !state}
+              onChange={(next) => persist(enabled, next)}
+              triggerClassName="h-9 rounded-panel px-3 text-body"
+              options={REQUEST_CAPTURE_RETENTION_OPTIONS}
+            />
+          </div>
+        </SettingsRow>
+        <SettingsRow
+          label="Captured storage"
+          desc={`${artifactCount.toLocaleString()} request${artifactCount === 1 ? "" : "s"} · ${formatRequestCaptureBytes(storageBytes)}. Sanitized captures retain the raw body byte count and SHA-256 without persisting the raw credential material.`}
+        >
+          <button
+            type="button"
+            data-request-capture-clear
+            disabled={busy || artifactCount === 0}
+            onClick={clear}
+            className="inline-flex h-8 items-center gap-1.5 rounded-panel border border-[var(--glass-border-hi)] bg-[rgba(255,255,255,0.035)] px-2.5 text-ui font-semibold text-[var(--text-secondary)] disabled:cursor-not-allowed disabled:opacity-40"
+          >
+            <Trash2 size={11} /> Clear captures
+          </button>
+        </SettingsRow>
+        <SettingsRow
+          label="Capture folder"
+          desc={state?.capturePath ?? "Code Dweller logs/request-captures"}
+        >
+          <button
+            type="button"
+            data-request-capture-open-folder
+            disabled={!state?.capturePath}
+            onClick={() => {
+              if (state?.capturePath) void openPath(state.capturePath).catch((failure: unknown) => setError(String(failure)));
+            }}
+            className="inline-flex h-8 items-center gap-1.5 rounded-panel border border-[var(--glass-border-hi)] bg-[rgba(255,255,255,0.035)] px-2.5 text-ui font-semibold text-[var(--text-secondary)] disabled:cursor-not-allowed disabled:opacity-40"
+          >
+            <Folder size={11} /> Open folder
+          </button>
+        </SettingsRow>
+        <p className="mt-3 text-meta leading-relaxed text-[var(--text-muted)]" data-request-capture-note>
+          Each outbound attempt is captured separately, including credential-refresh and transport retries. A capture is marked exact only when the persisted JSON matches the transmitted request body; otherwise it is marked sanitized.
+        </p>
+        {error ? (
+          <p className="mt-2 text-meta text-[var(--status-red)]" data-request-capture-error>
+            {error}
+          </p>
+        ) : null}
+      </div>
     </SettingsCard>
   );
 }
@@ -8597,7 +11991,7 @@ function DataPortabilitySettingsCard() {
             data-typed-command="data_portability_export"
             disabled={loading}
             onClick={() => void exportData()}
-            className="inline-flex h-8 items-center gap-1.5 rounded-[7px] border border-[rgba(var(--mode-accent-rgb),0.28)] bg-[rgba(231,229,224,0.09)] px-2.5 text-[11px] font-semibold text-[var(--mode-accent)] disabled:opacity-50"
+            className="inline-flex h-8 items-center gap-1.5 rounded-panel border border-[rgba(var(--mode-accent-rgb),0.28)] bg-[rgba(231,229,224,0.09)] px-2.5 text-ui font-semibold text-[var(--mode-accent)] disabled:opacity-50"
           >
             <Download size={11} /> Export
           </button>
@@ -8611,7 +12005,7 @@ function DataPortabilitySettingsCard() {
             data-uses-tauri-dialog="true"
             disabled={loading}
             onClick={() => void runFullOverwrite()}
-            className="inline-flex h-8 items-center gap-1.5 rounded-[7px] border border-[rgba(255,91,91,0.34)] bg-[rgba(255,91,91,0.08)] px-2.5 text-[11px] font-semibold text-[var(--status-red)] disabled:opacity-50"
+            className="inline-flex h-8 items-center gap-1.5 rounded-panel border border-[rgba(255,91,91,0.34)] bg-[rgba(255,91,91,0.08)] px-2.5 text-ui font-semibold text-[var(--status-red)] disabled:opacity-50"
           >
             <Upload size={11} /> Import
           </button>
@@ -8626,11 +12020,11 @@ function DataPortabilitySettingsCard() {
                 data-default-choice={option.defaultChoice}
                 data-current-choice={current}
                 data-choices={option.choices.join(",")}
-                className="rounded-[10px] border border-[var(--glass-border)] bg-[rgba(16,16,18,0.26)] px-3 py-2.5"
+                className="rounded-surface border border-[var(--glass-border)] bg-[rgba(16,16,18,0.26)] px-3 py-2.5"
               >
                 <div className="mb-2 flex items-center gap-2">
-                  <span className="text-[12px] font-semibold text-[var(--text-primary)]">{option.label}</span>
-                  <span className="mono rounded-[5px] border border-[var(--border)] px-1.5 py-0.5 text-[9px] uppercase text-[var(--text-muted)]">
+                  <span className="text-body font-semibold text-[var(--text-primary)]">{option.label}</span>
+                  <span className="mono rounded-control border border-[var(--border)] px-1.5 py-0.5 text-label uppercase text-[var(--text-muted)]">
                     default {option.defaultChoice}
                   </span>
                   <span className="flex-1" />
@@ -8644,7 +12038,7 @@ function DataPortabilitySettingsCard() {
                       data-active={current === choice}
                       onClick={() => setChoice(option.category, choice)}
                       className={cn(
-                        "rounded-[7px] border px-2.5 py-1.5 text-[10.5px] font-semibold capitalize",
+                        "rounded-panel border px-2.5 py-1.5 text-meta font-semibold capitalize",
                         current === choice
                           ? "border-[rgba(var(--mode-accent-rgb),0.34)] bg-[rgba(231,229,224,0.12)] text-[var(--mode-accent)]"
                           : "border-[var(--border)] bg-[rgba(16,16,18,0.35)] text-[var(--text-secondary)]",
@@ -8665,7 +12059,7 @@ function DataPortabilitySettingsCard() {
             data-uses-tauri-dialog="true"
             disabled={loading || visibleOptions.length === 0}
             onClick={() => void selectiveImport()}
-            className="inline-flex h-8 items-center gap-1.5 rounded-[7px] border border-[rgba(201,168,76,0.28)] bg-[rgba(201,168,76,0.08)] px-2.5 text-[11px] font-semibold text-[var(--accent-gold)] disabled:opacity-50"
+            className="inline-flex h-8 items-center gap-1.5 rounded-panel border border-[rgba(201,168,76,0.28)] bg-[rgba(201,168,76,0.08)] px-2.5 text-ui font-semibold text-[var(--accent-gold)] disabled:opacity-50"
           >
             <Upload size={11} /> Selective
           </button>
@@ -8676,7 +12070,7 @@ function DataPortabilitySettingsCard() {
           data-skipped-count={lastImport?.skippedCount ?? 0}
           data-conflict-count={lastImport?.conflictCount ?? 0}
           data-post-report-accurate={lastImport?.postImportReportAccurate ?? false}
-          className="mono mt-3 rounded-[8px] border border-[var(--glass-border)] bg-[rgba(16,16,18,0.32)] px-3 py-2 text-[10.5px] leading-5 text-[var(--text-secondary)]"
+          className="mono mt-3 rounded-panel border border-[var(--glass-border)] bg-[rgba(16,16,18,0.32)] px-3 py-2 text-meta leading-5 text-[var(--text-secondary)]"
         >
           {lastImport
             ? `imported ${lastImport.importedCount} · skipped ${lastImport.skippedCount} · conflicts ${lastImport.conflictCount}`
@@ -8687,401 +12081,100 @@ function DataPortabilitySettingsCard() {
   );
 }
 
-const messagingBridgeOrder: MessagingBridgeId[] = ["whatsapp", "telegram", "discord"];
-
-const messagingTokenHint: Partial<Record<MessagingBridgeId, string>> = {
-  telegram: "Message @BotFather → /newbot → copy the token. It is validated against Telegram before it is stored in the secure keyring.",
-  discord: "Developer Portal → Bot → Reset Token → enable Message Content Intent. It is validated against Discord before it is stored in the secure keyring.",
-};
-
-const messagingAllowlistHint: Partial<Record<MessagingBridgeId, string>> = {
-  whatsapp: "user:<number> or group:<name>",
-  telegram: "numeric user ID (ask @userinfobot)",
-  discord: "user or channel ID",
-};
-
-function MessagingSettingsCard() {
-  const state = useMessagingStore((store) => store.state);
-  const bridges = useMessagingStore((store) => store.bridges);
-  const refresh = useMessagingStore((store) => store.refresh);
-  const connect = useMessagingStore((store) => store.connect);
-  const disconnect = useMessagingStore((store) => store.disconnect);
-  const addAllowlistAccount = useMessagingStore((store) => store.addAllowlistAccount);
-  const removeAllowlistAccount = useMessagingStore((store) => store.removeAllowlistAccount);
-  const setDmPolicy = useMessagingStore((store) => store.setDmPolicy);
-  const respondPairing = useMessagingStore((store) => store.respondPairing);
-  const sendProactive = useMessagingStore((store) => store.sendProactive);
-  const statusMessage = useMessagingStore((store) => store.statusMessage);
-  const error = useMessagingStore((store) => store.error);
-  const [tokens, setTokens] = useState<Record<MessagingBridgeId, string>>({
-    whatsapp: "",
-    telegram: "",
-    discord: "",
-  });
-  const [allowlistDrafts, setAllowlistDrafts] = useState<Record<MessagingBridgeId, string>>({
-    whatsapp: "",
-    telegram: "",
-    discord: "",
-  });
-  const [busyBridge, setBusyBridge] = useState<MessagingBridgeId | null>(null);
-  const [proactiveText, setProactiveText] = useState("Task complete.");
-  const [proactiveBusy, setProactiveBusy] = useState(false);
+/**
+ * Containment is its own setting, entirely separate from workspace isolation.
+ * Isolation decides where work happens (main direct vs managed Main worktree,
+ * shared subagent vs private child worktree); Containment decides which
+ * Windows account runs external programs.
+ */
+function ContainmentSettingsCard() {
+  const [state, setState] = useState<ContainmentState | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    const id = setTimeout(() => void refresh().catch(() => undefined), 0);
-    return () => clearTimeout(id);
-  }, [refresh]);
+    let cancelled = false;
+    containmentGetState()
+      .then((next) => {
+        if (!cancelled) setState(next);
+      })
+      .catch((failure: unknown) => {
+        if (!cancelled) setError(String(failure));
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
-  const bridgeCards = messagingBridgeOrder
-    .map((bridge) => bridges.find((candidate) => candidate.id === bridge))
-    .filter(Boolean);
-  const anyConnected = bridgeCards.some((bridge) => bridge?.connected);
-
-  const runBridgeAction = async (bridge: MessagingBridgeId, action: () => Promise<unknown>) => {
-    setBusyBridge(bridge);
-    try {
-      await action();
-    } catch {
-      // store already captured the error message
-    } finally {
-      setBusyBridge(null);
-    }
-  };
-
-  const handlePrimaryAction = (bridge: NonNullable<(typeof bridgeCards)[number]>) => {
-    if (bridge.connected) {
-      void runBridgeAction(bridge.id, () => disconnect(bridge.id));
-      return;
-    }
-    const token = tokens[bridge.id].trim();
-    void runBridgeAction(bridge.id, async () => {
-      await connect(bridge.id, bridge.requiresToken ? token : undefined);
-      setTokens((current) => ({ ...current, [bridge.id]: "" }));
-    });
-  };
-
-  const handleAllowlistAdd = (bridge: MessagingBridgeId) => {
-    const account = allowlistDrafts[bridge].trim();
-    if (!account) return;
-    void runBridgeAction(bridge, async () => {
-      await addAllowlistAccount(bridge, account);
-      setAllowlistDrafts((current) => ({ ...current, [bridge]: "" }));
-    });
-  };
-
-  const handleProactive = async () => {
-    const text = proactiveText.trim();
-    if (!text) return;
-    setProactiveBusy(true);
-    try {
-      await sendProactive(text);
-    } catch {
-      // store already captured the error message
-    } finally {
-      setProactiveBusy(false);
-    }
+  const setEnabled = (enabled: boolean) => {
+    setBusy(true);
+    setError(null);
+    containmentSetEnabled(enabled)
+      .then((next) => setState(next))
+      .catch((failure: unknown) => setError(String(failure)))
+      .finally(() => setBusy(false));
   };
 
   return (
-    <SettingsCard title="Messaging Bridges" sub="Phone and chat bridges run through the Rust-managed Node sidecar. Tokens are validated, then stored in the OS keyring — never on disk.">
-      <span
-        className="hidden"
-        data-messaging-settings-section="true"
-        data-bridge-count={bridgeCards.length}
-        data-sidecar-localhost={state?.sidecar.boundToLocalhost ?? false}
-        data-rust-orchestrator={state?.sidecar.rustOrchestrator ?? false}
-        data-whatsapp-auth-path={state?.whatsappAuthPath ?? ""}
-        data-config-path={state?.configPath ?? ""}
-      />
-      <div className="grid gap-3">
-        {bridgeCards.map((bridge) => {
-          if (!bridge) return null;
-          const token = tokens[bridge.id];
-          const busy = busyBridge === bridge.id;
-          const pairing = bridge.status === "pairing";
-          const loggedOut = bridge.status === "logged_out";
-          const tone: Tone = bridge.connected ? "green" : pairing ? "accent" : bridge.requiresToken ? "amber" : "accent";
-          const actionLabel = busy
-            ? "Working..."
-            : bridge.connected
-              ? "Disconnect"
-              : bridge.id === "whatsapp"
-                ? loggedOut
-                  ? "Re-pair"
-                  : pairing
-                    ? "Pairing…"
-                    : "Pair"
-                : "Connect";
-          return (
-            <div
-              key={bridge.id}
-              data-messaging-card={bridge.id}
-              data-connected={bridge.connected}
-              data-status={bridge.status}
-              data-dm-policy={bridge.dmPolicy}
-              data-pending-pairings={bridge.pendingPairings.length}
-              data-token-keyring={bridge.tokenKeyringTarget ?? ""}
-              data-token-returned={bridge.tokenReturnedToRenderer}
-              data-managed-sidecar={bridge.managedSidecar}
-              data-sidecar-localhost={bridge.sidecarBoundToLocalhost}
-              data-secondary-state={bridge.secondaryStateSignal}
-              className="rounded-[10px] border border-[var(--glass-border)] bg-[rgba(16,16,18,0.32)] p-3"
-            >
-              <div className="flex items-start gap-3">
-                <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-[8px] border" style={{ borderColor: toneAlpha(tone, 0.34), background: toneAlpha(tone, 0.09), color: toneVar[tone] }}>
-                  {bridge.id === "whatsapp" ? <QrCode size={14} /> : <MessageCircle size={14} />}
-                </div>
-                <div className="min-w-0 flex-1">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="text-[12.5px] font-semibold text-[var(--text-primary)]">{bridge.label}</span>
-                    <span className="mono rounded-[6px] border px-2 py-0.5 text-[9px] font-semibold uppercase" style={{ borderColor: toneAlpha(tone, 0.3), color: toneVar[tone], background: toneAlpha(tone, 0.07) }}>
-                      {bridge.secondaryStateSignal}
-                    </span>
-                    {bridge.connected && <span className="mono text-[10px] text-[var(--text-muted)]">{bridge.account}</span>}
-                  </div>
-                  {pairing && bridge.id === "whatsapp" && bridge.whatsappQr && (
-                    <div className="mt-3 flex items-start gap-3" data-whatsapp-qr-display="true">
-                      <WhatsappQrCanvas payload={bridge.whatsappQr} />
-                      <p className="m-0 max-w-[260px] text-[11px] leading-5 text-[var(--text-secondary)]">
-                        On your phone: WhatsApp → Settings → Linked Devices → Link a Device → scan this code. It rotates every ~20 seconds.
-                      </p>
-                    </div>
-                  )}
-                  {loggedOut && bridge.id === "whatsapp" && (
-                    <div className="mt-2 text-[10.5px] leading-4 text-[var(--status-amber)]">
-                      WhatsApp invalidated this session. Re-pair to link again.
-                    </div>
-                  )}
-                  {bridge.id === "whatsapp" && bridge.dedicatedNumberRecommended && !bridge.connected && (
-                    <div className="mt-2 text-[10.5px] leading-4 text-[var(--text-muted)]" data-whatsapp-disclaimer="true">
-                      Unofficial WhatsApp Web library — small ban risk. Dedicated number recommended; never use it for bulk or outbound-first messaging.
-                    </div>
-                  )}
-                  {bridge.requiresToken && !bridge.connected && (
-                    <>
-                      <div className="mt-3 max-w-[520px]">
-                        <div className="relative">
-                          <KeyRound size={12} className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-[var(--text-muted)]" />
-                          <input
-                            data-messaging-token-input={bridge.id}
-                            value={token}
-                            type="password"
-                            autoComplete="off"
-                            spellCheck={false}
-                            placeholder={`${bridge.label} bot token`}
-                            onChange={(event) => {
-                              const value = event.currentTarget.value;
-                              setTokens((current) => ({ ...current, [bridge.id]: value }));
-                            }}
-                            onKeyDown={(event) => {
-                              if (event.key === "Enter" && token.trim().length > 0 && !busy) handlePrimaryAction(bridge);
-                            }}
-                            className="h-8 w-full rounded-[7px] border border-[var(--border)] bg-[rgba(28,28,32,0.72)] pl-8 pr-3 text-[11px] font-semibold text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)]"
-                          />
-                        </div>
-                      </div>
-                      {messagingTokenHint[bridge.id] && (
-                        <div className="mt-1.5 max-w-[520px] text-[10.5px] leading-4 text-[var(--text-muted)]">{messagingTokenHint[bridge.id]}</div>
-                      )}
-                    </>
-                  )}
-                  <div className="mt-2 flex flex-wrap items-center gap-1">
-                    {bridge.allowlist.map((account) => (
-                      <span key={account} className="mono inline-flex items-center gap-1 rounded-[6px] border border-[var(--border)] px-2 py-1 text-[9.5px] text-[var(--text-secondary)]">
-                        {account}
-                        <button
-                          type="button"
-                          data-messaging-allowlist-remove={`${bridge.id}:${account}`}
-                          title={`Remove ${account}`}
-                          onClick={() => void runBridgeAction(bridge.id, () => removeAllowlistAccount(bridge.id, account))}
-                          className="text-[var(--text-muted)] hover:text-[var(--status-red)]"
-                        >
-                          <X size={9} />
-                        </button>
-                      </span>
-                    ))}
-                    <button
-                      type="button"
-                      data-messaging-policy-toggle={bridge.id}
-                      onClick={() => void runBridgeAction(bridge.id, () => setDmPolicy(bridge.id, bridge.dmPolicy === "pairing" ? "allowlist" : "pairing"))}
-                      title="allowlist: only listed senders are processed. pairing: unknown senders receive a code you can approve here."
-                      className="rounded-[6px] border border-[var(--border)] px-2 py-1 text-[9.5px] text-[var(--mode-accent)]"
-                    >
-                      policy: {bridge.dmPolicy}
-                    </button>
-                  </div>
-                  <div className="mt-2 flex max-w-[520px] items-center gap-2">
-                    <input
-                      data-messaging-allowlist-input={bridge.id}
-                      value={allowlistDrafts[bridge.id]}
-                      placeholder={messagingAllowlistHint[bridge.id] ?? "account id"}
-                      onChange={(event) => {
-                        const value = event.currentTarget.value;
-                        setAllowlistDrafts((current) => ({ ...current, [bridge.id]: value }));
-                      }}
-                      onKeyDown={(event) => {
-                        if (event.key === "Enter") handleAllowlistAdd(bridge.id);
-                      }}
-                      className="h-7 w-[220px] rounded-[7px] border border-[var(--border)] bg-[rgba(28,28,32,0.5)] px-2.5 text-[10.5px] text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)]"
-                    />
-                    <button
-                      type="button"
-                      data-messaging-expand-allowlist={bridge.id}
-                      disabled={allowlistDrafts[bridge.id].trim().length === 0 || busy}
-                      onClick={() => handleAllowlistAdd(bridge.id)}
-                      className="inline-flex h-7 items-center gap-1 rounded-[7px] border border-[rgba(201,168,76,0.28)] bg-[rgba(201,168,76,0.08)] px-2 text-[10.5px] font-semibold text-[var(--accent-gold)] disabled:opacity-50"
-                    >
-                      <Plus size={10} /> Allow
-                    </button>
-                  </div>
-                  {bridge.pendingPairings.length > 0 && (
-                    <div className="mt-2 flex flex-col gap-1" data-messaging-pending-list={bridge.id}>
-                      {bridge.pendingPairings.map((pending) => (
-                        <div key={pending.code} className="flex items-center gap-2 rounded-[6px] border border-[rgba(201,168,76,0.3)] bg-[rgba(201,168,76,0.08)] px-2 py-1">
-                          <span className="mono text-[10px] text-[var(--accent-gold)]">{pending.code}</span>
-                          <span className="min-w-0 flex-1 truncate text-[10.5px] text-[var(--text-secondary)]">
-                            {pending.senderDisplay} ({pending.senderId})
-                          </span>
-                          <button
-                            type="button"
-                            data-messaging-pairing-approve={pending.code}
-                            onClick={() => void runBridgeAction(bridge.id, () => respondPairing(bridge.id, pending.code, true))}
-                            className="rounded-[6px] border px-2 py-0.5 text-[10px] font-semibold"
-                            style={{ borderColor: toneAlpha("green", 0.34), color: toneVar.green, background: toneAlpha("green", 0.08) }}
-                          >
-                            Approve
-                          </button>
-                          <button
-                            type="button"
-                            data-messaging-pairing-deny={pending.code}
-                            onClick={() => void runBridgeAction(bridge.id, () => respondPairing(bridge.id, pending.code, false))}
-                            className="rounded-[6px] border px-2 py-0.5 text-[10px] font-semibold"
-                            style={{ borderColor: toneAlpha("red", 0.34), color: toneVar.red, background: toneAlpha("red", 0.08) }}
-                          >
-                            Deny
-                          </button>
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                </div>
-                <button
-                  type="button"
-                  data-messaging-primary-action={bridge.id}
-                  onClick={() => handlePrimaryAction(bridge)}
-                  disabled={busy || pairing || (!bridge.connected && bridge.requiresToken && token.trim().length === 0)}
-                  className="inline-flex shrink-0 items-center gap-1.5 rounded-[7px] border px-2.5 py-1.5 text-[11px] font-semibold disabled:opacity-50"
-                  style={{ borderColor: toneAlpha(bridge.connected ? "red" : tone, 0.34), color: toneVar[bridge.connected ? "red" : tone], background: toneAlpha(bridge.connected ? "red" : tone, 0.08) }}
-                >
-                  {bridge.connected ? <X size={11} /> : <Check size={11} />}
-                  {actionLabel}
-                </button>
-              </div>
-            </div>
-          );
-        })}
-      </div>
-      <SettingsRow label="Proactive test" desc="Sends a test notification to every connected bridge.">
-        <div className="flex items-center gap-2">
-          <input
-            data-messaging-proactive-input
-            value={proactiveText}
-            onChange={(event) => setProactiveText(event.currentTarget.value)}
-            onKeyDown={(event) => {
-              if (event.key === "Enter" && anyConnected && !proactiveBusy) void handleProactive();
-            }}
-            className="h-8 w-[220px] rounded-[7px] border border-[var(--border)] bg-[rgba(28,28,32,0.5)] px-2.5 text-[11px] text-[var(--text-primary)] outline-none"
-          />
-          <button
-            type="button"
-            data-messaging-proactive-test
-            disabled={!anyConnected || proactiveBusy || proactiveText.trim().length === 0}
-            title={anyConnected ? undefined : "Connect a bridge first"}
-            onClick={() => void handleProactive()}
-            className="inline-flex h-8 items-center gap-1.5 rounded-[7px] border border-[rgba(var(--mode-accent-rgb),0.28)] bg-[rgba(231,229,224,0.09)] px-2.5 text-[11px] font-semibold text-[var(--mode-accent)] disabled:opacity-50"
-          >
-            <Send size={11} /> {proactiveBusy ? "Sending..." : "Send"}
-          </button>
-        </div>
-      </SettingsRow>
-      {(statusMessage || error) && (
-        <div className="mt-2 text-[11px] font-semibold" style={{ color: error ? toneVar.red : toneVar.green }}>
-          {error ?? statusMessage}
-        </div>
-      )}
+    <SettingsCard title={CONTAINMENT_SETTING_COPY.title} sub={CONTAINMENT_SETTING_COPY.sub}>
+      <ContainmentSetting state={state} busy={busy} onChange={setEnabled} />
+      {error ? (
+        <p className="mt-2 text-meta text-[var(--status-red)]" data-containment-error>
+          {error}
+        </p>
+      ) : null}
     </SettingsCard>
   );
 }
+
 
 function SettingsCard({ title, sub, danger = false, children }: { title: ReactNode; sub?: string; danger?: boolean; children: ReactNode }) {
   return (
     <Card danger={danger} className="mb-4 px-[18px] py-4">
       <div className="mb-3.5">
-        <div className="text-[14px] font-semibold" style={{ color: danger ? toneVar.red : "var(--text-primary)" }}>
+        <div className="text-title font-semibold" style={{ color: danger ? toneVar.red : "var(--text-primary)" }}>
           {title}
         </div>
-        {sub && <div className="mt-1 text-[11.5px] text-[var(--text-muted)]">{sub}</div>}
+        {sub && <div className="mt-1 text-ui text-[var(--text-muted)]">{sub}</div>}
       </div>
       <div className="flex flex-col">{children}</div>
     </Card>
   );
 }
 
-function AutonomousModeRows() {
-  const snapshot = useAutonomousModeStore((store) => store.snapshot);
-  const load = useAutonomousModeStore((store) => store.load);
-  const setEnabled = useAutonomousModeStore((store) => store.setEnabled);
-  const setFafo = useAutonomousModeStore((store) => store.setFafo);
-  const [confirmFafo, setConfirmFafo] = useState(false);
+function DefaultPermissionModeRow() {
   const preferences = usePreferencesStore((store) => store.preferences);
+  const updatePreferences = usePreferencesStore((store) => store.updatePreferences);
+  const [confirmFafo, setConfirmFafo] = useState(false);
   const agentName = preferences?.agentName?.trim() || "The agent";
+  const mode = preferences?.defaultPermissionMode ?? "ask";
+  const labels = { ask: "Ask", autonomous: "Autonomous", fafo: "FAFO" } as const;
+  const values = { Ask: "ask", Autonomous: "autonomous", FAFO: "fafo" } as const;
 
-  useEffect(() => {
-    const id = setTimeout(() => void load(), 0);
-    return () => clearTimeout(id);
-  }, [load]);
-
-  const enabled = snapshot?.enabled ?? false;
-  const fafo = snapshot?.fafo ?? false;
-
-  const onFafoToggle = () => {
-    if (fafo) {
-      // Turning FAFO off needs no confirmation.
-      void setFafo(false);
-    } else {
+  const choose = (label: string) => {
+    const next = values[label as keyof typeof values];
+    if (!next || next === mode) return;
+    if (next === "fafo") {
       setConfirmFafo(true);
+      return;
     }
+    void updatePreferences({ defaultPermissionMode: next });
   };
 
   return (
     <>
       <SettingsRow
-        label="Autonomous Mode"
-        desc={`Removes per-action confirmations. ${agentName} acts on its own judgement inside the cave.`}
+        label="Default permission mode for new sessions"
+        desc="Copied once when a new session is created. Existing sessions keep their own permission mode."
       >
-        <span data-autonomous-mode-target className="inline-flex">
-          <Toggle
-            on={enabled}
-            dataKey="autonomous-mode"
-            label="Autonomous Mode"
-            onClick={() => void setEnabled(!enabled)}
-          />
-        </span>
+        <Segmented options={["Ask", "Autonomous", "FAFO"]} active={labels[mode]} onChange={choose} />
       </SettingsRow>
-      {enabled && (
-        <SettingsRow
-          label="FAFO Mode"
-          desc="Skips permission prompts for ordinary actions. Protected-boundary policy applies in Autonomous and FAFO modes."
-        >
-          <Toggle on={fafo} dataKey="fafo-mode" label="FAFO Mode" onClick={onFafoToggle} />
-        </SettingsRow>
-      )}
       {confirmFafo && (
         <FafoConfirmModal
           agentName={agentName}
           onConfirm={() => {
             setConfirmFafo(false);
-            void setFafo(true);
+            void updatePreferences({ defaultPermissionMode: "fafo" });
           }}
           onCancel={() => setConfirmFafo(false)}
         />
@@ -9090,73 +12183,12 @@ function AutonomousModeRows() {
   );
 }
 
-function FafoConfirmModal({
-  agentName,
-  onConfirm,
-  onCancel,
-}: {
-  agentName: string;
-  onConfirm: () => void;
-  onCancel: () => void;
-}) {
-  // Intentionally no backdrop-click or Escape dismissal: a FAFO opt-in must be
-  // an explicit choice (Dance with the Devil / Cancel), never an accidental
-  // click-away. Rendered through a portal to document.body so it is centred on
-  // the viewport and blurs the whole screen, regardless of any ancestor with a
-  // backdrop-filter (e.g. the composer) that would otherwise trap `fixed`.
-  return createPortal(
-    <div
-      className="fixed inset-0 z-[120] flex items-center justify-center bg-[rgba(12,12,14,0.66)] p-4 backdrop-blur-[10px]"
-      role="presentation"
-    >
-      <section
-        data-fafo-confirm="true"
-        role="dialog"
-        aria-labelledby="fafo-confirm-title"
-        className="w-full max-w-[520px] rounded-[12px] border border-[rgba(217,85,85,0.42)] bg-[rgba(20,20,23,0.97)] p-5 shadow-[0_22px_60px_rgba(0,0,0,0.55)] backdrop-blur-[30px]"
-      >
-        <div className="mb-3 mono text-[10px] font-semibold uppercase tracking-[1.4px] text-[var(--status-red)]">
-          FAFO Mode
-        </div>
-        <h2
-          id="fafo-confirm-title"
-          className="m-0 mb-2 text-[16px] font-semibold text-[var(--text-primary)]"
-        >
-          Let {agentName} run without prompts?
-        </h2>
-        <p className="mb-5 text-[12.5px] leading-[1.55] text-[var(--text-secondary)]">
-          {fafoWarningText(agentName)}
-        </p>
-        <div className="flex justify-end gap-2">
-          <button
-            type="button"
-            data-fafo-cancel
-            onClick={onCancel}
-            className="rounded-[8px] border border-[var(--border)] bg-[rgba(28,28,32,0.42)] px-4 py-2 text-[12px] font-semibold text-[var(--text-secondary)]"
-          >
-            Cancel
-          </button>
-          <button
-            type="button"
-            data-fafo-confirm
-            onClick={onConfirm}
-            className="rounded-[8px] border border-[rgba(217,85,85,0.5)] bg-[rgba(217,85,85,0.12)] px-4 py-2 text-[12px] font-semibold text-[var(--status-red)] hover:bg-[rgba(217,85,85,0.2)]"
-          >
-            Dance with the Devil
-          </button>
-        </div>
-      </section>
-    </div>,
-    document.body,
-  );
-}
-
 function SettingsRow({ label, desc, children }: { label: ReactNode; desc?: string; children: ReactNode }) {
   return (
     <div className="flex items-center gap-4 border-t border-[var(--glass-border)] py-3">
       <div className="min-w-0 flex-1">
-        <div className="text-[12.5px] font-medium text-[var(--text-primary)]">{label}</div>
-        {desc && <div className="mt-[3px] text-[11px] leading-[1.4] text-[var(--text-muted)]">{desc}</div>}
+        <div className="text-body font-medium text-[var(--text-primary)]">{label}</div>
+        {desc && <div className="mt-[3px] text-ui leading-[1.4] text-[var(--text-muted)]">{desc}</div>}
       </div>
       <div className="shrink-0">{children}</div>
     </div>
@@ -9209,7 +12241,7 @@ function PreferenceNameInput({
       onKeyDown={(event) => {
         if (event.key === "Enter") event.currentTarget.blur();
       }}
-      className="w-[200px] rounded-[7px] border border-[var(--border)] bg-[rgba(28,28,32,0.5)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)]"
+      className="w-[200px] rounded-panel border border-[var(--border)] bg-[rgba(28,28,32,0.5)] px-2.5 py-1.5 text-body text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)]"
     />
   );
 }
@@ -9224,13 +12256,13 @@ function Segmented({
   onChange?: (option: string) => void;
 }) {
   return (
-    <div className="flex gap-0.5 rounded-[7px] border border-[var(--border)] bg-[rgba(16,16,18,0.5)] p-[3px]">
+    <div className="flex gap-0.5 rounded-panel border border-[var(--border)] bg-[rgba(16,16,18,0.5)] p-[3px]">
       {options.map((option) => (
         <button
           key={option}
           type="button"
           onClick={() => onChange?.(option)}
-          className="rounded-[5px] border-0 px-3 py-1 text-[11px]"
+          className="rounded-control border-0 px-3 py-1 text-ui"
           style={{
             background: option === active ? "var(--bg-surface)" : "transparent",
             color: option === active ? "var(--text-primary)" : "var(--text-muted)",
@@ -9325,7 +12357,7 @@ function Toggle({
       data-active={on}
       title={helpLabel}
       onClick={onClick}
-      className="relative h-5 w-9 rounded-[10px] border-0 p-0"
+      className="relative h-5 w-9 rounded-surface border-0 p-0"
       style={{ background: on ? toneVar.accent : "rgba(255,255,255,0.1)", boxShadow: on ? "0 0 10px rgba(var(--mode-accent-rgb),0.25)" : "none" }}
     >
       <div className="absolute top-0.5 h-4 w-4 rounded-lg bg-white transition-[left]" style={{ left: on ? 18 : 2 }} />
@@ -9367,7 +12399,7 @@ function ShowMeAroundButton({
         void showMeAround(source).catch(() => undefined);
       }}
       className={cn(
-        "rounded-[7px] border border-[rgba(201,168,76,0.28)] bg-[rgba(201,168,76,0.07)] px-2.5 py-1.5 text-[11px] font-semibold text-[var(--accent-gold)]",
+        "rounded-panel border border-[rgba(201,168,76,0.28)] bg-[rgba(201,168,76,0.07)] px-2.5 py-1.5 text-ui font-semibold text-[var(--accent-gold)]",
         buttonProps.className,
       )}
     >
@@ -9391,19 +12423,19 @@ function PermsList() {
   return (
     <div className="flex flex-col gap-1.5">
       {security?.degraded && (
-        <div data-permission-degraded="true" className="rounded-[9px] border border-[rgba(217,144,58,0.3)] bg-[rgba(217,144,58,0.08)] px-3 py-2 text-[11px] font-semibold text-[var(--status-amber)]">
+        <div data-permission-degraded="true" className="rounded-panel border border-[rgba(217,144,58,0.3)] bg-[rgba(217,144,58,0.08)] px-3 py-2 text-ui font-semibold text-[var(--status-amber)]">
           Standing permissions are unavailable while the permission broker is degraded.
         </div>
       )}
       {perms.length === 0 && (
-        <div data-standing-permission-empty="true" className="rounded-[9px] border border-[var(--border)] bg-[rgba(28,28,32,0.4)] px-3 py-2.5 text-[11px] font-semibold text-[var(--text-muted)]">
+        <div data-standing-permission-empty="true" className="rounded-panel border border-[var(--border)] bg-[rgba(28,28,32,0.4)] px-3 py-2.5 text-ui font-semibold text-[var(--text-muted)]">
           No standing permissions granted.
         </div>
       )}
       {perms.map(([actionType, perm]) => (
-        <div key={actionType} data-standing-permission-row={actionType} className="flex items-center gap-3 rounded-[9px] border border-[var(--border)] bg-[rgba(28,28,32,0.4)] px-3 py-2.5">
+        <div key={actionType} data-standing-permission-row={actionType} className="flex items-center gap-3 rounded-panel border border-[var(--border)] bg-[rgba(28,28,32,0.4)] px-3 py-2.5">
           <span
-            className="mono rounded px-[7px] py-0.5 text-[9px] font-semibold uppercase tracking-[0.5px]"
+            className="mono rounded px-[7px] py-0.5 text-label font-semibold uppercase tracking-[0.5px]"
             style={{
               background: "rgba(201,168,76,0.13)",
               color: toneVar.gold,
@@ -9411,11 +12443,27 @@ function PermsList() {
           >
             standing
           </span>
-          <span className="mono w-[76px] text-[11px] font-semibold text-[var(--text-primary)]">{perm.scope}</span>
-          <span className="mono min-w-0 flex-1 truncate text-[11px] text-[var(--text-secondary)]" title={actionType}>{actionType}</span>
-          <span className="mono text-[10px] text-[var(--text-muted)]">granted {new Date(perm.grantedAt).toLocaleString()}</span>
+          <div className="min-w-0 flex-1">
+            <div
+              className="truncate text-ui font-semibold text-[var(--text-primary)]"
+              title={perm.display.command ?? perm.display.label}
+            >
+              {perm.display.command ?? perm.display.label}
+            </div>
+            {perm.display.command && (
+              <div className="mt-0.5 truncate text-meta text-[var(--text-secondary)]">
+                {perm.display.label}
+              </div>
+            )}
+            {perm.display.cwd && (
+              <div className="mono mt-0.5 truncate text-meta text-[var(--text-muted)]" title={perm.display.cwd}>
+                {perm.display.cwd}
+              </div>
+            )}
+          </div>
+          <span className="mono text-meta text-[var(--text-muted)]">granted {new Date(perm.grantedAt).toLocaleString()}</span>
           <button
-            className="rounded-md border border-[rgba(217,85,85,0.25)] bg-transparent px-2.5 py-1 text-[10.5px] font-semibold text-[var(--status-red)]"
+            className="rounded-md border border-[rgba(217,85,85,0.25)] bg-transparent px-2.5 py-1 text-meta font-semibold text-[var(--status-red)]"
             onClick={() => void revokeStanding(actionType)}
           >
             Revoke
@@ -9434,7 +12482,7 @@ function DangerButton({
   return (
     <button
       {...buttonProps}
-      className={cn("rounded-lg border px-3.5 py-1.5 text-[11.5px] font-semibold", buttonProps.className)}
+      className={cn("rounded-lg border px-3.5 py-1.5 text-ui font-semibold", buttonProps.className)}
       style={{
         background: filled ? "rgba(217,85,85,0.08)" : "transparent",
         borderColor: "rgba(217,85,85,0.33)",

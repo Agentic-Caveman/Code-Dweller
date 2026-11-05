@@ -7,12 +7,29 @@ export type PermissionPromptDetail = {
   pre?: boolean;
 };
 
+// Classifier-owned warning. Present only when the request actually crossed a
+// protected/unresolved boundary, so its appearance is itself information.
+export type PermissionPromptWarning = {
+  title: string;
+  body: string;
+};
+
+// What checking the standing box would actually grant. A command-scoped grant
+// covers one exact command in one exact folder — not the capability — and the
+// copy has to distinguish the two.
+export type PermissionPromptStanding = {
+  label: string | null;
+  command: string | null;
+  cwd: string | null;
+};
+
 export type PermissionPromptView = {
   title: string;
   agentIntentText: string;
   agentIntentAvailable: boolean;
-  assessment: string;
   targetDetails: PermissionPromptDetail[];
+  warning: PermissionPromptWarning | null;
+  standing: PermissionPromptStanding;
   missingFields: string[];
 };
 
@@ -47,12 +64,6 @@ function targetDetails(targetView: unknown): PermissionPromptDetail[] {
   ].filter((entry): entry is PermissionPromptDetail => entry !== null);
 }
 
-function isDebugClassifierText(value: string | undefined): boolean {
-  if (!value) return false;
-  const lower = value.toLowerCase();
-  return lower.includes("opaque") || lower.includes("encoded") || lower.includes("piped-down");
-}
-
 function plainRisk(value: string): string {
   const lower = value.toLowerCase();
   if (lower.includes("opaque") || lower.includes("encoded") || lower.includes("piped-down")) {
@@ -61,11 +72,14 @@ function plainRisk(value: string): string {
   return value;
 }
 
+// Fields the modal actually renders and cannot do without. The classifier's own
+// `reason` is deliberately absent: the modal no longer shows it anywhere, so its
+// absence is not a degraded payload. Neither is a missing agent reason — that
+// one is optional by design, and the modal simply drops the row.
 export function permissionMissingFields(request: PermissionRequestEvent): string[] {
   const missing: string[] = [];
   if (!str(request.userFacingTitle)) missing.push("userFacingTitle");
   if (!str(request.userFacingRisk)) missing.push("userFacingRisk");
-  if (!str(request.reason)) missing.push("reason");
   if (targetDetails(request.targetView).length === 0) missing.push("targetView");
   return missing;
 }
@@ -89,24 +103,63 @@ export function buildPermissionPromptView(
 ): PermissionPromptView {
   const missingFields = permissionMissingFields(request);
   if (diagnostic) logPermissionMissingFields(missingFields, diagnostic);
+
+  // The concrete action is the title. The backend sends it already tensed for a
+  // pending call; the target summary is the same sentence from the timeline
+  // builder and stands in for older payloads. The classifier's generic title is
+  // the last resort only — for an ordinary request it says nothing the action
+  // has not already said.
   const targets = targetDetails(request.targetView);
-  const agentIntentAvailable = bool(request.agentIntentAvailable) ?? Boolean(str(request.agentIntentText) ?? str(request.agentIntent));
-  const agentIntentText = agentIntentAvailable
-    ? str(request.agentIntentText) ?? str(request.agentIntent) ?? "No agent-stated intent available."
-    : str(request.agentIntentText) ?? "No separate agent intent was provided for this request.";
-  const rawRisk = str(request.userFacingRisk);
-  const assessment = plainRisk(
-      str(request.appAssessmentText) ??
-      str(request.reason) ??
-      (rawRisk && !isDebugClassifierText(rawRisk) ? rawRisk : MISSING_ASSESSMENT),
+  const summary = targets.find((entry) => entry.label === "summary")?.value;
+  const title =
+    str(request.actionLabel) ?? summary ?? str(request.userFacingTitle) ?? MISSING_TITLE;
+
+  // Everything except the summary, which is now the title above — and except
+  // anything the title already contains verbatim. "Run cargo test" makes the
+  // command row a second printing of the same words; "Search \"todo\" in
+  // E:\project" does the same to both the query and the path. The cwd under a
+  // Run survives, because the title never carried it. A truncated title fails
+  // the containment check and keeps the row, which is the safe direction.
+  const details = targets.filter(
+    (entry) => entry.label !== "summary" && !title.includes(entry.value),
   );
 
+  const agentIntentAvailable =
+    bool(request.agentIntentAvailable) ??
+    Boolean(str(request.agentIntentText) ?? str(request.agentIntent));
+  // No agent reason means no reason row. Nothing is substituted for it: Code
+  // Dweller cannot know why the agent asked, and classifier prose is not an
+  // answer to that question.
+  const agentIntentText = agentIntentAvailable
+    ? str(request.agentIntentText) ?? str(request.agentIntent) ?? ""
+    : "";
+
+  // Classifier copy is exceptional information. It is rendered only when the
+  // classifier actually matched a protected/unresolved boundary; on an ordinary
+  // request it would repeat the action in weaker words.
+  const warning: PermissionPromptWarning | null = bool(request.protectedBoundary)
+    ? {
+        title: str(request.userFacingTitle) ?? MISSING_TITLE,
+        body: plainRisk(str(request.userFacingRisk) ?? MISSING_ASSESSMENT),
+      }
+    : null;
+
   return {
-    title: str(request.userFacingTitle) ?? MISSING_TITLE,
-    agentIntentText: agentIntentAvailable ? agentIntentText : "",
-    agentIntentAvailable,
-    assessment,
-    targetDetails: targets.length > 0 ? targets : [{ label: "targetView", value: MISSING_TARGET }],
+    title,
+    agentIntentText,
+    agentIntentAvailable: agentIntentAvailable && agentIntentText.length > 0,
+    targetDetails:
+      details.length > 0
+        ? details
+        : targets.length > 0
+          ? []
+          : [{ label: "targetView", value: MISSING_TARGET }],
+    warning,
+    standing: {
+      label: str(request.standingGrant?.label) ?? null,
+      command: str(request.standingGrant?.command) ?? null,
+      cwd: str(request.standingGrant?.cwd) ?? null,
+    },
     missingFields,
   };
 }

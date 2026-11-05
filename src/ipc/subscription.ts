@@ -6,12 +6,25 @@ export const SUBSCRIPTION_COMMANDS = {
   startDeviceFlow: "subscription_start_device_flow",
   cancelDeviceFlow: "subscription_cancel_device_flow",
   completeManualCode: "subscription_complete_manual_code",
-  disconnect: "subscription_disconnect",} as const;
+  disconnect: "subscription_disconnect",
+} as const;
 
-export interface ChatGptSubscriptionModel {
+export interface SubscriptionModel {
   id: string;
   label: string;
   context_window: number;
+  max_context_window?: number | null;
+  effective_context_window?: number | null;
+  max_output_tokens?: number | null;
+  supported_reasoning_efforts?: string[] | null;
+  default_reasoning_effort?: string | null;
+  /** Declared release date; what actually orders the subscription lists,
+   *  since those catalogs send no date of their own. */
+  declared_release_at?: number | null;
+  /** The account catalog advertises a fast speed tier for this model. */
+  supports_fast?: boolean;
+  /** Promotion in Cline's free feed; distinct from the paid Pass route. */
+  is_free?: boolean;
 }
 
 export interface SubscriptionPendingStatus {
@@ -47,8 +60,6 @@ export interface SubscriptionStatus {
   timestamp: string;
 }
 
-
-
 function hasTauriRuntime() {
   return Boolean((globalThis as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__);
 }
@@ -68,12 +79,14 @@ export async function getSubscriptionStatus(providerId = "chatgpt"): Promise<Sub
   }
 }
 
-export async function listSubscriptionModels(providerId = "chatgpt"): Promise<ChatGptSubscriptionModel[]> {
+export async function listSubscriptionModels(providerId = "chatgpt"): Promise<SubscriptionModel[]> {
   try {
-    return await invoke<ChatGptSubscriptionModel[]>(SUBSCRIPTION_COMMANDS.listModels, { providerId });
+    return await invoke<SubscriptionModel[]>(SUBSCRIPTION_COMMANDS.listModels, { providerId });
   } catch (error) {
     if (hasTauriRuntime()) throw error;
-    return fetchDevSubscriptionJson<ChatGptSubscriptionModel[]>("/__codedweller/subscription-models");
+    return fetchDevSubscriptionJson<SubscriptionModel[]>(
+      `/__codedweller/subscription-models?providerId=${encodeURIComponent(providerId)}`,
+    );
   }
 }
 
@@ -122,4 +135,3 @@ export async function disconnectSubscription(providerId = "chatgpt"): Promise<Su
     });
   }
 }
-

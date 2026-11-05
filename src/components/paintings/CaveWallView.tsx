@@ -46,7 +46,7 @@ import { PaintingLayer } from "./PaintingLayer";
 import { PaintingTextEditor } from "./PaintingTextEditor";
 import { StylePanel } from "./StylePanel";
 import { usePaintingCanvas, type PaintingTool } from "./usePaintingCanvas";
-import { useChatHistoryStore } from "../../stores/chatHistoryStore";
+import { focusedChatHistoryStore } from "../../stores/surfaceFocusStore";
 import {
   clientToFrame,
   clientToLogicalSurface,
@@ -64,6 +64,8 @@ import {
   ToolbarSeparator,
   toolbarButtonClass,
 } from "./SharedPaintingToolbar";
+import { describeError } from "../../lib/describeError";
+import { useCaveWallStore } from "../../stores/caveWallStore";
 
 /**
  * Cave Wall: the persistent whiteboard home for paintings. New blank
@@ -87,11 +89,14 @@ export function CaveWallView({ onOpenChat }: { onOpenChat: () => void }) {
   const [summaries, setSummaries] = useState<PaintingSummaryDto[]>([]);
   const [open, setOpen] = useState<OpenPainting | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const rememberedPaintingId = useCaveWallStore((state) => state.openPaintingId);
+  const setRememberedPaintingId = useCaveWallStore((state) => state.setOpenPaintingId);
+  const [restoringPainting, setRestoringPainting] = useState(Boolean(rememberedPaintingId));
 
   const refresh = useCallback(() => {
     void paintingList()
       .then(setSummaries)
-      .catch((err) => setError(err instanceof Error ? err.message : String(err)));
+      .catch((err) => setError(describeError(err)));
   }, []);
 
   useEffect(() => {
@@ -106,11 +111,26 @@ export function CaveWallView({ onOpenChat }: { onOpenChat: () => void }) {
       if (painting.frame?.assetId) {
         frameBase64 = await paintingReadAsset(id, painting.frame.assetId).catch(() => null);
       }
+      setRememberedPaintingId(id);
       setOpen({ id, painting, frameBase64 });
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      if (useCaveWallStore.getState().openPaintingId === id) {
+        setRememberedPaintingId(null);
+      }
+      setError(describeError(err));
+    } finally {
+      setRestoringPainting(false);
     }
-  }, []);
+  }, [setRememberedPaintingId]);
+
+  useEffect(() => {
+    if (!rememberedPaintingId || open) {
+      setRestoringPainting(false);
+      return;
+    }
+    setRestoringPainting(true);
+    void openPainting(rememberedPaintingId);
+  }, [rememberedPaintingId, open, openPainting]);
 
   const createBlank = useCallback(async () => {
     try {
@@ -120,14 +140,15 @@ export function CaveWallView({ onOpenChat }: { onOpenChat: () => void }) {
         objects: [],
         objectAnchors: {},
         labelCounters: {},
-        privacy: { incognito: useChatHistoryStore.getState().incognito, redactionsApplied: false },
+        privacy: { incognito: focusedChatHistoryStore()?.getState().incognito ?? false, redactionsApplied: false },
       };
       const summary = await paintingSave(null, { schemaVersion: 1, painting: painting as unknown as Record<string, unknown> });
+      setRememberedPaintingId(summary.id);
       await openPainting(summary.id);
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setError(describeError(err));
     }
-  }, [openPainting]);
+  }, [openPainting, setRememberedPaintingId]);
 
   if (open) {
     return (
@@ -135,6 +156,7 @@ export function CaveWallView({ onOpenChat }: { onOpenChat: () => void }) {
         key={open.id}
         source={open}
         onClose={() => {
+          setRememberedPaintingId(null);
           setOpen(null);
           refresh();
         }}
@@ -143,32 +165,40 @@ export function CaveWallView({ onOpenChat }: { onOpenChat: () => void }) {
     );
   }
 
+  if (restoringPainting) {
+    return (
+      <div className="absolute bottom-0 left-[60px] right-0 top-0 flex items-center justify-center">
+        <div className="mono text-ui text-[var(--text-muted)]">Reopening painting…</div>
+      </div>
+    );
+  }
+
   return (
     <div className="absolute bottom-0 left-[60px] right-0 top-0 overflow-auto">
       <div className="flex h-12 items-center gap-3 border-b border-[var(--glass-border)] px-6">
         <PenLine size={14} className="text-[var(--mode-accent)]" />
-        <span className="mono text-[12px] font-semibold uppercase tracking-[2px] text-[var(--text-primary)]">Cave Wall</span>
-        <span className="mono text-[10px] text-[var(--text-muted)]">· Ctrl+Alt+P paints over the current screen</span>
+        <span className="mono text-body font-semibold uppercase tracking-[2px] text-[var(--text-primary)]">Cave Wall</span>
+        <span className="mono text-meta text-[var(--text-muted)]">· Ctrl+Alt+P paints over the current screen</span>
         <span className="flex-1" />
         <button
           type="button"
           onClick={() => void createBlank()}
-          className="mono flex h-7 items-center gap-1.5 rounded-[7px] border border-[rgba(var(--mode-accent-rgb),0.4)] bg-[rgba(231,229,224,0.12)] px-2.5 text-[10px] font-semibold uppercase text-[var(--mode-accent)] transition hover:bg-[rgba(var(--mode-accent-rgb),0.2)]"
+          className="mono flex h-7 items-center gap-1.5 rounded-panel border border-[rgba(var(--mode-accent-rgb),0.4)] bg-[rgba(231,229,224,0.12)] px-2.5 text-meta font-semibold uppercase text-[var(--mode-accent)] transition hover:bg-[rgba(var(--mode-accent-rgb),0.2)]"
         >
           <Plus size={12} />
           New painting
         </button>
       </div>
       {error && (
-        <div className="mono mx-6 mt-4 rounded-[8px] border border-[rgba(217,85,85,0.4)] bg-[rgba(217,85,85,0.08)] px-3 py-2 text-[11px] text-[var(--status-red)]">
+        <div className="mono mx-6 mt-4 rounded-panel border border-[rgba(217,85,85,0.4)] bg-[rgba(217,85,85,0.08)] px-3 py-2 text-ui text-[var(--status-red)]">
           {error}
         </div>
       )}
       {summaries.length === 0 && !error ? (
         <div className="flex h-[60vh] flex-col items-center justify-center gap-2 text-center">
           <PenLine size={28} className="text-[var(--text-muted)]" />
-          <div className="mono text-[12px] text-[var(--text-secondary)]">The cave wall is bare.</div>
-          <div className="mono max-w-[420px] text-[11px] leading-[1.7] text-[var(--text-muted)]">
+          <div className="mono text-body text-[var(--text-secondary)]">The cave wall is bare.</div>
+          <div className="mono max-w-[420px] text-ui leading-[1.7] text-[var(--text-muted)]">
             Start a New painting right here, or press Ctrl+Alt+P anywhere to paint over what you're
             looking at and Save to hang it here.
           </div>
@@ -196,7 +226,7 @@ function PaintingCard({ summary, onOpen, onDeleted }: { summary: PaintingSummary
   return (
     <div
       data-painting-card={summary.id}
-      className="group cursor-pointer overflow-hidden rounded-[12px] border border-[var(--glass-border)] bg-[rgba(22,22,25,0.5)] transition hover:border-[rgba(var(--mode-accent-rgb),0.4)]"
+      className="group cursor-pointer overflow-hidden rounded-surface border border-[var(--glass-border)] bg-[rgba(22,22,25,0.5)] transition hover:border-[rgba(var(--mode-accent-rgb),0.4)]"
       onClick={onOpen}
     >
       <div className="flex h-[140px] items-center justify-center overflow-hidden bg-[#0b0b0d]">
@@ -208,8 +238,8 @@ function PaintingCard({ summary, onOpen, onDeleted }: { summary: PaintingSummary
       </div>
       <div className="flex items-center gap-2 px-3 py-2.5">
         <div className="min-w-0 flex-1">
-          <div className="mono truncate text-[11px] font-semibold text-[var(--text-primary)]">{summary.title}</div>
-          <div className="mono text-[9.5px] text-[var(--text-muted)]">
+          <div className="mono truncate text-ui font-semibold text-[var(--text-primary)]">{summary.title}</div>
+          <div className="mono text-label text-[var(--text-muted)]">
             {summary.objectCount} mark(s) · {summary.updatedAt ? new Date(summary.updatedAt).toLocaleString() : ""}
             {summary.incognito ? " · incognito" : ""}
           </div>
@@ -221,7 +251,7 @@ function PaintingCard({ summary, onOpen, onDeleted }: { summary: PaintingSummary
               event.stopPropagation();
               void paintingDelete(summary.id).then(onDeleted).catch(() => undefined);
             }}
-            className="mono rounded-[6px] border border-[rgba(217,85,85,0.5)] bg-[rgba(217,85,85,0.12)] px-2 py-1 text-[9px] font-semibold uppercase text-[var(--status-red)]"
+            className="mono rounded-control border border-[rgba(217,85,85,0.5)] bg-[rgba(217,85,85,0.12)] px-2 py-1 text-label font-semibold uppercase text-[var(--status-red)]"
           >
             Confirm
           </button>
@@ -233,7 +263,7 @@ function PaintingCard({ summary, onOpen, onDeleted }: { summary: PaintingSummary
               event.stopPropagation();
               setConfirming(true);
             }}
-            className="flex h-6 w-6 items-center justify-center rounded-[6px] text-[var(--text-muted)] opacity-0 transition group-hover:opacity-100 hover:text-[var(--status-red)]"
+            className="flex h-6 w-6 items-center justify-center rounded-control text-[var(--text-muted)] opacity-0 transition group-hover:opacity-100 hover:text-[var(--status-red)]"
           >
             <Trash2 size={12} />
           </button>
@@ -251,6 +281,7 @@ function WallEditor({ source, onClose, onOpenChat }: { source: OpenPainting; onC
   const [busy, setBusy] = useState<null | "save" | "send">(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [dirty, setDirty] = useState(false);
+  const [dirtyRevision, setDirtyRevision] = useState(0);
   const [imageAssets, setImageAssets] = useState<Record<string, ResolvedImageAsset>>({});
   const surfaceRef = useRef<HTMLDivElement | null>(null);
   const panLast = useRef<{ x: number; y: number } | null>(null);
@@ -259,15 +290,84 @@ function WallEditor({ source, onClose, onOpenChat }: { source: OpenPainting; onC
   const imageAssetsRef = useRef(imageAssets);
   imageAssetsRef.current = imageAssets;
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const dirtyRef = useRef(false);
+  const basePaintingRef = useRef<Painting>(source.painting);
+  const latestDraftRef = useRef<Painting>(source.painting);
+  const draftSaveTimerRef = useRef<number | null>(null);
+  const draftSaveInFlightRef = useRef<Promise<unknown> | null>(null);
+
+  const markDirty = useCallback(() => {
+    dirtyRef.current = true;
+    setDirty(true);
+    setDirtyRevision((revision) => revision + 1);
+  }, []);
 
   const canvas = usePaintingCanvas({
     objects: source.painting.objects,
     counters: source.painting.labelCounters,
-    onDirty: () => setDirty(true),
+    onDirty: markDirty,
     zoom: camera.zoom,
     initialTool: "select", // matches wallTool's initial value — no sync effect
   });
   const { editingText } = canvas;
+
+  latestDraftRef.current = {
+    ...basePaintingRef.current,
+    title,
+    objects: canvas.objects,
+    labelCounters: canvas.counters,
+  };
+
+  // Persist the editable document independently of the expensive thumbnail /
+  // redaction bake. This protects marks when the Cave Wall surface is switched
+  // away from or remounted; explicit Save and Back still perform the full bake.
+  useEffect(() => {
+    if (dirtyRevision === 0) return;
+    if (draftSaveTimerRef.current !== null) {
+      window.clearTimeout(draftSaveTimerRef.current);
+    }
+    const timer = window.setTimeout(() => {
+      draftSaveTimerRef.current = null;
+      const pending = paintingSave(source.id, {
+        schemaVersion: 1,
+        painting: latestDraftRef.current as unknown as Record<string, unknown>,
+      });
+      draftSaveInFlightRef.current = pending;
+      void pending
+        .catch((err) => {
+          setNotice(`Draft save failed: ${describeError(err)}`);
+        })
+        .finally(() => {
+          if (draftSaveInFlightRef.current === pending) {
+            draftSaveInFlightRef.current = null;
+          }
+        });
+    }, 200);
+    draftSaveTimerRef.current = timer;
+    return () => {
+      window.clearTimeout(timer);
+      if (draftSaveTimerRef.current === timer) draftSaveTimerRef.current = null;
+    };
+  }, [dirtyRevision, source.id]);
+
+  // If navigation beats the debounce, issue one final lightweight persistence
+  // request from the latest refs. The Tauri command is already queued before
+  // React finishes unmounting, so session/view changes cannot silently erase
+  // the current marks.
+  useEffect(
+    () => () => {
+      if (!dirtyRef.current) return;
+      if (draftSaveTimerRef.current !== null) {
+        window.clearTimeout(draftSaveTimerRef.current);
+        draftSaveTimerRef.current = null;
+      }
+      void paintingSave(source.id, {
+        schemaVersion: 1,
+        painting: latestDraftRef.current as unknown as Record<string, unknown>,
+      }).catch(() => undefined);
+    },
+    [source.id],
+  );
 
   const hasFrame = Boolean(source.painting.frame);
   const frameWidth = source.painting.frame?.cssWidth ?? BLANK_WIDTH;
@@ -528,15 +628,22 @@ function WallEditor({ source, onClose, onOpenChat }: { source: OpenPainting; onC
     return () => window.removeEventListener("paste", onPaste);
   }, [editingText, importImageFromBlob]);
 
-  const save = useCallback(async () => {
-    if (busy) return;
+  const save = useCallback(async (): Promise<boolean> => {
+    if (busy) return false;
     setBusy("save");
     try {
+      if (draftSaveTimerRef.current !== null) {
+        window.clearTimeout(draftSaveTimerRef.current);
+        draftSaveTimerRef.current = null;
+      }
+      if (draftSaveInFlightRef.current) {
+        await draftSaveInFlightRef.current.catch(() => undefined);
+      }
       const objects = canvas.objects;
       const redactions = objects.filter((object) => object.mark.kind === "redact");
-      let nextFrameAssetId = source.painting.frame?.assetId ?? "";
+      let nextFrameAssetId = basePaintingRef.current.frame?.assetId ?? "";
       let nextFrame = frameBase64;
-      if (redactions.length > 0 && frameBase64 && source.painting.frame) {
+      if (redactions.length > 0 && frameBase64 && basePaintingRef.current.frame) {
         const baked = await bakeToPng({
           frameBase64,
           physicalWidth: Math.round(frameWidth * dpr),
@@ -564,31 +671,55 @@ function WallEditor({ source, onClose, onOpenChat }: { source: OpenPainting; onC
       const thumbAsset = await paintingSaveAsset(source.id, thumbPng);
       const editable = objects.filter((object) => object.mark.kind !== "redact");
       const next: Painting = {
-        ...source.painting,
+        ...basePaintingRef.current,
         title,
         objects: editable,
         labelCounters: canvas.counters,
-        frame: source.painting.frame ? { ...source.painting.frame, assetId: nextFrameAssetId } : undefined,
+        frame: basePaintingRef.current.frame
+          ? { ...basePaintingRef.current.frame, assetId: nextFrameAssetId }
+          : undefined,
         thumbnailAssetId: thumbAsset.assetId,
-        privacy: { ...source.painting.privacy, redactionsApplied: source.painting.privacy.redactionsApplied || redactions.length > 0 },
+        privacy: {
+          ...basePaintingRef.current.privacy,
+          redactionsApplied: basePaintingRef.current.privacy.redactionsApplied || redactions.length > 0,
+        },
       };
       await paintingSave(source.id, { schemaVersion: 1, painting: next as unknown as Record<string, unknown> });
       if (nextFrame !== frameBase64) setFrameBase64(nextFrame);
       if (editable.length !== objects.length) canvas.setObjects(editable, canvas.counters);
+      basePaintingRef.current = next;
+      latestDraftRef.current = next;
+      dirtyRef.current = false;
       setDirty(false);
       setNotice("Saved");
+      return true;
     } catch (err) {
-      setNotice(`Save failed: ${err instanceof Error ? err.message : String(err)}`);
+      setNotice(`Save failed: ${describeError(err)}`);
+      return false;
     } finally {
       setBusy(null);
     }
   }, [busy, canvas, frameBase64, frameWidth, frameHeight, dpr, source, title, hasFrame, resolveImageAsset, resolveImageAssetAsync]);
 
+  const closeEditor = useCallback(async () => {
+    if (busy) return;
+    if (dirtyRef.current) {
+      const saved = await save();
+      if (!saved) return;
+    }
+    onClose();
+  }, [busy, onClose, save]);
+
   const sendToAgent = useCallback(async () => {
     if (busy) return;
     setBusy("send");
     try {
-      const painting: Painting = { ...source.painting, title, objects: canvas.objects, labelCounters: canvas.counters };
+      const painting: Painting = {
+        ...basePaintingRef.current,
+        title,
+        objects: canvas.objects,
+        labelCounters: canvas.counters,
+      };
       // Frameless paintings bake over a plain dark ground so the agent sees
       // exactly what the wall shows.
       const imageBase64 = await bakeToPng({
@@ -601,7 +732,7 @@ function WallEditor({ source, onClose, onOpenChat }: { source: OpenPainting; onC
         resolveImageAsset,
         resolveImageAssetAsync,
       });
-      await useChatHistoryStore.getState().addPaintingAttachment({
+      await focusedChatHistoryStore()?.getState().addPaintingAttachment({
         manifest: buildPaintingManifest(painting),
         imageBase64,
         title,
@@ -618,7 +749,7 @@ function WallEditor({ source, onClose, onOpenChat }: { source: OpenPainting; onC
       setBusy(null);
       onOpenChat();
     } catch (err) {
-      setNotice(`Send failed: ${err instanceof Error ? err.message : String(err)}`);
+      setNotice(`Send failed: ${describeError(err)}`);
       setBusy(null);
     }
   }, [busy, canvas, frameBase64, hasFrame, frameWidth, frameHeight, dpr, source, title, onOpenChat, resolveImageAsset, resolveImageAssetAsync]);
@@ -632,9 +763,9 @@ function WallEditor({ source, onClose, onOpenChat }: { source: OpenPainting; onC
             dirty={dirty}
             onTitleChange={(value) => {
               setTitle(value);
-              setDirty(true);
+              markDirty();
             }}
-            onBack={onClose}
+            onBack={() => void closeEditor()}
             backIcon={<ArrowLeft size={14} />}
           />
         }
@@ -729,10 +860,10 @@ function WallEditor({ source, onClose, onOpenChat }: { source: OpenPainting; onC
               data-toolbar-control="send"
               disabled={busy !== null}
               onClick={() => void sendToAgent()}
-              className="flex h-8 items-center gap-1.5 rounded-[8px] bg-[rgba(var(--mode-accent-rgb),0.16)] px-2.5 text-[var(--mode-accent)] transition disabled:opacity-50"
+              className="flex h-8 items-center gap-1.5 rounded-panel bg-[rgba(var(--mode-accent-rgb),0.16)] px-2.5 text-[var(--mode-accent)] transition disabled:opacity-50"
             >
               <Send size={14} />
-              <span className="mono text-[10px] font-semibold uppercase tracking-[0.5px]">{busy === "send" ? "Attaching…" : "Send"}</span>
+              <span className="mono text-meta font-semibold uppercase tracking-[0.5px]">{busy === "send" ? "Attaching…" : "Send"}</span>
             </button>
             <button
               type="button"
@@ -740,10 +871,10 @@ function WallEditor({ source, onClose, onOpenChat }: { source: OpenPainting; onC
               data-toolbar-control="save"
               disabled={busy !== null}
               onClick={() => void save()}
-              className="flex h-8 items-center gap-1.5 rounded-[8px] px-2.5 text-[var(--text-secondary)] transition hover:text-[var(--text-primary)] disabled:opacity-50"
+              className="flex h-8 items-center gap-1.5 rounded-panel px-2.5 text-[var(--text-secondary)] transition hover:text-[var(--text-primary)] disabled:opacity-50"
             >
               <SaveIcon size={14} />
-              <span className="mono text-[10px] font-semibold uppercase tracking-[0.5px]">{busy === "save" ? "Saving…" : "Save"}</span>
+              <span className="mono text-meta font-semibold uppercase tracking-[0.5px]">{busy === "save" ? "Saving…" : "Save"}</span>
             </button>
           </>
         }
@@ -785,11 +916,11 @@ function WallEditor({ source, onClose, onOpenChat }: { source: OpenPainting; onC
                 alt={title}
                 width={frameWidth}
                 height={frameHeight}
-                className="pointer-events-none absolute inset-0 select-none rounded-[6px] border border-[var(--glass-border)]"
+                className="pointer-events-none absolute inset-0 select-none rounded-control border border-[var(--glass-border)]"
                 draggable={false}
               />
             ) : hasFrame ? (
-              <div className="mono absolute inset-0 flex items-center justify-center rounded-[6px] border border-dashed border-[var(--glass-border)] text-[11px] text-[var(--text-muted)]">
+              <div className="mono absolute inset-0 flex items-center justify-center rounded-control border border-dashed border-[var(--glass-border)] text-ui text-[var(--text-muted)]">
                 frame asset unavailable
               </div>
             ) : null}

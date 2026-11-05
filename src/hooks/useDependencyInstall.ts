@@ -1,15 +1,17 @@
 import { useCallback, useEffect, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import {
+  checkDependencyUpdate,
   dependencyState,
   DEPS_INSTALL_PROGRESS_EVENT,
   type DepInstallProgress,
   type DependencyState,
+  type DependencyUpdate,
 } from "../ipc/deps";
 
 /**
  * Tracks opt-in install state for a single dependency component
- * (messaging-bridge, llama-runtime, chrome-headless, …). Mirrors the
+ * (messaging-bridge, llama-runtime, …). Mirrors the
  * install-progress subscription in `useTts`: fetch state on mount, stream
  * progress over `deps-install:progress`, and refetch state when an install
  * reaches a terminal phase so a card flips not-installed → installed without a
@@ -17,21 +19,46 @@ import {
  */
 export function useDependencyInstall(componentId: string) {
   const [state, setState] = useState<DependencyState | null>(null);
+  const [stateLoading, setStateLoading] = useState(true);
   const [progress, setProgress] = useState<DepInstallProgress | null>(null);
+  const [update, setUpdate] = useState<DependencyUpdate | null>(null);
 
   const refresh = useCallback(async () => {
+    setStateLoading(true);
     try {
       const next = await dependencyState(componentId);
       setState(next);
       return next;
     } catch {
       return null;
+    } finally {
+      setStateLoading(false);
     }
   }, [componentId]);
 
   useEffect(() => {
     void refresh();
   }, [refresh]);
+
+  /**
+   * Ask the published manifest whether this install is still current.
+   *
+   * Not called on mount: it is a network round trip per component, and the card
+   * renders fine without it. Callers trigger it when a user is actually looking
+   * at dependencies. It DOES run after an install completes, so a card that just
+   * updated stops advertising the update it just applied.
+   */
+  const checkUpdate = useCallback(async () => {
+    try {
+      const next = await checkDependencyUpdate(componentId);
+      setUpdate(next);
+      return next;
+    } catch {
+      // A failed check must not read as "current" -- leave the last known answer
+      // rather than inventing a reassuring one.
+      return null;
+    }
+  }, [componentId]);
 
   useEffect(() => {
     let disposed = false;
@@ -42,6 +69,9 @@ export function useDependencyInstall(componentId: string) {
       setProgress(payload);
       if (payload.phase === "ready" || payload.phase === "failed") {
         void refresh();
+        // Re-check after a completed install so the card stops offering an
+        // update it has just applied.
+        if (payload.phase === "ready") void checkUpdate();
       }
     })
       .then((dispose) => {
@@ -55,10 +85,13 @@ export function useDependencyInstall(componentId: string) {
       disposed = true;
       unlisten?.();
     };
-  }, [componentId, refresh]);
+  }, [componentId, refresh, checkUpdate]);
 
   const installing = Boolean(progress && progress.phase !== "ready" && progress.phase !== "failed");
-  const installed = Boolean(state?.installed);
+  const installed = state?.installed ?? null;
+  /** True only when we positively know a newer artifact is published. */
+  const updateAvailable =
+    update?.status === "update-available" || update?.status === "lane-changed";
 
   /** Optimistically show a starting frame before the backend emits its first. */
   const beginInstall = useCallback(() => {
@@ -72,7 +105,18 @@ export function useDependencyInstall(componentId: string) {
     });
   }, [componentId]);
 
-  return { installed, installing, progress, state, refresh, beginInstall };
+  return {
+    installed,
+    stateLoading,
+    installing,
+    progress,
+    state,
+    update,
+    updateAvailable,
+    refresh,
+    checkUpdate,
+    beginInstall,
+  };
 }
 
 /** Human-readable one-liner for a dependency install progress frame. */

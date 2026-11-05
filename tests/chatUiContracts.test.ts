@@ -1,9 +1,18 @@
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { contextRingMetrics } from "../src/components/chat/contextMetrics";
-import { buildToolsDrawerItems } from "../src/components/toolsDrawerModel";
-import { useChatHistoryStore } from "../src/stores/chatHistoryStore";
+import { modelVisibleContextTokens, resolveContextProjection } from "../src/components/chat/contextOccupancy";
+import type { TokenCountPayload } from "../src/ipc/inference";
+import { buildWorkstationMenuItems } from "../src/components/workstationMenuModel";
+import { createChatHistoryStore } from "../src/stores/chatHistoryStore";
 import { useSessionUiStore } from "../src/stores/sessionUiStore";
+import {
+  CONTEXT_MENU_GAP,
+  clampMeasuredMenuPosition,
+  getPortalCoordinateSystem,
+  getVisualViewportBounds,
+  normalizeViewportCoordinates,
+} from "../src/utils/contextMenuGeometry";
 
 describe("contextRingMetrics", () => {
   test("uses rounded live context percent for label and stroke", () => {
@@ -23,59 +32,105 @@ describe("contextRingMetrics", () => {
   });
 });
 
-describe("buildToolsDrawerItems", () => {
-  test("lists the unified viewport in the required Tools menu order", () => {
-    const items = buildToolsDrawerItems(false);
+describe("the one occupancy meter (canonical: no second working-request row)", () => {
+  const payload = (overrides: Partial<TokenCountPayload>): TokenCountPayload => ({
+    current: 0,
+    max: 200_000,
+    context_size: 20_000,
+    frontier_cost_usd: 0,
+    ...overrides,
+  });
+
+  test("an active working request raises the one meter above the retained figure", () => {
+    // 20k retained, a 30k tool result in flight: the meter reads the
+    // model-visible working context (50k = 25%), not just the retained 10%.
+    const view = resolveContextProjection(
+      payload({
+        live_request: {
+          active: true,
+          tokens: 50_000,
+          peakTokens: 50_000,
+          continuityMode: "replaceTools",
+        },
+      }),
+    );
+    expect(view?.used).toBe(50_000);
+    expect(view?.percent).toBe(25);
+  });
+
+  test("the continuity mode no longer changes the meter: one quantity, one row", () => {
+    // The old UI displayed "kept" vs "reclaimed" as different second-row
+    // semantics; the meter itself is the same quantity either way.
+    const kept = resolveContextProjection(
+      payload({
+        context_size: 3_390,
+        max: 272_000,
+        live_request: { active: true, tokens: 22_430, peakTokens: 22_430, continuityMode: "fullTranscript" },
+      }),
+    );
+    expect(kept?.used).toBe(22_430);
+    expect(kept?.percent).toBe(8);
+  });
+
+  test("a checkpoint drop settles the meter at the retained figure, not below", () => {
+    // The 80% -> 12% transition that previously read as the meter
+    // malfunctioning: max(retained, current working request) keeps the meter
+    // at what the model can actually see (20k retained, 8k collapsed request).
+    const checkpointed = payload({
+      live_request: {
+        active: true,
+        tokens: 24_000,
+        peakTokens: 160_000,
+        checkpointFrom: 160_000,
+        checkpointTo: 24_000,
+      },
+    });
+    expect(modelVisibleContextTokens(checkpointed)).toBe(24_000);
+  });
+
+  test("an idle turn reads exactly the retained figure", () => {
+    const view = resolveContextProjection(
+      payload({ live_request: { active: false, tokens: 0, peakTokens: 160_000 } }),
+    );
+    expect(view?.used).toBe(20_000);
+    expect(view?.percent).toBe(10);
+  });
+});
+
+describe("buildWorkstationMenuItems", () => {
+  test("carries the destinations the Tools drawer gave up, and no duplicate Browser", () => {
+    const items = buildWorkstationMenuItems(true);
 
     expect(items.map((item) => item.title)).toEqual([
-      "Task Board",
-      "Viewport",
+      "New session panel",
+      "Artifacts",
       "Project Root",
       "Terminal",
       "Cave Painting",
-      "Sessions",
     ]);
-    expect(items.find((item) => item.title === "Terminal")?.meta).toBe("shell · project workspace");
-    expect(items.find((item) => item.title === "Project Root")?.action).toBe("projectRoot");
-    expect(items.find((item) => item.title === "Viewport")?.action).toBe("viewport");
-    expect(items.find((item) => item.title === "Viewport")?.meta).toBe("status · diff · code · terminal · browser · reasoning");
-    expect(items.filter((item) => item.title !== "Cave Painting").every((item) => item.keyHint === null)).toBe(true);
+    // Browser already has a dedicated top-right control.
+    expect(items.map((item) => item.action)).not.toContain("browser");
     expect(items.find((item) => item.title === "Cave Painting")?.keyHint).toBe("Ctrl+Alt+P");
-  });
-
-  test("there is a single unified viewport action, not two identities", () => {
-    const actions = buildToolsDrawerItems(false).map((item) => item.action);
-    expect(actions).toContain("viewport");
-    expect(actions).not.toContain("agentViewport");
-    expect(actions).not.toContain("codeViewport");
-  });
-
-  test("keeps readable shortcut labels only when shortcuts are wired", () => {
-    const items = buildToolsDrawerItems(true);
-
-    expect(items.map((item) => item.keyHint)).toEqual([
-      "Ctrl+B",
-      "Ctrl+\\",
-      null,
-      "Ctrl+`",
-      "Ctrl+Alt+P",
-      "Ctrl+Shift+S",
-    ]);
+    expect(buildWorkstationMenuItems(false).find((item) => item.title === "Terminal")?.keyHint).toBe(null);
   });
 });
 
 describe("chat composer clipboard interactions", () => {
   test("does not wire a context menu clipboard probe on the composer", () => {
     const appSource = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
-    const pasteHandlerMatch = appSource.match(/const handlePaste = \(event: ClipboardEvent<HTMLTextAreaElement>\) => \{[\s\S]*?\n  \};/);
-    // Scoped to the composer textarea itself — the Project Root tree legitimately
+    // The handler is typed against the DOM ClipboardEvent (globalThis) because
+    // it is wired through a ref, not a React div prop; it hoists clipboardData
+    // into a local before reading plain text.
+    const pasteHandlerMatch = appSource.match(/const handlePaste = \(event: globalThis\.ClipboardEvent\) => \{[\s\S]*?\n  \};/);
+    // Scoped to the composer editable container — the Project Root tree legitimately
     // wires its own file/folder context menu elsewhere in this file.
-    const composerTextarea = appSource.match(/<textarea\s+ref=\{composerRef\}[\s\S]*?\/>/)?.[0] ?? "";
+    const composerEditable = appSource.match(/<ChatComposerEditor\s+ref=\{composerRef\}[\s\S]*?\/>/)?.[0] ?? "";
 
-    expect(composerTextarea).not.toContain("onContextMenu={");
+    expect(composerEditable).not.toContain("onContextMenu={");
     expect(appSource).not.toContain("handleContextMenu");
-    expect(pasteHandlerMatch?.[0]).toContain('event.clipboardData.getData("text/plain")');
+    expect(pasteHandlerMatch?.[0]).toContain('getData("text/plain")');
   });
+
 });
 
 describe("chat transcript mode invariants", () => {
@@ -95,28 +150,47 @@ describe("chat transcript mode invariants", () => {
     expect(appSource).not.toContain("variant=\"agentic\"");
     expect(appSource).not.toContain("variant=\"empty\"");
     expect(appSource).not.toContain("CAVEMAN is listening.");
-    expect(appSource).toContain("<NewSessionEmptyState />");
-    expect(appSource).toContain("function NewSessionEmptyState()");
+    expect(appSource).toContain("<NewSessionEmptyState contentLeft={contentLeft} />");
+    expect(appSource).toContain("function NewSessionEmptyState({ contentLeft");
     expect(appSource).toContain("function RecentSessionChip");
 
-    expect(appSource.match(/<ActiveCavemanSession \/>/g)).toHaveLength(1);
+    expect(appSource.match(/<ActiveCavemanSession\b/g)).toHaveLength(1);
     expect(appSource.match(/<ChatBubble\s/g)).toHaveLength(1);
-    expect(appSource).toContain("const messages = useChatHistoryStore((state) => state.messages);");
+    expect(appSource).toContain("const chatStore = useChatHistoryStoreForSurface();");
     expect(appSource).toContain("isEmptySession={messages.length === 0}");
-    expect(appSource).toContain('void openPanelDocked("viewport");');
-    expect(appSource).toContain('void openPanelDocked("projectRoot");');
-    expect(appSource).toContain('void openPanelDocked("taskBoard");');
+    // Main-agent multiplicity is ordinary workstation composition now. The old
+    // fixed two-column Dual Session branch must not come back: the compact
+    // control creates another normal session surface instead.
+    expect(appSource).toContain("function SessionWorkspaceLayout");
+    // The bare "+" became an overflow menu; adding a session panel is one of
+    // its items rather than the only thing the control could do.
+    expect(appSource).toContain("function WorkstationMenuControl");
+    expect(appSource).toContain("data-workstation-menu-action");
+    expect(appSource).toContain("data-workstation-menu-toggle");
+    expect(appSource).toContain("createSessionInWorkstation()");
+    expect(appSource).not.toContain("function DualSessionLayout");
+    expect(appSource).not.toContain("data-dual-session");
+    expect(appSource).not.toContain("DUAL SESSION");
+    expect(appSource).toContain("<ChatHistoryStoreProvider store={chatStore}>");
+    // Opening a mode no longer creates panels as a side effect. Panels are
+    // session-owned and appear when the user selects them (or accepts a plan).
+    expect(appSource).not.toContain('void openPanelDocked("viewport");');
+    expect(appSource).not.toContain('void openPanelDocked("projectRoot");');
+    expect(appSource).not.toContain('void openPanelDocked("agents");');
     expect(appSource).not.toContain("openSoloDockedPanel");
-    expect(appSource).toContain('left-[calc(60px+var(--chat-reflow-left))]');
+    expect(appSource).toContain('var(--chat-reflow-left)');
     expect(appSource).toContain('right-[var(--chat-reflow-right)]');
     expect(appSource).toContain("px-[clamp(16px,4vw,96px)]");
-    expect(appSource).toContain("min-w-[560px]");
+    expect(appSource).toContain("min-w-0");
+    expect(appSource).toContain("ResizeObserver");
+    expect(appSource).toContain("data-composer-control-row");
     expect(appSource).not.toContain('left-[300px] right-[520px]');
     expect(appSource).not.toContain('left-[380px] right-[540px]');
   });
 
   test("mode changes only touch chat metadata and leave adjacent panel state alone", async () => {
-    const chatBefore = useChatHistoryStore.getState();
+    const chatStore = createChatHistoryStore();
+    const chatBefore = chatStore.getState();
     const uiBefore = useSessionUiStore.getState();
     const messagesBefore = [
       {
@@ -129,24 +203,196 @@ describe("chat transcript mode invariants", () => {
     ];
 
     try {
-      useChatHistoryStore.setState({
+      chatStore.setState({
         interactionMode: "caveman",
         messages: messagesBefore,
       });
 
       const panelsBefore = useSessionUiStore.getState().panels;
-      await useChatHistoryStore.getState().setInteractionMode("code", { persist: false });
+      await chatStore.getState().setInteractionMode("code", { persist: false });
 
-      expect(useChatHistoryStore.getState().interactionMode).toBe("code");
-      const messagesAfter = useChatHistoryStore.getState().messages;
+      expect(chatStore.getState().interactionMode).toBe("code");
+      const messagesAfter = chatStore.getState().messages;
       expect(messagesAfter[0]).toEqual(messagesBefore[0]);
-      expect(messagesAfter[1]?.status).toBe("notice");
-      expect(messagesAfter[1]?.content).toContain("CODE DWELLER");
-      expect(messagesAfter[1]?.content).toContain("repo-aware coding agent");
+      // A mode switch used to inject an assistant-shaped banner into the
+      // transcript. It no longer writes anything: the composer carries the
+      // mode, and the conversation stays the conversation.
+      expect(messagesAfter).toHaveLength(messagesBefore.length);
+      expect(messagesAfter.some((message) => message.status === "notice")).toBe(false);
       expect(useSessionUiStore.getState().panels).toEqual(panelsBefore);
     } finally {
-      useChatHistoryStore.setState(chatBefore, true);
+      chatStore.setState(chatBefore, true);
       useSessionUiStore.setState(uiBefore, true);
     }
+  });
+
+  test("delegates the assistant turn to the shared timeline bubble", () => {
+    const appSource = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
+    const sharedBubbleSource = readFileSync(
+      new URL("../src/components/chat/ChatTimelineBubble.tsx", import.meta.url),
+      "utf8",
+    );
+    const bubbleStart = appSource.indexOf("export function InteractiveChatTimelineBubble");
+    const bubbleEnd = appSource.indexOf("function ChatBubble", bubbleStart);
+    const bubbleSource = appSource.slice(bubbleStart, bubbleEnd);
+    expect(sharedBubbleSource).toContain("export function ChatTimelineBubble(");
+    expect(appSource).toContain(
+      'import { ChatTimelineBubble, type ChatTimelineBubblePart } from "./components/chat/ChatTimelineBubble";',
+    );
+    expect(appSource).toContain("const MemoizedInteractiveChatTimelineBubble = memo(InteractiveChatTimelineBubble);");
+    expect(appSource).toContain("const MemoizedChatComposerControlRow = memo(function ChatComposerControlRow");
+    expect(appSource).toContain("const MemoizedChatComposerFooter = memo(function ChatComposerFooter");
+    // Delegating to the shared bubble is the contract, not how the call is
+    // formatted, so assert the element and its props separately.
+    expect(bubbleSource).toContain("<ChatTimelineBubble");
+    expect(bubbleSource).toContain("parts={presentationParts}");
+    expect(bubbleSource).toContain("onExpandReasoning={openReasoningCenterStage}");
+
+    // Ordering that survived the plan lifecycle it used to carry: the turn's
+    // own content comes before its metrics and actions.
+    const previousResponseIndex = bubbleSource.indexOf("data-chat-previous-response");
+    const actionErrorIndex = bubbleSource.indexOf("{actionError &&");
+    const metricsIndex = bubbleSource.indexOf("<ChatTurnMetrics message={message} />");
+
+    expect(bubbleStart).toBeGreaterThanOrEqual(0);
+    expect(bubbleEnd).toBeGreaterThan(bubbleStart);
+    for (const markerIndex of [previousResponseIndex, actionErrorIndex, metricsIndex]) {
+      expect(markerIndex).toBeGreaterThanOrEqual(0);
+    }
+    expect(actionErrorIndex).toBeGreaterThan(previousResponseIndex);
+    expect(actionErrorIndex).toBeLessThan(metricsIndex);
+    // The misleading whole-turn Restore control was deliberately removed.
+    // Exact-turn Undo now lives on evidence-bound diff cards, never here.
+    expect(bubbleSource).not.toContain("<TurnRestoreButton");
+  });
+});
+
+describe("workstation session entry points", () => {
+  test("the session drawer and library can mount an existing session without replacing navigation", () => {
+    const appSource = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
+    const sessionCardSource = readFileSync(new URL("../src/components/ui/SessionCard.tsx", import.meta.url), "utf8");
+
+    expect(appSource).toContain("await openSessionInWorkstation(sessionId);");
+    expect(appSource).toContain("data-session-open-workstation");
+    expect(appSource).toContain("onOpenWorkstation={() => void handleOpenWorkstation(session.sessionId)}");
+    expect(sessionCardSource).toContain("data-session-open-workstation");
+    expect(sessionCardSource).toContain("Open in Workstation");
+  });
+
+  test("the session library owns one trash hook so destructive actions refresh the visible trash list", () => {
+    const appSource = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
+    const start = appSource.indexOf("function SessionsView");
+    const end = appSource.indexOf("function SessionFilterPill", start);
+    const sessionsViewSource = appSource.slice(start, end);
+
+    expect(sessionsViewSource.match(/useSessionTrash\(\)/g)?.length).toBe(1);
+    expect(sessionsViewSource).toContain("trashedSessions,");
+    expect(sessionsViewSource).toContain("refresh: refreshTrash,");
+    expect(sessionsViewSource).toContain("emptyTrash,");
+    expect(sessionsViewSource).toContain("setOpenError(describeError(error));");
+  });
+});
+
+describe("project tree context-menu geometry", () => {
+  test("opens an interior menu at the pointer with only the defined small gap", () => {
+    const pointer = { x: 240, y: 180 };
+    const coordinateSystem = { originX: 0, originY: 0, scaleX: 1, scaleY: 1 };
+    const position = normalizeViewportCoordinates(pointer, coordinateSystem);
+
+    expect(position).toEqual({ left: pointer.x + CONTEXT_MENU_GAP, top: pointer.y + CONTEXT_MENU_GAP });
+    expect(position.left - pointer.x).toBeLessThanOrEqual(8);
+    expect(position.top - pointer.y).toBeLessThanOrEqual(8);
+  });
+
+  test("keeps viewport pointer coordinates independent from project-tree scrolling", () => {
+    const pointer = { x: 512, y: 288 };
+    const position = normalizeViewportCoordinates(pointer, {
+      originX: 0,
+      originY: 0,
+      scaleX: 1,
+      scaleY: 1,
+    });
+
+    expect(position).toEqual({ left: pointer.x + CONTEXT_MENU_GAP, top: pointer.y + CONTEXT_MENU_GAP });
+
+    const appSource = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
+    const menuStart = appSource.indexOf("function TreeRowContextMenu");
+    const menuSource = appSource.slice(menuStart, appSource.indexOf("function BranchPicker", menuStart));
+    expect(appSource).toContain("setTreeContextMenu({ x: event.clientX, y: event.clientY, node });");
+    expect(menuSource).not.toContain("scrollTop");
+    expect(menuSource).not.toContain("scrollLeft");
+  });
+
+  test("observes scaled or transformed portal space without lower-right drift or DPR conversion", () => {
+    const portal = {
+      clientWidth: 1000,
+      clientHeight: 800,
+      getBoundingClientRect: () => ({ left: 12, top: 18, width: 1250, height: 1200 }),
+    };
+    const coordinateSystem = getPortalCoordinateSystem(portal, null);
+    const pointer = { x: 512, y: 420 };
+    const position = normalizeViewportCoordinates(pointer, coordinateSystem);
+
+    expect(coordinateSystem).toMatchObject({ originX: 12, originY: 18, scaleX: 1.25, scaleY: 1.5 });
+    expect(coordinateSystem.originX + position.left * coordinateSystem.scaleX).toBeCloseTo(
+      pointer.x + CONTEXT_MENU_GAP,
+      6,
+    );
+    expect(coordinateSystem.originY + position.top * coordinateSystem.scaleY).toBeCloseTo(
+      pointer.y + CONTEXT_MENU_GAP,
+      6,
+    );
+
+    const geometrySource = readFileSync(new URL("../src/utils/contextMenuGeometry.ts", import.meta.url), "utf8");
+    expect(geometrySource).toContain('computedNumber(root, "zoom")');
+    expect(geometrySource).toContain("transformScale(root)");
+    expect(geometrySource).not.toContain("devicePixelRatio");
+  });
+
+  test("clamps the full measured menu inside every visual viewport edge", () => {
+    const viewport = getVisualViewportBounds(
+      { width: 640, height: 360, offsetLeft: 20, offsetTop: 10 },
+      { width: 1024, height: 768 },
+    );
+    const coordinateSystem = { originX: 0, originY: 0, scaleX: 1, scaleY: 1 };
+    const menuSize = { width: 180, height: 120 };
+
+    expect(viewport).toEqual({ left: 20, top: 10, width: 640, height: 360 });
+    for (const pointer of [{ x: 0, y: 0 }, { x: 620, y: 340 }]) {
+      const currentPosition = normalizeViewportCoordinates(pointer, coordinateSystem);
+      const corrected = clampMeasuredMenuPosition({
+        pointer,
+        currentPosition,
+        renderedMenu: { ...currentPosition, ...menuSize },
+        viewport,
+        coordinateSystem,
+      });
+
+      expect(corrected.left).toBeGreaterThanOrEqual(viewport.left);
+      expect(corrected.top).toBeGreaterThanOrEqual(viewport.top);
+      expect(corrected.left + menuSize.width).toBeLessThanOrEqual(viewport.left + viewport.width);
+      expect(corrected.top + menuSize.height).toBeLessThanOrEqual(viewport.top + viewport.height);
+    }
+  });
+
+  test("wires measured portal geometry while retaining the right-clicked file target", () => {
+    const appSource = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
+    const geometrySource = readFileSync(new URL("../src/utils/contextMenuGeometry.ts", import.meta.url), "utf8");
+    const menuStart = appSource.indexOf("function TreeRowContextMenu");
+    const menuSource = appSource.slice(menuStart, appSource.indexOf("function BranchPicker", menuStart));
+
+    expect(appSource).toContain('from "./utils/contextMenuGeometry";');
+    expect(menuSource).toContain("getPortalCoordinateSystem(document.body, document.documentElement)");
+    expect(menuSource).toContain("getVisualViewportBounds(window.visualViewport ?? null");
+    expect(menuSource).toContain("menu.getBoundingClientRect()");
+    expect(menuSource).toContain("clampMeasuredMenuPosition({");
+    expect(menuSource).toContain('data-tree-context-menu="true"');
+    expect(menuSource).toContain("const { node } = state;");
+    expect(menuSource).toContain("onScopeLiveDiff(node)");
+    expect(menuSource).toContain("codeModeWorkspaceAbsolutePath(node.path");
+    expect(menuSource).not.toMatch(/innerWidth\s*-\s*220/);
+    expect(menuSource).not.toMatch(/innerHeight\s*-\s*200/);
+    expect(menuSource).not.toContain("devicePixelRatio");
+    expect(geometrySource).not.toContain("devicePixelRatio");
   });
 });

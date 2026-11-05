@@ -1,0 +1,140 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://codedweller.local/schemas/agentic-plan.schema.json",
+  "title": "Code Dweller Agentic Plan",
+  "description": "The complete execution-plan contract authored by the primary planning agent.",
+  "$comment": "Array order defines phase order. Tasks within one phase are unordered and may execute concurrently. A file_read input must name a readable file that already exists before plan intake; a file created or updated by another phase must be declared in that producer's output.deliverables and consumed with a dependency input. A dependency input may consume only a deliverable produced by a strictly earlier phase, never the task's own phase. A consuming phase must directly list every producer phase in dependsOn; transitive dependencies are not inferred. If task B needs task A's output, put B in a later phase than A.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["phases"],
+  "properties": {
+    "phases": {
+      "type": "array",
+      "minItems": 1,
+      "description": "Ordered execution stages. The first phase has no predecessors. Later phases run only after every directly declared dependsOn phase completes.",
+      "prefixItems": [{ "$ref": "#/$defs/firstPhase" }],
+      "items": { "$ref": "#/$defs/laterPhase" }
+    }
+  },
+  "$defs": {
+    "phaseBase": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "description", "dependsOn", "tasks"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "description": "Stable unique phase identifier, such as phase_1. Do not invent phase_0." },
+        "description": { "type": "string", "minLength": 1, "description": "The coherent outcome produced by this phase." },
+        "dependsOn": { "type": "array", "items": { "type": "string" }, "uniqueItems": true },
+        "tasks": {
+          "type": "array",
+          "description": "Independent work within this phase. Tasks are unordered and may execute concurrently; never express one task's reliance on another task in the same phase.",
+          "items": { "$ref": "#/$defs/task" }
+        }
+      }
+    },
+    "firstPhase": {
+      "allOf": [
+        { "$ref": "#/$defs/phaseBase" },
+        { "properties": { "dependsOn": { "const": [], "description": "Must be exactly [] because no earlier phase exists." } } }
+      ]
+    },
+    "laterPhase": {
+      "allOf": [
+        { "$ref": "#/$defs/phaseBase" },
+        {
+          "properties": {
+            "dependsOn": {
+              "type": "array",
+              "minItems": 1,
+              "uniqueItems": true,
+              "items": { "type": "string" },
+              "description": "IDs of existing strictly earlier phases. Directly list every producer phase consumed by any task in this phase, even when another dependency is transitively downstream of it. Never list this phase itself."
+            }
+          }
+        }
+      ]
+    },
+    "task": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "description", "title", "completionCriteria", "inputs", "output", "evidenceRequirements"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "description": "Stable task identifier unique within the plan." },
+        "description": { "type": "string", "minLength": 1, "description": "Full executable meaning of the work." },
+        "title": { "type": "string", "minLength": 1, "maxLength": 72, "description": "Specific concise task-card title." },
+        "completionCriteria": { "type": "string", "minLength": 1, "description": "Specific measurable definition of done." },
+        "inputs": {
+          "type": "array",
+          "description": "Concrete information available before this task starts. file_read is only for a readable file that already exists before plan intake; use dependency for a file created or updated by an earlier phase. May be empty only for a genuinely coordination-only task whose output.kind is none.",
+          "items": { "oneOf": [
+            { "$ref": "#/$defs/fileRead" },
+            { "$ref": "#/$defs/codebaseSearch" },
+            { "$ref": "#/$defs/webSearch" },
+            { "$ref": "#/$defs/dependency" },
+            { "$ref": "#/$defs/externalRead" }
+          ] }
+        },
+        "output": { "oneOf": [
+          { "$ref": "#/$defs/theCaveOutput" },
+          { "$ref": "#/$defs/sourceRootOutput" },
+          { "$ref": "#/$defs/noOutput" }
+        ] },
+        "evidenceRequirements": {
+          "type": "array",
+          "minItems": 1,
+          "description": "Observable proof used to verify completion. Evidence kinds also determine the worker capability required.",
+          "items": { "$ref": "#/$defs/evidence" }
+        }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "output": { "properties": { "kind": { "const": "none" } }, "required": ["kind"] } } },
+          "else": { "properties": { "inputs": { "minItems": 1 } } }
+        }
+      ]
+    },
+    "fileRead": { "type": "object", "additionalProperties": false, "required": ["kind", "path"], "properties": { "kind": { "const": "file_read" }, "path": { "type": "string", "minLength": 1, "description": "Exact readable file path that already exists inside an approved root before plan intake. If another phase creates or updates this file, use a dependency input instead." } } },
+    "codebaseSearch": { "type": "object", "additionalProperties": false, "required": ["kind", "query"], "properties": { "kind": { "const": "codebase_search" }, "query": { "type": "string", "minLength": 1 } } },
+    "webSearch": { "type": "object", "additionalProperties": false, "required": ["kind", "query"], "properties": { "kind": { "const": "web_search" }, "query": { "type": "string", "minLength": 1 } } },
+    "dependency": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "fromPhase", "deliverable"],
+      "properties": {
+        "kind": { "const": "dependency" },
+        "fromPhase": { "type": "string", "minLength": 1, "description": "ID of the strictly earlier phase that produces the deliverable. Same-phase references are invalid." },
+        "deliverable": { "type": "string", "minLength": 1, "description": "Exact logical filename declared in the producing task's output.deliverables. Use this for files created or updated by an earlier phase; never use a task ID or file_read path for that output." }
+      }
+    },
+    "externalRead": { "type": "object", "additionalProperties": false, "required": ["kind", "path", "grantRequired"], "properties": { "kind": { "const": "external_read" }, "path": { "type": "string", "minLength": 1 }, "grantRequired": { "const": true } } },
+    "theCaveOutput": { "type": "object", "additionalProperties": false, "required": ["kind", "path", "deliverables"], "properties": { "kind": { "const": "the_cave" }, "path": { "type": "string", "minLength": 1 }, "deliverables": { "type": "array", "minItems": 1, "uniqueItems": true, "items": { "type": "string", "minLength": 1 }, "description": "Exact filenames produced for later dependency inputs." } } },
+    "sourceRootOutput": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "path"],
+      "description": "Writes inside the approved source root. If a later phase needs a generated file, declare its exact logical filename in deliverables and have the later phase consume it with a dependency input.",
+      "properties": {
+        "kind": { "const": "source_root_write" },
+        "path": { "type": "string", "minLength": 1, "description": "Source-root output path or output directory." },
+        "deliverables": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": { "type": "string", "minLength": 1 },
+          "description": "Optional exact logical filenames produced under this output root and available to later dependency inputs. Include this whenever a later phase consumes the generated file."
+        }
+      }
+    },
+    "noOutput": { "type": "object", "additionalProperties": false, "required": ["kind", "reason"], "properties": { "kind": { "const": "none" }, "reason": { "type": "string", "minLength": 1 } } },
+    "evidence": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "kind", "checks"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "kind": { "enum": ["file_artifact", "command_output", "browser_observation", "web_citation", "inline_analysis"] },
+        "checks": { "type": "string", "minLength": 1, "description": "Concrete observation that proves the requirement." }
+      }
+    }
+  }
+}

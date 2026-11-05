@@ -29,7 +29,7 @@ function PolicySelect({
     <div data-protected-policy-select={testIdValue}>
       <Dropdown
         className={className}
-        triggerClassName="rounded-[8px] px-2 py-1 text-[12px]"
+        triggerClassName="rounded-panel px-2 py-1 text-body"
         value={value}
         onChange={(next) => onChange(next as ProtectedPolicy)}
         options={options}
@@ -75,6 +75,28 @@ export function ProtectedBoundaryPolicyPanel() {
     setState(await protectedPolicySetBuiltin(key, policy));
   };
 
+  const locations = state.builtins.filter((boundary) => boundary.kind === "protected_location");
+  const actions = state.builtins.filter((boundary) => boundary.kind === "protected_action");
+  const optionsFor = (values: ProtectedPolicy[]) =>
+    state.states.filter((option) => values.includes(option.value));
+
+  const renderBoundary = (boundary: ProtectedPolicyStateView["builtins"][number]) => (
+    <div
+      key={boundary.key}
+      data-protected-builtin={boundary.key}
+      title={boundary.description}
+      className="flex items-center justify-between gap-3 rounded-panel border border-[var(--border)] bg-[rgba(28,28,32,0.42)] px-3 py-2"
+    >
+      <span className="text-body font-semibold text-[var(--text-primary)]">{boundary.label}</span>
+      <PolicySelect
+        value={boundary.policy}
+        options={optionsFor(boundary.validPolicies)}
+        onChange={(policy) => void setBuiltin(boundary.key, policy)}
+        testIdValue={boundary.key}
+      />
+    </div>
+  );
+
   const commitCustom = async (entries: ProtectedCustomEntry[]) => {
     setState(await protectedPolicySetCustomEntries(entries));
   };
@@ -102,43 +124,36 @@ export function ProtectedBoundaryPolicyPanel() {
   return (
     <div
       data-protected-policy-panel="true"
-      className="mt-3 rounded-[10px] border border-[rgba(219,123,58,0.22)] bg-[rgba(219,123,58,0.05)] p-3"
+      className="mt-3 rounded-surface border border-[rgba(219,123,58,0.22)] bg-[rgba(219,123,58,0.05)] p-3"
     >
       <div className="mb-1 flex items-center gap-2">
         <ShieldAlert size={13} className="text-[var(--accent-orange,#db7b3a)]" />
-        <span className="mono text-[10px] font-semibold uppercase tracking-[1.3px] text-[var(--accent-orange,#db7b3a)]">
-          Protected Boundary Policy
+        <span className="mono text-meta font-semibold uppercase tracking-[1.3px] text-[var(--accent-orange,#db7b3a)]">
+          Protected locations &amp; actions
         </span>
       </div>
-      <p className="mb-3 text-[11px] text-[var(--text-muted)]">
-        Applies in every mode, including Autonomous and FAFO. Read only allows read/list/search and
-        prompts for any change.
+      <p className="mb-3 text-ui text-[var(--text-muted)]">
+        Applies in every mode, including Autonomous and FAFO. Protected locations can be read only;
+        protected actions use allow, prompt, or deny.
       </p>
 
-      {/* Built-in boundaries, split into two columns. */}
+      <div className="mb-2 text-ui font-semibold uppercase tracking-[1px] text-[var(--text-muted)]">
+        Protected locations
+      </div>
       <div className="grid grid-cols-2 gap-2">
-        {state.builtins.map((boundary) => (
-          <div
-            key={boundary.key}
-            data-protected-builtin={boundary.key}
-            className="flex items-center justify-between gap-3 rounded-[8px] border border-[var(--border)] bg-[rgba(28,28,32,0.42)] px-3 py-2"
-          >
-            <span className="text-[12px] font-semibold text-[var(--text-primary)]">
-              {boundary.label}
-            </span>
-            <PolicySelect
-              value={boundary.policy}
-              options={state.states}
-              onChange={(policy) => void setBuiltin(boundary.key, policy)}
-              testIdValue={boundary.key}
-            />
-          </div>
-        ))}
+        {locations.map(renderBoundary)}
+      </div>
+
+      <div className="mb-2 mt-4 text-ui font-semibold uppercase tracking-[1px] text-[var(--text-muted)]">
+        Protected actions
+      </div>
+      <div className="grid grid-cols-2 gap-2">
+        {actions.map(renderBoundary)}
       </div>
 
       {/* Custom protected files & folders, in two columns to avoid empty space. */}
       <div className="mt-4">
-        <div className="mb-2 text-[11px] font-semibold uppercase tracking-[1px] text-[var(--text-muted)]">
+        <div className="mb-2 text-ui font-semibold uppercase tracking-[1px] text-[var(--text-muted)]">
           Custom protected files &amp; folders
         </div>
         {state.custom.length > 0 && (
@@ -147,13 +162,13 @@ export function ProtectedBoundaryPolicyPanel() {
               <div
                 key={entry.id}
                 data-protected-custom={entry.id}
-                className="flex items-center justify-between gap-2 rounded-[8px] border border-[var(--border)] bg-[rgba(28,28,32,0.42)] px-3 py-2"
+                className="flex items-center justify-between gap-2 rounded-panel border border-[var(--border)] bg-[rgba(28,28,32,0.42)] px-3 py-2"
               >
                 <div className="flex min-w-0 flex-col">
-                  <span className="truncate text-[12px] font-semibold text-[var(--text-primary)]">
+                  <span className="truncate text-body font-semibold text-[var(--text-primary)]">
                     {entry.path}
                   </span>
-                  <span className="text-[10px] uppercase tracking-[1px] text-[var(--text-muted)]">
+                  <span className="text-meta uppercase tracking-[1px] text-[var(--text-muted)]">
                     {entry.kind}
                   </span>
                 </div>
@@ -169,7 +184,7 @@ export function ProtectedBoundaryPolicyPanel() {
                     aria-label="Remove entry"
                     data-protected-custom-remove={entry.id}
                     onClick={() => void removeCustom(entry.id)}
-                    className="rounded-[6px] border border-[var(--border)] p-1 text-[var(--text-muted)] hover:text-[var(--accent-red,#e05260)]"
+                    className="rounded-control border border-[var(--border)] p-1 text-[var(--text-muted)] hover:text-[var(--accent-red,#e05260)]"
                   >
                     <Trash2 size={13} />
                   </button>
@@ -190,11 +205,11 @@ export function ProtectedBoundaryPolicyPanel() {
             onKeyDown={(event) => {
               if (event.key === "Enter") void addCustom();
             }}
-            className="min-w-0 flex-1 rounded-[8px] border border-[var(--border)] bg-[#1e1e22] px-3 py-1.5 text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-blue)]"
+            className="min-w-0 flex-1 rounded-panel border border-[var(--border)] bg-[#1e1e22] px-3 py-1.5 text-body text-[var(--text-primary)] outline-none focus:border-[var(--accent-blue)]"
           />
           <div data-protected-custom-kind-input={draftKind}>
             <Dropdown
-              triggerClassName="rounded-[8px] px-2 py-1 text-[12px]"
+              triggerClassName="rounded-panel px-2 py-1 text-body"
               value={draftKind}
               onChange={(value) => setDraftKind(value as ProtectedCustomKind)}
               options={[
@@ -214,7 +229,7 @@ export function ProtectedBoundaryPolicyPanel() {
             data-protected-custom-add
             onClick={() => void addCustom()}
             disabled={draftPath.trim() === ""}
-            className="rounded-[8px] border border-[var(--accent-blue)] px-3 py-1.5 text-[12px] font-semibold text-[var(--accent-blue)] disabled:opacity-40"
+            className="rounded-panel border border-[var(--accent-blue)] px-3 py-1.5 text-body font-semibold text-[var(--accent-blue)] disabled:opacity-40"
           >
             Add
           </button>

@@ -16,8 +16,9 @@
 // separate, exact payload.
 // ---------------------------------------------------------------------------
 
-use crate::agentic_evidence::sanitize_content;
+use crate::sanitize::sanitize_content;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 
 /// Hard cap on the rendered diff body. Beyond this the diff is truncated and
 /// `truncated: true` is set so the UI can say so instead of silently clipping.
@@ -65,6 +66,9 @@ pub struct CommandNodeView {
     pub stderr_bytes: usize,
     pub gate_decision: String,
     pub capability: String,
+    /// WS-A network effect ledger (method, host, status, byte count).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<crate::flint::NetworkEvidence>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -139,6 +143,7 @@ pub fn command_execution_view(
             stderr_bytes: item.stderr_bytes,
             gate_decision: item.gate_decision.clone(),
             capability: bounded_sanitized(&item.capability, 240),
+            network: item.network.clone(),
         })
         .collect();
     ToolSemanticsView::CommandExecution(CommandExecutionView {
@@ -156,6 +161,93 @@ fn bounded_sanitized(value: &str, limit: usize) -> String {
 /// renders a unified-diff body compatible with the frontend git-diff parser
 /// (`@@` hunk headers, `+`/`-`/space prefixes).
 fn diff_lines(old_lines: &[&str], new_lines: &[&str]) -> (u32, u32, Option<String>, bool) {
+    let (prefix, ops) = line_diff_ops(old_lines, new_lines);
+    if ops.is_empty() {
+        return (0, 0, None, false);
+    }
+
+    // Rendering may intentionally fall back to a coarse replacement body for
+    // an oversized changed middle, but counts must never inherit that
+    // approximation. Keep the visual bound separate from exact edit metrics.
+    let (added, removed) = line_diff_counts(old_lines, new_lines);
+
+    let body = render_unified(old_lines, new_lines, prefix, &ops);
+    let sanitized = sanitize_content(&body);
+    let truncated = sanitized.chars().count() > MAX_DIFF_CHARS;
+    let diff = if truncated {
+        sanitized.chars().take(MAX_DIFF_CHARS).collect::<String>()
+    } else {
+        sanitized
+    };
+    (added, removed, Some(diff), truncated)
+}
+
+pub(crate) fn line_diff_counts(old_lines: &[&str], new_lines: &[&str]) -> (u32, u32) {
+    let mut prefix = 0usize;
+    while prefix < old_lines.len()
+        && prefix < new_lines.len()
+        && old_lines[prefix] == new_lines[prefix]
+    {
+        prefix += 1;
+    }
+    let mut suffix = 0usize;
+    while suffix < old_lines.len() - prefix
+        && suffix < new_lines.len() - prefix
+        && old_lines[old_lines.len() - 1 - suffix] == new_lines[new_lines.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+    let old_mid = &old_lines[prefix..old_lines.len() - suffix];
+    let new_mid = &new_lines[prefix..new_lines.len() - suffix];
+    if old_mid.is_empty() {
+        return (new_mid.len() as u32, 0);
+    }
+    if new_mid.is_empty() {
+        return (0, old_mid.len() as u32);
+    }
+    if old_mid.len() <= MAX_LCS_LINES && new_mid.len() <= MAX_LCS_LINES {
+        let (_, ops) = line_diff_ops(old_lines, new_lines);
+        return diff_op_counts(&ops);
+    }
+
+    // Hunt-Szymanski gives the exact LCS length without allocating the
+    // O(n*m) matrix the renderer deliberately avoids. Its position index is
+    // linear in the new side; sparse code/text edits stay fast even for tens
+    // of thousands of lines.
+    let lcs = exact_lcs_len_hunt_szymanski(old_mid, new_mid);
+    (
+        new_mid.len().saturating_sub(lcs) as u32,
+        old_mid.len().saturating_sub(lcs) as u32,
+    )
+}
+
+fn exact_lcs_len_hunt_szymanski(old_lines: &[&str], new_lines: &[&str]) -> usize {
+    let mut positions: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (index, line) in new_lines.iter().copied().enumerate() {
+        positions.entry(line).or_default().push(index);
+    }
+
+    // Longest increasing subsequence over matching positions. Matching
+    // positions for each old line are visited in reverse so one old line
+    // cannot advance the subsequence more than once.
+    let mut tails = Vec::<usize>::new();
+    for line in old_lines.iter().copied() {
+        let Some(matches) = positions.get(line) else {
+            continue;
+        };
+        for &position in matches.iter().rev() {
+            let slot = tails.partition_point(|&tail| tail < position);
+            if slot == tails.len() {
+                tails.push(position);
+            } else {
+                tails[slot] = position;
+            }
+        }
+    }
+    tails.len()
+}
+
+fn line_diff_ops(old_lines: &[&str], new_lines: &[&str]) -> (usize, Vec<DiffOp>) {
     // Common prefix.
     let mut prefix = 0usize;
     while prefix < old_lines.len()
@@ -177,7 +269,7 @@ fn diff_lines(old_lines: &[&str], new_lines: &[&str]) -> (u32, u32, Option<Strin
     let new_mid = &new_lines[prefix..new_lines.len() - suffix];
 
     if old_mid.is_empty() && new_mid.is_empty() {
-        return (0, 0, None, false);
+        return (prefix, Vec::new());
     }
 
     // Ops over the middle window: true = kept (context), else add/remove.
@@ -193,18 +285,13 @@ fn diff_lines(old_lines: &[&str], new_lines: &[&str]) -> (u32, u32, Option<Strin
         lcs_ops(old_mid, new_mid)
     };
 
+    (prefix, ops)
+}
+
+fn diff_op_counts(ops: &[DiffOp]) -> (u32, u32) {
     let added = ops.iter().filter(|op| matches!(op, DiffOp::Add)).count() as u32;
     let removed = ops.iter().filter(|op| matches!(op, DiffOp::Remove)).count() as u32;
-
-    let body = render_unified(old_lines, new_lines, prefix, &ops);
-    let sanitized = sanitize_content(&body);
-    let truncated = sanitized.chars().count() > MAX_DIFF_CHARS;
-    let diff = if truncated {
-        sanitized.chars().take(MAX_DIFF_CHARS).collect::<String>()
-    } else {
-        sanitized
-    };
-    (added, removed, Some(diff), truncated)
+    (added, removed)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -460,6 +547,11 @@ mod tests {
             stderr_bytes: 0,
             gate_decision: "allowed".to_string(),
             capability: "C:/tools/git.exe".to_string(),
+            operation_id: None,
+            parent_operation_id: None,
+            owned_stdout: None,
+            owned_stderr: None,
+            network: None,
         }]);
         let json = serde_json::to_value(&view).unwrap();
         assert_eq!(json.get("kind").and_then(serde_json::Value::as_str), Some("commandExecution"));
@@ -491,6 +583,85 @@ mod tests {
         let view = edit("a.txt", Some(old), new);
         assert_eq!(view.added, 1);
         assert_eq!(view.removed, 0);
+    }
+
+    #[test]
+    fn shared_line_diff_counts_cover_common_edit_shapes() {
+        let old: String = (0..1000).map(|i| format!("line {i}\n")).collect();
+        let old_lines = old.lines().collect::<Vec<_>>();
+
+        assert_eq!(line_diff_counts(&old_lines, &old_lines), (0, 0));
+
+        let inserted = old.replacen("line 4\n", "inserted\nline 4\n", 1);
+        assert_eq!(
+            line_diff_counts(&old_lines, &inserted.lines().collect::<Vec<_>>()),
+            (1, 0)
+        );
+
+        let deleted = old.replacen("line 4\n", "", 1);
+        assert_eq!(
+            line_diff_counts(&old_lines, &deleted.lines().collect::<Vec<_>>()),
+            (0, 1)
+        );
+
+        let replaced = old.replacen("line 500\n", "replacement\n", 1);
+        assert_eq!(
+            line_diff_counts(&old_lines, &replaced.lines().collect::<Vec<_>>()),
+            (1, 1)
+        );
+
+        let inserted_middle = old.replacen(
+            "line 500\n",
+            "line 500\ninserted one\ninserted two\ninserted three\n",
+            1,
+        );
+        assert_eq!(
+            line_diff_counts(&old_lines, &inserted_middle.lines().collect::<Vec<_>>()),
+            (3, 0)
+        );
+
+        let appended = format!("{old}appended one\nappended two\n");
+        assert_eq!(
+            line_diff_counts(&old_lines, &appended.lines().collect::<Vec<_>>()),
+            (2, 0)
+        );
+    }
+
+    #[test]
+    fn shared_line_diff_counts_stay_exact_for_large_changed_middle() {
+        let mut old = (0..=MAX_LCS_LINES)
+            .map(|i| format!("old {i}"))
+            .collect::<Vec<_>>();
+        let mut new = (0..=MAX_LCS_LINES)
+            .map(|i| format!("new {i}"))
+            .collect::<Vec<_>>();
+        let shared_index = MAX_LCS_LINES / 2;
+        old[shared_index] = "shared inside oversized middle".to_string();
+        new[shared_index] = "shared inside oversized middle".to_string();
+        let old_lines = old.iter().map(String::as_str).collect::<Vec<_>>();
+        let new_lines = new.iter().map(String::as_str).collect::<Vec<_>>();
+
+        // Rendering may use a bounded replacement body, but the numeric count
+        // must still preserve the one real shared line.
+        assert_eq!(
+            line_diff_counts(&old_lines, &new_lines),
+            (MAX_LCS_LINES as u32, MAX_LCS_LINES as u32)
+        );
+    }
+
+    #[test]
+    fn large_sparse_insert_does_not_turn_unchanged_middle_into_replacement_counts() {
+        let old = (0..17_000)
+            .map(|i| format!("stable line {i}\n"))
+            .collect::<String>();
+        let mut new_lines = old.lines().map(str::to_string).collect::<Vec<_>>();
+        for index in 0..18 {
+            new_lines.insert(8_500 + index, format!("new line {index}"));
+        }
+        let new = format!("{}\n", new_lines.join("\n"));
+        let old_lines = old.lines().collect::<Vec<_>>();
+        let new_lines = new.lines().collect::<Vec<_>>();
+        assert_eq!(line_diff_counts(&old_lines, &new_lines), (18, 0));
     }
 
     #[test]

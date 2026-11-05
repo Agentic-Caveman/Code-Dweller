@@ -13,7 +13,7 @@ export const PULSE_COMMANDS = {
   runDue: "pulse_run_due",} as const;
 
 export type PulseBehaviorId =
-  | "task_board_cleanup"
+  | "agent_run_review"
   | "local_project_status_summary"
   | "browser_research_pulse"
   | "custom_task"
@@ -43,6 +43,7 @@ export interface PulseBehaviorDescriptor {
 
 export interface Pulse {
   id: string;
+  sessionId: string;
   title: string;
   behavior: PulseBehaviorId;
   taskDescription?: string | null;
@@ -75,7 +76,7 @@ export interface PulseRun {
   startedAt: string | null;
   finishedAt: string | null;
   status: PulseRunStatus;
-  taskId: string | null;
+  runId: string | null;
   summary: string | null;
   error: string | null;
   deferReason: string | null;
@@ -90,6 +91,13 @@ export interface PulseCreateInput {
   startAtMinute: number;
   missedRunBehavior: PulseMissedRunBehavior;
   taskDescription?: string;
+  modelBinding: {
+    kind: "local" | "frontier" | "api_key" | "subscription";
+    providerId: string;
+    modelId: string;
+    contextMax: number;
+  };
+  permissionMode: "autonomous" | "fafo";
   requireUserReview?: boolean;
   notifyOnFailure?: boolean;
   deferWhenBusy?: boolean;
@@ -98,12 +106,13 @@ export interface PulseCreateInput {
   enabled?: boolean;
 }
 
-export type PulseUpdateInput = Partial<Omit<PulseCreateInput, "enabled">>;
+export type PulseUpdateInput = Partial<Omit<PulseCreateInput, "enabled" | "modelBinding" | "permissionMode">>;
 
 export interface PulseMutationResult {
   ok: boolean;
   pulseId?: string | null;
-  taskId?: string | null;
+  sessionId?: string | null;
+  runId?: string | null;
   reason?: string | null;
 }
 

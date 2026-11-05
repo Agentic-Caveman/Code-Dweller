@@ -24,6 +24,7 @@ export interface ConsoleStartInput {
   shell?: ConsoleShell | null;
   preferredShell?: ConsoleShell | null;
   cwd?: string | null;
+  sessionId?: string | null;
   cols?: number;
   rows?: number;
   wslEnabled?: boolean;
@@ -32,10 +33,12 @@ export interface ConsoleStartInput {
 
 export interface ConsoleWriteInput {
   data: string;
+  sessionId?: string | null;
 }
 
 export interface ConsoleSubmitInput {
   command: string;
+  sessionId?: string | null;
 }
 
 export interface ConsoleResizeInput {

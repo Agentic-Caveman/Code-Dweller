@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import type { PendingDiff, WorkspaceFileEntry } from "../src/ipc/codeMode";
+import type { PendingDiff, WorkspaceDirectoryEntry, WorkspaceFileEntry } from "../src/ipc/codeMode";
 import {
   buildWorkspaceTreeNodes,
   diffScopeLabel,
@@ -7,6 +7,7 @@ import {
   isFolderExpanded,
   toggleFolderExpansion,
   touchedFiles,
+  workspaceDirectoryEntriesToNodes,
   type WorkspaceTreeFolderNode,
 } from "../src/lib/workspaceTreeModel";
 
@@ -71,7 +72,7 @@ describe("buildWorkspaceTreeNodes", () => {
     expect(buildWorkspaceTreeNodes([])).toEqual([]);
   });
 
-  test("uses complete backend directory statistics even when descendants are outside the rendered file cap", () => {
+  test("uses complete backend directory statistics when the compact status snapshot omits descendants", () => {
     const nodes = buildWorkspaceTreeNodes(
       [entry("src/visible.ts", 2, 1)],
       [
@@ -84,6 +85,48 @@ describe("buildWorkspaceTreeNodes", () => {
 
     expect(src).toMatchObject({ added: 102, removed: 51, pending: false });
     expect(tests).toMatchObject({ added: 20, removed: 0, pending: true, children: [] });
+  });
+});
+
+describe("workspaceDirectoryEntriesToNodes", () => {
+  test("projects one lazy directory page without fabricating children", () => {
+    const entries: WorkspaceDirectoryEntry[] = [
+      {
+        name: "the_cave",
+        path: "the_cave",
+        isDirectory: true,
+      },
+      {
+        name: "README.md",
+        path: "README.md",
+        isDirectory: false,
+      },
+    ];
+    expect(workspaceDirectoryEntriesToNodes(
+      entries,
+      [{ path: "README.md", added: 1, removed: 0, pending: false, untracked: false, modified: true }],
+      [{ path: "the_cave", added: 4, removed: 2, pending: true }],
+    )).toEqual([
+      {
+        kind: "folder",
+        name: "the_cave",
+        path: "the_cave",
+        children: [],
+        added: 4,
+        removed: 2,
+        pending: true,
+      },
+      {
+        kind: "file",
+        name: "README.md",
+        path: "README.md",
+        added: 1,
+        removed: 0,
+        pending: false,
+        untracked: false,
+        modified: true,
+      },
+    ]);
   });
 });
 

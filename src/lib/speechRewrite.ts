@@ -10,6 +10,7 @@ import {
   createInferenceRequestId,
   inferenceGenerate,
   inferenceGetStatus,
+  isStreamResetToken,
   listenInferenceTokens,
 } from "../ipc/inference";
 import { toSpokenProse } from "./spokenText";
@@ -34,14 +35,25 @@ function stripPreamble(text: string): string {
  * Rewrite a markdown answer into natural TTS-friendly speech via the loaded
  * model. Returns null when no model is loaded or the pass fails.
  */
-export async function rewriteForSpeech(answer: string): Promise<string | null> {
+export async function rewriteForSpeech(
+  answer: string,
+  sessionId: string | null,
+): Promise<string | null> {
   try {
-    const status = await inferenceGetStatus();
+    const status = await inferenceGetStatus(sessionId ?? undefined);
     if (!status.loaded) return null;
     const requestId = createInferenceRequestId("read-aloud-tts");
     let content = "";
     const unlisten = await listenInferenceTokens((payload) => {
       if (payload.requestId !== requestId) return;
+      // streamReset is control state, not provider output: the rewrite pass's
+      // transport died mid-stream and the backend regenerated it. Without
+      // this, the accumulator would produce "abandoned partial" + "full
+      // rewrite" as one corrupted TTS string.
+      if (isStreamResetToken(payload)) {
+        content = "";
+        return;
+      }
       if ((payload.kind ?? "content") === "content") content += payload.token;
     });
     try {
@@ -52,6 +64,12 @@ export async function rewriteForSpeech(answer: string): Promise<string | null> {
         ],
         { maxTokens: 600, temperature: 0.3, suppressThinking: true, enableTools: false },
         requestId,
+        undefined,
+        // The owner is not optional. This pass is the session's own model
+        // rewriting the session's own answer; registering it without a session
+        // made it an "ownerless run" whose Stop button the UI had to disable,
+        // which is why a kill-every-session control had to exist at all.
+        sessionId ?? undefined,
       );
     } finally {
       unlisten();
@@ -67,7 +85,10 @@ export async function rewriteForSpeech(answer: string): Promise<string | null> {
  * Model rewrite with deterministic fallback so callers always get speakable
  * text. Prefer this from UI call sites.
  */
-export async function getSpokenText(answer: string): Promise<string> {
-  const rewritten = await rewriteForSpeech(answer);
+export async function getSpokenText(
+  answer: string,
+  sessionId: string | null,
+): Promise<string> {
+  const rewritten = await rewriteForSpeech(answer, sessionId);
   return rewritten ?? toSpokenProse(answer);
 }

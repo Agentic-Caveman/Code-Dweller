@@ -19,13 +19,13 @@ const PULSE_EVENTS = new Set([
   "pulseTickStarted",
   "pulseTickDeferred",
   "pulseTickSkipped",
-  "pulseTaskQueued",
+  "runDelegated",
+  "pulseRunDelegated",
   "pulseRunCompleted",
   "pulseRunFailed",
   "pulsePaused",
   "pulseUpdated",
   "pulseDeleted",
-  "taskBoardUpdated",
 ]);
 
 interface PulseStore {

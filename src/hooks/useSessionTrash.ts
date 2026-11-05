@@ -10,7 +10,8 @@ import {
   type SessionTrashSettings,
   type TrashSessionMetadata,
 } from "../ipc/sessions";
-import { useChatHistoryStore } from "../stores/chatHistoryStore";
+import { invalidateSessionCatalog } from "../stores/sessionCatalog";
+import { describeError } from "../lib/describeError";
 
 const defaultSettings: SessionTrashSettings = {
   autoPurgeEnabled: false,
@@ -18,7 +19,7 @@ const defaultSettings: SessionTrashSettings = {
 };
 
 function errorMessage(error: unknown) {
-  return error instanceof Error ? error.message : String(error);
+  return describeError(error);
 }
 
 export function useSessionTrash() {
@@ -64,9 +65,7 @@ export function useSessionTrash() {
     setLastResult(`Restored ${result.sessionId}`);
     setError(null);
     await refresh();
-    useChatHistoryStore.setState((state) => ({
-      sessionListRefreshToken: state.sessionListRefreshToken + 1,
-    }));
+    invalidateSessionCatalog();
     return result;
   }, [refresh]);
 
@@ -79,17 +78,29 @@ export function useSessionTrash() {
   }, [refresh]);
 
   const emptyTrash = useCallback(async () => {
-    const result = await emptySessionTrash(true);
-    setLastResult(`Emptied ${result.deletedCount} trashed sessions`);
-    setError(null);
-    await refresh();
-    return result;
+    try {
+      const result = await emptySessionTrash(true);
+      setLastResult(`Emptied ${result.deletedCount} trashed sessions`);
+      setError(null);
+      await refresh();
+      return result;
+    } catch (e) {
+      const message = errorMessage(e);
+      try {
+        await refresh();
+      } catch {
+        // Preserve the deletion error; it is the actionable failure here.
+      }
+      setError(message);
+      throw e;
+    }
   }, [refresh]);
 
   const setAutoPurge = useCallback(async (enabled: boolean, days: 7 | 30 | 90) => {
     const s = await setSessionTrashSettings(enabled, days);
     setSettings(s);
     setLastResult(s.autoPurgeEnabled ? `Auto-purge ${s.autoPurgeDays} days` : "Auto-purge off");
+    invalidateSessionCatalog();
     return s;
   }, []);
 

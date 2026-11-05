@@ -1,0 +1,6 @@
+* text=auto eol=lf
+
+# Reproducible upstream source patch; its bytes are pinned by
+# llama-runtime-v060-lock.json. Git diff syntax contains literal spaces and
+# a final blank context line. Do not rewrite it to satisfy whitespace lint.
+src-tauri/patches/llama-v0.6.0-tested-oct7.patch -whitespace

@@ -57,12 +57,12 @@ export function KnowledgeGraphPanel() {
       data-user-model-count={userModelNodes.length}
       data-node-types={registry?.nodeTypes.length ?? 0}
       data-edge-types={registry?.edgeTypes.length ?? 0}
-      className="mb-4 rounded-[8px] border border-[var(--glass-border)] bg-[rgba(22,22,25,0.4)] px-[18px] py-4"
+      className="mb-4 rounded-panel border border-[var(--glass-border)] bg-[rgba(22,22,25,0.4)] px-[18px] py-4"
     >
       <div className="mb-3.5 flex items-start justify-between gap-3">
         <div>
-          <div className="text-[14px] font-semibold text-[var(--text-primary)]">Knowledge Graph</div>
-          <div className="mt-1 text-[11.5px] text-[var(--text-muted)]">
+          <div className="text-title font-semibold text-[var(--text-primary)]">Knowledge Graph</div>
+          <div className="mt-1 text-ui text-[var(--text-muted)]">
             {registry
               ? `${registry.nodeTypes.length} node types · ${registry.edgeTypes.length} edge types`
               : "Loading registry"}
@@ -71,16 +71,16 @@ export function KnowledgeGraphPanel() {
         <button
           type="button"
           onClick={() => void load().catch(() => undefined)}
-          className="rounded-[6px] border border-[var(--border)] px-2.5 py-1.5 text-[11px] font-semibold text-[var(--text-secondary)]"
+          className="rounded-control border border-[var(--border)] px-2.5 py-1.5 text-ui font-semibold text-[var(--text-secondary)]"
         >
           Refresh
         </button>
       </div>
 
-      {loading && <div className="py-3 text-[12px] text-[var(--text-muted)]">Loading...</div>}
-      {error && <div className="py-3 text-[12px] text-[var(--status-red)]">{error}</div>}
+      {loading && <div className="py-3 text-body text-[var(--text-muted)]">Loading...</div>}
+      {error && <div className="py-3 text-body text-[var(--status-red)]">{error}</div>}
       {!loading && loaded && userModelNodes.length === 0 && (
-        <div className="py-3 text-[12px] text-[var(--text-muted)]">No user-model nodes yet.</div>
+        <div className="py-3 text-body text-[var(--text-muted)]">No user-model nodes yet.</div>
       )}
 
       {userModelNodes.length > 0 && (
@@ -92,13 +92,13 @@ export function KnowledgeGraphPanel() {
                 key={node.nodeId}
                 data-knowledge-node={node.nodeId}
                 data-bookmarked={node.bookmarked}
-                className="rounded-[8px] border border-[var(--glass-border)] bg-[rgba(17,17,20,0.35)] p-3"
+                className="rounded-panel border border-[var(--glass-border)] bg-[rgba(17,17,20,0.35)] p-3"
               >
                 <header className="mb-2 flex items-start justify-between gap-3">
                   <div className="min-w-0">
-                    <div className="truncate text-[13px] font-semibold text-[var(--text-primary)]">{node.title}</div>
-                    <div className="mt-1 flex flex-wrap items-center gap-2 text-[10.5px] text-[var(--text-muted)]">
-                      <span className="rounded-[4px] border border-[var(--border)] px-1.5 py-0.5 uppercase">
+                    <div className="truncate text-subhead font-semibold text-[var(--text-primary)]">{node.title}</div>
+                    <div className="mt-1 flex flex-wrap items-center gap-2 text-meta text-[var(--text-muted)]">
+                      <span className="rounded-control border border-[var(--border)] px-1.5 py-0.5 uppercase">
                         {node.type}
                       </span>
                       <span>confidence {node.confidence.toFixed(2)}</span>
@@ -132,15 +132,15 @@ export function KnowledgeGraphPanel() {
                     </IconButton>
                   </div>
                 </header>
-                <p className="mb-2 text-[12px] leading-[1.45] text-[var(--text-secondary)]">{node.summary}</p>
+                <p className="mb-2 text-body leading-[1.45] text-[var(--text-secondary)]">{node.summary}</p>
                 {isEditing ? (
                   <textarea
-                    className="min-h-[118px] w-full rounded-[7px] border border-[var(--border)] bg-[rgba(28,28,32,0.55)] p-2 text-[11.5px] leading-[1.45] text-[var(--text-primary)] outline-none"
+                    className="min-h-[118px] w-full rounded-panel border border-[var(--border)] bg-[rgba(28,28,32,0.55)] p-2 text-ui leading-[1.45] text-[var(--text-primary)] outline-none"
                     value={draftContent}
                     onChange={(event) => setDraftContent(event.target.value)}
                   />
                 ) : (
-                  <pre className="max-h-[132px] overflow-auto whitespace-pre-wrap text-[11.5px] leading-[1.45] text-[var(--text-muted)]">
+                  <pre className="max-h-[132px] overflow-auto whitespace-pre-wrap text-ui leading-[1.45] text-[var(--text-muted)]">
                     {node.content}
                   </pre>
                 )}
@@ -170,7 +170,7 @@ function IconButton({
       title={title}
       aria-label={title}
       onClick={onClick}
-      className="grid h-7 w-7 place-items-center rounded-[6px] border"
+      className="grid h-7 w-7 place-items-center rounded-control border"
       style={{
         borderColor: danger ? "rgba(217,85,85,0.28)" : "var(--border)",
         color: danger ? "var(--status-red)" : "var(--text-secondary)",

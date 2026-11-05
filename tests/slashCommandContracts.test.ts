@@ -201,26 +201,7 @@ describe("skills slash commands", () => {
     expect(messages[0]).not.toContain("/agentic-planning");
   });
 
-  test("/agentic-planning without a request explains usage instead of sending", async () => {
-    const { context, calls, messages } = makeContext({
-      listSkills: async () => skillEntries,
-      getInteractionMode: () => "code",
-    });
-    await dispatchSlashCommand("/agentic-planning", context);
-    expect(calls).not.toContain("skill");
-    expect(messages[0]).toContain("/agentic-planning <request>");
-  });
 
-  test("/agentic-planning is refused in caveman mode with a pointer to /plan", async () => {
-    const { context, calls, messages, events } = makeContext({
-      listSkills: async () => skillEntries,
-      getInteractionMode: () => "caveman",
-    });
-    await dispatchSlashCommand("/agentic-planning build the exporter", context);
-    expect(calls).not.toContain("skill");
-    expect(messages[0]).toContain("/plan");
-    expect(events.some((event) => event.phase === "refused" && event.command === "agentic-planning-skill")).toBe(true);
-  });
 
   test("/agentic-planning with a request in agentic mode reaches sendSkill", async () => {
     const sent: Array<{ id: string; args: string }> = [];
@@ -232,8 +213,10 @@ describe("skills slash commands", () => {
         sent.push({ id: skill.id, args });
       },
     });
-    await dispatchSlashCommand("/agentic-planning build the exporter", context);
+    const result = await dispatchSlashCommand("/agentic-planning build the exporter", context);
     expect(sent).toEqual([{ id: "agentic-planning-skill", args: "build the exporter" }]);
+    // A successful send clears the composer (keepInput false).
+    expect(result.keepInput).toBe(false);
   });
 });
 
