@@ -216,10 +216,15 @@ struct ProviderAccumulatedToolCall {
 }
 
 impl ProviderToolCallAccumulator {
-    pub(crate) fn push_delta(&mut self, value: &Value) {
+    /// Merge a provider delta and return the number of newly emitted text
+    /// characters represented by it. The SSE JSON envelope (`index`, repeated
+    /// `type`, and repeated function wrappers) is transport metadata, not
+    /// generated model output, so it must not be charged on every fragment.
+    pub(crate) fn push_delta(&mut self, value: &Value) -> usize {
         let Some(items) = value.as_array() else {
-            return;
+            return 0;
         };
+        let mut new_text_chars: usize = 0;
         for (fallback_index, item) in items.iter().enumerate() {
             let index = item
                 .get("index")
@@ -228,24 +233,29 @@ impl ProviderToolCallAccumulator {
                 .unwrap_or(fallback_index);
             let entry = self.calls.entry(index).or_default();
             if let Some(id) = item.get("id").and_then(Value::as_str) {
-                if !id.trim().is_empty() {
+                if !id.trim().is_empty() && entry.id.as_deref() != Some(id) {
+                    new_text_chars = new_text_chars.saturating_add(id.chars().count());
                     entry.id = Some(id.to_string());
                 }
             }
             if let Some(call_type) = item.get("type").and_then(Value::as_str) {
-                if !call_type.trim().is_empty() {
+                if !call_type.trim().is_empty() && entry.call_type.as_deref() != Some(call_type) {
+                    new_text_chars = new_text_chars.saturating_add(call_type.chars().count());
                     entry.call_type = Some(call_type.to_string());
                 }
             }
             if let Some(function) = item.get("function") {
                 if let Some(name) = function.get("name").and_then(Value::as_str) {
                     entry.name.push_str(name);
+                    new_text_chars = new_text_chars.saturating_add(name.chars().count());
                 }
                 if let Some(arguments) = function.get("arguments").and_then(Value::as_str) {
                     entry.arguments.push_str(arguments);
+                    new_text_chars = new_text_chars.saturating_add(arguments.chars().count());
                 }
             }
         }
+        new_text_chars
     }
 
     pub(crate) fn complete(self) -> Vec<NativeToolCallInput> {
@@ -261,7 +271,12 @@ impl ProviderAccumulatedToolCall {
     fn into_native(self, index: usize) -> Option<NativeToolCallInput> {
         let name = self.name.trim();
         let arguments = self.arguments.trim();
-        if name.is_empty() || arguments.is_empty() || parse_arguments_object(arguments).is_err() {
+        // Preserve malformed/empty argument evidence. `tools::normalize_native`
+        // is the typed validation boundary and already reports
+        // `native_invalid_json`; dropping the candidate here silently turns a
+        // truncated provider tool call into "no tool call" before that validator
+        // can see what actually arrived.
+        if name.is_empty() {
             return None;
         }
         Some(NativeToolCallInput {
@@ -317,6 +332,21 @@ pub(crate) fn evaluate_inline_tool_call(
             report,
             Some(parsed),
         ),
+        // A JSON object with no tool name is not a broken tool call — it is not
+        // a tool call. The only evidence that brought it here is that the text
+        // starts with `{`, and plenty of legitimate answers do — any run
+        // asked for a structured answer returns an object with no `name`
+        // anywhere. Reporting that
+        // as malformed made the pass a CorrectiveRejection, which discards the
+        // answer and nudges the model to "fix" the tool call it never made; the
+        // model re-emits the same correct verdict until the no-progress guard
+        // ends the run. Absent a name, fall through and let the turn be read as
+        // what it is.
+        //
+        // A name we *do* find but do not recognize still reports: the model
+        // plainly meant to call something, so `unknown_tool` remains a genuine
+        // malformed call rather than a guess about intent.
+        Err((reason_code, _)) if reason_code == "missing_name" => CandidatePipelineOutcome::None,
         Err((reason_code, message)) => malformed_with_correction(
             request_id,
             run_id,
@@ -985,7 +1015,6 @@ mod tests {
             "type": "function",
             "function": {"name": "read_", "arguments": "{\"path\":"}
         }]));
-        assert!(accumulator.clone().complete().is_empty());
         accumulator.push_delta(&json!([{
             "index": 0,
             "function": {"name": "file", "arguments": "\"src/main.rs\"}"}
@@ -1013,6 +1042,42 @@ mod tests {
     }
 
     #[test]
+    fn provider_tool_call_accounting_ignores_repeated_transport_envelope() {
+        let mut accumulator = ProviderToolCallAccumulator::default();
+        let first = accumulator.push_delta(&json!([{
+            "index": 0,
+            "id": "provider-id-7",
+            "type": "function",
+            "function": {
+                "name": "write_file",
+                "arguments": "{\"path\":\"out.html\",\"content\":\"<"
+            }
+        }]));
+        assert_eq!(
+            first,
+            "provider-id-7functionwrite_file{\"path\":\"out.html\",\"content\":\"<"
+                .chars()
+                .count()
+        );
+
+        // A provider commonly repeats index/type/id on each fragment. Those
+        // bytes are not new model output and must not be charged again.
+        let repeated_envelope = accumulator.push_delta(&json!([{
+            "index": 0,
+            "id": "provider-id-7",
+            "type": "function",
+            "function": {"name": "", "arguments": ""}
+        }]));
+        assert_eq!(repeated_envelope, 0);
+
+        let next_fragment = accumulator.push_delta(&json!([{
+            "index": 0,
+            "function": {"arguments": "div>"}
+        }]));
+        assert_eq!(next_fragment, "div>".chars().count());
+    }
+
+    #[test]
     fn incomplete_provider_tool_call_is_not_executed() {
         let mut accumulator = ProviderToolCallAccumulator::default();
         accumulator.push_delta(&json!([{
@@ -1020,7 +1085,44 @@ mod tests {
             "id": "provider-id-7",
             "function": {"name": "read_file", "arguments": "{\"path\":"}
         }]));
-        assert!(accumulator.complete().is_empty());
+        let completed = accumulator.complete();
+        assert_eq!(completed.len(), 1, "malformed evidence must reach typed validation");
+        assert_eq!(
+            completed[0]
+                .function
+                .as_ref()
+                .and_then(|function| function.arguments.as_deref()),
+            Some("{\"path\":"),
+        );
+    }
+
+    #[test]
+    fn incomplete_provider_tool_call_reaches_typed_native_invalid_json_boundary() {
+        let mut accumulator = ProviderToolCallAccumulator::default();
+        accumulator.push_delta(&json!([{
+            "index": 0,
+            "id": "provider-id-7",
+            "type": "function",
+            "function": {"name": "read_file", "arguments": "{\"path\":"}
+        }]));
+
+        let result = crate::tools::collect_tool_calls(crate::tools::CollectToolCallsInput {
+            native_tool_calls: accumulator.complete(),
+            assistant_content_this_turn: String::new(),
+            assistant_reasoning_this_turn: None,
+            tools_enabled: true,
+            current_tool_nonce: None,
+            model_tool_transport_policy: crate::tools::ToolTransportPolicy::Native,
+            repair_failed_tool_intent: false,
+            responses_path: false,
+        })
+        .expect("malformed native arguments should be a controlled format outcome");
+
+        assert!(result.tool_calls.is_empty());
+        assert_eq!(
+            result.format_error.as_ref().map(|error| error.reason.as_str()),
+            Some("native_invalid_json"),
+        );
     }
 
     #[test]
@@ -1034,6 +1136,31 @@ mod tests {
         assert_eq!(payload.repair.decision, ToolCallRepairDecision::NotNeeded);
         assert_eq!(call.name, "read_file");
         assert_eq!(call.source, ToolTransportSource::TextEnvelope);
+    }
+
+    /// A run asked for a structured answer replies with a JSON object. It starts
+    /// with `{` and has no tool name, which is the entire basis on which this
+    /// pipeline used to declare a malformed tool call — discarding the answer
+    /// and nudging the model to fix a call it never made, until the loop died.
+    /// No name means no tool call, not a broken one.
+    #[test]
+    fn a_nameless_json_answer_is_not_a_malformed_tool_call() {
+        let verdict = r#"{"verdict":{"decision":"reject","blockerType":"quality_defect"},"artifact":{"approval":"changes_required"}}"#;
+        assert!(matches!(
+            evaluate_inline_tool_call("r", "r", verdict),
+            CandidatePipelineOutcome::None
+        ));
+    }
+
+    /// A name we cannot resolve is different: the model plainly meant to call
+    /// something, so that stays a real malformed call worth correcting.
+    #[test]
+    fn a_named_but_unknown_tool_is_still_malformed() {
+        let call = r#"{"name":"not_a_real_tool","arguments":{}}"#;
+        assert!(matches!(
+            evaluate_inline_tool_call("r", "r", call),
+            CandidatePipelineOutcome::Malformed(..)
+        ));
     }
 
     #[test]

@@ -12,10 +12,11 @@ interface ActiveNotification {
   module: string;
   code: string;
   message: string;
+  fullMessage: string;
   recovery: string | null;
 }
 
-const DISMISS_AFTER_MS = 8000;
+const DISMISS_AFTER_MS = 15000;
 const READY_EVENT = "codedweller:error-notification-ready";
 
 const ERROR_META: Record<string, ErrorMeta> = {
@@ -34,6 +35,10 @@ const ERROR_META: Record<string, ErrorMeta> = {
   MODEL_OOM: {
     message: "There is not enough VRAM for this model.",
     recovery: "Try a smaller quantization or reduce context size.",
+  },
+  LOCAL_MODEL_CAPACITY_EXHAUSTED: {
+    message: "The local model has no available VRAM capacity for this request.",
+    recovery: "Finish another local run, unload a model, or reduce context/model size.",
   },
   PROCESS_CRASH: {
     message: "A background process crashed.",
@@ -55,10 +60,6 @@ const ERROR_META: Record<string, ErrorMeta> = {
     message: "The session could not be saved.",
     recovery: "Check disk space under the active data root.",
   },
-  TASK_WRITE_FAILED: {
-    message: "The task board could not be saved.",
-    recovery: "Check disk space under the active data root; recent task changes may not persist.",
-  },
   GRAPH_WRITE_FAILED: {
     message: "Memory could not be updated.",
     recovery: "Check the knowledge graph store under the active data root.",
@@ -78,13 +79,22 @@ function resolveErrorMeta(code: string, rawMessage: string): ErrorMeta {
     : meta;
 }
 
-function cleanErrorMessage(rawMessage: string) {
+const MESSAGE_TRUNCATE_AT = 180;
+
+function fullErrorMessage(rawMessage: string) {
   const firstLine = rawMessage
     .split(/\r?\n/)
     .map((line) => line.trim())
     .find(Boolean);
   if (!firstLine || firstLine.startsWith("{") || firstLine.startsWith("[")) return "";
-  return firstLine.replace(/^Error:\s*/i, "").replace(/\s+/g, " ").slice(0, 180);
+  return firstLine.replace(/^Error:\s*/i, "").replace(/\s+/g, " ");
+}
+
+function cleanErrorMessage(rawMessage: string) {
+  const normalized = fullErrorMessage(rawMessage);
+  return normalized.length > MESSAGE_TRUNCATE_AT
+    ? `${normalized.slice(0, MESSAGE_TRUNCATE_AT)}…`
+    : normalized;
 }
 
 function getErrorFields(event: ExecutionEvent) {
@@ -98,6 +108,13 @@ function getErrorFields(event: ExecutionEvent) {
 export function ErrorNotification() {
   const [notifications, setNotifications] = useState<ActiveNotification[]>([]);
   const timers = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+  // The event listener is registered once, so it cannot read `notifications`
+  // from its own closure. This mirror is what it checks for a live duplicate,
+  // and it is updated synchronously on every add and dismiss rather than being
+  // assigned from state during render -- two events can arrive in the same
+  // tick, before React has re-rendered, and both must not decide the tray is
+  // empty.
+  const notificationsRef = useRef<ActiveNotification[]>([]);
 
   useEffect(() => {
     let unlisten: (() => void) | undefined;
@@ -115,10 +132,28 @@ export function ErrorNotification() {
         module: fields.module,
         code: fields.code,
         message: meta.message,
+        fullMessage: fullErrorMessage(fields.message) || meta.message,
         recovery: meta.recovery,
       };
 
-      setNotifications((current) => [nextNotification, ...current]);
+      // One fact, one toast. Several subsystems can report the same failure
+      // for a single user action -- a stale credential is found again by every
+      // path that touches it -- and pushing one toast per report stacks
+      // identical cards the user has to dismiss one by one. A repeat refreshes
+      // the existing card's dismiss timer instead, so the tray keeps saying it
+      // for as long as it keeps happening without ever saying it twice.
+      const existing = notificationsRef.current.find(
+        (notification) => notification.code === fields.code && notification.module === fields.module,
+      );
+      if (existing) {
+        const previous = timers.current.get(existing.id);
+        if (previous) clearTimeout(previous);
+        timers.current.set(existing.id, setTimeout(() => dismiss(existing.id), DISMISS_AFTER_MS));
+        return;
+      }
+
+      notificationsRef.current = [nextNotification, ...notificationsRef.current];
+      setNotifications(notificationsRef.current);
       const timer = setTimeout(() => dismiss(id), DISMISS_AFTER_MS);
       timers.current.set(id, timer);
     }).then((nextUnlisten) => {
@@ -137,6 +172,7 @@ export function ErrorNotification() {
       document.body.dataset.errorNotificationReady = "false";
       for (const timer of timers.current.values()) clearTimeout(timer);
       timers.current.clear();
+      notificationsRef.current = [];
     };
   }, []);
 
@@ -144,7 +180,8 @@ export function ErrorNotification() {
     const timer = timers.current.get(id);
     if (timer) clearTimeout(timer);
     timers.current.delete(id);
-    setNotifications((current) => current.filter((notification) => notification.id !== id));
+    notificationsRef.current = notificationsRef.current.filter((notification) => notification.id !== id);
+    setNotifications(notificationsRef.current);
   }
 
   if (notifications.length === 0) return null;
@@ -164,18 +201,20 @@ export function ErrorNotification() {
           data-error-module={notification.module}
           data-auto-dismiss-ms={DISMISS_AFTER_MS}
           role="alert"
-          className="overflow-hidden rounded-[8px] border border-[rgba(217,85,85,0.38)] bg-[rgba(22,22,25,0.94)] text-[var(--text-primary)] shadow-[0_16px_38px_rgba(0,0,0,0.45)] backdrop-blur-[20px]"
+          className="overflow-hidden rounded-panel border border-[rgba(217,85,85,0.38)] bg-[rgba(22,22,25,0.94)] text-[var(--text-primary)] shadow-[0_16px_38px_rgba(0,0,0,0.45)] backdrop-blur-[20px]"
         >
           <div className="flex items-start gap-3 px-3.5 py-3">
-            <span className="mono mt-0.5 rounded-[5px] bg-[rgba(217,85,85,0.16)] px-1.5 py-0.5 text-[9px] font-semibold tracking-[0.6px] text-[var(--status-red)]">
+            <span className="mono mt-0.5 rounded-control bg-[rgba(217,85,85,0.16)] px-1.5 py-0.5 text-label font-semibold tracking-[0.6px] text-[var(--status-red)]">
               ERR
             </span>
             <div className="min-w-0 flex-1">
-              <div className="text-[12.5px] font-semibold leading-[1.35]">{notification.message}</div>
+              <div title={notification.fullMessage} className="text-body font-semibold leading-[1.35]">
+                {notification.message}
+              </div>
               {notification.recovery && (
-                <div className="mt-1 text-[11.5px] leading-[1.4] text-[var(--text-secondary)]">{notification.recovery}</div>
+                <div className="mt-1 text-ui leading-[1.4] text-[var(--text-secondary)]">{notification.recovery}</div>
               )}
-              <div className="mono mt-2 truncate text-[9.5px] text-[var(--text-muted)]">
+              <div className="mono mt-2 truncate text-label text-[var(--text-muted)]">
                 {notification.module} · {notification.code}
               </div>
             </div>
@@ -184,7 +223,7 @@ export function ErrorNotification() {
               title="Dismiss"
               aria-label="Dismiss error"
               onClick={() => dismiss(notification.id)}
-              className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[7px] border border-transparent text-[var(--text-secondary)] transition hover:border-[rgba(217,85,85,0.32)] hover:text-[var(--status-red)]"
+              className="flex h-7 w-7 shrink-0 items-center justify-center rounded-panel border border-transparent text-[var(--text-secondary)] transition hover:border-[rgba(217,85,85,0.32)] hover:text-[var(--status-red)]"
             >
               <X size={14} />
             </button>

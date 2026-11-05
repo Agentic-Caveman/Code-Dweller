@@ -6,13 +6,7 @@ use crate::execution_stream::{
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-const REASONING_TAGS: [(&str, &str); 3] = [
-    ("<think>", "</think>"),
-    ("<reasoning>", "</reasoning>"),
-    ("<thought>", "</thought>"),
-];
-const PLANNER_START: &str = "%%plan_start%%";
-const PLANNER_END: &str = "%%plan_end%%";
+use crate::assistant_output_markup::STANDARD_REASONING_DELIMITERS as REASONING_TAGS;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -54,7 +48,6 @@ pub(crate) struct RunStatusChangedPayload {
 pub(crate) struct StreamNormalizerFinish {
     pub visible_text: String,
     pub reasoning_text: String,
-    pub planner_control_text: String,
     pub unterminated_reasoning: bool,
     pub block_reason: Option<String>,
     pub events: Vec<RuntimeEvent>,
@@ -65,10 +58,8 @@ pub(crate) struct StreamNormalizer {
     builder: RuntimeEventBuilder,
     pending: String,
     active_reasoning_close: Option<&'static str>,
-    active_planner_control: bool,
     visible_text: String,
     reasoning_text: String,
-    planner_control_text: String,
 }
 
 impl StreamNormalizer {
@@ -77,10 +68,8 @@ impl StreamNormalizer {
             builder: RuntimeEventBuilder::new(request_id, run_id),
             pending: String::new(),
             active_reasoning_close: None,
-            active_planner_control: false,
             visible_text: String::new(),
             reasoning_text: String::new(),
-            planner_control_text: String::new(),
         }
     }
 
@@ -112,7 +101,6 @@ impl StreamNormalizer {
         StreamNormalizerFinish {
             visible_text: self.visible_text.clone(),
             reasoning_text: self.reasoning_text.clone(),
-            planner_control_text: self.planner_control_text.clone(),
             unterminated_reasoning,
             block_reason: unterminated_reasoning
                 .then(|| "unterminated_reasoning_block".to_string()),
@@ -151,64 +139,18 @@ impl StreamNormalizer {
                 break;
             }
 
-            if self.active_planner_control {
-                let lower = self.pending.to_ascii_lowercase();
-                if let Some(close_at) = lower.find(PLANNER_END) {
-                    let planner = self.pending[..close_at + PLANNER_END.len()].to_string();
-                    self.pending = self.pending[close_at + PLANNER_END.len()..].to_string();
-                    events.push(self.emit_planner_control(&planner));
-                    self.active_planner_control = false;
-                    continue;
-                }
-
-                let keep = if final_chunk {
-                    0
-                } else {
-                    longest_suffix_prefix_len(&self.pending, PLANNER_END)
-                };
-                let take_len = self.pending.len().saturating_sub(keep);
-                if take_len > 0 {
-                    let planner = self.pending[..take_len].to_string();
-                    self.pending = self.pending[take_len..].to_string();
-                    events.push(self.emit_planner_control(&planner));
-                }
-                break;
-            }
-
-            let open_match = find_earliest_open_tag(&self.pending);
-            let planner_match = find_planner_start(&self.pending);
-            let next_hidden = match (open_match, planner_match) {
-                (Some((idx, open, close)), Some(plan_idx)) if plan_idx < idx => {
-                    Some((plan_idx, open, close, true))
-                }
-                (Some((idx, open, close)), _) => Some((idx, open, close, false)),
-                (None, Some(plan_idx)) => Some((plan_idx, PLANNER_START, PLANNER_END, true)),
-                (None, None) => None,
-            };
-            if let Some((start, open, close, is_planner)) = next_hidden {
+            if let Some((start, open, close)) = find_earliest_open_tag(&self.pending) {
                 if start > 0 {
                     let visible = self.pending[..start].to_string();
                     events.extend(self.emit_visible(&visible));
                 }
                 self.pending = self.pending[start + open.len()..].to_string();
-                if is_planner {
-                    self.active_planner_control = true;
-                    events.push(self.normalized_event(
-                        "planner_control_stripped",
-                        Some(open.to_string()),
-                        None,
-                    ));
-                    if close == PLANNER_END {
-                        self.pending = format!("{open}{}", self.pending);
-                    }
-                } else {
-                    self.active_reasoning_close = Some(close);
-                    events.push(self.normalized_event(
-                        "reasoning_tag_stripped",
-                        Some(open.to_string()),
-                        None,
-                    ));
-                }
+                self.active_reasoning_close = Some(close);
+                events.push(self.normalized_event(
+                    "reasoning_tag_stripped",
+                    Some(open.to_string()),
+                    None,
+                ));
                 continue;
             }
 
@@ -218,10 +160,6 @@ impl StreamNormalizer {
                 REASONING_TAGS
                     .iter()
                     .map(|(open, _)| longest_suffix_prefix_len(&self.pending, open))
-                    .chain(std::iter::once(longest_suffix_prefix_len(
-                        &self.pending,
-                        PLANNER_START,
-                    )))
                     .max()
                     .unwrap_or(0)
             };
@@ -275,11 +213,7 @@ impl StreamNormalizer {
         )]
     }
 
-    fn emit_planner_control(&mut self, text: &str) -> RuntimeEvent {
-        self.planner_control_text.push_str(text);
-        self.normalized_event("planner_control_routed", Some(text.to_string()), None)
-    }
-
+    
     pub(crate) fn emit_status(&mut self, status: &str, reason: Option<&str>) -> Vec<RuntimeEvent> {
         vec![self.event(
             RuntimeEventType::RunStatusChanged,
@@ -361,9 +295,6 @@ impl StreamNormalizer {
     }
 }
 
-fn find_planner_start(value: &str) -> Option<usize> {
-    value.to_ascii_lowercase().find(PLANNER_START)
-}
 
 fn find_earliest_open_tag(value: &str) -> Option<(usize, &'static str, &'static str)> {
     let lower = value.to_ascii_lowercase();
@@ -505,18 +436,24 @@ mod tests {
     }
 
     #[test]
-    fn planner_payload_is_control_not_visible_text() {
-        let mut normalizer = StreamNormalizer::new("request-ws2", "run-ws2");
-        let mut events = normalizer.consume_visible_delta("%%PLAN_START%%{\"tasks\":[]}");
-        events.extend(normalizer.consume_visible_delta("%%PLAN_END%%Final"));
-        let finish = normalizer.finish();
-
-        assert_eq!(visible(&events), "Final");
-        let planner = finish.planner_control_text.to_ascii_lowercase();
-        assert!(planner.contains("%%plan_start%%"));
-        assert!(planner.contains("%%plan_end%%"));
-        assert!(!finish.visible_text.contains("%%PLAN_START%%"));
+    fn gemma_thought_channel_routes_reasoning_without_leaking_markers() {
+        for (text, expected_reasoning) in [
+            ("<|channel>thought\n<channel|>Answer", ""),
+            ("<|channel>thought\nhidden μ reasoning<channel|>Answer", "hidden μ reasoning"),
+        ] {
+            for split in text.char_indices().map(|(index, _)| index).chain(std::iter::once(text.len())) {
+                let mut normalizer = StreamNormalizer::new("gemma-request", "gemma-run");
+                let mut events = normalizer.consume_visible_delta(&text[..split]);
+                events.extend(normalizer.consume_visible_delta(&text[split..]));
+                let finish = normalizer.finish();
+                events.extend(finish.events);
+                assert_eq!(visible(&events), "Answer", "split {split}");
+                assert_eq!(reasoning(&events), expected_reasoning, "split {split}");
+                assert!(!finish.unterminated_reasoning);
+            }
+        }
     }
+
 
     #[test]
     fn visible_text_before_and_after_reasoning_is_preserved() {

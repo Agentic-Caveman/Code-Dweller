@@ -65,7 +65,6 @@ function labelFor(element: HTMLElement): string {
   const dataName =
     element.getAttribute("data-composer-toggle") ||
     element.getAttribute("data-panel-header-button") ||
-    element.getAttribute("data-viewport-tab") ||
     element.getAttribute("data-model-control-tab") ||
     element.getAttribute("data-settings-toggle") ||
     element.getAttribute("data-session-row") ||

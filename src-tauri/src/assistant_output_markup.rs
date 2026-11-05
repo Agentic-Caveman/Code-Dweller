@@ -1,3 +1,10 @@
+pub(crate) const STANDARD_REASONING_DELIMITERS: [(&str, &str); 4] = [
+    ("<think>", "</think>"),
+    ("<reasoning>", "</reasoning>"),
+    ("<thought>", "</thought>"),
+    ("<|channel>thought\n", "<channel|>"),
+];
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(crate) struct AssistantOutputMarkupChunk {
     pub visible: String,
@@ -388,12 +395,8 @@ struct ReasoningMarker {
 }
 
 fn reasoning_delimiters(open: &str, close: &str) -> Vec<(String, String)> {
-    let mut delimiters = vec![
-        (open.to_string(), close.to_string()),
-        ("<think>".to_string(), "</think>".to_string()),
-        ("<reasoning>".to_string(), "</reasoning>".to_string()),
-        ("<thought>".to_string(), "</thought>".to_string()),
-    ];
+    let mut delimiters = vec![(open.to_string(), close.to_string())];
+    delimiters.extend(STANDARD_REASONING_DELIMITERS.iter().map(|(open, close)| (open.to_string(), close.to_string())));
     delimiters.dedup();
     delimiters
 }
@@ -609,6 +612,21 @@ mod tests {
                 ..Default::default()
             }
         );
+    }
+
+    #[test]
+    fn gemma_thought_channel_is_split_safe_and_preserves_the_answer() {
+        for (text, expected_reasoning) in [
+            ("<|channel>thought\n<channel|>Answer", ""),
+            ("<|channel>thought\nhidden μ reasoning<channel|>Answer", "hidden μ reasoning"),
+        ] {
+            for split in text.char_indices().map(|(index, _)| index).chain(std::iter::once(text.len())) {
+                let parsed = run(&[&text[..split], &text[split..]]);
+                assert_eq!(parsed.visible, "Answer", "split {split}");
+                assert_eq!(parsed.reasoning, expected_reasoning, "split {split}");
+            }
+        }
+        assert_eq!(visible(&["```text\n<|channel>thought\n<channel|>\n```"]), "```text\n<|channel>thought\n<channel|>\n```");
     }
 
     #[test]

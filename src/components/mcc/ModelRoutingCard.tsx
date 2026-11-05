@@ -1,0 +1,450 @@
+import { ArrowDown, ArrowUp, ChevronsUpDown, Loader2, Server, X } from "lucide-react";
+import { useCallback, useEffect, useState } from "react";
+import {
+  listFrontierModelEndpoints,
+  setFrontierModelRouting,
+  type FrontierModelEndpoint,
+  type FrontierProviderRef,
+} from "../../ipc/frontier";
+import { ProviderLogo } from "../model/ProviderLogo";
+import {
+  DEFAULT_ROUTING_SORT,
+  formatContext,
+  formatPerMillion,
+  hostHue,
+  hostInitials,
+  listPriceBefore,
+  moveRank,
+  nextSort,
+  partitionEndpoints,
+  toggleRank,
+  uptimeTone,
+  type RoutingSort,
+  type RoutingSortKey,
+} from "./modelRoutingViews";
+import { SmallButton, toneAlpha, toneVar } from "./primitives";
+
+function errorMessage(error: unknown, fallback: string): string {
+  if (error instanceof Error) return error.message;
+  if (typeof error === "object" && error && "message" in error) {
+    return String((error as { message?: unknown }).message);
+  }
+  return typeof error === "string" ? error : fallback;
+}
+
+/**
+ * Which upstream hosts a model is routed to, and in what order.
+ *
+ * A model on OpenRouter is served by many companies — two dozen for a popular
+ * one — at different prices, different quantizations and different context
+ * ceilings. The gateway load-balances between them unless told otherwise, and
+ * a prompt cache belongs to the host that wrote it, so a conversation spread
+ * across hosts re-pays for its whole prefix every turn. This is where that
+ * gets decided.
+ *
+ * The list is fetched when a model is selected rather than during a catalog
+ * refresh: there is no bulk form of the listing, and a person routes to a
+ * handful of models, not four hundred.
+ */
+export function ModelRoutingCard({
+  providerId,
+  modelId,
+}: {
+  providerId: FrontierProviderRef;
+  modelId: string;
+}) {
+  // OpenRouter is the one provider that serves a model from ranked upstream
+  // hosts; direct endpoints (including custom and NVIDIA rows) answer "which
+  // host" with "itself", so these controls never render there.
+  if (providerId !== "openrouter") return null;
+  return <ModelRoutingCardInner providerId={providerId} modelId={modelId} />;
+}
+
+function ModelRoutingCardInner({ providerId, modelId }: { providerId: string; modelId: string }) {
+  const [endpoints, setEndpoints] = useState<FrontierModelEndpoint[]>([]);
+  const [order, setOrder] = useState<string[]>([]);
+  const [savedOrder, setSavedOrder] = useState<string[]>([]);
+  const [allowFallbacks, setAllowFallbacks] = useState(true);
+  const [savedAllowFallbacks, setSavedAllowFallbacks] = useState(true);
+  const [sort, setSort] = useState<RoutingSort>(DEFAULT_ROUTING_SORT);
+  const [loading, setLoading] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    setLoading(true);
+    setError(null);
+    listFrontierModelEndpoints(providerId, modelId)
+      .then((routing) => {
+        if (cancelled) return;
+        setEndpoints(routing.endpoints);
+        setOrder(routing.order);
+        setSavedOrder(routing.order);
+        setAllowFallbacks(routing.allowFallbacks);
+        setSavedAllowFallbacks(routing.allowFallbacks);
+      })
+      .catch((caught) => {
+        if (cancelled) return;
+        setError(errorMessage(caught, "Could not list the hosts serving this model."));
+        setEndpoints([]);
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    // Selecting a different model must not leave the previous model's hosts on
+    // screen while the new list is in flight — they are selectable rows that
+    // would save a ranking against the wrong model.
+    return () => {
+      cancelled = true;
+    };
+  }, [providerId, modelId]);
+
+  const dirty =
+    order.join(" ") !== savedOrder.join(" ") ||
+    (order.length > 0 && allowFallbacks !== savedAllowFallbacks);
+
+  const save = useCallback(
+    (nextOrder: string[], nextAllowFallbacks: boolean) => {
+      setSaving(true);
+      setError(null);
+      setFrontierModelRouting(providerId, modelId, nextOrder, nextAllowFallbacks)
+        .then((routing) => {
+          setOrder(routing.order);
+          setSavedOrder(routing.order);
+          setAllowFallbacks(routing.allowFallbacks);
+          setSavedAllowFallbacks(routing.allowFallbacks);
+        })
+        .catch((caught) => setError(errorMessage(caught, "Could not save this routing preference.")))
+        .finally(() => setSaving(false));
+    },
+    [modelId, providerId],
+  );
+
+  // Unreachable for non-OpenRouter providers (the wrapper returns null),
+  // double-checked here so the inner cannot render its hosts for them either.
+  if (providerId !== "openrouter") return null;
+
+  const { ranked, rest } = partitionEndpoints(endpoints, order, sort);
+
+  return (
+    <div
+      className="rounded-panel border border-[var(--border)] bg-[rgba(22,22,25,0.5)]"
+      data-model-routing-card={modelId}
+      data-model-routing-ranked={order.length}
+    >
+      <div className="flex items-center gap-2 border-b border-[var(--border)] px-3 py-2.5">
+        <Server size={13} className="shrink-0 text-[var(--mode-accent)]" />
+        <span className="mono text-meta font-semibold uppercase tracking-[1.3px] text-[var(--text-secondary)]">Routing</span>
+        {loading ? (
+          <Loader2 size={12} className="animate-spin text-[var(--text-muted)]" />
+        ) : (
+          <span className="mono text-label text-[var(--text-muted)]">{endpoints.length} hosts</span>
+        )}
+        <div className="flex-1" />
+        {order.length > 0 && (
+          <span
+            className="mono inline-flex h-5 items-center rounded-control border px-2 text-label font-semibold uppercase tracking-[0.8px]"
+            style={{ borderColor: toneAlpha("green", 0.34), color: toneVar.green, background: toneAlpha("green", 0.08) }}
+          >
+            {order.length} ranked
+          </span>
+        )}
+      </div>
+
+      <p className="m-0 px-3 pt-2.5 text-ui leading-5 text-[var(--text-muted)]">
+        A prompt cache lives on the host that wrote it. Unranked, the gateway spreads a conversation
+        across hosts and it re-pays for its whole prefix every turn.
+      </p>
+
+      {error && (
+        <div className="mx-3 mt-2 text-ui font-semibold text-[var(--status-red)]" data-model-routing-error>
+          {error}
+        </div>
+      )}
+
+      {!loading && endpoints.length === 0 && !error && (
+        <div className="px-3 py-4 text-ui text-[var(--text-muted)]">No host listing available for this model.</div>
+      )}
+
+      {endpoints.length > 0 && (
+        <div className="mt-1 overflow-x-auto px-1 pb-1">
+          <table className="w-full min-w-[620px] border-collapse">
+            <thead>
+              <tr>
+                <th className="w-8" />
+                <SortHeader label="Provider" column="provider" sort={sort} onSort={setSort} align="left" />
+                <SortHeader label="Input /M" column="input" sort={sort} onSort={setSort} />
+                <SortHeader label="Cache read /M" column="cacheRead" sort={sort} onSort={setSort} />
+                <SortHeader label="Output /M" column="output" sort={sort} onSort={setSort} />
+                <SortHeader label="Context" column="context" sort={sort} onSort={setSort} />
+                <SortHeader label="Uptime" column="uptime" sort={sort} onSort={setSort} />
+                <th className="w-14" />
+              </tr>
+            </thead>
+            <tbody>
+              {ranked.map((endpoint, index) => (
+                <HostRow
+                  key={endpoint.tag}
+                  endpoint={endpoint}
+                  rank={index + 1}
+                  isFirst={index === 0}
+                  isLast={index === ranked.length - 1}
+                  onToggle={() => setOrder((current) => toggleRank(current, endpoint.tag))}
+                  onMove={(delta) => setOrder((current) => moveRank(current, endpoint.tag, delta))}
+                />
+              ))}
+              {ranked.length > 0 && rest.length > 0 && (
+                <tr>
+                  <td colSpan={8} className="px-2 pb-1 pt-3">
+                    <span className="mono text-micro font-semibold uppercase tracking-[1.3px] text-[var(--text-muted)]">
+                      Unranked
+                    </span>
+                  </td>
+                </tr>
+              )}
+              {rest.map((endpoint) => (
+                <HostRow
+                  key={endpoint.tag}
+                  endpoint={endpoint}
+                  onToggle={() => setOrder((current) => toggleRank(current, endpoint.tag))}
+                />
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+
+      {endpoints.length > 0 && (
+        <div className="flex flex-wrap items-center gap-3 border-t border-[var(--border)] px-3 py-2.5">
+          <label
+            className={`flex items-center gap-2 text-ui ${order.length === 0 ? "opacity-40" : "cursor-pointer"}`}
+            title="When every ranked host is unreachable, let the gateway serve from an unranked one rather than fail the request."
+          >
+            <input
+              type="checkbox"
+              checked={allowFallbacks}
+              disabled={order.length === 0}
+              onChange={(event) => setAllowFallbacks(event.currentTarget.checked)}
+              className="h-3.5 w-3.5 accent-[var(--mode-accent)]"
+              data-model-routing-fallbacks
+            />
+            <span className="text-[var(--text-secondary)]">Fall back beyond the ranking</span>
+          </label>
+          <div className="flex-1" />
+          {savedOrder.length > 0 && (
+            <SmallButton tone="muted" disabled={saving} onClick={() => save([], true)}>
+              Clear
+            </SmallButton>
+          )}
+          <SmallButton tone="accent" filled disabled={!dirty || saving} onClick={() => save(order, allowFallbacks)}>
+            {saving ? "Saving…" : dirty ? "Save routing" : "Saved"}
+          </SmallButton>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function SortHeader({
+  label,
+  column,
+  sort,
+  onSort,
+  align = "right",
+}: {
+  label: string;
+  column: RoutingSortKey;
+  sort: RoutingSort;
+  onSort: (sort: RoutingSort) => void;
+  align?: "left" | "right";
+}) {
+  const active = sort.key === column;
+  return (
+    <th className={`px-2 py-1.5 ${align === "left" ? "text-left" : "text-right"}`}>
+      <button
+        type="button"
+        onClick={() => onSort(nextSort(sort, column))}
+        data-routing-sort={column}
+        data-routing-sort-active={active}
+        className={`mono inline-flex items-center gap-1 text-micro font-semibold uppercase tracking-[1px] transition hover:text-[var(--text-primary)] ${
+          active ? "text-[var(--text-primary)]" : "text-[var(--text-muted)]"
+        } ${align === "left" ? "" : "flex-row-reverse"}`}
+      >
+        {active ? (
+          sort.direction === "asc" ? (
+            <ArrowUp size={10} className="shrink-0" />
+          ) : (
+            <ArrowDown size={10} className="shrink-0" />
+          )
+        ) : (
+          <ChevronsUpDown size={10} className="shrink-0 opacity-40" />
+        )}
+        {label}
+      </button>
+    </th>
+  );
+}
+
+function HostRow({
+  endpoint,
+  rank,
+  isFirst,
+  isLast,
+  onToggle,
+  onMove,
+}: {
+  endpoint: FrontierModelEndpoint;
+  rank?: number;
+  isFirst?: boolean;
+  isLast?: boolean;
+  onToggle: () => void;
+  onMove?: (delta: number) => void;
+}) {
+  const ranked = rank !== undefined;
+  const tone = uptimeTone(endpoint.uptimeLast30m);
+  return (
+    <tr
+      data-routing-host={endpoint.tag}
+      data-routing-rank={rank ?? ""}
+      className={`group border-t border-[rgba(255,255,255,0.04)] transition ${
+        ranked ? "bg-[rgba(var(--mode-accent-rgb),0.06)]" : "hover:bg-[rgba(231,229,224,0.04)]"
+      }`}
+    >
+      <td className="py-2 pl-2 align-middle">
+        <button
+          type="button"
+          onClick={onToggle}
+          aria-label={ranked ? `Remove ${endpoint.providerName} from the ranking` : `Rank ${endpoint.providerName}`}
+          title={ranked ? "Remove from the ranking" : "Add to the ranking"}
+          className={`mono flex h-5 w-5 items-center justify-center rounded-control border text-micro font-bold transition ${
+            ranked
+              ? "border-[rgba(var(--mode-accent-rgb),0.42)] bg-[rgba(var(--mode-accent-rgb),0.16)] text-[var(--mode-accent)]"
+              : "border-[var(--border)] text-[var(--text-muted)] hover:border-[rgba(var(--mode-accent-rgb),0.42)] hover:text-[var(--mode-accent)]"
+          }`}
+        >
+          {ranked ? rank : "+"}
+        </button>
+      </td>
+      <td className="min-w-0 py-2 pl-1 pr-2 align-middle">
+        <div className="flex min-w-0 items-center gap-2">
+          <ProviderLogo
+            logoKey={endpoint.tag.split("/")[0]}
+            providerLabel={endpoint.providerName}
+            size="icon"
+            fallback={<HostMark name={endpoint.providerName} />}
+          />
+          <span className="min-w-0 truncate text-ui font-semibold text-[var(--text-primary)]">{endpoint.providerName}</span>
+          {endpoint.quantization && endpoint.quantization !== "unknown" && (
+            <span
+              className="mono shrink-0 rounded-control px-1.5 py-0.5 text-micro font-semibold uppercase tracking-[0.5px]"
+              style={{
+                // fp4 is a materially different model than fp8 at the same
+                // price, so it is called out rather than left to the tag.
+                color: endpoint.quantization.includes("4") ? toneVar.amber : "var(--text-muted)",
+                background: endpoint.quantization.includes("4") ? toneAlpha("amber", 0.12) : "rgba(231,229,224,0.06)",
+              }}
+            >
+              {endpoint.quantization}
+            </span>
+          )}
+          {endpoint.discount ? (
+            <span
+              className="mono shrink-0 rounded-control px-1.5 py-0.5 text-micro font-semibold"
+              style={{ color: toneVar.green, background: toneAlpha("green", 0.12) }}
+            >
+              {Math.round(endpoint.discount * 100)}% off
+            </span>
+          ) : null}
+        </div>
+      </td>
+      <PriceCell value={endpoint.inputPerMillion} discount={endpoint.discount} />
+      <PriceCell value={endpoint.cachedInputPerMillion} discount={endpoint.discount} />
+      <PriceCell value={endpoint.outputPerMillion} discount={endpoint.discount} />
+      <td className="mono px-2 py-2 text-right text-label text-[var(--text-secondary)]">
+        {formatContext(endpoint.contextLength)}
+      </td>
+      <td className="px-2 py-2 text-right align-middle">
+        <span className="mono inline-flex items-center gap-1.5 text-label" style={{ color: toneVar[tone] }}>
+          <span className="inline-block h-1.5 w-1.5 rounded-full" style={{ background: toneVar[tone] }} />
+          {endpoint.uptimeLast30m === null || endpoint.uptimeLast30m === undefined
+            ? "—"
+            : `${endpoint.uptimeLast30m.toFixed(1)}%`}
+        </span>
+      </td>
+      <td className="py-2 pr-2 align-middle">
+        {ranked && onMove ? (
+          <div className="flex items-center justify-end gap-0.5">
+            <RankArrow label="Move up" disabled={Boolean(isFirst)} onClick={() => onMove(-1)}>
+              <ArrowUp size={11} />
+            </RankArrow>
+            <RankArrow label="Move down" disabled={Boolean(isLast)} onClick={() => onMove(1)}>
+              <ArrowDown size={11} />
+            </RankArrow>
+            <RankArrow label="Remove from the ranking" onClick={onToggle}>
+              <X size={11} />
+            </RankArrow>
+          </div>
+        ) : null}
+      </td>
+    </tr>
+  );
+}
+
+/** A host's badge: its initials over its own stable hue. Tuned for the dark
+ *  surface — low-saturation fill, brighter text — so two dozen of them read as
+ *  a legible column rather than a row of confetti. */
+function HostMark({ name }: { name: string }) {
+  const hue = hostHue(name);
+  return (
+    <span
+      aria-hidden
+      data-host-mark={name}
+      className="mono flex h-5 w-5 shrink-0 items-center justify-center rounded-control text-micro font-bold"
+      style={{
+        color: `hsl(${hue} 62% 72%)`,
+        background: `hsl(${hue} 44% 26% / 0.55)`,
+        border: `1px solid hsl(${hue} 44% 46% / 0.34)`,
+      }}
+    >
+      {hostInitials(name)}
+    </span>
+  );
+}
+
+function PriceCell({ value, discount }: { value?: number | null; discount?: number | null }) {
+  const before = listPriceBefore(value, discount);
+  return (
+    <td className="mono px-2 py-2 text-right align-middle text-label">
+      {before !== null && (
+        <span className="mr-1.5 text-[var(--text-muted)] line-through opacity-60">{formatPerMillion(before)}</span>
+      )}
+      <span style={{ color: before !== null ? toneVar.green : "var(--text-secondary)" }}>{formatPerMillion(value)}</span>
+    </td>
+  );
+}
+
+function RankArrow({
+  label,
+  disabled = false,
+  onClick,
+  children,
+}: {
+  label: string;
+  disabled?: boolean;
+  onClick: () => void;
+  children: React.ReactNode;
+}) {
+  return (
+    <button
+      type="button"
+      title={label}
+      aria-label={label}
+      disabled={disabled}
+      onClick={onClick}
+      className="flex h-5 w-5 items-center justify-center rounded-control text-[var(--text-muted)] transition hover:bg-[rgba(231,229,224,0.08)] hover:text-[var(--text-primary)] disabled:pointer-events-none disabled:opacity-25"
+    >
+      {children}
+    </button>
+  );
+}

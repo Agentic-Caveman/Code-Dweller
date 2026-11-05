@@ -1,0 +1,698 @@
+//! User-authorized path authority: additional writable locations and the
+//! ephemeral blocked-operation registry for outside-project permission
+//! escalation.
+//!
+//! Two distinct concepts live here, and keeping them distinct is the security
+//! model:
+//!
+//! 1. **Additional writable locations** are durable, user-selected filesystem
+//!    capabilities. They are NOT workspace composition: they never become
+//!    project roots, never affect R/M/Wi, Git integration edges, or workspace
+//!    ownership. The only store is backend-owned (a config file plus an
+//!    in-memory mirror); no renderer autosave path can forge an entry.
+//!
+//! 2. **Blocked operations** are the backend's own memory of an exact denied
+//!    outside-project operation. Recording a denial authorizes nothing. When a
+//!    user, through `ask_user`, chooses the retry-through-broker resolution,
+//!    the matching blocked operation is *armed*, which only allows the matching
+//!    retried tool call to reach the permission broker instead of terminating
+//!    at the outside-project path gate. The broker decision is the sole
+//!    authority; the armed state itself is never authority. Armed state expires
+//!    at the earliest of: a matching broker attempt, denial, a different
+//!    workspace/session context, or five minutes.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+/// Armed state and recent-denial records older than this never match.
+pub(crate) const BLOCKED_OPERATION_TTL: Duration = Duration::from_secs(5 * 60);
+
+/// Upper bound on retained denial records. The registry is a short-term
+/// bridge between a denial and the next `ask_user` call in the same session;
+/// anything older than the TTL is dead weight, and the cap bounds memory if a
+/// session denial-loops.
+const MAX_RETAINED_BLOCKED_OPERATIONS: usize = 64;
+
+/// One exact denied outside-project operation. Every field is backend-derived;
+/// the model never supplies any of it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct BlockedOperation {
+    pub blocked_operation_id: String,
+    pub tool: String,
+    /// Canonical operation kind ("write" for every mediated file mutation).
+    pub operation: String,
+    /// Canonical (case-folded, separator-normalized) target path identity.
+    pub canonical_target: String,
+    /// Canonical workspace root the denial was evaluated against.
+    pub canonical_root: String,
+    /// Workspace binding (project root id) at denial time.
+    pub workspace_root_id: String,
+    /// Durable source session/run identity the denial was recorded under.
+    pub source_session: String,
+    pub recorded_at: String,
+    #[serde(default)]
+    pub armed: bool,
+    /// The agent's stated intent from the `ask_user` exchange that armed this
+    /// operation, carried on the broker prompt for display only. INFORMATIONAL:
+    /// the authorize decision binds exclusively to the canonical retried
+    /// operation, never to this prose.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intent_note: Option<String>,
+}
+
+impl BlockedOperation {
+    /// Identity fields that must all match for a retried call to reuse this
+    /// record's permission route. A changed path, tool, session, or workspace
+    /// context never matches.
+    fn matches_retry(
+        &self,
+        tool: &str,
+        canonical_target: &str,
+        workspace_root_id: &str,
+        source_session: &str,
+    ) -> bool {
+        self.armed
+            && self.tool == tool
+            && self.canonical_target == canonical_target
+            && self.workspace_root_id == workspace_root_id
+            && self.source_session == source_session
+    }
+}
+
+/// Backend-derived identity of the exact denied operation. Deterministic, so
+/// the retry path can recompute it structurally from the actual call instead
+/// of trusting any model-supplied token.
+pub(crate) fn blocked_operation_id(
+    tool: &str,
+    operation: &str,
+    canonical_target: &str,
+    workspace_root_id: &str,
+    source_session: &str,
+) -> String {
+    let material = json!({
+        "tool": tool,
+        "operation": operation,
+        "canonicalTarget": crate::path_safety::normalize(canonical_target),
+        "workspaceRootId": workspace_root_id,
+        "sourceSession": source_session,
+    });
+    let encoded = serde_json::to_string(&material).unwrap_or_default();
+    sha256(encoded.as_bytes())
+}
+
+fn sha256(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    format!("{:x}", hasher.finalize())
+}
+
+static BLOCKED_OPERATIONS: std::sync::LazyLock<Mutex<Vec<BlockedOperation>>> =
+    std::sync::LazyLock::new(|| Mutex::new(Vec::new()));
+
+fn purge_expired(records: &mut Vec<BlockedOperation>, now: Instant) {
+    records.retain(|record| {
+        recorded_instant(record)
+            .map(|recorded| now.duration_since(recorded) < BLOCKED_OPERATION_TTL)
+            .unwrap_or(false)
+    });
+}
+
+/// Recorded timestamps are RFC 3339; parse them back for TTL checks. Records
+/// with unparsable timestamps never match (purged immediately).
+fn recorded_instant(record: &BlockedOperation) -> Option<Instant> {
+    // Instant cannot be derived from wall clock directly; store the wall-clock
+    // string for audit/projection and compare with a process-relative anchor
+    // kept alongside the record. See `record_denial` for the anchor insert.
+    RECORDED_AT_ANCHORS
+        .lock()
+        .ok()?
+        .get(&record.blocked_operation_id)
+        .copied()
+}
+
+static RECORDED_AT_ANCHORS: std::sync::LazyLock<Mutex<HashMap<String, Instant>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Record a fresh denial (not armed). Returns the blocked-operation id that
+/// the denial payload carries. Recording authorizes nothing.
+pub(crate) fn record_denial(
+    tool: &str,
+    operation: &str,
+    canonical_target: &str,
+    canonical_root: &str,
+    workspace_root_id: &str,
+    source_session: &str,
+) -> String {
+    let blocked_operation_id = blocked_operation_id(
+        tool,
+        operation,
+        canonical_target,
+        workspace_root_id,
+        source_session,
+    );
+    let record = BlockedOperation {
+        blocked_operation_id: blocked_operation_id.clone(),
+        tool: tool.to_string(),
+        operation: operation.to_string(),
+        canonical_target: canonical_target.to_string(),
+        canonical_root: canonical_root.to_string(),
+        workspace_root_id: workspace_root_id.to_string(),
+        source_session: source_session.to_string(),
+        recorded_at: chrono::Local::now().to_rfc3339(),
+        armed: false,
+        intent_note: None,
+    };
+    if let Ok(mut records) = BLOCKED_OPERATIONS.lock() {
+        records.retain(|existing| existing.blocked_operation_id != blocked_operation_id);
+        records.push(record);
+        while records.len() > MAX_RETAINED_BLOCKED_OPERATIONS {
+            records.remove(0);
+        }
+    }
+    if let Ok(mut anchors) = RECORDED_AT_ANCHORS.lock() {
+        anchors.insert(blocked_operation_id.clone(), Instant::now());
+        anchors.retain(|id, _| {
+            BLOCKED_OPERATIONS
+                .lock()
+                .map(|records| records.iter().any(|record| &record.blocked_operation_id == id))
+                .unwrap_or(false)
+        });
+    }
+    blocked_operation_id
+}
+
+/// Arm the matching blocked operation after the user selects the
+/// retry-through-broker resolution. Arming is not authority; it only lets the
+/// matching retried call reach the permission broker.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn arm(blocked_operation_id: &str) -> bool {
+    let Ok(mut records) = BLOCKED_OPERATIONS.lock() else {
+        return false;
+    };
+    purge_expired(&mut records, Instant::now());
+    let Some(record) = records
+        .iter_mut()
+        .find(|record| record.blocked_operation_id == blocked_operation_id)
+    else {
+        return false;
+    };
+    // A second ask_user round for the same denial re-arms idempotently.
+    record.armed = true;
+    true
+}
+
+/// Resolve the blocked operation a user's `ask_user` selection refers to.
+///
+/// The model never echoes ids, so the linkage is structural: the question and
+/// choice text is searched for the canonical target path (or any of its
+/// canonical spellings) of a recent denial from the same session. When the
+/// text unambiguously names exactly one recent denial, that operation is
+/// armed. Zero or multiple matches arm nothing — the worst case is the same
+/// denial again, never an over-broad route.
+pub(crate) fn arm_from_question_text(
+    workspace_root_id: &str,
+    source_session: &str,
+    question_text: &str,
+) -> Option<BlockedOperation> {
+    let Ok(mut records) = BLOCKED_OPERATIONS.lock() else {
+        return None;
+    };
+    purge_expired(&mut records, Instant::now());
+    let candidates: Vec<BlockedOperation> = records
+        .iter()
+        .filter(|record| {
+            record.workspace_root_id == workspace_root_id
+                && record.source_session == source_session
+        })
+        .filter(|record| question_text_mentions_path(question_text, &record.canonical_target))
+        .cloned()
+        .collect();
+    if candidates.len() != 1 {
+        return None;
+    }
+    let blocked_operation_id = candidates.first()?.blocked_operation_id.clone();
+    let record = records
+        .iter_mut()
+        .find(|record| record.blocked_operation_id == blocked_operation_id)?;
+    // Arm and carry the agent's stated intent for display on the broker
+    // prompt. Informational only: authorization binds to the canonical
+    // operation, never to this prose.
+    record.armed = true;
+    record.intent_note = Some(question_text.chars().take(500).collect());
+    Some(record.clone())
+}
+
+/// Does the free text name the canonical target? Windows targets match under
+/// any separator or casing spelling; matching requires the full path, so a
+/// question about a sibling directory never arms this operation.
+fn question_text_mentions_path(question_text: &str, canonical_target: &str) -> bool {
+    crate::path_safety::normalize(question_text)
+        .contains(&crate::path_safety::normalize(canonical_target))
+}
+
+/// Consume every armed operation recorded for one tool, workspace, and source
+/// session, without narrowing on a target.
+///
+/// This exists for `run_command`, whose mutation target is not an argument: a
+/// Flint builtin reaches its target only at the final bound commit, so the
+/// dispatcher cannot recompute one canonical target the way a `path`
+/// argument lets it. These records are therefore a routing hint only — the
+/// permission broker still decides, and the exact-target test is made at the
+/// bound commit itself. Every mismatched field (tool, workspace, or session)
+/// matches nothing and leaves the records untouched.
+pub(crate) fn take_armed_for_tool_session(
+    tool: &str,
+    workspace_root_id: &str,
+    source_session: &str,
+) -> Vec<BlockedOperation> {
+    let Ok(mut records) = BLOCKED_OPERATIONS.lock() else {
+        return Vec::new();
+    };
+    purge_expired(&mut records, Instant::now());
+    let mut taken = Vec::new();
+    let mut retained = Vec::with_capacity(records.len());
+    for record in records.drain(..) {
+        if record.armed
+            && record.tool == tool
+            && record.workspace_root_id == workspace_root_id
+            && record.source_session == source_session
+        {
+            taken.push(record);
+        } else {
+            retained.push(record);
+        }
+    }
+    *records = retained;
+    taken
+}
+
+/// Consume an armed operation for a retried call. Consuming IS the start of a
+/// matching broker attempt: the caller must either complete the broker flow
+/// for this record or re-arm it. Every mismatched field returns None and
+/// leaves the record untouched.
+pub(crate) fn take_matching_armed(
+    tool: &str,
+    canonical_target: &str,
+    workspace_root_id: &str,
+    source_session: &str,
+) -> Option<BlockedOperation> {
+    let Ok(mut records) = BLOCKED_OPERATIONS.lock() else {
+        return None;
+    };
+    purge_expired(&mut records, Instant::now());
+    let position = records.iter().position(|record| {
+        record.matches_retry(tool, canonical_target, workspace_root_id, source_session)
+    })?;
+    Some(records.remove(position))
+}
+
+/// Drop a blocked operation (broker denial, explicit resolution, or test
+/// reset). Missing records are fine.
+pub(crate) fn clear(blocked_operation_id: &str) {
+    if let Ok(mut records) = BLOCKED_OPERATIONS.lock() {
+        records.retain(|record| record.blocked_operation_id != blocked_operation_id);
+    }
+    if let Ok(mut anchors) = RECORDED_AT_ANCHORS.lock() {
+        anchors.remove(blocked_operation_id);
+    }
+}
+
+/// Test-only reset so registry state never leaks between tests.
+#[cfg(test)]
+pub(crate) fn reset_for_tests() {
+    if let Ok(mut records) = BLOCKED_OPERATIONS.lock() {
+        records.clear();
+    }
+    if let Ok(mut anchors) = RECORDED_AT_ANCHORS.lock() {
+        anchors.clear();
+    }
+}
+
+// ---- Additional writable locations ----
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct AdditionalWritableRoot {
+    /// Canonical (resolved) absolute path of the user-selected folder.
+    pub path: String,
+    pub added_at: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AdditionalWritableLocationsFile {
+    #[serde(default)]
+    version: u32,
+    #[serde(default)]
+    workspaces: HashMap<String, Vec<AdditionalWritableRoot>>,
+}
+
+static ADDITIONAL_ROOTS: std::sync::LazyLock<Mutex<HashMap<String, Vec<AdditionalWritableRoot>>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn additional_locations_file_path(paths: &crate::paths::CodeDwellerPaths) -> PathBuf {
+    paths.config.join("additional-writable-locations.json")
+}
+
+/// Load the backend-owned store into the in-memory mirror. Called at boot and
+/// after every backend-owned mutation; the renderer never writes this file.
+pub(crate) fn load_additional_roots(paths: &crate::paths::CodeDwellerPaths) {
+    let parsed: AdditionalWritableLocationsFile = std::fs::read(additional_locations_file_path(paths))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default();
+    if let Ok(mut mirror) = ADDITIONAL_ROOTS.lock() {
+        *mirror = parsed.workspaces;
+    }
+}
+
+fn persist_additional_roots(
+    paths: &crate::paths::CodeDwellerPaths,
+    workspaces: &HashMap<String, Vec<AdditionalWritableRoot>>,
+) -> Result<(), String> {
+    let file = AdditionalWritableLocationsFile {
+        version: 1,
+        workspaces: workspaces.clone(),
+    };
+    let bytes = serde_json::to_vec_pretty(&file).map_err(|error| error.to_string())?;
+    std::fs::create_dir_all(&paths.config).map_err(|error| error.to_string())?;
+    std::fs::write(additional_locations_file_path(paths), &bytes)
+        .map_err(|error| error.to_string())
+}
+
+/// Canonicalize a user-selected folder into its comparison identity. Returns
+/// an error for overbroad grants (drive roots) and non-directories.
+pub(crate) fn canonicalize_user_root(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("additional writable location path is empty".to_string());
+    }
+    let candidate = PathBuf::from(trimmed);
+    let resolution = crate::path_safety::resolve_with_execution_path(&candidate);
+    let canonical = resolution.comparison_identity.clone();
+    if !candidate.is_dir() {
+        return Err(format!(
+            "additional writable location is not an existing directory: {trimmed}"
+        ));
+    }
+    if is_drive_root(&canonical) {
+        return Err(format!(
+            "refusing an entire drive root as an additional writable location: {canonical}"
+        ));
+    }
+    Ok(canonical)
+}
+
+fn is_drive_root(canonical: &str) -> bool {
+    let normalized = crate::path_safety::normalize(canonical);
+    normalized.is_empty() || normalized.ends_with(':')
+}
+
+/// Add a user-selected location for a workspace. Backend-owned: the caller is
+/// a Tauri command, never a renderer save.
+pub(crate) fn add_additional_root(
+    paths: &crate::paths::CodeDwellerPaths,
+    workspace_root_id: &str,
+    raw_path: &str,
+) -> Result<AdditionalWritableRoot, String> {
+    let canonical = canonicalize_user_root(raw_path)?;
+    let entry = AdditionalWritableRoot {
+        path: canonical,
+        added_at: chrono::Local::now().to_rfc3339(),
+    };
+    let mut workspaces = current_workspaces();
+    let (updated, already_present) = {
+        let roots = workspaces.entry(workspace_root_id.to_string()).or_default();
+        if roots.iter().any(|root| root.path == entry.path) {
+            (roots.clone(), true)
+        } else {
+            roots.push(entry.clone());
+            (roots.clone(), false)
+        }
+    };
+    if already_present {
+        return Ok(entry);
+    }
+    persist_additional_roots(paths, &workspaces)?;
+    if let Ok(mut mirror) = ADDITIONAL_ROOTS.lock() {
+        mirror.insert(workspace_root_id.to_string(), updated);
+    }
+    Ok(entry)
+}
+
+pub(crate) fn remove_additional_root(
+    paths: &crate::paths::CodeDwellerPaths,
+    workspace_root_id: &str,
+    raw_path: &str,
+) -> Result<bool, String> {
+    let canonical = canonicalize_user_root(raw_path)?;
+    let mut workspaces = current_workspaces();
+    let removed = {
+        let Some(roots) = workspaces.get_mut(workspace_root_id) else {
+            return Ok(false);
+        };
+        let before = roots.len();
+        roots.retain(|root| root.path != canonical);
+        before != roots.len()
+    };
+    if removed {
+        persist_additional_roots(paths, &workspaces)?;
+        if let Ok(mut mirror) = ADDITIONAL_ROOTS.lock() {
+            mirror.insert(
+                workspace_root_id.to_string(),
+                workspaces.get(workspace_root_id).cloned().unwrap_or_default(),
+            );
+        }
+    }
+    Ok(removed)
+}
+
+pub(crate) fn list_additional_roots(workspace_root_id: &str) -> Vec<AdditionalWritableRoot> {
+    current_workspaces()
+        .get(workspace_root_id)
+        .cloned()
+        .unwrap_or_default()
+}
+
+fn current_workspaces() -> HashMap<String, Vec<AdditionalWritableRoot>> {
+    ADDITIONAL_ROOTS
+        .lock()
+        .map(|mirror| mirror.clone())
+        .unwrap_or_default()
+}
+
+/// Canonical comparison identities of every additional location bound to this
+/// workspace. Consulted by the path gate at call time, so a folder the user
+/// adds mid-session is honored without restarting the conversation.
+pub(crate) fn additional_root_identities(workspace_root_id: &str) -> Vec<String> {
+    list_additional_roots(workspace_root_id)
+        .into_iter()
+        .map(|root| root.path)
+        .collect()
+}
+
+/// Test-only reset so store state never leaks between tests.
+#[cfg(test)]
+pub(crate) fn reset_additional_roots_for_tests() {
+    if let Ok(mut mirror) = ADDITIONAL_ROOTS.lock() {
+        mirror.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn record(tool: &str, target: &str, session: &str) -> String {
+        record_denial(
+            tool,
+            "write",
+            target,
+            "E:\\proj",
+            "root-id-1",
+            session,
+        )
+    }
+
+    #[test]
+    fn blocked_operation_id_is_deterministic_and_discriminating() {
+        let first = blocked_operation_id("write_file", "write", "e:\\x\\y.py", "root", "sess");
+        let second = blocked_operation_id("write_file", "write", "E:\\X\\Y.PY", "root", "sess");
+        // Canonical (already case-folded) inputs produce identical ids...
+        assert_eq!(first, second);
+        // ...and any field change produces a different id.
+        assert_ne!(
+            first,
+            blocked_operation_id("edit_file", "write", "e:\\x\\y.py", "root", "sess")
+        );
+        assert_ne!(
+            first,
+            blocked_operation_id("write_file", "write", "e:\\x\\y.py", "root", "sess-2")
+        );
+    }
+
+    #[test]
+    fn armed_state_routes_only_the_exact_matching_retry() {
+        reset_for_tests();
+        let id = record("write_file", "e:\\outside\\run_proxy.py", "sess-1");
+        // Not armed yet: no route.
+        assert!(take_matching_armed(
+            "write_file",
+            "e:\\outside\\run_proxy.py",
+            "root-id-1",
+            "sess-1"
+        )
+        .is_none());
+        assert!(arm(&id));
+        // Exact match consumes the armed record.
+        let taken = take_matching_armed(
+            "write_file",
+            "e:\\outside\\run_proxy.py",
+            "root-id-1",
+            "sess-1",
+        )
+        .expect("armed record must match the identical retry");
+        assert_eq!(taken.blocked_operation_id, id);
+        // Consumed: a second identical retry no longer matches.
+        assert!(take_matching_armed(
+            "write_file",
+            "e:\\outside\\run_proxy.py",
+            "root-id-1",
+            "sess-1"
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn changed_path_tool_or_session_cannot_reuse_the_armed_blocker() {
+        reset_for_tests();
+        let id = record("write_file", "e:\\outside\\run_proxy.py", "sess-1");
+        assert!(arm(&id));
+        // Different target path.
+        assert!(take_matching_armed(
+            "write_file",
+            "e:\\outside\\other.py",
+            "root-id-1",
+            "sess-1"
+        )
+        .is_none());
+        // Different tool.
+        assert!(take_matching_armed(
+            "edit_file",
+            "e:\\outside\\run_proxy.py",
+            "root-id-1",
+            "sess-1"
+        )
+        .is_none());
+        // Different session.
+        assert!(take_matching_armed(
+            "write_file",
+            "e:\\outside\\run_proxy.py",
+            "root-id-1",
+            "sess-2"
+        )
+        .is_none());
+        // Different workspace.
+        assert!(take_matching_armed(
+            "write_file",
+            "e:\\outside\\run_proxy.py",
+            "root-id-2",
+            "sess-1"
+        )
+        .is_none());
+        // The record survives every mismatch and still routes the exact retry.
+        assert!(take_matching_armed(
+            "write_file",
+            "e:\\outside\\run_proxy.py",
+            "root-id-1",
+            "sess-1"
+        )
+        .is_some());
+        let _ = id;
+    }
+
+    #[test]
+    fn arming_requires_an_unambiguous_path_mention_in_the_question() {
+        reset_for_tests();
+        record("write_file", "e:\\outside\\run_proxy.py", "sess-1");
+        // Spelling variance (casing, separators) still names the same path.
+        let armed = arm_from_question_text(
+            "root-id-1",
+            "sess-1",
+            "Write the helper to E:/OUTSIDE/run_proxy.py — retry through the broker?",
+        );
+        assert!(armed.is_some());
+        reset_for_tests();
+        // No mention: no arming.
+        record("write_file", "e:\\outside\\run_proxy.py", "sess-1");
+        assert!(arm_from_question_text("root-id-1", "sess-1", "how do I proceed?").is_none());
+        reset_for_tests();
+        // Two mentions: ambiguous, arm nothing.
+        record("write_file", "e:\\outside\\a.py", "sess-1");
+        record("write_file", "e:\\outside\\b.py", "sess-1");
+        assert!(arm_from_question_text(
+            "root-id-1",
+            "sess-1",
+            "write e:\\outside\\a.py or e:\\outside\\b.py?"
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn arming_is_scoped_to_the_requesting_session_and_workspace() {
+        reset_for_tests();
+        record("write_file", "e:\\outside\\run_proxy.py", "sess-1");
+        // Another session cannot arm (or even see) this denial.
+        assert!(
+            arm_from_question_text("root-id-1", "sess-2", "e:\\outside\\run_proxy.py").is_none()
+        );
+        assert!(arm_from_question_text("root-id-9", "sess-1", "e:\\outside\\run_proxy.py").is_none());
+    }
+
+    #[test]
+    fn drive_roots_are_refused_as_additional_writable_locations() {
+        assert!(canonicalize_user_root("E:\\").is_err());
+        assert!(canonicalize_user_root("E:/").is_err());
+        assert!(canonicalize_user_root("").is_err());
+        assert!(canonicalize_user_root("Q:\\definitely-missing-folder").is_err());
+    }
+
+    #[test]
+    fn additional_roots_round_trip_through_the_backend_owned_store() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let paths = crate::paths::CodeDwellerPaths::from_roots(
+            temp.path().to_path_buf(),
+            "test".to_string(),
+            temp.path().join("source"),
+        );
+        std::fs::create_dir_all(temp.path().join("outside")).unwrap();
+        std::fs::create_dir_all(&paths.config).unwrap();
+        paths.ensure_directories().unwrap();
+        reset_additional_roots_for_tests();
+        load_additional_roots(&paths);
+        assert!(list_additional_roots("ws-1").is_empty());
+
+        let added = add_additional_root(&paths, "ws-1", &temp.path().join("outside").to_string_lossy())
+            .expect("a normal folder is addable");
+        assert!(!added.path.is_empty());
+        assert_eq!(list_additional_roots("ws-1").len(), 1);
+
+        // A fresh mirror (simulating a restart) loads the persisted entry.
+        reset_additional_roots_for_tests();
+        load_additional_roots(&paths);
+        assert_eq!(list_additional_roots("ws-1").len(), 1);
+
+        assert!(
+            remove_additional_root(&paths, "ws-1", &temp.path().join("outside").to_string_lossy())
+                .unwrap()
+        );
+        assert!(list_additional_roots("ws-1").is_empty());
+    }
+}

@@ -9,7 +9,7 @@ export function PanelHeader({
 }) {
   return (
     <div className="mb-3 flex items-center gap-2">
-      <span className="text-[var(--font-label)] font-semibold uppercase tracking-[1.5px] text-[var(--text-secondary)]">
+      <span className="text-meta font-semibold uppercase tracking-[1.5px] text-[var(--text-secondary)]">
         {label}
       </span>
       <div className="h-px flex-1 bg-[var(--glass-border)]" />

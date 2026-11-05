@@ -1,27 +1,9 @@
 import { useEffect, useState } from "react";
 import { Shield } from "lucide-react";
-import { autonomousGetPreApproval, autonomousSetPreApproval } from "../ipc/permissions";
-
-const CLASS_LABELS: Record<string, string> = {
-  "action:reversible-local": "Reversible local changes",
-  "action:destructive-local": "Destructive local changes",
-  "action:network-access": "Network access",
-  "action:read-file": "Read files",
-  "action:write-file": "Write files",
-  "action:host-destructive": "Host-destructive actions",
-  "action:security-root-mutation": "Security state changes",
-  "action:secret-egress": "Secret egress",
-  "action:host-persistence": "Host persistence",
-  "action:external-irreversible": "External irreversible actions",
-  "action:runtime-bypass": "Runtime bypass",
-};
-
-function label(actionClass: string): string {
-  return CLASS_LABELS[actionClass] ?? actionClass;
-}
+import { autonomousGetPreApproval, autonomousSetPreApproval, type PermissionDefinition } from "../ipc/permissions";
 
 export function AutonomousPreApprovalPanel() {
-  const [preApprovable, setPreApprovable] = useState<string[]>([]);
+  const [preApprovable, setPreApprovable] = useState<PermissionDefinition[]>([]);
   const [preApproved, setPreApproved] = useState<Set<string>>(new Set());
   const [loaded, setLoaded] = useState(false);
 
@@ -53,22 +35,22 @@ export function AutonomousPreApprovalPanel() {
   if (!loaded) return null;
 
   return (
-    <div data-autonomous-preapproval-panel="true" className="mt-3 rounded-[10px] border border-[rgba(79,157,217,0.22)] bg-[rgba(79,157,217,0.05)] p-3">
+    <div data-autonomous-preapproval-panel="true" className="mt-3 rounded-surface border border-[rgba(79,157,217,0.22)] bg-[rgba(79,157,217,0.05)] p-3">
       <div className="mb-3 flex items-center gap-2">
         <Shield size={13} className="text-[var(--accent-blue)]" />
-        <span className="mono text-[10px] font-semibold uppercase tracking-[1.3px] text-[var(--accent-blue)]">Autonomous Pre-Approval</span>
+        <span className="mono text-meta font-semibold uppercase tracking-[1.3px] text-[var(--accent-blue)]">Autonomous Pre-Approval</span>
       </div>
       <div className="grid grid-cols-2 gap-2">
-        {preApprovable.map((actionClass) => (
-          <label key={actionClass} className="flex items-center gap-2 rounded-[8px] border border-[var(--border)] bg-[rgba(28,28,32,0.42)] px-3 py-2 text-[12px] font-semibold text-[var(--text-primary)]">
+        {preApprovable.map((permission) => (
+          <label key={permission.key} title={permission.description} className="flex items-center gap-2 rounded-panel border border-[var(--border)] bg-[rgba(28,28,32,0.42)] px-3 py-2 text-body font-semibold text-[var(--text-primary)]">
             <input
               type="checkbox"
-              data-preapproval-toggle={actionClass}
-              checked={preApproved.has(actionClass)}
-              onChange={() => void toggle(actionClass)}
+              data-preapproval-toggle={permission.key}
+              checked={preApproved.has(permission.key)}
+              onChange={() => void toggle(permission.key)}
               className="h-4 w-4 accent-[var(--accent-blue)]"
             />
-            <span>{label(actionClass)}</span>
+            <span>{permission.label}</span>
           </label>
         ))}
       </div>

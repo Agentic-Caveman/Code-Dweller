@@ -2,6 +2,7 @@ import { invoke } from "../diagnostics/transitionInstrumentation";
 
 export const SIDECAR_COMMANDS = {
   loadModel: "load_model",
+  reloadModel: "reload_model",
   cancelModelLoad: "cancel_model_load",
   unloadModel: "unload_model",
   getStatus: "sidecar_get_status",
@@ -11,7 +12,10 @@ export const SIDECAR_COMMANDS = {
 
 export interface ModelProfile {
   nGpuLayers?: number;
+  gpuLayersMode?: "manual" | "auto" | "all";
   tensorSplit?: number[] | null;
+  splitMode?: "none" | "layer" | "row" | "tensor";
+  mainGpu?: number;
   ctxSize?: number;
   threads?: number;
   /** Projector GGUF id; null/undefined = auto-match a sibling mmproj file in the model's folder at load time. */
@@ -30,18 +34,44 @@ export interface ModelProfile {
   mlock?: boolean;
   parallel?: number;
   parallelSlots?: number;
+  kvMode?: "unified" | "reserved";
+  contextPerSlot?: number;
+  fit?: boolean;
+  fitTarget?: number;
+  cachePrompt?: boolean;
+  cacheReuse?: number;
+  cacheRam?: number;
+  warmup?: boolean;
+  perf?: boolean;
   specType?: string;
   specDraftNMax?: number;
   specDraftModel?: string | null;
+  // ngram-mod's window. Null/undefined means llama.cpp's own default stands --
+  // the launcher omits the flag entirely rather than restating it.
+  specNgramModNMatch?: number | null;
+  specNgramModNMin?: number | null;
+  specNgramModNMax?: number | null;
+  // MoE hot-expert cache. Both are needed for either to take effect.
+  moeCacheProfile?: string | null;
+  moeCacheSlots?: number | null;
+  moeCacheMultiGpu?: boolean | null;
+  schedAsyncCpu?: boolean | null;
   repairLoad?: boolean;
   role?: string;
 }
 
 export interface SidecarStatus {
+  /** Stable local llama-server pool identity (`primary` or `local-N`). */
+  serverId: string;
   loaded: boolean;
   modelId: string;
   port: number;
   contextMax: number;
+  totalContext?: number;
+  contextPerSlot?: number | null;
+  parallelSlots?: number;
+  kvMode?: string;
+  kvUnified?: boolean;
   pid?: number;
   healthReady: boolean;
   args: string[];
@@ -55,6 +85,13 @@ export interface SidecarStatus {
   vision?: boolean | null;
   /** Role the loaded model serves ("caveman" | "subagent" | "both"). */
   role?: string | null;
+  /** A model process that outlived its force eject. Present means the machine
+   *  still has a server running that this app no longer controls. */
+  orphanPid?: number | null;
+  orphanModelId?: string | null;
+  /** True while an eject has been attempted and the process is still alive.
+   *  Loading is blocked until its death is confirmed. */
+  unloadFailed?: boolean;
 }
 
 export interface UnloadResult {
@@ -62,14 +99,64 @@ export interface UnloadResult {
   pid?: number;
   killed: boolean;
   orphanProcessRunning: boolean;
+  /** Graceful eject declined to wait: generation owns the lifecycle lock. */
+  busy?: boolean;
+  /** The runs holding it, so the UI can say what is blocking rather than hang. */
+  activeRuns?: ActiveInferenceRun[];
+  /** True only after the process is gone and its pool entry was retired. */
+  poolRetired?: boolean;
+  activeOwners?: Array<{ requestId: string; sessionId?: string | null; requiredContext: number }>;
+  availableVramMiB?: number | null;
+}
+
+export type ReloadPolicy = "afterCompletion" | "cancelAffectedAndReload";
+
+export interface ReloadDisposition {
+  serverId: string;
+  modelId: string;
+  reloaded: boolean;
+  pending: boolean;
+  affectedRuns: ActiveInferenceRun[];
+  status?: SidecarStatus | null;
+}
+
+export interface ActiveInferenceRun {
+  requestId: string;
+  sessionId?: string | null;
+  lane: string;
+  label: string;
+  background: boolean;
+  startedAt: string;
 }
 
 
+export async function loadModel(
+  modelId: string,
+  profile: ModelProfile,
+  // Loading a local model is a session choosing it (§5.1), not a global switch.
+  sessionId?: string | null,
+): Promise<SidecarStatus> {
+  return invoke<SidecarStatus>(SIDECAR_COMMANDS.loadModel, {
+    modelId,
+    profile,
+    sessionId: sessionId ?? undefined,
+  });
+}
 
-
-
-export async function loadModel(modelId: string, profile: ModelProfile): Promise<SidecarStatus> {
-  return invoke<SidecarStatus>(SIDECAR_COMMANDS.loadModel, { modelId, profile });
+export async function reloadModel(
+  modelId: string,
+  profile: ModelProfile,
+  policy: ReloadPolicy = "afterCompletion",
+  serverId = "primary",
+  sessionId?: string | null,
+): Promise<ReloadDisposition> {
+  return invoke<ReloadDisposition>(SIDECAR_COMMANDS.reloadModel, {
+    modelId,
+    profile,
+    policy,
+    serverId,
+    sessionId: sessionId ?? undefined,
+  });
 }
 
 // Abort an in-flight load: non-blocking (the load holds the lifecycle lock),
@@ -78,8 +165,13 @@ export async function cancelModelLoad(): Promise<void> {
   await invoke(SIDECAR_COMMANDS.cancelModelLoad);
 }
 
-export async function unloadModel(): Promise<UnloadResult> {
-  return invoke<UnloadResult>(SIDECAR_COMMANDS.unloadModel);
+/**
+ * Eject the loaded model. Graceful never waits on the lifecycle lock — it
+ * reports `busy` with the runs responsible. Force cancels those runs and kills
+ * the sidecar without the lock.
+ */
+export async function unloadModel(force = false): Promise<UnloadResult> {
+  return invoke<UnloadResult>(SIDECAR_COMMANDS.unloadModel, { force });
 }
 
 export async function getSidecarStatus(): Promise<SidecarStatus> {
@@ -97,4 +189,3 @@ export async function unloadEmbeddingModel(): Promise<UnloadResult> {
 export async function getEmbeddingSidecarStatus(): Promise<SidecarStatus> {
   return invoke<SidecarStatus>(SIDECAR_COMMANDS.getEmbeddingStatus);
 }
-

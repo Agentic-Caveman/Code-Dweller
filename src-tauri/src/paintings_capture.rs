@@ -24,6 +24,78 @@ pub struct CapturedFrame {
     pub captured_at: String,
 }
 
+/// `WebviewWindow` and the child `Webview` both hand back the same
+/// `PlatformWebview`, but Tauri declares `with_webview` separately on each with
+/// no shared trait. This bridges them so one capture path serves the app frame
+/// and the docked browser surface alike.
+pub(crate) trait WithPlatformWebview {
+    fn with_platform_webview<F: FnOnce(tauri::webview::PlatformWebview) + Send + 'static>(
+        &self,
+        f: F,
+    ) -> Result<(), String>;
+}
+
+impl WithPlatformWebview for tauri::WebviewWindow {
+    fn with_platform_webview<F: FnOnce(tauri::webview::PlatformWebview) + Send + 'static>(
+        &self,
+        f: F,
+    ) -> Result<(), String> {
+        self.with_webview(f).map_err(|error| error.to_string())
+    }
+}
+
+impl WithPlatformWebview for tauri::webview::Webview {
+    fn with_platform_webview<F: FnOnce(tauri::webview::PlatformWebview) + Send + 'static>(
+        &self,
+        f: F,
+    ) -> Result<(), String> {
+        self.with_webview(f).map_err(|error| error.to_string())
+    }
+}
+
+/// Width and height straight out of the PNG IHDR chunk.
+///
+/// Layout: 8-byte signature, 4-byte chunk length, 4-byte "IHDR" type, then
+/// width and height as big-endian u32.
+pub(crate) fn png_dimensions(png: &[u8]) -> Result<(u32, u32), String> {
+    const SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+    if png.len() < 24 || png[..8] != SIGNATURE || &png[12..16] != b"IHDR" {
+        return Err("capture did not return a PNG".to_string());
+    }
+    let width = u32::from_be_bytes([png[16], png[17], png[18], png[19]]);
+    let height = u32::from_be_bytes([png[20], png[21], png[22], png[23]]);
+    if width == 0 || height == 0 {
+        return Err("capture returned a zero-sized image".to_string());
+    }
+    Ok((width, height))
+}
+
+#[cfg(test)]
+mod frame_tests {
+    use super::png_dimensions;
+
+    fn ihdr(width: u32, height: u32) -> Vec<u8> {
+        let mut png = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+        png.extend_from_slice(&13u32.to_be_bytes());
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&width.to_be_bytes());
+        png.extend_from_slice(&height.to_be_bytes());
+        png
+    }
+
+    #[test]
+    fn reads_dimensions_from_the_raster() {
+        assert_eq!(png_dimensions(&ihdr(1920, 1080)).unwrap(), (1920, 1080));
+    }
+
+    #[test]
+    fn rejects_non_png_and_empty_rasters() {
+        assert!(png_dimensions(b"not a png at all really").is_err());
+        assert!(png_dimensions(&ihdr(0, 600)).is_err());
+        assert!(png_dimensions(&[]).is_err());
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SavedCapture {
@@ -31,24 +103,44 @@ pub struct SavedCapture {
     pub bytes: usize,
 }
 
-/// Capture the current webview frame as PNG. Windows-only; other platforms
-/// report the capability as unavailable instead of pretending.
+/// Capture the current app frame as PNG. Windows-only; other platforms report
+/// the capability as unavailable instead of pretending.
+///
+/// Takes `Webview`, **not** `WebviewWindow`. Tauri's `WebviewWindow` command
+/// extraction calls `Window::is_webview_window()`, which requires every webview
+/// in the window to share the window's label:
+///
+/// ```ignore
+/// self.webviews().iter().all(|w| w.label() == self.label())
+/// ```
+///
+/// The live browser surface adds a child webview to `main`, so that predicate
+/// goes false and a `WebviewWindow` argument fails outright with "current
+/// webview is not a WebviewWindow" — taking Cave Paintings down for as long as
+/// the browser tab is open. `Webview` has no such requirement.
 #[tauri::command]
-pub async fn capture_app_frame(window: tauri::WebviewWindow) -> Result<CapturedFrame, String> {
-    let scale = window
+pub async fn capture_app_frame(webview: tauri::Webview) -> Result<CapturedFrame, String> {
+    let scale = webview
+        .window()
         .scale_factor()
         .map_err(|error| format!("scale factor unavailable: {error}"))?;
-    let size = window
-        .inner_size()
-        .map_err(|error| format!("window size unavailable: {error}"))?;
+    capture_frame_of(&webview, scale).await
+}
 
-    let png = capture_webview_png(&window).await?;
-
+/// Shared capture: raster plus the metadata Cave Paintings lays marks against.
+async fn capture_frame_of<W: WithPlatformWebview>(
+    target: &W,
+    device_pixel_ratio: f64,
+) -> Result<CapturedFrame, String> {
+    let png = capture_webview_png(target).await?;
+    // Marks are laid over the raster, so the raster's own dimensions are the
+    // only ones guaranteed to correspond to the bytes being annotated.
+    let (physical_width, physical_height) = png_dimensions(&png)?;
     Ok(CapturedFrame {
         png_base64: base64::engine::general_purpose::STANDARD.encode(&png),
-        physical_width: size.width,
-        physical_height: size.height,
-        device_pixel_ratio: scale,
+        physical_width,
+        physical_height,
+        device_pixel_ratio,
         captured_at: chrono::Utc::now().to_rfc3339(),
     })
 }
@@ -119,7 +211,7 @@ pub fn reveal_capture_spike(
 }
 
 #[cfg(windows)]
-async fn capture_webview_png(window: &tauri::WebviewWindow) -> Result<Vec<u8>, String> {
+async fn capture_webview_png<W: WithPlatformWebview>(window: &W) -> Result<Vec<u8>, String> {
     use std::sync::mpsc;
     use webview2_com::CapturePreviewCompletedHandler;
     use webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG;
@@ -129,7 +221,7 @@ async fn capture_webview_png(window: &tauri::WebviewWindow) -> Result<Vec<u8>, S
     let (tx, rx) = mpsc::channel::<Result<Vec<u8>, String>>();
 
     window
-        .with_webview(move |webview| {
+        .with_platform_webview(move |webview| {
             let send = |result: Result<Vec<u8>, String>| {
                 let _ = tx.send(result);
             };
@@ -202,6 +294,6 @@ async fn capture_webview_png(window: &tauri::WebviewWindow) -> Result<Vec<u8>, S
 }
 
 #[cfg(not(windows))]
-async fn capture_webview_png(_window: &tauri::WebviewWindow) -> Result<Vec<u8>, String> {
+async fn capture_webview_png<W: WithPlatformWebview>(_window: &W) -> Result<Vec<u8>, String> {
     Err("frame capture is only available on Windows (WebView2)".to_string())
 }

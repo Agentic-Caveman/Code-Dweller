@@ -1,0 +1,1496 @@
+diff --git a/common/arg.cpp b/common/arg.cpp
+index 14d82f6..0c947e6 100644
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -2787,6 +2787,33 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+             llm_add_n_cpu_ffn_overrides(value, LLM_FFN_DENSE_REGEX, params.tensor_buft_overrides);
+         }
+     ).set_env("LLAMA_ARG_N_CPU_FFN"));
++    add_opt(common_arg(
++        {"--moe-cache-profile"}, "FNAME",
++        "routing profile CSV (from llama-moe-trace) used to pick which experts to cache in GPU memory",
++        [](common_params & params, const std::string & value) {
++            params.moe_cache_profile = value;
++        }
++    ).set_env("LLAMA_ARG_MOE_CACHE_PROFILE"));
++    add_opt(common_arg(
++        {"--moe-cache-slots"}, "N",
++        "number of routed experts per layer to keep resident in GPU memory (default: 0 = disabled)",
++        [](common_params & params, int value) {
++            params.moe_cache_slots = value;
++        }
++    ).set_env("LLAMA_ARG_MOE_CACHE_SLOTS"));
++    add_opt(common_arg(
++        {"-ncffn", "--n-cpu-ffn"}, "N",
++        "keep the dense FFN weights of the first N layers in the CPU\n"
++        "(dense models; for MoE expert weights use --n-cpu-moe)",
++        [](common_params & params, int value) {
++            llm_add_n_cpu_ffn_overrides(value, LLM_FFN_DENSE_REGEX, params.tensor_buft_overrides);
++        }
++    ).set_env("LLAMA_ARG_N_CPU_FFN"));
++    add_opt(common_arg(
++        {"--moe-cache-multi-gpu"}, {"--no-moe-cache-multi-gpu"},
++        "distribute whole layer expert-cache packs across selected GPUs (default: disabled)",
++        [](common_params & params, bool value) { params.moe_cache_multi_gpu = value; }
++    ).set_env("LLAMA_ARG_MOE_CACHE_MULTI_GPU"));
+     GGML_ASSERT(params.n_gpu_layers < 0); // string_format would need to be extended for a default >= 0
+     add_opt(common_arg(
+         {"-ngl", "--gpu-layers", "--n-gpu-layers"}, "N",
+@@ -2954,6 +2981,14 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+             params.no_op_offload = !value;
+         }
+     ));
++    add_opt(common_arg(
++        {"--sched-async-cpu"},
++        {"--no-sched-async-cpu"},
++        string_format("whether to run CPU graph splits on a worker thread so independent GPU splits overlap them (default: %s)", params.sched_async_cpu ? "true" : "false"),
++        [](common_params & params, bool value) {
++            params.sched_async_cpu = value;
++        }
++    ));
+     add_opt(common_arg(
+         {"--lora"}, "FNAME",
+         "path to LoRA adapter (use comma-separated values to load multiple adapters)",
+diff --git a/common/common.cpp b/common/common.cpp
+index c301c22..0691f5d 100644
+--- a/common/common.cpp
++++ b/common/common.cpp
+@@ -1663,6 +1663,12 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
+     mparams.use_extra_bufts = !params.no_extra_bufts;
+     mparams.no_host         = params.no_host;
+ 
++    if (!params.moe_cache_profile.empty()) {
++        mparams.moe_cache_profile = params.moe_cache_profile.c_str();
++    }
++    mparams.moe_cache_slots = params.moe_cache_slots;
++    mparams.moe_cache_multi_gpu = params.moe_cache_multi_gpu;
++
+     if (params.kv_overrides.empty()) {
+         mparams.kv_overrides = NULL;
+     } else {
+@@ -1715,6 +1721,7 @@ struct llama_context_params common_context_params_to_llama(const common_params &
+     cparams.offload_kqv       = !params.no_kv_offload;
+     cparams.no_perf           = params.no_perf;
+     cparams.op_offload        = !params.no_op_offload;
++    cparams.sched_async_cpu   = params.sched_async_cpu;
+     cparams.swa_full          = params.swa_full;
+     cparams.kv_unified        = params.kv_unified;
+ 
+diff --git a/common/common.h b/common/common.h
+index 2f50d90..f9591e6 100644
+--- a/common/common.h
++++ b/common/common.h
+@@ -584,10 +584,15 @@ struct common_params {
+     bool warmup            = true;  // warmup run
+     bool check_tensors     = false; // validate tensor data
+     bool no_op_offload     = false; // globally disable offload host tensor operations to device
++    bool sched_async_cpu   = false;  // run CPU graph splits on a worker thread (overlaps independent GPU splits)
+     bool no_extra_bufts    = false; // disable extra buffer types (used for weight repacking)
+     bool no_host           = false; // bypass host buffer allowing extra buffers to be used
+     bool load_mtp          = false; // load MTP/NextN layers
+ 
++    std::string moe_cache_profile = ""; // MoE expert cache routing profile CSV (empty = disabled)
++    bool        moe_cache_multi_gpu = false;
++    int32_t     moe_cache_slots   = 0;  // MoE expert cache slots per layer (0 = disabled)
++
+     bool single_turn       = false; // single turn chat conversation
+ 
+     ggml_type cache_type_k = GGML_TYPE_F16; // KV cache data type for the K
+diff --git a/ggml/include/ggml-backend.h b/ggml/include/ggml-backend.h
+index 5ef80da..62e3445 100644
+--- a/ggml/include/ggml-backend.h
++++ b/ggml/include/ggml-backend.h
+@@ -336,6 +336,10 @@ extern "C" {
+     GGML_API size_t                     ggml_backend_sched_get_buffer_size(ggml_backend_sched_t sched, ggml_backend_t backend);
+ 
+     GGML_API void                 ggml_backend_sched_set_tensor_backend(ggml_backend_sched_t sched, struct ggml_tensor * node, ggml_backend_t backend);
++
++    // when enabled, CPU splits run on a worker thread so that independent splits
++    // on other backends execute concurrently with them
++    GGML_API void                 ggml_backend_sched_set_async_cpu(ggml_backend_sched_t sched, bool enable);
+     GGML_API ggml_backend_t       ggml_backend_sched_get_tensor_backend(ggml_backend_sched_t sched, struct ggml_tensor * node);
+ 
+     // Split graph without allocating it
+diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
+index 5bdade6..feb9354 100644
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -21,6 +21,9 @@
+ #include <string.h>
+ #include <algorithm>
+ #include <unordered_map>
++#include <condition_variable>
++#include <mutex>
++#include <thread>
+ #include <vector>
+ 
+ #ifdef __APPLE__
+@@ -923,6 +926,78 @@ struct ggml_backend_sched_split {
+     struct ggml_cgraph graph;
+ };
+ 
++// async execution of CPU splits (GGML_SCHED_ASYNC_CPU): a persistent worker
++// computes a CPU split while the main thread keeps launching later splits that
++// do not depend on it, so an independent GPU split overlaps the CPU compute
++struct ggml_sched_cpu_async {
++    std::thread             worker;
++    std::mutex              mtx;
++    std::condition_variable cv;
++    ggml_backend_t          job_backend = nullptr;
++    struct ggml_cgraph *    job_graph   = nullptr;
++    enum ggml_status        job_status  = GGML_STATUS_SUCCESS;
++    bool                    job_ready   = false;
++    bool                    job_done    = false;
++    bool                    stop        = false;
++    bool                    pending     = false; // main-thread view: a job is queued or running
++
++    ggml_sched_cpu_async() {
++        worker = std::thread([this]() {
++            for (;;) {
++                std::unique_lock<std::mutex> lock(mtx);
++                cv.wait(lock, [this]() { return job_ready || stop; });
++                if (stop) {
++                    return;
++                }
++                job_ready = false;
++                ggml_backend_t   backend = job_backend;
++                ggml_cgraph *    graph   = job_graph;
++                lock.unlock();
++
++                enum ggml_status status = ggml_backend_graph_compute_async(backend, graph);
++
++                lock.lock();
++                job_status = status;
++                job_done   = true;
++                cv.notify_all();
++            }
++        });
++    }
++
++    ~ggml_sched_cpu_async() {
++        {
++            std::lock_guard<std::mutex> lock(mtx);
++            stop = true;
++        }
++        cv.notify_all();
++        worker.join();
++    }
++
++    void launch(ggml_backend_t backend, struct ggml_cgraph * graph) {
++        {
++            std::lock_guard<std::mutex> lock(mtx);
++            job_backend = backend;
++            job_graph   = graph;
++            job_status  = GGML_STATUS_SUCCESS;
++            job_done    = false;
++            job_ready   = true;
++        }
++        cv.notify_all();
++        pending = true;
++    }
++
++    // wait for the in-flight job (if any); returns its status
++    enum ggml_status join() {
++        if (!pending) {
++            return GGML_STATUS_SUCCESS;
++        }
++        std::unique_lock<std::mutex> lock(mtx);
++        cv.wait(lock, [this]() { return job_done; });
++        pending = false;
++        return job_status;
++    }
++};
++
+ struct ggml_backend_sched {
+     bool is_reset; // true if the scheduler has been reset since the last graph split
+     bool is_alloc;
+@@ -971,6 +1046,8 @@ struct ggml_backend_sched {
+ 
+     bool op_offload;
+ 
++    struct ggml_sched_cpu_async * cpu_async;
++
+     int debug;
+ 
+     // used for debugging graph reallocations [GGML_SCHED_DEBUG_REALLOC]
+@@ -1803,6 +1880,11 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+     GGML_ASSERT(sched);
+     struct ggml_backend_sched_split * splits = sched->splits;
+ 
++    if (sched->cpu_async) {
++        // a job left over from an aborted eval references stale split memory - drain it
++        sched->cpu_async->join();
++    }
++
+     ggml_tensor * prev_ids_tensor = nullptr;
+     std::vector<int32_t> ids;
+     std::vector<ggml_bitset_t> used_ids;
+@@ -1824,6 +1906,22 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+             }
+         }
+ 
++        // an async CPU split may still be computing; join before anything that
++        // depends on it: another CPU split, or a split reading a CPU tensor
++        if (sched->cpu_async && sched->cpu_async->pending) {
++            bool must_join = split_backend_id == sched->n_backends - 1;
++            for (int input_id = 0; !must_join && input_id < split->n_inputs; input_id++) {
++                ggml_backend_t input_backend = ggml_backend_sched_get_tensor_backend(sched, split->inputs[input_id]);
++                must_join = input_backend == sched->backends[sched->n_backends - 1];
++            }
++            if (must_join) {
++                enum ggml_status ec = sched->cpu_async->join();
++                if (ec != GGML_STATUS_SUCCESS) {
++                    return ec;
++                }
++            }
++        }
++
+         // copy the input tensors to the split backend
+         for (int input_id = 0; input_id < split->n_inputs; input_id++) {
+             ggml_backend_t input_backend = ggml_backend_sched_get_tensor_backend(sched, split->inputs[input_id]);
+@@ -1889,7 +1987,10 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+                         for (int64_t i1 = 0; i1 < ids_tensor->ne[1]; i1++) {
+                             for (int64_t i0 = 0; i0 < ids_tensor->ne[0]; i0++) {
+                                 int32_t id = ids[i1 * ids_tensor->nb[1]/sizeof(int32_t) + i0 * ids_tensor->nb[0]/sizeof(int32_t)];
+-                                GGML_ASSERT(id >= 0 && id < n_expert);
++                                if (id < 0) {
++                                    continue; // expert not owned by this pack (hot/cold split)
++                                }
++                                GGML_ASSERT(id < n_expert);
+                                 ggml_bitset_set(used_ids.data(), id);
+                             }
+                         }
+@@ -1913,9 +2014,12 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+                     };
+ 
+                     int id = 0;
+-                    while (!ggml_bitset_get(used_ids.data(), id)) {
++                    while (id < n_expert && !ggml_bitset_get(used_ids.data(), id)) {
+                         id++;
+                     }
++                    if (id == n_expert) {
++                        continue;
++                    }
+                     int32_t first_id = id;
+                     int32_t last_id = first_id;
+ 
+@@ -1952,6 +2056,12 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+         }
+ 
+         if (!sched->callback_eval) {
++            if (sched->cpu_async && split_backend_id == sched->n_backends - 1) {
++                // run the CPU split on the worker; the loop continues launching
++                // later splits until one depends on this split's outputs
++                sched->cpu_async->launch(split_backend, &split->graph);
++                continue;
++            }
+             enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &split->graph);
+             if (ec != GGML_STATUS_SUCCESS) {
+                 return ec;
+@@ -1998,6 +2108,13 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+         prev_backend_id = split_backend_id;
+     }
+ 
++    if (sched->cpu_async) {
++        enum ggml_status ec = sched->cpu_async->join();
++        if (ec != GGML_STATUS_SUCCESS) {
++            return ec;
++        }
++    }
++
+     return GGML_STATUS_SUCCESS;
+ }
+ 
+@@ -2082,6 +2199,10 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
+             ggml_backend_event_free(sched->events[b][c]);
+         }
+     }
++    if (sched->cpu_async) {
++        sched->cpu_async->join();
++        delete sched->cpu_async;
++    }
+     ggml_gallocr_free(sched->galloc);
+     ggml_free(sched->ctx);
+     ggml_hash_set_free(&sched->hash_set);
+@@ -2104,6 +2225,9 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
+ 
+ void ggml_backend_sched_reset(ggml_backend_sched_t sched) {
+     GGML_ASSERT(sched);
++    if (sched->cpu_async) {
++        sched->cpu_async->join();
++    }
+     // reset state for the next run
+     if (!sched->is_reset) {
+         ggml_hash_set_reset(&sched->hash_set);
+@@ -2185,8 +2309,22 @@ enum ggml_status ggml_backend_sched_graph_compute_async(ggml_backend_sched_t sch
+     return ggml_backend_sched_compute_splits(sched);
+ }
+ 
++void ggml_backend_sched_set_async_cpu(ggml_backend_sched_t sched, bool enable) {
++    GGML_ASSERT(sched);
++    if (enable && sched->cpu_async == NULL) {
++        sched->cpu_async = new ggml_sched_cpu_async();
++    } else if (!enable && sched->cpu_async != NULL) {
++        sched->cpu_async->join();
++        delete sched->cpu_async;
++        sched->cpu_async = NULL;
++    }
++}
++
+ void ggml_backend_sched_synchronize(ggml_backend_sched_t sched) {
+     GGML_ASSERT(sched);
++    if (sched->cpu_async) {
++        sched->cpu_async->join();
++    }
+     for (int i = 0; i < sched->n_backends; i++) {
+         ggml_backend_synchronize(sched->backends[i]);
+     }
+diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
+index 7c274c0..d63818c 100644
+--- a/ggml/src/ggml-cpu/ggml-cpu.c
++++ b/ggml/src/ggml-cpu/ggml-cpu.c
+@@ -1652,7 +1652,14 @@ static void ggml_compute_forward_mul_mat_id(
+             for (int id = 0; id < n_ids; ++id) {
+                 const int32_t i02 = *(const int32_t *) ((const char *) ids->data + iid1*ids->nb[1] + id*ids->nb[0]);
+ 
+-                assert(i02 >= 0 && i02 < n_as);
++                // id == -1 means "expert not owned by this pack" (hot/cold expert
++                // split): contribute a zero row so the pack outputs merge additively
++                if (i02 < 0) {
++                    memset((char *) dst->data + id*dst->nb[1] + iid1*dst->nb[2], 0, dst->ne[0]*sizeof(float));
++                    continue;
++                }
++
++                assert(i02 < n_as);
+ 
+                 MMID_MATRIX_ROW(i02, matrix_row_counts[i02]) = (struct mmid_row_mapping) {id, iid1};
+                 matrix_row_counts[i02] += 1;
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index e068116..fe5c051 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -1951,11 +1951,11 @@ static bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int c
+         }
+     }
+ 
+-    if (ggml_cuda_should_use_mmq(src0->type, cc, src1->ne[2], /*n_experts=*/src0->ne[2])) {
++    if (dst->op_params[0] == 0 && ggml_cuda_should_use_mmq(src0->type, cc, src1->ne[2], /*n_experts=*/src0->ne[2])) {
+         return false;
+     }
+ 
+-    if (ggml_cuda_should_use_mmf(src0->type, cc, WARP_SIZE, src0->ne, src0->nb, src1->ne[2], /*mul_mat_id=*/true)) {
++    if (dst->op_params[0] == 0 && ggml_cuda_should_use_mmf(src0->type, cc, WARP_SIZE, src0->ne, src0->nb, src1->ne[2], /*mul_mat_id=*/true)) {
+         return false;
+     }
+ 
+@@ -1992,12 +1992,15 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor *
+             }
+         }
+ 
+-        if (ggml_cuda_should_use_mmq(src0->type, cc, ne12, /*n_experts=*/ne02)) {
++        // ids containing -1 (hot/cold expert-pack split, op_params[0] != 0) are
++        // supported by the mmvq and general paths only; mmq/mmf are skipped
++        const bool ids_may_skip = dst->op_params[0] != 0;
++        if (!ids_may_skip && ggml_cuda_should_use_mmq(src0->type, cc, ne12, /*n_experts=*/ne02)) {
+             ggml_cuda_mul_mat_q(ctx, src0, src1, ids, dst);
+             return;
+         }
+ 
+-        if (ggml_cuda_should_use_mmf(src0->type, cc, WARP_SIZE, src0->ne, src0->nb, src1->ne[2], /*mul_mat_id=*/true)) {
++        if (!ids_may_skip && ggml_cuda_should_use_mmf(src0->type, cc, WARP_SIZE, src0->ne, src0->nb, src1->ne[2], /*mul_mat_id=*/true)) {
+             ggml_cuda_mul_mat_f(ctx, src0, src1, ids, dst);
+             return;
+         }
+@@ -2021,14 +2024,14 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor *
+ 
+     std::vector<int32_t> ids_to_sorted_host;
+     ids_to_sorted_host.reserve(2*ne_get_rows);
+-    std::vector<int32_t> ids_from_sorted_host(ne_get_rows);
++    std::vector<int32_t> ids_from_sorted_host(ne_get_rows, -1); // -1 = slot's expert not in this pack
+ 
+     ggml_cuda_pool_alloc<int32_t> ids_buf_dev(ctx.pool(), 2*ne_get_rows);
+ 
+     std::vector<int32_t> tokens_per_expert(ne02);
+ 
+     ggml_cuda_pool_alloc<char> src1_sorted(ctx.pool(), ne12*n_expert_used*ne10*ts_src1_sorted);
+-    ggml_cuda_pool_alloc<char>  dst_sorted(ctx.pool(), ne2 *n_expert_used* ne0*ts_dst_sorted);
++    ggml_cuda_pool_alloc<char>  dst_sorted(ctx.pool(), (ne2*n_expert_used + (dst->op_params[0] != 0))*ne0*ts_dst_sorted); // +1 zero row for skipped slots
+ 
+     std::vector<char> ids_host(ggml_nbytes(ids));
+     CUDA_CHECK(cudaMemcpyAsync(ids_host.data(), ids->data, ggml_nbytes(ids), cudaMemcpyDeviceToHost, stream));
+@@ -2038,7 +2041,7 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor *
+         for (int64_t i12 = 0; i12 < ne12; ++i12) { // tokens
+             for (int64_t iex = 0; iex < n_expert_used; ++iex) {
+                 const int32_t expert_to_use = *(const int32_t *)(ids_host.data() + i12*ids->nb[1] + iex*ids->nb[0]);
+-                assert(expert_to_use >= 0 && expert_to_use < ne02);
++                assert(expert_to_use >= -1 && expert_to_use < ne02); // -1 = skip (hot/cold expert split)
+                 if (expert_to_use == i02) {
+                     ids_from_sorted_host[i12*n_expert_used + iex] = ids_to_sorted_host.size();
+                     ids_to_sorted_host.push_back(i12*ne11 + iex % ne11);
+@@ -2048,7 +2051,20 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor *
+             }
+         }
+     }
+-    GGML_ASSERT(ids_to_sorted_host.size() == size_t(ne_get_rows));
++    const int64_t ne_rows_used = ids_to_sorted_host.size();
++    GGML_ASSERT(ne_rows_used <= ne_get_rows);
++
++    if (ne_rows_used < ne_get_rows) {
++        // slots whose expert id was -1: scatter from a zeroed row so the
++        // pack outputs merge additively
++        CUDA_CHECK(cudaMemsetAsync(dst_sorted.ptr + ne_rows_used*ne0*ts_dst_sorted, 0, ne0*ts_dst_sorted, stream));
++        for (auto & v : ids_from_sorted_host) {
++            if (v < 0) {
++                v = ne_rows_used;
++            }
++        }
++        ids_to_sorted_host.resize(ne_get_rows, 0); // pad; rows past ne_rows_used are never gathered
++    }
+ 
+     ids_to_sorted_host.insert(ids_to_sorted_host.end(), ids_from_sorted_host.begin(), ids_from_sorted_host.end());
+ 
+@@ -3511,6 +3527,10 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph
+     }
+ 
+     ggml_tensor * node = cgraph->nodes[i];
++    if (node->op == GGML_OP_MUL_MAT_ID && node->op_params[0] != 0) {
++        return 0;
++    }
++
+ 
+     if (node->op == GGML_OP_MUL_MAT_ID && cuda_ctx->stream_context().concurrent_events.empty() &&
+             ggml_cuda_match_shared_expert(cgraph, i, i + 3) &&
+diff --git a/ggml/src/ggml-cuda/mmid.cu b/ggml/src/ggml-cuda/mmid.cu
+index 12ae14c..34e4e8c 100644
+--- a/ggml/src/ggml-cuda/mmid.cu
++++ b/ggml/src/ggml-cuda/mmid.cu
+@@ -49,7 +49,7 @@ static __global__ void mm_ids_helper(
+             int iex_used = -1; // The index at which the expert is used, if any.
+             for (int iex = threadIdx.x; iex < n_expert_used; iex += warp_size) {
+                 const int expert_used = ids[it*si1 + iex];
+-                nex_prev += expert_used < expert;
++                nex_prev += expert_used >= 0 && expert_used < expert; // id -1 (skipped slot) occupies no compact position
+                 if (expert_used == expert) {
+                     iex_used = iex;
+                 }
+@@ -75,7 +75,7 @@ static __global__ void mm_ids_helper(
+             const int expert_used = (neu_padded == n_expert_used || iex < n_expert_used) && it < n_tokens ?
+                 ids[it*si1 + iex] : INT_MAX;
+             const int iex_used = expert_used == expert ? iex : -1;
+-            nex_prev += expert_used < expert;
++            nex_prev += expert_used >= 0 && expert_used < expert; // id -1 (skipped slot) occupies no compact position
+ 
+             // Whether the threads at this token position have used the expert:
+             const int it_compact_add_self = warp_reduce_any<neu_padded>(iex_used != -1);
+@@ -147,6 +147,35 @@ static void launch_mm_ids_helper(
+         (ids, ids_src1, ids_dst, expert_bounds, n_tokens, n_expert_used_var, nchannels_y, si1, sis1, write_inverse);
+ }
+ 
++// Zero the dst rows of (token, slot) pairs whose expert id is -1 ("expert not owned by
++// this pack", hot/cold expert split). The matrix multiplication kernels skip these slots
++// entirely, so without this the corresponding dst rows would contain garbage. With zeros
++// the outputs of multiple expert packs can be merged additively.
++static __global__ void mm_ids_zero_skipped_rows(
++        const int32_t * __restrict__ ids, float * __restrict__ dst, const int64_t ne0,
++        const int n_tokens, const int si1, const int64_t s_slot, const int64_t s_token) {
++    const int iex = blockIdx.y;
++    for (int it = blockIdx.z; it < n_tokens; it += gridDim.z) {
++        if (ids[it*si1 + iex] >= 0) {
++            continue;
++        }
++        float * dst_row = dst + it*s_token + iex*s_slot;
++        for (int64_t i = blockIdx.x*int64_t(blockDim.x) + threadIdx.x; i < ne0; i += int64_t(gridDim.x)*blockDim.x) {
++            dst_row[i] = 0.0f;
++        }
++    }
++}
++
++void ggml_cuda_launch_mm_ids_zero_skipped_rows(
++        const int32_t * ids, float * dst, const int64_t ne0, const int n_tokens, const int n_expert_used,
++        const int si1, const int64_t s_slot, const int64_t s_token, cudaStream_t stream) {
++    constexpr int block_size = 256;
++    const int blocks_x = (ne0 + block_size - 1) / block_size;
++    const dim3 num_blocks(blocks_x, n_expert_used, n_tokens < 65535 ? n_tokens : 65535);
++    const dim3 block_dims(block_size, 1, 1);
++    mm_ids_zero_skipped_rows<<<num_blocks, block_dims, 0, stream>>>(ids, dst, ne0, n_tokens, si1, s_slot, s_token);
++}
++
+ void ggml_cuda_launch_mm_ids_helper(
+         const int32_t * __restrict__ ids, int32_t * __restrict__ ids_src1, int32_t * __restrict__ ids_dst, int32_t * __restrict__ expert_bounds,
+         const int n_experts, const int n_tokens, const int n_expert_used, const int nchannels_y, const int si1, const int sis1, const bool write_inverse, cudaStream_t stream) {
+diff --git a/ggml/src/ggml-cuda/mmid.cuh b/ggml/src/ggml-cuda/mmid.cuh
+index 74c2db4..b6b669f 100644
+--- a/ggml/src/ggml-cuda/mmid.cuh
++++ b/ggml/src/ggml-cuda/mmid.cuh
+@@ -3,3 +3,7 @@
+ void ggml_cuda_launch_mm_ids_helper(
+         const int32_t * ids, int32_t * ids_src1, int32_t * ids_dst, int32_t * expert_bounds,
+         int n_experts, int n_tokens, int n_expert_used, int nchannels_y, int si1, int sis1, bool write_inverse, cudaStream_t stream);
++
++void ggml_cuda_launch_mm_ids_zero_skipped_rows(
++        const int32_t * ids, float * dst, int64_t ne0, int n_tokens, int n_expert_used,
++        int si1, int64_t s_slot, int64_t s_token, cudaStream_t stream);
+diff --git a/ggml/src/ggml-cuda/mmvf.cu b/ggml/src/ggml-cuda/mmvf.cu
+index d0a572e..f211ff1 100644
+--- a/ggml/src/ggml-cuda/mmvf.cu
++++ b/ggml/src/ggml-cuda/mmvf.cu
+@@ -3,6 +3,7 @@
+ #include "unary.cuh"
+ #include "mmvf.cuh"
+ #include "mmf.cuh"
++#include "mmid.cuh"
+ #include "convert.cuh"
+ 
+ template <typename T, typename type_acc, int ncols_dst, int block_size, bool has_fusion = false, bool is_multi_token_id = false>
+@@ -40,6 +41,10 @@ static __global__ void mul_mat_vec_f(
+         sample_dst = ids ? 0                                                   : blockIdx.z;
+     }
+ 
++    if (ids && channel_x < 0) {
++        return; // expert not owned by this pack; dst row pre-zeroed host-side
++    }
++
+     const int sample_x    = fastdiv((uint32_t) sample_dst, sample_ratio);
+     const int sample_y    = sample_dst;
+ 
+@@ -657,6 +662,14 @@ void ggml_cuda_mul_mat_vec_f(ggml_backend_cuda_context & ctx, const ggml_tensor
+ 
+     const float   * src1_d =       (const float   *) src1->data;
+     const int32_t *  ids_d = ids ? (const int32_t *)  ids->data : nullptr;
++
++    if (ids && dst->op == GGML_OP_MUL_MAT_ID && dst->op_params[0] != 0) {
++        // slots with expert id -1 (hot/cold expert split) are skipped by the kernels; zero their dst rows
++        ggml_cuda_launch_mm_ids_zero_skipped_rows(ids_d, (float *) dst->data,
++            dst->ne[0], ids->ne[1], ids->ne[0], ids->nb[1]/sizeof(int32_t),
++            dst->nb[1]/sizeof(float), dst->nb[2]/sizeof(float), ctx.stream());
++        CUDA_CHECK(cudaGetLastError());
++    }
+     float         *  dst_d =       (float         *)  dst->data;
+ 
+     ggml_cuda_mm_fusion_args_device fusion_local{};
+diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
+index 251577d..a65e8ee 100644
+--- a/ggml/src/ggml-cuda/mmvq.cu
++++ b/ggml/src/ggml-cuda/mmvq.cu
+@@ -1,4 +1,5 @@
+ #include "mmvq.cuh"
++#include "mmid.cuh"
+ #include "quantize.cuh"
+ #include "unary.cuh"
+ #include "vecdotq.cuh"
+@@ -638,7 +639,10 @@ static __global__ void mul_mat_vec_q(
+     uint32_t sample_dst;
+ 
+     ggml_cuda_pdl_sync();
+-    channel_x  = shared_expert ? 0 : ncols_dst == 1 && ids ? ids[channel_dst] : fastdiv(channel_dst, channel_ratio);
++    if (!shared_expert && ncols_dst == 1 && ids && ids[channel_dst] < 0) {
++        return;
++    }
++    channel_x = shared_expert ? 0 : ncols_dst == 1 && ids ? ids[channel_dst] : fastdiv(channel_dst, channel_ratio);
+     channel_y  = ncols_dst == 1 && ids ? fastmodulo(channel_dst, nchannels_y) : channel_dst;
+     sample_dst = blockIdx.z;
+ 
+@@ -917,7 +921,11 @@ static __global__ void mul_mat_vec_q_moe(
+     }
+ 
+     ggml_cuda_pdl_sync();
+-    const uint32_t channel_x = shared_expert ? 0 : ids[channel_dst + token_idx * ids_stride];
++    const int32_t id_used = shared_expert ? 0 : ids[channel_dst + token_idx * ids_stride];
++    if (id_used < 0) {
++        return;
++    }
++    const uint32_t channel_x = id_used;
+     const uint32_t channel_y = fastmodulo(channel_dst, nchannels_y);
+ 
+     const block_q8_1 * y = ((const block_q8_1 *) vy) + channel_y*stride_channel_y + token_idx*stride_col_y;
+@@ -1455,6 +1463,14 @@ void ggml_cuda_mul_mat_vec_q(
+ 
+     const float   * src1_d =       (const float   *) src1->data;
+     const int32_t *  ids_d = ids ? (const int32_t *)  ids->data : nullptr;
++
++    if (ids && dst->op == GGML_OP_MUL_MAT_ID && dst->op_params[0] != 0) {
++        // slots with expert id -1 (hot/cold expert split) are skipped by the kernels; zero their dst rows
++        ggml_cuda_launch_mm_ids_zero_skipped_rows(ids_d, (float *) dst->data,
++            dst->ne[0], ids->ne[1], ids->ne[0], ids->nb[1]/sizeof(int32_t),
++            dst->nb[1]/sizeof(float), dst->nb[2]/sizeof(float), ctx.stream());
++        CUDA_CHECK(cudaGetLastError());
++    }
+     float         *  dst_d =       (float         *)  dst->data;
+ 
+     ggml_cuda_mm_fusion_args_device fusion_local{};
+diff --git a/include/llama.h b/include/llama.h
+index 9bca8ee..8309292 100644
+--- a/include/llama.h
++++ b/include/llama.h
+@@ -346,7 +346,12 @@ extern "C" {
+         // override key-value pairs of the model meta data
+         const struct llama_model_kv_override * kv_overrides;
+ 
++        // MoE expert cache: keep the hottest routed experts per layer resident in GPU memory
++        const char * moe_cache_profile; // routing profile CSV from llama-moe-trace (NULL = disabled)
++        int32_t      moe_cache_slots;   // experts cached per layer (0 = disabled)
++
+         // Keep the booleans together to avoid misalignment during copy-by-value.
++        bool moe_cache_multi_gpu; // distribute layer cache packs across selected GPUs
+         bool vocab_only;      // only load the vocabulary, no weights
+         bool check_tensors;   // validate model tensor data
+         bool use_extra_bufts; // use extra buffer types (used for weight repacking)
+@@ -406,6 +411,7 @@ extern "C" {
+         bool offload_kqv; // offload the KQV ops (including the KV cache) to GPU
+         bool no_perf;     // measure performance timings
+         bool op_offload;  // offload host tensor operations to device
++        bool sched_async_cpu; // run CPU graph splits on a worker thread so independent GPU splits overlap them
+         bool swa_full;    // use full-size SWA cache (https://github.com/ggml-org/llama.cpp/pull/13194#issuecomment-2868343055)
+                           // NOTE: setting to false when n_seq_max > 1 can cause bad performance in some cases
+                           //       ref: https://github.com/ggml-org/llama.cpp/pull/13845#issuecomment-2924800573
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 07b4c61..82a694e 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -121,6 +121,10 @@ llama_context::llama_context(
+     cparams.embeddings_nextn        = false;
+     cparams.embeddings_nextn_masked = false;
+     cparams.offload_kqv             = params.offload_kqv;
++    cparams.sched_async_cpu         = params.sched_async_cpu;
++    if (cparams.sched_async_cpu) {
++        LLAMA_LOG_INFO("%s: asynchronous CPU scheduling enabled\n", __func__);
++    }
+     cparams.no_perf                 = params.no_perf;
+     cparams.warmup                  = false;
+ 
+@@ -641,6 +645,7 @@ void llama_context::sched_reserve() {
+     gf_res_prev_active = nullptr;
+ 
+     sched.reset(ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), max_nodes, cparams.pipeline_parallel, cparams.op_offload));
++    ggml_backend_sched_set_async_cpu(sched.get(), cparams.sched_async_cpu);
+ 
+     llama_memory_context_ptr mctx;
+     if (memory) {
+@@ -680,6 +685,7 @@ void llama_context::sched_reserve() {
+                 LLAMA_LOG_WARN("%s: compute buffer allocation failed, retrying without pipeline parallelism\n", __func__);
+                 cparams.pipeline_parallel = false;
+                 sched.reset(ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), max_nodes, false, cparams.op_offload));
++                ggml_backend_sched_set_async_cpu(sched.get(), cparams.sched_async_cpu);
+                 gf = graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get());
+             }
+             if (!gf) {
+@@ -3788,6 +3794,7 @@ llama_context_params llama_context_default_params() {
+         /*.offload_kqv                 =*/ true,
+         /*.no_perf                     =*/ true,
+         /*.op_offload                  =*/ true,
++        /*.sched_async_cpu             =*/ false,
+         /*.swa_full                    =*/ true,
+         /*.kv_unified                  =*/ false,
+         /*.sampler                     =*/ nullptr,
+diff --git a/src/llama-cparams.h b/src/llama-cparams.h
+index 004fec5..3c9094f 100644
+--- a/src/llama-cparams.h
++++ b/src/llama-cparams.h
+@@ -37,6 +37,7 @@ struct llama_cparams {
+     bool embeddings_nextn_masked; // extract for only rows where batch.logits != 0
+     bool causal_attn;
+     bool offload_kqv;
++    bool sched_async_cpu;
+     bool flash_attn;
+     bool auto_fa;
+     bool fused_gdn_ar;       // use fused gated delta net (autoregressive)
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index 1112ad8..5739edd 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -2016,7 +2016,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+          ggml_tensor * up_exps_s,
+          ggml_tensor * gate_exps_s,
+          ggml_tensor * down_exps_s,
+-         ggml_tensor * selected_experts_in) const {
++         ggml_tensor * selected_experts_in,
++         const llama_layer * moe_cache) const {
+     return build_moe_ffn(
+         cur,
+         gate_inp,  /* gate_inp_b  */ nullptr,
+@@ -2037,7 +2038,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+         up_exps_s,
+         gate_exps_s,
+         down_exps_s,
+-        selected_experts_in
++        selected_experts_in,
++        moe_cache
+     );
+ }
+ 
+@@ -2065,7 +2067,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+          ggml_tensor * up_exps_s,
+          ggml_tensor * gate_exps_s,
+          ggml_tensor * down_exps_s,
+-         ggml_tensor * selected_experts_in) const {
++         ggml_tensor * selected_experts_in,
++         const llama_layer * moe_cache) const {
+     const int64_t n_embd   = cur->ne[0];
+     const int64_t n_tokens = cur->ne[1];
+     const bool weight_before_ffn = arch == LLM_ARCH_LLAMA4; // for llama4, we apply the sigmoid-ed weights before the FFN
+@@ -2214,153 +2217,182 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+         cb(cur, "ffn_moe_weighted", il);
+     }
+ 
+-    ggml_tensor * up = nullptr;
+     ggml_tensor * experts = nullptr;
++    const bool use_moe_packs = moe_cache && moe_cache->moe_map_hot && !gate_up_exps &&
++        !up_exps_s && !gate_exps_s && !down_exps_s && !down_exps_b &&
++        type_op == LLM_FFN_SILU && gate_exps && !up_exps_b && !gate_exps_b && !weight_before_ffn &&
++        (!loras || loras->empty()) && (il < 0 || hparams.swiglu_clamp_exp[il] <= 1e-6f);
++    if (use_moe_packs) {
++        ggml_tensor * ids_flat = ggml_cont_1d(ctx0, selected_experts, n_expert_used*n_tokens);
++        auto map_ids = [&](ggml_tensor * map) {
++            return ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, map, ids_flat), n_expert_used, n_tokens);
++        };
++        ggml_tensor * ids_hot = map_ids(moe_cache->moe_map_hot);
++        ggml_tensor * ids_cold = map_ids(moe_cache->moe_map_cold);
++        auto chain = [&](ggml_tensor * gate, ggml_tensor * up, ggml_tensor * down, ggml_tensor * ids) {
++            ggml_tensor * g = ggml_mul_mat_id(ctx0, gate, cur, ids);
++            ggml_tensor * u = ggml_mul_mat_id(ctx0, up, cur, ids);
++            g->op_params[0] = u->op_params[0] = 1;
++            ggml_tensor * d = ggml_mul_mat_id(ctx0, down, ggml_swiglu_split(ctx0, g, u), ids);
++            d->op_params[0] = 1;
++            return d;
++        };
++        ggml_tensor * cold = chain(gate_exps, up_exps, down_exps, ids_cold);
++        ggml_tensor * hot = chain(moe_cache->ffn_gate_exps_hot, moe_cache->ffn_up_exps_hot, moe_cache->ffn_down_exps_hot, ids_hot);
++        experts = ggml_add(ctx0, cold, hot);
++        if (cparams.sched_async_cpu && n_tokens <= 8) {
++            ggml_backend_sched_set_tensor_backend(sched, experts, backend_cpu);
++        }
++        cb(experts, "ffn_moe_down", il);
++    } else {
++        ggml_tensor * up = nullptr;
+ 
+-    if (gate_up_exps) {
+-        // merged gate_up path: one mul_mat_id, then split into gate and up views
+-        ggml_tensor * gate_up = build_lora_mm_id(gate_up_exps, cur, selected_experts, up_exps_s); // [n_ff*2, n_expert_used, n_tokens]
+-        cb(gate_up, "ffn_moe_gate_up", il);
++        if (gate_up_exps) {
++            // merged gate_up path: one mul_mat_id, then split into gate and up views
++            ggml_tensor * gate_up = build_lora_mm_id(gate_up_exps, cur, selected_experts, up_exps_s); // [n_ff*2, n_expert_used, n_tokens]
++            cb(gate_up, "ffn_moe_gate_up", il);
+ 
+-        if (up_exps_s) {
+-            cb(gate_up, "ffn_moe_gate_up_scaled", il);
+-        }
++            if (up_exps_s) {
++                cb(gate_up, "ffn_moe_gate_up_scaled", il);
++            }
+ 
+-        if (gate_up_exps_b) {
+-            gate_up = ggml_add_id(ctx0, gate_up, gate_up_exps_b, selected_experts);
+-            cb(gate_up, "ffn_moe_gate_up_biased", il);
+-        }
++            if (gate_up_exps_b) {
++                gate_up = ggml_add_id(ctx0, gate_up, gate_up_exps_b, selected_experts);
++                cb(gate_up, "ffn_moe_gate_up_biased", il);
++            }
+ 
+-        const int64_t n_ff = gate_up->ne[0] / 2;
+-        cur = ggml_view_3d(ctx0, gate_up, n_ff, gate_up->ne[1], gate_up->ne[2], gate_up->nb[1], gate_up->nb[2], 0);
+-        cb(cur, "ffn_moe_gate", il);
+-        up  = ggml_view_3d(ctx0, gate_up, n_ff, gate_up->ne[1], gate_up->ne[2], gate_up->nb[1], gate_up->nb[2], n_ff * gate_up->nb[0]);
+-        cb(up, "ffn_moe_up", il);
+-    } else {
+-        // separate gate and up path
+-        up = build_lora_mm_id(up_exps, cur, selected_experts, up_exps_s); // [n_ff, n_expert_used, n_tokens]
+-        cb(up, "ffn_moe_up", il);
++            const int64_t n_ff = gate_up->ne[0] / 2;
++            cur = ggml_view_3d(ctx0, gate_up, n_ff, gate_up->ne[1], gate_up->ne[2], gate_up->nb[1], gate_up->nb[2], 0);
++            cb(cur, "ffn_moe_gate", il);
++            up  = ggml_view_3d(ctx0, gate_up, n_ff, gate_up->ne[1], gate_up->ne[2], gate_up->nb[1], gate_up->nb[2], n_ff * gate_up->nb[0]);
++            cb(up, "ffn_moe_up", il);
++        } else {
++            // separate gate and up path
++            up = build_lora_mm_id(up_exps, cur, selected_experts, up_exps_s); // [n_ff, n_expert_used, n_tokens]
++            cb(up, "ffn_moe_up", il);
+ 
+-        if (up_exps_s) {
+-            cb(up, "ffn_moe_up_scaled", il);
+-        }
++            if (up_exps_s) {
++                cb(up, "ffn_moe_up_scaled", il);
++            }
+ 
+-        if (up_exps_b) {
+-            up = ggml_add_id(ctx0, up, up_exps_b, selected_experts);
+-            cb(up, "ffn_moe_up_biased", il);
+-        }
++            if (up_exps_b) {
++                up = ggml_add_id(ctx0, up, up_exps_b, selected_experts);
++                cb(up, "ffn_moe_up_biased", il);
++            }
+ 
+-        if (gate_exps) {
+-            cur = build_lora_mm_id(gate_exps, cur, selected_experts, gate_exps_s); // [n_ff, n_expert_used, n_tokens]
+-            cb(cur, "ffn_moe_gate", il);
+-        } else {
+-            cur = up;
+-        }
++            if (gate_exps) {
++                cur = build_lora_mm_id(gate_exps, cur, selected_experts, gate_exps_s); // [n_ff, n_expert_used, n_tokens]
++                cb(cur, "ffn_moe_gate", il);
++            } else {
++                cur = up;
++            }
+ 
+-        if (gate_exps_s) {
+-            cb(cur, "ffn_moe_gate_scaled", il);
+-        }
++            if (gate_exps_s) {
++                cb(cur, "ffn_moe_gate_scaled", il);
++            }
+ 
+-        if (gate_exps_b) {
+-            cur = ggml_add_id(ctx0, cur, gate_exps_b, selected_experts);
+-            cb(cur, "ffn_moe_gate_biased", il);
++            if (gate_exps_b) {
++                cur = ggml_add_id(ctx0, cur, gate_exps_b, selected_experts);
++                cb(cur, "ffn_moe_gate_biased", il);
++            }
+         }
+-    }
+-
+-    const bool has_gate = gate_exps || gate_up_exps;
+ 
+-    switch (type_op) {
+-        case LLM_FFN_SILU:
+-            if (gate_exps) {
+-                if (il >= 0) {
+-                    const float limit = hparams.swiglu_clamp_exp[il];
+-                    constexpr float eps = 1e-6f;
+-                    if (limit > eps) {
+-                        if (arch == LLM_ARCH_MAPLE || arch == LLM_ARCH_DEEPSEEK4 || arch == LLM_ARCH_GLM5_NEXT || (arch == LLM_ARCH_DFLASH && hparams.dsv4_hc_mult > 0) || arch == LLM_ARCH_HY_V4) {
+-                            cur = ggml_swiglu_clamp(ctx0, cur, up, limit);
+-                        } else {
+-                            up = ggml_clamp(ctx0, up, -limit, limit);
+-                            cb(up, "ffn_moe_up_clamped", il);
+-                            ggml_tensor * gate_act = ggml_silu(ctx0, cur);
+-                            cb(gate_act, "ffn_moe_silu", il);
+-                            gate_act = ggml_clamp(ctx0, gate_act, -INFINITY, limit);
+-                            cb(gate_act, "ffn_moe_silu_clamped", il);
+-                            cur = ggml_mul(ctx0, gate_act, up);
++        const bool has_gate = gate_exps || gate_up_exps;
++
++        switch (type_op) {
++            case LLM_FFN_SILU:
++                if (gate_exps) {
++                    if (il >= 0) {
++                        const float limit = hparams.swiglu_clamp_exp[il];
++                        constexpr float eps = 1e-6f;
++                        if (limit > eps) {
++                            if (arch == LLM_ARCH_MAPLE || arch == LLM_ARCH_DEEPSEEK4 || arch == LLM_ARCH_GLM5_NEXT || (arch == LLM_ARCH_DFLASH && hparams.dsv4_hc_mult > 0) || arch == LLM_ARCH_HY_V4) {
++                                cur = ggml_swiglu_clamp(ctx0, cur, up, limit);
++                            } else {
++                                up = ggml_clamp(ctx0, up, -limit, limit);
++                                cb(up, "ffn_moe_up_clamped", il);
++                                ggml_tensor * gate_act = ggml_silu(ctx0, cur);
++                                cb(gate_act, "ffn_moe_silu", il);
++                                gate_act = ggml_clamp(ctx0, gate_act, -INFINITY, limit);
++                                cb(gate_act, "ffn_moe_silu_clamped", il);
++                                cur = ggml_mul(ctx0, gate_act, up);
++                            }
++                            cb(cur, "ffn_moe_swiglu_limited", il);
++                            break;
+                         }
+-                        cb(cur, "ffn_moe_swiglu_limited", il);
+-                        break;
+                     }
+                 }
+-            }
+ 
+-            if (has_gate) {
+-                cur = ggml_swiglu_split(ctx0, cur, up);
+-                cb(cur, "ffn_moe_swiglu", il);
+-            } else {
+-                cur = ggml_silu(ctx0, cur);
+-                cb(cur, "ffn_moe_silu", il);
+-            } break;
+-        case LLM_FFN_SITU:
+-            {
+-                // situ(gate, up) = beta*tanh(gate/beta)*sigmoid(gate) * lb*tanh(up/lb)
+-                GGML_ASSERT(has_gate);
+-                const float beta = hparams.situ_beta;
+-                const float lb   = hparams.situ_linear_beta;
+-
+-                ggml_tensor * act = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, cur, 1.0f/beta)), beta);
+-                act = ggml_mul(ctx0, act, ggml_sigmoid(ctx0, cur));
+-                if (lb > 0.0f) {
+-                    up = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, up, 1.0f/lb)), lb);
+-                }
+-                cur = ggml_mul(ctx0, act, up);
+-                cb(cur, "ffn_moe_situ", il);
+-            } break;
+-        case LLM_FFN_GELU:
+-            if (has_gate) {
+-                cur = ggml_geglu_split(ctx0, cur, up);
+-                cb(cur, "ffn_moe_geglu", il);
+-            } else {
+-                cur = ggml_gelu(ctx0, cur);
+-                cb(cur, "ffn_moe_gelu", il);
+-            } break;
+-        case LLM_FFN_SWIGLU_OAI_MOE:
+-            {
+-                // TODO: move to hparams?
+-                constexpr float alpha = 1.702f;
+-                constexpr float limit = 7.0f;
+-                cur = ggml_swiglu_oai(ctx0, cur, up, alpha, limit);
+-                cb(cur, "ffn_moe_swiglu_oai", il);
+-            } break;
+-        case LLM_FFN_RELU:
+-            if (has_gate) {
+-                cur = ggml_reglu_split(ctx0, cur, up);
+-                cb(cur, "ffn_moe_reglu", il);
+-            } else {
+-                cur = ggml_relu(ctx0, cur);
+-                cb(cur, "ffn_moe_relu", il);
+-            } break;
+-        case LLM_FFN_RELU_SQR:
+-            if (has_gate) {
+-                // TODO: add support for gated squared relu
+-                GGML_ABORT("fatal error: gated squared relu not implemented");
+-            } else {
+-                cur = ggml_relu(ctx0, cur);
+-                cur = ggml_sqr(ctx0, cur);
+-                cb(cur, "ffn_moe_relu_sqr", il);
+-            } break;
+-        default:
+-            GGML_ABORT("fatal error");
+-    }
++                if (has_gate) {
++                    cur = ggml_swiglu_split(ctx0, cur, up);
++                    cb(cur, "ffn_moe_swiglu", il);
++                } else {
++                    cur = ggml_silu(ctx0, cur);
++                    cb(cur, "ffn_moe_silu", il);
++                } break;
++            case LLM_FFN_SITU:
++                {
++                    // situ(gate, up) = beta*tanh(gate/beta)*sigmoid(gate) * lb*tanh(up/lb)
++                    GGML_ASSERT(has_gate);
++                    const float beta = hparams.situ_beta;
++                    const float lb   = hparams.situ_linear_beta;
++
++                    ggml_tensor * act = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, cur, 1.0f/beta)), beta);
++                    act = ggml_mul(ctx0, act, ggml_sigmoid(ctx0, cur));
++                    if (lb > 0.0f) {
++                        up = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, up, 1.0f/lb)), lb);
++                    }
++                    cur = ggml_mul(ctx0, act, up);
++                    cb(cur, "ffn_moe_situ", il);
++                } break;
++            case LLM_FFN_GELU:
++                if (has_gate) {
++                    cur = ggml_geglu_split(ctx0, cur, up);
++                    cb(cur, "ffn_moe_geglu", il);
++                } else {
++                    cur = ggml_gelu(ctx0, cur);
++                    cb(cur, "ffn_moe_gelu", il);
++                } break;
++            case LLM_FFN_SWIGLU_OAI_MOE:
++                {
++                    // TODO: move to hparams?
++                    constexpr float alpha = 1.702f;
++                    constexpr float limit = 7.0f;
++                    cur = ggml_swiglu_oai(ctx0, cur, up, alpha, limit);
++                    cb(cur, "ffn_moe_swiglu_oai", il);
++                } break;
++            case LLM_FFN_RELU:
++                if (has_gate) {
++                    cur = ggml_reglu_split(ctx0, cur, up);
++                    cb(cur, "ffn_moe_reglu", il);
++                } else {
++                    cur = ggml_relu(ctx0, cur);
++                    cb(cur, "ffn_moe_relu", il);
++                } break;
++            case LLM_FFN_RELU_SQR:
++                if (has_gate) {
++                    // TODO: add support for gated squared relu
++                    GGML_ABORT("fatal error: gated squared relu not implemented");
++                } else {
++                    cur = ggml_relu(ctx0, cur);
++                    cur = ggml_sqr(ctx0, cur);
++                    cb(cur, "ffn_moe_relu_sqr", il);
++                } break;
++            default:
++                GGML_ABORT("fatal error");
++        }
+ 
+-    experts = build_lora_mm_id(down_exps, cur, selected_experts, down_exps_s); // [n_embd, n_expert_used, n_tokens]
+-    if (arch == LLM_ARCH_MISTRAL4) {
+-        // src1 can exceed F16 range
+-        ggml_prec_set_src(experts, GGML_PREC_F32, 1);
+-    }
+-    cb(experts, "ffn_moe_down", il);
++        experts = build_lora_mm_id(down_exps, cur, selected_experts, down_exps_s); // [n_embd, n_expert_used, n_tokens]
++        if (arch == LLM_ARCH_MISTRAL4) {
++            // src1 can exceed F16 range
++            ggml_prec_set_src(experts, GGML_PREC_F32, 1);
++        }
++        cb(experts, "ffn_moe_down", il);
++
++        if (down_exps_s) {
++            cb(experts, "ffn_moe_down_scaled", il);
++        }
+ 
+-    if (down_exps_s) {
+-        cb(experts, "ffn_moe_down_scaled", il);
+     }
+ 
+     if (down_exps_b) {
+diff --git a/src/llama-graph.h b/src/llama-graph.h
+index 5cf74c9..19e7789 100644
+--- a/src/llama-graph.h
++++ b/src/llama-graph.h
+@@ -1141,7 +1141,8 @@ struct llm_graph_context {
+              ggml_tensor * up_exps_s = nullptr,
+              ggml_tensor * gate_exps_s = nullptr,
+              ggml_tensor * down_exps_s = nullptr,
+-             ggml_tensor * selected_experts_in = nullptr) const;
++             ggml_tensor * selected_experts_in = nullptr,
++            const llama_layer * moe_cache = nullptr) const;
+ 
+     ggml_tensor * build_moe_ffn(
+              ggml_tensor * cur,
+@@ -1167,7 +1168,8 @@ struct llm_graph_context {
+              ggml_tensor * up_exps_s = nullptr,
+              ggml_tensor * gate_exps_s = nullptr,
+              ggml_tensor * down_exps_s = nullptr,
+-             ggml_tensor * selected_experts_in = nullptr) const;
++             ggml_tensor * selected_experts_in = nullptr,
++            const llama_layer * moe_cache = nullptr) const;
+ 
+     //
+     // inputs
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index 97e0cee..16eca48 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -1959,9 +1959,203 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+         }
+     }
+ 
++    init_moe_expert_cache();
++
+     return true;
+ }
+ 
++void llama_model_base::init_moe_expert_cache() {
++    const char * profile_path = params.moe_cache_profile;
++    const int n_slots = params.moe_cache_slots;
++    if (!profile_path || !profile_path[0] || n_slots <= 0) {
++        return;
++    }
++    if (arch != LLM_ARCH_QWEN35MOE && arch != LLM_ARCH_QWEN4EXP &&
++        arch != LLM_ARCH_DEEPSEEK2 && arch != LLM_ARCH_LAGUNA) {
++        LLAMA_LOG_WARN("%s: architecture has no expert-cache graph - cache disabled\n", __func__);
++        return;
++    }
++    // routing profile: moe-trace CSV (pos,layer,id0,...), decode rows only
++    std::map<int, std::map<int, int64_t>> freq; // layer -> expert -> count
++    {
++        FILE * f = fopen(profile_path, "r");
++        if (!f) {
++            LLAMA_LOG_WARN("%s: cannot open profile '%s' - expert cache disabled\n", __func__, profile_path);
++            return;
++        }
++        char line[4096];
++        while (fgets(line, sizeof(line), f)) {
++            char * p = line;
++            const long pos = strtol(p, &p, 10);
++            if (*p != ',' || pos < 0) { continue; }
++            p++;
++            char * field = p;
++            const long il = strtol(p, &p, 10);
++            if (p == field || il < 0 || il >= (long) layers.size()) { continue; }
++            while (*p == ',') {
++                p++;
++                field = p;
++                const long e = strtol(p, &p, 10);
++                if (p == field) { break; }
++                if (e >= 0 && e < LLAMA_MAX_EXPERTS) {
++                    freq[(int) il][(int) e]++;
++                }
++            }
++        }
++        fclose(f);
++    }
++    if (freq.empty()) {
++        LLAMA_LOG_WARN("%s: profile '%s' has no decode rows - expert cache disabled\n", __func__, profile_path);
++        return;
++    }
++
++    struct device_cache {
++        ggml_backend_dev_t dev;
++        size_t free_bytes;
++        size_t assigned_bytes = 0;
++        std::vector<int> layers;
++    };
++    std::vector<device_cache> caches;
++    for (const auto & d : devices) {
++        if (d.is_meta || ggml_backend_dev_type(d.dev) != GGML_BACKEND_DEVICE_TYPE_GPU) { continue; }
++        size_t free_bytes, total_bytes;
++        ggml_backend_dev_memory(d.dev, &free_bytes, &total_bytes);
++        caches.push_back({d.dev, free_bytes, 0, {}});
++        if (!params.moe_cache_multi_gpu) { break; }
++    }
++    if (caches.empty()) {
++        LLAMA_LOG_WARN("%s: no selected physical GPU - expert cache disabled\n", __func__);
++        return;
++    }
++    // candidate layers: routed experts resident in host memory
++    std::vector<int> pack_layers;
++    for (int il = 0; il < (int) layers.size(); il++) {
++        const auto & l = layers[il];
++        if (l.ffn_gate_exps && l.ffn_up_exps && l.ffn_down_exps && freq.count(il) &&
++            !l.ffn_gate_up_exps && !l.ffn_gate_exps_s && !l.ffn_up_exps_s && !l.ffn_down_exps_s &&
++            !l.ffn_gate_exps_b && !l.ffn_up_exps_b && !l.ffn_down_exps_b &&
++            hparams.swiglu_clamp_exp[il] <= 1e-6f && l.ffn_gate_exps->buffer && ggml_backend_buft_is_host(ggml_backend_buffer_get_type(l.ffn_gate_exps->buffer))) {
++            pack_layers.push_back(il);
++        }
++    }
++    if (pack_layers.empty()) {
++        LLAMA_LOG_INFO("%s: no CPU-resident MoE layers - expert cache not built\n", __func__);
++        return;
++    }
++
++    for (int il : pack_layers) {
++        const auto & l = layers[il];
++        const size_t slots = std::min<int64_t>(n_slots, l.ffn_gate_exps->ne[2]);
++        const size_t bytes = slots * (l.ffn_gate_exps->nb[2] + l.ffn_up_exps->nb[2] + l.ffn_down_exps->nb[2]) +
++            2*l.ffn_gate_exps->ne[2]*sizeof(int32_t);
++        size_t chosen = caches.size();
++        for (size_t i = 0; i < caches.size(); ++i) {
++            const auto & c = caches[i];
++            if (params.moe_cache_multi_gpu && (c.free_bytes == 0 || bytes > c.free_bytes - c.assigned_bytes)) { continue; }
++            if (chosen == caches.size() ||
++                double(c.assigned_bytes)/std::max<size_t>(1, c.free_bytes) <
++                double(caches[chosen].assigned_bytes)/std::max<size_t>(1, caches[chosen].free_bytes)) {
++                chosen = i;
++            }
++        }
++        if (chosen == caches.size()) {
++            LLAMA_LOG_WARN("%s: requested packs exceed free GPU memory - expert cache disabled\n", __func__);
++            return;
++        }
++        caches[chosen].layers.push_back(il);
++        caches[chosen].assigned_bytes += bytes;
++    }
++    // ponytail: whole layer packs; split experts within a layer only if a single pack exceeds GPU capacity.
++    for (auto & cache : caches) {
++        if (cache.layers.empty()) { continue; }
++        ggml_init_params ctx_params = {
++            /*.mem_size   =*/ (5*cache.layers.size() + 1)*ggml_tensor_overhead(),
++            /*.mem_buffer =*/ nullptr,
++            /*.no_alloc   =*/ true,
++        };
++        ggml_context * ctx = ggml_init(ctx_params);
++
++        for (int il : cache.layers) {
++            auto & l = layers[il];
++            const ggml_tensor * g = l.ffn_gate_exps;
++            const ggml_tensor * u = l.ffn_up_exps;
++            const ggml_tensor * d = l.ffn_down_exps;
++            const int64_t n_expert = g->ne[2];
++            const int64_t S = std::min<int64_t>(n_slots, n_expert);
++            l.ffn_gate_exps_hot = ggml_new_tensor_3d(ctx, g->type, g->ne[0], g->ne[1], S);
++            l.ffn_up_exps_hot   = ggml_new_tensor_3d(ctx, u->type, u->ne[0], u->ne[1], S);
++            l.ffn_down_exps_hot = ggml_new_tensor_3d(ctx, d->type, d->ne[0], d->ne[1], S);
++            l.moe_map_hot       = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 1, n_expert);
++            l.moe_map_cold      = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 1, n_expert);
++            ggml_format_name(l.ffn_gate_exps_hot, "blk.%d.ffn_gate_exps_hot", il);
++            ggml_format_name(l.ffn_up_exps_hot,   "blk.%d.ffn_up_exps_hot",   il);
++            ggml_format_name(l.ffn_down_exps_hot, "blk.%d.ffn_down_exps_hot", il);
++            ggml_format_name(l.moe_map_hot,  "blk.%d.moe_map_hot",  il);
++            ggml_format_name(l.moe_map_cold, "blk.%d.moe_map_cold", il);
++        }
++
++        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, ggml_backend_dev_buffer_type(cache.dev));
++        if (buf == nullptr) {
++            LLAMA_LOG_WARN("%s: pack allocation failed on %s - cache disabled for these layers\n", __func__, ggml_backend_dev_name(cache.dev));
++            ggml_free(ctx);
++            for (int il : cache.layers) {
++                auto & l = layers[il];
++                l.ffn_gate_exps_hot = l.ffn_up_exps_hot = l.ffn_down_exps_hot = nullptr;
++                l.moe_map_hot = l.moe_map_cold = nullptr;
++            }
++            continue;
++        }
++
++        ggml_backend_buffer_set_usage(buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
++
++        // fill packs (expert dim is outermost: one contiguous slab per expert)
++        std::vector<uint8_t> slab;
++        std::vector<int32_t> map_hot, map_cold;
++        size_t total_bytes = 0;
++        for (int il : cache.layers) {
++            auto & l = layers[il];
++            const int64_t n_expert = l.ffn_gate_exps->ne[2];
++            const int64_t S = l.ffn_gate_exps_hot->ne[2];
++
++            std::vector<std::pair<int64_t, int32_t>> ranked; // (-count, expert)
++            for (const auto & [e, c] : freq[il]) {
++                if (e < n_expert) {
++                    ranked.push_back({-c, e});
++                }
++            }
++            std::sort(ranked.begin(), ranked.end());
++
++            map_hot.assign(n_expert, -1);
++            map_cold.resize(n_expert);
++            for (int64_t e = 0; e < n_expert; e++) {
++                map_cold[e] = (int32_t) e;
++            }
++            for (int64_t s = 0; s < S && s < (int64_t) ranked.size(); s++) {
++                const int32_t e = ranked[s].second;
++                map_hot[e]  = (int32_t) s;
++                map_cold[e] = -1;
++                const ggml_tensor * srcs[3] = { l.ffn_gate_exps, l.ffn_up_exps, l.ffn_down_exps };
++                ggml_tensor * dsts[3] = { l.ffn_gate_exps_hot, l.ffn_up_exps_hot, l.ffn_down_exps_hot };
++                for (int t = 0; t < 3; t++) {
++                    const size_t nb = srcs[t]->nb[2];
++                    slab.resize(nb);
++                    ggml_backend_tensor_get(srcs[t], slab.data(), e*nb, nb);
++                    ggml_backend_tensor_set(dsts[t], slab.data(), s*nb, nb);
++                    total_bytes += nb;
++                }
++            }
++            ggml_backend_tensor_set(l.moe_map_hot,  map_hot.data(),  0, n_expert*sizeof(int32_t));
++            ggml_backend_tensor_set(l.moe_map_cold, map_cold.data(), 0, n_expert*sizeof(int32_t));
++        }
++
++        pimpl->ctxs_bufs.emplace_back(ggml_context_ptr{ctx}, std::vector<ggml_backend_buffer_ptr>{});
++        pimpl->ctxs_bufs.back().second.emplace_back(buf);
++
++        LLAMA_LOG_INFO("%s: expert cache: %zu layers x %d slots, %.2f MiB uploaded to %s\n",
++            __func__, cache.layers.size(), n_slots, total_bytes/1024.0/1024.0, ggml_backend_dev_name(cache.dev));
++    }
++}
++
+ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) {
+     const buft_list_t * buft_list_layer = nullptr;
+     if (tn.bid != -1) {
+@@ -2935,6 +3129,9 @@ llama_model_params llama_model_default_params() {
+         /*.progress_callback           =*/ nullptr,
+         /*.progress_callback_user_data =*/ nullptr,
+         /*.kv_overrides                =*/ nullptr,
++        /*.moe_cache_profile           =*/ nullptr,
++        /*.moe_cache_slots             =*/ 0,
++        /*.moe_cache_multi_gpu        =*/ false,
+         /*.vocab_only                  =*/ false,
+         /*.check_tensors               =*/ false,
+         /*.use_extra_bufts             =*/ true,
+diff --git a/src/llama-model.h b/src/llama-model.h
+index 2243377..f198799 100644
+--- a/src/llama-model.h
++++ b/src/llama-model.h
+@@ -341,6 +341,15 @@ struct llama_layer {
+     struct ggml_tensor * ffn_down_exps     = nullptr;
+     struct ggml_tensor * ffn_up_exps       = nullptr;
+     struct ggml_tensor * ffn_gate_up_exps  = nullptr;
++
++    // MoE expert cache (hot/cold split): GPU-resident packs of the S most
++    // frequently routed experts of a CPU-offloaded layer + id remap tables.
++    // Cold side reuses the original ffn_*_exps tensors with hot ids masked to -1.
++    struct ggml_tensor * ffn_gate_exps_hot = nullptr;
++    struct ggml_tensor * ffn_down_exps_hot = nullptr;
++    struct ggml_tensor * ffn_up_exps_hot   = nullptr;
++    struct ggml_tensor * moe_map_hot       = nullptr; // i32[n_expert]: pack slot or -1
++    struct ggml_tensor * moe_map_cold      = nullptr; // i32[n_expert]: global id or -1
+     struct ggml_tensor * ffn_gate_inp_b    = nullptr;
+     struct ggml_tensor * ffn_gate_exps_b   = nullptr;
+     struct ggml_tensor * ffn_down_exps_b   = nullptr;
+@@ -853,6 +862,10 @@ struct llama_model_base : public llama_model {
+     void load_vocab  (llama_model_loader & ml) override;
+     bool load_tensors(llama_model_loader & ml) override;
+ 
++    // GGML_MOE_CACHE_PROFILE + GGML_MOE_CACHE_SLOTS: build GPU-resident hot
++    // expert packs for CPU-offloaded MoE layers (see llama_layer::*_exps_hot)
++    void init_moe_expert_cache();
++
+     // model must define these
+     void load_arch_hparams(llama_model_loader & ml) override = 0;
+     void load_arch_tensors(llama_model_loader & ml) override = 0;
+diff --git a/src/models/deepseek2.cpp b/src/models/deepseek2.cpp
+index 6d217ea..bef88c2 100644
+--- a/src/models/deepseek2.cpp
++++ b/src/models/deepseek2.cpp
+@@ -665,7 +665,9 @@ llama_model_deepseek2::graph::graph(const llama_model & model, const llm_graph_p
+                 (llama_expert_gating_func_type) hparams.expert_gating_func,
+                 il,
+                 nullptr,
+-                model.layers[il].ffn_gate_up_exps);
++                model.layers[il].ffn_gate_up_exps,
++                nullptr, nullptr, nullptr,
++                nullptr, &model.layers[il]);
+             cb(moe_out, "ffn_moe_out", il);
+ 
+             // FFN shared expert
+diff --git a/src/models/laguna.cpp b/src/models/laguna.cpp
+index 2bc4fa8..a96bb88 100644
+--- a/src/models/laguna.cpp
++++ b/src/models/laguna.cpp
+@@ -285,7 +285,10 @@ llama_model_laguna::graph::graph(const llama_model & model, const llm_graph_para
+                     hparams.expert_weights_norm,
+                     hparams.expert_weights_scale,
+                     (llama_expert_gating_func_type) hparams.expert_gating_func,
+-                    il);
++                    il,
++                    nullptr, nullptr,
++                    nullptr, nullptr, nullptr,
++                    nullptr, &model.layers[il]);
+             cb(moe_out, "ffn_moe_out", il);
+ 
+             // Always-on shared expert, summed in parallel.
+diff --git a/src/models/qwen35moe.cpp b/src/models/qwen35moe.cpp
+index f0f917a..977d53c 100644
+--- a/src/models/qwen35moe.cpp
++++ b/src/models/qwen35moe.cpp
+@@ -509,7 +509,8 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_ffn(ggml_tensor * cur, c
+             nullptr, model.layers[il].ffn_gate_up_exps,
+             model.layers[il].ffn_up_exps_s,
+             model.layers[il].ffn_gate_exps_s,
+-            model.layers[il].ffn_down_exps_s);
++            model.layers[il].ffn_down_exps_s,
++            nullptr, &model.layers[il]);
+     cb(moe_out, "ffn_moe_out", il);
+ 
+     // Add shared experts if present - following Qwen3Next reference implementation
+@@ -690,7 +691,8 @@ llama_model_qwen35moe::graph_mtp::graph_mtp(const llama_model & model, const llm
+             nullptr, layer.ffn_gate_up_exps,
+             layer.ffn_up_exps_s,
+             layer.ffn_gate_exps_s,
+-            layer.ffn_down_exps_s);
++            layer.ffn_down_exps_s,
++            nullptr, nullptr);
+     cb(moe_out, "mtp_ffn_moe_out", il);
+ 
+     if (layer.ffn_up_shexp != nullptr) {
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index 250eb74..97cdf74 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -1160,7 +1160,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
+             nullptr, model.layers[il].ffn_gate_up_exps,
+             model.layers[il].ffn_up_exps_s,
+             model.layers[il].ffn_gate_exps_s,
+-            model.layers[il].ffn_down_exps_s);
++            model.layers[il].ffn_down_exps_s,
++            nullptr, &model.layers[il]);
+     cb(moe_out, "ffn_moe_out", il);
+ 
+     // shared experts, as in the Qwen3Next reference
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index d1af984..e85e253 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -305,6 +305,13 @@ struct server_slot {
+ 
+     server_prompt prompt;
+ 
++    // When a prompt cache lookup is forced to reset, the prefix below
++    // pos_min_thold was reusable but had no checkpoint covering it. Remember
++    // that boundary so a checkpoint is created there while the prompt is being
++    // re-processed, and the next continuation can restore it instead of
++    // re-processing the same prefix again.
++    int32_t reusable_prefix_n_tokens = -1;
++
+     bool prompt_save(server_prompt_cache & prompt_cache) const {
+         if (prompt.tokens.size() == 0) {
+             return false;
+@@ -380,6 +387,8 @@ struct server_slot {
+ 
+         spec_is_replay = false;
+ 
++        reusable_prefix_n_tokens = -1;
++
+         last_nl_pos    = 0;
+         generated_text = "";
+         has_new_line   = false;
+@@ -3585,7 +3594,11 @@ private:
+                                             // guarantee that a checkpoint will result in at least one token being processed [TAG_PROMPT_LOGITS]
+                                             SLT_TRC(slot, "checking checkpoint with [%d, %d] against %d...\n", cur.pos_min, cur.pos_max, pos_min_thold);
+                                             // workaround for [TAG_CHECKPOINTS_FIX_POS_MIN]
+-                                            if (cur.pos_max > pos_next) {
++                                            // the recorded [pos_min, pos_max] range is only inaccurate for SWA
++                                            // models, so for non-SWA models a checkpoint reaching past pos_next
++                                            // still covers what it claims and is safe to restore. Rejecting it
++                                            // there forces a full re-processing of an already evaluated prefix.
++                                            if (cur.pos_max > pos_next && n_swa > 0) {
+                                                 return false;
+                                             }
+                                             return cur.pos_min < pos_min_thold || cur.pos_min == 0;
+@@ -3607,6 +3620,18 @@ private:
+                                     }
+ 
+                                     if (do_reset) {
++                                        // no checkpoint covered the reusable prefix. Arm one at that boundary so
++                                        // the next continuation has something to restore. Only for non-SWA: with
++                                        // SWA the older cells are genuinely gone, so there is nothing to keep.
++                                        if (n_swa == 0 && pos_min_thold > 0 &&
++                                            params_base.n_ctx_checkpoints > 0 &&
++                                            slot.task->type == SERVER_TASK_TYPE_COMPLETION &&
++                                            (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
++                                             ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS)) {
++                                            slot.reusable_prefix_n_tokens = (int32_t) pos_min_thold;
++                                            SLT_TRC(slot, "armed reusable-prefix checkpoint at n_tokens = %d\n", slot.reusable_prefix_n_tokens);
++                                        }
++
+                                         SLT_TRC(slot, "forcing full prompt re-processing due to lack of cache data (likely due to SWA or hybrid/recurrent memory, see %s)\n",
+                                                 "https://github.com/ggml-org/llama.cpp/pull/13194#issuecomment-2868343055");
+                                         pos_next = 0;
+@@ -3816,6 +3841,12 @@ private:
+                         }
+                         slot.prompt.tokens.push_back(cur_tok);
+ 
++                        // break at an armed reusable-prefix boundary so a checkpoint can be created there
++                        if (do_checkpoint && slot.reusable_prefix_n_tokens > 0 &&
++                            slot.prompt.n_tokens() == slot.reusable_prefix_n_tokens) {
++                            break;
++                        }
++
+                         // break at the last user message, or at user messages at least min step past the last checkpoint
+                         if (do_checkpoint && spans.is_user_start(slot.prompt.n_tokens())) {
+                             const auto pos = slot.prompt.n_tokens();
+@@ -3857,6 +3888,9 @@ private:
+ 
+                     const bool is_user_start = spans.is_user_start(n_tokens_start);
+                     const bool is_last_user_message = n_tokens_start == last_user_pos;
++                    const bool is_reusable_prefix =
++                        slot.reusable_prefix_n_tokens > 0 &&
++                        n_tokens_start == slot.reusable_prefix_n_tokens;
+ 
+                     // entire prompt has been processed
+                     if (slot.prompt.n_tokens() == slot.task->n_tokens()) {
+@@ -3874,7 +3908,7 @@ private:
+                     } else {
+                         // skip ordinary mid-prompt checkpoints, unless the batch starts a user
+                         // message or we are near the end of the prompt
+-                        if (!is_user_start && !near_prompt_end) {
++                        if (!is_user_start && !near_prompt_end && !is_reusable_prefix) {
+                             do_checkpoint = false;
+                         }
+                     }
+@@ -3894,7 +3928,7 @@ private:
+                     // no need to create checkpoints that are too close together, unless it's the last user message
+                     do_checkpoint = do_checkpoint && (
+                             slot.prompt.checkpoints.empty() ||
+-                            is_last_user_message || near_prompt_end ||
++                            is_last_user_message || near_prompt_end || is_reusable_prefix ||
+                             n_tokens_start > slot.prompt.checkpoints.back().n_tokens + params_base.checkpoint_min_step);
+                     SLT_DBG(slot, "main/do_checkpoint = %s, pos_min = %d, pos_max = %d\n", do_checkpoint ? "yes" : "no", pos_min, pos_max);
+ 
+@@ -3902,6 +3936,11 @@ private:
+                     //       yet processed and therefore it is not part of the checkpoint.
+                     if (do_checkpoint) {
+                         create_checkpoint(slot, n_tokens_cur, pos_min, pos_max);
++
++                        if (is_reusable_prefix) {
++                            SLT_TRC(slot, "created reusable-prefix checkpoint at n_tokens = %d\n", slot.reusable_prefix_n_tokens);
++                            slot.reusable_prefix_n_tokens = -1;
++                        }
+                     }
+                 }
+ 

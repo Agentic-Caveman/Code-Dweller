@@ -204,7 +204,6 @@ pub struct KnowledgeSnapshot {
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 struct IndexFile {
-    #[serde(default)]
     entries: Vec<KnowledgeIndexEntry>,
 }
 
@@ -579,6 +578,24 @@ fn write_inner(
     options: KnowledgeWriteOptions,
     snapshot_mode: SnapshotMode,
 ) -> CommandResult<KnowledgeWriteResult> {
+    write_inner_with_callbacks(
+        paths,
+        input,
+        options,
+        snapshot_mode,
+        |paths, mode| create_knowledge_snapshot(app, paths, mode),
+        |paths, kind, payload| emit_graph_event(app, paths, kind, payload),
+    )
+}
+
+fn write_inner_with_callbacks(
+    paths: &CodeDwellerPaths,
+    input: KnowledgeWriteInput,
+    options: KnowledgeWriteOptions,
+    snapshot_mode: SnapshotMode,
+    create_snapshot: impl FnOnce(&CodeDwellerPaths, SnapshotMode) -> CommandResult<String>,
+    emit_event: impl FnOnce(&CodeDwellerPaths, &str, Value) -> CommandResult<()>,
+) -> CommandResult<KnowledgeWriteResult> {
     if options.incognito.unwrap_or(false) {
         return Ok(write_rejected(&input.node_id, "incognito_blocked"));
     }
@@ -602,18 +619,17 @@ fn write_inner(
     let existing = read_node_file_raw(paths, &input.node_id)?;
     let now = Local::now().to_rfc3339();
     let (node, created) = next_node(input, existing, now);
-    let snapshot_id = create_knowledge_snapshot(app, paths, snapshot_mode)?;
-
-    atomic_write_json(&node_file_path(paths, &node.node_id), &node)?;
-    with_index_lock(|| {
+    let snapshot_id = with_index_lock(|| {
         let mut index = read_index(paths)?;
+        let snapshot_id = create_snapshot(paths, snapshot_mode)?;
+        atomic_write_json(&node_file_path(paths, &node.node_id), &node)?;
         index.entries.retain(|entry| entry.node_id != node.node_id);
         index.entries.push(index_entry_from_node(&node));
-        atomic_write_json(&index_path(paths), &index)
+        atomic_write_json(&index_path(paths), &index)?;
+        Ok(snapshot_id)
     })?;
 
-    emit_graph_event(
-        app,
+    emit_event(
         paths,
         if created {
             "nodeCreated"
@@ -732,18 +748,34 @@ fn set_bookmark_inner(
     node_id: &str,
     bookmarked: bool,
 ) -> CommandResult<bool> {
+    set_bookmark_with_callbacks(
+        paths,
+        node_id,
+        bookmarked,
+        |paths, mode| create_knowledge_snapshot(app, paths, mode),
+        |paths, kind, payload| emit_graph_event(app, paths, kind, payload),
+    )
+}
+
+fn set_bookmark_with_callbacks(
+    paths: &CodeDwellerPaths,
+    node_id: &str,
+    bookmarked: bool,
+    create_snapshot: impl FnOnce(&CodeDwellerPaths, SnapshotMode) -> CommandResult<String>,
+    emit_event: impl FnOnce(&CodeDwellerPaths, &str, Value) -> CommandResult<()>,
+) -> CommandResult<bool> {
     let Some(mut node) = read_node_file_raw(paths, node_id)? else {
         return Ok(false);
     };
     if node.bookmarked == bookmarked {
         return Ok(true);
     }
-    create_knowledge_snapshot(app, paths, SnapshotMode::Normal)?;
-    node.bookmarked = bookmarked;
-    node.updated_at = Local::now().to_rfc3339();
-    atomic_write_json(&node_file_path(paths, node_id), &node)?;
     with_index_lock(|| {
         let mut index = read_index(paths)?;
+        create_snapshot(paths, SnapshotMode::Normal)?;
+        node.bookmarked = bookmarked;
+        node.updated_at = Local::now().to_rfc3339();
+        atomic_write_json(&node_file_path(paths, node_id), &node)?;
         for entry in &mut index.entries {
             if entry.node_id == node_id {
                 entry.bookmarked = bookmarked;
@@ -752,8 +784,7 @@ fn set_bookmark_inner(
         }
         atomic_write_json(&index_path(paths), &index)
     })?;
-    emit_graph_event(
-        app,
+    emit_event(
         paths,
         "bookmarkSetManually",
         json!({ "nodeId": node_id, "bookmarked": bookmarked }),
@@ -767,6 +798,22 @@ fn correct_node_inner(
     node_id: &str,
     patch: KnowledgeCorrectionPatch,
 ) -> CommandResult<bool> {
+    correct_node_with_callbacks(
+        paths,
+        node_id,
+        patch,
+        |paths, mode| create_knowledge_snapshot(app, paths, mode),
+        |paths, kind, payload| emit_graph_event(app, paths, kind, payload),
+    )
+}
+
+fn correct_node_with_callbacks(
+    paths: &CodeDwellerPaths,
+    node_id: &str,
+    patch: KnowledgeCorrectionPatch,
+    create_snapshot: impl FnOnce(&CodeDwellerPaths, SnapshotMode) -> CommandResult<String>,
+    emit_event: impl FnOnce(&CodeDwellerPaths, &str, Value) -> CommandResult<()>,
+) -> CommandResult<bool> {
     let Some(mut node) = read_node_file_raw(paths, node_id)? else {
         return Ok(false);
     };
@@ -776,23 +823,23 @@ fn correct_node_inner(
             return Ok(false);
         }
     }
-    create_knowledge_snapshot(app, paths, SnapshotMode::Normal)?;
-    if let Some(title) = patch.title {
-        node.title = title;
-    }
-    if let Some(summary) = patch.summary {
-        node.summary = summary;
-    }
-    if let Some(content) = patch.content {
-        node.content = content;
-    }
-    if let Some(confidence) = patch.confidence {
-        node.confidence = confidence.clamp(0.0, 1.0);
-    }
-    node.updated_at = Local::now().to_rfc3339();
-    atomic_write_json(&node_file_path(paths, node_id), &node)?;
     with_index_lock(|| {
         let mut index = read_index(paths)?;
+        create_snapshot(paths, SnapshotMode::Normal)?;
+        if let Some(title) = patch.title {
+            node.title = title;
+        }
+        if let Some(summary) = patch.summary {
+            node.summary = summary;
+        }
+        if let Some(content) = patch.content {
+            node.content = content;
+        }
+        if let Some(confidence) = patch.confidence {
+            node.confidence = confidence.clamp(0.0, 1.0);
+        }
+        node.updated_at = Local::now().to_rfc3339();
+        atomic_write_json(&node_file_path(paths, node_id), &node)?;
         for entry in &mut index.entries {
             if entry.node_id == node_id {
                 *entry = index_entry_from_node(&node);
@@ -800,7 +847,7 @@ fn correct_node_inner(
         }
         atomic_write_json(&index_path(paths), &index)
     })?;
-    emit_graph_event(app, paths, "nodeCorrected", json!({ "nodeId": node_id }))?;
+    emit_event(paths, "nodeCorrected", json!({ "nodeId": node_id }))?;
     Ok(true)
 }
 
@@ -809,6 +856,20 @@ fn delete_node_inner(
     paths: &CodeDwellerPaths,
     node_id: &str,
 ) -> CommandResult<bool> {
+    delete_node_with_callbacks(
+        paths,
+        node_id,
+        |paths, mode| create_knowledge_snapshot(app, paths, mode),
+        |paths, kind, payload| emit_graph_event(app, paths, kind, payload),
+    )
+}
+
+fn delete_node_with_callbacks(
+    paths: &CodeDwellerPaths,
+    node_id: &str,
+    create_snapshot: impl FnOnce(&CodeDwellerPaths, SnapshotMode) -> CommandResult<String>,
+    emit_event: impl FnOnce(&CodeDwellerPaths, &str, Value) -> CommandResult<()>,
+) -> CommandResult<bool> {
     if !safe_node_id(node_id) {
         return Ok(false);
     }
@@ -816,15 +877,15 @@ fn delete_node_inner(
     if !file_path.is_file() {
         return Ok(false);
     }
-    create_knowledge_snapshot(app, paths, SnapshotMode::Normal)?;
-    fs::remove_file(&file_path)
-        .map_err(|error| CommandError::KnowledgeFailed(format!("delete node: {error}")))?;
     with_index_lock(|| {
         let mut index = read_index(paths)?;
+        create_snapshot(paths, SnapshotMode::Normal)?;
+        fs::remove_file(&file_path)
+            .map_err(|error| CommandError::KnowledgeFailed(format!("delete node: {error}")))?;
         index.entries.retain(|entry| entry.node_id != node_id);
         atomic_write_json(&index_path(paths), &index)
     })?;
-    emit_graph_event(app, paths, "nodeDeleted", json!({ "nodeId": node_id }))?;
+    emit_event(paths, "nodeDeleted", json!({ "nodeId": node_id }))?;
     Ok(true)
 }
 
@@ -841,10 +902,10 @@ fn increment_access_count(
     if flipped {
         node.bookmarked = true;
     }
-    atomic_write_json(&node_file_path(paths, node_id), &node)?;
     if flipped {
         with_index_lock(|| {
             let mut index = read_index(paths)?;
+            atomic_write_json(&node_file_path(paths, node_id), &node)?;
             for entry in &mut index.entries {
                 if entry.node_id == node_id {
                     entry.bookmarked = true;
@@ -857,6 +918,8 @@ fn increment_access_count(
             "bookmarkAutoFlipped",
             json!({ "nodeId": node_id, "accessCount": node.access_count }),
         );
+    } else {
+        atomic_write_json(&node_file_path(paths, node_id), &node)?;
     }
     if let Some(session_id) = session_id {
         let _ = append_log_only_event(
@@ -993,6 +1056,58 @@ fn write_rejected(node_id: &str, reason: &str) -> KnowledgeWriteResult {
 mod tests {
     use super::*;
 
+    struct TempKnowledge {
+        root: std::path::PathBuf,
+        paths: CodeDwellerPaths,
+    }
+
+    impl TempKnowledge {
+        fn new() -> Self {
+            let root = std::env::temp_dir().join(format!("knowledge-corruption-{}", Uuid::new_v4()));
+            let paths = CodeDwellerPaths::from_roots(
+                root.clone(),
+                "knowledge-test".to_string(),
+                root.join("source"),
+            );
+            Self { root, paths }
+        }
+
+        fn registry_path(&self) -> std::path::PathBuf {
+            registry_path(&self.paths)
+        }
+
+        fn index_path(&self) -> std::path::PathBuf {
+            index_path(&self.paths)
+        }
+    }
+
+    impl Drop for TempKnowledge {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn expect_knowledge_failed<T>(result: CommandResult<T>) -> String {
+        match result {
+            Err(CommandError::KnowledgeFailed(message)) => message,
+            Err(_) => panic!("expected KnowledgeFailed"),
+            Ok(_) => panic!("expected operation to reject corrupted knowledge data"),
+        }
+    }
+
+    fn assert_malformed_index_is_preserved(raw: &[u8]) {
+        let fixture = TempKnowledge::new();
+        fs::create_dir_all(&fixture.paths.knowledge).unwrap();
+        let path = fixture.index_path();
+        fs::write(&path, raw).unwrap();
+
+        let message = expect_knowledge_failed(read_index(&fixture.paths));
+        assert!(message.contains(&path.display().to_string()));
+        assert!(message.contains("current format:"));
+        assert!(message.contains("legacy format:"));
+        assert_eq!(fs::read(path).unwrap().as_slice(), raw);
+    }
+
     #[test]
     fn search_before_write_rejection_guides_model_back_to_knowledge_write() {
         let result = write_rejected(
@@ -1010,6 +1125,569 @@ mod tests {
         assert!(instruction.contains("knowledge_write"));
         assert!(instruction.contains("fact_security-audit-guidance"));
         assert!(instruction.contains("Do not use write_file"));
+    }
+
+    #[test]
+    fn missing_registry_creates_default_registry() {
+        let fixture = TempKnowledge::new();
+        let path = fixture.registry_path();
+        assert!(!path.exists());
+
+        let registry = read_registry(&fixture.paths).unwrap();
+
+        assert_eq!(
+            serde_json::to_value(registry).unwrap(),
+            serde_json::to_value(default_registry()).unwrap()
+        );
+        assert!(path.is_file());
+    }
+
+    #[test]
+    fn valid_registry_is_loaded_without_replacement() {
+        let fixture = TempKnowledge::new();
+        fs::create_dir_all(&fixture.paths.knowledge).unwrap();
+        let path = fixture.registry_path();
+        let raw = br#"{"nodeTypes":[],"edgeTypes":[],"nodeShape":{"custom":"value"},"metadata":true}"#;
+        fs::write(&path, raw).unwrap();
+
+        let registry = read_registry(&fixture.paths).unwrap();
+
+        assert_eq!(registry.node_types.len(), 0);
+        assert_eq!(registry.edge_types.len(), 0);
+        assert_eq!(registry.node_shape.get("custom").map(String::as_str), Some("value"));
+        assert_eq!(fs::read(path).unwrap().as_slice(), raw);
+    }
+
+    #[test]
+    fn malformed_registry_fails_with_context_and_preserves_bytes() {
+        let fixture = TempKnowledge::new();
+        fs::create_dir_all(&fixture.paths.knowledge).unwrap();
+        let path = fixture.registry_path();
+        let raw = br#"{"nodeTypes":["not a type definition"]}"#;
+        fs::write(&path, raw).unwrap();
+
+        let message = expect_knowledge_failed(read_registry(&fixture.paths));
+
+        assert!(message.contains("parse registry"));
+        assert!(message.contains(&path.display().to_string()));
+        assert_eq!(fs::read(path).unwrap().as_slice(), raw);
+    }
+
+    #[test]
+    fn missing_index_is_empty_without_creating_file() {
+        let fixture = TempKnowledge::new();
+        let path = fixture.index_path();
+        assert!(!path.exists());
+
+        assert!(read_index(&fixture.paths).unwrap().entries.is_empty());
+
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn valid_current_index_object_loads_and_allows_extra_metadata() {
+        let fixture = TempKnowledge::new();
+        fs::create_dir_all(&fixture.paths.knowledge).unwrap();
+        let path = fixture.index_path();
+        let raw = br#"{"entries":[{"nodeId":"fact_current","type":"fact","title":"Current","summary":"current format","bookmarked":false,"updatedAt":"2026-01-01T00:00:00Z","relatedTo":[]}],"metadata":{"schemaVersion":1}}"#;
+        fs::write(&path, raw).unwrap();
+
+        let index = read_index(&fixture.paths).unwrap();
+
+        assert_eq!(index.entries.len(), 1);
+        assert_eq!(index.entries[0].node_id, "fact_current");
+        assert_eq!(index.entries[0].title, "Current");
+        assert_eq!(fs::read(path).unwrap().as_slice(), raw);
+    }
+
+    #[test]
+    fn valid_legacy_index_array_loads_without_forced_rewrite() {
+        let fixture = TempKnowledge::new();
+        fs::create_dir_all(&fixture.paths.knowledge).unwrap();
+        let path = fixture.index_path();
+        let raw = br#"[{"nodeId":"fact_legacy","type":"fact","title":"Legacy","summary":"legacy format","bookmarked":true,"updatedAt":"2026-01-02T00:00:00Z","relatedTo":[]}]"#;
+        fs::write(&path, raw).unwrap();
+
+        let index = read_index(&fixture.paths).unwrap();
+
+        assert_eq!(index.entries.len(), 1);
+        assert_eq!(index.entries[0].node_id, "fact_legacy");
+        assert_eq!(index.entries[0].title, "Legacy");
+        assert_eq!(fs::read(path).unwrap().as_slice(), raw);
+    }
+
+    #[test]
+    fn malformed_current_index_shapes_fail_without_replacing_bytes() {
+        for raw in [
+            b"{".as_slice(),
+            b"{}",
+            b"null",
+            br#"{"entries":{}}"#,
+            br#"{"entries":[{}]}"#,
+            br#"{"entries":[],"entries":[]}"#,
+        ] {
+            assert_malformed_index_is_preserved(raw);
+        }
+    }
+
+    #[test]
+    fn malformed_legacy_index_shapes_fail_without_replacing_bytes() {
+        for raw in [b"[[]]".as_slice(), br#"[{"nodeId":false}]"#] {
+            assert_malformed_index_is_preserved(raw);
+        }
+    }
+
+    #[test]
+    fn corrupt_data_propagates_through_snapshot_query_and_tools() {
+        let index_fixture = TempKnowledge::new();
+        fs::create_dir_all(&index_fixture.paths.knowledge).unwrap();
+        fs::write(index_fixture.index_path(), b"{}").unwrap();
+
+        let snapshot_message = expect_knowledge_failed(snapshot_for_paths(&index_fixture.paths));
+        assert!(snapshot_message.contains("parse index"));
+        let query_message = expect_knowledge_failed(query_inner(
+            &index_fixture.paths,
+            KnowledgeQueryOptions {
+                increment_access: Some(false),
+                ..KnowledgeQueryOptions::default()
+            },
+        ));
+        assert!(query_message.contains("parse index"));
+
+        let tool_query_error = tool_query(
+            &index_fixture.paths,
+            &BTreeMap::new(),
+            "test-session".to_string(),
+        )
+        .unwrap_err();
+        assert!(tool_query_error.contains("KnowledgeFailed"));
+        assert!(tool_query_error.contains("parse index"));
+
+        let registry_fixture = TempKnowledge::new();
+        fs::create_dir_all(&registry_fixture.paths.knowledge).unwrap();
+        fs::write(registry_fixture.registry_path(), b"null").unwrap();
+        let tool_registry_error = tool_get_registry(&registry_fixture.paths).unwrap_err();
+        assert!(tool_registry_error.contains("KnowledgeFailed"));
+        assert!(tool_registry_error.contains("parse registry"));
+    }
+
+    #[test]
+    fn knowledge_failed_keeps_the_existing_serialized_wire_code() {
+        let serialized = serde_json::to_value(CommandError::KnowledgeFailed(
+            "parse registry failed".to_string(),
+        ))
+        .unwrap();
+
+        assert_eq!(
+            serialized,
+            json!({
+                "code": "KNOWLEDGE_FAILED",
+                "message": "parse registry failed"
+            })
+        );
+    }
+
+    #[test]
+    fn malformed_node_propagates_and_preserves_original_bytes() {
+        let fixture = TempKnowledge::new();
+        fs::create_dir_all(&fixture.paths.knowledge).unwrap();
+        fs::create_dir_all(nodes_dir(&fixture.paths)).unwrap();
+        let entry = KnowledgeIndexEntry {
+            node_id: "fact_bad_node".to_string(),
+            node_type: "fact".to_string(),
+            title: "Bad node".to_string(),
+            summary: "malformed node test".to_string(),
+            bookmarked: false,
+            updated_at: "2026-01-01T00:00:00Z".to_string(),
+            related_to: Vec::new(),
+        };
+        fs::write(
+            fixture.index_path(),
+            serde_json::to_vec(&IndexFile {
+                entries: vec![entry],
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let node_path = node_file_path(&fixture.paths, "fact_bad_node");
+        let raw = b"{ malformed node json";
+        fs::write(&node_path, raw).unwrap();
+
+        let message = expect_knowledge_failed(snapshot_for_paths(&fixture.paths));
+
+        assert!(message.contains("parse node fact_bad_node"));
+        assert_eq!(fs::read(node_path).unwrap().as_slice(), raw);
+    }
+
+    const CORRUPT_INDEX_BYTES: &[u8] = b"{ corrupt index bytes";
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum TestIndexFormat {
+        Missing,
+        Current,
+        Legacy,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum TestMutation {
+        WriteCreate,
+        WriteUpdate,
+        Bookmark,
+        Correct,
+        Delete,
+    }
+
+    fn test_node(node_id: &str) -> KnowledgeNode {
+        KnowledgeNode {
+            node_id: node_id.to_string(),
+            node_type: "fact".to_string(),
+            title: format!("Original {node_id}"),
+            summary: "fixture summary".to_string(),
+            content: "fixture content".to_string(),
+            confidence: 0.5,
+            access_count: 0,
+            bookmarked: false,
+            created_at: "2026-01-01T00:00:00Z".to_string(),
+            updated_at: "2026-01-01T00:00:00Z".to_string(),
+            edges: Vec::new(),
+        }
+    }
+
+    fn test_write_input(node_id: &str, title: &str) -> KnowledgeWriteInput {
+        KnowledgeWriteInput {
+            node_id: node_id.to_string(),
+            node_type: "fact".to_string(),
+            title: title.to_string(),
+            summary: "updated summary".to_string(),
+            content: "updated content".to_string(),
+            edges: Vec::new(),
+            confidence: None,
+            bookmarked: None,
+        }
+    }
+
+    fn test_snapshot_callback(
+        _paths: &CodeDwellerPaths,
+        _mode: SnapshotMode,
+    ) -> CommandResult<String> {
+        Ok("test-snapshot".to_string())
+    }
+
+    fn test_event_callback(
+        _paths: &CodeDwellerPaths,
+        _kind: &str,
+        _payload: Value,
+    ) -> CommandResult<()> {
+        Ok(())
+    }
+
+    fn unexpected_snapshot_callback(
+        _paths: &CodeDwellerPaths,
+        _mode: SnapshotMode,
+    ) -> CommandResult<String> {
+        panic!("corrupt index must be rejected before snapshot creation")
+    }
+
+    fn unexpected_event_callback(
+        _paths: &CodeDwellerPaths,
+        _kind: &str,
+        _payload: Value,
+    ) -> CommandResult<()> {
+        panic!("corrupt index must be rejected before event emission")
+    }
+
+    fn install_test_index(
+        fixture: &TempKnowledge,
+        format: TestIndexFormat,
+        entries: Vec<KnowledgeIndexEntry>,
+    ) {
+        match format {
+            TestIndexFormat::Missing => {}
+            TestIndexFormat::Current => atomic_write_json(
+                &fixture.index_path(),
+                &IndexFile { entries },
+            )
+            .unwrap(),
+            TestIndexFormat::Legacy => {
+                atomic_write_json(&fixture.index_path(), &entries).unwrap()
+            }
+        }
+    }
+
+    fn corrupt_index_fixture(node_id: &str, with_node: bool) -> TempKnowledge {
+        let fixture = TempKnowledge::new();
+        fs::create_dir_all(nodes_dir(&fixture.paths)).unwrap();
+        if with_node {
+            atomic_write_json(&node_file_path(&fixture.paths, node_id), &test_node(node_id))
+                .unwrap();
+        }
+        fs::write(fixture.index_path(), CORRUPT_INDEX_BYTES).unwrap();
+        fixture
+    }
+
+    fn assert_parse_index<T>(result: CommandResult<T>) {
+        let message = expect_knowledge_failed(result);
+        assert!(message.contains("parse index"), "{message}");
+    }
+
+    #[test]
+    fn corrupt_index_rejects_write_update_without_changing_node_or_index_bytes() {
+        let node_id = "fact_corrupt_write_update";
+        let fixture = corrupt_index_fixture(node_id, true);
+        let node_path = node_file_path(&fixture.paths, node_id);
+        let original_node = fs::read(&node_path).unwrap();
+        let original_index = fs::read(fixture.index_path()).unwrap();
+
+        assert_parse_index(write_inner_with_callbacks(
+            &fixture.paths,
+            test_write_input(node_id, "Updated title"),
+            KnowledgeWriteOptions {
+                bypass_reason: Some(KnowledgeBypassReason::Import),
+                ..KnowledgeWriteOptions::default()
+            },
+            SnapshotMode::Normal,
+            unexpected_snapshot_callback,
+            unexpected_event_callback,
+        ));
+
+        assert_eq!(fs::read(node_path).unwrap(), original_node);
+        assert_eq!(fs::read(fixture.index_path()).unwrap(), original_index);
+    }
+
+    #[test]
+    fn corrupt_index_rejects_write_create_without_creating_node_or_changing_index_bytes() {
+        let node_id = "fact_corrupt_write_create";
+        let fixture = corrupt_index_fixture(node_id, false);
+        let node_path = node_file_path(&fixture.paths, node_id);
+        let original_index = fs::read(fixture.index_path()).unwrap();
+
+        assert_parse_index(write_inner_with_callbacks(
+            &fixture.paths,
+            test_write_input(node_id, "Created title"),
+            KnowledgeWriteOptions {
+                bypass_reason: Some(KnowledgeBypassReason::Import),
+                ..KnowledgeWriteOptions::default()
+            },
+            SnapshotMode::Normal,
+            unexpected_snapshot_callback,
+            unexpected_event_callback,
+        ));
+
+        assert!(!node_path.exists());
+        assert_eq!(fs::read(fixture.index_path()).unwrap(), original_index);
+    }
+
+    #[test]
+    fn corrupt_index_rejects_bookmark_without_changing_node_or_index_bytes() {
+        let node_id = "fact_corrupt_bookmark";
+        let fixture = corrupt_index_fixture(node_id, true);
+        let node_path = node_file_path(&fixture.paths, node_id);
+        let original_node = fs::read(&node_path).unwrap();
+        let original_index = fs::read(fixture.index_path()).unwrap();
+
+        assert_parse_index(set_bookmark_with_callbacks(
+            &fixture.paths,
+            node_id,
+            true,
+            unexpected_snapshot_callback,
+            unexpected_event_callback,
+        ));
+
+        assert_eq!(fs::read(node_path).unwrap(), original_node);
+        assert_eq!(fs::read(fixture.index_path()).unwrap(), original_index);
+    }
+
+    #[test]
+    fn corrupt_index_rejects_correction_without_changing_node_or_index_bytes() {
+        let node_id = "fact_corrupt_correction";
+        let fixture = corrupt_index_fixture(node_id, true);
+        let node_path = node_file_path(&fixture.paths, node_id);
+        let original_node = fs::read(&node_path).unwrap();
+        let original_index = fs::read(fixture.index_path()).unwrap();
+
+        assert_parse_index(correct_node_with_callbacks(
+            &fixture.paths,
+            node_id,
+            KnowledgeCorrectionPatch {
+                title: Some("Corrected title".to_string()),
+                summary: None,
+                content: None,
+                confidence: None,
+            },
+            unexpected_snapshot_callback,
+            unexpected_event_callback,
+        ));
+
+        assert_eq!(fs::read(node_path).unwrap(), original_node);
+        assert_eq!(fs::read(fixture.index_path()).unwrap(), original_index);
+    }
+
+    #[test]
+    fn corrupt_index_rejects_delete_without_removing_node_or_changing_index_bytes() {
+        let node_id = "fact_corrupt_delete";
+        let fixture = corrupt_index_fixture(node_id, true);
+        let node_path = node_file_path(&fixture.paths, node_id);
+        let original_node = fs::read(&node_path).unwrap();
+        let original_index = fs::read(fixture.index_path()).unwrap();
+
+        assert_parse_index(delete_node_with_callbacks(
+            &fixture.paths,
+            node_id,
+            unexpected_snapshot_callback,
+            unexpected_event_callback,
+        ));
+
+        assert!(node_path.is_file());
+        assert_eq!(fs::read(node_path).unwrap(), original_node);
+        assert_eq!(fs::read(fixture.index_path()).unwrap(), original_index);
+    }
+
+    #[test]
+    fn corrupt_second_index_read_rejects_auto_flip_before_node_write() {
+        let node_id = "fact_corrupt_auto_flip";
+        let fixture = TempKnowledge::new();
+        fs::create_dir_all(nodes_dir(&fixture.paths)).unwrap();
+        let mut node = test_node(node_id);
+        node.access_count = DEFAULT_BOOKMARK_THRESHOLD - 1;
+        let node_path = node_file_path(&fixture.paths, node_id);
+        atomic_write_json(&node_path, &node).unwrap();
+        install_test_index(
+            &fixture,
+            TestIndexFormat::Current,
+            vec![index_entry_from_node(&node)],
+        );
+
+        // Model an index becoming corrupt after query_inner's successful initial read;
+        // increment_access_count's flip-only read is the unsafe second-read boundary.
+        assert_eq!(read_index(&fixture.paths).unwrap().entries.len(), 1);
+        fs::write(fixture.index_path(), CORRUPT_INDEX_BYTES).unwrap();
+        let original_node = fs::read(&node_path).unwrap();
+
+        assert_parse_index(increment_access_count(&fixture.paths, node_id, None));
+
+        assert_eq!(fs::read(node_path).unwrap(), original_node);
+        assert_eq!(fs::read(fixture.index_path()).unwrap().as_slice(), CORRUPT_INDEX_BYTES);
+    }
+
+    #[test]
+    fn successful_mutations_preserve_missing_current_and_legacy_index_reading() {
+        let formats = [
+            TestIndexFormat::Missing,
+            TestIndexFormat::Current,
+            TestIndexFormat::Legacy,
+        ];
+        let mutations = [
+            TestMutation::WriteCreate,
+            TestMutation::WriteUpdate,
+            TestMutation::Bookmark,
+            TestMutation::Correct,
+            TestMutation::Delete,
+        ];
+
+        for format in formats {
+            for mutation in mutations {
+                let node_id = format!("fact_success_{format:?}_{mutation:?}").to_ascii_lowercase();
+                let fixture = TempKnowledge::new();
+                fs::create_dir_all(nodes_dir(&fixture.paths)).unwrap();
+                let starts_with_node = !matches!(mutation, TestMutation::WriteCreate);
+                let node = test_node(&node_id);
+                if starts_with_node {
+                    atomic_write_json(&node_file_path(&fixture.paths, &node_id), &node).unwrap();
+                }
+                let entries = if starts_with_node && format != TestIndexFormat::Missing {
+                    vec![index_entry_from_node(&node)]
+                } else {
+                    Vec::new()
+                };
+                install_test_index(&fixture, format, entries);
+
+                match mutation {
+                    TestMutation::WriteCreate => {
+                        let result = write_inner_with_callbacks(
+                            &fixture.paths,
+                            test_write_input(&node_id, "Created title"),
+                            KnowledgeWriteOptions {
+                                bypass_reason: Some(KnowledgeBypassReason::Import),
+                                ..KnowledgeWriteOptions::default()
+                            },
+                            SnapshotMode::Normal,
+                            test_snapshot_callback,
+                            test_event_callback,
+                        )
+                        .unwrap();
+                        assert!(result.ok && result.created);
+                    }
+                    TestMutation::WriteUpdate => {
+                        let result = write_inner_with_callbacks(
+                            &fixture.paths,
+                            test_write_input(&node_id, "Updated title"),
+                            KnowledgeWriteOptions {
+                                bypass_reason: Some(KnowledgeBypassReason::Import),
+                                ..KnowledgeWriteOptions::default()
+                            },
+                            SnapshotMode::Normal,
+                            test_snapshot_callback,
+                            test_event_callback,
+                        )
+                        .unwrap();
+                        assert!(result.ok && !result.created);
+                    }
+                    TestMutation::Bookmark => assert!(set_bookmark_with_callbacks(
+                        &fixture.paths,
+                        &node_id,
+                        true,
+                        test_snapshot_callback,
+                        test_event_callback,
+                    )
+                    .unwrap()),
+                    TestMutation::Correct => assert!(correct_node_with_callbacks(
+                        &fixture.paths,
+                        &node_id,
+                        KnowledgeCorrectionPatch {
+                            title: Some("Corrected title".to_string()),
+                            summary: None,
+                            content: None,
+                            confidence: None,
+                        },
+                        test_snapshot_callback,
+                        test_event_callback,
+                    )
+                    .unwrap()),
+                    TestMutation::Delete => assert!(delete_node_with_callbacks(
+                        &fixture.paths,
+                        &node_id,
+                        test_snapshot_callback,
+                        test_event_callback,
+                    )
+                    .unwrap()),
+                }
+
+                let index = read_index(&fixture.paths).unwrap();
+                let entry = index.entries.iter().find(|entry| entry.node_id == node_id);
+                let expected_entry = match mutation {
+                    TestMutation::WriteCreate | TestMutation::WriteUpdate => true,
+                    TestMutation::Bookmark | TestMutation::Correct => {
+                        format != TestIndexFormat::Missing
+                    }
+                    TestMutation::Delete => false,
+                };
+                assert_eq!(entry.is_some(), expected_entry, "{format:?} / {mutation:?}");
+                if let Some(entry) = entry {
+                    match mutation {
+                        TestMutation::WriteCreate => assert_eq!(entry.title, "Created title"),
+                        TestMutation::WriteUpdate => assert_eq!(entry.title, "Updated title"),
+                        TestMutation::Bookmark => assert!(entry.bookmarked),
+                        TestMutation::Correct => assert_eq!(entry.title, "Corrected title"),
+                        TestMutation::Delete => unreachable!(),
+                    }
+                }
+                assert_eq!(
+                    node_file_path(&fixture.paths, &node_id).is_file(),
+                    !matches!(mutation, TestMutation::Delete),
+                    "{format:?} / {mutation:?} node state",
+                );
+            }
+        }
     }
 }
 
@@ -1036,38 +1714,64 @@ fn create_knowledge_snapshot(
 fn read_registry(paths: &CodeDwellerPaths) -> CommandResult<KnowledgeRegistry> {
     ensure_dirs(paths)?;
     let path = registry_path(paths);
-    if !path.is_file() {
-        let registry = default_registry();
-        atomic_write_json(&path, &registry)?;
-        return Ok(registry);
-    }
-    let raw = fs::read_to_string(&path)
-        .map_err(|error| CommandError::KnowledgeFailed(format!("read registry: {error}")))?;
-    match serde_json::from_str::<KnowledgeRegistry>(&raw) {
-        Ok(registry) => Ok(registry),
-        Err(_) => Ok(default_registry()),
-    }
+    let raw = match fs::read_to_string(&path) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let registry = default_registry();
+            atomic_write_json(&path, &registry)?;
+            return Ok(registry);
+        }
+        Err(error) => {
+            return Err(CommandError::KnowledgeFailed(format!(
+                "read registry {}: {error}",
+                path.display()
+            )));
+        }
+    };
+    serde_json::from_str::<KnowledgeRegistry>(&raw).map_err(|error| {
+        CommandError::KnowledgeFailed(format!("parse registry {}: {error}", path.display()))
+    })
 }
 
 fn read_index(paths: &CodeDwellerPaths) -> CommandResult<IndexFile> {
     ensure_dirs(paths)?;
     let path = index_path(paths);
-    if !path.is_file() {
-        return Ok(IndexFile {
-            entries: Vec::new(),
-        });
+    let raw = match fs::read_to_string(&path) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok(IndexFile {
+                entries: Vec::new(),
+            });
+        }
+        Err(error) => {
+            return Err(CommandError::KnowledgeFailed(format!(
+                "read index {}: {error}",
+                path.display()
+            )));
+        }
+    };
+
+    // Keep typed parsing on the original bytes so duplicate fields are rejected.
+    // Serde also accepts positional arrays for structs; those are not our current format.
+    let current_parse = if raw.trim_start().starts_with('{') {
+        serde_json::from_str::<IndexFile>(&raw).map_err(|error| error.to_string())
+    } else {
+        Err("expected a JSON object for the current index format".to_string())
+    };
+    let current_error = match current_parse {
+        Ok(index) => return Ok(index),
+        Err(error) => error,
+    };
+
+    match serde_json::from_str::<Vec<KnowledgeIndexEntry>>(&raw) {
+        Ok(entries) => Ok(IndexFile { entries }),
+        Err(legacy_error) => Err(CommandError::KnowledgeFailed(format!(
+            "parse index {}: current format: {}; legacy format: {}",
+            path.display(),
+            current_error,
+            legacy_error
+        ))),
     }
-    let raw = fs::read_to_string(&path)
-        .map_err(|error| CommandError::KnowledgeFailed(format!("read index: {error}")))?;
-    if let Ok(index) = serde_json::from_str::<IndexFile>(&raw) {
-        return Ok(index);
-    }
-    if let Ok(entries) = serde_json::from_str::<Vec<KnowledgeIndexEntry>>(&raw) {
-        return Ok(IndexFile { entries });
-    }
-    Ok(IndexFile {
-        entries: Vec::new(),
-    })
 }
 
 fn read_node_file_raw(

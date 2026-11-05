@@ -8,38 +8,60 @@
 //   - writes the updated timeline back onto the host chat message.
 //
 // Correlation rule: the host message is taken from the backend-provided
-// `hostMessageId`. `requestId`/`taskId`/`toolCallId` are used only as lookup
+// `hostMessageId`. `requestId`/`toolCallId` are used only as lookup
 // keys (e.g. to recover the host for a resolution event that carries only the
 // toolCallId). The host is never inferred from last task/request UI state.
 // ---------------------------------------------------------------------------
 
 import type { UnlistenFn } from "@tauri-apps/api/event";
 import { listenExecutionEvents, type ExecutionEvent } from "../ipc/executionStream";
-import { useChatHistoryStore } from "./chatHistoryStore";
-import { subscribeReasoningProgress, useStreamingMessageStore } from "./streamingMessageStore";
+import {
+  routeAssistantRenderSegmentRollover,
+} from "../lib/assistantRenderSegments";
+import {
+  reconcileProvisionalContent,
+  uiModelActionSessionId,
+  updateAssistantMessageForSession,
+  type ChatHistoryStore,
+  type ChatHistoryStoreHook,
+} from "./chatHistoryStore";
+import { allLiveChatHistoryStores, findLiveChatHistoryStore } from "./surfaceFocusStore";
+import { subscribeReasoningStream, useStreamingMessageStore } from "./streamingMessageStore";
 import { submitOrdered } from "../lib/timelineSequencer";
 import {
   appendArtifactLink,
   applyDiffCardEvent,
+  applyImageCardEvent,
   applyToolEvent,
   ensureTimeline,
   findToolCall,
   flushProgress,
+  upsertOpenReasoning,
   eventSequence,
   normalizeDiffCardEvent,
+  normalizeImageCardEvent,
   normalizeExecutionEvent,
   proseMatchesArtifact,
   pruneTimelineForRetention,
   type DiffCardEvent,
+  type ImageCardEvent,
   type NormalizedToolEvent,
   type ToolTimelineHost,
   type ToolTimelineSource,
 } from "../lib/toolTimeline";
-import { useCodeModeStore } from "./codeModeStore";
-import { usePlanArtifactStore } from "./planArtifactStore";
+import { findCodeModeStore } from "./codeModeStore";
+import { planProjectionForSession, usePlanArtifactStore } from "./planArtifactStore";
+import { useSessionRuntimeStore, type SessionRuntimeProjection } from "./sessionRuntimeStore";
 
 let unlisten: UnlistenFn | null = null;
-let unlistenReasoningProgress: (() => void) | null = null;
+let unlistenReasoningStream: (() => void) | null = null;
+
+// The reasoning row each host message is currently writing into. A tool call
+// ends the round, so the pointer is dropped there and the next reasoning token
+// opens a fresh row — which is what keeps one round's thinking from growing
+// into the next one's.
+const openReasoningRowByHost = new Map<string, string>();
+let reasoningRowOrdinal = 0;
 
 // toolCallId -> hostMessageId, populated from events that carry the backend
 // hostMessageId (started/permissionRequested/executed) so later resolution
@@ -60,64 +82,217 @@ function runStatusFrom(event: ExecutionEvent): { requestId?: string; status?: st
   };
 }
 
+function liveRunFor(
+  state: ChatHistoryStore,
+  hostMessageId?: string,
+  requestId?: string,
+  sessionId?: string,
+) {
+  if (sessionId) {
+    const run = state.liveRuns[sessionId];
+    return run && (
+      (hostMessageId && run.assistantMessageId === hostMessageId) ||
+      (requestId && run.requestId === requestId)
+    ) ? run : undefined;
+  }
+  if (hostMessageId) {
+    return Object.values(state.liveRuns).find((run) => run.assistantMessageId === hostMessageId);
+  }
+  const ownerSessionId = runtimeSessionForRequest(requestId);
+  return ownerSessionId ? state.liveRuns[ownerSessionId] : undefined;
+}
+
+function runtimeSessionForRequest(requestId?: string): string | null {
+  if (!requestId) return null;
+  const runtime = useSessionRuntimeStore.getState();
+  for (const [sessionId, projection] of Object.entries(runtime.bySession)) {
+    if (projection.foregroundRequestId === requestId) return sessionId;
+  }
+  return null;
+}
+
+function runtimeForEvent(sessionId?: string, requestId?: string): SessionRuntimeProjection | undefined {
+  const runtime = useSessionRuntimeStore.getState();
+  if (sessionId) return runtime.bySession[sessionId];
+  const ownerSessionId = runtimeSessionForRequest(requestId);
+  return ownerSessionId ? runtime.bySession[ownerSessionId] : undefined;
+}
+
+/**
+ * The store owning this event, or null when nothing mounted owns it.
+ *
+ * Null is a real answer: a lifecycle event can arrive for a session no surface
+ * is currently showing. The previous shape ended in the module-scope store, so
+ * an unowned event was written into whichever session happened to be there.
+ */
+export function chatStoreForEvent(
+  eventSessionId?: string,
+  hostMessageId?: string,
+  requestId?: string,
+): ChatHistoryStoreHook | null {
+  const owns = (store: ChatHistoryStoreHook) => {
+    const state = store.getState();
+    const ownsSession = Boolean(
+      eventSessionId && (
+        uiModelActionSessionId(state) === eventSessionId ||
+        state.liveRuns[eventSessionId] ||
+        state.detachedMessages[eventSessionId] ||
+        state.detachedSessionMetadata[eventSessionId]
+      ),
+    );
+    const ownsHost = Boolean(
+      hostMessageId && (
+        state.messages.some((message) => message.id === hostMessageId) ||
+        Object.values(state.detachedMessages).some((messages) =>
+          messages.some((message) => message.id === hostMessageId),
+        )
+      ),
+    );
+    const ownsRequest = Boolean(
+      requestId && Object.values(state.liveRuns).some((run) => run.requestId === requestId),
+    );
+    return { ownsSession, ownsHost, ownsRequest };
+  };
+  const satisfied = ({ ownsSession, ownsHost, ownsRequest }: ReturnType<typeof owns>) =>
+    eventSessionId
+      ? ownsSession && (ownsHost || ownsRequest || (!hostMessageId && !requestId))
+      : ownsHost || ownsRequest;
+
+  // The backend session id is authoritative. Resolve the registered store
+  // directly instead of scanning every mounted transcript for each event.
+  if (eventSessionId) {
+    const direct = findLiveChatHistoryStore(eventSessionId);
+    if (direct && satisfied(owns(direct))) return direct;
+  }
+
+  // Fallback scan for legacy events that predate session stamping.
+  for (const store of allLiveChatHistoryStores()) {
+    if (satisfied(owns(store))) return store;
+  }
+  return eventSessionId ? findLiveChatHistoryStore(eventSessionId) : null;
+}
+function ownerSessionForMessage(
+  store: ChatHistoryStoreHook,
+  messageId: string,
+  eventSessionId?: string,
+): string | null {
+  const state = store.getState();
+  if (eventSessionId) return eventSessionId;
+  const live = liveRunFor(state, messageId);
+  if (live) return live.sessionId;
+  for (const [sessionId, messages] of Object.entries(state.detachedMessages)) {
+    if (messages.some((message) => message.id === messageId)) return sessionId;
+  }
+  return state.messages.some((message) => message.id === messageId) ? state.sessionId : null;
+}
+
 function markAnswerStarted(event: ExecutionEvent): boolean {
   const status = runStatusFrom(event);
   if (status?.status !== "answer_started") return false;
-  const state = useChatHistoryStore.getState();
+  const eventSessionId = str(event.sessionId) ?? str(event.session_id);
+  const store = chatStoreForEvent(eventSessionId, undefined, status.requestId);
+  // Nothing mounted owns this session: the run belongs to a surface that is not
+  // open. Report it handled rather than writing it into an unrelated session.
+  if (!store) return true;
+  const state = store.getState();
+  const runtime = runtimeForEvent(eventSessionId, status.requestId);
+  const live = liveRunFor(state, undefined, status.requestId, eventSessionId ?? runtimeSessionForRequest(status.requestId) ?? undefined);
   const hostMessageId =
     str(event.hostMessageId) ??
-    (status.requestId && status.requestId === state.activeRequestId ? state.activeAssistantMessageId : null);
+    live?.assistantMessageId ??
+    (runtime && runtime.foregroundRequestId === status.requestId ? runtime.streamingMessageId : null);
   if (!hostMessageId) return true;
-  useChatHistoryStore.setState((state) => {
-    const index = state.messages.findIndex((message) => message.id === hostMessageId);
-    if (index < 0) return {};
-    const message = state.messages[index];
-    if (message.answerStarted === true) return {};
-    const messages = state.messages.slice();
-    messages[index] = { ...message, answerStarted: true };
-    return { messages };
+  const ownerSessionId = ownerSessionForMessage(store, hostMessageId, eventSessionId);
+  store.setState((state) => {
+    const source = ownerSessionId !== null && state.sessionId !== ownerSessionId
+      ? state.detachedMessages[ownerSessionId] ?? []
+      : state.messages;
+    const message = source.find((entry) => entry.id === hostMessageId);
+    // Duplicate events are refused here, BEFORE any reconciliation: a repeated
+    // answer_started is a lifecycle echo of a turn already marked started, not
+    // evidence that it resumed.
+    if (!message || message.answerStarted === true) return {};
+    return updateAssistantMessageForSession(
+      state,
+      ownerSessionId,
+      hostMessageId,
+      (entry) => reconcileProvisionalContent(
+        { ...entry, answerStarted: true },
+        { messageId: hostMessageId, requestId: status.requestId },
+      ),
+    );
   });
   return true;
 }
 
-function resolveHostMessageId(event: NormalizedToolEvent): string | null {
+function resolveHostMessageId(
+  event: NormalizedToolEvent,
+  eventSessionId: string | undefined,
+  store: ChatHistoryStoreHook,
+): string | null {
   const fromEvent = event.correlation.hostMessageId;
   if (fromEvent) {
-    if (event.kind !== "checkpoint") hostByToolCall.set(event.toolCallId, fromEvent);
+    if (
+      event.kind !== "checkpoint" &&
+      event.kind !== "compactionRequired" &&
+      event.kind !== "anchor"
+    ) {
+      hostByToolCall.set(event.toolCallId, fromEvent);
+    }
     return fromEvent;
   }
-  if (event.kind === "checkpoint") {
-    const state = useChatHistoryStore.getState();
-    if (event.correlation.requestId && event.correlation.requestId === state.activeRequestId) {
-      return state.activeAssistantMessageId ?? null;
+  // Standalone rows: no tool call to correlate through, so they bind to the
+  // assistant message of the run that is currently streaming.
+  if (
+    event.kind === "checkpoint" ||
+    event.kind === "compactionRequired" ||
+    event.kind === "anchor"
+  ) {
+    const state = store.getState();
+    if (event.correlation.requestId) {
+      const runtime = runtimeForEvent(eventSessionId, event.correlation.requestId);
+      const live = liveRunFor(
+        state,
+        undefined,
+        event.correlation.requestId,
+        eventSessionId ?? runtimeSessionForRequest(event.correlation.requestId) ?? undefined,
+      );
+      if (live?.assistantMessageId) return live.assistantMessageId;
+      if (runtime?.foregroundRequestId === event.correlation.requestId) {
+        return runtime.streamingMessageId ?? null;
+      }
     }
     return null;
   }
   return hostByToolCall.get(event.toolCallId) ?? null;
 }
 
-function hostFor(messageId: string, event: NormalizedToolEvent): ToolTimelineHost {
-  const { requestId, taskId } = event.correlation;
+function hostFor(messageId: string, event: NormalizedToolEvent, store: ChatHistoryStoreHook): ToolTimelineHost {
+  const { requestId } = event.correlation;
   const source: ToolTimelineSource = requestId
     ? "chat"
-    : useChatHistoryStore.getState().interactionMode === "code"
+    : store.getState().interactionMode === "code"
       ? "code"
       : "agentic";
-  return { messageId, source, requestId, taskId };
+  return { messageId, source, requestId };
 }
 
 // Prose accumulated before a tool call (chat only). Sourced from the streaming
 // store, which moves it OUT of the model-facing content (advancing its flush
 // watermark) so the same prose can never be both timeline narration and
 // next-turn model context. Tool I/O never flows through here.
-function pendingProseFor(hostMessageId: string, isNewRow: boolean): { prose: string; modelFacingContent: string | null } {
-  if (!isNewRow) return { prose: "", modelFacingContent: null };
+function pendingProseFor(
+  hostMessageId: string,
+  isNewRow: boolean,
+): { prose: string; modelFacingContent: string | null } {
+  const empty = { prose: "", modelFacingContent: null };
+  if (!isNewRow) return empty;
   const streaming = useStreamingMessageStore.getState();
-  if (streaming.activeMessageId !== hostMessageId) return { prose: "", modelFacingContent: null };
-  const prose = streaming.commitProgressFlush();
+  if (!streaming.hasStream(hostMessageId)) return empty;
+  const prose = streaming.commitProgressFlush(hostMessageId);
   return {
     prose,
-    modelFacingContent: prose ? streaming.modelFacingContent() : null,
+    modelFacingContent: prose ? streaming.modelFacingContent(hostMessageId) : null,
   };
 }
 
@@ -126,90 +301,152 @@ function pendingProseFor(hostMessageId: string, isNewRow: boolean): { prose: str
 // descriptor to insert instead of the verbatim blob; otherwise null.
 function planArtifactLinkFor(
   prose: string,
+  sessionId: string | null,
 ): { artifactType: "implementation_plan"; label: string; planId?: string } | null {
-  const plan = usePlanArtifactStore.getState().current;
+  // The plan this prose might be quoting is the one belonging to the session
+  // that produced it, not whichever plan was last projected.
+  const plan = planProjectionForSession(usePlanArtifactStore.getState(), sessionId).current;
   if (!plan || !plan.markdown) return null;
   if (!proseMatchesArtifact(prose, plan.markdown)) return null;
   return { artifactType: "implementation_plan", label: "Implementation plan", planId: plan.planId };
 }
 
-function applyEvent(event: NormalizedToolEvent): void {
-  const hostMessageId = resolveHostMessageId(event);
+function applyEvent(event: NormalizedToolEvent, eventSessionId?: string): void {
+  const initialStore = chatStoreForEvent(eventSessionId, event.correlation.hostMessageId, event.correlation.requestId);
+  if (!initialStore) return; // no mounted owner -> drop rather than misattribute.
+  const hostMessageId = resolveHostMessageId(event, eventSessionId, initialStore);
   if (!hostMessageId) return; // no backend-owned host -> cannot correlate; drop.
-  useChatHistoryStore.setState((state) => {
-    const index = state.messages.findIndex((message) => message.id === hostMessageId);
-    if (index < 0) return {};
-    const message = state.messages[index];
+  const store = chatStoreForEvent(eventSessionId, hostMessageId, event.correlation.requestId);
+  if (!store) return;
+  const ownerSessionId = ownerSessionForMessage(store, hostMessageId, eventSessionId);
+  store.setState((state) => {
+    const source = ownerSessionId !== null && state.sessionId !== ownerSessionId
+      ? state.detachedMessages[ownerSessionId] ?? []
+      : state.messages;
+    const message = source.find((entry) => entry.id === hostMessageId);
+    if (!message) return {};
     const existing = message.toolTimeline;
-    const isNewRow = event.kind === "checkpoint" ? true : !existing || !findToolCall(existing, event.toolCallId);
+    const isNewRow =
+      event.kind === "checkpoint" ||
+      event.kind === "compactionRequired" ||
+      event.kind === "anchor"
+        ? true
+        : !existing || !findToolCall(existing, event.toolCallId);
     const flush = pendingProseFor(hostMessageId, isNewRow);
-    let base = ensureTimeline(existing, hostFor(hostMessageId, event));
+    let base = ensureTimeline(existing, hostFor(hostMessageId, event, store));
     // PLAN-GATE-001: once the accepted plan has been captured as an artifact
     // (Viewport → Artifacts), do not dump its full markdown into Task Work as a
     // progress blob. Replace that one flush with a compact clickable link; all
     // other pre-tool narration flushes normally.
-    const planLink = flush.prose ? planArtifactLinkFor(flush.prose) : null;
+    const planLink = flush.prose ? planArtifactLinkFor(flush.prose, ownerSessionId) : null;
     const proseToFlush = planLink ? "" : flush.prose;
     if (planLink) base = appendArtifactLink(base, planLink);
     // Retention bound: full payloads live only in the recent window; older
     // terminal rows collapse to summaries (details re-fetchable from the
     // backend execution log). Keeps a multi-thousand-tool run from growing
     // the webview heap without bound.
-    const nextTimeline = pruneTimelineForRetention(applyToolEvent(base, event, proseToFlush));
-    const messages = state.messages.slice();
-    messages[index] = {
-      ...message,
-      ...(flush.modelFacingContent !== null ? { content: flush.modelFacingContent } : {}),
-      toolTimeline: nextTimeline,
-    };
-    return { messages };
+    const nextTimeline = pruneTimelineForRetention(
+      applyToolEvent(base, event, proseToFlush),
+    );
+    if (nextTimeline === existing && flush.modelFacingContent === null) return {};
+    return updateAssistantMessageForSession(
+      state,
+      ownerSessionId,
+      hostMessageId,
+      (entry) => {
+        const nextContent = flush.modelFacingContent !== null ? flush.modelFacingContent : entry.content;
+        // A GENUINELY NEW row for the same host turn is a resume: the turn is
+        // still executing, so a recovery placeholder restored from an earlier
+        // interruption must stop claiming it died. Duplicate lifecycle and
+        // resolution events take the `isNewRow === false` path and change
+        // nothing, so an echo can never reconcile a turn that stayed abandoned.
+        const resumed = isNewRow
+          ? reconcileProvisionalContent(entry, {
+              messageId: hostMessageId,
+              requestId: event.correlation.requestId,
+            }, nextContent)
+          : entry;
+        return {
+          ...resumed,
+          ...(flush.modelFacingContent !== null ? { content: flush.modelFacingContent } : {}),
+          toolTimeline: nextTimeline,
+        };
+      },
+    );
   });
 }
 
 // Inline diff cards are correlated to the assistant turn that produced the
 // edit. The backend now threads the originating turn id onto the diff events
-// (hostMessageId); the active assistant message is only a fallback for events
-// with no provenance (e.g. manual/frontend-registered diffs). This keeps a card
-// attached to its turn even if it arrives after streaming state has moved on.
-function applyDiffCard(event: DiffCardEvent): void {
-  const hostMessageId = event.hostMessageId ?? useChatHistoryStore.getState().activeAssistantMessageId;
+// (hostMessageId); when provenance is absent, the session runtime projection is
+// the only fallback. A different session's active assistant is never borrowed.
+function applyDiffCard(event: DiffCardEvent, eventSessionId?: string): void {
+  // The edit already told us whose workspace changed, so that session's Code
+  // Mode state refreshes its undo ledger now instead of waiting for the
+  // filesystem watcher to notice a write the app itself made. The card's
+  // Keep/Undo state is read from `appliedDiffs`, so the wait was the bug.
+  //
+  // It re-fetches rather than inserting `event`: the backend collapses repeat
+  // edits of one file to the earliest snapshot, so undo returns to the
+  // session's original version. The event describes a single write and knows
+  // nothing about that collapse.
+  if (event.lifecycle === "applied" || event.lifecycle === "undone") {
+    void findCodeModeStore(eventSessionId ?? null)?.getState().refreshAppliedDiffs();
+  }
+  const runtime = runtimeForEvent(eventSessionId);
+  const hostMessageId = event.hostMessageId ?? runtime?.streamingMessageId;
   if (!hostMessageId) return;
-  useChatHistoryStore.setState((state) => {
-    const index = state.messages.findIndex((message) => message.id === hostMessageId);
-    if (index < 0) return {};
-    const message = state.messages[index];
+  const store = chatStoreForEvent(eventSessionId, hostMessageId, runtime?.foregroundRequestId ?? undefined);
+  if (!store) return; // unowned by any mounted surface -> drop.
+  const ownerSessionId = ownerSessionForMessage(store, hostMessageId, eventSessionId);
+  store.setState((state) => {
+    const source = ownerSessionId !== null && state.sessionId !== ownerSessionId
+      ? state.detachedMessages[ownerSessionId] ?? []
+      : state.messages;
+    const message = source.find((entry) => entry.id === hostMessageId);
+    if (!message) return {};
     const base = ensureTimeline(message.toolTimeline, {
       messageId: hostMessageId,
       source: state.interactionMode === "code" ? "code" : "chat",
-      requestId: state.activeRequestId ?? undefined,
+      requestId: runtime?.foregroundRequestId ?? undefined,
     });
-    const messages = state.messages.slice();
-    messages[index] = { ...message, toolTimeline: applyDiffCardEvent(base, event) };
-    return { messages };
+    return updateAssistantMessageForSession(
+      state,
+      ownerSessionId,
+      hostMessageId,
+      (entry) => ({ ...entry, toolTimeline: applyDiffCardEvent(base, event) }),
+    );
   });
 }
 
-function applyReasoningProgress(hostMessageId: string, snippets: string[]): void {
-  if (snippets.length === 0) return;
-  useChatHistoryStore.setState((state) => {
-    const index = state.messages.findIndex((message) => message.id === hostMessageId);
-    if (index < 0) return {};
-    const message = state.messages[index];
-    let timeline = ensureTimeline(message.toolTimeline, {
+/** Generated-image cards ride the same host-message upsert as diff cards. The
+ *  backend stamps `hostMessageId` on every image event; an owning session's
+ *  runtime projection is the fallback for a turn that has not threaded it. */
+function applyImageCard(event: ImageCardEvent, eventSessionId?: string): void {
+  const runtime = runtimeForEvent(eventSessionId);
+  const hostMessageId = event.hostMessageId ?? runtime?.streamingMessageId;
+  if (!hostMessageId) return;
+  const store = chatStoreForEvent(eventSessionId, hostMessageId, runtime?.foregroundRequestId ?? undefined);
+  if (!store) return; // unowned by any mounted surface -> drop.
+  const ownerSessionId = ownerSessionForMessage(store, hostMessageId, eventSessionId);
+  store.setState((state) => {
+    const source = ownerSessionId !== null && state.sessionId !== ownerSessionId
+      ? state.detachedMessages[ownerSessionId] ?? []
+      : state.messages;
+    const message = source.find((entry) => entry.id === hostMessageId);
+    if (!message) return {};
+    const base = ensureTimeline(message.toolTimeline, {
       messageId: hostMessageId,
       source: state.interactionMode === "code" ? "code" : "chat",
-      requestId: state.activeRequestId ?? undefined,
+      requestId: runtime?.foregroundRequestId ?? undefined,
     });
-    for (const snippet of snippets) timeline = flushProgress(timeline, snippet);
-    const messages = state.messages.slice();
-    messages[index] = { ...message, toolTimeline: timeline };
-    return { messages };
+    return updateAssistantMessageForSession(
+      state,
+      ownerSessionId,
+      hostMessageId,
+      (entry) => ({ ...entry, toolTimeline: applyImageCardEvent(base, event) }),
+    );
   });
-}
-
-function ensureReasoningProgressSubscription(): void {
-  if (unlistenReasoningProgress) return;
-  unlistenReasoningProgress = subscribeReasoningProgress(applyReasoningProgress);
 }
 
 // PLAN-GATE-001: when the plan artifact is created, collapse the plan markdown
@@ -217,6 +454,55 @@ function ensureReasoningProgressSubscription(): void {
 // away — not only at the first tool event (which never arrives while the run is
 // parked at the acceptance gate). Compares against the event's own markdown so
 // there is no ordering dependency on the plan artifact store's listener.
+/**
+ * Write the round's thinking into its row on the timeline, as it arrives.
+ *
+ * `roundReasoning` is the whole of the current round every time, so this is a
+ * rewrite rather than an append — which is what lets a transport rewind shorten
+ * the row, or empty it away, without this side keeping any record of what it
+ * already drew.
+ */
+function applyReasoningStream(
+  hostMessageId: string,
+  roundReasoning: string,
+  closed: boolean,
+): void {
+  if (closed) {
+    // The round ended. Leave its row alone and let the next token open another.
+    openReasoningRowByHost.delete(hostMessageId);
+    return;
+  }
+  const store = chatStoreForEvent(undefined, hostMessageId);
+  if (!store) return; // host message belongs to no mounted transcript.
+  if (!roundReasoning.trim() && !openReasoningRowByHost.has(hostMessageId)) return;
+  const ownerSessionId = ownerSessionForMessage(store, hostMessageId);
+  const rowId = openReasoningRowByHost.get(hostMessageId)
+    ?? `reasoning-${hostMessageId}-${++reasoningRowOrdinal}`;
+  openReasoningRowByHost.set(hostMessageId, rowId);
+  store.setState((state) => {
+    const source = ownerSessionId !== null && state.sessionId !== ownerSessionId
+      ? state.detachedMessages[ownerSessionId] ?? []
+      : state.messages;
+    const message = source.find((entry) => entry.id === hostMessageId);
+    if (!message) return {};
+    const base = ensureTimeline(message.toolTimeline, {
+      messageId: hostMessageId,
+      source: state.interactionMode === "code" ? "code" : "chat",
+      requestId: ownerSessionId
+        ? useSessionRuntimeStore.getState().bySession[ownerSessionId]?.foregroundRequestId ?? undefined
+        : undefined,
+    });
+    const timeline = upsertOpenReasoning(base, rowId, roundReasoning);
+    if (timeline === message.toolTimeline) return {};
+    return updateAssistantMessageForSession(
+      state,
+      ownerSessionId,
+      hostMessageId,
+      (entry) => ({ ...entry, toolTimeline: timeline }),
+    );
+  });
+}
+
 function applyPlanArtifactCollapse(event: ExecutionEvent): boolean {
   const eventType = str(event.eventType) ?? str(event.event_type) ?? str(event.type);
   if (eventType !== "planArtifactCreated") return false;
@@ -225,31 +511,49 @@ function applyPlanArtifactCollapse(event: ExecutionEvent): boolean {
   const planId = str(payload.planId);
   const requestId = str(payload.requestId) ?? str(event.requestId);
   if (!markdown) return true;
-  const chat = useChatHistoryStore.getState();
+  const eventSessionId = str(event.sessionId) ?? str(event.session_id);
+  const store = chatStoreForEvent(eventSessionId, undefined, requestId);
+  if (!store) return true; // handled: no mounted surface owns this session.
+  const chat = store.getState();
+  const runtime = runtimeForEvent(eventSessionId, requestId);
+  const live = liveRunFor(
+    chat,
+    undefined,
+    requestId,
+    eventSessionId ?? runtimeSessionForRequest(requestId) ?? undefined,
+  );
   const hostMessageId =
-    requestId && requestId === chat.activeRequestId ? chat.activeAssistantMessageId : null;
+    str(event.hostMessageId) ??
+    live?.assistantMessageId ??
+    (runtime && runtime.foregroundRequestId === requestId ? runtime.streamingMessageId : null);
   if (!hostMessageId) return true;
-  useChatHistoryStore.setState((state) => {
-    const index = state.messages.findIndex((message) => message.id === hostMessageId);
-    if (index < 0) return {};
-    const message = state.messages[index];
+  const ownerSessionId = ownerSessionForMessage(store, hostMessageId, eventSessionId);
+  store.setState((state) => {
+    const source = ownerSessionId !== null && state.sessionId !== ownerSessionId
+      ? state.detachedMessages[ownerSessionId] ?? []
+      : state.messages;
+    const message = source.find((entry) => entry.id === hostMessageId);
+    if (!message) return {};
     const streaming = useStreamingMessageStore.getState();
     let contentUpdate: { content: string } | null = null;
     let matched = false;
-    if (streaming.activeMessageId === hostMessageId) {
+    if (streaming.hasStream(hostMessageId)) {
       // Streaming path: move the prose out of the model-facing content via the
       // watermark, exactly like a pre-tool flush.
-      const prose = streaming.commitProgressFlush();
+      const prose = streaming.commitProgressFlush(hostMessageId);
       if (!prose) return {};
       matched = proseMatchesArtifact(prose, markdown);
       let timeline = ensureTimeline(message.toolTimeline, hostForPlanCollapse(hostMessageId, requestId));
       timeline = matched
         ? appendArtifactLink(timeline, { artifactType: "implementation_plan", label: "Implementation plan", planId })
         : flushProgress(timeline, prose);
-      contentUpdate = { content: streaming.modelFacingContent() };
-      const messages = state.messages.slice();
-      messages[index] = { ...message, ...contentUpdate, toolTimeline: timeline };
-      return { messages };
+      contentUpdate = { content: streaming.modelFacingContent(hostMessageId) };
+      return updateAssistantMessageForSession(
+        state,
+        ownerSessionId,
+        hostMessageId,
+        (entry) => ({ ...entry, ...contentUpdate, toolTimeline: timeline }),
+      );
     }
     // Finalized path: the pass already committed its content to the message
     // (assistantFinalized precedes planArtifactCreated). Swap the verbatim plan
@@ -260,9 +564,12 @@ function applyPlanArtifactCollapse(event: ExecutionEvent): boolean {
       ensureTimeline(message.toolTimeline, hostForPlanCollapse(hostMessageId, requestId)),
       { artifactType: "implementation_plan", label: "Implementation plan", planId },
     );
-    const messages = state.messages.slice();
-    messages[index] = { ...message, content: "", toolTimeline: timeline };
-    return { messages };
+    return updateAssistantMessageForSession(
+      state,
+      ownerSessionId,
+      hostMessageId,
+      (entry) => ({ ...entry, content: "", toolTimeline: timeline }),
+    );
   });
   return true;
 }
@@ -274,17 +581,27 @@ function hostForPlanCollapse(messageId: string, requestId: string | undefined): 
 /** Single ingestion path: decode a raw execution event and apply it. Used by
  *  the live subscription and exercised directly by tests. */
 export function ingestExecutionEvent(event: ExecutionEvent): void {
-  useCodeModeStore.getState().recordObservedRead(event);
+  // Render-segment rollover is a chronology signal, not a workspace event: it
+  // says the request's Assistant render identity changed at a PostToolBatch
+  // Human-steer boundary. Route it before any session-scoped handling so the
+  // chat surface can rebind its live segment exactly once per roll.
+  if (routeAssistantRenderSegmentRollover(event)) return;
+  const eventSessionId = str(event.sessionId) ?? str(event.session_id);
+  findCodeModeStore(eventSessionId ?? null)?.getState().recordObservedRead(event);
   const diffCardEvent = normalizeDiffCardEvent(event);
-  if (diffCardEvent) applyDiffCard(diffCardEvent);
+  if (diffCardEvent) applyDiffCard(diffCardEvent, eventSessionId);
+  const imageCardEvent = normalizeImageCardEvent(event);
+  if (imageCardEvent) {
+    applyImageCard(imageCardEvent, eventSessionId);
+    return;
+  }
   if (markAnswerStarted(event)) return;
   if (applyPlanArtifactCollapse(event)) return;
   const normalized = normalizeExecutionEvent(event);
-  if (normalized) applyEvent(normalized);
+  if (normalized) applyEvent(normalized, eventSessionId);
 }
 
 export async function ensureToolTimelineSubscription(): Promise<void> {
-  ensureReasoningProgressSubscription();
   if (unlisten) return;
   unlisten = await listenExecutionEvents((event: ExecutionEvent) => {
     // Order tool events against the assistant token stream per run
@@ -298,8 +615,10 @@ export async function ensureToolTimelineSubscription(): Promise<void> {
       (typeof event.requestId === "string" && event.requestId) ||
       undefined;
     const seq = eventSequence(event);
-    const activeChatRequest = useChatHistoryStore.getState().activeRequestId;
-    if (!runId || seq === undefined || runId !== activeChatRequest) {
+    const eventSessionId = str(event.sessionId) ?? str(event.session_id);
+    const runtime = runtimeForEvent(eventSessionId, runId);
+    const foregroundRequestId = runtime?.foregroundRequestId;
+    if (!runId || seq === undefined || runId !== foregroundRequestId) {
       ingestExecutionEvent(event);
       return;
     }
@@ -310,15 +629,26 @@ export async function ensureToolTimelineSubscription(): Promise<void> {
 // Test/maintenance hook: clear the cross-event correlation cache.
 export function resetToolTimelineAssemblerState(): void {
   hostByToolCall.clear();
+  openReasoningRowByHost.clear();
+  reasoningRowOrdinal = 0;
 }
 
-ensureReasoningProgressSubscription();
+
+// Reasoning is written where it is read: the row opens on the first token of a
+// round and grows with it, rather than being staged elsewhere and moved once a
+// tool call ends the round.
+function ensureReasoningStreamSubscription(): void {
+  if (unlistenReasoningStream) return;
+  unlistenReasoningStream = subscribeReasoningStream(applyReasoningStream);
+}
+
+ensureReasoningStreamSubscription();
 
 if (import.meta.hot) {
   import.meta.hot.dispose(() => {
     unlisten?.();
     unlisten = null;
-    unlistenReasoningProgress?.();
-    unlistenReasoningProgress = null;
+    unlistenReasoningStream?.();
+    unlistenReasoningStream = null;
   });
 }

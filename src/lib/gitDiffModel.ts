@@ -28,6 +28,17 @@ export interface GitDiffFile {
   status: GitDiffFileStatus;
   metadata: GitDiffLine[];
   hunks: GitDiffLine[];
+  bodyOmitted?: boolean;
+  contentAvailable?: boolean;
+  contentComplete?: boolean;
+  sizeBytes?: number | null;
+  diffBytes?: number | null;
+  identity?: {
+    sha256: string;
+    byteLength: number;
+    modifiedAt?: string | null;
+  } | null;
+  summary?: string;
 }
 
 // Header/metadata prefixes must be tested before the +/- prefixes: "--- a/x"
@@ -49,12 +60,92 @@ const META_PREFIXES = [
   "Binary files",
 ];
 
+/**
+ * Human-readable label for an `@@ -a,b +c,d @@ context` hunk header: the
+ * enclosing function/section that git appends after the second `@@`. Returns
+ * an empty string when git provides no context. The raw line-range numbers are
+ * git plumbing and are intentionally dropped for display.
+ */
+export function hunkContextLabel(text: string): string {
+  const match = /^@@[^@]*@@\s?(.*)$/.exec(text);
+  return match?.[1]?.trim() ?? "";
+}
+
+/**
+ * A file mode change, or null when the mode did not change.
+ *
+ * Git states a mode on several header lines, but only `old mode`/`new mode`
+ * describe a *change*: `new file mode 100644` merely restates that the file is
+ * new, which the status badge already says. Surfacing the change — and only
+ * the change — is what lets the raw header lines stay out of the UI instead of
+ * being dumped into a disclosure as plumbing.
+ */
+export function modeChange(metadata: GitDiffLine[]): { from: string; to: string } | null {
+  const read = (prefix: string) =>
+    metadata.find((line) => line.text.startsWith(prefix))?.text.slice(prefix.length).trim() ?? null;
+  const from = read("old mode ");
+  const to = read("new mode ");
+  return from && to && from !== to ? { from, to } : null;
+}
+
 export function classifyDiffLine(line: string): GitDiffLineType {
   if (META_PREFIXES.some((prefix) => line.startsWith(prefix))) return "meta";
   if (line.startsWith("@@")) return "hunk";
   if (line.startsWith("+")) return "add";
   if (line.startsWith("-")) return "rem";
   return "ctx";
+}
+
+/** Extracts `-a,b +c,d` starts from an `@@ -a,b +c,d @@ …` hunk header. */
+export function parseHunkRange(text: string): { oldStart: number; newStart: number } | null {
+  const match = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(text);
+  return match
+    ? { oldStart: Number.parseInt(match[1], 10), newStart: Number.parseInt(match[2], 10) }
+    : null;
+}
+
+export type GitDiffRow =
+  | { kind: "hunk"; context: string }
+  | { kind: "meta"; text: string; oldNumber: null; newNumber: null; marker: " " }
+  | {
+      kind: "add" | "rem" | "ctx";
+      text: string;
+      oldNumber: number | null;
+      newNumber: number | null;
+      marker: "+" | "-" | " ";
+    };
+
+/**
+ * Turns typed diff lines into renderable rows the way a real diff viewer
+ * does: real file line numbers derived from the `@@` hunk starts, and the
+ * +/-/space marker separated from the code text instead of echoed inline.
+ * Line numbers stay null until the first hunk header anchors them.
+ */
+export function buildGitDiffRows(lines: GitDiffLine[]): GitDiffRow[] {
+  let oldLine = 0;
+  let newLine = 0;
+  return lines.map((line) => {
+    if (line.type === "hunk") {
+      const range = parseHunkRange(line.text);
+      if (range) {
+        oldLine = range.oldStart;
+        newLine = range.newStart;
+      }
+      return { kind: "hunk" as const, context: hunkContextLabel(line.text) };
+    }
+    if (line.type === "meta") {
+      return { kind: "meta" as const, text: line.text, oldNumber: null, newNumber: null, marker: " " as const };
+    }
+    const marker = line.type === "add" ? ("+" as const) : line.type === "rem" ? ("-" as const) : (" " as const);
+    const text = line.text.slice(1);
+    if (line.type === "add") {
+      return { kind: line.type, text, oldNumber: null, newNumber: newLine++, marker };
+    }
+    if (line.type === "rem") {
+      return { kind: line.type, text, oldNumber: oldLine++, newNumber: null, marker };
+    }
+    return { kind: line.type, text, oldNumber: oldLine++, newNumber: newLine++, marker };
+  });
 }
 
 /**
@@ -68,6 +159,27 @@ export function parseGitDiffLines(diff: string): GitDiffLine[] {
     .replace(/\r?\n$/, "")
     .split(/\r?\n/)
     .map((text) => ({ type: classifyDiffLine(text), text }));
+}
+
+/**
+ * Joins the pages of one file's body into a single renderable line stream.
+ *
+ * Each backend page is an independently valid patch fragment: it repeats the
+ * file preamble and opens its own hunk so it can be parsed on its own. Glued
+ * together as text that would render as the same file several times over, so
+ * the metadata is taken from the first page and only the hunk bodies are
+ * carried forward from the rest.
+ */
+export function joinGitDiffPages(pages: string[]): GitDiffLine[] {
+  const lines: GitDiffLine[] = [];
+  pages.forEach((page, index) => {
+    const parsed = parseGitDiffLines(page);
+    for (const line of parsed) {
+      if (line.type === "meta" && index > 0) continue;
+      lines.push(line);
+    }
+  });
+  return lines;
 }
 
 function decodeGitPath(raw: string): string | null {

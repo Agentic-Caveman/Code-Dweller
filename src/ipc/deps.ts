@@ -3,12 +3,13 @@ import { invoke } from "../diagnostics/transitionInstrumentation";
 /**
  * Frontend bindings for the unified opt-in dependency install manager
  * (`src-tauri/src/deps_install.rs`). Covers the self-hosted manifest components
- * (llama-runtime, chrome-headless) plus shared installed-state / attribution
+ * (llama-runtime) plus shared installed-state / attribution
  * for registry-installed components (messaging-bridge, omnivoice, voice models).
  */
 
 export const DEPS_COMMANDS = {
   state: "dependency_state",
+  checkUpdate: "check_dependency_update",
   install: "install_dependency",
   uninstall: "uninstall_dependency",
   attributions: "dependency_attributions",
@@ -41,6 +42,14 @@ export interface DependencyState {
   path: string;
 }
 
+// React StrictMode deliberately remounts effects in dev, and MCC sections can
+// also unmount/remount quickly while the user switches between Integration
+// categories. Dependency state may perform a full component integrity walk, so
+// share one in-flight request per component instead of launching duplicate disk
+// scans for the same id. The entry disappears as soon as the request settles;
+// later explicit refreshes still revalidate the component normally.
+const dependencyStateInFlight = new Map<string, Promise<DependencyState>>();
+
 export interface DepAttribution {
   component: string;
   name: string;
@@ -56,12 +65,60 @@ function hasTauriRuntime() {
   return Boolean((globalThis as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__);
 }
 
+/**
+ * Whether an installed component is still the published one.
+ *
+ * `status` carries the whole answer, and "could not tell" is deliberately NOT
+ * folded into "no update": every failed check would otherwise read as up to
+ * date, which is how a component silently stops updating forever.
+ *
+ * - `current` — installed identity matches the published manifest
+ * - `update-available` — it does not, in either direction (versions are content
+ *   identities, not ordered releases, so a rollback counts too)
+ * - `lane-changed` — this machine now resolves to a different backend lane than
+ *   it installed for; needs a reinstall, but the versions are from different
+ *   artifacts and comparing them would say nothing
+ * - `not-installed` — nothing to compare
+ * - `unknown` — offline, DNS failure, unpublished lane. `detail` says which.
+ */
+export type DependencyUpdateStatus =
+  | "not-installed"
+  | "current"
+  | "update-available"
+  | "lane-changed"
+  | "unknown";
+
+export interface DependencyUpdate {
+  id: string;
+  status: DependencyUpdateStatus;
+  installedVersion: string | null;
+  availableVersion: string | null;
+  installedLane: string | null;
+  resolvedLane: string | null;
+  detail: string | null;
+}
+
+/** Network call — do not put this on a render path. */
+export async function checkDependencyUpdate(id: string): Promise<DependencyUpdate> {
+  return invoke<DependencyUpdate>(DEPS_COMMANDS.checkUpdate, { id });
+}
+
 export async function dependencyState(id: string): Promise<DependencyState> {
-  if (hasTauriRuntime()) return invoke<DependencyState>(DEPS_COMMANDS.state, { id });
+  if (hasTauriRuntime()) {
+    const existing = dependencyStateInFlight.get(id);
+    if (existing) return existing;
+
+    const request = invoke<DependencyState>(DEPS_COMMANDS.state, { id });
+    const shared = request.finally(() => {
+      if (dependencyStateInFlight.get(id) === shared) dependencyStateInFlight.delete(id);
+    });
+    dependencyStateInFlight.set(id, shared);
+    return shared;
+  }
   return { id, installed: true, version: "dev", path: "" };
 }
 
-/** Start a manifest-backed install (llama-runtime / chrome-headless). Progress
+/** Start a manifest-backed install (llama-runtime). Progress
  * arrives on the `deps-install:progress` event. */
 export async function installDependency(id: string): Promise<void> {
   if (hasTauriRuntime()) return invoke<void>(DEPS_COMMANDS.install, { id });

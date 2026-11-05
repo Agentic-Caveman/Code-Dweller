@@ -1,6 +1,12 @@
-import { useEffect, useMemo, useState } from "react";
-import { Shield } from "lucide-react";
-import { ensurePermissionSubscription, usePermissionStore, type PermissionRequestEvent } from "../stores/permissionStore";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { AlertTriangle, Shield } from "lucide-react";
+import {
+  ensurePermissionSubscription,
+  permissionRequestsForSession,
+  usePermissionStore,
+  type PermissionRequestEvent,
+} from "../stores/permissionStore";
+import { useChatHistoryStoreForSurface } from "../stores/chatHistoryContext";
 import type { PermissionDecision } from "../ipc/permissions";
 import {
   buildPermissionPromptView,
@@ -9,16 +15,62 @@ import {
   permissionDenyContext,
 } from "./permissionPromptModel";
 
+type TimelineScrollSnapshot = {
+  scrollTop: number;
+  scrollHeight: number;
+  anchorId: string | null;
+  anchorOffset: number | null;
+};
+
+function captureTimelineScroll(root: ParentNode): TimelineScrollSnapshot | null {
+  const timeline = root.querySelector<HTMLElement>("[data-chat-timeline-scroll]");
+  if (!timeline) return null;
+  const timelineRect = timeline.getBoundingClientRect();
+  const anchor = Array.from(timeline.querySelectorAll<HTMLElement>("[data-chat-message-id]")).find((node) => {
+    const rect = node.getBoundingClientRect();
+    return rect.bottom > timelineRect.top + 8 && rect.top < timelineRect.bottom;
+  });
+  const anchorRect = anchor?.getBoundingClientRect();
+  return {
+    scrollTop: timeline.scrollTop,
+    scrollHeight: timeline.scrollHeight,
+    anchorId: anchor?.dataset.chatMessageId ?? null,
+    anchorOffset: anchorRect ? anchorRect.top - timelineRect.top : null,
+  };
+}
+
+function restoreTimelineScroll(root: ParentNode, snapshot: TimelineScrollSnapshot | null): void {
+  if (!snapshot) return;
+  window.requestAnimationFrame(() => {
+    window.requestAnimationFrame(() => {
+      const timeline = root.querySelector<HTMLElement>("[data-chat-timeline-scroll]");
+      if (!timeline) return;
+      const anchor = snapshot.anchorId
+        ? timeline.querySelector<HTMLElement>(`[data-chat-message-id="${snapshot.anchorId}"]`)
+        : null;
+      if (anchor && snapshot.anchorOffset !== null) {
+        const timelineRect = timeline.getBoundingClientRect();
+        const anchorRect = anchor.getBoundingClientRect();
+        timeline.scrollTop += anchorRect.top - timelineRect.top - snapshot.anchorOffset;
+        return;
+      }
+      timeline.scrollTop = snapshot.scrollTop + (timeline.scrollHeight - snapshot.scrollHeight);
+    });
+  });
+}
+
 export function PermissionPrompt() {
-  const requests = usePermissionStore((state) => state.requests);
+  const chatStore = useChatHistoryStoreForSurface();
+  const sessionId = chatStore((state) => state.sessionId);
+  const requests = usePermissionStore((state) => permissionRequestsForSession(state, sessionId));
   const respondToPermission = usePermissionStore((state) => state.respond);
   const activeRequest = requests[0] ?? null;
 
   useEffect(() => {
-    ensurePermissionSubscription();
-  }, []);
+    void ensurePermissionSubscription(sessionId);
+  }, [sessionId]);
 
-  if (!activeRequest) return null;
+  if (!sessionId || !activeRequest) return null;
 
   return (
     <PermissionPromptCard
@@ -41,12 +93,14 @@ export function PermissionPromptCard({
   queuePosition?: number;
   queueTotal?: number;
 }) {
-  // Electron-parity model: a single "Always allow" checkbox promotes the primary
-  // Allow to a persisted (standing) grant; the deny-context field is hidden until
-  // "Deny with Context" is clicked.
+  // The three approval scopes are explicit: Allow is one call, Always Allow for
+  // This Session lasts until the app closes, and the checkbox promotes the
+  // primary button to a permanent global Standing Permission. The deny-context
+  // field is hidden until "Deny with Context" is clicked.
   const [standingChecked, setStandingChecked] = useState(false);
   const [contextOpen, setContextOpen] = useState(false);
   const [context, setContext] = useState("");
+  const cardRef = useRef<HTMLElement>(null);
 
   useEffect(() => {
     setStandingChecked(false);
@@ -70,88 +124,170 @@ export function PermissionPromptCard({
 
   const allowDecision: Exclude<PermissionDecision, "deny"> = standingChecked ? "standing" : "allow";
 
+  // A run_command standing grant is scoped by the backend to one exact command
+  // in one exact folder, so naming the capability here would promise far more
+  // than the checkbox delivers. Say what is actually being trusted.
+  const { label, command, cwd } = view.standing;
+  const standingScope =
+    command && cwd
+      ? {
+          headline: `Always allow "${command}" in ${cwd}`,
+          covers: "Allows this exact command in this exact folder",
+        }
+      : command
+        ? {
+            headline: `Always allow "${command}"`,
+            covers: "Allows this exact command",
+          }
+        : label
+          ? {
+              headline: `Add "${label}" to global Standing Permissions`,
+              covers: "Allows this capability",
+            }
+          : {
+              headline: "Add this permission to global Standing Permissions",
+              covers: "Allows this permission",
+            };
+
+  // Blur before the card unmounts: removing a focused element from the DOM
+  // makes the browser reassign focus itself (typically to <body>), which
+  // commonly drags the page's scroll position along with it. Blurring first,
+  // while the element is still attached, releases focus without triggering
+  // that implicit scroll.
+  const releaseFocus = () => {
+    if (document.activeElement instanceof HTMLElement) {
+      document.activeElement.blur();
+    }
+  };
+
+  const respondAndRestoreScroll = async (decision: PermissionDecision, contextNote?: string) => {
+    const root = cardRef.current?.closest<HTMLElement>("[data-chat-surface]") ?? document;
+    const snapshot = captureTimelineScroll(root);
+    releaseFocus();
+    try {
+      await respondToPermission(activeRequest.requestId, decision, contextNote);
+    } finally {
+      restoreTimelineScroll(root, snapshot);
+    }
+  };
+
   const approve = async () => {
-    await respondToPermission(activeRequest.requestId, permissionAllowDecision(allowDecision));
+    await respondAndRestoreScroll(permissionAllowDecision(allowDecision));
   };
 
   const approveSession = async () => {
-    await respondToPermission(activeRequest.requestId, permissionAllowDecision("session"));
+    await respondAndRestoreScroll(permissionAllowDecision("session"));
   };
 
   const deny = async () => {
-    await respondToPermission(activeRequest.requestId, "deny", permissionDenyContext(context));
+    await respondAndRestoreScroll("deny", permissionDenyContext(context));
   };
 
   return (
     <div
-      className="fixed bottom-[calc(1.75rem+132px)] left-[calc(60px+var(--chat-reflow-left))] right-[var(--chat-reflow-right)] z-[65] flex justify-center px-[clamp(16px,4vw,96px)] transition-[left,right] duration-200 ease-in-out max-[759px]:left-[calc(76px+var(--chat-reflow-left))] max-[759px]:right-[var(--chat-reflow-right)] max-[759px]:px-4"
+      className="absolute bottom-[calc(1.75rem+132px)] left-[var(--chat-reflow-left)] right-[var(--chat-reflow-right)] z-[65] flex justify-center px-[clamp(12px,3vw,48px)] transition-[left,right] duration-200 ease-in-out"
       role="presentation"
     >
+      {/* A protected/unresolved request carries the warning colour on the card
+          itself, so it reads as different from an ordinary prompt before any of
+          the copy is read. */}
       <section
+        ref={cardRef}
         data-permission-prompt="true"
+        data-permission-session-id={activeRequest.sessionId}
         data-permission-action={activeRequest.actionType}
-        className="w-full min-w-[560px] max-w-[760px] rounded-[var(--r-lg)] border bg-[var(--glass-bg-strong)] p-4 shadow-[0_12px_48px_rgba(0,0,0,0.5)] backdrop-blur-[40px] max-[700px]:min-w-0"
-        style={{ borderColor: "rgba(var(--mode-accent-rgb), 0.3)" }}
+        data-permission-protected={view.warning ? "true" : undefined}
+        className="w-full min-w-0 max-w-[760px] rounded-[var(--r-lg)] border bg-[var(--glass-bg-strong)] p-4 shadow-[0_12px_48px_rgba(0,0,0,0.5)] backdrop-blur-[40px]"
+        style={{ borderColor: view.warning ? "rgba(217,85,85,0.55)" : "rgba(var(--mode-accent-rgb), 0.3)" }}
         role="dialog"
         aria-labelledby="permission-prompt-title"
       >
         <div className="mb-4 flex items-center gap-3">
-          <span className="flex h-9 w-9 items-center justify-center rounded-[9px] border border-[rgba(201,168,76,0.35)] bg-[rgba(201,168,76,0.1)] text-[var(--accent-gold)]">
+          <span className="flex h-9 w-9 items-center justify-center rounded-panel border border-[rgba(201,168,76,0.35)] bg-[rgba(201,168,76,0.1)] text-[var(--accent-gold)]">
             <Shield size={16} />
           </span>
           <div className="min-w-0 flex-1">
-            <div className="mono flex items-center gap-2 text-[10px] font-semibold uppercase tracking-[1.4px] text-[var(--status-amber)]">
+            <div className="mono flex items-center gap-2 text-meta font-semibold uppercase tracking-[1.4px] text-[var(--status-amber)]">
               <span>Permission Required</span>
               {queueTotal > 1 && (
-                <span data-permission-queue-count className="rounded-[6px] border border-[rgba(224,130,48,0.32)] px-1.5 py-px text-[9px] tracking-[0.6px]">
+                <span data-permission-queue-count className="rounded-control border border-[rgba(224,130,48,0.32)] px-1.5 py-px text-label tracking-[0.6px]">
                   {queuePosition} of {queueTotal}
                 </span>
               )}
             </div>
-            <h2 id="permission-prompt-title" className="m-0 break-words text-[16px] font-semibold leading-[1.35] text-[var(--text-primary)]">
+            <h2
+              id="permission-prompt-title"
+              data-permission-action-title="true"
+              className="m-0 break-words text-display font-semibold leading-[1.35] text-[var(--text-primary)]"
+            >
               {view.title}
             </h2>
           </div>
         </div>
 
-        <div className="mb-4 grid gap-2 text-[12.5px] leading-[1.55]">
-          <p data-permission-assessment="true" className="m-0 whitespace-pre-wrap text-[var(--text-secondary)]">
-            {view.assessment}
+        {view.targetDetails.length > 0 && (
+          <section className="mb-4" data-permission-detail-section="target">
+            <div className="mono grid gap-1 text-meta leading-[1.5] text-[var(--text-muted)]">
+              {view.targetDetails.map((entry, index) =>
+                entry.pre ? (
+                  <pre
+                    key={`${entry.label}-${index}`}
+                    data-permission-detail={entry.label}
+                    className="m-0 max-h-[96px] overflow-auto whitespace-pre-wrap break-words rounded-control border border-[var(--glass-border)] bg-[rgba(16,16,18,0.48)] px-2 py-1.5 leading-[1.5]"
+                  >
+                    {entry.value}
+                  </pre>
+                ) : (
+                  <p key={`${entry.label}-${index}`} data-permission-detail={entry.label} className="m-0 break-words">
+                    {entry.value}
+                  </p>
+                ),
+              )}
+            </div>
+          </section>
+        )}
+
+        {view.agentIntentAvailable && (
+          <p
+            data-permission-agent-intent="true"
+            className="mb-4 m-0 whitespace-pre-wrap text-body leading-[1.55] text-[var(--text-secondary)]"
+          >
+            <span className="font-semibold text-[var(--text-primary)]">Agent&apos;s reason: </span>
+            {view.agentIntentText}
           </p>
-          {view.agentIntentAvailable && (
-            <p data-permission-agent-intent="true" className="m-0 whitespace-pre-wrap text-[var(--text-secondary)]">
-              <span className="font-semibold text-[var(--text-primary)]">Agent&apos;s reason: </span>
-              {view.agentIntentText}
-            </p>
-          )}
-        </div>
+        )}
 
-        <section className="mb-4" data-permission-detail-section="target">
-          <div className="mono mb-2 text-[10px] font-semibold uppercase tracking-[1.2px] text-[var(--text-muted)]">
-            Target
-          </div>
-          <div className="grid gap-1.5 text-[11px] leading-[1.45] text-[var(--text-secondary)]">
-            {view.targetDetails.map((entry, index) =>
-              entry.pre ? (
-                <pre
-                  key={`${entry.label}-${index}`}
-                  data-permission-detail={entry.label}
-                  className="mono m-0 max-h-[96px] overflow-auto whitespace-pre-wrap break-words rounded-[6px] border border-[var(--glass-border)] bg-[rgba(16,16,18,0.48)] px-2 py-1.5 text-[10.5px] leading-[1.5] text-[var(--text-secondary)]"
-                >
-                  {entry.value}
-                </pre>
-              ) : (
-                <p key={`${entry.label}-${index}`} data-permission-detail={entry.label} className="m-0 break-words">
-                  {entry.value}
-                </p>
-              ),
-            )}
-          </div>
-        </section>
+        {/* Exceptional only. An ordinary request has no warning at all, so the
+            presence of this block is itself the signal — it must never be
+            possible for the agent's own explanation above to outweigh it. */}
+        {view.warning && (
+          <section
+            data-permission-warning="true"
+            className="mb-4 flex items-start gap-2.5 rounded-panel border border-[rgba(217,85,85,0.55)] bg-[rgba(217,85,85,0.12)] px-3 py-2.5"
+          >
+            <span className="mt-0.5 shrink-0 text-[var(--status-red)]">
+              <AlertTriangle size={16} />
+            </span>
+            <div className="min-w-0">
+              <div
+                data-permission-warning-title="true"
+                className="text-body font-semibold leading-[1.4] text-[var(--status-red)]"
+              >
+                {view.warning.title}
+              </div>
+              <div
+                data-permission-warning-body="true"
+                className="mt-0.5 whitespace-pre-wrap break-words text-ui leading-[1.5] text-[var(--text-secondary)]"
+              >
+                {view.warning.body}
+              </div>
+            </div>
+          </section>
+        )}
 
-        {!activeRequest.persistenceReview && (
+        {!activeRequest.persistenceReview && activeRequest.grantScopeCeiling !== "session" && (
           <label
-            className="mb-4 flex cursor-pointer items-start gap-2 text-[12px] leading-[1.45] text-[var(--text-secondary)]"
+            className="mb-4 flex cursor-pointer items-start gap-2 text-body leading-[1.45] text-[var(--text-secondary)]"
             data-permission-standing-toggle="true"
           >
             <input
@@ -162,11 +298,13 @@ export function PermissionPromptCard({
               className="mt-0.5"
             />
             <span>
-              <span className="font-semibold text-[var(--text-primary)]">
-                Always allow “{view.title}”?
+              <span data-permission-standing-scope="true" className="font-semibold text-[var(--text-primary)]">
+                {standingScope.headline}
               </span>
-              <span className="block text-[11px] text-[var(--text-muted)]">
-                Persisted until revoked in Settings → Permissions.
+              <span className="block text-ui text-[var(--text-muted)]">
+                Permanent and app-wide. {standingScope.covers} for the main agent and all subagents in
+                every session, including after Code Dweller restarts. Remove it in Settings &rarr;
+                Permissions under Standing Permissions.
               </span>
             </span>
           </label>
@@ -179,7 +317,7 @@ export function PermissionPromptCard({
             placeholder="Why are you denying this? (optional, shared with the model)"
             data-permission-deny-context
             autoFocus
-            className="mb-4 min-h-[72px] w-full resize-none rounded-[8px] border border-[var(--border)] bg-[rgba(16,16,18,0.46)] px-3 py-2 text-[12px] text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)]"
+            className="mb-4 min-h-[72px] w-full resize-none rounded-panel border border-[var(--border)] bg-[rgba(16,16,18,0.46)] px-3 py-2 text-body text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)]"
           />
         )}
 
@@ -188,23 +326,25 @@ export function PermissionPromptCard({
             type="button"
             data-permission-allow
             onClick={() => void approve()}
-            className="rounded-[8px] border border-[rgba(201,168,76,0.45)] bg-[var(--accent-gold)] px-4 py-2 text-[12px] font-semibold text-[var(--bg-base)]"
+            title={standingChecked ? "Add a permanent global Standing Permission and allow this call" : "Allow this call once"}
+            className="rounded-panel border border-[rgba(201,168,76,0.45)] bg-[var(--accent-gold)] px-4 py-2 text-body font-semibold text-[var(--bg-base)]"
           >
-            Allow
+            {standingChecked ? "Add Standing Permission & Allow" : "Allow"}
           </button>
           <button
             type="button"
             data-permission-allow-session
             onClick={() => void approveSession()}
-            className="rounded-[8px] border border-[var(--border)] bg-[rgba(28,28,32,0.42)] px-4 py-2 text-[12px] font-semibold text-[var(--text-secondary)]"
+            title="Allow this capability for this session until Code Dweller closes"
+            className="rounded-panel border border-[var(--border)] bg-[rgba(28,28,32,0.42)] px-4 py-2 text-body font-semibold text-[var(--text-secondary)]"
           >
-            Allow for Session
+            Always Allow for This Session
           </button>
           <button
             type="button"
             data-permission-deny
             onClick={() => void deny()}
-            className="rounded-[8px] border border-[rgba(217,85,85,0.34)] bg-[rgba(217,85,85,0.08)] px-4 py-2 text-[12px] font-semibold text-[var(--status-red)]"
+            className="rounded-panel border border-[rgba(217,85,85,0.34)] bg-[rgba(217,85,85,0.08)] px-4 py-2 text-body font-semibold text-[var(--status-red)]"
           >
             Deny
           </button>
@@ -213,7 +353,7 @@ export function PermissionPromptCard({
               type="button"
               data-permission-deny-with-context
               onClick={() => setContextOpen(true)}
-              className="rounded-[8px] border border-[var(--border)] bg-[rgba(28,28,32,0.42)] px-4 py-2 text-[12px] font-semibold text-[var(--text-secondary)]"
+              className="rounded-panel border border-[var(--border)] bg-[rgba(28,28,32,0.42)] px-4 py-2 text-body font-semibold text-[var(--text-secondary)]"
             >
               Deny with Context
             </button>

@@ -8,6 +8,7 @@ export type PersistenceKind = "scheduled-task" | "service" | "startup-entry" | "
 
 export interface PendingPersistence {
   requestId: string;
+  sessionId?: string | null;
   kind: PersistenceKind;
   name: string;
   command: string;
@@ -32,8 +33,10 @@ const HOST_PERSISTENCE_COMMANDS = {
 } as const;
 
 /** Persistence requests awaiting explicit user review. */
-export async function hostPersistenceListPending(): Promise<PendingPersistence[]> {
-  return invoke<PendingPersistence[]>(HOST_PERSISTENCE_COMMANDS.listPending);
+export async function hostPersistenceListPending(sessionId?: string | null): Promise<PendingPersistence[]> {
+  return invoke<PendingPersistence[]>(HOST_PERSISTENCE_COMMANDS.listPending, {
+    sessionId: sessionId ?? null,
+  });
 }
 
 /**
@@ -44,6 +47,11 @@ export async function hostPersistenceListPending(): Promise<PendingPersistence[]
 export async function hostPersistenceResolve(
   requestId: string,
   approved: boolean,
+  sessionId?: string | null,
 ): Promise<PersistenceResolveView> {
-  return invoke<PersistenceResolveView>(HOST_PERSISTENCE_COMMANDS.resolve, { requestId, approved });
+  return invoke<PersistenceResolveView>(HOST_PERSISTENCE_COMMANDS.resolve, {
+    requestId,
+    approved,
+    sessionId: sessionId ?? null,
+  });
 }

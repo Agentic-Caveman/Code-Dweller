@@ -1,9 +1,14 @@
 import { useEffect, useState } from "react";
 import { AlertTriangle, ShieldCheck } from "lucide-react";
 import { listenExecutionEvents, type ExecutionEvent } from "../ipc/executionStream";
+import { describeError } from "../lib/describeError";
 import {
   autonomousAcknowledgeTamper,
+  autonomousGetActionLogRecoveryOptions,
   autonomousGetSecurityState,
+  autonomousResolveActionLogIncident,
+  type ActionLogRecoveryOptions,
+  type AutonomousSecurityState,
 } from "../ipc/autonomous";
 import {
   permissionAcknowledgeTamper,
@@ -48,6 +53,11 @@ function isSecurityTamperEvent(event: ExecutionEvent): event is ExecutionEvent &
 
 export function SecurityTamperBanner() {
   const [state, setState] = useState<TamperBannerState | null>(null);
+  const [acknowledging, setAcknowledging] = useState(false);
+  const [acknowledgementError, setAcknowledgementError] = useState<string | null>(null);
+  const [recoveryOptions, setRecoveryOptions] = useState<ActionLogRecoveryOptions | null>(null);
+  const [showRecovery, setShowRecovery] = useState(false);
+  const [confirmUnverified, setConfirmUnverified] = useState(false);
 
   useEffect(() => {
     let active = true;
@@ -82,6 +92,7 @@ export function SecurityTamperBanner() {
 
     void listenExecutionEvents((event) => {
       if (!isSecurityTamperEvent(event)) return;
+      setAcknowledgementError(null);
       setState({
         tamperActive: true,
         source: event.source,
@@ -101,15 +112,10 @@ export function SecurityTamperBanner() {
 
   const isBroker = state.source === PERMISSION_BROKER_SOURCE;
 
-  const acknowledge = async () => {
-    if (isBroker) {
-      const next = await permissionAcknowledgeTamper();
-      setState(brokerTamperBannerStateFromSecurity(next));
-      return;
-    }
-    const next = await autonomousAcknowledgeTamper();
-    setState(
-      next.tamperActive
+  const applyAutonomousState = (next: AutonomousSecurityState) => {
+    setState((current) => current !== state
+      ? current
+      : next.tamperActive
         ? {
             tamperActive: true,
             source: next.source ?? "action-log",
@@ -120,7 +126,59 @@ export function SecurityTamperBanner() {
     );
   };
 
-  const title = isBroker ? "Permission Integrity Compromised" : "Security Tamper Detected";
+  const openRecovery = async () => {
+    if (acknowledging) return;
+    setAcknowledging(true);
+    setAcknowledgementError(null);
+    try {
+      const options = await autonomousGetActionLogRecoveryOptions();
+      setRecoveryOptions(options);
+      setConfirmUnverified(false);
+      setShowRecovery(true);
+    } catch (error) {
+      setAcknowledgementError(describeError(error));
+    } finally {
+      setAcknowledging(false);
+    }
+  };
+
+  const resolveActionLog = async (allowUnverified: boolean) => {
+    if (acknowledging || !recoveryOptions || !recoveryOptions.recoveryRequired) return;
+    if (allowUnverified && !confirmUnverified) return;
+    setAcknowledging(true);
+    setAcknowledgementError(null);
+    try {
+      const next = await autonomousResolveActionLogIncident(recoveryOptions.incidentId, allowUnverified);
+      setRecoveryOptions({ ...recoveryOptions, recoveryRequired: false });
+      setConfirmUnverified(false);
+      applyAutonomousState(next);
+    } catch (error) {
+      setAcknowledgementError(describeError(error));
+    } finally {
+      setAcknowledging(false);
+    }
+  };
+
+  const acknowledge = async () => {
+    if (acknowledging) return;
+    setAcknowledging(true);
+    setAcknowledgementError(null);
+    try {
+      if (isBroker) {
+        const next = await permissionAcknowledgeTamper();
+        setState((current) => current === state ? brokerTamperBannerStateFromSecurity(next) : current);
+        return;
+      }
+      const next = await autonomousAcknowledgeTamper();
+      applyAutonomousState(next);
+    } catch (error) {
+      setAcknowledgementError(describeError(error));
+    } finally {
+      setAcknowledging(false);
+    }
+  };
+
+  const title = isBroker ? "Permission Integrity Compromised" : "Audit Log Integrity Warning";
 
   return (
     <div
@@ -133,32 +191,89 @@ export function SecurityTamperBanner() {
         <div className="flex min-w-0 items-center gap-3">
           <AlertTriangle size={18} className="shrink-0 text-[var(--status-red)]" />
           <div className="min-w-0">
-            <div className="mono text-[10px] font-semibold uppercase tracking-[1.2px] text-[var(--status-red)]">{title}</div>
-            <div className="truncate text-[12px] font-semibold text-[var(--text-primary)]">{state.detail ?? "Integrity changed."}</div>
+            <div className="mono text-meta font-semibold uppercase tracking-[1.2px] text-[var(--status-red)]">{title}</div>
+            <div className="truncate text-body font-semibold text-[var(--text-primary)]">{state.detail ?? "Integrity changed."}</div>
             {isBroker ? (
-              <div className="mono text-[10px] text-[var(--text-secondary)]">Autonomous authority is suspended until broker recovery is verified and acknowledged.</div>
+              <div className="mono text-meta text-[var(--text-secondary)]">Autonomous authority is suspended until broker recovery is verified and acknowledged.</div>
+            ) : null}
+            {acknowledgementError ? (
+              <div role="alert" className="mono text-meta text-[var(--status-red)]">
+                Acknowledgement failed: {acknowledgementError}
+              </div>
             ) : null}
           </div>
         </div>
-        {state.requiresAcknowledgement ? (
-          <button
-            type="button"
-            data-security-tamper-acknowledge="true"
-            onClick={() => void acknowledge()}
-            className="flex h-9 shrink-0 items-center gap-2 rounded-[8px] border border-[rgba(217,85,85,0.48)] bg-[rgba(217,85,85,0.14)] px-3 text-[12px] font-semibold text-[var(--text-primary)] hover:bg-[rgba(217,85,85,0.2)]"
-          >
-            <ShieldCheck size={14} />
-            Acknowledge
-          </button>
-        ) : (
-          <span
-            data-security-tamper-acknowledged="true"
-            className="mono shrink-0 text-[10px] uppercase tracking-[1.2px] text-[var(--text-secondary)]"
-          >
-            Acknowledged — unresolved
-          </span>
-        )}
+        <div className="flex shrink-0 items-center gap-2">
+          {!isBroker && state.requiresAcknowledgement ? (
+            <button
+              type="button"
+              data-security-tamper-resolve="true"
+              onClick={() => void openRecovery()}
+              disabled={acknowledging}
+              className="rounded-panel border border-[rgba(217,85,85,0.48)] px-3 py-2 text-body font-semibold text-[var(--text-primary)]"
+            >
+              Resolve log
+            </button>
+          ) : null}
+          {state.requiresAcknowledgement ? (
+            <button
+              type="button"
+              data-security-tamper-acknowledge="true"
+              onClick={() => void acknowledge()}
+              disabled={acknowledging}
+              className="flex h-9 shrink-0 items-center gap-2 rounded-panel border border-[rgba(217,85,85,0.48)] bg-[rgba(217,85,85,0.14)] px-3 text-body font-semibold text-[var(--text-primary)] hover:bg-[rgba(217,85,85,0.2)]"
+            >
+              <ShieldCheck size={14} />
+              {acknowledging ? "Working…" : isBroker ? "Acknowledge" : "Verify & acknowledge"}
+            </button>
+          ) : (
+            <span
+              data-security-tamper-acknowledged="true"
+              className="mono shrink-0 text-meta uppercase tracking-[1.2px] text-[var(--text-secondary)]"
+            >
+              Acknowledged — unresolved
+            </span>
+          )}
+        </div>
       </div>
+      {showRecovery && !isBroker && recoveryOptions ? (
+        <div className="mx-auto mt-3 flex max-w-[1280px] flex-wrap items-center gap-3 border-t border-[rgba(217,85,85,0.3)] pt-3 text-body">
+          {recoveryOptions.recoveryRequired ? (
+            <>
+              <span className="text-[var(--text-secondary)]">Both paths quarantine all available suspect bytes and start a new audit chain. Missing history cannot be authenticated or restored.</span>
+              <button
+                type="button"
+                data-security-tamper-recover-verified="true"
+                disabled={acknowledging}
+                onClick={() => void resolveActionLog(false)}
+                className="rounded-panel border border-[var(--border-primary)] px-3 py-2 font-semibold"
+              >
+                Verify prefix & recover
+              </button>
+              <label className="flex items-center gap-2 text-[var(--text-secondary)]">
+                <input
+                  type="checkbox"
+                  data-security-tamper-unverified-confirm="true"
+                  checked={confirmUnverified}
+                  onChange={(event) => setConfirmUnverified(event.target.checked)}
+                />
+                I accept that historical log integrity cannot be verified.
+              </label>
+              <button
+                type="button"
+                data-security-tamper-recover-unverified="true"
+                disabled={acknowledging || !confirmUnverified}
+                onClick={() => void resolveActionLog(true)}
+                className="rounded-panel border border-[rgba(217,85,85,0.48)] px-3 py-2 font-semibold"
+              >
+                Preserve available evidence & start fresh
+              </button>
+            </>
+          ) : (
+            <span data-security-tamper-recovery-ready="true">Recovery is already prepared. Verify & acknowledge to finish.</span>
+          )}
+        </div>
+      ) : null}
     </div>
   );
 }

@@ -1,5 +1,17 @@
 import type { LogEventDetail, LogEventRecord, LogsQuery, RuntimeActivityItem } from "../ipc/logs";
 import type { SessionMetadata } from "../ipc/sessions";
+import { logicalWorkspacePath } from "./workspaceDisplayPath";
+import {
+  isTechnicalPayload,
+  presentActivityTitle,
+  presentAttentionSummary,
+  presentReadableCause,
+  presentReadableDuration,
+  presentReadableOutcome,
+  presentReadableResult,
+  presentReadableTime,
+  type ActivityOutcome,
+} from "./toolTimelinePresentation";
 
 export const LOG_CATEGORY_VALUES = [
   "overview",
@@ -11,12 +23,12 @@ export const LOG_CATEGORY_VALUES = [
 ] as const;
 
 export const LOG_CATEGORY_LABELS: Record<LogCategoryValue, string> = {
-  overview: "Overview",
-  tools: "Tools",
-  permissions: "Permissions",
-  errors: "Errors",
-  model_reasoning: "Model / Reasoning",
-  raw_events: "Raw Events",
+  overview: "Activity",
+  tools: "Actions",
+  permissions: "Approvals",
+  errors: "Issues",
+  model_reasoning: "Activity",
+  raw_events: "Technical records",
 };
 
 export type LogCategoryValue = (typeof LOG_CATEGORY_VALUES)[number];
@@ -24,7 +36,8 @@ export type LogPresetKey =
   | "tool_repairs"
   | "runtime_normalization"
   | "finalization_decisions"
-  | "compaction_events";
+  | "compaction_events"
+  | "frontier_usage";
 export type LogSeverity = "error" | "warning" | "info";
 
 export const LOG_PRESET_QUERIES: Record<LogPresetKey, { label: string; eventTypeFilter: string }> = {
@@ -32,6 +45,7 @@ export const LOG_PRESET_QUERIES: Record<LogPresetKey, { label: string; eventType
   runtime_normalization: { label: "Runtime Normalization", eventTypeFilter: "runtimeNormalized" },
   finalization_decisions: { label: "Finalization Decisions", eventTypeFilter: "assistantFinalized" },
   compaction_events: { label: "Compaction Events", eventTypeFilter: "compact" },
+  frontier_usage: { label: "Frontier Usage", eventTypeFilter: "frontierUsageRecorded" },
 };
 
 export interface RuntimeLogsFilters {
@@ -71,6 +85,8 @@ export interface RuntimeActivityRowModel {
   runtimeLabel: string | null;
   severity: LogSeverity;
   statusLabel: string;
+  /** The readable outcome, used for the row badge and the expansion. */
+  outcome: ActivityOutcome | "cancelled" | "unknown";
 }
 
 export interface RuntimeLogDetailModel {
@@ -95,7 +111,10 @@ export function queryFromFilters(filters: RuntimeLogsFilters): LogsQuery | null 
   }
   return {
     sessionId: filters.sessionId || null,
-    category: filters.category || null,
+    category:
+      filters.category === "raw_events"
+        ? null
+        : filters.category || null,
     eventType: filters.eventType.trim() || null,
     status: filters.status.trim() || null,
     cause: filters.cause.trim() || null,
@@ -109,29 +128,118 @@ export function queryFromFilters(filters: RuntimeLogsFilters): LogsQuery | null 
  * activity view. Keep the UI and store on the same query lane whenever one of
  * those filters is active. */
 export function filtersRequireRawEvents(filters: RuntimeLogsFilters): boolean {
-  return filters.category === "raw_events" || Boolean(filters.eventType || filters.status || filters.cause);
+  return filters.category === "raw_events" || Boolean(filters.eventType || filters.cause || filters.logFile);
 }
 
+/**
+ * One readable row for one recorded activity.
+ *
+ * The rule from the audit: the default surface explains meaning, and every
+ * technical fact stays reachable one disclosure below. So the words here come
+ * from `action`/`target` and the recovery, attention and task fields, and the
+ * row never prints a status, a cause code, a tool name, a command, or a
+ * serialized result. Those remain exact in Technical details.
+ */
 export function buildReadableActivityRow(activity: RuntimeActivityItem): RuntimeActivityRowModel {
-  const rawToolName = activity.title.replace(/^Tool executed:\s*/i, "").trim();
-  const isFlint = activity.runtime?.toLowerCase() === "flint" || rawToolName.toLowerCase() === "run_command";
-  const title = isFlint
-    ? "Flint ran a command"
-    : activity.kind === "toolExecution" && rawToolName
-      ? humanizeType(rawToolName)
-      : activity.title;
-  const primaryValue = activity.primaryValue?.trim() || null;
-  const summary = cleanActivitySummary(activity.summary, rawToolName);
+  // Older records carry the action only inside the recorded title
+  // (`Tool executed: run_command`). Recovering it there keeps those rows
+  // describable instead of falling through to a generic sentence.
+  const action = activity.action?.trim() || actionFromTitle(activity.title);
+  const target = activity.target?.trim() || activity.primaryValue?.trim() || null;
+  const outcome = presentReadableOutcome({
+    status: activity.status,
+    recoveryOutcome: activity.recoveryOutcome,
+    attentionState: activity.attentionState,
+    taskOutcome: activity.taskOutcome,
+  });
+
+  const title = presentActivityTitle(
+    { action, target, outcome: outcome.outcome === "unknown" ? "succeeded" : outcome.outcome },
+    activity.kind === "permissionDecision" ? "Reviewed a permission request" : undefined,
+  );
+
+  const cause = presentReadableCause(activity.knownCause);
+  const result = presentReadableResult(activity.consequence);
+  const recovered = outcome.outcome === "recovered";
+  const failed = outcome.outcome === "failed";
+
+  // What happened, in the order a reader wants it: the known reason, then the
+  // recorded result, then any linked recovery. A row with no recorded failure
+  // gets no explanation at all rather than an invented one.
+  const explanation = failed || recovered
+    ? [
+        cause ?? (failed ? "The action failed. A more specific cause was not recorded." : null),
+        result,
+      ].filter((value): value is string => Boolean(value)).join(" ")
+    : null;
+  const recoveryNote = recovered ? "A later attempt linked to this one succeeded." : null;
+  const description = [explanation, recoveryNote].filter(Boolean).join(" ")
+    || "Recorded. No further detail was recorded.";
+
+  const categoryLabel = activity.kind === "rawEvent"
+    ? "Technical records"
+    : activity.kind === "permissionDecision"
+      ? "Approvals"
+      : activity.kind === "error" || failed || recovered
+        ? "Issues"
+        : activity.kind === "toolExecution"
+          ? "Actions"
+          : "Activity";
+
+  const rowSeverity = activity.eventSeverity ?? activity.severity;
+  // A recovered failure stays visible in history without reading as an
+  // unresolved problem.
+  const severity: LogSeverity = recovered
+    ? "info"
+    : failed
+      ? "error"
+      : rowSeverity === "error"
+        ? "error"
+        : rowSeverity === "warning"
+          ? "warning"
+          : "info";
 
   return {
     title,
-    description: summary || activity.title,
-    primaryValue,
-    categoryLabel: isFlint ? "Flint" : activity.category,
+    description,
+    // The exact command or path never becomes the headline; it shows as the
+    // affected item here and in full under Technical details.
+    primaryValue: readableAffectedItem(target),
+    categoryLabel,
     runtimeLabel: activity.runtime ? humanizeType(activity.runtime) : null,
-    severity: activity.severity === "error" ? "error" : activity.severity === "warning" ? "warning" : "info",
-    statusLabel: humanizeType(activity.status ?? "recorded"),
+    severity,
+    statusLabel: outcome.label,
+    outcome: outcome.outcome,
   };
+}
+
+/**
+ * The action an older record kept only in its title.
+ *
+ * `Tool executed: run_command` names the tool; that name is the record's
+ * identity, and the projection needs it to say what the action *was*.
+ */
+function actionFromTitle(title: string): string | null {
+  const match = title.match(/^Tool executed:\s*(.+)$/i);
+  const value = match?.[1]?.trim();
+  if (!value) return null;
+  // A title may carry a target after the name; keep only the name.
+  return value.split(/\s+/)[0] ?? null;
+}
+
+/** A target is worth showing as "Affected" only when it reads as a thing.
+ *
+ * A shell command is not an affected item — "Affected: rtk git status --short;
+ * rtk git branch ..." describes nothing a reader can picture. A command gets
+ * its own Command line in the expansion, where the audit allows it; a path is
+ * the thing that was affected and stays here.
+ */
+function readableAffectedItem(target: string | null): string | null {
+  if (!target) return null;
+  if (isTechnicalPayload(target)) return null;
+  // Whitespace-separated words mean this is an argument list, not one path.
+  if (/\s/.test(target.trim())) return null;
+  return logicalWorkspacePath(target);
 }
 
 export function buildSessionOption(session: Pick<SessionMetadata, "sessionId" | "title" | "createdAt" | "updatedAt">) {
@@ -168,19 +276,21 @@ export function buildFacetOptions(events: LogEventRecord[]): RuntimeLogFacetOpti
 
 export function categoryForEvent(event: LogEventRecord): string {
   const haystack = `${event.eventType} ${event.source ?? ""} ${event.summary}`.toLowerCase();
-  if (haystack.includes("permission")) return "Permissions";
-  if (haystack.includes("model") || haystack.includes("inference") || haystack.includes("llama")) return "Model / inference";
-  if (haystack.includes("plan") || haystack.includes("planner") || haystack.includes("taskboard") || haystack.includes("task board")) {
-    return "Planner / Task Board";
-  }
-  if (isErrorEvent(event)) return "Errors";
-  if (haystack.includes("tool")) return "Tool calls";
-  return "Raw events";
+  if (haystack.includes("permission")) return "Approvals";
+  if (isErrorEvent(event)) return "Issues";
+  if (haystack.includes("tool")) return "Actions";
+  if (haystack.includes("model") || haystack.includes("inference") || haystack.includes("llama")) return "Activity";
+  if (haystack.includes("plan") || haystack.includes("planner") || haystack.includes("agent run") || haystack.includes("delegat")) return "Activity";
+  return "Technical records";
 }
 
 export function categoryValueForEvent(event: LogEventRecord): LogCategoryValue {
   const label = categoryForEvent(event);
-  return LOG_CATEGORY_VALUES.find((value) => LOG_CATEGORY_LABELS[value] === label) ?? "raw_events";
+  if (label === "Approvals") return "permissions";
+  if (label === "Issues") return "errors";
+  if (label === "Actions") return "tools";
+  if (label === "Activity") return "overview";
+  return "raw_events";
 }
 
 export function buildReadableEventRow(event: LogEventRecord): RuntimeLogRowModel {
@@ -283,17 +393,76 @@ export function humanizeType(value: string): string {
     .replace(/\b\w/g, (char) => char.toUpperCase());
 }
 
-function cleanActivitySummary(summary: string, toolName: string): string {
-  let cleaned = summary.trim();
-  if (toolName) {
-    const escaped = toolName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    cleaned = cleaned.replace(new RegExp(`^${escaped}\\s*`, "i"), "");
-  }
-  return cleaned
-    .replace(/\s*[·|]\s*/g, " · ")
-    .replace(/^touched\s+/i, "Touched ")
-    .trim();
+/**
+ * The readable expansion for one activity.
+ *
+ * This is the first thing a reader opens, so it answers: what happened, what
+ * it affected, whether it worked, and whether anything is outstanding. It
+ * carries no request/tool-call/event ids, no event type, no raw status or
+ * cause, no exact ISO timestamp and no raw payload — all of that is in
+ * Technical details, where it is still exact.
+ */
+export interface ReadableActivityDetail {
+  title: string;
+  narrative: string;
+  result: string;
+  affected: string | null;
+  duration: string | null;
+  started: string | null;
+  /** Exactly what the expansion is allowed to show about the target. */
+  command: string | null;
 }
+
+export function buildReadableActivityDetail(activity: RuntimeActivityItem): ReadableActivityDetail {
+  const row = buildReadableActivityRow(activity);
+  const outcome = presentReadableOutcome({
+    status: activity.status,
+    recoveryOutcome: activity.recoveryOutcome,
+    attentionState: activity.attentionState,
+    taskOutcome: activity.taskOutcome,
+  });
+  const cause = presentReadableCause(activity.knownCause);
+  const result = presentReadableResult(activity.consequence);
+  const failed = outcome.outcome === "failed";
+  const recovered = outcome.outcome === "recovered";
+
+  const narrative = failed || recovered
+    ? [
+        cause ?? (failed ? "The action failed. A more specific cause was not recorded." : "This attempt failed."),
+        result,
+        recovered ? "A later attempt linked to this one succeeded." : null,
+      ].filter((value): value is string => Boolean(value)).join(" ")
+    : result ?? "Recorded. No further detail was recorded.";
+
+  const exactTarget = activity.target?.trim() || activity.primaryValue?.trim() || null;
+  return {
+    title: row.title,
+    narrative,
+    result: outcome.label,
+    affected: row.primaryValue,
+    duration: presentReadableDuration(activity.durationMs),
+    started: presentReadableTime(activity.startedAt),
+    // A command belongs in the expansion; a path is already the affected item
+    // and would be said twice.
+    command: exactTarget && isShellCommand(exactTarget) ? exactTarget : null,
+  };
+}
+
+/** An argument list rather than a single path. */
+function isShellCommand(value: string): boolean {
+  return /\s/.test(value.trim());
+}
+
+/**
+ * What "something needs attention" should say.
+ *
+ * Re-exported from the shared presentation layer so Runtime Logs cannot grow a
+ * second opinion about attention. The runtime records attention as an opaque
+ * id (`background-job:cmd-...`), which used to be printed as the summary; the
+ * attention record's own title is the readable answer, and the id is only ever
+ * used to look up a matching activity, never shown.
+ */
+export const resolveAttentionSummary = presentAttentionSummary;
 
 function formatTime(value?: string | null): string {
   if (!value) return "-";

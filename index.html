@@ -3,7 +3,23 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <!-- Without this the webview requests /favicon.ico by default and Vite has
+         nothing to serve, logging a 404 into every dev console. Cosmetic, but it
+         puts a permanent red error badge on the console and trains you to ignore
+         it — which is the actual cost. Uses the app's own 32px icon. -->
+    <link rel="icon" type="image/png" href="/favicon.png" />
     <title>Code Dweller</title>
+    <!-- First paint happens before any stylesheet loads, and the default is
+         white — a full-window flash on every cold start. Painting the document
+         dark here means the window comes up in the app's own colour. -->
+    <style>
+      html,
+      body {
+        margin: 0;
+        background: #0b0b0d;
+        color: #e7e5e0;
+      }
+    </style>
   </head>
 
   <body>

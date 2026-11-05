@@ -1,9 +1,15 @@
-import { useEffect, useRef, useState } from "react";
-import { useChatHistoryStore } from "../stores/chatHistoryStore";
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { focusedSessionId, useFocusedSessionId } from "../stores/surfaceFocusStore";
+import { findChatHistoryStore, subscribeToChatHistoryRegistry } from "../stores/chatHistoryStore";
+
+/** Stable empty list so an unfocused app root does not resubscribe. */
+const EMPTY_MESSAGES: never[] = [];
+const readEmptyMessages = () => EMPTY_MESSAGES;
 import { isPanelId, PANEL_IDS, type PanelId, type PanelMode } from "../panels/types";
 import { useSessionUiStore } from "../stores/sessionUiStore";
-import { usePermissionStore } from "../stores/permissionStore";
-import { useTaskBoardStore } from "../stores/taskBoardStore";
+import { persistPanelSessionState } from "../panels/panelController";
+import { permissionRequestsForSession, usePermissionStore } from "../stores/permissionStore";
+import { agentRunsFor, useAgentRunStore } from "../stores/agentRunStore";
 
 const INTERACTIVE_SELECTOR =
   'button, a[href], input, textarea, select, [role="button"], [role="menuitem"], [role="menuitemradio"], [tabindex]:not([tabindex="-1"])';
@@ -55,9 +61,12 @@ function panelModesFromSignature(signature: string): Record<PanelId, PanelMode> 
 }
 
 function findActiveModal() {
-  return document.querySelector<HTMLElement>(
+  // Native dialogs occupy the top layer; background broker cards cannot own focus.
+  const native = document.querySelector<HTMLElement>("dialog[open]");
+  if (native && native.getClientRects().length > 0) return native;
+  return [...document.querySelectorAll<HTMLElement>(
     '[role="dialog"], [data-smart-paste-modal], [data-task-activity-modal]',
-  );
+  )].find((modal) => modal.getClientRects().length > 0) ?? null;
 }
 
 function clickModalClose(modal: HTMLElement) {
@@ -76,8 +85,9 @@ function setAttributeIfChanged(element: HTMLElement, name: string, value: string
   }
 }
 
-function ensureInteractiveMetadata() {
-  const elements = [...document.querySelectorAll<HTMLElement>(INTERACTIVE_SELECTOR)];
+function ensureInteractiveMetadata(root: ParentNode) {
+  const elements = [...root.querySelectorAll<HTMLElement>(INTERACTIVE_SELECTOR)];
+  if (root instanceof HTMLElement && root.matches(INTERACTIVE_SELECTOR)) elements.unshift(root);
   for (const element of elements) {
     const label = elementLabel(element);
     if (!element.getAttribute("aria-label") && !element.getAttribute("aria-labelledby")) {
@@ -89,7 +99,10 @@ function ensureInteractiveMetadata() {
     setAttributeIfChanged(element, "data-a11y-label-present", "true");
   }
 
-  for (const modal of document.querySelectorAll<HTMLElement>("[data-smart-paste-modal], [data-task-activity-modal]")) {
+  const modalSelector = "[data-smart-paste-modal], [data-task-activity-modal]";
+  const modals = [...root.querySelectorAll<HTMLElement>(modalSelector)];
+  if (root instanceof HTMLElement && root.matches(modalSelector)) modals.unshift(root);
+  for (const modal of modals) {
     setAttributeIfChanged(modal, "role", "dialog");
     setAttributeIfChanged(modal, "aria-modal", "true");
     setAttributeIfChanged(modal, "tabindex", "-1");
@@ -97,15 +110,56 @@ function ensureInteractiveMetadata() {
   }
 }
 
+/** Subscribe to one session's messages, including a store registered later. */
+export function subscribeToSessionMessages(sessionId: string | null, onChange: () => void): () => void {
+  let currentStore = findChatHistoryStore(sessionId);
+  let unsubscribeStore = currentStore?.subscribe(onChange) ?? (() => undefined);
+  const unsubscribeRegistry = subscribeToChatHistoryRegistry(() => {
+    const nextStore = findChatHistoryStore(sessionId);
+    if (nextStore === currentStore) return;
+
+    unsubscribeStore();
+    currentStore = nextStore;
+    unsubscribeStore = currentStore?.subscribe(onChange) ?? (() => undefined);
+    onChange();
+  });
+
+  return () => {
+    unsubscribeStore();
+    unsubscribeRegistry();
+  };
+}
+
 export function AccessibilityRuntime() {
   const [politeMessage, setPoliteMessage] = useState("");
   const [assertiveMessage, setAssertiveMessage] = useState("");
-  const tasksSignature = useTaskBoardStore((store) => store.tasks.map((task) => `${task.taskId}:${task.status}`).join("|"));
+  // App-level announcer: it sits outside every surface, so it announces the
+  // session the user is looking at. Presentation, not ownership — it only reads.
+  const announcedSessionId = useFocusedSessionId();
+  const tasksSignature = useAgentRunStore((store) =>
+    agentRunsFor(store, announcedSessionId)
+      .map((session) => `${session.sessionId}:${session.run.status}`)
+      .join("|"),
+  );
   const panelModesSignature = useSessionUiStore((store) =>
     PANEL_IDS.map((panelId) => `${panelId}:${store.panels[panelId].mode}`).join("|"),
   );
-  const activePermission = usePermissionStore((store) => store.requests[0] ?? null);
-  const messages = useChatHistoryStore((store) => store.messages);
+  // The visible prompt UI reads `requestsBySession`; the flat `requests` list
+  // is inert after the migration, so announcing from it announced nothing.
+  const activePermission = usePermissionStore(
+    (store) => permissionRequestsForSession(store, announcedSessionId)[0] ?? null,
+  );
+  const messages = useSyncExternalStore(
+    useCallback(
+      (onChange) => subscribeToSessionMessages(announcedSessionId, onChange),
+      [announcedSessionId],
+    ),
+    useCallback(
+      () => findChatHistoryStore(announcedSessionId)?.getState().messages ?? EMPTY_MESSAGES,
+      [announcedSessionId],
+    ),
+    readEmptyMessages,
+  );
   const previousTasks = useRef(tasksSignature);
   const previousPanelModes = useRef<Record<PanelId, PanelMode> | null>(null);
   const previousMessageStatuses = useRef<Record<string, string>>({});
@@ -123,8 +177,8 @@ export function AccessibilityRuntime() {
   }, []);
 
   useEffect(() => {
-    const scan = () => {
-      ensureInteractiveMetadata();
+    const scan = (roots: Iterable<ParentNode>) => {
+      for (const root of roots) ensureInteractiveMetadata(root);
       const modal = findActiveModal();
       if (modal && modal !== modalRef.current) {
         modalReturnFocus.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
@@ -137,17 +191,25 @@ export function AccessibilityRuntime() {
         modalReturnFocus.current = null;
       }
     };
-    // The scan walks every interactive element in the document, so running it
-    // once per mutation is pathological: during streaming / live task updates
-    // the MutationObserver fires continuously, scans stack up faster than they
-    // drain, the observer's record queue balloons, and the webview goes
-    // unresponsive. Coalesce all bursts into at most one scan per ~400ms.
+    // Label only inserted subtrees. Streaming text and removals need a modal
+    // focus check, but never another walk over every historical chat control.
+    const addedRoots = new Set<HTMLElement>();
     let pending: number | null = null;
-    const scheduleScan = () => {
+    const scheduleScan = (records: MutationRecord[]) => {
+      for (const record of records) {
+        for (const node of record.addedNodes) {
+          if (!(node instanceof HTMLElement)) continue;
+          if ([...addedRoots].some((root) => root.contains(node))) continue;
+          for (const root of addedRoots) if (node.contains(root)) addedRoots.delete(root);
+          addedRoots.add(node);
+        }
+      }
       if (pending !== null) return;
       pending = window.setTimeout(() => {
         pending = null;
-        scan();
+        const roots = [...addedRoots].filter((root) => root.isConnected);
+        addedRoots.clear();
+        scan(roots);
       }, 400);
     };
 
@@ -156,12 +218,8 @@ export function AccessibilityRuntime() {
     const runDeferredScan = () => {
       idleCallback = null;
       timeoutCallback = null;
-      console.time("[accessibility] deferred initial scan");
-      console.log("[accessibility] deferred initial scan started");
-      scan();
-      console.timeEnd("[accessibility] deferred initial scan");
+      scan([document]);
     };
-    console.log("[accessibility] deferred initial scan scheduled");
     const requestIdle = window.requestIdleCallback as ((callback: IdleRequestCallback) => number) | undefined;
     const cancelIdle = window.cancelIdleCallback as ((handle: number) => void) | undefined;
     if (requestIdle) {
@@ -171,11 +229,9 @@ export function AccessibilityRuntime() {
     }
     const observer = new MutationObserver(scheduleScan);
     observer.observe(document.body, { childList: true, subtree: true });
-    // TEMPORARY: disabled for CPU profiling
-    // const interval = window.setInterval(scheduleScan, 2000);
     return () => {
       observer.disconnect();
-      // window.clearInterval(interval);
+      addedRoots.clear();
       if (idleCallback !== null) cancelIdle?.(idleCallback);
       if (timeoutCallback !== null) window.clearTimeout(timeoutCallback);
       if (pending !== null) window.clearTimeout(pending);
@@ -222,6 +278,10 @@ export function AccessibilityRuntime() {
         if (isPanelId(panelId)) {
           event.preventDefault();
           useSessionUiStore.getState().setPanelMode(panelId, "closed");
+          // Closing a panel persists against the session whose panel it is —
+          // the focused surface, which is the one whose chrome is on screen.
+          const ownerSessionId = focusedSessionId();
+          if (ownerSessionId) void persistPanelSessionState(ownerSessionId);
           const returnTarget =
             panelReturnFocus.current ?? document.querySelector<HTMLElement>(`[data-panel-header-button='${panelId}']`);
           window.setTimeout(() => returnTarget?.focus(), 0);

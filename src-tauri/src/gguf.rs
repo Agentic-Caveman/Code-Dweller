@@ -10,6 +10,7 @@
 //! the basic keys are found — so the large tokenizer arrays that come later are
 //! never walked in the common case.
 
+use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
     fs::File,
@@ -19,6 +20,12 @@ use std::{
 
 #[derive(Debug, Clone)]
 pub struct GgufModelInfo {
+    /// `general.architecture`. Also the prefix every shape key is stored under.
+    pub architecture: Option<String>,
+    /// The `general.*` identity block, written by the converter from the model
+    /// card. Where present this is authoritative and beats any attempt to read
+    /// a name out of the filename.
+    pub general: GgufGeneral,
     pub context_length: Option<u32>,
     pub block_count: Option<u32>,
     pub embedding_length: Option<u32>,
@@ -31,6 +38,28 @@ pub struct GgufModelInfo {
     pub key_length_swa: Option<u32>,
     pub value_length_swa: Option<u32>,
     pub sliding_window_pattern: Option<Vec<bool>>,
+}
+
+/// The converter-written identity of a model.
+///
+/// These keys are exactly the ones the GGUF naming convention exists to encode
+/// into a filename, so when they are present there is nothing to parse:
+/// `<basename>-<size_label>-<finetune>-<version>` is the name, and `file_type`
+/// names the quantisation without guessing at it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GgufGeneral {
+    pub name: Option<String>,
+    pub basename: Option<String>,
+    pub size_label: Option<String>,
+    pub finetune: Option<String>,
+    pub version: Option<String>,
+    pub organization: Option<String>,
+    /// `general.type` — "model" or "mmproj". The converter writes it; it is the
+    /// one field that names a projector outright.
+    pub model_type: Option<String>,
+    /// `general.file_type`, an enum whose values are the llama.cpp ftypes.
+    pub file_type: Option<u32>,
 }
 
 const MAGIC: &[u8; 4] = b"GGUF";
@@ -187,6 +216,28 @@ fn read_model_info_from<R: Read + Seek>(mut reader: R) -> Option<GgufModelInfo> 
 
     let arch = architecture?;
 
+    let text_at = |key: &str| {
+        key_values.get(key).and_then(|value| match value {
+            Value::Str(text) if !text.trim().is_empty() => Some(text.trim().to_string()),
+            _ => None,
+        })
+    };
+    let general = GgufGeneral {
+        name: text_at("general.name"),
+        basename: text_at("general.basename"),
+        size_label: text_at("general.size_label"),
+        finetune: text_at("general.finetune"),
+        version: text_at("general.version"),
+        organization: text_at("general.organization"),
+        model_type: text_at("general.type"),
+        file_type: key_values
+            .get("general.file_type")
+            .and_then(|value| match value {
+                Value::Number(num) => Some(*num as u32),
+                _ => None,
+            }),
+    };
+
     let block_count = key_values
         .get(&format!("{arch}.block_count"))
         .and_then(|v| match v {
@@ -271,6 +322,8 @@ fn read_model_info_from<R: Read + Seek>(mut reader: R) -> Option<GgufModelInfo> 
         });
 
     Some(GgufModelInfo {
+        architecture: Some(arch.clone()),
+        general,
         context_length,
         block_count,
         embedding_length,
@@ -416,5 +469,189 @@ mod tests {
     fn rejects_non_gguf() {
         let info = read_model_info_from(Cursor::new(b"NOPE and some trailing bytes".to_vec()));
         assert!(info.is_none());
+    }
+}
+
+/// The quantisation a file actually uses, read from its tensor types.
+///
+/// Some builds record the quantisation nowhere: no token in the filename, no
+/// `general.file_type` in the header. The tensors still carry their own type,
+/// and the type most of the weights use *is* the quantisation — a file whose
+/// blocks are `Q4_K` is a Q4_K build whatever it forgot to write down.
+///
+/// This walks past the whole key-value section, which the cheap read
+/// deliberately avoids, so it is only worth calling when the other two sources
+/// have come up empty.
+pub fn read_dominant_tensor_type(path: &Path) -> Option<String> {
+    let file = File::open(path).ok()?;
+    let mut reader = BufReader::with_capacity(1 << 20, file);
+
+    let mut magic = [0u8; 4];
+    reader.read_exact(&mut magic).ok()?;
+    if &magic != MAGIC {
+        return None;
+    }
+    let _version = read_u32(&mut reader)?;
+    let tensor_count = read_u64(&mut reader)?;
+    let kv_count = read_u64(&mut reader)?;
+
+    // Step over every key and value without building them.
+    for _ in 0..kv_count {
+        skip_gguf_string(&mut reader)?;
+        let value_type = read_u32(&mut reader)?;
+        skip_value(&mut reader, value_type)?;
+    }
+
+    // Counting the first few hundred is enough to find the majority type, and
+    // bounds the work on models with thousands of tensors.
+    let mut counts: HashMap<u32, usize> = HashMap::new();
+    for _ in 0..tensor_count.min(512) {
+        skip_gguf_string(&mut reader)?;
+        let dimensions = read_u32(&mut reader)?;
+        for _ in 0..dimensions {
+            read_u64(&mut reader)?;
+        }
+        let tensor_type = read_u32(&mut reader)?;
+        let _offset = read_u64(&mut reader)?;
+        // Norms and biases stay full precision in every quantised file, so
+        // counting them would make every model look like F32.
+        if !matches!(tensor_type, 0 | 1 | 28 | 30) {
+            *counts.entry(tensor_type).or_default() += 1;
+        }
+    }
+
+    let (dominant, _) = counts.into_iter().max_by_key(|(_, count)| *count)?;
+    ggml_type_name(dominant).map(str::to_string)
+}
+
+/// `ggml_type`, the per-tensor encoding.
+fn ggml_type_name(value: u32) -> Option<&'static str> {
+    Some(match value {
+        0 => "F32",
+        1 => "F16",
+        2 => "Q4_0",
+        3 => "Q4_1",
+        6 => "Q5_0",
+        7 => "Q5_1",
+        8 => "Q8_0",
+        10 => "Q2_K",
+        11 => "Q3_K",
+        12 => "Q4_K",
+        13 => "Q5_K",
+        14 => "Q6_K",
+        15 => "Q8_K",
+        16 => "IQ2_XXS",
+        17 => "IQ2_XS",
+        18 => "IQ3_XXS",
+        19 => "IQ1_S",
+        20 => "IQ4_NL",
+        21 => "IQ3_S",
+        22 => "IQ2_S",
+        23 => "IQ4_XS",
+        29 => "IQ1_M",
+        30 => "BF16",
+        34 => "TQ1_0",
+        35 => "TQ2_0",
+        39 => "MXFP4",
+        _ => return None,
+    })
+}
+
+/// Bytes a value of this type occupies, for the types that have a fixed size.
+fn fixed_width(value_type: u32) -> Option<u32> {
+    Some(match value_type {
+        0 | 1 | 7 => 1,
+        2 | 3 => 2,
+        4 | 5 | 6 => 4,
+        10 | 11 | 12 => 8,
+        _ => return None,
+    })
+}
+
+fn skip_gguf_string(reader: &mut BufReader<File>) -> Option<()> {
+    let length = read_u64(reader)?;
+    skip_bytes(reader, length)
+}
+
+/// `BufReader::seek_relative` keeps the buffer when the jump lands inside it.
+/// A plain `Seek` drops it on every call, which for a six-figure tokenizer
+/// vocabulary is a syscall per token.
+fn skip_bytes(reader: &mut BufReader<File>, count: u64) -> Option<()> {
+    reader.seek_relative(count as i64).ok()?;
+    Some(())
+}
+
+/// Step over a value of any type, including arrays, without allocating it.
+fn skip_value(reader: &mut BufReader<File>, value_type: u32) -> Option<()> {
+    match value_type {
+        // u8, i8, bool
+        0 | 1 | 7 => skip_bytes(reader, 1),
+        // u16, i16
+        2 | 3 => skip_bytes(reader, 2),
+        // u32, i32, f32
+        4 | 5 | 6 => skip_bytes(reader, 4),
+        // u64, i64, f64
+        10 | 11 | 12 => skip_bytes(reader, 8),
+        8 => skip_gguf_string(reader),
+        9 => {
+            let element_type = read_u32(reader)?;
+            let count = read_u64(reader)?;
+            // A tokenizer vocabulary is a six-figure array. Fixed-width
+            // elements are one seek for the whole run; only strings have to be
+            // stepped through individually.
+            match fixed_width(element_type) {
+                Some(width) => skip_bytes(reader, count * width as u64)?,
+                None => {
+                    for _ in 0..count {
+                        skip_value(reader, element_type)?;
+                    }
+                }
+            }
+            Some(())
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tensor_type_tests {
+    use super::*;
+
+    /// Runs against the real models folder when one is present; skipped in CI.
+    #[test]
+    fn dominant_tensor_type_matches_the_name_where_the_name_says() {
+        let root = match std::env::var("CODE_DWELLER_TEST_MODELS") {
+            Ok(value) => std::path::PathBuf::from(value),
+            Err(_) => return,
+        };
+        let cases = [
+            ("local/ornith-1.0-9b-Q8_0/ornith-1.0-9b-Q8_0.gguf", "Q8_0"),
+            (
+                "local/Qwen3.8-27B-MTP-Q4_K_M/Qwen3.8-27B-MTP-Q4_K_M.gguf",
+                "Q4_K",
+            ),
+        ];
+        for (relative, expected) in cases {
+            let path = root.join(relative);
+            if !path.exists() {
+                continue;
+            }
+            assert_eq!(
+                read_dominant_tensor_type(&path).as_deref(),
+                Some(expected),
+                "{relative}"
+            );
+        }
+
+        // The file that records its quantisation nowhere else: no token in the
+        // name, no `general.file_type`. The tensors still know.
+        let orphan = root.join(
+            "local/Hermes3.6-35B-A3B-Uncensored-Genesis-V5-APEX-Compact/Hermes3.6-35B-A3B-Uncensored-Genesis-V5-APEX-Compact.gguf",
+        );
+        if orphan.exists() {
+            let resolved = read_dominant_tensor_type(&orphan);
+            println!("orphan resolves to {resolved:?}");
+            assert!(resolved.is_some());
+        }
     }
 }

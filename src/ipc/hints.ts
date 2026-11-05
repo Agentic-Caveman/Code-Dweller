@@ -10,9 +10,7 @@ export const HINT_COMMANDS = {
 } as const;
 
 export type HintId =
-  | "task_board_opened"
   | "model_loaded"
-  | "task_completed"
   | "context_compact"
   | "frontier_connected"
   | "autonomous_enabled"

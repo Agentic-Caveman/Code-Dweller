@@ -1,7 +1,7 @@
 // Code Dweller messaging bridge sidecar.
 //
-// One long-lived gateway process owning every platform connection (the
-// OpenClaw/Hermes single-gateway shape). Platform adapters normalize
+// One long-lived Code Dweller gateway owns every platform connection.
+// Platform adapters normalize
 // messages to one envelope; all policy (allowlist, pairing, agent routing)
 // stays in the Rust orchestrator — this process does platform I/O only.
 //
@@ -10,6 +10,7 @@
 // carry the per-launch shared secret from BRIDGE_SECRET in x-bridge-secret.
 
 import http from "node:http";
+import { sendTextParts } from "./message-parts.mjs";
 import { createWhatsappAdapter } from "./adapters/whatsapp.mjs";
 import { createTelegramAdapter } from "./adapters/telegram.mjs";
 import { createDiscordAdapter } from "./adapters/discord.mjs";
@@ -120,7 +121,7 @@ const server = http.createServer(async (request, response) => {
     const adapter = adapters[match[1]];
     try {
       const body = await readBody(request);
-      const result = await adapter[match[2]](body ?? {});
+      const result = match[2] === "send" ? await sendTextParts(adapter, match[1], body ?? {}) : await adapter[match[2]](body ?? {});
       return sendJson(response, 200, { ok: true, ...(result ?? {}) });
     } catch (error) {
       return sendJson(response, 200, {

@@ -1,4 +1,5 @@
 import { create } from "zustand";
+import { listenExecutionEvents } from "../ipc/executionStream";
 import {
   cancelSubscriptionDeviceFlow,
   completeSubscriptionManualCode,
@@ -6,15 +7,62 @@ import {
   getSubscriptionStatus,
   listSubscriptionModels,
   startSubscriptionDeviceFlow,
-  type ChatGptSubscriptionModel,
+  type SubscriptionModel,
   type ManualCodeExchange,
   type SubscriptionStatus,
 } from "../ipc/subscription";
 
 const SUBSCRIPTION_REFRESH_STALE_MS = 30_000;
 const DEFAULT_SUBSCRIPTION_PROVIDER = "chatgpt";
+const CLAUDE_SUBSCRIPTION_PROVIDER = "claude-subscription";
+const CLAUDE_STATUS_POLL_MS = 1_000;
+const CLAUDE_STATUS_POLL_TIMEOUT_MS = 15 * 60_000;
 let statusRefreshInFlight: Record<string, Promise<SubscriptionStatus | null> | null> = {};
-let modelsRefreshInFlight: Record<string, Promise<ChatGptSubscriptionModel[]> | null> = {};
+let modelsRefreshInFlight: Record<string, Promise<SubscriptionModel[]> | null> = {};
+let claudeStatusPollTimer: ReturnType<typeof setTimeout> | null = null;
+let claudeStatusPollDeadline = 0;
+const statusRevisions: Record<string, number> = {};
+
+// The catalog a provider last returned, kept across restarts. A subscription
+// list is a network round trip behind a token refresh, so at boot the app has
+// favourites long before it has models -- and answering "I don't know yet"
+// with a blank list makes a model the user picked yesterday look deleted. The
+// last known list is the honest thing to show while the live one is fetched;
+// the fetch overwrites it the moment it lands.
+const MODELS_STORAGE_KEY = "cd_subscription_models";
+const CONNECTIONS_STORAGE_KEY = "cd_subscription_connections";
+
+function loadPersistedConnections(): Record<string, boolean> {
+  try {
+    const parsed: unknown = JSON.parse(localStorage.getItem(CONNECTIONS_STORAGE_KEY) ?? "{}");
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    return Object.fromEntries(Object.entries(parsed).filter(([, value]) => typeof value === "boolean"));
+  } catch {
+    return {};
+  }
+}
+
+function loadPersistedModels(): Record<string, SubscriptionModel[]> {
+  try {
+    const raw = localStorage.getItem(MODELS_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, SubscriptionModel[]>;
+    if (!parsed || typeof parsed !== "object") return {};
+    return Object.fromEntries(
+      Object.entries(parsed).filter(([, models]) => Array.isArray(models) && models.length > 0),
+    );
+  } catch {
+    return {};
+  }
+}
+
+function persistModels(modelsByProvider: Record<string, SubscriptionModel[]>) {
+  try {
+    localStorage.setItem(MODELS_STORAGE_KEY, JSON.stringify(modelsByProvider));
+  } catch {
+    // A catalog cache is not worth failing a refresh over.
+  }
+}
 
 function errorMessage(error: unknown) {
   if (error instanceof Error) return error.message;
@@ -24,9 +72,11 @@ function errorMessage(error: unknown) {
 
 interface SubscriptionStore {
   status: SubscriptionStatus | null;
-  models: ChatGptSubscriptionModel[];
+  models: SubscriptionModel[];
   statusesByProvider: Record<string, SubscriptionStatus | null>;
-  modelsByProvider: Record<string, ChatGptSubscriptionModel[]>;
+  modelsByProvider: Record<string, SubscriptionModel[]>;
+  rememberedConnectionsByProvider: Record<string, boolean>;
+  applyStatus: (status: SubscriptionStatus) => void;
   statusHydrated: boolean;
   modelsHydrated: boolean;
   statusHydratedByProvider: Record<string, boolean>;
@@ -42,22 +92,26 @@ interface SubscriptionStore {
   statusMessage: string | null;
   error: string | null;
   refresh: (options?: { force?: boolean; providerId?: string }) => Promise<SubscriptionStatus | null>;
-  refreshModels: (options?: { force?: boolean; providerId?: string }) => Promise<ChatGptSubscriptionModel[]>;
+  refreshModels: (options?: { force?: boolean; providerId?: string }) => Promise<SubscriptionModel[]>;
   startDeviceFlow: (providerId?: string) => Promise<SubscriptionStatus>;
   cancelDeviceFlow: (providerId?: string) => Promise<SubscriptionStatus>;
   completeManualCode: (providerId: string | undefined, code: string, manualExchange?: ManualCodeExchange | null) => Promise<SubscriptionStatus>;
   disconnect: (providerId?: string) => Promise<SubscriptionStatus>;
 }
-
 // Every Frontier provider card used to instantiate its own useSubscription hook,
 // so opening the Frontier tab fired six concurrent subscription_get_status /
 // subscription_list_models calls — each a synchronous keyring + file read on the
 // UI thread. Backing the hook with a single shared store collapses that to one.
 export const useSubscriptionStore = create<SubscriptionStore>((set, get) => ({
   status: null,
-  models: [],
+  // Seeded from the last known catalog, so the first paint of the picker shows
+  // the models the user actually has rather than an empty list that reads as
+  // "these are gone". `modelsHydrated*` stays false: this is remembered, not
+  // confirmed, and a favourite still resolves against it either way.
+  models: loadPersistedModels()[DEFAULT_SUBSCRIPTION_PROVIDER] ?? [],
   statusesByProvider: {},
-  modelsByProvider: {},
+  modelsByProvider: loadPersistedModels(),
+  rememberedConnectionsByProvider: loadPersistedConnections(),
   statusHydrated: false,
   modelsHydrated: false,
   statusHydratedByProvider: {},
@@ -72,6 +126,29 @@ export const useSubscriptionStore = create<SubscriptionStore>((set, get) => ({
   isModelsRefreshing: false,
   statusMessage: null,
   error: null,
+
+  applyStatus: (s) => {
+    const providerId = s.providerId;
+    statusRevisions[providerId] = (statusRevisions[providerId] ?? 0) + 1;
+    const rememberedConnectionsByProvider = {
+      ...get().rememberedConnectionsByProvider,
+      [providerId]: s.connected && !s.needsReauth,
+    };
+    // Persist only the connection flag. Status can contain pending OAuth
+    // exchange details, which must never be copied to localStorage.
+    try {
+      localStorage.setItem(CONNECTIONS_STORAGE_KEY, JSON.stringify(rememberedConnectionsByProvider));
+    } catch { /* A cache failure must not prevent a live status update. */ }
+    set({
+      status: providerId === DEFAULT_SUBSCRIPTION_PROVIDER ? s : get().status,
+      statusesByProvider: { ...get().statusesByProvider, [providerId]: s },
+      rememberedConnectionsByProvider,
+      statusHydrated: providerId === DEFAULT_SUBSCRIPTION_PROVIDER ? true : get().statusHydrated,
+      statusHydratedByProvider: { ...get().statusHydratedByProvider, [providerId]: true },
+      statusLastRefreshAt: providerId === DEFAULT_SUBSCRIPTION_PROVIDER ? Date.now() : get().statusLastRefreshAt,
+      statusLastRefreshAtByProvider: { ...get().statusLastRefreshAtByProvider, [providerId]: Date.now() },
+    });
+  },
 
   refresh: async (options) => {
     const providerId = options?.providerId ?? DEFAULT_SUBSCRIPTION_PROVIDER;
@@ -89,23 +166,22 @@ export const useSubscriptionStore = create<SubscriptionStore>((set, get) => ({
     statusRefreshInFlight[providerId] = (async () => {
       const hasCachedStatus = Boolean(get().statusesByProvider[providerId] ?? (providerId === DEFAULT_SUBSCRIPTION_PROVIDER ? get().status : null));
       set({ isStatusLoading: !hasCachedStatus, isStatusRefreshing: hasCachedStatus, error: null });
+      const revision = statusRevisions[providerId] ?? 0;
       try {
         const s = await getSubscriptionStatus(providerId);
+        // A status event or sign-out that arrived during this request is newer
+        // than its snapshot; a late response must not undo it.
+        if ((statusRevisions[providerId] ?? 0) === revision) get().applyStatus(s);
         set({
-          status: providerId === DEFAULT_SUBSCRIPTION_PROVIDER ? s : get().status,
-          statusesByProvider: { ...get().statusesByProvider, [providerId]: s },
-          statusHydrated: providerId === DEFAULT_SUBSCRIPTION_PROVIDER ? true : get().statusHydrated,
-          statusHydratedByProvider: { ...get().statusHydratedByProvider, [providerId]: true },
-          statusLastRefreshAt: providerId === DEFAULT_SUBSCRIPTION_PROVIDER ? Date.now() : get().statusLastRefreshAt,
-          statusLastRefreshAtByProvider: { ...get().statusLastRefreshAtByProvider, [providerId]: Date.now() },
           isStatusLoading: false,
           isStatusRefreshing: false,
           error: null,
         });
-        return s;
+        return get().statusesByProvider[providerId] ?? s;
       } catch {
         set({ isStatusLoading: false, isStatusRefreshing: false });
-        return get().status;
+        return get().statusesByProvider[providerId]
+          ?? (providerId === DEFAULT_SUBSCRIPTION_PROVIDER ? get().status : null);
       } finally {
         statusRefreshInFlight[providerId] = null;
       }
@@ -128,13 +204,15 @@ export const useSubscriptionStore = create<SubscriptionStore>((set, get) => ({
     if (modelsRefreshInFlight[providerId]) return modelsRefreshInFlight[providerId];
 
     modelsRefreshInFlight[providerId] = (async () => {
-      const hasCachedModels = Boolean(get().modelsHydratedByProvider[providerId] ?? (providerId === DEFAULT_SUBSCRIPTION_PROVIDER ? get().modelsHydrated : false));
+      const hasCachedModels = currentModels.length > 0 || Boolean(get().modelsHydratedByProvider[providerId]);
       set({ isModelsLoading: !hasCachedModels, isModelsRefreshing: hasCachedModels, error: null });
       try {
         const m = await listSubscriptionModels(providerId);
+        const nextModelsByProvider = { ...get().modelsByProvider, [providerId]: m };
+        persistModels(nextModelsByProvider);
         set({
           models: providerId === DEFAULT_SUBSCRIPTION_PROVIDER ? m : get().models,
-          modelsByProvider: { ...get().modelsByProvider, [providerId]: m },
+          modelsByProvider: nextModelsByProvider,
           modelsHydrated: providerId === DEFAULT_SUBSCRIPTION_PROVIDER ? true : get().modelsHydrated,
           modelsHydratedByProvider: { ...get().modelsHydratedByProvider, [providerId]: true },
           modelsLastRefreshAt: providerId === DEFAULT_SUBSCRIPTION_PROVIDER ? Date.now() : get().modelsLastRefreshAt,
@@ -146,7 +224,8 @@ export const useSubscriptionStore = create<SubscriptionStore>((set, get) => ({
         return m;
       } catch {
         set({ isModelsLoading: false, isModelsRefreshing: false });
-        return get().models;
+        return get().modelsByProvider[providerId]
+          ?? (providerId === DEFAULT_SUBSCRIPTION_PROVIDER ? get().models : []);
       } finally {
         modelsRefreshInFlight[providerId] = null;
       }
@@ -158,13 +237,21 @@ export const useSubscriptionStore = create<SubscriptionStore>((set, get) => ({
   startDeviceFlow: async (providerId = DEFAULT_SUBSCRIPTION_PROVIDER) => {
     try {
       const s = await startSubscriptionDeviceFlow(providerId);
+      get().applyStatus(s);
       set({
-        status: providerId === DEFAULT_SUBSCRIPTION_PROVIDER ? s : get().status,
-        statusesByProvider: { ...get().statusesByProvider, [providerId]: s },
         statusMessage: s.pendingAuth ? "Device flow pending" : "Subscription updated",
         error: null,
       });
-      void get().refreshModels({ force: true, providerId });
+      const claudeOauthPending = providerId === CLAUDE_SUBSCRIPTION_PROVIDER && s.pendingAuth;
+      // Do not probe Claude's catalog with the old refresh token while a new
+      // browser OAuth flow is waiting on localhost. A stale-token 400/401 can
+      // otherwise race the replacement flow and tear down its callback server.
+      if (!claudeOauthPending) {
+        void get().refreshModels({ force: true, providerId });
+      }
+      if (claudeOauthPending) {
+        startClaudeStatusPolling();
+      }
       return s;
     } catch (e) {
       set({ error: errorMessage(e) });
@@ -174,11 +261,12 @@ export const useSubscriptionStore = create<SubscriptionStore>((set, get) => ({
 
   cancelDeviceFlow: async (providerId = DEFAULT_SUBSCRIPTION_PROVIDER) => {
     try {
+      if (providerId === CLAUDE_SUBSCRIPTION_PROVIDER) stopClaudeStatusPolling();
       const s = await cancelSubscriptionDeviceFlow(providerId);
+      get().applyStatus(s);
+      const isBrowserPkce = providerId === "xai" || providerId === "claude-subscription";
       set({
-        status: providerId === DEFAULT_SUBSCRIPTION_PROVIDER ? s : get().status,
-        statusesByProvider: { ...get().statusesByProvider, [providerId]: s },
-        statusMessage: "Device flow canceled",
+        statusMessage: isBrowserPkce ? "Authorization canceled" : "Device flow canceled",
         error: null,
       });
       return s;
@@ -191,9 +279,9 @@ export const useSubscriptionStore = create<SubscriptionStore>((set, get) => ({
   completeManualCode: async (providerId = DEFAULT_SUBSCRIPTION_PROVIDER, code: string, manualExchange?: ManualCodeExchange | null) => {
     try {
       const s = await completeSubscriptionManualCode(providerId, code, manualExchange);
+      get().applyStatus(s);
+      if (providerId === CLAUDE_SUBSCRIPTION_PROVIDER) stopClaudeStatusPolling();
       set({
-        status: providerId === DEFAULT_SUBSCRIPTION_PROVIDER ? s : get().status,
-        statusesByProvider: { ...get().statusesByProvider, [providerId]: s },
         statusMessage: "Subscription connected",
         error: null,
       });
@@ -207,10 +295,16 @@ export const useSubscriptionStore = create<SubscriptionStore>((set, get) => ({
 
   disconnect: async (providerId = DEFAULT_SUBSCRIPTION_PROVIDER) => {
     try {
+      if (providerId === CLAUDE_SUBSCRIPTION_PROVIDER) stopClaudeStatusPolling();
       const s = await disconnectSubscription(providerId);
+      get().applyStatus(s);
+      // Deliberately signing out is the one case where the remembered catalog
+      // is wrong to keep: there is no account behind it any more.
+      const nextModelsByProvider = { ...get().modelsByProvider, [providerId]: [] };
+      persistModels(nextModelsByProvider);
       set({
-        status: providerId === DEFAULT_SUBSCRIPTION_PROVIDER ? s : get().status,
-        statusesByProvider: { ...get().statusesByProvider, [providerId]: s },
+        models: providerId === DEFAULT_SUBSCRIPTION_PROVIDER ? [] : get().models,
+        modelsByProvider: nextModelsByProvider,
         statusMessage: "Subscription disconnected",
         error: null,
       });
@@ -221,3 +315,74 @@ export const useSubscriptionStore = create<SubscriptionStore>((set, get) => ({
     }
   },
 }));
+
+let statusSubscription: Promise<() => void> | null = null;
+
+export function ensureSubscriptionStatusSubscription(): Promise<() => void> {
+  if (!(globalThis as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__) {
+    return Promise.resolve(() => undefined);
+  }
+  if (statusSubscription) return statusSubscription;
+  statusSubscription = listenExecutionEvents((event) => {
+    if (event.type !== "subscriptionStatusChanged"
+      || typeof event.providerId !== "string"
+      || typeof event.connected !== "boolean") return;
+    useSubscriptionStore.getState().applyStatus(event as unknown as SubscriptionStatus);
+  }).then((unlisten) => {
+    let disposed = false;
+    return () => {
+      if (disposed) return;
+      disposed = true;
+      unlisten();
+      statusSubscription = null;
+    };
+  }).catch((error) => {
+    statusSubscription = null;
+    console.error("[subscription] status listener failed", error);
+    return () => undefined;
+  });
+  return statusSubscription;
+}
+
+function stopClaudeStatusPolling() {
+  if (claudeStatusPollTimer !== null) {
+    clearTimeout(claudeStatusPollTimer);
+    claudeStatusPollTimer = null;
+  }
+  claudeStatusPollDeadline = 0;
+}
+
+function startClaudeStatusPolling() {
+  stopClaudeStatusPolling();
+  claudeStatusPollDeadline = Date.now() + CLAUDE_STATUS_POLL_TIMEOUT_MS;
+
+  const poll = async () => {
+    const store = useSubscriptionStore.getState();
+    const status = await store.refresh({
+      force: true,
+      providerId: CLAUDE_SUBSCRIPTION_PROVIDER,
+    });
+    if (!status?.pendingAuth) {
+      stopClaudeStatusPolling();
+      useSubscriptionStore.setState({
+        statusMessage: status?.connected
+          ? "Subscription connected"
+          : status?.lastError ?? "Authorization ended",
+      });
+      if (status?.connected) {
+        void useSubscriptionStore.getState().refreshModels({
+          force: true,
+          providerId: CLAUDE_SUBSCRIPTION_PROVIDER,
+        });
+      }
+      return;
+    }
+    if (Date.now() >= claudeStatusPollDeadline) {
+      stopClaudeStatusPolling();
+      return;
+    }
+    claudeStatusPollTimer = setTimeout(poll, CLAUDE_STATUS_POLL_MS);
+  };
+
+  claudeStatusPollTimer = setTimeout(poll, CLAUDE_STATUS_POLL_MS);
+}

@@ -75,7 +75,7 @@ export function ParserProfilesPanel() {
       <div className="flex min-h-0 flex-1 flex-col overflow-auto px-6 py-5">
         <div className="mx-auto flex w-full max-w-[1120px] flex-col gap-4">
           <div className="rounded-[var(--r-md)] border border-[var(--glass-border)] bg-[var(--glass-bg-faint)] p-4">
-            <div className="mb-4 flex items-center gap-2 text-[15px] font-semibold text-[var(--text-primary)]">
+            <div className="mb-4 flex items-center gap-2 text-title font-semibold text-[var(--text-primary)]">
               <SlidersHorizontal size={15} className="text-[var(--mode-accent)]" />
               <span>Parser Profiles</span>
             </div>
@@ -86,7 +86,7 @@ export function ParserProfilesPanel() {
                 value={selectedValue}
                 onChange={(value) => void select(value || null)}
                 placeholder={profiles.length ? "Select a parser profile" : "No profiles"}
-                triggerClassName="h-9 rounded-[7px] px-3 text-[12px]"
+                triggerClassName="h-9 rounded-panel px-3 text-body"
                 options={profiles.map((profile) => ({
                   value: profile.profileKey,
                   label: `${profile.provider} / ${profile.modelId}`,
@@ -95,17 +95,17 @@ export function ParserProfilesPanel() {
               <button
                 type="button"
                 onClick={() => void load()}
-                className="inline-flex h-9 items-center justify-center gap-1.5 rounded-[7px] border border-[var(--border)] bg-[var(--bg-base)] px-3 text-[12px] font-semibold text-[var(--mode-accent)]"
+                className="inline-flex h-9 items-center justify-center gap-1.5 rounded-panel border border-[var(--border)] bg-[var(--bg-base)] px-3 text-body font-semibold text-[var(--mode-accent)]"
               >
                 <RefreshCw size={13} className={loading ? "animate-spin" : ""} />
                 Refresh
               </button>
             </div>
 
-            {error ? <div className="mt-3 text-[12px] font-semibold text-[var(--status-amber)]">{error}</div> : null}
+            {error ? <div className="mt-3 text-body font-semibold text-[var(--status-amber)]">{error}</div> : null}
 
             {!profiles.length && !loading ? (
-              <div className="mt-4 rounded-[7px] border border-[var(--glass-border)] bg-[var(--bg-base)] px-4 py-3 text-[12px] text-[var(--text-secondary)]">
+              <div className="mt-4 rounded-panel border border-[var(--glass-border)] bg-[var(--bg-base)] px-4 py-3 text-body text-[var(--text-secondary)]">
                 No parser profiles recorded yet. Parser profiles are created automatically as models are used.
               </div>
             ) : null}
@@ -168,14 +168,14 @@ function ProfileHeader({
 }) {
   return (
     <div className="rounded-[var(--r-md)] border border-[var(--glass-border)] bg-[var(--bg-base)] p-4">
-      <div className="text-[16px] font-semibold text-[var(--text-primary)]">
+      <div className="text-display font-semibold text-[var(--text-primary)]">
         {profile.provider} / {profile.modelId}
       </div>
-      <div className="mt-1 text-[12px] text-[var(--text-secondary)]">
+      <div className="mt-1 text-body text-[var(--text-secondary)]">
         {profile.provider} / {profile.modelId}
       </div>
       <div className="mt-3 flex flex-wrap items-center gap-2">
-        <span className="inline-flex items-center gap-2 rounded-[7px] border border-[var(--glass-border)] bg-[var(--glass-bg-faint)] px-2.5 py-1 text-[11px] font-semibold text-[var(--text-primary)]">
+        <span className="inline-flex items-center gap-2 rounded-panel border border-[var(--glass-border)] bg-[var(--glass-bg-faint)] px-2.5 py-1 text-ui font-semibold text-[var(--text-primary)]">
           <span
             className="h-2 w-2 rounded-full"
             style={{ background: profile.enabled ? "var(--status-green)" : "var(--status-amber)" }}
@@ -185,7 +185,7 @@ function ProfileHeader({
         <button
           type="button"
           onClick={onToggleEnabled}
-          className="rounded-[7px] border border-[var(--border)] bg-[var(--glass-bg-faint)] px-3 py-1.5 text-[11px] font-semibold text-[var(--mode-accent)]"
+          className="rounded-panel border border-[var(--border)] bg-[var(--glass-bg-faint)] px-3 py-1.5 text-ui font-semibold text-[var(--mode-accent)]"
         >
           {profile.enabled ? "Disable" : "Enable"}
         </button>
@@ -193,7 +193,7 @@ function ProfileHeader({
           type="button"
           onClick={onReset}
           onBlur={() => onConfirmingResetChange(false)}
-          className="inline-flex items-center gap-1.5 rounded-[7px] border px-3 py-1.5 text-[11px] font-semibold"
+          className="inline-flex items-center gap-1.5 rounded-panel border px-3 py-1.5 text-ui font-semibold"
           style={{
             borderColor: confirmingReset ? "var(--status-red)" : "var(--border)",
             color: confirmingReset ? "var(--status-red)" : "var(--text-secondary)",
@@ -223,7 +223,7 @@ function HintsSection<T extends ParserReasoningTagHint | ParserNamedHint>({
 
   return (
     <div className="flex flex-col gap-2">
-      <div className="text-[13px] font-semibold text-[var(--text-primary)]">
+      <div className="text-subhead font-semibold text-[var(--text-primary)]">
         {title} <span className="text-[var(--text-muted)]">({count})</span>
       </div>
       <div className="flex flex-col gap-2">
@@ -245,7 +245,7 @@ function HintCard({ hint, label }: { hint: ParserReasoningTagHint | ParserNamedH
 
   return (
     <div className="rounded-[var(--r-md)] border border-[var(--glass-border)] bg-[var(--bg-base)] p-3">
-      <div className="mono text-[12px] font-semibold text-[var(--text-primary)]">{label}</div>
+      <div className="mono text-body font-semibold text-[var(--text-primary)]">{label}</div>
       <div className="mt-2 flex flex-wrap items-center gap-3">
         <StateBadge state={hint.state} />
         <div className="min-w-[180px] flex-1">
@@ -256,11 +256,11 @@ function HintCard({ hint, label }: { hint: ParserReasoningTagHint | ParserNamedH
             />
           </div>
         </div>
-        <span className="mono text-[11px] font-semibold text-[var(--text-secondary)]">
+        <span className="mono text-ui font-semibold text-[var(--text-secondary)]">
           {Math.round(hint.confidence * 100)}%
         </span>
       </div>
-      <div className="mt-2 text-[11px] text-[var(--text-secondary)]">
+      <div className="mt-2 text-ui text-[var(--text-secondary)]">
         {hint.count} observations · {hint.distinctRequestCount} requests · {hint.contradictionCount} conflicts
       </div>
     </div>
@@ -270,7 +270,7 @@ function HintCard({ hint, label }: { hint: ParserReasoningTagHint | ParserNamedH
 function StateBadge({ state }: { state: ParserHintState }) {
   return (
     <span
-      className="inline-flex items-center rounded-[7px] border px-2 py-1 text-[10px] font-semibold uppercase"
+      className="inline-flex items-center rounded-panel border px-2 py-1 text-meta font-semibold uppercase"
       style={{
         borderColor: STATE_COLOR[state],
         color: STATE_COLOR[state],
@@ -285,8 +285,8 @@ function StateBadge({ state }: { state: ParserHintState }) {
 function CompactCountSection({ title, items }: { title: string; items: Array<{ label: string; count: number }> }) {
   return (
     <div className="rounded-[var(--r-md)] border border-[var(--glass-border)] bg-[var(--bg-base)] p-3">
-      <div className="mb-2 text-[13px] font-semibold text-[var(--text-primary)]">{title}</div>
-      <div className="flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-[var(--text-secondary)]">
+      <div className="mb-2 text-subhead font-semibold text-[var(--text-primary)]">{title}</div>
+      <div className="flex flex-wrap gap-x-4 gap-y-1 text-ui text-[var(--text-secondary)]">
         {items.map((item) => (
           <span key={item.label}>
             {item.label}: {item.count}

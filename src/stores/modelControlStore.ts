@@ -4,39 +4,66 @@ import {
   defaultModelProfile,
   getModelControlState,
   listGgufFiles,
+  getModelCard,
   getModelLogo,
   listenModelDownloadProgress,
+  listModelDownloads,
   pauseModelDownload,
   resumeModelDownload,
   searchHuggingFaceModels,
   startModelDownload,
-  type ExplorerGgufFile,
+  type ExplorerRepoFile,
   type HuggingFaceExplorerResult,
   type ModelControlState,
   type ModelDownloadProgress,
   type ModelDownloadRequest,
+  type ModelCardInfo,
   type ModelGpuInfo,
   type ModelLibraryEntry,
+  ejectServer as ejectServerCommand,
+  type ServerEjectResult,
 } from "../ipc/modelControl";
+import type { ExplorerSort } from "../components/mcc/explorerViews";
+
+export type ModelControlTab = "Local" | "Explorer" | "Frontier" | "Integrations" | "Parser";
 import { loadModelProfile, saveModelProfile } from "../ipc/modelProfiles";
 import {
   getSidecarStatus,
   loadEmbeddingModel,
   loadModel,
+  reloadModel,
   unloadModel,
+  type ActiveInferenceRun,
   type ModelProfile,
+  type ReloadDisposition,
+  type ReloadPolicy,
   type SidecarStatus } from "../ipc/sidecar";
+import { inferenceActiveRuns, inferenceCancel, inferenceCancelAll } from "../ipc/inference";
+import { resolveKvContext } from "../components/modelControlSettings";
 
 interface ModelControlStore {
+  activeTab: ModelControlTab;
+  setActiveTab: (tab: ModelControlTab) => void;
   state: ModelControlState | null;
   selectedModelId: string | null;
   profile: ModelProfile;
   explorerQuery: string;
   fitVramOnly: boolean;
   explorerResults: HuggingFaceExplorerResult[];
-  explorerFiles: Record<string, ExplorerGgufFile[]>;
+  explorerNextCursor: string | null;
+  explorerSearchLoading: boolean;
+  explorerSearchError: string | null;
+  /** The repo file lists as the hub gave them; grouped for display by
+   *  `groupRepoFiles`. */
+  explorerFiles: Record<string, ExplorerRepoFile[]>;
   explorerFileLoading: Record<string, boolean>;
   explorerFileErrors: Record<string, string | null>;
+  /** Model cards, keyed by repo. Fetched once per repo per session. */
+  explorerCards: Record<string, ModelCardInfo>;
+  explorerCardLoading: Record<string, boolean>;
+  /** The repo whose detail pane is open; null shows the empty state. */
+  selectedExplorerId: string | null;
+  explorerSort: ExplorerSort;
   logos: Record<string, string | null>;
   downloads: Record<string, ModelDownloadProgress>;
   statusMessage: string | null;
@@ -46,13 +73,35 @@ interface ModelControlStore {
   updateProfile: (patch: Partial<ModelProfile>) => void;
   setOffloadLayers: (layers: number) => void;
   setTensorSplitText: (value: string) => void;
-  loadSelectedModel: () => Promise<SidecarStatus>;
-  unloadActiveModel: () => Promise<void>;
+  loadSelectedModel: (sessionId: string | null) => Promise<SidecarStatus>;
+  reloadSelectedModel: (sessionId: string | null, policy?: ReloadPolicy) => Promise<ReloadDisposition>;
+  /** Runs currently blocking a graceful eject, surfaced by the last attempt. */
+  activeRuns: ActiveInferenceRun[];
+  ejectBlocked: boolean;
+  /** A force eject left the model process alive. Loading is blocked until it is
+   *  confirmed dead; Force Eject stays available, because retrying it is the
+   *  way out. */
+  unloadFailed: boolean;
+  /** Graceful eject. Resolves false when generation holds the lifecycle lock;
+   *  `activeRuns` then names what is blocking it. */
+  unloadActiveModel: () => Promise<boolean>;
+  /** Cancels every run, waits briefly, then kills the sidecar. */
+  forceUnloadActiveModel: () => Promise<void>;
+  ejectServer: (serverId: string, force?: boolean) => Promise<ServerEjectResult>;
+  refreshActiveRuns: () => Promise<void>;
+  stopRun: (requestId: string, sessionId: string | null) => Promise<void>;
+  stopAllRuns: () => Promise<void>;
   selectEmbeddingModel: (modelId: string | null) => Promise<SidecarStatus | null>;
-  searchExplorer: (query?: string, fitVramOnly?: boolean) => Promise<HuggingFaceExplorerResult[]>;
+  searchExplorer: (query?: string, fitVramOnly?: boolean, append?: boolean) => Promise<HuggingFaceExplorerResult[]>;
   loadGgufFiles: (modelId: string, hfRepo: string) => Promise<void>;
+  loadModelCard: (hfRepo: string) => Promise<void>;
+  selectExplorerModel: (modelId: string | null) => void;
+  setExplorerSort: (sort: ExplorerSort) => void;
   loadLogo: (key: string, org: string, provider?: string, family?: string) => Promise<void>;
   startDownload: (request: ModelDownloadRequest) => Promise<void>;
+  /** One choice can be many files (shards, a projector); the queue takes them
+   *  one at a time. */
+  startDownloads: (requests: ModelDownloadRequest[]) => Promise<void>;
   pauseDownload: (downloadId: string) => Promise<void>;
   resumeDownload: (downloadId: string) => Promise<void>;
   cancelDownload: (downloadId: string) => Promise<void>;
@@ -119,10 +168,19 @@ function tensorSplitLaunchError(profile: ModelProfile, gpuCount: number): string
 function profileForLaunch(profile: ModelProfile, gpuCount: number): ModelProfile {
   const error = tensorSplitLaunchError(profile, gpuCount);
   if (error) throw new Error(error);
+  const kv = resolveKvContext(profile);
+  const launchProfile: ModelProfile = {
+    ...profile,
+    kvMode: kv.mode,
+    parallel: kv.parallel,
+    parallelSlots: undefined,
+    ctxSize: kv.totalContext,
+    contextPerSlot: kv.mode === "reserved" ? kv.contextPerSlot : undefined,
+  };
   if (gpuCount <= 1) {
-    return { ...profile, tensorSplit: null };
+    return { ...launchProfile, tensorSplit: null };
   }
-  return { ...profile, tensorSplit: parseTensorSplit(profile.tensorSplit) };
+  return { ...launchProfile, tensorSplit: parseTensorSplit(profile.tensorSplit) };
 }
 
 // ---------------------------------------------------------------------------
@@ -156,17 +214,70 @@ function scheduleAutoPersist(): void {
 // Guards a single app-lifetime subscription to the download-progress event so
 // re-mounting the Explorer tab does not stack duplicate listeners.
 let downloadListenerStarted = false;
+let explorerSearchRequestId = 0;
+
+const LAST_SELECTED_MODEL_KEY = "cd.mcc.lastSelectedModel";
+
+function rememberSelectedModel(modelId: string | null) {
+  try {
+    if (modelId) globalThis.localStorage?.setItem(LAST_SELECTED_MODEL_KEY, modelId);
+    else globalThis.localStorage?.removeItem(LAST_SELECTED_MODEL_KEY);
+  } catch {
+    // A full or unavailable localStorage must never break model selection.
+  }
+}
+
+function recallSelectedModel(): string | null {
+  try {
+    return globalThis.localStorage?.getItem(LAST_SELECTED_MODEL_KEY) ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/** Which model the panel should open on.
+ *
+ *  `selectedModelId` starts null on every launch and was never persisted, so the
+ *  fallback -- first non-mmproj entry in whatever order the backend listed -- ran
+ *  every single time. That is why the panel always opened on the same arbitrary
+ *  model rather than the one last used.
+ *
+ *  Order: whatever is actually loaded right now, else the last model the user
+ *  picked, else the old first-in-list fallback. Each candidate is checked against
+ *  the current library so a deleted or renamed model cannot pin the panel to a
+ *  dead id. */
+function pickDefaultModel(state: ModelControlState): string | null {
+  const has = (id: string | null | undefined) =>
+    !!id && state.models.some((model) => model.id === id && !model.isMmproj);
+
+  const live = state.inferenceStatus?.loaded ? state.inferenceStatus.modelId : null;
+  if (has(live)) return live as string;
+
+  const remembered = recallSelectedModel();
+  if (has(remembered)) return remembered as string;
+
+  return state.models.find((model) => !model.isMmproj)?.id ?? null;
+}
 
 export const useModelControlStore = create<ModelControlStore>((set, get) => ({
+  activeTab: "Local",
+  setActiveTab: (activeTab) => set({ activeTab }),
   state: null,
   selectedModelId: null,
   profile: defaultModelProfile(),
   explorerQuery: "",
   fitVramOnly: false,
   explorerResults: [],
+  explorerNextCursor: null,
+  explorerSearchLoading: false,
+  explorerSearchError: null,
   explorerFiles: {},
   explorerFileLoading: {},
   explorerFileErrors: {},
+  explorerCards: {},
+  explorerCardLoading: {},
+  selectedExplorerId: null,
+  explorerSort: "relevance",
   logos: {},
   downloads: {},
   statusMessage: null,
@@ -177,7 +288,7 @@ export const useModelControlStore = create<ModelControlStore>((set, get) => ({
     const existingSelected = get().selectedModelId;
     const selected = existingSelected && nextState.models.some((model) => model.id === existingSelected)
       ? existingSelected
-      : nextState.models.find((model) => !model.isMmproj)?.id ?? null;
+      : pickDefaultModel(nextState);
     let profile = get().profile;
     if (selected && selected !== existingSelected) {
       const raw = await loadModelProfile(selected).catch(() => null);
@@ -198,6 +309,7 @@ export const useModelControlStore = create<ModelControlStore>((set, get) => ({
     const gpus = detectedGpus(get().state);
     const raw = await loadModelProfile(modelId).catch(() => null);
     const profile = profileForDetectedHardware(profileOrDefault(raw), gpus);
+    rememberSelectedModel(modelId);
     set({ selectedModelId: modelId, profile, error: null, statusMessage: "Profile loaded" });
   },
 
@@ -222,7 +334,7 @@ export const useModelControlStore = create<ModelControlStore>((set, get) => ({
     scheduleAutoPersist();
   },
 
-  loadSelectedModel: async () => {
+  loadSelectedModel: async (sessionId) => {
     const selected = get().selectedModelId;
     if (!selected) throw new Error("No model selected.");
     const gpuCount = detectedGpuCount(get().state);
@@ -232,11 +344,20 @@ export const useModelControlStore = create<ModelControlStore>((set, get) => ({
       throw new Error(error);
     }
     try {
-      const status = await loadModel(selected, profileForLaunch(get().profile, gpuCount));
+      const launchProfile = profileForLaunch(get().profile, gpuCount);
+      // "Load" means make these weights resident and bind this session to
+      // them. The backend reuses an already-resident server or allocates a new
+      // local-N server; it never ejects another resident model. Restarting an
+      // existing server is reserved for the explicit Reload action below.
+      const status = await loadModel(
+        selected,
+        launchProfile,
+        sessionId ?? null,
+      );
       set({ statusMessage: "Model loaded", error: null });
       return status;
     } catch (loadError) {
-      const message = loadError instanceof Error ? loadError.message : String(loadError);
+      const message = describeError(loadError);
       // A user-initiated cancel is not a failure — no error banner.
       if (message.includes("Model load cancelled")) {
         set({ statusMessage: "Model load cancelled", error: null });
@@ -251,10 +372,137 @@ export const useModelControlStore = create<ModelControlStore>((set, get) => ({
     }
   },
 
+  activeRuns: [],
+  ejectBlocked: false,
+  unloadFailed: false,
+
   unloadActiveModel: async () => {
-    await unloadModel();
-    set({ statusMessage: "Model unloaded", error: null });
+    const result = await unloadModel(false);
+    if (result.busy) {
+      // Never queue behind the generation: say what holds the lock and let the
+      // user decide whether to force it.
+      set({
+        activeRuns: result.activeRuns ?? [],
+        ejectBlocked: true,
+        statusMessage: "Model busy — generation in progress",
+        error: null });
+      return false;
+    }
+    set({ activeRuns: [], ejectBlocked: false, unloadFailed: false, statusMessage: "Model unloaded", error: null });
     await get().refresh(true);
+    return true;
+  },
+
+  forceUnloadActiveModel: async () => {
+    const result = await unloadModel(true);
+    // The backend re-checks the PID after the hard kill, so a surviving process
+    // is a fact, not a guess. Reporting "force-ejected" over it would tell the
+    // user the VRAM is free while the server still holds it.
+    if (result.orphanProcessRunning || result.poolRetired === false) {
+      // `ejectBlocked` stays true: the backend refuses to load another model
+      // while the orphan lives, so the Load button must not look available.
+      // Force Eject itself stays usable — retrying it is the way out, and the
+      // backend retargets the orphan PID on the second attempt.
+      set({
+        activeRuns: [],
+        ejectBlocked: true,
+        unloadFailed: true,
+        statusMessage: null,
+        error: `Force eject did not fully retire the local server${
+          result.pid ? ` (pid ${result.pid})` : ""
+        }. Active work must finish before it can be reused.` });
+      await get().refresh(true);
+      return;
+    }
+    set({ activeRuns: [], ejectBlocked: false, unloadFailed: false, statusMessage: "Model force-ejected", error: null });
+    await get().refresh(true);
+  },
+
+  reloadSelectedModel: async (sessionId, policy = "afterCompletion") => {
+    const selected = get().selectedModelId;
+    if (!selected) throw new Error("No model selected.");
+    try {
+      const gpuCount = detectedGpuCount(get().state);
+      const normalizedSelected = selected.replace(/\\/g, "/");
+      const resident = get().state?.localServers.find(
+        (server) =>
+          server.loaded &&
+          server.modelId.replace(/\\/g, "/") === normalizedSelected,
+      );
+      const disposition = await reloadModel(
+        selected,
+        profileForLaunch(get().profile, gpuCount),
+        policy,
+        resident?.serverId ?? "primary",
+        sessionId,
+      );
+      if (!disposition.reloaded || !disposition.status) {
+        const affected = disposition.affectedRuns.map((run) => run.requestId).join(", ");
+        throw new Error(
+          `Model reload is waiting for active requests${affected ? `: ${affected}` : "."}`,
+        );
+      }
+      set({ statusMessage: "Model reloaded", error: null });
+      return disposition;
+    } catch (reloadError) {
+      const message = describeError(reloadError);
+      set({ error: message });
+      throw reloadError;
+    } finally {
+      await get().refresh(true);
+    }
+  },
+
+  ejectServer: async (serverId, force = false) => {
+    const result = await ejectServerCommand(serverId, force);
+    if (result.busy && !force) {
+      set({
+        activeRuns: result.activeRuns ?? [],
+        ejectBlocked: true,
+        statusMessage: "Server busy — generation in progress",
+        error: null,
+      });
+      return result;
+    }
+    if (result.orphanProcessRunning || !result.poolRetired) {
+      set({
+        activeRuns: result.activeRuns ?? [],
+        ejectBlocked: true,
+        unloadFailed: result.unloadFailed || result.orphanProcessRunning,
+        statusMessage: null,
+        error: `Server ${serverId} was not fully retired${result.pid ? ` (pid ${result.pid})` : ""}.`,
+      });
+    } else {
+      set({
+        activeRuns: [],
+        ejectBlocked: false,
+        unloadFailed: false,
+        statusMessage: `Server ${serverId} ejected`,
+        error: null,
+      });
+    }
+    await get().refresh(true);
+    return result;
+  },
+
+  refreshActiveRuns: async () => {
+    const runs = await inferenceActiveRuns().catch(() => [] as ActiveInferenceRun[]);
+    // A surviving orphan keeps the block regardless of run count: there are no
+    // runs left, and clearing on that basis would re-enable Load over a process
+    // the backend will refuse to load alongside.
+    set({ activeRuns: runs, ejectBlocked: get().unloadFailed || (get().ejectBlocked && runs.length > 0) });
+  },
+
+  stopRun: async (requestId, sessionId) => {
+    if (sessionId) {
+      await inferenceCancel(requestId, sessionId).catch(() => false);
+    }
+    await get().refreshActiveRuns();
+  },
+
+  stopAllRuns: async () => {
+    await inferenceCancelAll().catch(() => [] as string[]);
+    await get().refreshActiveRuns();
   },
 
   selectEmbeddingModel: async (modelId) => {
@@ -275,10 +523,44 @@ export const useModelControlStore = create<ModelControlStore>((set, get) => ({
     return status;
   },
 
-  searchExplorer: async (query = get().explorerQuery, fitVramOnly = get().fitVramOnly) => {
-    const results = await searchHuggingFaceModels(query, fitVramOnly);
-    set({ explorerQuery: query, fitVramOnly, explorerResults: results, error: null });
-    return results;
+  searchExplorer: async (query = get().explorerQuery, fitVramOnly = get().fitVramOnly, append = false) => {
+    const current = get();
+    const cursor = append ? current.explorerNextCursor : null;
+    if (append && (!cursor || current.explorerSearchLoading)) return current.explorerResults;
+    const requestId = ++explorerSearchRequestId;
+    set(append
+      ? { explorerSearchLoading: true, explorerSearchError: null }
+      : {
+          explorerQuery: query,
+          fitVramOnly,
+          explorerResults: [],
+          explorerNextCursor: null,
+          explorerSearchLoading: true,
+          explorerSearchError: null,
+          error: null,
+        });
+    try {
+      const page = await searchHuggingFaceModels(query, fitVramOnly, cursor);
+      if (requestId !== explorerSearchRequestId) return get().explorerResults;
+      const results = append
+        ? [...new Map([...get().explorerResults, ...page.results].map((model) => [model.id, model])).values()]
+        : page.results;
+      set({
+        explorerResults: results,
+        explorerNextCursor: page.nextCursor,
+        explorerSearchLoading: false,
+        explorerSearchError: null,
+      });
+      return results;
+    } catch (error) {
+      if (requestId === explorerSearchRequestId) {
+        set({
+          explorerSearchLoading: false,
+          explorerSearchError: error instanceof Error ? error.message : "Could not load Hugging Face results.",
+        });
+      }
+      return get().explorerResults;
+    }
   },
 
   loadGgufFiles: async (modelId, hfRepo) => {
@@ -300,6 +582,26 @@ export const useModelControlStore = create<ModelControlStore>((set, get) => ({
     }
   },
 
+  loadModelCard: async (hfRepo) => {
+    const store = get();
+    if (store.explorerCards[hfRepo] || store.explorerCardLoading[hfRepo]) return;
+    set((state) => ({ explorerCardLoading: { ...state.explorerCardLoading, [hfRepo]: true } }));
+    try {
+      const card = await getModelCard(hfRepo);
+      set((state) => ({
+        explorerCards: { ...state.explorerCards, [hfRepo]: card },
+        explorerCardLoading: { ...state.explorerCardLoading, [hfRepo]: false } }));
+    } catch {
+      // The card is extra detail, never the thing itself — a repo with no
+      // reachable card still lists, selects and downloads.
+      set((state) => ({ explorerCardLoading: { ...state.explorerCardLoading, [hfRepo]: false } }));
+    }
+  },
+
+  selectExplorerModel: (modelId) => set({ selectedExplorerId: modelId }),
+
+  setExplorerSort: (sort) => set({ explorerSort: sort }),
+
   loadLogo: async (key, org, provider, family) => {
     if (Object.prototype.hasOwnProperty.call(get().logos, key)) return;
     set((state) => ({ logos: { ...state.logos, [key]: null } }));
@@ -317,6 +619,12 @@ export const useModelControlStore = create<ModelControlStore>((set, get) => ({
       downloads: { ...state.downloads, [request.downloadId]: initial },
       statusMessage: `Downloading ${initial.filename || request.modelName}`,
       error: null }));
+  },
+
+  startDownloads: async (requests) => {
+    for (const request of requests) {
+      await get().startDownload(request);
+    }
   },
 
   pauseDownload: async (downloadId) => {
@@ -339,6 +647,23 @@ export const useModelControlStore = create<ModelControlStore>((set, get) => ({
   initDownloadProgress: () => {
     if (downloadListenerStarted) return;
     downloadListenerStarted = true;
+    // The job registry dies with the process; the manifest and the `.part`
+    // files do not. Asking the backend to rebuild the list is what makes a
+    // download interrupted by a crash or a quit visible -- and resumable --
+    // instead of a stranded file nothing in the UI admits to.
+    //
+    // A live download always wins: a row that arrived by event during this
+    // session is newer than any snapshot taken at boot.
+    void listModelDownloads()
+      .then((restored) => {
+        useModelControlStore.setState((state) => ({
+          downloads: {
+            ...Object.fromEntries(restored.map((download) => [download.downloadId, download])),
+            ...state.downloads,
+          },
+        }));
+      })
+      .catch(() => undefined);
     void listenModelDownloadProgress((progress) => {
       const isTerminal = progress.status === "complete" || progress.status === "cancelled";
       useModelControlStore.setState((state) => {
@@ -370,8 +695,10 @@ export const useModelControlStore = create<ModelControlStore>((set, get) => ({
   tensorSplitValues: () => parseTensorSplit(get().profile.tensorSplit) }));
 
 import { useEffect } from "react";
+import { describeError } from "../lib/describeError";
 
 const FALLBACK_SIDECAR_STATUS: SidecarStatus = {
+  serverId: "primary",
   loaded: false,
   modelId: "",
   port: 0,

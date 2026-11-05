@@ -22,7 +22,7 @@ export function Button({
   const filled = variant === "primary";
   const classes = [
     "inline-flex items-center justify-center gap-1.5 rounded-[var(--r-sm)] border font-semibold transition disabled:cursor-not-allowed disabled:opacity-50",
-    size === "md" ? "h-9 px-3 text-[var(--font-ui)]" : "px-3 py-1.5 text-[var(--font-ui)]",
+    size === "md" ? "h-9 px-3 text-body" : "px-3 py-1.5 text-body",
     className,
   ]
     .filter(Boolean)

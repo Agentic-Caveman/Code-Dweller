@@ -20,7 +20,6 @@ export interface CompactRunRequest {
   contextMax: number;
   cumulativeInferredTokens: number;
   forceValidationFailures?: number | null;
-  activeTaskId?: string | null;
 }
 
 export interface CompactRunResult {
@@ -41,6 +40,7 @@ export interface CompactRunResult {
   fallbackInstalled: boolean;
   continuationPayload: string;
   continuationInjectionOrderCorrect: boolean;
+  rawTailStartMessageId?: string | null;
   systemNotice: string;
   estimatedContextAfter: number;
   cumulativeInferredTokensBefore: number;

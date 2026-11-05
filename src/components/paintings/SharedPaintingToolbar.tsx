@@ -102,17 +102,17 @@ export function drawingToolIcon(tool: DrawingToolId, size = 15): ReactNode {
 /** Shell sizing tokens owned by the shared toolbar (not per-surface). */
 export const TOOLBAR_SHELL = {
   buttonClass:
-    "relative flex h-8 w-8 shrink-0 items-center justify-center rounded-[8px] transition",
+    "relative flex h-8 w-8 shrink-0 items-center justify-center rounded-panel transition",
   activeClass: "bg-[rgba(var(--mode-accent-rgb),0.18)] text-[var(--mode-accent)]",
   inactiveClass:
     "text-[var(--text-secondary)] hover:bg-[rgba(231,229,224,0.09)] hover:text-[var(--text-primary)]",
-  shortcutClass: "absolute bottom-0.5 right-1 text-[8px] text-[var(--text-muted)]",
+  shortcutClass: "absolute bottom-0.5 right-1 text-micro text-[var(--text-muted)]",
   separatorClass: "mx-1 h-5 w-px shrink-0 bg-[var(--glass-border)]",
   trayClass:
-    "flex items-center gap-0.5 rounded-[12px] border border-[var(--glass-border-hi)] bg-[rgba(22,22,25,0.94)] px-1.5 py-1.5 shadow-[0_12px_36px_rgba(0,0,0,0.5)]",
+    "flex items-center gap-0.5 rounded-surface border border-[var(--glass-border-hi)] bg-[rgba(22,22,25,0.94)] px-1.5 py-1.5 shadow-[0_12px_36px_rgba(0,0,0,0.5)]",
   /** Centered under the tray; does not shift the tray. */
   hintClass:
-    "mono rounded-[8px] border border-[var(--glass-border)] bg-[rgba(22,22,25,0.85)] px-2.5 py-1 text-[10px] text-[var(--text-muted)]",
+    "mono rounded-panel border border-[var(--glass-border)] bg-[rgba(22,22,25,0.85)] px-2.5 py-1 text-meta text-[var(--text-muted)]",
   /**
    * Horizontally centered (independent of left/right clusters), attached
    * hanging BELOW the header bar — never vertically centered on it, which
@@ -245,7 +245,7 @@ export function CaveWallTitleCluster({
         title="Back to Cave Wall"
         data-testid="cave-wall-back"
         onClick={onBack}
-        className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[7px] text-[var(--text-secondary)] transition hover:text-[var(--text-primary)]"
+        className="flex h-7 w-7 shrink-0 items-center justify-center rounded-panel text-[var(--text-secondary)] transition hover:text-[var(--text-primary)]"
       >
         {backIcon}
       </button>
@@ -253,12 +253,12 @@ export function CaveWallTitleCluster({
         value={title}
         data-testid="cave-wall-title"
         onChange={(event) => onTitleChange(event.target.value)}
-        className="mono min-w-0 flex-1 truncate border-none bg-transparent text-[12px] font-semibold text-[var(--text-primary)] outline-none"
+        className="mono min-w-0 flex-1 truncate border-none bg-transparent text-body font-semibold text-[var(--text-primary)] outline-none"
       />
       {dirty && (
         <span
           data-testid="cave-wall-dirty"
-          className="mono shrink-0 text-[9px] uppercase tracking-[1px] text-[var(--accent-gold)]"
+          className="mono shrink-0 text-label uppercase tracking-[1px] text-[var(--accent-gold)]"
         >
           unsaved
         </span>

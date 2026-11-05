@@ -28,7 +28,7 @@ const BACKGROUND_COLORS: Array<{ value: string; label: string }> = [
 function Row({ label, children }: { label: string; children: ReactNode }) {
   return (
     <div className="mb-2 last:mb-0">
-      <div className="mono mb-1 text-[8.5px] uppercase tracking-[1px] text-[var(--text-muted)]">{label}</div>
+      <div className="mono mb-1 text-micro uppercase tracking-[1px] text-[var(--text-muted)]">{label}</div>
       <div className="flex flex-wrap items-center gap-1">{children}</div>
     </div>
   );
@@ -50,7 +50,7 @@ function Chip({
       type="button"
       title={title}
       onClick={onClick}
-      className={`mono flex h-6 min-w-6 items-center justify-center rounded-[6px] border px-1 text-[9.5px] transition ${
+      className={`mono flex h-6 min-w-6 items-center justify-center rounded-control border px-1 text-label transition ${
         active
           ? "border-[rgba(var(--mode-accent-rgb),0.6)] bg-[rgba(var(--mode-accent-rgb),0.16)] text-[var(--mode-accent)]"
           : "border-[var(--glass-border)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
@@ -78,7 +78,7 @@ function Swatch({
       type="button"
       title={title}
       onClick={onClick}
-      className={`h-6 w-6 rounded-[6px] border transition ${
+      className={`h-6 w-6 rounded-control border transition ${
         active ? "border-[rgba(var(--mode-accent-rgb),0.9)]" : "border-[var(--glass-border)] hover:border-[rgba(var(--mode-accent-rgb),0.4)]"
       }`}
       style={
@@ -92,7 +92,7 @@ function Swatch({
 
 export function StylePanel({ style, onChange }: { style: MarkStyle; onChange: (patch: Partial<MarkStyle>) => void }) {
   return (
-    <div className="w-[192px] rounded-[12px] border border-[var(--glass-border-hi)] bg-[rgba(22,22,25,0.94)] p-2.5 shadow-[0_12px_36px_rgba(0,0,0,0.5)]">
+    <div className="w-[192px] rounded-surface border border-[var(--glass-border-hi)] bg-[rgba(22,22,25,0.94)] p-2.5 shadow-[0_12px_36px_rgba(0,0,0,0.5)]">
       <Row label="Stroke">
         {STROKE_COLORS.map((entry) => (
           <Swatch

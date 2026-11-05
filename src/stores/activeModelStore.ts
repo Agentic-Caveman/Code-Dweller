@@ -4,68 +4,148 @@ import {
   inferenceActivateSubscriptionModel,
   inferenceClearRoute,
   inferenceGetStatus,
+  inferenceUnbindSessionModel,
   type InferenceStatus,
 } from "../ipc/inference";
 
-interface ActiveModelStore {
-  status: InferenceStatus | null;
-  refresh: () => Promise<InferenceStatus | null>;
-  activateSubscriptionModel: (modelId: string) => Promise<InferenceStatus | null>;
-  clearRoute: () => Promise<InferenceStatus | null>;
+/** The key a status with no session owner is filed under.
+ *
+ *  Sessionless work reads the default binding (§5.2), which is a real answer —
+ *  it just is not any session's. Giving it its own key keeps it from being
+ *  mistaken for the displayed session's status, which is the confusion §4.2
+ *  exists to prevent. */
+const UNSCOPED_KEY = "\u0000unscoped";
+
+function keyFor(sessionId: string | null | undefined): string {
+  return sessionId && sessionId.length > 0 ? sessionId : UNSCOPED_KEY;
 }
 
-// The active chat model is whatever inference_get_status resolves: the local
-// sidecar when no route is set, or the active frontier/subscription route. A
-// single shared poll keeps every indicator + the composer picker in sync.
-export const useActiveModelStore = create<ActiveModelStore>((set) => ({
-  status: null,
+interface ActiveModelStore {
+  /** Status per session. §8.1 forbids a singleton active model: two sessions
+   *  may hold different models at once, and each must be told its own. */
+  bySession: Record<string, InferenceStatus | null>;
+  refresh: (sessionId: string | null) => Promise<InferenceStatus | null>;
+  activateSubscriptionModel: (
+    modelId: string,
+    sessionId: string,
+  ) => Promise<InferenceStatus | null>;
+  clearRoute: (sessionId: string | null) => Promise<InferenceStatus | null>;
+  unbind: (sessionId: string) => Promise<InferenceStatus | null>;
+  forgetSession: (sessionId: string) => void;
+}
 
-  refresh: async () => {
+// The active chat model is whatever inference_get_status resolves for a given
+// session: the local sidecar when that session has no binding, or the binding
+// it chose. The poll follows the displayed session.
+export const useActiveModelStore = create<ActiveModelStore>((set) => ({
+  bySession: {},
+
+  refresh: async (sessionId) => {
+    const owner = sessionId;
     try {
-      const status = await inferenceGetStatus();
-      set({ status });
+      const status = await inferenceGetStatus(owner ?? undefined);
+      set((state) => ({ bySession: { ...state.bySession, [keyFor(owner)]: status } }));
       return status;
     } catch {
       return null;
     }
   },
 
-  activateSubscriptionModel: async (modelId: string) => {
-    const status = await inferenceActivateSubscriptionModel(modelId);
-    set({ status });
+  activateSubscriptionModel: async (modelId, sessionId) => {
+    const owner = sessionId;
+    const status = await inferenceActivateSubscriptionModel(modelId, undefined, undefined, owner);
+    set((state) => ({ bySession: { ...state.bySession, [keyFor(owner)]: status } }));
     return status;
   },
 
-  clearRoute: async () => {
+  clearRoute: async (sessionId) => {
+    const owner = sessionId;
     try {
-      const status = await inferenceClearRoute();
-      set({ status });
+      const status = await inferenceClearRoute(owner);
+      set((state) => ({ bySession: { ...state.bySession, [keyFor(owner)]: status } }));
       return status;
     } catch {
       return null;
     }
   },
+
+  unbind: async (sessionId) => {
+    const status = await inferenceUnbindSessionModel(sessionId);
+    set((state) => ({ bySession: { ...state.bySession, [keyFor(sessionId)]: status } }));
+    return status;
+  },
+
+  forgetSession: (sessionId) => {
+    set((state) => {
+      const next = { ...state.bySession };
+      delete next[keyFor(sessionId)];
+      return { bySession: next };
+    });
+  },
 }));
 
-let pollerInterval: number | null = null;
-let pollerSubscribers = 0;
+/** The status for one session, or null when it has not been read yet.
+ *
+ *  Null means unread, not unbound — a caller must not treat it as "no model". */
+export function activeModelForSession(
+  state: Pick<ActiveModelStore, "bySession">,
+  sessionId: string | null | undefined,
+): InferenceStatus | null {
+  return state.bySession[keyFor(sessionId)] ?? null;
+}
 
-export function useActiveModelPoller() {
+/** Hook form: this surface's active model, or a named session's.
+ *
+ *  Subscribes to the session id rather than reading it once, so re-pointing a
+ *  surface changes which binding is shown, and only that. With no argument the
+ *  owner is the surface the caller is rendered in — it used to be whichever
+ *  session the app-wide store pointed at, which gave a second surface the
+ *  first one's model. */
+export function useActiveModelStatus(sessionId: string | null): InferenceStatus | null {
+  return useActiveModelStore((state) => activeModelForSession(state, sessionId));
+}
+
+let pollerInterval: number | null = null;
+const pollerOwners = new Map<string, { sessionId: string | null; mounted: number }>();
+
+/**
+ * Poll one session's binding.
+ *
+ * The owner is required. It used to accept `undefined` and register under a
+ * `__displayed__` key that resolved through the module-scope store, so a second
+ * surface's indicator polled the first surface's session.
+ */
+export function useActiveModelPoller(sessionId: string | null) {
   useEffect(() => {
-    pollerSubscribers++;
-    if (pollerSubscribers === 1 && !pollerInterval) {
-      void useActiveModelStore.getState().refresh();
+    // Reference-counted: two components polling one session used a single map
+    // entry, so the first to unmount stopped the other's polling.
+    const key = keyFor(sessionId);
+    const entry = pollerOwners.get(key);
+    pollerOwners.set(key, { sessionId, mounted: (entry?.mounted ?? 0) + 1 });
+    if (!pollerInterval) {
+      for (const owner of pollerOwners.values()) {
+        void useActiveModelStore.getState().refresh(owner.sessionId);
+      }
       pollerInterval = window.setInterval(
-        () => void useActiveModelStore.getState().refresh(),
+        () => {
+          for (const owner of pollerOwners.values()) {
+            void useActiveModelStore.getState().refresh(owner.sessionId);
+          }
+        },
         4000,
       ) as unknown as number;
     }
     return () => {
-      pollerSubscribers--;
-      if (pollerSubscribers === 0 && pollerInterval) {
+      const current = pollerOwners.get(key);
+      if (current && current.mounted > 1) {
+        pollerOwners.set(key, { ...current, mounted: current.mounted - 1 });
+        return;
+      }
+      pollerOwners.delete(key);
+      if (pollerOwners.size === 0 && pollerInterval) {
         window.clearInterval(pollerInterval);
         pollerInterval = null;
       }
     };
-  }, []);
+  }, [sessionId]);
 }

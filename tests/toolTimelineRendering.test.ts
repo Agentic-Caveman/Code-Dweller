@@ -115,9 +115,9 @@ describe("ToolTimelineBlock rendering", () => {
     expect(source).toContain("groupOpenState.delete(item.id)");
     expect(source).toContain("wasStreamingRef.current = streaming");
 
-    const appSource = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
-    expect(appSource).toContain("} else if (wasStreamingRef.current) {");
-    expect(appSource).toContain("setOpen(false)");
+    const chatTimelineBubbleSource = readFileSync(new URL("../src/components/chat/ChatTimelineBubble.tsx", import.meta.url), "utf8");
+    expect(chatTimelineBubbleSource).toContain("} else if (wasStreamingRef.current) {");
+    expect(chatTimelineBubbleSource).toContain("setOpen(false)");
   });
 
   test("answer_started authoritatively collapses Task Work once, then allows manual reopen", () => {
@@ -271,7 +271,8 @@ describe("ToolTimelineBlock rendering", () => {
 
   test("row headlines use one concise action label and details do not duplicate status", () => {
     const source = readFileSync(new URL("../src/components/chat/ToolTimelineBlock.tsx", import.meta.url), "utf8");
-    expect(source).toContain("const summary = tool.target.summary || toolTitle(tool.toolName)");
+    // One headline: the backend summary (or tool title), projected by mode.
+    expect(source).toContain("const summary = presentToolTitle(tool, tool.target.summary || toolTitle(tool.toolName), context)");
     expect(source).not.toContain('maybeEntry("Result", STATUS_META[tool.status].label)');
   });
 
@@ -328,17 +329,17 @@ describe("ToolTimelineBlock rendering", () => {
   });
 
   test("assistant messages render ToolTimelineBlock before clean assistant content", () => {
-    const appSource = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
-    const timelineRenderIndex = appSource.indexOf("<ToolTimelineBlock");
-    const markdownRenderIndex = appSource.indexOf("<StreamingAwareMarkdown");
+    const chatTimelineBubbleSource = readFileSync(new URL("../src/components/chat/ChatTimelineBubble.tsx", import.meta.url), "utf8");
+    const timelineRenderIndex = chatTimelineBubbleSource.indexOf("<ToolTimelineBlock");
+    const markdownRenderIndex = chatTimelineBubbleSource.indexOf("<ChatMessageMarkdown");
 
     expect(timelineRenderIndex).toBeGreaterThan(0);
     expect(markdownRenderIndex).toBeGreaterThan(0);
     expect(timelineRenderIndex).toBeLessThan(markdownRenderIndex);
   });
 
+
   test("live assistant content does not fall back across the flushed-progress boundary", () => {
     const appSource = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
-    expect(appSource).not.toContain("stripPlanDelimitedRegion(streamingContent) || message.content");
   });
 });

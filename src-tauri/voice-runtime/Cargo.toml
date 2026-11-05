@@ -1,0 +1,16 @@
+[package]
+name = "codedweller-voice-runtime"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+base64 = "0.22"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sherpa-onnx = { version = "=1.13.6", default-features = false, features = ["shared"] }
+# sherpa-onnx 1.13.6 declares `sherpa-onnx-sys = ^1.13.6`; pin the sys crate too
+# so a later compatible release cannot silently change the native archive name
+# or ABI while Code Dweller's runtime installer is pinned to 1.13.6 artifacts.
+sherpa-onnx-sys = { version = "=1.13.6", default-features = false, features = ["shared"] }
+

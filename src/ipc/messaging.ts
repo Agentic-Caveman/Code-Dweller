@@ -1,5 +1,5 @@
 import { invoke } from "../diagnostics/transitionInstrumentation";
-import type { TaskStatus } from "./taskBoard";
+import type { RunStatus } from "./agentRuns";
 
 export const MESSAGING_COMMANDS = {
   getState: "messaging_get_state",
@@ -33,6 +33,33 @@ export interface MessagingAgentInboundPayload {
   text: string;
   isVoiceTranscript: boolean;
   timestamp: string;
+  ingressReceipt?: string;
+  sessionId?: string;
+  privateSessionId?: string;
+}
+
+export interface MessagingOperatorGrant {
+  bridge: MessagingBridgeId;
+  senderId: string;
+  sessionIds: string[];
+  allSessions: boolean;
+  approvePrograms: boolean;
+}
+
+export async function messagingSetOperator(request: MessagingOperatorGrant, enabled: boolean): Promise<MessagingOperatorGrant[]> {
+  return invoke("messaging_set_operator", { request, enabled });
+}
+
+export async function messagingValidateIngress(receipt: string): Promise<{ sessionId: string; privateSessionId: string }> {
+  return invoke("messaging_validate_ingress", { receipt });
+}
+
+export async function messagingWatchSession(receipt: string, active: boolean): Promise<void> {
+  return invoke("messaging_watch_session", { receipt, active });
+}
+
+export async function messagingReportIngressError(receipt: string): Promise<void> {
+  return invoke("messaging_report_ingress_error", { receipt });
 }
 
 export type MessagingBridgeId = "whatsapp" | "telegram" | "discord";
@@ -106,6 +133,7 @@ export interface MessagingState {
   taskCount: number;
   conversationalVoiceReplies: boolean;
   timestamp: string;
+  operators?: MessagingOperatorGrant[];
 }
 
 export interface MessagingConnectRequest {
@@ -155,8 +183,8 @@ export interface MessagingSendResult {
 export interface MessagingTaskResult {
   bridge: MessagingBridgeId;
   account: string;
-  taskId: string;
-  status: TaskStatus;
+  runId: string;
+  status: RunStatus;
   description: string;
   permissionGatePrompted: boolean;
   autonomousGatePrompted: boolean;
@@ -227,8 +255,8 @@ export async function messagingAssignTask(bridge: MessagingBridgeId, account: st
   return postJson<MessagingTaskResult>("/__codedweller/messaging-assign-task", request);
 }
 
-export async function messagingCheckTaskStatus(bridge: MessagingBridgeId, account: string, taskId: string): Promise<MessagingTaskResult> {
-  const request = { bridge, account, taskId };
+export async function messagingCheckTaskStatus(bridge: MessagingBridgeId, account: string, runId: string): Promise<MessagingTaskResult> {
+  const request = { bridge, account, runId };
   if (hasTauriRuntime()) return invoke<MessagingTaskResult>(MESSAGING_COMMANDS.checkTaskStatus, { request });
   return postJson<MessagingTaskResult>("/__codedweller/messaging-task-status", request);
 }
@@ -236,11 +264,11 @@ export async function messagingCheckTaskStatus(bridge: MessagingBridgeId, accoun
 export async function messagingReviewTask(
   bridge: MessagingBridgeId,
   account: string,
-  taskId: string,
+  runId: string,
   decision: MessagingReviewDecision,
   reason?: string,
 ): Promise<MessagingTaskResult> {
-  const request = { bridge, account, taskId, decision, reason };
+  const request = { bridge, account, runId, decision, reason };
   if (hasTauriRuntime()) return invoke<MessagingTaskResult>(MESSAGING_COMMANDS.reviewTask, { request });
   return postJson<MessagingTaskResult>("/__codedweller/messaging-review-task", request);
 }
@@ -257,8 +285,8 @@ export async function messagingRespondPairing(bridge: MessagingBridgeId, code: s
   return postJson<MessagingBridgeCard>("/__codedweller/messaging-pairing", request);
 }
 
-export async function messagingSendBridgeReply(bridge: MessagingBridgeId, chatId: string, text: string, voiceNote?: boolean): Promise<MessagingSendResult> {
-  const request = { bridge, chatId, text, voiceNote };
+export async function messagingSendBridgeReply(bridge: MessagingBridgeId, chatId: string, text: string, voiceNote?: boolean, ingressReceipt?: string): Promise<MessagingSendResult> {
+  const request = { bridge, chatId, text, voiceNote, ingressReceipt };
   if (hasTauriRuntime()) return invoke<MessagingSendResult>(MESSAGING_COMMANDS.sendBridgeReply, { request });
   return postJson<MessagingSendResult>("/__codedweller/messaging-bridge-reply", request);
 }

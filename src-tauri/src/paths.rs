@@ -30,6 +30,7 @@ const APP_DATA_DIRS: &[&str] = &[
     "skills/sandbox",
     "snapshots",
     "logs",
+    "logs/request-captures",
     "config",
     "config/souls",
     "voices",
@@ -72,6 +73,8 @@ struct BootEvent<'a> {
     event: &'a str,
     data_root: &'a str,
     data_root_source: &'a str,
+    build_commit: &'static str,
+    build_id: &'static str,
     timestamp: String,
 }
 
@@ -93,6 +96,13 @@ impl CodeDwellerPaths {
         let source_root = resolve_source_root()?;
 
         Ok(Self::from_roots(data_root, source, source_root))
+    }
+
+    /// Maintenance constructor: build the layout for a data root only, with a
+    /// placeholder source root. Used by the F3 legacy-launch disposition CLI,
+    /// which touches nothing under the source root.
+    pub fn for_data_root(data_root: PathBuf) -> Self {
+        Self::from_roots(data_root, "maintenance".to_string(), PathBuf::from("."))
     }
 
     /// Build the path layout from explicit roots. `resolve()` derives the roots
@@ -125,10 +135,13 @@ impl CodeDwellerPaths {
     }
 
     /// Clone the app-data layout while replacing the code/source working root
-    /// for one project-scoped operation. App data and the shared artifact cave
-    /// remain unchanged; only source-relative resolution moves to the project.
+    /// and project artifact cave for one project-scoped operation. App data
+    /// layout remains unchanged; source-relative resolution and `the_cave`
+    /// move to the project root.
+    #[cfg(test)]
     pub(crate) fn for_working_root(&self, working_root: PathBuf) -> Self {
         let mut scoped = self.clone();
+        scoped.the_cave = working_root.join("the_cave");
         scoped.source_root = working_root;
         scoped
     }
@@ -163,6 +176,8 @@ impl CodeDwellerPaths {
             event: "boot",
             data_root: data_root.as_ref(),
             data_root_source: &self.source,
+            build_commit: env!("CODE_DWELLER_BUILD_COMMIT"),
+            build_id: env!("CODE_DWELLER_BUILD_ID"),
             timestamp: now.to_rfc3339(),
         };
         writeln!(file, "{}", serde_json::to_string(&event)?)?;
@@ -218,8 +233,18 @@ fn normalize_source_root(path: PathBuf) -> Result<PathBuf, Box<dyn Error>> {
     Ok(strip_windows_verbatim_prefix(normalized))
 }
 
+/// Strip Windows' `\?\` extended-length prefix from a path.
+///
+/// `Path::canonicalize` always returns this form on Windows, and it is the form
+/// persisted roots are stored and round-trip-validated in, so it cannot simply
+/// be removed at the source. But it is *not* accepted by everything: `git`
+/// rejects it both as `-C <dir>` ("cannot change to '\?\E:\...'") and as a
+/// positional path ("Could not access"), and `CreateProcess` rejects it as a
+/// working directory (`WinError 267`). Anything handing a path to another
+/// process must pass it through here first — inside the app the prefix is
+/// correct, outside it is not.
 #[cfg(windows)]
-fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
+pub(crate) fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
     let raw = path.to_string_lossy();
     if let Some(stripped) = raw.strip_prefix(r"\\?\UNC\") {
         return PathBuf::from(format!(r"\\{stripped}"));
@@ -231,7 +256,7 @@ fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
 }
 
 #[cfg(not(windows))]
-fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
+pub(crate) fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
     path
 }
 
@@ -324,5 +349,45 @@ mod tests {
 
         let _ = fs::remove_dir_all(source_root);
         let _ = fs::remove_dir_all(data_root);
+    }
+
+    #[test]
+    fn for_working_root_scopes_source_root_and_the_cave_without_moving_app_data() {
+        let app_data = temp_dir("app-data");
+        let global_source = temp_dir("global-source");
+        let project_root = temp_dir("project-root");
+
+        let global_paths = CodeDwellerPaths::from_roots(
+            app_data.clone(),
+            "test".to_string(),
+            global_source.clone(),
+        );
+
+        let scoped = global_paths.for_working_root(project_root.clone());
+
+        // Project-scoped roots move to project
+        assert_eq!(scoped.source_root, project_root);
+        assert_eq!(scoped.the_cave, project_root.join("the_cave"));
+
+        // App-data-backed paths remain unchanged
+        assert_eq!(scoped.data_root, global_paths.data_root);
+        assert_eq!(scoped.sessions, global_paths.sessions);
+        assert_eq!(scoped.models, global_paths.models);
+        assert_eq!(scoped.memory, global_paths.memory);
+        assert_eq!(scoped.knowledge, global_paths.knowledge);
+        assert_eq!(scoped.skills, global_paths.skills);
+        assert_eq!(scoped.snapshots, global_paths.snapshots);
+        assert_eq!(scoped.logs, global_paths.logs);
+        assert_eq!(scoped.config, global_paths.config);
+        assert_eq!(scoped.boot, global_paths.boot);
+        assert_eq!(scoped.cavemen, global_paths.cavemen);
+        assert_eq!(scoped.cache, global_paths.cache);
+        assert_eq!(scoped.pulse, global_paths.pulse);
+        assert_eq!(scoped.tasks, global_paths.tasks);
+        assert_eq!(scoped.souls, global_paths.souls);
+
+        let _ = fs::remove_dir_all(app_data);
+        let _ = fs::remove_dir_all(global_source);
+        let _ = fs::remove_dir_all(project_root);
     }
 }

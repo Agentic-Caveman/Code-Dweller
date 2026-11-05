@@ -47,6 +47,14 @@ export interface SpokenSentinelRouter {
   finish(): void;
   /** Whether a spoken block was ever opened (used to decide the fallback). */
   sawSpokenBlock(): boolean;
+  /**
+   * Discard all router state without emitting anything. Used when mid-stream
+   * transport recovery abandons an interrupted pass: held text, an open spoken
+   * block and the started flag all belong to abandoned output, so the
+   * regenerated pass starts from a clean router. Callers close the audio
+   * stream themselves (abort) before resetting.
+   */
+  reset(): void;
 }
 
 export function createSpokenSentinelRouter(sink: SpokenSentinelSink): SpokenSentinelRouter {
@@ -146,6 +154,14 @@ export function createSpokenSentinelRouter(sink: SpokenSentinelSink): SpokenSent
     },
     sawSpokenBlock() {
       return started;
+    },
+    reset() {
+      // No sink calls here by design: abandoned output is discarded, never
+      // played or shown.
+      phase = "outside";
+      buf = "";
+      started = false;
+      leadingTrimPending = true;
     },
   };
 }

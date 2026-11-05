@@ -13,6 +13,7 @@ import {
   ZoomOut,
 } from "lucide-react";
 import { captureAppFrame, paintingSave, paintingSaveAsset, type CapturedFrame } from "../../ipc/paintings";
+import { suppressNativeSurfaces } from "../../lib/nativeOverlaySuppression";
 import {
   buildPaintingManifest,
   markBounds,
@@ -36,7 +37,8 @@ import {
   TOOLBAR_SHELL,
 } from "./SharedPaintingToolbar";
 import { useSessionUiStore } from "../../stores/sessionUiStore";
-import { useChatHistoryStore } from "../../stores/chatHistoryStore";
+import { focusedChatHistoryStore } from "../../stores/surfaceFocusStore";
+import { describeError } from "../../lib/describeError";
 
 /**
  * Paint the Cave: freeze the current app frame, annotate it with Excalidraw-
@@ -58,6 +60,18 @@ type OverlayState =
   | { step: "ready"; frame: CapturedFrame; anchors: EntityAnchor[] }
   | { step: "error"; message: string };
 
+/** Where a supplied frame came from, when it was not a freeze of the app. */
+export interface PaintProvenance {
+  surface: "browser";
+  url: string | null;
+  /** The element the user had picked when the freeze was taken, if any. */
+  element?: {
+    html: string;
+    selector: string;
+    generation: number;
+  };
+}
+
 function buildPainting(input: {
   title: string;
   frame: CapturedFrame;
@@ -65,6 +79,7 @@ function buildPainting(input: {
   objects: PaintingObject[];
   counters: Record<string, number>;
   incognito: boolean;
+  provenance?: PaintProvenance | null;
 }): Painting {
   const objectAnchors: Record<string, AnchorMatch[]> = {};
   for (const object of input.objects) {
@@ -74,7 +89,14 @@ function buildPainting(input: {
   }
   return {
     title: input.title,
-    source: { kind: "overlay", surface: "app" },
+    source: input.provenance
+      ? {
+          kind: "overlay",
+          surface: input.provenance.surface,
+          url: input.provenance.url ?? undefined,
+          element: input.provenance.element,
+        }
+      : { kind: "overlay", surface: "app" },
     frame: {
       assetId: "",
       // Derived from the capture itself — the live window may have been
@@ -107,6 +129,16 @@ export function PaintOverlay() {
   // Hide parks the painting and hands the app back live; Show re-freezes the
   // current screen under the existing marks.
   const [hidden, setHidden] = useState(false);
+  const [provenance, setProvenance] = useState<PaintProvenance | null>(null);
+
+  // While the overlay is up, the live browser's child webview has to stand
+  // down: the OS composites it above the page, so marks drawn here would land
+  // beneath it. Released when the overlay closes or is temporarily hidden.
+  const overlayShowing = state.step !== "closed" && !hidden;
+  useEffect(() => {
+    if (!overlayShowing) return;
+    return suppressNativeSurfaces();
+  }, [overlayShowing]);
   const svgRef = useRef<SVGSVGElement | null>(null);
 
   const canvas = usePaintingCanvas({ zoom: paintZoom });
@@ -137,7 +169,7 @@ export function PaintOverlay() {
         void captureAppFrame()
           .then((frame) => setState({ step: "ready", frame, anchors }))
           .catch((error) =>
-            setState({ step: "error", message: error instanceof Error ? error.message : String(error) }),
+            setState({ step: "error", message: describeError(error) }),
           );
       }),
     );
@@ -149,14 +181,25 @@ export function PaintOverlay() {
     beginCapture();
   }, [beginCapture]);
 
-  const activate = useCallback(() => {
-    canvas.setObjects([]);
-    setNotice(null);
-    const panels = useSessionUiStore.getState().panels;
-    const hasDetached = Object.values(panels).some((panel) => panel.mode === "detached");
-    if (hasDetached) setState({ step: "detachedWarning" });
-    else beginCapture();
-  }, [beginCapture, canvas]);
+  const activate = useCallback(
+    (supplied?: { frame: CapturedFrame; provenance?: PaintProvenance | null }) => {
+      canvas.setObjects([]);
+      setNotice(null);
+      // A supplied frame is already a freeze of something specific (the browser
+      // child), so skip the app capture and its detached-panel caveat entirely.
+      if (supplied?.frame) {
+        setProvenance(supplied.provenance ?? null);
+        setState({ step: "ready", frame: supplied.frame, anchors: [] });
+        return;
+      }
+      setProvenance(null);
+      const panels = useSessionUiStore.getState().panels;
+      const hasDetached = Object.values(panels).some((panel) => panel.mode === "detached");
+      if (hasDetached) setState({ step: "detachedWarning" });
+      else beginCapture();
+    },
+    [beginCapture, canvas],
+  );
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -213,8 +256,13 @@ export function PaintOverlay() {
   // The Tools drawer's Cave Painting entry opens the overlay without the
   // keyboard shortcut. Two rAFs in beginCapture let the drawer unmount first.
   useEffect(() => {
-    const onOpen = () => {
-      if (state.step === "closed") activate();
+    const onOpen = (event: Event) => {
+      if (state.step !== "closed") return;
+      const detail = (event as CustomEvent<{
+        frame?: CapturedFrame;
+        provenance?: PaintProvenance | null;
+      }>).detail;
+      activate(detail?.frame ? { frame: detail.frame, provenance: detail.provenance } : undefined);
     };
     window.addEventListener("cave-paintings:open", onOpen);
     return () => window.removeEventListener("cave-paintings:open", onOpen);
@@ -224,7 +272,7 @@ export function PaintOverlay() {
     if (state.step !== "ready" || busy) return;
     setBusy("send");
     try {
-      const incognito = useChatHistoryStore.getState().incognito;
+      const incognito = focusedChatHistoryStore()?.getState().incognito ?? false;
       const painting = buildPainting({
         title: `Painted screen ${new Date().toLocaleTimeString()}`,
         frame: state.frame,
@@ -232,6 +280,7 @@ export function PaintOverlay() {
         objects: canvas.objects,
         counters: canvas.counters,
         incognito,
+        provenance,
       });
       // Attach the annotated raster too; the send path delivers it to the model
       // when the active model supports vision, and the manifest carries it
@@ -245,7 +294,7 @@ export function PaintOverlay() {
         marksScale: paintZoom,
         containerLookup: canvas.lookup,
       });
-      await useChatHistoryStore.getState().addPaintingAttachment({
+      await focusedChatHistoryStore()?.getState().addPaintingAttachment({
         manifest: buildPaintingManifest(painting),
         imageBase64: baked,
         title: painting.title,
@@ -261,7 +310,7 @@ export function PaintOverlay() {
       });
       reset();
     } catch (error) {
-      setNotice(`Send failed: ${error instanceof Error ? error.message : String(error)}`);
+      setNotice(`Send failed: ${describeError(error)}`);
       setBusy(null);
     }
   }, [state, busy, canvas, reset]);
@@ -270,7 +319,7 @@ export function PaintOverlay() {
     if (state.step !== "ready" || busy) return;
     setBusy("save");
     try {
-      const incognito = useChatHistoryStore.getState().incognito;
+      const incognito = focusedChatHistoryStore()?.getState().incognito ?? false;
       const bakedFrame = await bakeToPng({
         frameBase64: state.frame.pngBase64,
         physicalWidth: state.frame.physicalWidth,
@@ -297,7 +346,7 @@ export function PaintOverlay() {
       setNotice("Saved to Cave Wall");
       setBusy(null);
     } catch (error) {
-      setNotice(`Save failed: ${error instanceof Error ? error.message : String(error)}`);
+      setNotice(`Save failed: ${describeError(error)}`);
       setBusy(null);
     }
   }, [state, busy, canvas]);
@@ -307,11 +356,11 @@ export function PaintOverlay() {
   if (state.step === "detachedWarning") {
     return (
       <div className="fixed inset-0 z-[400] flex items-center justify-center bg-[rgba(11,11,13,0.7)]">
-        <div className="max-w-[440px] rounded-[14px] border border-[var(--glass-border-hi)] bg-[rgba(22,22,25,0.96)] p-5">
-          <div className="mono mb-2 text-[11px] font-semibold uppercase tracking-[1.5px] text-[var(--accent-gold)]">
+        <div className="max-w-[440px] rounded-overlay border border-[var(--glass-border-hi)] bg-[rgba(22,22,25,0.96)] p-5">
+          <div className="mono mb-2 text-ui font-semibold uppercase tracking-[1.5px] text-[var(--accent-gold)]">
             Detached panels are not included in this capture
           </div>
-          <p className="mb-4 text-[12px] leading-[1.6] text-[var(--text-secondary)]">
+          <p className="mb-4 text-body leading-[1.6] text-[var(--text-secondary)]">
             One or more panels are open in separate windows. Paint the Cave captures the main window
             only, so those panels will be missing from the frozen frame.
           </p>
@@ -319,14 +368,14 @@ export function PaintOverlay() {
             <button
               type="button"
               onClick={reset}
-              className="mono rounded-[8px] border border-[var(--glass-border)] px-3 py-1.5 text-[11px] text-[var(--text-secondary)]"
+              className="mono rounded-panel border border-[var(--glass-border)] px-3 py-1.5 text-ui text-[var(--text-secondary)]"
             >
               Cancel
             </button>
             <button
               type="button"
               onClick={beginCapture}
-              className="mono rounded-[8px] border border-[rgba(var(--mode-accent-rgb),0.4)] bg-[rgba(231,229,224,0.12)] px-3 py-1.5 text-[11px] font-semibold text-[var(--mode-accent)]"
+              className="mono rounded-panel border border-[rgba(var(--mode-accent-rgb),0.4)] bg-[rgba(231,229,224,0.12)] px-3 py-1.5 text-ui font-semibold text-[var(--mode-accent)]"
             >
               Continue
             </button>
@@ -341,7 +390,7 @@ export function PaintOverlay() {
   if (state.step === "error") {
     return (
       <div className="fixed inset-0 z-[400] flex items-center justify-center bg-[rgba(11,11,13,0.7)]" onClick={reset}>
-        <div className="mono max-w-[520px] rounded-[14px] border border-[rgba(217,85,85,0.4)] bg-[rgba(22,22,25,0.96)] p-5 text-[12px] text-[var(--status-red)]">
+        <div className="mono max-w-[520px] rounded-overlay border border-[rgba(217,85,85,0.4)] bg-[rgba(22,22,25,0.96)] p-5 text-body text-[var(--status-red)]">
           Capture failed: {state.message}
           <div className="mt-2 text-[var(--text-muted)]">Click anywhere or press Esc to dismiss.</div>
         </div>
@@ -356,7 +405,7 @@ export function PaintOverlay() {
           type="button"
           title="Bring the painting back over a fresh capture of the current screen"
           onClick={showAgain}
-          className="mono flex h-8 items-center gap-1.5 rounded-[10px] border border-[rgba(var(--mode-accent-rgb),0.4)] bg-[rgba(22,22,25,0.94)] px-3 text-[10px] font-semibold uppercase tracking-[0.5px] text-[var(--mode-accent)] shadow-[0_12px_36px_rgba(0,0,0,0.5)]"
+          className="mono flex h-8 items-center gap-1.5 rounded-surface border border-[rgba(var(--mode-accent-rgb),0.4)] bg-[rgba(22,22,25,0.94)] px-3 text-meta font-semibold uppercase tracking-[0.5px] text-[var(--mode-accent)] shadow-[0_12px_36px_rgba(0,0,0,0.5)]"
         >
           <Eye size={13} />
           Show painting ({canvas.objects.length})
@@ -500,7 +549,7 @@ export function PaintOverlay() {
             type="button"
             title={canvas.toolLocked ? "Tool stays active after drawing (click to release)" : "Keep tool active after drawing"}
             onClick={() => canvas.setToolLocked(!canvas.toolLocked)}
-            className={`flex h-8 w-8 items-center justify-center rounded-[8px] transition ${
+            className={`flex h-8 w-8 items-center justify-center rounded-panel transition ${
               canvas.toolLocked ? "bg-[rgba(var(--mode-accent-rgb),0.18)] text-[var(--mode-accent)]" : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
             }`}
           >
@@ -511,7 +560,7 @@ export function PaintOverlay() {
             type="button"
             title="Alignment check: outlines entity anchors over the captured pixels (dev)"
             onClick={() => setShowOutlines((value) => !value)}
-            className={`flex h-8 w-8 items-center justify-center rounded-[8px] transition ${
+            className={`flex h-8 w-8 items-center justify-center rounded-panel transition ${
               showOutlines ? "bg-[rgba(var(--mode-accent-rgb),0.18)] text-[var(--mode-accent)]" : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
             }`}
           >
@@ -521,7 +570,7 @@ export function PaintOverlay() {
             type="button"
             title="Zoom the painting layer out (frame underneath is unaffected)"
             onClick={() => setPaintZoom((value) => Math.max(0.25, Math.round(value / 1.25 / 0.05) * 0.05))}
-            className="flex h-8 w-8 items-center justify-center rounded-[8px] text-[var(--text-secondary)] transition hover:text-[var(--text-primary)]"
+            className="flex h-8 w-8 items-center justify-center rounded-panel text-[var(--text-secondary)] transition hover:text-[var(--text-primary)]"
           >
             <ZoomOut size={15} />
           </button>
@@ -529,7 +578,7 @@ export function PaintOverlay() {
             type="button"
             title="Zoom the painting layer in (frame underneath is unaffected)"
             onClick={() => setPaintZoom((value) => Math.min(4, Math.round((value * 1.25) / 0.05) * 0.05))}
-            className="flex h-8 w-8 items-center justify-center rounded-[8px] text-[var(--text-secondary)] transition hover:text-[var(--text-primary)]"
+            className="flex h-8 w-8 items-center justify-center rounded-panel text-[var(--text-secondary)] transition hover:text-[var(--text-primary)]"
           >
             <ZoomIn size={15} />
           </button>
@@ -537,14 +586,14 @@ export function PaintOverlay() {
             type="button"
             title="Hide the painting and work with the live app; Show re-freezes the screen"
             onClick={() => setHidden(true)}
-            className="flex h-8 w-8 items-center justify-center rounded-[8px] text-[var(--text-secondary)] transition hover:text-[var(--text-primary)]"
+            className="flex h-8 w-8 items-center justify-center rounded-panel text-[var(--text-secondary)] transition hover:text-[var(--text-primary)]"
           >
             <Eye size={15} />
           </button>
-          <button type="button" title="Undo (Ctrl+Z)" onClick={undo} className="flex h-8 w-8 items-center justify-center rounded-[8px] text-[var(--text-secondary)] transition hover:text-[var(--text-primary)]">
+          <button type="button" title="Undo (Ctrl+Z)" onClick={undo} className="flex h-8 w-8 items-center justify-center rounded-panel text-[var(--text-secondary)] transition hover:text-[var(--text-primary)]">
             <Undo2 size={15} />
           </button>
-          <button type="button" title="Redo (Ctrl+Y)" onClick={redo} className="flex h-8 w-8 items-center justify-center rounded-[8px] text-[var(--text-secondary)] transition hover:text-[var(--text-primary)]">
+          <button type="button" title="Redo (Ctrl+Y)" onClick={redo} className="flex h-8 w-8 items-center justify-center rounded-panel text-[var(--text-secondary)] transition hover:text-[var(--text-primary)]">
             <Redo2 size={15} />
           </button>
           <ToolbarSeparator />
@@ -553,27 +602,27 @@ export function PaintOverlay() {
             title="Send annotations to the agent"
             disabled={busy !== null}
             onClick={() => void sendToAgent()}
-            className="flex h-8 items-center gap-1.5 rounded-[8px] bg-[rgba(var(--mode-accent-rgb),0.16)] px-2.5 text-[var(--mode-accent)] transition disabled:opacity-50"
+            className="flex h-8 items-center gap-1.5 rounded-panel bg-[rgba(var(--mode-accent-rgb),0.16)] px-2.5 text-[var(--mode-accent)] transition disabled:opacity-50"
           >
             <Send size={14} />
-            <span className="mono text-[10px] font-semibold uppercase tracking-[0.5px]">{busy === "send" ? "Attaching…" : "Send to Agent"}</span>
+            <span className="mono text-meta font-semibold uppercase tracking-[0.5px]">{busy === "send" ? "Attaching…" : "Send to Agent"}</span>
           </button>
           <button
             type="button"
             title="Save to Cave Wall (redactions baked into stored pixels)"
             disabled={busy !== null}
             onClick={() => void saveToWall()}
-            className="flex h-8 items-center gap-1.5 rounded-[8px] px-2.5 text-[var(--text-secondary)] transition hover:text-[var(--text-primary)] disabled:opacity-50"
+            className="flex h-8 items-center gap-1.5 rounded-panel px-2.5 text-[var(--text-secondary)] transition hover:text-[var(--text-primary)] disabled:opacity-50"
           >
             <LayoutTemplate size={14} />
-            <span className="mono text-[10px] font-semibold uppercase tracking-[0.5px]">{busy === "save" ? "Saving…" : "Save"}</span>
+            <span className="mono text-meta font-semibold uppercase tracking-[0.5px]">{busy === "save" ? "Saving…" : "Save"}</span>
           </button>
-          <button type="button" title="Close overlay" onClick={requestClose} className="flex h-8 w-8 items-center justify-center rounded-[8px] text-[var(--text-secondary)] transition hover:text-[var(--status-red)]">
+          <button type="button" title="Close overlay" onClick={requestClose} className="flex h-8 w-8 items-center justify-center rounded-panel text-[var(--text-secondary)] transition hover:text-[var(--status-red)]">
             <X size={15} />
           </button>
         </div>
         {showBindingHint && (
-          <div className="mono rounded-[8px] border border-[var(--glass-border)] bg-[rgba(22,22,25,0.85)] px-2.5 py-1 text-[10px] text-[var(--text-muted)]">
+          <div className="mono rounded-panel border border-[var(--glass-border)] bg-[rgba(22,22,25,0.85)] px-2.5 py-1 text-meta text-[var(--text-muted)]">
             Drop inside a shape to pin the tip there · near an edge to attach at the border · hold{" "}
             <kbd className="rounded bg-[rgba(255,255,255,0.06)] px-1">Ctrl</kbd> for no attachment
             {canvas.multiActive && (
@@ -588,25 +637,25 @@ export function PaintOverlay() {
 
       {confirmClose && (
         <div className="absolute inset-0 z-20 flex items-center justify-center bg-[rgba(11,11,13,0.6)]">
-          <div className="max-w-[380px] rounded-[14px] border border-[var(--glass-border-hi)] bg-[rgba(22,22,25,0.97)] p-5">
-            <div className="mono mb-2 text-[11px] font-semibold uppercase tracking-[1.5px] text-[var(--accent-gold)]">
+          <div className="max-w-[380px] rounded-overlay border border-[var(--glass-border-hi)] bg-[rgba(22,22,25,0.97)] p-5">
+            <div className="mono mb-2 text-ui font-semibold uppercase tracking-[1.5px] text-[var(--accent-gold)]">
               Discard {canvas.objects.length} mark(s)?
             </div>
-            <p className="mb-4 text-[12px] leading-[1.6] text-[var(--text-secondary)]">
+            <p className="mb-4 text-body leading-[1.6] text-[var(--text-secondary)]">
               Closing throws this painting away. Send it to the agent or Save it to the Cave Wall to keep it.
             </p>
             <div className="flex justify-end gap-2">
               <button
                 type="button"
                 onClick={() => setConfirmClose(false)}
-                className="mono rounded-[8px] border border-[rgba(var(--mode-accent-rgb),0.4)] bg-[rgba(231,229,224,0.12)] px-3 py-1.5 text-[11px] font-semibold text-[var(--mode-accent)]"
+                className="mono rounded-panel border border-[rgba(var(--mode-accent-rgb),0.4)] bg-[rgba(231,229,224,0.12)] px-3 py-1.5 text-ui font-semibold text-[var(--mode-accent)]"
               >
                 Keep painting
               </button>
               <button
                 type="button"
                 onClick={reset}
-                className="mono rounded-[8px] border border-[rgba(217,85,85,0.5)] bg-[rgba(217,85,85,0.1)] px-3 py-1.5 text-[11px] font-semibold text-[var(--status-red)]"
+                className="mono rounded-panel border border-[rgba(217,85,85,0.5)] bg-[rgba(217,85,85,0.1)] px-3 py-1.5 text-ui font-semibold text-[var(--status-red)]"
               >
                 Discard
               </button>
@@ -615,7 +664,7 @@ export function PaintOverlay() {
         </div>
       )}
 
-      <div className="mono absolute bottom-4 left-1/2 -translate-x-1/2 rounded-[10px] border border-[var(--glass-border)] bg-[rgba(22,22,25,0.92)] px-3 py-1.5 text-[10px] text-[var(--text-muted)]">
+      <div className="mono absolute bottom-4 left-1/2 -translate-x-1/2 rounded-surface border border-[var(--glass-border)] bg-[rgba(22,22,25,0.92)] px-3 py-1.5 text-meta text-[var(--text-muted)]">
         {notice ??
           `dpr ${frame.devicePixelRatio} · paint zoom ${(paintZoom * 100).toFixed(0)}% · ${canvas.objects.length} mark(s) · arrow/line: click-click places bends · drag midpoint to bend · double-click to label · Esc never deletes`}
       </div>
