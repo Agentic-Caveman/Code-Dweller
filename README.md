@@ -307,7 +307,7 @@ bun run tauri dev
 
 This starts Code Dweller in development mode. It is not the recommended installation method for regular users.
 
-### Contributor verification and release gate
+### Contributor verification
 
 ```powershell
 # Frontend contracts and regression suite
@@ -321,8 +321,6 @@ bun run build
 cd src-tauri
 cargo test
 ```
-
-A successful installer build is not release acceptance. Before distributing to external users, run the [Windows execution release gate](docs/WINDOWS_RELEASE_GATE.md) from a clean, committed source checkout with `bun run release:gate`. A failed or incomplete gate is **NO-GO**, regardless of a successful build.
 
 ## Repository map
 
