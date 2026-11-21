@@ -956,6 +956,18 @@ mod tests {
         }
     }
 
+    fn read_fixture_request_head(stream: &mut TcpStream) {
+        let mut request = Vec::new();
+        loop {
+            let mut chunk = [0u8; 2048];
+            let count = stream.read(&mut chunk).expect("read fixture HTTP request");
+            assert!(count > 0, "fixture HTTP request closed before its headers completed");
+            request.extend_from_slice(&chunk[..count]);
+            assert!(request.len() <= 16 * 1024, "fixture HTTP request headers too large");
+            if request.windows(4).any(|window| window == b"\r\n\r\n") { break; }
+        }
+    }
+
     /// Minimal loopback fixture server: serves one canned response per
     /// accepted connection, then exits.
     fn serve_once(response: &'static [u8]) -> (String, std::thread::JoinHandle<()>) {
@@ -963,8 +975,7 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let handle = std::thread::spawn(move || {
             let mut stream = accept_fixture_connection(&listener);
-            let mut buffer = [0u8; 2048];
-            let _ = stream.read(&mut buffer);
+            read_fixture_request_head(&mut stream);
             let _ = stream.write_all(response);
         });
         (format!("http://127.0.0.1:{port}/page.html"), handle)
@@ -975,8 +986,7 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let handle = std::thread::spawn(move || {
             let mut stream = accept_fixture_connection(&listener);
-            let mut buffer = [0u8; 2048];
-            let _ = stream.read(&mut buffer);
+            read_fixture_request_head(&mut stream);
             let _ = stream.write_all(&response);
         });
         (format!("http://127.0.0.1:{port}/page.html"), handle)
@@ -1907,8 +1917,7 @@ mod tests {
         );
         let handle = std::thread::spawn(move || {
             let mut stream = accept_fixture_connection(&listener);
-            let mut buffer = [0u8; 2048];
-            let _ = stream.read(&mut buffer);
+            read_fixture_request_head(&mut stream);
             let _ = stream.write_all(response.as_bytes());
         });
         (format!("http://127.0.0.1:{port}/start"), handle)
