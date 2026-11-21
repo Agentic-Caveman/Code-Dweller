@@ -8,7 +8,6 @@ describe("settings section navigation", () => {
   test("the Settings sidebar names the sections that actually remain in Settings", () => {
     for (const label of [
       "Personalization",
-      "Workspace",
       "Session Trash",
       "Data Portability",
       "Permissions",
@@ -17,9 +16,25 @@ describe("settings section navigation", () => {
       expect(appSource).toContain(`label: "${label}"`);
     }
 
+    // Workspace settings now live under Personalization, not a separate sidebar entry.
+    expect(appSource).not.toContain('label: "Workspace"');
     expect(appSource).not.toContain('label: "What you know"');
     expect(appSource).toContain("onClick={() => onSelect(item.id)}");
     expect(appSource).toContain("data-settings-section={activeSection}");
+  });
+
+  test("language server controls are no longer mounted from Settings", () => {
+    expect(appSource).not.toContain('label: "Language Servers"');
+    expect(appSource).not.toContain("function LanguageServerSettings");
+    expect(appSource).not.toContain("<ProjectLspCheckbox");
+    expect(appSource).not.toContain("<ProjectLspServerOverrides");
+  });
+
+  test("MCC owns project opt-in and language tooling", () => {
+    const mccLspStart = mccSource.indexOf('id: "language-server-protocol"');
+    expect(mccLspStart).toBeGreaterThan(-1);
+    expect(mccSource.slice(mccLspStart)).toContain('label: "Language Server Protocol"');
+    expect(mccSource).toContain("<ProjectLspIntegration />");
   });
 
   test("integration-owned settings are no longer mounted from Settings", () => {
@@ -39,11 +54,12 @@ describe("settings section navigation", () => {
 });
 
 describe("MCC integration section navigation", () => {
-  test("exposes the six requested integration destinations", () => {
+  test("exposes the requested integration destinations", () => {
     for (const label of [
       "Web Search",
       "Local Runtime & Engines",
       "MCP Servers",
+      "Language Server Protocol",
       "Messaging Bridges",
       "Voice Engines · Speech to Text",
       "Voice Engines · Text to Speech",
@@ -68,7 +84,7 @@ describe("MCC integration section navigation", () => {
     expect(mccSource).toContain('label="Send speech straight to agent"');
     expect(mccSource).toContain('label="Auto read aloud"');
     expect(mccSource).toContain('label="System voice"');
-    expect(mccSource).toContain('data-messaging-proactive-test');
+    expect(mccSource).toContain('data-messaging-quickstart');
     expect(mccSource).toContain('data-messaging-expand-allowlist');
   });
 });

@@ -8,6 +8,15 @@ let initialFetchStarted = false;
 const providerFetchStarted: Record<string, boolean> = {};
 const EMPTY_SUBSCRIPTION_MODELS: [] = [];
 
+/** Disconnected or reauthorization-required subscriptions have no live catalog. */
+export function shouldRefreshSubscriptionCatalog(status: {
+  connected: boolean;
+  pendingAuth: boolean;
+  needsReauth: boolean;
+} | null): boolean {
+  return Boolean(status?.connected && !status.pendingAuth && !status.needsReauth);
+}
+
 export function useSubscription(providerId = "chatgpt") {
   const status = useSubscriptionStore((state) => state.statusesByProvider[providerId] ?? (providerId === "chatgpt" ? state.status : null));
   const models = useSubscriptionStore((state) => state.modelsByProvider[providerId] ?? (providerId === "chatgpt" ? state.models : EMPTY_SUBSCRIPTION_MODELS));
@@ -28,8 +37,11 @@ export function useSubscription(providerId = "chatgpt") {
       if (providerFetchStarted[providerId]) return;
       providerFetchStarted[providerId] = true;
     }
-    void refresh({ providerId });
-    void refreshModels({ providerId });
+    void refresh({ providerId }).then((current) => {
+      if (shouldRefreshSubscriptionCatalog(current)) {
+        return refreshModels({ providerId });
+      }
+    }).catch(() => undefined);
   }, [providerId, refresh, refreshModels]);
 
   return {

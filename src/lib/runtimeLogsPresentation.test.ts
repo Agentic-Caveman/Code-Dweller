@@ -226,7 +226,7 @@ describe("technical facts stay out of the readable layer", () => {
 describe("outcomes are stated in words, and recovery is preserved", () => {
   test("a missing finalization record is not read as success", () => {
     const legacy = recorded({ action: "read_file", target: "src/a.rs", status: null, taskOutcome: null });
-    expect(buildReadableActivityRow(legacy).statusLabel).toBe("Outcome unknown");
+    expect(buildReadableActivityRow(legacy).statusLabel).toBe("Result not recorded");
     expect(presentReadableOutcome({ status: "recorded" }).outcome).toBe("unknown");
   });
 
@@ -325,7 +325,7 @@ describe("evidence coverage is not task success", () => {
   test("coverage and outcome are separate facts", () => {
     // Complete coverage with no finalization record: full history, unknown result.
     const row = buildReadableActivityRow(recorded({ status: null }));
-    expect(row.statusLabel).toBe("Outcome unknown");
+    expect(row.statusLabel).toBe("Result not recorded");
     expect(LOG_CATEGORY_LABELS.overview).toBe("Activity");
   });
 });

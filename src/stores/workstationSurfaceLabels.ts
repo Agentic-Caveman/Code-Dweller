@@ -14,7 +14,8 @@ const WORKSTATION_PANEL_LABELS: Record<WorkstationPanelKind, string> = {
   browser: "Browser",
   console: "Console",
   agents: "Subagents",
-  projectRoot: "Project Root",
+  backgroundTasks: "Background Tasks",
+  projectRoot: "Project Folder",
 };
 
 export function workstationPanelLabel(kind: WorkstationPanelKind): string {

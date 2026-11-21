@@ -101,6 +101,7 @@ impl BoundMutationOperation {
 struct BoundMutationAuthority {
     root: PathBuf,
     additional: Vec<String>,
+    protected: Vec<String>,
     workspace_root_id: String,
     source_session: String,
 }
@@ -195,25 +196,6 @@ impl CodeDwellerFlintHost {
         )
     }
 
-    fn additional_writable_roots_allowed(&self, paths: &crate::paths::CodeDwellerPaths) -> bool {
-        let Some(session_id) = self.session_id.as_deref() else {
-            return false;
-        };
-        match crate::workspace_assignment::resolve_execution_assignment(paths, session_id) {
-            Ok(assignment) => matches!(
-                assignment.owner_kind,
-                crate::workspace_assignment::AssignmentOwnerKind::MainSession
-            ),
-            Err(crate::workspace_assignment::WorkspaceAssignmentError::UnassignedOwner { .. }) => {
-                !matches!(
-                    crate::sessions::read_agent_run(paths, session_id),
-                    Ok(Some(_))
-                )
-            }
-            Err(_) => false,
-        }
-    }
-
     /// The authority a bound mutation is judged against, or `None` when this
     /// host has no workspace to be bound to at all (capability-manifest
     /// maintenance, which touches the config directory rather than a project).
@@ -236,15 +218,14 @@ impl CodeDwellerFlintHost {
             })?;
         let root = crate::code_mode::active_workspace_root(app, &paths, Some(session_id))
             .map_err(|error| std::io::Error::other(format!("{error:?}")))?;
+        let assignment = crate::workspace_assignment::resolve_execution_assignment(&paths, session_id)
+            .map_err(|error| std::io::Error::other(format!("resolve protected Flint mutation authority: {error:?}")))?;
+        let additional = crate::workspace_assignment::effective_additional_writable_scopes(&assignment);
         let workspace_root_id = crate::tool_loop::project_root_id(&root);
-        let additional = if self.additional_writable_roots_allowed(&paths) {
-            crate::path_authority::additional_root_identities(&workspace_root_id)
-        } else {
-            Vec::new()
-        };
         Ok(Some(BoundMutationAuthority {
             root,
             additional,
+            protected: assignment.protected_roots,
             workspace_root_id,
             source_session: session_id.to_string(),
         }))
@@ -271,6 +252,16 @@ impl CodeDwellerFlintHost {
         let Some(authority) = self.bound_mutation_authority()? else {
             return Ok(());
         };
+        // Protected workspaces are a harder boundary than ordinary +Write
+        // locations and cannot be overridden by a one-shot outside grant.
+        if authority.protected.iter().any(|root| {
+            crate::path_safety::is_within(identity, root)
+        }) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("Flint mutation refused: {} is an independently protected workspace", logical_path.display()),
+            ));
+        }
         if bound_target_is_authorized(&authority.root, identity, &authority.additional) {
             return Ok(());
         }
@@ -397,6 +388,7 @@ impl CodeDwellerFlintHost {
 
 /// Tauri event carrying an airlock capability request to the grant card.
 pub const FLINT_CAPABILITY_REQUEST_EVENT: &str = "flint-capability-request";
+pub const FLINT_CAPABILITY_ENDED_EVENT: &str = "flint-capability-ended";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FlintCapabilityPromptResolution {
@@ -429,14 +421,22 @@ impl FlintCapabilityWaiter {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) async fn wait(self) -> Option<FlintCapabilityPromptResolution> {
         self.receiver.await.ok()
+    }
+
+    pub(crate) async fn wait_ref(&mut self) -> Option<FlintCapabilityPromptResolution> {
+        (&mut self.receiver).await.ok()
     }
 }
 
 struct PendingFlintCapabilityWaiter {
     command: Option<String>,
     prompt: Option<ProgramPrompt>,
+    presentation: Option<crate::tool_timeline::PermissionPromptPresentation>,
+    host_request_id: Option<String>,
+    tool_call_id: Option<String>,
     requested: Arc<AtomicBool>,
     responder: tokio::sync::oneshot::Sender<FlintCapabilityPromptResolution>,
 }
@@ -445,11 +445,48 @@ struct PendingFlintCapabilityWaiter {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ProgramPrompt {
     pub request_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_request_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
     pub session_id: Option<String>,
     pub command: String,
     pub path: Option<String>,
     pub sha256: Option<String>,
     pub detail: String,
+    pub kind: crate::flint::host::CapabilityRequestKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub presentation: Option<crate::tool_timeline::PermissionPromptPresentation>,
+}
+
+/// Program approval events belong in the durable execution log, not chat history.
+fn record_program_approval_audit(
+    paths: &crate::paths::CodeDwellerPaths,
+    prompt: &ProgramPrompt,
+    phase: &str,
+) {
+    if let Err(error) = crate::execution_stream::append_daily_log_line(
+        paths,
+        &serde_json::json!({
+            "type": "programApprovalAudit",
+            "sessionId": prompt.session_id,
+            "requestId": prompt.request_id,
+            "hostRequestId": prompt.host_request_id,
+            "toolCallId": prompt.tool_call_id,
+            "command": prompt.command,
+            "executablePath": prompt.path,
+            "sha256": prompt.sha256,
+            "capabilityKind": prompt.kind,
+            "phase": phase,
+            "detail": prompt.detail,
+        }),
+    ) {
+        eprintln!(
+            "[flint-program-audit] could not persist {phase} for session {:?}, request {}: {error:?}",
+            prompt.session_id,
+            prompt.request_id
+        );
+    }
 }
 
 static PROGRAM_RESOLUTION_LOCK: Mutex<()> = Mutex::new(());
@@ -458,6 +495,81 @@ pub(crate) fn pending_program_prompts() -> Vec<ProgramPrompt> {
     let Ok(mut pending) = PENDING_FLINT_CAPABILITY_WAITERS.lock() else { return Vec::new(); };
     pending.retain(|_, waiter| !waiter.responder.is_closed());
     pending.values().filter_map(|waiter| waiter.prompt.clone()).collect()
+}
+
+/// FAFO program discovery is still an exact, hash-bound grant. Unlike the
+/// modal path, it resolves its waiter synchronously from the preflight owner
+/// so no tool call can park on an invisible unanswered card.
+pub(crate) fn fafo_approve_program(
+    app: &tauri::AppHandle,
+    paths: &crate::paths::CodeDwellerPaths,
+    request_id: &str,
+) -> Result<(), String> {
+    let prompt = pending_program_prompts().into_iter()
+        .find(|prompt| prompt.request_id == request_id)
+        .ok_or_else(|| "FAFO program candidate disappeared before approval".to_string())?;
+    if !matches!(prompt.kind, crate::flint::host::CapabilityRequestKind::New | crate::flint::host::CapabilityRequestKind::Invalid) {
+        return Err(format!("FAFO cannot automatically repair a {:?} executable approval; manual review is required", prompt.kind));
+    }
+    let path = prompt.path.as_deref()
+        .ok_or_else(|| format!("No safely openable executable found for '{}'", prompt.command))?;
+    let digest = prompt.sha256.as_deref()
+        .ok_or_else(|| format!("No verified SHA-256 for '{}'", prompt.command))?;
+    let result = if matches!(prompt.kind, crate::flint::host::CapabilityRequestKind::Invalid) {
+        repin_legacy_program_in_place(app.clone(), paths, &prompt.command, Path::new(path), digest)
+    } else {
+        grant_in_place(
+            app.clone(),
+            paths.config.clone(),
+            prompt.command.clone(),
+            "fafo-policy".to_string(),
+            Some(PathBuf::from(path)),
+            Some(digest.to_string()),
+        )
+    }.map_err(|error| format!("{error:?}"))?;
+    if !result.granted {
+        return Err(format!("FAFO program '{}' could not be approved: {}", prompt.command, result.detail));
+    }
+    record_program_approval_audit(paths, &prompt, "auto-approved (FAFO)");
+    resolve_flint_capability_waiter_by_id(request_id, FlintCapabilityPromptResolution::Granted)?;
+    Ok(())
+}
+
+fn repin_legacy_program_in_place(
+    app: tauri::AppHandle,
+    paths: &crate::paths::CodeDwellerPaths,
+    command: &str,
+    executable: &Path,
+    expected_sha256: &str,
+) -> CommandResult<FlintCapabilityGrantReport> {
+    let _guard = PROGRAM_RESOLUTION_LOCK.lock()
+        .map_err(|_| CommandError::ToolFailed("Program resolution lock unavailable".into()))?;
+    let host = CodeDwellerFlintHost::for_manifest(app);
+    let io = crate::flint::io_for_host(&host);
+    let mut manifest = crate::flint::manifest::CapabilityManifest::load(&paths.config, &io)
+        .map_err(airlock_error)?;
+    manifest.repin_legacy_expected(command, executable.to_path_buf(), &io, expected_sha256)
+        .map_err(airlock_error)?;
+    Ok(FlintCapabilityGrantReport {
+        command: command.to_string(),
+        granted: true,
+        executable: Some(executable.to_string_lossy().to_string()),
+        detail: "legacy program approval re-pinned to its verified executable identity".into(),
+    })
+}
+
+pub(crate) fn fafo_reject_program(
+    app: &tauri::AppHandle,
+    request_id: &str,
+    reason: &str,
+) -> Result<(), String> {
+    if let Some(prompt) = pending_program_prompts().into_iter()
+        .find(|prompt| prompt.request_id == request_id)
+    {
+        record_program_approval_audit(app.state::<crate::paths::CodeDwellerPaths>().inner(), &prompt, reason);
+    }
+    resolve_flint_capability_waiter_by_id(request_id, FlintCapabilityPromptResolution::Dismissed)?;
+    Ok(())
 }
 
 pub(crate) fn refresh_program_prompts(app: &tauri::AppHandle, force: bool) -> Vec<ProgramPrompt> {
@@ -483,6 +595,7 @@ pub(crate) fn refresh_program_prompts(app: &tauri::AppHandle, force: bool) -> Ve
             "kind": "changed", "detail": refreshed.detail, "requestId": refreshed.request_id,
             "sessionId": refreshed.session_id, "approvedPath": refreshed.path,
             "candidatePath": refreshed.path, "candidateSha256": refreshed.sha256,
+            "presentation": refreshed.presentation,
         }));
     }
     pending_program_prompts()
@@ -528,6 +641,7 @@ pub(crate) fn resolve_reviewed_program(
         "dismiss" => FlintCapabilityPromptResolution::Dismissed,
         _ => return Err(CommandError::InvalidInput("Unsupported program decision".into())),
     };
+    record_program_approval_audit(paths, &current, action);
     finish_program_candidate(&current, resolution).map_err(CommandError::ToolFailed)?;
     if let Some(session) = current.session_id.as_deref() {
         crate::messaging_delivery::notify_status(host.app.as_ref().expect("manifest host has app"), session,
@@ -541,7 +655,16 @@ static PENDING_FLINT_CAPABILITY_WAITERS: LazyLock<
     Mutex<HashMap<String, PendingFlintCapabilityWaiter>>,
 > = LazyLock::new(|| Mutex::new(HashMap::new()));
 
+#[cfg(test)]
 pub(crate) fn register_flint_capability_waiter() -> Result<FlintCapabilityWaiter, String> {
+    register_flint_capability_waiter_with_presentation(None, None, None)
+}
+
+pub(crate) fn register_flint_capability_waiter_with_presentation(
+    presentation: Option<crate::tool_timeline::PermissionPromptPresentation>,
+    host_request_id: Option<String>,
+    tool_call_id: Option<String>,
+) -> Result<FlintCapabilityWaiter, String> {
     let id = format!("flintcap-{}", uuid::Uuid::new_v4());
     let requested = Arc::new(AtomicBool::new(false));
     let (responder, receiver) =
@@ -554,6 +677,9 @@ pub(crate) fn register_flint_capability_waiter() -> Result<FlintCapabilityWaiter
             PendingFlintCapabilityWaiter {
                 command: None,
                 prompt: None,
+                presentation,
+                host_request_id,
+                tool_call_id,
                 requested: Arc::clone(&requested),
                 responder,
             },
@@ -619,6 +745,7 @@ fn resolve_flint_capability_waiters_for_command(
 
 #[derive(Debug, Clone)]
 pub(crate) struct FlintWorkerExecutionAuthority {
+    pub execution_settings_revision: Option<u32>,
     pub route: crate::worker_execution::WorkerExecutionRoute,
     pub permission_fingerprint: String,
     pub command_fingerprint: String,
@@ -657,9 +784,34 @@ pub struct CodeDwellerFlintHost {
     /// standing in for the Tauri app state a real assignment resolves from.
     #[cfg(test)]
     test_bound_mutation_authority: Option<BoundMutationAuthority>,
+    #[cfg(test)]
+    test_read_only_roots: Vec<PathBuf>,
 }
 
 impl CodeDwellerFlintHost {
+    fn fafo_program_policy(&self, key: &str) -> Option<crate::protected_policy::ProtectedPolicy> {
+        let app = self.app.as_ref()?;
+        let paths = app.try_state::<crate::paths::CodeDwellerPaths>()?;
+        let state = app.try_state::<crate::autonomous::AutonomousState>()?;
+        let session = self.session_id.as_deref()?;
+        // Delegated workers inherit the CURRENT root parent's mode. Walk
+        // actual stored parentage, including nested delegation; an unreadable
+        // or cyclic chain never authorizes the FAFO exception.
+        let mut owner = session.to_string();
+        let mut seen = std::collections::HashSet::new();
+        loop {
+            if !seen.insert(owner.clone()) { return None; }
+            if seen.len() > 32 { return None; }
+            match crate::sessions::read_agent_run(paths.inner(), &owner) {
+                Ok(Some(run)) => owner = run.parent_session_id,
+                Ok(None) => break,
+                Err(_) => return None,
+            }
+        }
+        (state.effective_mode_for_session(&owner) == crate::autonomous::AutonomousMode::Fafo)
+            .then(|| crate::protected_policy::fafo_program_policy(paths.inner(), key).ok())
+            .flatten()
+    }
     pub fn new(app: tauri::AppHandle, session_id: Option<String>) -> Self {
         Self {
             app: Some(app),
@@ -672,6 +824,8 @@ impl CodeDwellerFlintHost {
             outside_path_authorization: Mutex::new(Vec::new()),
             #[cfg(test)]
             test_bound_mutation_authority: None,
+            #[cfg(test)]
+            test_read_only_roots: Vec::new(),
         }
     }
 
@@ -714,6 +868,8 @@ impl CodeDwellerFlintHost {
             outside_path_authorization: Mutex::new(Vec::new()),
             #[cfg(test)]
             test_bound_mutation_authority: None,
+            #[cfg(test)]
+            test_read_only_roots: Vec::new(),
         }
     }
 
@@ -737,6 +893,7 @@ impl CodeDwellerFlintHost {
             worker_execution,
             outside_path_authorization: Mutex::new(Vec::new()),
             test_bound_mutation_authority: None,
+            test_read_only_roots: Vec::new(),
         }
     }
 
@@ -771,9 +928,11 @@ impl CodeDwellerFlintHost {
             test_bound_mutation_authority: Some(BoundMutationAuthority {
                 root,
                 additional,
+                protected: Vec::new(),
                 workspace_root_id,
                 source_session: session_id.to_string(),
             }),
+            test_read_only_roots: Vec::new(),
         }
     }
 
@@ -795,6 +954,150 @@ impl CodeDwellerFlintHost {
     }
 }
 
+#[cfg(all(test, windows))]
+mod native_runtime_acceptance_tests {
+    use super::*;
+    use crate::flint::{host::FlintHost, io::FlintIo, manifest::CapabilityManifest};
+    use std::io::Write;
+
+    struct FullSuiteSink {
+        stdout: Mutex<std::fs::File>,
+        stderr: Mutex<std::fs::File>,
+        failure: Mutex<Option<String>>,
+    }
+
+    impl crate::flint::host::FlintOutputSink for FullSuiteSink {
+        fn stdout(&self, bytes: &[u8]) {
+            if let Err(error) = self.stdout.lock().unwrap().write_all(bytes) {
+                *self.failure.lock().unwrap() = Some(error.to_string());
+            }
+        }
+        fn stderr(&self, bytes: &[u8]) {
+            if let Err(error) = self.stderr.lock().unwrap().write_all(bytes) {
+                *self.failure.lock().unwrap() = Some(error.to_string());
+            }
+        }
+        fn failure(&self) -> Option<String> {
+            self.failure.lock().unwrap().clone()
+        }
+    }
+
+    #[test]
+    fn native_runtime_probe_child() {
+        if std::env::var("FLINT_NATIVE_RUNTIME_PROBE").as_deref() != Ok("1") {
+            return;
+        }
+        unsafe {
+            use windows_sys::Win32::{Security::{IsTokenRestricted, TOKEN_QUERY}, System::Threading::{GetCurrentProcess, OpenProcessToken}, Foundation::CloseHandle};
+            let mut token = std::ptr::null_mut();
+            assert_ne!(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token), 0);
+            let restricted = IsTokenRestricted(token);
+            CloseHandle(token);
+            assert_eq!(restricted, 0, "host execution must preserve the ordinary user token");
+        }
+        let discovered_git = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+            .flat_map(|directory| [directory.join("git.exe"), directory.join("git.cmd")])
+            .find(|candidate| candidate.is_file()).expect("native Git discovery");
+        assert_eq!(discovered_git.extension().and_then(|value| value.to_str()), Some("exe"), "native discovery must prefer the installed executable to a batch alias");
+        for (program, args) in [
+            ("git", vec!["--version"]),
+            ("rustc", vec!["--version"]),
+            ("cmd", vec!["/C", "ver"]),
+            ("powershell", vec!["-NoProfile", "-NonInteractive", "-Command", "Write-Output runtime-ready; exit 0"]),
+        ] {
+            let mut command = std::process::Command::new(program);
+            crate::windows_spawn::mark_no_window(&mut command);
+            let output = command.args(args).output().unwrap();
+            assert!(output.status.success(), "{program}: {}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        }
+    }
+
+    #[test]
+    fn native_runtime_child_tools_keep_their_installation_layout() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = crate::paths::CodeDwellerPaths::from_roots(temp.path().join("data"), "native-runtime".to_string(), temp.path().join("source"));
+        paths.ensure_directories().unwrap();
+        let host = CodeDwellerFlintHost::headless_for_test(paths.clone(), None, None);
+        let io = FlintIo::new(&host);
+        let mut manifest = CapabilityManifest::load(&paths.config, &io).unwrap();
+        manifest.grant("probe", std::env::current_exe().unwrap(), "test", &io).unwrap();
+        for name in ["git", "cargo"] {
+            let executable = host.find_executable_on_path(name).expect("installed development tool");
+            manifest.grant(name, executable, "test", &io).unwrap();
+        }
+        let output = crate::flint::execute_with_deadline(
+            "probe --exact flint_host::native_runtime_acceptance_tests::native_runtime_probe_child --nocapture",
+            temp.path(), &paths.config, &[("FLINT_NATIVE_RUNTIME_PROBE".to_string(), "1".to_string())], &host, None, Some(std::time::Duration::from_secs(30)),
+        ).unwrap();
+        assert_eq!(output.shell_exit_code, 0, "{}{}", output.stdout, output.stderr);
+        let security = output.execution_result.evidence.iter()
+            .find_map(|event| event.execution_security.as_ref()).expect("inspectable native launch evidence");
+        assert_eq!(security["tokenRestricted"], false);
+        assert_eq!(security["launchMechanism"], "CreateProcessW");
+        assert!(!paths.config.join("flint-bin").exists(), "host native execution must not create containment/runtime shims");
+        assert!(manifest.resolve("rustc", &host).is_err(), "child tool discovery must not authorize a Flint root command");
+    }
+
+    #[test]
+    #[ignore = "full Cargo suite through the real restricted Flint dispatcher; explicit opt-in"]
+    fn cargo_suite_through_actual_restricted_flint() {
+        // Optional exact-name probe uses the very same production Flint lane
+        // without rerunning the entire suite during a targeted investigation.
+        // The default remains the unfiltered full Cargo suite.
+        let filter = std::env::var("FLINT_NATIVE_RUNTIME_TEST_FILTER").ok();
+        if let Some(filter) = filter.as_deref() {
+            assert!(
+                !filter.is_empty() && filter.len() <= 200 && filter.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b':'),
+                "restricted native probe accepts only an exact Rust test name"
+            );
+        }
+        let command = if let Some(filter) = filter.as_deref() {
+            format!("cargo test --locked --manifest-path src-tauri/Cargo.toml --lib {filter} -- --exact --nocapture")
+        } else {
+            "cargo test --locked --manifest-path src-tauri/Cargo.toml".to_string()
+        };
+        let prefix = if filter.is_some() { "flint-runtime-focused" } else { "flint-runtime-actual" };
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let temp = tempfile::tempdir_in(repo).unwrap();
+        let paths = crate::paths::CodeDwellerPaths::from_roots(temp.path().join("data"), "native-runtime-suite".to_string(), repo.to_path_buf());
+        paths.ensure_directories().unwrap();
+        let host = CodeDwellerFlintHost::bound_workspace_host_for_test(paths.clone(), "native-runtime-suite", repo.to_path_buf(), Vec::new(), Vec::new());
+        let data_root = std::env::var_os("CODE_DWELLER_APP_DATA_ROOT").map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(std::env::var_os("USERPROFILE").unwrap()).join(".codedweller"));
+        let source_manifest = data_root.join("config/flint-capabilities.json");
+        std::fs::copy(&source_manifest, paths.config.join("flint-capabilities.json")).expect("copy the actual approved capability manifest into the disposable execution config");
+        let stdout_path = repo.join(format!("{prefix}-stdout.log"));
+        let stderr_path = repo.join(format!("{prefix}-stderr.log"));
+        let sink = std::sync::Arc::new(FullSuiteSink {
+            stdout: Mutex::new(std::fs::File::create(&stdout_path).unwrap()),
+            stderr: Mutex::new(std::fs::File::create(&stderr_path).unwrap()),
+            failure: Mutex::new(None),
+        });
+        let started = std::time::Instant::now();
+        let output = crate::flint::execute_with_deadline(
+            &command,
+            repo, &paths.config, &[], &host, Some(sink), Some(std::time::Duration::from_secs(600)),
+        ).unwrap();
+        let stdout = std::fs::read_to_string(&stdout_path).unwrap();
+        let stderr = std::fs::read_to_string(&stderr_path).unwrap();
+        assert_eq!(stdout.len(), output.evidence[0].stdout_bytes, "persist every observed stdout byte");
+        assert_eq!(stderr.len(), output.evidence[0].stderr_bytes, "persist every observed stderr byte");
+        std::fs::write(repo.join(format!("{prefix}-suite.log")), format!("{stdout}\n{stderr}")).unwrap();
+        std::fs::write(repo.join(format!("{prefix}-evidence.json")), serde_json::to_vec_pretty(&serde_json::json!({
+            "command": command,
+            "seconds": started.elapsed().as_secs_f64(),
+            "shellExitCode": output.shell_exit_code,
+            "manifestSource": source_manifest,
+            "testBinarySha256": crate::flint::host::sha256_digest(&std::env::current_exe().unwrap()).unwrap(),
+            "commands": output.evidence,
+            "route": "Flint executor -> CodeDwellerFlintHost -> production Windows host token",
+        })).unwrap()).unwrap();
+        assert!(stdout.contains("test result:"), "Cargo must produce a final test summary");
+        assert_ne!(output.shell_exit_code, 124, "the full suite must terminate before its deadline");
+        assert_eq!(output.shell_exit_code, 0, "actual Cargo failed; full output and native status are saved in the repository");
+    }
+}
+
 fn bound_target_is_authorized(root: &Path, target_identity: &str, additional: &[String]) -> bool {
     let root_identity = crate::path_safety::resolve_for_containment(root);
     crate::path_safety::is_within(target_identity, &root_identity)
@@ -803,23 +1106,61 @@ fn bound_target_is_authorized(root: &Path, target_identity: &str, additional: &[
             .any(|identity| crate::path_safety::is_within(target_identity, identity))
 }
 
+/// Read authority covers the assigned checkout, Main's additional Read/Write
+/// folders, and verified Main-only tracked Read folders. This is intentionally
+/// separate from the bound mutation authority: +Read never authorizes a write.
+fn runtime_read_target_authorized(
+    root: &Path,
+    writable: &[String],
+    read_only: &[PathBuf],
+    target_identity: &str,
+) -> bool {
+    bound_target_is_authorized(root, target_identity, writable)
+        || read_only.iter().any(|path| crate::path_safety::is_within(
+            target_identity,
+            &crate::path_safety::resolve_for_containment(path),
+        ))
+}
+
 fn target_is_additional_writable_root(
     paths: &crate::paths::CodeDwellerPaths,
     session_id: &str,
     target: &Path,
-) -> Result<Option<String>, String> {
+) -> Result<Option<AdditionalGitRoot>, String> {
     let assignment = crate::workspace_assignment::resolve_execution_assignment(paths, session_id)
         .map_err(|error| format!("Git target assignment unavailable: {error:?}"))?;
-    if assignment.owner_kind != crate::workspace_assignment::AssignmentOwnerKind::MainSession {
-        return Ok(None);
-    }
-    let root_id = crate::tool_loop::project_root_id(Path::new(&assignment.effective_root));
+    // Discovery uses the effective read-capability set (a Main session's own
+    // saved locations, or a shared-workspace delegated run's inherited parent
+    // locations); the write flag is judged against the narrower writable set,
+    // so a read-only selected-scope worker may inspect but never mutate an
+    // inherited repository. Both are resolved at call time, so a revocation
+    // is honored by the next Git invocation.
+    let readable = crate::workspace_assignment::effective_additional_readable_scopes(&assignment);
+    let writable = crate::workspace_assignment::effective_additional_writable_scopes(&assignment);
+    Ok(writable_root_for_target(target, &readable).map(|root| {
+        let can_write = writable.iter().any(|allowed| allowed == &root);
+        AdditionalGitRoot { root, read_only: !can_write }
+    }))
+}
+
+struct AdditionalGitRoot {
+    root: String,
+    /// An added folder may be protected by another active workspace. Its
+    /// saved access still supports inspection, never mutation of that owner.
+    read_only: bool,
+}
+
+/// Shared root decision for Flint's Git preflight and post-permit launch.
+/// The same effective workspace-capability set used by native file tools and
+/// bound Flint mutations must authorize an explicitly added Read/Write
+/// repository.
+fn writable_root_for_target(target: &Path, additional: &[String]) -> Option<String> {
     let target = crate::path_safety::resolve_for_containment(target);
-    Ok(crate::path_authority::additional_root_identities(&root_id)
+    additional
         .iter()
         .filter(|root| crate::path_safety::is_within(&target, root))
         .max_by_key(|root| root.len())
-        .cloned())
+        .cloned()
 }
 
 fn executable_basename_is(program: &Path, expected: &str) -> bool {
@@ -831,6 +1172,12 @@ fn executable_basename_is(program: &Path, expected: &str) -> bool {
 
 pub(crate) fn is_git_executable(program: &Path) -> bool {
     executable_basename_is(program, "git.exe") || executable_basename_is(program, "git")
+}
+
+fn is_msys_shell(program: &Path) -> bool {
+    ["bash.exe", "bash", "sh.exe", "sh", "dash.exe", "dash"]
+        .iter()
+        .any(|name| executable_basename_is(program, name))
 }
 
 fn is_cargo_executable(program: &Path) -> bool {
@@ -964,7 +1311,7 @@ pub(crate) fn validate_git_exact_checkout_invocation(args: &[String]) -> Result<
     validate_git_invocation(args, false)
 }
 
-fn validate_git_invocation(args: &[String], allow_authorized_checkout: bool) -> Result<(), String> {
+pub(crate) fn validate_git_invocation(args: &[String], allow_authorized_checkout: bool) -> Result<(), String> {
     let mut index = 0usize;
     while index < args.len() {
         let arg = args[index].as_str();
@@ -1173,7 +1520,7 @@ fn validate_tracked_git_read_only_invocation(args: &[String], cwd: &Path) -> Res
 /// Cheap, read-only target preflight before recursive resource accounting or
 /// capacity admission. This is NEVER launch authority: the full guarded Git
 /// check and current permit revalidation run again at the spawn boundary.
-fn preflight_git_target_scope(
+pub(crate) fn preflight_git_target_scope(
     paths: &crate::paths::CodeDwellerPaths,
     session_id: &str,
     cwd: &Path,
@@ -1191,14 +1538,17 @@ fn preflight_git_target_scope(
     )? {
         return Ok(());
     }
-    if let Some(root) = target_is_additional_writable_root(paths, session_id, target)? {
+    if let Some(grant) = target_is_additional_writable_root(paths, session_id, target)? {
+        if grant.read_only {
+            validate_tracked_git_read_only_invocation(args, target)?;
+        }
         let repo = crate::host_git::repository_root(target)?;
         if !crate::path_safety::is_within(
             &crate::path_safety::resolve_for_containment(&repo),
-            &root,
+            &grant.root,
         ) {
             return Err(format!(
-                "git_checkout_retarget_refused: repository root is outside the additional writable grant {root}"
+                "git_checkout_retarget_refused: repository root is outside the additional folder grant {}", grant.root
             ));
         }
         return Ok(());
@@ -1446,8 +1796,89 @@ mod flint_launch_timing_tests {
     }
 }
 
+/// How long a launch holds the workspace mutation lease.
+///
+/// `Command` is the ordinary external-command lane: the exclusive lease is held
+/// for the whole child lifetime, because the child may write source. `Daemon`
+/// is the approved language-server lane: the same exclusive lease serializes
+/// the launch window (permit, containment provisioning, spawn) and is released
+/// at the process `Started` seam. A language server only reads the checkout, so
+/// holding exclusivity for its whole lifetime would block every other language
+/// server and every source write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WorkspaceLeasePolicy {
+    Command,
+    Daemon,
+}
+
 #[allow(clippy::too_many_arguments)]
-fn spawn_assigned_external_program_with_lifecycle(
+pub(crate) fn spawn_assigned_external_program_with_lifecycle(
+    paths: &crate::paths::CodeDwellerPaths,
+    session_id: &str,
+    authority: &FlintWorkerExecutionAuthority,
+    program: PathBuf,
+    expected_sha256: &str,
+    args: Vec<String>,
+    cwd: PathBuf,
+    envs: Vec<(String, String)>,
+    stdin: Box<dyn Read + Send>,
+    timeout: Option<std::time::Duration>,
+    upstream_cancel: Option<crate::agent_subprocess::CancelCheck>,
+    sink: Option<crate::agent_subprocess::OutputSink>,
+    lifecycle: Option<crate::agent_subprocess::ProcessLifecycleSink>,
+) -> Result<crate::agent_subprocess::AgentSubprocessOutput, String> {
+    spawn_assigned_program_with_lease_policy(
+        paths, session_id, authority, program, expected_sha256, args, cwd, envs, stdin,
+        timeout, upstream_cancel, sink, lifecycle, WorkspaceLeasePolicy::Command,
+    )
+}
+
+/// Purpose-bound daemon lane for approved language servers.
+///
+/// The only way in is an `ApprovedDaemonLaunch`, which can be built only from a
+/// verified installed executable pin plus a real broker/operator launch grant.
+/// The general external-command classifier is untouched: an arbitrary
+/// executable still takes the ordinary command lane and its full-lifetime
+/// lease.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn spawn_approved_daemon_program_with_lifecycle(
+    paths: &crate::paths::CodeDwellerPaths,
+    session_id: &str,
+    approved: crate::flint_lsp_host::daemon::ApprovedDaemonLaunch,
+    stdin: Box<dyn Read + Send>,
+    timeout: Option<std::time::Duration>,
+    upstream_cancel: Option<crate::agent_subprocess::CancelCheck>,
+    sink: Option<crate::agent_subprocess::OutputSink>,
+    lifecycle: Option<crate::agent_subprocess::ProcessLifecycleSink>,
+) -> Result<crate::agent_subprocess::AgentSubprocessOutput, String> {
+    // Revalidate the ACTUAL current containment posture immediately before
+    // resume. A posture that changed since the decision was approved is a
+    // refusal, never a silent downgrade to a weaker backend.
+    let current = crate::execution_containment::resolve_containment(paths, Some(session_id));
+    if current.requires_uncontained_execution() {
+        return Err(format!(
+            "daemon_launch_denied: {}",
+            current
+                .unavailable_detail()
+                .unwrap_or(crate::execution_containment::CONTAINMENT_UNAVAILABLE)
+        ));
+    }
+    if current.authorized_mode(true)? != approved.authority().containment {
+        return Err(
+            "daemon_launch_denied: containment posture changed since the launch was approved"
+                .to_string(),
+        );
+    }
+    spawn_assigned_program_with_lease_policy(
+        paths, session_id, approved.authority(), approved.executable().to_path_buf(),
+        approved.executable_sha256(), approved.args().to_vec(),
+        approved.working_directory().to_path_buf(), approved.environment().to_vec(),
+        stdin, timeout, upstream_cancel, sink, lifecycle, WorkspaceLeasePolicy::Daemon,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_assigned_program_with_lease_policy(
     paths: &crate::paths::CodeDwellerPaths,
     session_id: &str,
     authority: &FlintWorkerExecutionAuthority,
@@ -1461,6 +1892,7 @@ fn spawn_assigned_external_program_with_lifecycle(
     upstream_cancel: Option<crate::agent_subprocess::CancelCheck>,
     sink: Option<crate::agent_subprocess::OutputSink>,
     lifecycle: Option<crate::agent_subprocess::ProcessLifecycleSink>,
+    lease_policy: WorkspaceLeasePolicy,
 ) -> Result<crate::agent_subprocess::AgentSubprocessOutput, String> {
     // Timing is recorded as one local technical event per slow child command.
     // Deliberately omit commands, file paths, credentials, and command output.
@@ -1469,6 +1901,9 @@ fn spawn_assigned_external_program_with_lifecycle(
     let mut timing = FlintLaunchTiming::new(paths, session_id);
     validate_rustup_read_only_invocation(&program, &args)?;
     let git_invocation = is_git_executable(&program);
+    // A shell can invoke Git without the host seeing `git` as the program.
+    // Give it the same exact-checkout compatibility environment.
+    let git_env_invocation = git_invocation || is_msys_shell(&program);
     let git_checkout_override = if git_invocation {
         let checkout = resolve_git_checkout_override(&mut args, &cwd)?;
         validate_git_invocation(&args, checkout.is_some())?;
@@ -1512,7 +1947,31 @@ fn spawn_assigned_external_program_with_lifecycle(
     )?;
     timing.advance("durable_permit_and_capacity");
     let worker_cancel = resource_monitor.cancel_check();
-    let mut launch = crate::worker_execution::prepare_worker_execution_launch_with_cancel_and_containment(
+    // A daemon is admitted as a managed service: same assignment proof,
+    // permit, containment and capacity queue, but recorded under the separate
+    // bounded service cap so a long-lived server never holds the ordinary
+    // execution slot a `run_command` needs. Ordinary commands are unchanged.
+    // Explicit fn-pointer type: the two entry points are distinct fn items and
+    // must unify to one callable here.
+    let prepare: fn(
+        &crate::paths::CodeDwellerPaths,
+        &str,
+        crate::worker_execution::WorkerExecutionRoute,
+        &str,
+        &str,
+        crate::execution_containment::ContainmentMode,
+        Option<crate::agent_subprocess::CancelCheck>,
+        bool,
+    ) -> Result<Option<crate::worker_execution::PreparedWorkerExecutionLaunch>, String> =
+        match lease_policy {
+            WorkspaceLeasePolicy::Command => {
+                crate::worker_execution::prepare_worker_execution_launch_with_cancel_and_containment
+            }
+            WorkspaceLeasePolicy::Daemon => {
+                crate::worker_execution::prepare_managed_service_launch_with_cancel_and_containment
+            }
+        };
+    let mut launch = prepare(
         paths,
         session_id,
         authority.route,
@@ -1520,7 +1979,10 @@ fn spawn_assigned_external_program_with_lifecycle(
         &authority.command_fingerprint,
         authority.containment,
         Some(worker_cancel.clone()),
-        proven_read_only_git,
+        // A queued command has not executed. Re-admit it if the only drift
+        // is another owner's completed source-mutation epoch, while keeping
+        // its permission, command and assignment authority unchanged.
+        true,
     )?
     .ok_or_else(|| {
         "execution_assignment_unavailable: assigned Flint execution produced no strict launch"
@@ -1555,25 +2017,35 @@ fn spawn_assigned_external_program_with_lifecycle(
             return Err(error);
         }
     };
-    timing.advance("git_authority");
-    let post_wait_check = if proven_read_only_git {
-        crate::worker_execution::revalidate_or_refresh_launching_read_only(
-            paths,
-            &owner_id,
-            launch.owner_revision,
-            &authority.permission_fingerprint,
-            &authority.command_fingerprint,
-        )
-        .map(Some)
-    } else {
-        crate::worker_execution::revalidate_launching_execution(
-            paths,
-            &owner_id,
-            &authority.permission_fingerprint,
-            &authority.command_fingerprint,
-        )
-        .map(|()| None)
+    // A daemon holds the same exclusive lease only across its launch window: the
+    // lease is released at the process `Started` seam below, so a running
+    // language server never blocks another language server or a source write.
+    let (mutation_lease, daemon_lease) = match lease_policy {
+        WorkspaceLeasePolicy::Command => (
+            Some(crate::worker_execution::background_handoff::HeldLease::new(
+                paths, &owner_id, authority.background_handle.as_deref(), &mutation_domain, mutation_lease,
+            )),
+            None,
+        ),
+        WorkspaceLeasePolicy::Daemon => (
+            None,
+            Some(Arc::new(Mutex::new(Some(mutation_lease)))),
+        ),
     };
+    timing.advance("git_authority");
+    // Both a proven read and a potentially mutating command have acquired
+    // their authoritative workspace lease by this point. Reissue a permit
+    // only for a monotonic source-revision change, never for a changed grant,
+    // target, command, containment or workspace projection. In particular,
+    // `bun test` may queue behind `bun run build` without failing spuriously.
+    let post_wait_check = crate::worker_execution::revalidate_or_refresh_launching_source_revision(
+        paths,
+        &owner_id,
+        launch.owner_revision,
+        &authority.permission_fingerprint,
+        &authority.command_fingerprint,
+    )
+    .map(Some);
     if let Err(error) = &post_wait_check {
         crate::worker_execution::finalize_execution_owner(
             paths,
@@ -1597,6 +2069,13 @@ fn spawn_assigned_external_program_with_lifecycle(
         String,
     > {
         if !git_invocation {
+            if is_msys_shell(&program) {
+                let safe_root = crate::runtime_facade::git_safe_directory_root(Path::new(
+                    &launch.effective_root,
+                ))
+                .map_err(|error| format!("resolve shell Git safe.directory root: {error}"))?;
+                return Ok((Some(safe_root), None, None));
+            }
             return Ok((None, None, None));
         }
         let target = git_checkout_override.as_deref().unwrap_or(&cwd);
@@ -1609,17 +2088,24 @@ fn spawn_assigned_external_program_with_lifecycle(
             let safe_root = crate::host_git::safe_directory_root(target)?;
             return Ok((Some(safe_root), None, None));
         }
-        if let Some(writable_root) =
+        if let Some(grant) =
             target_is_additional_writable_root(paths, session_id, target)?
         {
+            if grant.read_only {
+                validate_tracked_git_read_only_invocation(&args, target)?;
+            }
             let safe_root = crate::host_git::safe_directory_root(target)?;
             if !crate::path_safety::is_within(
                 &crate::path_safety::resolve_for_containment(&safe_root),
-                &writable_root,
+                &grant.root,
             ) {
                 return Err(format!(
-                    "git_checkout_retarget_refused: repository root is outside the additional writable grant {writable_root}"
+                    "git_checkout_retarget_refused: repository root is outside the additional folder grant {}", grant.root
                 ));
+            }
+            if grant.read_only {
+                let guard = crate::host_git::command_in_root(target, Some(Path::new(&grant.root)))?;
+                return Ok((Some(safe_root), None, Some(guard)));
             }
             return Ok((Some(safe_root), None, None));
         }
@@ -1873,6 +2359,8 @@ fn spawn_assigned_external_program_with_lifecycle(
         match crate::sandbox_account::apply_sandbox_shared_toolchain_env(
             &paths.data_root,
             &cwd,
+            &program,
+            &mut args,
             envs,
         ) {
             Ok(envs) => envs,
@@ -1900,7 +2388,7 @@ fn spawn_assigned_external_program_with_lifecycle(
     };
     #[cfg(not(windows))]
     let envs = envs;
-    let envs = if git_invocation {
+    let envs = if git_env_invocation {
         match git_safe_directory_root.as_ref() {
             Some(safe_root) => match crate::runtime_facade::apply_git_compat_env(envs, safe_root) {
                 Ok(envs) => envs,
@@ -2040,7 +2528,7 @@ fn spawn_assigned_external_program_with_lifecycle(
     } else {
         None
     };
-    let pre_resume_authority_check = pre_resume_authority_check(
+    let base_pre_resume_check = pre_resume_authority_check(
         paths,
         &owner_id,
         &authority.permission_fingerprint,
@@ -2049,6 +2537,17 @@ fn spawn_assigned_external_program_with_lifecycle(
         tracked_git_authority.clone(),
         contained,
     );
+    let expected_settings = authority.execution_settings_revision;
+    let settings_paths = paths.clone();
+    let pre_resume_authority_check: crate::agent_subprocess::PreResumeAuthorityCheck = Arc::new(move || {
+        let guard = base_pre_resume_check()?;
+        if let Some(revision) = expected_settings {
+            if crate::execution_containment::read_settings(&settings_paths)?.revision != revision {
+                return Err("execution_settings_changed: the authorized shell/containment selection changed before resume; reissue the command".into());
+            }
+        }
+        Ok(guard)
+    });
     let private_git_metadata = if git_invocation && contained {
         let acquire = if let Some(tracked) = tracked_git_authority.as_ref() {
             crate::worker_execution::acquire_tracked_folder_git_read_access(
@@ -2093,6 +2592,26 @@ fn spawn_assigned_external_program_with_lifecycle(
     } else {
         false
     };
+    #[cfg(windows)]
+    let mut ancestor_metadata = if let Some(dedicated) = dedicated_user.as_ref().filter(|_| git_invocation) {
+        let mut roots = vec![cwd.clone()];
+        if let Some(identity) = crate::worker_execution::load_worker_containment_identity(paths, session_id)? {
+            if let Some(metadata) = identity.private_git_metadata {
+                roots.extend(metadata.read_paths.iter().chain(&metadata.write_paths).map(|path| PathBuf::from(&path.path)));
+            }
+        }
+        match crate::sandbox_account::ancestor_metadata::Guard::acquire(paths, &owner_id, dedicated, &roots) {
+            Ok(guard) => Some(guard),
+            Err(error) => {
+                let _ = source_mutation_epoch.as_mut().map(|epoch| epoch.close());
+                let _ = crate::worker_execution::release_private_git_metadata_access(paths, session_id);
+                crate::worker_execution::finalize_execution_owner(paths, &owner_id, launch.owner_revision,
+                    crate::worker_execution::ExecutionFinalizationKind::RejectedBeforeLaunch,
+                    &format!("ancestor metadata authority unavailable: {error}"))?;
+                return Err(format!("ancestor metadata authority unavailable: {error}"));
+            }
+        }
+    } else { None };
     timing.advance("subprocess_until_started");
     // The spawn seam consumes the pre-process proof: from here on a process
     // may exist, so no failure can be retried on the host. This is the
@@ -2102,10 +2621,18 @@ fn spawn_assigned_external_program_with_lifecycle(
     let process_started_for_sink = process_started.clone();
     let root_exited = Arc::new(std::sync::OnceLock::new());
     let root_exited_for_sink = root_exited.clone();
+    let background_resume = mutation_lease.as_ref().map(|lease| lease.resume_sink());
     let timed_lifecycle: crate::agent_subprocess::ProcessLifecycleSink = Arc::new(move |event| {
         match event {
             crate::agent_subprocess::ProcessLifecycleEvent::Started { .. } => {
                 let _ = process_started_for_sink.set(std::time::Instant::now());
+                if let Some(resume) = background_resume.as_ref() { resume(); }
+                // Daemon lane: the launch window is over. Release the exclusive
+                // workspace lease so other language servers and source writes
+                // proceed while this server runs.
+                if let Some(slot) = daemon_lease.as_ref() {
+                    if let Ok(mut held) = slot.lock() { held.take(); }
+                }
             }
             crate::agent_subprocess::ProcessLifecycleEvent::RootExited { .. } => {
                 let _ = root_exited_for_sink.set(std::time::Instant::now());
@@ -2115,7 +2642,7 @@ fn spawn_assigned_external_program_with_lifecycle(
             observer(event);
         }
     });
-    let result = crate::agent_subprocess::spawn_agent_program_strict_blocking_with_sink_identity_and_dedicated_user_and_lifecycle(
+    let spawn = || crate::agent_subprocess::spawn_agent_program_strict_blocking_with_sink_identity_and_dedicated_user_and_lifecycle(
         program,
         args,
         cwd,
@@ -2134,6 +2661,32 @@ fn spawn_assigned_external_program_with_lifecycle(
         Some(pre_resume_authority_check),
         Some(timed_lifecycle),
     );
+    let permission_mode = crate::sessions::session_permission_mode(paths, session_id).ok();
+    let workspace_posture = crate::workspace_assignment::resolve_execution_assignment(paths, session_id)
+        .ok().map(|assignment| serde_json::json!({
+            "placement": assignment.placement,
+            "effectiveRoot": assignment.effective_root,
+            "sourceAccess": assignment.source_access,
+        }));
+    // A command restores exclusivity after the child exits. A daemon released it
+    // at the Started seam and must not reacquire it here.
+    let restore_mutation_lease = mutation_lease.as_ref().map(|lease| lease.restore_after_scope());
+    let mut result = spawn();
+    // The owned tree is reaped. Restore exclusivity before authority cleanup
+    // and source-epoch closure, even when cancellation caused the exit.
+    drop(restore_mutation_lease);
+    if let Ok(output) = result.as_mut() {
+        if let Some(security) = output.execution_security.as_mut() {
+            security["permissionMode"] = serde_json::json!(permission_mode);
+            security["selectedContainment"] = serde_json::json!(authority.containment);
+            security["containmentSettingEnabled"] = serde_json::json!(
+                crate::execution_containment::read_settings(paths).ok().map(|settings| settings.enabled));
+            security["workspace"] = serde_json::json!(workspace_posture);
+            security["executionOwnerId"] = serde_json::json!(owner_id);
+            security["permissionFingerprint"] = serde_json::json!(authority.permission_fingerprint);
+            security["daemonLane"] = serde_json::json!(lease_policy == WorkspaceLeasePolicy::Daemon);
+        }
+    }
     timing.subprocess_returned(process_started.get().copied(), root_exited.get().copied());
     drop(cargo_target_lease);
     drop(_git_config_guard);
@@ -2165,17 +2718,23 @@ fn spawn_assigned_external_program_with_lifecycle(
     let close_epoch_error = source_mutation_epoch
         .as_mut()
         .and_then(|epoch| epoch.close().err());
+    #[cfg(windows)]
+    let ancestor_cleanup_error = ancestor_metadata.as_mut().and_then(|guard| guard.close().err());
+    #[cfg(not(windows))]
+    let ancestor_cleanup_error: Option<String> = None;
     drop(mutation_lease);
     let resource_interruption = resource_monitor.resource_interruption_reason();
     let evidence = match &result {
         Ok(output) => format!(
-            "verified Flint worker process reached terminal state (exit={:?}, nativeExit={:?}, resourceInterruption={:?}, sourceEpochClose={:?}, gitMetadataCleanup={:?})",
-            output.exit_code, output.native_exit_code, resource_interruption, close_epoch_error, git_cleanup_error
+            "verified Flint worker process reached terminal state (exit={:?}, nativeExit={:?}, resourceInterruption={:?}, sourceEpochClose={:?}, gitMetadataCleanup={:?}, executionSecurity={})",
+            output.exit_code, output.native_exit_code, resource_interruption, close_epoch_error, git_cleanup_error,
+            serde_json::to_string(&output.execution_security).unwrap_or_default()
         ),
         Err(error) => format!(
             "verified Flint worker launch/process failed and its owned tree was terminated: {error}; resourceInterruption={resource_interruption:?}; sourceEpochClose={close_epoch_error:?}; gitMetadataCleanup={git_cleanup_error:?}"
         ),
     };
+    let evidence = format!("{evidence}; ancestorMetadataCleanup={ancestor_cleanup_error:?}");
     crate::worker_execution::finalize_worker_execution_after_spawn(paths, &owner_id, &evidence)?;
     timing.advance("return_to_caller");
     if let Some(error) = close_epoch_error {
@@ -2186,6 +2745,7 @@ fn spawn_assigned_external_program_with_lifecycle(
     if let Some(error) = git_cleanup_error {
         return Err(format!("private Git metadata cleanup failed: {error}"));
     }
+    if let Some(error) = ancestor_cleanup_error { return Err(format!("ancestor metadata cleanup requires recovery: {error}")); }
     if let Some(reason) = resource_interruption {
         return Err(format!(
             "{} {reason}",
@@ -2193,7 +2753,12 @@ fn spawn_assigned_external_program_with_lifecycle(
         ));
     }
     let result = result.map_err(|error| error.to_string());
-    timing.outcome = if result.is_ok() { "returned_output" } else { "process_error" };
+    timing.outcome = match (lease_policy, result.is_ok()) {
+        (WorkspaceLeasePolicy::Daemon, true) => "daemon_returned_output",
+        (WorkspaceLeasePolicy::Daemon, false) => "daemon_process_error",
+        (WorkspaceLeasePolicy::Command, true) => "returned_output",
+        (WorkspaceLeasePolicy::Command, false) => "process_error",
+    };
     result
 }
 
@@ -2586,7 +3151,116 @@ pub(crate) fn containment_unavailable_before_process(
     crate::execution_containment::LateContainmentFailure::new(detail).to_error()
 }
 
+/// Shared read scope after tool permission resolution; callers supply the verified target identity.
+pub(crate) fn authorize_session_runtime_read(
+    paths: &crate::paths::CodeDwellerPaths,
+    session_id: &str,
+    containment: Option<crate::execution_containment::ContainmentMode>,
+    identity: &str,
+    logical_path: &Path,
+) -> std::io::Result<()> {
+    authorize_session_runtime_read_with_protected_permission(paths, session_id, containment, identity, logical_path, false)
+}
+
+pub(crate) fn authorize_session_runtime_read_with_protected_permission(
+    paths: &crate::paths::CodeDwellerPaths,
+    session_id: &str,
+    containment: Option<crate::execution_containment::ContainmentMode>,
+    identity: &str,
+    logical_path: &Path,
+    protected_permission: bool,
+) -> std::io::Result<()> {
+    if crate::path_safety::is_within(identity, &crate::path_safety::resolve_for_containment(
+        &paths.logs.join("background-commands").join("output"),
+    )) {
+        return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied,
+            "Command output is retrieved through read_command_output(handle), read_command_job(handle), or wait_command_job(handle), which verify execution ownership. Internal log paths are outside the general filesystem read scope."));
+    }
+    let mode = match containment {
+        Some(mode) => mode,
+        None => if crate::execution_containment::read_settings(paths)
+            .map_err(std::io::Error::other)?.enabled {
+            crate::execution_containment::ContainmentMode::Contained
+        } else {
+            crate::execution_containment::ContainmentMode::Host
+        },
+    };
+    let ordinary_host_read = mode == crate::execution_containment::ContainmentMode::Host
+        && (protected_permission || !crate::path_safety::is_within(identity, &crate::path_safety::resolve_for_containment(&paths.data_root)))
+        && (protected_permission || !crate::protected_boundary::classify_action("read_file", &std::collections::BTreeMap::from([
+            ("path".to_string(), serde_json::json!(identity)),
+        ]), paths).protected_boundary);
+    let assignment = match crate::workspace_assignment::resolve_execution_assignment(paths, session_id) {
+        Ok(assignment) => assignment,
+        Err(crate::workspace_assignment::WorkspaceAssignmentError::UnassignedOwner { .. }) => {
+            let state = crate::sessions::read_session_workspace_state(paths, session_id)
+                .map_err(|error| std::io::Error::other(format!("read authority: {error:?}")))?;
+            let status = crate::workspace_assignment::workspace_status_for_session(paths, session_id)
+                .map_err(|error| std::io::Error::other(format!("read authority: {error:?}")))?;
+            if ordinary_host_read
+                && state.as_ref().is_some_and(|state| state.run.is_none() && state.workspace_assignment.is_none()
+                    && state.active_takeover_run_id.is_none())
+                && status.policy.as_ref().is_some_and(|policy| !policy.isolate_main_agent)
+                && matches!(status.resolution.as_str(), "rootless" | "unassigned")
+            {
+                return Ok(());
+            }
+            return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied,
+                "read_authority_denied(boundary=execution-assignment): no authorized read workspace is available"));
+        }
+        Err(error) => return Err(std::io::Error::other(format!("resolve Flint read authority: {error:?}"))),
+    };
+    let main = assignment.owner_kind == crate::workspace_assignment::AssignmentOwnerKind::MainSession;
+    let root = Path::new(&assignment.effective_root);
+    // The effective read-capability set, resolved at call time: a Main
+    // session's own saved locations, or — for a delegated run sharing the
+    // parent's workspace — the parent's currently authorized locations. A
+    // revocation is honored by the very next read, and the typed
+    // authorization denial (PermissionDenied -> IoDenied) is unchanged for
+    // everything still outside the set. Write authority is narrower and is
+    // judged by the bound-mutation authority, never here.
+    let writable = crate::workspace_assignment::effective_additional_readable_scopes(&assignment);
+    if bound_target_is_authorized(root, identity, &writable) {
+        return Ok(());
+    }
+    // Tracked folders are per-Main-session capabilities; read them at the
+    // point of use so revoked/replaced folders cannot remain authorized.
+    if main {
+        let read_only = crate::tracked_folders::read_roots_for_main(paths, session_id)
+            .map_err(|error| std::io::Error::other(format!("resolve tracked read authority: {error:?}")))?;
+        if runtime_read_target_authorized(root, &writable, &read_only, identity) {
+            return Ok(());
+        }
+    }
+    // An approved Main read on the ordinary host is governed by permission
+    // policy, not an implicit folder sandbox. Isolation and containment
+    // retain their explicit read scopes; app internals remain brokered.
+    if main && assignment.placement == crate::workspace_assignment::WorkspacePlacement::MainDirect
+        && ordinary_host_read
+    {
+        return Ok(());
+    }
+    let boundary = if !main { "delegated-agent" }
+        else if assignment.placement != crate::workspace_assignment::WorkspacePlacement::MainDirect { "workspace-isolation" }
+        else if mode == crate::execution_containment::ContainmentMode::Contained { "containment" }
+        else { "protected-resource" };
+    Err(std::io::Error::new(
+        std::io::ErrorKind::PermissionDenied,
+        format!("read_authority_denied(boundary={boundary}): {} is outside the selected read authority; workspace/additional/tracked-folder grants still apply", logical_path.display()),
+    ))
+}
+
 impl FlintHost for CodeDwellerFlintHost {
+    fn native_host_environment(&self) -> Option<Vec<(String, String)>> {
+        if self.worker_execution.as_ref().is_some_and(|authority|
+            authority.containment == crate::execution_containment::ContainmentMode::Contained)
+        {
+            None
+        } else {
+            Some(vec![("PATH".to_string(), crate::mcp::effective_path())])
+        }
+    }
+
     fn request_id(&self) -> Option<String> {
         self.request_id.clone()
     }
@@ -2601,6 +3275,39 @@ impl FlintHost for CodeDwellerFlintHost {
 
     fn identity_within(&self, target: &str, root: &str) -> bool {
         crate::path_safety::is_within(target, root)
+    }
+
+    fn authorize_runtime_read(
+        &self,
+        identity: &str,
+        logical_path: &Path,
+    ) -> std::io::Result<()> {
+        // Manifest work has no session and runs against app configuration,
+        // not an agent's workspace. Its filesystem effects remain declared
+        // and checked by FlintIo.
+        let Some(session_id) = self.session_id.as_deref() else {
+            return Ok(());
+        };
+        #[cfg(test)]
+        if let Some(authority) = self.test_bound_mutation_authority.as_ref() {
+            if runtime_read_target_authorized(
+                &authority.root, &authority.additional,
+                &self.test_read_only_roots, identity,
+            ) {
+                return Ok(());
+            }
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("outside the authorized Flint read folders: {}", logical_path.display()),
+            ));
+        }
+        let paths = self.execution_paths().ok_or_else(|| std::io::Error::other(
+            "session filesystem authority is unavailable for Flint read",
+        ))?;
+        authorize_session_runtime_read(
+            &paths, session_id, self.worker_execution.as_ref().map(|authority| authority.containment),
+            identity, logical_path,
+        )
     }
 
     fn authorize_bound_path(
@@ -2768,7 +3475,7 @@ impl FlintHost for CodeDwellerFlintHost {
                 lifecycle,
             )?
         } else {
-            crate::agent_subprocess::spawn_agent_program_blocking_with_sink_identity_and_lifecycle(
+            let spawn = || crate::agent_subprocess::spawn_agent_program_blocking_with_sink_identity_and_lifecycle(
                 program,
                 args,
                 cwd,
@@ -2779,10 +3486,12 @@ impl FlintHost for CodeDwellerFlintHost {
                 sink,
                 cancel_check,
                 lifecycle,
-            )
-            .map_err(|error| error.to_string())?
+            );
+            let output = spawn();
+            output.map_err(|error| error.to_string())?
         };
         Ok(HostSpawnOutput {
+            execution_security: output.execution_security,
             exit_code: output.exit_code,
             native_exit_code: output.native_exit_code,
             stdout: output.stdout,
@@ -2846,21 +3555,61 @@ impl FlintHost for CodeDwellerFlintHost {
         if let (Some(app), Some(waiter_id)) = (self.app.as_ref(), self.capability_waiter_id.as_deref()) {
             let host = CodeDwellerFlintHost::for_manifest(app.clone());
             let io = crate::flint::io_for_host(&host);
-            let candidate = request.approved_path.as_ref().map(PathBuf::from).or_else(||
-                crate::mcp::find_binary_matching(&request.command, &crate::mcp::effective_path(), |p| crate::flint::manifest::validate_grant_target(p, &io).is_ok()));
+            // A legacy approval can refer to an unopenable WindowsApps alias.
+            // Only prefer its saved path if we can actually hash it; otherwise
+            // discover a valid candidate and present its exact identity for review.
+            let candidate = first_grant_candidate(
+                &request.command,
+                request.approved_path.as_deref().map(Path::new),
+                &crate::mcp::effective_path(),
+                &io,
+            );
+            let correlation = PENDING_FLINT_CAPABILITY_WAITERS
+                .lock()
+                .ok()
+                .and_then(|pending| pending.get(waiter_id).map(|waiter| (
+                    waiter.presentation.clone(),
+                    waiter.host_request_id.clone(),
+                    waiter.tool_call_id.clone(),
+                )));
+            let (presentation, host_request_id, tool_call_id) =
+                correlation.unwrap_or((None, None, None));
             let prompt = ProgramPrompt {
-                request_id: waiter_id.to_string(), session_id: self.session_id.clone(), command: request.command.clone(),
+                request_id: waiter_id.to_string(),
+                host_request_id,
+                tool_call_id,
+                session_id: self.session_id.clone(),
+                command: request.command.clone(),
                 path: candidate.as_ref().map(|p| p.to_string_lossy().to_string()),
                 sha256: candidate.as_ref().and_then(|p| crate::flint::manifest::validate_grant_target(p, &io).ok()),
                 detail: request.detail.clone(),
+                kind: request.kind,
+                presentation,
             };
             if let Ok(mut pending) = PENDING_FLINT_CAPABILITY_WAITERS.lock() {
                 if let Some(waiter) = pending.get_mut(waiter_id) { waiter.prompt = Some(prompt.clone()); }
+            }
+            if let Some(app) = self.app.as_ref() {
+                record_program_approval_audit(app.state::<crate::paths::CodeDwellerPaths>().inner(), &prompt, "requested");
             }
             payload["requestId"] = serde_json::json!(prompt.request_id);
             payload["sessionId"] = serde_json::json!(prompt.session_id);
             payload["candidatePath"] = serde_json::json!(prompt.path);
             payload["candidateSha256"] = serde_json::json!(prompt.sha256);
+            if let Some(presentation) = prompt.presentation.as_ref() {
+                payload["presentation"] = serde_json::to_value(presentation).unwrap_or_default();
+            }
+        }
+        // A FAFO policy choice is resolved by the tool's preflight waiter.
+        // Never flash a modal that the user intentionally disabled; the
+        // request is still durably audited before the next policy decision.
+        let key = if matches!(request.kind, crate::flint::host::CapabilityRequestKind::New) {
+            crate::permission_registry::FAFO_PROGRAM_APPROVAL
+        } else {
+            crate::permission_registry::FAFO_APPROVED_PROGRAM_RUN
+        };
+        if self.fafo_program_policy(key).is_some_and(|policy| policy != crate::protected_policy::ProtectedPolicy::Prompt) {
+            return;
         }
         if let Some(app) = self.app.as_ref() {
             if let Err(error) = app.emit(FLINT_CAPABILITY_REQUEST_EVENT, &payload) {
@@ -2880,13 +3629,43 @@ impl FlintHost for CodeDwellerFlintHost {
         }
     }
 
+    fn allow_changed_approved_program(&self, _command: &str, _path: &Path) -> bool {
+        self.fafo_program_policy(crate::permission_registry::FAFO_APPROVED_PROGRAM_RUN)
+            == Some(crate::protected_policy::ProtectedPolicy::AlwaysAllow)
+    }
+
+    fn deny_approved_program(&self, _command: &str) -> bool {
+        self.fafo_program_policy(crate::permission_registry::FAFO_APPROVED_PROGRAM_RUN)
+            == Some(crate::protected_policy::ProtectedPolicy::AlwaysDeny)
+    }
+
+    fn record_changed_program_fafo_allow(&self, command: &str, path: &Path, digest: &str) {
+        let (Some(app), Some(session_id)) = (self.app.as_ref(), self.session_id.as_deref()) else {
+            return;
+        };
+        let prompt = ProgramPrompt {
+            request_id: format!(
+                "fafo-run:{}:{}:{}",
+                self.request_id.as_deref().unwrap_or(session_id),
+                command, digest,
+            ),
+            host_request_id: self.request_id.clone(),
+            tool_call_id: None,
+            session_id: Some(session_id.to_string()),
+            command: command.to_string(),
+            path: Some(path.to_string_lossy().to_string()),
+            sha256: Some(digest.to_string()),
+            detail: "Already approved path; changed bytes were allowed by explicit FAFO setting".to_string(),
+            kind: crate::flint::host::CapabilityRequestKind::Changed,
+            presentation: None,
+        };
+        record_program_approval_audit(app.state::<crate::paths::CodeDwellerPaths>().inner(), &prompt, "run allowed by FAFO setting");
+    }
+
     fn disk_space(&self, path: &Path) -> Result<(u64, u64), String> {
         disk_space_standalone(path)
     }
 
-    fn project_executable(&self, source: &Path, destination: &Path) -> Result<(), String> {
-        crate::agent_subprocess::project_agent_executable(source, destination)
-    }
 }
 
 #[cfg(all(test, windows))]
@@ -3173,6 +3952,7 @@ mod f3_tests {
         let cmd_sha256 = executable_sha256(&cmd);
         let args = vec!["/d".to_string(), "/c".to_string(), "ver".to_string()];
         let contained = FlintWorkerExecutionAuthority {
+            execution_settings_revision: None,
             route: crate::worker_execution::WorkerExecutionRoute::ForegroundFlint,
             permission_fingerprint: f3_122_fingerprint("late-permission"),
             command_fingerprint: f3_122_fingerprint("late-command"),
@@ -3216,6 +3996,7 @@ mod f3_tests {
         // The contained process is proven not to have started, so the
         // authorized host retry runs the command exactly once.
         let host = FlintWorkerExecutionAuthority {
+            execution_settings_revision: None,
             route: crate::worker_execution::WorkerExecutionRoute::ForegroundFlint,
             permission_fingerprint: f3_122_fingerprint("late-permission"),
             command_fingerprint: f3_122_fingerprint("late-command"),
@@ -3356,6 +4137,7 @@ mod f3_tests {
         .join("cmd.exe");
         let cmd_sha256 = executable_sha256(&cmd);
         let authority = FlintWorkerExecutionAuthority {
+            execution_settings_revision: None,
             route: crate::worker_execution::WorkerExecutionRoute::ForegroundFlint,
             permission_fingerprint: f3_122_fingerprint(&format!("{label}-permission")),
             command_fingerprint: f3_122_fingerprint(&format!("{label}-command")),
@@ -3646,6 +4428,7 @@ mod f3_tests {
         timeout: std::time::Duration,
     ) -> (std::time::Duration, crate::agent_subprocess::AgentSubprocessOutput) {
         let authority = FlintWorkerExecutionAuthority {
+            execution_settings_revision: None,
             route: crate::worker_execution::WorkerExecutionRoute::ForegroundFlint,
             permission_fingerprint: f3_122_fingerprint(&format!("p10-{label}-permission")),
             command_fingerprint: f3_122_fingerprint(&format!("p10-{label}-command")),
@@ -4571,6 +5354,7 @@ mod f3_tests {
             (private.as_str(), PathBuf::from(&private_assignment.effective_root), "3"),
         ] {
             let authority = FlintWorkerExecutionAuthority {
+            execution_settings_revision: None,
                 route: crate::worker_execution::WorkerExecutionRoute::ForegroundFlint,
                 permission_fingerprint: marker.repeat(64),
                 command_fingerprint: if marker == "1" { "a" } else if marker == "2" { "b" } else { "c" }.repeat(64),
@@ -4609,6 +5393,7 @@ mod f3_tests {
         .join("cmd.exe");
         let cmd_sha256 = executable_sha256(&cmd);
         let facade_authority = FlintWorkerExecutionAuthority {
+            execution_settings_revision: None,
             route: crate::worker_execution::WorkerExecutionRoute::ForegroundFlint,
             permission_fingerprint: "5".repeat(64),
             command_fingerprint: "e".repeat(64),
@@ -4730,6 +5515,7 @@ mod f3_tests {
         let background_root = PathBuf::from(&shared_assignment.effective_root);
         let background_handle = "cmd-f3-shared-background".to_string();
         let background_authority = FlintWorkerExecutionAuthority {
+            execution_settings_revision: None,
             route: crate::worker_execution::WorkerExecutionRoute::BackgroundFlint,
             permission_fingerprint: "4".repeat(64),
             command_fingerprint: "d".repeat(64),
@@ -4810,20 +5596,15 @@ mod f3_tests {
         );
         eprintln!("F3ACTUAL: dedicated backend ready");
 
-        let fixture_root = std::path::PathBuf::from(format!(
-            r"E:\cdw-f3-actual-flint-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("system clock after unix epoch")
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&fixture_root).unwrap();
+        let fixture_directory = tempfile::tempdir_in(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target")).unwrap();
+        let fixture_root = fixture_directory.path().to_path_buf();
         let _disposable_root =
             crate::workspace_assignment::DisposableTestRootGuard::set(&fixture_root);
         let paths = crate::worker_workspace::paths_for_test(&fixture_root);
         crate::sandbox_account::mirror_canonical_launch_state_for_test(&paths.data_root)
             .expect("mirror canonical sandbox launch binding into actual Flint fixture");
+        std::fs::remove_file(crate::sandbox_account::test_shared_toolchain_reconciliation_bypass_file(&paths.data_root))
+            .expect("actual Flint acceptance must exercise production toolchain preparation");
         eprintln!("F3ACTUAL: launch state mirrored");
         let repo = fixture_root.join("repo");
         std::fs::create_dir_all(&repo).unwrap();
@@ -4935,23 +5716,6 @@ pub fn build_marker() -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    #[tokio::test]
-    async fn reviewed_program_only_wakes_matching_candidates() {
-        let a = super::register_flint_capability_waiter().unwrap();
-        let b = super::register_flint_capability_waiter().unwrap();
-        let prompt = super::ProgramPrompt { request_id: a.id().into(), session_id: Some("a".into()),
-            command: format!("review-fixture-{}", uuid::Uuid::new_v4()), path: Some("fixture".into()), sha256: Some("old".into()), detail: "review".into() };
-        let mut changed = prompt.clone(); changed.request_id = b.id().into(); changed.sha256 = Some("new".into());
-        {
-            let mut pending = super::PENDING_FLINT_CAPABILITY_WAITERS.lock().unwrap();
-            pending.get_mut(a.id()).unwrap().prompt = Some(prompt.clone());
-            pending.get_mut(b.id()).unwrap().prompt = Some(changed);
-        }
-        assert_eq!(super::finish_program_candidate(&prompt, super::FlintCapabilityPromptResolution::Granted).unwrap(), 1);
-        assert!(super::PENDING_FLINT_CAPABILITY_WAITERS.lock().unwrap().contains_key(b.id()));
-        assert_eq!(a.wait().await, Some(super::FlintCapabilityPromptResolution::Granted));
-        b.cancel().unwrap();
-    }
     use super::{build_marker, generated_value};
 
     #[test]
@@ -5143,6 +5907,7 @@ mod tests {
 
         let run_git = |owner: &str, root: &str, command: &str, marker: &str| {
             let authority = FlintWorkerExecutionAuthority {
+            execution_settings_revision: None,
                 route: crate::worker_execution::WorkerExecutionRoute::ForegroundFlint,
                 permission_fingerprint: marker.repeat(64),
                 command_fingerprint: marker.to_ascii_uppercase().repeat(64),
@@ -5310,6 +6075,7 @@ mod tests {
 
         let execute_cargo = |command: &str, marker: &str| {
             let authority = FlintWorkerExecutionAuthority {
+            execution_settings_revision: None,
                 route: crate::worker_execution::WorkerExecutionRoute::ForegroundFlint,
                 permission_fingerprint: marker.repeat(64),
                 command_fingerprint: marker.to_ascii_uppercase().repeat(64),
@@ -5519,6 +6285,7 @@ fn main() {
         let worker_git = git.clone();
         let worker = std::thread::spawn(move || {
             let authority = FlintWorkerExecutionAuthority {
+            execution_settings_revision: None,
                 route: crate::worker_execution::WorkerExecutionRoute::ForegroundFlint,
                 permission_fingerprint: "1".repeat(64),
                 command_fingerprint: "2".repeat(64),
@@ -5807,6 +6574,7 @@ fn main() {
                        permission: char,
                        command: char| {
             let authority = FlintWorkerExecutionAuthority {
+            execution_settings_revision: None,
                 route: crate::worker_execution::WorkerExecutionRoute::ForegroundFlint,
                 permission_fingerprint: permission.to_string().repeat(64),
                 command_fingerprint: command.to_string().repeat(64),
@@ -6070,6 +6838,7 @@ fn main() {
         );
 
         let authority = FlintWorkerExecutionAuthority {
+            execution_settings_revision: None,
             route: crate::worker_execution::WorkerExecutionRoute::ForegroundFlint,
             permission_fingerprint: "5".repeat(64),
             command_fingerprint: "6".repeat(64),
@@ -6425,6 +7194,7 @@ await child.exited;
         let hostile_cache = forbidden_cache.to_string_lossy().to_string();
         let worker = std::thread::spawn(move || {
             let authority = FlintWorkerExecutionAuthority {
+            execution_settings_revision: None,
                 route: crate::worker_execution::WorkerExecutionRoute::ForegroundFlint,
                 permission_fingerprint: "7".repeat(64),
                 command_fingerprint: "8".repeat(64),
@@ -6925,6 +7695,7 @@ await child.exited;
             const HEX: &[u8; 16] = b"0123456789abcdef";
             let digit = char::from(HEX[(sequence as usize) % HEX.len()]);
             let authority = FlintWorkerExecutionAuthority {
+            execution_settings_revision: None,
                 route: crate::worker_execution::WorkerExecutionRoute::ForegroundFlint,
                 permission_fingerprint: digit.to_string().repeat(64),
                 command_fingerprint: char::from(b'0' + (sequence % 10)).to_string().repeat(64),
@@ -7195,6 +7966,7 @@ await child.exited;
             const HEX: &[u8; 16] = b"0123456789abcdef";
             let digit = char::from(HEX[(sequence as usize) % HEX.len()]);
             let authority = FlintWorkerExecutionAuthority {
+            execution_settings_revision: None,
                 route: crate::worker_execution::WorkerExecutionRoute::ForegroundFlint,
                 permission_fingerprint: digit.to_string().repeat(64),
                 command_fingerprint: char::from(b'0' + (sequence % 10)).to_string().repeat(64),
@@ -7846,6 +8618,7 @@ await child.exited;
         );
 
         let authority = FlintWorkerExecutionAuthority {
+            execution_settings_revision: None,
             route: crate::worker_execution::WorkerExecutionRoute::ForegroundFlint,
             permission_fingerprint: "c".repeat(64),
             command_fingerprint: "1".repeat(64),
@@ -8486,6 +9259,7 @@ await child.exited;
         .join("System32")
         .join("cmd.exe");
         let authority = FlintWorkerExecutionAuthority {
+            execution_settings_revision: None,
             route: crate::worker_execution::WorkerExecutionRoute::ForegroundFlint,
             permission_fingerprint: "c".repeat(64),
             command_fingerprint: "1".repeat(64),
@@ -8593,6 +9367,13 @@ pub struct FlintCapabilityScanEntry {
     pub candidates: Vec<String>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FlintCapabilityPreviewEntry {
+    pub executable: String,
+    pub sha256: String,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FlintCapabilityApproval {
@@ -8657,12 +9438,69 @@ fn airlock_error(error: crate::flint::FlintError) -> CommandError {
     CommandError::ToolFailed(format!("flint capability airlock: {error}"))
 }
 
+fn usable_grant_candidate(path: &Path, io: &crate::flint::io::FlintIo<'_>) -> bool {
+    std::fs::metadata(path)
+        .map(|metadata| crate::flint::host::is_executable_file(path, &metadata))
+        .unwrap_or(false)
+        && crate::flint::manifest::validate_grant_target(path, io).is_ok()
+}
+
+fn first_grant_candidate(
+    command: &str,
+    preferred: Option<&Path>,
+    path: &str,
+    io: &crate::flint::io::FlintIo<'_>,
+) -> Option<PathBuf> {
+    preferred
+        .filter(|candidate| usable_grant_candidate(candidate, io))
+        .map(Path::to_path_buf)
+        .or_else(|| crate::mcp::find_binary_matching(command, path, |candidate| {
+            usable_grant_candidate(candidate, io)
+        }))
+}
+
+#[cfg(all(test, windows))]
+mod grant_candidate_tests {
+    use super::*;
+
+    #[test]
+    fn legacy_unopenable_path_falls_back_to_a_hashable_python_on_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let bad_dir = temp.path().join("windows-app-alias");
+        let good_dir = temp.path().join("installed-python");
+        std::fs::create_dir_all(&bad_dir).unwrap();
+        std::fs::create_dir_all(&good_dir).unwrap();
+        let old = bad_dir.join("python3.exe");
+        let installed = good_dir.join("python3.exe");
+        std::fs::write(&installed, b"readable-program-fixture").unwrap();
+        let host = crate::flint::host::StandaloneHost::new();
+        let io = crate::flint::io_for_host(&host);
+        let path = format!("{};{}", bad_dir.display(), good_dir.display());
+
+        assert_eq!(first_grant_candidate("python3", Some(&old), &path, &io), Some(installed.clone()));
+        assert!(usable_grant_candidate(&installed, &io));
+        assert!(!usable_grant_candidate(&old, &io));
+    }
+
+    #[test]
+    fn valid_legacy_path_keeps_priority_over_replacement() {
+        let temp = tempfile::tempdir().unwrap();
+        let old = temp.path().join("python3.exe");
+        std::fs::write(&old, b"legacy-but-readable").unwrap();
+        let host = crate::flint::host::StandaloneHost::new();
+        let io = crate::flint::io_for_host(&host);
+
+        assert_eq!(first_grant_candidate("python3", Some(&old), "", &io), Some(old));
+    }
+}
+
 fn grant_in_place(
     app: tauri::AppHandle,
     config_dir: std::path::PathBuf,
     command: String,
     method: String,
     explicit_executable: Option<std::path::PathBuf>,
+    expected_sha256: Option<String>,
 ) -> CommandResult<FlintCapabilityGrantReport> {
     let _guard = PROGRAM_RESOLUTION_LOCK.lock().map_err(|_| CommandError::ToolFailed("Program resolution lock unavailable".into()))?;
     let host = CodeDwellerFlintHost::for_manifest(app);
@@ -8690,9 +9528,15 @@ fn grant_in_place(
         };
         executable
     };
-    manifest
-        .grant(&command, executable.clone(), &method, &io)
-        .map_err(airlock_error)?;
+    if let Some(expected) = expected_sha256.as_deref() {
+        // A candidate chosen from a preview must still be the exact bytes
+        // the operator reviewed. Never approve a swapped/replaced binary.
+        manifest.grant_expected(&command, executable.clone(), &method, &io, expected)
+            .map_err(airlock_error)?;
+    } else {
+        manifest.grant(&command, executable.clone(), &method, &io)
+            .map_err(airlock_error)?;
+    }
     Ok(FlintCapabilityGrantReport {
         command,
         granted: true,
@@ -8709,23 +9553,39 @@ pub async fn flint_capability_grant(
     method: Option<String>,
     executable: Option<String>,
     request_id: Option<String>,
+    expected_sha256: Option<String>,
 ) -> CommandResult<FlintCapabilityGrantReport> {
     let config_dir = paths.config.clone();
     let method = method.unwrap_or_else(|| "path-grant".to_string());
     let executable = executable.map(std::path::PathBuf::from);
+    let reviewed_sha256 = expected_sha256.clone();
     let grant_app = app.clone();
     let report = tauri::async_runtime::spawn_blocking(move || {
-        grant_in_place(grant_app, config_dir, command, method, executable)
+        grant_in_place(grant_app, config_dir, command, method, executable, expected_sha256)
     })
         .await
         .map_err(|error| CommandError::ToolFailed(format!("flint grant worker failed: {error}")))??;
     if report.granted {
         let host = CodeDwellerFlintHost::for_manifest(app);
         let io = crate::flint::io_for_host(&host);
-        let digest = report.executable.as_deref().and_then(|p| crate::flint::manifest::validate_grant_target(Path::new(p), &io).ok());
-        for prompt in pending_program_prompts().into_iter().filter(|p| p.command == report.command
-            && p.path == report.executable && p.sha256 == digest) {
-            finish_program_candidate(&prompt, FlintCapabilityPromptResolution::Granted).map_err(CommandError::ToolFailed)?;
+        let digest = reviewed_sha256.or_else(|| report.executable.as_deref()
+            .and_then(|p| crate::flint::manifest::validate_grant_target(Path::new(p), &io).ok()));
+        for prompt in pending_program_prompts().into_iter().filter(|p| {
+            p.command == report.command && (
+                request_id.as_deref() == Some(p.request_id.as_str())
+                || (p.path == report.executable && p.sha256 == digest)
+            )
+        }) {
+            let mut approved = prompt.clone();
+            approved.path = report.executable.clone();
+            approved.sha256 = digest.clone();
+            record_program_approval_audit(paths.inner(), &approved, "approved");
+            if prompt.path == report.executable && prompt.sha256 == digest {
+                finish_program_candidate(&prompt, FlintCapabilityPromptResolution::Granted).map_err(CommandError::ToolFailed)?;
+            } else {
+                resolve_flint_capability_waiter_by_id(&prompt.request_id, FlintCapabilityPromptResolution::Granted)
+                    .map_err(CommandError::ToolFailed)?;
+            }
         }
         // Explicit desktop repair can replace a missing candidate. It releases
         // only the card that requested repair, never every same-command waiter.
@@ -8734,6 +9594,51 @@ pub async fn flint_capability_grant(
         }
     }
     Ok(report)
+}
+
+/// Read-only preview for repairing an unusable legacy approval. A replacement
+/// is never pinned by discovery: the desktop must send the reviewed digest to
+/// flint_capability_grant, which rejects any identity change before persisting.
+#[tauri::command]
+pub async fn flint_capability_preview(
+    app: tauri::AppHandle,
+    command: String,
+    preferred_path: Option<String>,
+) -> CommandResult<Vec<FlintCapabilityPreviewEntry>> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let host = CodeDwellerFlintHost::for_manifest(app);
+        let io = crate::flint::io_for_host(&host);
+        let path = crate::mcp::effective_path();
+        let mut options: Vec<FlintCapabilityPreviewEntry> = Vec::new();
+        let preferred = preferred_path.as_deref().map(Path::new);
+        let mut candidates = Vec::new();
+        if let Some(preferred) = preferred.filter(|candidate| usable_grant_candidate(candidate, &io)) {
+            candidates.push(preferred.to_path_buf());
+        }
+        candidates.extend(crate::mcp::find_binaries_matching(&command, &path, |candidate| {
+            usable_grant_candidate(candidate, &io)
+        }));
+        for executable in candidates {
+            if options.iter().any(|option| {
+                if cfg!(windows) {
+                    option.executable.eq_ignore_ascii_case(&executable.to_string_lossy())
+                } else {
+                    option.executable == executable.to_string_lossy()
+                }
+            }) {
+                continue;
+            }
+            if let Ok(sha256) = crate::flint::manifest::validate_grant_target(&executable, &io) {
+                options.push(FlintCapabilityPreviewEntry {
+                    executable: executable.to_string_lossy().to_string(),
+                    sha256,
+                });
+            }
+        }
+        Ok(options)
+    })
+    .await
+    .map_err(|error| CommandError::ToolFailed(format!("flint preview worker failed: {error}")))?
 }
 
 #[tauri::command]
@@ -8841,6 +9746,9 @@ pub async fn flint_capability_deny_always(
     })
     .await
     .map_err(|error| CommandError::ToolFailed(format!("flint deny worker failed: {error}")))??;
+    for prompt in pending_program_prompts().into_iter().filter(|p| p.command == resolution_command) {
+        record_program_approval_audit(paths.inner(), &prompt, "denied");
+    }
     resolve_flint_capability_waiters_for_command(
         &resolution_command,
         FlintCapabilityPromptResolution::Denied,
@@ -8850,7 +9758,10 @@ pub async fn flint_capability_deny_always(
 }
 
 #[tauri::command]
-pub fn flint_capability_dismiss(command: String) -> CommandResult<()> {
+pub fn flint_capability_dismiss(app: tauri::AppHandle, command: String) -> CommandResult<()> {
+    for prompt in pending_program_prompts().into_iter().filter(|p| p.command == command) {
+        record_program_approval_audit(app.state::<crate::paths::CodeDwellerPaths>().inner(), &prompt, "dismissed");
+    }
     resolve_flint_capability_waiters_for_command(
         &command,
         FlintCapabilityPromptResolution::Dismissed,
@@ -8881,6 +9792,166 @@ pub async fn flint_capability_list(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn program_approval_audit_is_written_to_the_durable_execution_log() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = crate::paths::CodeDwellerPaths::for_data_root(temp.path().to_path_buf());
+        std::fs::create_dir_all(&paths.logs).unwrap();
+        let prompt = super::ProgramPrompt {
+            request_id: "request-audit-123".into(),
+            host_request_id: Some("host-request-audit-123".into()),
+            tool_call_id: Some("tool-call-audit-123".into()),
+            session_id: Some("session-audit-123".into()),
+            command: "rust-analyzer".into(),
+            path: Some("C:\\tools\\rust-analyzer.exe".into()),
+            sha256: Some("a".repeat(64)),
+            detail: "Review executable identity".into(),
+            kind: crate::flint::host::CapabilityRequestKind::New,
+            presentation: None,
+        };
+
+        super::record_program_approval_audit(&paths, &prompt, "approved");
+
+        let log = std::fs::read_to_string(
+            crate::execution_stream::current_daily_log_path(&paths),
+        )
+        .unwrap();
+        let event: serde_json::Value = serde_json::from_str(log.lines().last().unwrap()).unwrap();
+        assert_eq!(event["type"], "programApprovalAudit");
+        assert_eq!(event["sessionId"], "session-audit-123");
+        assert_eq!(event["requestId"], "request-audit-123");
+        assert_eq!(event["hostRequestId"], "host-request-audit-123");
+        assert_eq!(event["toolCallId"], "tool-call-audit-123");
+        assert_eq!(event["command"], "rust-analyzer");
+        assert_eq!(event["executablePath"], "C:\\tools\\rust-analyzer.exe");
+        assert_eq!(event["sha256"], "a".repeat(64));
+        assert_eq!(event["phase"], "approved");
+    }
+
+    #[test]
+    fn capability_waiter_preserves_host_request_and_tool_call_ids() {
+        let waiter = super::register_flint_capability_waiter_with_presentation(
+            None,
+            Some("host-request-123".into()),
+            Some("tool-call-123".into()),
+        )
+        .unwrap();
+        let waiter_id = waiter.id().to_string();
+        {
+            let pending = super::PENDING_FLINT_CAPABILITY_WAITERS.lock().unwrap();
+            let waiter = pending.get(&waiter_id).unwrap();
+            assert_eq!(waiter.host_request_id.as_deref(), Some("host-request-123"));
+            assert_eq!(waiter.tool_call_id.as_deref(), Some("tool-call-123"));
+        }
+        waiter.cancel().unwrap();
+    }
+
+    #[tokio::test]
+    async fn reviewed_program_only_wakes_matching_candidates() {
+        let a = super::register_flint_capability_waiter().unwrap();
+        let b = super::register_flint_capability_waiter().unwrap();
+        let prompt = super::ProgramPrompt { request_id: a.id().into(), session_id: Some("a".into()),
+            host_request_id: None, tool_call_id: None,
+            command: format!("review-fixture-{}", uuid::Uuid::new_v4()), path: Some("fixture".into()), sha256: Some("old".into()), detail: "review".into(), kind: crate::flint::host::CapabilityRequestKind::Changed, presentation: None };
+        let mut changed = prompt.clone(); changed.request_id = b.id().into(); changed.sha256 = Some("new".into());
+        {
+            let mut pending = super::PENDING_FLINT_CAPABILITY_WAITERS.lock().unwrap();
+            pending.get_mut(a.id()).unwrap().prompt = Some(prompt.clone());
+            pending.get_mut(b.id()).unwrap().prompt = Some(changed);
+        }
+        assert_eq!(super::finish_program_candidate(&prompt, super::FlintCapabilityPromptResolution::Granted).unwrap(), 1);
+        assert!(super::PENDING_FLINT_CAPABILITY_WAITERS.lock().unwrap().contains_key(b.id()));
+        assert_eq!(a.wait().await, Some(super::FlintCapabilityPromptResolution::Granted));
+        b.cancel().unwrap();
+    }
+
+    #[tokio::test]
+    async fn lsp_program_approval_stays_pending_then_resumes_after_review() {
+        let mut waiter = super::register_flint_capability_waiter().unwrap();
+        super::bind_flint_capability_waiter(waiter.id(), "node-fixture").unwrap();
+        let request_id = waiter.id().to_string();
+
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(25),
+                crate::tools::wait_for_flint_capability_resolution(
+                    &mut waiter,
+                    None,
+                    std::time::Duration::from_secs(1),
+                ),
+            )
+            .await
+            .is_err(),
+            "the tool must stay pending while executable approval has no decision"
+        );
+
+        super::resolve_flint_capability_waiter_by_id(
+            &request_id,
+            super::FlintCapabilityPromptResolution::Granted,
+        )
+        .unwrap();
+        assert_eq!(
+            crate::tools::wait_for_flint_capability_resolution(
+                &mut waiter,
+                None,
+                std::time::Duration::from_secs(1),
+            )
+            .await,
+            crate::tools::FlintCapabilityWaitOutcome::Resolved(
+                super::FlintCapabilityPromptResolution::Granted,
+            ),
+            "only a resolution for this waiter resumes the pending preflight"
+        );
+    }
+
+    #[tokio::test]
+    async fn lsp_program_approval_denial_and_surface_loss_resolve_without_a_launch() {
+        for decision in [
+            super::FlintCapabilityPromptResolution::Denied,
+            super::FlintCapabilityPromptResolution::Dismissed,
+            super::FlintCapabilityPromptResolution::SurfaceUnavailable,
+        ] {
+            let mut waiter = super::register_flint_capability_waiter().unwrap();
+            super::bind_flint_capability_waiter(waiter.id(), "lsp-decision-fixture").unwrap();
+            let request_id = waiter.id().to_string();
+            super::resolve_flint_capability_waiter_by_id(&request_id, decision).unwrap();
+            assert_eq!(
+                crate::tools::wait_for_flint_capability_resolution(
+                    &mut waiter, None, std::time::Duration::from_secs(1),
+                ).await,
+                crate::tools::FlintCapabilityWaitOutcome::Resolved(decision),
+            );
+            assert!(!super::PENDING_FLINT_CAPABILITY_WAITERS.lock().unwrap().contains_key(&request_id));
+        }
+    }
+
+    #[tokio::test]
+    async fn lsp_program_approval_cancellation_and_timeout_revoke_waiters() {
+        let mut cancelled = super::register_flint_capability_waiter().unwrap();
+        super::bind_flint_capability_waiter(cancelled.id(), "lsp-cancel-fixture").unwrap();
+        let cancellation_id = cancelled.id().to_string();
+        let signal = flint_symbols::SymbolCancellation::new();
+        signal.cancel();
+        assert_eq!(
+            crate::tools::wait_for_flint_capability_resolution(
+                &mut cancelled, Some(&signal), std::time::Duration::from_secs(1),
+            ).await,
+            crate::tools::FlintCapabilityWaitOutcome::Cancelled,
+        );
+        assert!(!super::PENDING_FLINT_CAPABILITY_WAITERS.lock().unwrap().contains_key(&cancellation_id));
+
+        let mut timed_out = super::register_flint_capability_waiter().unwrap();
+        super::bind_flint_capability_waiter(timed_out.id(), "lsp-timeout-fixture").unwrap();
+        let timeout_id = timed_out.id().to_string();
+        assert_eq!(
+            crate::tools::wait_for_flint_capability_resolution(
+                &mut timed_out, None, std::time::Duration::from_millis(1),
+            ).await,
+            crate::tools::FlintCapabilityWaitOutcome::TimedOut,
+        );
+        assert!(!super::PENDING_FLINT_CAPABILITY_WAITERS.lock().unwrap().contains_key(&timeout_id));
+    }
+
     use super::{
         acquire_cargo_target_lease, bind_flint_capability_waiter, bound_target_is_authorized,
         capability_entries, cargo_target_conflict_key,
@@ -9099,6 +10170,50 @@ mod tests {
     }
 
     #[test]
+    fn git_target_uses_only_its_session_writable_grant() {
+        let _additional_roots_test = crate::path_authority::additional_roots_test_guard();
+        let temp = tempfile::tempdir().unwrap();
+        let paths = crate::paths::CodeDwellerPaths::from_roots(
+            temp.path().to_path_buf(),
+            "test".to_string(),
+            temp.path().join("source"),
+        );
+        paths.ensure_directories().unwrap();
+        let main_root = temp.path().join("main");
+        let added_repo = temp.path().join("additional");
+        let sibling = temp.path().join("additional-sibling");
+        for root in [&main_root, &added_repo, &sibling] {
+            std::fs::create_dir_all(root).unwrap();
+        }
+        crate::path_authority::reset_additional_roots_for_tests();
+        crate::path_authority::load_additional_roots(&paths);
+        crate::path_authority::add_additional_root(
+            &paths,
+            "sess-git-owner",
+            &added_repo.to_string_lossy(),
+        ).unwrap();
+        let allowed = super::writable_root_for_target(
+            &added_repo,
+            &crate::path_authority::additional_root_identities_for_session("sess-git-owner"),
+        );
+        assert_eq!(
+            allowed.as_deref(),
+            Some(crate::path_safety::resolve_for_containment(&added_repo).as_str()),
+            "an already granted repository must not fall through to tracked-read-only"
+        );
+        assert!(super::writable_root_for_target(
+            &sibling,
+            &crate::path_authority::additional_root_identities_for_session("sess-git-owner"),
+        ).is_none(),
+            "a similarly named but unauthorized repository must remain outside scope");
+        assert!(super::writable_root_for_target(
+            &added_repo,
+            &crate::path_authority::additional_root_identities_for_session("sess-git-other"),
+        ).is_none(),
+            "same physical project with a different Main session cannot inherit Git authority");
+    }
+
+    #[test]
     fn f3_takeover_git_inspection_uses_effective_custody_checkout_not_main_base() {
         // Main's original repository remains a separate source scope while it
         // has taken custody of a worker checkout. These paths deliberately
@@ -9185,10 +10300,10 @@ mod tests {
     #[test]
     fn git_scope_preflight_precedes_resource_inventory_and_launch_permit() {
         let source = include_str!("flint_host.rs");
-        let body = source.split("fn spawn_assigned_external_program_with_lifecycle(").nth(1).unwrap();
+        let body = source.split("fn spawn_assigned_program_with_lease_policy(").nth(1).unwrap();
         let scope = body.find("preflight_git_target_scope(").unwrap();
         let resource = body.find("WorkerResourceMonitor::new(").unwrap();
-        let permit = body.find("prepare_worker_execution_launch_with_cancel_and_containment(").unwrap();
+        let permit = body.find("let mut launch = prepare(").unwrap();
         assert!(scope < resource && scope < permit,
             "unauthorized repository inspection must be refused before expensive admission");
         assert!(body.find("let git_authority =").unwrap() > permit,
@@ -9399,8 +10514,9 @@ mod tests {
 
     impl BoundaryFixture {
         fn new() -> Self {
-            crate::path_authority::reset_for_tests();
-            crate::path_authority::reset_additional_roots_for_tests();
+            // Each fixture uses a unique temporary workspace identity. Do not
+            // clear process-wide approval registries here: parallel fixtures
+            // may be between recording a denial and arming its one-shot grant.
             let temp = tempfile::tempdir().unwrap();
             let project_b = temp.path().join("project-b");
             let unrelated_a = temp.path().join("unrelated-a");
@@ -9849,6 +10965,128 @@ mod tests {
         );
         assert!(!sibling_marker.exists());
     }
+
+    #[test]
+    fn protected_added_folder_blocks_bound_mutation_even_with_outside_approval() {
+        let fixture = BoundaryFixture::new();
+        let protected = fixture.unrelated_a.join("protected");
+        std::fs::create_dir_all(&protected).unwrap();
+        let target = protected.join("preserve.txt");
+        std::fs::write(&target, "original").unwrap();
+        let mut host = fixture.host(
+            "sess-1", &fixture.project_b, std::slice::from_ref(&protected), Vec::new(),
+        );
+        host.test_bound_mutation_authority.as_mut().unwrap().protected =
+            vec![crate::path_safety::resolve_for_containment(&protected)];
+        let error = crate::flint::execute_with_deadline(
+            &format!("printf changed > {}", target.display()),
+            &fixture.project_b, &fixture.paths.config, &[], &host, None,
+            Some(Duration::from_secs(15)),
+        ).expect_err("protected workspace must override even a saved +Write folder");
+        assert!(error.message.contains("independently protected workspace"), "{error:?}");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "original");
+    }
+
+    #[test]
+    fn flint_builtins_honor_main_read_and_write_folders_without_leaking_write_authority() {
+        let fixture = BoundaryFixture::new();
+        let readable_file = fixture.unrelated_a.join("reference.txt");
+        let sibling_file = fixture.prefix_sibling.join("private.txt");
+        std::fs::write(&readable_file, "readable-reference").unwrap();
+        std::fs::write(&sibling_file, "private").unwrap();
+
+        let ungranted = fixture.host("sess-1", &fixture.project_b, &[], Vec::new());
+        assert!(fixture.run(&ungranted, &format!("cat {}", readable_file.display())).is_err(),
+            "a declared Flint read is not itself a folder grant");
+
+        let mut read_only = fixture.host("sess-1", &fixture.project_b, &[], Vec::new());
+        read_only.test_read_only_roots = vec![fixture.unrelated_a.clone()];
+        assert!(fixture.run(&read_only, &format!("cat {}", readable_file.display())).is_ok(),
+            "a tracked +Read root must work for Flint cat");
+        assert!(fixture.run(&read_only, &format!("ls {}", fixture.unrelated_a.display())).is_ok(),
+            "a tracked +Read root must work for Flint directory enumeration");
+        assert!(fixture.run(&read_only, &format!("grep readable {}", readable_file.display())).is_ok(),
+            "a tracked +Read root must work for Flint search");
+        assert!(fixture.run(&read_only, &format!("cat {}", sibling_file.display())).is_err(),
+            "a sibling that was not granted must not be readable");
+        assert!(fixture.run(&read_only, &format!("printf changed > {}", readable_file.display())).is_err(),
+            "+Read must not give Flint write authority");
+        assert_eq!(std::fs::read_to_string(&readable_file).unwrap(), "readable-reference");
+
+        let read_write = fixture.host("sess-1", &fixture.project_b, &[fixture.unrelated_a.clone()], Vec::new());
+        assert!(fixture.run(&read_write, &format!("cat {}", readable_file.display())).is_ok(),
+            "an added +Write location must also be readable");
+        assert!(fixture.run(&read_write, &format!("cat {}", sibling_file.display())).is_err());
+    }
+
+    /// Grep keeps the two failure classes distinct at the real host boundary:
+    /// a missing operand inside an AUTHORIZED root is an ordinary typed
+    /// filesystem failure the script can observe (non-zero exit, stderr
+    /// diagnostic, no fatal abort), while a path outside every authorized
+    /// root stays a fatal authorization denial (IoDenied) that no script can
+    /// branch around. The capability set feeding the read broker is the
+    /// effective workspace-capability resolver's, so this pins the typed
+    /// errors across the resolver change too.
+    #[test]
+    fn grep_keeps_typed_filesystem_errors_distinct_from_authorization_denials() {
+        let fixture = BoundaryFixture::new();
+        let granted_file = fixture.unrelated_a.join("granted.txt");
+        std::fs::write(&granted_file, "needle here\n").unwrap();
+        let missing = fixture.unrelated_a.join("definitely-missing.txt");
+        let unauthorized = fixture.prefix_sibling.join("secret.txt");
+        std::fs::write(&unauthorized, "needle there\n").unwrap();
+
+        let host = fixture.host(
+            "sess-1",
+            &fixture.project_b,
+            &[fixture.unrelated_a.clone()],
+            Vec::new(),
+        );
+
+        // Authorized + missing: an operand/filesystem failure, never a denial.
+        let outcome = crate::flint::execute_with_deadline(
+            &format!("grep needle '{}'", missing.display()),
+            &fixture.project_b, &fixture.paths.config, &[], &host, None,
+            Some(Duration::from_secs(30)),
+        );
+        match outcome {
+            Ok(output) => {
+                assert_ne!(output.shell_exit_code, 0,
+                    "a missing grep operand must not report success");
+                assert!(!output.stderr.is_empty(),
+                    "a missing grep operand must produce a diagnostic");
+                assert!(!output.stderr.contains("authorized"),
+                    "a missing operand inside an authorized root must not be reported as an authorization refusal: {}", output.stderr);
+            }
+            Err(error) => {
+                assert_ne!(error.code, crate::flint::FlintErrorCode::IoDenied,
+                    "a missing operand inside an authorized root must stay a recoverable filesystem failure, not a denial: {error:?}");
+            }
+        }
+
+        // Authorized + present: the search itself succeeds.
+        let found = crate::flint::execute_with_deadline(
+            &format!("grep needle '{}'", granted_file.display()),
+            &fixture.project_b, &fixture.paths.config, &[], &host, None,
+            Some(Duration::from_secs(30)),
+        )
+        .expect("a grep inside an authorized additional root must run");
+        assert_eq!(found.shell_exit_code, 0, "{}", found.stderr);
+
+        // Unauthorized sibling: a fatal authorization denial, not an operand
+        // error a script could branch around.
+        let denied = crate::flint::execute_with_deadline(
+            &format!("grep needle '{}'", unauthorized.display()),
+            &fixture.project_b, &fixture.paths.config, &[], &host, None,
+            Some(Duration::from_secs(30)),
+        )
+        .expect_err("a grep outside every authorized root must be denied");
+        assert_eq!(
+            denied.code,
+            crate::flint::FlintErrorCode::IoDenied,
+            "an unauthorized read must stay a fatal authorization denial: {denied:?}"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -9867,6 +11105,7 @@ mod secret_egress_tests {
             worker_execution: None,
             outside_path_authorization: std::sync::Mutex::new(Vec::new()),
             test_bound_mutation_authority: None,
+            test_read_only_roots: Vec::new(),
         };
 
         let error = host
@@ -9881,7 +11120,10 @@ mod secret_egress_tests {
 /// unavailable. Keep them selectable together with `windows_release_smoke_`.
 #[cfg(all(test, windows))]
 mod flint_windows_release_smoke {
-    use super::{spawn_assigned_external_program_with_lifecycle, FlintWorkerExecutionAuthority};
+    use super::{
+        spawn_approved_daemon_program_with_lifecycle, spawn_assigned_external_program_with_lifecycle,
+        FlintWorkerExecutionAuthority,
+    };
     use crate::agent_subprocess::{ProcessLifecycleEvent, ProcessLifecycleSink};
     use crate::execution_containment::ContainmentMode;
     use crate::worker_execution::WorkerExecutionRoute;
@@ -9890,9 +11132,11 @@ mod flint_windows_release_smoke {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
+    include!("execution_compatibility_tests.rs");
+
     const REMOTE: &str = "https://github.com/git/git.git";
     const STRICT_DEDICATED: &str = "agent-dedicated-user-workspace-restricted-token";
-    const STRICT_HOST: &str = "agent-default-windows-restricted-token";
+    const STRICT_HOST: &str = "agent-host-windows-user-token";
 
     struct Fixture {
         _temp: tempfile::TempDir,
@@ -9919,6 +11163,10 @@ mod flint_windows_release_smoke {
     }
 
     fn fixture(label: &str, git: &Path, containment: ContainmentMode) -> Fixture {
+        fixture_with_policy(label, git, containment, false, "fafo")
+    }
+
+    fn fixture_with_policy(label: &str, git: &Path, containment: ContainmentMode, isolated: bool, permission_mode: &str) -> Fixture {
         if containment == ContainmentMode::Contained {
             assert!(
                 crate::sandbox_account::canonical_launch_state_available_for_test(),
@@ -9948,20 +11196,27 @@ mod flint_windows_release_smoke {
         assert_eq!(git_setup(&["remote", "get-url", "origin"]).trim(), REMOTE);
         std::fs::write(repo.join("README.md"), "Disposable Windows Flint release smoke fixture\n")
             .expect("write disposable source fixture");
+        if isolated {
+            git_setup(&["add", "README.md"]);
+            git_setup(&["-c", "user.name=Execution test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", "commit", "-m", "fixture"]);
+        }
 
         let session = format!("sess-windows-release-{}-{}", label, uuid::Uuid::new_v4().simple());
         crate::sessions::ensure_session(&paths, &session, "Release smoke Main")
             .expect("create release smoke Main session");
+        crate::sessions::set_session_permission_mode(&paths, &session, permission_mode).unwrap();
         crate::sessions::set_session_workspace_root_raw(
             &paths, &session, Some(repo.to_string_lossy().into_owned()),
         ).expect("select disposable project root");
         crate::workspace_assignment::update_session_workspace_policy(
-            &paths, &session, 1, false, false,
+            &paths, &session, 1, isolated, false,
         ).expect("set Main assignment workspace policy");
         crate::workspace_assignment::bind_session_for_project_operation(
             &paths, &session, None, crate::workspace_assignment::ProjectOperation::MainTurn,
         ).expect("bind release smoke Main session")
             .expect("release smoke requires a real Main assignment");
+        let assignment = crate::workspace_assignment::resolve_execution_assignment(&paths, &session).unwrap();
+        let repo = PathBuf::from(assignment.effective_root);
         Fixture { _temp: temp, paths, session, repo }
     }
 
@@ -9972,6 +11227,54 @@ mod flint_windows_release_smoke {
         containment: ContainmentMode,
         timeout: Duration,
     ) -> crate::agent_subprocess::AgentSubprocessOutput {
+        execute_with_env(fixture, program, args, Vec::new(), containment, timeout)
+    }
+
+    fn execute_with_env(
+        fixture: &Fixture,
+        program: &Path,
+        args: &[&str],
+        extra_env: Vec<(String, String)>,
+        containment: ContainmentMode,
+        timeout: Duration,
+    ) -> crate::agent_subprocess::AgentSubprocessOutput {
+        let output = launch_with_env(fixture, program, args, extra_env, containment, timeout);
+        assert_eq!(output.exit_code, Some(0), "strict target failed: {output:?}");
+        assert_eq!(output.native_exit_code, Some(0), "strict target did not finish cleanly");
+        output
+    }
+
+    fn execute_tolerant(
+        fixture: &Fixture,
+        program: &Path,
+        args: &[&str],
+        extra_env: Vec<(String, String)>,
+        containment: ContainmentMode,
+        timeout: Duration,
+    ) -> crate::agent_subprocess::AgentSubprocessOutput {
+        launch_with_env(fixture, program, args, extra_env, containment, timeout)
+    }
+
+    fn launch_with_env(
+        fixture: &Fixture,
+        program: &Path,
+        args: &[&str],
+        extra_env: Vec<(String, String)>,
+        containment: ContainmentMode,
+        timeout: Duration,
+    ) -> crate::agent_subprocess::AgentSubprocessOutput {
+        launch_with_env_and_cancel(fixture, program, args, extra_env, containment, timeout, None)
+    }
+
+    fn launch_with_env_and_cancel(
+        fixture: &Fixture,
+        program: &Path,
+        args: &[&str],
+        extra_env: Vec<(String, String)>,
+        containment: ContainmentMode,
+        timeout: Duration,
+        upstream_cancel: Option<crate::agent_subprocess::CancelCheck>,
+    ) -> crate::agent_subprocess::AgentSubprocessOutput {
         let events = Arc::new(Mutex::new(Vec::<ProcessLifecycleEvent>::new()));
         let observed = Arc::clone(&events);
         let lifecycle: ProcessLifecycleSink = Arc::new(move |event| {
@@ -9981,12 +11284,18 @@ mod flint_windows_release_smoke {
         fingerprint.update(format!("{}:{}:{args:?}", fixture.session, program.display()).as_bytes());
         let command_fingerprint = format!("{:x}", fingerprint.finalize());
         let authority = FlintWorkerExecutionAuthority {
+            execution_settings_revision: None,
             route: WorkerExecutionRoute::ForegroundFlint,
             permission_fingerprint: "a".repeat(64),
             command_fingerprint,
             background_handle: None,
             containment,
         };
+        let mut envs = vec![
+            ("GIT_TERMINAL_PROMPT".to_owned(), "0".to_owned()),
+            ("GCM_INTERACTIVE".to_owned(), "never".to_owned()),
+        ];
+        envs.extend(extra_env);
         let output = spawn_assigned_external_program_with_lifecycle(
             &fixture.paths,
             &fixture.session,
@@ -9995,13 +11304,10 @@ mod flint_windows_release_smoke {
             &executable_sha256(program),
             args.iter().map(|arg| (*arg).to_owned()).collect(),
             fixture.repo.clone(),
-            vec![
-                ("GIT_TERMINAL_PROMPT".to_owned(), "0".to_owned()),
-                ("GCM_INTERACTIVE".to_owned(), "never".to_owned()),
-            ],
+            envs,
             Box::new(std::io::empty()),
             Some(timeout),
-            None,
+            upstream_cancel,
             None,
             Some(lifecycle),
         ).unwrap_or_else(|error| panic!(
@@ -10015,18 +11321,232 @@ mod flint_windows_release_smoke {
             other => panic!("release smoke never proved real target process creation: {other:?}"),
         };
         match events[1] {
-            ProcessLifecycleEvent::RootExited { pid: exited, exit_code } => {
+            ProcessLifecycleEvent::RootExited { pid: exited, .. } => {
                 assert_eq!(exited, pid, "child start and exit must refer to the same actual process");
-                assert_eq!(exit_code, Some(0), "native child exit: {output:?}");
             }
             other => panic!("release smoke never proved child terminal process stage: {other:?}"),
         }
         let expected = if containment == ContainmentMode::Contained { STRICT_DEDICATED } else { STRICT_HOST };
         assert_eq!(output.containment, expected,
             "release gate must prove the selected strict token for this exact containment setting");
-        assert_eq!(output.exit_code, Some(0), "strict target failed: {output:?}");
-        assert_eq!(output.native_exit_code, Some(0), "strict target did not finish cleanly");
         output
+    }
+
+    #[test]
+    fn explicit_added_folder_real_flint_and_native_launch() {
+        let _additional_roots_test = crate::path_authority::additional_roots_test_guard();
+        let git = git_executable();
+        let fixture = fixture("explicit-folder", &git, ContainmentMode::Host);
+        let added = fixture._temp.path().join("added-project");
+        std::fs::create_dir_all(&added).unwrap();
+        assert!(std::process::Command::new(&git).arg("init").arg(&added)
+            .output().unwrap().status.success());
+        let other = "sess-previous-project";
+        crate::sessions::ensure_session(&fixture.paths, other, "Previously opened project").unwrap();
+        crate::sessions::set_session_workspace_root_raw(
+            &fixture.paths, other, Some(added.to_string_lossy().into_owned()),
+        ).unwrap();
+        crate::workspace_assignment::bind_session_for_project_operation(
+            &fixture.paths, other, None, crate::workspace_assignment::ProjectOperation::MainTurn,
+        ).unwrap().unwrap();
+        crate::path_authority::reset_additional_roots_for_tests();
+        crate::path_authority::load_additional_roots(&fixture.paths);
+        crate::path_authority::add_additional_root_for_session(
+            &fixture.paths, &fixture.session, &added.to_string_lossy(),
+        ).unwrap();
+        let assignment = crate::workspace_assignment::resolve_execution_assignment(
+            &fixture.paths, &fixture.session,
+        ).unwrap();
+        let writable = crate::workspace_assignment::effective_additional_writable_scopes(&assignment);
+        let mut host = super::CodeDwellerFlintHost::bound_workspace_host_for_test(
+            fixture.paths.clone(), &fixture.session, PathBuf::from(&assignment.effective_root),
+            writable.into_iter().map(PathBuf::from).collect(), Vec::new(),
+        );
+        host.test_bound_mutation_authority.as_mut().unwrap().protected = assignment.protected_roots;
+        let run = |command: &str| crate::flint::execute_with_deadline(
+            command, &fixture.repo, &fixture.paths.config, &[], &host, None,
+            Some(Duration::from_secs(30)),
+        );
+        let file = added.join("proof.txt");
+        run(&format!("printf granted > '{}'", file.display())).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "granted");
+        run(&format!("cat '{}'", file.display())).unwrap();
+        let denied = fixture._temp.path().join("ungranted.txt");
+        assert!(run(&format!("printf denied > '{}'", denied.display())).is_err());
+        assert!(!denied.exists());
+        let added_text = added.to_string_lossy().into_owned();
+        let target = super::target_is_additional_writable_root(
+            &fixture.paths, &fixture.session, &added,
+        ).unwrap().unwrap();
+        assert!(!target.read_only, "project history must not turn Git read-only");
+        execute(&fixture, &git, &["--version"], ContainmentMode::Host, Duration::from_secs(30));
+        execute(&fixture, &git, &["status", "--porcelain=v1"], ContainmentMode::Host, Duration::from_secs(30));
+        execute(&fixture, &git, &["-C", &added_text, "add", "proof.txt"], ContainmentMode::Host, Duration::from_secs(30));
+        let staged = execute(&fixture, &git, &["-C", &added_text, "diff", "--cached", "--name-only"], ContainmentMode::Host, Duration::from_secs(30));
+        assert!(staged.stdout.contains("proof.txt"));
+        for (name, args) in [("python.exe", vec!["-c", "print('native-ok')"]), ("cargo.exe", vec!["--version"])] {
+            let executable = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+                .map(|entry| entry.join(name)).find(|path| path.is_file())
+                .unwrap_or_else(|| panic!("native regression requires {name} on PATH"));
+            execute(&fixture, &executable, &args, ContainmentMode::Host, Duration::from_secs(30));
+        }
+        run(&format!("rm '{}'", file.display())).unwrap();
+        assert!(!file.exists());
+        crate::path_authority::remove_additional_root_for_session(
+            &fixture.paths, &fixture.session, &added_text,
+        ).unwrap();
+        assert!(super::target_is_additional_writable_root(
+            &fixture.paths, &fixture.session, &added,
+        ).unwrap().is_none());
+    }
+
+    #[test]
+    #[ignore = "requires CODE_DWELLER_TEST_ELECTRON; isolated hidden renderer probe"]
+    fn windows_electron_renderer_host_probe() {
+        electron_renderer_probe(ContainmentMode::Host);
+    }
+
+    #[test]
+    #[ignore = "requires CODE_DWELLER_TEST_ELECTRON; disposable contained hidden renderer probe"]
+    fn windows_electron_renderer_contained_probe() {
+        electron_renderer_probe(ContainmentMode::Contained);
+    }
+
+    fn electron_renderer_probe(mode: ContainmentMode) {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetErrorMode() -> u32;
+            fn SetErrorMode(mode: u32) -> u32;
+        }
+        struct ErrorModeGuard(u32);
+        impl Drop for ErrorModeGuard {
+            fn drop(&mut self) { unsafe { SetErrorMode(self.0); } }
+        }
+        let error_mode = ErrorModeGuard(unsafe { GetErrorMode() });
+        // A sacrificial crash must not ask the desktop user to dismiss a Windows fault dialog.
+        unsafe { SetErrorMode(error_mode.0 | 0x0001 | 0x0002); }
+        let mut program = PathBuf::from(std::env::var_os("CODE_DWELLER_TEST_ELECTRON").expect("explicit installed Electron path"));
+        let fixture = fixture("electron-renderer", &git_executable(), mode);
+        if mode == ContainmentMode::Contained {
+            std::fs::remove_file(crate::sandbox_account::test_shared_toolchain_reconciliation_bypass_file(&fixture.paths.data_root)).unwrap();
+            let source = program.parent().unwrap();
+            let destination = fixture.repo.join("electron-runtime");
+            for entry in ignore::WalkBuilder::new(source).hidden(false).ignore(false).parents(false)
+                .git_ignore(false).git_global(false).git_exclude(false).follow_links(false).build() {
+                let entry = entry.unwrap();
+                assert!(!entry.file_type().unwrap().is_symlink(), "renderer fixture refuses linked runtime files");
+                let target = destination.join(entry.path().strip_prefix(source).unwrap());
+                if entry.file_type().unwrap().is_dir() { std::fs::create_dir_all(target).unwrap(); }
+                else { std::fs::copy(entry.path(), target).unwrap(); }
+            }
+            program = destination.join(program.file_name().unwrap());
+        }
+        let script = fixture.repo.join("renderer-probe.cjs");
+        std::fs::write(&script, r#"
+const {app, BrowserWindow} = require('electron');
+const path = require('node:path');
+app.setPath('userData', path.join(process.cwd(), 'probe-profile'));
+app.setPath('sessionData', path.join(process.cwd(), 'probe-profile', 'session'));
+app.setPath('crashDumps', path.join(process.cwd(), 'probe-crashes'));
+const deadline = setTimeout(() => app.exit(124), 15000);
+app.whenReady().then(async () => {
+  const window = new BrowserWindow({show: false, webPreferences: {sandbox: true, contextIsolation: true, nodeIntegration: false}});
+  window.webContents.on('render-process-gone', (_, details) => {
+    console.error(JSON.stringify({stage: 'renderer_gone', ...details}));
+    app.exit(1);
+  });
+  await window.loadURL('data:text/html,<title>execution-probe</title>');
+  const title = await window.webContents.executeJavaScript('document.title');
+  console.log(JSON.stringify({stage: 'renderer_ready', title, electron: process.versions.electron, chromium: process.versions.chrome}));
+  clearTimeout(deadline);
+  app.exit(title === 'execution-probe' ? 0 : 2);
+}).catch(error => { console.error(error.message); app.exit(1); });
+"#).unwrap();
+        let script = script.to_str().unwrap();
+        let output = execute(&fixture, &program, &[script], mode, Duration::from_secs(25));
+        assert!(output.stdout.contains("renderer_ready"), "{output:?}");
+        assert_eq!(output.execution_security.as_ref().unwrap()["tokenRestricted"], mode == ContainmentMode::Contained);
+        println!("isolated-renderer-proof: {}", output.stdout.trim());
+    }
+
+    #[test]
+    fn windows_rootless_main_host_reads_do_not_require_a_workspace() {
+        let temporary = tempfile::tempdir().unwrap();
+        let paths = crate::worker_workspace::paths_for_test(temporary.path());
+        paths.ensure_directories().unwrap();
+        let session = "sess-rootless-read";
+        crate::sessions::ensure_session(&paths, session, "Main").unwrap();
+        let target = temporary.path().join("ordinary.txt");
+        std::fs::write(&target, "ordinary").unwrap();
+        let identity = crate::path_safety::resolve_for_containment(&target);
+        assert!(super::authorize_session_runtime_read(&paths, session, Some(ContainmentMode::Host), &identity, &target).is_ok());
+        assert!(super::authorize_session_runtime_read(&paths, session, Some(ContainmentMode::Contained), &identity, &target).is_err());
+        assert!(super::authorize_session_runtime_read(&paths, "missing-session", Some(ContainmentMode::Host), &identity, &target).is_err());
+    }
+
+    #[test]
+    fn windows_main_read_scope_follows_selected_security_configuration() {
+        let git = git_executable();
+        for containment in [ContainmentMode::Host, ContainmentMode::Contained] {
+            for isolated in [false, true] {
+                let fixture = fixture_with_policy("read-authority", &git, containment, isolated, "fafo");
+                let outside = fixture._temp.path().join("ordinary-reference.txt");
+                std::fs::write(&outside, "ordinary-reference").unwrap();
+                let host = super::CodeDwellerFlintHost::headless_for_test(
+                    fixture.paths.clone(), Some(fixture.session.clone()), Some(FlintWorkerExecutionAuthority {
+            execution_settings_revision: None,
+                        route: WorkerExecutionRoute::ForegroundFlint,
+                        permission_fingerprint: "a".repeat(64), command_fingerprint: "b".repeat(64),
+                        background_handle: None, containment,
+                    }),
+                );
+                let outcome = crate::flint::execute_with_deadline(
+                    &format!("cat '{}'", outside.display()), &fixture.repo, &fixture.paths.config,
+                    &[], &host, None, Some(Duration::from_secs(10)),
+                );
+                if containment == ContainmentMode::Host && !isolated {
+                    let output = outcome.expect("FAFO Main ordinary host read needs no folder tracking");
+                    assert_eq!(output.stdout, "ordinary-reference");
+                } else {
+                    assert_eq!(outcome.unwrap_err().code, crate::flint::FlintErrorCode::IoDenied);
+                }
+                let protected = fixture.paths.config.join("permissions.json");
+                std::fs::write(&protected, "protected").unwrap();
+                assert!(super::authorize_session_runtime_read(&fixture.paths, &fixture.session,
+                    Some(containment), &crate::path_safety::resolve_for_containment(&protected), &protected).is_err());
+                let internal_output = fixture.paths.logs.join("background-commands/output/cmd-other.stdout");
+                let error = super::authorize_session_runtime_read(&fixture.paths, &fixture.session,
+                    Some(containment), &crate::path_safety::resolve_for_containment(&internal_output), &internal_output).unwrap_err();
+                assert!(error.to_string().contains("read_command_output"));
+            }
+        }
+    }
+
+    #[test]
+    fn windows_execution_security_matrix() {
+        let git = git_executable();
+        let whoami = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32/whoami.exe");
+        let host_sid = crate::sandbox_account::current_process_user_sid().unwrap();
+        for permission in ["fafo", "ask"] {
+            for containment in [ContainmentMode::Host, ContainmentMode::Contained] {
+                for isolated in [false, true] {
+                    let fixture = fixture_with_policy("security-matrix", &git, containment, isolated, permission);
+                    let output = execute(&fixture, &whoami, &["/user"], containment, Duration::from_secs(30));
+                    let security = output.execution_security.as_ref().expect("actual token diagnostics");
+                    let contained = containment == ContainmentMode::Contained;
+                    assert_eq!(security["tokenRestricted"], contained, "{permission}/{containment:?}/{isolated}: {security}");
+                    assert_eq!(security["accountSid"].as_str() == Some(host_sid.as_str()), !contained);
+                    assert_eq!(security["permissionMode"], permission);
+                    assert_eq!(security["workspace"]["placement"], if isolated { "main_isolated" } else { "main_direct" });
+                    assert_eq!(security["preResumeAuthorityCheck"], true);
+                    assert_eq!(security["executableVerified"], true);
+                    if !contained {
+                        assert!(!fixture.paths.data_root.join("sandbox-account.json").exists());
+                        assert!(security["workspaceCapabilitySid"].is_null());
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -10091,5 +11611,365 @@ mod flint_windows_release_smoke {
         assert_eq!(target, "HEAD", "Git remote must resolve the requested HEAD ref");
         assert!(matches!(object_id.len(), 40 | 64) && object_id.bytes().all(|byte| byte.is_ascii_hexdigit()),
             "Git remote returned an invalid object ID: {object_id}");
+    }
+
+    // ---- Approved daemon lane (project language servers) -----------------
+    //
+    // A language server is a long-lived read-only observer. These tests prove
+    // the lane keeps every launch guarantee (assignment proof, permit,
+    // containment, executable pin, job object, cancellation, evidence) while
+    // releasing the exclusive source-mutation lease at the process Started
+    // seam, so two servers coexist and a source mutation proceeds.
+
+    fn node_executable() -> PathBuf {
+        let path_env = std::env::var_os("PATH").expect("Windows PATH");
+        std::env::split_paths(&path_env)
+            .map(|entry| entry.join("node.exe"))
+            .filter(|path| path.is_file())
+            .find_map(|path| path.canonicalize().ok())
+            .expect("the daemon duplex test requires a real node.exe on PATH")
+    }
+
+    /// A stdin the test can feed after the child has started.
+    struct DuplexInput {
+        receiver: std::sync::mpsc::Receiver<Vec<u8>>,
+        current: std::io::Cursor<Vec<u8>>,
+    }
+
+    impl std::io::Read for DuplexInput {
+        fn read(&mut self, output: &mut [u8]) -> std::io::Result<usize> {
+            if output.is_empty() {
+                return Ok(0);
+            }
+            loop {
+                let count = std::io::Read::read(&mut self.current, output)?;
+                if count > 0 {
+                    return Ok(count);
+                }
+                match self.receiver.recv() {
+                    Ok(bytes) => self.current = std::io::Cursor::new(bytes),
+                    Err(_) => return Ok(0),
+                }
+            }
+        }
+    }
+
+    struct DaemonRun {
+        started: std::sync::mpsc::Receiver<u32>,
+        finished: std::sync::mpsc::Receiver<Result<crate::agent_subprocess::AgentSubprocessOutput, String>>,
+        cancel: Arc<std::sync::atomic::AtomicBool>,
+        stdout: Arc<Mutex<Vec<u8>>>,
+        stdin: Option<std::sync::mpsc::Sender<Vec<u8>>>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl DaemonRun {
+        fn await_started(&self) -> u32 {
+            self.started
+                .recv_timeout(Duration::from_secs(30))
+                .expect("approved daemon lane never proved real process creation")
+        }
+
+        fn write(&self, bytes: &[u8]) {
+            self.stdin
+                .as_ref()
+                .expect("daemon stdin is open")
+                .send(bytes.to_vec())
+                .expect("daemon stdin closed");
+        }
+
+        fn wait_for_stdout(&self, needle: &[u8]) -> bool {
+            let deadline = std::time::Instant::now() + Duration::from_secs(30);
+            while std::time::Instant::now() < deadline {
+                if self
+                    .stdout
+                    .lock()
+                    .expect("daemon stdout")
+                    .windows(needle.len())
+                    .any(|window| window == needle)
+                {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            false
+        }
+
+        fn await_finished(mut self) -> Result<crate::agent_subprocess::AgentSubprocessOutput, String> {
+            // The subprocess runner joins its stdin-copy thread before it
+            // publishes completion. Closing the test producer first makes an
+            // already-exited daemon reach that terminal seam.
+            self.stdin.take();
+            let result = self
+                .finished
+                .recv_timeout(Duration::from_secs(60))
+                .expect("approved daemon lane never reached terminal state");
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+            result
+        }
+
+        fn shutdown(mut self) -> Result<crate::agent_subprocess::AgentSubprocessOutput, String> {
+            self.cancel
+                .store(true, std::sync::atomic::Ordering::Release);
+            let _ = self.stdin.take();
+            let result = self
+                .finished
+                .recv_timeout(Duration::from_secs(60))
+                .expect("cancelled daemon lane never reached terminal state");
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+            result
+        }
+    }
+
+    fn daemon_authority() -> FlintWorkerExecutionAuthority {
+        FlintWorkerExecutionAuthority {
+            execution_settings_revision: None,
+            route: WorkerExecutionRoute::ForegroundFlint,
+            permission_fingerprint: "a".repeat(64),
+            command_fingerprint: "b".repeat(64),
+            background_handle: None,
+            containment: ContainmentMode::Host,
+        }
+    }
+
+    fn daemon_spec(fixture: &Fixture, program: &Path, args: &[&str]) -> flint_symbols::SymbolProcessSpec {
+        flint_symbols::SymbolProcessSpec {
+            executable: program.to_path_buf(),
+            args: args.iter().map(|arg| (*arg).to_owned()).collect(),
+            working_directory: fixture.repo.clone(),
+            environment: std::collections::BTreeMap::new(),
+        }
+    }
+
+    fn approved_daemon(
+        fixture: &Fixture,
+        program: &Path,
+        args: &[&str],
+    ) -> crate::flint_lsp_host::daemon::ApprovedDaemonLaunch {
+        let authority = daemon_authority();
+        let binding = crate::flint_lsp_host::daemon::DaemonLaunchBinding::from_verified_spec(
+            &fixture.repo,
+            &daemon_spec(fixture, program, args),
+        )
+        .expect("bind the reviewed project and resolved server spec");
+        crate::flint_lsp_host::daemon::DaemonLaunchGrant::register(
+            &fixture.session,
+            &authority,
+            &binding,
+        )
+        .expect("register the broker decision for one daemon launch");
+        let grant = crate::flint_lsp_host::daemon::DaemonLaunchGrant::claim(&fixture.session, &authority)
+            .expect("claim the registered daemon launch decision");
+        let purpose = crate::flint_lsp_host::daemon::DaemonPurpose::project_language_server(&fixture.repo)
+            .expect("approve the project root");
+        let mut pins = std::collections::BTreeMap::new();
+        pins.insert(program.canonicalize().unwrap(), executable_sha256(program));
+        let pin = crate::flint_lsp_host::daemon::InstalledExecutablePin::from_verified_pins(&pins, program)
+            .expect("pin the verified server executable");
+        crate::flint_lsp_host::daemon::ApprovedDaemonLaunch::approve(
+            &pin,
+            &daemon_spec(fixture, program, args),
+            &purpose,
+            grant,
+        )
+        .expect("approve the daemon launch")
+    }
+
+    fn start_daemon(fixture: &Fixture, program: &Path, args: &[&str]) -> DaemonRun {
+        let approved = approved_daemon(fixture, program, args);
+        let (started_send, started) = std::sync::mpsc::channel();
+        let (finished_send, finished) = std::sync::mpsc::channel();
+        let (stdin_send, stdin_receive) = std::sync::mpsc::channel();
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stdout = Arc::new(Mutex::new(Vec::new()));
+        let lifecycle: ProcessLifecycleSink = Arc::new(move |event| {
+            if let ProcessLifecycleEvent::Started { pid } = event {
+                let _ = started_send.send(pid);
+            }
+        });
+        let sink_stdout = stdout.clone();
+        let sink: crate::agent_subprocess::OutputSink = Arc::new(move |is_stdout: bool, bytes: &[u8]| {
+            if is_stdout {
+                if let Ok(mut buffer) = sink_stdout.lock() {
+                    buffer.extend_from_slice(bytes);
+                }
+            }
+        });
+        let cancel_for_lane = cancel.clone();
+        let paths = fixture.paths.clone();
+        let session = fixture.session.clone();
+        let thread = std::thread::spawn(move || {
+            let check: crate::agent_subprocess::CancelCheck =
+                Arc::new(move || cancel_for_lane.load(std::sync::atomic::Ordering::Acquire));
+            let result = spawn_approved_daemon_program_with_lifecycle(
+                &paths,
+                &session,
+                approved,
+                Box::new(DuplexInput {
+                    receiver: stdin_receive,
+                    current: std::io::Cursor::new(Vec::new()),
+                }),
+                None,
+                Some(check),
+                Some(sink),
+                Some(lifecycle),
+            );
+            let _ = finished_send.send(result);
+        });
+        DaemonRun {
+            started,
+            finished,
+            cancel,
+            stdout,
+            stdin: Some(stdin_send),
+            thread: Some(thread),
+        }
+    }
+
+    fn mutation_domain(fixture: &Fixture) -> String {
+        crate::worker_workspace::workspace_mutation_domain_for_session_without_fallback(
+            &fixture.paths,
+            &fixture.session,
+        )
+        .expect("resolve the fixture mutation domain")
+        .expect("the fixture has a workspace mutation domain")
+    }
+
+    #[test]
+    fn two_approved_language_servers_run_concurrently_while_source_mutation_proceeds() {
+        let git = git_executable();
+        let fixture = fixture("daemon-duplex", &git, ContainmentMode::Host);
+        let node = node_executable();
+        let script = "process.stdin.pipe(process.stdout)";
+        let first = start_daemon(&fixture, &node, &["-e", script]);
+        let second = start_daemon(&fixture, &node, &["-e", script]);
+        let first_pid = first.await_started();
+        let second_pid = second.await_started();
+        assert_ne!(
+            first_pid, second_pid,
+            "two language servers must be two distinct real processes"
+        );
+
+        // The ordinary source-mutation lease must be free while both servers run.
+        let domain = mutation_domain(&fixture);
+        let (lease_send, lease_receive) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let lease = crate::worker_workspace::acquire_workspace_mutation_lease_for_domain_with_cancel(
+                &domain, None,
+            );
+            let _ = lease_send.send(lease.is_ok());
+            drop(lease);
+        });
+        assert_eq!(
+            lease_receive.recv_timeout(Duration::from_secs(20)),
+            Ok(true),
+            "a running language server must not hold the source-mutation lease"
+        );
+
+        // A normal tool source mutation proceeds while both servers are alive.
+        let target = fixture.repo.join("daemon-mutation.txt");
+        let payload = b"written while two language servers are running\n";
+        std::fs::write(&target, payload).expect("source mutation must proceed");
+        assert_eq!(std::fs::read(&target).unwrap(), payload);
+
+        // Both servers are still live and still duplex.
+        first.write(b"ping-one\n");
+        second.write(b"ping-two\n");
+        assert!(first.wait_for_stdout(b"ping-one\n"), "first server stopped answering");
+        assert!(second.wait_for_stdout(b"ping-two\n"), "second server stopped answering");
+
+        first.shutdown().expect("first server reached terminal state");
+        second.shutdown().expect("second server reached terminal state");
+
+        // Nothing is retained after the servers exit: the mutation lease is
+        // immediately available again, so no slot leaks past the daemon.
+        let domain = mutation_domain(&fixture);
+        let lease = crate::worker_workspace::acquire_workspace_mutation_lease_for_domain_with_cancel(
+            &domain, None,
+        );
+        assert!(
+            lease.is_ok(),
+            "an exited language server must not retain the mutation lease"
+        );
+    }
+
+    #[test]
+    fn approved_daemon_lane_cancellation_terminates_the_server() {
+        let git = git_executable();
+        let fixture = fixture("daemon-cancel", &git, ContainmentMode::Host);
+        let node = node_executable();
+        let run = start_daemon(&fixture, &node, &["-e", "process.stdin.pipe(process.stdout)"]);
+        assert!(run.await_started() > 0);
+        let output = run.shutdown().expect("cancelled daemon still reports terminal state");
+        assert!(
+            output.exit_code.is_some(),
+            "a cancelled language server must report an exit status"
+        );
+    }
+
+    #[test]
+    fn approved_daemon_lane_reports_early_exit_and_releases_the_lease() {
+        let git = git_executable();
+        let fixture = fixture("daemon-early-exit", &git, ContainmentMode::Host);
+        let node = node_executable();
+        let run = start_daemon(&fixture, &node, &["-e", "process.exit(3)"]);
+        let output = run
+            .await_finished()
+            .expect("an early exit is a completed process, not a launch failure");
+        assert_eq!(output.exit_code, Some(3), "early exit status must be reported");
+        let domain = mutation_domain(&fixture);
+        let lease = crate::worker_workspace::acquire_workspace_mutation_lease_for_domain_with_cancel(
+            &domain, None,
+        );
+        assert!(
+            lease.is_ok(),
+            "an exited language server must not leave the mutation lease held"
+        );
+    }
+
+    #[test]
+    fn supervisor_denies_a_language_server_without_a_broker_grant() {
+        let git = git_executable();
+        let fixture = fixture("daemon-supervisor-denied", &git, ContainmentMode::Host);
+        let node = node_executable();
+        let mut pins = std::collections::BTreeMap::new();
+        pins.insert(node.canonicalize().unwrap(), executable_sha256(&node));
+        // No trusted launch context is staged: a cold or restarted supervisor
+        // has nothing to take and must refuse, never fall back to a cached or
+        // synthetic fingerprint.
+        let supervisor = crate::flint_lsp_host::CodeDwellerSymbolSupervisor {
+            paths: fixture.paths.clone(),
+            session_id: fixture.session.clone(),
+            launch: Arc::new(Mutex::new(None)),
+            executable_hashes: Arc::new(Mutex::new(pins)),
+        };
+        let spec = daemon_spec(&fixture, &node, &["-e", "process.stdin.pipe(process.stdout)"]);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build a test runtime");
+        let result = runtime.block_on(async {
+            use flint_symbols::SymbolProcessSupervisor;
+            supervisor.spawn_language_server(&spec).await
+        });
+        let error = match result {
+            Ok(_) => panic!("a language server without a broker grant must be refused"),
+            Err(error) => error,
+        };
+        assert_eq!(error.code, flint_symbols::SymbolErrorCode::ToolsDisabled);
+        assert!(
+            error.message.contains("daemon_launch_denied"),
+            "{}",
+            error.message
+        );
+        assert!(
+            error.message.contains("no current trusted launch context"),
+            "a supervisor without a staged proof must refuse for that reason: {}",
+            error.message
+        );
     }
 }

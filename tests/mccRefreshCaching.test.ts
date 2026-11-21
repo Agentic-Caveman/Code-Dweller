@@ -249,9 +249,11 @@ describe("MCC refresh caching", () => {
       return jsonResponse([]);
     };
 
-    const models = await useSubscriptionStore.getState().refreshModels({ force: true, providerId: "xai" });
+    await expect(useSubscriptionStore.getState().refreshModels({ force: true, providerId: "xai" })).rejects.toThrow();
+    const models = useSubscriptionStore.getState().modelsByProvider.xai;
     expect(models).toEqual([]);
     expect(models.some((model) => model.id === "gpt-account-model")).toBe(false);
+    expect(useSubscriptionStore.getState().error).toBeTruthy();
   });
 
   test("the Frontier panel fetches a list for every connected subscription", () => {

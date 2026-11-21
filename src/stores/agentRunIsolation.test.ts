@@ -152,6 +152,20 @@ describe("agent-run rosters are isolated per parent session", () => {
     expect(useAgentRunStore.getState().rostersBySession["run-3"]).toBeUndefined();
   });
 
+  test("an unresolved owner cannot trigger duplicate roster IPC during or after hydration", async () => {
+    const first = resolveRunOwnersFromMainRosters(["unknown-run"], ["parent-a"]);
+    const parallel = resolveRunOwnersFromMainRosters(["unknown-run"], ["parent-a"]);
+    expect(listCalls).toEqual(["parent-a"]);
+    settle("parent-a", []);
+    await Promise.all([first, parallel]);
+
+    for (let effect = 0; effect < 100; effect += 1) {
+      const resolved = await resolveRunOwnersFromMainRosters(["unknown-run"], ["parent-a"]);
+      expect(resolved.size).toBe(0);
+    }
+    expect(listCalls).toEqual(["parent-a"]);
+  });
+
   test("a stale unproven cached roster cannot establish restored run ownership", async () => {
     useAgentRunStore.setState({
       rostersBySession: {

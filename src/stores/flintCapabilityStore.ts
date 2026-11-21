@@ -1,5 +1,6 @@
 import { create } from "zustand";
 import {
+  listenFlintCapabilityEnded,
   listenFlintCapabilityRequests,
   type FlintCapabilityRequest,
 } from "../ipc/flint";
@@ -10,6 +11,7 @@ interface FlintCapabilityStore {
   requests: FlintCapabilityRequest[];
   enqueue: (request: FlintCapabilityRequest) => void;
   remove: (request: FlintCapabilityRequest) => void;
+  removeByRequestId: (requestId: string) => void;
 }
 
 let subscribedUnlisten: (() => void) | null = null;
@@ -37,15 +39,25 @@ export const useFlintCapabilityStore = create<FlintCapabilityStore>((set) => ({
       // it replaced this object above and must remain visible.
       requests: state.requests.filter((existing) => existing !== request),
     })),
+
+  removeByRequestId: (requestId) =>
+    set((state) => ({
+      requests: state.requests.filter((existing) => existing.requestId !== requestId),
+    })),
 }));
 
 export function ensureFlintCapabilitySubscription() {
   if (subscribedUnlisten) return;
   subscribedUnlisten = () => {};
-  void listenFlintCapabilityRequests((request) => {
-    useFlintCapabilityStore.getState().enqueue(request);
-  }).then((unlisten) => {
-    subscribedUnlisten = unlisten;
+  void Promise.all([
+    listenFlintCapabilityRequests((request) => {
+      useFlintCapabilityStore.getState().enqueue(request);
+    }),
+    listenFlintCapabilityEnded(({ requestId }) => {
+      useFlintCapabilityStore.getState().removeByRequestId(requestId);
+    }),
+  ]).then((unlisteners) => {
+    subscribedUnlisten = () => unlisteners.forEach((unlisten) => unlisten());
   });
 }
 

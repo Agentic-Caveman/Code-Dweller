@@ -1,6 +1,7 @@
 import { invoke } from "../diagnostics/transitionInstrumentation";
 
 export const MCP_STATE_EVENT = "mcp-state-changed";
+export const MCP_OAUTH_EVENT = "mcp-oauth-state-changed";
 
 export const MCP_COMMANDS = {
   getState: "mcp_get_state",
@@ -10,6 +11,9 @@ export const MCP_COMMANDS = {
   connect: "mcp_connect",
   disconnect: "mcp_disconnect",
   preflight: "mcp_preflight",
+  oauthStart: "mcp_oauth_start",
+  oauthStatus: "mcp_oauth_status",
+  oauthDisconnect: "mcp_oauth_disconnect",
 } as const;
 
 export type McpTransport = "stdio" | "http";
@@ -101,4 +105,16 @@ export async function mcpDisconnect(id: string): Promise<McpServerSnapshot[]> {
 
 export async function mcpPreflight(command: string): Promise<McpPreflightReport> {
   return invoke<McpPreflightReport>(MCP_COMMANDS.preflight, { command });
+}
+
+export async function mcpOAuthStart(id: string, clientId: string, scope: string): Promise<{authorizationUrl: string}> {
+  return invoke(MCP_COMMANDS.oauthStart, { id, clientId: clientId.trim() || null, scope: scope.trim() || null });
+}
+
+export async function mcpOAuthStatus(id: string): Promise<{connected: boolean}> {
+  return invoke(MCP_COMMANDS.oauthStatus, { id });
+}
+
+export async function mcpOAuthDisconnect(id: string): Promise<void> {
+  return invoke(MCP_COMMANDS.oauthDisconnect, { id });
 }

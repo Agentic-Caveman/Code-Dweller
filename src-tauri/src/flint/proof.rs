@@ -4074,7 +4074,7 @@ pub enum ShellScope {
 /// Empty means precisely this: **no statically detectable defective shell
 /// mechanism remains in `DEFECTIVE_MECHANISMS`.** It does NOT mean no shell
 /// transformation is known-bad. Known witness-only shell defects remain
-/// registered in [`DEMONSTRATED_DEFECTS`], including `FLINT-GLOB-004`, and
+/// registered in [`DEMONSTRATED_DEFECTS`], including `FLINT-TAIL-002`, and
 /// still diverge from the reference. They are
 /// not occurrence-weighted because the command-text corpus cannot statically
 /// identify the failing runtime condition/form with sufficient precision to say
@@ -4593,20 +4593,6 @@ pub const DEMONSTRATED_DEFECTS: &[DemonstratedDefect] = &[
         // from a regular file AND two or more selected counts. Every observed
         // `wc … < file` invocation selects exactly one count, and a single
         // count is never padded, so observed demand for this form is zero.
-        statically_detectable: false,
-        matches: never,
-    },
-    DemonstratedDefect {
-        id: "FLINT-GLOB-004",
-        witness: "mkdir -p sub/deeper && touch sub/x.rs && cd sub/deeper && echo ../*.rs",
-        tool: "echo",
-        args: &["../*.rs"],
-        dynamic_axis: "",
-        flint: "../*.rs (unmatched, left literal)",
-        reference: "../x.rs",
-        // A parent-directory component in the pattern matches nothing at all,
-        // so the pattern falls through as literal. A traversal failure, not a
-        // rendering one. One weighted occurrence observed.
         statically_detectable: false,
         matches: never,
     },

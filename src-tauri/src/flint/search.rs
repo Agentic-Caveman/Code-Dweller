@@ -641,7 +641,7 @@ pub(crate) fn search_tree(
     use super::io::EffectKind;
     let root = filesystem_path(root);
     let display = reusable_display_path(display);
-    let io = FlintIo::new(host);
+    let io = FlintIo::with_execution_budget(host, None, None);
     io.authorize_tree(EffectKind::Read, &root);
 
     let mut targets = Vec::new();
@@ -923,7 +923,7 @@ pub(crate) fn list_directory(
     limit: usize,
 ) -> Result<Vec<(String, bool)>, FlintError> {
     use super::io::EffectKind;
-    let io = FlintIo::new(host);
+    let io = FlintIo::with_execution_budget(host, None, None);
     io.authorize_path(EffectKind::Read, path);
     let mut entries = Vec::new();
     for entry in io.read_dir(path)? {
@@ -1078,50 +1078,17 @@ pub(crate) fn read_line_range_from_reader<R: std::io::BufRead>(
     Ok((lines, total))
 }
 
-pub(crate) fn read_line_range(
-    host: &dyn super::host::FlintHost,
-    path: &Path,
-    start: usize,
-    end: usize,
-    max_line_chars: usize,
-) -> Result<(Vec<BoundedLine>, usize), FlintError> {
-    use super::io::EffectKind;
-    use std::io::BufReader;
-    let io = FlintIo::new(host);
-    io.authorize_path(EffectKind::Read, path);
-    let mut reader = BufReader::new(io.open_read(path)?);
-    read_line_range_from_reader(&mut reader, start, end, max_line_chars).map_err(|error| {
-        FlintError::runtime(
-            super::error::FlintErrorCode::ExecutionFailed,
-            format!("read {}: {error}", path.display()),
-        )
-    })
+/// Native readers retain this verified handle through hashing, caching, and content reads.
+pub(crate) fn open_read(host: &dyn super::host::FlintHost, path: &Path) -> Result<std::fs::File, FlintError> {
+    let io = FlintIo::with_execution_budget(host, None, None);
+    io.authorize_path(super::io::EffectKind::Read, path);
+    io.open_read(path)
 }
 
-/// Whole-file text read through the broker. Byte-identical to a direct read —
-/// the point is that containment and authorization come from the same place as
-/// every other file operation, not that the bytes differ.
-pub(crate) fn read_text(
-    host: &dyn super::host::FlintHost,
-    path: &Path,
-) -> Result<(String, u64), FlintError> {
-    use super::io::EffectKind;
-    let io = FlintIo::new(host);
-    io.authorize_path(EffectKind::Read, path);
-    let size = io.metadata(path)?.len();
-    Ok((io.read_to_string(path)?, size))
-}
-
-/// Size of a file, brokered. Split out so a caller can decide whether a file is
-/// worth reading before it is read.
-pub(crate) fn file_size(
-    host: &dyn super::host::FlintHost,
-    path: &Path,
-) -> Result<u64, FlintError> {
-    use super::io::EffectKind;
-    let io = FlintIo::new(host);
-    io.authorize_path(EffectKind::Read, path);
-    Ok(io.metadata(path)?.len())
+pub(crate) fn open_read_tree(host: &dyn super::host::FlintHost, path: &Path) -> Result<super::io::FlintBoundReadTree, FlintError> {
+    let io = FlintIo::with_execution_budget(host, None, None);
+    io.authorize_path(super::io::EffectKind::Read, path);
+    io.bind_read_tree(path)
 }
 
 /// How a caller-supplied `cursor` argument should be treated.
@@ -1200,7 +1167,7 @@ mod tests {
         .unwrap();
         let returned = first.hits.first().unwrap().display.clone();
 
-        let (text, _) = read_text(&host, Path::new(&returned)).unwrap();
+        let text = std::io::read_to_string(open_read(&host, Path::new(&returned)).unwrap()).unwrap();
         assert_eq!(text, "needle\n");
         let reused = search_tree(
             &host,

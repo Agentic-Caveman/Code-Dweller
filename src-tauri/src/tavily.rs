@@ -256,6 +256,10 @@ async fn refresh_tavily_state(paths: &CodeDwellerPaths) -> CommandResult<TavilyI
     get_tavily_state(paths)
 }
 
+pub(crate) fn tavily_search_available() -> bool {
+    matches!(get_tavily_api_key(), Ok(Some(key)) if !key.trim().is_empty())
+}
+
 fn get_tavily_api_key() -> Result<Option<String>, String> {
     secure_keyring::get(TAVILY_CREDENTIAL_TARGET)
 }

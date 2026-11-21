@@ -1,6 +1,6 @@
 import { create } from "zustand";
 
-export type SessionRuntimeStatus = "idle" | "allocating" | "streaming" | "finalizing";
+export type SessionRuntimeStatus = "idle" | "allocating" | "streaming" | "waiting_provider" | "finalizing";
 
 export interface OwnedRunProjection {
   requestId: string;
@@ -88,6 +88,25 @@ export function applySessionRuntimeEvent(
   return { ...state, bySession: { ...state.bySession, [sessionId]: next } };
 }
 
+/** Change only the request that owns a provider-wait event. Recovery does not
+ * retire its foreground lease or its pending assistant render segment. */
+export function applyProviderRecoveryEvent(
+  state: SessionRuntimeState,
+  requestId: string,
+  waiting: boolean,
+): SessionRuntimeState {
+  for (const [sessionId, current] of Object.entries(state.bySession)) {
+    if (current.foregroundRequestId !== requestId) continue;
+    const nextStatus = waiting ? "waiting_provider" : "streaming";
+    if (current.status === nextStatus) return state;
+    return {
+      ...state,
+      bySession: { ...state.bySession, [sessionId]: { ...current, status: nextStatus } },
+    };
+  }
+  return state;
+}
+
 /**
  * Adopt the backend's claim about a DELEGATED run's own session.
  *
@@ -114,7 +133,7 @@ export function adoptDelegatedRun(
   const current = state.bySession[normalizedSession] ?? emptySessionRuntimeProjection();
   if (
     current.foregroundRequestId === normalizedRequest
-    && (normalizedRequest === null || current.status === "streaming")
+    && (normalizedRequest === null || current.status === "streaming" || current.status === "waiting_provider")
   ) {
     return state;
   }
@@ -132,6 +151,7 @@ export function adoptDelegatedRun(
 interface SessionRuntimeStore extends SessionRuntimeState {
   setDisplayedSessionId: (sessionId: string | null) => void;
   applyEvent: (event: SessionRuntimeEvent) => void;
+  recordProviderRecovery: (requestId: string, waiting: boolean) => void;
   adoptDelegatedRun: (
     sessionId: string,
     requestId: string | null,
@@ -145,6 +165,8 @@ export const useSessionRuntimeStore = create<SessionRuntimeStore>((set) => ({
   ...emptySessionRuntimeState(),
   setDisplayedSessionId: (sessionId) => set({ displayedSessionId: sessionId }),
   applyEvent: (event) => set((state) => applySessionRuntimeEvent(state, event)),
+  recordProviderRecovery: (requestId, waiting) =>
+    set((state) => applyProviderRecoveryEvent(state, requestId, waiting)),
   adoptDelegatedRun: (sessionId, requestId, streamingMessageId) =>
     set((state) => adoptDelegatedRun(state, sessionId, requestId, streamingMessageId)),
   resetSession: (sessionId) => set((state) => {

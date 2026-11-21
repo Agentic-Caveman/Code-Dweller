@@ -96,6 +96,17 @@ describe("Dropdown accessibility", () => {
     expect(renderer.root.findAllByType("button")[0].props["aria-expanded"]).toBe(false);
   });
 
+  test("labels the shared dropdown trigger for form controls without native selects", async () => {
+    let renderer!: ReactTestRenderer;
+    await act(async () => {
+      renderer = create(<Dropdown ariaLabel="Model 1 reasoning" value="alpha" options={[...options]} onChange={() => undefined} />);
+    });
+    const trigger = renderer.root.findByProps({ "aria-label": "Model 1 reasoning" });
+    expect(trigger.type).toBe("button");
+    expect(trigger.props["aria-haspopup"]).toBe("listbox");
+    expect(renderer.root.findAllByType("select")).toHaveLength(0);
+  });
+
   test("multi-select exposes a multiselect listbox without changing its API", async () => {
     const onChange = vi.fn();
     let renderer!: ReactTestRenderer;

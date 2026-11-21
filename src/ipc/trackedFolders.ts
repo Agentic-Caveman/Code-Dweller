@@ -9,6 +9,15 @@ export const TRACKED_FOLDER_COMMANDS = {
   search: "tracked_folder_search",
 } as const;
 
+/** Notify already-mounted Project Folder panels when composition changes elsewhere. */
+export const TRACKED_FOLDERS_CHANGED = "codedweller:tracked-folders-changed";
+
+function notifyTrackedFoldersChanged(sessionId: string) {
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(new CustomEvent(TRACKED_FOLDERS_CHANGED, { detail: sessionId }));
+  }
+}
+
 export type TrackedFolderAvailability =
   | "available"
   | "missing"
@@ -100,14 +109,18 @@ export async function trackedFoldersAdd(
   sessionId: string,
   path: string,
 ): Promise<TrackedFolderComposition> {
-  return invoke<TrackedFolderComposition>(TRACKED_FOLDER_COMMANDS.add, { sessionId, path });
+  const composition = await invoke<TrackedFolderComposition>(TRACKED_FOLDER_COMMANDS.add, { sessionId, path });
+  notifyTrackedFoldersChanged(sessionId);
+  return composition;
 }
 
 export async function trackedFoldersRemove(
   sessionId: string,
   folderId: string,
 ): Promise<TrackedFolderComposition> {
-  return invoke<TrackedFolderComposition>(TRACKED_FOLDER_COMMANDS.remove, { sessionId, folderId });
+  const composition = await invoke<TrackedFolderComposition>(TRACKED_FOLDER_COMMANDS.remove, { sessionId, folderId });
+  notifyTrackedFoldersChanged(sessionId);
+  return composition;
 }
 
 export async function trackedFolderListDirectory(

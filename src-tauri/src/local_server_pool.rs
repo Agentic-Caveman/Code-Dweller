@@ -290,8 +290,20 @@ impl LocalServerPool {
     }
 
     pub fn mark_unhealthy(&self, server_id: &str) {
-        if let Some(entry) = self.inner.lock().unwrap().servers.get_mut(server_id) {
-            entry.healthy = false;
+        let changed = {
+            let mut state = self.inner.lock().unwrap();
+            if let Some(entry) = state.servers.get_mut(server_id) {
+                let was_healthy = entry.healthy;
+                entry.healthy = false;
+                was_healthy
+            } else {
+                false
+            }
+        };
+        if changed {
+            // Requests waiting for a slot on a now-dead server must recheck
+            // admission instead of waiting indefinitely for a slot release.
+            self.capacity_freed.notify_waiters();
         }
     }
 
@@ -420,6 +432,13 @@ impl LocalServerPool {
 
             if let Some(owned_idx) = entry.find_owned_slot(is_subagent, session_id) {
                 if let Some(owner) = entry.slots[owned_idx].owner_mut() {
+                    // The session owns this slot across turns, but only one
+                    // request can use its KV state at a time. A background
+                    // title racing the foreground turn must wait, not replace
+                    // the foreground request id (which would break release).
+                    if owner.active_request_id().is_some() {
+                        return Ok(None);
+                    }
                     match owner {
                         SlotOwner::Caveman { active_request_id, required_context: req_ctx, .. } => {
                             *active_request_id = Some(request_id.to_string());
@@ -531,6 +550,9 @@ impl LocalServerPool {
         // 1. Reuse already-owned slot:
         if let Some(owned_idx) = entry.find_owned_slot(is_subagent, session_id) {
             if let Some(owner) = entry.slots[owned_idx].owner_mut() {
+                if owner.active_request_id().is_some() {
+                    return Ok(None);
+                }
                 match owner {
                     SlotOwner::Caveman { active_request_id, required_context: req_ctx, .. } => {
                         *active_request_id = Some(request_id.to_string());
@@ -788,7 +810,10 @@ impl LocalServerPool {
         if found && !entry.has_active_inference() && state.retire_when_idle.remove(server_id) {
             state.servers.remove(server_id);
         }
-        if freed {
+        if found || freed {
+            // Persistent session ownership is retained, but a completed
+            // foreground turn makes that same slot available to its queued
+            // auxiliary requests. Notify on active -> idle too.
             self.capacity_freed.notify_waiters();
         }
         found
@@ -1058,6 +1083,72 @@ mod tests {
             .unwrap();
         assert_eq!(claim_2.slot_idx, 0, "Caveman A reuses slot 0");
         assert_eq!(pool.active_claims("primary"), 1, "No extra slot consumed");
+    }
+
+    #[test]
+    fn single_slot_title_borrows_its_own_session_after_foreground_turn() {
+        let pool = LocalServerPool::default();
+        pool.upsert_server(LocalServerEntry::new(
+            "primary", "http://127.0.0.1:8080", config("minicpm", 1, 18_000),
+        ));
+        let main = pool.claim_compatible_server(
+            "minicpm", "chat-1", Some("caveman-149"), 64_000, false,
+        ).unwrap().unwrap();
+        assert_eq!(main.slot_idx, 0);
+        // The first title attempt must not overwrite an active chat lease.
+        assert!(pool.claim_compatible_server(
+            "minicpm", "session-title-1", Some("caveman-149"), 2_000, false,
+        ).unwrap().is_none());
+        assert_eq!(
+            pool.active_claims_for("primary")[0].request_id, "chat-1",
+            "A failed title claim must leave the chat release authority intact"
+        );
+        assert!(pool.release_claim("primary", "chat-1", Some("caveman-149")));
+        let title = pool.claim_compatible_server(
+            "minicpm", "session-title-1", Some("caveman-149"), 2_000, false,
+        ).unwrap().unwrap();
+        assert_eq!(title.server_id, "primary");
+        assert_eq!(title.slot_idx, 0);
+        assert_eq!(pool.active_claims("primary"), 1);
+        assert!(pool.release_claim("primary", "session-title-1", Some("caveman-149")));
+        let next_chat = pool.claim_compatible_server(
+            "minicpm", "chat-2", Some("caveman-149"), 64_000, false,
+        ).unwrap().unwrap();
+        assert_eq!(next_chat.slot_idx, 0);
+    }
+
+    #[tokio::test]
+    async fn releasing_a_busy_persistent_slot_wakes_waiting_title() {
+        let pool = LocalServerPool::default();
+        pool.upsert_server(LocalServerEntry::new(
+            "primary", "http://127.0.0.1:8080", config("minicpm", 1, 18_000),
+        ));
+        pool.claim_compatible_server("minicpm", "chat-1", Some("caveman-149"), 64_000, false)
+            .unwrap().unwrap();
+        let notified = pool.capacity_freed.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        assert!(pool.claim_compatible_server(
+            "minicpm", "title-1", Some("caveman-149"), 2_000, false,
+        ).unwrap().is_none());
+        assert!(pool.release_claim("primary", "chat-1", Some("caveman-149")));
+        tokio::time::timeout(std::time::Duration::from_millis(100), notified)
+            .await.expect("persistent slot becoming idle must notify waiters");
+    }
+
+    #[tokio::test]
+    async fn invalidating_a_dead_resident_wakes_slot_waiters() {
+        let pool = LocalServerPool::default();
+        pool.upsert_server(LocalServerEntry::new(
+            "primary", "http://127.0.0.1:8080", config("minicpm", 1, 18_000),
+        ));
+        let notified = pool.capacity_freed.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        pool.mark_unhealthy("primary");
+        tokio::time::timeout(std::time::Duration::from_millis(100), notified)
+            .await.expect("a dead server must wake pending admission");
+        assert!(!pool.has_active_compatible_server("minicpm"));
     }
 
     /// TEST A2 — Different Cavemen get distinct slot indexes

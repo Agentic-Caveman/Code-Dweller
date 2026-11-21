@@ -1,6 +1,10 @@
 import { create } from "zustand";
 import { listenExecutionEvents } from "../ipc/executionStream";
 import {
+  REASONING_CAPABILITY_SCHEMA_VERSION,
+  freshCachedCapability,
+} from "../lib/reasoningEfforts";
+import {
   cancelSubscriptionDeviceFlow,
   completeSubscriptionManualCode,
   disconnectSubscription,
@@ -19,6 +23,8 @@ const CLAUDE_STATUS_POLL_MS = 1_000;
 const CLAUDE_STATUS_POLL_TIMEOUT_MS = 15 * 60_000;
 let statusRefreshInFlight: Record<string, Promise<SubscriptionStatus | null> | null> = {};
 let modelsRefreshInFlight: Record<string, Promise<SubscriptionModel[]> | null> = {};
+let modelsRefreshInFlightForced: Record<string, boolean> = {};
+let queuedForcedModelsRefresh: Record<string, Promise<SubscriptionModel[]> | null> = {};
 let claudeStatusPollTimer: ReturnType<typeof setTimeout> | null = null;
 let claudeStatusPollDeadline = 0;
 const statusRevisions: Record<string, number> = {};
@@ -42,14 +48,68 @@ function loadPersistedConnections(): Record<string, boolean> {
   }
 }
 
+/** Persisted catalog envelope: the rows, plus the §2 capability-cache schema
+ * they were written under. Hydration compares `capabilityCacheVersion` to
+ * REASONING_CAPABILITY_SCHEMA_VERSION so a cache written under any other
+ * capability schema is never shown as current. */
+interface PersistedModelsEnvelope {
+  capabilityCacheVersion: number;
+  providers: Record<string, SubscriptionModel[]>;
+}
+
+/** A cached row keeps its list identity; its reasoning metadata is dropped
+ * unless the cache was written under the current §2 capability schema AND
+ * the row's own capability cacheVersion is current. Stale metadata reads as
+ * "capabilities unknown" — never as a current set of options. */
+function hydrateCachedModel(model: SubscriptionModel, schemaCurrent: boolean): SubscriptionModel {
+  const capability = model.reasoningCapability ?? model.reasoning_capability ?? null;
+  if (!schemaCurrent) {
+    const rest = { ...model } as Record<string, unknown>;
+    delete rest.reasoningCapability;
+    delete rest.reasoning_capability;
+    delete rest.supported_reasoning_efforts;
+    delete rest.default_reasoning_effort;
+    return rest as unknown as SubscriptionModel;
+  }
+  if (capability == null) return model;
+  const fresh = freshCachedCapability(capability);
+  if (fresh) return { ...model, reasoningCapability: fresh };
+  const rest = { ...model } as Record<string, unknown>;
+  delete rest.reasoningCapability;
+  delete rest.reasoning_capability;
+  delete rest.supported_reasoning_efforts;
+  delete rest.default_reasoning_effort;
+  return rest as unknown as SubscriptionModel;
+}
+
 function loadPersistedModels(): Record<string, SubscriptionModel[]> {
   try {
     const raw = localStorage.getItem(MODELS_STORAGE_KEY);
     if (!raw) return {};
-    const parsed = JSON.parse(raw) as Record<string, SubscriptionModel[]>;
-    if (!parsed || typeof parsed !== "object") return {};
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    const envelope = parsed as Record<string, unknown>;
+    const schemaCurrent =
+      typeof envelope.capabilityCacheVersion === "number" &&
+      envelope.capabilityCacheVersion === REASONING_CAPABILITY_SCHEMA_VERSION;
+    const wrapped = envelope.providers;
+    const providers: Record<string, unknown> | null =
+      wrapped && typeof wrapped === "object" && !Array.isArray(wrapped)
+        ? (wrapped as Record<string, unknown>)
+        : // A bare provider->rows map (or a foreign envelope) is a cache
+          // written before this capability schema: the rows are still the
+          // honest list, but nothing reasoning-shaped inside may survive.
+          Object.keys(envelope).length > 0 && Object.values(envelope).every((value) => Array.isArray(value))
+          ? envelope
+          : null;
+    if (!providers) return {};
     return Object.fromEntries(
-      Object.entries(parsed).filter(([, models]) => Array.isArray(models) && models.length > 0),
+      Object.entries(providers)
+        .filter(([, models]) => Array.isArray(models) && models.length > 0)
+        .map(([providerId, models]) => [
+          providerId,
+          (models as SubscriptionModel[]).map((model) => hydrateCachedModel(model, schemaCurrent)),
+        ]),
     );
   } catch {
     return {};
@@ -58,7 +118,11 @@ function loadPersistedModels(): Record<string, SubscriptionModel[]> {
 
 function persistModels(modelsByProvider: Record<string, SubscriptionModel[]>) {
   try {
-    localStorage.setItem(MODELS_STORAGE_KEY, JSON.stringify(modelsByProvider));
+    const envelope: PersistedModelsEnvelope = {
+      capabilityCacheVersion: REASONING_CAPABILITY_SCHEMA_VERSION,
+      providers: modelsByProvider,
+    };
+    localStorage.setItem(MODELS_STORAGE_KEY, JSON.stringify(envelope));
   } catch {
     // A catalog cache is not worth failing a refresh over.
   }
@@ -201,13 +265,32 @@ export const useSubscriptionStore = create<SubscriptionStore>((set, get) => ({
       return currentModels;
     }
 
-    if (modelsRefreshInFlight[providerId]) return modelsRefreshInFlight[providerId];
+    if (modelsRefreshInFlight[providerId]) {
+      // A manual refresh must not silently piggyback on a non-forced boot
+      // request. Wait for it to complete, then make one forced request.
+      if (options?.force && !modelsRefreshInFlightForced[providerId]) {
+        if (!queuedForcedModelsRefresh[providerId]) {
+          const ongoing = modelsRefreshInFlight[providerId]!;
+          const forced = ongoing.catch(() => []).then(() =>
+            get().refreshModels({ providerId, force: true }));
+          queuedForcedModelsRefresh[providerId] = forced;
+          void forced.finally(() => {
+            if (queuedForcedModelsRefresh[providerId] === forced) {
+              queuedForcedModelsRefresh[providerId] = null;
+            }
+          }).catch(() => undefined);
+        }
+        return queuedForcedModelsRefresh[providerId]!;
+      }
+      return queuedForcedModelsRefresh[providerId] ?? modelsRefreshInFlight[providerId]!;
+    }
 
+    modelsRefreshInFlightForced[providerId] = options?.force === true;
     modelsRefreshInFlight[providerId] = (async () => {
       const hasCachedModels = currentModels.length > 0 || Boolean(get().modelsHydratedByProvider[providerId]);
       set({ isModelsLoading: !hasCachedModels, isModelsRefreshing: hasCachedModels, error: null });
       try {
-        const m = await listSubscriptionModels(providerId);
+        const m = await listSubscriptionModels(providerId, options?.force ?? false);
         const nextModelsByProvider = { ...get().modelsByProvider, [providerId]: m };
         persistModels(nextModelsByProvider);
         set({
@@ -222,12 +305,13 @@ export const useSubscriptionStore = create<SubscriptionStore>((set, get) => ({
           error: null,
         });
         return m;
-      } catch {
-        set({ isModelsLoading: false, isModelsRefreshing: false });
-        return get().modelsByProvider[providerId]
-          ?? (providerId === DEFAULT_SUBSCRIPTION_PROVIDER ? get().models : []);
+      } catch (error) {
+        set({ isModelsLoading: false, isModelsRefreshing: false, error: errorMessage(error) });
+        // Keep last-known rows visible, but callers must see that discovery failed.
+        throw error;
       } finally {
         modelsRefreshInFlight[providerId] = null;
+        modelsRefreshInFlightForced[providerId] = false;
       }
     })();
 
@@ -242,14 +326,14 @@ export const useSubscriptionStore = create<SubscriptionStore>((set, get) => ({
         statusMessage: s.pendingAuth ? "Device flow pending" : "Subscription updated",
         error: null,
       });
-      const claudeOauthPending = providerId === CLAUDE_SUBSCRIPTION_PROVIDER && s.pendingAuth;
-      // Do not probe Claude's catalog with the old refresh token while a new
-      // browser OAuth flow is waiting on localhost. A stale-token 400/401 can
-      // otherwise race the replacement flow and tear down its callback server.
-      if (!claudeOauthPending) {
-        void get().refreshModels({ force: true, providerId });
+      // Every provider can have a rotating refresh token. Fetching models
+      // while a replacement sign-in is pending races the OLD credential and
+      // can revoke the pending device code when the old token is rejected.
+      // Wait for successful authorization to finish before asking for models.
+      if (!s.pendingAuth && s.connected && !s.needsReauth) {
+        void get().refreshModels({ force: true, providerId }).catch(() => undefined);
       }
-      if (claudeOauthPending) {
+      if (providerId === CLAUDE_SUBSCRIPTION_PROVIDER && s.pendingAuth) {
         startClaudeStatusPolling();
       }
       return s;
@@ -285,7 +369,7 @@ export const useSubscriptionStore = create<SubscriptionStore>((set, get) => ({
         statusMessage: "Subscription connected",
         error: null,
       });
-      void get().refreshModels({ force: true, providerId });
+      void get().refreshModels({ force: true, providerId }).catch(() => undefined);
       return s;
     } catch (e) {
       set({ error: errorMessage(e) });
@@ -327,7 +411,19 @@ export function ensureSubscriptionStatusSubscription(): Promise<() => void> {
     if (event.type !== "subscriptionStatusChanged"
       || typeof event.providerId !== "string"
       || typeof event.connected !== "boolean") return;
-    useSubscriptionStore.getState().applyStatus(event as unknown as SubscriptionStatus);
+    const store = useSubscriptionStore.getState();
+    const previous = store.statusesByProvider[event.providerId];
+    const next = event as unknown as SubscriptionStatus;
+    store.applyStatus(next);
+    // Device authorization completed: now, and only now, it is safe to
+    // discover models using the freshly rotated credentials.
+    if (next.connected && !next.pendingAuth && !next.needsReauth
+      && previous?.pendingAuth && !previous.connected) {
+      void useSubscriptionStore.getState().refreshModels({
+        force: true,
+        providerId: event.providerId,
+      }).catch(() => undefined);
+    }
   }).then((unlisten) => {
     let disposed = false;
     return () => {
@@ -373,7 +469,7 @@ function startClaudeStatusPolling() {
         void useSubscriptionStore.getState().refreshModels({
           force: true,
           providerId: CLAUDE_SUBSCRIPTION_PROVIDER,
-        });
+        }).catch(() => undefined);
       }
       return;
     }

@@ -1,5 +1,19 @@
 # Code Dweller — Notices and Attribution
 
+## First-party software
+
+```text
+Copyright (C) 2026 Agentic Caveman
+SPDX-License-Identifier: AGPL-3.0-only
+```
+
+Agentic Caveman is the public pseudonym of the individual copyright holder.
+Code Dweller is the product name. See [LICENSE](LICENSE) for the full license.
+The notice above applies only to the first-party software; third-party
+components and assets retain their own notices and license terms.
+
+## Third-party components
+
 Code Dweller is mostly first-party code, with a small set of third-party
 components it depends on. This file covers the components Code Dweller
 **distributes itself or installs at runtime**. The full inventory of libraries

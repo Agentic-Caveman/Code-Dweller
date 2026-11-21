@@ -1,4 +1,5 @@
 import { invoke } from "../diagnostics/transitionInstrumentation";
+import type { IpcReasoningCapability } from "../lib/reasoningEfforts";
 
 export const SUBSCRIPTION_COMMANDS = {
   getStatus: "subscription_get_status",
@@ -18,6 +19,11 @@ export interface SubscriptionModel {
   max_output_tokens?: number | null;
   supported_reasoning_efforts?: string[] | null;
   default_reasoning_effort?: string | null;
+  /** §2 ReasoningCapability for this (provider, model, route). Subscription
+   *  rows are snake_case end to end, but both casings are accepted until the
+   *  backend producer's casing is confirmed (see normalizeIpcReasoningCapability). */
+  reasoning_capability?: IpcReasoningCapability | null;
+  reasoningCapability?: IpcReasoningCapability | null;
   /** Declared release date; what actually orders the subscription lists,
    *  since those catalogs send no date of their own. */
   declared_release_at?: number | null;
@@ -79,9 +85,9 @@ export async function getSubscriptionStatus(providerId = "chatgpt"): Promise<Sub
   }
 }
 
-export async function listSubscriptionModels(providerId = "chatgpt"): Promise<SubscriptionModel[]> {
+export async function listSubscriptionModels(providerId = "chatgpt", force = false): Promise<SubscriptionModel[]> {
   try {
-    return await invoke<SubscriptionModel[]>(SUBSCRIPTION_COMMANDS.listModels, { providerId });
+    return await invoke<SubscriptionModel[]>(SUBSCRIPTION_COMMANDS.listModels, { providerId, force });
   } catch (error) {
     if (hasTauriRuntime()) throw error;
     return fetchDevSubscriptionJson<SubscriptionModel[]>(

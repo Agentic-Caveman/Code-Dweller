@@ -183,6 +183,7 @@ impl ProcessTreeGuard {
             armed: false,
         };
         guard.assign_process(process)?;
+        unsafe { crate::native_broker::register_root(process, guard.raw_job_handle()).map_err(io::Error::other)?; }
         Ok(guard)
     }
 

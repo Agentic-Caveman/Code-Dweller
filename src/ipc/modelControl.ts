@@ -4,6 +4,10 @@ import type { ActiveInferenceRun, ModelProfile, SidecarStatus } from "./sidecar"
 
 export const MODEL_CONTROL_COMMANDS = {
   getState: "model_control_get_state",
+  storageGetState: "model_storage_get_state",
+  storageSetDownloadDirectory: "model_storage_set_download_directory",
+  storageAddDirectory: "model_storage_add_directory",
+  storageRemoveDirectory: "model_storage_remove_directory",
   ejectServer: "eject_server",
   searchHuggingFace: "model_control_search_huggingface",
   listGgufFiles: "model_control_list_gguf_files",
@@ -26,6 +30,8 @@ export interface ModelLibraryEntry {
   id: string;
   name: string;
   path: string;
+  /** Linked user-owned model directories are discoverable and loadable, never deleted by MCC. */
+  readOnly?: boolean;
   sizeBytes: number;
   sizeMb: number;
   lastModified: string;
@@ -57,6 +63,34 @@ export interface ModelLibraryEntry {
   layerCount: number;
   contextLength: number;
   metadataAvailable: boolean;
+}
+
+export interface ModelStorageDirectory {
+  id: string;
+  path: string;
+}
+
+export interface ModelStorageState {
+  downloadLocation: string;
+  defaultDownloadLocation: string;
+  usingDefaultDownloadLocation: boolean;
+  additionalModelDirectories: ModelStorageDirectory[];
+}
+
+export async function getModelStorageState(): Promise<ModelStorageState> {
+  return invoke<ModelStorageState>(MODEL_CONTROL_COMMANDS.storageGetState);
+}
+
+export async function setModelDownloadDirectory(directory: string | null): Promise<ModelStorageState> {
+  return invoke<ModelStorageState>(MODEL_CONTROL_COMMANDS.storageSetDownloadDirectory, { directory });
+}
+
+export async function addModelDirectory(directory: string): Promise<ModelStorageState> {
+  return invoke<ModelStorageState>(MODEL_CONTROL_COMMANDS.storageAddDirectory, { directory });
+}
+
+export async function removeModelDirectory(id: string): Promise<ModelStorageState> {
+  return invoke<ModelStorageState>(MODEL_CONTROL_COMMANDS.storageRemoveDirectory, { id });
 }
 
 export interface ModelGpuInfo {

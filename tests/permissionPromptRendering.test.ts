@@ -21,8 +21,8 @@ const richRequest: PermissionRequestEvent = {
   userFacingRisk: "Reads files inside the current workspace only.",
   reason: "The assistant needs to inspect the chat renderer before editing it.",
   targetView: {
-    path: "E:\\code_dweller_tauri_dev\\src\\App.tsx",
-    cwd: "E:\\code_dweller_tauri_dev",
+    path: "E:\\sample_project\\src\\App.tsx",
+    cwd: "E:\\sample_project",
     commandPreview: "Get-Content src\\App.tsx",
     query: "ToolTimelineBlock",
     summary: "Read App.tsx",
@@ -49,8 +49,8 @@ describe("PermissionPrompt rich backend fields", () => {
     // The concrete action leads. A payload without `actionLabel` still gets
     // one, because the target summary is the same sentence.
     expect(markup).toContain("Read App.tsx");
-    expect(markup).toContain("E:\\code_dweller_tauri_dev\\src\\App.tsx");
-    expect(markup).toContain("E:\\code_dweller_tauri_dev");
+    expect(markup).toContain("E:\\sample_project\\src\\App.tsx");
+    expect(markup).toContain("E:\\sample_project");
     expect(markup).toContain("Get-Content src\\App.tsx");
     expect(markup).toContain("ToolTimelineBlock");
     expect(markup).not.toContain(">read file<");

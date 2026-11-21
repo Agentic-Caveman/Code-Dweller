@@ -27,11 +27,12 @@ import { useChatHistoryStoreForSurface } from "../stores/chatHistoryContext";
 import { useCenterStageStore } from "../stores/centerStageStore";
 import { useComposerDraftStore } from "../stores/composerDraftStore";
 import { useWorkspaceCodeHydration } from "../hooks/useWorkspaceCodeHydration";
+import { DiffViewSelect } from "./DiffViewSelect";
+import { DiffDisplayControls } from "./diff/DiffDisplayControls";
+import { appliedDiffsForView, isSessionDiffView, type DiffView } from "../lib/diffView";
 import {
   readLiveDiffLayout,
   readLiveDiffWrap,
-  writeLiveDiffLayout,
-  writeLiveDiffWrap,
 } from "../lib/liveDiffPreferences";
 import { EmptyLine } from "./EmptyLine";
 import { LiveDiffFileHeader } from "./LiveDiffFileHeader";
@@ -52,6 +53,12 @@ export function LiveDiffPanel() {
   const pendingDiffs = codeMode((state) => state.pendingDiffs);
   const appliedDiffs = codeMode((state) => state.appliedDiffs);
   const scope = codeMode((state) => state.diffScope);
+  const diffView = codeMode((state) => state.diffView);
+  const setDiffView = codeMode((state) => state.setDiffView);
+  const gitCommits = codeMode((state) => state.gitCommits);
+  const gitCommitOid = codeMode((state) => state.gitCommitOid);
+  const gitCommitError = codeMode((state) => state.gitCommitError);
+  const setGitCommitOid = codeMode((state) => state.setGitCommitOid);
   const setDiffScope = codeMode((state) => state.setDiffScope);
   const gitDiff = codeMode((state) => state.gitDiff);
   const gitDiffLoading = codeMode((state) => state.gitDiffLoading);
@@ -118,9 +125,9 @@ export function LiveDiffPanel() {
 
   // The panel loads its own diff: nothing else is guaranteed to be mounted.
   useEffect(() => {
-    if (!workspaceRoot) return;
+    if (!workspaceRoot || isSessionDiffView(diffView)) return;
     void loadGitDiff(scope);
-  }, [workspaceRoot, scope, loadGitDiff]);
+  }, [workspaceRoot, scope, diffView, loadGitDiff]);
 
   return (
     // `w-full min-w-0` is load-bearing. The workspace mounts this as a flex
@@ -143,32 +150,7 @@ export function LiveDiffPanel() {
           </span>
         )}
         <div className="ml-auto flex shrink-0 items-center gap-1">
-          <SegmentedControl
-            options={[
-              { value: "unified", label: "Unified" },
-              { value: "split", label: "Split" },
-            ]}
-            value={layout}
-            onChange={(next) => {
-              const value = next as DiffLayout;
-              setLayout(value);
-              writeLiveDiffLayout(value);
-            }}
-            dataKey="diff-layout"
-          />
-          <SegmentedControl
-            options={[
-              { value: "nowrap", label: "No wrap" },
-              { value: "wrap", label: "Wrap" },
-            ]}
-            value={wrap ? "wrap" : "nowrap"}
-            onChange={(next) => {
-              const value = next === "wrap";
-              setWrap(value);
-              writeLiveDiffWrap(value);
-            }}
-            dataKey="diff-wrap"
-          />
+          <DiffDisplayControls layout={layout} wrap={wrap} onLayoutChange={setLayout} onWrapChange={setWrap} />
           {diffComments.length > 0 && (
             <button
               type="button"
@@ -198,6 +180,12 @@ export function LiveDiffPanel() {
         <LiveDiffBody
           pendingDiffs={pendingDiffs}
           appliedDiffs={appliedDiffs}
+          diffView={diffView}
+          onDiffViewChange={setDiffView}
+          gitCommits={gitCommits}
+          gitCommitOid={gitCommitOid}
+          gitCommitError={gitCommitError}
+          onGitCommitChange={setGitCommitOid}
           scope={scope}
           gitDiff={gitDiff}
           gitDiffLoading={gitDiffLoading}
@@ -235,43 +223,6 @@ const FILE_PAGER_MAX_FILES = 12;
 
 const EMPTY_FILES: GitDiffFile[] = [];
 
-/** A two-or-three way toggle for a view preference, in the panel's chrome. */
-function SegmentedControl({
-  options,
-  value,
-  onChange,
-  dataKey,
-}: {
-  options: Array<{ value: string; label: string }>;
-  value: string;
-  onChange: (value: string) => void;
-  dataKey: string;
-}) {
-  return (
-    <div
-      data-live-diff-control={dataKey}
-      className="flex shrink-0 items-center overflow-hidden rounded-control border border-[var(--glass-border)]"
-    >
-      {options.map((option) => (
-        <button
-          key={option.value}
-          type="button"
-          data-control-option={option.value}
-          data-control-active={value === option.value}
-          onClick={() => onChange(option.value)}
-          className={`px-1.5 py-0.5 text-micro uppercase tracking-[0.4px] transition ${
-            value === option.value
-              ? "bg-[rgba(var(--mode-accent-rgb),0.16)] text-[var(--mode-accent)]"
-              : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
-          }`}
-        >
-          {option.label}
-        </button>
-      ))}
-    </div>
-  );
-}
-
 function LiveDiffActionButton({
   label,
   tone,
@@ -304,6 +255,12 @@ function LiveDiffActionButton({
 function LiveDiffBody({
   pendingDiffs,
   appliedDiffs,
+  diffView,
+  onDiffViewChange,
+  gitCommits,
+  gitCommitOid,
+  gitCommitError,
+  onGitCommitChange,
   scope,
   gitDiff,
   gitDiffLoading,
@@ -325,6 +282,12 @@ function LiveDiffBody({
 }: {
   pendingDiffs: PendingDiff[];
   appliedDiffs: AppliedDiff[];
+  diffView: DiffView;
+  onDiffViewChange: (view: DiffView) => void;
+  gitCommits: Array<{ oid: string; subject: string }>;
+  gitCommitOid: string | null;
+  gitCommitError: string | null;
+  onGitCommitChange: (oid: string) => void;
   scope: DiffScope;
   gitDiff: WorkspaceGitDiff | null;
   gitDiffLoading: boolean;
@@ -352,11 +315,18 @@ function LiveDiffBody({
   // bodies render from: rebuilding it every render handed each body a fresh
   // array identity, which re-parsed and re-tokenized every file on any
   // unrelated state change.
+  const sessionView = isSessionDiffView(diffView);
   const renderState = useMemo(
-    () => buildLiveDiffRenderState({ pendingDiffs, scope, gitDiff, gitDiffLoading, gitDiffError }),
-    [pendingDiffs, scope, gitDiff, gitDiffLoading, gitDiffError],
+    () => buildLiveDiffRenderState({
+      pendingDiffs: diffView === "session" ? pendingDiffs : [],
+      scope,
+      gitDiff: sessionView ? null : gitDiff,
+      gitDiffLoading: sessionView ? false : gitDiffLoading,
+      gitDiffError: sessionView ? null : gitDiffError,
+    }),
+    [pendingDiffs, scope, gitDiff, gitDiffLoading, gitDiffError, sessionView],
   );
-  const appliedInScope = pathsInScope(appliedDiffs, scope);
+  const appliedInScope = pathsInScope(appliedDiffsForView(appliedDiffs, diffView), scope);
   // Paths whose file has since been deleted. The row and its body fetch
   // separately, and the buttons have to know what the body just learned.
   const [missingPaths, setMissingPaths] = useState<ReadonlySet<string>>(new Set());
@@ -440,11 +410,27 @@ function LiveDiffBody({
       data-diff-scope-kind={scope ? scope.kind : "all"}
       className="mono h-full overflow-y-auto overflow-x-hidden pb-1.5 text-meta leading-[1.65]"
     >
-      {(scope || fileAnchorCount > 1) && (
-        <div className="flex items-center gap-2 px-3 pb-1.5 text-label uppercase tracking-[0.8px] text-[var(--text-muted)]">
-          <span className="min-w-0 flex-1 truncate">
-            {scope ? `Showing changes in ${diffScopeLabel(scope)}` : "All changes"}
-          </span>
+      {(
+        <div data-live-diff-view-header="true" className="flex items-center gap-2 px-3 pt-1.5 pb-1.5 text-label uppercase tracking-[0.8px] text-[var(--text-muted)]">
+          <div className="min-w-0 flex-1 flex items-center gap-2">
+            <DiffViewSelect value={diffView} onChange={onDiffViewChange} compact />
+            {diffView === "committed" && gitCommits.length > 0 && (
+              <select aria-label="Commit to inspect" value={gitCommitOid ?? ""}
+                onChange={(event) => onGitCommitChange(event.currentTarget.value)}
+                className="min-w-0 max-w-[220px] flex-1 truncate rounded-control border border-[var(--glass-border)] bg-[var(--bg-base)] px-1.5 py-0.5 text-label normal-case text-[var(--text-secondary)]">
+                <option value="">Latest commit</option>
+                {gitCommits.map(({ oid, subject }) => (
+                  <option value={oid} key={oid}>{oid.slice(0, 8)} · {subject}</option>
+                ))}
+              </select>
+            )}
+            {diffView === "committed" && gitCommitError && (
+              <span role="alert" title={gitCommitError} className="min-w-0 truncate text-[var(--status-red)]">
+                Commit history unavailable: {gitCommitError}
+              </span>
+            )}
+            {scope && <span className="min-w-0 truncate normal-case" title={diffScopeLabel(scope)}>{diffScopeLabel(scope)}</span>}
+          </div>
           {/* Scrolling to the next file anchor only means something when the
               files are all mounted. Paginated, the pager below *is* the way
               between files, and this stepper had nothing left to scroll to. */}
@@ -703,7 +689,15 @@ function LiveDiffBody({
             // where they were in the all/folder view.
             const loaded = fileBodies[file.path];
             const loadedLines = loaded?.pages.length ? joinGitDiffPages(loaded.pages) : null;
-            const body = loadedLines ?? (file.hunks.length > 0 ? file.hunks : null);
+            // A successful body request can still return no textual rows.
+            // An empty array is truthy, so passing it to DiffRowsView silently
+            // rendered nothing despite the file's nonzero change counts.
+            // Keep the row actionable rather than presenting a blank diff.
+            const body = loadedLines?.some((line) => line.type !== "meta")
+              ? loadedLines
+              : file.hunks.length > 0
+                ? file.hunks
+                : null;
             const nextCursor = loaded
               ? loaded.nextCursor
               : gitDiff?.scopeKind === "file" && gitDiff.path === file.path

@@ -15,6 +15,7 @@ let nextResponse: (request: { kind: string; path?: string }, cursor: string | nu
 const actualCodeMode = await import("../ipc/codeMode");
 const workspaceStatus = { currentBranch: "main", detached: false, hasChanges: true, stagedCount: 0, unstagedCount: 2, untrackedCount: 0, addedLines: 10, removedLines: 0 };
 let nextStatusResponse: () => unknown = () => workspaceStatus;
+let nextTreeBranch = "main";
 let treeChanged: ((event: { payload: { sessionId: string } }) => void) | undefined;
 mock.module("@tauri-apps/api/event", () => ({
   listen: async (_name: string, listener: typeof treeChanged) => {
@@ -27,11 +28,11 @@ mock.module("../ipc/codeMode", () => ({
   ...actualCodeMode,
   codeModeGetWorkspaceRoot: async () => ({ root: "E:/repo", dialogAvailable: false }),
   codeModeSetEditPolicy: async () => "ledger",
-  codeModeWorkspaceTree: async () => ({ root: "E:/repo", branch: "main", files: [], directoryStats: [], aggregateAdded: 0, aggregateRemoved: 0 }),
+  codeModeWorkspaceTree: async () => ({ root: "E:/repo", branch: nextTreeBranch, files: [], directoryStats: [], aggregateAdded: 0, aggregateRemoved: 0 }),
   codeModePendingDiffs: async () => [],
   codeModeAppliedDiffs: async () => [],
   codeModeWorkspaceGitStatus: async () => nextStatusResponse(),
-  codeModeWorkspaceGitBranches: async () => ({ current: "main", local: ["main"], remote: [] }),
+  codeModeWorkspaceGitBranches: async () => nextTreeBranch ? { current: "main", local: ["main"], remote: [] } : null,
   codeModeWorkspaceGitDiff: (
     request: { kind: string; path?: string },
     page: { cursor?: string | null } | undefined,
@@ -118,6 +119,7 @@ describe("loading a file body in place", () => {
   beforeEach(() => {
     requests.length = 0;
     nextStatusResponse = () => workspaceStatus;
+    nextTreeBranch = "main";
   });
 
   test("leaves the scope response and its file index untouched", async () => {
@@ -483,5 +485,28 @@ describe("loading a file body in place", () => {
     reply.resolve(workspaceStatus);
     await refresh;
     expect(store.getState().gitStatus?.currentBranch).toBe("other");
+  });
+
+  test("an ordinary folder has no Git errors and activates Git after repository creation", async () => {
+    const store = createCodeModeStore("ordinary-folder");
+    store.setState({ workspaceRoot: "E:/repo" });
+    nextTreeBranch = "";
+    nextStatusResponse = () => null;
+    nextResponse = () => scopeResponse();
+    await store.getState().refresh();
+    expect(store.getState().tree?.branch).toBe("");
+    expect(store.getState().gitStatus).toBeNull();
+    expect(store.getState().gitStatusError).toBeNull();
+    expect(store.getState().gitBranchError).toBeNull();
+    expect(store.getState().gitDiffError).toBeNull();
+    expect(requests).toHaveLength(0);
+
+    nextTreeBranch = "main";
+    nextStatusResponse = () => workspaceStatus;
+    await store.getState().refresh();
+    expect(store.getState().tree?.branch).toBe("main");
+    expect(store.getState().gitStatus?.currentBranch).toBe("main");
+    expect(store.getState().gitBranches?.current).toBe("main");
+    expect(requests).toHaveLength(1);
   });
 });

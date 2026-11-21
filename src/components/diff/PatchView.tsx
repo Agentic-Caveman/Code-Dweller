@@ -1,7 +1,7 @@
 import { useMemo } from "react";
 import { modeChange, parseGitDiffFiles, parseGitDiffLines } from "../../lib/gitDiffModel";
 import { LiveDiffFileHeader } from "../LiveDiffFileHeader";
-import { DiffRowsView } from "./DiffRowsView";
+import { DiffRowsView, type DiffLayout } from "./DiffRowsView";
 
 /**
  * A whole patch — one file or many — rendered as real diff bodies.
@@ -28,7 +28,7 @@ export function isPatchTooLargeToRender(patch: string): boolean {
   return patch.length > MAX_RENDERED_PATCH_BYTES;
 }
 
-export function PatchView({ patch }: { patch: string }) {
+export function PatchView({ patch, layout, wrap }: { patch: string; layout?: DiffLayout; wrap?: boolean }) {
   const files = useMemo(() => parseGitDiffFiles(patch), [patch]);
   const bareLines = useMemo(
     () => (files.length === 0 ? parseGitDiffLines(patch) : []),
@@ -38,7 +38,7 @@ export function PatchView({ patch }: { patch: string }) {
   // A body with no `diff --git` sections is a single file's hunks on their
   // own, which several callers produce; render it without inventing a header.
   if (files.length === 0) {
-    return <DiffRowsView lines={bareLines} dataTag="patch" />;
+    return <DiffRowsView lines={bareLines} dataTag="patch" layout={layout} wrap={wrap} />;
   }
 
   return (
@@ -58,7 +58,7 @@ export function PatchView({ patch }: { patch: string }) {
             mode={modeChange(file.metadata)}
           />
           {file.hunks.length > 0 ? (
-            <DiffRowsView lines={file.hunks} dataTag="patch" path={file.path} />
+            <DiffRowsView lines={file.hunks} dataTag="patch" path={file.path} layout={layout} wrap={wrap} />
           ) : (
             <div className="px-3 py-1.5 text-label text-[var(--text-muted)]">No textual hunks.</div>
           )}

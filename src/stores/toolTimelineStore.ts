@@ -26,7 +26,12 @@ import {
   type ChatHistoryStoreHook,
 } from "./chatHistoryStore";
 import { allLiveChatHistoryStores, findLiveChatHistoryStore } from "./surfaceFocusStore";
-import { subscribeReasoningStream, useStreamingMessageStore } from "./streamingMessageStore";
+import {
+  subscribeReasoningStream,
+  subscribeStreamPresentation,
+  useStreamingMessageStore,
+  type StreamPresentationEvent,
+} from "./streamingMessageStore";
 import { submitOrdered } from "../lib/timelineSequencer";
 import {
   appendArtifactLink,
@@ -43,6 +48,7 @@ import {
   normalizeExecutionEvent,
   proseMatchesArtifact,
   pruneTimelineForRetention,
+  removeProgressItemsById,
   type DiffCardEvent,
   type ImageCardEvent,
   type NormalizedToolEvent,
@@ -55,13 +61,24 @@ import { useSessionRuntimeStore, type SessionRuntimeProjection } from "./session
 
 let unlisten: UnlistenFn | null = null;
 let unlistenReasoningStream: (() => void) | null = null;
+let unlistenStreamPresentation: (() => void) | null = null;
 
 // The reasoning row each host message is currently writing into. A tool call
 // ends the round, so the pointer is dropped there and the next reasoning token
 // opens a fresh row — which is what keeps one round's thinking from growing
 // into the next one's.
 const openReasoningRowByHost = new Map<string, string>();
+// Phase rows are presentation-only until a real tool/turn boundary. Transport
+// recovery must retract all of them, including reasoning rows already closed
+// by a content token, without retracting any previously committed round.
+const uncommittedPhaseRowsByHost = new Map<string, Set<string>>();
 let reasoningRowOrdinal = 0;
+
+function rememberPhaseRow(messageId: string, rowId: string): void {
+  const ids = uncommittedPhaseRowsByHost.get(messageId) ?? new Set<string>();
+  ids.add(rowId);
+  uncommittedPhaseRowsByHost.set(messageId, ids);
+}
 
 // toolCallId -> hostMessageId, populated from events that carry the backend
 // hostMessageId (started/permissionRequested/executed) so later resolution
@@ -479,6 +496,7 @@ function applyReasoningStream(
   const rowId = openReasoningRowByHost.get(hostMessageId)
     ?? `reasoning-${hostMessageId}-${++reasoningRowOrdinal}`;
   openReasoningRowByHost.set(hostMessageId, rowId);
+  rememberPhaseRow(hostMessageId, rowId);
   store.setState((state) => {
     const source = ownerSessionId !== null && state.sessionId !== ownerSessionId
       ? state.detachedMessages[ownerSessionId] ?? []
@@ -501,6 +519,157 @@ function applyReasoningStream(
       (entry) => ({ ...entry, toolTimeline: timeline }),
     );
   });
+}
+
+function applyStreamPresentation(event: StreamPresentationEvent): void {
+  const { messageId } = event;
+  if (event.kind === "commit") {
+    uncommittedPhaseRowsByHost.delete(messageId);
+    return;
+  }
+  const ids = uncommittedPhaseRowsByHost.get(messageId);
+  if (event.kind === "reset") {
+    uncommittedPhaseRowsByHost.delete(messageId);
+    openReasoningRowByHost.delete(messageId);
+  }
+  const narrationContent = event.kind === "narration" ? event.content : "";
+  const store = chatStoreForEvent(undefined, messageId);
+  if (!store) return;
+  const ownerSessionId = ownerSessionForMessage(store, messageId);
+  store.setState((state) => updateAssistantMessageForSession(
+    state,
+    ownerSessionId,
+    messageId,
+    (entry) => {
+      if (event.kind === "reset") {
+        if (!entry.toolTimeline || !ids?.size) return entry;
+        return { ...entry, toolTimeline: removeProgressItemsById(entry.toolTimeline, [...ids]) };
+      }
+      const base = ensureTimeline(entry.toolTimeline, {
+        messageId,
+        source: state.interactionMode === "code" ? "code" : "chat",
+      });
+      const timeline = flushProgress(base, narrationContent);
+      const appended = timeline.items[timeline.items.length - 1];
+      if (appended) rememberPhaseRow(messageId, appended.id);
+      return { ...entry, toolTimeline: timeline };
+    },
+  ));
+}
+
+// A zero-tool pass can continue too (goal review, repair, or another nudge).
+// Commit its displayed answer before the next pass writes any reasoning. The
+// existing stream watermark also keeps recovery from retracting this answer.
+function applyContinuationBoundary(event: ExecutionEvent): boolean {
+  const eventType = str(event.eventType) ?? str(event.event_type) ?? str(event.type);
+  if (eventType !== "toolLoopIntervention") return false;
+  const payload = event.payload && typeof event.payload === "object"
+    ? event.payload as Record<string, unknown> : event;
+  if (!["tool_loop_continuation", "tool_repair_nudge", "no_progress_nudge"].includes(String(payload.interventionKind))) return false;
+  const hostMessageId = str(payload.hostMessageId) ?? str(event.hostMessageId);
+  if (!hostMessageId) return true;
+  const requestId = str(payload.requestId) ?? str(event.requestId);
+  const sessionId = str(event.sessionId) ?? str(event.session_id);
+  const store = chatStoreForEvent(sessionId, hostMessageId, requestId);
+  const streaming = useStreamingMessageStore.getState();
+  if (!store || !streaming.hasStream(hostMessageId)) return true;
+  const ownerSessionId = ownerSessionForMessage(store, hostMessageId, sessionId);
+  const prose = streaming.commitProgressFlush(hostMessageId);
+  const content = streaming.modelFacingContent(hostMessageId);
+  store.setState((state) => updateAssistantMessageForSession(
+    state, ownerSessionId, hostMessageId,
+    (entry) => ({
+      ...entry,
+      content,
+      toolTimeline: flushProgress(ensureTimeline(entry.toolTimeline, {
+        messageId: hostMessageId,
+        source: state.interactionMode === "code" ? "code" : "chat",
+        requestId,
+      }), prose),
+    }),
+  ));
+  return true;
+}
+
+/** Visible and durable runtime decisions. No synthetic user messages or
+ * fake assistant narration: these belong to the assistant's task timeline. */
+function applyRuntimeIntervention(event: ExecutionEvent): boolean {
+  const eventType = str(event.eventType) ?? str(event.event_type) ?? str(event.type);
+  const isNudge = eventType === "toolRetrievalRedundancyNudge";
+  const isLoop = eventType === "toolLoopIntervention";
+  if (!isNudge && !isLoop) return false;
+  const payload = event.payload && typeof event.payload === "object"
+    ? event.payload as Record<string, unknown> : event;
+  const interventionKind = str(payload.interventionKind) ?? str(payload.kind);
+  const category = isNudge ? "nudge" : interventionKind === "terminal_tool_loop" ? "stop" :
+    interventionKind === "reasoning_or_output_loop" ? "reasoning" : null;
+  if (!category) return false;
+  const requestId = str(payload.requestId) ?? str(event.requestId);
+  const sessionId = str(event.sessionId) ?? str(event.session_id);
+  const store = chatStoreForEvent(sessionId, undefined, requestId);
+  if (!store) return true;
+  const state = store.getState();
+  const runtime = runtimeForEvent(sessionId, requestId);
+  const run = liveRunFor(state, undefined, requestId, sessionId ?? runtimeSessionForRequest(requestId) ?? undefined);
+  const hostMessageId = str(event.hostMessageId) ?? run?.assistantMessageId ??
+    (runtime && runtime.foregroundRequestId === requestId ? runtime.streamingMessageId : undefined);
+  if (!hostMessageId) return true;
+  const eventId = str((event as unknown as Record<string, unknown>).eventId);
+  const rowId = eventId ? `runtime:${eventId}` : `runtime:${requestId}:${category}:${str(payload.reason) ?? str(payload.detector) ?? "nudge"}:${String(payload.streakLength ?? "")}`;
+  const reason = str(payload.reason) ?? str(payload.detector);
+  const message = str(payload.message) ?? "Code Dweller intervened in an unproductive model run.";
+  const title = category === "nudge" ? "Redundancy detected · Nudge sent" :
+    category === "stop" ? "Code Dweller stopped this turn" : "Reasoning loop detected";
+  const toolNames = Array.isArray(payload.toolNames)
+    ? payload.toolNames.filter((name): name is string => typeof name === "string") : undefined;
+  const owner = ownerSessionForMessage(store, hostMessageId, sessionId);
+  store.setState((current) => updateAssistantMessageForSession(current, owner, hostMessageId, (entry) => {
+    const timeline = ensureTimeline(entry.toolTimeline, {
+      messageId: hostMessageId,
+      source: current.interactionMode === "code" ? "code" : "chat",
+      requestId,
+    });
+    if (timeline.items.some((item) => item.id === rowId)) return entry;
+    return { ...entry, toolTimeline: pruneTimelineForRetention({ ...timeline, items: [
+      ...timeline.items, { kind: "runtimeIntervention", id: rowId, category, title, message, reason, toolNames },
+    ] }) };
+  }));
+  return true;
+}
+
+function applyBrowserCapture(event: ExecutionEvent): boolean {
+  const kind = str(event.eventType) ?? str(event.event_type) ?? str(event.type);
+  if (kind !== "browserScreenshotCaptured") return false;
+  const payload = event.payload && typeof event.payload === "object" ? event.payload as Record<string, unknown> : event;
+  const sessionId = str(payload.sessionId) ?? str(event.sessionId);
+  const requestId = str(payload.requestId) ?? str(event.requestId);
+  const assetId = str(payload.assetId);
+  const sha256 = str(payload.sha256);
+  if (!sessionId || !requestId || !assetId || !sha256) return true;
+  const store = chatStoreForEvent(sessionId, undefined, requestId);
+  if (!store) return true;
+  const state = store.getState();
+  const runtime = runtimeForEvent(sessionId, requestId);
+  const run = liveRunFor(state, undefined, requestId, sessionId);
+  const messageId = str(payload.hostMessageId) ?? run?.assistantMessageId ??
+    (runtime?.foregroundRequestId === requestId ? runtime.streamingMessageId : undefined);
+  if (!messageId) return true;
+  const owner = ownerSessionForMessage(store, messageId, sessionId);
+  store.setState((current) => updateAssistantMessageForSession(current, owner, messageId, (message) => {
+    const base = ensureTimeline(message.toolTimeline, {
+      messageId, source: current.interactionMode === "code" ? "code" : "chat", requestId,
+    });
+    const id = `browser-capture:${assetId}`;
+    if (base.items.some((item) => item.id === id)) return message;
+    const entry = {
+      kind: "browserCapture" as const, id, sessionId, assetId, sha256,
+      width: Number(payload.width) || 0, height: Number(payload.height) || 0,
+      capturedAt: str(payload.timestamp) ?? "",
+      toolName: str(payload.toolName), url: str(payload.url),
+    };
+    return { ...message, toolTimeline: pruneTimelineForRetention({ ...base, items: [...base.items, entry] }) };
+  }));
+  return true;
 }
 
 function applyPlanArtifactCollapse(event: ExecutionEvent): boolean {
@@ -586,6 +755,9 @@ export function ingestExecutionEvent(event: ExecutionEvent): void {
   // Human-steer boundary. Route it before any session-scoped handling so the
   // chat surface can rebind its live segment exactly once per roll.
   if (routeAssistantRenderSegmentRollover(event)) return;
+  if (applyContinuationBoundary(event)) return;
+  if (applyRuntimeIntervention(event)) return;
+  if (applyBrowserCapture(event)) return;
   const eventSessionId = str(event.sessionId) ?? str(event.session_id);
   findCodeModeStore(eventSessionId ?? null)?.getState().recordObservedRead(event);
   const diffCardEvent = normalizeDiffCardEvent(event);
@@ -630,6 +802,7 @@ export async function ensureToolTimelineSubscription(): Promise<void> {
 export function resetToolTimelineAssemblerState(): void {
   hostByToolCall.clear();
   openReasoningRowByHost.clear();
+  uncommittedPhaseRowsByHost.clear();
   reasoningRowOrdinal = 0;
 }
 
@@ -640,6 +813,7 @@ export function resetToolTimelineAssemblerState(): void {
 function ensureReasoningStreamSubscription(): void {
   if (unlistenReasoningStream) return;
   unlistenReasoningStream = subscribeReasoningStream(applyReasoningStream);
+  unlistenStreamPresentation = subscribeStreamPresentation(applyStreamPresentation);
 }
 
 ensureReasoningStreamSubscription();
@@ -650,5 +824,7 @@ if (import.meta.hot) {
     unlisten = null;
     unlistenReasoningStream?.();
     unlistenReasoningStream = null;
+    unlistenStreamPresentation?.();
+    unlistenStreamPresentation = null;
   });
 }

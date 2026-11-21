@@ -169,6 +169,12 @@ describe("model-change gate (§6.2)", () => {
     // Accepting model-y is not blanket consent to model-z.
     expect(needsModelChangeGate(recorded, "model-z", "model-y")).toBe(true);
   });
+
+  test("autonomous and FAFO skip only the model-change confirmation", () => {
+    expect(needsModelChangeGate(recorded, "model-y", null, "autonomous")).toBe(false);
+    expect(needsModelChangeGate(recorded, "model-y", null, "fafo")).toBe(false);
+    expect(needsModelChangeGate(recorded, "model-y", null, "ask")).toBe(true);
+  });
 });
 
 describe("per-session execution gate (§6 step 5)", () => {

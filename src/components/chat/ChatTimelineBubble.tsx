@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
 import { ChevronDown, Maximize2 } from "lucide-react";
 import { ChatMessageMarkdown } from "./ChatMessageMarkdown";
 import { ToolTimelineBlock, TurnDiffCards } from "./ToolTimelineBlock";
@@ -6,6 +6,11 @@ import { AgentRunEvidenceCard, type AgentRunEvidenceArtifact, type RunEvidenceDi
 import type { ToolTimeline } from "../../lib/toolTimeline";
 import { modeExperiencePolicy } from "../../lib/interactionModePolicy";
 import type { InteractionMode } from "../../stores/chatHistoryStore";
+import type { ActionEvent } from "@openuidev/react-lang";
+import { hasCavemanOpenUI } from "../../lib/cavemanOpenUIRequest";
+
+const CavemanGeneratedOpenUI = lazy(() => import("./CavemanGeneratedOpenUI")
+  .then((module) => ({ default: module.CavemanGeneratedOpenUI })));
 
 export type ChatTimelineBubblePart =
   | { kind: "reasoning"; id: string; content: string }
@@ -99,6 +104,11 @@ export function ChatTimelineBubble({
   interactionMode,
   runName,
   runDisposition,
+  onOpenUIAction,
+  openUIState,
+  onOpenUIStateChange,
+  openUISessionId,
+  openUIMessageId,
 }: {
   parts: ChatTimelineBubblePart[];
   streaming: boolean;
@@ -112,6 +122,11 @@ export function ChatTimelineBubble({
   runName?: (runId: string) => string | null;
   /** Where a delegated run's changes stand, from the run projection. */
   runDisposition?: (runId: string) => RunEvidenceDisposition;
+  onOpenUIAction?: (event: ActionEvent) => void;
+  openUIState?: Record<string, Record<string, unknown>>;
+  onOpenUIStateChange?: (blockIndex: number, state: Record<string, unknown>) => void;
+  openUISessionId?: string | null;
+  openUIMessageId?: string;
 }) {
   const policy = modeExperiencePolicy(interactionMode);
   const toolContext = useMemo(
@@ -153,6 +168,18 @@ export function ChatTimelineBubble({
               variant={policy.evidenceDetail}
               disposition={runDisposition?.(part.artifact.runSessionId) ?? null}
             />
+          );
+        }
+        if ((interactionMode === "caveman" || interactionMode === "agentic") &&
+            hasCavemanOpenUI(part.content)) {
+          return (
+            <Suspense key={part.id} fallback={
+              <div role="status" className="py-2 text-ui text-[var(--text-muted)]">Building interactive interface…</div>
+            }>
+              <CavemanGeneratedOpenUI content={part.content} streaming={streaming} onAction={onOpenUIAction}
+                initialState={openUIState} onStateChange={onOpenUIStateChange}
+                sessionId={openUISessionId} messageId={openUIMessageId} />
+            </Suspense>
           );
         }
         return <ChatMessageMarkdown key={part.id} content={part.content} streaming={streaming} />;

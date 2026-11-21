@@ -102,6 +102,32 @@ describe("what the turn says about itself", () => {
     expect(turnCountsLabel(turn)).toBe("1 tool · 1 error · 2 more");
   });
 
+  test("an authoritative completed request is not reported failed by earlier blocked intermediate events", () => {
+    const requestId = "chat-27959762-d96f-47dc-9412-131fca54a416";
+    const [turn] = groupIntoTurns([
+      activity({ id: "switch", requestId, kind: "modelRun", title: "Model switched", startedAt: "2026-11-11T04:52:29-05:00" }),
+      activity({ id: "intermediate-final", requestId, kind: "finalAnswer", status: "blocked", eventSeverity: "error", startedAt: "2026-11-11T04:53:25-05:00" }),
+      activity({ id: "intermediate-state", requestId, kind: "error", action: "runStatusChanged", status: "blocked", eventSeverity: "error", startedAt: "2026-11-11T04:53:26-05:00" }),
+      activity({ id: "tool", requestId, kind: "toolExecution", status: "success", startedAt: "2026-11-11T04:54:39-05:00" }),
+      activity({ id: "terminal", requestId, kind: "requestFinalization", taskOutcome: "completed", startedAt: "2026-11-11T04:54:57-05:00" }),
+    ]);
+    expect(turn.outcome).toBe("completed");
+    expect(turn.severity).toBe("info");
+    expect(turn.title).toBe("Completed");
+    // Older severity labels remain audit evidence, but cannot replace the
+    // recorded final result for the entire request.
+    expect(turn.errorCount).toBe(2);
+  });
+
+  test("unresolved attention still outranks a completed finalization", () => {
+    const [turn] = groupIntoTurns([
+      activity({ id: "issue", requestId: "x", kind: "error", attentionState: "needs_attention", eventSeverity: "error" }),
+      activity({ id: "terminal", requestId: "x", kind: "requestFinalization", taskOutcome: "completed" }),
+    ]);
+    expect(turn.outcome).toBe("needs_attention");
+    expect(turn.severity).toBe("error");
+  });
+
   test("a final response without finalization stays outcome-unknown", () => {
     const [turn] = groupIntoTurns([
       activity({ id: "a", requestId: "chat-1", kind: "finalAnswer", title: "Final answer" }),

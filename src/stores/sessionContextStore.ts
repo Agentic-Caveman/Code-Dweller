@@ -155,15 +155,25 @@ export async function seedSessionContextFromStatus(
 ): Promise<void> {
   const normalized = sessionId?.trim();
   if (!normalized) return;
+  // A status request can be in flight while this session receives a newer
+  // token boundary or another status snapshot. Never let its older result
+  // overwrite the new context/scope (especially across model route changes).
+  const entryAtRequestStart = useStore.getState().bySession[normalized];
   try {
     const status = await inferenceGetStatus(normalized);
+    if (useStore.getState().bySession[normalized] !== entryAtRequestStart) return;
     const statusSessionId = status.sessionId ?? normalized;
     if (statusSessionId !== normalized) return;
-    if (status.contextMax <= 0 && status.totalUnifiedContextCapacity == null) return;
+    const noActiveContext = status.contextMax <= 0 && status.totalUnifiedContextCapacity == null;
+    // After a restart the user may reopen a local-model session before
+    // loading its GGUF. There is no active context window yet, but the
+    // backend's durable usage ledgers are still valid and must be displayed.
+    if (noActiveContext && !status.sessionUsage) return;
+    const previous = noActiveContext ? useStore.getState().bySession[normalized]?.data : null;
     observeSessionContextPayload({
-      current: status.cumulativeInferredTokens ?? 0,
-      max: status.contextMax,
-      context_size: status.contextUsed,
+      current: previous?.current ?? status.cumulativeInferredTokens ?? 0,
+      max: previous?.max ?? status.contextMax,
+      context_size: previous?.context_size ?? status.contextUsed,
       frontier_cost_usd: status.frontierCostUsd ?? 0,
       sessionId: statusSessionId,
       // Only an ACTIVE working request is replayed. An explicitly inactive
@@ -235,12 +245,13 @@ export function attachSessionContext(sessionId: string | null | undefined): () =
 /**
  * Put a reopened session's saved breakdown and usage back.
  *
- * Both are measured per prepared request and live in memory, so on a fresh
+ * Both are updated during inference and live in memory, so on a fresh
  * process the backend has none to report and `inference_get_status` returns
  * neither — a reopened session showed a correct occupancy headline with
  * nothing underneath explaining it. These are the last values that session
  * measured; they stand until its next turn measures again, and the merge lets
- * a real boundary overwrite them the moment one arrives.
+ * a real boundary overwrite them the moment one arrives. Completed indexed
+ * turns store retained-context composition, not temporary live-request bytes.
  *
  * Folded through the same guard as everything else, so it cannot invent an
  * entry for a session that has none.
@@ -262,7 +273,10 @@ export function restoreSessionContextDetail(
           ...(existing?.data ?? { current: 0, max: 0, context_size: 0, frontier_cost_usd: 0 }),
           sessionId: normalized,
           contextComposition,
-          sessionUsage,
+          // A fresh backend status/usage event outranks the saved JSON
+          // snapshot. On a reopened session the ledger is authoritative;
+          // loading its old sessionUsage must not overwrite that result.
+          sessionUsage: existing?.data?.sessionUsage ?? sessionUsage,
         }),
         warningEvents: existing?.warningEvents ?? [],
       },

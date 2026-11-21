@@ -44,6 +44,41 @@ fn main() {
     println!("cargo:rustc-env=CODE_DWELLER_BUILD_COMMIT={commit}");
     println!("cargo:rustc-env=CODE_DWELLER_BUILD_ID={build_id}");
 
+    // Pin the exact MSYS shim bytes into the host binary. The runtime refuses
+    // to stage a shim whose hash differs, so a writable source directory or an
+    // install-time replacement cannot substitute a different DLL.
+    let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
+    let debug = std::env::var("PROFILE").as_deref() == Ok("debug");
+    let candidates = if debug {
+        [
+            manifest.join("target/pipe-compatibility-poc/cdw-msys-shim.dll"),
+            manifest.join("resources/msys-shim/cdw-msys-shim.dll"),
+        ]
+    } else {
+        [
+            manifest.join("resources/msys-shim/cdw-msys-shim.dll"),
+            manifest.join("target/pipe-compatibility-poc/cdw-msys-shim.dll"),
+        ]
+    };
+    let mut shim_hash = String::new();
+    for candidate in &candidates {
+        println!("cargo:rerun-if-changed={}", candidate.display());
+        if shim_hash.is_empty() && candidate.is_file() {
+            use sha2::{Digest, Sha256};
+            let bytes = std::fs::read(candidate).expect("read MSYS shim artifact");
+            shim_hash = format!("{:x}", Sha256::digest(&bytes));
+        }
+    }
+    if !debug
+        && std::env::var_os("CARGO_FEATURE_MSYS_COMPAT_SHIM").is_some()
+        && shim_hash.is_empty()
+    {
+        panic!(
+            "msys-compat-shim release builds require src-tauri/resources/msys-shim/cdw-msys-shim.dll; run `bun run build:msys-shim` first"
+        );
+    }
+    println!("cargo:rustc-env=CDW_MSYS_SHIM_SHA256={shim_hash}");
+
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         // Unit-test executables do not receive Tauri's application manifest.
         // The Windows UI bindings used by the library import TaskDialogIndirect,

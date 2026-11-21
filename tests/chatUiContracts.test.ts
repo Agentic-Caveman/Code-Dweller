@@ -104,12 +104,13 @@ describe("buildWorkstationMenuItems", () => {
     expect(items.map((item) => item.title)).toEqual([
       "New session panel",
       "Artifacts",
-      "Project Root",
+      "Project Folder",
       "Terminal",
       "Cave Painting",
     ]);
     // Browser already has a dedicated top-right control.
     expect(items.map((item) => item.action)).not.toContain("browser");
+    expect(items.find((item) => item.title === "Project Folder")?.action).toBe("projectRoot");
     expect(items.find((item) => item.title === "Cave Painting")?.keyHint).toBe("Ctrl+Alt+P");
     expect(buildWorkstationMenuItems(false).find((item) => item.title === "Terminal")?.keyHint).toBe(null);
   });
@@ -122,8 +123,7 @@ describe("chat composer clipboard interactions", () => {
     // it is wired through a ref, not a React div prop; it hoists clipboardData
     // into a local before reading plain text.
     const pasteHandlerMatch = appSource.match(/const handlePaste = \(event: globalThis\.ClipboardEvent\) => \{[\s\S]*?\n  \};/);
-    // Scoped to the composer editable container — the Project Root tree legitimately
-    // wires its own file/folder context menu elsewhere in this file.
+    // Scoped to the composer editable container; the shared provider owns right-clicks.
     const composerEditable = appSource.match(/<ChatComposerEditor\s+ref=\{composerRef\}[\s\S]*?\/>/)?.[0] ?? "";
 
     expect(composerEditable).not.toContain("onContextMenu={");
@@ -265,6 +265,40 @@ describe("chat transcript mode invariants", () => {
     // Exact-turn Undo now lives on evidence-bound diff cards, never here.
     expect(bubbleSource).not.toContain("<TurnRestoreButton");
   });
+
+  test("user images AND document/text attachment chips render above the message bubble", () => {
+    const appSource = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
+    const start = appSource.indexOf("export function InteractiveChatTimelineBubble(");
+    const end = appSource.indexOf("const MemoizedInteractiveChatTimelineBubble", start);
+    const source = appSource.slice(start, end);
+    const article = source.indexOf('data-chat-message-id={message.id}');
+    const imageAttachments = source.indexOf('<ChatAttachmentGallery attachments={message.attachments} />', article);
+    const documentAttachments = source.indexOf('<SmartPasteTimelineCards attachments={message.attachments} />', article);
+    const bubble = source.indexOf('"max-w-[min(936px,92%)] rounded-overlay px-4 py-3', article);
+    expect(start).toBeGreaterThanOrEqual(0);
+    expect(end).toBeGreaterThan(start);
+    expect(article).toBeGreaterThanOrEqual(0);
+    expect(imageAttachments).toBeGreaterThan(article);
+    expect(documentAttachments).toBeGreaterThan(imageAttachments);
+    expect(bubble).toBeGreaterThan(documentAttachments);
+    // The old bug placed text/document cards after the user text inside the
+    // bubble. There must now be one card mounting point, outside the bubble.
+    expect(source.match(/<SmartPasteTimelineCards attachments=\{message\.attachments\}/g)).toHaveLength(1);
+    const chipSource = readFileSync(new URL("../src/components/chat/SentTextAttachmentChips.tsx", import.meta.url), "utf8");
+    expect(appSource).toContain("<SentTextAttachmentChips attachments={attachments} onPreview={setPreviewAttachment} />");
+    expect(chipSource).toContain("self-end");
+    expect(chipSource).toContain("max-w-[min(936px,92%)]");
+    expect(chipSource).toContain("attachment) => !attachment.imageBase64");
+    expect(chipSource).toContain("h-[136px] w-[136px]");
+  });
+
+  test("Smart Paste shows a human label instead of the internal native/context-menu source enum", () => {
+    const appSource = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
+    const modalSource = appSource.slice(appSource.indexOf("function SmartPasteModal("), appSource.indexOf("function ", appSource.indexOf("function SmartPasteModal(") + 10));
+    expect(modalSource).toContain('data-smart-paste-source={modal.source}');
+    expect(modalSource).toContain("chars · Pasted text");
+    expect(modalSource).not.toContain("chars · {modal.source}");
+  });
 });
 
 describe("workstation session entry points", () => {
@@ -315,12 +349,10 @@ describe("project tree context-menu geometry", () => {
 
     expect(position).toEqual({ left: pointer.x + CONTEXT_MENU_GAP, top: pointer.y + CONTEXT_MENU_GAP });
 
-    const appSource = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
-    const menuStart = appSource.indexOf("function TreeRowContextMenu");
-    const menuSource = appSource.slice(menuStart, appSource.indexOf("function BranchPicker", menuStart));
-    expect(appSource).toContain("setTreeContextMenu({ x: event.clientX, y: event.clientY, node });");
-    expect(menuSource).not.toContain("scrollTop");
-    expect(menuSource).not.toContain("scrollLeft");
+    const rendererSource = readFileSync(new URL("../src/components/contextMenu/ContextMenuRenderer.tsx", import.meta.url), "utf8");
+    expect(rendererSource).toContain("normalizeViewportCoordinates({ x: menu.x, y: menu.y }");
+    expect(rendererSource).not.toContain("scrollTop");
+    expect(rendererSource).not.toContain("scrollLeft");
   });
 
   test("observes scaled or transformed portal space without lower-right drift or DPR conversion", () => {
@@ -375,24 +407,22 @@ describe("project tree context-menu geometry", () => {
     }
   });
 
-  test("wires measured portal geometry while retaining the right-clicked file target", () => {
+  test("project tree uses shared file and folder menus with the correct session", () => {
     const appSource = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
     const geometrySource = readFileSync(new URL("../src/utils/contextMenuGeometry.ts", import.meta.url), "utf8");
-    const menuStart = appSource.indexOf("function TreeRowContextMenu");
-    const menuSource = appSource.slice(menuStart, appSource.indexOf("function BranchPicker", menuStart));
-
-    expect(appSource).toContain('from "./utils/contextMenuGeometry";');
-    expect(menuSource).toContain("getPortalCoordinateSystem(document.body, document.documentElement)");
-    expect(menuSource).toContain("getVisualViewportBounds(window.visualViewport ?? null");
-    expect(menuSource).toContain("menu.getBoundingClientRect()");
-    expect(menuSource).toContain("clampMeasuredMenuPosition({");
-    expect(menuSource).toContain('data-tree-context-menu="true"');
-    expect(menuSource).toContain("const { node } = state;");
-    expect(menuSource).toContain("onScopeLiveDiff(node)");
-    expect(menuSource).toContain("codeModeWorkspaceAbsolutePath(node.path");
-    expect(menuSource).not.toMatch(/innerWidth\s*-\s*220/);
-    expect(menuSource).not.toMatch(/innerHeight\s*-\s*200/);
-    expect(menuSource).not.toContain("devicePixelRatio");
+    const rendererSource = readFileSync(new URL("../src/components/contextMenu/ContextMenuRenderer.tsx", import.meta.url), "utf8");
+    const providerSource = readFileSync(new URL("../src/components/contextMenu/ContextMenuProvider.tsx", import.meta.url), "utf8");
+    expect(appSource).toContain('data-context-session-id={surfaceSessionId ?? undefined}');
+    expect(appSource).toContain('data-code-mode-folder={node.path}');
+    expect(appSource).toContain('data-code-mode-file={node.path}');
+    expect(appSource).not.toContain('function TreeRowContextMenu');
+    expect(appSource).not.toContain('setTreeContextMenu(');
+    expect(providerSource).toContain('document.addEventListener("contextmenu", onContextMenu, true)');
+    expect(rendererSource).toContain('getPortalCoordinateSystem(document.body, document.documentElement)');
+    expect(rendererSource).toContain('getVisualViewportBounds(window.visualViewport ?? null');
+    expect(rendererSource).toContain('element.getBoundingClientRect()');
+    expect(rendererSource).toContain('clampMeasuredMenuPosition({');
+    expect(rendererSource).not.toContain('devicePixelRatio');
     expect(geometrySource).not.toContain("devicePixelRatio");
   });
 });

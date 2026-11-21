@@ -13,6 +13,10 @@ const adoptedWorkspaceCalls: Array<{ path: string; sessionId: string | null }> =
 const adoptedPolicyCalls: Array<{ policy: string; sessionId: string | null }> = [];
 let cancelSucceeds = false;
 let unreadFetches = 0;
+const stoppedSessions = new Set<string>();
+const terminalProviderSessions = new Set<string>();
+const freshUserSendPreflights: string[] = [];
+const bindingRestoreGates = new Map<string, { promise: Promise<void>; started: () => void }>();
 
 const actualSessions = await import("../ipc/sessions");
 mock.module("../ipc/sessions", () => ({
@@ -59,6 +63,14 @@ mock.module("../ipc/sessions", () => ({
 const actualInferenceIpc = await import("../ipc/inference");
 mock.module("../ipc/inference", () => ({
   ...actualInferenceIpc,
+  inferenceRestoreSessionBindings: async (sessionId: string) => {
+    const gate = bindingRestoreGates.get(sessionId);
+    if (gate) {
+      gate.started();
+      await gate.promise;
+    }
+    return undefined;
+  },
   inferenceForgetSessionAccounting: async (sessionId: string | null) => {
     forgottenAccounting.push(sessionId);
   },
@@ -87,6 +99,24 @@ mock.module("../ipc/planGate", () => ({ ...actualPlanGate, plansForSession: asyn
 const actualSessionIpc = await import("../ipc/sessions");
 mock.module("../ipc/sessions", () => ({
   ...actualSessionIpc,
+  sessionExecutionStop: async (sessionId: string, _target?: string, inferenceOnly?: boolean) => {
+    expect(inferenceOnly).toBe(true);
+    if (cancelSucceeds) stoppedSessions.add(sessionId);
+    return { sessionId, stopped: cancelSucceeds, cancelledRequests: cancelSucceeds ? 1 : 0, undeliverable: 0 };
+  },
+  sessionExecutionResume: async (sessionId: string) => {
+    if (terminalProviderSessions.has(sessionId)) {
+      throw new Error("The provider's terminal failure requires loading a different model; /resume cannot retry it.");
+    }
+    const resumed = stoppedSessions.delete(sessionId);
+    return { sessionId, resumed };
+  },
+  sessionExecutionResumeForUserSend: async (sessionId: string) => {
+    freshUserSendPreflights.push(sessionId);
+    const resumed = stoppedSessions.delete(sessionId);
+    return { sessionId, resumed };
+  },
+  sessionAutoResumeAllowed: async (sessionId: string) => !stoppedSessions.has(sessionId),
   fetchUnreadInput: async () => {
     unreadFetches += 1;
     return [];
@@ -142,9 +172,22 @@ useSessionUiStore.setState({ triggerHint: async () => false });
 
 describe("one store can never hold two sessions", () => {
   beforeEach(() => {
+    bindingRestoreGates.clear();
     resetChatHistoryRegistryForTests();
     __resetIncognitoSessionsForTests();
     useSurfaceFocusStore.setState({ sessionBySurface: {}, focusedSurfaceId: null });
+  });
+
+  test("large paste opened in the left pane stays in that session, not its neighboring pane", async () => {
+    const left = await openSessionStore("smart-paste-left");
+    const middle = await openSessionStore("smart-paste-middle");
+    const pasted = "This is context for the left pane only. ".repeat(100);
+    expect(left.getState().receiveSmartPaste(pasted, "native")).toBe(true);
+    expect(left.getState().smartPasteModal?.text).toBe(pasted);
+    expect(middle.getState().smartPasteModal).toBeNull();
+    expect(left.getState().acceptSmartPaste()).toBe(pasted);
+    expect(left.getState().smartPasteModal).toBeNull();
+    expect(middle.getState().smartPasteAttachments).toHaveLength(0);
   });
 
   test("a store bound to A refuses to become B", async () => {
@@ -191,6 +234,41 @@ describe("one store can never hold two sessions", () => {
     expect(loadedStore.getState().mainAgentDisplayName).toBe("CAVEMAN 77");
   });
 
+  test("reopening one session awaits its model-binding restore before publishing the session to a context ring", async () => {
+    const sessionId = "binding-gate-frontier-left";
+    let release!: () => void;
+    let started!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const entered = new Promise<void>((resolve) => { started = resolve; });
+    bindingRestoreGates.set(sessionId, { promise: gate, started });
+    const store = chatHistoryStoreForSessionId(sessionId);
+    const opening = store.getState().loadSessionById(sessionId);
+    await entered;
+    // This is the previously untested race: the old fire-and-forget restore
+    // let the session become visible while inference status still described
+    // the stale default/local route, until the next foreground request.
+    expect(store.getState().sessionId).toBeNull();
+    release();
+    await opening;
+    expect(store.getState().sessionId).toBe(sessionId);
+  });
+
+  test("a newly created session also waits for the backend's model binding before its first context poll", async () => {
+    const sessionId = `created-${created}`;
+    let release!: () => void;
+    let started!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const entered = new Promise<void>((resolve) => { started = resolve; });
+    bindingRestoreGates.set(sessionId, { promise: gate, started });
+    const store = createChatHistoryStore();
+    const opening = store.getState().createNewSession();
+    await entered;
+    expect(store.getState().sessionId).toBeNull();
+    release();
+    await opening;
+    expect(store.getState().sessionId).toBe(sessionId);
+  });
+
   test("createNewSession on an owned store is refused", async () => {
     const storeA = await openSessionStore("new-owned");
     // `/new` used to call this on the surface's own store, turning session A's
@@ -223,6 +301,9 @@ describe("stopped sessions stay stopped", () => {
   beforeEach(() => {
     cancelSucceeds = true;
     unreadFetches = 0;
+    stoppedSessions.clear();
+    terminalProviderSessions.clear();
+    freshUserSendPreflights.length = 0;
     resetChatHistoryRegistryForTests();
     useSessionRuntimeStore.setState({ bySession: {} });
   });
@@ -237,14 +318,48 @@ describe("stopped sessions stay stopped", () => {
     });
 
     expect(await store.getState().stopActive()).toBe(true);
+    expect(stoppedSessions.has("stopped-a")).toBe(true);
     expect(await store.getState().scheduleSuccessorTurnIfOwing("stopped-a")).toBe(false);
     expect(unreadFetches).toBe(0);
 
     store.setState({ activeRequestId: null, activeAssistantMessageId: null });
     await store.getState().sendMessage("continue", { persist: false }).catch(() => undefined);
+    expect(stoppedSessions.has("stopped-a")).toBe(false);
     await store.getState().scheduleSuccessorTurnIfOwing("stopped-a");
     expect(unreadFetches).toBeGreaterThan(0);
   });
+
+  test("a fresh Human message can reach inference after a terminal provider failure, but automated wakes cannot", async () => {
+    const id = "quota-reset-now";
+    terminalProviderSessions.add(id);
+    const store = createChatHistoryStore();
+    store.setState({ sessionId: id, workspaceSelection: "just_chatting" });
+    await store.getState().sendMessage("continue", { persist: false }).catch(() => undefined);
+    expect(freshUserSendPreflights).toEqual([id]);
+    expect(terminalProviderSessions.has(id)).toBe(true);
+
+    freshUserSendPreflights.length = 0;
+    await store.getState().sendMessage("quota reset timer", { quotaResetRetry: true, persist: false }).catch(() => undefined);
+    expect(freshUserSendPreflights).toEqual([]);
+    await store.getState().sendMessage("workflow wake", {
+      successorQueuedNonHuman: { kind: "workflow", content: "background completed", senderName: "Worker" } as never,
+      persist: false,
+    }).catch(() => undefined);
+    expect(freshUserSendPreflights).toEqual([]);
+  });
+
+  test("a persisted Stop blocks successor turns after restart without retiring unread work", async () => {
+    const sessionId = "stopped-on-restart";
+    stoppedSessions.add(sessionId);
+    const store = await openSessionStore(sessionId);
+    const before = unreadFetches;
+    expect(await store.getState().scheduleSuccessorTurnIfOwing(sessionId)).toBe(false);
+    expect(unreadFetches).toBe(before);
+    expect(stoppedSessions.has(sessionId)).toBe(true);
+    await store.getState().sendMessage("Continue", { persist: false }).catch(() => undefined);
+    expect(stoppedSessions.has(sessionId)).toBe(false);
+  });
+
 });
 
 describe("deleting a session tears it down everywhere", () => {

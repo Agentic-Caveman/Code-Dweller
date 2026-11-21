@@ -62,6 +62,8 @@ impl BackgroundCommandStatus {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct BackgroundCommandMetadata {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_security: Option<serde_json::Value>,
     pub session_id: String,
     pub request_id: String,
     pub tool_call_id: Option<String>,
@@ -109,6 +111,7 @@ pub(crate) struct BackgroundCommandOutputDetails {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct BackgroundCommandSnapshot {
+    pub execution_security: Option<serde_json::Value>,
     /// handle remains compatible with the existing tool/UI contract.
     pub handle: String,
     pub job_id: String,
@@ -243,6 +246,12 @@ struct Entry {
     published: bool,
     notification_delivered: bool,
     cancel: watch::Sender<bool>,
+    /// A durable-state-backed wake signal for optional model waits. This is
+    /// separate from command cancellation and does not suspend the process.
+    terminal_status: watch::Sender<BackgroundCommandStatus>,
+    /// Advances on new stdout/stderr or terminal transition; used for bounded
+    /// observation waits without interpreting previously-retained bytes as new.
+    output_progress: watch::Sender<u64>,
     cancel_requested: Arc<AtomicBool>,
 }
 
@@ -416,6 +425,13 @@ impl BackgroundCommandState {
                 None
             };
             let (cancel, _) = watch::channel(false);
+            let recovered_status = if stored.status.is_active() {
+                BackgroundCommandStatus::Lost
+            } else {
+                stored.status
+            };
+            let (terminal_status, _) = watch::channel(recovered_status);
+            let (output_progress, _) = watch::channel(0_u64);
             let mut entry = Entry {
                 metadata,
                 events: Vec::new(),
@@ -443,6 +459,8 @@ impl BackgroundCommandState {
                 published: stored.published,
                 notification_delivered: stored.notification_delivered,
                 cancel,
+                terminal_status,
+                output_progress,
                 cancel_requested: Arc::new(AtomicBool::new(false)),
             };
             if entry.status.is_active() {
@@ -484,6 +502,7 @@ impl BackgroundCommandState {
         request_id: String,
     ) -> Result<(String, watch::Receiver<bool>), String> {
         let prepared = self.insert(BackgroundCommandMetadata {
+            execution_security: None,
             session_id,
             request_id,
             tool_call_id: None,
@@ -512,6 +531,8 @@ impl BackgroundCommandState {
             .map(|storage| create_output_files(storage, &handle))
             .transpose()?;
         let (cancel, receiver) = watch::channel(false);
+        let (terminal_status, _) = watch::channel(BackgroundCommandStatus::Starting);
+        let (output_progress, _) = watch::channel(0_u64);
         registry.entries.insert(
             handle.clone(),
             Entry {
@@ -535,6 +556,8 @@ impl BackgroundCommandState {
                 published: false,
                 notification_delivered: false,
                 cancel,
+                terminal_status,
+                output_progress,
                 cancel_requested: Arc::new(AtomicBool::new(false)),
             },
         );
@@ -709,6 +732,7 @@ impl BackgroundCommandState {
                     entry.next_stderr_cursor =
                         entry.next_stderr_cursor.saturating_add(chunk.len() as u64);
                 }
+                entry.output_progress.send_modify(|revision| *revision = revision.wrapping_add(1));
                 continue;
             }
             let cursor = if stdout {
@@ -728,6 +752,23 @@ impl BackgroundCommandState {
                 bytes: chunk.to_vec(),
             });
             trim_stream(entry, stdout);
+            entry.output_progress.send_modify(|revision| *revision = revision.wrapping_add(1));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn set_execution_security(
+        &self, handle: &str, session_id: &str, request_id: &str, evidence: serde_json::Value,
+    ) -> Result<(), String> {
+        let mut registry = self.inner.lock().map_err(|_| "background registry lock is poisoned".to_string())?;
+        let entry = registry.entries.get_mut(handle).ok_or("unknown background command handle")?;
+        if entry.metadata.session_id != session_id || entry.metadata.request_id != request_id {
+            return Err("background command ownership mismatch".to_string());
+        }
+        let previous = entry.metadata.execution_security.replace(evidence);
+        if let Err(error) = persist_registry(&registry) {
+            registry.entries.get_mut(handle).unwrap().metadata.execution_security = previous;
+            return Err(error);
         }
         Ok(())
     }
@@ -791,6 +832,12 @@ impl BackgroundCommandState {
                 registry.entries.insert(evicted_handle, entry);
             }
             return Err(error);
+        }
+        // Wake exactly the optional tools already awaiting this job. Sending
+        // after durable persistence prevents reporting a rolled-back terminal.
+        if let Some(entry) = registry.entries.get(handle) {
+            entry.terminal_status.send_replace(status);
+            entry.output_progress.send_modify(|revision| *revision = revision.wrapping_add(1));
         }
         drop(registry);
         drop(output_guard);
@@ -958,6 +1005,33 @@ impl BackgroundCommandState {
         self.snapshot_page(handle, session_id, request_id, stream_cursors.unwrap_or((cursor, cursor)), MAX_POLL_BYTES)
     }
 
+    /// Subscribe to a specific owned command's terminal state without polling.
+    /// The watch channel holds the latest value, so subscribing after the
+    /// command finishes does not miss the transition.
+    pub(crate) fn terminal_receiver(
+        &self,
+        handle: &str,
+        session_id: &str,
+        request_id: &str,
+    ) -> Result<watch::Receiver<BackgroundCommandStatus>, String> {
+        let registry = self.inner.lock()
+            .map_err(|_| "background registry lock is poisoned".to_string())?;
+        Ok(owned_entry(&registry, handle, session_id, request_id)?
+            .terminal_status.subscribe())
+    }
+
+    pub(crate) fn progress_receiver(
+        &self,
+        handle: &str,
+        session_id: &str,
+        request_id: &str,
+    ) -> Result<watch::Receiver<u64>, String> {
+        let registry = self.inner.lock()
+            .map_err(|_| "background registry lock is poisoned".to_string())?;
+        Ok(owned_entry(&registry, handle, session_id, request_id)?
+            .output_progress.subscribe())
+    }
+
     fn snapshot_page(
         &self,
         handle: &str,
@@ -983,7 +1057,7 @@ impl BackgroundCommandState {
         )
     }
 
-    fn ui_snapshot(
+    pub(crate) fn ui_snapshot(
         &self,
         handle: &str,
         session_id: &str,
@@ -1052,6 +1126,35 @@ impl BackgroundCommandState {
             complete: entry.output_paths.is_some(),
             truncated: entry.truncated && entry.output_paths.is_none(),
         })
+    }
+
+    /// Visible chat output for an in-flight managed foreground command.
+    /// The handle is deliberately NOT exposed: lookup uses the exact
+    /// session/request/tool-call triple, including entries not yet promoted
+    /// to background. An unrelated workspace cannot borrow another command.
+    fn read_tool_call_output_page(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        tool_call_id: &str,
+        stdout_cursor: u64,
+        stderr_cursor: u64,
+    ) -> Result<Option<BackgroundCommandOutputPage>, String> {
+        let handle = {
+            let registry = self.inner.lock().map_err(|_| "background registry lock is poisoned".to_string())?;
+            registry.entries.iter().find_map(|(handle, entry)| {
+                (entry.metadata.session_id == session_id
+                    && entry.metadata.request_id == request_id
+                    && entry.metadata.tool_call_id.as_deref() == Some(tool_call_id))
+                    .then(|| handle.clone())
+            })
+        };
+        match handle {
+            Some(handle) => self.read_output_page(
+                &handle, session_id, request_id, stdout_cursor, stderr_cursor,
+            ).map(Some),
+            None => Ok(None),
+        }
     }
 
     pub(crate) fn search_output(
@@ -1474,6 +1577,23 @@ pub(crate) fn read_background_command_output(
 }
 
 #[tauri::command(rename_all = "camelCase")]
+pub(crate) fn read_managed_tool_call_output(
+    state: State<'_, BackgroundCommandState>,
+    session_id: String,
+    request_id: String,
+    tool_call_id: String,
+    stdout_cursor: u64,
+    stderr_cursor: u64,
+) -> Result<Option<BackgroundCommandOutputPage>, String> {
+    let session_id = required_owner_part(session_id, "sessionId")?;
+    let request_id = required_owner_part(request_id, "requestId")?;
+    let tool_call_id = required_owner_part(tool_call_id, "toolCallId")?;
+    state.read_tool_call_output_page(
+        &session_id, &request_id, &tool_call_id, stdout_cursor, stderr_cursor,
+    )
+}
+
+#[tauri::command(rename_all = "camelCase")]
 pub(crate) fn cancel_background_command_job(
     state: State<'_, BackgroundCommandState>,
     session_id: String,
@@ -1755,6 +1875,7 @@ fn snapshot_entry(
     let stdout_bytes = output_file_len(entry.output_paths.as_ref().map(|paths| &paths.stdout))?;
     let stderr_bytes = output_file_len(entry.output_paths.as_ref().map(|paths| &paths.stderr))?;
     Ok(BackgroundCommandSnapshot {
+        execution_security: entry.metadata.execution_security.clone(),
         handle: handle.to_string(),
         job_id: handle.to_string(),
         session_id: entry.metadata.session_id.clone(),
@@ -2033,6 +2154,7 @@ mod tests {
 
     fn metadata(index: usize, workspace: Option<&str>) -> BackgroundCommandMetadata {
         BackgroundCommandMetadata {
+            execution_security: None,
             session_id: "sess-a".to_string(),
             request_id: format!("req-{index}"),
             tool_call_id: Some(format!("tool-{index}")),
@@ -2042,6 +2164,26 @@ mod tests {
             workspace: workspace.map(str::to_string),
             dedupe_key: None,
         }
+    }
+
+    #[test]
+    fn owned_execution_security_survives_promotion_and_restart() {
+        let directory = tempfile::tempdir().unwrap();
+        let state = BackgroundCommandState::default();
+        state.initialize(directory.path().to_path_buf()).unwrap();
+        let command = state.prepare_managed_foreground(metadata(777, None)).unwrap();
+        state.mark_execution_running(&command.handle).unwrap();
+        state.promote_managed_foreground(&command.handle).unwrap();
+        let evidence = serde_json::json!([{"tokenRestricted":false,"launchMechanism":"CreateProcessW"}]);
+        assert!(state.set_execution_security(&command.handle, "other-session", "req-777", evidence.clone()).is_err());
+        assert!(state.set_execution_security(&command.handle, "sess-a", "other-request", evidence.clone()).is_err());
+        state.set_execution_security(&command.handle, "sess-a", "req-777", evidence.clone()).unwrap();
+        state.finish(&command.handle, BackgroundCommandStatus::Completed, Some(0), Some(0)).unwrap();
+        let restored = BackgroundCommandState::default();
+        restored.initialize(directory.path().to_path_buf()).unwrap();
+        let snapshot = restored.ui_snapshot(&command.handle, "sess-a", "req-777").unwrap();
+        assert_eq!(snapshot.execution_security, Some(evidence));
+        assert!(restored.ui_snapshot(&command.handle, "other-session", "req-777").is_err());
     }
 
     #[test]
@@ -2062,6 +2204,29 @@ mod tests {
     }
 
     #[test]
+    fn unpublished_foreground_output_is_readable_only_by_owning_tool_call() {
+        let state = BackgroundCommandState::default();
+        let storage = tempfile::tempdir().unwrap();
+        state.initialize(storage.path().to_path_buf()).unwrap();
+        let managed = state.prepare_managed_foreground(metadata(42, Some("E:\\project"))).unwrap();
+        state.mark_execution_running(&managed.handle).unwrap();
+        state.append_stdout(&managed.handle, b"starting tests\n").unwrap();
+        state.append_stderr(&managed.handle, b"compiling\n").unwrap();
+        assert!(state.list_jobs("sess-a", None).unwrap().jobs.is_empty(),
+            "a foreground process must not appear in the Background Tasks panel");
+        let page = state.read_tool_call_output_page("sess-a", "req-42", "tool-42", 0, 0)
+            .unwrap().expect("the in-flight foreground output must be accessible");
+        assert_eq!(page.stdout, "starting tests\n");
+        assert_eq!(page.stderr, "compiling\n");
+        assert!(state.read_tool_call_output_page("sess-other", "req-42", "tool-42", 0, 0)
+            .unwrap().is_none());
+        assert!(state.read_tool_call_output_page("sess-a", "req-other", "tool-42", 0, 0)
+            .unwrap().is_none());
+        assert!(state.read_tool_call_output_page("sess-a", "req-42", "wrong-call", 0, 0)
+            .unwrap().is_none());
+    }
+
+    #[test]
     fn cancellation_requires_exact_owner_pair_and_keeps_one_channel() {
         let state = BackgroundCommandState::default();
         let (handle, mut cancel) = state.start("sess-a".to_string(), "req-a".to_string()).unwrap();
@@ -2069,6 +2234,28 @@ mod tests {
         assert!(!state.cancel_owned(&handle, "sess-a", "req-b"));
         assert!(state.cancel_owned(&handle, "sess-a", "req-a"));
         assert!(*cancel.borrow_and_update());
+    }
+
+    #[tokio::test]
+    async fn optional_terminal_wait_is_owned_event_driven_and_ignores_intermediate_output() {
+        let state = BackgroundCommandState::default();
+        let (handle, _) = state.start("sess-a".to_string(), "req-a".to_string()).unwrap();
+        assert!(state.terminal_receiver(&handle, "sess-b", "req-a").is_err());
+        assert!(state.terminal_receiver(&handle, "sess-a", "req-b").is_err());
+        let mut terminal = state.terminal_receiver(&handle, "sess-a", "req-a").unwrap();
+        let mut progress = state.progress_receiver(&handle, "sess-a", "req-a").unwrap();
+        state.append_stdout(&handle, b"running tests\n").unwrap();
+        tokio::time::timeout(std::time::Duration::from_millis(200), progress.changed())
+            .await.unwrap().unwrap();
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(30), terminal.changed())
+            .await.is_err(), "new output must not wake a completion-only wait");
+        state.finish(&handle, BackgroundCommandStatus::Failed, Some(101), None).unwrap();
+        tokio::time::timeout(std::time::Duration::from_millis(200), terminal.changed())
+            .await.unwrap().unwrap();
+        assert_eq!(*terminal.borrow(), BackgroundCommandStatus::Failed);
+        assert_eq!(state.ui_snapshot(&handle, "sess-a", "req-a").unwrap().exit_code, Some(101));
+        let late = state.terminal_receiver(&handle, "sess-a", "req-a").unwrap();
+        assert_eq!(*late.borrow(), BackgroundCommandStatus::Failed);
     }
 
     #[test]

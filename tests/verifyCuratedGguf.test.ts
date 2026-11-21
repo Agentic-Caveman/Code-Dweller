@@ -44,9 +44,9 @@ function mockHF(metadata: object, tree: unknown, status = 200) {
   return { fetchImpl, calls };
 }
 
-describe("pinned llama.cpp v0.6.0 compatibility source", () => {
+describe("pinned published llama.cpp v0.8.0 compatibility source", () => {
   test("fixes the precise upstream source commit and fingerprint", () => {
-    expect(RUNTIME_SOURCE_COMMIT).toBe("d81235049384534c167caea52b85a694f6103d14");
+    expect(RUNTIME_SOURCE_COMMIT).toBe("8642541b255bfb5dc39cd351a178be09013a55d6");
     expect(ARCH_SOURCE_URL).toContain(`/${RUNTIME_SOURCE_COMMIT}/src/llama-arch.cpp`);
     expect(ARCH_SOURCE_SHA256).toMatch(/^[a-f0-9]{64}$/);
     expect(CURATED_LLM_ARCHITECTURES.has("deepseek4")).toBe(true);

@@ -11,6 +11,19 @@ import { CodeModeStoreProvider } from "../../stores/codeModeContext";
 import { createChatHistoryStore } from "../../stores/chatHistoryStore";
 import { codeModeStoreForSessionId } from "../../stores/codeModeStore";
 
+async function renderExpandedActivity(element: Parameters<typeof TestRenderer.create>[0]) {
+  let renderer!: TestRenderer.ReactTestRenderer;
+  await act(async () => { renderer = TestRenderer.create(element); });
+  try {
+    const header = renderer.root.findByProps({ "data-tool-timeline-task-work": "true" });
+    expect(header.props["aria-expanded"]).toBe(false);
+    await act(async () => { header.props.onClick(); });
+    return JSON.stringify(renderer.toJSON());
+  } finally {
+    await act(async () => { renderer.unmount(); });
+  }
+}
+
 const ARTIFACT = {
   kind: "agentRunEvidence" as const,
   runSessionId: "sess-run-2",
@@ -293,11 +306,11 @@ describe("the tool timeline is projected by mode, not rebuilt", () => {
     ],
   } as unknown as ToolTimeline;
 
-  test("Caveman sees delegated work, never the protocol", () => {
-    const markup = renderToStaticMarkup(
+  test("Caveman sees delegated work, never the protocol", async () => {
+    const markup = await renderExpandedActivity(
       createElement(ToolTimelineBlock, { timeline: delegation, streaming: true, context: { detail: "human" } }),
     );
-    expect(markup).toContain("Work · 2 steps");
+    expect(markup).not.toContain("Work · 2 steps");
     expect(markup).toContain("Worked with delegated tasks");
     expect(markup).toContain("Delegated work — Build the report");
     expect(markup).toContain("Accepted result");
@@ -305,8 +318,8 @@ describe("the tool timeline is projected by mode, not rebuilt", () => {
     expect(markup).not.toContain("sess-writer-1");
   });
 
-  test("Agentic names the worker; Code keeps the canonical summary", () => {
-    const agentic = renderToStaticMarkup(
+  test("Agentic names the worker; Code keeps the canonical summary", async () => {
+    const agentic = await renderExpandedActivity(
       createElement(ToolTimelineBlock, {
         timeline: delegation,
         streaming: true,
@@ -408,10 +421,11 @@ describe("failed and blocked actions stay visible in every mode", () => {
     ],
   } as unknown as ToolTimeline;
 
-  test.each(["human", "operational", "technical"] as const)("%s", (detail) => {
-    const markup = renderToStaticMarkup(createElement(ToolTimelineBlock, { timeline: failing, streaming: true, context: { detail } }));
-    expect(markup).toContain('data-tool-status="failed"');
-    expect(markup).toContain('data-tool-status="blocked"');
+  test.each(["human", "operational", "technical"] as const)("%s", async (detail) => {
+    const view = createElement(ToolTimelineBlock, { timeline: failing, streaming: true, context: { detail } });
+    const markup = detail === "technical" ? renderToStaticMarkup(view) : await renderExpandedActivity(view);
+    expect(markup).toContain(detail === "technical" ? 'data-tool-status="failed"' : '"data-tool-status":"failed"');
+    expect(markup).toContain(detail === "technical" ? 'data-tool-status="blocked"' : '"data-tool-status":"blocked"');
     expect(markup).toContain("execution failed");
     expect(markup).toContain("blocked");
   });

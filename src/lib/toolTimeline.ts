@@ -101,13 +101,33 @@ export interface ToolTimelineHost {
 
 export interface ToolTargetView {
   path?: string;
+  affectedPaths?: string[];
+  changeSummary?: string;
   cwd?: string;
   commandPreview?: string;
   url?: string;
   query?: string;
   summary: string;
+  activityTitle?: string;
   /** Model-stated intent, when supplied — detail row only, never the summary line. */
   agentIntent?: string;
+  /** Backend-owned display context for verified host-managed language-server launches. */
+  presentation?: PermissionPromptPresentation;
+}
+
+export interface PermissionPromptTechnicalDetail {
+  label: string;
+  value: string;
+  pre?: boolean;
+}
+
+export interface PermissionPromptPresentation {
+  languageServer: string;
+  purpose: string;
+  project: string;
+  operation: string;
+  permissionScope: string;
+  technicalDetails?: PermissionPromptTechnicalDetail[];
 }
 
 export interface PermissionDetail {
@@ -176,6 +196,9 @@ export interface ToolCall {
   correlation: ToolCorrelation;
   runtime?: string;
   output?: ToolOutputView;
+  /** Backend-owned managed command handle. Output and cancellation remain
+   * scoped to the owning session/request, not to whichever pane is focused. */
+  backgroundHandle?: string;
   semantics?: ToolSemanticsView;
   error?: string;
   permission?: PermissionDetail;
@@ -309,6 +332,12 @@ export function artifactTarget(descriptor: ArtifactLinkDescriptor): ArtifactTarg
 
 export type ToolTimelineItem =
   | { kind: "progress"; id: string; content: string }
+  /** Captured browser pixels are a durable session asset, not generated prose.
+   * Never store the screenshot bytes in the session transcript. */
+  | { kind: "browserCapture"; id: string; sessionId: string; assetId: string; sha256: string; width: number; height: number; capturedAt: string; toolName?: string; url?: string }
+  /** Runtime-authored interventions are not assistant prose and must survive
+   * session persistence/reopen independently of the tool result they describe. */
+  | { kind: "runtimeIntervention"; id: string; category: "nudge" | "reasoning" | "stop"; title: string; message: string; reason?: string; toolNames?: string[] }
   /** Reasoning emitted between tool rounds. Structurally identical to
    *  `progress` and deliberately a separate kind: both used to be `progress`,
    *  so the renderer could not tell the model's narration from its thinking and
@@ -400,6 +429,11 @@ export function normalizeToolTimeline(timeline: unknown): ToolTimeline | undefin
     if (
       entry.kind === "progress" ||
       entry.kind === "reasoning" ||
+      (entry.kind === "anchor" && typeof entry.id === "string" && entry.id.length > 0 &&
+        Number.isInteger(entry.anchor?.segmentIndex) && entry.anchor.segmentIndex > 0 &&
+        ["running", "recorded", "rejected"].includes(entry.anchor.status)) ||
+      (entry.kind === "browserCapture" && typeof entry.id === "string" && typeof entry.sessionId === "string" && typeof entry.assetId === "string" && typeof entry.sha256 === "string") ||
+      (entry.kind === "runtimeIntervention" && typeof entry.id === "string" && typeof entry.title === "string" && typeof entry.message === "string" && ["nudge", "reasoning", "stop"].includes(entry.category)) ||
       entry.kind === "checkpoint" ||
       entry.kind === "compactionRequired"
     ) {
@@ -475,16 +509,6 @@ function pluralize(count: number, singular: string, plural = `${singular}s`): st
   return `${count} ${count === 1 ? singular : plural}`;
 }
 
-function toolVerb(toolName: string): string {
-  if (toolName === "run_command") return "Ran";
-  if (toolName === "read_file") return "Read";
-  if (toolName === "search_files") return "Searched";
-  if (toolName === "write_file") return "Wrote";
-  if (toolName === "edit_file") return "Edited";
-  if (toolName === "list_directory") return "Listed";
-  return "Used";
-}
-
 export function groupTitle(tools: ToolCall[]): string {
   if (tools.length === 0) return "Tool work";
   const counts = tools.reduce<Record<string, number>>((acc, tool) => {
@@ -499,10 +523,14 @@ export function groupTitle(tools: ToolCall[]): string {
   if (counts.write_file) parts.push(`Wrote ${pluralize(counts.write_file, "file")}`);
   if (counts.edit_file) parts.push(`Edited ${pluralize(counts.edit_file, "file")}`);
   if (counts.list_directory) parts.push(`Listed ${pluralize(counts.list_directory, "folder")}`);
-  const remaining = Object.entries(counts)
+  // A model may use dozens of distinct extension/MCP tools in one round.
+  // Their individual names are visible on the tool rows, so don't produce
+  // an unbounded `Used 1 tool / Used 1 tool / ...` group heading.
+  const otherActions = Object.entries(counts)
     .filter(([name]) => !known.includes(name))
-    .map(([name, count]) => `${toolVerb(name)} ${pluralize(count, "tool")}`);
-  return [...parts, ...remaining].join(" / ");
+    .reduce((total, [, count]) => total + count, 0);
+  if (otherActions > 0) parts.push(pluralize(otherActions, "other action"));
+  return parts.join(" / ");
 }
 
 // ---------------------------------------------------------------------------
@@ -577,6 +605,7 @@ type NormalizedToolEventBody =
       target?: ToolTargetView;
       runtime?: string;
       output?: ToolOutputView;
+      backgroundHandle?: string;
       semantics?: ToolSemanticsView;
       error?: string;
       repairGroupId?: string;
@@ -627,6 +656,7 @@ function asTargetView(value: unknown): ToolTargetView | undefined {
     url: str(record.url),
     query: str(record.query),
     agentIntent: str(record.agentIntent),
+    activityTitle: str(record.activityTitle),
   };
 }
 
@@ -881,6 +911,9 @@ export function normalizeExecutionEvent(event: ExecutionEvent): NormalizedToolEv
     case "permissionTimedOut":
       return withSeq({ kind: "timedOut", toolCallId, correlation, timestamp });
     case "toolExecuted": {
+      const backgroundHandle = event.background === true && event.output && typeof event.output === "object"
+        ? str((event.output as Record<string, unknown>).handle)
+        : undefined;
       const status = backgroundSnapshotToolStatus(event)
         ?? normalizeToolCallStatus(event.status)
         ?? (event.ok === true ? "success" : "failed");
@@ -892,6 +925,7 @@ export function normalizeExecutionEvent(event: ExecutionEvent): NormalizedToolEv
         target: asTargetView(event.targetView),
         runtime: str(event.runtime),
         output: asOutputView(event.outputView),
+        backgroundHandle,
         semantics: asSemanticsView(event.semanticsView),
         error: str(event.error),
         repairGroupId: str(event.repairGroupId),
@@ -951,11 +985,10 @@ function appendProse(
   prose: string,
   kind: "progress" | "reasoning",
 ): ToolTimeline {
-  let content = prose.trim();
-  if (!content) return timeline;
-  if (kind === "progress" && content.length > TIMELINE_STRING_CAPS.progressChars) {
-    content = `${content.slice(0, TIMELINE_STRING_CAPS.progressChars).trimEnd()} …`;
-  }
+  // Ordinary output keeps its exact source: trimming can destroy indented
+  // code, and truncating can leave a code fence or diagram unterminated.
+  const content = kind === "progress" ? prose : prose.trim();
+  if (!content.trim()) return timeline;
   return {
     ...timeline,
     items: [...timeline.items, { kind, id: makeId(kind), content }],
@@ -1053,6 +1086,7 @@ function createRowFromEvent(event: NormalizedToolLifecycleEvent): ToolCall {
     correlation: event.correlation,
     runtime: "runtime" in event ? event.runtime : undefined,
     output: "output" in event ? event.output : undefined,
+    backgroundHandle: "backgroundHandle" in event ? event.backgroundHandle : undefined,
     semantics: "semantics" in event ? event.semantics : undefined,
     error: "error" in event ? event.error : undefined,
     permission: "permission" in event ? event.permission : undefined,
@@ -1079,17 +1113,21 @@ function mergeRow(row: ToolCall, event: NormalizedToolLifecycleEvent): ToolCall 
   const status = nextStatus(row.status, candidate, event.kind === "executed");
   const lastEventSeq =
     event.seq !== undefined ? Math.max(row.lastEventSeq ?? 0, event.seq) : row.lastEventSeq;
+  const target = ("target" in event && event.target) || row.target;
   return capToolCallStrings({
     ...row,
     status,
     toolName: ("toolName" in event && event.toolName) || row.toolName,
-    target: ("target" in event && event.target) || row.target,
+    target: row.target.activityTitle && target.activityTitle !== row.target.activityTitle
+      ? { ...target, activityTitle: row.target.activityTitle }
+      : target,
     // PermissionDetail only ever comes from permissionRequested; the executed
     // event's bare permission string must not clobber the rich detail.
     permission: ("permission" in event && event.permission) || row.permission,
     origin: ("origin" in event && str((event as unknown as Record<string, unknown>).origin)) || row.origin,
     runtime: ("runtime" in event && event.runtime) || row.runtime,
     output: ("output" in event && event.output) || row.output,
+    backgroundHandle: ("backgroundHandle" in event && event.backgroundHandle) || row.backgroundHandle,
     semantics: ("semantics" in event && event.semantics) || row.semantics,
     error: ("error" in event && event.error) || row.error,
     repairGroupId: ("repairGroupId" in event && event.repairGroupId) || row.repairGroupId,
@@ -1281,8 +1319,8 @@ export function persistedAnchorToEvent(
     !record.sessionId ||
     !record.anchorId ||
     !record.requestId ||
-    !record.runId ||
-    !record.route ||
+    // Older backend summaries omit runId/route; neither field is necessary
+    // to identify an anchor (session + request + anchorId is authoritative).
     !record.createdAt ||
     !Number.isFinite(record.segmentIndex) ||
     record.segmentIndex <= 0
@@ -1614,10 +1652,6 @@ export const TIMELINE_STRING_CAPS = {
   /** Command previews and error strings. */
   commandChars: 2_000,
   errorChars: 4_000,
-  /** Non-reasoning progress prose per item at ingestion. */
-  progressChars: 20_000,
-  /** Progress prose retained outside the full-retention window. */
-  prunedProgressChars: 280,
 } as const;
 
 function capString(value: string | undefined, max: number): string | undefined {
@@ -1721,13 +1755,8 @@ export function pruneTimelineForRetention(
   let changed = false;
   const items = timeline.items.map((item, index) => {
     if (index >= boundary) return item;
-    if (item.kind === "reasoning") {
+    if (item.kind === "reasoning" || item.kind === "progress") {
       return item;
-    }
-    if (item.kind === "progress") {
-      if (item.content.length <= TIMELINE_STRING_CAPS.prunedProgressChars) return item;
-      changed = true;
-      return { ...item, content: `${item.content.slice(0, TIMELINE_STRING_CAPS.prunedProgressChars).trimEnd()} …` };
     }
     // A generated image outside the recent window drops its frame: half a
     // megabyte of base64 per image is exactly the unbounded retention this
@@ -1750,6 +1779,85 @@ export function pruneTimelineForRetention(
     return { ...item, tools };
   });
   return changed ? { ...timeline, items } : timeline;
+}
+
+/** A detached live chat can have newer local narration than its session JSON,
+ * while Rust's session load can have recovered missing terminal tool calls
+ * from the execution log. Keep the live presentation but merge the durable
+ * rows by toolCallId; never replace live tool work with an older checkpoint. */
+export function mergeDurableToolTimeline(
+  held: ToolTimeline | undefined,
+  recovered: ToolTimeline | undefined,
+): ToolTimeline | undefined {
+  if (!recovered) return held;
+  if (!held) return recovered;
+  if (held.host.messageId !== recovered.host.messageId ||
+      (held.host.requestId && recovered.host.requestId && held.host.requestId !== recovered.host.requestId)) {
+    return held;
+  }
+  let items = held.items;
+  let changed = false;
+  const terminal = new Set<ToolCallStatus>(["success", "failed", "lost", "denied", "blocked", "review", "redirect", "cancelled", "repaired"]);
+  const durableRows = new Map<string, ToolCall>();
+  for (const group of recovered.items) {
+    if (group.kind !== "toolGroup") continue;
+    for (const row of group.tools) durableRows.set(row.toolCallId, row);
+  }
+  items = items.map((item) => {
+    if (item.kind !== "toolGroup") return item;
+    let updated = false;
+    const tools = item.tools.map((row) => {
+      const durable = durableRows.get(row.toolCallId);
+      if (!durable || terminal.has(row.status) || !terminal.has(durable.status)) return row;
+      updated = true;
+      return { ...row, status: durable.status, updatedAt: durable.updatedAt,
+        output: row.output ?? durable.output };
+    });
+    if (!updated) return item;
+    changed = true;
+    return { ...item, tools };
+  });
+  const seen = new Set(items.flatMap((item) => item.kind === "toolGroup" ? item.tools.map((tool) => tool.toolCallId) : []));
+  for (const [index, group] of recovered.items.entries()) {
+    if (group.kind !== "toolGroup") continue;
+    const missing = group.tools.filter((row) => !seen.has(row.toolCallId));
+    if (!missing.length) continue;
+    for (const row of missing) seen.add(row.toolCallId);
+    const existingGroupIndex = items.findIndex((item) => item.kind === "toolGroup" && item.id === group.id);
+    if (existingGroupIndex !== -1) {
+      items = items.map((item, i) => i === existingGroupIndex && item.kind === "toolGroup"
+        ? { ...item, tools: [...item.tools, ...missing] } : item);
+    } else {
+      const followingToolIds = new Set(recovered.items.slice(index + 1).flatMap((item) =>
+        item.kind === "toolGroup" ? item.tools.map((tool) => tool.toolCallId) : []));
+      const followingIndex = items.findIndex((item) => item.kind === "toolGroup" &&
+        item.tools.some((tool) => followingToolIds.has(tool.toolCallId)));
+      const lastGroupIndex = items.reduce((last, item, itemIndex) =>
+        item.kind === "toolGroup" ? itemIndex : last, -1);
+      const insertAt = followingIndex >= 0 ? followingIndex
+        : lastGroupIndex < 0 ? items.length : lastGroupIndex + 1;
+      items = [...items.slice(0, insertAt), { ...group, tools: missing }, ...items.slice(insertAt)];
+    }
+    changed = true;
+  }
+  // Rust's durable worker checkpoint now saves ordered reasoning rows too.
+  // The live renderer gives these rows different IDs, so compare their actual
+  // content before inserting; otherwise a background reconcile duplicates
+  // every reasoning update in an active chat.
+  for (const [index, row] of recovered.items.entries()) {
+    if (row.kind !== "reasoning" || !row.content.trim()) continue;
+    if (items.some((item) => item.kind === "reasoning"
+      && (item.id === row.id || item.content === row.content
+        || item.content.startsWith(row.content)))) continue;
+    const followingToolIds = new Set(recovered.items.slice(index + 1).flatMap((item) =>
+      item.kind === "toolGroup" ? item.tools.map((tool) => tool.toolCallId) : []));
+    const nextGroup = items.findIndex((item) => item.kind === "toolGroup"
+      && item.tools.some((tool) => followingToolIds.has(tool.toolCallId)));
+    const insertAt = nextGroup < 0 ? items.length : nextGroup;
+    items = [...items.slice(0, insertAt), row, ...items.slice(insertAt)];
+    changed = true;
+  }
+  return changed ? pruneTimelineForRetention({ ...held, items }) : held;
 }
 
 export function progressItems(timeline: ToolTimeline): Array<{ id: string; content: string }> {

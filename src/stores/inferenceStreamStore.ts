@@ -12,12 +12,14 @@ import {
   type InferenceErrorPayload,
   type InferenceTokenPayload } from "../ipc/inference";
 import type { UnlistenFn } from "@tauri-apps/api/event";
+import { acquireEventListener, releaseEventListeners } from "../ipc/eventListenerAcquisition";
 import type { InteractionMode } from "./chatHistoryStore";
 import {
   isMidStreamTransportFailurePayload,
   isStreamResetToken,
 } from "../ipc/inference";
 import { foregroundRequestForSession, useSessionRuntimeStore } from "./sessionRuntimeStore";
+import { inferenceFailureMessage } from "../lib/inferenceFailureMessage";
 import { useStreamingMessageStore } from "./streamingMessageStore";
 
 /** Rewind one run's accumulators (and its streaming-message record) to the
@@ -62,6 +64,7 @@ export interface InferenceStreamRun {
 interface StreamOptions {
   cancelOnFirstToken?: boolean;
   onToken?: (payload: InferenceTokenPayload, run: InferenceStreamRun) => void;
+  onError?: (payload: InferenceErrorPayload, run: InferenceStreamRun) => void;
   /** Fired when a typed mid-stream transport failure arrives, BEFORE the
    *  invoke promise rejects — the window in which uncommitted abandoned-pass
    *  stream state must be rewound so crash checkpoints cannot persist it. */
@@ -154,11 +157,7 @@ function wait(ms: number): Promise<void> {
 }
 
 export function formatError(error: unknown): string {
-  if (error instanceof Error) return error.message;
-  if (typeof error === "object" && error && "message" in error) {
-    return String((error as { message: unknown }).message);
-  }
-  return String(error);
+  return inferenceFailureMessage(error);
 }
 
 export const useInferenceStreamStore = create<InferenceStreamStore>((set, get) => ({
@@ -224,7 +223,9 @@ export const useInferenceStreamStore = create<InferenceStreamStore>((set, get) =
       });
     }
 
-    const tokenUnlisten = await listenInferenceTokens((payload) => {
+    const acquiredListeners: UnlistenFn[] = [];
+    try {
+    const tokenUnlisten = await acquireEventListener(acquiredListeners, () => listenInferenceTokens((payload) => {
       if (payload.requestId !== requestId) return;
       const kind = payload.kind ?? "content";
       // Mid-stream transport recovery: the backend re-sends the interrupted
@@ -259,9 +260,9 @@ export const useInferenceStreamStore = create<InferenceStreamStore>((set, get) =
       if (options.cancelOnFirstToken && run.tokenCount === 1 && sessionId) {
         void inferenceCancel(requestId, sessionId);
       }
-    });
+    }));
 
-    const doneUnlisten = await listenInferenceDone((payload) => {
+    const doneUnlisten = await acquireEventListener(acquiredListeners, () => listenInferenceDone((payload) => {
       if (payload.requestId !== requestId) return;
       run.done = payload;
       run.doneAt = Date.now();
@@ -269,9 +270,9 @@ export const useInferenceStreamStore = create<InferenceStreamStore>((set, get) =
       if (isCurrent()) publishRun();
       retireRuntime();
       removeRun();
-    });
+    }));
 
-    const errorUnlisten = await listenInferenceErrors((payload) => {
+    const errorUnlisten = await acquireEventListener(acquiredListeners, () => listenInferenceErrors((payload) => {
       if (payload.requestId !== requestId) return;
       // Typed mid-stream transport failure (including exhausted recovery):
       // rewind uncommitted abandoned-pass state BEFORE the awaiting caller's
@@ -283,7 +284,8 @@ export const useInferenceStreamStore = create<InferenceStreamStore>((set, get) =
       }
       run.errors.push(payload);
       run.errorAt ??= Date.now();
-      run.error = payload.error;
+      run.error = inferenceFailureMessage(payload.error, payload);
+      options.onError?.(payload, run);
       run.status = "error";
       if (isCurrent()) publishRun();
       retireRuntime();
@@ -293,9 +295,18 @@ export const useInferenceStreamStore = create<InferenceStreamStore>((set, get) =
       // cleanup already complete.
       resolveTerminalErrorEvent?.();
       resolveTerminalErrorEvent = null;
-    });
+    }));
 
     unlistenersByRequest.set(requestId, [tokenUnlisten, doneUnlisten, errorUnlisten]);
+    } catch (error) {
+      // All three listeners must be acquired before invocation. If listener
+      // registration fails mid-sequence, release the earlier registrations
+      // immediately, not only on the later inferenceGenerate finally path.
+      releaseEventListeners(acquiredListeners);
+      retireRuntime();
+      removeRun();
+      throw error;
+    }
     run.commandStartedAt = Date.now();
     run.subscribedBeforeCommand = run.subscribedAt <= run.commandStartedAt;
 
@@ -399,8 +410,9 @@ export const useInferenceStreamStore = create<InferenceStreamStore>((set, get) =
       streamingMessageId: options.hostMessageId,
     });
 
+    const acquiredListeners: UnlistenFn[] = [];
     try {
-      const tokenUnlisten = await listenInferenceTokens((payload) => {
+      const tokenUnlisten = await acquireEventListener(acquiredListeners, () => listenInferenceTokens((payload) => {
         if (payload.requestId !== requestId || !isCurrent()) return;
         // streamReset is control state, not provider output: rewind the
         // attached run to the committed tool-round boundary (same committed-
@@ -418,16 +430,16 @@ export const useInferenceStreamStore = create<InferenceStreamStore>((set, get) =
         else if (kind === "toolCall") run.toolCallContent += payload.token;
         else run.content += payload.token;
         options.onToken?.(payload, run);
-      });
-      const doneUnlisten = await listenInferenceDone((payload) => {
+      }));
+      const doneUnlisten = await acquireEventListener(acquiredListeners, () => listenInferenceDone((payload) => {
         if (payload.requestId !== requestId || !isCurrent()) return;
         run.done = payload;
         run.doneAt = Date.now();
         run.status = payload.finishReason === "abort" ? "cancelled" : "done";
         options.onDone?.(payload, run);
         retire();
-      });
-      const errorUnlisten = await listenInferenceErrors((payload) => {
+      }));
+      const errorUnlisten = await acquireEventListener(acquiredListeners, () => listenInferenceErrors((payload) => {
         if (payload.requestId !== requestId || !isCurrent()) return;
         // Same deterministic rewind as startStream: exhausted recovery must
         // not leave abandoned-pass partials in attached worker surfaces.
@@ -441,7 +453,7 @@ export const useInferenceStreamStore = create<InferenceStreamStore>((set, get) =
         run.status = "error";
         options.onError?.(payload, run);
         retire();
-      });
+      }));
       if (!isCurrent()) {
         await tokenUnlisten();
         await doneUnlisten();
@@ -451,6 +463,7 @@ export const useInferenceStreamStore = create<InferenceStreamStore>((set, get) =
       unlistenersByRequest.set(requestId, [tokenUnlisten, doneUnlisten, errorUnlisten]);
       return run;
     } catch (error) {
+      releaseEventListeners(acquiredListeners);
       retire();
       throw error;
     }

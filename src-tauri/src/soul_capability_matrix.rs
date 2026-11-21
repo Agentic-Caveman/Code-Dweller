@@ -23,6 +23,7 @@ const BROWSER_AND_DEBUG_TOOLS: &[&str] = &[
     "browser_navigate",
     "browser_open_local",
     "browser_scrape",
+    "browser_read_page",
     "browser_search",
     "browser_screenshot",
     "browser_snapshot",
@@ -33,6 +34,7 @@ const BROWSER_AND_DEBUG_TOOLS: &[&str] = &[
     "browser_press_key",
     "browser_wait_for",
     "browser_tabs",
+    "browser_set_viewport",
     "debug_attach",
     "debug_dom",
     "debug_console",
@@ -46,10 +48,10 @@ const BROWSER_AND_DEBUG_TOOLS: &[&str] = &[
 const WEB_BROWSER_AND_DEBUG_TOOLS: &[&str] = &[
     "tavily_search",
     "brave_search",
-    "duckduckgo_search",
     "browser_navigate",
     "browser_open_local",
     "browser_scrape",
+    "browser_read_page",
     "browser_search",
     "browser_screenshot",
     "browser_snapshot",
@@ -60,6 +62,7 @@ const WEB_BROWSER_AND_DEBUG_TOOLS: &[&str] = &[
     "browser_press_key",
     "browser_wait_for",
     "browser_tabs",
+    "browser_set_viewport",
     "debug_attach",
     "debug_dom",
     "debug_console",
@@ -233,7 +236,8 @@ fn semantic_effect_for_tool(
     tool: &str,
 ) -> Option<SemanticAuthority> {
     match tool {
-        "read_file"
+        "skill_invoke"
+        | "read_file"
         | "read_file_range"
         | "read_around_match"
         | "read_json"
@@ -241,18 +245,22 @@ fn semantic_effect_for_tool(
         | "watch_file"
         | "git_status"
         | "git_diff"
-        | "git_branches" => Some(SemanticAuthority::ProjectRead),
+        | "git_branches"
+        | "get_symbols_overview" => Some(SemanticAuthority::ProjectRead),
         "search_files" | "list_directory" | "search_large_file" | "watch_directory" => {
             Some(SemanticAuthority::ProjectSearch)
         }
+        "find_symbol" | "find_references" => Some(SemanticAuthority::ProjectSearch),
+        "rename_symbol" => mutation_authority(capability),
         "write_file" | "write_file_chunked" | "edit_file" => mutation_authority(capability),
         "run_command"
         | "read_command_job"
         | "read_command_output"
+        | "wait_command_job"
         | "stop_command_job"
         | "run_process_check" => Some(SemanticAuthority::CommandExecute),
         "validate_project" => Some(SemanticAuthority::ValidationExecute),
-        "tavily_search" | "brave_search" | "duckduckgo_search" | "http_request" => {
+        "tavily_search" | "brave_search" | "http_request" => {
             Some(SemanticAuthority::WebSearch)
         }
         tool if tool.starts_with("browser_") => Some(SemanticAuthority::BrowserControl),
@@ -423,6 +431,7 @@ pub static SOUL_CAPABILITY_MATRIX: &[SoulCapability] = &[
         allowed_output_kinds: &["the_cave", "source_root_write", "none"],
         granted_tools: &[
             "read_file",
+            "skill_invoke",
             "read_file_range",
             "read_around_match",
             "read_json",
@@ -437,6 +446,10 @@ pub static SOUL_CAPABILITY_MATRIX: &[SoulCapability] = &[
             "watch_directory",
             "search_large_file",
             "read_large_file_range",
+            "get_symbols_overview",
+            "find_symbol",
+            "find_references",
+            "rename_symbol",
             "git_status",
             "git_diff",
             "git_branches",
@@ -449,6 +462,7 @@ pub static SOUL_CAPABILITY_MATRIX: &[SoulCapability] = &[
             // its scope refused.
             "read_command_job",
             "read_command_output",
+            "wait_command_job",
             "stop_command_job",
             "run_process_check",
             "http_request",
@@ -474,6 +488,7 @@ pub static SOUL_CAPABILITY_MATRIX: &[SoulCapability] = &[
         allowed_output_kinds: &["the_cave", "none"],
         granted_tools: &[
             "read_file",
+            "skill_invoke",
             "read_file_range",
             "read_around_match",
             "read_json",
@@ -488,16 +503,19 @@ pub static SOUL_CAPABILITY_MATRIX: &[SoulCapability] = &[
             "edit_file",
             "search_large_file",
             "read_large_file_range",
+            "get_symbols_overview",
+            "find_symbol",
+            "find_references",
         ],
         artifact_write_tools: &[],
         forbidden_tools: &[
             "run_command",
             "tavily_search",
             "brave_search",
-            "duckduckgo_search",
             "browser_navigate",
             "browser_open_local",
             "browser_scrape",
+            "browser_read_page",
             "browser_search",
             "browser_screenshot",
             "browser_snapshot",
@@ -508,6 +526,7 @@ pub static SOUL_CAPABILITY_MATRIX: &[SoulCapability] = &[
             "browser_press_key",
             "browser_wait_for",
             "browser_tabs",
+            "browser_set_viewport",
             "debug_attach",
             "debug_dom",
             "debug_console",
@@ -537,6 +556,7 @@ pub static SOUL_CAPABILITY_MATRIX: &[SoulCapability] = &[
         allowed_output_kinds: &["the_cave", "none"],
         granted_tools: &[
             "read_file",
+            "skill_invoke",
             "read_json",
             "search_files",
             "list_directory",
@@ -544,6 +564,9 @@ pub static SOUL_CAPABILITY_MATRIX: &[SoulCapability] = &[
             "search_large_file",
             "read_file_range",
             "read_around_match",
+            "get_symbols_overview",
+            "find_symbol",
+            "find_references",
             "tavily_search",
         ],
         // Artifact writes are conditional on task output scope.
@@ -568,6 +591,7 @@ pub static SOUL_CAPABILITY_MATRIX: &[SoulCapability] = &[
         allowed_output_kinds: &["the_cave", "source_root_write", "none"],
         granted_tools: &[
             "read_file",
+            "skill_invoke",
             "read_file_range",
             "read_around_match",
             "read_json",
@@ -580,10 +604,15 @@ pub static SOUL_CAPABILITY_MATRIX: &[SoulCapability] = &[
             "validate_project",
             "search_large_file",
             "read_large_file_range",
+            "get_symbols_overview",
+            "find_symbol",
+            "find_references",
+            "rename_symbol",
             // Same rule as CODING: `run_command` without these can start
             // background work it cannot poll, verify or stop.
             "read_command_job",
             "read_command_output",
+            "wait_command_job",
             "stop_command_job",
             "run_process_check",
             "http_request",
@@ -618,10 +647,10 @@ pub static SOUL_CAPABILITY_MATRIX: &[SoulCapability] = &[
             "read_large_file_range",
             "tavily_search",
             "brave_search",
-            "duckduckgo_search",
             "browser_navigate",
             "browser_open_local",
             "browser_scrape",
+            "browser_read_page",
             "browser_search",
             "browser_screenshot",
             "browser_snapshot",
@@ -632,6 +661,7 @@ pub static SOUL_CAPABILITY_MATRIX: &[SoulCapability] = &[
             "browser_press_key",
             "browser_wait_for",
             "browser_tabs",
+            "browser_set_viewport",
             "debug_attach",
             "debug_dom",
             "debug_console",
@@ -656,6 +686,7 @@ pub static SOUL_CAPABILITY_MATRIX: &[SoulCapability] = &[
             "browser_navigate",
             "browser_open_local",
             "browser_scrape",
+            "browser_read_page",
             "browser_search",
             "browser_screenshot",
             "browser_snapshot",
@@ -666,6 +697,7 @@ pub static SOUL_CAPABILITY_MATRIX: &[SoulCapability] = &[
             "browser_press_key",
             "browser_wait_for",
             "browser_tabs",
+            "browser_set_viewport",
             "debug_attach",
             "debug_dom",
             "debug_console",
@@ -1017,6 +1049,7 @@ mod tests {
         const FOLLOW_THROUGH: &[&str] = &[
             "read_command_job",
             "read_command_output",
+            "wait_command_job",
             "stop_command_job",
             "run_process_check",
             "http_request",
@@ -1070,6 +1103,25 @@ mod tests {
         assert!(authority.contains(SemanticAuthority::ProjectRead));
         assert!(authority.contains(SemanticAuthority::ProjectSearch));
         assert!(!authority.may_mutate_project_or_execute());
+    }
+
+    #[test]
+    fn inspect_profile_exposes_semantic_reads_but_not_rename_or_shell() {
+        let ceiling = all_permitted_tools("GENERALIST")
+            .into_iter()
+            .map(str::to_string)
+            .collect::<Vec<_>>();
+        let inspected = attenuate_tools_for_profile(
+            "GENERALIST",
+            &ceiling,
+            DelegationProfile::Inspect,
+        )
+        .unwrap();
+        for tool in ["get_symbols_overview", "find_symbol", "find_references"] {
+            assert!(inspected.iter().any(|allowed| allowed == tool), "missing {tool}");
+        }
+        assert!(!inspected.iter().any(|tool| tool == "rename_symbol"));
+        assert!(!inspected.iter().any(|tool| tool == "run_command"));
     }
 
     #[test]

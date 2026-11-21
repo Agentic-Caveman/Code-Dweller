@@ -131,7 +131,7 @@ pub(crate) fn review_delivery_allowed(app: &AppHandle, paths: &CodeDwellerPaths,
         .map(|(_, reference)| reference.target.clone()).collect::<Vec<_>>()).unwrap_or_default();
     if included.is_empty() {
         return reference_id.is_none() && (text.starts_with("Could not process that command:")
-            || command.is_none_or(|cmd| !cmd.starts_with("/plan ") && (cmd != "/requests" || text == "No pending decisions in your granted sessions.")));
+            || command.is_none_or(|cmd| !cmd.starts_with("/plan ") && (cmd != "/requests" || text == "No pending decisions in the connected session.")));
     }
     let Ok(current) = pending(app, paths, route) else { return false; };
     included.iter().all(|target| current.iter().any(|candidate| identity(candidate) == identity(target)))
@@ -149,7 +149,7 @@ pub(crate) fn handle_command(app: &AppHandle, paths: &CodeDwellerPaths, receipt:
     let command = words.next().unwrap_or("").to_ascii_lowercase();
     if command == "/requests" {
         let views = summaries(app, paths, &route)?;
-        return Ok(if views.is_empty() { "No pending decisions in your granted sessions.".into() }
+        return Ok(if views.is_empty() { "No pending decisions in the connected session.".into() }
             else { views.into_iter().map(|(_, text)| text).collect::<Vec<_>>().join("\n\n") });
     }
     let id = words.next().ok_or_else(|| failed("Use /requests, then provide the exact reference from its message."))?;

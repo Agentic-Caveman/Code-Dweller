@@ -16,6 +16,7 @@ export const CODE_MODE_COMMANDS = {
   appliedDiffs: "applied_diffs",
   acknowledgeAppliedDiff: "acknowledge_applied_diff",
   readWorkspaceFile: "read_workspace_file",
+  readAdditionalCitationFile: "read_additional_citation_file",
   readOutputArtifact: "read_output_artifact",
   registerPendingDiff: "register_pending_diff",
   acceptDiff: "accept_diff",
@@ -27,8 +28,10 @@ export const CODE_MODE_COMMANDS = {
   undoAssistantTurn: "undo_assistant_turn",
   turnEditDiffPage: "turn_edit_diff_page",
   workspaceGitDiff: "workspace_git_diff",
+  workspaceGitRecentCommits: "workspace_git_recent_commits",
   workspaceGitStatus: "workspace_git_status",
   workspaceGitActionState: "workspace_git_action_state",
+  workspaceGitReviewFile: "workspace_git_review_file",
   workspaceGitCommit: "workspace_git_commit",
   workspaceGitPush: "workspace_git_push",
   workspaceGitCreatePr: "workspace_git_create_pr",
@@ -37,6 +40,7 @@ export const CODE_MODE_COMMANDS = {
   workspaceGitCreateAndCheckoutBranch: "workspace_git_create_and_checkout_branch",
   workspaceAbsolutePath: "workspace_absolute_path",
   revealWorkspacePath: "reveal_workspace_path",
+  openWorkspaceFileDefault: "open_workspace_file_default",
 } as const;
 
 export async function codeModeReleaseWorkspaceWatch(sessionId: string, consumerId?: string): Promise<void> {
@@ -226,6 +230,8 @@ export interface WorkspaceGitDiffFile {
 
 export interface WorkspaceGitDiff {
   scopeKind: "file" | "folder" | "all";
+  view?: "uncommitted" | "unstaged" | "staged" | "committed" | "branch";
+  commitOid?: string | null;
   /** Pinned patch baseline; "(initial)" for an unborn repository. */
   headOid?: string;
   path?: string | null;
@@ -261,9 +267,23 @@ export interface WorkspaceGitActionFile {
   stagedRemovedLines: number;
 }
 
+export interface GitReviewedFile {
+  path: string;
+  revision: string;
+  contentHash: string;
+  reviewReceipt: string;
+}
+
+export interface GitFileReview extends GitReviewedFile {
+  diff: string;
+  includeUnstaged: boolean;
+}
+
 export interface WorkspaceGitActionState {
   status: WorkspaceGitStatus;
   files: WorkspaceGitActionFile[];
+  /** Accepted session-family edits whose entire current file requires review. */
+  reviewRequiredFiles: WorkspaceGitActionFile[];
   excludedCount: number;
   excludedFiles: WorkspaceGitActionFile[];
   canCommit: boolean;
@@ -393,14 +413,17 @@ export async function codeModeReadWorkspaceFile(path: string, sessionId?: string
   return invoke<WorkspaceFileContent>(CODE_MODE_COMMANDS.readWorkspaceFile, { path, ...sessionScope(sessionId) });
 }
 
+export async function codeModeReadAdditionalCitationFile(path: string, sessionId: string): Promise<WorkspaceFileContent> {
+  return invoke<WorkspaceFileContent>(CODE_MODE_COMMANDS.readAdditionalCitationFile, { path, sessionId });
+}
+
 /**
  * Reads a produced deliverable by absolute path for the Artifacts-card preview.
- * Bound to the run's output roots (the_cave / source root) rather than the
- * selected workspace root, so previews work even when the deliverable was
- * written outside a user-chosen code-mode root.
+ * The backend resolves the owner session's persisted project root and app output
+ * roots, so an external project report remains previewable after recovery.
  */
-export async function codeModeReadOutputArtifact(path: string): Promise<WorkspaceFileContent> {
-  return invoke<WorkspaceFileContent>(CODE_MODE_COMMANDS.readOutputArtifact, { path });
+export async function codeModeReadOutputArtifact(path: string, sessionId: string): Promise<WorkspaceFileContent> {
+  return invoke<WorkspaceFileContent>(CODE_MODE_COMMANDS.readOutputArtifact, { path, sessionId });
 }
 
 export async function codeModeRegisterPendingDiff(
@@ -462,15 +485,26 @@ export async function codeModeTurnEditDiffPage(
 
 export async function codeModeWorkspaceGitDiff(
   scope: GitDiffScopeInput,
-  options: { maxBytes?: number; cursor?: string | null } = {},
+  options: { maxBytes?: number; cursor?: string | null; view?: "uncommitted" | "unstaged" | "staged" | "committed" | "branch"; commitOid?: string | null } = {},
   sessionId?: string | null,
 ): Promise<WorkspaceGitDiff> {
   return invoke<WorkspaceGitDiff>(CODE_MODE_COMMANDS.workspaceGitDiff, {
     scope,
     ...(options.maxBytes === undefined ? {} : { maxBytes: options.maxBytes }),
     ...(options.cursor ? { cursor: options.cursor } : {}),
+    ...(options.view ? { view: options.view } : {}),
+    ...(options.commitOid ? { commitOid: options.commitOid } : {}),
     ...sessionScope(sessionId),
   });
+}
+
+export interface GitRecentCommit {
+  oid: string;
+  subject: string;
+}
+
+export async function codeModeWorkspaceGitRecentCommits(sessionId?: string | null): Promise<GitRecentCommit[]> {
+  return invoke<GitRecentCommit[]>(CODE_MODE_COMMANDS.workspaceGitRecentCommits, sessionScope(sessionId));
 }
 
 export async function codeModeWorkspaceAbsolutePath(path: string, sessionId?: string | null): Promise<string> {
@@ -481,12 +515,42 @@ export async function codeModeRevealWorkspacePath(path: string, sessionId?: stri
   return invoke<void>(CODE_MODE_COMMANDS.revealWorkspacePath, { path, ...sessionScope(sessionId) });
 }
 
-export async function codeModeWorkspaceGitStatus(sessionId?: string | null): Promise<WorkspaceGitStatus> {
-  return invoke<WorkspaceGitStatus>(CODE_MODE_COMMANDS.workspaceGitStatus, sessionScope(sessionId));
+export async function codeModeActOnAdditionalCitationFile(path: string, sessionId: string, action: "reveal" | "open-default"): Promise<void> {
+  return invoke<void>("act_on_additional_citation_file", { path, sessionId, action });
+}
+
+/** A human-clicked, read-only citation preview. The host validates source
+ * session identity and the user's already approved viewing roots; this is
+ * not a tool or a permission grant to a delegated run. */
+export async function codeModeReadUserCitationFile(path: string, sourceSessionId: string): Promise<WorkspaceFileContent> {
+  return invoke<WorkspaceFileContent>("read_user_citation_file", { path, sourceSessionId });
+}
+
+export async function codeModeActOnUserCitationFile(path: string, sourceSessionId: string, action: "reveal" | "open-default"): Promise<void> {
+  return invoke<void>("act_on_user_citation_file", { path, sourceSessionId, action });
+}
+
+export async function codeModeOpenWorkspaceFileDefault(path: string, sessionId?: string | null): Promise<void> {
+  return invoke<void>(CODE_MODE_COMMANDS.openWorkspaceFileDefault, { path, ...sessionScope(sessionId) });
+}
+
+export async function codeModeWorkspaceGitStatus(sessionId?: string | null): Promise<WorkspaceGitStatus | null> {
+  return invoke<WorkspaceGitStatus | null>(CODE_MODE_COMMANDS.workspaceGitStatus, sessionScope(sessionId));
 }
 
 export function codeModeWorkspaceGitActionState(sessionId: string): Promise<WorkspaceGitActionState> {
   return invoke<WorkspaceGitActionState>(CODE_MODE_COMMANDS.workspaceGitActionState, { sessionId });
+}
+
+export function codeModeWorkspaceGitReviewFile(
+  sessionId: string,
+  path: string,
+  includeUnstaged: boolean,
+  expectedRevision: string,
+): Promise<GitFileReview> {
+  return invoke<GitFileReview>(CODE_MODE_COMMANDS.workspaceGitReviewFile, {
+    sessionId, path, includeUnstaged, expectedRevision,
+  });
 }
 
 export function codeModeWorkspaceGitCommit(
@@ -494,8 +558,11 @@ export function codeModeWorkspaceGitCommit(
   message: string,
   includeUnstaged: boolean,
   expectedRevision: string,
+  reviewedPaths: string[] = [],
+  reviewedFiles: GitReviewedFile[] = [],
+  selectedAutomatic?: string[],
 ): Promise<WorkspaceGitStatus> {
-  return invoke<WorkspaceGitStatus>(CODE_MODE_COMMANDS.workspaceGitCommit, { sessionId, message, includeUnstaged, expectedRevision });
+  return invoke<WorkspaceGitStatus>(CODE_MODE_COMMANDS.workspaceGitCommit, { sessionId, message, includeUnstaged, expectedRevision, reviewedPaths, reviewedFiles, selectedAutomatic: selectedAutomatic ?? null });
 }
 
 export function codeModeWorkspaceGitPush(
@@ -516,6 +583,7 @@ export function codeModeWorkspaceGitCreatePr(
   baseBranch: string,
   title: string,
   expectedRevision: string,
+  body = "",
 ): Promise<WorkspaceGitPrResult> {
   return invoke<WorkspaceGitPrResult>(CODE_MODE_COMMANDS.workspaceGitCreatePr, {
     sessionId,
@@ -523,11 +591,12 @@ export function codeModeWorkspaceGitCreatePr(
     baseBranch,
     title,
     expectedRevision,
+    body,
   });
 }
 
-export async function codeModeWorkspaceGitBranches(sessionId?: string | null): Promise<WorkspaceGitBranches> {
-  return invoke<WorkspaceGitBranches>(CODE_MODE_COMMANDS.workspaceGitBranches, sessionScope(sessionId));
+export async function codeModeWorkspaceGitBranches(sessionId?: string | null): Promise<WorkspaceGitBranches | null> {
+  return invoke<WorkspaceGitBranches | null>(CODE_MODE_COMMANDS.workspaceGitBranches, sessionScope(sessionId));
 }
 
 export async function codeModeWorkspaceGitCheckoutBranch(branchName: string, sessionId?: string | null): Promise<WorkspaceGitStatus> {

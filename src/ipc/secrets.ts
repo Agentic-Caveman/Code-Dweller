@@ -9,6 +9,7 @@ export const SECRET_COMMANDS = {
   sessionGetState: "secret_session_get_state",
   requestPlaintextGrant: "secret_request_plaintext_grant",
   confirmPlaintextGrant: "secret_confirm_plaintext_grant",
+  confirmNonsecretReview: "secret_confirm_nonsecret_review",
   revaultHandle: "secret_revault_handle",
   discardHandle: "secret_discard_handle",
 } as const;
@@ -19,6 +20,9 @@ export interface SecretScanSummary {
   hadSecrets: boolean;
   count: number;
   kinds: string[];
+  /** Value-free locations in the outgoing message; the backend never sends
+   * raw matching substrings to the renderer for this diagnostic. */
+  locations?: Array<{ kind: string; line: number; column: number; redactedContext?: string; startUtf16?: number; endUtf16?: number }>;
 }
 
 export interface VaultedHandleView {
@@ -107,6 +111,18 @@ export async function secretConfirmPlaintextGrant(input: {
     step: input.step,
     confirmed: input.confirmed,
   });
+}
+
+/** Explicit human false-positive review for the exact outgoing user text.
+ * Does not mark session tainted and does not approve rehydrating existing
+ * vaulted secrets. Backend re-scans, checks the pending request and binds an
+ * exact text digest + destination before permitting that one message. */
+export async function secretConfirmNonsecretReview(input: {
+  sessionId: string;
+  requestId: string;
+  text: string;
+}): Promise<void> {
+  return invoke<void>(SECRET_COMMANDS.confirmNonsecretReview, input);
 }
 
 /** Re-provide a value for an unresolved handle (recovery). */

@@ -3,7 +3,7 @@ use crate::{
     paths::CodeDwellerPaths,
 };
 use chrono::{Local, Utc};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     fs::{self, OpenOptions},
@@ -18,6 +18,114 @@ const NATIVE_WATCHDOG_INTERVAL: Duration = Duration::from_millis(500);
 const NATIVE_WATCHDOG_TIMEOUT_MS: u32 = 250;
 const NATIVE_WATCHDOG_CAPTURE_COOLDOWN: Duration = Duration::from_secs(5);
 static UI_LAG_LOG_LOCK: Mutex<()> = Mutex::new(());
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FrontendErrorRecord {
+    kind: String,
+    occurred_at: String,
+    session_id: Option<String>,
+    message: String,
+    stack: Option<String>,
+    component_stack: Option<String>,
+    source: Option<String>,
+}
+
+#[tauri::command]
+pub fn frontend_error_diagnostics_record(
+    paths: State<'_, CodeDwellerPaths>,
+    record: FrontendErrorRecord,
+) -> CommandResult<()> {
+    append_frontend_error(paths.inner(), record)
+}
+
+fn append_frontend_error(paths: &CodeDwellerPaths, record: FrontendErrorRecord) -> CommandResult<()> {
+    let record_bytes = serde_json::to_vec(&record)
+        .map_err(|err| CommandError::SerializationFailed(err.to_string()))?;
+    if record_bytes.len() > MAX_SAMPLE_BYTES {
+        return Err(CommandError::ExecutionLogWriteFailed(format!(
+            "frontend exception record exceeded {} bytes",
+            MAX_SAMPLE_BYTES
+        )));
+    }
+
+    fs::create_dir_all(&paths.logs).map_err(|err| {
+        CommandError::ExecutionLogWriteFailed(format!(
+            "create frontend diagnostics directory {}: {err}",
+            paths.logs.display()
+        ))
+    })?;
+    let path = paths.logs.join(format!(
+        "frontend-errors-{}.jsonl",
+        Local::now().format("%Y-%m-%d")
+    ));
+    let mut line = serde_json::to_vec(&json!({
+        "schemaVersion": 1,
+        "backendRecordedAt": Utc::now().to_rfc3339(),
+        "record": record,
+    }))
+    .map_err(|err| CommandError::SerializationFailed(err.to_string()))?;
+    line.push(b'\n');
+
+    let _guard = UI_LAG_LOG_LOCK.lock().map_err(|_| {
+        CommandError::ExecutionLogWriteFailed("frontend diagnostics writer lock poisoned".into())
+    })?;
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .map_err(|err| {
+            CommandError::ExecutionLogWriteFailed(format!(
+                "open frontend diagnostics log {}: {err}",
+                path.display()
+            ))
+        })?;
+    file.write_all(&line).map_err(|err| {
+        CommandError::ExecutionLogWriteFailed(format!(
+            "append frontend diagnostics log {}: {err}",
+            path.display()
+        ))
+    })?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod frontend_error_tests {
+    use super::*;
+
+    #[test]
+    fn frontend_errors_are_durable_jsonl_with_session_and_component_stack() {
+        let root = std::env::temp_dir().join(format!(
+            "cd-frontend-errors-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+        let paths = CodeDwellerPaths::from_roots(root.clone(), "test".into(), root.join("project"));
+        append_frontend_error(
+            &paths,
+            FrontendErrorRecord {
+                kind: "react-caught".into(),
+                occurred_at: "2026-11-02T19:42:00Z".into(),
+                session_id: Some("sess-test".into()),
+                message: "render broke".into(),
+                stack: Some("Error: render broke".into()),
+                component_stack: Some("at BrokenMap".into()),
+                source: None,
+            },
+        )
+        .unwrap();
+        let path = paths.logs.join(format!(
+            "frontend-errors-{}.jsonl",
+            Local::now().format("%Y-%m-%d")
+        ));
+        let content = fs::read_to_string(path).unwrap();
+        let line: Value = serde_json::from_str(content.trim_end()).unwrap();
+        assert_eq!(line["record"]["sessionId"], "sess-test");
+        assert_eq!(line["record"]["componentStack"], "at BrokenMap");
+        assert_eq!(line["schemaVersion"], 1);
+        fs::remove_dir_all(root).unwrap();
+    }
+}
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -120,6 +228,7 @@ pub(crate) fn start_native_window_watchdog(app: &tauri::AppHandle, paths: &CodeD
         .name("ui-hang-watchdog".into())
         .spawn(move || {
             let mut last_capture: Option<Instant> = None;
+            let mut last_recovery_capture: Option<Instant> = None;
             let mut hang_started: Option<Instant> = None;
             loop {
                 std::thread::sleep(NATIVE_WATCHDOG_INTERVAL);
@@ -165,6 +274,16 @@ pub(crate) fn start_native_window_watchdog(app: &tauri::AppHandle, paths: &CodeD
                 }
 
                 if let Some(started) = hang_started.take() {
+                    // A busy window may alternate between 250ms timeouts and
+                    // successful probes for minutes. Record representative
+                    // recoveries, not a disk append for every oscillation.
+                    if last_recovery_capture
+                        .map(|at| at.elapsed() < NATIVE_WATCHDOG_CAPTURE_COOLDOWN)
+                        .unwrap_or(false)
+                    {
+                        continue;
+                    }
+                    last_recovery_capture = Some(Instant::now());
                     let sample = json!({
                         "schemaVersion": 1,
                         "capturedAt": Utc::now().to_rfc3339(),

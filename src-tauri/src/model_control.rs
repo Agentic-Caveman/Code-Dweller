@@ -44,6 +44,7 @@ pub struct ModelLibraryEntry {
     pub id: String,
     pub name: String,
     pub path: String,
+    pub read_only: bool,
     pub size_bytes: u64,
     pub size_mb: f64,
     pub last_modified: String,
@@ -498,40 +499,65 @@ pub fn model_control_delete_model(
 ) -> CommandResult<Vec<String>> {
     let paths = paths.inner();
     let status = crate::sidecar::sidecar_status_snapshot(sidecar.inner());
-    if status.loaded && status.model_id == model_id {
+    let mut requested = vec![model_id];
+    if delete_mmproj.unwrap_or(false) {
+        if let Some(mmproj) = mmproj_id.filter(|id| !id.trim().is_empty()) {
+            if !requested.contains(&mmproj) { requested.push(mmproj); }
+        }
+    }
+    if (status.loaded && requested.iter().any(|id| *id == status.model_id))
+        || sidecar.local_server_statuses().iter().any(|server| {
+            server.loaded && requested.iter().any(|id| *id == server.model_id)
+        })
+    {
         return Err(CommandError::ModelControlFailed(
             "Model is currently loaded — unload it before deleting.".to_string(),
         ));
     }
-    let mut deleted = Vec::new();
-    delete_local_model_file(paths, &model_id, &mut deleted)?;
-    if delete_mmproj.unwrap_or(false) {
-        if let Some(mmproj) = mmproj_id.as_deref().filter(|id| !id.trim().is_empty()) {
-            delete_local_model_file(paths, mmproj, &mut deleted)?;
+    // Validate the complete set before deleting any file. A requested
+    // companion projector might belong to a linked, read-only root.
+    let mut targets = Vec::new();
+    for id in &requested {
+        let (path, kind) = crate::model_storage::resolve_registered_model(paths, id)?;
+        if kind == crate::model_storage::ModelRootKind::Additional {
+            return Err(CommandError::ModelControlFailed(
+                "Files from additional model directories are read-only inside Code Dweller.".into(),
+            ));
         }
+        targets.push((id.clone(), path));
+    }
+    let mut deleted = Vec::new();
+    for (id, path) in targets {
+        fs::remove_file(&path)
+            .map_err(|error| CommandError::ModelControlFailed(format!("delete {id}: {error}")))?;
+        deleted.push(id);
     }
     Ok(deleted)
 }
 
-fn delete_local_model_file(
-    paths: &CodeDwellerPaths,
-    model_id: &str,
-    deleted: &mut Vec<String>,
+/// Reveal a catalogued GGUF file in the OS file manager. The renderer sends
+/// only a library-relative model ID; never accept an arbitrary OS path here.
+#[tauri::command]
+pub fn model_control_reveal_model(
+    paths: State<'_, CodeDwellerPaths>,
+    model_id: String,
 ) -> CommandResult<()> {
-    let target = paths.models.join(model_id);
-    if !crate::path_safety::contains(&paths.models, &target) {
-        return Err(CommandError::ModelControlFailed(format!(
-            "refusing to delete outside the models directory: {model_id}"
-        )));
+    let paths = paths.inner();
+    if !list_models(paths)?.iter().any(|model| model.id == model_id) {
+        return Err(CommandError::ModelControlFailed("Model is not in the local library.".into()));
     }
-    if !target.is_file() {
-        return Err(CommandError::ModelControlFailed(format!(
-            "model file not found: {model_id}"
-        )));
-    }
-    fs::remove_file(&target)
-        .map_err(|error| CommandError::ModelControlFailed(format!("delete {model_id}: {error}")))?;
-    deleted.push(model_id.to_string());
+    let (file, _) = crate::model_storage::resolve_registered_model(paths, &model_id)?;
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let parent = file.parent().ok_or_else(|| CommandError::ModelControlFailed("Model has no parent directory.".into()))?;
+    #[cfg(target_os = "windows")]
+    std::process::Command::new("explorer").arg("/select,").arg(&file).spawn()
+        .map_err(|error| CommandError::ModelControlFailed(format!("reveal model in Explorer: {error}")))?;
+    #[cfg(target_os = "macos")]
+    std::process::Command::new("open").arg("-R").arg(&file).spawn()
+        .map_err(|error| CommandError::ModelControlFailed(format!("reveal model in Finder: {error}")))?;
+    #[cfg(all(unix, not(target_os = "macos")))]
+    std::process::Command::new("xdg-open").arg(parent).spawn()
+        .map_err(|error| CommandError::ModelControlFailed(format!("reveal model in file manager: {error}")))?;
     Ok(())
 }
 
@@ -755,14 +781,25 @@ fn modified_ms(metadata: &fs::Metadata) -> u64 {
         .unwrap_or(0)
 }
 
-fn list_models(paths: &CodeDwellerPaths) -> CommandResult<Vec<ModelLibraryEntry>> {
+pub(crate) fn list_models(paths: &CodeDwellerPaths) -> CommandResult<Vec<ModelLibraryEntry>> {
     let mut entries = Vec::new();
     let mut cache = read_header_cache(paths);
     let mut fresh = HeaderCache {
         version: HEADER_CACHE_VERSION,
         ..HeaderCache::default()
     };
-    collect_models(paths, &paths.models, &mut entries, &mut cache, &mut fresh)?;
+    for root in crate::model_storage::model_roots(paths)? {
+        // Missing removable drives must not disable the rest of the library.
+        // Never scan a root that has become a symlink to another location.
+        let Ok(metadata) = fs::symlink_metadata(&root.path) else { continue; };
+        if !metadata.is_dir() || metadata.file_type().is_symlink() { continue; }
+        let Ok(canonical) = root.path.canonicalize() else { continue; };
+        if root.id.is_some()
+            && crate::path_safety::normalize(&canonical.to_string_lossy())
+                != crate::path_safety::normalize(&root.path.to_string_lossy())
+        { continue; }
+        collect_models(&root, &root.path, &mut entries, &mut cache, &mut fresh)?;
+    }
     // Dropping whatever is no longer on disk keeps the file from growing
     // forever, and a write only happens when the scan differed from the cache.
     if fresh.entries != cache.entries {
@@ -773,7 +810,7 @@ fn list_models(paths: &CodeDwellerPaths) -> CommandResult<Vec<ModelLibraryEntry>
 }
 
 fn collect_models(
-    paths: &CodeDwellerPaths,
+    root: &crate::model_storage::ModelRoot,
     dir: &Path,
     entries: &mut Vec<ModelLibraryEntry>,
     cache: &mut HeaderCache,
@@ -789,8 +826,18 @@ fn collect_models(
             CommandError::ModelControlFailed(format!("read model file type: {error}"))
         })?;
         let path = entry.path();
+        // Never cross the selected model root through symlinks, junctions or
+        // other reparse points while scanning. The loader applies the same
+        // canonical containment check before opening a model.
+        let Ok(canonical) = path.canonicalize() else { continue; };
+        if !crate::path_safety::is_within(
+            &crate::path_safety::normalize(&canonical.to_string_lossy()),
+            &crate::path_safety::normalize(&root.path.to_string_lossy()),
+        ) {
+            continue;
+        }
         if file_type.is_dir() {
-            collect_models(paths, &path, entries, cache, fresh)?;
+            collect_models(root, &path, entries, cache, fresh)?;
             continue;
         }
         if !file_type.is_file()
@@ -804,7 +851,12 @@ fn collect_models(
         let metadata = entry.metadata().map_err(|error| {
             CommandError::ModelControlFailed(format!("read model metadata: {error}"))
         })?;
-        let id = relative_model_id(paths, &path)?;
+        let relative = path.strip_prefix(&root.path)
+            .map_err(|error| CommandError::ModelControlFailed(format!("strip model directory prefix: {error}")))?;
+        let id = crate::model_storage::id_for_model(root, relative)?;
+        // Stable root identity belongs in the model ID, but should never
+        // influence branding, quantization or publisher inference.
+        let local_id = relative.to_string_lossy().replace('\\', "/");
         let name = path
             .file_stem()
             .and_then(|value| value.to_str())
@@ -831,12 +883,12 @@ fn collect_models(
             .as_ref()
             .map(|entry| entry.context_length)
             .or_else(|| gguf.as_ref().and_then(|info| info.context_length))
-            .unwrap_or_else(|| infer_context_length(&id));
+            .unwrap_or_else(|| infer_context_length(&local_id));
         let layer_count = cached
             .as_ref()
             .map(|entry| entry.layer_count)
             .or_else(|| gguf.as_ref().and_then(|info| info.block_count))
-            .unwrap_or_else(|| infer_layer_count(&id));
+            .unwrap_or_else(|| infer_layer_count(&local_id));
 
         let metadata_available = cached
             .as_ref()
@@ -844,7 +896,7 @@ fn collect_models(
             .unwrap_or_else(|| gguf.is_some());
         let role = cached.as_ref().map(|entry| entry.role).unwrap_or_else(|| {
             classify_model(
-                &id,
+                &local_id,
                 gguf.as_ref().and_then(|info| info.architecture.as_deref()),
                 gguf.as_ref().and_then(|info| info.general.model_type.as_deref()),
                 gguf.as_ref().and_then(|info| info.block_count),
@@ -859,7 +911,7 @@ fn collect_models(
             .as_ref()
             .map(|entry| entry.quant.clone())
             .unwrap_or_else(|| {
-                let named = infer_quant(&id);
+                let named = infer_quant(&local_id);
                 if named == "GGUF" {
                     // Nothing in the name — the converter may have recorded it,
                     // and failing that the file size measures it.
@@ -874,7 +926,7 @@ fn collect_models(
                         .or_else(|| {
                             measured_bits_per_weight(
                                 size_bytes,
-                                params_label_for(&id, &general_now).as_deref(),
+                                params_label_for(&local_id, &general_now).as_deref(),
                             )
                         })
                         .unwrap_or(named)
@@ -891,15 +943,15 @@ fn collect_models(
             .as_ref()
             .map(|entry| entry.display_name.clone())
             .filter(|value| !value.is_empty())
-            .unwrap_or_else(|| display_name_for(&id, &general));
+            .unwrap_or_else(|| display_name_for(&local_id, &general));
         let params_label = cached
             .as_ref()
             .and_then(|entry| entry.params_label.clone())
-            .or_else(|| params_label_for(&id, &general));
+            .or_else(|| params_label_for(&local_id, &general));
         let organization = cached
             .as_ref()
             .and_then(|entry| entry.organization.clone())
-            .or_else(|| organization_for(&id, &general));
+            .or_else(|| organization_for(&local_id, &general));
         let architecture = cached
             .as_ref()
             .and_then(|entry| entry.architecture.clone())
@@ -919,7 +971,7 @@ fn collect_models(
         let family = cached
             .as_ref()
             .map(|entry| entry.family.clone())
-            .unwrap_or_else(|| infer_family(&id));
+            .unwrap_or_else(|| infer_family(&local_id));
         fresh.entries.insert(
             id.clone(),
             HeaderCacheEntry {
@@ -999,6 +1051,7 @@ fn collect_models(
             layer_count,
             context_length,
             metadata_available,
+            read_only: root.kind == crate::model_storage::ModelRootKind::Additional,
             embedding_length,
             head_count,
             head_count_kv,
@@ -1016,10 +1069,9 @@ fn collect_models(
 }
 
 fn relative_model_id(paths: &CodeDwellerPaths, path: &Path) -> CommandResult<String> {
-    let relative = path.strip_prefix(&paths.models).map_err(|error| {
-        CommandError::ModelControlFailed(format!("strip model prefix {}: {error}", path.display()))
-    })?;
-    Ok(relative.to_string_lossy().replace('\\', "/"))
+    crate::model_storage::model_id_for_file(paths, path).ok_or_else(|| {
+        CommandError::ModelControlFailed(format!("model file is outside configured roots: {}", path.display()))
+    })
 }
 
 /// What a file in the models folder actually is.
@@ -1987,6 +2039,12 @@ enum DownloadOutcome {
 }
 
 impl ModelDownloadManager {
+    pub(crate) fn has_unsettled_downloads(&self, paths: &CodeDwellerPaths) -> bool {
+        let live = self.jobs.lock().map(|jobs| !jobs.is_empty()).unwrap_or(true);
+        live || read_downloads(paths).iter().any(|progress| {
+            matches!(progress.status.as_str(), "resolving" | "downloading" | "paused")
+        })
+    }
     fn insert(&self, request: ModelDownloadRequest) -> Arc<DownloadJob> {
         let id = request.download_id.clone();
         let job = Arc::new(DownloadJob {
@@ -2170,13 +2228,8 @@ fn cancel_cleanup(
 const ORPHAN_DOWNLOAD_PREFIX: &str = "orphan:";
 
 fn orphan_download_id(paths: &CodeDwellerPaths, part: &Path) -> Option<String> {
-    let relative = part.strip_prefix(&paths.models).ok()?;
-    let joined = relative
-        .components()
-        .map(|component| component.as_os_str().to_string_lossy().to_string())
-        .collect::<Vec<_>>()
-        .join("/");
-    Some(format!("{ORPHAN_DOWNLOAD_PREFIX}{joined}"))
+    crate::model_storage::model_id_for_file(paths, part)
+        .map(|id| format!("{ORPHAN_DOWNLOAD_PREFIX}{id}"))
 }
 
 /// Where a job's partial file lives, or `None` when the request does not name
@@ -2184,16 +2237,17 @@ fn orphan_download_id(paths: &CodeDwellerPaths, part: &Path) -> Option<String> {
 /// `.part` to find.
 fn part_path_for(paths: &CodeDwellerPaths, request: &ModelDownloadRequest) -> Option<PathBuf> {
     if request.download_id.starts_with(ORPHAN_DOWNLOAD_PREFIX) {
-        return collect_part_files(&paths.models)
+        return crate::model_storage::model_roots(paths).ok()?
             .into_iter()
-            .map(|(path, _)| path)
+            .filter(|root| root.kind != crate::model_storage::ModelRootKind::Additional)
+            .flat_map(|root| collect_part_files(&root.path).into_iter().map(|(path, _)| path))
             .find(|path| {
                 orphan_download_id(paths, path).as_deref() == Some(request.download_id.as_str())
             });
     }
     let repo = safe_hf_repo(&request.hf_repo).ok()?;
     let filename = safe_filename(request.filename.as_deref()?).ok()?;
-    Some(model_download_dir(paths, &repo).join(format!("{filename}.part")))
+    Some(model_download_dir(paths, &repo).ok()?.join(format!("{filename}.part")))
 }
 
 /// Every `.part` under the models tree, with the bytes already on disk.
@@ -2302,7 +2356,12 @@ pub(crate) fn rehydrate_downloads(
         snapshots.push(paused_snapshot(&request, downloaded, total));
     }
 
-    for (part, downloaded) in collect_part_files(&paths.models) {
+    let part_files = crate::model_storage::model_roots(paths).unwrap_or_default()
+        .into_iter()
+        .filter(|root| root.kind != crate::model_storage::ModelRootKind::Additional)
+        .flat_map(|root| collect_part_files(&root.path))
+        .collect::<Vec<_>>();
+    for (part, downloaded) in part_files {
         if claimed.contains(&part) {
             continue;
         }
@@ -2363,13 +2422,13 @@ async fn stream_download(
     let file = resolve_download_file(&client, &repo, request).await?;
     let filename = safe_filename(&file.path)?;
     let quant_fallback = infer_quant(&file.name);
-    let dir = model_download_dir(paths, &repo);
-    fs::create_dir_all(&dir).map_err(|error| {
-        CommandError::ModelControlFailed(format!("create {}: {error}", dir.display()))
-    })?;
+    let dir = crate::model_storage::prepare_download_directory(paths, &repo)?;
     let target = dir.join(&filename);
     let part = dir.join(format!("{filename}.part"));
     adopt_legacy_part(paths, &filename, &part);
+    let managed_root = crate::model_storage::download_directory(paths)?;
+    crate::model_storage::validate_download_file(&part, &managed_root)?;
+    crate::model_storage::validate_download_file(&target, &managed_root)?;
 
     let mut downloaded = fs::metadata(&part).map(|meta| meta.len()).unwrap_or(0);
     let url = hf_resolve_url(&repo, &file.path)?;
@@ -2891,7 +2950,7 @@ mod download_recovery_tests {
     }
 
     fn part_file(paths: &CodeDwellerPaths, repo: &str, filename: &str, bytes: usize) -> PathBuf {
-        let dir = model_download_dir(paths, repo);
+        let dir = model_download_dir(paths, repo).unwrap();
         fs::create_dir_all(&dir).unwrap();
         let part = dir.join(format!("{filename}.part"));
         fs::write(&part, vec![0u8; bytes]).unwrap();
@@ -3014,6 +3073,39 @@ mod download_recovery_tests {
             part_path_for(&paths, &request),
             Some(paths.models.join("TeichAI").join("Qwen3.8-27B").join("model.gguf.part")),
         );
+    }
+
+    #[test]
+    fn custom_download_root_keeps_part_recovery_and_managed_model_ids() {
+        let fixture = tempfile::tempdir().unwrap();
+        let paths = paths_in(fixture.path());
+        let downloads = fixture.path().join("external-drive");
+        fs::create_dir_all(&downloads).unwrap();
+        crate::model_storage::set_download_directory(
+            &paths, Some(downloads.to_string_lossy().into_owned()), false,
+        ).unwrap();
+        let part = part_file(&paths, "Org/Repo", "big.gguf", 64);
+        assert!(part.starts_with(&downloads));
+        let request = ModelDownloadRequest {
+            download_id: "dl-big.gguf".into(),
+            hf_repo: "Org/Repo".into(),
+            model_name: "Big".into(),
+            quantization: None,
+            filename: Some("big.gguf".into()),
+            size_bytes: None,
+        };
+        assert_eq!(part_path_for(&paths, &request), Some(part.clone()));
+        write_downloads(&paths, &[manifest_entry("Org/Repo", "big.gguf", 128)]).unwrap();
+        let manager = ModelDownloadManager::default();
+        let restored = rehydrate_downloads(&paths, &manager);
+        assert_eq!(restored.len(), 1);
+        assert_eq!(restored[0].status, "paused");
+        assert_eq!(restored[0].downloaded_bytes, 64);
+        assert!(manager.has_unsettled_downloads(&paths));
+        assert!(crate::model_storage::set_download_directory(&paths, None, manager.has_unsettled_downloads(&paths)).is_err());
+        let id = relative_model_id(&paths, &part).unwrap();
+        assert!(id.starts_with("@cdw-root/"));
+        assert!(id.ends_with("/Org/Repo/big.gguf.part"));
     }
 
     /// Rebuilding runs on every state read, so it must be harmless while a
@@ -3264,6 +3356,10 @@ mod logo_tests {
                 memory: root.join("memory"),
                 knowledge: root.join("knowledge"),
                 skills: root.join("skills"),
+                commands: root.join("commands"),
+                plugins: root.join("plugins"),
+                plugins_data: root.join("plugins-data"),
+                builtin_skills: Vec::new(),
                 snapshots: root.join("snapshots"),
                 logs: root.join("logs"),
                 config: root.join("config"),
@@ -3435,9 +3531,9 @@ fn percent_encode_path_segment(segment: &str) -> String {
 /// `<org>/<repo>/file.gguf`. Flat downloads were the outlier, and they showed
 /// no publisher because of it. `safe_hf_repo` has already guaranteed the two
 /// segments are alphanumeric with no traversal.
-fn model_download_dir(paths: &CodeDwellerPaths, repo: &str) -> PathBuf {
-    repo.split('/')
-        .fold(paths.models.clone(), |dir, part| dir.join(part))
+fn model_download_dir(paths: &CodeDwellerPaths, repo: &str) -> CommandResult<PathBuf> {
+    Ok(repo.split('/')
+        .fold(crate::model_storage::download_directory(paths)?, |dir, part| dir.join(part)))
 }
 
 /// A download paused before the layout changed left its `.part` in the models
@@ -3446,6 +3542,9 @@ fn adopt_legacy_part(paths: &CodeDwellerPaths, filename: &str, part: &Path) {
     if part.exists() {
         return;
     }
+    // The legacy flat layout is only part of the original managed root.
+    // Switching download directories must never migrate someone else's part.
+    if !part.starts_with(&paths.models) { return; }
     let legacy = paths.models.join(format!("{filename}.part"));
     if legacy.exists() {
         let _ = fs::rename(&legacy, part);

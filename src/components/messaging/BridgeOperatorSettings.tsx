@@ -2,14 +2,11 @@ import { useEffect, useState } from "react";
 import { messagingGetState, messagingSetOperator, type MessagingBridgeId, type MessagingOperatorGrant } from "../../ipc/messaging";
 import { describeError } from "../../lib/describeError";
 
-/** Desktop owner grants remote control separately from the sender allowlist. */
+/** Installation-wide program approval remains separate from conversation access. */
 export function BridgeOperatorSettings() {
   const [operators, setOperators] = useState<MessagingOperatorGrant[]>([]);
   const [bridge, setBridge] = useState<MessagingBridgeId>("whatsapp");
   const [sender, setSender] = useState("");
-  const [sessions, setSessions] = useState("");
-  const [allSessions, setAllSessions] = useState(false);
-  const [programs, setPrograms] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   useEffect(() => { void messagingGetState().then(state => setOperators(state.operators ?? [])).catch(e => setError(describeError(e))); }, []);
@@ -19,25 +16,24 @@ export function BridgeOperatorSettings() {
     catch (e) { setError(describeError(e)); }
     finally { setBusy(false); }
   }
-  const inputClass = "rounded-panel border border-[var(--border)] bg-[rgba(28,28,32,0.5)] px-2 py-1 text-ui text-[var(--text-primary)]";
+  const inputClass = "mt-1 block h-9 rounded-panel border border-[var(--border)] bg-[rgba(28,28,32,0.5)] px-2 py-1 text-ui text-[var(--text-primary)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--mode-accent)]";
   return <section className="mt-4 border-t border-[var(--border)] pt-4 text-ui text-[var(--text-secondary)]" data-bridge-operator-settings>
-    <h3 className="m-0 text-subhead text-[var(--text-primary)]">Remote operators</h3>
-    <p>An allowed sender can chat in their private session. Grant session access here to let a trusted human select existing sessions with /sessions and /session use. Add them to the bridge allowlist separately.</p>
-    <div className="flex flex-wrap items-center gap-2">
-      <select aria-label="Operator messaging service" className={inputClass} value={bridge} disabled={busy} onChange={e => setBridge(e.currentTarget.value as MessagingBridgeId)}>
+    <h3 className="m-0 text-subhead text-[var(--text-primary)]">Program approvals (optional)</h3>
+    <p className="max-w-[76ch] leading-5">Let a trusted sender approve or permanently block programs from messaging. This affects every Code Dweller conversation. You can leave this off and handle approvals on your computer.</p>
+    <div className="flex max-w-[600px] flex-wrap items-end gap-2">
+      <label>Service<select aria-label="Program approval service" className={inputClass} value={bridge} disabled={busy} onChange={e => setBridge(e.currentTarget.value as MessagingBridgeId)}>
         <option value="whatsapp">WhatsApp</option><option value="telegram">Telegram</option><option value="discord">Discord</option>
-      </select>
-      <input aria-label="Human sender numeric ID" className={inputClass} placeholder="Human sender ID (digits)" value={sender} disabled={busy} onChange={e => setSender(e.currentTarget.value)} />
-      <input aria-label="Granted session IDs" className={inputClass} placeholder="Session IDs, separated by commas" value={sessions} disabled={busy || allSessions} onChange={e => setSessions(e.currentTarget.value)} />
+      </select></label>
+      <label className="min-w-0 basis-48 flex-1">{bridge === "whatsapp" ? "Sender’s phone number" : "Sender’s user ID"}
+        <input aria-label={bridge === "whatsapp" ? "Sender’s phone number" : "Sender’s user ID"} className={inputClass + " w-full"} inputMode="numeric" placeholder={bridge === "whatsapp" ? "Country code and number, digits only" : "Numeric user ID"} value={sender} disabled={busy} onChange={e => setSender(e.currentTarget.value)} />
+      </label>
+      <button type="button" className={inputClass + " w-auto max-w-full shrink-0 whitespace-normal"} disabled={busy || !/^\d+$/.test(sender)} onClick={() => void update({ bridge, senderId: sender, approvePrograms: true }, true)}>{busy ? "Saving…" : "Allow program approvals"}</button>
     </div>
-    <label className="mt-2 flex items-center gap-2"><input type="checkbox" checked={allSessions} disabled={busy} onChange={e => setAllSessions(e.currentTarget.checked)} /> Access all sessions on this installation</label>
-    <label className="mt-2 flex items-center gap-2"><input type="checkbox" checked={programs} disabled={busy} onChange={e => setPrograms(e.currentTarget.checked)} /> Allow installation-wide program approval and permanent program denial</label>
-    <p className="text-meta">Use your own numeric user ID, not a bot name. WhatsApp uses the sender's number including country code, without +. Program approval changes the Approved Program List for the entire installation. Software installation and permission-mode changes remain desktop-only.</p>
-    <button type="button" className={`${inputClass} mt-2`} disabled={busy || !/^\d+$/.test(sender)} onClick={() => void update({ bridge, senderId: sender, sessionIds: sessions.split(/[\s,]+/).filter(Boolean), allSessions, approvePrograms: programs }, true)}>Save operator grant</button>
+    <p className="text-ui">The sender must also be in the service’s Allowed senders list above.</p>
     {error && <p role="alert" className="text-[var(--status-red)]">{error}</p>}
-    <ul className="pl-4">{operators.map(grant => <li key={`${grant.bridge}:${grant.senderId}`} className="mt-2">
-      {grant.bridge}: {grant.senderId} · {grant.allSessions ? "all sessions" : `${grant.sessionIds.length} selected sessions`} · {grant.approvePrograms ? "program approval enabled" : "no program approval"}
-      <button type="button" className={`${inputClass} ml-2`} disabled={busy} onClick={() => void update(grant, false)}>Revoke</button>
+    <ul className="pl-4">{operators.filter(grant => grant.approvePrograms).map(grant => <li key={`${grant.bridge}:${grant.senderId}`} className="mt-2 flex flex-wrap items-center gap-2">
+      {grant.bridge === "whatsapp" ? "WhatsApp" : grant.bridge === "telegram" ? "Telegram" : "Discord"}: {grant.senderId}
+      <button type="button" className={inputClass + " w-auto"} disabled={busy} onClick={() => void update(grant, false)}>Remove permission</button>
     </li>)}</ul>
   </section>;
 }

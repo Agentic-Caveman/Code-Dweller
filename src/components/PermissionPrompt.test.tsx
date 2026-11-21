@@ -43,6 +43,12 @@ function render(event: PermissionRequestEvent): string {
 }
 
 describe("ordinary permission requests are quiet", () => {
+  test("an unscoped operator request does not offer a chat-session grant", () => {
+    const markup = render(request({ sessionId: null, toolName: "language_server_download" }));
+    expect(markup).not.toContain("data-permission-allow-session");
+    expect(markup).toContain("data-permission-allow");
+  });
+
   test("a read shows the action, the path, and the agent's reason — and nothing else", () => {
     const markup = render(request());
 
@@ -138,6 +144,70 @@ describe("ordinary permission requests are quiet", () => {
     const view = buildPermissionPromptView(request());
     // "Read AGENTS.md" carries the basename only, so the full path survives.
     expect(view.targetDetails.map((entry) => entry.label)).toEqual(["path"]);
+  });
+});
+
+describe("verified LSP launch permission context", () => {
+  test("shows purpose, project, operation, and scope while collapsing exact launch details", () => {
+    const rawCommand = '"\\\\?\\C:\\Users\\sampleuser\\.codedweller\\flint-symbols\\symbols\\components\\node-runtime\\v24.19.0\\windows-x86_64\\node.exe" "C:\\managed\\typescript-language-server\\cli.mjs" --stdio';
+    const markup = render(request({
+      actionType: "run",
+      actionClass: "run",
+      toolName: "language_server_launch",
+      actionLabel: "Run TypeScript language server for get_symbols_overview",
+      protectedBoundary: false,
+      userFacingTitle: "Run TypeScript language server",
+      userFacingRisk: "Run for this read-only query; no Write permission is added.",
+      standingGrant: {
+        label: "Run local tools",
+        command: rawCommand,
+        cwd: "C:\\managed\\project",
+      },
+      targetView: {
+        summary: "Run TypeScript language server for get_symbols_overview",
+        commandPreview: rawCommand,
+        presentation: {
+          languageServer: "TypeScript language server",
+          purpose: "Return language-aware symbols for the selected project.",
+          project: "cd-live-flint-20261027",
+          operation: "get_symbols_overview",
+          permissionScope: "Run this call only; no Write permission is added.",
+          technicalDetails: [
+            { label: "Executable", value: "C:\\Users\\sampleuser\\.codedweller\\flint-symbols\\symbols\\components\\node-runtime\\v24.19.0\\windows-x86_64\\node.exe" },
+            { label: "Executable SHA-256", value: "c".repeat(64) },
+            { label: "Server component", value: "typescript-language-server@5.3.0" },
+          ],
+        },
+      } as unknown as PermissionRequestEvent["targetView"],
+    }));
+
+    expect(markup).toContain("Language server:");
+    expect(markup).toContain("TypeScript language server");
+    expect(markup).toContain("Purpose:");
+    expect(markup).toContain("Return language-aware symbols for the selected project.");
+    expect(markup).toContain("Project:");
+    expect(markup).toContain("cd-live-flint-20261027");
+    expect(markup).toContain("Operation:");
+    expect(markup).toContain("get_symbols_overview");
+    expect(markup).toContain("Permission scope:");
+    expect(markup).toContain("Run this call only; no Write permission is added.");
+    const technicalDetails = markup.indexOf("data-permission-technical-details");
+    expect(technicalDetails).toBeGreaterThanOrEqual(0);
+    const visibleMarkup = markup.replace(
+      /<details[^>]*data-permission-technical-details[^>]*>[\s\S]*?<\/details>/,
+      "",
+    );
+    expect(visibleMarkup).not.toContain("node.exe");
+    expect(visibleMarkup).not.toContain("cli.mjs");
+    expect(visibleMarkup).not.toContain(rawCommand);
+    expect(visibleMarkup).toContain(
+      "Always allow TypeScript language server for get_symbols_overview in cd-live-flint-20261027",
+    );
+    expect(markup.indexOf("node.exe")).toBeGreaterThan(technicalDetails);
+    const commandDetail = markup.indexOf('data-permission-technical-detail="Command"');
+    expect(commandDetail).toBeGreaterThan(technicalDetails);
+    expect(markup.indexOf("cli.mjs")).toBeGreaterThan(commandDetail);
+    expect(markup).not.toContain('data-permission-detail="Command"');
   });
 });
 
@@ -330,13 +400,13 @@ describe("the standing checkbox describes what it would actually grant", () => {
         standingGrant: {
           label: "Run local tools",
           command: "cargo test",
-          cwd: "E:\\code_dweller_tauri_dev",
+          cwd: "E:\\sample_project",
         },
-        targetView: { summary: "Ran cargo test", commandPreview: "cargo test", cwd: "E:\\code_dweller_tauri_dev" },
+        targetView: { summary: "Ran cargo test", commandPreview: "cargo test", cwd: "E:\\sample_project" },
       }),
     );
 
-    expect(markup).toContain("Always allow &quot;cargo test&quot; in E:\\code_dweller_tauri_dev");
+    expect(markup).toContain("Always allow &quot;cargo test&quot; in E:\\sample_project");
     expect(markup).toContain("Allows this exact command in this exact folder");
     // It must not read as a grant of the whole Run capability.
     expect(markup).not.toContain("Add &quot;Run local tools&quot; to global Standing Permissions");

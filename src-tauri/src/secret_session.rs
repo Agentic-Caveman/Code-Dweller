@@ -29,6 +29,7 @@ use crate::secret_egress::EgressShared;
 use crate::secret_vault::SecretVault;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
     fs,
@@ -113,6 +114,20 @@ struct PlaintextGrant {
     second_confirmed: bool,
 }
 
+/// Explicitly reviewed detector false positive, bound to one request, one
+/// destination and the exact original message. Stores a digest, not raw text.
+/// This is not Tier-3 permission and must NEVER rehydrate vaulted handles.
+#[derive(Debug, Clone)]
+struct NonsecretReview {
+    destination: Destination,
+    text_digest: String,
+    text_len: usize,
+}
+
+fn text_digest(text: &str) -> String {
+    format!("{:x}", Sha256::digest(text.as_bytes()))
+}
+
 impl PlaintextGrant {
     fn requires_second(&self) -> bool {
         self.destination.is_remote()
@@ -129,6 +144,7 @@ struct Inner {
     // Clean overrides stay process-local; durable recovery needs a complete trusted reconstruction.
     trusted_clean_sessions: HashSet<String>,
     grants: HashMap<(String, String), PlaintextGrant>,
+    nonsecret_reviews: HashMap<(String, String), NonsecretReview>,
     active_session: Option<String>,
 }
 
@@ -161,6 +177,7 @@ impl SecretSessionState {
                 taint_state_untrusted: loaded.untrusted,
                 trusted_clean_sessions: HashSet::new(),
                 grants: HashMap::new(),
+                nonsecret_reviews: HashMap::new(),
                 active_session: None,
             }),
             path: Some(path),
@@ -279,11 +296,59 @@ impl SecretSessionState {
             first_confirmed: false,
             second_confirmed: false,
         };
-        self.inner
-            .lock()
-            .unwrap()
-            .grants
-            .insert((session_id.to_string(), request_id.to_string()), grant);
+        let mut inner = self.inner.lock().unwrap();
+        let key = (session_id.to_string(), request_id.to_string());
+        inner.nonsecret_reviews.remove(&key);
+        inner.grants.insert(key, grant);
+    }
+
+    /// The human reviewed every detected match and explicitly declared this
+    /// exact message nonsecret. Do not mark taint or authorize blanket raw
+    /// history rehydration. The backend independently checks the same detector
+    /// and requires every match to fit on the reviewable modal (max five).
+    fn confirm_nonsecret_review(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        text: &str,
+    ) -> Result<(), String> {
+        let scan = crate::secret_sanitizer::detect(text);
+        if scan.matches.is_empty() || scan.matches.len() > 5 {
+            return Err("not a reviewable possible-secret detection".to_string());
+        }
+        let mut inner = self.inner.lock().unwrap();
+        let key = (session_id.to_string(), request_id.to_string());
+        let grant = inner.grants.get(&key)
+            .ok_or_else(|| "no pending plaintext grant for this request".to_string())?;
+        if grant.first_confirmed || grant.second_confirmed || scan.matches.len() != grant.secret_count {
+            return Err("detector results changed or the grant was already approved".to_string());
+        }
+        let destination = grant.destination.clone();
+        inner.grants.remove(&key);
+        inner.nonsecret_reviews.insert(key, NonsecretReview {
+            destination, text_digest: text_digest(text), text_len: text.len(),
+        });
+        Ok(())
+    }
+
+    /// One-shot exception for the last matching *user content* only. Existing
+    /// vaulted handles, older transcript, system context and tool outputs keep
+    /// their normal protection; route mismatch never grants an exception.
+    pub fn take_nonsecret_review(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        destination: &Destination,
+    ) -> Result<Option<(String, usize)>, String> {
+        let mut inner = self.inner.lock().unwrap();
+        let key = (session_id.to_string(), request_id.to_string());
+        let Some(review) = inner.nonsecret_reviews.get(&key) else {
+            return Ok(None);
+        };
+        if review.destination != *destination {
+            return Err("verified nonsecret destination changed; review the message again".into());
+        }
+        Ok(inner.nonsecret_reviews.remove(&key).map(|review| (review.text_digest, review.text_len)))
     }
 
     /// Apply a confirmation step. Returns `(authorized, requires_second,
@@ -303,6 +368,7 @@ impl SecretSessionState {
             .ok_or_else(|| "no pending plaintext grant for this request".to_string())?;
         if !confirmed {
             inner.grants.remove(&key);
+            inner.nonsecret_reviews.remove(&key);
             return Ok((false, false, None));
         }
         match step {
@@ -453,6 +519,82 @@ pub struct ScanSummary {
     pub had_secrets: bool,
     pub count: usize,
     pub kinds: Vec<String>,
+    /// Bounded, value-free hints to let a person identify which part of their
+    /// outgoing text triggered the plaintext request. Positions are Unicode
+    /// character columns, not Rust byte offsets; never return the match text.
+    pub locations: Vec<SecretScanLocation>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SecretScanLocation {
+    pub kind: String,
+    pub line: usize,
+    pub column: usize,
+    /// Renderer already owns the outgoing string. UTF-16 positions permit an
+    /// *explicit local-only reveal* without transporting detected bytes back
+    /// through the Rust diagnostic reply or persistent grant state.
+    pub start_utf16: usize,
+    pub end_utf16: usize,
+    /// Short surrounding text with *every detected span on this line* hidden.
+    /// We do not send any detected value back through diagnostic IPC.
+    pub redacted_context: String,
+}
+
+fn redacted_secret_context(
+    text: &str,
+    matches: &[crate::secret_sanitizer::SecretMatch],
+    selected: &crate::secret_sanitizer::SecretMatch,
+) -> String {
+    let line_start = text[..selected.start].rfind('\n').map_or(0, |i| i + 1);
+    let line_end = text[selected.end..].find('\n').map_or(text.len(), |i| selected.end + i);
+    let mut redacted = String::new();
+    let mut cursor = line_start;
+    let mut selected_anchor = 0;
+    for item in matches {
+        if item.end <= line_start || item.start >= line_end {
+            continue;
+        }
+        let start = item.start.max(line_start);
+        let end = item.end.min(line_end);
+        if start >= cursor {
+            redacted.push_str(&text[cursor..start]);
+        }
+        if item.start == selected.start && item.end == selected.end {
+            selected_anchor = redacted.chars().count();
+        }
+        if end > cursor {
+            redacted.push_str("[hidden]");
+            cursor = end;
+        }
+    }
+    redacted.push_str(&text[cursor..line_end]);
+
+    // Keep the preview short even if an automated handoff puts thousands of
+    // characters on one line. Slice by Unicode characters, not byte offsets.
+    let chars: Vec<char> = redacted.chars().collect();
+    let from = selected_anchor.saturating_sub(72);
+    let to = (selected_anchor + "[hidden]".len() + 50).min(chars.len());
+    let excerpt = chars[from..to]
+        .iter()
+        .map(|ch| if ch.is_control() { ' ' } else { *ch })
+        .collect::<String>();
+    format!("{}{}{}", if from > 0 { "…" } else { "" }, excerpt, if to < chars.len() { "…" } else { "" })
+}
+
+fn secret_scan_locations(text: &str, matches: &[crate::secret_sanitizer::SecretMatch]) -> Vec<SecretScanLocation> {
+    matches.iter().take(5).map(|item| {
+        let prefix = &text[..item.start];
+        let start_of_line = prefix.rfind('\n').map_or(0, |i| i + 1);
+        SecretScanLocation {
+            kind: item.kind.to_string(),
+            line: prefix.bytes().filter(|byte| *byte == b'\n').count() + 1,
+            column: prefix[start_of_line..].chars().count() + 1,
+            start_utf16: text[..item.start].encode_utf16().count(),
+            end_utf16: text[..item.end].encode_utf16().count(),
+            redacted_context: redacted_secret_context(text, matches, item),
+        }
+    }).collect()
 }
 
 #[tauri::command]
@@ -466,6 +608,7 @@ pub fn secret_detect_text(text: String) -> ScanSummary {
             .iter()
             .map(|m| m.kind.to_string())
             .collect(),
+        locations: secret_scan_locations(&text, &detection.matches),
     }
 }
 
@@ -593,6 +736,33 @@ pub fn secret_confirm_plaintext_grant(
     })
 }
 
+/// Human-selected "This is not a secret". Unlike the Tier-3 share-original
+/// path, this does not taint the session and never rehydrates old vault data.
+/// The exact text and destination are bound to the one pending request.
+#[tauri::command]
+pub fn secret_confirm_nonsecret_review(
+    app: AppHandle,
+    session_id: String,
+    request_id: String,
+    text: String,
+    session_state: State<'_, SecretSessionState>,
+    paths: State<'_, CodeDwellerPaths>,
+) -> CommandResult<()> {
+    let count = crate::secret_sanitizer::detect(&text).matches.len();
+    session_state.confirm_nonsecret_review(&session_id, &request_id, &text)
+        .map_err(CommandError::SecretSessionFailed)?;
+    emit_execution_event(&app, paths.inner(), &ExecutionEvent {
+        event_type: ExecutionEventType::ChatSecretFalsePositiveReviewed,
+        payload: json!({
+            "sessionId": session_id,
+            "requestId": request_id,
+            "detectorMatchesReviewed": count,
+            "timestamp": chrono::Utc::now().to_rfc3339(),
+        }),
+    })?;
+    Ok(())
+}
+
 #[tauri::command]
 pub fn secret_revault_handle(
     handle: String,
@@ -626,6 +796,36 @@ mod tests {
     use super::*;
     use crate::secret_egress::EgressShared;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn detect_only_prompt_reports_pattern_and_position_without_secret_content() {
+        let sample = "Peer status\n🧪 password = dummyvalue\n";
+        let scan = secret_detect_text(sample.to_owned());
+        assert!(scan.had_secrets);
+        assert_eq!(scan.count, 1);
+        assert_eq!(scan.locations[0].kind, "keyword-assignment");
+        assert_eq!(scan.locations[0].line, 2);
+        assert_eq!(scan.locations[0].column, 14);
+        assert_eq!(scan.locations[0].start_utf16, "Peer status\n🧪 password = ".encode_utf16().count());
+        assert_eq!(scan.locations[0].end_utf16 - scan.locations[0].start_utf16, "dummyvalue".len());
+        assert!(scan.locations[0].redacted_context.contains("password = [hidden]"));
+        let public = serde_json::to_string(&scan).unwrap();
+        assert!(!public.contains("dummyvalue"));
+        assert!(public.contains("password = [hidden]"));
+    }
+
+    #[test]
+    fn diagnostic_preview_masks_every_detected_value_on_the_same_line() {
+        let sample = "Result: password = firstprivate; api_key = secondprivate; review: done";
+        let scan = secret_detect_text(sample.to_owned());
+        assert_eq!(scan.count, 2, "both assignments must be detected");
+        for location in &scan.locations {
+            assert!(location.redacted_context.contains("[hidden]"));
+            assert!(!location.redacted_context.contains("firstprivate"));
+            assert!(!location.redacted_context.contains("secondprivate"));
+            assert!(location.redacted_context.len() < 300);
+        }
+    }
 
     fn state() -> SecretSessionState {
         SecretSessionState::for_test(Arc::new(EgressShared::default()))
@@ -1017,6 +1217,40 @@ mod tests {
         // The grant was removed; nothing can be revealed.
         assert!(!s.is_plaintext_authorized("sess-1", "req-4", &Destination::Local));
         assert!(!s.is_tainted("sess-1"));
+    }
+
+    #[test]
+    fn reviewed_false_positive_is_exact_route_bound_one_shot_and_does_not_taint() {
+        let state = state();
+        let text = "password = placeholder_value";
+        let dest = Destination::Frontier("openai".to_owned());
+        state.note_active_session("sess-reviewed");
+        state.request_grant("sess-reviewed", "req-reviewed", 1, dest.clone());
+        state.confirm_nonsecret_review("sess-reviewed", "req-reviewed", text).unwrap();
+        assert!(!state.is_tainted("sess-reviewed"));
+        assert!(!state.egress.is_tainted());
+        assert!(!state.is_plaintext_authorized("sess-reviewed", "req-reviewed", &dest));
+        assert!(state.take_nonsecret_review("sess-reviewed", "req-reviewed", &Destination::Local).is_err());
+        let (digest, length) = state.take_nonsecret_review("sess-reviewed", "req-reviewed", &dest).unwrap().unwrap();
+        assert_eq!(digest, text_digest(text));
+        assert_eq!(length, text.len());
+        assert!(state.take_nonsecret_review("sess-reviewed", "req-reviewed", &dest).unwrap().is_none());
+        assert!(!state.is_tainted("sess-reviewed"));
+    }
+
+    #[test]
+    fn false_positive_confirmation_refuses_changed_or_unreviewable_text() {
+        let state = state();
+        state.request_grant("sess-A", "req-A", 1, Destination::Local);
+        assert!(state.confirm_nonsecret_review("sess-A", "req-A", "hello").is_err());
+        assert!(state.confirm_nonsecret_review("sess-A", "req-A", "password = **").is_err());
+        assert!(state.confirm_nonsecret_review(
+            "sess-A", "req-A", "password = hunter2; api_key = anothervalue"
+        ).is_err(), "the number of detected matches changed");
+        assert!(!state.is_tainted("sess-A"));
+        assert!(state.take_nonsecret_review("sess-A", "req-A", &Destination::Local).unwrap().is_none());
+        // The failed attempt did not replace or authorize a grant.
+        assert!(!state.is_plaintext_authorized("sess-A", "req-A", &Destination::Local));
     }
 
     #[test]

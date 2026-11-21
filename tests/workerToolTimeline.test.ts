@@ -45,7 +45,7 @@ function workerStarted(
     agentId: "CODING",
     hostMessageId,
     sessionId,
-    targetView: { path: "the_cave/report.html", summary: "Write report.html" },
+    targetView: { path: "the_cave/report.html", summary: "Write report.html", activityTitle: "Writing the report" },
     timestamp: "2026-06-10T10:00:00Z",
   };
 }
@@ -94,6 +94,7 @@ describe("worker tool events in chat ToolTimeline", () => {
     expect(row).toBeDefined();
     expect(row!.status).toBe("success");
     expect(row!.correlation.hostMessageId).toBe(HOST_ID);
+    expect(row!.target.activityTitle).toBe("Writing the report");
   });
 
   test("a later event lacking hostMessageId recovers its host via toolCallId", () => {

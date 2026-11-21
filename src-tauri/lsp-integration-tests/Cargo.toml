@@ -1,0 +1,15 @@
+[package]
+name = "code-dweller-lsp-unit-check"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+# Same portable snapshot as ../Cargo.toml. Tests compile real app modules.
+flint-runtime = { path = "../vendor/flint-symbol-intelligence/crates/flint-runtime", features = ["embedded-symbol-catalog"] }
+flint-symbols = { path = "../vendor/flint-symbol-intelligence/crates/flint-symbols" }
+serde_json = "1"
+async-trait = "0.1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "io-util", "time"] }

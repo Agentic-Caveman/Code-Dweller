@@ -11,7 +11,6 @@ import {
   Gauge,
   RefreshCw,
   Search,
-  ShieldCheck,
   X,
 } from "lucide-react";
 import { useLogsStore, type DetailLoadState } from "../stores/logsStore";
@@ -31,6 +30,7 @@ import {
   type LogCategoryValue,
 } from "../lib/runtimeLogsNavigator";
 import { presentReadableOutcome } from "../lib/toolTimelinePresentation";
+import { summarizeRuntimeIncident, type RuntimeIncidentSummary } from "../lib/runtimeIncidentSummary";
 import type {
   LogEventDetail,
   LogEventRecord,
@@ -38,7 +38,7 @@ import type {
   RuntimeActivityItem,
   RuntimeDoctorReport,
 } from "../ipc/logs";
-import { logsGetRuntimeDoctor } from "../ipc/logs";
+import { logsGetEventDetail, logsGetRuntimeDoctor } from "../ipc/logs";
 
 const CATEGORY_OPTIONS: Array<{ value: LogCategoryValue; label: string; hint: string }> = [
   { value: "overview", label: "Activity", hint: "Readable session activity" },
@@ -67,7 +67,11 @@ function RuntimeMetric({
   );
 }
 
-export function LogsWorkspace() {
+export function LogsWorkspace({ onOpenSession, focusedEventIds = [], onClearFocusedEvents }: {
+  onOpenSession?: (sessionId: string) => Promise<void>;
+  focusedEventIds?: string[];
+  onClearFocusedEvents?: () => void;
+}) {
   const files = useLogsStore((state) => state.files);
   const sessions = useLogsStore((state) => state.sessions);
   const facets = useLogsStore((state) => state.facets);
@@ -106,6 +110,29 @@ export function LogsWorkspace() {
   const [filtersOpen, setFiltersOpen] = useState(false);
   const [doctor, setDoctor] = useState<RuntimeDoctorReport | null>(null);
   const [questionView, setQuestionView] = useState<"all" | "issues" | "changes" | "time">("all");
+  const [focusedDetails, setFocusedDetails] = useState<LogEventDetail[]>([]);
+  const [focusedError, setFocusedError] = useState<string | null>(null);
+  const focusedIds = focusedEventIds.join("\u0000");
+
+  useEffect(() => {
+    let active = true;
+    setFocusedDetails([]);
+    setFocusedError(null);
+    if (!focusedIds) return () => { active = false; };
+    void Promise.all(focusedIds.split("\u0000").map((id) => logsGetEventDetail(id)))
+      .then((details) => {
+        if (!active) return;
+        setFocusedDetails(details.filter((detail): detail is LogEventDetail => detail !== null));
+        if (details.some((detail) => detail === null)) {
+          setFocusedError("Some recovery details could not be found in Runtime Logs.");
+        }
+      })
+      .catch((error) => {
+        console.warn("[runtime-logs] Recovery details could not be loaded:", error);
+        if (active) setFocusedError("Couldn't load the saved recovery details.");
+      });
+    return () => { active = false; };
+  }, [focusedIds]);
 
   useEffect(() => {
     void loadInitial();
@@ -176,8 +203,8 @@ export function LogsWorkspace() {
   // about whether the work succeeded, so it is never styled as a success.
   const coverageLabel = activityCoverage
     ? activityCoverage.complete && !activityCoverage.truncated
-      ? `History coverage: Complete · ${activityCoverage.eventCount.toLocaleString()} events`
-      : `History coverage: Partial · ${activityCoverage.eventCount.toLocaleString()} events${activityCoverage.missingSources.length ? ` · missing ${activityCoverage.missingSources.join(", ")}` : ""}`
+      ? `History coverage: Complete · ${activityCoverage.eventCount.toLocaleString()} source records`
+      : `History coverage: Partial · ${activityCoverage.eventCount.toLocaleString()} source records${activityCoverage.missingSources.length ? ` · affected sources: ${activityCoverage.missingSources.join(", ")}` : ""}`
     : "History coverage: not loaded";
   const terminalState = activitySummary?.state && activitySummary.state !== "unknown"
     ? humanizeType(activitySummary.state)
@@ -192,13 +219,14 @@ export function LogsWorkspace() {
       (id) => resolveAttentionFromActivities(id, activities),
     );
   const attentionNeedsWork = Boolean(unresolvedIssue) || activitySummary?.attentionState === "needs_attention";
+  const incident = useMemo(() => summarizeRuntimeIncident(activities, activitySummary), [activities, activitySummary]);
   const turns = useMemo(() => {
     const grouped = groupIntoTurns(activities);
     // Every question view answers in the readable vocabulary, so a turn header
     // never shows the backend's `Tool executed: edit_file` underneath the row.
     const readable = grouped.map((turn) => ({ ...turn, title: readableTurnTitle(turn) }));
     if (questionView === "issues") {
-      return readable.filter((turn) => turn.outcome !== "completed" && turn.outcome !== "answered");
+      return readable.filter((turn) => turn.severity === "error" || turn.severity === "warning");
     }
     if (questionView === "changes") {
       // The backend already records which actions change things, so this asks
@@ -210,6 +238,9 @@ export function LogsWorkspace() {
     }
     return readable;
   }, [activities, questionView]);
+  const timedTurns = turns.filter((turn) => turn.durationMs != null);
+  const untimedTurnCount = turns.length - timedTurns.length;
+  const slowestTurn = timedTurns[0] && questionView === "time" ? timedTurns[0] : null;
 
   const selectCategory = (category: LogCategoryValue) => {
     setQuestionView("all");
@@ -231,8 +262,21 @@ export function LogsWorkspace() {
   return (
     <div
       data-testid="runtime-logs-workspace"
-      className="absolute bottom-6 left-[92px] right-6 top-[60px] flex min-w-0 flex-col gap-3 overflow-auto pr-1"
+      className="absolute bottom-6 left-[calc(var(--app-nav-width)+32px)] right-6 top-[60px] flex min-w-0 flex-col gap-3 overflow-auto pr-1"
     >
+      {focusedIds && (
+        <section data-runtime-recovery-details="true" className="shrink-0 rounded-[var(--r-md)] border border-[var(--status-amber)] bg-[var(--glass-bg-faint)] p-3.5">
+          <div className="flex items-center justify-between gap-3">
+            <h2 className="text-subhead font-semibold text-[var(--text-primary)]">Interrupted file operations</h2>
+            <button type="button" onClick={onClearFocusedEvents} className="rounded-control px-2 py-1 text-label text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]">
+              Back to activity
+            </button>
+          </div>
+          {focusedDetails.length === 0 && !focusedError && <p className="mt-2 text-body text-[var(--text-secondary)]">Loading saved details…</p>}
+          {focusedError && <p role="alert" className="mt-2 text-body text-[var(--status-red)]">{focusedError}</p>}
+          {focusedDetails.map((entry) => <FocusedRecoveryDetail key={entry.event.eventId} detail={entry} />)}
+        </section>
+      )}
       <section className="shrink-0 rounded-[var(--r-md)] border border-[var(--glass-border)] bg-[var(--glass-bg-faint)] p-3.5">
         <div className="flex items-start justify-between gap-4">
           <div className="flex min-w-0 items-center gap-3">
@@ -242,7 +286,7 @@ export function LogsWorkspace() {
             <div className="min-w-0">
               <div className="text-subhead font-semibold text-[var(--text-primary)]">What happened in this session?</div>
               <div className="mt-0.5 text-meta text-[var(--text-muted)]">
-                Search the readable timeline first. Open any row for IDs, source records, and raw proof.
+                The recorded cause and next step come first. Expand activity only when you need supporting evidence.
               </div>
             </div>
           </div>
@@ -292,24 +336,30 @@ export function LogsWorkspace() {
         </div>
 
         {filters.sessionId ? (
-          <div className="mt-3 rounded-panel border border-[var(--glass-border)] bg-[rgba(16,16,18,0.22)] p-3">
-            <div className="flex flex-wrap items-start justify-between gap-2">
-              <div className="min-w-0">
-                <div className="break-words text-body font-semibold text-[var(--text-primary)]">
-                  {selectedSession?.title?.trim() || selectedSession?.sessionId || filters.sessionId}
-                </div>
-                <div className="mt-1 text-label text-[var(--text-muted)]">{recordedRange}</div>
-              </div>
-              <div className="rounded-full border border-[var(--glass-border)] bg-[rgba(16,16,18,0.28)] px-2 py-0.5 text-label font-semibold text-[var(--text-secondary)]">
-                {coverageLabel}
-              </div>
+          <div className="mt-4" data-runtime-incident-summary="true">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-label text-[var(--text-muted)]">
+              <span>{selectedSession?.title?.trim() || selectedSession?.sessionId || filters.sessionId} · {recordedRange}</span>
+              <span>{incident ? "Needs attention" : terminalState}</span>
             </div>
-            <div className="mt-2 grid grid-cols-1 gap-2 text-meta sm:grid-cols-2 xl:grid-cols-4">
-              <SessionFact label="Outcome" value={terminalState} note={terminalStateNote} />
-              <SessionFact label="Task result" value={activitySummary?.taskResult ? humanizeType(activitySummary.taskResult) : "Not recorded"} note={activitySummary?.taskResult ? null : "No authoritative task result was recorded."} />
-              <SessionFact label="Needs attention" value={attentionValue} tone={attentionNeedsWork ? "warning" : "default"} />
-              <SessionFact label="Last refresh" value={lastRefreshedAt ? formatDiagnosticTime(lastRefreshedAt) : "Not refreshed"} />
-            </div>
+            {incident ? <RuntimeIncidentLead
+              incident={incident}
+              sessionId={filters.sessionId}
+              currentModel={selectedSession?.mainModelBinding ? {
+                modelId: selectedSession.mainModelBinding.modelId,
+                providerId: selectedSession.mainModelBinding.providerId,
+              } : null}
+              onOpenSession={onOpenSession}
+            /> : (
+              <p className="mb-0 mt-2 text-body text-[var(--text-secondary)]">
+                {terminalState === "Outcome not recorded" ? (terminalStateNote ?? "No final result is available.") : `Session outcome: ${terminalState}.`}
+              </p>
+            )}
+            <details className="mt-3 text-label text-[var(--text-muted)]">
+              <summary className="cursor-pointer">Session record details</summary>
+              <p className="mb-0 mt-2">{coverageLabel}. Last refreshed: {lastRefreshedAt ? formatDiagnosticTime(lastRefreshedAt) : "not refreshed"}.</p>
+              {attentionNeedsWork && !incident ? <p className="mb-0 mt-1">{attentionValue}</p> : null}
+              {incident?.evidence ? <p className="mb-0 mt-1">{incident.evidence}</p> : null}
+            </details>
           </div>
         ) : null}
 
@@ -331,6 +381,15 @@ export function LogsWorkspace() {
             </button>
           ))}
         </div>
+
+        {questionView === "time" && !showingRawEvents ? (
+          <div className="mt-2 text-meta text-[var(--text-secondary)]" data-runtime-timing-summary>
+            {slowestTurn?.durationMs != null
+              ? `Longest recorded request span: ${formatDuration(slowestTurn.durationMs)}. This measures elapsed event time, not CPU use.`
+              : "No request durations are available in these records."}
+            {untimedTurnCount > 0 ? ` ${untimedTurnCount} ${untimedTurnCount === 1 ? "request has" : "requests have"} no measured span.` : ""}
+          </div>
+        ) : null}
 
         <div className="mt-2.5 flex flex-wrap items-center gap-1.5" aria-label="Log categories">
           {CATEGORY_OPTIONS.map((category) => {
@@ -505,7 +564,9 @@ export function LogsWorkspace() {
             </div>
           </div>
           <div className="mono shrink-0 text-label text-[var(--text-muted)]">
-            {loading ? "searching..." : `${shownCount} shown${activityHasMore && !showingRawEvents ? ` of ${activityCount}` : ""}`}
+            {loading ? "searching..." : showingRawEvents
+              ? `${shownCount} source records shown`
+              : `${shownCount} activity steps shown${activityHasMore ? ` of ${activityCount}` : ""}${activityCoverage ? ` · ${activityCoverage.eventCount} source records` : ""}`}
           </div>
         </div>
 
@@ -543,12 +604,13 @@ export function LogsWorkspace() {
             />
           ) : (
             <>
-              {turns.map((turn, index) => (
+              {turns.map((turn) => (
                 <TurnGroup
                   key={turn.key}
                   turn={turn}
-                  // The most recent turn is the one you came to read.
-                  defaultOpen={index === 0 && questionView !== "time"}
+                  // The incident summary already explains the failure; steps
+                  // stay available on demand without opening a second tree.
+                  defaultOpen={false}
                   selectedActivityId={selectedActivityId}
                   detailLoadState={detailLoadState}
                   detailError={detailError}
@@ -572,6 +634,75 @@ export function LogsWorkspace() {
           )}
         </div>
       </section>
+    </div>
+  );
+}
+
+function FocusedRecoveryDetail({ detail }: { detail: LogEventDetail }) {
+  const root = detail.safeEventFields;
+  const payload = root && typeof root === "object" && "payload" in root
+    ? (root as { payload?: unknown }).payload : null;
+  const fields = payload && typeof payload === "object" ? payload as Record<string, unknown> : {};
+  const affected = Array.isArray(fields.affectedPaths)
+    ? fields.affectedPaths.filter((path): path is string => typeof path === "string") : [];
+  return (
+    <div className="mt-2 border-t border-[var(--glass-border)] pt-3" data-runtime-recovery-event-id={detail.event.eventId}>
+      <p className="text-body text-[var(--text-secondary)]">{typeof fields.reason === "string" ? fields.reason : detail.event.summary}</p>
+      <details className="mt-2 text-label text-[var(--text-muted)]">
+        <summary className="cursor-pointer font-semibold">Technical details</summary>
+        <div className="mt-2 space-y-1 break-all">
+          {affected.map((path) => <p key={path}>Affected path: {path}</p>)}
+          {typeof fields.evidencePath === "string" && <p>Preserved records: {fields.evidencePath}</p>}
+          <p>Source log: {detail.sourceLogRef.logFileRef}, line {detail.sourceLogRef.lineNumber}</p>
+        </div>
+        <pre className="mt-2 max-h-64 overflow-auto whitespace-pre-wrap break-words">{JSON.stringify(detail.safeEventFields, null, 2)}</pre>
+      </details>
+    </div>
+  );
+}
+
+/** First-level answer only. Raw evidence is available below, never nested here. */
+export function RuntimeIncidentLead({ incident, sessionId, currentModel, onOpenSession }: {
+  incident: RuntimeIncidentSummary;
+  sessionId?: string;
+  currentModel?: { modelId: string; providerId: string } | null;
+  onOpenSession?: (sessionId: string) => Promise<void>;
+}) {
+  const [actionMessage, setActionMessage] = useState("");
+  const copyDiagnostic = async () => {
+    const summary = [incident.title, incident.explanation,
+      incident.nextStep ? `What to do: ${incident.nextStep}` : null,
+      incident.evidence].filter(Boolean).join("\n");
+    try {
+      await navigator.clipboard.writeText(summary);
+      setActionMessage("Diagnostic copied.");
+    } catch {
+      setActionMessage("Couldn't copy diagnostic. Clipboard access was unavailable.");
+    }
+  };
+  return (
+    <div className="mt-3 border-l-[3px] border-[var(--status-red)] pl-3" role="status" data-runtime-incident-lead>
+      <h3 className="m-0 text-subhead font-semibold text-[var(--text-primary)]">{incident.title}</h3>
+      {currentModel?.modelId && currentModel.providerId ? (
+        <div className="mt-1 text-label text-[var(--text-muted)]">
+          Currently selected for this session: {currentModel.modelId} · {currentModel.providerId}
+        </div>
+      ) : null}
+      <p className="mb-0 mt-1.5 max-w-[90ch] text-body leading-5 text-[var(--text-secondary)]">{incident.explanation}</p>
+      {incident.nextStep ? <p className="mb-0 mt-2 text-body leading-5 text-[var(--text-primary)]"><strong>What to do:</strong> {incident.nextStep}</p> : null}
+      <div className="mt-3 flex flex-wrap items-center gap-3 text-meta">
+        {sessionId && onOpenSession ? (
+          <button type="button" className="font-semibold text-[var(--mode-accent)] hover:underline" onClick={() => {
+            void onOpenSession(sessionId).catch((error) => {
+              setActionMessage(error instanceof Error ? error.message : "Couldn't open this session.");
+            });
+          }}>Open session to retry or change model</button>
+        ) : null}
+        <button type="button" className="font-semibold text-[var(--text-secondary)] hover:underline" onClick={() => void copyDiagnostic()}>
+          Copy diagnostic
+        </button>
+      </div>
+      {actionMessage ? <p className="mb-0 mt-2 text-label text-[var(--text-muted)]" aria-live="polite">{actionMessage}</p> : null}
     </div>
   );
 }
@@ -644,26 +775,6 @@ function EmptyState({ icon, title, body, action }: { icon: React.ReactNode; titl
       <div className="text-body font-semibold text-[var(--text-primary)]">{title}</div>
       <div className="mt-1 max-w-lg text-meta leading-4 text-[var(--text-muted)]">{body}</div>
       {action ? <div className="mt-3">{action}</div> : null}
-    </div>
-  );
-}
-
-function SessionFact({
-  label,
-  value,
-  note,
-  tone = "default",
-}: {
-  label: string;
-  value: string;
-  note?: string | null;
-  tone?: "default" | "warning";
-}) {
-  return (
-    <div className="min-w-0 rounded-control border border-[var(--glass-border)] bg-[rgba(16,16,18,0.2)] px-2.5 py-2">
-      <div className="mono text-micro uppercase tracking-[0.08em] text-[var(--text-muted)]">{label}</div>
-      <div className={`mt-1 break-words text-meta font-semibold ${tone === "warning" ? "text-[var(--status-amber)]" : "text-[var(--text-primary)]"}`}>{value}</div>
-      {note ? <div className="mt-1 text-micro leading-3 text-[var(--text-muted)]">{note}</div> : null}
     </div>
   );
 }
@@ -758,12 +869,13 @@ function ActivityRow({
 }) {
   const row = buildReadableActivityRow(activity);
   const tone = toneClasses(row.severity);
+  const RowElement = row.hasReadableDetail ? "button" : "div";
   return (
     <article className={`border-b border-[var(--glass-border)] ${active ? "bg-[rgba(var(--mode-accent-rgb),0.065)]" : ""}`}>
-      <button
-        type="button"
-        aria-expanded={active}
-        onClick={onClick}
+      <RowElement
+        type={row.hasReadableDetail ? "button" : undefined}
+        aria-expanded={row.hasReadableDetail ? active : undefined}
+        onClick={row.hasReadableDetail ? onClick : undefined}
         className="grid w-full grid-cols-[54px_minmax(0,1fr)_18px] gap-2 px-3 py-3 text-left transition hover:bg-[rgba(231,229,224,0.04)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[rgba(var(--mode-accent-rgb),0.42)] sm:grid-cols-[64px_minmax(0,1fr)_104px_18px] sm:gap-3 sm:px-3.5"
       >
         <div className="pt-0.5">
@@ -795,9 +907,11 @@ function ActivityRow({
           </span>
           <div className="mono mt-2 text-micro text-[var(--text-muted)]">{formatDuration(activity.durationMs)}</div>
         </div>
-        <div className="col-start-3 row-start-1 pt-1 text-[var(--text-muted)] sm:col-start-4">{active ? <ChevronDown size={14} /> : <ChevronRight size={14} />}</div>
-      </button>
-      {active ? (
+        <div className="col-start-3 row-start-1 pt-1 text-[var(--text-muted)] sm:col-start-4">
+          {row.hasReadableDetail ? (active ? <ChevronDown size={14} /> : <ChevronRight size={14} />) : null}
+        </div>
+      </RowElement>
+      {active && row.hasReadableDetail ? (
         <InlineDetailState state={detailState} error={detailError}>
           {detail ? <ActivityDetailPanel detail={detail} /> : null}
         </InlineDetailState>
@@ -820,9 +934,8 @@ function ActivityDetailPanel({ detail }: { detail: RuntimeActivityDetail }) {
       `Time: ${readable.started ?? "not recorded"}`,
       `Result: ${readable.result}`,
       `Affected: ${readable.affected ?? "not recorded"}`,
-      "",
-      "What happened:",
-      readable.narrative,
+      `Description: ${buildReadableActivityRow(detail.activity).description}`,
+      ...(readable.narrative ? ["", "What happened:", readable.narrative] : []),
     ];
     return lines.join("\n");
   };
@@ -843,64 +956,41 @@ function ActivityDetailPanel({ detail }: { detail: RuntimeActivityDetail }) {
   };
 
   return (
-    <div className="px-3.5 pb-3.5">
-      <div className="rounded-panel border border-[rgba(var(--mode-accent-rgb),0.2)] bg-[rgba(10,10,12,0.34)] p-3">
-        <div className="flex items-center justify-end gap-1.5">
-            <button
-              type="button"
-              onClick={() => void copy("summary")}
-              className="inline-flex h-7 items-center gap-1.5 rounded-panel border border-[var(--glass-border)] px-2.5 text-label font-semibold text-[var(--text-secondary)] hover:text-[var(--text-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[rgba(var(--mode-accent-rgb),0.42)]"
-            >
-              {copyState === "summary" ? <Check size={11} /> : <Copy size={11} />} {copyState === "summary" ? "Copied" : "Copy summary"}
-            </button>
-            <button
-              type="button"
-              onClick={() => void copy("technical")}
-              className="inline-flex h-7 items-center gap-1.5 rounded-panel border border-[var(--glass-border)] px-2.5 text-label font-semibold text-[var(--text-secondary)] hover:text-[var(--text-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[rgba(var(--mode-accent-rgb),0.42)]"
-            >
-              {copyState === "technical" ? <Check size={11} /> : <Copy size={11} />} {copyState === "technical" ? "Copied" : "Copy technical details"}
-            </button>
-          </div>
-        <div aria-live="polite" className="mt-1 min-h-4 text-right text-label text-[var(--text-muted)]">
-          {copyState === "error" ? "Copy failed. Clipboard access was unavailable." : copyState === "summary" ? "Summary copied." : copyState === "technical" ? "Technical details copied." : ""}
+    <div className="border-b border-[var(--glass-border)] px-4 py-3" data-runtime-readable-detail>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        {readable.narrative ? <span className="text-meta font-semibold text-[var(--text-primary)]">What happened</span> : null}
+        <div className="flex gap-2 text-label text-[var(--text-secondary)]">
+          <button type="button" onClick={() => void copy("summary")} className="inline-flex items-center gap-1 underline-offset-2 hover:underline">
+            {copyState === "summary" ? <Check size={11} /> : <Copy size={11} />} {copyState === "summary" ? "Copied" : "Copy summary"}
+          </button>
+          <button type="button" onClick={() => void copy("technical")} className="inline-flex items-center gap-1 underline-offset-2 hover:underline">
+            {copyState === "technical" ? <Check size={11} /> : <Copy size={11} />} {copyState === "technical" ? "Copied" : "Copy details"}
+          </button>
         </div>
-
-        {/* The expansion states the activity and nothing else. Every
-            identifier, raw code, exact timestamp and payload lives in the
-            Technical details disclosure underneath it. */}
-        <div className="mt-3 grid grid-cols-1 gap-2.5 lg:grid-cols-2">
-          <DetailSection title="What happened" body={readable.narrative} />
-          {readable.command ? <DetailSection title="Command" body={readable.command} mono /> : null}
-          {permission ? <DetailSection title="Permission" body={permission} icon={<ShieldCheck size={11} />} /> : null}
-          <div className="flex flex-col gap-2.5">
-            <DetailSection title="Result" body={readable.result} />
-            {readable.affected ? <DetailSection title="Affected" body={readable.affected} mono /> : null}
-            {readable.duration ? <DetailSection title="Duration" body={readable.duration} /> : null}
-            {readable.started ? <DetailSection title="Started" body={readable.started} /> : null}
-          </div>
-        </div>
-
-        <details className="mt-2.5 rounded-panel border border-[var(--glass-border)] bg-[rgba(16,16,18,0.24)] p-2.5">
-          <summary className="cursor-pointer rounded-control text-meta font-semibold text-[var(--text-secondary)] outline-none focus-visible:ring-2 focus-visible:ring-[rgba(var(--mode-accent-rgb),0.42)]">
-            Technical details
-          </summary>
-          <div className="mt-2 grid grid-cols-1 gap-2 text-label leading-4 text-[var(--text-muted)] lg:grid-cols-2">
-            <div>
-              {detail.whereItHappened.map((line) => <div key={line}>{line}</div>)}
-              {detail.timelineSummary.map((line) => <div key={line}>{line}</div>)}
-            </div>
-            <div>{detail.technicalDetails.map((line) => <div key={line}>{line}</div>)}</div>
-          </div>
-          <details className="mt-2">
-            <summary className="cursor-pointer rounded-control text-label font-semibold text-[var(--text-secondary)] outline-none focus-visible:ring-2 focus-visible:ring-[rgba(var(--mode-accent-rgb),0.42)]">
-              Technical records · {detail.rawEvents.length} raw {detail.rawEvents.length === 1 ? "record" : "records"}
-            </summary>
-            <pre className="mt-2 max-h-[260px] overflow-auto whitespace-pre-wrap rounded-panel bg-[rgba(8,8,10,0.5)] p-2.5 text-label leading-4 text-[var(--text-secondary)]">
-              {JSON.stringify(detail.rawEvents, null, 2)}
-            </pre>
-          </details>
-        </details>
       </div>
+      {readable.narrative ? <p className="mb-0 mt-1.5 max-w-[90ch] text-body leading-5 text-[var(--text-secondary)]">{readable.narrative}</p> : null}
+      <p className="mb-0 mt-2 text-label text-[var(--text-muted)]">
+        Result: {readable.result}
+        {readable.affected ? ` · Affected: ${readable.affected}` : ""}
+        {readable.started ? ` · ${readable.started}` : ""}
+        {readable.duration ? ` · ${readable.duration}` : ""}
+        {permission ? ` · Permission: ${permission}` : ""}
+      </p>
+      {readable.command ? <pre className="mt-2 overflow-auto whitespace-pre-wrap text-label text-[var(--text-secondary)]">{readable.command}</pre> : null}
+      <div aria-live="polite" className="mt-1 text-label text-[var(--text-muted)]">
+        {copyState === "error" ? "Copy failed. Clipboard access was unavailable." : ""}
+      </div>
+      <details className="mt-2.5 text-label text-[var(--text-muted)]">
+        <summary className="cursor-pointer font-semibold">Technical details · {detail.rawEvents.length} source records</summary>
+        <div className="mt-2 space-y-1">
+          {detail.whereItHappened.map((line) => <div key={line}>{line}</div>)}
+          {detail.timelineSummary.map((line) => <div key={line}>{line}</div>)}
+          {detail.technicalDetails.map((line) => <div key={line}>{line}</div>)}
+        </div>
+        <pre className="mt-2 max-h-[260px] overflow-auto whitespace-pre-wrap text-label leading-4 text-[var(--text-secondary)]">
+          {JSON.stringify(detail.rawEvents, null, 2)}
+        </pre>
+      </details>
     </div>
   );
 }
@@ -1142,8 +1232,8 @@ const CHANGE_ACTIONS = new Set([
   "apply_patch",
   "write_file",
   "write_file_chunked",
-  "run_command",
-  "flint",
+  // Executing a command is not proof a file was changed. Changes requiring a
+  // terminal command stay discoverable in Actions until explicitly recorded.
 ]);
 
 function changesSomething(action?: string | null): boolean {
@@ -1158,17 +1248,25 @@ function changesSomething(action?: string | null): boolean {
  * identity, not its meaning, so the header is rebuilt from the same projection
  * the rows use, with the turn's outcome stated once and in words.
  */
-function readableTurnTitle(turn: RuntimeTurn): string {
-  const recovered = turn.activities.some((activity) => (activity.recoveryOutcome ?? "").trim().toLowerCase() === "recovered");
+export function readableTurnTitle(turn: RuntimeTurn): string {
+  const recovered = turn.outcome !== "failed" && turn.outcome !== "needs_attention" &&
+    turn.activities.some((activity) => (activity.recoveryOutcome ?? "").trim().toLowerCase() === "recovered");
   const outcome = presentReadableOutcome({
     status: turn.outcome === "failed" ? "failed" : null,
     recoveryOutcome: recovered ? "recovered" : null,
     taskOutcome: turn.outcome === "needs_attention" ? "failed" : turn.outcome === "unknown" ? null : turn.outcome,
   });
-  const acted = turn.activities
-    .map((activity) => buildReadableActivityRow(activity))
-    .find((row) => row.title !== "A runtime operation ran" && row.title !== "A runtime operation failed");
-  const action = acted?.title ?? turn.title;
+  const readings = turn.activities.map((activity) => ({ activity, row: buildReadableActivityRow(activity) }));
+  // A failed request is named after its *error*, not its earlier preparation
+  // event. Prefer a diagnosed failure over a generic finalization record.
+  const error = readings.find(({ activity, row }) => activity.kind === "error" && row.outcome === "failed" && row.title !== "An error was recorded")
+    ?? readings.find(({ activity, row }) => activity.kind === "error" && row.outcome === "failed");
+  const finalAnswer = readings.find(({ activity }) => activity.kind === "finalAnswer");
+  const known = readings.find(({ row }) => row.salient);
+  const chosen = (turn.outcome === "failed" || turn.outcome === "needs_attention")
+    ? error ?? readings.find(({ row }) => row.outcome === "failed" && row.salient) ?? known
+    : finalAnswer ?? known;
+  const action = chosen?.row.title ?? "Recorded activity";
   if (outcome.outcome === "failed" || outcome.outcome === "recovered" || outcome.outcome === "cancelled") {
     return `${action} · ${outcome.label}`;
   }

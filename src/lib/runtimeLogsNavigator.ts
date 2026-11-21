@@ -1,6 +1,8 @@
 import type { LogEventDetail, LogEventRecord, LogsQuery, RuntimeActivityItem } from "../ipc/logs";
 import type { SessionMetadata } from "../ipc/sessions";
 import { logicalWorkspacePath } from "./workspaceDisplayPath";
+import { describeRecordedFailure } from "./runtimeIncidentSummary";
+import { presentRuntimeEvent } from "./runtimeEventPresentation";
 import {
   isTechnicalPayload,
   presentActivityTitle,
@@ -87,6 +89,10 @@ export interface RuntimeActivityRowModel {
   statusLabel: string;
   /** The readable outcome, used for the row badge and the expansion. */
   outcome: ActivityOutcome | "cancelled" | "unknown";
+  /** Priority for request headlines; never based on a magic English string. */
+  salient: boolean;
+  /** No empty disclosure for events with no additional readable information. */
+  hasReadableDetail: boolean;
 }
 
 export interface RuntimeLogDetailModel {
@@ -141,19 +147,24 @@ export function filtersRequireRawEvents(filters: RuntimeLogsFilters): boolean {
  * serialized result. Those remain exact in Technical details.
  */
 export function buildReadableActivityRow(activity: RuntimeActivityItem): RuntimeActivityRowModel {
+  const knownFailure = describeRecordedFailure(activity);
+  const event = presentRuntimeEvent(activity);
+  const unresolvedError = activity.kind === "error" && activity.recoveryOutcome !== "recovered";
   // Older records carry the action only inside the recorded title
   // (`Tool executed: run_command`). Recovering it there keeps those rows
   // describable instead of falling through to a generic sentence.
   const action = activity.action?.trim() || actionFromTitle(activity.title);
   const target = activity.target?.trim() || activity.primaryValue?.trim() || null;
   const outcome = presentReadableOutcome({
+    kind: activity.kind,
+    severity: activity.eventSeverity ?? activity.severity,
     status: activity.status,
     recoveryOutcome: activity.recoveryOutcome,
     attentionState: activity.attentionState,
     taskOutcome: activity.taskOutcome,
   });
 
-  const title = presentActivityTitle(
+  const title = knownFailure?.title ?? event?.title ?? presentActivityTitle(
     { action, target, outcome: outcome.outcome === "unknown" ? "succeeded" : outcome.outcome },
     activity.kind === "permissionDecision" ? "Reviewed a permission request" : undefined,
   );
@@ -173,8 +184,12 @@ export function buildReadableActivityRow(activity: RuntimeActivityItem): Runtime
       ].filter((value): value is string => Boolean(value)).join(" ")
     : null;
   const recoveryNote = recovered ? "A later attempt linked to this one succeeded." : null;
-  const description = [explanation, recoveryNote].filter(Boolean).join(" ")
-    || "Recorded. No further detail was recorded.";
+  const description = knownFailure?.explanation ?? (unresolvedError
+    ? (cause ?? "No specific cause was recorded.")
+    : activity.kind === "requestFinalization" && failed && cause ? cause
+    : event?.description ?? (
+      [explanation, recoveryNote].filter(Boolean).join(" ")
+      || "Recorded. No further detail was recorded."));
 
   const categoryLabel = activity.kind === "rawEvent"
     ? "Technical records"
@@ -191,25 +206,25 @@ export function buildReadableActivityRow(activity: RuntimeActivityItem): Runtime
   // unresolved problem.
   const severity: LogSeverity = recovered
     ? "info"
-    : failed
+    : outcome.outcome === "failed"
       ? "error"
-      : rowSeverity === "error"
-        ? "error"
-        : rowSeverity === "warning"
-          ? "warning"
-          : "info";
+      : rowSeverity === "warning" || outcome.outcome === "cancelled"
+        ? "warning"
+        : "info";
 
   return {
     title,
     description,
     // The exact command or path never becomes the headline; it shows as the
     // affected item here and in full under Technical details.
-    primaryValue: readableAffectedItem(target),
+    primaryValue: activity.primaryLabel === "Event type" ? null : readableAffectedItem(target),
     categoryLabel,
     runtimeLabel: activity.runtime ? humanizeType(activity.runtime) : null,
     severity,
     statusLabel: outcome.label,
     outcome: outcome.outcome,
+    salient: Boolean(knownFailure) || event?.salient || activity.kind === "toolExecution" || activity.kind === "permissionDecision",
+    hasReadableDetail: activity.kind === "toolExecution" || activity.kind === "permissionDecision" || Boolean(knownFailure) || Boolean(event?.hasReadableDetail),
   };
 }
 
@@ -275,7 +290,9 @@ export function buildFacetOptions(events: LogEventRecord[]): RuntimeLogFacetOpti
 }
 
 export function categoryForEvent(event: LogEventRecord): string {
-  const haystack = `${event.eventType} ${event.source ?? ""} ${event.summary}`.toLowerCase();
+  // Categories come from the event identity, not from arbitrary diagnostic
+  // prose (a successful "0 errors" result is not an Issues event).
+  const haystack = event.eventType.toLowerCase();
   if (haystack.includes("permission")) return "Approvals";
   if (isErrorEvent(event)) return "Issues";
   if (haystack.includes("tool")) return "Actions";
@@ -355,14 +372,19 @@ export function buildDetailModel(detail: LogEventDetail, relatedEvents: LogEvent
 }
 
 function isErrorEvent(event: LogEventRecord): boolean {
-  const value = `${event.eventType} ${event.status ?? ""} ${event.cause ?? ""} ${event.summary}`.toLowerCase();
-  return value.includes("error") || value.includes("fail") || value.includes("failed") || value.includes("panic") || value.includes("timeout");
+  const type = event.eventType.trim();
+  if (/(?:Failed|Error|Denied|TimedOut|Blocked|Rejected)$/.test(type) ||
+    ["errorOccurred", "securityTamperDetected", "contextOverflow"].includes(type)) return true;
+  const status = event.status?.trim().toLowerCase() ?? "";
+  if (["failed", "failure", "error", "panic", "timeout", "timed_out", "denied", "blocked", "rejected"].includes(status)) return true;
+  const cause = event.cause?.trim().toLowerCase() ?? "";
+  return /^(?:command_failed|execution_failed|model_unavailable|permission_denied|timeout|timed_out|validation_failed|panic|blocked|denied)$/.test(cause);
 }
 
 function severityForEvent(event: LogEventRecord): LogSeverity {
   if (isErrorEvent(event)) return "error";
-  const value = `${event.status ?? ""} ${event.cause ?? ""}`.toLowerCase();
-  if (value.includes("warn") || value.includes("denied") || value.includes("blocked")) return "warning";
+  const status = event.status?.trim().toLowerCase() ?? "";
+  if (["warn", "warning", "pending", "requested"].includes(status)) return "warning";
   return "info";
 }
 
@@ -415,7 +437,11 @@ export interface ReadableActivityDetail {
 
 export function buildReadableActivityDetail(activity: RuntimeActivityItem): ReadableActivityDetail {
   const row = buildReadableActivityRow(activity);
+  const knownFailure = describeRecordedFailure(activity);
+  const event = presentRuntimeEvent(activity);
   const outcome = presentReadableOutcome({
+    kind: activity.kind,
+    severity: activity.eventSeverity ?? activity.severity,
     status: activity.status,
     recoveryOutcome: activity.recoveryOutcome,
     attentionState: activity.attentionState,
@@ -426,7 +452,11 @@ export function buildReadableActivityDetail(activity: RuntimeActivityItem): Read
   const failed = outcome.outcome === "failed";
   const recovered = outcome.outcome === "recovered";
 
-  const narrative = failed || recovered
+  const narrative = knownFailure
+    ? knownFailure.nextStep ? [knownFailure.explanation, knownFailure.nextStep].join(" ") : ""
+    : activity.kind === "error" ? ""
+    : event ? event.description
+    : failed || recovered
     ? [
         cause ?? (failed ? "The action failed. A more specific cause was not recorded." : "This attempt failed."),
         result,

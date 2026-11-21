@@ -1,6 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import {
+  composerSlashSubmission,
+  dispatchComposerSlashSubmission,
   dispatchSlashCommand,
+  resolveSlashCommand,
   slashHelpText,
   SLASH_COMMANDS,
   type SlashCommandContext,
@@ -81,8 +84,32 @@ describe("shared slash catalog", () => {
     expect(help).toContain("**/accept-plan**");
     expect(help).toContain("**/fafo**");
     expect(help).toContain("**/mode**");
-    expect(help).toContain("**/session**");
+    expect(help).not.toContain("**/session**");
+    expect(help).not.toContain("**/new**");
     expect(help).not.toContain("**/model**");
+  });
+});
+
+describe("Code Dweller issue submission slash command", () => {
+  test("/publish-issue opens only the desktop review modal, never publishes directly", async () => {
+    const calls: string[] = [];
+    const { context } = makeContext({
+      openIssueComposer: async () => { calls.push("open"); },
+    });
+    const result = await dispatchSlashCommand("/publish-issue", context);
+    expect(result.handled).toBe(true);
+    expect(result.keepInput).toBe(false);
+    expect(calls).toEqual(["open"]);
+  });
+
+  test("bridge invocation does not open a desktop publisher", async () => {
+    const calls: string[] = [];
+    const { context } = makeContext({
+      transport: "bridge",
+      openIssueComposer: async () => { calls.push("open"); },
+    });
+    await dispatchSlashCommand("/publish-issue", context);
+    expect(calls).toEqual([]);
   });
 });
 
@@ -124,36 +151,83 @@ describe("interaction mode slash command", () => {
   });
 });
 
-describe("bridge session slash command", () => {
-  test("/session reports the current route", async () => {
-    const { context, messages } = makeContext({
-      transport: "bridge",
-      getSessionRoute: () => ({
-        ok: true,
-        target: "bridge",
-        sessionId: "bridge-session",
-        title: "Telegram work",
-      }),
-      setSessionRoute: async () => ({ ok: true, target: "bridge", sessionId: "bridge-session" }),
+describe("bridge session tags", () => {
+  test("one send executes staged and inline commands in order and preserves the visible draft", async () => {
+    const operations: unknown[] = [];
+    const { context } = makeContext({
+      connectBridgeSession: async (id) => { operations.push(id); },
     });
-    await dispatchSlashCommand("/session", context);
-    expect(messages[0]).toContain("private session “Telegram work”");
+    const body = "How would live coaching work?\n\nI tested live vision.";
+    const visible = `/whatsapp ${body}`;
+    const submission = composerSlashSubmission(visible, ["telegram", "discord"].map((name) => ({
+      token: `/${name}`, definition: resolveSlashCommand(name)!,
+    })));
+    const progress = { next: 0, forwarded: [] };
+    const send = async (content: string, modelContent?: string) => { operations.push({ content, modelContent }); };
+    expect(await dispatchComposerSlashSubmission(submission, context, progress, send, false)).toBe(true);
+    expect(operations).toEqual(["telegram", "discord", "whatsapp", { content: visible, modelContent: body }]);
   });
 
-  test("/session desktop attaches only through the route callback", async () => {
-    const targets: string[] = [];
-    const { context, messages } = makeContext({
-      transport: "bridge",
-      getSessionRoute: () => ({ ok: true, target: "bridge", sessionId: "bridge-session" }),
-      setSessionRoute: async (target) => {
-        targets.push(target);
-        return { ok: true, target: "desktop", sessionId: "desktop-session", title: "AFK build" };
-      },
-    });
-    await dispatchSlashCommand("/session desktop", context);
-    expect(targets).toEqual(["desktop"]);
-    expect(messages[0]).toBe("Attached to desktop session “AFK build”.");
+  test("retrying a failed send does not repeat completed commands", async () => {
+    const bound: string[] = [];
+    const { context } = makeContext({ connectBridgeSession: async (id) => { bound.push(id); } });
+    const submission = composerSlashSubmission("Hello\n\nSecond paragraph", [{
+      token: "/telegram", definition: resolveSlashCommand("telegram")!,
+    }]);
+    const progress = { next: 0, forwarded: [] };
+    await expect(dispatchComposerSlashSubmission(submission, context, progress, async () => {
+      throw new Error("Send failed");
+    }, false)).rejects.toThrow("Send failed");
+    const messages: string[] = [];
+    expect(await dispatchComposerSlashSubmission(submission, context, progress, async (content) => {
+      messages.push(content);
+    }, false)).toBe(true);
+    expect(bound).toEqual(["telegram"]);
+    expect(messages).toEqual(["Hello\n\nSecond paragraph"]);
   });
+  for (const bridge of ["discord", "telegram", "whatsapp"] as const) {
+    test(`/${bridge} connects the current desktop session without a model turn`, async () => {
+      const connected: string[] = [];
+      const { context, messages } = makeContext({
+        connectBridgeSession: async (id) => { connected.push(id); },
+      });
+      const result = await dispatchSlashCommand(`/${bridge}`, context);
+      expect(result.handled).toBe(true);
+      expect(result.forwardMessage).toBeUndefined();
+      expect(connected).toEqual([bridge]);
+      expect(messages.join(" ")).toContain("connected to this session");
+    });
+
+    test(`/${bridge} cannot move a tag through remote ingress`, async () => {
+      const connected: string[] = [];
+      const { context } = makeContext({
+        transport: "bridge",
+        connectBridgeSession: async (id) => { connected.push(id); },
+      });
+      await dispatchSlashCommand(`/${bridge}`, context);
+      expect(connected).toEqual([]);
+    });
+
+    test(`/${bridge} with trailing text keeps the draft and explains how to connect`, async () => {
+      const connected: string[] = [];
+      const { context, messages } = makeContext({
+        connectBridgeSession: async (id) => { connected.push(id); },
+      });
+      const result = await dispatchSlashCommand(`/${bridge} Hello`, context);
+      expect(result.keepInput).toBe(true);
+      expect(connected).toEqual([]);
+      expect(messages).toEqual([`/${bridge} connects the current Code Dweller conversation and takes no arguments.`]);
+    });
+  }
+  test("connection failures keep the command for correction", async () => {
+    const { context, messages } = makeContext({
+      connectBridgeSession: async () => { throw new Error("Choose a model first."); },
+    });
+    const result = await dispatchSlashCommand("/discord", context);
+    expect(result.keepInput).toBe(true);
+    expect(messages.join(" ")).toContain("Choose a model first.");
+  });
+
 });
 
 describe("bridge slash dispatch", () => {

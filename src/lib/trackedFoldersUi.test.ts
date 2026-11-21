@@ -29,11 +29,11 @@ describe("F7.5 tracked folder frontend contract", () => {
     expect(ipc).not.toContain('"search_files"');
   });
 
-  test("blank Main project selection adopts a durable owner and does not open Project Root", () => {
+  test("blank Main project selection adopts a durable owner before mode-based Project Root opening", () => {
     const controlsStart = app.indexOf("function WorkspaceSetupControls");
     const controlsEnd = app.indexOf('// "Restore workspace to before this turn"', controlsStart);
     const controls = app.slice(controlsStart, controlsEnd);
-    const ownerStart = controls.indexOf("const ensureProjectOwner = async () =>");
+    const ownerStart = controls.indexOf("const ensureProjectOwner = async (): Promise<string> =>");
     const ownerEnd = controls.indexOf("const handleRootClick", ownerStart);
     const owner = controls.slice(ownerStart, ownerEnd);
     const openStart = controls.indexOf("const handleOpenProjectFolder = async () =>");
@@ -46,13 +46,12 @@ describe("F7.5 tracked folder frontend contract", () => {
     );
     const refreshAt = owner.indexOf("await refreshStatus(ownerSessionId)");
     expect(pickerAt).toBeGreaterThan(-1);
-    expect(open).toContain("await ensureProjectOwner()");
+    expect(open).toContain("const ownerSessionId = await ensureProjectOwner()");
     expect(ensureAt).toBeGreaterThan(-1);
     expect(adoptAt).toBeGreaterThan(ensureAt);
     expect(refreshAt).toBeGreaterThan(adoptAt);
-    // Scenario B of the three-mode workspace plan: selecting a project never
-    // opens the Project Root panel on its own.
-    expect(controls).not.toContain('openPanelDocked("projectRoot"');
+    expect(controls).toContain('openPanelDocked("projectRoot", ownerSessionId)');
+    expect(open).toContain("await openProjectRootForSelectedMode(ownerSessionId)");
   });
 
   test("Project Root mounts the feature only for a durable Main owner", () => {
@@ -67,13 +66,13 @@ describe("F7.5 tracked folder frontend contract", () => {
     expect(drawer).toContain('data-tracked-folder-add="true"');
     expect(drawer).toContain('data-writable-folder-add="true"');
     expect(drawer).toContain('pickProjectRootFolder("Add read/write folder to this workspace")');
-    expect(drawer).toContain("addAdditionalWritableLocation(targetRoot, path)");
+    expect(drawer).toContain("addAdditionalWritableLocation(targetSessionId, path)");
     expect(drawer).not.toContain("Working in: {effectiveKind}");
     expect(section).not.toContain("ensureSession");
     expect(section).not.toContain("adoptBlankCodeModeStore");
   });
 
-  test("Project Root uses compact Read/Write add controls without native duplicate tooltips", () => {
+  test("Project Root shows Read/Write tooltips on normal hover without leaking the parent path", () => {
     const drawerStart = app.indexOf("function CodeFilesDrawer");
     const drawerEnd = app.indexOf("function WorkspaceTreeRows", drawerStart);
     const drawer = app.slice(drawerStart, drawerEnd);
@@ -83,28 +82,72 @@ describe("F7.5 tracked folder frontend contract", () => {
     const writeEnd = drawer.indexOf("</button>", writeStart);
     const readButton = drawer.slice(readStart, readEnd);
     const writeButton = drawer.slice(writeStart, writeEnd);
+    const projectRootHeader = drawer.slice(drawer.indexOf('data-project-root-path={browseRoot}'), readStart);
 
     expect(readButton).toContain("Read");
     expect(writeButton).toContain("Write");
     expect(readButton).toContain("data-help={TRACKED_FOLDER_ADD_TITLE}");
     expect(writeButton).toContain('data-help="Add read/write folder to this workspace"');
-    expect(readButton).not.toContain("title=");
-    expect(writeButton).not.toContain("title=");
+    expect(drawer).toContain('const helpMode = useSessionUiStore((state) => state.helpMode)');
+    expect(readButton).toContain("title={helpMode ? undefined : TRACKED_FOLDER_ADD_TITLE}");
+    expect(writeButton).toContain('title={helpMode ? undefined : "Add read/write folder to this workspace"}');
+    // A title on the entire header propagates the current project-path tooltip
+    // to the Read/Write hitboxes, hiding their intended help on normal hover.
+    expect(projectRootHeader).toContain('data-project-root-path={browseRoot}');
+    expect(projectRootHeader).not.toContain("title=");
+    expect(projectRootHeader).not.toContain("codeModeWorkspaceTitle");
   });
 
-  test("Project Root shows persisted writable paths and refreshes after permission changes", () => {
+  test("Project Root shows session-owned writable paths and refreshes after permission changes", () => {
     const drawer = app.slice(app.indexOf("function CodeFilesDrawer"), app.indexOf("function WorkspaceTreeRows"));
     const locationsIpc = source("ipc/workspaceLocations.ts");
-    expect(drawer).toContain("listAdditionalWritableLocations(workspaceRoot)");
-    expect(drawer).toContain("writableLocationsState?.root === workspaceRoot");
+    expect(drawer).toContain("listAdditionalWritableLocations(surfaceSessionId)");
+    expect(drawer).toContain("writableLocationsState?.sessionId === surfaceSessionId");
     expect(drawer).toContain('data-writable-folders-section="true"');
-    expect(drawer).toContain("data-writable-folder-path={location.path}");
-    expect(drawer).toContain("{displayPath(location.path)}");
-    expect(drawer).toContain("Read/write");
-    expect(drawer).toContain("removeAdditionalWritableLocation(targetRoot, path)");
+    expect(drawer).toContain("<WritableFolderExplorer key={location.path}");
+    expect(drawer).toContain("path={location.path} busy={addingWritableFolder}");
+    const explorer = source("components/WritableFolderExplorer.tsx");
+    expect(explorer).toContain("data-writable-folder-path={path}");
+    expect(explorer).toContain("writableFolderDirectory(sessionId, root, path)");
+    expect(explorer).toContain("writableFolderGitDiff(sessionId, path, view)");
+    expect(explorer).toContain('aria-expanded={expanded}');
+    expect(drawer).toContain("removeAdditionalWritableLocation(targetSessionId, path)");
     expect(drawer).toContain("request === revision");
     expect(drawer).toContain("window.removeEventListener(WRITABLE_LOCATIONS_CHANGED, changed)");
-    expect(locationsIpc.match(/notifyLocationsChanged\(workspaceRoot\)/g)?.length).toBe(2);
+    expect(locationsIpc.match(/notifyLocationsChanged\(sessionId\)/g)?.length).toBe(2);
+    expect(locationsIpc).toContain("sessionId,");
+    expect(locationsIpc).not.toContain("workspaceRoot");
+  });
+
+  test("composer folder choices use the existing workspace capability registration and reveal Project Folder", () => {
+    const composer = app.slice(app.indexOf("const MemoizedChatComposerControlRow"), app.indexOf("function BubbleIcon"));
+    const handlerStart = composer.indexOf("const addWorkspaceFolderFromComposer = async");
+    const handlerEnd = composer.indexOf("const handleFileInputChange", handlerStart);
+    const handler = composer.slice(handlerStart, handlerEnd);
+    expect(composer).toContain('"Add read only folder/context"');
+    expect(composer).toContain('"Add read/write folder/context"');
+    expect(composer).toContain('data-composer-folder-read');
+    expect(composer).toContain('data-composer-folder-write');
+    expect(composer).not.toContain("data-composer-folder-attach");
+    expect(handler).toContain('workspaceSelection !== "project"');
+    expect(handler).toContain('status.ownerKind !== "main_session"');
+    expect(handler).toContain('status.projectRoot && !sameWorkspacePath(status.projectRoot, initial.workspaceRoot)');
+    expect(handler).not.toContain('|| !status.projectRoot');
+    expect(handler).toContain("await trackedFoldersAdd(ownerSessionId, path)");
+    expect(handler).toContain("await addAdditionalWritableLocation(ownerSessionId, path)");
+    expect(handler).toContain('await openPanelDocked("projectRoot", ownerSessionId)');
+    expect(handler).not.toContain("addSmartPasteAttachment");
+    expect(handler).not.toContain("folderSourceText");
+    expect(app).toContain('id: "attach-folder-read"');
+    expect(app).toContain('id: "attach-folder-write"');
+  });
+
+  test("read-only folder list refreshes on external session-scoped composition mutations", () => {
+    expect(ipc).toContain('TRACKED_FOLDERS_CHANGED = "codedweller:tracked-folders-changed"');
+    expect(ipc.match(/notifyTrackedFoldersChanged\(sessionId\)/g)?.length).toBe(2);
+    expect(section).toContain("window.addEventListener(TRACKED_FOLDERS_CHANGED, changed)");
+    expect(section).toContain("window.removeEventListener(TRACKED_FOLDERS_CHANGED, changed)");
+    expect(section).toContain("(event as CustomEvent<string>).detail === sessionId");
   });
 
   test("blank Project Root selection adopts the new durable Main owner", () => {

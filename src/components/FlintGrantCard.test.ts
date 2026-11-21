@@ -47,4 +47,40 @@ describe("Flint Approved Program requests", () => {
       approveLabel: "Upgrade approval",
     });
   });
+
+  test("unopenable legacy path with a verified replacement describes the change", () => {
+    const legacy = request("invalid");
+    legacy.command = "python3";
+    legacy.detail = "approved capability 'python3' predates executable fingerprinting";
+    legacy.approvedPath = "C:\\Users\\example\\AppData\\Local\\Microsoft\\WindowsApps\\python3.exe";
+    legacy.candidatePath = "C:\\Users\\example\\AppData\\Local\\Python\\bin\\python3.exe";
+    legacy.candidateSha256 = "a".repeat(64);
+    expect(flintCapabilityRequestPresentation(legacy)).toEqual({
+      message: "python3's legacy approval cannot be reused. Review the replacement program and its SHA-256 before approving it.",
+      approveLabel: "Approve replacement",
+    });
+  });
+
+  test("verified LSP runtime approval names the server and operation", () => {
+    const lsp = {
+      ...request("new"),
+      command: "node-959b138366794d364edc4acc4a34f3ba",
+      requestId: "flint-lsp-node-request",
+      candidatePath: "C:\\Users\\sampleuser\\.codedweller\\flint-symbols\\symbols\\components\\node-runtime\\v24.19.0\\windows-x86_64\\node.exe",
+      candidateSha256: "b".repeat(64),
+      presentation: {
+        languageServer: "TypeScript language server",
+        purpose: "Return language-aware symbols for the selected project.",
+        project: "cd-live-flint-20261027",
+        operation: "get_symbols_overview",
+        permissionScope: "Approve this exact executable; Run is requested separately.",
+        technicalDetails: [],
+      },
+    } as unknown as FlintCapabilityRequest;
+
+    expect(flintCapabilityRequestPresentation(lsp)).toEqual({
+      message: "Approve the TypeScript language server runtime for get_symbols_overview?",
+      approveLabel: "Approve exact executable",
+    });
+  });
 });

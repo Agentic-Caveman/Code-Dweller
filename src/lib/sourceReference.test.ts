@@ -45,4 +45,34 @@ describe("assistant source references", () => {
     expect(parseSourceReference("javascript:alert(1).md")).toBeNull();
     expect(parseSourceReference("data:text/plain,report.md")).toBeNull();
   });
+
+  test("proxy assignments, URL ports and CLI arguments are not file citations", () => {
+    for (const value of [
+      "http_proxy = http://127.0.0.1",
+      "https_proxy = http://127.0.0.1",
+      "http_proxy = http://127.0.0.1:62351",
+      "https_proxy = http://127.0.0.1:62351",
+      "HTTP_PROXY=http://127.0.0.1:62351",
+      "http_proxy=http://127.0.0.1:62351",
+      "--config=src/App.tsx",
+      "--source src/App.tsx",
+      "RUN_MODE = src/App.tsx",
+      "127.0.0.1:62351",
+    ]) {
+      expect(parseSourceReference(value)).toBeNull();
+    }
+    expect(parseSourceReference("http://127.0.0.1:62351")).toEqual({ url: "http://127.0.0.1:62351" });
+    expect(parseSourceReference("https://example.test:62351/docs")).toEqual({ url: "https://example.test:62351/docs" });
+  });
+
+  test("keeps genuine citations with spaces, dots and paths in both styles", () => {
+    expect(parseSourceReference("src/flint/http.rs:585")).toEqual({ path: "src/flint/http.rs", lineStart: 585, lineEnd: 585 });
+    expect(parseSourceReference("E:/project with spaces/src/my.file-name_1.tsx:10-18")).toEqual({
+      path: "E:/project with spaces/src/my.file-name_1.tsx", lineStart: 10, lineEnd: 18,
+    });
+    expect(parseSourceReference("docs/launch%20notes.md#L4-L8")).toEqual({
+      path: "docs/launch notes.md", lineStart: 4, lineEnd: 8,
+    });
+    expect(parseSourceReference("docs/archive.7z")).toEqual({ path: "docs/archive.7z", lineStart: undefined, lineEnd: undefined });
+  });
 });

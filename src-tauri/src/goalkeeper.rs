@@ -67,9 +67,12 @@ outside the JSON.
    of work to finish — a tone, a preference, a constraint — it is met as long as
    nothing in the turn violates it. Do not hold a turn open waiting for a
    behavioural goal to be "completed".
-5. When the goal is genuinely ambiguous about whether it is finished, say met.
-   A wrong "not met" costs the user a forced extra round on work that was
-   already done; that is the more annoying error of the two.
+5. A goal to finish a plan is not met while the evidence or agent summary still
+   reports pending work in that plan. Completing a milestone or giving a status
+   update is not the same as finishing the requested objective.
+6. For ambiguous goals, use the available evidence and report the missing work
+   when it is identifiable. Never assume completion merely because the agent
+   says it has made progress.
 
 ## What to return
 {"met": true}  — nothing else is needed.
@@ -90,16 +93,18 @@ pub(crate) struct GoalVerdict {
     pub(crate) missing: Option<String>,
     #[serde(default)]
     pub(crate) next_step: Option<String>,
+    /// An invalid judge response cannot be recorded as a verified success.
+    #[serde(skip)]
+    pub(crate) verification_failed: bool,
 }
 
 impl GoalVerdict {
-    /// Anything unreadable is treated as met. The gate exists to catch a model
-    /// stopping early, not to hold a turn hostage to its own judge failing.
-    pub(crate) fn met() -> Self {
+    pub(crate) fn unverified() -> Self {
         Self {
-            met: true,
-            missing: None,
+            met: false,
+            missing: Some("The goal checker did not return a valid completion verdict".into()),
             next_step: None,
+            verification_failed: true,
         }
     }
 }
@@ -115,10 +120,12 @@ pub(crate) fn session_goal_from_messages(messages: &[Value]) -> Option<String> {
     })?;
     let content = system.get("content").and_then(Value::as_str)?;
     let start = content.find(GOAL_HEADING)? + GOAL_HEADING.len();
+    // The frontend appends this sentinel immediately after the full goal.
+    // Goals can span paragraphs, so the first blank line is not their end.
     let block = content[start..]
-        .split("\n\n")
-        .next()
-        .unwrap_or_default()
+        .split_once("\nKeep every response aligned with this goal until the user changes or clears it.")
+        .map(|(goal, _)| goal)
+        .unwrap_or_else(|| content[start..].split("\n\n# ").next().unwrap_or_default())
         .trim();
     let goal = block
         .lines()
@@ -145,6 +152,10 @@ pub(crate) fn goal_check_messages(
         "evidenceRule":
             "The evidence was recorded by Code Dweller from the agent's own tool events. \
              It outranks the summary wherever the two disagree.",
+        "completionRule":
+            "A goal to finish a plan remains unmet if the agent reports tasks still pending. \
+             Finishing one milestone, posting a status update or coordinating \
+             with a participant is not completion of the whole plan.",
     });
     vec![
         json!({ "role": "system", "content": prompt }),
@@ -168,10 +179,9 @@ fn read_soul_prompt(paths: &CodeDwellerPaths) -> Option<String> {
 
 /// Read a verdict out of whatever the model returned.
 ///
-/// A judge that answers with prose, or with JSON wrapped in a fence, has not
-/// said the goal is unmet — it has failed to answer. Both resolve to met, for
-/// the same reason the gate is bounded: a broken judge must not be able to trap
-/// a turn.
+/// Missing or malformed judge output is an unverified outcome. Do not claim
+/// the goal was met simply because the checker failed. The caller reports the
+/// uncertainty without holding the session in an endless continuation loop.
 pub(crate) fn parse_verdict(raw: &str) -> GoalVerdict {
     let trimmed = raw.trim();
     let body = trimmed
@@ -181,9 +191,10 @@ pub(crate) fn parse_verdict(raw: &str) -> GoalVerdict {
         .unwrap_or(trimmed);
     let candidate = match (body.find('{'), body.rfind('}')) {
         (Some(start), Some(end)) if end > start => &body[start..=end],
-        _ => return GoalVerdict::met(),
+        _ => return GoalVerdict::unverified(),
     };
-    serde_json::from_str::<GoalVerdict>(candidate).unwrap_or_else(|_| GoalVerdict::met())
+    serde_json::from_str::<GoalVerdict>(candidate)
+        .unwrap_or_else(|_| GoalVerdict::unverified())
 }
 
 /// The directive appended to the turn when the goal is not met.
@@ -213,6 +224,9 @@ pub(crate) fn continuation_directive(verdict: &GoalVerdict) -> String {
 
 /// What the turn says when the gate gives up.
 pub(crate) fn exhausted_notice(verdict: &GoalVerdict) -> String {
+    if verdict.verification_failed {
+        return "The session goal is still active, but Code Dweller could not verify whether it is complete. The goal checker returned no usable verdict. Continue the task or retry the goal check on the next turn.".into();
+    }
     let missing = verdict
         .missing
         .as_deref()
@@ -255,6 +269,18 @@ mod tests {
     }
 
     #[test]
+    fn multiline_goal_survives_blank_lines_without_following_prompt_sections() {
+        let messages = vec![json!({
+            "role": "system",
+            "content": "# Session Goal\nComplete the plan\n\nCoordinate with Lisa\nKeep every response aligned with this goal until the user changes or clears it.\n\n# Tools\nUse tools"
+        })];
+        assert_eq!(
+            session_goal_from_messages(&messages).as_deref(),
+            Some("Complete the plan\n\nCoordinate with Lisa"),
+        );
+    }
+
+    #[test]
     fn a_verdict_survives_fences_and_surrounding_prose() {
         assert!(parse_verdict("```json\n{\"met\": true}\n```").met);
         assert!(!parse_verdict("Here you go: {\"met\": false, \"missing\": \"tests\"}").met);
@@ -267,11 +293,13 @@ mod tests {
     }
 
     #[test]
-    fn an_unreadable_verdict_lets_the_turn_end() {
-        // A judge that cannot answer must not be able to trap a turn.
-        assert!(parse_verdict("I think it looks done to me").met);
-        assert!(parse_verdict("").met);
-        assert!(parse_verdict("{oh dear").met);
+    fn an_unreadable_verdict_is_not_falsely_recorded_as_goal_met() {
+        for output in ["I think it looks done to me", "", "{oh dear"] {
+            let verdict = parse_verdict(output);
+            assert!(!verdict.met);
+            assert!(verdict.verification_failed);
+            assert!(exhausted_notice(&verdict).contains("could not verify"));
+        }
     }
 
     #[test]
@@ -280,6 +308,7 @@ mod tests {
             met: false,
             missing: Some("report.md has no summary section".to_string()),
             next_step: Some("Write the summary section to report.md".to_string()),
+            verification_failed: false,
         };
         let directive = continuation_directive(&verdict);
         assert!(directive.contains("Write the summary section to report.md"));
@@ -329,6 +358,23 @@ pub(crate) fn evidence_from_messages(working_messages: &[Value]) -> Value {
     })
 }
 
+/// Keep the goal check's evidence restricted to tool results executed during
+/// this request. The original session transcript also contains earlier tool
+/// calls, including calls made before the user set the goal. Those are not
+/// evidence that the present turn advanced or finished the goal.
+pub(crate) fn record_turn_tool_evidence(receipts: &mut Vec<Value>, new_messages: &[Value]) {
+    for message in new_messages {
+        if message.get("role").and_then(Value::as_str) != Some("tool") {
+            continue;
+        }
+        receipts.push(json!({
+            "role": "tool",
+            "name": message.get("name").and_then(Value::as_str).unwrap_or("tool"),
+            "content": bounded(message.get("content").and_then(Value::as_str).unwrap_or_default(), 600),
+        }));
+    }
+}
+
 #[cfg(test)]
 mod gate_shape_tests {
     use super::*;
@@ -356,11 +402,26 @@ mod gate_shape_tests {
     }
 
     #[test]
+    fn goal_evidence_is_only_from_this_turn_and_survives_transcript_rewrites() {
+        let old_history = [json!({ "role": "tool", "name": "run_command", "content": "old task complete" })];
+        let current_results = [json!({ "role": "tool", "name": "run_command", "content": "14 items still pending" })];
+        let mut turn_receipts = Vec::new();
+        record_turn_tool_evidence(&mut turn_receipts, &current_results);
+        // The compacted working history may be replaced or emptied later.
+        let _compacted_history: Vec<Value> = old_history.to_vec();
+        let evidence = evidence_from_messages(&turn_receipts);
+        assert_eq!(evidence["toolCalls"], 1);
+        assert!(evidence.to_string().contains("14 items still pending"));
+        assert!(!evidence.to_string().contains("old task complete"));
+    }
+
+    #[test]
     fn the_exhausted_notice_names_what_is_missing() {
         let verdict = GoalVerdict {
             met: false,
             missing: Some("the tests were never run".to_string()),
             next_step: None,
+            verification_failed: false,
         };
         let notice = exhausted_notice(&verdict);
         assert!(notice.contains("the tests were never run"));

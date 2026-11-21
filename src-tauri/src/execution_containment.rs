@@ -65,6 +65,22 @@ pub const UNCONTAINED_EXECUTION_PERMISSION: &str = registry::UNCONTAINED_EXECUTI
 
 pub const CONTAINMENT_SETTINGS_SCHEMA: u32 = 1;
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IntegratedShell {
+    #[default]
+    Flint,
+    #[serde(rename = "powershell")]
+    PowerShell,
+    Wsl2,
+}
+
+impl IntegratedShell {
+    pub fn runtime(self) -> &'static str {
+        match self { Self::Flint => "flint", Self::PowerShell => "powershell", Self::Wsl2 => "wsl2" }
+    }
+}
+
 /// Filename under `config/`. Separate from every workspace/isolation setting so
 /// the two controls can never be read or written as one value.
 const CONTAINMENT_SETTINGS_FILE: &str = "execution-containment-settings.json";
@@ -87,6 +103,10 @@ pub enum ContainmentMode {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ContainmentSettings {
+    #[serde(default)]
+    pub integrated_shell: IntegratedShell,
+    #[serde(default)]
+    pub wsl_distribution: Option<String>,
     pub schema: u32,
     /// `false` (the default) means external programs run under the normal
     /// logged-in host account and the containment machinery is never touched.
@@ -101,6 +121,8 @@ pub struct ContainmentSettings {
 impl Default for ContainmentSettings {
     fn default() -> Self {
         Self {
+            integrated_shell: IntegratedShell::Flint,
+            wsl_distribution: None,
             schema: CONTAINMENT_SETTINGS_SCHEMA,
             enabled: false,
             revision: 1,
@@ -293,6 +315,9 @@ pub fn read_settings(paths: &CodeDwellerPaths) -> Result<ContainmentSettings, St
             settings.schema
         ));
     }
+    if settings.enabled && settings.integrated_shell != IntegratedShell::Flint {
+        return Err("invalid execution settings: containment is enabled with a non-Flint shell; select Flint or explicitly disable containment".into());
+    }
     Ok(settings)
 }
 
@@ -314,13 +339,37 @@ fn write_settings(paths: &CodeDwellerPaths, settings: &ContainmentSettings) -> R
 
 /// Change the Containment setting. This never touches workspace isolation.
 pub fn set_enabled(paths: &CodeDwellerPaths, enabled: bool) -> Result<ContainmentSettings, String> {
+    let _guard = crate::permissions::acquire_execution_permission_launch_guard()?;
     let current = read_settings(paths)?;
+    if enabled && current.integrated_shell != IntegratedShell::Flint {
+        return Err("Containment is available only with Flint. Select Flint before enabling containment.".into());
+    }
     let settings = ContainmentSettings {
+        integrated_shell: current.integrated_shell,
+        wsl_distribution: current.wsl_distribution,
         schema: CONTAINMENT_SETTINGS_SCHEMA,
         enabled,
-        revision: current.revision.saturating_add(1),
+        revision: current.revision.checked_add(1).ok_or("execution settings revision exhausted")?,
         updated_at: Some(crate::worker_workspace::now_stamp_public()),
     };
+    write_settings(paths, &settings)?;
+    Ok(settings)
+}
+
+pub fn set_integrated_shell(paths: &CodeDwellerPaths, shell: IntegratedShell, distribution: Option<&str>) -> Result<ContainmentSettings, String> {
+    let _guard = crate::permissions::acquire_execution_permission_launch_guard()?;
+    let mut settings = read_settings(paths)?;
+    if shell != IntegratedShell::Flint && settings.enabled {
+        return Err("Turn off Containment explicitly before selecting PowerShell or WSL2. The shell and containment settings have not changed.".into());
+    }
+    settings.integrated_shell = shell;
+    let distribution = distribution.map(str::trim).filter(|value| !value.is_empty());
+    if distribution.is_some_and(|value| value.starts_with('-') || value.chars().any(char::is_control)) {
+        return Err("WSL distribution must be an installed distribution name".into());
+    }
+    settings.wsl_distribution = distribution.map(str::to_string);
+    settings.revision = settings.revision.checked_add(1).ok_or("execution settings revision exhausted")?;
+    settings.updated_at = Some(crate::worker_workspace::now_stamp_public());
     write_settings(paths, &settings)?;
     Ok(settings)
 }
@@ -454,6 +503,8 @@ pub fn resolve_containment(
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ContainmentStateView {
+    pub integrated_shell: IntegratedShell,
+    pub wsl_distribution: Option<String>,
     pub schema: u32,
     pub enabled: bool,
     pub revision: u32,
@@ -463,6 +514,8 @@ pub struct ContainmentStateView {
 impl From<ContainmentSettings> for ContainmentStateView {
     fn from(settings: ContainmentSettings) -> Self {
         Self {
+            integrated_shell: settings.integrated_shell,
+            wsl_distribution: settings.wsl_distribution,
             schema: settings.schema,
             enabled: settings.enabled,
             revision: settings.revision,
@@ -488,10 +541,36 @@ pub fn containment_set_enabled(
     Ok(settings.into())
 }
 
+#[tauri::command]
+pub fn integrated_shell_set(paths: State<'_, CodeDwellerPaths>, shell: IntegratedShell, wsl_distribution: Option<String>) -> CommandResult<ContainmentStateView> {
+    set_integrated_shell(paths.inner(), shell, wsl_distribution.as_deref()).map(Into::into).map_err(CommandError::PermissionFailed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::path::Path;
+
+    #[test]
+    fn integrated_shell_switch_requires_explicit_containment_disable() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = test_paths(temp.path());
+        assert_eq!(read_settings(&paths).unwrap().integrated_shell, IntegratedShell::Flint);
+        let enabled = set_enabled(&paths, true).unwrap();
+        for shell in [IntegratedShell::PowerShell, IntegratedShell::Wsl2] {
+            assert!(set_integrated_shell(&paths, shell, None).unwrap_err().contains("explicitly"));
+            assert_eq!(read_settings(&paths).unwrap(), enabled);
+        }
+        set_enabled(&paths, false).unwrap();
+        for shell in [IntegratedShell::PowerShell, IntegratedShell::Wsl2] {
+            let selected = set_integrated_shell(&paths, shell, None).unwrap();
+            assert!(!selected.enabled);
+            assert!(set_enabled(&paths, true).is_err());
+            assert_eq!(read_settings(&paths).unwrap(), selected);
+        }
+        set_integrated_shell(&paths, IntegratedShell::Flint, None).unwrap();
+        assert!(set_enabled(&paths, true).unwrap().enabled);
+    }
 
     fn test_paths(temp: &Path) -> CodeDwellerPaths {
         crate::worker_workspace::paths_for_test(temp)

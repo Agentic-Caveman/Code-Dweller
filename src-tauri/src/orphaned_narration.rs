@@ -209,9 +209,7 @@ const CLASSIFIER_SYSTEM: &str = concat!(
 
 /// Local-route GBNF. The leading `[^\x00]*` is load-bearing: a local model asked
 /// to choose in prose will prose its way out of choosing, so the grammar leaves
-/// reasoning unconstrained and makes the verdict the only legal ENDING. Mirrors
-/// the shape of the shipped agentic-mode classifier grammar
-/// (src/stores/chatHistoryStore.ts).
+/// reasoning unconstrained and makes the verdict the only legal ending.
 pub const CLASSIFIER_GRAMMAR: &str = r#"root ::= [^\x00]* "FINAL: " ("final" | "continue")"#;
 
 /// System prompt for the GBNF transport. Prose is harmless here, so reasoning is
@@ -233,7 +231,7 @@ pub fn classifier_tool_system() -> String {
     [
         CLASSIFIER_SYSTEM,
         "",
-        "Respond only by calling select_completion(verdict: \"final\") or select_completion(verdict: \"continue\").",
+        "Respond only by calling select_completion with verdict set to \"final\" or \"continue\" and agentIntent set to one short sentence explaining that you are classifying whether the turn answered or left an immediate action undone.",
         "",
         "Do not write prose. Do not attempt the task yourself.",
     ]

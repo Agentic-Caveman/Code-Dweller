@@ -27,10 +27,27 @@ import { emit, listen as listenTauriEvent } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { openPath } from "@tauri-apps/plugin-opener";
 import { ChatTimelineBubble, type ChatTimelineBubblePart } from "./components/chat/ChatTimelineBubble";
+import { ForegroundDialog } from "./components/ui/ForegroundDialog";
+import { SmartPasteTextPreview } from "./components/chat/SmartPasteTextPreview";
+import { smartPasteVisiblePreview } from "./lib/smartPastePresentation";
+import { openUrlInSessionBrowser } from "./lib/openSessionBrowserUrl";
 import { openReasoningCenterStage } from "./stores/centerStageStore";
 import { ChatMessageMarkdown } from "./components/chat/ChatMessageMarkdown";
+import { SessionGoalStrip } from "./components/chat/SessionGoalStrip";
+import { SessionBridgeTags } from "./components/messaging/SessionBridgeTags";
+import { messagingBindSession } from "./ipc/messaging";
+import { useMessagingStore } from "./stores/messagingStore";
+import { bridgeSenderName } from "./lib/bridgeSenderNames";
+import { composerTimelineClearance } from "./lib/composerTimelineClearance";
+import { isLegacyGoalNotice } from "./lib/sessionGoalTimer";
+import { executionModelSwitchHistory, listenExecutionEvents, type ModelSwitchProvenance } from "./ipc/executionStream";
+import { modelSwitchPresentation } from "./lib/modelSwitchPresentation";
+import { modelSwitchInsertionIndex } from "./lib/modelSwitchTimeline";
+import { hostEvidencePresentation } from "./lib/hostEvidencePresentation";
+import { failedPulseRunsForSession, pulseFailureSummary } from "./lib/pulseFailureTimeline";
 import { MessageTimestamp } from "./components/chat/MessageTimestamp";
 import { ChatComposerEditor, type ChatComposerEditorHandle } from "./components/chat/composer/ChatComposerEditor";
+import { isComposerBackgroundTarget } from "./components/chat/composer/composerFocusPolicy";
 import { activeAgentMention, type MentionAgent } from "./lib/agentMentions";
 import {
   ArrowDown,
@@ -38,6 +55,7 @@ import {
   ArchiveRestore,
   ArrowLeftRight,
   Brain,
+  Boxes,
   Check,
   ClipboardPaste,
   ChevronDown,
@@ -66,6 +84,8 @@ import {
   Mic,
   Minus,
   Pause,
+  PanelLeftClose,
+  PanelLeftOpen,
   PenLine,
   Play,
   MoreHorizontal,
@@ -79,7 +99,6 @@ import {
   Sparkles,
   Star,
   MessageCircle,
-  Terminal,
   Trash2,
   Upload,
   Volume2,
@@ -89,39 +108,43 @@ import {
   type LucideIcon,
 } from "lucide-react";
 import { clampPanelWidth, sessionUiSnapshotForSession, useSessionUiStore } from "./stores/sessionUiStore";
+import { WritableFolderExplorer } from "./components/WritableFolderExplorer";
 import { useSessionRuntimeStore } from "./stores/sessionRuntimeStore";
 import {
   attachSessionContext,
   useSessionContextEntry,
 } from "./stores/sessionContextStore";
-import { useWorkshopStore } from "./stores/workshopStore";
+import { useWorkshopStore, type WorkshopTab } from "./stores/workshopStore";
 import { ensurePulseSubscription, usePulseStore } from "./stores/pulseStore";
+import { browserStatusFor, useBrowserActivityStore, type BrowserActivityStatus } from "./stores/browserActivityStore";
 import type { SoulView } from "./ipc/souls";
-import { skillsList, skillsRead, type SkillSummary } from "./ipc/skills";
-import type { Pulse as PulseRecord, PulseBehaviorDescriptor, PulseCreateInput, PulseUpdateInput } from "./ipc/pulse";
+import type { SkillSummary } from "./ipc/skills";
+import { skillsDelete } from "./ipc/skills";
+import { extensionsPluginSkillSetIncluded, type ExtensionEntry } from "./ipc/extensions";
+import { buildExtensionModelContent, type ExtensionContextPayload } from "./stores/chatHistoryStore";
+import { insertStagedExtensionToken, replaceStagedExtensionRange, useExtensionsStore, type StagedExtensionReference } from "./stores/extensionsStore";
+import type { Pulse as PulseRecord, PulseBehaviorDescriptor, PulseCreateInput, PulseUpdateInput, PulseModelRoutingEntry, PulseMode } from "./ipc/pulse";
 import { sessionLoopCreate, sessionLoopList, sessionLoopStop } from "./ipc/sessionLoops";
 import {
-  NEW_SESSION_DRAFT_KEY,
+  registerComposerDraftSurface,
+  newSessionDraftKeyForStore,
   useComposerDraftStore,
 } from "./stores/composerDraftStore";
 import { useFastModelsStore } from "./stores/fastModelsStore";
 import { useFavoritesStore } from "./stores/favoritesStore";
 import { useZoomStore } from "./stores/zoomStore";
-import {
-  clampMeasuredMenuPosition,
-  getPortalCoordinateSystem,
-  getVisualViewportBounds,
-  normalizeViewportCoordinates,
-} from "./utils/contextMenuGeometry";
 import { createOwnedSurfaceFocusRegistry } from "./lib/ownedSurfaceFocus";
 import { WorkFinishedElsewhereToast } from "./components/WorkFinishedElsewhereToast";
-import { routeForAttention, type AttentionRoute } from "./lib/attentionRouting";
+import { backgroundTaskForRoute, routeForAttention, type AttentionRoute } from "./lib/attentionRouting";
+import { shouldNotifyAttention } from "./lib/attentionNotificationPolicy";
 import { isAgentRunEvidenceArtifact } from "./components/chat/AgentRunEvidenceCard";
 import {
   listSessionAttention,
   listSessionAttentionMany,
   markSessionAttentionRead,
+  type AttentionRecord,
 } from "./ipc/sessionAttention";
+import { ensureAskUserSubscription, useAskUserStore } from "./stores/askUserStore";
 import { useSessionAttentionStore } from "./stores/sessionAttentionStore";
 import {
   focusMainWindow,
@@ -148,6 +171,8 @@ import {
   type SessionWorkspaceStatus,
   type TrashSessionMetadata,
   listenSessionInboxChanged,
+  sessionExecutionStop,
+  sessionExecutionResume,
 } from "./ipc/sessions";
 import { useTts } from "./hooks/useTts";
 import { useTtsPlaybackStore, initTtsPlaybackFinishedListener } from "./stores/ttsPlaybackStore";
@@ -163,11 +188,16 @@ import { useDataPortability } from "./hooks/useDataPortability";
 
 import { cx as cxShared } from "./lib/cn";
 import { ErrorNotification } from "./components/ErrorNotification";
+import { QuotaResetRetryRuntime } from "./components/QuotaResetRetryRuntime";
+import { useQuotaResetRetryStore } from "./stores/quotaResetRetryStore";
+import { useComposerSuggestionStore } from "./stores/composerSuggestionStore";
 import { PlanResumeSelector, resumablePlanCandidates } from "./components/PlanResumeSelector";
+import { listBackgroundCommandJobs } from "./ipc/backgroundCommandJobs";
 
 import { FirstRunFlow } from "./components/FirstRunFlow";
-import { HelpTooltipLayer } from "./components/HelpTooltipLayer";
-import { TitleTooltipLayer } from "./components/TitleTooltipLayer";
+import { AppTitleBar } from "./components/AppTitleBar";
+import "./components/NavigationSidebar.css";
+import { AppUpdateRuntime, AppUpdateSettingsCard } from "./components/AppUpdateRuntime";
 import { HintEngine } from "./components/HintEngine";
 import { AutonomousPreApprovalPanel } from "./components/AutonomousPreApprovalPanel";
 import { ProtectedBoundaryPolicyPanel } from "./components/ProtectedBoundaryPolicyPanel";
@@ -176,6 +206,9 @@ import { BrowserPanePanel } from "./components/BrowserPanePanel";
 import { suppressNativeSurfaces } from "./lib/nativeOverlaySuppression";
 import { CenterStageCard } from "./components/CenterStageCard";
 import { PaintOverlay } from "./components/paintings/PaintOverlay";
+import { SharedImageViewer } from "./components/chat/SharedImageViewer";
+import { ChatAttachmentGallery } from "./components/chat/ChatAttachmentGallery";
+import { SentTextAttachmentChips } from "./components/chat/SentTextAttachmentChips";
 import { CaveWallView } from "./components/paintings/CaveWallView";
 import { BuiltInConsolePanel } from "./components/BuiltInConsolePanel";
 import { PermissionPrompt, PermissionPromptCard } from "./components/PermissionPrompt";
@@ -185,9 +218,12 @@ import { TRACKED_FOLDER_ADD_TITLE, TrackedFoldersSection, useTrackedFolders } fr
 import { addAdditionalWritableLocation, listAdditionalWritableLocations, removeAdditionalWritableLocation, WRITABLE_LOCATIONS_CHANGED, type AdditionalWritableLocation } from "./ipc/workspaceLocations";
 import { WorkspaceIsolationControls } from "./components/WorkspaceIsolationControls";
 import { ContainmentSetting, CONTAINMENT_SETTING_COPY } from "./components/ContainmentSetting";
+import { IntegratedShellSetting } from "./components/IntegratedShellSetting";
 import {
   containmentGetState,
   containmentSetEnabled,
+  integratedShellSet,
+  type IntegratedShell,
   type ContainmentState,
 } from "./ipc/containment";
 import {
@@ -198,15 +234,28 @@ import {
   type RequestCaptureState,
 } from "./ipc/requestCapture";
 import { FlintGrantCard } from "./components/FlintGrantCard";
-import { PulsePanel as LivePulsePanel } from "./components/PulsePanel";
+import { PulsePanel as LivePulsePanel, PulseModelRoutingPicker, PulseInteractionModePicker, pulseModelRoutingFrom } from "./components/PulsePanel";
+import { SoulModelPreferencePicker } from "./components/SoulModelPreferencePicker";
 import { SecurityTamperBanner } from "./components/SecurityTamperBanner";
 import { SecretVaultRecoveryBanner } from "./components/SecretVaultRecoveryBanner";
 import { WorkspaceAuthorityRecoveryBanner } from "./components/WorkspaceAuthorityRecoveryBanner";
+import { TransactionRecoveryBanner } from "./components/TransactionRecoveryBanner";
 import { SessionSecurityBanner } from "./components/SessionSecurityBanner";
 import { PlaintextSecretConfirmHost } from "./components/PlaintextSecretConfirm";
 import { AgentRunSurface } from "./components/agents/AgentRunSurface";
 import { WorkspaceCard } from "./components/WorkspaceCard";
+import { DiffViewSelect } from "./components/DiffViewSelect";
+import { diffViewStats, isSessionDiffView } from "./lib/diffView";
+import {
+  BACKGROUND_TASK_OPEN_EVENT,
+  BackgroundTasksSection,
+  queueBackgroundTaskOpen,
+  subscribePendingBackgroundTaskOpens,
+  takePendingBackgroundTaskOpen,
+  type BackgroundTaskOpenDetail,
+} from "./components/BackgroundTasksSection";
 import { WorkspaceGitModal, useWorkspaceGitEntry } from "./components/WorkspaceGitModal";
+import { ContributionIssueModal } from "./components/ContributionIssueModal";
 import { AgentRunOperationalPanel } from "./components/agents/AgentRunOperationalPanel";
 import { agentRunRosterFor, agentRunsFor, useAgentRunStore } from "./stores/agentRunStore";
 import {
@@ -218,6 +267,7 @@ import {
   discardStoppedAgentRun,
   discardTakeoverAgentRun,
   isActivelyRunningRun,
+  listAgentRuns,
   loadAgentRunContext,
   loadSessionWorkspaceContext,
   messageAgentRun,
@@ -235,10 +285,10 @@ import { failedSharedTakeoverChildren, takeoverActionErrorGroupId } from "./lib/
 import { LogsWorkspace } from "./components/LogsWorkspace";
 import { ActiveModelIndicator, shortModelId } from "./components/ActiveModelIndicator";
 import { ProviderLogo } from "./components/model/ProviderLogo";
-import emptyChatLogo from "../docs/assets/readme/code-dweller-logo.png";
+import newSessionCaveLogo from "./assets/new-session-cave-feathered.png";
 import emptyChatWordmark from "../docs/assets/readme/code-dweller-wordmark.png";
 import { useModelPresentation, activeModelLogo } from "./models/modelPresentation";
-import { ModelControlCenter } from "./components/ModelControlCenter";
+import { ModelControlCenter, MODEL_CONTROL_TAB_EVENT, type ModelControlIntegrationSectionId } from "./components/ModelControlCenter";
 import { ComposerModelPicker, type ComposerModelRole } from "./components/chat/ComposerModelPicker";
 import { canonicalModelKey, type CanonicalModel } from "./models/modelCatalog";
 import { SUBSCRIPTION_CATALOG_PROVIDERS, subscriptionCatalogSources, subscriptionConfirmedSources } from "./models/subscriptionCatalogSources";
@@ -253,6 +303,7 @@ import { TokenCounter } from "./components/chat/TokenCounter";
 import { resolveContextProjection } from "./components/chat/contextOccupancy";
 import { Button } from "./components/ui/Button";
 import { Card } from "./components/ui/Card";
+import { MarkdownView } from "./components/ui/MarkdownView";
 import { ArtifactsTab } from "./components/ArtifactsTab";
 import { Dropdown } from "./components/ui/Dropdown";
 import { Menu } from "./components/ui/Menu";
@@ -271,10 +322,13 @@ import {
 import {
   displayLocalReasoningChoice,
   displayReasoningEffort,
-  localReasoningChoices,
   localReasoningLabel,
+  reasoningAutoDescription,
   reasoningEffortLabel,
-  reasoningEffortsForRoute,
+  reasoningPickerOptions,
+  reasoningSelectionForControl,
+  reasoningToggleDescription,
+  resolveReasoningCapabilityView,
   type LocalReasoningCapability,
   type ReasoningEffort,
 } from "./lib/reasoningEfforts";
@@ -285,6 +339,7 @@ import {
 import { buildWorkspaceTreeNodes, filterWorkspaceTreeNodes, isFolderExpanded, toggleFolderExpansion, workspaceDirectoryEntriesToNodes, type WorkspaceTreeFileNode, type WorkspaceTreeNode } from "./lib/workspaceTreeModel";
 import { branchEntries, canOfferCreateBranch, checkoutTargetFor, filterBranches, type BranchListEntry } from "./lib/gitBranchModel";
 import { modeTheme } from "./lib/modeTheme";
+import { followChatBottomAfterLayout } from "./lib/chatScrollFollow";
 import { modeExperiencePolicy } from "./lib/interactionModePolicy";
 import {
   classifyRun,
@@ -294,7 +349,9 @@ import {
   evidenceDisposition,
   toWorkspaceRunInput,
   workspaceMenuActions,
+  workspaceToggleAttention,
   type LoadState,
+  type WorkspaceAttention,
   type WorkspaceMenuAction,
   type WorkspaceMenuActionId,
   type WorkspacePanelSection,
@@ -302,10 +359,11 @@ import {
   type WorkspaceTruthInput,
 } from "./lib/workspacePanelProjection";
 import { deliverableFromPath, isDocumentDeliverable, pathIdentity } from "./lib/deliverableArtifacts";
-import { folderSourceLabel, folderSourceText } from "./lib/folderSource";
+import { trackedFoldersAdd } from "./ipc/trackedFolders";
 import { hasTauriRuntime } from "./ipc/tts";
 import { useWorkspaceDisclosureStore, workspaceDisclosureFor } from "./stores/workspaceDisclosureStore";
 import { formatGenerationDuration, formatTokenCount } from "./lib/chatGenerationMetrics";
+import { createAttachedWorkerGenerationMetrics } from "./lib/attachedWorkerGenerationMetrics";
 import { formatTurnPerformanceFooter, turnPerformanceFooter } from "./lib/turnPerformanceModel";
 import { metricsForSession, useLiveGenerationMetricsStore } from "./stores/liveGenerationMetricsStore";
 import { userMessageDisplay } from "./lib/chatMessageDisplay";
@@ -326,16 +384,21 @@ import {
 } from "./panels/panelController";
 import { PANEL_CONFIG, PANEL_IDS, isPanelId, type PanelId } from "./panels/types";
 import {
-  dispatchSlashCommand,
+  buildSlashPalette,
+  composerSlashSubmission,
+  dispatchComposerSlashSubmission,
+  displayExtensionName,
+  extractActiveInvocationToken,
   extractActiveSlashToken,
-  filterSlashCommands,
   findEmbeddedSlashCommands,
-  replaceActiveSlashToken,
+  qualifiedExtensionName,
   resolveSlashCommand,
   skillSlashCommandDefinitions,
   type SlashCommandContext,
+  type ComposerSlashProgress,
   type SlashCommandDefinition,
   type SlashLoopEntry,
+  type SlashPaletteItem,
   type SlashSkillEntry,
 } from "./lib/slashCommands";
 import { slashRecordRuntimeEvent } from "./ipc/slash";
@@ -347,9 +410,11 @@ import { planProjectionForSession, usePlanArtifactStore } from "./stores/planArt
 import { CodeModeStoreProvider, useCodeModeStoreForSurface, useOwnedCodeModeStore } from "./stores/codeModeContext";
 import { useWorkspaceCodeHydration } from "./hooks/useWorkspaceCodeHydration";
 import { sameWorkspacePath } from "./lib/workspacePathIdentity";
-import { adoptBlankCodeModeStore, findCodeModeStore } from "./stores/codeModeStore";
+import { adoptBlankCodeModeStore, codeModeStoreForSessionId, findCodeModeStore } from "./stores/codeModeStore";
 import type { WorkspaceGitBranches } from "./ipc/codeMode";
-import { openSessionStore } from "./stores/chatHistoryStore";
+import { openSessionStore, shouldRenderChatMessage } from "./stores/chatHistoryStore";
+import { positionChatTimelineNotices, visibleChatCommandNotice } from "./lib/chatTimelineOrdering";
+import { shouldDismissSessionsDrawerPointer } from "./lib/sessionDrawerDismiss";
 import {
   focusedSessionId,
   allLiveChatHistoryStores,
@@ -358,12 +423,15 @@ import {
   useFocusedSessionStore,
   useSurfaceChatStore,
   useSurfaceFocusStore,
+  storeRenderedBySurface,
 } from "./stores/surfaceFocusStore";
 import {
   createSessionInFocusedSurface,
   assertCanCreateOrdinarySessionFromSurface,
+  cachedSessionCatalog,
   deleteAllSessionsFromCatalog,
   deleteSessionFromCatalog,
+  invalidateSessionCatalog,
   listSessionCatalog,
   openSessionInFocusedSurface,
   useSessionListRefreshToken,
@@ -371,20 +439,20 @@ import {
 import { workspaceRootForNewSession } from "./lib/sessionWorkspaceRoot";
 import { rootLabel, workspacePrimaryLabel } from "./lib/workspaceIdentity";
 import { recentProjects, type RecentProject } from "./lib/recentProjects";
+import { detectProjectLanguages, type LanguageKey } from "./lib/projectLsp";
 import { attentionSessionLabel } from "./lib/attentionSessionLabel";
 import { closeWorkstationView, createSessionInCleanWorkstation, createSessionInWorkstation, focusWorkstationView, initializeWorkstation, openSessionInCleanWorkstation, openSessionInWorkstation } from "./stores/workstationSessions";
 import {
   codeModeReadWorkspaceFile,
-  codeModeRevealWorkspacePath,
-  codeModeWorkspaceAbsolutePath,
   codeModeWorkspaceDirectory,
   codeModeWorkspaceFileSearch,
+  codeModeWorkspaceTree,
   type WorkspaceDirectoryEntry,
   type WorkspaceFileEntry,
   type WorkspaceFileSearchResult,
+  type WorkspaceTree,
 } from "./ipc/codeMode";
-import { consoleCdCommand } from "./lib/consoleCommands";
-import { invoke, measureSetActiveView, useTransitionLifecycle } from "./diagnostics/transitionInstrumentation";
+import { measureSetActiveView, useTransitionLifecycle } from "./diagnostics/transitionInstrumentation";
 
 import {
   finalAssistantContent,
@@ -400,6 +468,12 @@ import {
   rollAttachedAssistantMessages,
   settleAssistantMessageList,
 } from "./lib/assistantTurnLifecycle";
+import { createWorkerRunRequestFollower } from "./lib/workerRunRequestFollower";
+import {
+  convergeWorkerTranscript,
+  mergeWorkerTranscriptIncrementally,
+  registerWorkerDurableIndexes,
+} from "./lib/workerTranscriptReconciliation";
 
 
 
@@ -417,6 +491,8 @@ import {
   SMART_PASTE_NO_MODEL_SUMMARY_ERROR,
   SMART_PASTE_THRESHOLD,
   findChatHistoryStore,
+  isModeSwitchNotice,
+  restoreSessionMessage,
   type ChatHistoryStoreHook,
   type InteractionMode,
   type ChatTimelineMessage,
@@ -456,7 +532,7 @@ import {
 } from "./stores/workspaceLayoutStore";
 import { openAgentRunSource } from "./lib/openAgentRunSource";
 
-import { isStreamResetToken } from "./ipc/inference";
+import { isStreamResetToken, listenInferenceTimings, listenFrontierUsageRecorded, type TurnPerformance } from "./ipc/inference";
 import { useAutonomousModeStore, deriveMode, autonomousSnapshotForSession } from "./stores/autonomousModeStore";
 import { PermissionsChip, FafoConfirmModal } from "./components/chat/PermissionsChip";
 import { StatusDot } from "./components/ui/StatusDot";
@@ -466,7 +542,7 @@ import { useModelControlStore } from "./stores/modelControlStore";
 import { useActiveModelStore, useActiveModelPoller, useActiveModelStatus } from "./stores/activeModelStore";
 import { ensureSubscriptionStatusSubscription, useSubscriptionStore } from "./stores/subscriptionStore";
 import { useFrontierStore } from "./stores/frontierStore";
-import { inferenceActivateFrontierModel, inferenceActivateSubscriptionModel } from "./ipc/inference";
+import { inferenceActivateFrontierModel, inferenceActivateSubscriptionModel, inferenceGetSessionReasoningEffort } from "./ipc/inference";
 import "./App.css";
 
 /**
@@ -516,7 +592,7 @@ type ChatMode = InteractionMode;
 interface ChatSurfaceAdapter {
   kind: "subagent";
   label: string;
-  sendMessage: (content: string) => Promise<unknown>;
+  sendMessage: (content: string, options?: { attachments?: SmartPasteAttachment[]; modelContent?: string; modelContentPrepared?: boolean }) => Promise<unknown>;
   stopActive: () => Promise<boolean>;
   steerActive: (content: string) => Promise<boolean>;
   sendSkillMessage?: (
@@ -528,6 +604,8 @@ interface ChatSurfaceAdapter {
 
 const cn = cxShared;
 const EMPTY_SUBSCRIPTION_MODELS: [] = [];
+const EMPTY_EXTENSION_ENTRIES: ExtensionEntry[] = [];
+const EMPTY_STAGED_EXTENSION_REFERENCES: StagedExtensionReference[] = [];
 
 const modeIcons: Record<ChatMode, LucideIcon> = {
   caveman: MessageCircle,
@@ -542,10 +620,29 @@ const navItems = [
   { id: "chat", icon: MessageCircle, label: "Chat" },
   { id: "sessions", icon: History, label: "Sessions" },
   { id: "logs", icon: ListTree, label: "Runtime Logs" },
-  { id: "models", icon: Cpu, label: "Model Control Center" },
+  { id: "models", icon: Boxes, label: "Model Control Center" },
   { id: "workshop", icon: Layers, label: "Cave Workshop" },
   { id: "paintings", icon: PenLine, label: "Cave Paintings" },
 ];
+
+const navGroups = [
+  { heading: null, items: navItems.slice(0, 1) },
+  { heading: "Conversations", items: navItems.slice(1, 3) },
+  { heading: "Operations", items: navItems.slice(3, 4) },
+  { heading: "Build & Create", items: navItems.slice(4) },
+];
+
+const NAV_COLLAPSED_KEY = "code-dweller:navigation-collapsed";
+const NAV_EXPANDED_WIDTH = "244px";
+const NAV_COLLAPSED_WIDTH = "60px";
+
+function initiallyCollapsedNavigation(): boolean {
+  try {
+    return localStorage.getItem(NAV_COLLAPSED_KEY) === "true";
+  } catch {
+    return false;
+  }
+}
 
 
 function AppearanceSync() {
@@ -608,6 +705,12 @@ const ownedSurfaceFocus = createOwnedSurfaceFocusRegistry();
 function GlobalRunPermissionPrompts() {
   const requestsBySession = usePermissionStore((state) => state.requestsBySession);
   const respondToPermission = usePermissionStore((state) => state.respond);
+  useEffect(() => {
+    // Keep the existing agent permission listener. Never start operator LSP
+    // downloads or display a project-setup approval banner on app startup.
+    void usePermissionStore.getState().initialize(null).catch((error) =>
+      console.error("Could not initialize the app permission listener", error));
+  }, []);
   // App-level prompt layer: it renders prompts only for sessions with no
   // mounted in-context surface. A worker pane can be open without focused, and
   // its own PermissionPrompt still renders there; excluding only the focused
@@ -621,11 +724,11 @@ function GlobalRunPermissionPrompts() {
     [mountedBySession],
   );
   const prompts = useMemo(
-    () => globalRunPermissionPrompts(
+    () => [...globalRunPermissionPrompts(
       { requestsBySession },
       sessionId,
       sessionsWithMountedPrompt,
-    ),
+    )],
     [requestsBySession, sessionId, sessionsWithMountedPrompt],
   );
   if (prompts.length === 0) return null;
@@ -642,7 +745,7 @@ function GlobalRunPermissionPrompts() {
         >
           <div className="mb-1 flex items-center gap-2">
             <span className="mono text-label font-semibold uppercase tracking-[1px] text-[var(--mode-accent)]">
-              {request.runDisplayName}
+              {request.runDisplayName ?? "Delegated run"}
             </span>
             <span className="text-meta text-[var(--text-muted)]">delegated run — waiting for your approval</span>
           </div>
@@ -708,19 +811,24 @@ function SessionInboxRuntime() {
 function SessionAttentionRuntime({
   onOpenSession,
   onOpenRunSurface,
+  onOpenBackgroundTask,
 }: {
-  onOpenSession?: (sessionId: string) => Promise<void> | void;
-  onOpenRunSurface?: (parentSessionId: string, runId: string) => Promise<void> | void;
+  onOpenSession?: (sessionId: string) => Promise<boolean> | boolean;
+  onOpenRunSurface?: (parentSessionId: string, runId: string) => Promise<boolean> | boolean;
+  onOpenBackgroundTask?: (route: Extract<AttentionRoute, { kind: "backgroundTask" }>) => Promise<boolean> | boolean;
 }) {
   // B2: run-owned attention routes to the run's split-screen surface through
   // `workspace-open-subagent` - NEVER through loadSessionById, which renders
   // a run session as an empty phantom chat. Non-run records keep the chat
   // route; legacy records without the trusted parent/run pair fall back too.
-  const openAttention = (route: AttentionRoute, _ownerSessionId: string) => {
-    if (route.kind === "runSurface") {
-      return Promise.resolve(onOpenRunSurface?.(route.parentSessionId, route.runId)).catch(() => undefined);
+  const openAttention = async (route: AttentionRoute): Promise<boolean> => {
+    try {
+      if (route.kind === "backgroundTask") return Boolean(await onOpenBackgroundTask?.(route));
+      if (route.kind === "runSurface") return Boolean(await onOpenRunSurface?.(route.parentSessionId, route.runId));
+      return Boolean(await onOpenSession?.(route.sessionId));
+    } catch {
+      return false;
     }
-    return Promise.resolve(onOpenSession?.(route.sessionId)).catch(() => undefined);
   };
   const sessionId = useFocusedSessionId();
   const displayedSessionId = useSessionAttentionStore((state) => state.displayedSessionId);
@@ -730,6 +838,8 @@ function SessionAttentionRuntime({
   const setDisplayedRuntimeSessionId = useSessionRuntimeStore((state) => state.setDisplayedSessionId);
   const setAppFocused = useSessionAttentionStore((state) => state.setAppFocused);
   const markRead = useSessionAttentionStore((state) => state.markRead);
+  const pendingQuestions = useAskUserStore((state) => state.questions);
+  useEffect(() => { void ensureAskUserSubscription().catch(() => undefined); }, []);
   const [dismissed, setDismissed] = useState<Set<string>>(() => new Set());
 
   useEffect(() => {
@@ -768,23 +878,27 @@ function SessionAttentionRuntime({
     let dispose: (() => void) | undefined;
     void listenForCompletionNotificationActions((ownerSessionId, attentionId) => {
       if (!active) return;
-      // Acknowledge only once the target surface is actually on screen. Marking
-      // read beside the navigation cleared the badge even when opening the
-      // session failed, which is the one case the user still needs the badge for.
       void (async () => {
         await focusMainWindow().catch(() => undefined);
-        // B2: run-owned records open the run surface; everything else opens
-        // the owner chat session.
-        const record = useSessionAttentionStore
+        // ask_user has an authoritative pending-question registry rather than
+        // a persisted attention record. Its OS notification must still open
+        // the owning session; looking it up as session attention is a no-op.
+        if (attentionId.startsWith("ask-user:")) {
+          await onOpenSession?.(ownerSessionId);
+          return;
+        }
+        let record = useSessionAttentionStore
           .getState()
           .recordsBySession[ownerSessionId]?.find((item) => item.attentionId === attentionId);
-        if (record) {
-          await openAttention(routeForAttention(record), ownerSessionId);
-        } else {
-          await onOpenSession?.(ownerSessionId);
+        if (!record) {
+          const records = await listSessionAttention(ownerSessionId).catch(() => null);
+          if (!records) return;
+          useSessionAttentionStore.getState().seedSession(ownerSessionId, records);
+          record = records.find((item) => item.attentionId === attentionId);
         }
-        useSessionAttentionStore.getState().markRead(ownerSessionId, attentionId);
-        await markSessionAttentionRead(ownerSessionId, attentionId).catch(() => false);
+        if (!record || !(await openAttention(routeForAttention(record)))) return;
+        const persisted = await markSessionAttentionRead(ownerSessionId, attentionId).catch(() => false);
+        if (persisted) useSessionAttentionStore.getState().markRead(ownerSessionId, attentionId);
       })().catch(() => undefined);
     }).then((nextDispose) => {
       if (!active) nextDispose();
@@ -794,20 +908,32 @@ function SessionAttentionRuntime({
       active = false;
       dispose?.();
     };
-  }, [onOpenSession]);
+  }, [onOpenBackgroundTask, onOpenRunSurface, onOpenSession]);
 
   const records = Object.values(recordsBySession)
     .flat()
-    .filter((record) => !record.readAt && !record.resolvedAt && !dismissed.has(record.attentionId));
+    .filter((record) => !dismissed.has(record.attentionId)
+      && shouldNotifyAttention(record, false));
+  const ownerIsOpen = (ownerSessionId: string) =>
+    ownedSurfaceFocus.snapshot().some((surface) => surface.sessionId === ownerSessionId);
+  const offscreenQuestion = pendingQuestions.find((question) => question.sessionId
+    && !ownerIsOpen(question.sessionId)
+    && !dismissed.has(`ask-user:${question.questionId}`));
+  const askUserAttention = useMemo<AttentionRecord | null>(() => offscreenQuestion?.sessionId ? {
+    attentionId: `ask-user:${offscreenQuestion.questionId}`,
+    owner: { sessionId: offscreenQuestion.sessionId },
+    kind: "permissionRequired",
+    title: "The agent needs your answer",
+    bodyPreview: offscreenQuestion.question,
+    createdAt: new Date(0).toISOString(),
+  } : null, [offscreenQuestion]);
 
   useEffect(() => {
     if (appFocused) return;
     for (const record of records) {
-      // Deliberately not skipping the displayed session. With the app
-      // unfocused the user is not looking at it, so being the session on
-      // screen is not the same as having been seen. A focused owned surface
-      // still suppresses the notification — that one really has been seen.
-      if (ownedSurfaceFocus.isOwnerFocused(record.owner.sessionId)) continue;
+      // A session already open in the workspace is not "another session"
+      // merely because the window lost keyboard focus.
+      if (ownerIsOpen(record.owner.sessionId)) continue;
       void notifyCompletion({
         attentionId: record.attentionId,
         sessionId: record.owner.sessionId,
@@ -815,11 +941,19 @@ function SessionAttentionRuntime({
         bodyPreview: record.bodyPreview,
       });
     }
-  }, [appFocused, records]);
+    if (askUserAttention) {
+      void notifyCompletion({
+        attentionId: askUserAttention.attentionId,
+        sessionId: askUserAttention.owner.sessionId,
+        title: askUserAttention.title,
+        bodyPreview: askUserAttention.bodyPreview,
+      });
+    }
+  }, [appFocused, records, askUserAttention?.attentionId]);
   const toast = records.find((record) => {
-    if (record.owner.sessionId === displayedSessionId) return false;
-    return !ownedSurfaceFocus.isOwnerFocused(record.owner.sessionId) && appFocused;
-  });
+    if (record.owner.sessionId === displayedSessionId || ownerIsOpen(record.owner.sessionId)) return false;
+    return appFocused;
+  }) ?? (appFocused ? askUserAttention : null);
   // P9.1: the toast headlines a logical session label; raw session ids stay
   // internal/diagnostic and are never the normal headline.
   const [toastSessionLabel, setToastSessionLabel] = useState<string | null>(null);
@@ -846,6 +980,10 @@ function SessionAttentionRuntime({
         sessionLabel={toastSessionLabel ?? undefined}
         onDismiss={(attentionId) => setDismissed((current) => new Set(current).add(attentionId))}
         onOpen={(record) => {
+          if (record.attentionId.startsWith("ask-user:")) {
+            void onOpenSession?.(record.owner.sessionId);
+            return;
+          }
           setDismissed((current) => {
             const next = new Set(current);
             next.delete(record.attentionId);
@@ -853,9 +991,9 @@ function SessionAttentionRuntime({
           });
           void (async () => {
             const route = routeForAttention(record);
-            await openAttention(route, record.owner.sessionId);
-            markRead(record.owner.sessionId, record.attentionId);
-            await markSessionAttentionRead(record.owner.sessionId, record.attentionId).catch(() => false);
+            if (!(await openAttention(route))) return;
+            const persisted = await markSessionAttentionRead(record.owner.sessionId, record.attentionId).catch(() => false);
+            if (persisted) markRead(record.owner.sessionId, record.attentionId);
           })().catch(() => undefined);
         }}
       />
@@ -866,7 +1004,34 @@ function SessionAttentionRuntime({
 
 function App() {
   const [activeView, setActiveView] = useStoredView();
+  const [navigationCollapsed, setNavigationCollapsed] = useState(initiallyCollapsedNavigation);
+  useEffect(() => {
+    try {
+      localStorage.setItem(NAV_COLLAPSED_KEY, String(navigationCollapsed));
+    } catch {
+      // Navigation remains functional when storage is unavailable.
+    }
+  }, [navigationCollapsed]);
+  const toggleNavigation = useCallback(() => setNavigationCollapsed((collapsed) => !collapsed), []);
+  const [recoveryLogEventIds, setRecoveryLogEventIds] = useState<string[]>([]);
   const [workstationReady, setWorkstationReady] = useState(false);
+  useEffect(() => {
+    if (!workstationReady || getDetachedPanelRoute()) return;
+    let disposed = false;
+    let stop: (() => void) | null = null;
+    void import("./lib/detachedGenerationReattachment")
+      .then(({ reattachDetachedGenerationsAfterReload }) =>
+        reattachDetachedGenerationsAfterReload(() => disposed))
+      .then((release) => {
+        if (disposed) release();
+        else stop = release;
+      })
+      .catch((error) => console.error("[inference] renderer recovery startup failed", error));
+    return () => {
+      disposed = true;
+      stop?.();
+    };
+  }, [workstationReady]);
   // Routing, not ownership: which session each surface shows. The store for a
   // session comes from the session registry, so a surface can be re-pointed
   // without any session losing its state.
@@ -876,6 +1041,9 @@ function App() {
   useEffect(() => {
     if (getDetachedPanelRoute()) return;
     void initializeWorkstation().then(() => setWorkstationReady(true)).catch(console.error);
+  }, []);
+  useEffect(() => {
+    if (!getDetachedPanelRoute()) ensurePulseSubscription();
   }, []);
   // The model catalog is fetched at boot rather than the first time the model
   // picker is opened. Favourites are restored from localStorage immediately,
@@ -910,7 +1078,7 @@ function App() {
   }, [activeSessionId, focusedInteractionMode, focusedMainOrdinal]);
   const openAttentionSession = useCallback(async (sessionId: string) => {
     setActiveView("chat");
-    await openSessionInFocusedSurface(sessionId);
+    return openSessionInFocusedSurface(sessionId);
   }, [setActiveView]);
   // B2: run-owned attention opens the run's split-screen surface. The
   // workspace split mounts inside the chat view, so switch first, give its
@@ -918,7 +1086,27 @@ function App() {
   const openRunSurface = useCallback(async (parentSessionId: string, runId: string) => {
     setActiveView("chat");
     await new Promise((resolve) => window.setTimeout(resolve, 60));
-    await emit("workspace-open-subagent", { parentSessionId, runId }).catch(() => undefined);
+    try {
+      await emit("workspace-open-subagent", { parentSessionId, runId });
+      return true;
+    } catch {
+      return false;
+    }
+  }, [setActiveView]);
+  const openBackgroundTask = useCallback(async (
+    route: Extract<AttentionRoute, { kind: "backgroundTask" }>,
+  ): Promise<boolean> => {
+    const snapshot = await listBackgroundCommandJobs(route.sessionId).catch(() => null);
+    const job = snapshot ? backgroundTaskForRoute(route, snapshot.jobs) : null;
+    if (!job) return false;
+    const surfaceSessionId = route.parentSessionId ?? route.sessionId;
+    setActiveView("chat");
+    const opened = await openSessionInFocusedSurface(surfaceSessionId);
+    if (!opened) return false;
+    return queueBackgroundTaskOpen(
+      { sessionId: job.sessionId, handle: job.handle },
+      surfaceSessionId,
+    );
   }, [setActiveView]);
   const panelRoute = getDetachedPanelRoute();
   const panelSessionId = getDetachedPanelSessionId();
@@ -974,38 +1162,48 @@ function App() {
   }
 
   return (
+    <>
+    <AppTitleBar />
     <main
       data-chat-reflow-host
-      className="relative h-full w-full overflow-hidden bg-[var(--bg-base)] text-[var(--text-primary)]"
-      style={reflowStyle}
+      className="relative h-[calc(100%-36px)] w-full overflow-hidden bg-[var(--bg-base)] text-[var(--text-primary)]"
+      style={{ ...reflowStyle, "--app-nav-width": navigationCollapsed ? NAV_COLLAPSED_WIDTH : NAV_EXPANDED_WIDTH } as CSSProperties}
     >
       <AppearanceSync />
       <SessionInboxRuntime />
-      <SessionAttentionRuntime onOpenSession={openAttentionSession} onOpenRunSurface={openRunSurface} />
+      <SessionAttentionRuntime
+        onOpenSession={openAttentionSession}
+        onOpenRunSurface={openRunSurface}
+        onOpenBackgroundTask={openBackgroundTask}
+      />
       <GlobalRunPermissionPrompts />
       <AccessibilityRuntime />
       <ErrorNotification />
+      {!panelRoute && <QuotaResetRetryRuntime />}
       <SecurityTamperBanner />
       <SecretVaultRecoveryBanner />
       <WorkspaceAuthorityRecoveryBanner />
+      <TransactionRecoveryBanner onOpenLogs={(eventIds) => {
+        setRecoveryLogEventIds(eventIds);
+        setActiveView("logs");
+      }} />
       <SessionSecurityBanner />
       <PlaintextSecretConfirmHost />
       <FlintGrantCard />
 
       <HintEngine />
-      <TitleTooltipLayer />
-      <HelpTooltipLayer />
       <CenterStageCard />
       <PaintOverlay />
       <VisionWarningDialog />
       <ModelChangeGateModal />
       <FirstRunFlow />
+      <AppUpdateRuntime />
       <Activity mode={activeView === "chat" ? "visible" : "hidden"}>
-        {workstationReady ? <SessionWorkspaceLayout setActiveView={setActiveView} /> : <div role="status">Opening workstation…</div>}
+        {workstationReady ? <SessionWorkspaceLayout setActiveView={setActiveView} navigationCollapsed={navigationCollapsed} onToggleNavigation={toggleNavigation} /> : <div role="status">Opening workstation…</div>}
       </Activity>
       <Activity mode={activeView === "chat" ? "hidden" : "visible"}>
-        <Frame activeView={activeView} setActiveView={setActiveView}>
-          <ViewContent view={activeView} setActiveView={setActiveView} />
+        <Frame activeView={activeView} setActiveView={setActiveView} navigationCollapsed={navigationCollapsed} onToggleNavigation={toggleNavigation}>
+          <ViewContent view={activeView} setActiveView={setActiveView} recoveryLogEventIds={recoveryLogEventIds} onClearRecoveryLogEvents={() => setRecoveryLogEventIds([])} />
         </Frame>
       </Activity>
       {/* Tool panels (viewports, agent roster, project root, terminal) overlay
@@ -1018,6 +1216,7 @@ function App() {
         <PanelOverlay setActiveView={setActiveView} />
       </FocusedSurfacePanelProviders>
     </main>
+    </>
   );
 }
 
@@ -1030,21 +1229,21 @@ function PanelOverlay({ setActiveView }: { setActiveView: (view: ViewId) => void
   useEffect(() => {
     let unlisten: (() => void) | undefined;
     let active = true;
-    void listenForPanelDockRequests((panelId, parentSessionId) => {
+    void listenForPanelDockRequests((panelId, parentSessionId, filePath) => {
       // A detached panel keeps its parent Main session even while it is outside
       // the workstation. Parentage decides what the panel renders; it does not
       // decide where in the shared workstation layout the panel returns.
-      void (async () => {
+      return (async () => {
         setActiveViewRef.current("chat");
         if (!findChatHistoryStore(parentSessionId)) await openSessionStore(parentSessionId);
+        if (panelId === "files" && filePath) {
+          // The detached WebView had its own JS state. Restore the file into
+          // this workstation's session-owned Code Mode store before docking.
+          // If the read fails, leave the detached window intact.
+          await codeModeStoreForSessionId(parentSessionId).getState().selectFile(filePath);
+        }
         await dockDetachedPanelIntoCurrentWorkstation(panelId, parentSessionId);
-      })().catch((error) => {
-        console.error("[panel] failed to dock detached panel into current workstation", {
-          panelId,
-          parentSessionId,
-          error,
-        });
-      });
+      })();
     }).then((nextUnlisten) => {
       if (!active) {
         nextUnlisten();
@@ -1217,17 +1416,21 @@ function sessionForPanel(): Promise<string | null> {
 function Frame({
   activeView,
   setActiveView,
+  navigationCollapsed,
+  onToggleNavigation,
   children,
 }: {
   activeView: ViewId;
   setActiveView: (view: ViewId) => void;
+  navigationCollapsed: boolean;
+  onToggleNavigation: () => void;
   children: ReactNode;
 }) {
   useTransitionLifecycle("Frame", { activeView });
   return (
     <div className="relative h-full w-full overflow-hidden bg-[var(--bg-base)]">
       <Ambient />
-      <LeftRail activeView={activeView} setActiveView={setActiveView} />
+      <LeftRail activeView={activeView} setActiveView={setActiveView} collapsed={navigationCollapsed} onToggle={onToggleNavigation} />
       {children}
     </div>
   );
@@ -1249,9 +1452,13 @@ function Ambient() {
 function LeftRail({
   activeView,
   setActiveView,
+  collapsed,
+  onToggle,
 }: {
   activeView: ViewId;
   setActiveView: (view: ViewId) => void;
+  collapsed: boolean;
+  onToggle: () => void;
 }) {
   const activeDrawer = useSessionUiStore((state) => state.openDrawer);
   const setOpenDrawer = useSessionUiStore((state) => state.setOpenDrawer);
@@ -1264,103 +1471,96 @@ function LeftRail({
     <>
       <aside
         data-left-rail
-        className={cn(
-          "absolute bottom-0 left-0 top-0 z-[120] flex w-[60px] flex-col items-center border-r border-[var(--glass-border)] bg-[rgba(16,16,18,0.5)] pb-3 pt-3 backdrop-blur-[20px]",
-        )}
+        data-nav-collapsed={collapsed}
+        aria-label="Main navigation"
+        className="cd-navigation-sidebar absolute bottom-0 left-0 top-0 z-[120] flex flex-col border-r border-[var(--glass-border)]"
       >
-        <div className="flex h-12 w-full items-center justify-center">
-          <img
-            src="/code-dweller-wordmark.png"
-            alt=""
-            className="h-auto w-[52px] object-contain brightness-110 drop-shadow-[0_0_14px_rgba(var(--mode-accent-rgb),0.35)]"
-          />
-        </div>
-        <div className="h-3.5" />
-        <nav className="rail-scroll flex max-h-[calc(100vh-128px)] flex-col gap-1 overflow-y-auto">
-          {navItems.map((item) => {
-            const Icon = item.icon;
-            const inChatView = activeView === "chat";
-            // Chat toggles the sessions drawer only when you're already in
-            // chat; from anywhere else the chat button navigates into chat.
-            const chatActsAsDrawer = item.id === "chat" && inChatView;
-            const isActive =
-              item.id === "chat"
-                ? inChatView || activeDrawer === "chat"
-                : item.id === activeView;
-            const isRealView = ["dashboard", "chat", "models", "logs", "sessions", "workshop", "paintings"].includes(item.id);
-
-            return (
-              <button
-                key={item.id}
-                title={item.label}
-                aria-label={item.label}
-                onClick={() => {
-                  if (chatActsAsDrawer) {
-                    toggleOpenDrawer("chat");
-                    return;
-                  }
-                  if (isRealView) {
-                    setOpenDrawer(null);
-                    setActiveView(item.id as ViewId);
-                  }
-                }}
-                className={cn(
-                  "relative flex h-10 w-10 items-center justify-center rounded-surface border border-transparent bg-transparent text-[var(--text-muted)] transition",
-                  "hover:bg-[rgba(231,229,224,0.09)] hover:text-[var(--mode-accent)]",
-                  isActive &&
-                    "bg-[rgba(var(--mode-accent-rgb),0.13)] text-[var(--mode-accent)] shadow-[inset_0_0_0_1px_rgba(var(--mode-accent-rgb),0.27)]",
-                )}
-              >
-                <Icon size={16} strokeWidth={1.7} />
-                {item.id === "chat" && unreadSessionCount > 0 && (
-                  <span
-                    className="absolute right-1 top-1 min-w-3.5 rounded-full bg-[var(--status-red)] px-0.5 text-center text-micro font-bold leading-3 text-white"
-                    aria-label={`${unreadSessionCount} sessions with unread work`}
+        <nav aria-label="Code Dweller sections" className="cd-navigation-scroll rail-scroll">
+          {navGroups.map((group) => (
+            <div className="cd-navigation-group" key={group.heading ?? "dashboard"}>
+              {group.heading && (
+                <div className="cd-navigation-section-heading" aria-hidden={collapsed}>
+                  <span>{group.heading}</span>
+                  <span className="cd-navigation-heading-rule" />
+                </div>
+              )}
+              {group.items.map((item) => {
+                const Icon = item.icon;
+                const chatActsAsDrawer = item.id === "chat" && activeView === "chat";
+                const isActive = item.id === "chat" ? activeView === "chat" || activeDrawer === "chat" : item.id === activeView;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    title={collapsed ? item.label : undefined}
+                    aria-label={item.label}
+                    aria-current={isActive ? "page" : undefined}
+                    data-navigation-item={item.id}
+                    data-chat-drawer-toggle={chatActsAsDrawer ? "true" : undefined}
+                    data-active={isActive}
+                    onClick={() => {
+                      if (chatActsAsDrawer) {
+                        toggleOpenDrawer("chat");
+                      } else {
+                        setOpenDrawer(null);
+                        setActiveView(item.id as ViewId);
+                      }
+                    }}
+                    className="cd-navigation-link"
                   >
-                    {unreadSessionCount > 9 ? "9+" : unreadSessionCount}
-                  </span>
-                )}
-                {isActive && (
-                  <motion.span
-                    layoutId="rail-active"
-                    className="absolute bottom-2 left-[-1px] top-2 w-0.5 rounded-sm bg-[var(--mode-accent)] shadow-[0_0_8px_var(--mode-accent)]"
-                  />
-                )}
-              </button>
-            );
-          })}
+                    <Icon size={21} strokeWidth={1.85} className="cd-navigation-link-icon" />
+                    {!collapsed && <span className="cd-navigation-link-label">{item.label}</span>}
+                    {item.id === "chat" && unreadSessionCount > 0 && (
+                      <span className="cd-navigation-unread" aria-label={unreadSessionCount + " sessions with unread work"}>
+                        {unreadSessionCount > 9 ? "9+" : unreadSessionCount}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          ))}
         </nav>
-        <div className="flex-1" />
-        <button
-          title="Help Mode"
-          type="button"
-          data-help-mode-toggle
-          data-active={helpMode}
-          aria-pressed={helpMode}
-          onClick={toggleHelpMode}
-          className={cn(
-            "relative mb-1 flex h-10 w-10 items-center justify-center rounded-surface bg-transparent text-[var(--text-muted)] transition hover:bg-[rgba(231,229,224,0.09)]",
-            helpMode && "bg-[rgba(201,168,76,0.13)] text-[var(--accent-gold)] shadow-[inset_0_0_0_1px_rgba(201,168,76,0.26)]",
-          )}
-        >
-          <CircleHelp size={16} strokeWidth={1.7} />
-          {helpMode && (
-            <span
-              data-help-mode-indicator
-              className="absolute right-1.5 top-1.5 h-1.5 w-1.5 rounded-full bg-[var(--accent-gold)] shadow-[0_0_8px_rgba(201,168,76,0.75)]"
-            />
-          )}
-        </button>
-        <button
-          title="Settings"
-          onClick={() => setActiveView("settings")}
-          className={cn(
-            "flex h-10 w-10 items-center justify-center rounded-surface bg-transparent text-[var(--text-muted)] transition hover:bg-[rgba(231,229,224,0.09)]",
-            activeView === "settings" && "bg-[rgba(var(--mode-accent-rgb),0.13)] text-[var(--mode-accent)]",
-          )}
-        >
-          <Settings size={16} strokeWidth={1.7} />
-        </button>
+        <div className="cd-navigation-bottom">
+          <button
+            type="button"
+            title={collapsed ? "Help" : undefined}
+            aria-label="Help Mode"
+            aria-pressed={helpMode}
+            data-help-mode-toggle
+            data-active={helpMode}
+            onClick={toggleHelpMode}
+            className="cd-navigation-link"
+          >
+            <CircleHelp size={21} strokeWidth={1.85} className="cd-navigation-link-icon" />
+            {!collapsed && <span className="cd-navigation-link-label">Help</span>}
+          </button>
+          <button
+            type="button"
+            title={collapsed ? "Settings" : undefined}
+            aria-label="Settings"
+            aria-current={activeView === "settings" ? "page" : undefined}
+            data-navigation-item="settings"
+            data-active={activeView === "settings"}
+            onClick={() => { setOpenDrawer(null); setActiveView("settings"); }}
+            className="cd-navigation-link"
+          >
+            <Settings size={21} strokeWidth={1.85} className="cd-navigation-link-icon" />
+            {!collapsed && <span className="cd-navigation-link-label">Settings</span>}
+          </button>
+          <button
+            type="button"
+            aria-label={collapsed ? "Expand Navigation" : "Collapse Navigation"}
+            title={collapsed ? "Expand Navigation" : undefined}
+            aria-expanded={!collapsed}
+            data-navigation-collapse
+            onClick={onToggle}
+            className="cd-navigation-collapse"
+          >
+            {collapsed ? <PanelLeftOpen size={19} strokeWidth={1.8} /> : <PanelLeftClose size={19} strokeWidth={1.8} />}
+            {!collapsed && <span>Collapse Navigation</span>}
+          </button>
+        </div>
       </aside>
       {activeDrawer === "chat" && (
         <ChatSessionsDrawer
@@ -1375,14 +1575,13 @@ function LeftRail({
     </>
   );
 }
-
 function TopStrip({
   title,
   subtitle,
   titleMeta,
   right,
   showActiveModel = true,
-  leftInset = "60px",
+  leftInset = "var(--app-nav-width, 244px)",
 }: {
   title: string;
   subtitle?: string;
@@ -1427,26 +1626,40 @@ function TopStrip({
 function ViewContent({
   view,
   setActiveView,
+  recoveryLogEventIds,
+  onClearRecoveryLogEvents,
 }: {
   view: ViewId;
   setActiveView: (view: ViewId) => void;
+  recoveryLogEventIds: string[];
+  onClearRecoveryLogEvents: () => void;
 }) {
   useTransitionLifecycle("ViewContent", { view });
   return (
     <>
       <Activity mode={view === "models" ? "visible" : "hidden"}>
-        <ModelCenter />
+        <ModelCenter setActiveView={setActiveView} />
       </Activity>
       {view === "dashboard" && <Dashboard />}
       {view === "logs" && (
         <>
           <TopStrip title="Runtime Logs" subtitle="What happened, what changed, and what needs attention." />
-          <LogsWorkspace />
+          <LogsWorkspace focusedEventIds={recoveryLogEventIds} onClearFocusedEvents={onClearRecoveryLogEvents} onOpenSession={async (sessionId) => {
+            const opened = await openSessionInFocusedSurface(sessionId);
+            if (!opened) throw new Error("This session could not be opened.");
+            setActiveView("chat");
+          }} />
         </>
       )}
       {view === "sessions" && <SessionsView setActiveView={setActiveView} />}
-      {view === "workshop" && <WorkshopView />}
-      {view === "paintings" && <CaveWallView onOpenChat={() => setActiveView("chat")} />}
+      {view === "workshop" && <WorkshopView setActiveView={setActiveView} />}
+      {view === "paintings" && <CaveWallView onOpenChat={(surfaceId) => {
+        const layout = useWorkspaceLayoutStore.getState().layoutsBySession[WORKSTATION_LAYOUT_ID];
+        const target = layout && workspaceSurfaces(layout).find((surface) =>
+          surface.kind === "main" && sessionSurfaceRoutingId(surface.id) === surfaceId);
+        if (target) focusWorkstationView(target);
+        setActiveView("chat");
+      }} />}
       {view === "settings" && <SettingsView />}
     </>
   );
@@ -1493,16 +1706,17 @@ function SurfaceChromeToggle({
   label,
   open,
   onToggle,
-  hasContent = false,
+  attention,
+  browserStatus,
 }: {
   kind: string;
   icon: LucideIcon;
   label: string;
   open: boolean;
   onToggle: () => void;
-  /** Something is waiting behind a closed toggle: a dot says so, the panel
-   *  itself stays where the user left it. */
-  hasContent?: boolean;
+  /** Only actionable work lights a closed toggle; content alone does not. */
+  attention?: WorkspaceAttention;
+  browserStatus?: BrowserActivityStatus;
 }) {
   const action = `${open ? "Close" : "Open"} ${label}`;
   return (
@@ -1510,23 +1724,75 @@ function SurfaceChromeToggle({
       type="button"
       data-surface-toggle={kind}
       data-surface-toggle-open={open}
-      data-surface-toggle-has-content={hasContent}
+      data-surface-toggle-attention={attention ?? "normal"}
+      data-browser-activity-status={browserStatus}
       aria-expanded={open}
       aria-label={action}
-      title={action}
+      title={browserStatus ? `${action} · ${browserStatus}` : action}
       onClick={onToggle}
       className={cn(
         "relative flex h-[30px] w-[30px] items-center justify-center rounded-panel transition",
-        open
+        browserStatus === "error"
+          ? "text-[var(--status-red)] hover:bg-[rgba(231,229,224,0.09)]"
+          : browserStatus === "active"
+            ? "text-[var(--status-green)] hover:bg-[rgba(231,229,224,0.09)]"
+            : browserStatus === "used"
+              ? "text-[var(--status-amber)] hover:bg-[rgba(231,229,224,0.09)]"
+        : open
           ? "bg-[rgba(231,229,224,0.09)] text-[var(--mode-accent)] hover:bg-[rgba(231,229,224,0.16)]"
           : "text-[var(--text-muted)] hover:bg-[rgba(231,229,224,0.09)] hover:text-[var(--text-secondary)]",
       )}
     >
       <Icon size={14} />
-      {hasContent && !open && (
-        <span aria-hidden className="absolute right-[5px] top-[5px] h-1.5 w-1.5 rounded-full bg-[var(--mode-accent)]" />
+      {browserStatus === "active" && (
+        <span aria-hidden className="absolute right-[3px] top-[3px] h-1.5 w-1.5 animate-pulse rounded-full bg-[var(--status-green)]" />
+      )}
+      {!open && attention && attention !== "normal" && (
+        <span
+          aria-hidden
+          className={cn(
+            "absolute right-[5px] top-[5px] h-1.5 w-1.5 rounded-full",
+            attention === "error" ? "bg-[var(--status-red)]" : "bg-[var(--mode-accent)]",
+          )}
+        />
       )}
     </button>
+  );
+}
+
+/**
+ * Read the same session-owned run, plan and pending-review truth that the
+ * Workspace pane displays. A finished plan or historical run should not
+ * falsely signal that the closed pane needs attention.
+ *
+ * The toggle mounts inside ChatSurface's providers, not MainSessionPanel's
+ * parent, so its Code Mode subscription resolves to this surface's store.
+ */
+function WorkspaceSurfaceToggle({
+  sessionId,
+  open,
+  onToggle,
+  label,
+}: {
+  sessionId: string | null;
+  open: boolean;
+  onToggle: () => void;
+  label: string;
+}) {
+  const sessions = useAgentRunStore((state) => agentRunsFor(state, sessionId));
+  const runs = useMemo(() => sessions.map(toWorkspaceRunInput), [sessions]);
+  const tasks = usePlanArtifactStore((state) => planProjectionForSession(state, sessionId).tasks);
+  const surfaceCodeMode = useCodeModeStoreForSurface();
+  const pendingFiles = surfaceCodeMode((state) => new Set(state.pendingDiffs.map((diff) => diff.path)).size);
+  return (
+    <SurfaceChromeToggle
+      kind="workspace"
+      icon={LayoutList}
+      label={label}
+      open={open}
+      attention={workspaceToggleAttention({ runs, tasks, pendingFiles })}
+      onToggle={onToggle}
+    />
   );
 }
 
@@ -1544,12 +1810,14 @@ function BrowserToggle({ sessionId }: { sessionId: string | null }) {
     const layout = state.layoutsBySession[WORKSTATION_LAYOUT_ID];
     return Boolean(sessionId && layout && workspaceSurfaces(layout).some((surface) => surface.id === sessionPanelSurfaceId(sessionId, "browser")));
   });
+  const activity = useBrowserActivityStore((state) => sessionId ? state.bySession[sessionId] : undefined);
   return (
     <SurfaceChromeToggle
       kind="browser"
       icon={Globe}
       label="Browser"
       open={open}
+      browserStatus={browserStatusFor(activity)}
       onToggle={() => void togglePanelDocked("browser", sessionId)}
     />
   );
@@ -1559,9 +1827,10 @@ function BrowserToggle({ sessionId }: { sessionId: string | null }) {
  * Ways to add context from the Sources header. Connectors and plugins join
  * this list; they do not become more permanent Workspace sections.
  */
-const WORKSPACE_SOURCE_ACTIONS: Array<{ id: "attach-files" | "attach-folder"; label: string }> = [
+const WORKSPACE_SOURCE_ACTIONS: Array<{ id: "attach-files" | "attach-folder-read" | "attach-folder-write"; label: string }> = [
   { id: "attach-files", label: "Attach files" },
-  { id: "attach-folder", label: "Attach a folder" },
+  { id: "attach-folder-read", label: "Add read only folder/context" },
+  { id: "attach-folder-write", label: "Add read/write folder/context" },
 ];
 
 
@@ -1716,8 +1985,14 @@ function ParentWorkspacePane({
   const workingTreeChanges = surfaceCodeMode((state) =>
     state.gitStatus ? state.gitStatus.stagedCount + state.gitStatus.unstagedCount + state.gitStatus.untrackedCount : null,
   );
+  const diffView = surfaceCodeMode((state) => state.diffView);
+  const setDiffView = surfaceCodeMode((state) => state.setDiffView);
+  const selectedGitDiff = surfaceCodeMode((state) => state.gitDiff);
+  const selectedGitDiffError = surfaceCodeMode((state) => state.gitDiffError);
+  const appliedDiffEntries = surfaceCodeMode((state) => state.appliedDiffs);
   const gitStatusError = surfaceCodeMode((state) => state.gitStatusError);
   const gitStatus = surfaceCodeMode((state) => state.gitStatus);
+  const workspaceTreeBranch = surfaceCodeMode((state) => state.tree?.branch);
   const branch = gitStatus?.currentBranch || null;
   const [branchPickerOpen, setBranchPickerOpen] = useState(false);
   const gitEntry = useWorkspaceGitEntry({ sessionId: paneSessionId, mode, ensureSession: chatStore.getState().ensureSession });
@@ -1902,29 +2177,32 @@ function ParentWorkspacePane({
       value: runs.map(toWorkspaceRunInput),
     },
     edits: { pendingFiles, appliedFiles, added: addedLines, removed: removedLines },
-    git: !projectRoot
-      ? { state: "ready", value: { changedFiles: 0 } }
-      : gitStatusError
-        ? { state: "unavailable", value: null }
-        : workingTreeChanges === null
-          ? { state: "loading", value: null }
-          : { state: "ready", value: { changedFiles: workingTreeChanges } },
+    git: workspaceTreeBranch === ""
+      ? null
+      : !projectRoot
+        ? { state: "ready", value: { changedFiles: 0 } }
+        : gitStatusError
+          ? { state: "unavailable", value: null }
+          : workingTreeChanges === null
+            ? { state: "loading", value: null }
+            : { state: "ready", value: { changedFiles: workingTreeChanges } },
     inputs: projectInputs(inputs),
     sources: { state: contexts.state, value: projectSources(citations) },
     outputs,
     plan: planTasks.length > 0 ? { tasks: planTasks, currentTaskId } : null,
     progressExpanded: disclosure.progressExpanded ?? false,
     expandedSections: disclosure.expandedSections,
-    liveDiff: gitStatusError
-      ? { state: "unavailable", value: null }
-      : !gitStatus
-        ? { state: "loading", value: null }
-        : gitStatus.addedLines === undefined || gitStatus.removedLines === undefined
-          ? { state: "unavailable", value: null }
-          : { state: "ready", value: { added: gitStatus.addedLines, removed: gitStatus.removedLines } },
+    liveDiff: isSessionDiffView(diffView)
+      ? { state: "ready", value: diffViewStats(diffView, appliedDiffEntries, []) }
+      : selectedGitDiffError || gitStatusError
+        ? { state: "unavailable", value: null }
+        : diffView === "uncommitted" && gitStatus
+          && gitStatus.addedLines !== undefined && gitStatus.removedLines !== undefined
+          ? { state: "ready", value: { added: gitStatus.addedLines, removed: gitStatus.removedLines } }
+        : selectedGitDiff && (selectedGitDiff.view ?? "uncommitted") === diffView
+          ? { state: "ready", value: diffViewStats(diffView, [], selectedGitDiff.fileIndex ?? []) }
+          : { state: "loading", value: null },
   }, policy);
-  const hasPanelContent = model.sections.length > 0 || Boolean(model.escalation);
-
   // Disclosure choices belong to this session and survive reload; the mode
   // never writes them.
   const disclosureKey = parentSessionId ?? "";
@@ -1971,13 +2249,24 @@ function ParentWorkspacePane({
   const runSourceAction = (actionId: string) => {
     setSourceActionsOpen(false);
     const surface = anchorRef.current?.closest<HTMLElement>("[data-chat-surface]");
-    const selector = actionId === "attach-folder" ? "[data-composer-folder-attach]" : "input[data-composer-file-input]";
+    const selector = actionId === "attach-folder-read"
+      ? "[data-composer-folder-read]"
+      : actionId === "attach-folder-write"
+        ? "[data-composer-folder-write]"
+        : "input[data-composer-file-input]";
     surface?.querySelector<HTMLElement>(selector)?.click();
   };
 
   const onRowAction = (action: WorkspaceRowAction) => {
     if (action.kind === "open_run") onOpenSubagent(action.runId);
-    else if (action.kind === "open_diff") onOpenSurface("diff");
+    else if (action.kind === "open_diff") {
+      // The sidebar opens the entire selected view, not an old path filter.
+      // Always re-read Git: an external commit may not have emitted the
+      // session's workspace event while Live Diff was already mounted.
+      surfaceCodeMode.getState().setDiffScope(null);
+      void refreshWorkspaceGitStatus();
+      onOpenSurface("diff");
+    }
     else if (action.kind === "open_source") openSource(action.sourceId);
     else if (action.kind === "expand_sources") remember((store) => {
       store.setSectionOpen(disclosureKey, "sources", true);
@@ -2017,8 +2306,6 @@ function ParentWorkspacePane({
       throw error;
     }
   };
-  if (!hasPanelContent) return null;
-
   return (
     <div ref={anchorRef} className="contents">
       <WorkspaceCard
@@ -2066,6 +2353,23 @@ function ParentWorkspacePane({
           onCheckout={(name) => branchAction(() => checkoutBranch(name))}
           onCreate={(name) => branchAction(() => createAndCheckoutBranch(name))}
         /> : undefined}
+        gitDiffSelector={policy.promoteGit ? (
+          <div className="flex items-center gap-1">
+            <div className="min-w-0 flex-1">
+              <DiffViewSelect value={diffView} onChange={(view) => {
+                setDiffView(view);
+                setBranchPickerOpen(false);
+              }} />
+            </div>
+            {diffView === "branch" && (
+              <button type="button" aria-label="Switch branch" title="Switch branch"
+                onClick={() => setBranchPickerOpen((open) => !open)}
+                className="mr-2 rounded-control p-1 text-[var(--text-muted)] hover:text-[var(--text-primary)]">
+                <GitBranch size={15} />
+              </button>
+            )}
+          </div>
+        ) : undefined}
       />
       {gitEntry.error && <div role="alert" className="absolute right-4 top-12 z-30 rounded-lg bg-[var(--glass-bg-strong)] p-3 text-[14px] text-[var(--status-red)]">{gitEntry.error}</div>}
       {gitEntry.owner && <WorkspaceGitModal
@@ -2082,25 +2386,32 @@ async function sendSubagentSurfaceMessage(
   store: ChatHistoryStoreHook,
   session: AgentRunSession,
   content: string,
-  extraAttachments: SmartPasteAttachment[] = [],
+  options: { attachments?: SmartPasteAttachment[]; modelContent?: string; modelContentPrepared?: boolean } = {},
 ): Promise<boolean> {
   const trimmed = content.trim();
   const state = store.getState();
   const composerAttachments = state.smartPasteAttachments;
-  const pendingAttachments = [...composerAttachments, ...extraAttachments];
+  const pendingAttachments = [...composerAttachments, ...(options.attachments ?? [])];
   const visibleContent = trimmed || (pendingAttachments.length > 0 ? "Attached context." : "");
   if (!visibleContent) throw new Error("Cannot send an empty chat message.");
   const prepared = await prepareAttachmentsForSend(pendingAttachments, trimmed);
   const persisted = await persistImageAttachmentsForSession(session.sessionId, prepared);
   const messageId = createChatMessageId("user");
-  const modelContent = persisted.length > 0
-    ? buildQueuedAttachmentModelContent(visibleContent, persisted)
-    : undefined;
+  const modelContent = options.modelContent?.trim()
+    ? options.modelContentPrepared
+      ? options.modelContent
+      : persisted.length > 0
+        ? buildQueuedAttachmentModelContent(options.modelContent, persisted)
+        : options.modelContent
+    : persisted.length > 0
+      ? buildQueuedAttachmentModelContent(visibleContent, persisted)
+      : undefined;
   const userMessage: ChatTimelineMessage = {
     id: messageId,
     role: "user",
     content: visibleContent,
     attachments: persisted.length > 0 ? persisted : undefined,
+    modelContent,
     status: "ready",
     createdAt: Date.now(),
   };
@@ -2158,40 +2469,92 @@ function SubagentChatSurface({
   // P9.3 recovery-action failures surface as a bounded local message; the
   // roster reload carries the durable state either way.
   const [operationalActionError, setOperationalActionError] = useState<string | null>(null);
+  // The mount-time run is only a fallback signal until the roster answers;
+  // readable inside the effect without making the prop a dependency.
+  const runRef = useRef(run);
+  runRef.current = run;
 
   useEffect(() => {
     let cancelled = false;
     let unregisterRenderRoll: (() => void) | null = null;
     let attachedRequestId: string | null = null;
-    const synchronize = async () => {
+    let attachedMetrics: ReturnType<typeof createAttachedWorkerGenerationMetrics> | null = null;
+    let stopTimingsListener: (() => void) | null = null;
+    let stopUsageListener: (() => void) | null = null;
+    let metricsStopped = false;
+    const stopMetrics = () => {
+      metricsStopped = true;
+      stopTimingsListener?.();
+      stopUsageListener?.();
+      stopTimingsListener = null;
+      stopUsageListener = null;
+      attachedMetrics?.dispose();
+      attachedMetrics = null;
+    };
+    // Issue 5: one release point for everything the CURRENTLY attached request
+    // owns. A request transition (A1 -> A2) must detach the obsolete listeners
+    // — render-roll, timings, usage, metrics, the attached stream — before the
+    // new request's are registered, without re-running this effect and without
+    // touching the conversation component or its store.
+    const releaseAttachment = () => {
+      unregisterRenderRoll?.();
+      unregisterRenderRoll = null;
+      if (attachedRequestId) {
+        useInferenceStreamStore.getState().detachAttachedStream(runId, attachedRequestId);
+        attachedRequestId = null;
+      }
+      stopMetrics();
+    };
+
+    // Issue 7: ordinary completion converges incrementally. The settled message
+    // is already self-sufficient in place; a full `loadSessionById` here would
+    // hard-replace the transcript from a file the backend may not have finished
+    // writing, discarding reasoning rows, tool-timeline presentation state and
+    // the locally settled answer. `convergeWorkerTranscript` merges by stable
+    // message id instead.
+    const convergeDurableTranscript = () => convergeWorkerTranscript(store, runId);
+
+    const attachToRequest = async (
+      requestId: string,
+      messageId: string,
+      isCurrent: () => boolean,
+    ) => {
+      // The store must belong to this run session before anything is appended
+      // to it: a first open binds here, a request transition finds it bound.
       if (store.getState().sessionId !== runId) {
         await store.getState().loadSessionById(runId);
-      } else {
-        await store.getState().reconcileSession(runId);
       }
-      if (cancelled) return;
-      // The pane may open after the backend already rolled A1 -> A2 while no
-      // renderer was mounted. Refresh the authoritative roster before choosing
-      // what request/message to attach to; the prop can legitimately be one
-      // event behind during that reopen race.
-      await useAgentRunStore.getState().load(parentSessionId).catch(() => undefined);
-      if (cancelled) return;
-      const latestRun = agentRunsFor(useAgentRunStore.getState(), parentSessionId)
-        .find((candidate) => candidate.sessionId === runId)?.run ?? run;
-      const requestId = latestRun.activeRequestId?.trim();
-      const messageId = latestRun.activeAssistantMessageId?.trim();
-      if (!requestId || !messageId) {
-        const attached = useInferenceStreamStore.getState().runsBySession[runId];
-        if (attached) useInferenceStreamStore.getState().retireAttachedStream(runId, attached.requestId);
-        if (messageId) useStreamingMessageStore.getState().stopStream(messageId);
-        await store.getState().loadSessionById(runId);
-        return;
+      // A superseded attach must bail after every await: resuming after a newer
+      // decision would register obsolete listeners or claim the attachment slot
+      // for a request the roster already left behind.
+      if (cancelled || !isCurrent()) return;
+      const durableSession = await loadSession(runId).catch(() => null);
+      if (cancelled || !isCurrent()) return;
+      if (durableSession) {
+        // Missed updates converge at attach time: whatever the backend
+        // committed while no renderer was attached is folded in by stable id —
+        // except the message this attachment is about to stream into, which
+        // the live stream owns.
+        const attachDurable = durableSession.messages
+          .map(restoreSessionMessage)
+          .filter((message) => !isModeSwitchNotice(message));
+        const merged = mergeWorkerTranscriptIncrementally({
+          held: store.getState().messages,
+          durable: attachDurable,
+          liveMessageIds: new Set<string>([messageId]),
+        });
+        if (merged !== store.getState().messages) store.setState({ messages: merged });
+        // Seed the durable-index registry from this full read, so the FIRST
+        // post-attach delta is a true delta against a complete manifest
+        // instead of a one-time full sync, and every later weave has anchors.
+        registerWorkerDurableIndexes(runId, attachDurable);
       }
-
+      // Everything from here to `attachedRequestId = requestId` is synchronous,
+      // so one more check covers the shell, the stream record, the metrics
+      // bridge and the roll listener as a unit.
+      if (cancelled || !isCurrent()) return;
       let liveMessageId = messageId;
       const current = store.getState();
-      const durableSession = await loadSession(runId).catch(() => null);
-      if (cancelled) return;
       const durableHost = durableSession?.messages.find((message) => message.id === messageId);
       const heldHost = current.messages.find((message) => message.id === messageId);
       let segmentContent = durableHost?.content ?? heldHost?.content ?? "";
@@ -2225,66 +2588,72 @@ function SubagentChatSurface({
         segmentReasoning = attachedSnapshot?.reasoningContent ?? segmentReasoning;
       }
 
-      const settleLiveSegment = (status: "ready" | "stopped" | "error") => {
+      // Workers start in the backend and bypass chatHistoryStore's ordinary
+      // live-metrics lifecycle. Attach to the EXISTING run and use its own
+      // session/message identity, including when this pane opens mid-stream.
+      const hostStartedAt = durableHost?.createdAt ?? heldHost?.createdAt;
+      const startedAt = typeof hostStartedAt === "number" && Number.isFinite(hostStartedAt) && hostStartedAt > 0
+        ? Math.min(Date.now(), hostStartedAt)
+        : Date.now();
+      attachedMetrics = createAttachedWorkerGenerationMetrics(
+        runId, messageId, startedAt, segmentContent, segmentReasoning,
+      );
+      metricsStopped = false;
+      void listenInferenceTimings((payload) => {
+        if (payload.requestId === requestId) attachedMetrics?.timings(payload);
+      }).then((unlisten) => {
+        if (cancelled || metricsStopped || !isCurrent()) unlisten();
+        else stopTimingsListener = unlisten;
+      }).catch(() => undefined);
+      void listenFrontierUsageRecorded((usage) => {
+        if (usage.requestId !== requestId) return;
+        const count = usage.output?.totalOutputTokens;
+        if (count?.status === "reported" && typeof count.value === "number") {
+          attachedMetrics?.providerUsage(count.value, usage.usageRecordId);
+        }
+      }).then((unlisten) => {
+        if (cancelled || metricsStopped || !isCurrent()) unlisten();
+        else stopUsageListener = unlisten;
+      }).catch(() => undefined);
+
+      const settleLiveSegment = (status: "ready" | "stopped" | "error", turnPerformance?: TurnPerformance | null) => {
         const snapshot = streaming.getStreamSnapshot(liveMessageId);
         const finalContent = finalAssistantContent(
-          streaming.modelFacingContent(liveMessageId),
+          streaming.presentationContent(liveMessageId),
           (snapshot?.flushedContentLength ?? 0) > 0,
           segmentContent,
         );
         const finalReasoning = snapshot?.reasoningContent || segmentReasoning;
+        const finalMetrics = attachedMetrics?.finish();
         // The transcript message becomes self-sufficient BEFORE the live stream
         // is retired. This is the same invariant Main relies on: switching the
         // renderer from live stream -> message.content can never expose an empty
         // assistant shell while the durable backend commit catches up.
         store.setState((state) => ({
           messages: settleAssistantMessageList(
-            state.messages,
-            liveMessageId,
-            {
-              requestId,
-              content: finalContent,
-              reasoningContent: finalReasoning,
-              status,
-            },
-          ),
+            state.messages, liveMessageId,
+            { requestId, content: finalContent, reasoningContent: finalReasoning, status },
+          ).map((message) => message.id === liveMessageId
+            ? {
+                ...message,
+                ...finalMetrics,
+                ...(turnPerformance ? { turnPerformance } : {}),
+              }
+            : message),
           isStreaming: false,
           activeRequestId: state.activeRequestId === requestId ? null : state.activeRequestId,
           activeAssistantMessageId:
             state.activeAssistantMessageId === liveMessageId ? null : state.activeAssistantMessageId,
         }));
         streaming.stopStream(liveMessageId);
-      };
-
-      const hydrateCommittedTranscript = () => {
-        void (async () => {
-          // InferenceDone precedes the backend-owned run/session commit. Keep
-          // rendering the locally settled answer while the backend crosses that
-          // boundary, then replace the transcript from durable truth only after
-          // the roster proves this request no longer owns the worker.
-          for (let attempt = 0; attempt < 12; attempt += 1) {
-            await new Promise((resolve) => window.setTimeout(resolve, attempt === 0 ? 75 : 50));
-            if (cancelled) return;
-            await useAgentRunStore.getState().load(parentSessionId).catch(() => undefined);
-            if (cancelled) return;
-            const latest = agentRunsFor(useAgentRunStore.getState(), parentSessionId)
-              .find((candidate) => candidate.sessionId === runId)?.run;
-            if (!latest || latest.activeRequestId?.trim() !== requestId) {
-              await store.getState().loadSessionById(runId);
-              return;
-            }
-          }
-          // Bounded fallback: keep the already-settled local answer and merge
-          // whatever durable state is available rather than ever blanking it.
-          await store.getState().reconcileSession(runId);
-        })();
+        stopMetrics();
       };
 
       unregisterRenderRoll = listenForAssistantRenderSegmentRoll(requestId, (roll) => {
         if (roll.sessionId && roll.sessionId !== runId) return;
         const priorSnapshot = streaming.getStreamSnapshot(roll.hostMessageId);
         const priorContent = finalAssistantContent(
-          streaming.modelFacingContent(roll.hostMessageId),
+          streaming.presentationContent(roll.hostMessageId),
           (priorSnapshot?.flushedContentLength ?? 0) > 0,
           segmentContent,
         );
@@ -2301,6 +2670,7 @@ function SubagentChatSurface({
           isStreaming: true,
         }));
         streaming.stopStream(roll.hostMessageId);
+        attachedMetrics?.roll(roll.hostMessageId, roll.segmentId);
         liveMessageId = roll.segmentId;
         segmentContent = "";
         segmentReasoning = "";
@@ -2340,43 +2710,121 @@ function SubagentChatSurface({
           // visible surface (and fire the reasoning rollback) instead of
           // notifying with stale accumulated content.
           if (isStreamResetToken(payload)) {
+            attachedMetrics?.token(payload);
             streaming.resetToCommittedBoundary(liveMessageId);
             const snapshot = streaming.getStreamSnapshot(liveMessageId);
             segmentContent = snapshot?.content ?? "";
             segmentReasoning = snapshot?.reasoningContent ?? "";
+            attachedMetrics?.resetToCommittedContent(segmentContent, segmentReasoning);
             return;
           }
+          attachedMetrics?.token(payload);
           const kind = payload.kind ?? "content";
           if (kind === "reasoning") segmentReasoning += payload.token;
           else if (kind === "content") segmentContent += payload.token;
-          notifyStreamingMessage(liveMessageId, segmentContent, segmentReasoning);
+          notifyStreamingMessage(
+            liveMessageId,
+            segmentContent,
+            segmentReasoning,
+            kind === "reasoning" ? "reasoning" : kind === "content" ? "content" : undefined,
+          );
+        },
+        onMidStreamTransportFailure: () => {
+          attachedMetrics?.token({ requestId, token: "", kind: "streamReset" });
+          const snapshot = streaming.getStreamSnapshot(liveMessageId);
+          attachedMetrics?.resetToCommittedContent(snapshot?.content ?? "", snapshot?.reasoningContent ?? "");
         },
         onDone: (payload) => {
-          settleLiveSegment(payload.finishReason === "abort" ? "stopped" : "ready");
-          hydrateCommittedTranscript();
+          settleLiveSegment(payload.finishReason === "abort" ? "stopped" : "ready", payload.turnPerformance);
+          // Ordinary completion converges incrementally: the settled message
+          // stays in place, and whatever the backend has committed (or commits
+          // next, via agentRunsChanged) merges in by stable id.
+          void convergeDurableTranscript();
         },
         onError: () => {
           settleLiveSegment("error");
-          hydrateCommittedTranscript();
+          void convergeDurableTranscript();
         },
       });
     };
-    void synchronize().catch((error) => {
-      console.error("[workspace] failed to attach Subagent ChatSurface", error);
+
+    const follower = createWorkerRunRequestFollower({
+      readActiveRequest: () => {
+        const roster = useAgentRunStore.getState().rostersBySession[parentSessionId];
+        const latest = roster?.runs.find((candidate) => candidate.sessionId === runId)?.run;
+        if (latest) {
+          return {
+            requestId: latest.activeRequestId?.trim() ?? "",
+            messageId: latest.activeAssistantMessageId?.trim() ?? "",
+          };
+        }
+        // A loaded roster that has no row for this run has ANSWERED — its
+        // answer is "nothing live". Only a roster that was never read falls
+        // back to the mount-time prop, the one signal available then; a stale
+        // prop must never resurrect a request the roster has dropped.
+        if (roster) return { requestId: "", messageId: "" };
+        return {
+          requestId: runRef.current.activeRequestId?.trim() ?? "",
+          messageId: runRef.current.activeAssistantMessageId?.trim() ?? "",
+        };
+      },
+      refreshRoster: async () => {
+        // The pane may open after the backend already rolled A1 -> A2 while no
+        // renderer was mounted. Read the authoritative roster once before
+        // choosing what request/message to attach to.
+        await useAgentRunStore.getState().load(parentSessionId).catch(() => undefined);
+      },
+      detach: releaseAttachment,
+      attach: (request, context) =>
+        attachToRequest(request.requestId, request.messageId, context.isCurrent),
+      standDown: async (read) => {
+        const attached = useInferenceStreamStore.getState().runsBySession[runId];
+        if (attached) useInferenceStreamStore.getState().retireAttachedStream(runId, attached.requestId);
+        if (read.messageId) useStreamingMessageStore.getState().stopStream(read.messageId);
+        // Bind-once for a first open that found nothing live; then converge
+        // incrementally — never a full loadSessionById over a transcript this
+        // surface may already hold presentation state for.
+        if (store.getState().sessionId !== runId) {
+          await store.getState().loadSessionById(runId);
+          return;
+        }
+        await convergeDurableTranscript();
+      },
+      onError: (error) => {
+        stopMetrics();
+        console.error("[workspace] failed to attach Subagent ChatSurface", error);
+      },
     });
+
+    // Event-driven: the roster store is reloaded on every `agentRunsChanged`,
+    // so a request transition reaches this surface whether or not the parent
+    // re-rendered, and the prop — which can be one event behind — is never
+    // trusted for the switch.
+    const unsubscribeRoster = useAgentRunStore.subscribe(() => {
+      if (cancelled) return;
+      void follower.follow();
+    });
+    void follower.follow();
+
     return () => {
       cancelled = true;
-      unregisterRenderRoll?.();
-      if (attachedRequestId) {
-        useInferenceStreamStore.getState().detachAttachedStream(runId, attachedRequestId);
-      }
+      follower.dispose();
+      unsubscribeRoster();
+      releaseAttachment();
     };
+  // A rollover changes the assistant message ID *within the same request*.
+  // Keep the attached tracker alive across that change; its roll() rebinds
+  // the footer without resetting the clock or the accumulated decode data. A
+  // request TRANSITION is followed event-driven through the roster store
+  // subscription above, so the prop's activeRequestId is deliberately not a
+  // dependency: re-running this effect for it would tear the attachment down
+  // on stale data instead of following the roster.
   }, [parentSessionId, runId, store]);
 
   const adapter = useMemo<ChatSurfaceAdapter>(() => ({
     kind: "subagent",
     label: run.displayName,
-    sendMessage: (content) => sendSubagentSurfaceMessage(store, session, content),
+    sendMessage: (content, options) => sendSubagentSurfaceMessage(store, session, content, options),
     steerActive: (content) => sendSubagentSurfaceMessage(store, session, content),
     sendSkillMessage: async (skill, args, visible) => {
       const attachment: SmartPasteAttachment = {
@@ -2394,7 +2842,7 @@ function SubagentChatSurface({
         store,
         session,
         visible?.trim() || trimmedArgs || `Apply the "${skill.name}" skill.`,
-        [attachment],
+        { attachments: [attachment] },
       );
     },
     stopActive: async () => {
@@ -2454,8 +2902,19 @@ function SubagentChatSurface({
  * ordinary surface in this tree, with its own session-owned panels and runs.
  * There is no separate multi-session mode or two-session ceiling.
  */
-function SessionWorkspaceLayout({ setActiveView }: { setActiveView: (view: ViewId) => void }) {
+function SessionWorkspaceLayout({
+  setActiveView,
+  navigationCollapsed,
+  onToggleNavigation,
+}: {
+  setActiveView: (view: ViewId) => void;
+  navigationCollapsed: boolean;
+  onToggleNavigation: () => void;
+}) {
   const sessionBySurface = useSurfaceFocusStore((state) => state.sessionBySurface);
+  const pulses = usePulseStore((state) => state.pulses);
+  const pulseDisplayNames = useMemo(() => new Map(pulses.map((pulse) => [pulse.sessionId, `Pulse ${pulse.ordinal}`])), [pulses]);
+  const pulseOwnerIds = useMemo(() => new Set(pulseDisplayNames.keys()), [pulseDisplayNames]);
   const rosters = useAgentRunStore((state) => state.rostersBySession);
   const runs = useMemo(() => Object.values(rosters).flatMap((roster) => roster.runs), [rosters]);
   const byId = useMemo(() => new Map(runs.map((session) => [session.sessionId, session])), [runs]);
@@ -2483,6 +2942,11 @@ function SessionWorkspaceLayout({ setActiveView }: { setActiveView: (view: ViewI
     }
     return names;
   }, [catalogMainDisplayNames, sessionListRefreshToken]);
+  const ownerDisplayNames = useMemo(() => {
+    const names = new Map(mainDisplayNames);
+    for (const [id, name] of pulseDisplayNames) names.set(id, name);
+    return names;
+  }, [mainDisplayNames, pulseDisplayNames]);
   const [runActionError, setRunActionError] = useState<{ runId: string; message: string } | null>(null);
   // P9.1: durable cleanup truth returned by complete-takeover — non-null means
   // the private workspace is retained despite finalization.
@@ -2501,17 +2965,75 @@ function SessionWorkspaceLayout({ setActiveView }: { setActiveView: (view: ViewI
   const surfaces = useWorkspaceLayoutStore(useShallow((state) =>
     workspaceSurfaces(state.layoutsBySession[WORKSTATION_LAYOUT_ID] ?? fallbackLayout),
   ));
+  const byIdRef = useRef(byId);
+  byIdRef.current = byId;
+  const surfacesRef = useRef(surfaces);
+  surfacesRef.current = surfaces;
+  // The docked command monitor has per-owner selection, not workspace-card
+  // state. Closing the monitor doesn't clear background jobs or their logs.
+  const [backgroundTaskTargets, setBackgroundTaskTargets] = useState<Record<string, BackgroundTaskOpenDetail>>({});
+  const showBackgroundTask = useCallback((ownerSessionId: string, target: BackgroundTaskOpenDetail) => {
+    setBackgroundTaskTargets((current) => ({ ...current, [ownerSessionId]: target }));
+    openSessionWorkspaceSurface(ownerSessionId, {
+      id: "backgroundTasks", kind: "backgroundTasks", title: workstationPanelLabel("backgroundTasks"),
+    });
+  }, []);
+  // Legacy attention routes may enqueue before the chat workstation mounts.
+  // Consume the handoff at the workstation level; never force open the
+  // Workspace card or embed command output in its narrow sidebar.
+  useEffect(() => {
+    const consume = () => {
+      for (const sessionId of Object.values(sessionBySurface)) {
+        if (!sessionId) continue;
+        const target = takePendingBackgroundTaskOpen(sessionId);
+        if (target) showBackgroundTask(sessionId, target);
+      }
+    };
+    consume();
+    return subscribePendingBackgroundTaskOpens(consume);
+  }, [sessionBySurface, showBackgroundTask]);
   useEffect(() => {
     void resolveWorkstationSurfaceRunOwners(
       surfaces,
       sessionBySurface,
       mainDisplayNames,
       runIdentities,
+      pulseOwnerIds,
     );
-  }, [mainDisplayNames, runIdentities, sessionBySurface, surfaces]);
+  }, [mainDisplayNames, runIdentities, sessionBySurface, surfaces, pulseOwnerIds]);
   const containerRef = useRef<HTMLDivElement>(null);
   const [draggingSurfaceId, setDraggingSurfaceId] = useState<string | null>(null);
   const [dropTarget, setDropTarget] = useState<{ groupId: string; zone: WorkspaceDropZone } | null>(null);
+
+  useEffect(() => {
+    let disposed = false;
+    const openBackgroundTask = (event: Event) => {
+      const detail = (event as CustomEvent<Partial<BackgroundTaskOpenDetail>>).detail;
+      if (!detail || typeof detail.sessionId !== "string" || typeof detail.handle !== "string") return;
+      const sessionId = detail.sessionId;
+      const handle = detail.handle;
+      void (async () => {
+        const snapshot = await listBackgroundCommandJobs(sessionId).catch(() => null);
+        const job = snapshot?.jobs.find((candidate) =>
+          candidate.sessionId === sessionId && candidate.handle === handle);
+        if (!job) return;
+        const run = byIdRef.current.get(sessionId);
+        const mountedRun = surfacesRef.current.find((surface) =>
+          surface.kind === "subagent" && surface.resourceId === sessionId);
+        const surfaceSessionId = run?.run.parentSessionId?.trim()
+          || mountedRun?.ownerSessionId?.trim()
+          || sessionId;
+        const opened = await openSessionInFocusedSurface(surfaceSessionId);
+        if (disposed || !opened) return;
+        showBackgroundTask(surfaceSessionId, { sessionId: job.sessionId, handle: job.handle });
+      })();
+    };
+    window.addEventListener(BACKGROUND_TASK_OPEN_EVENT, openBackgroundTask);
+    return () => {
+      disposed = true;
+      window.removeEventListener(BACKGROUND_TASK_OPEN_EVENT, openBackgroundTask);
+    };
+  }, [showBackgroundTask]);
 
   const openCompatibleSurface = useCallback((parentSessionId: string | null, kind: Exclude<WorkspaceSurfaceKind, "main" | "subagent">) => {
     if (!parentSessionId) return;
@@ -2597,8 +3119,8 @@ function SessionWorkspaceLayout({ setActiveView }: { setActiveView: (view: ViewI
     const mainSessionId = surface.kind === "main"
       ? sessionBySurface[sessionSurfaceRoutingId(surface.id)] ?? surface.resourceId ?? null
       : null;
-    return workstationSurfaceDisplayName(surface, mainSessionId, mainDisplayNames, runIdentities);
-  }, [mainDisplayNames, runIdentities, sessionBySurface]);
+    return workstationSurfaceDisplayName(surface, mainSessionId, ownerDisplayNames, runIdentities);
+  }, [ownerDisplayNames, runIdentities, sessionBySurface]);
 
   return (
     <div
@@ -2606,11 +3128,11 @@ function SessionWorkspaceLayout({ setActiveView }: { setActiveView: (view: ViewI
       data-layout-groups={geometry.groups.length}
       className="relative h-full w-full overflow-hidden bg-[var(--bg-base)]"
     >
-      <LeftRail activeView="chat" setActiveView={setActiveView} />
+      <LeftRail activeView="chat" setActiveView={setActiveView} collapsed={navigationCollapsed} onToggle={onToggleNavigation} />
       <div
         ref={containerRef}
         data-workstation-surface-region
-        className="absolute bottom-0 left-[60px] right-0 top-0 overflow-hidden"
+        className="absolute bottom-0 left-[var(--app-nav-width)] right-0 top-0 overflow-hidden"
       >
       {surfaces.map((surface) => {
         const surfaceId = sessionSurfaceRoutingId(surface.id);
@@ -2689,8 +3211,6 @@ function SessionWorkspaceLayout({ setActiveView }: { setActiveView: (view: ViewI
                   <div className="flex h-full min-h-0 flex-col overflow-hidden">
                     <BrowserPanePanel
                       isActive={active}
-                      onPopOut={() => parentSessionId && void detachPanel("browser", parentSessionId)}
-                      onClose={() => closeWorkstationView(surface)}
                     />
                   </div>
                 </SessionPanelProviders>
@@ -2715,6 +3235,16 @@ function SessionWorkspaceLayout({ setActiveView }: { setActiveView: (view: ViewI
                     <CodeFilesDrawer />
                   </div>
                 </SessionPanelProviders>
+              )}
+              {surface.kind === "backgroundTasks" && (
+                <div className="flex h-full min-h-0 min-w-0 overflow-hidden" data-background-tasks-surface={parentSessionId ?? ""}>
+                  <BackgroundTasksSection
+                    sessionId={backgroundTaskTargets[parentSessionId ?? ""]?.sessionId ?? parentSessionId}
+                    workspace={null}
+                    open={active}
+                    target={backgroundTaskTargets[parentSessionId ?? ""] ?? null}
+                  />
+                </div>
               )}
             </div>
             </Activity>
@@ -3086,7 +3616,7 @@ function MainSessionPanel({ surfaceId, parentSessionId, setActiveView, onOpenSub
   onOpenSubagent: (runId: string) => void;
   onOpenSurface: (kind: Exclude<WorkspaceSurfaceKind, "main" | "subagent">) => void;
 }) {
-  // One Workspace in every mode. Caveman projects the ZCode Office interface;
+  // One Workspace in every mode. Caveman projects the simplified interface;
   // Agentic Caveman and Code Dweller project the Coding interface. Precedence
   // (plan §4.5): the user's own persisted choice for this session, then automatic
   // arrival. Arrival is something new happening in the foreground session —
@@ -3131,17 +3661,16 @@ function MainSessionPanel({ surfaceId, parentSessionId, setActiveView, onOpenSub
     // The policy is read at arrival time on purpose: a mode switch is not an
     // arrival and must not re-run this.
   }, [parentSessionId, runCount, outputCount, taskCount, foreground]);
-  const meaningful = runCount > 0 || outputCount > 0 || taskCount > 0;
   const workspaceOpen = paneChoice ?? arrived;
   const [workstationMenuOpen, setWorkstationMenuOpen] = useState(false);
-  const setWorkspaceChoice = (open: boolean) => {
+  const setWorkspaceChoice = useCallback((open: boolean) => {
     if (!parentSessionId) {
       setArrived(open);
       return;
     }
     useWorkspaceDisclosureStore.getState().setPaneOpen(parentSessionId, open);
     void persistWorkspaceDisclosure(parentSessionId).catch(() => undefined);
-  };
+  }, [parentSessionId]);
   return (
     <ChatSurface
       surfaceId={surfaceId}
@@ -3149,17 +3678,19 @@ function MainSessionPanel({ surfaceId, parentSessionId, setActiveView, onOpenSub
       setActiveView={setActiveView}
       chromeToggles={<>
         <BrowserToggle sessionId={parentSessionId} />
-        <SurfaceChromeToggle
-          kind="workspace"
-          icon={LayoutList}
+        <WorkspaceSurfaceToggle
+          sessionId={parentSessionId}
           label={policy.workspaceTitle}
           open={workspaceOpen}
-          hasContent={meaningful}
           onToggle={() => setWorkspaceChoice(!workspaceOpen)}
         />
         <WorkstationMenuControl open={workstationMenuOpen} onOpenChange={setWorkstationMenuOpen} />
       </>}
-      workspace={workspaceOpen && !workstationMenuOpen && <ParentWorkspacePane parentSessionId={parentSessionId} onOpenSubagent={onOpenSubagent} onOpenSurface={onOpenSurface} />}
+      workspace={workspaceOpen && !workstationMenuOpen && <ParentWorkspacePane
+          parentSessionId={parentSessionId}
+          onOpenSubagent={onOpenSubagent}
+          onOpenSurface={onOpenSurface}
+        />}
     />
   );
 }
@@ -3281,6 +3812,7 @@ function ChatSurface({
   // does not hold a store of its own, so switching what it shows changes which
   // store it renders rather than replacing one store's contents.
   const chatStore = useSurfaceChatStore(surfaceId, sessionId);
+  registerComposerDraftSurface(chatStore, surfaceId);
   const surfaceSessionId = chatStore((state) => state.sessionId);
   const codeModeStore = useOwnedCodeModeStore(surfaceId, sessionId, surfaceSessionId);
   const setSurfaceSession = useSurfaceFocusStore((state) => state.setSurfaceSession);
@@ -3336,7 +3868,8 @@ function ChatSurface({
         className="pointer-events-none absolute right-0 top-0 z-20 h-[2px] bg-[linear-gradient(90deg,transparent,rgba(var(--mode-accent-rgb),0.55),transparent)] transition-[background] duration-[250ms] ease-in-out"
       />
       {chromeToggles && (
-        <div className="absolute right-3 top-2 z-30 flex items-center gap-1">
+        <div className="absolute right-3 top-2 z-30 flex items-center gap-1 has-[details[open]]:z-50">
+          <SessionBridgeTags sessionId={surfaceSessionId} interactive />
           {chromeToggles}
         </div>
       )}
@@ -3452,14 +3985,20 @@ function DetachedPanelShell({ panelId, sessionId }: { panelId: PanelId; sessionI
 
   useEffect(() => {
     if (!sessionId) return;
+    const detachedFile = panelId === "files" ? new URLSearchParams(window.location.search).get("filePath") : null;
     useSessionUiStore.getState().setActiveSessionId(sessionId);
     void (async () => {
       await loadAllPanelBounds(sessionId).catch(() => undefined);
       useSessionUiStore.getState().setPanelModeForSession(sessionId, panelId, "detached");
       await persistPanelSessionState(sessionId).catch(() => undefined);
       await loadSessionById(sessionId).catch(() => undefined);
+      if (detachedFile) {
+        await codeModeStore.getState().selectFile(detachedFile).catch((error) => {
+          console.error("[panel] couldn't restore detached file", error);
+        });
+      }
     })();
-  }, [loadSessionById, panelId, sessionId]);
+  }, [codeModeStore, loadSessionById, panelId, sessionId]);
 
   useEffect(() => {
     void getCurrentWindow().setTitle(`${detachedPanelTitle} - Code Dweller`).catch(() => undefined);
@@ -3480,6 +4019,11 @@ function DetachedPanelShell({ panelId, sessionId }: { panelId: PanelId; sessionI
           <CodePanel />
         </PanelChrome>
       )}
+      {panelId === "projectRoot" && (
+        <PanelChrome panelId="projectRoot" mode="detached" ownerSessionId={sessionId} chromeTitle={detachedPanelTitle}>
+          <CodeFilesDrawer />
+        </PanelChrome>
+      )}
       {panelId === "diff" && (
         <PanelChrome panelId="diff" mode="detached" ownerSessionId={sessionId} chromeTitle={detachedPanelTitle}>
           <LiveDiffPanel />
@@ -3490,9 +4034,9 @@ function DetachedPanelShell({ panelId, sessionId }: { panelId: PanelId; sessionI
           <ArtifactsTab />
         </PanelChrome>
       )}
-      {panelId === "browser" && (
+      {panelId === "browser" && sessionId && (
         <PanelChrome panelId="browser" mode="detached" headerless>
-          <BrowserPanePanel onDock={() => sessionId && void requestDockFromDetached("browser", sessionId)} />
+          <BrowserPanePanel ownerSessionIdOverride={sessionId} onDock={() => requestDockFromDetached("browser", sessionId)} />
         </PanelChrome>
       )}
       {panelId === "agents" && (
@@ -3683,7 +4227,9 @@ function PanelChrome({
           <button
             data-panel-dock={panelId}
             title={`Dock ${displayedChromeTitle}`}
-            onClick={() => panelSessionId && void requestDockFromDetached(panelId, panelSessionId)}
+            onClick={() => panelSessionId && void requestDockFromDetached(
+              panelId, panelSessionId, panelId === "files" ? codeActiveFilePath : null,
+            )}
             className="mono rounded-panel border border-[rgba(var(--mode-accent-rgb),0.28)] bg-[rgba(231,229,224,0.09)] px-2 py-1 text-meta font-semibold uppercase text-[var(--mode-accent)]"
           >
             Dock
@@ -3711,7 +4257,9 @@ function CodeFilesDrawer() {
   const surfaceChatStore = useChatHistoryStoreForSurface();
   useTransitionLifecycle("CodeFilesDrawer");
   useWorkspaceCodeHydration(true);
+  const helpMode = useSessionUiStore((state) => state.helpMode);
   const interactionMode = surfaceChatStore((state) => state.interactionMode);
+  const justChatting = surfaceChatStore((state) => state.workspaceSelection === "just_chatting");
   const surfaceSessionId = surfaceChatStore((state) => state.sessionId);
   const ensureSession = surfaceChatStore((state) => state.ensureSession);
   const panelSessionId = surfaceChatStore(uiModelActionSessionId);
@@ -3728,6 +4276,25 @@ function CodeFilesDrawer() {
     : null;
   const workspaceRoot = surfaceCodeMode((state) => state.workspaceRoot);
   const tree = surfaceCodeMode((state) => state.tree);
+  // Just Chatting is deliberately rootless in the project/session stores.
+  // Fetch its read-only tree independently rather than turning the_cave into
+  // a registered project or exposing the application's source directory.
+  const [caveTree, setCaveTree] = useState<WorkspaceTree | null>(null);
+  const [caveTreeError, setCaveTreeError] = useState<string | null>(null);
+  useEffect(() => {
+    setCaveTree(null);
+    setCaveTreeError(null);
+    if (!justChatting || !surfaceSessionId) return;
+    let cancelled = false;
+    void codeModeWorkspaceTree(surfaceSessionId).then((result) => {
+      if (!cancelled) setCaveTree(result);
+    }).catch((error) => {
+      if (!cancelled) setCaveTreeError(describeError(error));
+    });
+    return () => { cancelled = true; };
+  }, [justChatting, surfaceSessionId]);
+  const visibleTree = justChatting ? caveTree : tree;
+  const browseRoot = justChatting ? caveTree?.root ?? null : workspaceRoot;
   const [workspaceStatus, setWorkspaceStatus] = useState<SessionWorkspaceStatus | null>(null);
   useEffect(() => {
     if (!surfaceSessionId) {
@@ -3745,7 +4312,7 @@ function CodeFilesDrawer() {
     };
   }, [surfaceSessionId, takeoverRunId, tree?.root]);
   const projectedAssignment = workspaceStatus?.assignment ?? null;
-  const effectiveRoot = projectedAssignment?.effectiveRoot ?? tree?.root ?? workspaceRoot;
+  const effectiveRoot = justChatting ? browseRoot : projectedAssignment?.effectiveRoot ?? tree?.root ?? workspaceRoot;
   const effectiveKind = projectedAssignment?.custodyRunSessionId
     ? "W"
     : projectedAssignment?.placement === "main_isolated"
@@ -3760,7 +4327,9 @@ function CodeFilesDrawer() {
   // User-owned R may expose its physical path. Managed M/W roots stay logical:
   // backend assignment identity chooses the label, not the shape of an internal
   // checkout path.
-  const codeModeWorkspaceLabel = effectiveKind === "W"
+  const codeModeWorkspaceLabel = justChatting
+    ? "the_cave"
+    : effectiveKind === "W"
     ? (takeoverRunLabel ?? "Private workspace")
     : effectiveKind === "M"
       ? "Isolated Main workspace"
@@ -3769,9 +4338,6 @@ function CodeFilesDrawer() {
         : effectiveRoot
           ? workspacePrimaryLabel(effectiveRoot, null).label
           : "No workspace";
-  const codeModeWorkspaceTitle = effectiveKind === "R" && effectiveRoot
-    ? displayPath(effectiveRoot)
-    : undefined;
   const trackedFoldersVisible = Boolean(
     workspaceRoot && surfaceSessionId && workspaceStatus?.ownerKind === "main_session",
   );
@@ -3793,6 +4359,7 @@ function CodeFilesDrawer() {
   const createAndCheckoutBranch = surfaceCodeMode((state) => state.createAndCheckoutBranch);
   const lastError = surfaceCodeMode((state) => state.lastError);
   const branchLabel = gitStatus?.currentBranch || gitBranches?.current || tree?.branch || "no-root";
+  const showGitFooter = Boolean(workspaceRoot && tree?.branch);
   // Folders start collapsed: the set holds only folders the user opened, so a
   // tree refresh can never re-expand anything the user didn't open themselves.
   const [expandedFolders, setExpandedFolders] = useState<ReadonlySet<string>>(new Set());
@@ -3801,23 +4368,23 @@ function CodeFilesDrawer() {
   const [directoryEntriesByPath, setDirectoryEntriesByPath] = useState<Record<string, WorkspaceDirectoryEntry[]>>({});
   const [loadingDirectories, setLoadingDirectories] = useState<ReadonlySet<string>>(new Set());
   const [treeBrowserError, setTreeBrowserError] = useState<string | null>(null);
-  const [writableLocationsState, setWritableLocationsState] = useState<{ root: string; locations: AdditionalWritableLocation[] } | null>(null);
-  const writableLocations = writableLocationsState?.root === workspaceRoot ? writableLocationsState.locations : [];
+  const [writableLocationsState, setWritableLocationsState] = useState<{ sessionId: string; locations: AdditionalWritableLocation[] } | null>(null);
+  const writableLocations = writableLocationsState?.sessionId === surfaceSessionId && trackedFoldersVisible ? writableLocationsState.locations : [];
   useEffect(() => {
-    if (!workspaceRoot || !trackedFoldersVisible) return;
+    if (!surfaceSessionId || !trackedFoldersVisible) return;
     let cancelled = false;
     let revision = 0;
     const refresh = async () => {
       const request = ++revision;
       try {
-        const locations = await listAdditionalWritableLocations(workspaceRoot);
-        if (!cancelled && request === revision) setWritableLocationsState({ root: workspaceRoot, locations });
+        const locations = await listAdditionalWritableLocations(surfaceSessionId);
+        if (!cancelled && request === revision) setWritableLocationsState({ sessionId: surfaceSessionId, locations });
       } catch (error) {
         if (!cancelled && request === revision) setTreeBrowserError(describeError(error));
       }
     };
     const changed = (event: Event) => {
-      if ((event as CustomEvent<string>).detail === workspaceRoot) void refresh();
+      if ((event as CustomEvent<string>).detail === surfaceSessionId) void refresh();
     };
     window.addEventListener(WRITABLE_LOCATIONS_CHANGED, changed);
     void refresh();
@@ -3825,26 +4392,26 @@ function CodeFilesDrawer() {
       cancelled = true;
       window.removeEventListener(WRITABLE_LOCATIONS_CHANGED, changed);
     };
-  }, [workspaceRoot, trackedFoldersVisible]);
+  }, [surfaceSessionId, trackedFoldersVisible]);
   const [treeSearchResult, setTreeSearchResult] = useState<WorkspaceFileSearchResult | null>(null);
   const [treeSearchLoading, setTreeSearchLoading] = useState(false);
   const loadedDirectoryPathsRef = useRef<Set<string>>(new Set());
   const nodes = useMemo(
     () => workspaceDirectoryEntriesToNodes(
       directoryEntriesByPath[""] ?? [],
-      tree?.files,
-      tree?.directoryStats,
+      visibleTree?.files,
+      visibleTree?.directoryStats,
     ),
-    [directoryEntriesByPath, tree?.directoryStats, tree?.files],
+    [directoryEntriesByPath, visibleTree?.directoryStats, visibleTree?.files],
   );
   const childrenByFolder = useMemo(() => {
     const children: Record<string, WorkspaceTreeNode[]> = {};
     for (const [path, entries] of Object.entries(directoryEntriesByPath)) {
       if (!path) continue;
-      children[path] = workspaceDirectoryEntriesToNodes(entries, tree?.files, tree?.directoryStats);
+      children[path] = workspaceDirectoryEntriesToNodes(entries, visibleTree?.files, visibleTree?.directoryStats);
     }
     return children;
-  }, [directoryEntriesByPath, tree?.directoryStats, tree?.files]);
+  }, [directoryEntriesByPath, visibleTree?.directoryStats, visibleTree?.files]);
   const searchNodes = useMemo(
     () => buildWorkspaceTreeNodes(treeSearchResult?.files ?? [], treeSearchResult?.directoryStats ?? []),
     [treeSearchResult],
@@ -3857,11 +4424,14 @@ function CodeFilesDrawer() {
   const effectiveExpandedFolders = treeSearch.trim()
     ? new Set([...expandedFolders, ...matchedFolders])
     : expandedFolders;
-  const [treeContextMenu, setTreeContextMenu] = useState<TreeContextMenuState | null>(null);
 
   const loadDirectoryPath = useCallback(async (path: string) => {
-    if (!workspaceRoot) return;
-    const expectedRoot = workspaceRoot;
+    if (!browseRoot) return;
+    const expectedRoot = browseRoot;
+    const isCurrentRoot = () => justChatting
+      ? surfaceChatStore.getState().sessionId === surfaceSessionId &&
+        surfaceChatStore.getState().workspaceSelection === "just_chatting"
+      : surfaceCodeMode.getState().workspaceRoot === expectedRoot;
     setLoadingDirectories((current) => {
       const next = new Set(current);
       next.add(path);
@@ -3869,16 +4439,16 @@ function CodeFilesDrawer() {
     });
     try {
       const listing = await codeModeWorkspaceDirectory(path, surfaceSessionId);
-      if (surfaceCodeMode.getState().workspaceRoot !== expectedRoot) return;
+      if (!isCurrentRoot()) return;
       loadedDirectoryPathsRef.current.add(path);
       setDirectoryEntriesByPath((current) => ({ ...current, [path]: listing.entries }));
       setTreeBrowserError(null);
     } catch (error) {
-      if (surfaceCodeMode.getState().workspaceRoot === expectedRoot) {
+      if (isCurrentRoot()) {
         setTreeBrowserError(describeError(error));
       }
     } finally {
-      if (surfaceCodeMode.getState().workspaceRoot === expectedRoot) {
+      if (isCurrentRoot()) {
         setLoadingDirectories((current) => {
           const next = new Set(current);
           next.delete(path);
@@ -3886,7 +4456,7 @@ function CodeFilesDrawer() {
         });
       }
     }
-  }, [surfaceCodeMode, surfaceSessionId, workspaceRoot]);
+  }, [browseRoot, justChatting, surfaceChatStore, surfaceCodeMode, surfaceSessionId]);
 
   useEffect(() => {
     // A different root is a different tree; the previous root's expansion
@@ -3898,19 +4468,19 @@ function CodeFilesDrawer() {
     setTreeBrowserError(null);
     setTreeSearch("");
     setTreeSearchResult(null);
-    if (workspaceRoot) void loadDirectoryPath("");
-  }, [loadDirectoryPath, workspaceRoot]);
+    if (browseRoot) void loadDirectoryPath("");
+  }, [browseRoot, loadDirectoryPath]);
 
   useEffect(() => {
-    if (!workspaceRoot || !tree) return;
+    if (!browseRoot || !visibleTree) return;
     for (const path of loadedDirectoryPathsRef.current) {
       void loadDirectoryPath(path);
     }
-  }, [loadDirectoryPath, tree, workspaceRoot]);
+  }, [browseRoot, loadDirectoryPath, visibleTree]);
 
   useEffect(() => {
     const query = treeSearch.trim();
-    if (!workspaceRoot || !query) {
+    if (!browseRoot || !query) {
       setTreeSearchResult(null);
       setTreeSearchLoading(false);
       return;
@@ -3939,7 +4509,7 @@ function CodeFilesDrawer() {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [surfaceSessionId, tree, treeSearch, workspaceRoot]);
+  }, [browseRoot, surfaceSessionId, visibleTree, treeSearch]);
 
   useEffect(() => {
     if (!branchPickerOpen) return;
@@ -3969,13 +4539,14 @@ function CodeFilesDrawer() {
   };
 
   const addWritableFolder = async () => {
-    if (!workspaceRoot || addingWritableFolder) return;
+    if (!workspaceRoot || !surfaceSessionId || addingWritableFolder) return;
     const targetRoot = workspaceRoot;
+    const targetSessionId = surfaceSessionId;
     setAddingWritableFolder(true);
     try {
       const path = await pickProjectRootFolder("Add read/write folder to this workspace");
-      if (!path || surfaceCodeMode.getState().workspaceRoot !== targetRoot) return;
-      await addAdditionalWritableLocation(targetRoot, path);
+      if (!path || surfaceCodeMode.getState().workspaceRoot !== targetRoot || surfaceChatStore.getState().sessionId !== targetSessionId) return;
+      await addAdditionalWritableLocation(targetSessionId, path);
       setTreeBrowserError(null);
     } catch (error) {
       setTreeBrowserError(describeError(error));
@@ -3991,11 +4562,12 @@ function CodeFilesDrawer() {
   };
 
   const removeWritableFolder = async (path: string) => {
-    if (!workspaceRoot || addingWritableFolder) return;
+    if (!workspaceRoot || !surfaceSessionId || addingWritableFolder) return;
     const targetRoot = workspaceRoot;
+    const targetSessionId = surfaceSessionId;
     setAddingWritableFolder(true);
     try {
-      await removeAdditionalWritableLocation(targetRoot, path);
+      await removeAdditionalWritableLocation(targetSessionId, path);
       if (surfaceCodeMode.getState().workspaceRoot === targetRoot) setTreeBrowserError(null);
     } catch (error) {
       if (surfaceCodeMode.getState().workspaceRoot === targetRoot) setTreeBrowserError(describeError(error));
@@ -4011,19 +4583,21 @@ function CodeFilesDrawer() {
       transition={{ duration: 0.22, ease: "easeOut" }}
       data-code-files-drawer="true"
       data-panel-id="projectRoot"
-      data-workspace-root={workspaceRoot ?? ""}
+      data-context-session-id={surfaceSessionId ?? undefined}
+      data-workspace-root={browseRoot ?? ""}
       data-effective-workspace-kind={effectiveKind}
-      data-branch={tree?.branch ?? ""}
-      data-aggregate-added={tree?.aggregateAdded ?? 0}
-      data-aggregate-removed={tree?.aggregateRemoved ?? 0}
+      data-branch={justChatting ? "" : tree?.branch ?? ""}
+      data-aggregate-added={justChatting ? 0 : tree?.aggregateAdded ?? 0}
+      data-aggregate-removed={justChatting ? 0 : tree?.aggregateRemoved ?? 0}
       // The tree fills the tile it was opened into; the grid's own border and
       // tab are its chrome, so it carries no geometry of its own any more.
       className="flex h-full min-h-0 w-full flex-col overflow-hidden bg-[rgba(28,28,32,0.66)] backdrop-blur-[34px]"
     >
-      {workspaceRoot && modeExperiencePolicy(interactionMode).promoteCode && (
+      {browseRoot && modeExperiencePolicy(interactionMode).workspaceInterface === "coding" && (
+        /* Do not attach a native title to this wrapper: browsers show an
+           ancestor's title while hovering its child Read/Write buttons. */
         <div
-          data-project-root-path={workspaceRoot}
-          title={codeModeWorkspaceTitle}
+          data-project-root-path={browseRoot}
           className="mono flex items-center gap-2 border-b border-[var(--glass-border)] px-4 py-2 text-meta text-[var(--accent-gold)]"
         >
           <Folder size={11} style={{ color: toneVar.gold }} />
@@ -4035,6 +4609,7 @@ function CodeFilesDrawer() {
                 data-tracked-folder-add="true"
                 data-help={TRACKED_FOLDER_ADD_TITLE}
                 aria-label={TRACKED_FOLDER_ADD_TITLE}
+                title={helpMode ? undefined : TRACKED_FOLDER_ADD_TITLE}
                 disabled={trackedFolders.busy}
                 onClick={() => void trackedFolders.add()}
                 className="inline-flex h-6 shrink-0 items-center gap-1 rounded-control border border-[var(--glass-border-hi)] px-2 text-label font-semibold text-[var(--text-secondary)] transition hover:text-[var(--mode-accent)] disabled:opacity-50"
@@ -4047,6 +4622,7 @@ function CodeFilesDrawer() {
                 data-writable-folder-add="true"
                 data-help="Add read/write folder to this workspace"
                 aria-label="Add read/write folder to this workspace"
+                title={helpMode ? undefined : "Add read/write folder to this workspace"}
                 disabled={addingWritableFolder}
                 onClick={() => void addWritableFolder()}
                 className="inline-flex h-6 shrink-0 items-center gap-1 rounded-control border border-[var(--glass-border-hi)] px-2 text-label font-semibold text-[var(--text-secondary)] transition hover:text-[var(--mode-accent)] disabled:opacity-50"
@@ -4069,15 +4645,11 @@ function CodeFilesDrawer() {
       {trackedFoldersVisible && writableLocations.length > 0 && (
         <section data-writable-folders-section="true" aria-label="Write folders" className="border-b border-[var(--glass-border)] px-4 py-2.5">
           <div className="mono mb-2 text-micro font-semibold uppercase tracking-[1px] text-[var(--text-muted)]">Write folders</div>
-          <ul className="grid max-h-40 gap-1.5 overflow-auto">
+          <ul className="grid max-h-[45vh] gap-1.5 overflow-y-auto">
             {writableLocations.map((location) => (
-              <li key={location.path} data-writable-folder-path={location.path} className="rounded-panel border border-[var(--glass-border)] bg-[rgba(16,16,18,0.3)] px-2.5 py-2">
-                <div className="mb-1 flex items-center justify-between gap-2">
-                  <span className="mono rounded-control border border-[var(--glass-border)] px-1.5 py-0.5 text-micro text-[var(--mode-accent)]">Read/write</span>
-                  <button type="button" disabled={addingWritableFolder} aria-label={`Remove write access to ${displayPath(location.path)}`} onClick={() => void removeWritableFolder(location.path)} className="shrink-0 rounded-control text-label font-semibold text-[var(--text-muted)] hover:text-[var(--status-red)] disabled:opacity-50">Remove</button>
-                </div>
-                <div className="mono break-all text-meta text-[var(--text-primary)]">{displayPath(location.path)}</div>
-              </li>
+              <WritableFolderExplorer key={location.path} sessionId={surfaceSessionId!}
+                path={location.path} busy={addingWritableFolder}
+                onRemove={() => void removeWritableFolder(location.path)} />
             ))}
           </ul>
         </section>
@@ -4116,7 +4688,7 @@ function CodeFilesDrawer() {
           </div>
         </div>
       )}
-      {workspaceRoot && (
+      {browseRoot && (
         <div className="border-b border-[var(--glass-border)] px-3 py-2">
           <div className="relative">
             <Search size={11} className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-[var(--text-muted)]" />
@@ -4141,10 +4713,19 @@ function CodeFilesDrawer() {
             {treeBrowserError}
           </div>
         )}
-        {!workspaceRoot ? (
+        {caveTreeError && justChatting && (
+          <div role="alert" className="mb-2 rounded-panel border border-[rgba(217,85,85,0.28)] px-2 py-1.5 text-meta text-[var(--status-red)]">
+            {caveTreeError}
+          </div>
+        )}
+        {!browseRoot && justChatting && !caveTreeError ? (
+          <div className="mono rounded-panel border border-[var(--glass-border)] px-2.5 py-2 text-meta text-[var(--text-muted)]">
+            Loading the_cave files…
+          </div>
+        ) : !browseRoot && justChatting ? null : !browseRoot ? (
           <div data-project-root-empty-state="true" className="flex flex-col gap-2.5 rounded-surface border border-[var(--glass-border)] bg-[rgba(16,16,18,0.35)] px-3 py-3">
             <span className="text-ui font-semibold leading-[1.5] text-[var(--text-secondary)]">
-              Select a project root folder to begin.
+              Select a project folder to begin.
             </span>
             <button
               type="button"
@@ -4182,23 +4763,9 @@ function CodeFilesDrawer() {
             useLazyChildren={!treeSearch.trim()}
             onFolderClick={handleFolderClick}
             onFileClick={handleFileClick}
-            onContextMenu={(event, node) => {
-              event.preventDefault();
-              setTreeContextMenu({ x: event.clientX, y: event.clientY, node });
-            }}
           />
         )}
       </div>
-      {treeContextMenu && workspaceRoot && (
-        <TreeRowContextMenu
-          state={treeContextMenu}
-          onClose={() => setTreeContextMenu(null)}
-          onScopeLiveDiff={(node) => {
-            setDiffScope({ path: node.path, kind: node.kind === "folder" ? "folder" : "file" });
-            if (panelSessionId) openLiveDiffSurface(panelSessionId);
-          }}
-        />
-      )}
       {branchPickerOpen && workspaceRoot && (
         <BranchPicker
           branches={gitBranches}
@@ -4215,7 +4782,7 @@ function CodeFilesDrawer() {
           }}
         />
       )}
-      <div className="mono flex items-center gap-2 border-t border-[var(--glass-border)] px-4 py-3 text-meta text-[var(--text-secondary)]">
+      {showGitFooter && <div className="mono flex items-center gap-2 border-t border-[var(--glass-border)] px-4 py-3 text-meta text-[var(--text-secondary)]">
         <GitBranch size={11} />
         <button
           type="button"
@@ -4230,15 +4797,9 @@ function CodeFilesDrawer() {
         </button>
         <span className="text-[var(--status-green)]">+{tree?.aggregateAdded ?? 0}</span>
         <span className="text-[var(--status-red)]">-{tree?.aggregateRemoved ?? 0}</span>
-      </div>
+      </div>}
     </motion.aside>
   );
-}
-
-interface TreeContextMenuState {
-  x: number;
-  y: number;
-  node: WorkspaceTreeNode;
 }
 
 function WorkspaceTreeRows({
@@ -4251,7 +4812,6 @@ function WorkspaceTreeRows({
   useLazyChildren,
   onFolderClick,
   onFileClick,
-  onContextMenu,
 }: {
   nodes: WorkspaceTreeNode[];
   depth: number;
@@ -4262,7 +4822,6 @@ function WorkspaceTreeRows({
   useLazyChildren: boolean;
   onFolderClick: (path: string) => void;
   onFileClick: (path: string) => void;
-  onContextMenu: (event: MouseEvent<HTMLElement>, node: WorkspaceTreeNode) => void;
 }) {
   return (
     <>
@@ -4277,7 +4836,6 @@ function WorkspaceTreeRows({
               data-code-mode-folder={node.path}
               data-folder-collapsed={!expanded}
               onClick={() => onFolderClick(node.path)}
-              onContextMenu={(event) => onContextMenu(event, node)}
               className="mono flex h-7 w-full items-center gap-1.5 rounded-control px-2 text-left text-ui font-semibold text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
               style={{ paddingLeft: 8 + depth * 14 }}
             >
@@ -4312,7 +4870,6 @@ function WorkspaceTreeRows({
                 useLazyChildren={useLazyChildren}
                 onFolderClick={onFolderClick}
                 onFileClick={onFileClick}
-                onContextMenu={onContextMenu}
               />
             ) : null}
           </div>
@@ -4325,7 +4882,6 @@ function WorkspaceTreeRows({
             depth={depth}
             active={activeFilePath === node.path}
             onSelect={() => onFileClick(node.path)}
-            onContextMenu={(event) => onContextMenu(event, node)}
           />
         );
       })}
@@ -4338,13 +4894,11 @@ function FileRow({
   depth,
   active = false,
   onSelect,
-  onContextMenu,
 }: {
   node: WorkspaceTreeFileNode;
   depth: number;
   active?: boolean;
   onSelect?: () => void;
-  onContextMenu?: (event: MouseEvent<HTMLElement>) => void;
 }) {
   const tone: Tone = node.pending ? "gold" : node.untracked ? "accent" : node.added > 0 || node.removed > 0 ? "green" : "muted";
   const delta = node.added || node.removed ? `+${node.added} -${node.removed}` : "";
@@ -4370,164 +4924,12 @@ function FileRow({
       )}
       style={{ paddingLeft: 8 + (depth + 1) * 14 }}
       onClick={onSelect}
-      onContextMenu={onContextMenu}
     >
       <FileText size={10} style={{ color: toneVar[tone] }} />
       <span className="min-w-0 flex-1 truncate">{node.name}</span>
       {node.untracked && !delta && <span className="text-label uppercase tracking-[0.4px]" style={{ color: toneVar.accent }}>U</span>}
       {delta && <span style={{ color: toneVar[tone] }}>{delta}</span>}
     </button>
-  );
-}
-
-function TreeRowContextMenu({
-  state,
-  onClose,
-  onScopeLiveDiff,
-}: {
-  state: TreeContextMenuState;
-  onClose: () => void;
-  onScopeLiveDiff: (node: WorkspaceTreeNode) => void;
-}) {
-  const surfaceCodeMode = useCodeModeStoreForSurface();
-  const surfaceChatStore = useChatHistoryStoreForSurface();
-  const { node } = state;
-  const sessionId = surfaceChatStore(uiModelActionSessionId);
-  const [busyAction, setBusyAction] = useState<string | null>(null);
-  const menuRef = useRef<HTMLDivElement | null>(null);
-  const [menuPosition, setMenuPosition] = useState(() =>
-    normalizeViewportCoordinates(
-      { x: state.x, y: state.y },
-      getPortalCoordinateSystem(document.body, document.documentElement),
-    ),
-  );
-
-  useLayoutEffect(() => {
-    const menu = menuRef.current;
-    if (!menu) return;
-
-    const coordinateSystem = getPortalCoordinateSystem(document.body, document.documentElement);
-    const viewport = getVisualViewportBounds(window.visualViewport ?? null, {
-      width: window.innerWidth,
-      height: window.innerHeight,
-    });
-    const renderedMenu = menu.getBoundingClientRect();
-    setMenuPosition((currentPosition) => {
-      const nextPosition = clampMeasuredMenuPosition({
-        pointer: { x: state.x, y: state.y },
-        currentPosition,
-        renderedMenu,
-        viewport,
-        coordinateSystem,
-      });
-      return Math.abs(nextPosition.left - currentPosition.left) < 0.01 &&
-        Math.abs(nextPosition.top - currentPosition.top) < 0.01
-        ? currentPosition
-        : nextPosition;
-    });
-  }, [menuPosition.left, menuPosition.top, state.x, state.y]);
-
-  useEffect(() => {
-    const dismiss = () => onClose();
-    window.addEventListener("click", dismiss);
-    window.addEventListener("blur", dismiss);
-    return () => {
-      window.removeEventListener("click", dismiss);
-      window.removeEventListener("blur", dismiss);
-    };
-  }, [onClose]);
-
-  async function openInTerminal() {
-    setBusyAction("terminal");
-    try {
-      const targetDir = node.kind === "folder" ? node.path : node.path.split("/").slice(0, -1).join("/");
-      const absolute = await codeModeWorkspaceAbsolutePath(targetDir || ".", sessionId);
-      const uiState = useSessionUiStore.getState();
-      if (sessionId) await openPanelDocked("console", sessionId).catch(() => undefined);
-      if (!uiState.consoleSnapshot?.running) {
-        await uiState.startConsole(surfaceCodeMode).catch(() => undefined);
-      }
-      const shell = useSessionUiStore.getState().consoleSnapshot?.shell ?? "wslBash";
-      await uiState.submitConsole(consoleCdCommand(shell, absolute)).catch(() => undefined);
-    } finally {
-      setBusyAction(null);
-      onClose();
-    }
-  }
-
-  async function copyPath() {
-    setBusyAction("copy-path");
-    try {
-      const absolute = await codeModeWorkspaceAbsolutePath(node.path, sessionId);
-      await navigator.clipboard.writeText(absolute).catch(() => undefined);
-    } finally {
-      setBusyAction(null);
-      onClose();
-    }
-  }
-
-  async function copyAsMention() {
-    if (node.kind !== "file") {
-      onClose();
-      return;
-    }
-    setBusyAction("mention");
-    try {
-      await navigator.clipboard.writeText(`@${node.path}`).catch(() => undefined);
-      const file = await codeModeReadWorkspaceFile(node.path, sessionId);
-      await surfaceChatStore.getState().addSmartPasteAttachment(file.content, node.name);
-    } finally {
-      setBusyAction(null);
-      onClose();
-    }
-  }
-
-  async function revealInExplorer() {
-    setBusyAction("reveal");
-    try {
-      await codeModeRevealWorkspacePath(node.path, sessionId);
-    } finally {
-      setBusyAction(null);
-      onClose();
-    }
-  }
-
-  const items: Array<{ key: string; label: string; icon: LucideIcon; run: () => void }> = [
-    { key: "terminal", label: "Open in Terminal", icon: Terminal, run: () => void openInTerminal() },
-    { key: "copy-path", label: "Copy path", icon: Copy, run: () => void copyPath() },
-    ...(node.kind === "file" ? [{ key: "mention", label: "Copy as @-mention", icon: FileText, run: () => void copyAsMention() }] : []),
-    { key: "scope-diff", label: "Scope Live Diff here", icon: Diff, run: () => { onScopeLiveDiff(node); onClose(); } },
-    { key: "reveal", label: "Reveal in Explorer", icon: ExternalLink, run: () => void revealInExplorer() },
-  ];
-
-  return createPortal(
-    <div
-      ref={menuRef}
-      data-tree-context-menu="true"
-      onClick={(event) => event.stopPropagation()}
-      style={{
-        position: "fixed",
-        left: menuPosition.left,
-        top: menuPosition.top,
-        zIndex: 300,
-      }}
-      className="flex w-[210px] flex-col gap-0.5 rounded-surface border border-[var(--glass-border-hi)] bg-[rgba(24,24,27,0.96)] p-1.5 shadow-[0_16px_40px_rgba(0,0,0,0.5)] backdrop-blur-[24px]"
-    >
-      {items.map((item) => (
-        <button
-          key={item.key}
-          type="button"
-          data-tree-context-menu-item={item.key}
-          disabled={busyAction !== null}
-          onClick={item.run}
-          className="mono flex h-7 items-center gap-2 rounded-control px-2 text-left text-meta font-semibold text-[var(--text-secondary)] transition hover:bg-[rgba(231,229,224,0.11)] hover:text-[var(--text-primary)] disabled:opacity-50"
-        >
-          <item.icon size={11} />
-          <span className="min-w-0 flex-1 truncate">{item.label}</span>
-        </button>
-      ))}
-    </div>,
-    document.body,
   );
 }
 
@@ -4715,13 +5117,26 @@ function loadSessionTabOrder(): SessionTab[] {
 
 function ChatSessionsDrawer({ onClose, onOpenLibrary, onOpenWorkstation }: { onClose: () => void; onOpenLibrary?: () => void; onOpenWorkstation: () => void }) {
   useEffect(() => suppressNativeSurfaces(), []);
+  const drawerRef = useRef<HTMLElement>(null);
+  useEffect(() => {
+    const dismissOnOutsidePointer = (event: PointerEvent) => {
+      const target = event.target;
+      if (target instanceof Element && shouldDismissSessionsDrawerPointer(target, drawerRef.current)) {
+        onClose();
+      }
+    };
+    // Capture outside interactions without placing a backdrop over the app:
+    // the same pointer press can still operate the underlying control.
+    document.addEventListener("pointerdown", dismissOnOutsidePointer, true);
+    return () => document.removeEventListener("pointerdown", dismissOnOutsidePointer, true);
+  }, [onClose]);
   const activeSessionId = useFocusedSessionId();
   const runtimeBySession = useSessionRuntimeStore((state) => state.bySession);
   const refreshToken = useSessionListRefreshToken();
   const createNewSession = createSessionInFocusedSurface;
   const deleteSessionById = deleteSessionFromCatalog;
   const listSessions = listSessionCatalog;
-  const [sessions, setSessions] = useState<SessionMetadata[]>([]);
+  const [sessions, setSessions] = useState<SessionMetadata[]>(() => cachedSessionCatalog() ?? []);
   const [registeredProjects, setRegisteredProjects] = useState<ProjectRecord[]>([]);
   const [recentDays, setRecentDays] = useState(30);
   const [query, setQuery] = useState("");
@@ -4734,20 +5149,30 @@ function ChatSessionsDrawer({ onClose, onOpenLibrary, onOpenWorkstation }: { onC
 
   useEffect(() => {
     let cancelled = false;
-    void Promise.all([
-      listSessions(),
-      listProjects(),
-      getSessionTrashSettings().catch(() => ({ autoPurgeEnabled: false, autoPurgeDays: 30 as const })),
-    ]).then(([nextSessions, nextProjects, trashSettings]) => {
-      if (cancelled) return;
-      setSessions(nextSessions);
-      setRegisteredProjects(nextProjects);
-      setRecentDays(trashSettings.autoPurgeDays);
+    void listSessions().then((nextSessions) => {
+      if (!cancelled) setSessions(nextSessions);
+    }).catch((error) => {
+      if (!cancelled) setProjectError(describeError(error));
     });
     return () => {
       cancelled = true;
     };
   }, [listSessions, refreshToken]);
+
+  useEffect(() => {
+    let cancelled = false;
+    // Project discovery and the trash retention preference must not hold the
+    // Recent session list hostage to unrelated backend requests.
+    void listProjects().then((projects) => {
+      if (!cancelled) setRegisteredProjects(projects);
+    }).catch((error) => {
+      if (!cancelled) setProjectError(describeError(error));
+    });
+    void getSessionTrashSettings().then((settings) => {
+      if (!cancelled) setRecentDays(settings.autoPurgeDays);
+    }).catch(() => undefined);
+    return () => { cancelled = true; };
+  }, []);
 
   // Keyed on the session ids rather than the array, because `sessions` is
   // rebuilt on every refresh and the identity change alone used to re-seed. One
@@ -4827,13 +5252,20 @@ function ChatSessionsDrawer({ onClose, onOpenLibrary, onOpenWorkstation }: { onC
   };
 
   const handleLoad = async (sessionId: string) => {
-    await openSessionInCleanWorkstation(sessionId);
+    // The selection itself dismisses the drawer, not the later hydration and
+    // unread-receipt IPC round trips.
+    onClose();
+    try {
+      await openSessionInCleanWorkstation(sessionId);
+    } catch (error) {
+      console.error("[sessions] Failed to open session:", error);
+      return;
+    }
     const unread = useSessionAttentionStore.getState().unreadForSession(sessionId);
     for (const record of unread) {
       useSessionAttentionStore.getState().markRead(sessionId, record.attentionId);
-      await markSessionAttentionRead(sessionId, record.attentionId).catch(() => false);
+      void markSessionAttentionRead(sessionId, record.attentionId).catch(() => false);
     }
-    onClose();
   };
 
   const handleOpenWorkstation = async (sessionId: string) => {
@@ -4847,6 +5279,16 @@ function ChatSessionsDrawer({ onClose, onOpenLibrary, onOpenWorkstation }: { onC
 
   const handleUpdate = async (patch: Parameters<typeof updateSessionOrganization>[0]) => {
     const updated = await updateSessionOrganization(patch);
+    if (patch.title !== undefined) {
+      // Manual renames are authoritative immediately, even if an asynchronous
+      // title-model request was already running for this session.
+      const owner = findChatHistoryStore(patch.sessionId);
+      owner?.setState((state) => ({
+        sessionTitle: updated.title,
+        titleLocked: true,
+        titleEventSequence: state.titleEventSequence + 1,
+      }));
+    }
     if (patch.sessionId === activeSessionId && patch.setWorkspaceRoot) {
       await findChatHistoryStore(patch.sessionId)?.getState().setWorkspaceRootForSession(
         updated.workspaceRoot ?? null,
@@ -4929,11 +5371,12 @@ function ChatSessionsDrawer({ onClose, onOpenLibrary, onOpenWorkstation }: { onC
 
   return (
     <motion.aside
+      ref={drawerRef}
       initial={false}
       animate={{ x: 0, opacity: 1 }}
       transition={{ duration: 0.2, ease: "easeOut" }}
       data-session-sidebar="chat"
-      className="absolute bottom-4 left-[60px] top-4 z-[110] flex w-[clamp(340px,32vw,380px)] flex-col overflow-hidden rounded-[var(--r-lg)] border border-[var(--glass-border-hi)] bg-[var(--glass-bg-strong)] shadow-[0_20px_52px_rgba(0,0,0,0.48),0_0_0_1px_rgba(231,229,224,0.06)] backdrop-blur-[36px]"
+      className="absolute bottom-4 left-[var(--app-nav-width)] top-0 z-[110] flex w-[clamp(340px,32vw,380px)] flex-col overflow-hidden rounded-[var(--r-lg)] border border-[var(--glass-border-hi)] bg-[var(--glass-bg-strong)] shadow-[0_20px_52px_rgba(0,0,0,0.48),0_0_0_1px_rgba(231,229,224,0.06)] backdrop-blur-[36px]"
     >
       <div className="flex items-center gap-3 px-4 pb-3 pt-4">
         <MessageCircle size={15} className="text-[var(--mode-accent)]" />
@@ -5192,6 +5635,7 @@ function CompactSessionRow({
             {unreadCount > 9 ? "9+" : unreadCount}
           </span>
         )}
+        <SessionBridgeTags sessionId={session.sessionId} />
         <span className="mono shrink-0 text-label text-[var(--text-muted)]">{formatSessionTimestamp(session.updatedAt)}</span>
       </button>
       <button
@@ -5219,7 +5663,7 @@ function CompactSessionRow({
       )}
       {showAdditionalLocations && session.workspaceRoot && (
         <AdditionalWritableLocationsDialog
-          workspaceRoot={session.workspaceRoot}
+          sessionId={session.sessionId}
           onClose={() => setShowAdditionalLocations(false)}
         />
       )}
@@ -5229,7 +5673,7 @@ function CompactSessionRow({
 
 
 function ActiveCavemanSession({
-  contentLeft = "calc(60px + var(--chat-reflow-left))",
+  contentLeft = "calc(var(--app-nav-width, 244px) + var(--chat-reflow-left))",
   agentLabel,
 }: {
   contentLeft?: string;
@@ -5238,6 +5682,8 @@ function ActiveCavemanSession({
   const chatStore = useChatHistoryStoreForSurface();
   const messages = chatStore((state) => state.messages);
   const chatSessionId = chatStore((state) => state.sessionId);
+  const pulseRecords = usePulseStore((state) => state.pulses);
+  const pulseRuns = usePulseStore((state) => state.runs);
   const runtimeSessionId = chatSessionId;
   const isStreaming = useSessionRuntimeStore((state) => {
     const runtime = runtimeSessionId ? state.bySession[runtimeSessionId] : undefined;
@@ -5246,9 +5692,73 @@ function ActiveCavemanSession({
   const activeAssistantMessageId = chatStore((state) => state.activeAssistantMessageId);
   const pendingAnchorUserMessageId = chatStore((state) => state.pendingAnchorUserMessageId);
   const clearPendingAnchor = chatStore((state) => state.clearPendingAnchor);
-  const visibleMessages = messages;
+  // Local slash-command notices may be appended after messages that the host
+  // reconciled later. Place them by their creation time for display only;
+  // the underlying stored/model-facing conversation order stays unchanged.
+  const visibleMessages = useMemo(
+    () => positionChatTimelineNotices(messages.filter((message) => !isLegacyGoalNotice(message))),
+    [messages],
+  );
+  const pulseFailures = useMemo(
+    () => failedPulseRunsForSession(pulseRecords, pulseRuns, chatSessionId),
+    [pulseRecords, pulseRuns, chatSessionId],
+  );
+  const [modelSwitches, setModelSwitches] = useState<ModelSwitchProvenance[]>([]);
+  const catalogModels = useModelCatalogStore((state) => state.catalog.models);
+  useEffect(() => {
+    let disposed = false;
+    let stop: (() => void) | undefined;
+    setModelSwitches([]);
+    if (!chatSessionId) return;
+    const merge = (records: ModelSwitchProvenance[]) => setModelSwitches((current) => {
+      const keyed = new Map<string, ModelSwitchProvenance>();
+      for (const item of [...current, ...records]) {
+        const key = [item.executionId ?? item.requestId, item.role, item.fromModelId, item.toModelId, item.timestamp].join(":");
+        keyed.set(key, item);
+      }
+      return [...keyed.values()].sort((a, b) => Date.parse(a.timestamp ?? "") - Date.parse(b.timestamp ?? ""));
+    });
+    void executionModelSwitchHistory(chatSessionId)
+      .then((items) => { if (!disposed) merge(items); })
+      .catch(() => undefined);
+    void listenExecutionEvents((event) => {
+      if (!disposed && event.type === "modelSwitched" && event.sessionId === chatSessionId) {
+        merge([event as unknown as ModelSwitchProvenance]);
+      }
+    }).then((unlisten) => { if (disposed) unlisten(); else stop = unlisten; })
+      .catch(() => undefined);
+    return () => { disposed = true; stop?.(); };
+  }, [chatSessionId]);
+  // The model-switch rows are read-only provenance from the durable execution
+  // log, not chat messages. Never include them in saves or model-facing input.
+  const timelineEntries = useMemo(() => {
+    const result: Array<{ kind: "message"; message: ChatTimelineMessage } | { kind: "modelSwitch"; record: ModelSwitchProvenance } | { kind: "pulseFailure"; run: (typeof pulseFailures)[number] }> =
+      visibleMessages.map((message) => ({ kind: "message", message }));
+    // Failed scheduled turns are not fabricated assistant messages. The
+    // authoritative Pulse run record remains visible after reopening the
+    // dedicated session, including failures before the first model token.
+    for (const run of pulseFailures) {
+      const at = Date.parse(run.finishedAt ?? run.scheduledAt);
+      let position = result.length;
+      if (Number.isFinite(at)) {
+        position = 0;
+        for (let index = 0; index < result.length; index++) {
+          const entry = result[index];
+          const time = entry.kind === "message" ? entry.message.createdAt
+            : Date.parse(entry.kind === "modelSwitch" ? entry.record.timestamp ?? "" : entry.run.finishedAt ?? entry.run.scheduledAt);
+          if (typeof time === "number" && time <= at) position = index + 1;
+        }
+      }
+      result.splice(position, 0, { kind: "pulseFailure", run });
+    }
+    for (const record of modelSwitches) {
+      result.splice(modelSwitchInsertionIndex(result, record), 0, { kind: "modelSwitch", record });
+    }
+    return result;
+  }, [visibleMessages, modelSwitches, pulseFailures]);
 
   const timelineRef = useRef<HTMLDivElement | null>(null);
+  const timelineContentRef = useRef<HTMLDivElement | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
   // Near-bottom threshold matches Electron (distance < 48px counts as "stuck").
   const stickToBottomRef = useRef(true);
@@ -5269,6 +5779,21 @@ function ActiveCavemanSession({
   // manually returns to the bottom.
   const [spacerActive, setSpacerActive] = useState(false);
   const [showJumpToBottom, setShowJumpToBottom] = useState(false);
+
+  // When the goal slides out of the composer, the timeline viewport shrinks.
+  // Keep the latest inference in view only if the reader was already at its
+  // bottom; do not disrupt manual scrolling or a pending user-turn anchor.
+  useEffect(() => {
+    const element = timelineRef.current;
+    if (!element || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(() => {
+      if (stickToBottomRef.current && !pendingScrollTargetIdRef.current) {
+        element.scrollTop = element.scrollHeight;
+      }
+    });
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, [visibleMessages.length > 0]);
 
   const scrollToBottom = (behavior: ScrollBehavior = "smooth") => {
     bottomRef.current?.scrollIntoView({ block: "end", behavior });
@@ -5396,8 +5921,35 @@ function ActiveCavemanSession({
     pendingScrollTargetIdRef.current = null;
     setSpacerActive(false);
     setShowJumpToBottom(false);
-    requestAnimationFrame(() => scrollToBottom("smooth"));
+    // A smooth scroll calculates one destination before the browser has
+    // measured offscreen message heights. Snap to the actual tail after React
+    // removes the anchoring spacer; the size observer below follows any later
+    // content-visibility remeasurement.
+    requestAnimationFrame(() => {
+      const element = timelineRef.current;
+      if (element) element.scrollTop = element.scrollHeight;
+      requestAnimationFrame(() => {
+        const settled = timelineRef.current;
+        if (settled && stickToBottomRef.current) settled.scrollTop = settled.scrollHeight;
+      });
+    });
   };
+
+  useEffect(() => {
+    const timeline = timelineRef.current;
+    const content = timelineContentRef.current;
+    if (!timeline || !content || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(() => {
+      followChatBottomAfterLayout(timeline, {
+        stickToBottom: stickToBottomRef.current,
+        pendingMessageAnchor: pendingScrollTargetIdRef.current !== null,
+        userScrollPending: userScrollIntentRef.current,
+      });
+    });
+    observer.observe(content);
+    observer.observe(timeline);
+    return () => observer.disconnect();
+  }, [chatSessionId, visibleMessages.length > 0]);
 
   // Keep the streaming-follow tick's view of the active assistant id current.
   useEffect(() => {
@@ -5489,13 +6041,13 @@ function ActiveCavemanSession({
     prevStreamingRef.current = isStreaming;
   }, [isStreaming, scrollUserMessageToTop]);
 
-  if (visibleMessages.length === 0) return null;
+  if (timelineEntries.length === 0) return null;
 
   return (
     <section
       data-chat-timeline
-      style={{ left: contentLeft }}
-      className="absolute bottom-[164px] right-[var(--chat-reflow-right)] top-12 z-10 overflow-hidden"
+      style={{ left: contentLeft, bottom: "var(--chat-goal-timeline-bottom, 164px)" }}
+      className="absolute right-[var(--chat-reflow-right)] top-12 z-10 overflow-hidden"
     >
       <div
         ref={timelineRef}
@@ -5508,10 +6060,24 @@ function ActiveCavemanSession({
       >
         {/* 988px is 30% wider than the former 760px cap; the column still
             shrinks with its workspace pane when other surfaces are open. */}
-        <div data-chat-content-column className="mx-auto flex w-full max-w-[988px] flex-col gap-5">
-          {visibleMessages.map((message) => (
-            <MemoizedInteractiveChatTimelineBubble key={message.id} message={message} agentLabel={agentLabel} />
-          ))}
+        <div ref={timelineContentRef} data-chat-content-column className="mx-auto flex w-full max-w-[988px] flex-col gap-5">
+          {timelineEntries.map((entry) => entry.kind === "message"
+            ? <MemoizedInteractiveChatTimelineBubble key={entry.message.id} message={entry.message} agentLabel={agentLabel} />
+            : entry.kind === "pulseFailure"
+            ? <div key={`pulse-failure:${entry.run.id}`} data-pulse-run-failure={entry.run.id}
+                className="rounded-panel border border-[rgba(217,85,85,0.3)] bg-[rgba(217,85,85,0.035)] px-3 py-2 text-meta text-[var(--text-secondary)]">
+                <div className="flex items-center gap-2 font-semibold text-[var(--status-red)]"><X size={14} /> Pulse run failed</div>
+                <div className="mt-1">{pulseFailureSummary(entry.run)}</div>
+                {entry.run.initialModelId && <div className="mt-1">First choice: {entry.run.initialModelId}</div>}
+                <div className="mt-1 text-micro text-[var(--text-muted)]">{entry.run.finishedAt ? new Date(entry.run.finishedAt).toLocaleString() : ""} · See Cave Workshop for run details</div>
+              </div>
+            : <div key={`model-switch:${entry.record.executionId ?? entry.record.requestId}:${entry.record.role ?? "main"}:${entry.record.timestamp ?? ""}`}
+                data-model-switch-provenance="true" className="rounded-panel border border-[var(--border)] bg-[rgba(255,255,255,0.025)] px-3 py-2 text-meta text-[var(--text-secondary)]">
+                <div className="flex items-center gap-2 font-semibold text-[var(--text-primary)]"><ArrowLeftRight size={14} /> {modelSwitchPresentation(entry.record, catalogModels).heading}</div>
+                <div className="mt-1 break-words">{modelSwitchPresentation(entry.record, catalogModels).detail}</div>
+                {entry.record.timestamp && <div className="mt-1 text-micro text-[var(--text-muted)]">{new Date(entry.record.timestamp).toLocaleString()}</div>}
+              </div>
+          )}
           {spacerActive && scrollSpacerHeight > 0 && (
             <div data-chat-scroll-spacer aria-hidden className="shrink-0" style={{ minHeight: scrollSpacerHeight }} />
           )}
@@ -5534,7 +6100,7 @@ function ActiveCavemanSession({
   );
 }
 
-function NewSessionEmptyState({ contentLeft = "calc(60px + var(--chat-reflow-left))" }: { contentLeft?: string }) {
+function NewSessionEmptyState({ contentLeft = "calc(var(--app-nav-width, 244px) + var(--chat-reflow-left))" }: { contentLeft?: string }) {
   const chatStore = useChatHistoryStoreForSurface();
   const refreshToken = chatStore((state) => state.sessionListRefreshToken);
   const listSessions = chatStore((state) => state.listSessions);
@@ -5557,19 +6123,21 @@ function NewSessionEmptyState({ contentLeft = "calc(60px + var(--chat-reflow-lef
   return (
     <section
       style={{ left: contentLeft }}
-      className="absolute inset-y-0 right-[var(--chat-reflow-right)] z-10 flex items-center justify-center px-8 pb-[220px] pt-10 max-[700px]:px-4 max-[700px]:pb-[190px]"
+      className="new-session-empty-state absolute inset-y-0 right-[var(--chat-reflow-right)] z-10 flex items-center justify-center px-8 pb-[220px] pt-10 max-[700px]:px-4 max-[700px]:pb-[190px]"
     >
       <div className="flex w-full max-w-[988px] flex-col items-center">
-        <img
-          src={emptyChatLogo}
-          alt=""
-          className="h-auto w-[440px] object-contain max-[700px]:w-[320px]"
-        />
-        <img
-          src={emptyChatWordmark}
-          alt=""
-          className="mt-1 h-auto w-[440px] object-contain max-[700px]:w-[320px]"
-        />
+        <div className="new-session-artwork w-[440px] max-w-full max-[700px]:w-[320px]">
+          <img
+            src={newSessionCaveLogo}
+            alt=""
+            className="new-session-artwork-cave h-auto w-full object-contain"
+          />
+          <img
+            src={emptyChatWordmark}
+            alt=""
+            className="new-session-artwork-wordmark mt-1 h-auto w-full object-contain"
+          />
+        </div>
         <p className="mono m-0 mt-4 text-center text-title tracking-[1.3px] text-[var(--text-secondary)] max-[700px]:text-ui max-[700px]:tracking-[0.6px]">
           Build shit. Break shit. Build it again.
         </p>
@@ -5635,7 +6203,7 @@ function ChatTurnMetrics({ message }: { message: ChatTimelineMessage }) {
     return () => clearInterval(timer);
   }, [streaming]);
 
-  const settled = message.status === "ready" || message.status === "stopped";
+  const settled = message.status === "ready" || message.status === "stopped" || message.status === "error";
   const elapsedMs = streaming
     ? Math.max(0, now - live.startedAt)
     : settled
@@ -5677,6 +6245,12 @@ function ChatTurnMetrics({ message }: { message: ChatTimelineMessage }) {
 }
 
 
+function BridgeSenderAttribution({ bridgeName, senderId }: { bridgeName: string; senderId?: string }) {
+  const userName = usePreferencesStore((state) => state.preferences?.userName?.trim() || "User");
+  const savedName = useMessagingStore((state) => bridgeSenderName(bridgeName, senderId, state.bridges));
+  return <>{savedName || userName} via {bridgeName}</>;
+}
+
 export function InteractiveChatTimelineBubble({
   message,
   agentLabel: agentLabelOverride,
@@ -5686,11 +6260,16 @@ export function InteractiveChatTimelineBubble({
 }) {
   const isUser = message.role === "user";
   const chatStore = useChatHistoryStoreForSurface();
+  const sendGeneratedAction = chatStore((state) => state.sendMessage);
   // Unread state comes from the backend inbox, rebuilt wholesale — an entry
   // here means the message genuinely has not been read by a model yet.
   const queuedItemId = chatStore((state) => state.unreadInputByMessageId[message.id]);
+  const pendingQueuedItemId = chatStore((state) => state.pendingInputByMessageId[message.id]);
   const interruptQueuedInput = chatStore((state) => state.interruptQueuedInput);
+  const editPendingInput = chatStore((state) => state.editPendingInput);
+  const removePendingInput = chatStore((state) => state.removePendingInput);
   const agentName = usePreferencesStore((state) => state.preferences?.agentName);
+  const bridgeName = message.bridgeSource?.replace(/ \(voice note transcript\)$/, "").split(" · ", 1)[0];
   const agentLabel = agentLabelOverride?.trim() || agentName?.trim() || "Caveman";
   const streamingProvider = useMemo(() => getStreamingMessageProvider(message.id), [message.id]);
   const streamingContent = useSyncExternalStore(
@@ -5707,6 +6286,12 @@ export function InteractiveChatTimelineBubble({
   const editUserMessage = chatStore((state) => state.editUserMessage);
   const regenerateAssistantMessage = chatStore((state) => state.regenerateAssistantMessage);
   const chatSessionId = chatStore((state) => state.sessionId);
+  const resetRetryEnabled = useQuotaResetRetryStore((state) =>
+    Boolean(state.enabled[message.quotaRetry?.providerId ?? ""]));
+  const resetRetryPending = useQuotaResetRetryStore((state) =>
+    state.pending[chatSessionId ?? ""]?.assistantMessageId === message.id);
+  const setResetRetryEnabled = useQuotaResetRetryStore((state) => state.setEnabled);
+  const scheduleResetRetry = useQuotaResetRetryStore((state) => state.schedule);
   // The turn renders in its session's mode; the same durable turn reads
   // differently after a switch, and nothing about it is recomputed.
   const interactionMode = chatStore((state) => state.interactionMode);
@@ -5765,21 +6350,21 @@ export function InteractiveChatTimelineBubble({
     }
   };
   const [editing, setEditing] = useState(false);
+  const [removeQueuedConfirm, setRemoveQueuedConfirm] = useState(false);
+  const [queuedActionBusy, setQueuedActionBusy] = useState(false);
   const [recoveringPlan, setRecoveringPlan] = useState(false);
   const [userMessageExpanded, setUserMessageExpanded] = useState(false);
   const [draft, setDraft] = useState(message.content);
   const [actionError, setActionError] = useState<string | null>(null);
   const [copySuccess, setCopySuccess] = useState(false);
   const statusText =
-    message.status === "streaming"
-      ? "streaming"
-      : message.status === "stopped"
-        ? "stopped"
-        : message.noModel
-          ? "model required"
-          : message.status === "error"
-            ? "error"
-            : "";
+    message.status === "stopped"
+      ? "stopped"
+      : message.noModel
+        ? "model required"
+        : message.status === "error"
+          ? "error"
+          : "";
   const liveContent =
     streamingActiveMessageId === message.id
       ? streamingContent
@@ -5852,7 +6437,10 @@ export function InteractiveChatTimelineBubble({
   // C0 Case B: host-recovered evidence is NOT worker-authored output. It gets
   // a dedicated, visually distinct presentation so provenance survives the
   // UI — it must never render as an ordinary worker/user bubble.
+  if (!shouldRenderChatMessage(message)) return null;
+
   if (message.recordKind === "hostRecoveredEvidence") {
+    const notice = hostEvidencePresentation(message.content);
     return (
       <motion.article
         data-chat-message-id={message.id}
@@ -5863,16 +6451,9 @@ export function InteractiveChatTimelineBubble({
         transition={{ duration: 0.16, ease: "easeOut" }}
         className="flex flex-col items-start"
       >
-        <div className="w-full max-w-[min(936px,92%)] rounded-overlay border border-dashed border-[var(--glass-border)] bg-[rgba(16,16,18,0.45)] px-4 py-3">
-          <div className="mb-2 flex items-center gap-2">
-            <span className="mono text-label font-semibold uppercase tracking-[1px] text-[var(--text-muted)]">
-              Host-recovered evidence
-            </span>
-          </div>
-          {message.recordNote && (
-            <p className="mb-2 text-meta text-[var(--text-muted)]">{message.recordNote}</p>
-          )}
-          <ChatMessageMarkdown content={message.content} streaming={false} />
+        <div className="w-full max-w-[min(936px,92%)] rounded-panel border border-[var(--glass-border)] bg-[rgba(16,16,18,0.45)] px-3 py-2">
+          <div className="mb-1 text-meta font-semibold text-[var(--text-secondary)]">{notice.title}</div>
+          <ChatMessageMarkdown content={notice.body} streaming={false} />
         </div>
       </motion.article>
     );
@@ -5884,7 +6465,8 @@ export function InteractiveChatTimelineBubble({
     // results; the centered chip is reserved for one-line status notices
     // (mode switches). Multi-line content from older sessions predates
     // noticeVariant, so it falls back to the panel too.
-    const isPanel = message.noticeVariant === "panel" || message.content.includes("\n");
+    const noticeContent = visibleChatCommandNotice(message.content);
+    const isPanel = message.noticeVariant === "panel" || noticeContent.includes("\n");
     if (isPanel) {
       return (
         <article
@@ -5895,7 +6477,7 @@ export function InteractiveChatTimelineBubble({
           className="flex justify-start"
         >
           <div className="w-full max-w-[min(936px,92%)] rounded-overlay border border-[var(--glass-border)] bg-[rgba(16,16,18,0.45)] px-4 py-3">
-            <ChatMessageMarkdown content={message.content} streaming={false} />
+            <ChatMessageMarkdown content={noticeContent} streaming={false} />
           </div>
         </article>
       );
@@ -5909,7 +6491,7 @@ export function InteractiveChatTimelineBubble({
         className="flex justify-center"
       >
         <div className="mono max-w-[640px] rounded-[var(--r-sm)] border border-[rgba(var(--mode-accent-rgb),0.28)] bg-[rgba(var(--mode-accent-rgb),0.08)] px-3 py-2 text-center text-meta font-semibold uppercase tracking-[1px] text-[var(--mode-accent)] transition-colors duration-[250ms] ease-in-out">
-          {message.content}
+          {noticeContent}
         </div>
       </article>
     );
@@ -5938,6 +6520,24 @@ export function InteractiveChatTimelineBubble({
     if (result.kind === "error") setActionError("Edit rerun failed.");
   };
 
+  const handleQueuedEdit = async () => {
+    if (queuedActionBusy) return;
+    setActionError(null);
+    setQueuedActionBusy(true);
+    try {
+      await editPendingInput(message.id);
+      // The original bubble has been removed from the durable queue and its
+      // content is back in this session's composer. Focus that specific editor.
+      window.dispatchEvent(new CustomEvent("code-dweller-focus-restored-draft", {
+        detail: { sessionId: chatSessionId },
+      }));
+    } catch (error) {
+      setActionError(String(error));
+    } finally {
+      setQueuedActionBusy(false);
+    }
+  };
+
   const handleRegenerate = async () => {
     setActionError(null);
     const result = await regenerateAssistantMessage(message.id);
@@ -5955,11 +6555,13 @@ export function InteractiveChatTimelineBubble({
       transition={{ duration: 0.16, ease: "easeOut" }}
       className={cn("chat-timeline-message flex flex-col", isUser ? "items-end" : "items-start")}
     >
-      {!isUser && (
-        <div className="mb-2 flex items-center gap-2">
-          <span className="mono text-label font-semibold tracking-[2px] text-[var(--text-secondary)]">{agentLabel}</span>
-          {statusText && <span className="mono text-label font-semibold uppercase tracking-[1px] text-[var(--text-muted)]">{statusText}</span>}
-          {message.recordKind === "partialModelOutput" && (
+      {(!isUser || bridgeName) && (
+        <div className="mb-2 flex max-w-[min(936px,92%)] items-center gap-2">
+          <span data-chat-bridge-source={isUser || undefined} className="mono min-w-0 break-words text-label font-semibold tracking-[2px] text-[var(--text-secondary)]">
+            {isUser && bridgeName ? <BridgeSenderAttribution bridgeName={bridgeName} senderId={message.bridgeSenderId} /> : agentLabel}
+          </span>
+          {!isUser && statusText && <span className="mono text-label font-semibold uppercase tracking-[1px] text-[var(--text-muted)]">{statusText}</span>}
+          {!isUser && message.recordKind === "partialModelOutput" && (
             <span
               data-chat-record-kind="partialModelOutput"
               title={message.recordNote ?? undefined}
@@ -5969,6 +6571,12 @@ export function InteractiveChatTimelineBubble({
             </span>
           )}
         </div>
+      )}
+      {isUser && message.attachments && (
+        <ChatAttachmentGallery attachments={message.attachments} />
+      )}
+      {isUser && message.attachments?.some((attachment) => !attachment.imageBase64) && (
+        <SmartPasteTimelineCards attachments={message.attachments} />
       )}
       <div
         className={cn(
@@ -5988,6 +6596,33 @@ export function InteractiveChatTimelineBubble({
             interactionMode={interactionMode}
             runName={runName}
             runDisposition={runDisposition}
+            openUIState={message.openuiState}
+            onOpenUIStateChange={(blockIndex, state) =>
+              chatStore.getState().setGeneratedUIState(message.id, blockIndex, state)}
+            openUISessionId={chatSessionId}
+            openUIMessageId={message.id}
+            onOpenUIAction={(event) => {
+              if (event.type === "continue_conversation") {
+                const display = event.humanFriendlyMessage?.trim();
+                if (!display) return;
+                const modelParts = [display];
+                if (event.formState && Object.keys(event.formState).length > 0) {
+                  modelParts.push(`Form values: ${JSON.stringify(event.formState)}`);
+                }
+                if (event.params?.context != null) {
+                  modelParts.push(`Context: ${JSON.stringify(event.params.context)}`);
+                }
+                void sendGeneratedAction(display, { modelContent: modelParts.join("\n") })
+                  .catch((error) => console.error("[OpenUI] follow-up failed:", error));
+              } else if (event.type === "open_url" && typeof event.params?.url === "string") {
+                if (!chatSessionId) {
+                  console.error("[OpenUI] Cannot open URL without an active session Browser.");
+                  return;
+                }
+                void openUrlInSessionBrowser(event.params.url, chatSessionId)
+                  .catch((error) => console.error("[OpenUI] internal Browser navigation failed:", error));
+              }
+            }}
           />
         )}
         {editing && isUser ? (
@@ -6042,9 +6677,6 @@ export function InteractiveChatTimelineBubble({
         ) : message.noModel ? (
           <span className="whitespace-pre-wrap break-words">{liveContent}</span>
         ) : null}
-        {isUser && message.attachments && message.attachments.length > 0 && (
-          <SmartPasteTimelineCards attachments={message.attachments} />
-        )}
         {/* Present only while the message is genuinely unread. It is a
             temporary affordance on a live state, not a delivery receipt: once
             a turn has read the message it disappears and the bubble is an
@@ -6064,6 +6696,37 @@ export function InteractiveChatTimelineBubble({
             >
               Interrupt
             </button>
+            {pendingQueuedItemId && (
+              removeQueuedConfirm ? (
+                <>
+                  <button type="button" data-chat-remove-queued-confirm={pendingQueuedItemId}
+                    disabled={queuedActionBusy}
+                    onClick={async () => {
+                      setQueuedActionBusy(true);
+                      setActionError(null);
+                      try {
+                        await removePendingInput(message.id);
+                      } catch (error) {
+                        setActionError(String(error));
+                        setRemoveQueuedConfirm(false);
+                      } finally {
+                        setQueuedActionBusy(false);
+                      }
+                    }}
+                    className="border-0 bg-transparent p-0 text-meta font-semibold text-[var(--status-red)] hover:underline disabled:opacity-45"
+                  >Remove message?</button>
+                  <button type="button" title="Cancel removal" data-chat-remove-queued-cancel
+                    onClick={() => setRemoveQueuedConfirm(false)}
+                    className="border-0 bg-transparent p-0 text-meta text-[var(--text-muted)] hover:underline"
+                  >Cancel</button>
+                </>
+              ) : (
+                <button type="button" data-chat-remove-queued={pendingQueuedItemId}
+                  onClick={() => setRemoveQueuedConfirm(true)}
+                  className="border-0 bg-transparent p-0 text-meta font-semibold text-[var(--text-muted)] hover:text-[var(--status-red)]"
+                >Remove</button>
+              )
+            )}
           </div>
         ) : null}
         {!isUser && message.noModel && message.status === "streaming" && (
@@ -6072,6 +6735,23 @@ export function InteractiveChatTimelineBubble({
             aria-hidden="true"
             className="ml-0.5 inline-block h-[1.05em] w-[0.55em] translate-y-[0.18em] select-none bg-[var(--mode-accent)] [animation:blink_1s_step-end_infinite]"
           />
+        )}
+        {!isUser && message.status === "error" && message.quotaRetry && chatSessionId && (
+          <label className="mt-3 flex items-center gap-2 text-ui text-[var(--text-secondary)]" data-quota-reset-retry={message.id}>
+            <input
+              type="checkbox"
+              checked={resetRetryEnabled}
+              onChange={(event) => {
+                const enabled = event.currentTarget.checked;
+                setResetRetryEnabled(message.quotaRetry!.providerId, enabled);
+                if (enabled) scheduleResetRetry({
+                  ...message.quotaRetry!, sessionId: chatSessionId, assistantMessageId: message.id,
+                });
+              }}
+            />
+            Try again after usage limit reset
+            {resetRetryPending && <span className="text-[var(--text-muted)]">(scheduled)</span>}
+          </label>
         )}
         {!isUser && message.previousResponse && (
           <details data-chat-previous-response className="mt-3 rounded-panel border border-[var(--glass-border)] bg-[rgba(28,28,32,0.28)] px-3 py-2 text-body text-[var(--text-secondary)]">
@@ -6189,10 +6869,14 @@ export function InteractiveChatTimelineBubble({
           </button>
           <button
             type="button"
-            title="Edit"
+            title={pendingQueuedItemId ? "Edit queued message in composer" : "Edit"}
             data-chat-edit-button
-            disabled={isStreaming}
+            disabled={queuedActionBusy || (isStreaming && !pendingQueuedItemId)}
             onClick={() => {
+              if (pendingQueuedItemId) {
+                void handleQueuedEdit();
+                return;
+              }
               setDraft(message.content);
               setEditing(true);
             }}
@@ -6239,151 +6923,41 @@ async function attachClipboardImage(file: File, chatStore: ChatHistoryStoreHook)
 }
 
 function SmartPasteTimelineCards({ attachments }: { attachments: SmartPasteAttachment[] }) {
-  const [preview, setPreview] = useState<SmartPasteAttachment | null>(null);
-  // Image-bearing attachments (paintings, pasted screenshots) show the image
-  // as their face — the manifest/context stays hidden model plumbing. Text
-  // attachments keep the expandable document card.
+  const [previewAttachment, setPreviewAttachment] = useState<SmartPasteAttachment | null>(null);
   return (
-    <div data-smart-paste-timeline-card-list className="mt-3 flex flex-col gap-2">
-      {attachments.map((attachment) =>
-        attachment.imageBase64 ? (
-          <button
-            key={attachment.id}
-            type="button"
-            data-smart-paste-timeline-image={attachment.id}
-            data-smart-paste-kind={attachment.kind ?? "document"}
-            title={attachment.displayLabel ?? attachment.filename}
-            onClick={() => setPreview(attachment)}
-            className="group w-fit overflow-hidden rounded-surface border border-[rgba(var(--mode-accent-rgb),0.24)] bg-[rgba(16,16,18,0.32)] text-left transition hover:border-[rgba(var(--mode-accent-rgb),0.5)]"
-          >
-            <img
-              src={`data:${attachment.imageMeta?.mimeType ?? "image/png"};base64,${attachment.imageBase64}`}
-              alt={attachment.displayLabel ?? attachment.filename}
-              className="max-h-[220px] max-w-[min(420px,70vw)] object-contain"
-              draggable={false}
-            />
-            <div className="mono truncate px-2.5 py-1.5 text-label text-[var(--text-secondary)]">
-              {attachment.displayLabel ?? attachment.filename}
-            </div>
-          </button>
-        ) : (
-          <SmartPasteTimelineCard key={attachment.id} attachment={attachment} />
-        ),
-      )}
-      {preview && <AttachmentPreview attachment={preview} onClose={() => setPreview(null)} />}
-    </div>
-  );
-}
-
-function SmartPasteTimelineCard({ attachment }: { attachment: SmartPasteAttachment }) {
-  const [expanded, setExpanded] = useState(false);
-  return (
-    <div
-      data-smart-paste-timeline-card
-      data-smart-paste-filename={attachment.filename}
-      data-smart-paste-mode={attachment.mode}
-      data-smart-paste-rag={attachment.rag?.status === "ready"}
-      data-smart-paste-retrieved-chunk-count={attachment.retrievedChunkCount ?? 0}
-      data-expanded={expanded}
-      className="min-w-[min(560px,74vw)] overflow-hidden rounded-surface border border-[rgba(var(--mode-accent-rgb),0.24)] bg-[rgba(16,16,18,0.32)]"
-    >
-      <button
-        type="button"
-        data-smart-paste-card-toggle
-        onClick={() => setExpanded((value) => !value)}
-        className="flex w-full items-center gap-2 px-3 py-2 text-left"
-      >
-        <FileText size={13} className="shrink-0 text-[var(--mode-accent)]" />
-        <span className="min-w-0 flex-1 truncate text-body font-semibold text-[var(--text-primary)]">
-          {attachment.filename}
-        </span>
-        {!attachment.imageBase64 && attachment.imageAsset && attachment.imageAssetStatus === "unavailable" && (
-          <span
-            data-image-unavailable-label
-            className="mono shrink-0 rounded-control border border-[rgba(214,91,91,0.28)] px-1.5 py-0.5 text-micro font-semibold text-[var(--status-red)]"
-          >
-            Image unavailable
-          </span>
-        )}
-        <span className="mono shrink-0 text-label font-semibold text-[var(--text-secondary)]">
-          {attachment.characterCount.toLocaleString()} chars
-        </span>
-        {attachment.retrievedChunkCount ? (
-          <span
-            data-smart-paste-rag-chunk-count
-            className="mono shrink-0 rounded-control border border-[rgba(201,168,76,0.3)] bg-[rgba(201,168,76,0.08)] px-1.5 py-0.5 text-label font-semibold text-[var(--accent-gold)]"
-          >
-            {attachment.retrievedChunkCount} chunks retrieved
-          </span>
-        ) : null}
-      </button>
-      {expanded && (
-        <div
-          data-smart-paste-card-body
-          className="max-h-[260px] overflow-auto border-t border-[var(--glass-border)] bg-[rgba(16,16,18,0.46)] px-3 py-3"
-        >
-          {attachment.summary && (
-            <div className="mb-3 rounded-panel border border-[rgba(201,168,76,0.2)] bg-[rgba(201,168,76,0.06)] px-3 py-2 text-body leading-[1.55] text-[var(--accent-gold)]">
-              {attachment.summary}
-            </div>
-          )}
-          <pre className="m-0 whitespace-pre-wrap break-words font-sans text-body font-semibold leading-[1.6] text-[var(--text-secondary)]">
-            {attachment.text}
-          </pre>
-        </div>
-      )}
-    </div>
+    <>
+      <SentTextAttachmentChips attachments={attachments} onPreview={setPreviewAttachment} />
+      {previewAttachment && <AttachmentPreview attachment={previewAttachment} onClose={() => setPreviewAttachment(null)} />}
+    </>
   );
 }
 
 
 
-function SlashCommandPopup({
-  commands,
-  selectedIndex,
-  onSelect,
-}: {
-  commands: SlashCommandDefinition[];
+function SlashCommandPopup({ items, prefix, selectedIndex, onSelect }: {
+  items: SlashPaletteItem[];
+  prefix: "/" | "$";
   selectedIndex: number;
-  onSelect: (command: SlashCommandDefinition) => void;
+  onSelect: (item: SlashPaletteItem) => void;
 }) {
   return (
-    <div
-      data-slash-command-popup
-      className="mb-[-2px] w-full max-w-[988px] rounded-surface border border-[var(--glass-border)] bg-[rgba(16,16,18,0.92)] p-1.5 shadow-[0_16px_38px_rgba(0,0,0,0.42)] backdrop-blur-[28px]"
-      role="listbox"
-      aria-label="Slash commands"
-    >
-      {commands.map((command, index) => (
-        <button
-          key={command.displayName ?? command.name}
-          type="button"
-          data-slash-command-option={command.name}
-          data-selected={index === selectedIndex}
-          role="option"
-          aria-selected={index === selectedIndex}
-          onMouseDown={(event) => {
-            event.preventDefault();
-            onSelect(command);
-          }}
-          className={cn(
-            "flex w-full items-center gap-3 rounded-panel px-3 py-2 text-left transition",
-            index === selectedIndex ? "bg-[rgba(var(--mode-accent-rgb),0.13)]" : "hover:bg-[rgba(var(--mode-accent-rgb),0.07)]",
-          )}
-        >
-          <span className="mono w-[150px] shrink-0 text-body font-semibold text-[var(--mode-accent)]">
-            /{command.displayName ?? command.name}
-          </span>
-          <span className="min-w-0 flex-1 truncate text-body font-semibold text-[var(--text-secondary)]">
-            {command.description}
-          </span>
-          {index === selectedIndex && (
-            <span className="shrink-0 text-meta text-[var(--text-muted)]">
-              <kbd className="rounded border border-[var(--glass-border)] px-1 py-0.5">Tab</kbd> to select
-            </span>
-          )}
-        </button>
-      ))}
+    <div data-slash-command-popup className="mb-[-2px] max-h-[320px] w-full max-w-[988px] overflow-y-auto rounded-surface border border-[var(--glass-border)] bg-[rgba(16,16,18,0.92)] p-1.5 shadow-[0_16px_38px_rgba(0,0,0,0.42)] backdrop-blur-[28px]" role="listbox" aria-label={prefix === "/" ? "Commands and skills" : "Skills"}>
+      {(["Commands", "Skills"] as const).map((group) => {
+        const grouped = items.filter((item) => item.group === group);
+        if (!grouped.length) return null;
+        return <div key={group} role="group" aria-label={group}>
+          <div className="px-3 pb-1 pt-2 text-meta font-bold uppercase tracking-[0.12em] text-[var(--text-muted)]">{group}</div>
+          {grouped.map((item) => {
+            const index = items.indexOf(item);
+            const unavailable = item.availability !== "ready";
+            return <button key={item.key} type="button" data-extension-option={item.id} data-selected={index === selectedIndex} role="option" aria-selected={index === selectedIndex} aria-disabled={unavailable} disabled={unavailable} title={item.extension?.diagnostics.join("; ") || undefined} onMouseDown={(event) => { event.preventDefault(); onSelect(item); }} className={cn("flex w-full items-center gap-3 rounded-panel px-3 py-2 text-left transition disabled:cursor-not-allowed disabled:opacity-50", index === selectedIndex ? "bg-[rgba(var(--mode-accent-rgb),0.13)]" : "hover:bg-[rgba(var(--mode-accent-rgb),0.07)]")}>
+              <span className="mono w-[170px] shrink-0 truncate text-body font-semibold text-[var(--mode-accent)]">{prefix}{item.name}{item.collision ? " · collision" : ""}</span>
+              <span className="min-w-0 flex-1 truncate text-body font-semibold text-[var(--text-secondary)]">{item.description || item.argumentHint || "No description"}</span>
+              <span className="shrink-0 text-meta text-[var(--text-muted)]">{item.source}{item.argumentHint ? ` · ${item.argumentHint}` : ""}{unavailable ? ` · ${item.availability}` : ""}</span>
+            </button>;
+          })}
+        </div>;
+      })}
     </div>
   );
 }
@@ -6432,6 +7006,8 @@ function AtMentionPopup({
 const MemoizedChatComposerControlRow = memo(function ChatComposerControlRow({
   fileInputRef,
   voiceInputRef,
+  onAddFolder,
+  onOpenModelCenter,
   mode,
   onModeChange,
   compact,
@@ -6450,6 +7026,8 @@ const MemoizedChatComposerControlRow = memo(function ChatComposerControlRow({
 }: {
   fileInputRef: RefObject<HTMLInputElement | null>;
   voiceInputRef: MutableRefObject<() => void>;
+  onAddFolder: (access: "read" | "write") => void;
+  onOpenModelCenter?: () => void;
   mode: ChatMode;
   onModeChange?: (mode: ChatMode) => void;
   compact: boolean;
@@ -6467,11 +7045,53 @@ const MemoizedChatComposerControlRow = memo(function ChatComposerControlRow({
   canSend: boolean;
 }) {
   const activeTheme = modeTheme[mode];
+  const [addOpen, setAddOpen] = useState(false);
+  const addMenuRef = useDismissableMenu<HTMLDivElement>(addOpen, () => setAddOpen(false));
+  const openAttachment = (accept: string) => {
+    setAddOpen(false);
+    const input = fileInputRef.current;
+    if (!input) return;
+    input.accept = accept;
+    input.click();
+  };
+  const navigateIntegrations = (integrationSection: ModelControlIntegrationSectionId) => {
+    setAddOpen(false);
+    onOpenModelCenter?.();
+    window.requestAnimationFrame(() => window.dispatchEvent(new CustomEvent(MODEL_CONTROL_TAB_EVENT, {
+      detail: { tab: "Integrations", integrationSection },
+    })));
+  };
 
   return (
     <div className="flex min-w-0 flex-nowrap items-center gap-1 overflow-visible">
       <div data-composer-cluster="attachments" className="flex shrink-0 items-center gap-1">
-        <BubbleIcon icon={Plus} title="Attach files" onClick={() => fileInputRef.current?.click()} />
+        <div ref={addMenuRef} className="relative">
+          <button type="button" data-composer-add-toggle aria-label="Add context" aria-haspopup="menu" aria-expanded={addOpen}
+            title="Add context" onClick={() => setAddOpen((open) => !open)}
+            className="flex h-7 w-7 items-center justify-center rounded-full text-[var(--text-muted)] transition hover:bg-[rgba(231,229,224,0.1)] hover:text-[var(--text-primary)]">
+            <Plus size={15} />
+          </button>
+          {addOpen && (
+            <div role="menu" aria-label="Add context" data-composer-add-menu
+              className="absolute bottom-[calc(100%+8px)] left-0 z-[70] w-[228px] rounded-overlay border border-[var(--glass-border-hi)] bg-[rgba(20,20,24,0.98)] p-1.5 shadow-[0_18px_44px_rgba(0,0,0,0.5)]">
+              {([
+                ["file", "Attach file", () => openAttachment("")],
+                ["image", "Attach image", () => openAttachment("image/png,image/jpeg,image/webp")],
+                ["folder-read", "Add read only folder/context", () => { setAddOpen(false); onAddFolder("read"); }],
+                ["folder-write", "Add read/write folder/context", () => { setAddOpen(false); onAddFolder("write"); }],
+                ["skills", "Browse skills", () => navigateIntegrations("extensions")],
+                ["plugins", "Browse plugins", () => navigateIntegrations("extensions")],
+                ["mcp", "Manage MCP servers", () => navigateIntegrations("mcp-servers")],
+              ] as const).map(([id, label, action]) => (
+                <button type="button" role="menuitem" key={id} data-composer-add-action={id}
+                  onClick={action} disabled={!onOpenModelCenter && (id === "skills" || id === "plugins" || id === "mcp")}
+                  className="w-full rounded-[var(--r-sm)] px-3 py-2 text-left text-meta text-[var(--text-secondary)] transition hover:bg-[rgba(255,255,255,0.06)] hover:text-[var(--text-primary)] disabled:opacity-40">
+                  {label}
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
         <ComposerToggle
           icon={Ghost}
           title="Incognito"
@@ -6596,7 +7216,7 @@ const MemoizedChatComposerFooter = memo(function ChatComposerFooter({
 
 
 function ChatBubble({
-  contentLeft = "calc(60px + var(--chat-reflow-left))",
+  contentLeft = "calc(var(--app-nav-width, 244px) + var(--chat-reflow-left))",
   mode = "caveman",
   isEmptySession = false,
   contextOpen = false,
@@ -6625,15 +7245,34 @@ function ChatBubble({
   const [historyIndex, setHistoryIndex] = useState<number | null>(null);
   const historyStashRef = useRef<string>("");
   const composerRef = useRef<ChatComposerEditorHandle | null>(null);
+  // Each pane still owns its Smart Paste state; the blocking dialog itself
+  // enters the browser top layer over the entire multi-pane workspace.
+  const handleSubmitRef = useRef<() => void>(() => undefined);
+  const extensionSubmissionInFlightRef = useRef(false);
+  const slashSubmissionInFlightRef = useRef(false);
+  const slashSubmissionProgressRef = useRef<(ComposerSlashProgress & { draftKey: string; key: string }) | null>(null);
   const composerControlRowRef = useRef<HTMLDivElement | null>(null);
   const [composerControlLayout, setComposerControlLayout] = useState<ComposerControlLayoutMode>("full");
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const [issuePublishingSession, setIssuePublishingSession] = useState<string | null>(null);
   const chatSessionId = chatStore((state) => state.sessionId);
+  useEffect(() => {
+    const onDraftRestored = (event: Event) => {
+      const detail = (event as CustomEvent<{ sessionId: string | null }>).detail;
+      if (!chatSessionId || detail?.sessionId !== chatSessionId) return;
+      window.requestAnimationFrame(() => composerRef.current?.focus());
+    };
+    window.addEventListener("code-dweller-focus-restored-draft", onDraftRestored);
+    return () => window.removeEventListener("code-dweller-focus-restored-draft", onDraftRestored);
+  }, [chatSessionId]);
   const runtimeSessionId = chatSessionId;
   const isStreaming = useSessionRuntimeStore((state) => {
     const runtime = runtimeSessionId ? state.bySession[runtimeSessionId] : undefined;
     return Boolean(runtime?.foregroundRequestId && runtime.status !== "idle");
   });
+  const providerWaiting = useSessionRuntimeStore((state) =>
+    Boolean(runtimeSessionId && state.bySession[runtimeSessionId]?.status === "waiting_provider")
+  );
   const storeSendMessage = chatStore((state) => state.sendMessage);
   const storeStopActive = chatStore((state) => state.stopActive);
   const sendMessage = sessionAdapter?.sendMessage ?? storeSendMessage;
@@ -6642,7 +7281,10 @@ function ChatBubble({
   const insertAssistantNotice = chatStore((state) => state.insertAssistantNotice);
   const runCompact = chatStore((state) => state.runCompact);
   const setSessionGoal = chatStore((state) => state.setSessionGoal);
-  const sendSkillMessage = chatStore((state) => state.sendSkillMessage);
+  const editSessionGoal = chatStore((state) => state.editSessionGoal);
+  const setSessionGoalPaused = chatStore((state) => state.setSessionGoalPaused);
+  const activeSessionGoal = chatStore((state) => state.sessionGoal);
+  const sessionGoalTimer = chatStore((state) => state.sessionGoalTimer);
   const composerMessages = chatStore((state) => state.messages);
   // Sent user prompts, oldest → newest, for ArrowUp/ArrowDown recall. Notices
   // and empty turns never enter the history.
@@ -6659,6 +7301,10 @@ function ChatBubble({
     [composerMessages],
   );
   const sessionId = chatStore((state) => state.sessionId);
+  const promptSuggestionsEnabled = usePreferencesStore((state) => state.preferences?.promptSuggestionsEnabled ?? true);
+  const storedSuggestedPrompt = useComposerSuggestionStore((state) =>
+    sessionId ? state.bySession[sessionId]?.text ?? null : null);
+  const suggestedPrompt = promptSuggestionsEnabled ? storedSuggestedPrompt : null;
   const workspaceSelection = chatStore((state) => state.workspaceSelection);
   const agentName = usePreferencesStore((state) => state.preferences?.agentName?.trim() || "Main agent");
   const catalogRefresh = useSessionListRefreshToken();
@@ -6674,6 +7320,39 @@ function ChatBubble({
     return () => observer.disconnect();
   }, []);
   const smartPasteAttachments = chatStore((state) => state.smartPasteAttachments);
+  // Unsent images sit above the composer, not over the transcript. Reserve
+  // their height alongside the goal strip, including changes from wrapping
+  // and animation. Without either, retain the historical timeline clearance.
+  useLayoutEffect(() => {
+    const controls = composerControlRowRef.current;
+    const surface = controls?.closest<HTMLElement>("[data-chat-surface]");
+    if (!controls || !surface) return;
+    const updateClearance = () => {
+      const goal = controls.querySelector<HTMLElement>("[data-session-goal-strip]");
+      const attachments = controls.parentElement?.querySelector<HTMLElement>("[data-smart-paste-input-card-list]");
+      const clearance = composerTimelineClearance(
+        surface.getBoundingClientRect().bottom,
+        goal?.getBoundingClientRect().top ?? null,
+        attachments?.getBoundingClientRect().top ?? null,
+      );
+      if (clearance === null) {
+        surface.style.removeProperty("--chat-goal-timeline-bottom");
+        return;
+      }
+      surface.style.setProperty("--chat-goal-timeline-bottom", `${clearance}px`);
+    };
+    updateClearance();
+    const observer = typeof ResizeObserver !== "undefined" ? new ResizeObserver(updateClearance) : null;
+    observer?.observe(controls);
+    const attachments = controls.parentElement?.querySelector<HTMLElement>("[data-smart-paste-input-card-list]");
+    if (attachments) observer?.observe(attachments);
+    window.addEventListener("resize", updateClearance);
+    return () => {
+      observer?.disconnect();
+      window.removeEventListener("resize", updateClearance);
+      surface.style.removeProperty("--chat-goal-timeline-bottom");
+    };
+  }, [activeSessionGoal, smartPasteAttachments.length]);
   const dismissSmartPasteAttachment = chatStore((state) => state.dismissSmartPasteAttachment);
   const addSmartPasteAttachment = chatStore((state) => state.addSmartPasteAttachment);
   const incognito = chatStore((state) => state.incognito);
@@ -6683,41 +7362,78 @@ function ChatBubble({
   // survives leaving the chat view (which unmounts this component), switching
   // sessions, and app restart. Declared after `sessionId` because the draft is
   // keyed by it.
-  const [slashSkillCommands, setSlashSkillCommands] = useState<SlashCommandDefinition[]>([]);
-  const draftKey = sessionId ?? NEW_SESSION_DRAFT_KEY;
+  const draftKey = sessionId ?? newSessionDraftKeyForStore(chatStore);
   const draftEntry = useComposerDraftStore((state) => state.drafts[draftKey]);
   const draft = draftEntry?.text ?? "";
   const setDraftText = useComposerDraftStore((state) => state.setDraftText);
-  const setStagedCommandName = useComposerDraftStore((state) => state.setStagedCommandName);
+  const setStagedCommandNames = useComposerDraftStore((state) => state.setStagedCommandNames);
   const clearDraft = useComposerDraftStore((state) => state.clearDraft);
-  const setDraft = useCallback((text: string) => setDraftText(draftKey, text), [setDraftText, draftKey]);
-  // SLASH-CHIP-001: a selected slash command is an atomic chip, not editable
-  // text — it deletes as a unit (× or Backspace at position 0) and the draft
-  // stays free prose. On submit the chip token is prepended to the draft and
-  // dispatched through the normal slash path.
-  //
-  // Only the name is persisted; the definition is re-resolved here so a stored
-  // draft cannot pin a stale definition, and a command that no longer exists
-  // leaves the free text untouched instead of restoring a dead chip.
-  const stagedCommand = useMemo(
-    () => (draftEntry?.commandName ? resolveSlashCommand(draftEntry.commandName, slashSkillCommands) : null),
-    [draftEntry?.commandName, slashSkillCommands],
+  const extensionSnapshot = useExtensionsStore((state) => state.snapshot);
+  const extensionEntries = extensionSnapshot?.entries ?? EMPTY_EXTENSION_ENTRIES;
+  const stagedInvocations = useExtensionsStore((state) => state.stagedByDraft[draftKey] ?? EMPTY_STAGED_EXTENSION_REFERENCES);
+  const setStagedInvocations = useExtensionsStore((state) => state.setStaged);
+  const clearStagedInvocations = useExtensionsStore((state) => state.clearStaged);
+  const slashSkillCommands = useMemo(
+    () => skillSlashCommandDefinitions(extensionEntries
+      .filter((entry) => entry.kind === "skill")
+      .map((entry) => ({
+        id: entry.id,
+        name: qualifiedExtensionName(entry),
+        description: entry.description,
+        origin: entry.origin === "plugin" ? "plugin" : entry.origin === "generated" ? "generated" : "user",
+        validationError: !entry.valid || !entry.enabled ? (entry.diagnostics.join("; ") || "Skill is unavailable") : null,
+      }))),
+    [extensionEntries],
   );
-  const setStagedCommand = useCallback(
-    (command: SlashCommandDefinition | null) => setStagedCommandName(draftKey, command?.name ?? null),
-    [setStagedCommandName, draftKey],
+  useEffect(() => {
+    void useExtensionsStore.getState().start().catch(() => undefined);
+  }, []);
+  const setDraft = useCallback((text: string) => setDraftText(draftKey, text), [setDraftText, draftKey]);
+  // The message-selection menu queues text in the correct session's draft.
+  // This never submits the draft or changes another open chat's composer.
+  useEffect(() => {
+    const onAddToComposer = (event: Event) => {
+      const detail = (event as CustomEvent<{ sessionId: string; text: string }>).detail;
+      if (!detail || detail.sessionId !== sessionId || !detail.text?.trim()) return;
+      const current = useComposerDraftStore.getState().drafts[draftKey]?.text ?? "";
+      const next = current ? `${current}${current.endsWith("\n") ? "\n" : "\n\n"}${detail.text}` : detail.text;
+      setDraft(next);
+      setComposerCaret(next.length);
+      composerRef.current?.setPlainText(next, { caret: next.length });
+      composerRef.current?.focus();
+    };
+    window.addEventListener("code-dweller:add-to-composer", onAddToComposer);
+    return () => window.removeEventListener("code-dweller:add-to-composer", onAddToComposer);
+  }, [sessionId, draftKey, setDraft]);
+  // Re-resolve saved chip names against the current catalog, in selection order.
+  const stagedCommands = useMemo(
+    () => (draftEntry?.commandNames ?? []).map((name) => resolveSlashCommand(name, slashSkillCommands))
+      .filter((command): command is SlashCommandDefinition => command !== null),
+    [draftEntry?.commandNames, slashSkillCommands],
+  );
+  const hasStagedCommands = stagedCommands.length > 0;
+  const setStagedCommands = useCallback(
+    (commands: SlashCommandDefinition[]) => setStagedCommandNames(draftKey, commands.map((command) => command.name)),
+    [setStagedCommandNames, draftKey],
+  );
+  const validStagedInvocations = useMemo(
+    () => stagedInvocations.filter((reference) =>
+      draft.slice(reference.start, reference.end) === reference.tokenText),
+    [draft, stagedInvocations],
   );
   // A failed send restores the composer, but the send itself may have created
   // the session (ensureSession), so the draft key captured at render time can be
   // stale by then. Restoring reads the live session so the text lands in the
   // session the user is actually looking at instead of the pre-send bucket.
   const restoreComposer = useCallback(
-    (text: string, command: SlashCommandDefinition | null) => {
-      const liveKey = chatStore.getState().sessionId ?? NEW_SESSION_DRAFT_KEY;
+    (text: string, commands: SlashCommandDefinition[], invocations = validStagedInvocations) => {
+      const liveKey = chatStore.getState().sessionId ?? newSessionDraftKeyForStore(chatStore);
       setDraftText(liveKey, text);
-      setStagedCommandName(liveKey, command?.name ?? null);
+      setStagedCommandNames(liveKey, commands.map((command) => command.name));
+      setStagedInvocations(liveKey, invocations);
+      return liveKey;
     },
-    [setDraftText, setStagedCommandName],
+    [setDraftText, setStagedCommandNames, setStagedInvocations, validStagedInvocations, chatStore],
   );
   // Grow with the draft up to ~8 lines (14px body font · 1.45 leading), then
   const tts = useTts();
@@ -6727,6 +7443,9 @@ function ChatBubble({
   const stopVoice = useTtsPlaybackStore((state) => state.stop);
   const [voiceBusy, setVoiceBusy] = useState(false);
   const [isRecording, setIsRecording] = useState(false);
+  const composerSuggestion = !isStreaming && draft.length === 0 && !hasStagedCommands &&
+    validStagedInvocations.length === 0 && smartPasteAttachments.length === 0 &&
+    !isRecording ? suggestedPrompt : null;
   const [micLevel, setMicLevel] = useState(0);
   const micCaptureRef = useRef<MicCapture | null>(null);
   const voiceInputRef = useRef<() => void>(() => undefined);
@@ -6754,7 +7473,7 @@ function ChatBubble({
       ? `0 12px 48px rgba(0,0,0,0.5), 0 0 0 1px rgba(var(--mode-accent-rgb),0.18), 0 0 28px rgba(var(--mode-accent-rgb),0.16)`
       : "0 12px 48px rgba(0,0,0,0.5)",
   } as CSSProperties;
-  const hasSendableContent = draft.trim().length > 0 || smartPasteAttachments.length > 0 || stagedCommand !== null;
+  const hasSendableContent = draft.trim().length > 0 || smartPasteAttachments.length > 0 || hasStagedCommands;
   const workspaceReady = Boolean(sessionAdapter) || incognito || workspaceSelection !== "unselected";
   const canSend = hasSendableContent && workspaceReady;
   const [composerCaret, setComposerCaret] = useState(0);
@@ -6764,9 +7483,19 @@ function ChatBubble({
     [composerCaret, draft],
   );
   const slashPrefix = activeSlashToken?.query ?? "";
-  const slashOpen = stagedCommand === null && !draft.includes("\n") && activeSlashToken?.followsWhitespace === true;
-  const slashMatches = slashOpen ? filterSlashCommands(slashPrefix, slashSkillCommands) : [];
+  const activeSkillToken = useMemo(
+    () => extractActiveInvocationToken(draft, composerCaret, "$"),
+    [composerCaret, draft],
+  );
+  const [pickerDismissed, setPickerDismissed] = useState(false);
+  const slashOpen = activeSlashToken?.followsWhitespace === true && !pickerDismissed;
+  const slashMatches = slashOpen ? buildSlashPalette(slashPrefix, extensionEntries) : [];
+  const skillOpen = activeSkillToken?.followsWhitespace === true && !pickerDismissed;
+  const skillMatches = skillOpen
+    ? buildSlashPalette(activeSkillToken.query, extensionEntries).filter((item) => item.group === "Skills")
+    : [];
   const [slashSelectedIndex, setSlashSelectedIndex] = useState(0);
+  const [skillSelectedIndex, setSkillSelectedIndex] = useState(0);
   const workspaceTree = surfaceCodeMode((state) => state.tree);
   const addSmartPasteAttachmentAction = chatStore((state) => state.addSmartPasteAttachment);
   // Trailing "@query" at the caret opens the workspace-file picker. Only the
@@ -6808,32 +7537,9 @@ function ChatBubble({
   useEffect(() => {
     setSlashSelectedIndex(0);
   }, [slashPrefix]);
-
-  // SLASH-CHIP-001: skill commands are a persistent registry, not popup state.
-  // Clearing them on close made a staged chip unresolvable the instant it was
-  // staged: selecting a command removes the "/" text, which closes the popup,
-  // which emptied the list `stagedCommand` resolves from. Built-ins resolve from
-  // a static map before the list is consulted, so only skill commands
-  // (any skill command) lost their chip. A draft restored at launch
-  // hit the same hole with no popup ever opening.
-  //
-  // Refetched on `slashOpen` rather than once on mount so a skill added mid-
-  // session still appears; the list is never emptied, only replaced.
   useEffect(() => {
-    let cancelled = false;
-    void skillsList()
-      .then((skills) => {
-        if (!cancelled) setSlashSkillCommands(skillSlashCommandDefinitions(skills));
-      })
-      .catch(() => {
-        // Keep whatever resolved previously: an empty list would drop a staged
-        // chip on a transient IPC failure.
-      });
-
-    return () => {
-      cancelled = true;
-    };
-  }, [slashOpen]);
+    setSkillSelectedIndex(0);
+  }, [activeSkillToken?.query]);
 
   useEffect(() => {
     setAtSelectedIndex(0);
@@ -6847,7 +7553,15 @@ function ChatBubble({
   const selectAtMention = (path: string) => {
     if (atMentionMatch) {
       const matchStart = atMentionMatch.index + atMentionMatch[1].length;
-      setDraft(draft.slice(0, matchStart) + draft.slice(matchStart + atMentionMatch[0].length - atMentionMatch[1].length));
+      const result = replaceStagedExtensionRange(
+        draft,
+        validStagedInvocations,
+        matchStart,
+        atMentionMatch.index + atMentionMatch[0].length,
+        "",
+      );
+      setStagedInvocations(draftKey, result.invocations);
+      setDraft(result.text);
     }
     void attachWorkspaceFile(path).catch((error: unknown) =>
       setSendError(describeError(error)),
@@ -6857,11 +7571,17 @@ function ChatBubble({
   const selectAgentMention = () => {
     if (!agentMention?.target) return;
     const token = `@${agentMention.target.displayName}`;
-    const next = draft.slice(0, agentMention.start) + token + " " + draft.slice(agentMention.end);
-    const caret = agentMention.start + token.length + 1;
-    setDraft(next);
-    setComposerCaret(caret);
-    composerRef.current?.setPlainText(next, { caret });
+    const result = replaceStagedExtensionRange(
+      draft,
+      validStagedInvocations,
+      agentMention.start,
+      agentMention.end,
+      `${token} `,
+    );
+    setStagedInvocations(draftKey, result.invocations);
+    setDraft(result.text);
+    setComposerCaret(result.caret);
+    composerRef.current?.setPlainText(result.text, { caret: result.caret });
     composerRef.current?.focus();
   };
 
@@ -6875,10 +7595,32 @@ function ChatBubble({
       await createNewSession(workspaceRootForNewSession(undefined));
     },
     openModelCenter: () => onOpenModelCenter?.(),
+    connectBridgeSession: async (bridge) => {
+      if (chatStore.getState().incognito) throw new Error("Save this conversation before connecting a messaging bridge.");
+      const owner = await chatStore.getState().ensureSession();
+      await messagingBindSession(bridge, owner);
+      await useMessagingStore.getState().refresh({ force: true });
+    },
+    openIssueComposer: async () => {
+      const owner = await chatStore.getState().ensureSession();
+      setIssuePublishingSession(owner);
+    },
     interrupt: (replacementText?: string) =>
       replacementText
         ? (sessionAdapter?.steerActive(replacementText) ?? chatStore.getState().interruptActive(replacementText))
         : stopActive(),
+    stopSession: async (target) => {
+      if (!sessionId) throw new Error("Select a session to stop.");
+      return sessionExecutionStop(sessionId, target);
+    },
+    resumeSession: async (target) => {
+      if (!sessionId) throw new Error("Select a session to resume.");
+      return sessionExecutionResume(sessionId, target);
+    },
+    listResumeTargets: async () => {
+      if (!sessionId) return [];
+      return (await listAgentRuns(sessionId)).map(({ sessionId: id, run }) => ({ id, name: run.displayName }));
+    },
     steer: (text: string) => sessionAdapter?.steerActive(text) ?? chatStore.getState().steerActive(text),
     // Slash command output is command output, not a status blip — always the
     // left-aligned markdown panel, never the centered chip.
@@ -6887,22 +7629,58 @@ function ChatBubble({
     getSessionGoal: () => chatStore.getState().sessionGoal,
     setSessionGoal,
     listSkills: async (): Promise<SlashSkillEntry[]> => {
-      const list = await skillsList();
-      return list.map((skill) => ({
-        id: skill.id,
-        name: skill.name,
-        description: skill.description,
-        origin: skill.origin,
-        confidence: skill.confidence,
+      const snapshot = useExtensionsStore.getState().snapshot ?? await useExtensionsStore.getState().refresh();
+      return snapshot.entries.filter((entry) => entry.kind === "skill").map((entry) => ({
+        id: entry.id,
+        name: qualifiedExtensionName(entry),
+        description: entry.description,
+        origin: entry.origin === "plugin" ? "plugin" : entry.origin === "generated" ? "generated" : "user",
+        validationError: !entry.valid || !entry.enabled ? (entry.diagnostics.join("; ") || "Skill is unavailable") : null,
+        digest: entry.digest,
+        registryRevision: entry.registryRevision,
       }));
     },
-    readSkill: async (id: string) => {
-      const body = await skillsRead(id);
-      return { id: body.id, name: body.name, content: body.content };
-    },
-    sendSkill: async (skill: { id: string; name: string; content: string }, args: string, visible?: string) => {
+    sendSkill: async (skill, args, visible) => {
       if (sessionAdapter?.sendSkillMessage) await sessionAdapter.sendSkillMessage(skill, args, visible);
-      else await sendSkillMessage(skill, args, visible);
+      else await chatStore.getState().sendSkillMessage(skill, args, visible);
+    },
+    invokeSkill: async (skill, args, visible) => {
+      const store = useExtensionsStore.getState();
+      const snapshot = store.snapshot ?? await store.refresh();
+      const entry = snapshot.entries.find((candidate) => candidate.id === skill.id && candidate.kind === "skill");
+      if (!entry) throw new Error(`Skill ${skill.id} is no longer in the extension registry.`);
+      const invocationId = crypto.randomUUID();
+      const reference: StagedExtensionReference = {
+        id: entry.id,
+        kind: "skill",
+        namespace: entry.namespace,
+        name: qualifiedExtensionName(entry),
+        tokenText: `$${qualifiedExtensionName(entry)}`,
+        digest: entry.digest,
+        registryRevision: entry.registryRevision,
+        invocationId,
+        start: 0,
+        end: 0,
+      };
+      const ownerSessionId = chatStore.getState().sessionId ?? await chatStore.getState().ensureSession();
+      const invoked = await useExtensionsStore.getState().invokeSkill(reference, args, ownerSessionId);
+      const prompt = args.trim() || `Apply the "${reference.name}" skill.`;
+      const contexts = [{
+        id: invoked.id,
+        kind: "skill" as const,
+        name: reference.name,
+        digest: invoked.digest,
+        content: invoked.content,
+        invocationId,
+      }];
+      const modelContent = buildExtensionModelContent(prompt, contexts);
+      const visibleContent = visible?.trim() || prompt;
+      if (sessionAdapter) {
+        await sendMessage(visibleContent, { modelContent });
+      } else {
+        await chatStore.getState().sendMessage(visibleContent, { modelContent });
+      }
+      useExtensionsStore.getState().forgetInvocation(invocationId);
     },
     createLoop: async ({
       intervalCount,
@@ -6997,21 +7775,50 @@ function ChatBubble({
     emitRuntimeEvent: slashRecordRuntimeEvent,
   };
 
-  const dispatchDraftSlashCommand = async (input: string) => {
+  const dispatchDraftSlashCommand = async (submission: ReturnType<typeof composerSlashSubmission>) => {
+    if (slashSubmissionInFlightRef.current) return;
+    slashSubmissionInFlightRef.current = true;
     const restoreDraft = draft;
-    const restoreCommand = stagedCommand;
+    const restoreCommands = stagedCommands;
+    const restoreInvocations = validStagedInvocations;
+    const key = JSON.stringify([submission.visibleMessage, submission.commands.map(({ input }) => input)]);
+    const previous = slashSubmissionProgressRef.current;
+    const progress = previous?.draftKey === draftKey && previous.key === key
+      ? previous : { draftKey, key, next: 0, forwarded: [] as string[] };
+    const restore = () => {
+      const liveKey = restoreComposer(restoreDraft, restoreCommands, restoreInvocations);
+      // An exact retry can deliver the message without rerunning completed commands.
+      slashSubmissionProgressRef.current = progress.next > 0 ? { ...progress, draftKey: liveKey } : null;
+    };
     clearDraft(draftKey);
+    clearStagedInvocations(draftKey);
     setHistoryIndex(null);
     try {
-      const result = await dispatchSlashCommand(input, slashContext);
-      if (result.forwardMessage) await sendMessage(result.forwardMessage);
-      if (!result.handled || result.keepInput) {
-        restoreComposer(restoreDraft, restoreCommand);
+      const completed = await dispatchComposerSlashSubmission(
+        submission,
+        slashContext,
+        progress,
+        async (content, modelContent) => {
+          const options = modelContent === undefined ? undefined : { modelContent };
+          if (isStreaming) {
+            const queued = await chatStore.getState().queueInput(content, options);
+            if (!queued) throw new Error("The message could not be queued.");
+          } else {
+            await sendMessage(content, options);
+          }
+        },
+        smartPasteAttachments.length > 0,
+      );
+      if (!completed) {
+        restore();
+        return;
       }
-      return result;
+      slashSubmissionProgressRef.current = null;
     } catch (error) {
-      restoreComposer(restoreDraft, restoreCommand);
-      throw error;
+      restore();
+      setSendError(describeError(error));
+    } finally {
+      slashSubmissionInFlightRef.current = false;
     }
   };
 
@@ -7033,45 +7840,211 @@ function ChatBubble({
     const caret = composerRef.current?.getCaretOffset() ?? composerCaret;
     const activeToken = extractActiveSlashToken(draft, caret);
     if (activeToken && activeToken.tokenStart > 0) {
-      const replacement = replaceActiveSlashToken(draft, caret, slashStageText(command));
-      setStagedCommand(null);
-      setDraft(replacement.draft);
+      const replacement = replaceStagedExtensionRange(
+        draft,
+        validStagedInvocations,
+        activeToken.tokenStart,
+        activeToken.tokenEnd,
+        slashStageText(command),
+      );
+      setStagedInvocations(draftKey, replacement.invocations);
+      setDraft(replacement.text);
       setComposerCaret(replacement.caret);
-      composerRef.current?.setPlainText(replacement.draft, { caret: replacement.caret });
+      composerRef.current?.setPlainText(replacement.text, { caret: replacement.caret });
       composerRef.current?.focus();
+      setPickerDismissed(false);
       return;
     }
     // The command becomes the chip; args the user already typed survive as the
     // free-text draft.
-    const args = draft.replace(/^\s*\/\S*\s*/, "");
-    setStagedCommand(command);
+    const firstSlash = /^\s*\/\S*\s*/.exec(draft)?.[0] ?? "";
+    const replacement = replaceStagedExtensionRange(draft, validStagedInvocations, 0, firstSlash.length, "");
+    const args = replacement.text;
+    setStagedCommands([...stagedCommands, command]);
+    setStagedInvocations(draftKey, replacement.invocations);
     setDraft(args);
     setComposerCaret(args.length);
     composerRef.current?.setPlainText(args, { caret: args.length });
     composerRef.current?.focus();
+    setPickerDismissed(false);
   };
 
-
-  /** Effective outgoing text: staged chip token + free-text draft. */
-  const composeOutgoing = () => {
-    const trimmed = draft.trim();
-    if (!stagedCommand) return trimmed;
-    const token = slashChipToken(stagedCommand);
-    return trimmed ? `${token} ${trimmed}` : token;
+  const stageExtensionEntry = (entry: ExtensionEntry, activeToken: ReturnType<typeof extractActiveInvocationToken>) => {
+    const caret = composerRef.current?.getCaretOffset() ?? composerCaret;
+    const name = qualifiedExtensionName(entry);
+    const visibleName = displayExtensionName(entry, extensionEntries);
+    const selected: Omit<StagedExtensionReference, "start" | "end"> = {
+      id: entry.id,
+      kind: entry.kind,
+      namespace: entry.namespace,
+      name,
+      tokenText: entry.kind === "skill" ? `$${visibleName}` : `/${name}`,
+      digest: entry.digest,
+      registryRevision: entry.registryRevision,
+      invocationId: crypto.randomUUID(),
+    };
+    const result = insertStagedExtensionToken(
+      draft,
+      validStagedInvocations,
+      activeToken?.tokenStart ?? caret,
+      activeToken?.tokenEnd ?? caret,
+      selected,
+    );
+    setStagedInvocations(draftKey, result.invocations);
+    setDraft(result.text);
+    setComposerCaret(result.caret);
+    composerRef.current?.setPlainText(result.text, { caret: result.caret });
+    composerRef.current?.focus();
+    setPickerDismissed(false);
   };
+
+  const selectSlashPaletteItem = (item: (typeof slashMatches)[number]) => {
+    if (item.availability !== "ready") return;
+    if (item.builtin) stageSlashCommand(item.builtin);
+    else if (item.extension) stageExtensionEntry(item.extension, activeSlashToken);
+  };
+
+  const selectSkillPaletteItem = (item: (typeof skillMatches)[number]) => {
+    if (item.availability === "ready" && item.extension) {
+      stageExtensionEntry(item.extension, activeSkillToken);
+    }
+  };
+
+  const prepareExtensionSubmission = async (): Promise<{
+    modelContent: string;
+    invocationIds: string[];
+  }> => {
+    const references = validStagedInvocations;
+    let content = draft;
+    for (const reference of [...references].sort((left, right) => right.start - left.start)) {
+      content = `${content.slice(0, reference.start)}${content.slice(reference.end)}`;
+    }
+    content = content.trim();
+    const contexts: ExtensionContextPayload[] = [];
+    const commandReferences = references.filter((reference) => reference.kind === "command");
+    const selectedSkills = references.filter((reference) => reference.kind === "skill");
+    const dependencies = new Map<string, StagedExtensionReference>();
+
+    for (const reference of commandReferences) {
+      const expansion = await useExtensionsStore.getState().expandCommand(reference, content);
+      contexts.push({
+        id: reference.id,
+        kind: "command",
+        name: reference.name,
+        digest: reference.digest,
+        content: expansion.expanded,
+        invocationId: reference.invocationId,
+      });
+      const snapshot = useExtensionsStore.getState().snapshot ?? await useExtensionsStore.getState().refresh();
+      for (const id of expansion.skills) {
+        if (selectedSkills.some((skill) => skill.id === id) || dependencies.has(id)) continue;
+        const entry = snapshot.entries.find((candidate) => candidate.id === id && candidate.kind === "skill");
+        if (!entry) throw new Error(`Command ${reference.name} requires unavailable skill ${id}.`);
+        const name = qualifiedExtensionName(entry);
+        dependencies.set(id, {
+          id: entry.id,
+          kind: "skill",
+          namespace: entry.namespace,
+          name,
+          tokenText: `$${name}`,
+          digest: entry.digest,
+          registryRevision: entry.registryRevision,
+          invocationId: `${reference.invocationId ?? "command"}:dependency:${entry.id}`,
+          start: 0,
+          end: 0,
+        });
+      }
+    }
+
+    const skillReferences = [...selectedSkills, ...dependencies.values()];
+    const invocationIds = skillReferences.flatMap((reference) => reference.invocationId ? [reference.invocationId] : []);
+    if (skillReferences.length > 0) {
+      const sessionId = chatStore.getState().sessionId ?? await chatStore.getState().ensureSession();
+      for (const reference of skillReferences) {
+        const result = await useExtensionsStore.getState().invokeSkill(reference, content, sessionId);
+        contexts.push({
+          id: result.id,
+          kind: "skill",
+          name: reference.name,
+          digest: result.digest,
+          content: result.content,
+          invocationId: reference.invocationId,
+        });
+      }
+    }
+    return { modelContent: buildExtensionModelContent(content, contexts), invocationIds };
+  };
+
 
   const handleSubmit = async (event?: FormEvent) => {
     event?.preventDefault();
+    if (slashSubmissionInFlightRef.current) return;
     setSendError(null);
-    const outgoing = composeOutgoing();
-    if (isStreaming) {
-      // STEER-001: /interrupt <message> is dispatchable mid-stream — it feeds
-      // The command handler applies hard-cancel semantics for interrupt and
-      // injection-only semantics for steer.
-      if (/^\/(?:interrupt|steer)\s+\S/.test(outgoing)) {
-        await dispatchDraftSlashCommand(outgoing);
+    const submission = composerSlashSubmission(draft, stagedCommands.map((definition) => ({
+      definition,
+      token: slashChipToken(definition),
+    })), slashSkillCommands);
+    const outgoing = submission.visibleMessage;
+    const hasSlashCommands = submission.commands.length > 0;
+    if (stagedInvocations.length !== validStagedInvocations.length) {
+      setSendError("A staged extension token no longer matches this draft. Remove it and select the extension again.");
+      return;
+    }
+    // The store refuses a new Main message until Project or Just Chatting is
+    // selected. Reject it *before* the composer clears its draft: restoring in
+    // the catch path races Lexical's controlled-value reconciliation and can
+    // leave the editor empty even though the send never happened. Host slash
+    // commands can still run before a workspace is chosen.
+    if (
+      !sessionAdapter &&
+      !chatStore.getState().incognito &&
+      chatStore.getState().workspaceSelection === "unselected" &&
+      (validStagedInvocations.length > 0 || !hasSlashCommands || Boolean(submission.message) || smartPasteAttachments.length > 0)
+    ) {
+      setSendError("Choose a project or Just Chatting before starting this session.");
+      return;
+    }
+    if (validStagedInvocations.length > 0) {
+      if (hasSlashCommands) {
+        setSendError("Send built-in slash commands separately from selected extensions.");
         return;
       }
+      if (extensionSubmissionInFlightRef.current) return;
+      extensionSubmissionInFlightRef.current = true;
+      const restoreDraft = draft;
+      const restoreCommands = stagedCommands;
+      const restoreInvocations = validStagedInvocations;
+      try {
+        const prepared = await prepareExtensionSubmission();
+        if (isStreaming) {
+          const queued = await chatStore.getState().queueInput(outgoing, { modelContent: prepared.modelContent });
+          if (!queued) throw new Error("The extension message could not be queued.");
+        } else {
+          await sendMessage(outgoing, { modelContent: prepared.modelContent });
+        }
+        clearDraft(draftKey);
+        clearStagedInvocations(draftKey);
+        setHistoryIndex(null);
+        composerRef.current?.setPlainText("", { caret: 0 });
+        for (const invocationId of prepared.invocationIds) {
+          useExtensionsStore.getState().forgetInvocation(invocationId);
+        }
+      } catch (error) {
+        restoreComposer(restoreDraft, restoreCommands, restoreInvocations);
+        setSendError(describeError(error));
+      } finally {
+        extensionSubmissionInFlightRef.current = false;
+      }
+      return;
+    }
+    const runsWhileBusy = hasStagedCommands || submission.commands.some(({ definition }) => definition.metadata.argumentShape === "none") ||
+      /^\/(?:stop|resume|goal)(?:\s|$)/i.test(outgoing) || /^\/(?:interrupt|steer)\s+\S/.test(outgoing);
+    if (hasSlashCommands && (!isStreaming || runsWhileBusy)) {
+      await dispatchDraftSlashCommand(submission);
+      return;
+    }
+    slashSubmissionProgressRef.current = null;
+    if (isStreaming) {
       // Submitting while busy PARKS the message; it does not stop the turn.
       //
       // This used to call `stopActive()`, so adding a note to running work
@@ -7089,62 +8062,28 @@ function ChatBubble({
       const queued = await chatStore.getState().queueInput(outgoing);
       if (queued) {
         clearDraft(draftKey);
-        setStagedCommand(null);
+        clearStagedInvocations(draftKey);
         setHistoryIndex(null);
         composerRef.current?.setPlainText("", { caret: 0 });
       }
       return;
     }
     if (!outgoing && smartPasteAttachments.length === 0) return;
-    // A slash command is a command because of what it is, not where it sits.
-    // Resolving against the registry — rather than testing for a leading "/" —
-    // is what lets `check the repo then /some-skill ship it` reach that skill
-    // instead of describing itself to the model. The token is lifted
-    // out and the remaining prose becomes the command's arguments, which is
-    // exactly what a staged chip already does.
-    // Several commands in one message run left to right, each with the prose
-    // that follows it. If one refuses, the composer is restored and the rest
-    // are not run — a refusal must never swallow what the user typed.
-    const embedded = findEmbeddedSlashCommands(outgoing, slashSkillCommands);
-    if (embedded.length > 0) {
-      const restoreDraft = draft;
-      const restoreCommand = stagedCommand;
-      clearDraft(draftKey);
-      setHistoryIndex(null);
-      try {
-        for (const entry of embedded) {
-          const input = entry.rest ? `${entry.token} ${entry.rest}` : entry.token;
-          // A command written inside a sentence stays part of that sentence in
-          // the transcript. Only its arguments have the token lifted out —
-          // stripping it from the message itself rewrote what the user said.
-          const result = await dispatchSlashCommand(input, {
-            ...slashContext,
-            visibleMessage: entry.tokenStart > 0 ? outgoing : undefined,
-          });
-          if (result.forwardMessage) await sendMessage(result.forwardMessage);
-          if (!result.handled || result.keepInput) {
-            restoreComposer(restoreDraft, restoreCommand);
-            return;
-          }
-        }
-        return;
-      } catch (error) {
-        restoreComposer(restoreDraft, restoreCommand);
-        setSendError(describeError(error));
-        return;
-      }
-    }
     const restoreDraft = draft;
-    const restoreCommand = stagedCommand;
+    const restoreCommands = stagedCommands;
+    const restoreInvocations = validStagedInvocations;
     clearDraft(draftKey);
+    clearStagedInvocations(draftKey);
     setHistoryIndex(null);
     try {
       await sendMessage(outgoing);
     } catch (error) {
-      restoreComposer(restoreDraft, restoreCommand);
+      restoreComposer(restoreDraft, restoreCommands, restoreInvocations);
       setSendError(describeError(error));
     }
   };
+
+  handleSubmitRef.current = () => { void handleSubmit(); };
 
   const handleKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
     // Any key other than the history arrows means the user is editing again —
@@ -7155,13 +8094,13 @@ function ChatBubble({
     // SLASH-CHIP-001: the chip deletes as a unit — Backspace at the very start
     // of the draft removes the whole staged command, never a letter of it.
     if (
-      stagedCommand &&
+      hasStagedCommands &&
       event.key === "Backspace" &&
       composerCaret === 0 &&
       composerSelectionCollapsed
     ) {
       event.preventDefault();
-      setStagedCommand(null);
+      setStagedCommands(stagedCommands.slice(0, -1));
       return;
     }
     if (agentMention?.target && event.key === "Tab" && !event.shiftKey) {
@@ -7192,6 +8131,29 @@ function ChatBubble({
         return;
       }
     }
+    if (skillMatches.length > 0) {
+      if (event.key === "ArrowDown") {
+        event.preventDefault();
+        setSkillSelectedIndex((index) => (index + 1) % skillMatches.length);
+        return;
+      }
+      if (event.key === "ArrowUp") {
+        event.preventDefault();
+        setSkillSelectedIndex((index) => (index - 1 + skillMatches.length) % skillMatches.length);
+        return;
+      }
+      if (event.key === "Escape") {
+        event.preventDefault();
+        setPickerDismissed(true);
+        return;
+      }
+      if (event.key === "Tab" || (event.key === "Enter" && !event.shiftKey)) {
+        event.preventDefault();
+        const item = skillMatches[skillSelectedIndex] ?? skillMatches[0];
+        selectSkillPaletteItem(item);
+        return;
+      }
+    }
     if (slashMatches.length > 0) {
       if (event.key === "ArrowDown") {
         event.preventDefault();
@@ -7205,37 +8167,58 @@ function ChatBubble({
       }
       if (event.key === "Escape") {
         event.preventDefault();
-        setDraft("");
+        setPickerDismissed(true);
         return;
       }
       if (event.key === "Tab") {
         event.preventDefault();
-        const command = slashMatches[slashSelectedIndex] ?? slashMatches[0];
-        if (!slashDraftHasArgs()) stageSlashCommand(command);
+        selectSlashPaletteItem(slashMatches[slashSelectedIndex] ?? slashMatches[0]);
         return;
       }
       if (event.key === "Enter" && !event.shiftKey) {
         event.preventDefault();
-        const command = slashMatches[slashSelectedIndex] ?? slashMatches[0];
+        const item = slashMatches[slashSelectedIndex] ?? slashMatches[0];
         // SLASH-STAGE-001: Enter completes the highlighted command into the
         // composer; once the draft already carries the full command (or the
         // user typed args), Enter submits it through the normal send path.
-        if (slashDraftHasArgs() || draft.trim() === slashStageText(command).trim()) {
+        if (!hasStagedCommands && item.builtin && (slashDraftHasArgs() || draft.trim() === slashStageText(item.builtin).trim())) {
           void handleSubmit();
           return;
         }
-        stageSlashCommand(command);
+        selectSlashPaletteItem(item);
         return;
       }
+    }
+    // Tab or Right Arrow temporarily copies the ghost suggestion into the
+    // editable draft; it does NOT dismiss the stored suggestion. If the user
+    // deletes the accepted draft, the same muted suggestion must reappear.
+    // Sending a user turn or explicitly dismissing the suggestion retires it.
+    // Slash/skill/mention pickers take precedence; modified arrows and browser
+    // navigation shortcuts retain their normal behavior.
+    if (composerSuggestion &&
+        (event.key === "Tab" || event.key === "ArrowRight") &&
+        !event.shiftKey && !event.ctrlKey && !event.altKey && !event.metaKey) {
+      event.preventDefault();
+      setDraft(composerSuggestion);
+      setComposerCaret(composerSuggestion.length);
+      composerRef.current?.setPlainText(composerSuggestion, { caret: composerSuggestion.length });
+      composerRef.current?.focus();
+      return;
+    }
+    if (composerSuggestion && event.key === "Escape") {
+      event.preventDefault();
+      if (sessionId) useComposerSuggestionStore.getState().dismiss(sessionId);
+      return;
     }
     // Composer history recall: with no popup open and no staged chip, ArrowUp
     // at the very start of the draft walks back through previously sent prompts;
     // ArrowDown walks forward, and past the newest entry restores the draft that
     // was in progress when history browsing began.
-    if (!stagedCommand && (event.key === "ArrowUp" || event.key === "ArrowDown")) {
+    if (!hasStagedCommands && (event.key === "ArrowUp" || event.key === "ArrowDown")) {
       const atStart = composerCaret === 0 && composerSelectionCollapsed;
       const atEnd = composerCaret === draft.length && composerSelectionCollapsed;
       const applyRecall = (text: string) => {
+        clearStagedInvocations(draftKey);
         setDraft(text);
         setComposerCaret(text.length);
         composerRef.current?.setPlainText(text, { caret: text.length });
@@ -7270,11 +8253,11 @@ function ChatBubble({
 
   const insertDraftText = (text: string) => {
     const caret = composerRef.current?.getCaretOffset() ?? composerCaret;
-    const nextDraft = `${draft.slice(0, caret)}${text}${draft.slice(caret)}`;
-    const nextCaret = caret + text.length;
-    setDraft(nextDraft);
-    setComposerCaret(nextCaret);
-    composerRef.current?.setPlainText(nextDraft, { caret: nextCaret });
+    const result = replaceStagedExtensionRange(draft, validStagedInvocations, caret, caret, text);
+    setStagedInvocations(draftKey, result.invocations);
+    setDraft(result.text);
+    setComposerCaret(result.caret);
+    composerRef.current?.setPlainText(result.text, { caret: result.caret });
     composerRef.current?.focus();
   };
 
@@ -7326,15 +8309,46 @@ function ChatBubble({
         if (!transcript) return;
         const merged = draft.trim() ? `${draft.trim()} ${transcript}` : transcript;
         if (tts.state?.settings.sttAutoSend && !isStreaming) {
+          if (validStagedInvocations.length > 0 || hasStagedCommands || findEmbeddedSlashCommands(draft, slashSkillCommands).length > 0) {
+            const separator = draft.length > 0 && !/\s$/.test(draft) ? " " : "";
+            const updated = replaceStagedExtensionRange(
+              draft,
+              validStagedInvocations,
+              draft.length,
+              draft.length,
+              `${separator}${transcript}`,
+            );
+            setStagedInvocations(draftKey, updated.invocations);
+            setDraft(updated.text);
+            setComposerCaret(updated.caret);
+            composerRef.current?.setPlainText(updated.text, { caret: updated.caret });
+            window.requestAnimationFrame(() => handleSubmitRef.current());
+            return;
+          }
           setDraft("");
           try {
             await sendMessage(merged);
           } catch (error) {
-            restoreComposer(merged, null);
+            restoreComposer(merged, []);
             setSendError(describeError(error));
           }
         } else {
-          setDraft(merged);
+          if (validStagedInvocations.length > 0 || hasStagedCommands || findEmbeddedSlashCommands(draft, slashSkillCommands).length > 0) {
+            const separator = draft.length > 0 && !/\s$/.test(draft) ? " " : "";
+            const updated = replaceStagedExtensionRange(
+              draft,
+              validStagedInvocations,
+              draft.length,
+              draft.length,
+              `${separator}${transcript}`,
+            );
+            setStagedInvocations(draftKey, updated.invocations);
+            setDraft(updated.text);
+            setComposerCaret(updated.caret);
+            composerRef.current?.setPlainText(updated.text, { caret: updated.caret });
+          } else {
+            setDraft(merged);
+          }
           window.requestAnimationFrame(() => composerRef.current?.focus());
         }
       } catch (error) {
@@ -7361,20 +8375,52 @@ function ChatBubble({
     void handleVoiceInput();
   };
 
-  const attachFolderSource = async () => {
+  const addingWorkspaceFolderRef = useRef(false);
+  const addWorkspaceFolderFromComposer = async (access: "read" | "write") => {
+    if (addingWorkspaceFolderRef.current) return;
     if (!hasTauriRuntime()) {
-      setSendError("Attaching a folder needs the desktop app.");
+      setSendError("Adding a workspace folder needs the desktop app.");
       return;
     }
+    const initial = chatStore.getState();
+    if (initial.workspaceSelection !== "project" || !initial.workspaceRoot) {
+      setSendError("Select a project before adding read-only or read/write workspace folders.");
+      return;
+    }
+    addingWorkspaceFolderRef.current = true;
     try {
-      const picked = await invoke<string | string[] | null>("plugin:dialog|open", {
-        options: { directory: true, multiple: false, title: "Attach a folder" },
-      });
-      const path = Array.isArray(picked) ? picked[0] ?? null : picked;
+      const path = await pickProjectRootFolder(access === "read"
+        ? TRACKED_FOLDER_ADD_TITLE
+        : "Add read/write folder to this workspace");
       if (!path) return;
-      await addSmartPasteAttachment(folderSourceText(path), folderSourceLabel(path));
+      const live = chatStore.getState();
+      if (live.sessionId !== initial.sessionId || live.workspaceSelection !== "project" || live.workspaceRoot !== initial.workspaceRoot) {
+        throw new Error("The active project changed while selecting the folder. Retry from the intended session.");
+      }
+      let ownerSessionId = live.sessionId;
+      if (!ownerSessionId) {
+        ownerSessionId = await live.ensureSession();
+        await adoptBlankCodeModeStore(surfaceCodeMode, ownerSessionId);
+      }
+      const status = await sessionWorkspaceStatus(ownerSessionId);
+      // A newly chosen project is pre-bind: status.projectRoot remains null
+      // until its first execution assignment. Both folder APIs explicitly
+      // authorize Main's persisted selected root before that first turn.
+      if (status.ownerKind !== "main_session" || (status.projectRoot && !sameWorkspacePath(status.projectRoot, initial.workspaceRoot))) {
+        throw new Error("Additional folders require a Main session with a selected project.");
+      }
+      if (chatStore.getState().sessionId !== ownerSessionId || chatStore.getState().workspaceRoot !== initial.workspaceRoot) {
+        throw new Error("The active session changed before the folder could be added.");
+      }
+      if (access === "read") await trackedFoldersAdd(ownerSessionId, path);
+      else await addAdditionalWritableLocation(ownerSessionId, path);
+      // Show the same folder row and removal controls as Project Folder's Read/Write buttons.
+      await openPanelDocked("projectRoot", ownerSessionId);
+      setSendError(null);
     } catch (error) {
       setSendError(describeError(error));
+    } finally {
+      addingWorkspaceFolderRef.current = false;
     }
   };
 
@@ -7405,11 +8451,19 @@ function ChatBubble({
     ).catch((error) => setSendError(describeError(error)));
   };
 
-  const handleComposerChange = useCallback((text: string, selection: { caret: number; collapsed: boolean }) => {
+  const handleComposerChange = useCallback((
+    text: string,
+    selection: { caret: number; collapsed: boolean },
+    invocations: StagedExtensionReference[],
+  ) => {
+    // Typing temporarily hides the ghost text. Do not destroy the suggestion:
+    // clearing a draft should reveal it again until accepted or dismissed.
     setDraft(text);
+    setStagedInvocations(draftKey, invocations);
     setComposerCaret(selection.caret);
     setComposerSelectionCollapsed(selection.collapsed);
-  }, [setDraft]);
+    setPickerDismissed(false);
+  }, [setDraft, setStagedInvocations, draftKey]);
   const handleKeyDownRef = useRef<(event: KeyboardEvent<HTMLDivElement>) => void>(() => undefined);
   const handlePasteRef = useRef<(event: globalThis.ClipboardEvent) => boolean>(() => false);
   const handleDropRef = useRef<(event: DragEvent<HTMLDivElement>) => void>(() => undefined);
@@ -7435,15 +8489,32 @@ function ChatBubble({
           </PopMotion>
         )}
       </AnimatePresence>
-      <SmartPasteModal onInsert={insertDraftText} />
+      <SmartPasteModal onInsert={insertDraftText} onSummarized={setPreviewAttachment} />
+      {issuePublishingSession && <ContributionIssueModal
+        sessionId={issuePublishingSession}
+        onClose={() => setIssuePublishingSession(null)}
+      />}
       {previewAttachment && <AttachmentPreview attachment={previewAttachment} onClose={() => setPreviewAttachment(null)} />}
       <AnimatePresence>
         {slashMatches.length > 0 && (
           <PopMotion className="w-full max-w-[988px]">
             <SlashCommandPopup
-              commands={slashMatches}
+              items={slashMatches}
+              prefix="/"
               selectedIndex={slashSelectedIndex}
-              onSelect={(command) => stageSlashCommand(command)}
+              onSelect={selectSlashPaletteItem}
+            />
+          </PopMotion>
+        )}
+      </AnimatePresence>
+      <AnimatePresence>
+        {skillMatches.length > 0 && (
+          <PopMotion className="w-full max-w-[988px]">
+            <SlashCommandPopup
+              items={skillMatches}
+              prefix="$"
+              selectedIndex={skillSelectedIndex}
+              onSelect={selectSkillPaletteItem}
             />
           </PopMotion>
         )}
@@ -7487,6 +8558,26 @@ function ChatBubble({
         />
       )}
       <div ref={composerControlRowRef} data-composer-control-row={composerControlLayout} className="w-full min-w-0 max-w-[988px]">
+      <AnimatePresence initial={false}>
+        {activeSessionGoal && (
+          <motion.div
+            key={sessionId ?? "unsaved"}
+            className="mx-auto w-[86%] overflow-hidden max-[600px]:w-[94%]"
+            initial={{ height: 0, opacity: 0, y: 12 }}
+            animate={{ height: "auto", opacity: 1, y: 0 }}
+            exit={{ height: 0, opacity: 0, y: 12 }}
+            transition={{ duration: 0.2, ease: "easeOut" }}
+          >
+            <SessionGoalStrip
+              goal={activeSessionGoal}
+              timer={sessionGoalTimer}
+              onEdit={editSessionGoal}
+              onPause={setSessionGoalPaused}
+              onRemove={() => setSessionGoal(null)}
+            />
+          </motion.div>
+        )}
+      </AnimatePresence>
       <form
         data-chat-bubble="true"
         data-chat-mode={mode}
@@ -7498,43 +8589,58 @@ function ChatBubble({
           if (!event.currentTarget.contains(event.relatedTarget)) setIsComposerFocused(false);
         }}
         onFocus={() => setIsComposerFocused(true)}
-        onMouseDown={() => setIsComposerFocused(true)}
+        onMouseDown={(event) => {
+          if (!(event.target instanceof Element) || !isComposerBackgroundTarget(event.target)) return;
+          // A click on unused composer space must focus this editor instead
+          // of leaving the previous pane's Lexical contenteditable active.
+          event.preventDefault();
+          composerRef.current?.focus();
+        }}
         className="w-full min-w-0 rounded-[var(--r-lg)] border bg-[var(--glass-bg-strong)] px-3.5 pb-3 pt-3.5 backdrop-blur-[40px] outline-none transition-[border-color,box-shadow] duration-[250ms] ease-in-out"
         style={composerStyle}
       >
         <input ref={fileInputRef} data-composer-file-input type="file" multiple className="hidden" onChange={handleFileInputChange} />
-        {/* The Workspace's Sources "+" reaches this composer's attachments
-            through these two hidden controls, so a source added there lands
-            exactly where a paperclip click would put it. */}
-        <button type="button" hidden data-composer-folder-attach onClick={() => void attachFolderSource()} />
-        {stagedCommand && (
-          <div className="mb-2 flex items-center gap-2">
-            <span
-              data-slash-command-chip={stagedCommand.name}
-              title={stagedCommand.description}
-              className="mono inline-flex items-center gap-1.5 rounded-panel border border-[rgba(var(--mode-accent-rgb),0.42)] bg-[rgba(var(--mode-accent-rgb),0.1)] px-2 py-1 text-ui font-bold text-[var(--mode-accent)]"
-            >
-              {slashChipToken(stagedCommand)}
-              <button
-                type="button"
-                aria-label={`Remove ${slashChipToken(stagedCommand)}`}
-                onClick={() => {
-                  setStagedCommand(null);
-                  composerRef.current?.focus();
-                }}
-                className="flex items-center text-[var(--mode-accent)] opacity-70 hover:opacity-100"
+        {/* The Workspace's Sources "+" uses the same session-owned read/write
+            registration as Project Folder, never Smart Paste text. */}
+        <button type="button" hidden data-composer-folder-read onClick={() => void addWorkspaceFolderFromComposer("read")} />
+        <button type="button" hidden data-composer-folder-write onClick={() => void addWorkspaceFolderFromComposer("write")} />
+        {hasStagedCommands && (
+          <div className="mb-2 flex flex-wrap items-center gap-2" aria-label="Commands to run on send">
+            {stagedCommands.map((command, index) => (
+              <span
+                key={`${command.name}:${index}`}
+                data-slash-command-chip={command.name}
+                title={command.description}
+                className="mono inline-flex items-center gap-1.5 rounded-panel border border-[rgba(var(--mode-accent-rgb),0.42)] bg-[rgba(var(--mode-accent-rgb),0.1)] px-2 py-1 text-ui font-bold text-[var(--mode-accent)]"
               >
-                <X size={11} strokeWidth={2.4} />
-              </button>
-            </span>
-            <span className="truncate text-meta font-semibold text-[var(--text-muted)]">{stagedCommand.description}</span>
+                {slashChipToken(command)}
+                <button
+                  type="button"
+                  aria-label={`Remove ${slashChipToken(command)}`}
+                  onClick={() => {
+                    setStagedCommands(stagedCommands.filter((_, position) => position !== index));
+                    composerRef.current?.focus();
+                  }}
+                  className="flex items-center text-[var(--mode-accent)] opacity-70 hover:opacity-100"
+                >
+                  <X size={11} strokeWidth={2.4} />
+                </button>
+              </span>
+            ))}
+            {stagedCommands.length === 1 && (
+              <span className="truncate text-meta font-semibold text-[var(--text-muted)]">{stagedCommands[0].description}</span>
+            )}
           </div>
         )}
         <ChatComposerEditor
+          key={draftKey}
           ref={composerRef}
           value={draft}
           placeholder={isEmptySession ? "what are we breaking today" : ""}
+          suggestion={composerSuggestion}
           slashCommands={slashSkillCommands}
+          extensionEntries={extensionEntries}
+          stagedInvocations={validStagedInvocations}
           mentionAgents={mentionAgents}
           onChange={handleComposerChange}
           onKeyDown={stableHandleKeyDown}
@@ -7544,10 +8650,17 @@ function ChatBubble({
         />
 
         <SttWaveIndicator recording={isRecording} busy={voiceBusy} level={micLevel} />
+        {providerWaiting && (
+          <div role="status" className="text-meta text-[var(--text-secondary)]">
+            Provider unavailable — automatically retrying. Completed work is preserved.
+          </div>
+        )}
         {sendError && <div className="mb-2 text-body font-semibold text-[var(--status-red)]">{sendError}</div>}
         <MemoizedChatComposerControlRow
           fileInputRef={fileInputRef}
           voiceInputRef={voiceInputRef}
+          onAddFolder={(access) => void addWorkspaceFolderFromComposer(access)}
+          onOpenModelCenter={onOpenModelCenter}
           mode={mode}
           onModeChange={onModeChange}
           compact={composerControlLayout !== "full"}
@@ -7677,9 +8790,11 @@ function ComposerSmartPasteCards({
                   draggable={false}
                 />
               </button>
-              <span className="mono pointer-events-none absolute bottom-1 left-1 rounded-control bg-[rgba(16,16,18,0.85)] px-1.5 py-0.5 text-micro font-semibold uppercase tracking-[0.8px] text-[var(--mode-accent)]">
-                {badge}
-              </span>
+              {(attachment.kind === "painting" || attachment.kind === "browser-element") && (
+                <span className="mono pointer-events-none absolute bottom-1 left-1 rounded-control bg-[rgba(16,16,18,0.85)] px-1.5 py-0.5 text-micro font-semibold uppercase tracking-[0.8px] text-[var(--mode-accent)]">
+                  {badge}
+                </span>
+              )}
             </div>
           );
         }
@@ -7702,7 +8817,7 @@ function ComposerSmartPasteCards({
               className="flex h-[104px] w-[150px] flex-col overflow-hidden rounded-surface border border-[var(--glass-border)] bg-[rgba(22,22,25,0.6)] p-2 text-left transition hover:border-[rgba(var(--mode-accent-rgb),0.5)]"
             >
               <div className="min-h-0 flex-1 overflow-hidden break-words text-micro leading-[1.4] text-[var(--text-secondary)]">
-                {attachment.text.slice(0, 320)}
+                {smartPasteVisiblePreview(attachment).slice(0, 320)}
               </div>
               <div className="mt-1.5 flex shrink-0 items-center gap-1.5">
                 <span className="mono rounded-control border border-[var(--glass-border)] px-1.5 py-0.5 text-micro font-semibold uppercase tracking-[0.8px] text-[var(--text-secondary)]">
@@ -7731,74 +8846,41 @@ function ComposerSmartPasteCards({
 }
 
 function AttachmentPreview({ attachment, onClose }: { attachment: SmartPasteAttachment; onClose: () => void }) {
-  useEffect(() => {
-    const onKeyDown = (event: globalThis.KeyboardEvent) => {
-      if (event.key === "Escape") onClose();
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [onClose]);
-
   // Image attachments (paintings, screenshots) open in a lightbox; text
-  // context opens the full pasted-content modal with size/line metadata.
-  //
-  // Both are bounded by the chat column rather than the window. A docked panel
-  // composites above the app, so a window-wide backdrop would dim everything
-  // except the one region it cannot reach — and the panel would sit on top of
-  // the preview it is supposed to be behind.
+  // context enters the native modal top layer. No neighboring composer or
+  // docked panel can cover the content, even with its own stacking context.
   if (attachment.imageBase64) {
-    return (
-      <div
-        data-attachment-preview
-        data-attachment-preview-kind="image"
-        style={{ right: "var(--chat-reflow-right, 0px)" }}
-        className="fixed bottom-0 left-0 top-0 z-[75] flex flex-col items-center justify-center gap-3 bg-[rgba(11,11,13,0.82)] p-8 backdrop-blur-[6px]"
-        onClick={onClose}
-      >
-        <button
-          type="button"
-          title="Close (Esc)"
-          onClick={onClose}
-          className="absolute right-5 top-5 flex h-8 w-8 items-center justify-center rounded-panel border border-[var(--glass-border)] bg-[rgba(16,16,18,0.7)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-        >
-          <X size={15} />
-        </button>
-        <img
-          src={`data:image/png;base64,${attachment.imageBase64}`}
-          alt={attachment.displayLabel ?? attachment.filename}
-          onClick={(event) => event.stopPropagation()}
-          className="max-h-[80vh] max-w-full rounded-surface border border-[var(--glass-border)] object-contain shadow-[0_28px_72px_rgba(0,0,0,0.6)]"
-          draggable={false}
-        />
-        <div className="mono max-w-full truncate text-body text-[var(--text-secondary)]">
-          {attachment.displayLabel ?? attachment.filename}
-        </div>
-      </div>
-    );
+    return <SharedImageViewer title={attachment.displayLabel ?? attachment.filename}
+      images={[{ src: `data:image/png;base64,${attachment.imageBase64}`,
+        alt: attachment.displayLabel ?? attachment.filename }]}
+      onClose={onClose} />;
   }
-
   const lineCount = attachment.text.split("\n").length;
   const sizeKb = new Blob([attachment.text]).size / 1024;
+  const hasSummary = attachment.mode === "summary" && Boolean(attachment.summary?.trim());
+  const summaryWordCount = hasSummary ? attachment.summary!.trim().split(/\s+/).length : 0;
   return (
-    <div
-      data-attachment-preview
-      data-attachment-preview-kind="text"
-      style={{ right: "var(--chat-reflow-right, 0px)" }}
-      className="fixed bottom-0 left-0 top-0 z-[75] flex items-center justify-center bg-[rgba(11,11,13,0.6)] p-6 backdrop-blur-[6px]"
-      onClick={onClose}
+    <ForegroundDialog
+      ariaLabel={attachment.mode === "summary" && attachment.summary?.trim() ? "Pasted text summary" : "Pasted content"}
+      onClose={onClose}
+      className="h-[min(82dvh,800px)] w-[min(760px,calc(100vw-32px))] p-5"
     >
       <section
-        onClick={(event) => event.stopPropagation()}
-        className="flex max-h-[82vh] w-full max-w-[760px] flex-col rounded-overlay border border-[var(--glass-border-hi)] bg-[rgba(16,16,18,0.97)] p-5 shadow-[0_24px_64px_rgba(0,0,0,0.55)]"
+        data-attachment-preview
+        data-attachment-preview-kind="text"
+        className="flex h-full min-h-0 flex-col"
       >
         <div className="mb-1 flex items-start gap-3">
           <div className="min-w-0 flex-1">
             <div className="truncate text-display font-semibold text-[var(--text-primary)]">
-              {attachment.kind === "painting" ? "Cave Painting context" : "Pasted content"}
+              {attachment.mode === "summary" && attachment.summary?.trim()
+                ? "Pasted text summary"
+                : attachment.kind === "painting" ? "Cave Painting context" : "Pasted content"}
             </div>
             <div className="mono mt-1 text-meta text-[var(--text-muted)]">
+              {hasSummary ? `Summary: ${summaryWordCount.toLocaleString()} words · Original: ` : ""}
               {sizeKb >= 1 ? `${sizeKb.toFixed(2)} KB` : `${attachment.characterCount.toLocaleString()} chars`} ·{" "}
-              {lineCount.toLocaleString()} line{lineCount === 1 ? "" : "s"}
+              {lineCount.toLocaleString()} source line{lineCount === 1 ? "" : "s"}
               {attachment.rag?.status === "ready" ? ` · ${attachment.rag.chunkCount} RAG chunks` : ""}
             </div>
           </div>
@@ -7811,15 +8893,16 @@ function AttachmentPreview({ attachment, onClose }: { attachment: SmartPasteAtta
             <X size={13} />
           </button>
         </div>
-        <pre className="mono mt-3 min-h-0 flex-1 overflow-auto whitespace-pre-wrap rounded-surface border border-[var(--glass-border)] bg-[rgba(28,28,32,0.34)] p-4 text-body leading-[1.6] text-[var(--text-secondary)]">
-          {attachment.text}
-        </pre>
+        <SmartPasteTextPreview attachment={attachment} />
       </section>
-    </div>
+    </ForegroundDialog>
   );
 }
 
-function SmartPasteModal({ onInsert }: { onInsert: (text: string) => void }) {
+function SmartPasteModal({ onInsert, onSummarized }: {
+  onInsert: (text: string) => void;
+  onSummarized: (attachment: SmartPasteAttachment) => void;
+}) {
   const chatStore = useChatHistoryStoreForSurface();
   const modal = chatStore((state) => state.smartPasteModal);
   const closeSmartPaste = chatStore((state) => state.closeSmartPaste);
@@ -7828,6 +8911,11 @@ function SmartPasteModal({ onInsert }: { onInsert: (text: string) => void }) {
   const summarizeSmartPaste = chatStore((state) => state.summarizeSmartPaste);
   const smartPasteError = chatStore((state) => state.smartPasteError);
   const [summarizing, setSummarizing] = useState(false);
+  const pasteButtonRef = useRef<HTMLButtonElement>(null);
+
+  useEffect(() => {
+    if (modal) pasteButtonRef.current?.focus();
+  }, [modal?.openedAt]);
 
   if (!modal) return null;
 
@@ -7839,20 +8927,28 @@ function SmartPasteModal({ onInsert }: { onInsert: (text: string) => void }) {
   const handleSummarize = async () => {
     setSummarizing(true);
     try {
-      await summarizeSmartPaste();
+      const attachment = await summarizeSmartPaste();
+      if (attachment) onSummarized(attachment);
+    } catch (error) {
+      chatStore.setState({ smartPasteError: `Summarization failed: ${describeError(error)}` });
     } finally {
       setSummarizing(false);
     }
   };
 
   return (
-    <div className="fixed inset-0 z-[70] flex items-end justify-center bg-[rgba(11,11,13,0.46)] px-5 pb-[152px] backdrop-blur-[8px]">
+    <ForegroundDialog
+      ariaLabel="Smart Paste"
+      onClose={closeSmartPaste}
+      dismissOnBackdrop={false}
+      className="w-[min(520px,calc(100vw-32px))] p-4"
+    >
       <div
         data-smart-paste-modal
         data-smart-paste-source={modal.source}
         data-smart-paste-sink={modal.sink}
         data-smart-paste-threshold={SMART_PASTE_THRESHOLD}
-        className="w-full max-w-[520px] rounded-overlay border border-[rgba(var(--mode-accent-rgb),0.28)] bg-[rgba(16,16,18,0.94)] p-4 shadow-[0_18px_52px_rgba(0,0,0,0.48)]"
+        className="max-h-[calc(100dvh-64px)] w-full overflow-y-auto"
       >
         <div className="mb-3 flex items-center gap-2">
           <div className="flex h-8 w-8 items-center justify-center rounded-panel border border-[rgba(var(--mode-accent-rgb),0.26)] bg-[rgba(231,229,224,0.09)] text-[var(--mode-accent)]">
@@ -7861,7 +8957,7 @@ function SmartPasteModal({ onInsert }: { onInsert: (text: string) => void }) {
           <div className="min-w-0 flex-1">
             <div className="text-subhead font-semibold text-[var(--text-primary)]">Smart Paste</div>
             <div className="mono mt-0.5 text-meta font-semibold uppercase tracking-[1px] text-[var(--text-secondary)]">
-              {modal.characterCount.toLocaleString()} chars · {modal.source}
+              {modal.characterCount.toLocaleString()} chars · Pasted text
             </div>
           </div>
           <button
@@ -7889,6 +8985,7 @@ function SmartPasteModal({ onInsert }: { onInsert: (text: string) => void }) {
         )}
         <div className="mt-3 flex flex-wrap justify-end gap-2">
           <button
+            ref={pasteButtonRef}
             type="button"
             data-smart-paste-action="paste-as-is"
             onClick={handleInsert}
@@ -7915,7 +9012,7 @@ function SmartPasteModal({ onInsert }: { onInsert: (text: string) => void }) {
           </button>
         </div>
       </div>
-    </div>
+    </ForegroundDialog>
   );
 }
 
@@ -8062,6 +9159,7 @@ function WorkspaceSetupControls({
   const [projectPickerOpen, setProjectPickerOpen] = useState(false);
   const [recentProjectChoices, setRecentProjectChoices] = useState<RecentProject[]>([]);
   const [projectPickerLoading, setProjectPickerLoading] = useState(false);
+  const [projectLanguages, setProjectLanguages] = useState<{ root: string; languages: LanguageKey[]; sources: Record<string, string>; details: Record<string, string | null>; complete: boolean } | null>(null);
   const [busy, setBusy] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const [rootError, setRootError] = useState<string | null>(null);
@@ -8107,6 +9205,29 @@ function WorkspaceSetupControls({
       cancelled = true;
     };
   }, [surfaceSessionId, root]);
+
+  useEffect(() => {
+    if (!surfaceSessionId || !status?.projectRoot) {
+      setProjectLanguages(null);
+      return;
+    }
+    let cancelled = false;
+    setProjectLanguages(null);
+    void detectProjectLanguages(surfaceSessionId).then((result) => {
+      if (!cancelled) {
+        setProjectLanguages({
+          root: status.projectRoot!,
+          languages: result.candidates.map((candidate) => candidate.language),
+          sources: Object.fromEntries(result.tooling.map((tool) => [tool.language, tool.source])),
+          details: Object.fromEntries(result.tooling.map((tool) => [tool.language, tool.detail])),
+          complete: result.complete,
+        });
+      }
+    }).catch(() => {
+      if (!cancelled) setProjectLanguages(null);
+    });
+    return () => { cancelled = true; };
+  }, [surfaceSessionId, status?.projectRoot]);
 
   useEffect(() => {
     if (!projectPickerOpen) return;
@@ -8162,19 +9283,31 @@ function WorkspaceSetupControls({
   const statusKnown = !surfaceSessionId || status !== null;
   const canPickRoot = authoritativeMain && statusKnown && !bound;
   const projectRoot = status ? status.projectRoot : root;
+  const detectedLanguageTitle = projectRoot && projectLanguages && sameWorkspacePath(projectRoot, projectLanguages.root)
+    ? ` Detected languages: ${projectLanguages.languages.map((language) => `${language} (${({ system: "system server", managed: "ready", setup_when_needed: "automatic setup when needed", unavailable: "unavailable" } as Record<string, string>)[projectLanguages.sources[language]] ?? "unknown"}${projectLanguages.sources[language] === "unavailable" && projectLanguages.details[language] ? `: ${projectLanguages.details[language]}` : ""})`).join(", ") || "none"}${projectLanguages.complete ? "." : " (partial scan)."}`
+    : "";
   const label = workspaceSelection === "just_chatting"
     ? "Just Chatting"
     : projectRoot
       ? workspacePrimaryLabel(projectRoot, null).label
       : workspaceAssignmentLabel(status, root);
 
-  const ensureProjectOwner = async () => {
+  const ensureProjectOwner = async (): Promise<string> => {
     let ownerSessionId = chipChatStore.getState().sessionId ?? panelSessionId;
     if (!ownerSessionId) {
       ownerSessionId = await ensureSession();
       await adoptBlankCodeModeStore(surfaceCodeMode, ownerSessionId);
     }
     await refreshStatus(ownerSessionId);
+    return ownerSessionId;
+  };
+
+  const openProjectRootForSelectedMode = async (ownerSessionId: string) => {
+    // This is a presentation preference, not workspace authority. Plain
+    // Caveman leaves the user in chat; the two working modes reveal the tree.
+    if (modeExperiencePolicy(chipChatStore.getState().interactionMode).workspaceInterface === "coding") {
+      await openPanelDocked("projectRoot", ownerSessionId);
+    }
   };
 
   const handleRootClick = () => {
@@ -8200,7 +9333,8 @@ function WorkspaceSetupControls({
       setProjectPickerOpen(false);
       const picked = await pickWorkspaceRoot();
       if (picked) {
-        await ensureProjectOwner();
+        const ownerSessionId = await ensureProjectOwner();
+        await openProjectRootForSelectedMode(ownerSessionId);
       }
     } catch (error) {
       setRootError(workspaceSetupErrorMessage(error));
@@ -8214,7 +9348,8 @@ function WorkspaceSetupControls({
     setProjectPickerOpen(false);
     try {
       await setWorkspaceRoot(workspaceRoot);
-      await ensureProjectOwner();
+      const ownerSessionId = await ensureProjectOwner();
+      await openProjectRootForSelectedMode(ownerSessionId);
     } catch (error) {
       setRootError(workspaceSetupErrorMessage(error));
     }
@@ -8233,6 +9368,7 @@ function WorkspaceSetupControls({
       }
       await selectJustChatting();
       await refreshStatus(ownerSessionId);
+      await openProjectRootForSelectedMode(ownerSessionId);
     } catch (error) {
       setRootError(workspaceSetupErrorMessage(error));
     }
@@ -8375,9 +9511,9 @@ function WorkspaceSetupControls({
         aria-expanded={projectPickerOpen}
         title={
           canPickRoot
-            ? `Project: ${projectTitle}. Select a project.`
+            ? `Project: ${projectTitle}. Select a project.${detectedLanguageTitle}`
             : bound
-              ? `Project: ${projectTitle}. Locked after work starts.`
+              ? `Project: ${projectTitle}. Locked after work starts.${detectedLanguageTitle}`
               : assignment
                 ? `Project: ${projectTitle}. Working in: ${safeEffectiveTitle}.`
                 : projectTitle
@@ -8397,21 +9533,19 @@ function WorkspaceSetupControls({
           data-project-picker="true"
           className="absolute bottom-9 left-0 z-[95] w-[360px] overflow-hidden rounded-overlay border border-[var(--glass-border)] bg-[rgba(16,16,18,0.97)] p-2 shadow-[0_18px_42px_rgba(0,0,0,0.5)] backdrop-blur-[30px]"
         >
-          <div className="px-2 pb-1.5 pt-1 text-micro font-semibold uppercase tracking-[1px] text-[var(--text-muted)]">
-            Recent projects
+          <div className="flex items-center justify-between px-2 pb-1.5 pt-1 text-micro font-semibold uppercase tracking-[1px] text-[var(--text-muted)]">
+            <span>Recent projects</span>
           </div>
           <div className="flex max-h-[250px] flex-col gap-0.5 overflow-y-auto">
             {recentProjectChoices.map((project) => {
-              const selected = Boolean(projectRoot)
-                && projectRoot!.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase()
-                  === project.workspaceRoot.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+              const selected = Boolean(projectRoot) && sameWorkspacePath(projectRoot, project.workspaceRoot);
               return (
                 <button
                   key={project.workspaceRoot}
                   type="button"
                   data-project-picker-recent={project.workspaceRoot}
                   onClick={() => void handleRecentProject(project.workspaceRoot)}
-                  className="flex w-full items-center gap-2 rounded-control px-2 py-2 text-left transition hover:bg-[rgba(255,255,255,0.06)]"
+                  className="flex min-w-0 flex-1 items-center gap-2 rounded-control px-2 py-2 text-left transition hover:bg-[rgba(255,255,255,0.06)]"
                 >
                   <Folder size={14} className="shrink-0 text-[var(--text-muted)]" />
                   <span className="min-w-0 flex-1">
@@ -8864,17 +9998,38 @@ function ReasoningEffortControl({
   const [isOpen, setIsOpen] = useState(false);
   const menuRef = useDismissableMenu<HTMLDivElement>(isOpen, () => setIsOpen(false));
   const chatStore = useChatHistoryStoreForSurface();
-  const preferences = usePreferencesStore((store) => store.preferences);
+  const ownerSessionId = chatStore((state) => uiModelActionSessionId(state));
   const storedForSession = chatStore((state) =>
     role === "subagent" ? state.subagentReasoningEffort : state.cavemanReasoningEffort,
   );
   const setReasoningEffort = chatStore((state) => state.setReasoningEffort);
+  const [reasoningError, setReasoningError] = useState<string | null>(null);
+  const [syncedIdentity, setSyncedIdentity] = useState<string | null>(null);
+  const [syncAttempt, setSyncAttempt] = useState(0);
+
+  // A persisted subscription catalog predating capability discovery can
+  // legitimately list a model but carry no usable reasoning controls. Fetch
+  // the current provider catalog on first use; opening the model picker must
+  // not be a prerequisite for the sub-agent's reasoning choices to appear.
+  const refreshSubscriptionCapability = useSubscriptionStore((state) => state.refreshModels);
+  const subscriptionCatalogHydrated = useSubscriptionStore(
+    (state) => state.modelsHydratedByProvider[providerId] === true,
+  );
+  useEffect(() => {
+    if (route !== "subscription" || !providerId || !modelId || subscriptionCatalogHydrated) return;
+    void refreshSubscriptionCapability({ providerId }).catch(() => undefined);
+  }, [route, providerId, modelId, subscriptionCatalogHydrated, refreshSubscriptionCapability]);
+  const refreshFrontierCapabilities = useFrontierStore((state) => state.refresh);
+  const frontierCatalogHydrated = useFrontierStore((state) => state.hydrated);
+  useEffect(() => {
+    if (route !== "frontier" || !providerId || !modelId || frontierCatalogHydrated) return;
+    void refreshFrontierCapabilities().catch(() => undefined);
+  }, [route, providerId, modelId, frontierCatalogHydrated, refreshFrontierCapabilities]);
 
   const isLocalRoute = route === "local";
-  // OpenRouter models can carry a provider-recorded effort set (the catalog
-  // mirror of what the backend clamps the wire to); narrow the generic set to
-  // exactly what this model honors so the picker never offers a level the
-  // provider would reject.
+  // Keep the original compact composer picker. Only its option source
+  // changes: model-specific values come from the validated capability
+  // metadata, not a generic fallback or a model-name guess.
   const catalog = useModelCatalogStore((state) => state.catalog);
   const catalogModel = isLocalRoute
     ? null
@@ -8885,27 +10040,55 @@ function ReasoningEffortControl({
           modelId,
         )
       ] ?? null;
-  const supportedEfforts = catalogModel?.supportedReasoningEfforts ?? null;
-  const efforts = isLocalRoute ? [] : reasoningEffortsForRoute(route, providerId, modelId, supportedEfforts);
-  const options: string[] = isLocalRoute
-    ? (localCapability ? localReasoningChoices(localCapability) : [])
-    : efforts;
+  const capability = resolveReasoningCapabilityView(route, catalogModel, localCapability, providerId);
+  // The existing composer picker offers discrete choices only. A native
+  // numeric budget is managed in the Model Control Center, not rendered as
+  // new controls in the composer footer.
+  const options = capability.control.kind === "level" ? reasoningPickerOptions(capability.options) : [];
+  const hasThinkingToggle = options.includes("off") || options.includes("on");
+  const firstEffort = options.find((option) => option !== "off" && option !== "on");
+  const modelKey = canonicalModelKey(
+    route === "local" ? "local" : route === "subscription" ? "subscription" : "frontier",
+    route === "local" ? "local" : providerId,
+    modelId,
+  );
+  const routeIdentity = `${ownerSessionId ?? ""}\u0000${role}\u0000${route}\u0000${providerId}\u0000${modelId}`;
+  // The Rust model activation has already restored this model's remembered
+  // selection (or Auto). Reflect that exact effective value; NEVER take the
+  // previous model's session value and write it back under the new model key.
+  // A late response from a previous model/session is ignored on cleanup.
+  useEffect(() => {
+    let live = true;
+    setSyncedIdentity(null);
+    setReasoningError(null);
+    void inferenceGetSessionReasoningEffort(ownerSessionId, role, modelKey).then((value) => {
+      if (!live || uiModelActionSessionId(chatStore.getState()) !== ownerSessionId) return;
+      chatStore.setState(role === "subagent"
+        ? { subagentReasoningEffort: value }
+        : { cavemanReasoningEffort: value });
+      setSyncedIdentity(routeIdentity);
+    }).catch((error) => {
+      if (live) setReasoningError(`Could not restore this model's reasoning: ${describeError(error)}`);
+    });
+    return () => { live = false; };
+  }, [ownerSessionId, role, routeIdentity, modelKey, chatStore, syncAttempt]);
   if (options.length === 0) return null;
 
-  const stored = storedForSession ?? (
-    role === "subagent" ? preferences?.subagentReasoningEffort : preferences?.cavemanReasoningEffort
-  );
+  const synced = syncedIdentity === routeIdentity;
+  const stored = synced ? (storedForSession ?? "") : "";
+
   // Resolve the stored value against the ACTIVE model's capability before any
   // display: a selection made under a different model can never leak here —
   // the same resolution runs again on the wire.
   const effort: string = isLocalRoute && localCapability
     ? displayLocalReasoningChoice(localCapability, stored)
     : displayReasoningEffort(
-        efforts,
+        options,
         stored as ReasoningEffort | undefined,
         modelId,
         catalogModel?.defaultReasoningEffort,
       );
+  const unavailableSelection = reasoningSelectionForControl(capability.control, effort).kind === "retained-unavailable";
   // Unknown values fall back to the capitalized raw string (mirroring
   // localReasoningLabel), so a custom model's configured levels are offered
   // exactly as configured.
@@ -8913,9 +10096,10 @@ function ReasoningEffortControl({
     isLocalRoute ? localReasoningLabel(value) : reasoningEffortLabel(value, providerId);
   const setEffort = (value: string) => {
     setIsOpen(false);
-    void setReasoningEffort(role, value).catch(() => undefined);
+    setReasoningError(null);
+    void setReasoningEffort(role, value, modelKey).catch((error) => setReasoningError(describeError(error)));
   };
-  const activeLabel = labelOf(effort);
+  const activeLabel = !synced ? (reasoningError ? "Unavailable" : "Loading") : effort ? `${labelOf(effort)}${unavailableSelection ? " (unavailable)" : ""}` : "Auto";
 
   return (
     <div className="relative" ref={menuRef}>
@@ -8925,8 +10109,9 @@ function ReasoningEffortControl({
         data-composer-reasoning-effort={effort}
         aria-expanded={isOpen}
         aria-haspopup="menu"
+        disabled={!synced && !reasoningError}
         onClick={() => setIsOpen((open) => !open)}
-        title={`Reasoning effort — ${activeLabel}`}
+        title={reasoningError ?? `Reasoning effort — ${activeLabel}`}
         className={cn("flex h-7 items-center gap-1.5 rounded-panel border border-transparent bg-transparent px-2 transition hover:bg-[rgba(var(--mode-accent-rgb),0.09)] hover:shadow-[0_0_14px_rgba(var(--mode-accent-rgb),0.14)]", compact && "w-7 justify-center px-1")}
       >
         <Brain size={12} className="shrink-0 text-[var(--text-secondary)]" />
@@ -8937,29 +10122,50 @@ function ReasoningEffortControl({
           <PopMotion className="absolute bottom-[calc(100%+8px)] right-0 z-50">
             <div
               role="menu"
-              className="w-[150px] rounded-surface border border-[var(--glass-border-hi)] bg-[rgba(16,16,18,0.92)] p-1.5 shadow-[0_18px_46px_rgba(0,0,0,0.48),0_0_0_1px_rgba(231,229,224,0.06)] backdrop-blur-[28px]"
+              className="w-[245px] rounded-surface border border-[var(--glass-border-hi)] bg-[rgba(16,16,18,0.92)] p-1.5 shadow-[0_18px_46px_rgba(0,0,0,0.48),0_0_0_1px_rgba(231,229,224,0.06)] backdrop-blur-[28px]"
             >
               <div className="mono px-2 py-1 text-label font-semibold uppercase tracking-[1.2px] text-[var(--text-muted)]">
                 Reasoning
               </div>
+              <button type="button" role="menuitemradio" aria-checked={effort === ""}
+                data-reasoning-option="auto" onClick={() => setEffort("")}
+                disabled={!synced}
+                title={reasoningAutoDescription(route)}
+                className="flex w-full items-center justify-between rounded-panel px-2.5 py-1.5 text-left text-ui font-semibold text-[var(--text-secondary)] transition hover:bg-[rgba(255,255,255,0.04)]">
+                <span className="flex flex-col gap-0.5"><span>Auto</span><span className="text-meta font-normal text-[var(--text-muted)]">{reasoningAutoDescription(route)}</span></span>
+                {effort === "" && <StatusDot tone="green" size={5} />}
+              </button>
+              {unavailableSelection && (
+                <div role="status" className="px-2 py-1 text-meta text-[var(--status-amber)]">Saved {labelOf(effort)} is unavailable. Choose Auto or a supported level.</div>
+              )}
+              {reasoningError && <div role="alert" className="px-2 py-1 text-meta text-[var(--status-red)]">
+                {reasoningError}
+                <button type="button" onClick={() => setSyncAttempt((attempt) => attempt + 1)} className="mt-1 block text-[var(--mode-accent)] underline">Retry reasoning sync</button>
+              </div>}
               {options.map((value) => {
                 const selected = value === effort;
+                const description = reasoningToggleDescription(value, route);
                 return (
-                  <button
-                    key={value}
-                    type="button"
-                    role="menuitemradio"
-                    aria-checked={selected}
-                    data-reasoning-option={value}
-                    onClick={() => setEffort(value)}
-                    className={cn(
-                      "flex w-full items-center justify-between rounded-panel px-2.5 py-1.5 text-left text-ui font-semibold transition hover:bg-[rgba(255,255,255,0.04)]",
-                      selected ? "text-[var(--mode-accent)]" : "text-[var(--text-secondary)]",
-                    )}
-                  >
-                    {labelOf(value)}
-                    {selected && <StatusDot tone="green" size={5} />}
-                  </button>
+                  <div key={value}>
+                    {hasThinkingToggle && value === options[0] && <div className="border-t border-[var(--glass-border)] px-2 pt-2 pb-1 mono text-micro uppercase tracking-wider text-[var(--text-muted)]">Thinking mode</div>}
+                    {value === firstEffort && <div className="border-t border-[var(--glass-border)] px-2 pt-2 pb-1 mono text-micro uppercase tracking-wider text-[var(--text-muted)]">Reasoning effort</div>}
+                    <button
+                      type="button"
+                      disabled={!synced}
+                      role="menuitemradio"
+                      aria-checked={selected}
+                      data-reasoning-option={value}
+                      onClick={() => setEffort(value)}
+                      title={description ?? undefined}
+                      className={cn(
+                        "flex w-full items-center justify-between rounded-panel px-2.5 py-1.5 text-left text-ui font-semibold transition hover:bg-[rgba(255,255,255,0.04)]",
+                        selected ? "text-[var(--mode-accent)]" : "text-[var(--text-secondary)]",
+                      )}
+                    >
+                      <span className="flex flex-col gap-0.5"><span>{labelOf(value)}</span>{description && <span className="text-meta font-normal text-[var(--text-muted)]">{description}</span>}</span>
+                      {selected && <StatusDot tone="green" size={5} />}
+                    </button>
+                  </div>
                 );
               })}
             </div>
@@ -9166,7 +10372,10 @@ function ModelPicker({ compact = false }: { compact?: boolean }) {
     });
   }, [favorites, frontierHydrated, frontierProviders, localState, localState?.localServers, localState?.models, subscriptionState]);
 
-  const activeModelKey = status?.loaded && status.modelId
+  // An assigned local model may intentionally remain unloaded until needed.
+  // Render its saved session selection without pretending that `loaded` is
+  // true; the runtime still controls whether inference can execute.
+  const activeModelKey = status?.modelId
     ? status.route === "local"
       ? canonicalModelKey("local", "local", status.modelId)
       : status.route === "subscription"
@@ -9186,8 +10395,15 @@ function ModelPicker({ compact = false }: { compact?: boolean }) {
       void refreshSubscriptionModels().catch(() => undefined);
       void refreshSubscription({ providerId: "xai" }).catch(() => undefined);
       void refreshSubscriptionModels({ providerId: "xai" }).catch(() => undefined);
-      void refreshSubscription({ providerId: "claude-subscription" }).catch(() => undefined);
-      void refreshSubscriptionModels({ providerId: "claude-subscription" }).catch(() => undefined);
+      // An unconnected account has no catalog credential. Refresh its status
+      // first, rather than issuing a request that raises an unrelated toast.
+      void refreshSubscription({ providerId: "claude-subscription" })
+        .then((claude) => {
+          if (claude?.connected && !claude.needsReauth && !claude.pendingAuth) {
+            return refreshSubscriptionModels({ providerId: "claude-subscription" });
+          }
+        })
+        .catch(() => undefined);
       void refreshActive(ownerSessionId);
     }
   };
@@ -9218,6 +10434,23 @@ function ModelPicker({ compact = false }: { compact?: boolean }) {
         await inferenceActivateFrontierModel(model.providerId, model.modelId, model.contextMax ?? 128000, role, actionSessionId);
       }
       await refreshActive(actionSessionId);
+      invalidateSessionCatalog();
+      setRoleChoice(null);
+      setIsOpen(false);
+    } catch (caught) {
+      setError(describeError(caught));
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const unbindSession = async () => {
+    if (!ownerSessionId || busyKey) return;
+    setBusyKey("__unbind__");
+    setError(null);
+    try {
+      await useActiveModelStore.getState().unbind(ownerSessionId);
+      invalidateSessionCatalog();
       setRoleChoice(null);
       setIsOpen(false);
     } catch (caught) {
@@ -9243,6 +10476,7 @@ function ModelPicker({ compact = false }: { compact?: boolean }) {
       onToggleFavorite={toggleModelFavorite}
       onCancelRoleChoice={() => setRoleChoice(null)}
       onChooseRole={(role) => void chooseRole(role)}
+      onUnbindSession={ownerSessionId && activeModelKey ? () => void unbindSession() : undefined}
       isModelFast={(model) => fastModels.has(model.key)}
       onToggleFastMode={(model) => void toggleFastModel(model)}
     />
@@ -9939,7 +11173,7 @@ function Dashboard() {
         title={userName ? `${greeting}, ${userName}` : greeting}
         subtitle={`· ${agentName} is ${isStreaming ? "working" : "idle"}${runClause}`}
       />
-      <div className="absolute bottom-0 left-[60px] right-0 top-12 grid grid-cols-[1fr_360px] gap-6 overflow-hidden p-6">
+      <div className="absolute bottom-0 left-[var(--app-nav-width)] right-0 top-12 grid grid-cols-[1fr_360px] gap-6 overflow-hidden p-6">
         <div className="flex min-w-0 flex-col gap-4 overflow-auto pr-1">
           <section className="rounded-[var(--r-md)] border border-[var(--glass-border)] bg-[var(--glass-bg-faint)] p-4" data-dashboard-resume>
             <PanelHeader label="resume" right={<ActiveModelIndicator compact sessionId={chatSessionId} />} />
@@ -10091,9 +11325,47 @@ function PanelBlock({
   );
 }
 
-function ModelCenter() {
+function ModelCenter({ setActiveView }: { setActiveView: (view: ViewId) => void }) {
   return (
-    <ModelControlCenter />
+    <ModelControlCenter onOpenSession={async (sessionId) => {
+      // Prefer an already rendered chat surface. This also supports incognito
+      // session identities, which must never be loaded from the disk catalog.
+      const layout = useWorkspaceLayoutStore.getState().layoutsBySession[WORKSTATION_LAYOUT_ID];
+      const openSurface = layout && workspaceSurfaces(layout).find((surface) =>
+        surface.kind === "main"
+        && uiModelActionSessionId(
+          storeRenderedBySurface(sessionSurfaceRoutingId(surface.id))?.getState()
+            ?? { sessionId: null, incognito: false, incognitoSessionId: null },
+        ) === sessionId);
+      if (openSurface) {
+        focusWorkstationView(openSurface);
+        setActiveView("chat");
+        return;
+      }
+      const session = (await listSessionCatalog()).find((item) => item.sessionId === sessionId);
+      if (!session) throw new Error(`The session ${sessionId} is not available to open.`);
+      if (session?.run) {
+        // Delegated runs belong in their own run surface, not a new Main
+        // session tab. Keep the parent workspace and other panes intact.
+        const parentId = session.run.parentSessionId;
+        await openSessionInWorkstation(parentId);
+        await openSessionStore(sessionId);
+        openSessionWorkspaceSurface(parentId, {
+          id: `subagent:${sessionId}`,
+          kind: "subagent",
+          title: session.run.displayName,
+          resourceId: sessionId,
+        });
+        const layout = useWorkspaceLayoutStore.getState().layoutsBySession[WORKSTATION_LAYOUT_ID];
+        const surface = layout && workspaceSurfaces(layout).find((item) =>
+          item.kind === "subagent" && item.resourceId === sessionId);
+        if (!surface) throw new Error(`Could not open the run surface for ${sessionId}`);
+        focusWorkstationView(surface);
+      } else {
+        await openSessionInWorkstation(sessionId);
+      }
+      setActiveView("chat");
+    }} />
   );
 }
 
@@ -10233,7 +11505,7 @@ function SessionsView({ setActiveView }: { setActiveView: (view: ViewId) => void
           </>
         }
       />
-      <div className="absolute bottom-0 left-[60px] right-0 top-12 overflow-auto px-6 py-5" data-session-library>
+      <div className="absolute bottom-0 left-[var(--app-nav-width)] right-0 top-12 overflow-auto px-6 py-5" data-session-library>
         <div className="mb-[22px] flex items-center gap-3.5">
           <div className="flex h-[38px] w-80 items-center gap-2 rounded-panel border border-[var(--glass-border)] bg-[rgba(22,22,25,0.6)] px-3">
             <Search size={12} className="text-[var(--text-muted)]" />
@@ -10474,10 +11746,12 @@ const skillOriginTone: Record<SkillSummary["origin"], Tone> = {
   sandbox: "gold",
 };
 
-function WorkshopView() {
+function WorkshopView({ setActiveView }: { setActiveView: (view: ViewId) => void }) {
   const load = useWorkshopStore((state) => state.load);
   const lastError = useWorkshopStore((state) => state.lastError);
-  const editorOpen = useWorkshopStore((state) => Boolean(state.editor));
+  const activeTab = useWorkshopStore((state) => state.activeTab);
+  const setActiveTab = useWorkshopStore((state) => state.setActiveTab);
+  const editorOpen = useWorkshopStore((state) => state.activeTab === "Souls" && Boolean(state.editor));
   const [openDropdown, setOpenDropdown] = useState<string | null>(null);
 
   useEffect(() => {
@@ -10487,8 +11761,25 @@ function WorkshopView() {
 
   return (
     <>
-      <TopStrip title="Cave Workshop" subtitle="identity · schedules · capabilities" />
+      <header className="absolute left-[var(--app-nav-width)] right-0 top-0 z-10 flex h-[72px] items-center gap-7 bg-[rgba(16,16,18,0.35)] px-6" data-workshop-header>
+        <div data-session-title="Cave Workshop" className="min-w-[260px] text-title font-semibold text-[var(--text-primary)]">
+          Cave Workshop
+        </div>
+        <WorkshopTabSwitcher
+          activeTab={activeTab}
+          onChange={(tab) => {
+            setOpenDropdown(null);
+            setActiveTab(tab);
+          }}
+        />
+        <span className="mono ml-auto hidden whitespace-nowrap text-meta text-[var(--text-muted)] xl:block">
+          identity · schedules · capabilities
+        </span>
+      </header>
       <div
+        id="cave-workshop-panel"
+        role="tabpanel"
+        aria-labelledby={`cave-workshop-tab-${activeTab.toLowerCase()}`}
         onMouseDown={(event) => {
           const target = event.target as HTMLElement;
           if (!target.closest("[data-dropdown]")) setOpenDropdown(null);
@@ -10498,27 +11789,49 @@ function WorkshopView() {
         // description ended a third of the way in and the Edit button sat a
         // screen away from the name it belongs to. The cap is inert once the
         // editor opens and the column is already half the window.
-        className="absolute bottom-6 top-[60px] flex max-w-[1180px] flex-col gap-[18px] overflow-auto pr-1 transition-[right] duration-300 ease-out"
-        style={{ left: 92, right: editorOpen ? "calc(50% + 18px)" : 24 }}
+        className="absolute bottom-6 top-[88px] flex max-w-[1180px] flex-col gap-[18px] overflow-auto pr-1 transition-[right] duration-300 ease-out"
+        style={{ left: "calc(var(--app-nav-width, 244px) + 32px)", right: editorOpen ? "calc(50% + 18px)" : 24 }}
       >
         {lastError && (
           <div className="rounded-surface border border-[rgba(255,91,91,0.35)] bg-[rgba(255,91,91,0.07)] px-3 py-2 text-body text-[var(--status-red)]">
             {lastError}
           </div>
         )}
-        <SoulsSection openDropdown={openDropdown} setOpenDropdown={setOpenDropdown} stacked={editorOpen} />
-        <SectionDivider />
-        <PulsesSection />
-        <SectionDivider />
-        <SkillsSection />
+        {activeTab === "Souls" && <SoulsSection openDropdown={openDropdown} setOpenDropdown={setOpenDropdown} stacked={editorOpen} />}
+        {activeTab === "Pulse" && <PulsesSection setActiveView={setActiveView} />}
+        {activeTab === "Skills" && <SkillsSection />}
       </div>
-      <SoulEditorPanel />
+      {activeTab === "Souls" && <SoulEditorPanel />}
     </>
   );
 }
 
-function SectionDivider() {
-  return <div className="my-0.5 h-px bg-[linear-gradient(90deg,transparent,var(--glass-border)_12%,var(--glass-border)_88%,transparent)]" />;
+function WorkshopTabSwitcher({ activeTab, onChange }: { activeTab: WorkshopTab; onChange: (tab: WorkshopTab) => void }) {
+  const tabs: WorkshopTab[] = ["Souls", "Pulse", "Skills"];
+  return (
+    <div role="tablist" aria-label="Cave Workshop sections" data-workshop-switcher className="flex h-12 shrink-0 items-stretch gap-1 p-1">
+      {tabs.map((tab) => (
+        <button
+          key={tab}
+          id={`cave-workshop-tab-${tab.toLowerCase()}`}
+          type="button"
+          role="tab"
+          aria-selected={activeTab === tab}
+          aria-controls="cave-workshop-panel"
+          data-workshop-tab={tab}
+          data-active={activeTab === tab}
+          onClick={() => onChange(tab)}
+          className={`whitespace-nowrap rounded-surface border-0 px-4 text-title font-semibold transition ${
+            activeTab === tab
+              ? "bg-[rgba(231,229,224,0.09)] text-[var(--text-primary)]"
+              : "bg-transparent text-[var(--text-muted)] hover:bg-[rgba(231,229,224,0.05)] hover:text-[var(--text-secondary)]"
+          }`}
+        >
+          {tab}
+        </button>
+      ))}
+    </div>
+  );
 }
 
 function WorkshopSectionHeader({
@@ -10674,12 +11987,23 @@ function SoulCard({
   const editingThis = useWorkshopStore((state) => state.editor?.soulId === soul.id);
   const openEditor = useWorkshopStore((state) => state.openEditor);
   const setSoulTools = useWorkshopStore((state) => state.setSoulTools);
+  const versions = useWorkshopStore((state) => state.soulVersions[soul.id]);
+  const versionBusy = useWorkshopStore((state) => state.soulVersionBusy[soul.id] ?? false);
+  const versionError = useWorkshopStore((state) => state.soulVersionErrors[soul.id]);
+  const loadSoulVersions = useWorkshopStore((state) => state.loadSoulVersions);
+  const activateSoulVersionFromCard = useWorkshopStore((state) => state.activateSoulVersionFromCard);
   const dropdownOpen = openDropdown === `${soul.id}:tools`;
   const description = soul.description.trim() || `${soul.promptFile} — no description in manifest yet.`;
+  useEffect(() => { void loadSoulVersions(soul.id); }, [loadSoulVersions, soul.id]);
+  const versionOptions = (versions?.versions ?? [{ id: soul.activeVersion, name: soul.activeVersionName }])
+    .map((version) => ({
+      value: version.id,
+      label: `${version.name}${version.id === soul.activeVersion ? " (active)" : ""}`,
+    }));
 
   return (
     <div
-      className="rounded-overlay border px-4 py-3.5 backdrop-blur-[20px] transition"
+      className="relative z-0 rounded-overlay border px-4 py-3.5 backdrop-blur-[20px] transition focus-within:z-40"
       style={{
         background: soul.canonical ? "linear-gradient(180deg, rgba(201,168,76,0.055), rgba(22,22,25,0.45))" : "rgba(22,22,25,0.45)",
         borderColor: editingThis ? "rgba(201,168,76,0.44)" : soul.canonical ? "rgba(201,168,76,0.22)" : "var(--glass-border)",
@@ -10691,7 +12015,7 @@ function SoulCard({
         zIndex: dropdownOpen ? 40 : undefined,
       }}
     >
-      <div className="mb-2 flex items-center gap-2.5">
+      <div className="mb-2 flex flex-wrap items-center gap-2.5">
         <FileText size={13} style={{ color: soul.canonical ? toneVar.gold : "var(--text-secondary)" }} />
         <span className="mono text-subhead font-semibold text-[var(--text-primary)]">{soul.promptFile}</span>
         {soul.canonical && <Badge tone="gold">MAIN AGENT</Badge>}
@@ -10704,24 +12028,34 @@ function SoulCard({
           </span>
         )}
         <span className="flex-1" />
+        <div data-soul-card-version={soul.id} className="flex min-w-[170px] items-center gap-1.5" title={editingThis ? "Close the Soul editor before changing its active version here" : undefined}>
+          <span className="mono shrink-0 text-micro text-[var(--text-muted)]">Version</span>
+          <Dropdown
+            ariaLabel={`Active Soul version for ${soul.promptFile}`}
+            value={soul.activeVersion}
+            options={versionOptions}
+            onChange={(version) => void activateSoulVersionFromCard(soul.id, version)}
+            disabled={!versions || versionBusy || editingThis}
+            className="w-[150px] min-w-0"
+            triggerClassName="!min-w-0 px-2 py-1 text-meta"
+          />
+        </div>
         {/* Every card read ACTIVE with a pulsing green dot, on a list where
             nothing was ever anything else -- and the toggle underneath it did
             not gate delegation either. A status light that cannot report a
             second state is decoration. */}
-        <button onClick={() => void openEditor(soul.id)} className="flex items-center gap-1 rounded-panel border-0 bg-[var(--accent-gold)] px-2.5 py-1.5 text-ui font-semibold text-[var(--bg-base)] shadow-[0_0_10px_rgba(201,168,76,0.25)]">
+        <button onClick={() => void openEditor(soul.id)} disabled={versionBusy} className="flex items-center gap-1 rounded-panel border-0 bg-[var(--accent-gold)] px-2.5 py-1.5 text-ui font-semibold text-[var(--bg-base)] shadow-[0_0_10px_rgba(201,168,76,0.25)] disabled:opacity-50">
           <PenLine size={10} strokeWidth={2.2} />
           Edit
         </button>
       </div>
+      {versionError && <div role="alert" className="mb-2 pl-[23px] text-meta text-[var(--status-amber)]">{versionError}</div>}
       <div className="mb-3 pl-[23px] text-body leading-[1.55] text-[var(--text-secondary)]">{description}</div>
+      <div className="mb-3 pl-[23px]">
+        <SoulModelPreferencePicker soul={soul} />
+      </div>
       <div className={cn("grid gap-2.5 pl-[23px] transition-[grid-template-columns] duration-300", stacked ? "grid-cols-1" : "grid-cols-2")}>
-        {soul.canonical ? (
-          <div className="mono flex items-center gap-2 rounded-panel border border-[var(--border)] bg-[rgba(22,22,25,0.55)] px-2.5 py-2 text-ui text-[var(--text-muted)]">
-            <Cpu size={11} className="shrink-0 text-[var(--mode-accent)]" />
-            full toolset · edits gated by the permission layer
-          </div>
-        ) : (
-          <WorkshopDropdown
+        <WorkshopDropdown
             ddKey={`${soul.id}:tools`}
             openDropdown={openDropdown}
             setOpenDropdown={setOpenDropdown}
@@ -10737,8 +12071,7 @@ function SoulCard({
                 : [...soul.tools, tool];
               void setSoulTools(soul.id, next);
             }}
-          />
-        )}
+        />
       </div>
     </div>
   );
@@ -10834,28 +12167,28 @@ function Badge({ children, tone }: { children: ReactNode; tone: Tone }) {
 
 interface PulseFormState {
   title: string;
-  behavior: PulseBehaviorDescriptor["id"];
   intervalCount: number;
   intervalUnit: PulseRecord["intervalUnit"];
   startAtHour: number;
   startAtMinute: number;
   missedRunBehavior: PulseRecord["missedRunBehavior"];
   taskDescription: string;
-  modelKey: string;
+  interactionMode: PulseMode;
+  modelRouting: PulseModelRoutingEntry[];
   permissionMode: "" | "ask" | "autonomous" | "fafo";
 }
 
 function pulseFormFrom(pulse: PulseRecord): PulseFormState {
   return {
     title: pulse.title,
-    behavior: pulse.behavior,
     intervalCount: pulse.intervalCount,
     intervalUnit: pulse.intervalUnit,
     startAtHour: pulse.startAtHour,
     startAtMinute: pulse.startAtMinute,
     missedRunBehavior: pulse.missedRunBehavior,
     taskDescription: pulse.taskDescription ?? "",
-    modelKey: "",
+    interactionMode: pulse.interactionMode ?? "caveman",
+    modelRouting: pulseModelRoutingFrom(pulse),
     permissionMode: "",
   };
 }
@@ -10863,7 +12196,6 @@ function pulseFormFrom(pulse: PulseRecord): PulseFormState {
 function PulseForm({
   form,
   setForm,
-  behaviors,
   busy,
   submitLabel,
   onSubmit,
@@ -10872,127 +12204,106 @@ function PulseForm({
 }: {
   form: PulseFormState;
   setForm: (next: PulseFormState) => void;
-  behaviors: PulseBehaviorDescriptor[];
   busy: boolean;
   submitLabel: string;
   onSubmit: () => void;
   onCancel: () => void;
   creation?: boolean;
 }) {
-  const catalog = useModelCatalogStore((state) => state.catalog);
   const fieldClass = "rounded-panel border border-[var(--border)] bg-[rgba(22,22,25,0.55)] px-2.5 py-1.5 text-body text-[var(--text-primary)] outline-none";
   const labelClass = "mono text-label uppercase tracking-[0.5px] text-[var(--text-muted)]";
-  const needsDescription = form.behavior === "custom_task";
 
   return (
-    <div className="flex flex-col gap-2 rounded-overlay border border-[rgba(79,157,217,0.3)] bg-[rgba(22,22,25,0.45)] px-4 py-3">
-      <div className="grid grid-cols-2 gap-2">
-        <label className="flex flex-col gap-1">
-          <span className={labelClass}>title</span>
-          <input value={form.title} onChange={(event) => setForm({ ...form, title: event.target.value })} className={fieldClass} />
-        </label>
-        <label className="flex flex-col gap-1">
-          <span className={labelClass}>behavior</span>
-          <Dropdown
-            value={form.behavior}
-            onChange={(value) => setForm({ ...form, behavior: value as PulseFormState["behavior"] })}
-            triggerClassName={fieldClass}
-            options={behaviors.filter((behavior) => behavior.available).map((behavior) => ({ value: behavior.id, label: behavior.title }))}
-          />
-        </label>
-      </div>
-      <div className="grid grid-cols-4 gap-2">
-        <label className="flex flex-col gap-1">
-          <span className={labelClass}>every</span>
-          <input
-            type="number"
-            min={1}
-            value={form.intervalCount}
-            onChange={(event) => setForm({ ...form, intervalCount: Math.max(1, Number(event.target.value) || 1) })}
-            className={fieldClass}
-          />
-        </label>
-        <label className="flex flex-col gap-1">
-          <span className={labelClass}>unit</span>
-          <Dropdown
-            value={form.intervalUnit}
-            onChange={(value) => setForm({ ...form, intervalUnit: value as PulseFormState["intervalUnit"] })}
-            triggerClassName={fieldClass}
-            options={[
-              { value: "minutes", label: "minutes" },
-              { value: "hours", label: "hours" },
-              { value: "days", label: "days" },
-            ]}
-          />
-        </label>
-        <label className="flex flex-col gap-1">
-          <span className={labelClass}>start hh:mm</span>
-          <div className="flex items-center gap-1">
-            <input type="number" min={0} max={23} value={form.startAtHour} onChange={(event) => setForm({ ...form, startAtHour: Math.min(23, Math.max(0, Number(event.target.value) || 0)) })} className={cn(fieldClass, "w-full")} />
-            <input type="number" min={0} max={59} value={form.startAtMinute} onChange={(event) => setForm({ ...form, startAtMinute: Math.min(59, Math.max(0, Number(event.target.value) || 0)) })} className={cn(fieldClass, "w-full")} />
-          </div>
-        </label>
-        <label className="flex flex-col gap-1">
-          <span className={labelClass}>if missed</span>
-          <Dropdown
-            value={form.missedRunBehavior}
-            onChange={(value) => setForm({ ...form, missedRunBehavior: value as PulseFormState["missedRunBehavior"] })}
-            triggerClassName={fieldClass}
-            options={[
-              { value: "run_on_startup", label: "run on startup" },
-              { value: "skip", label: "skip" },
-            ]}
-          />
-        </label>
-      </div>
-      {needsDescription && (
-        <label className="flex flex-col gap-1">
-          <span className={labelClass}>task description (what the agent should do each tick)</span>
-          <textarea
-            value={form.taskDescription}
-            onChange={(event) => setForm({ ...form, taskDescription: event.target.value })}
-            rows={2}
-            className={cn(fieldClass, "resize-none")}
-          />
-        </label>
-      )}
-      {creation && (
-        <div className="grid grid-cols-2 gap-2">
-          <label className="flex flex-col gap-1">
-            <span className={labelClass}>model</span>
-            <Dropdown
-              value={form.modelKey}
-              placeholder="Select a model"
-              onChange={(value) => setForm({ ...form, modelKey: value })}
-              triggerClassName={fieldClass}
-              options={catalog.models.map((model) => ({
-                value: model.key,
-                label: `${model.label} · ${model.providerLabel}`,
-                disabled: model.availability !== "available" || model.missing === true,
-              }))}
+    <div className="flex flex-col gap-3 rounded-overlay border border-[rgba(79,157,217,0.3)] bg-[rgba(22,22,25,0.45)] px-4 py-3">
+      <label className="flex flex-col gap-1">
+        <span className={labelClass}>title</span>
+        <input value={form.title} onChange={(event) => setForm({ ...form, title: event.target.value })} className={fieldClass} />
+      </label>
+      <div className="space-y-1.5">
+        <div className={labelClass}>Schedule</div>
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-2 text-body text-[var(--text-secondary)]">
+          <div className="flex items-center gap-1.5">
+            <span>Every</span>
+            <input
+              aria-label="Pulse interval count"
+              type="number"
+              min={1}
+              value={form.intervalCount}
+              onChange={(event) => setForm({ ...form, intervalCount: Math.max(1, Number(event.target.value) || 1) })}
+              className="w-12 border-b border-[var(--glass-border)] bg-transparent px-1 py-1 text-center text-body text-[var(--text-primary)] outline-none focus:border-[var(--accent-blue)]"
             />
-          </label>
-          <label className="flex flex-col gap-1">
-            <span className={labelClass}>permission mode</span>
             <Dropdown
+              ariaLabel="Pulse interval unit"
+              value={form.intervalUnit}
+              onChange={(value) => setForm({ ...form, intervalUnit: value as PulseFormState["intervalUnit"] })}
+              className="w-[112px]"
+              triggerClassName="!min-w-0 !border-transparent !bg-transparent px-1.5"
+              options={[
+                { value: "minutes", label: "minutes" },
+                { value: "hours", label: "hours" },
+                { value: "days", label: "days" },
+              ]}
+            />
+          </div>
+          <div className="flex items-center gap-1.5">
+            <span>Starting</span>
+            <input aria-label="Pulse start hour" type="number" min={0} max={23} value={form.startAtHour} onChange={(event) => setForm({ ...form, startAtHour: Math.min(23, Math.max(0, Number(event.target.value) || 0)) })} className="w-11 border-b border-[var(--glass-border)] bg-transparent px-1 py-1 text-center text-body text-[var(--text-primary)] outline-none focus:border-[var(--accent-blue)]" />
+            <span>:</span>
+            <input aria-label="Pulse start minute" type="number" min={0} max={59} value={form.startAtMinute} onChange={(event) => setForm({ ...form, startAtMinute: Math.min(59, Math.max(0, Number(event.target.value) || 0)) })} className="w-11 border-b border-[var(--glass-border)] bg-transparent px-1 py-1 text-center text-body text-[var(--text-primary)] outline-none focus:border-[var(--accent-blue)]" />
+          </div>
+          <div className="flex items-center gap-1.5">
+            <span>Missed</span>
+            <Dropdown
+              ariaLabel="Pulse missed-run behavior"
+              value={form.missedRunBehavior}
+              onChange={(value) => setForm({ ...form, missedRunBehavior: value as PulseFormState["missedRunBehavior"] })}
+              className="w-[148px]"
+              triggerClassName="!min-w-0 !border-transparent !bg-transparent px-1.5"
+              options={[
+                { value: "run_on_startup", label: "run on startup" },
+                { value: "skip", label: "skip" },
+              ]}
+            />
+          </div>
+        </div>
+      </div>
+      <label className="flex flex-col gap-1">
+        <span className={labelClass}>Task</span>
+        <textarea
+          value={form.taskDescription}
+          onChange={(event) => setForm({ ...form, taskDescription: event.target.value })}
+          rows={2}
+          className={cn(fieldClass, "resize-none")}
+        />
+      </label>
+      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+        <PulseInteractionModePicker value={form.interactionMode} onChange={(interactionMode) => setForm({ ...form, interactionMode })} disabled={busy} />
+        {creation && (
+          <div className="flex flex-col gap-1">
+            <span className={labelClass}>Permissions</span>
+            <Dropdown
+              ariaLabel="Pulse permission mode"
               value={form.permissionMode}
               placeholder="Select permission mode"
               onChange={(value) => setForm({ ...form, permissionMode: value as PulseFormState["permissionMode"] })}
-              triggerClassName={fieldClass}
+              className="w-full min-w-0"
               options={[
                 { value: "ask", label: "Ask — unavailable for Pulse", disabled: true },
                 { value: "autonomous", label: "Autonomous" },
                 { value: "fafo", label: "FAFO" },
               ]}
             />
-          </label>
-        </div>
-      )}
+          </div>
+        )}
+      </div>
+      <div className="border-t border-[var(--glass-border)] pt-3">
+        <PulseModelRoutingPicker value={form.modelRouting} onChange={(modelRouting) => setForm({ ...form, modelRouting })} disabled={busy} />
+      </div>
       <div className="flex justify-end gap-2">
         <button onClick={onCancel} className="rounded-lg border border-[var(--border)] bg-transparent px-3 py-1.5 text-ui text-[var(--text-secondary)]">Cancel</button>
         <button
           onClick={onSubmit}
-          disabled={busy || !form.title.trim() || (needsDescription && !form.taskDescription.trim()) || (creation && (!form.modelKey || !form.permissionMode))}
+          disabled={busy || !form.title.trim() || !form.taskDescription.trim() || !form.modelRouting.some((item) => item.role !== "subagent") || (creation && !form.permissionMode)}
           className="rounded-lg border-0 bg-[var(--accent-blue)] px-3 py-1.5 text-ui font-semibold text-[var(--bg-base)] disabled:opacity-40"
         >
           {submitLabel}
@@ -11004,18 +12315,18 @@ function PulseForm({
 
 const NEW_PULSE_FORM: PulseFormState = {
   title: "",
-  behavior: "custom_task",
   intervalCount: 1,
   intervalUnit: "hours",
   startAtHour: 9,
   startAtMinute: 0,
   missedRunBehavior: "skip",
   taskDescription: "",
-  modelKey: "",
+  interactionMode: "caveman",
+  modelRouting: [],
   permissionMode: "",
 };
 
-function PulsesSection() {
+function PulsesSection({ setActiveView }: { setActiveView: (view: ViewId) => void }) {
   const pulses = usePulseStore((state) => state.pulses);
   const runs = usePulseStore((state) => state.runs);
   const behaviors = usePulseStore((state) => state.behaviors);
@@ -11027,25 +12338,22 @@ function PulsesSection() {
   const running = pulses.filter((pulse) => pulse.enabled).length;
 
   async function submitCreate() {
-    const model = useModelCatalogStore.getState().catalog.modelsByKey[createForm.modelKey];
-    if (!model || !["autonomous", "fafo"].includes(createForm.permissionMode)) return;
+    const primary = createForm.modelRouting.find((item) => item.role !== "subagent");
+    if (!primary || !["autonomous", "fafo"].includes(createForm.permissionMode)) return;
     setBusy(true);
     try {
       const input: PulseCreateInput = {
         title: createForm.title.trim(),
-        behavior: createForm.behavior,
+        behavior: "custom_task",
         intervalCount: createForm.intervalCount,
         intervalUnit: createForm.intervalUnit,
         startAtHour: createForm.startAtHour,
         startAtMinute: createForm.startAtMinute,
         missedRunBehavior: createForm.missedRunBehavior,
         taskDescription: createForm.taskDescription.trim() || undefined,
-        modelBinding: {
-          kind: model.kind,
-          providerId: model.providerId,
-          modelId: model.modelId,
-          contextMax: model.contextMax ?? 1,
-        },
+        interactionMode: createForm.interactionMode,
+        modelBinding: primary.modelBinding,
+        modelRouting: createForm.modelRouting,
         permissionMode: createForm.permissionMode as "autonomous" | "fafo",
         deferWhenBusy: true,
         enabled: true,
@@ -11077,7 +12385,6 @@ function PulsesSection() {
           <PulseForm
             form={createForm}
             setForm={setCreateForm}
-            behaviors={behaviors}
             busy={busy}
             submitLabel="Create pulse"
             onSubmit={() => void submitCreate()}
@@ -11088,7 +12395,7 @@ function PulsesSection() {
       )}
       <div className="flex flex-col gap-2.5">
         {pulses.map((pulse) => (
-          <WorkshopPulseCard key={pulse.id} pulse={pulse} behaviors={behaviors} lastRun={runs.find((run) => run.pulseId === pulse.id) ?? null} />
+          <WorkshopPulseCard key={pulse.id} pulse={pulse} behaviors={behaviors} lastRun={runs.find((run) => run.pulseId === pulse.id) ?? null} setActiveView={setActiveView} />
         ))}
         {pulses.length === 0 && !creating && (
           <div className="rounded-overlay border border-dashed border-[var(--glass-border)] px-4 py-4 text-body text-[var(--text-muted)]">
@@ -11104,34 +12411,49 @@ function WorkshopPulseCard({
   pulse,
   behaviors,
   lastRun,
+  setActiveView,
 }: {
   pulse: PulseRecord;
   behaviors: PulseBehaviorDescriptor[];
-  lastRun: { status: string; summary: string | null; error: string | null; deferReason: string | null } | null;
+  lastRun: { status: string; summary: string | null; error: string | null; deferReason: string | null; initialModelId?: string | null; completedModelId?: string | null } | null;
+  setActiveView: (view: ViewId) => void;
 }) {
   const setEnabled = usePulseStore((state) => state.setEnabled);
   const runNow = usePulseStore((state) => state.runNow);
   const deletePulse = usePulseStore((state) => state.deletePulse);
   const updatePulse = usePulseStore((state) => state.updatePulse);
-  const loadSessionById = openSessionInFocusedSurface;
   const [editing, setEditing] = useState(false);
+  const [showFullSummary, setShowFullSummary] = useState(false);
+  const [openError, setOpenError] = useState<string | null>(null);
   const [form, setForm] = useState<PulseFormState>(() => pulseFormFrom(pulse));
   const [busy, setBusy] = useState(false);
   const behavior = behaviors.find((entry) => entry.id === pulse.behavior);
   const description = pulse.taskDescription?.trim() || behavior?.description || "";
+
+  async function openPulseSession() {
+    setOpenError(null);
+    try {
+      const opened = await openSessionInFocusedSurface(pulse.sessionId, { refreshFromDisk: true });
+      if (!opened) throw new Error("No Main chat surface is available to display this Pulse.");
+      setActiveView("chat");
+    } catch (error) {
+      setOpenError(error instanceof Error ? error.message : String(error));
+    }
+  }
 
   async function submitEdit() {
     setBusy(true);
     try {
       const patch: PulseUpdateInput = {
         title: form.title.trim(),
-        behavior: form.behavior,
         intervalCount: form.intervalCount,
         intervalUnit: form.intervalUnit,
         startAtHour: form.startAtHour,
         startAtMinute: form.startAtMinute,
         missedRunBehavior: form.missedRunBehavior,
         taskDescription: form.taskDescription.trim() || undefined,
+        interactionMode: form.interactionMode,
+        modelRouting: form.modelRouting,
       };
       const result = await updatePulse(pulse.id, patch);
       if (result.ok) setEditing(false);
@@ -11175,15 +12497,28 @@ function WorkshopPulseCard({
           <Trash2 size={11} />
         </button>
         <OutlineAction tone="blue" onClick={() => { setForm(pulseFormFrom(pulse)); setEditing((value) => !value); }}>Edit</OutlineAction>
-        <OutlineAction tone="blue" onClick={() => void loadSessionById(pulse.sessionId)}>Open session</OutlineAction>
+        <OutlineAction tone="blue" onClick={() => void openPulseSession()}>Open session</OutlineAction>
       </div>
       {description && <div className="pl-[23px] text-body leading-[1.5] text-[var(--text-secondary)]">{description}</div>}
+      {openError && <div role="alert" className="mt-2 pl-[23px] text-meta text-[var(--status-red)]">{openError}</div>}
       {lastRun && (
-        <div className="mono mt-1 pl-[23px] text-meta tracking-[0.3px] text-[var(--text-muted)]">
-          last run: {lastRun.status}
-          {lastRun.summary ? ` · ${lastRun.summary}` : ""}
-          {lastRun.error ? ` · ${lastRun.error}` : ""}
-          {lastRun.deferReason ? ` · ${lastRun.deferReason}` : ""}
+        <div className="mt-2 pl-[23px] text-[var(--text-muted)]">
+          <div className="mono text-meta tracking-[0.3px]">Last run: {lastRun.status}</div>
+          {lastRun.initialModelId && <div className="mono mt-1 text-meta">First choice: {lastRun.initialModelId}</div>}
+          {lastRun.completedModelId && <div className="mono mt-1 text-meta">Completed with: {lastRun.completedModelId}</div>}
+          {lastRun.summary && (
+            <div className="mt-1.5">
+              <div className={showFullSummary ? "text-body leading-relaxed" : "relative max-h-[112px] overflow-hidden text-body leading-relaxed"}>
+                <MarkdownView markdown={lastRun.summary} />
+                {!showFullSummary && <div aria-hidden className="pointer-events-none absolute inset-x-0 bottom-0 h-12 bg-gradient-to-t from-[rgb(22,22,25)] to-transparent" />}
+              </div>
+              <button type="button" className="mt-1 text-meta font-semibold text-[var(--accent-blue)] hover:underline" onClick={() => setShowFullSummary((value) => !value)}>
+                {showFullSummary ? "Collapse summary" : "Expand summary"}
+              </button>
+            </div>
+          )}
+          {lastRun.error && <div className="mt-1 text-meta text-[var(--status-red)]">{lastRun.error}</div>}
+          {lastRun.deferReason && <div className="mt-1 text-meta">{lastRun.deferReason}</div>}
         </div>
       )}
       {editing && (
@@ -11191,7 +12526,6 @@ function WorkshopPulseCard({
           <PulseForm
             form={form}
             setForm={setForm}
-            behaviors={behaviors}
             busy={busy}
             submitLabel="Save pulse"
             onSubmit={() => void submitEdit()}
@@ -11205,22 +12539,97 @@ function WorkshopPulseCard({
 
 function SkillsSection() {
   const skills = useWorkshopStore((state) => state.skills);
+  const extensionSnapshot = useExtensionsStore((state) => state.snapshot);
+  const pluginSkills = (extensionSnapshot?.entries ?? []).filter((entry) => entry.kind === "skill" && entry.ownerPluginId);
+  const removedPluginSkills = (extensionSnapshot?.excludedSkillEntries ?? []).filter((id) =>
+    Boolean(id.split(":")[0] && extensionSnapshot?.plugins[id.split(":")[0]]));
+  const [pendingSkillRemoval, setPendingSkillRemoval] = useState<string | null>(null);
+  const [skillActionBusy, setSkillActionBusy] = useState<string | null>(null);
+  const [skillActionError, setSkillActionError] = useState<string | null>(null);
   const loaded = useWorkshopStore((state) => state.loaded);
   const createSkill = useWorkshopStore((state) => state.createSkill);
+  const readSkill = useWorkshopStore((state) => state.readSkill);
+  const updateSkill = useWorkshopStore((state) => state.updateSkill);
   const [creating, setCreating] = useState(false);
   const [newName, setNewName] = useState("");
   const [newDescription, setNewDescription] = useState("");
+  const [newInstructions, setNewInstructions] = useState("");
   const [createBusy, setCreateBusy] = useState(false);
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [originalContent, setOriginalContent] = useState("");
+  const [editedContent, setEditedContent] = useState("");
+  const [editorBusy, setEditorBusy] = useState(false);
+  const [editorError, setEditorError] = useState<string | null>(null);
+  useEffect(() => {
+    void useExtensionsStore.getState().start().catch((error) => setSkillActionError(error instanceof Error ? error.message : String(error)));
+  }, []);
+
+  async function changeImportedSkill(id: string, action: "on" | "off" | "remove" | "restore" | "delete-user") {
+    setSkillActionBusy(id);
+    setSkillActionError(null);
+    try {
+      if (action === "delete-user") {
+        await skillsDelete(id);
+        await useWorkshopStore.getState().load();
+      } else if (action === "on" || action === "off") {
+        await useExtensionsStore.getState().setEnabled(id, action === "on");
+      } else {
+        const next = await extensionsPluginSkillSetIncluded(id, action === "restore");
+        useExtensionsStore.setState((previous) => previous.snapshot && previous.snapshot.registryRevision > next.registryRevision
+          ? previous : { snapshot: next });
+      }
+      setPendingSkillRemoval(null);
+    } catch (error) {
+      setSkillActionError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setSkillActionBusy(null);
+    }
+  }
+
+  async function openSkillEditor(id: string) {
+    setCreating(false);
+    setEditorBusy(true);
+    setEditorError(null);
+    setOriginalContent("");
+    setEditedContent("");
+    setEditingId(id);
+    try {
+      const skill = await readSkill(id);
+      setOriginalContent(skill.content);
+      setEditedContent(skill.content);
+    } catch (error) {
+      setEditorError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setEditorBusy(false);
+    }
+  }
+
+  async function saveSkillEditor() {
+    if (!editingId || editorBusy || !editedContent.trim()) return;
+    setEditorBusy(true);
+    setEditorError(null);
+    try {
+      const saved = await updateSkill(editingId, editedContent, originalContent);
+      setOriginalContent(saved.content);
+      setEditedContent(saved.content);
+      setEditingId(null);
+    } catch (error) {
+      setEditorError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setEditorBusy(false);
+    }
+  }
 
   async function submitCreate() {
-    if (!newName.trim() || createBusy) return;
+    if (!newName.trim() || !newDescription.trim() || !newInstructions.trim() || createBusy) return;
     setCreateBusy(true);
     try {
-      const created = await createSkill(newName, newDescription.trim() || undefined);
+      const created = await createSkill(newName, newDescription, newInstructions);
       if (created) {
         setCreating(false);
         setNewName("");
         setNewDescription("");
+        setNewInstructions("");
       }
     } finally {
       setCreateBusy(false);
@@ -11233,30 +12642,42 @@ function SkillsSection() {
         icon={Sparkles}
         tone="accent"
         title="Skills"
-        count={`${skills.length} on disk`}
-        subtitle="markdown behaviors in skills/ · run with /<name> in chat"
+        count={`${skills.length + pluginSkills.length} installed`}
+        subtitle="Standalone and plugin skills · manage each skill here"
         newLabel="New skill"
-        onNew={() => setCreating((value) => !value)}
+        onNew={() => { setEditingId(null); setCreating((value) => !value); }}
       />
       {creating && (
         <div className="mb-2.5 flex flex-col gap-2 rounded-overlay border border-[rgba(var(--mode-accent-rgb),0.3)] bg-[rgba(22,22,25,0.45)] px-4 py-3">
           <input
             value={newName}
             onChange={(event) => setNewName(event.target.value)}
-            placeholder="skill name (becomes name.md in skills/)"
+            placeholder="Skill name (creates skills/<name>/SKILL.md)"
+            aria-label="Skill name"
             className="rounded-panel border border-[var(--border)] bg-[rgba(22,22,25,0.55)] px-2.5 py-1.5 text-body text-[var(--text-primary)] outline-none"
           />
           <input
             value={newDescription}
             onChange={(event) => setNewDescription(event.target.value)}
-            placeholder="trigger conditions — when should this skill be used? (optional)"
+            placeholder="Describe when this skill should be used (required)"
+            aria-label="Skill description and trigger"
             className="rounded-panel border border-[var(--border)] bg-[rgba(22,22,25,0.55)] px-2.5 py-1.5 text-body text-[var(--text-primary)] outline-none"
           />
+          <label className="mono text-meta font-semibold text-[var(--text-secondary)]" htmlFor="new-skill-instructions">Skill instructions (Markdown) — required</label>
+          <textarea
+            id="new-skill-instructions"
+            value={newInstructions}
+            onChange={(event) => setNewInstructions(event.target.value)}
+            placeholder={"# Instructions\n\nExplain what the agent must do, the steps it should follow, and the expected result."}
+            rows={9}
+            className="w-full resize-y rounded-panel border border-[var(--border)] bg-[rgba(22,22,25,0.55)] px-3 py-2 font-mono text-body leading-relaxed text-[var(--text-primary)] outline-none"
+          />
+          <div className="text-meta text-[var(--text-muted)]">The skill will not be created until it has a name, description, and actual instructions.</div>
           <div className="flex justify-end gap-2">
             <button onClick={() => setCreating(false)} className="rounded-lg border border-[var(--border)] bg-transparent px-3 py-1.5 text-ui text-[var(--text-secondary)]">Cancel</button>
             <button
               onClick={() => void submitCreate()}
-              disabled={!newName.trim() || createBusy}
+              disabled={!newName.trim() || !newDescription.trim() || !newInstructions.trim() || createBusy}
               className="rounded-lg border-0 bg-[var(--mode-accent)] px-3 py-1.5 text-ui font-semibold text-[var(--bg-base)] disabled:opacity-40"
             >
               Create skill
@@ -11265,13 +12686,95 @@ function SkillsSection() {
         </div>
       )}
       <div className="flex flex-col gap-2.5">
+        {skillActionError && <div role="alert" className="rounded-panel border border-[var(--status-red)] p-3 text-ui text-[var(--status-red)]">{skillActionError}</div>}
+        {pluginSkills.map((entry) => {
+          const pluginId = entry.ownerPluginId!;
+          const parent = extensionSnapshot?.plugins[pluginId] as { enabled?: boolean } | undefined;
+          const pluginOn = parent?.enabled === true;
+          const shortName = entry.id.startsWith(`${pluginId}:`) ? entry.id.slice(pluginId.length + 1) : entry.id;
+          const busy = skillActionBusy !== null;
+          return <div key={entry.id} className="rounded-overlay border border-[var(--glass-border)] bg-[rgba(22,22,25,0.45)] px-4 py-3" aria-label={`Plugin skill ${entry.id}`}>
+            <div className="flex flex-wrap items-center gap-2">
+              <Sparkles size={13} className="text-[var(--mode-accent)]" />
+              <span className="mono text-subhead font-semibold">{shortName}</span>
+              <Badge tone="blue">PLUGIN · {pluginId}</Badge>
+              <span className="ml-auto mono text-meta text-[var(--text-muted)]">
+                {!entry.valid ? "Needs repair" : !pluginOn ? "Plugin off" : !entry.enabled ? "Skill off" : "Ready"}
+              </span>
+              <button type="button" aria-label={`${entry.enabled && pluginOn ? "Disable" : "Enable"} skill ${entry.id}`}
+                disabled={busy || !entry.valid || !pluginOn}
+                onClick={() => void changeImportedSkill(entry.id, entry.enabled ? "off" : "on")}
+                className="rounded-control border border-[var(--glass-border-hi)] px-3 py-1 text-meta disabled:opacity-40">
+                {entry.enabled && pluginOn ? "Turn off" : "Turn on"}
+              </button>
+              {pendingSkillRemoval === entry.id ? <>
+                <button type="button" aria-label={`Confirm remove skill ${entry.id}`} disabled={busy}
+                  onClick={() => void changeImportedSkill(entry.id, "remove")} className="rounded-control border border-[var(--status-red)] px-2 py-1 text-meta text-[var(--status-red)]">Confirm remove</button>
+                <button type="button" onClick={() => setPendingSkillRemoval(null)} className="text-meta">Cancel</button>
+              </> : <button type="button" aria-label={`Remove skill ${entry.id}`} disabled={busy}
+                onClick={() => setPendingSkillRemoval(entry.id)} className="rounded-control border border-[var(--glass-border)] px-2 py-1 text-meta text-[var(--status-red)]">Remove</button>}
+            </div>
+            {entry.description && <p className="mt-2 text-body text-[var(--text-secondary)]">{entry.description}</p>}
+            {!pluginOn && <p className="mt-1 text-meta text-[var(--text-muted)]">Enable the {pluginId} plugin in Extensions & Plugins to use this skill.</p>}
+            {pendingSkillRemoval === entry.id && <p className="mt-2 text-meta text-[var(--text-muted)]">This removes the skill from Code Dweller's active registry without modifying its original plugin package. You can restore it below.</p>}
+            {!entry.valid && entry.diagnostics.map((message) => <p key={message} role="alert" className="text-meta text-[var(--status-red)]">{message}</p>)}
+          </div>;
+        })}
+        {removedPluginSkills.length > 0 && <details className="rounded-panel border border-[var(--glass-border)] p-3">
+          <summary className="cursor-pointer text-ui font-semibold">Removed plugin skills ({removedPluginSkills.length}) · restore</summary>
+          <div className="mt-2 flex flex-col gap-2">
+            {removedPluginSkills.map((id) => <div key={id} className="flex items-center justify-between gap-3 text-ui">
+              <span>{id}</span>
+              <button type="button" aria-label={`Restore skill ${id}`} disabled={skillActionBusy !== null}
+                onClick={() => void changeImportedSkill(id, "restore")} className="rounded-control border border-[var(--glass-border)] px-3 py-1.5">Restore</button>
+            </div>)}
+          </div>
+        </details>}
         {skills.map((skill) => (
-          <SkillCard key={`${skill.origin}:${skill.id}`} skill={skill} />
+          <div key={`${skill.origin}:${skill.id}`}>
+            <SkillCard skill={skill} onEdit={skill.origin === "user" ? () => void openSkillEditor(skill.id) : undefined}
+              enabled={extensionSnapshot?.entries.find((entry) => entry.kind === "skill" && entry.id === skill.id)?.enabled}
+              actions={<div className="flex items-center gap-2">
+                <button type="button" aria-label={"Toggle skill " + skill.id} disabled={skillActionBusy !== null || Boolean(skill.validationError)}
+                  onClick={() => void changeImportedSkill(skill.id,
+                    extensionSnapshot?.entries.find((entry) => entry.kind === "skill" && entry.id === skill.id)?.enabled === false ? "on" : "off")}
+                  className="rounded-control border border-[var(--glass-border)] px-2.5 py-1 text-meta disabled:opacity-40">
+                  {extensionSnapshot?.entries.find((entry) => entry.kind === "skill" && entry.id === skill.id)?.enabled === false ? "Turn on" : "Turn off"}
+                </button>
+                {skill.origin === "user" && (pendingSkillRemoval === skill.id
+                  ? <><button type="button" aria-label={"Confirm delete user skill " + skill.id} disabled={skillActionBusy !== null}
+                      onClick={() => void changeImportedSkill(skill.id, "delete-user")}
+                      className="rounded-control border border-[var(--status-red)] px-2 py-1 text-meta text-[var(--status-red)]">Confirm delete</button>
+                    <button type="button" onClick={() => setPendingSkillRemoval(null)} className="text-meta">Cancel</button></>
+                  : <button type="button" aria-label={"Delete user skill " + skill.id} disabled={skillActionBusy !== null}
+                    onClick={() => setPendingSkillRemoval(skill.id)}
+                    className="rounded-control border border-[var(--glass-border)] px-2 py-1 text-meta text-[var(--status-red)]">Delete</button>)}
+              </div>} />
+            {pendingSkillRemoval === skill.id && skill.origin === "user" &&
+              <p className="m-0 mt-1 text-meta text-[var(--text-muted)]">This skill's files will be moved to your removed-skills archive. Built-in and plugin files are not affected.</p>}
+            {editingId === skill.id && (
+              <div className="mt-1.5 flex flex-col gap-2 rounded-overlay border border-[var(--glass-border)] bg-[rgba(22,22,25,0.65)] px-4 py-3">
+                <label className="mono text-meta font-semibold text-[var(--text-secondary)]" htmlFor="edit-skill-content">Edit SKILL.md — including name, description, and instructions</label>
+                <textarea
+                  id="edit-skill-content"
+                  value={editedContent}
+                  onChange={(event) => setEditedContent(event.target.value)}
+                  disabled={editorBusy}
+                  rows={13}
+                  className="w-full resize-y rounded-panel border border-[var(--border)] bg-[rgba(22,22,25,0.55)] px-3 py-2 font-mono text-body leading-relaxed text-[var(--text-primary)] outline-none"
+                />
+                {editorError && <div role="alert" className="text-ui text-[var(--status-red)]">{editorError}</div>}
+                <div className="flex justify-end gap-2">
+                  <button type="button" onClick={() => setEditingId(null)} className="rounded-lg border border-[var(--border)] px-3 py-1.5 text-ui text-[var(--text-secondary)]">Cancel</button>
+                  <button type="button" onClick={() => void saveSkillEditor()} disabled={editorBusy || !editedContent.trim() || editedContent === originalContent} className="rounded-lg bg-[var(--mode-accent)] px-3 py-1.5 text-ui font-semibold text-[var(--bg-base)] disabled:opacity-40">Save skill</button>
+                </div>
+              </div>
+            )}
+          </div>
         ))}
-        {loaded && skills.length === 0 && (
+        {loaded && skills.length === 0 && pluginSkills.length === 0 && (
           <div className="rounded-overlay border border-dashed border-[var(--glass-border)] px-4 py-4 text-body leading-[1.6] text-[var(--text-muted)]">
-            No skills on disk yet. Skills are markdown files in the data root&apos;s <span className="mono">skills/</span> directory — write one from the
-            template there, or ask the agent to author one (they land in <span className="mono">skills/sandbox/</span> until promoted).
+            No installed skills yet. Create one above to write a complete <span className="mono">skills/&lt;name&gt;/SKILL.md</span> package.
           </div>
         )}
       </div>
@@ -11279,9 +12782,9 @@ function SkillsSection() {
   );
 }
 
-function SkillCard({ skill }: { skill: SkillSummary }) {
+function SkillCard({ skill, onEdit, enabled = true, actions }: { skill: SkillSummary; onEdit?: () => void; enabled?: boolean; actions?: ReactNode }) {
   const tone = skillOriginTone[skill.origin];
-  const invocable = skill.origin !== "sandbox";
+  const invocable = skill.origin !== "sandbox" && !skill.validationError && enabled;
 
   return (
     <div className="rounded-overlay border bg-[rgba(22,22,25,0.45)] px-4 py-3 transition" style={{ borderColor: "var(--glass-border)" }}>
@@ -11293,11 +12796,14 @@ function SkillCard({ skill }: { skill: SkillSummary }) {
           <span className="mono text-label tracking-[0.4px] text-[var(--text-muted)]">conf {skill.confidence.toFixed(2)}</span>
         )}
         <span className="flex-1" />
+        {onEdit && <button type="button" onClick={onEdit} className="rounded-control border border-[var(--glass-border)] px-2.5 py-1 text-meta text-[var(--text-secondary)] hover:text-[var(--text-primary)]">Edit</button>}
+        {actions}
         <span className="mono text-meta tracking-[0.3px] text-[var(--text-muted)]">
-          {invocable ? `/${skill.id}` : "sandboxed · not invocable until promoted"}
+          {invocable ? `/${skill.id}` : skill.validationError ? "invalid · not invocable" : !enabled ? "Off · not invocable" : "sandboxed · not invocable until promoted"}
         </span>
       </div>
       {skill.description && <div className="pl-[23px] text-body leading-[1.5] text-[var(--text-secondary)]">{skill.description}</div>}
+      {skill.validationError && <div role="alert" className="pl-[23px] text-body text-[var(--status-red)]">{skill.validationError}</div>}
       {skill.shadowsDuplicate && (
         <div className="mono mt-1 pl-[23px] text-meta text-[var(--status-amber)]">
           shadows a same-name skill in a lower-priority directory
@@ -11322,14 +12828,20 @@ function SoulEditorPanel() {
   const closeEditor = useWorkshopStore((state) => state.closeEditor);
   const setEditorDraft = useWorkshopStore((state) => state.setEditorDraft);
   const saveEditor = useWorkshopStore((state) => state.saveEditor);
+  const selectVersion = useWorkshopStore((state) => state.selectVersion);
+  const createVersion = useWorkshopStore((state) => state.createVersion);
+  const activateVersion = useWorkshopStore((state) => state.activateVersion);
+  const [newVersionName, setNewVersionName] = useState("");
+  const [showNewVersion, setShowNewVersion] = useState(false);
   const open = Boolean(editor);
   const soul = editor ? souls.find((entry) => entry.id === editor.soulId) ?? null : null;
   const dirty = Boolean(editor && editor.draft !== editor.original);
+  const protectedDefault = Boolean(editor && editor.selectedVersion === "default" && editor.versions.length > 1);
   const canonical = Boolean(soul?.canonical);
 
   return (
     <div
-      className="absolute bottom-6 right-6 top-[60px] z-30 flex flex-col overflow-hidden rounded-overlay border bg-[rgba(20,20,23,0.86)] shadow-[0_24px_60px_rgba(0,0,0,0.55)] backdrop-blur-[40px] transition-transform duration-300 ease-out"
+      className="absolute bottom-6 right-6 top-[88px] z-30 flex flex-col overflow-hidden rounded-overlay border bg-[rgba(20,20,23,0.86)] shadow-[0_24px_60px_rgba(0,0,0,0.55)] backdrop-blur-[40px] transition-transform duration-300 ease-out"
       style={{
         width: "calc(50% - 42px)",
         transform: open ? "translateX(0)" : "translateX(calc(100% + 24px))",
@@ -11355,19 +12867,78 @@ function SoulEditorPanel() {
             <div className="border-b border-[var(--glass-border)] px-[18px] py-2 text-ui text-[var(--status-amber)]">{editor.error}</div>
           )}
           {soul && !soul.canonical && <SoulManifestEditor key={soul.id} soul={soul} />}
+          <div className="flex flex-col gap-2 border-b border-[var(--glass-border)] px-[18px] py-3" data-soul-versions>
+            <div className="flex flex-wrap items-center gap-2">
+              <label htmlFor="workshop-soul-version" className="mono text-meta text-[var(--text-muted)]">Soul version</label>
+              <select
+                id="workshop-soul-version"
+                value={editor.selectedVersion}
+                onChange={(event) => void selectVersion(event.target.value)}
+                disabled={editor.loading || editor.saving || dirty}
+                className="min-w-[140px] flex-1 rounded-panel border border-[var(--border)] bg-[var(--bg-base)] px-2.5 py-1.5 text-ui text-[var(--text-primary)]"
+              >
+                {editor.versions.map((version) => (
+                  <option key={version.id} value={version.id}>{version.name}{version.id === editor.activeVersion ? " (active)" : ""}</option>
+                ))}
+              </select>
+              <button
+                type="button"
+                onClick={() => void activateVersion()}
+                disabled={dirty || editor.loading || editor.saving || editor.selectedVersion === editor.activeVersion}
+                className="rounded-panel border border-[var(--accent-gold)] px-2.5 py-1.5 text-ui font-semibold text-[var(--accent-gold)] disabled:opacity-40"
+              >
+                Use this Soul
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowNewVersion((open) => !open)}
+                disabled={editor.loading || editor.saving}
+                className="rounded-panel border border-[var(--border)] px-2.5 py-1.5 text-ui text-[var(--text-secondary)] disabled:opacity-40"
+              >
+                Save as new version
+              </button>
+            </div>
+            <p className="m-0 mono text-meta text-[var(--text-muted)]">
+              Active: {editor.versions.find((version) => version.id === editor.activeVersion)?.name ?? "Default"}.
+              {editor.selectedVersion !== editor.activeVersion ? " Editing this version will not affect the agent until you activate it." : " This version is loaded by the agent."}
+              {protectedDefault ? " Default is preserved; save changes as a new named version." : dirty ? " Save or discard changes before changing or activating versions." : ""}
+            </p>
+            {showNewVersion && (
+              <div className="flex items-center gap-2">
+                <input
+                  value={newVersionName}
+                  onChange={(event) => setNewVersionName(event.target.value)}
+                  placeholder="Name this version"
+                  maxLength={80}
+                  className="min-w-0 flex-1 rounded-panel border border-[var(--border)] bg-[var(--bg-base)] px-2.5 py-1.5 text-ui text-[var(--text-primary)]"
+                />
+                <button
+                  onClick={() => void (async () => {
+                    if (await createVersion(newVersionName)) {
+                      setNewVersionName("");
+                      setShowNewVersion(false);
+                    }
+                  })()}
+                  disabled={!newVersionName.trim() || editor.saving || editor.loading}
+                  className="rounded-panel border-0 bg-[var(--accent-gold)] px-3 py-1.5 text-ui font-semibold text-[var(--bg-base)] disabled:opacity-40"
+                >Save copy</button>
+              </div>
+            )}
+          </div>
           {editor.loading ? (
             <div className="mono flex-1 px-[22px] py-4 text-ui text-[var(--text-muted)]">loading prompt from disk…</div>
           ) : (
             <textarea
               value={editor.draft}
               onChange={(event) => setEditorDraft(event.target.value)}
+                readOnly={editor.saving}
               spellCheck={false}
               className="mono flex-1 resize-none border-0 bg-transparent px-[22px] py-4 text-ui leading-[1.7] tracking-[0.15px] text-[var(--text-primary)] outline-none"
             />
           )}
           <div className="flex items-center gap-2.5 border-t border-[var(--glass-border)] px-[18px] py-3">
             <span className="mono text-meta tracking-[0.3px] text-[var(--text-muted)]">
-              {dirty ? "unsaved changes" : canonical ? "saved prompts apply to every new conversation" : "saved prompts apply to every new delegation"}
+              {protectedDefault ? "Default is preserved; use Save as new version" : dirty ? "unsaved changes" : editor.selectedVersion !== editor.activeVersion ? "saved as an inactive version" : canonical ? "active prompt applies to new conversations" : "active prompt applies to new delegations"}
             </span>
             <span className="flex-1" />
             <button
@@ -11381,7 +12952,7 @@ function SoulEditorPanel() {
             </button>
             <button
               onClick={() => void saveEditor()}
-              disabled={!dirty || editor.saving || editor.loading}
+              disabled={!dirty || protectedDefault || editor.saving || editor.loading}
               className="rounded-lg border-0 px-3.5 py-1.5 text-ui font-semibold text-[var(--bg-base)] disabled:opacity-40"
               style={{ background: toneVar.gold, boxShadow: `0 0 14px ${toneVar.gold}44` }}
             >
@@ -11449,7 +13020,6 @@ function SoulManifestEditor({ soul }: { soul: SoulView }) {
 
 type SettingsSectionId =
   | "personalization"
-  | "workspace"
   | "containment"
   | "session-trash"
   | "request-capture"
@@ -11464,7 +13034,6 @@ const SETTINGS_SECTIONS: Array<{
   danger?: boolean;
 }> = [
   { id: "personalization", label: "Personalization", icon: PenLine },
-  { id: "workspace", label: "Workspace", icon: Grid2X2 },
   { id: "containment", label: "Containment", icon: Lock },
   { id: "session-trash", label: "Session Trash", icon: Trash2 },
   { id: "request-capture", label: "Request Capture", icon: FileText },
@@ -11479,7 +13048,7 @@ function SettingsView() {
   return (
     <>
       <TopStrip title="Settings" subtitle="· lives in the gear, not the rail" />
-      <div className="absolute bottom-0 left-[60px] right-0 top-12 grid grid-cols-[220px_1fr] overflow-hidden">
+      <div className="absolute bottom-0 left-[var(--app-nav-width)] right-0 top-12 grid grid-cols-[220px_1fr] overflow-hidden">
         <SettingsNav activeSection={activeSection} onSelect={setActiveSection} />
         <SettingsBody activeSection={activeSection} />
       </div>
@@ -11530,17 +13099,12 @@ function SettingsNav({
 
 function ZoomSettingsRow() {
   const zoom = useZoomStore((s) => s.zoom);
-  const displayScale = useZoomStore((s) => s.displayScale);
-  const effectiveZoom = useZoomStore((s) => s.effectiveZoom);
-  const normalizationReady = useZoomStore((s) => s.normalizationReady);
   const { step, reset } = useZoomStore.getState();
   const pct = Math.round(zoom * 100);
-  const displayPct = Math.round(displayScale * 100);
-  const effectivePct = Math.round(effectiveZoom * 100);
   return (
     <SettingsRow
       label="UI zoom"
-      desc="Your preference relative to the current display. Ctrl + / Ctrl − adjusts it; Ctrl 0 resets to 100%."
+      desc="Zoom in or out from the automatically sized default for this display. Ctrl + / Ctrl − adjusts it; Ctrl 0 resets."
     >
       <div className="flex flex-col items-end gap-1.5">
         <div className="flex items-center gap-1.5">
@@ -11568,11 +13132,6 @@ function ZoomSettingsRow() {
           >
             <Plus size={12} />
           </button>
-        </div>
-        <div className="mono text-micro text-[var(--text-muted)]">
-          {normalizationReady
-            ? `Auto display ${displayPct}% · effective ${effectivePct}%`
-            : "Detecting display…"}
         </div>
       </div>
     </SettingsRow>
@@ -11665,14 +13224,28 @@ function SettingsBody({ activeSection }: { activeSection: SettingsSectionId }) {
           <SettingsRow label="Hints" desc="Contextual hints appear only on first encounter.">
             <HintsSettingsToggle />
           </SettingsRow>
-        </SettingsCard>
-      )}
-
-      {activeSection === "workspace" && (
-        <SettingsCard title="Workspace" sub="Choose how session-owned tabs and splits behave when Code Dweller starts.">
+          <SettingsRow
+            label="Prompt suggestions"
+            desc="Suggest a next message after final answers. Turning this off removes the extra instruction from model requests to save tokens."
+          >
+            <Toggle
+              on={preferences?.promptSuggestionsEnabled ?? true}
+              dataKey="prompt-suggestions"
+              label="Prompt suggestions"
+              onClick={() => {
+                const enabled = !(preferences?.promptSuggestionsEnabled ?? true);
+                void updatePreferences({ promptSuggestionsEnabled: enabled })
+                  .then(() => {
+                    if (!enabled) useComposerSuggestionStore.setState({ bySession: {} });
+                  })
+                  .catch(() => undefined);
+              }}
+            />
+          </SettingsRow>
           <WorkspaceRestoreRows />
         </SettingsCard>
       )}
+      {activeSection === "personalization" && <AppUpdateSettingsCard />}
 
       {activeSection === "containment" && <ContainmentSettingsCard />}
 
@@ -12099,7 +13672,7 @@ function ContainmentSettingsCard() {
         if (!cancelled) setState(next);
       })
       .catch((failure: unknown) => {
-        if (!cancelled) setError(String(failure));
+        if (!cancelled) setError(describeError(failure));
       });
     return () => {
       cancelled = true;
@@ -12111,13 +13684,21 @@ function ContainmentSettingsCard() {
     setError(null);
     containmentSetEnabled(enabled)
       .then((next) => setState(next))
-      .catch((failure: unknown) => setError(String(failure)))
+      .catch((failure: unknown) => setError(describeError(failure)))
       .finally(() => setBusy(false));
+  };
+
+  const setShell = (shell: IntegratedShell, distribution?: string | null) => {
+    setBusy(true);
+    setError(null);
+    integratedShellSet(shell, distribution).then(setState)
+      .catch((failure: unknown) => setError(describeError(failure))).finally(() => setBusy(false));
   };
 
   return (
     <SettingsCard title={CONTAINMENT_SETTING_COPY.title} sub={CONTAINMENT_SETTING_COPY.sub}>
-      <ContainmentSetting state={state} busy={busy} onChange={setEnabled} />
+      <IntegratedShellSetting state={state} busy={busy} onChange={setShell} />
+      {(state?.integratedShell ?? "flint") === "flint" && <ContainmentSetting state={state} busy={busy} onChange={setEnabled} />}
       {error ? (
         <p className="mt-2 text-meta text-[var(--status-red)]" data-containment-error>
           {error}

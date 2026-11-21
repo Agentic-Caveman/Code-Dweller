@@ -65,7 +65,7 @@ pub(crate) mod preference;
 pub(crate) mod semantics;
 mod steer;
 
-pub(crate) use error::{FlintError, FlintErrorCode};
+pub(crate) use error::{FlintError, FlintErrorCode, IoFailure};
 #[allow(unused_imports)] // Keep the standalone execution API available.
 pub(crate) use executor::{
     execute_prepared, execute_with_deadline, execute_with_output_sink,

@@ -61,7 +61,13 @@ import { ChatHistoryStoreProvider } from "./chatHistoryContext";
 import { createChatHistoryStore, resetChatHistoryRegistryForTests } from "./chatHistoryStore";
 import { SESSION_SCHEMA_VERSION } from "../lib/sessionMigration";
 import { useSessionRuntimeStore } from "./sessionRuntimeStore";
-import { resetSessionContextStoreForTests } from "./sessionContextStore";
+import {
+  observeSessionContextPayload,
+  resetSessionContextStoreForTests,
+  restoreSessionContextDetail,
+  seedSessionContextFromStatus,
+  useSessionContextStore,
+} from "./sessionContextStore";
 import { TokenCounter } from "../components/chat/TokenCounter";
 
 const SESSION = "sess-luna";
@@ -194,6 +200,87 @@ afterEach(() => {
 });
 
 describe("every surface reads the session's one context state", () => {
+  test("reopened local session restores durable usage even before a model is loaded", async () => {
+    const localUsage = { ...USAGE, inputTokens: 4_000_000, outputTokens: 21_000,
+      cacheReadTokens: 3_800_000, uncachedInputTokens: 200_000, cacheHitPercent: 95 };
+    observeSessionContextPayload(tokenCountEvent({ requestId: undefined,
+      context_size: 32_768, max: 131_072 }));
+    harness.statusBySession.set(SESSION, status({
+      modelId: "", loaded: false, route: "local", contextMax: 0,
+      contextUsed: 0, sessionUsage: localUsage,
+    }));
+    await seedSessionContextFromStatus(SESSION);
+    const restored = useSessionContextStore.getState().bySession[SESSION]?.data;
+    expect(restored?.sessionUsage).toEqual(localUsage);
+    expect(restored?.max).toBe(131_072);
+    expect(restored?.context_size).toBe(32_768);
+  });
+
+  test("a persisted usage snapshot cannot overwrite a newer ledger-backed status", () => {
+    const restored = { ...USAGE, inputTokens: 1_000_000, cacheHitPercent: 86 };
+    const ledger = { ...USAGE, inputTokens: 352_234_229, cacheReadTokens: 339_665_178,
+      uncachedInputTokens: 12_569_051, outputTokens: 2_658_738, cacheHitPercent: 96 };
+    expect(observeSessionContextPayload(tokenCountEvent({ requestId: undefined, sessionUsage: ledger }))).toBe(true);
+    restoreSessionContextDetail(SESSION, COMPOSITION, restored);
+    expect(useSessionContextStore.getState().bySession[SESSION]?.data.sessionUsage).toEqual(ledger);
+  });
+
+  test("a late status read cannot replace a newer frontier boundary with another route's 34% reading", async () => {
+    let releaseStatus!: (value: InferenceStatus) => void;
+    const oldStatus = new Promise<InferenceStatus>((resolve) => { releaseStatus = resolve; });
+    harness.statusBySession.set(SESSION, oldStatus);
+    const pending = seedSessionContextFromStatus(SESSION);
+    const frontier = tokenCountEvent({
+      requestId: undefined, max: 872_000, context_size: 98_096,
+      contextScope: "agent", activeUnifiedContextUsage: null, totalUnifiedContextCapacity: null,
+    });
+    expect(observeSessionContextPayload(frontier)).toBe(true);
+    releaseStatus(status({
+      modelId: "qwen-local", route: "local", contextUsed: 89_000, contextMax: 262_144,
+      contextScope: "unified_pool", activeUnifiedContextUsage: 89_000, totalUnifiedContextCapacity: 262_144,
+    }));
+    await pending;
+    const data = useSessionContextStore.getState().bySession[SESSION]?.data;
+    expect(data?.context_size).toBe(98_096);
+    expect(data?.max).toBe(872_000);
+    expect(data?.contextScope).toBe("agent");
+    expect(data?.activeUnifiedContextUsage).toBeNull();
+  });
+
+  test("Lisa 110 frontier and Lisa 115 local share a listener, never one another's context", async () => {
+    const localId = "sess-local-lisa-115";
+    harness.statusBySession.set(SESSION, status({
+      modelId: "gpt-6.2-sol", contextUsed: 98_096, contextMax: 872_000, contextScope: "agent",
+    }));
+    harness.statusBySession.set(localId, status({
+      sessionId: localId, modelId: "qwen3.8", route: "local",
+      contextUsed: 89_000, contextMax: 262_144, contextScope: "unified_pool",
+      activeUnifiedContextUsage: 89_000, totalUnifiedContextCapacity: 262_144,
+    }));
+    const leftStore = makeStore();
+    leftStore.setState({ sessionModel: { modelId: "gpt-6.2-sol", route: "subscription", contextMax: 872_000 } });
+    const rightStore = createChatHistoryStore();
+    rightStore.setState({ sessionId: localId, sessionModel: {
+      modelId: "qwen3.8", route: "local", contextMax: 262_144,
+    } });
+    const left = await mount(leftStore, "popover");
+    const right = await mount(rightStore, "popover");
+    expect(props(left)["data-context-percent"]).toBe(11);
+    expect(props(right)["data-context-percent"]).toBe(34);
+    expect(props(left)["data-context-scope"]).toBe("frontier");
+    expect(props(right)["data-context-scope"]).toBe("unified-pool");
+
+    // Local-only pressure updates its bound pool without changing the remote
+    // session's reading, even while both surfaces are mounted.
+    await emit(tokenCountEvent({
+      sessionId: localId, requestId: undefined, max: 262_144, context_size: 125_000,
+      contextScope: "unified_pool", activeUnifiedContextUsage: 125_000,
+      totalUnifiedContextCapacity: 262_144,
+    }));
+    expect(props(left)["data-context-percent"]).toBe(11);
+    expect(props(right)["data-context-percent"]).toBe(48);
+  });
+
   test("A · a streamed-token payload keeps both surfaces on the live figure", async () => {
     useSessionRuntimeStore
       .getState()

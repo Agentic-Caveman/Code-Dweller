@@ -6,6 +6,7 @@ import { StatusDot } from "../ui/StatusDot";
 import { toneAlpha, type Tone } from "../ui/tones";
 import { useDismissableMenu } from "../../lib/useDismissableMenu";
 import { fafoWarningText } from "../../lib/fafoWarning";
+import { releaseOverlayFocus } from "../../lib/overlayFocus";
 import {
   autonomousSnapshotForSession,
   deriveMode,
@@ -71,6 +72,14 @@ export function inheritedPermissionPresentation(
 ///    run session's own (never-configured) state used to show "Ask Permission"
 ///    while the worker executed Autonomous.
 const EMPTY_SESSION_STANDING: never[] = [];
+
+export function presentedSessionPermissionMode(
+  sessionId: string | null,
+  snapshot: { enabled: boolean; paused: boolean; fafo: boolean } | null,
+  defaultMode: PermissionMode | null | undefined,
+): PermissionMode {
+  return sessionId ? deriveMode(snapshot) : defaultMode ?? "ask";
+}
 
 export function PermissionsChip({ compact = false }: { compact?: boolean }) {
   const worker = useWorkerAuthority();
@@ -178,6 +187,7 @@ function SessionPermissionsChip({ compact = false }: { compact?: boolean }) {
   const permissionSessionId = chatStore(
     (state) => (state.incognito ? null : state.sessionId) ?? state.incognitoSessionId,
   );
+  const ensureSession = chatStore((state) => state.ensureSession);
   const snapshot = useAutonomousSnapshot();
   const load = useAutonomousModeStore((store) => store.load);
   const setMode = useAutonomousModeStore((store) => store.setMode);
@@ -190,9 +200,13 @@ function SessionPermissionsChip({ compact = false }: { compact?: boolean }) {
   const initializePermissions = usePermissionStore((store) => store.initialize);
   const revokeSessionStanding = usePermissionStore((store) => store.revokeSessionStanding);
   const agentName = usePreferencesStore((store) => store.preferences?.agentName)?.trim() || "The agent";
+  const defaultPermissionMode = usePreferencesStore((store) => store.preferences?.defaultPermissionMode);
   const [isOpen, setIsOpen] = useState(false);
   const [confirmFafo, setConfirmFafo] = useState(false);
-  const mode = deriveMode(snapshot);
+  // Before the first project is chosen, the session has not been created.
+  // Show the actual new-session default rather than the unrelated unscoped
+  // runtime's Ask posture. Once a session exists, its own state is authoritative.
+  const mode = presentedSessionPermissionMode(permissionSessionId, snapshot, defaultPermissionMode);
   const menuRef = useDismissableMenu<HTMLDivElement>(isOpen, () => setIsOpen(false));
 
   useEffect(() => {
@@ -206,6 +220,8 @@ function SessionPermissionsChip({ compact = false }: { compact?: boolean }) {
     { mode: "fafo" as const, label: "FAFO", description: "no prompts for ordinary actions", tone: "red" },
   ];
 
+  const permissionOwner = () => permissionSessionId ? Promise.resolve(permissionSessionId) : ensureSession();
+
   const choose = (next: PermissionMode) => {
     setIsOpen(false);
     if (next === "fafo") {
@@ -213,7 +229,9 @@ function SessionPermissionsChip({ compact = false }: { compact?: boolean }) {
       if (mode !== "fafo") setConfirmFafo(true);
       return;
     }
-    void setMode(next, permissionSessionId);
+    // Editing the mode before project selection creates the durable session
+    // first; updating the unscoped runtime would lose the user's choice.
+    void permissionOwner().then((sessionId) => setMode(next, sessionId));
   };
 
   return (
@@ -324,7 +342,7 @@ function SessionPermissionsChip({ compact = false }: { compact?: boolean }) {
           agentName={agentName}
           onConfirm={() => {
             setConfirmFafo(false);
-            void setFafo(true, permissionSessionId);
+            void permissionOwner().then((sessionId) => setFafo(true, sessionId));
           }}
           onCancel={() => setConfirmFafo(false)}
         />
@@ -351,6 +369,14 @@ export function FafoConfirmModal({
   onConfirm: () => void;
   onCancel: () => void;
 }) {
+  const confirmWithoutStealingScroll = () => {
+    releaseOverlayFocus("[data-fafo-confirm=\"true\"]");
+    onConfirm();
+  };
+  const cancelWithoutStealingScroll = () => {
+    releaseOverlayFocus("[data-fafo-confirm=\"true\"]");
+    onCancel();
+  };
   // Intentionally no backdrop-click or Escape dismissal: a FAFO opt-in must be
   // an explicit choice (Dance with the Devil / Cancel), never an accidental
   // click-away. Rendered through a portal to document.body so it is centred on
@@ -383,7 +409,7 @@ export function FafoConfirmModal({
           <button
             type="button"
             data-fafo-cancel
-            onClick={onCancel}
+            onClick={cancelWithoutStealingScroll}
             className="rounded-panel border border-[var(--border)] bg-[rgba(28,28,32,0.42)] px-4 py-2 text-body font-semibold text-[var(--text-secondary)]"
           >
             Cancel
@@ -391,7 +417,7 @@ export function FafoConfirmModal({
           <button
             type="button"
             data-fafo-confirm
-            onClick={onConfirm}
+            onClick={confirmWithoutStealingScroll}
             className="rounded-panel border border-[rgba(217,85,85,0.5)] bg-[rgba(217,85,85,0.12)] px-4 py-2 text-body font-semibold text-[var(--status-red)] hover:bg-[rgba(217,85,85,0.2)]"
           >
             Dance with the Devil

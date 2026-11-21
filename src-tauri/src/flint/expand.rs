@@ -682,8 +682,10 @@ fn shell_pathname(path: &Path) -> String {
 fn glob_base(path: &Path) -> std::path::PathBuf {
     let mut base = std::path::PathBuf::new();
     for component in path.components() {
-        let value = component.as_os_str().to_string_lossy();
-        if has_glob_meta(&value) {
+        // Windows bound handles return \\?\-prefixed paths. The '?' belongs
+        // to the structural prefix, not the shell pattern. A wildcard can
+        // occur only in a normal pathname component.
+        if matches!(component, std::path::Component::Normal(value) if has_glob_meta(&value.to_string_lossy())) {
             break;
         }
         base.push(component.as_os_str());
@@ -695,6 +697,16 @@ fn glob_base(path: &Path) -> std::path::PathBuf {
 mod tests {
     use super::*;
     use crate::flint::host::StandaloneHost;
+
+    #[cfg(windows)]
+    #[test]
+    fn glob_base_ignores_windows_device_prefix_question_mark() {
+        let pattern = Path::new(r"\\?\E:\flint_LSP\adapters\flint-mcp\src\*.rs");
+        assert_eq!(
+            glob_base(pattern),
+            Path::new(r"\\?\E:\flint_LSP\adapters\flint-mcp\src")
+        );
+    }
 
     /// `shell_pathname` renders a host path as a shell-visible pathname.
     ///

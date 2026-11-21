@@ -4,12 +4,13 @@ import { currentMonitor, getCurrentWindow } from "@tauri-apps/api/window";
 import {
   displayNormalizationForMonitor,
   relativeZoomForLegacyAbsolute,
+  relativeZoomForPreviousBaseline,
 } from "../lib/displayScale";
 
 interface ZoomStore {
   /** User preference, relative to the current display's normalized baseline. */
   zoom: number;
-  /** Automatic monitor normalization (2160 logical px = 100%). */
+  /** Automatic monitor normalization (1440 logical px = 100%). */
   displayScale: number;
   /** WebView zoom actually applied: user preference × display normalization. */
   effectiveZoom: number;
@@ -20,15 +21,19 @@ interface ZoomStore {
 }
 
 const LEGACY_STORAGE_KEY = "cd_ui_zoom";
-const PREFERENCE_STORAGE_KEY = "cd_ui_zoom_preference_v2";
-const MIN = 0.5;
+const OLD_PREFERENCE_STORAGE_KEY = "cd_ui_zoom_preference_v2";
+const PREFERENCE_STORAGE_KEY = "cd_ui_zoom_preference_v3";
+// Accommodate the smallest migrated v2 zoom (0.5 / 1.5) without a size jump.
+const MIN = 0.3;
 const MAX = 2;
 const MIN_EFFECTIVE = 0.25;
 const MAX_EFFECTIVE = 3;
 const STEP = 0.1;
 
 function clamp(v: number) {
-  return Math.round(Math.min(MAX, Math.max(MIN, v)) * 10) / 10;
+  // Preserve the previous rendered size accurately during migration instead
+  // of rounding a v2 100% preference up from 66.67% to 70%.
+  return Math.round(Math.min(MAX, Math.max(MIN, v)) * 10_000) / 10_000;
 }
 
 function clampEffective(v: number) {
@@ -47,8 +52,11 @@ function parseStored(key: string): number | null {
 }
 
 const storedPreference = parseStored(PREFERENCE_STORAGE_KEY);
-let legacyAbsolutePending = storedPreference == null ? parseStored(LEGACY_STORAGE_KEY) : null;
-const initialZoom = clamp(storedPreference ?? legacyAbsolutePending ?? 1);
+const previousPreference = storedPreference == null ? parseStored(OLD_PREFERENCE_STORAGE_KEY) : null;
+let legacyAbsolutePending = storedPreference == null && previousPreference == null
+  ? parseStored(LEGACY_STORAGE_KEY) : null;
+const initialZoom = clamp(storedPreference ??
+  (previousPreference == null ? legacyAbsolutePending ?? 1 : relativeZoomForPreviousBaseline(previousPreference)));
 
 function isTauri() {
   return "__TAURI_INTERNALS__" in globalThis;
@@ -57,6 +65,9 @@ function isTauri() {
 function persistPreference(userZoom: number, effectiveZoom: number) {
   try {
     localStorage.setItem(PREFERENCE_STORAGE_KEY, String(userZoom));
+    // Keep the v2 preference compatible with a rollback to the previous
+    // 2160px baseline. The v3 preference remains authoritative here.
+    localStorage.setItem(OLD_PREFERENCE_STORAGE_KEY, String(userZoom * 1.5));
     // Keep the legacy absolute value current so rolling back to an older build
     // preserves the visible size rather than interpreting the relative value.
     localStorage.setItem(LEGACY_STORAGE_KEY, String(effectiveZoom));
@@ -94,7 +105,7 @@ export const useZoomStore = create<ZoomStore>((set, get) => ({
     set({ zoom, effectiveZoom });
   },
   step: (delta) => {
-    get().setZoom(get().zoom + delta * STEP);
+    get().setZoom(Math.round((get().zoom + delta * STEP) * 10_000) / 10_000);
   },
   reset: () => {
     get().setZoom(1);

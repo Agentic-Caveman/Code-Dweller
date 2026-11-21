@@ -40,6 +40,9 @@ export interface DependencyState {
   installed: boolean;
   version: string | null;
   path: string;
+  /** direct: installDependency; reviewed: a validated, single-use install plan. */
+  installMode?: "direct" | "reviewed";
+  removable?: boolean;
 }
 
 // React StrictMode deliberately remounts effects in dev, and MCC sections can
@@ -73,8 +76,10 @@ function hasTauriRuntime() {
  * date, which is how a component silently stops updating forever.
  *
  * - `current` — installed identity matches the published manifest
- * - `update-available` — it does not, in either direction (versions are content
- *   identities, not ordered releases, so a rollback counts too)
+ * - `update-available` — content identity differs, and there is no evidence
+ *   that the installed source release is newer than the published one
+ * - `local-newer` — an explicitly identified local source release is newer
+ *   than the published release; the older artifact is not an upgrade
  * - `lane-changed` — this machine now resolves to a different backend lane than
  *   it installed for; needs a reinstall, but the versions are from different
  *   artifacts and comparing them would say nothing
@@ -85,6 +90,7 @@ export type DependencyUpdateStatus =
   | "not-installed"
   | "current"
   | "update-available"
+  | "local-newer"
   | "lane-changed"
   | "unknown";
 

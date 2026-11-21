@@ -702,6 +702,21 @@ fn default_membership_attached() -> bool {
 pub(crate) struct ResolvedExecutionAssignment {
     pub owner_session_id: String,
     pub owner_kind: AssignmentOwnerKind,
+    /// Delegated runs only: the Main session that delegated this run. Carried
+    /// so the effective workspace-capability resolver can inherit the parent's
+    /// currently authorized additional writable locations without a second
+    /// record lookup at every consumer. `None` for Main sessions.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_session_id: Option<String>,
+    /// The session whose saved additional-writable-location grants feed this
+    /// assignment, resolved once at assignment resolution by walking the
+    /// delegation chain: the owner for a Main session, the nearest Main
+    /// session reached through an unbroken all-shared-parent chain for a
+    /// delegated run. `None` means this owner inherits no additional-root
+    /// capability (a private-child link, a detached membership, or a broken
+    /// chain) — fail closed, never guessed across a boundary.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub additional_capability_source_session: Option<String>,
     /// Process/cancellation/attribution owner. Stays per session or run even
     /// when several owners share one workspace.
     pub process_owner: String,
@@ -816,6 +831,21 @@ pub(crate) struct WorkspaceGrantAuthorization {
     /// grantable. B2 keeps these disjoint from `grantable_roots` at assignment
     /// resolution, so an overlap reaching here is a fail-closed condition.
     protected_roots: Vec<String>,
+    /// Owned containers for future private checkouts. If an authorized root
+    /// contains one, seal its inheritance before granting the parent even
+    /// when no isolated child currently exists.
+    private_checkout_containers: Vec<String>,
+    /// The effective additional-writable-location set this authorization was
+    /// built from, captured atomically with the revision below. Revalidated
+    /// at the ACL grant barrier: a grant or revoke between construction and
+    /// the mutation changes the recomputed set, so the captured
+    /// authorization is refused instead of applying a stale grant.
+    additional_roots: Vec<String>,
+    /// Store revision identity (epoch + capability-source session revision)
+    /// captured atomically with `additional_roots`. A wholesale replace
+    /// (reload, test reset) advances the never-resetting epoch, so a
+    /// pre-replace capture can never match post-replace state.
+    additional_roots_revision: crate::path_authority::AdditionalRootsRevision,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -878,27 +908,78 @@ impl std::fmt::Display for WorkspaceGrantRefusal {
     }
 }
 
+/// Capture the effective additional writable scopes AND the store revision
+/// identity they were read under, in one atomic step.
+///
+/// The roots and the revision come from a single snapshot of the
+/// backend-owned store, so a capture can never pair roots read before a
+/// mutation with a revision read after it — the stale-root/new-revision race
+/// a split read allowed. The captured pair is what
+/// `ensure_current_for_acl_grant` revalidates at the ACL grant barrier.
+fn capture_effective_additional_scopes(
+    assignment: &ResolvedExecutionAssignment,
+) -> (Vec<String>, crate::path_authority::AdditionalRootsRevision) {
+    let Some(source_session) = assignment.additional_capability_source_session.as_deref() else {
+        return (
+            Vec::new(),
+            crate::path_authority::AdditionalRootsRevision {
+                epoch: 0,
+                session_revision: 0,
+            },
+        );
+    };
+    crate::path_authority::snapshot_root_identities_for_session(source_session)
+}
+
+fn exclude_protected_additional_scopes(
+    roots: &[String],
+    protected_roots: &[String],
+) -> Vec<String> {
+    // Saved additional roots are already comparison identities. Normalize
+    // protected roots too before passing them to is_within.
+    let protected_roots: Vec<_> = protected_roots
+        .iter()
+        .map(|root| crate::path_safety::normalize(root))
+        .collect();
+    // Exclude roots equal to or inside a protected workspace, not their
+    // ancestors. The ACL grant path seals protected children before granting
+    // an ancestor.
+    roots
+        .iter()
+        .filter(|root| {
+            !protected_roots
+                .iter()
+                .any(|protected| crate::path_safety::is_within(root, protected))
+        })
+        .cloned()
+        .collect()
+}
+
 impl WorkspaceGrantAuthorization {
     /// The F3 production route: authorization derived solely from the
     /// authoritative resolved execution assignment. Grantable roots are the
     /// assignment's writable source scope plus the permission-backed
-    /// additional writable locations admitted for Main sessions; protected
-    /// roots are the assignment's protected roots.
+    /// additional writable locations admitted through the effective
+    /// workspace-capability resolver; protected roots are the assignment's
+    /// protected roots.
     pub(crate) fn from_assignment(
         assignment: &ResolvedExecutionAssignment,
     ) -> WAResult<Self> {
         let mut grantable = assignment.writable_scopes.clone();
-        if assignment.owner_kind == AssignmentOwnerKind::MainSession {
-            // Additional writable locations admitted by the permission
-            // authority for this project root (the same set the Main
-            // execution route grants). This is permission authority, not an
-            // allowlist: it is read from the authoritative resolved
-            // assignment's project identity.
-            let root_id = crate::tool_loop::project_root_id(std::path::Path::new(
-                &assignment.effective_root,
-            ));
-            grantable.extend(crate::path_authority::additional_root_identities(&root_id));
-        }
+        // Assignment source/protected overlap remains a hard error. Only
+        // secondary, operator-added roots may be selectively excluded from
+        // the native write-ACL set while retaining their separate read grant.
+        validate_writable_protected_disjoint(&grantable, &assignment.protected_roots)?;
+        let (additional, additional_revision) = capture_effective_additional_scopes(assignment);
+        // The native write-ACL set (flint_host's broker writable roots consume
+        // `grantable_roots`) must receive the read-only-narrowed form of the
+        // inherited roots: a read-only selected-scope worker keeps READ access
+        // (the raw `additional_roots` capture plus the read-side consumers)
+        // but never a write ACE on them. Only the roots ADMITTED to grantable
+        // writes are narrowed here; the raw atomic snapshot+revision stays
+        // authoritative for revocation revalidation in
+        // `ensure_current_for_acl_grant`.
+        grantable.extend(additional_writable_from_capture(assignment, &additional));
         let grantable_roots = normalize_grant_roots(&grantable)
             .map_err(|detail| WorkspaceAssignmentError::Storage { detail })?;
         let protected_roots = normalize_grant_roots(&assignment.protected_roots)
@@ -908,9 +989,7 @@ impl WorkspaceGrantAuthorization {
         // shape mid-flight, so fail closed rather than guessing.
         for grantable_root in &grantable_roots {
             for protected_root in &protected_roots {
-                if crate::path_safety::is_within(grantable_root, protected_root)
-                    || crate::path_safety::is_within(protected_root, grantable_root)
-                {
+                if crate::path_safety::is_within(grantable_root, protected_root) {
                     return Err(WorkspaceAssignmentError::Storage {
                         detail: format!(
                             "grantable root {grantable_root} overlaps protected root {protected_root}; refusing ambiguous authority boundary"
@@ -931,6 +1010,9 @@ impl WorkspaceGrantAuthorization {
             protected_exempt_roots: Vec::new(),
             revalidate_exempt_roots: false,
             protected_roots,
+            private_checkout_containers: Vec::new(),
+            additional_roots: additional,
+            additional_roots_revision: additional_revision,
         })
     }
 
@@ -945,6 +1027,8 @@ impl WorkspaceGrantAuthorization {
         assignment: &ResolvedExecutionAssignment,
     ) -> WAResult<Self> {
         let mut authorization = Self::from_assignment(assignment)?;
+        authorization.private_checkout_containers = crate::worker_workspace::private_checkout_container_roots(paths)
+            .iter().map(|path| crate::path_safety::normalize(&path.to_string_lossy())).collect();
         authorization.active_data_root = Some(crate::path_safety::normalize(
             &paths.data_root.to_string_lossy(),
         ));
@@ -977,6 +1061,8 @@ impl WorkspaceGrantAuthorization {
         assignment: &ResolvedExecutionAssignment,
     ) -> WAResult<Self> {
         let mut authorization = Self::from_assignment(assignment)?;
+        authorization.private_checkout_containers = crate::worker_workspace::private_checkout_container_roots(paths)
+            .iter().map(|path| crate::path_safety::normalize(&path.to_string_lossy())).collect();
         authorization.active_data_root = Some(crate::path_safety::normalize(
             &paths.data_root.to_string_lossy(),
         ));
@@ -1007,11 +1093,13 @@ impl WorkspaceGrantAuthorization {
         assignment: &ResolvedExecutionAssignment,
         write_roots: &[String],
     ) -> WAResult<Self> {
-        if assignment.placement != WorkspacePlacement::PrivateChild
-            || assignment.source_access != SourceAccess::ReadWrite
+        if !matches!(
+            assignment.placement,
+            WorkspacePlacement::PrivateChild | WorkspacePlacement::MainIsolated
+        ) || assignment.source_access != SourceAccess::ReadWrite
         {
             return Err(WorkspaceAssignmentError::Storage {
-                detail: "private Git metadata authority requires a read-write private assignment"
+                detail: "private Git metadata authority requires a read-write managed assignment"
                     .to_string(),
             });
         }
@@ -1040,6 +1128,8 @@ impl WorkspaceGrantAuthorization {
                 });
             }
         }
+        let (captured_additional, captured_revision) =
+            capture_effective_additional_scopes(assignment);
         Ok(Self {
             owner_session_id: assignment.owner_session_id.clone(),
             origin: WorkspaceGrantAuthorizationOrigin::ExecutionAssignment,
@@ -1054,6 +1144,9 @@ impl WorkspaceGrantAuthorization {
             revalidate_exempt_roots: false,
             grantable_roots,
             protected_roots: assignment.protected_roots.clone(),
+            private_checkout_containers: Vec::new(),
+            additional_roots: captured_additional,
+            additional_roots_revision: captured_revision,
         })
     }
 
@@ -1089,6 +1182,17 @@ impl WorkspaceGrantAuthorization {
             protected_exempt_roots: Vec::new(),
             revalidate_exempt_roots: false,
             protected_roots: Vec::new(),
+            private_checkout_containers: Vec::new(),
+            // Non-assignment origins never derive roots from the
+            // additional-writable-location store, so no store revision can
+            // make them stale; `ensure_current_for_acl_grant` returns early
+            // for these origins regardless. The identity is deliberately
+            // unmatchable so an accidental comparison fails closed.
+            additional_roots: Vec::new(),
+            additional_roots_revision: crate::path_authority::AdditionalRootsRevision {
+                epoch: u64::MAX,
+                session_revision: u64::MAX,
+            },
         })
     }
 
@@ -1134,6 +1238,14 @@ impl WorkspaceGrantAuthorization {
             protected_exempt_roots: Vec::new(),
             revalidate_exempt_roots: false,
             protected_roots: Vec::new(),
+            private_checkout_containers: Vec::new(),
+            // See `for_managed_checkout_preparation`: this origin never
+            // derives roots from the additional-writable-location store.
+            additional_roots: Vec::new(),
+            additional_roots_revision: crate::path_authority::AdditionalRootsRevision {
+                epoch: u64::MAX,
+                session_revision: u64::MAX,
+            },
         })
     }
 
@@ -1142,6 +1254,24 @@ impl WorkspaceGrantAuthorization {
     /// authorization and the recorded containment identity always agree.
     pub(crate) fn grantable_roots(&self) -> &[String] {
         &self.grantable_roots
+    }
+
+    /// Protected descendants of an ACE grant target. An ancestor grant may
+    /// proceed only after the Windows host establishes non-inheriting ACL
+    /// boundaries for every one of these independently owned subtrees.
+    pub(crate) fn protected_descendants_of(&self, path: &str) -> Vec<String> {
+        let root = crate::path_safety::resolve_for_containment(std::path::Path::new(path));
+        self.protected_roots.iter().filter(|protected| {
+            crate::path_safety::is_within(protected, &root)
+                && !crate::path_safety::is_within(&root, protected)
+        }).cloned().collect()
+    }
+
+    pub(crate) fn checkout_containers_beneath(&self, path: &str) -> Vec<String> {
+        let root = crate::path_safety::resolve_for_containment(std::path::Path::new(path));
+        self.private_checkout_containers.iter().filter(|container| {
+            crate::path_safety::is_within(container, &root)
+        }).cloned().collect()
     }
 
     /// Which origin this authorization was built under.
@@ -1188,6 +1318,36 @@ impl WorkspaceGrantAuthorization {
             )
         })?;
         if self.is_current_for(&current) {
+            // A grant, revoke, or wholesale store replace between
+            // construction and this ACL mutation must never leave a stale
+            // grant in force. Revalidate BOTH halves of the atomic capture:
+            // the revision identity (epoch + capability-source session
+            // revision) and the recomputed effective set. The set comparison
+            // is the capture-before/after check the peer review required —
+            // the revision alone cannot distinguish a capture whose roots
+            // were read before a mutation from one read after it.
+            let (fresh_additional, fresh_revision) =
+                capture_effective_additional_scopes(&current);
+            // An empty capture carries no additional filesystem grants to
+            // outlive a reload. Do not stale unrelated owners merely because
+            // the global epoch moved; still reject poisoned snapshots and
+            // every effective-set change, including empty -> nonempty.
+            let empty_unchanged = self.additional_roots.is_empty()
+                && fresh_additional.is_empty()
+                && self.additional_roots_revision.epoch != u64::MAX
+                && fresh_revision.epoch != u64::MAX;
+            if (self.additional_roots_revision != fresh_revision && !empty_unchanged)
+                || self.additional_roots != fresh_additional
+            {
+                return Err(format!(
+                    "workspace grant authorization is stale for {}; additional writable locations changed since it was captured (captured epoch {} revision {}, current epoch {} revision {})",
+                    self.owner_session_id,
+                    self.additional_roots_revision.epoch,
+                    self.additional_roots_revision.session_revision,
+                    fresh_revision.epoch,
+                    fresh_revision.session_revision,
+                ));
+            }
             if self.revalidate_exempt_roots {
                 let rebuilt = Self::for_execution_containment(paths, &current).map_err(|error| {
                     format!(
@@ -1279,6 +1439,163 @@ impl WorkspaceGrantAuthorization {
         }
         Ok(())
     }
+}
+
+/// Depth cap for the delegation-chain walk. Real chains are a few links;
+/// the cap is a cycle/corruption guard, not a policy limit. A chain deeper
+/// than this resolves to no capability source rather than guessing.
+const MAX_DELEGATION_CHAIN_DEPTH: usize = 32;
+
+/// Resolve the session whose saved additional-writable-location grants feed
+/// one assignment, by walking the delegation chain.
+///
+/// A Main session authorizes its own saved locations. A delegated run whose
+/// placement is `SharedParent` inherits from its parent — and when the parent
+/// is itself a delegated run, the walk continues through every all-shared
+/// link until it reaches the nearest Main session, so a nested subagent
+/// inherits the same explicit scope its root delegator had, within
+/// boundaries. Any private-child link, a detached shared membership, or a
+/// missing parent record breaks the chain: the run inherits nothing rather
+/// than broadening across a boundary. The run's own `source_access` still
+/// narrows the inherited set to read-only for read-only workers; the walk
+/// never widens what any link in the chain could do.
+fn resolve_additional_capability_source(
+    paths: &CodeDwellerPaths,
+    owner_kind: AssignmentOwnerKind,
+    owner_session_id: &str,
+    parent_session_id: Option<&str>,
+    placement: WorkspacePlacement,
+) -> Option<String> {
+    match owner_kind {
+        AssignmentOwnerKind::MainSession => Some(owner_session_id.to_string()),
+        AssignmentOwnerKind::DelegatedRun => {
+            if placement != WorkspacePlacement::SharedParent {
+                return None;
+            }
+            let mut current = parent_session_id?.to_string();
+            for _ in 0..MAX_DELEGATION_CHAIN_DEPTH {
+                let state = sessions::read_session_workspace_state(paths, &current)
+                    .ok()
+                    .flatten()?;
+                let ancestor = decode_assignment(&state).ok().flatten()?;
+                match ancestor.owner_kind {
+                    AssignmentOwnerKind::MainSession => return Some(current),
+                    AssignmentOwnerKind::DelegatedRun => {
+                        if ancestor.placement != WorkspacePlacement::SharedParent
+                            || !ancestor.membership_attached
+                        {
+                            return None;
+                        }
+                        current = ancestor.parent_session_id.clone()?;
+                    }
+                }
+            }
+            None
+        }
+    }
+}
+
+/// The effective additional writable-location capability set for one resolved
+/// execution assignment, read from the backend-owned store at call time.
+///
+/// This is the single resolver every consumer of additional writable roots
+/// must use (Flint bound mutations and read broker, native file tools, Git
+/// preflight, native-broker scopes, run_command cwd preflight). Reading the
+/// store at call time is what makes revocation immediate: a location the user
+/// removes is gone from the very next resolution, with no cached grant left
+/// behind. A root INSIDE a protected workspace is omitted, but an authorized
+/// ancestor remains writable: target-level gates exclude protected children,
+/// and the Windows grant path seals their inheritance boundaries first.
+///
+/// Write authority is narrower than read authority: a delegated run whose own
+/// assignment is read-only (a selected-scope worker) may read the parent's
+/// currently authorized locations but never write them — use
+/// [`effective_additional_readable_scopes`] for read-side consumers.
+pub(crate) fn effective_additional_writable_scopes(
+    assignment: &ResolvedExecutionAssignment,
+) -> Vec<String> {
+    let (additional, _) = capture_effective_additional_scopes(assignment);
+    additional_writable_from_capture(assignment, &additional)
+}
+
+/// Apply the write-narrowing rule to an ALREADY-captured additional-root
+/// snapshot. Sharing the predicate with
+/// [`effective_additional_writable_scopes`] keeps one source of truth while
+/// letting `WorkspaceGrantAuthorization::from_assignment` narrow the very
+/// snapshot it stores — never a second capture that could race a concurrent
+/// grant/revoke and pair divergent roots with a stale revision.
+pub(crate) fn additional_writable_from_capture(
+    assignment: &ResolvedExecutionAssignment,
+    captured_additional: &[String],
+) -> Vec<String> {
+    if assignment.owner_kind == AssignmentOwnerKind::DelegatedRun
+        && assignment.source_access != SourceAccess::ReadWrite
+    {
+        // A read-only selected-scope worker inherits no write capability:
+        // its profile narrows the inherited roots to read-only.
+        return Vec::new();
+    }
+    exclude_protected_additional_scopes(captured_additional, &assignment.protected_roots)
+}
+
+/// Main retains explicitly granted reads, even where a protected workspace
+/// disallows writes. Delegated runs do not inherit those protected roots.
+pub(crate) fn effective_additional_readable_scopes(
+    assignment: &ResolvedExecutionAssignment,
+) -> Vec<String> {
+    let (additional, _) = capture_effective_additional_scopes(assignment);
+    if assignment.owner_kind == AssignmentOwnerKind::MainSession {
+        additional
+    } else {
+        exclude_protected_additional_scopes(&additional, &assignment.protected_roots)
+    }
+}
+
+/// Session-identity form of [`effective_additional_writable_scopes`] for
+/// callers that hold only a trusted session id. A resolution failure yields an
+/// empty set: the additional-root capability is never inferred from an
+/// unresolvable assignment, while the assigned workspace scope itself still
+/// applies through the caller's own containment checks. Historical ordinary
+/// sessions without F1 records keep their prior direct store lookup; a
+/// delegated legacy run inherits nothing.
+pub(crate) fn effective_additional_writable_scopes_for_session(
+    paths: &CodeDwellerPaths,
+    session_id: &str,
+) -> Vec<String> {
+    match resolve_execution_assignment(paths, session_id) {
+        Ok(assignment) => effective_additional_writable_scopes(&assignment),
+        Err(WorkspaceAssignmentError::UnassignedOwner { .. }) => {
+            legacy_unassigned_additional_roots(paths, session_id)
+        }
+        Err(_) => Vec::new(),
+    }
+}
+
+/// Protected paths are a target-level exclusion, not a veto on the parent
+/// writable folder. File tools and command cwd admission share this check.
+pub(crate) fn effective_protected_roots_for_session(
+    paths: &CodeDwellerPaths,
+    session_id: &str,
+) -> Vec<String> {
+    resolve_execution_assignment(paths, session_id)
+        .map(|assignment| assignment.protected_roots)
+        .unwrap_or_default()
+}
+
+/// Historical ordinary Main/session compatibility: a session without F1
+/// records keeps its prior direct store lookup. A delegated legacy run must
+/// not inherit Main's workspace capability merely because it lacks records.
+fn legacy_unassigned_additional_roots(
+    paths: &CodeDwellerPaths,
+    session_id: &str,
+) -> Vec<String> {
+    if matches!(
+        crate::sessions::read_agent_run(paths, session_id),
+        Ok(Some(_))
+    ) {
+        return Vec::new();
+    }
+    crate::path_authority::additional_root_identities_for_session(session_id)
 }
 
 /// Normalize a list of grant roots to stable absolute comparison identities.
@@ -2774,8 +3091,16 @@ pub(crate) fn reconcile_retired_workspace_runtime_state(
             {
                 continue;
             }
-            let Some(record) = load_workspace_record(paths, workspace_id)? else {
-                continue;
+            let record = match load_workspace_record(paths, workspace_id) {
+                Ok(Some(record)) => record,
+                Ok(None) => continue,
+                Err(error @ WorkspaceAssignmentError::CorruptRecord { .. }) => {
+                    if verified_archived_workspace_recovery(paths, workspace_id)? {
+                        continue; // replaced authority: original bytes retained for audit
+                    }
+                    return Err(error); // unresolved corruption must remain visible
+                }
+                Err(error) => return Err(error),
             };
             if record.lifecycle == WorkspaceLifecycle::Retired {
                 retired.push(record.reference());
@@ -2804,6 +3129,40 @@ pub(crate) fn reconcile_retired_workspace_runtime_state(
             ),
         })
     }
+}
+
+/// A zero-filled workspace record intentionally remains at its original path
+/// after authority recovery. It is evidence, not an outstanding retired cache.
+/// Ignore it in the *retired-cache scan* only after verifying the exact backup,
+/// archived index, new identity and active index. Other readers still reject
+/// the corrupt identity, preserving the lost mutation epoch's fail-closed rule.
+fn verified_archived_workspace_recovery(
+    paths: &CodeDwellerPaths,
+    damaged_id: &str,
+) -> WAResult<bool> {
+    let Some(checkpoint) = recovery_checkpoint(paths, damaged_id)? else {
+        return Ok(false);
+    };
+    let original = fs::read(record_path(paths, damaged_id)?)
+        .map_err(|error| storage_error("read recovered workspace evidence", error))?;
+    let Some(replacement) = load_workspace_record(paths, &checkpoint.replacement_workspace.workspace_id)? else {
+        return Ok(false);
+    };
+    if replacement.reference() != checkpoint.replacement_workspace {
+        return Ok(false);
+    }
+    let Some(key) = index_key_of(&replacement) else {
+        return Ok(false);
+    };
+    verify_workspace_recovery_checkpoint(paths, &checkpoint, damaged_id, &original, &key)?;
+    let index: RecordIndex = serde_json::from_slice(
+        &fs::read(index_path(paths))
+            .map_err(|error| storage_error("read recovered workspace index", error))?,
+    ).map_err(|error| storage_error("parse recovered workspace index", error))?;
+    Ok(
+        index.entries.values().all(|id| id != damaged_id)
+            && index.entries.get(&key) == Some(&checkpoint.replacement_workspace.workspace_id),
+    )
 }
 
 /// Retire the exact managed private-workspace record owned by one run and
@@ -2941,8 +3300,10 @@ pub(crate) fn claim_workspace_source_mutation_revision(
 }
 
 /// Open/close marker for one harness-owned source mutation window. Callers
-/// must hold the physical workspace mutation-domain lease for the entire
-/// lifetime of this guard. Opening advances the workspace candidate before
+/// must hold the physical workspace mutation-domain lease when opening and
+/// closing this guard. A resumed managed-background writer may release the
+/// lease between those points only with durable command-wide write evidence.
+/// Opening advances the workspace candidate before
 /// mutation starts; closing advances it again before the lease is released.
 /// A permit captured while another writer is active therefore cannot observe
 /// the same candidate after that writer finishes.
@@ -6189,6 +6550,186 @@ pub(crate) fn result_source_context(
     })
 }
 
+/// Independent evidence for a one-way discard when BOTH private worker
+/// authority records were zero-filled and quarantined after an interruption.
+/// This cannot be fed into execution routing or integration.
+#[derive(Debug, Clone)]
+pub(crate) struct VerifiedDamagedWorkerDiscard {
+    pub source_context: ResultSourceContext,
+    pub checkout: PathBuf,
+    pub repo: PathBuf,
+    pub parent_session_id: String,
+    pub workspace_id: String,
+}
+
+fn zero_filled_quarantined_record(dir: &Path, name: &str) -> WAResult<bool> {
+    match fs::symlink_metadata(dir.join(name)) {
+        Ok(_) => return Ok(false),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(storage_error("inspect active workspace record", error)),
+    }
+    let prefix = format!("{name}.quarantined-");
+    let mut found = false;
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(storage_error("read quarantined workspace evidence", error)),
+    };
+    for entry in entries {
+        let entry = entry.map_err(|error| storage_error("read workspace evidence entry", error))?;
+        if !entry.file_name().to_string_lossy().starts_with(&prefix) {
+            continue;
+        }
+        let info = fs::symlink_metadata(entry.path())
+            .map_err(|error| storage_error("inspect quarantined workspace evidence", error))?;
+        if !info.is_file() || info.file_type().is_symlink() {
+            return Ok(false);
+        }
+        let bytes = fs::read(entry.path())
+            .map_err(|error| storage_error("read quarantined workspace record", error))?;
+        if bytes.is_empty() || !bytes.iter().all(|byte| *byte == 0) {
+            return Ok(false);
+        }
+        found = true;
+    }
+    Ok(found)
+}
+
+pub(crate) fn verified_damaged_worker_discard_context(
+    paths: &CodeDwellerPaths,
+    run_id: &str,
+) -> WAResult<Option<VerifiedDamagedWorkerDiscard>> {
+    let Some(state) = sessions::read_session_workspace_state(paths, run_id)? else {
+        return Ok(None);
+    };
+    let Some(run) = state.run.as_ref() else { return Ok(None) };
+    if !matches!(run.status, sessions::RunStatus::ReadyForReview | sessions::RunStatus::Completed) {
+        return Ok(None);
+    }
+    let Some(assignment) = decode_assignment(&state)? else { return Ok(None) };
+    if assignment.owner_kind != AssignmentOwnerKind::DelegatedRun
+        || assignment.placement != WorkspacePlacement::PrivateChild
+        || assignment.owner_session_id != run_id
+        || assignment.parent_session_id.as_deref() != Some(run.parent_session_id.as_str())
+        || assignment.custody.is_some()
+    {
+        return Ok(None);
+    }
+    let Some(assigned_path) = state.workspace_root.as_deref() else { return Ok(None) };
+    let Some(target) = run.target_binding.as_ref() else { return Ok(None) };
+    let Some(repository_root) = target.repository_root.as_deref() else { return Ok(None) };
+    let (Ok(checkout), Ok(repo), Ok(managed_root)) = (
+        Path::new(assigned_path).canonicalize(),
+        Path::new(repository_root).canonicalize(),
+        paths.data_root.join("worker-roots").canonicalize(),
+    ) else {
+        return Ok(None);
+    };
+    if checkout.file_name().and_then(|part| part.to_str()) != Some("checkout")
+        || checkout.parent().and_then(|dir| dir.file_name()).and_then(|part| part.to_str()) != Some(run_id)
+        || !checkout.starts_with(&managed_root)
+        || crate::worker_filesystem::verify_worktree_owner(&repo, &checkout, run_id).is_err()
+    {
+        return Ok(None);
+    }
+    // No intact authority record may be overwritten; zero-filled quarantine
+    // is specific independently visible crash evidence, not a generic parse
+    // error that permits reconstruction or deletion.
+    let id = &assignment.workspace.workspace_id;
+    if !zero_filled_quarantined_record(&records_dir(paths), &format!("{id}.json"))?
+        || !zero_filled_quarantined_record(
+            &crate::worker_workspace::meta_dir(paths, run_id), "workspace.json",
+        )?
+        || crate::worker_workspace::load_meta(paths, run_id).ok().flatten().is_some()
+    {
+        return Ok(None);
+    }
+    let original_index = fs::read(index_path(paths))
+        .map_err(|error| storage_error("read damaged workspace index", error))?;
+    let index: RecordIndex = serde_json::from_slice(&original_index)
+        .map_err(|error| storage_error("parse damaged workspace index", error))?;
+    let key = managed_subagent_index_key(run_id);
+    if index.entries.get(&key).is_some_and(|indexed| indexed != id) {
+        return Ok(None); // reassigned index always wins over old session data
+    }
+    let Some(revision) = run.review_result_revision else { return Ok(None) };
+    let result = crate::worker_results::WorkerResultStore::load(paths, run_id, revision)
+        .map_err(|error| storage_error("read damaged workspace Worker Result", error))?;
+    if result.observed_source_revision.as_ref().map(|record| &record.workspace)
+        != Some(&assignment.workspace)
+        || crate::worker_results::WorkerResultStore::source_disposition_checked(&result)
+            .ok() != Some(crate::worker_results::WorkerResultSourceDisposition::PendingPrivateIntegration)
+        || crate::worker_workspace::worker_result_authority_mismatch(run, &result).is_some()
+    {
+        return Ok(None);
+    }
+    let Some(source) = result.git_source_delta.as_ref() else { return Ok(None) };
+    let head = crate::worker_workspace::head_ref(run_id);
+    let baseline = crate::worker_workspace::baseline_ref(run_id);
+    if source.candidate_ref.as_deref() != Some(head.as_str())
+        || crate::worker_workspace::resolve_ref(&repo, &head).as_deref()
+            != Some(source.candidate_commit_oid.as_str())
+        || crate::worker_workspace::resolve_ref(&repo, &baseline).as_deref()
+            != Some(source.baseline_commit_oid.as_str())
+    {
+        return Ok(None);
+    }
+    let observed_source_revision = result.observed_source_revision
+        .expect("verified observed source revision was present");
+    Ok(Some(VerifiedDamagedWorkerDiscard {
+        source_context: ResultSourceContext {
+            source_disposition: crate::worker_results::WorkerResultSourceDisposition::PendingPrivateIntegration,
+            observed_source_revision,
+            placement: WorkspacePlacement::PrivateChild,
+        },
+        checkout,
+        repo,
+        parent_session_id: run.parent_session_id.clone(),
+        workspace_id: id.clone(),
+    }))
+}
+
+/// After a verified damaged discard has physically removed its checkout,
+/// retire only that owner's stale index binding. Keep zero-filled evidence
+/// archived; it must never be republished as an active WorkspaceRecord.
+pub(crate) fn retire_verified_damaged_worker_after_release(
+    paths: &CodeDwellerPaths,
+    run_id: &str,
+    expected_workspace_id: &str,
+) -> WAResult<()> {
+    let Some(state) = sessions::read_session_workspace_state(paths, run_id)? else {
+        return Err(storage_error("retire damaged worker", "run session missing"));
+    };
+    let Some(assignment) = decode_assignment(&state)? else {
+        return Err(storage_error("retire damaged worker", "assignment missing"));
+    };
+    if assignment.owner_kind != AssignmentOwnerKind::DelegatedRun
+        || assignment.placement != WorkspacePlacement::PrivateChild
+        || assignment.workspace.workspace_id != expected_workspace_id
+        || state.workspace_root.as_ref().is_some_and(|path| Path::new(path).exists())
+        || !zero_filled_quarantined_record(
+            &records_dir(paths), &format!("{expected_workspace_id}.json"),
+        )?
+    {
+        return Err(storage_error("retire damaged worker", "post-removal identity evidence mismatch"));
+    }
+    let _guard = store_guard()?;
+    let body = fs::read(index_path(paths))
+        .map_err(|error| storage_error("read damaged workspace index", error))?;
+    let mut index: RecordIndex = serde_json::from_slice(&body)
+        .map_err(|error| storage_error("parse damaged workspace index", error))?;
+    let key = managed_subagent_index_key(run_id);
+    match index.entries.get(&key) {
+        Some(id) if id != expected_workspace_id =>
+            Err(storage_error("retire damaged worker", "workspace index now belongs to another identity")),
+        None => Ok(()),
+        _ => {
+            index.entries.remove(&key);
+            write_index(paths, &index)
+        }
+    }
+}
+
 /// Release only one shared run's durable membership. The workspace record and
 /// every other owner remain untouched. This is deliberately separate from run
 /// deletion so unresolved result/fallout evidence can continue to exist after
@@ -6397,6 +6938,27 @@ pub(crate) fn resolve_execution_assignment(
         SourceAccess::ReadOnly => Vec::new(),
     };
     let mut protected_roots = Vec::new();
+    // A user-owned project's durable record is not an exclusive ownership
+    // claim. Explicit folder grants must survive project history. Resolve
+    // them here, before any consumer builds read/write authority. The source
+    // is the effective workspace-capability source, resolved through the
+    // delegation chain: a Main session's own saved locations, or — for a
+    // delegated run sharing its parent's workspace — the nearest Main
+    // session's currently authorized locations. Without this, an inherited
+    // grant would collide with a recorded external workspace and be silently
+    // downgraded to read-only for the delegated owner while staying writable
+    // for Main.
+    let capability_source = resolve_additional_capability_source(
+        paths,
+        assignment.owner_kind,
+        owner_session_id,
+        assignment.parent_session_id.as_deref(),
+        resolved.placement,
+    );
+    let capability_source_roots = capability_source
+        .as_deref()
+        .map(crate::path_authority::additional_root_identities_for_session)
+        .unwrap_or_default();
     let current_checkout_key =
         crate::worker_workspace::workspace_mutation_domain_key_from_checkout_root(&workspace_record.root);
     for (index_key, workspace_id) in read_index(paths).entries {
@@ -6418,6 +6980,17 @@ pub(crate) fn resolve_execution_assignment(
             Err(error) => return Err(error),
         };
         let Some(record) = record else { continue };
+        if record.storage_ownership == WorkspaceStorageOwnership::ExternalUserCheckout
+            && capability_source_roots.iter().any(|root| {
+                crate::path_safety::contains(Path::new(root), Path::new(&record.root))
+                    || crate::path_safety::contains(Path::new(&record.root), Path::new(root))
+            })
+        {
+            // Removing a historical veto does not grant the entire recorded
+            // project: consumers still enforce the exact added folder scope.
+            // Managed isolated checkouts retain their separate protection.
+            continue;
+        }
         if record.lifecycle != WorkspaceLifecycle::Active
             || record.reference() == resolved.effective_workspace
             || workspace_records_share_mutation_domain(
@@ -6432,15 +7005,10 @@ pub(crate) fn resolve_execution_assignment(
     }
     protected_roots.sort();
     protected_roots.dedup();
-    // B2 protected-subpath enforcement: a recursively granted writable root
-    // must never implicitly authorize an independently protected descendant.
-    // A protected child nested under (or equal to, or aliasing) a writable
-    // root cannot be represented safely with an inheritable allow ACE, and a
-    // writable root nested under a protected root is equally ambiguous — so
-    // the assignment fails closed here, before any SID/ACE mutation or
-    // process launch. Shared-workspace membership is preserved: roots in the
-    // same mutation domain are already excluded from `protected_roots` above,
-    // so only genuinely independent workspaces can trigger this refusal.
+    // Never grant a writable root INSIDE a protected workspace. A protected
+    // descendant does not restrict its parent: the Windows ACL grant path
+    // must verify the descendant's inheritance barrier before granting an
+    // inheritable capability ACE on this ancestor.
     validate_writable_protected_disjoint(&writable_scopes, &protected_roots)?;
     let (environment_identity, environment_generation) =
         crate::worker_environment::resolve_workspace_environment_identity(
@@ -6459,6 +7027,8 @@ pub(crate) fn resolve_execution_assignment(
         process_owner: resolved.owner_session_id.clone(),
         owner_session_id: resolved.owner_session_id,
         owner_kind: assignment.owner_kind,
+        parent_session_id: assignment.parent_session_id.clone(),
+        additional_capability_source_session: capability_source,
         project_id: resolved.project_id,
         workspace: resolved.effective_workspace,
         workspace_generation: workspace_record.generation,
@@ -6509,34 +7079,13 @@ fn workspace_records_share_mutation_domain(
     false
 }
 
-/// B2: fail closed when a writable scope and an independently protected root
-/// overlap in either direction. A writable parent with an inheritable allow
-/// ACE would implicitly authorize a protected child; a writable child under
-/// a protected parent is an equally unrepresentable boundary. Comparison is
-/// filesystem-aware (symlink/junction-safe via `path_safety::contains` with
-/// a lexical fallback for not-yet-existing roots) so:
-///
-/// - a non-inheriting child ACL does not save the layout: the overlap is
-///   refused regardless of the child's current inheritance flags, because a
-///   later inheritance/pushdown change could silently re-expose it;
-/// - symlinks/junctions/reparse points resolving across the boundary are
-///   caught on the canonicalized identities, not the apparent strings;
-/// - moved files/directories retaining their ACLs stay inside the granted
-///   ancestor only when that ancestor is wholly outside every protected
-///   root — the boundary is about grant inheritance, not file identity, so
-///   any overlap refuses the whole assignment;
-/// - hardlinks share one file boundary: a hardlink inside the granted tree
-///   to bytes also linked under a protected root is still a protected-root
-///   overlap at the path level, and alternate-data-stream writes follow the
-///   same file boundary as the base file, so refusing the overlapping grant
-///   covers both without a separate ADS mechanism;
-/// - atomic replacement (rename-into-tree) lands inside the granted root, so
-///   it inherits exactly the authority the disjoint boundary proves.
-///
-/// Intentional shared-workspace semantics are preserved by the caller: roots
-/// in the same mutation domain never reach this check as protected pairs.
-/// There is deliberately no ACL-exception machinery here — an ambiguous
-/// layout is refused, never patched around.
+/// Refuse a write scope INSIDE (or equal to) another protected workspace.
+/// An ancestor of a protected checkout is not itself protected. Its eventual
+/// Windows SID ACE may inherit, so the ACL grant layer must establish a
+/// verified child/container inheritance boundary before adding the parent ACE.
+/// The comparison is canonicalized with a lexical fallback for missing paths.
+/// Independent managed workspaces retain their own protected roots; shared
+/// members of the same mutation domain never enter this protected set.
 fn validate_writable_protected_disjoint(
     writable_scopes: &[String],
     protected_roots: &[String],
@@ -6548,15 +7097,14 @@ fn validate_writable_protected_disjoint(
             let protected_path = Path::new(protected);
             // Filesystem-aware check first: resolves symlinks/junctions on
             // the existing portions of both paths.
-            let canonical_overlap = crate::path_safety::contains(writable_path, protected_path)
-                || crate::path_safety::contains(protected_path, writable_path);
+            let canonical_overlap = crate::path_safety::contains(protected_path, writable_path);
             // Lexical fallback for not-yet-existing roots (contains fails
             // closed on an uncanonicalizable root, which would otherwise
             // silently pass a never-created protected path).
             let lexical_overlap = {
                 let a = crate::path_safety::normalize(writable);
                 let b = crate::path_safety::normalize(protected);
-                crate::path_safety::is_within(&a, &b) || crate::path_safety::is_within(&b, &a)
+                crate::path_safety::is_within(&a, &b)
             };
             if canonical_overlap || lexical_overlap {
                 return Err(WorkspaceAssignmentError::Storage {
@@ -7005,6 +7553,17 @@ mod tests {
         assert_eq!(new_record.source_mutation_revision, 0);
         assert_eq!(new_record.root, text(&root));
         assert_eq!(ensure_external_record(&paths, &text(&root), None).unwrap().reference(), current.workspace);
+        assert!(reconcile_retired_workspace_runtime_state(&paths).is_ok(),
+            "boot must not treat an archived, recovered record as pending cleanup");
+        // A second damaged record without an independently verified recovery
+        // checkpoint must still fail closed, even next to an archived one.
+        let unresolved = "workspace-0123456789abcdef0123456789abcdef";
+        fs::write(record_path(&paths, unresolved).unwrap(), vec![0u8; 1013]).unwrap();
+        assert!(matches!(
+            reconcile_retired_workspace_runtime_state(&paths),
+            Err(WorkspaceAssignmentError::CorruptRecord { .. })
+        ));
+        fs::remove_file(record_path(&paths, unresolved).unwrap()).unwrap();
 
         // Reopening the old session after an interrupted session write reuses
         // the checkpoint and SAME replacement identity, not a second new one.
@@ -7435,6 +7994,8 @@ mod tests {
         ResolvedExecutionAssignment {
             owner_session_id: owner.to_string(),
             owner_kind: AssignmentOwnerKind::DelegatedRun,
+            parent_session_id: None,
+            additional_capability_source_session: None,
             process_owner: owner.to_string(),
             project_id: None,
             workspace: WorkspaceRef {
@@ -7630,6 +8191,193 @@ mod tests {
         assert!(matches!(refusal, WorkspaceGrantRefusal::ReadOnlyOwner), "{refusal}");
     }
 
+    /// Regression for the native-broker writable-construction discrepancy:
+    /// `grantable_roots` feeds the flint_host `BrokerAuthority` writable sets,
+    /// so it must carry the same read-only narrowing as
+    /// `effective_additional_writable_scopes`. A read-only selected-scope
+    /// worker inherits READ on the parent's additional folders but never a
+    /// native write ACE; the raw additional capture stays on the grant for
+    /// revocation revalidation.
+    #[test]
+    fn native_broker_grantable_writable_excludes_read_only_inherited_roots() {
+        let _additional_roots_test = crate::path_authority::additional_roots_test_guard();
+        let temp = TempDir::new().unwrap();
+        let paths = paths_for(&temp);
+        paths.ensure_directories().unwrap();
+        let parent_source = plain_dir(&temp, "parent-source");
+        let shared = plain_dir(&temp, "parent-added");
+        let worker_source = plain_dir(&temp, "worker-source");
+        let parent = "sess-ro-parent";
+        main_session(&paths, parent, Some(&parent_source));
+        delegation_binding(&paths, parent);
+        crate::path_authority::reset_additional_roots_for_tests();
+        crate::path_authority::load_additional_roots(&paths);
+        crate::path_authority::add_additional_root_for_session(&paths, parent, &text(&shared))
+            .unwrap();
+
+        let mut worker = resolved_assignment(
+            "sess-ro-worker",
+            "ws-ro-native-broker",
+            "inc-ro-native-broker",
+            1,
+            &text(&worker_source),
+            SourceAccess::ReadOnly,
+            &[],
+        );
+        worker.additional_capability_source_session = Some(parent.to_string());
+        let grant = WorkspaceGrantAuthorization::from_assignment(&worker)
+            .expect("read-only worker grant builds");
+        let shared_norm = crate::path_safety::normalize(&text(&shared));
+        assert!(
+            !grant.grantable_roots().iter().any(|root| root == &shared_norm),
+            "read-only worker's grantable (writable) roots must exclude the inherited additional root"
+        );
+        // Revocation protections: the raw capture is retained on the grant
+        // even though the writable admission was narrowed.
+        assert!(
+            grant
+                .additional_roots
+                .iter()
+                .any(|root| crate::path_safety::normalize(root) == shared_norm),
+            "the raw atomic additional-root capture is retained for revocation revalidation"
+        );
+        // Read-side inheritance survives: the broker keeps READ on the shared
+        // folder exactly as the flint_host native-broker paths assemble it.
+        let readable_scopes = effective_additional_readable_scopes(&worker);
+        assert!(
+            readable_scopes
+                .iter()
+                .any(|root| crate::path_safety::normalize(root) == shared_norm),
+            "read-side inheritance is retained for the read-only worker"
+        );
+        let writable = grant.grantable_roots().iter().map(PathBuf::from).collect::<Vec<_>>();
+        let mut readable = vec![
+            PathBuf::from(&worker.effective_root),
+            PathBuf::from(&worker.authorized_source_scope),
+        ];
+        readable.extend(writable.iter().cloned());
+        readable.extend(readable_scopes.into_iter().map(PathBuf::from));
+        let broker = crate::native_broker::BrokerAuthority::new(readable, writable)
+            .expect("native broker authority builds");
+        assert!(
+            broker.authorize_path(&shared.join("new.txt"), false).is_ok(),
+            "read-only worker retains read access to the inherited shared folder"
+        );
+        assert!(
+            broker.authorize_path(&shared.join("new.txt"), true).is_err(),
+            "read-only worker must not receive a native write ACL on the inherited shared folder"
+        );
+        assert!(
+            broker.authorize_path(&worker_source.join("file.txt"), true).is_err(),
+            "read-only worker's own source scope stays non-writable"
+        );
+    }
+
+    /// Positive controls for the native-broker writable construction: a
+    /// read-write delegated worker and a Main session both keep their
+    /// inherited additional roots in the writable broker set — the read-only
+    /// narrowing must never overshoot into writable shared inheritance.
+    #[test]
+    fn native_broker_grantable_writable_keeps_readwrite_and_main_inheritance() {
+        let _additional_roots_test = crate::path_authority::additional_roots_test_guard();
+        let temp = TempDir::new().unwrap();
+        let paths = paths_for(&temp);
+        paths.ensure_directories().unwrap();
+        let worker_source = plain_dir(&temp, "rw-worker-source");
+        let main_source = plain_dir(&temp, "main-source");
+        let shared = plain_dir(&temp, "main-added");
+        let main_id = "sess-rw-main";
+        main_session(&paths, main_id, Some(&main_source));
+        delegation_binding(&paths, main_id);
+        crate::path_authority::reset_additional_roots_for_tests();
+        crate::path_authority::load_additional_roots(&paths);
+        crate::path_authority::add_additional_root_for_session(&paths, main_id, &text(&shared))
+            .unwrap();
+
+        // Build the broker exactly as the flint_host native-broker paths do.
+        let broker_for = |assignment: &ResolvedExecutionAssignment| {
+            let grant = WorkspaceGrantAuthorization::from_assignment(assignment)
+                .expect("assignment grant builds");
+            let writable =
+                grant.grantable_roots().iter().map(PathBuf::from).collect::<Vec<_>>();
+            let mut readable = vec![
+                PathBuf::from(&assignment.effective_root),
+                PathBuf::from(&assignment.authorized_source_scope),
+            ];
+            readable.extend(writable.iter().cloned());
+            readable.extend(
+                effective_additional_readable_scopes(assignment)
+                    .into_iter()
+                    .map(PathBuf::from),
+            );
+            crate::native_broker::BrokerAuthority::new(readable, writable)
+                .expect("native broker authority builds")
+        };
+
+        // Read-write delegated worker: writable shared inheritance retained.
+        let mut worker = resolved_assignment(
+            "sess-rw-worker",
+            "ws-rw-native-broker",
+            "inc-rw-native-broker",
+            1,
+            &text(&worker_source),
+            SourceAccess::ReadWrite,
+            &[],
+        );
+        worker.additional_capability_source_session = Some(main_id.to_string());
+        let worker_broker = broker_for(&worker);
+        assert!(
+            worker_broker.authorize_path(&shared.join("new.txt"), true).is_ok(),
+            "a read-write delegated worker keeps native write authority on the inherited shared folder"
+        );
+
+        // Main session control: its own saved location stays writable.
+        let mut main_assignment = resolved_assignment(
+            main_id,
+            "ws-main-native-broker",
+            "inc-main-native-broker",
+            1,
+            &text(&main_source),
+            SourceAccess::ReadWrite,
+            &[],
+        );
+        main_assignment.owner_kind = AssignmentOwnerKind::MainSession;
+        main_assignment.additional_capability_source_session = Some(main_id.to_string());
+        let main_broker = broker_for(&main_assignment);
+        assert!(
+            main_broker.authorize_path(&shared.join("new.txt"), true).is_ok(),
+            "a Main session keeps native write authority on its saved additional folder"
+        );
+    }
+
+    #[test]
+    fn additional_write_parent_retains_authority_except_isolated_child() {
+        let _additional_roots_test = crate::path_authority::additional_roots_test_guard();
+        let temp = TempDir::new().unwrap();
+        let paths = paths_for(&temp);
+        paths.ensure_directories().unwrap();
+        let source = plain_dir(&temp, "selected-source");
+        let added = plain_dir(&temp, "authorized-parent");
+        let protected = added.join("worker-roots").join("private-checkout");
+        fs::create_dir_all(&protected).unwrap();
+        let session = "sess-added-parent-protected-child";
+        crate::path_authority::reset_additional_roots_for_tests();
+        crate::path_authority::load_additional_roots(&paths);
+        crate::path_authority::add_additional_root_for_session(&paths, session, &text(&added)).unwrap();
+        let mut assignment = resolved_assignment(
+            session, "ws-added-parent", "inc-added-parent", 1,
+            &text(&source), SourceAccess::ReadWrite, &[&text(&protected)],
+        );
+        assignment.owner_kind = AssignmentOwnerKind::MainSession;
+        assignment.additional_capability_source_session = Some(session.to_string());
+        let scopes = effective_additional_writable_scopes(&assignment);
+        assert_eq!(scopes, vec![crate::path_safety::resolve_with_execution_path(&added).comparison_identity]);
+        let authorization = WorkspaceGrantAuthorization::from_assignment(&assignment).unwrap();
+        assert!(authorization.authorize_path(&text(&added.join("src.rs"))).is_ok());
+        assert!(matches!(authorization.authorize_path(&text(&protected.join("secret.rs"))),
+            Err(WorkspaceGrantRefusal::ProtectedRoot(_))));
+    }
+
     #[test]
     fn read_only_execution_containment_allows_only_verified_runtime_exemption() {
         let temp = TempDir::new().unwrap();
@@ -7663,10 +8411,11 @@ mod tests {
     }
 
     #[test]
-    fn b2_protected_root_overlap_is_refused() {
-        // A protected root nested under the writable scope is an ambiguous,
-        // unrepresentable boundary: construction fails closed.
-        let error = WorkspaceGrantAuthorization::from_assignment(&resolved_assignment(
+    fn b2_protected_subtree_does_not_poison_parent_grant() {
+        // A protected descendant does not make its writable parent protected.
+        // The ACL-grant layer must seal inheritance before installing the
+        // parent SID; target-level authorization rejects the child itself.
+        let grant = WorkspaceGrantAuthorization::from_assignment(&resolved_assignment(
             "sess-owner",
             "ws-9",
             "inc-9",
@@ -7675,8 +8424,10 @@ mod tests {
             SourceAccess::ReadWrite,
             &["E:\\some-project\\protected"],
         ))
-        .expect_err("overlapping protected root must fail closed");
-        assert!(error.to_string().contains("overlaps protected root"), "{error}");
+        .expect("protected child does not cancel parent authority");
+        assert!(grant.authorize_path("E:\\some-project\\src\\main.rs").is_ok());
+        assert!(matches!(grant.authorize_path("E:\\some-project\\protected\\secret.rs"),
+            Err(WorkspaceGrantRefusal::ProtectedRoot(_))));
         // An independent protected root is fine to build, but a grant beneath
         // it is refused even when a sibling scope is writable.
         let auth = WorkspaceGrantAuthorization::from_assignment(&resolved_assignment(
@@ -7693,6 +8444,535 @@ mod tests {
             .authorize_path("E:\\other-project\\secret.txt")
             .expect_err("protected root path must be refused");
         assert!(matches!(refusal, WorkspaceGrantRefusal::ProtectedRoot(_)), "{refusal}");
+    }
+
+    #[test]
+    fn explicit_added_folder_survives_external_workspace_history() {
+        let _additional_roots_test = crate::path_authority::additional_roots_test_guard();
+        let temp = TempDir::new().unwrap();
+        let paths = paths_for(&temp);
+        paths.ensure_directories().unwrap();
+        let main = plain_dir(&temp, "main");
+        let added = plain_dir(&temp, "added");
+        let nested = plain_dir(&temp, "added/nested-project");
+        let sibling = plain_dir(&temp, "added-sibling");
+        let session = "sess-explicit-folder";
+        let other_session = "sess-same-project-no-folder-grant";
+        main_session(&paths, session, Some(&main));
+        delegation_binding(&paths, session);
+        main_session(&paths, other_session, Some(&main));
+        delegation_binding(&paths, other_session);
+        for root in [&added, &nested, &sibling] {
+            let historical = ensure_external_record(&paths, &text(root), None).unwrap();
+            assert_eq!(historical.lifecycle, WorkspaceLifecycle::Active);
+            assert!(historical.managed_owner_session_id.is_none());
+        }
+        crate::path_authority::reset_additional_roots_for_tests();
+        crate::path_authority::load_additional_roots(&paths);
+        crate::path_authority::add_additional_root_for_session(&paths, session, &text(&added)).unwrap();
+        // Reload the persisted grants, just as a restarted app does.
+        crate::path_authority::reset_additional_roots_for_tests();
+        crate::path_authority::load_additional_roots(&paths);
+        let resolved = resolve_execution_assignment(&paths, session).unwrap();
+        let grant = WorkspaceGrantAuthorization::from_assignment(&resolved).unwrap();
+        let other_assignment = resolve_execution_assignment(&paths, other_session).unwrap();
+        let other_grant = WorkspaceGrantAuthorization::from_assignment(&other_assignment).unwrap();
+        assert!(other_grant.authorize_path(&text(&added)).is_err(),
+            "a second Main session on the same checkout must never inherit the first session's +Write");
+        assert!(grant.authorize_path(&text(&added)).is_ok(),
+            "an external workspace record must not downgrade an explicit +Write grant");
+        assert!(grant.authorize_path(&text(&nested)).is_ok(),
+            "nested project history must not punch a hole in the added folder");
+        assert!(grant.authorize_path(&text(&sibling)).is_err());
+        let broker = crate::native_broker::BrokerAuthority::new(
+            vec![main.clone(), added.clone()],
+            grant.grantable_roots().iter().map(PathBuf::from).collect(),
+        ).unwrap();
+        assert!(broker.authorize_path(&added.join("new.txt"), true).is_ok());
+        assert!(broker.authorize_path(&sibling.join("new.txt"), true).is_err());
+        let mut delegated = resolved.clone();
+        delegated.owner_kind = AssignmentOwnerKind::DelegatedRun;
+        // A delegated run is not a Main session and has no capability source:
+        // it inherits nothing merely by cloning the assignment shape.
+        delegated.additional_capability_source_session = None;
+        assert!(effective_additional_writable_scopes(&delegated).is_empty());
+        // A delegated run whose resolved capability source is the Main
+        // session (what resolve_additional_capability_source computes for a
+        // shared-workspace run) inherits the Main session's currently
+        // authorized locations through the common resolver.
+        delegated.additional_capability_source_session = Some(session.to_string());
+        let expected_identity =
+            crate::path_safety::resolve_with_execution_path(&added).comparison_identity;
+        assert_eq!(
+            effective_additional_writable_scopes(&delegated),
+            vec![expected_identity],
+            "a shared-workspace delegated run inherits the parent's currently authorized +Write locations"
+        );
+        // A delegated run in a private checkout resolves no capability source:
+        // its source is a distinct filesystem.
+        delegated.additional_capability_source_session = None;
+        assert!(effective_additional_writable_scopes(&delegated).is_empty());
+        crate::path_authority::remove_additional_root_for_session(&paths, session, &text(&added)).unwrap();
+        let revoked = resolve_execution_assignment(&paths, session).unwrap();
+        assert!(WorkspaceGrantAuthorization::from_assignment(&revoked).unwrap()
+            .authorize_path(&text(&added)).is_err());
+        // Granting only a subfolder of a recorded project must work without
+        // widening access to that project's remaining files.
+        crate::path_authority::add_additional_root_for_session(&paths, session, &text(&nested)).unwrap();
+        let narrow = resolve_execution_assignment(&paths, session).unwrap();
+        let narrow_grant = WorkspaceGrantAuthorization::from_assignment(&narrow).unwrap();
+        assert!(narrow_grant.authorize_path(&text(&nested.join("new.txt"))).is_ok());
+        assert!(narrow_grant.authorize_path(&text(&added.join("outside.txt"))).is_err());
+        crate::path_authority::reset_additional_roots_for_tests();
+    }
+
+    #[test]
+    fn main_added_folder_protected_by_another_workspace_is_readable_not_native_writable() {
+        let _additional_roots_test = crate::path_authority::additional_roots_test_guard();
+        let temp = tempfile::tempdir().unwrap();
+        let paths = CodeDwellerPaths::from_roots(
+            temp.path().join("data"),
+            "test".to_string(),
+            temp.path().join("source"),
+        );
+        paths.ensure_directories().unwrap();
+        let main = temp.path().join("main");
+        let protected = temp.path().join("other-active-workspace");
+        let extra = temp.path().join("independent-extra");
+        for root in [&main, &protected, &extra] {
+            std::fs::create_dir_all(root).unwrap();
+        }
+        crate::path_authority::reset_additional_roots_for_tests();
+        crate::path_authority::load_additional_roots(&paths);
+        for root in [&protected, &extra] {
+            crate::path_authority::add_additional_root_for_session(
+                &paths, "sess-main", &root.to_string_lossy(),
+            ).unwrap();
+        }
+        let main_str = main.to_string_lossy().to_string();
+        let protected_str = protected.to_string_lossy().to_string();
+        let mut assignment = resolved_assignment(
+            "sess-main", "ws-main", "inc-main", 1,
+            &main_str, SourceAccess::ReadWrite, &[&protected_str],
+        );
+        assignment.owner_kind = AssignmentOwnerKind::MainSession;
+        assignment.additional_capability_source_session = Some("sess-main".to_string());
+        let grant = WorkspaceGrantAuthorization::from_assignment(&assignment)
+            .expect("protected secondary root must not make all native commands fail");
+        assert!(grant.authorize_path(&main_str).is_ok());
+        assert!(grant.authorize_path(&extra.to_string_lossy()).is_ok());
+        assert!(matches!(
+            grant.authorize_path(&protected_str),
+            Err(WorkspaceGrantRefusal::ProtectedRoot(_))
+        ));
+        let saved = crate::path_authority::additional_root_identities_for_session("sess-main");
+        assert_eq!(saved.len(), 2, "saved user grants remain unchanged");
+        let writable = grant.grantable_roots().iter().map(std::path::PathBuf::from).collect();
+        let mut readable = vec![main.clone()];
+        readable.extend(
+            effective_additional_readable_scopes(&assignment)
+                .into_iter()
+                .map(std::path::PathBuf::from),
+        );
+        let broker = crate::native_broker::BrokerAuthority::new(readable, writable).unwrap();
+        assert!(broker.authorize_path(&protected.join("data.txt"), false).is_ok());
+        assert!(broker.authorize_path(&protected.join("data.txt"), true).is_err());
+        assert!(broker.authorize_path(&extra.join("data.txt"), true).is_ok());
+        crate::path_authority::reset_additional_roots_for_tests();
+    }
+
+    /// A shared-workspace delegated run inherits the parent's currently
+    /// authorized locations through the real backend-owned store, and a
+    /// revocation is honored by the very next resolution with no cached grant.
+    #[test]
+    fn delegated_shared_run_inherits_parent_roots_and_revocation_is_immediate() {
+        let _additional_roots_test = crate::path_authority::additional_roots_test_guard();
+        let temp = tempfile::tempdir().unwrap();
+        let paths = CodeDwellerPaths::from_roots(
+            temp.path().join("data"),
+            "test".to_string(),
+            temp.path().join("source"),
+        );
+        let granted = temp.path().join("granted-folder");
+        std::fs::create_dir_all(&granted).unwrap();
+        paths.ensure_directories().unwrap();
+        crate::path_authority::reset_additional_roots_for_tests();
+        crate::path_authority::load_additional_roots(&paths);
+
+        let mut delegated = resolved_assignment(
+            "sess-run",
+            "ws-shared",
+            "inc-shared",
+            1,
+            "E:\\shared-checkout",
+            SourceAccess::ReadWrite,
+            &[],
+        );
+        delegated.parent_session_id = Some("sess-main".to_string());
+        delegated.placement = WorkspacePlacement::SharedParent;
+        delegated.additional_capability_source_session = Some("sess-main".to_string());
+
+        // Before any grant: nothing is inherited.
+        assert!(effective_additional_writable_scopes(&delegated).is_empty());
+
+        // The parent grants a folder; the delegated run inherits it on the
+        // next resolution — no restart, no cached snapshot.
+        crate::path_authority::add_additional_root_for_session(
+            &paths,
+            "sess-main",
+            &granted.to_string_lossy(),
+        )
+        .unwrap();
+        let expected = crate::path_safety::resolve_with_execution_path(&granted).comparison_identity;
+        assert_eq!(
+            effective_additional_writable_scopes(&delegated),
+            vec![expected.clone()],
+            "a shared delegated run inherits the parent's currently authorized +Write location"
+        );
+
+        // Revocation is immediate: the next resolution sees nothing.
+        crate::path_authority::remove_additional_root_for_session(
+            &paths,
+            "sess-main",
+            &granted.to_string_lossy(),
+        )
+        .unwrap();
+        assert!(
+            effective_additional_writable_scopes(&delegated).is_empty(),
+            "a revoked location must vanish from the delegated run's capability set on the next resolution"
+        );
+        crate::path_authority::reset_additional_roots_for_tests();
+    }
+
+    /// An inherited grant can never punch through an independent protected
+    /// workspace: the protected-overlap filter applies to inherited roots too.
+    #[test]
+    fn inherited_root_overlapping_a_protected_workspace_is_filtered_out() {
+        let _additional_roots_test = crate::path_authority::additional_roots_test_guard();
+        let temp = tempfile::tempdir().unwrap();
+        let paths = CodeDwellerPaths::from_roots(
+            temp.path().join("data"),
+            "test".to_string(),
+            temp.path().join("source"),
+        );
+        let overlapping = temp.path().join("overlapping-grant");
+        std::fs::create_dir_all(&overlapping).unwrap();
+        paths.ensure_directories().unwrap();
+        crate::path_authority::reset_additional_roots_for_tests();
+        crate::path_authority::load_additional_roots(&paths);
+        crate::path_authority::add_additional_root_for_session(
+            &paths,
+            "sess-main",
+            &overlapping.to_string_lossy(),
+        )
+        .unwrap();
+
+        let protected_identity =
+            crate::path_safety::resolve_with_execution_path(&overlapping).comparison_identity;
+        let mut delegated = resolved_assignment(
+            "sess-run",
+            "ws-shared",
+            "inc-shared",
+            1,
+            "E:\\shared-checkout",
+            SourceAccess::ReadWrite,
+            std::slice::from_ref(&protected_identity.as_str()),
+        );
+        delegated.parent_session_id = Some("sess-main".to_string());
+        delegated.placement = WorkspacePlacement::SharedParent;
+        delegated.additional_capability_source_session = Some("sess-main".to_string());
+        assert!(
+            effective_additional_writable_scopes(&delegated).is_empty(),
+            "an inherited root that intersects an independent protected workspace must be filtered out"
+        );
+        assert!(
+            effective_additional_readable_scopes(&delegated).is_empty(),
+            "the protected-overlap filter applies to the read side too"
+        );
+        crate::path_authority::reset_additional_roots_for_tests();
+    }
+
+    /// A read-only selected-scope delegated worker may READ the parent's
+    /// currently authorized locations but never WRITE them.
+    #[test]
+    fn read_only_delegated_worker_reads_but_never_writes_inherited_roots() {
+        let _additional_roots_test = crate::path_authority::additional_roots_test_guard();
+        let temp = tempfile::tempdir().unwrap();
+        let paths = CodeDwellerPaths::from_roots(
+            temp.path().join("data"),
+            "test".to_string(),
+            temp.path().join("source"),
+        );
+        let granted = temp.path().join("readable-grant");
+        std::fs::create_dir_all(&granted).unwrap();
+        paths.ensure_directories().unwrap();
+        crate::path_authority::reset_additional_roots_for_tests();
+        crate::path_authority::load_additional_roots(&paths);
+        crate::path_authority::add_additional_root_for_session(
+            &paths,
+            "sess-main",
+            &granted.to_string_lossy(),
+        )
+        .unwrap();
+
+        let mut delegated = resolved_assignment(
+            "sess-run",
+            "ws-shared",
+            "inc-shared",
+            1,
+            "E:\\shared-checkout",
+            SourceAccess::ReadOnly,
+            &[],
+        );
+        delegated.parent_session_id = Some("sess-main".to_string());
+        delegated.placement = WorkspacePlacement::SharedParent;
+        delegated.additional_capability_source_session = Some("sess-main".to_string());
+        let expected = crate::path_safety::resolve_with_execution_path(&granted).comparison_identity;
+        assert_eq!(
+            effective_additional_readable_scopes(&delegated),
+            vec![expected.clone()],
+            "a read-only shared worker still reads the parent's authorized locations"
+        );
+        assert!(
+            effective_additional_writable_scopes(&delegated).is_empty(),
+            "a read-only selected-scope worker must never write an inherited root"
+        );
+        crate::path_authority::reset_additional_roots_for_tests();
+    }
+
+    /// Inject a delegated-run assignment record into an existing run session,
+    /// the way the delegation publisher would, so a real chain walk can be
+    /// exercised without bypassing owner-kind validation.
+    fn write_delegated_assignment_for_test(
+        paths: &CodeDwellerPaths,
+        run_session_id: &str,
+        parent_session_id: &str,
+        placement: WorkspacePlacement,
+    ) {
+        sessions::ensure_session(paths, run_session_id, "Run").unwrap();
+        let assignment = WorkspaceAssignment {
+            schema: WORKSPACE_ASSIGNMENT_SCHEMA_VERSION,
+            owner_session_id: run_session_id.to_string(),
+            owner_kind: AssignmentOwnerKind::DelegatedRun,
+            parent_session_id: Some(parent_session_id.to_string()),
+            assignment_revision: 1,
+            workspace: WorkspaceRef {
+                workspace_id: format!("ws-{run_session_id}"),
+                incarnation: format!("inc-{run_session_id}"),
+            },
+            selected_relative_scope: None,
+            source_access: SourceAccess::ReadWrite,
+            placement,
+            placement_reason: PlacementReason::DelegationRequest,
+            membership_attached: true,
+            isolation_request: DelegationIsolationRequest::Omitted,
+            captured_policy: None,
+            integration_target: None,
+            capability_revision: Some(1),
+            custody: None,
+            updated_at: None,
+        };
+        let value = serde_json::to_value(&assignment).unwrap();
+        edit_session_json(paths, run_session_id, |session| {
+            session.insert("workspaceAssignment".to_string(), value);
+        });
+    }
+
+    /// A nested delegated run inherits the nearest Main session's capability
+    /// source through an unbroken all-shared-parent chain, and any
+    /// private-child link breaks the chain: inheritance never broadens across
+    /// a boundary. Exercises the real chain walk over real session records.
+    #[test]
+    fn nested_delegation_inherits_the_nearest_main_through_an_all_shared_chain() {
+        let _additional_roots_test = crate::path_authority::additional_roots_test_guard();
+        let temp = tempfile::tempdir().unwrap();
+        let paths = CodeDwellerPaths::from_roots(
+            temp.path().join("data"),
+            "test".to_string(),
+            temp.path().join("source"),
+        );
+        let main_root = temp.path().join("chain-checkout");
+        std::fs::create_dir_all(&main_root).unwrap();
+        paths.ensure_directories().unwrap();
+        crate::path_authority::reset_additional_roots_for_tests();
+        crate::path_authority::load_additional_roots(&paths);
+
+        let session = "sess-chain-main";
+        main_session(&paths, session, Some(&main_root));
+        delegation_binding(&paths, session);
+
+        // A delegated assignment must belong to a genuine run record. A plain
+        // ensure_session fixture is a Main session and is correctly rejected
+        // by decode_assignment's owner-kind/parent checks.
+        let mid = delegated_run(&paths, session, &main_root, RunWorkspaceRequirement::SharedProjectReadWrite, None);
+        let inner = delegated_run(&paths, session, &main_root, RunWorkspaceRequirement::SharedProjectReadWrite, None);
+        // Production currently refuses nested delegation at creation. Exercise
+        // defensive resolution of an existing chain through the test-only
+        // durable-record seam, not by weakening that creation restriction.
+        sessions::test_mutate_agent_run(&paths, &inner, |run| {
+            run.parent_session_id = mid.clone();
+        }).unwrap();
+        write_delegated_assignment_for_test(&paths, &mid, session, WorkspacePlacement::SharedParent);
+        write_delegated_assignment_for_test(&paths, &inner, &mid, WorkspacePlacement::SharedParent);
+        assert_eq!(
+            resolve_additional_capability_source(
+                &paths,
+                AssignmentOwnerKind::DelegatedRun,
+                &inner,
+                Some(&mid),
+                WorkspacePlacement::SharedParent,
+            )
+            .as_deref(),
+            Some(session),
+            "a nested run through an all-shared chain inherits the nearest Main session's capability source"
+        );
+
+        // A private-child link anywhere in the chain breaks inheritance: the
+        // nested run's source is a distinct filesystem, and the Main grant
+        // must not silently reach it.
+        write_delegated_assignment_for_test(&paths, &mid, session, WorkspacePlacement::PrivateChild);
+        assert_eq!(
+            resolve_additional_capability_source(
+                &paths,
+                AssignmentOwnerKind::DelegatedRun,
+                &inner,
+                Some(&mid),
+                WorkspacePlacement::SharedParent,
+            ),
+            None,
+            "a private-child link in the chain must break inheritance"
+        );
+        crate::path_authority::reset_additional_roots_for_tests();
+    }
+
+    /// A wholesale store reload advances the never-resetting epoch, so an
+    /// authorization captured before the reload is refused at the ACL grant
+    /// barrier even though no session's per-revision counter moved. This is
+    /// the reload half of the atomic revision contract: a cleared revision
+    /// map can never be mistaken for a pre-reload revision 0.
+    #[test]
+    fn store_reload_invalidates_captured_acl_authorization_even_without_session_mutation() {
+        let _additional_roots_test = crate::path_authority::additional_roots_test_guard();
+        let temp = tempfile::tempdir().unwrap();
+        let paths = CodeDwellerPaths::from_roots(
+            temp.path().join("data"),
+            "test".to_string(),
+            temp.path().join("source"),
+        );
+        let main = temp.path().join("reload-checkout");
+        std::fs::create_dir_all(&main).unwrap();
+        paths.ensure_directories().unwrap();
+        crate::path_authority::reset_additional_roots_for_tests();
+        crate::path_authority::load_additional_roots(&paths);
+
+        let session = "sess-reload-owner";
+        main_session(&paths, session, Some(&main));
+        delegation_binding(&paths, session);
+        let owner = resolve_execution_assignment(&paths, session).unwrap();
+        let empty_auth = WorkspaceGrantAuthorization::from_assignment(&owner)
+            .expect("authorization builds without any additional root");
+        assert!(empty_auth.ensure_current_for_acl_grant(&paths).is_ok());
+        crate::path_authority::load_additional_roots(&paths);
+        assert!(empty_auth.ensure_current_for_acl_grant(&paths).is_ok(),
+            "an empty capability set cannot retain a stale additional grant");
+
+        let extra = temp.path().join("reload-added");
+        std::fs::create_dir_all(&extra).unwrap();
+        crate::path_authority::add_additional_root_for_session(
+            &paths, session, &extra.to_string_lossy(),
+        ).unwrap();
+        assert!(empty_auth.ensure_current_for_acl_grant(&paths).is_err(),
+            "a real change from empty to nonempty must invalidate the capture");
+        let owner = resolve_execution_assignment(&paths, session).unwrap();
+        let auth = WorkspaceGrantAuthorization::from_assignment(&owner)
+            .expect("authorization captures the granted additional root");
+        assert!(auth.ensure_current_for_acl_grant(&paths).is_ok());
+
+        // A wholesale reload replaces every session's view without touching
+        // any session's revision counter. The epoch advance must still
+        // invalidate the captured authorization.
+        crate::path_authority::load_additional_roots(&paths);
+        let error = auth
+            .ensure_current_for_acl_grant(&paths)
+            .expect_err("a wholesale reload must invalidate a pre-reload capture");
+        assert!(
+            error.contains("additional writable locations changed"),
+            "the refusal must name the store change: {error}"
+        );
+
+        // A fresh capture under the post-reload epoch is current again.
+        let owner = resolve_execution_assignment(&paths, session).unwrap();
+        let auth = WorkspaceGrantAuthorization::from_assignment(&owner)
+            .expect("authorization rebuilds after the reload");
+        assert!(auth.ensure_current_for_acl_grant(&paths).is_ok());
+        crate::path_authority::reset_additional_roots_for_tests();
+    }
+
+    /// An ACL authorization captured before a grant/revocation is refused at
+    /// the next ACL mutation, while an unrelated session's captured
+    /// authorization stays current (per-source-session revision, no broad
+    /// false staleness). Uses a real bound Main session so re-resolution
+    /// succeeds exactly as it does in production.
+    #[test]
+    fn acl_grant_revalidation_refuses_stale_additional_root_state_per_session() {
+        let _additional_roots_test = crate::path_authority::additional_roots_test_guard();
+        let temp = tempfile::tempdir().unwrap();
+        let paths = CodeDwellerPaths::from_roots(
+            temp.path().join("data"),
+            "test".to_string(),
+            temp.path().join("source"),
+        );
+        let main = temp.path().join("acl-checkout");
+        std::fs::create_dir_all(&main).unwrap();
+        paths.ensure_directories().unwrap();
+        crate::path_authority::reset_additional_roots_for_tests();
+        crate::path_authority::load_additional_roots(&paths);
+
+        let session = "sess-acl-owner";
+        main_session(&paths, session, Some(&main));
+        delegation_binding(&paths, session);
+        let owner = resolve_execution_assignment(&paths, session).unwrap();
+        let auth = WorkspaceGrantAuthorization::from_assignment(&owner)
+            .expect("authorization builds without any additional root");
+
+        // An unrelated session's grant/revocation must not invalidate this
+        // authorization.
+        let unrelated = temp.path().join("unrelated-folder");
+        std::fs::create_dir_all(&unrelated).unwrap();
+        crate::path_authority::add_additional_root_for_session(
+            &paths,
+            "sess-unrelated",
+            &unrelated.to_string_lossy(),
+        )
+        .unwrap();
+        crate::path_authority::remove_additional_root_for_session(
+            &paths,
+            "sess-unrelated",
+            &unrelated.to_string_lossy(),
+        )
+        .unwrap();
+        assert!(
+            auth.ensure_current_for_acl_grant(&paths).is_ok(),
+            "an unrelated session's store mutation must not falsely stale another session's authorization"
+        );
+
+        // A mutation for THIS owner's capability source does.
+        let granted = temp.path().join("acl-grant");
+        std::fs::create_dir_all(&granted).unwrap();
+        crate::path_authority::add_additional_root_for_session(
+            &paths,
+            session,
+            &granted.to_string_lossy(),
+        )
+        .unwrap();
+        let error = auth
+            .ensure_current_for_acl_grant(&paths)
+            .expect_err("a store mutation for the capability source must stale the captured authorization");
+        assert!(
+            error.contains("additional writable locations changed"),
+            "the refusal must name the stale additional-root state: {error}"
+        );
+        crate::path_authority::reset_additional_roots_for_tests();
     }
 
     #[test]
@@ -9069,7 +10349,9 @@ mod tests {
             });
             let setter = std::thread::spawn(move || {
                 set_barrier.wait();
-                update_session_workspace_policy(&set_paths, &set_id, 1, false, false)
+                // New sessions default subagent isolation OFF. Race a real
+                // change to ON so winning and losing the bind are distinguishable.
+                update_session_workspace_policy(&set_paths, &set_id, 1, false, true)
             });
             let binding = binder.join().unwrap().unwrap().unwrap();
             let set_outcome = setter.join().unwrap();
@@ -9077,13 +10359,13 @@ mod tests {
             assert!(durable.bound);
             match set_outcome {
                 Ok(_) => {
-                    assert!(!durable.isolate_mutating_subagents, "the change committed before binding");
-                    assert!(!binding.captured_policy.isolate_mutating_subagents);
+                    assert!(durable.isolate_mutating_subagents, "the change committed before binding");
+                    assert!(binding.captured_policy.isolate_mutating_subagents);
                     assert_eq!(durable.revision, 3);
                 }
                 Err(WorkspaceAssignmentError::PolicyAlreadyBound { .. }) => {
-                    assert!(durable.isolate_mutating_subagents, "binding won; the change never landed");
-                    assert!(binding.captured_policy.isolate_mutating_subagents);
+                    assert!(!durable.isolate_mutating_subagents, "binding won; the change never landed");
+                    assert!(!binding.captured_policy.isolate_mutating_subagents);
                     assert_eq!(durable.revision, 2);
                 }
                 Err(other) => panic!("unexpected race outcome: {other:?}"),
@@ -9892,6 +11174,99 @@ mod tests {
     }
 
     #[test]
+    fn f5_accepted_private_child_git_scope_requires_exact_current_content() {
+        use crate::worker_results::{
+            WorkerResultDispositionUpdate, WorkerResultDraft, WorkerResultFalloutDisposition,
+            WorkerResultPortionDisposition, WorkerResultReviewDisposition,
+            WorkerResultSourceDisposition, WorkerResultStore, WorkerResultTargetIdentity,
+        };
+        let temp = TempDir::new().unwrap();
+        let paths = paths_for(&temp);
+        let repo = git_repo(&temp, "f5-private-commit-scope");
+        let parent = "sess-f5-private-commit-parent";
+        let (binding, _, main) = isolated_main(&paths, &repo, parent);
+        let main_root = Path::new(&main.root);
+        let (run, worker_root, _) = private_child_of_main(&paths, parent, &binding, &main);
+        fs::write(worker_root.join("base.txt"), "accepted private contribution\n").unwrap();
+        fs::write(main_root.join("unrelated.txt"), "not owned by this family\n").unwrap();
+        let frozen = crate::worker_workspace::freeze_worker_git_source(&paths, &run)
+            .unwrap().expect("private Git delta");
+        let source = crate::worker_results::WorkerGitSourceDelta {
+            baseline_commit_oid: frozen.baseline_commit_oid,
+            baseline_tree_oid: frozen.baseline_tree_oid,
+            candidate_commit_oid: frozen.candidate_commit_oid,
+            candidate_tree_oid: frozen.candidate_tree_oid,
+            candidate_ref: Some(frozen.candidate_ref),
+        };
+        let target = integration_target_for_private_run(&paths, &run).unwrap();
+        WorkerResultStore::publish(&paths, &run, 1, WorkerResultDraft {
+            capability_lease_revision: 1,
+            target: WorkerResultTargetIdentity {
+                effective_workspace_root: worker_root.to_string_lossy().to_string(),
+                repository_root: Some(main.root.clone()),
+                selected_relative_scope: Some(String::new()),
+                project_id: main.project_id.clone(),
+                integration_target: Some(target.clone()),
+            },
+            source_disposition: WorkerResultSourceDisposition::PendingPrivateIntegration,
+            observed_source_revision: None,
+            git_source_delta: Some(source.clone()),
+            evidence_references: vec!["request:private-worker".to_string()],
+            fallout_disposition: WorkerResultFalloutDisposition::None,
+        }, &[]).unwrap();
+        sessions::set_run_status(&paths, &run, sessions::RunStatus::TakenOver).unwrap();
+        sessions::bind_takeover_result_revision(&paths, &run, 1).unwrap();
+        let pending = crate::code_mode::session_commit_scope(&paths, parent, main_root).unwrap();
+        assert!(!pending.automatic.contains("base.txt"), "pending child is not owned");
+        assert!(!pending.review_required.contains("base.txt"));
+
+        crate::worker_workspace::integrate_worker_result_delta_to_target(
+            &paths, &run, &target, &source,
+        ).expect("real W-to-M integration");
+        let still_pending = crate::code_mode::session_commit_scope(&paths, parent, main_root).unwrap();
+        assert!(!still_pending.automatic.contains("base.txt"),
+            "integration without an accepted Worker Result is not authority");
+
+        let disposition = WorkerResultStore::load_disposition(&paths, &run, 1).unwrap();
+        WorkerResultStore::update_disposition(&paths, &run, 1,
+            disposition.disposition_revision, WorkerResultDispositionUpdate {
+                review: WorkerResultReviewDisposition::Accepted,
+                git: WorkerResultPortionDisposition::Accepted,
+                retained: WorkerResultPortionDisposition::NotApplicable,
+                fallout: WorkerResultFalloutDisposition::None,
+            }).unwrap();
+        let accepted = crate::code_mode::session_commit_scope(&paths, parent, main_root).unwrap();
+        assert!(accepted.automatic.contains("base.txt"),
+            "integrated immutable private bytes must be part of Main's Git scope");
+        assert!(!accepted.review_required.contains("base.txt"));
+        assert!(!accepted.automatic.contains("unrelated.txt"));
+
+        // Exercise the real commit pipeline against M's detached checkout:
+        // it must commit only accepted W content, never an unrelated M file
+        // and never touch the original repository R.
+        let original_head = git_text(&repo, &["rev-parse", "HEAD"]);
+        crate::code_mode::commit_verified_session_scope_for_test(&paths, parent, main_root)
+            .expect("verified private W change can be committed in isolated Main");
+        assert_eq!(git_text(main_root, &["show", "HEAD:base.txt"]),
+            "accepted private contribution");
+        assert!(!git_text(main_root, &["ls-tree", "-r", "--name-only", "HEAD"])
+            .contains("unrelated.txt"), "unrelated M file must not enter the commit");
+        assert!(main_root.join("unrelated.txt").exists(),
+            "unrelated M worktree bytes are preserved");
+        assert_eq!(git_text(&repo, &["rev-parse", "HEAD"]), original_head,
+            "a detached M commit must not move R's branch");
+
+        fs::write(main_root.join("base.txt"), "accepted private contribution\nexternal edit\n").unwrap();
+        let mixed = crate::code_mode::session_commit_scope(&paths, parent, main_root).unwrap();
+        assert!(!mixed.automatic.contains("base.txt"),
+            "an unlogged write after integration cannot inherit W's ownership");
+        assert!(mixed.review_required.contains("base.txt"));
+        assert!(!mixed.automatic.contains("unrelated.txt"));
+        assert_eq!(fs::read_to_string(repo.join("base.txt")).unwrap(), "base\n",
+            "the source project was not modified by W or by scope inspection");
+    }
+
+    #[test]
     fn f5_private_child_conflict_uses_current_main_and_leaves_real_checkout_unchanged() {
         let temp = TempDir::new().unwrap();
         let paths = paths_for(&temp);
@@ -10609,20 +11984,15 @@ mod tests {
 
     // -- B2 protected-subpath enforcement -------------------------------------
 
-    /// B2: the validator itself is filesystem-free-testable. A protected
-    /// root nested under a writable scope, a writable scope nested under a
-    /// protected root, exact equality, case/alias variants, and sibling
-    /// prefixes that merely share a name must all behave: overlap refuses,
-    /// disjoint allows.
+    /// A protected child never poisons its writable ancestor, while a write
+    /// root INSIDE the protected workspace is still refused.
     #[test]
-    fn b2_writable_protected_overlap_fails_closed_and_siblings_pass() {
-        // Protected child nested under a writable parent: the inheritable
-        // allow ACE would flow into it, so refuse.
+    fn b2_writable_ancestor_of_protected_child_is_allowed_only_with_acl_barrier() {
         assert!(validate_writable_protected_disjoint(
             &["C:\\work\\repo".to_string()],
             &["C:\\work\\repo\\.git".to_string()],
         )
-        .is_err());
+        .is_ok());
         // Writable child nested under a protected parent: equally
         // unrepresentable.
         assert!(validate_writable_protected_disjoint(
@@ -10641,13 +12011,13 @@ mod tests {
             &["c:/work/repo".to_string()],
             &["C:\\WORK\\REPO\\.GIT".to_string()],
         )
-        .is_err());
+        .is_ok());
         // `..` that lexically escapes back under the writable root refuses.
         assert!(validate_writable_protected_disjoint(
             &["C:\\work\\repo".to_string()],
             &["C:\\work\\repo\\sub\\..\\.git".to_string()],
         )
-        .is_err());
+        .is_ok());
         // Sibling prefixes that merely share a name are disjoint.
         assert!(validate_writable_protected_disjoint(
             &["C:\\work\\repo".to_string()],
@@ -10714,13 +12084,11 @@ mod tests {
         assert!(sibling.starts_with(&managed_root));
     }
 
-    /// B2 end-to-end: a protected child workspace nested under an otherwise
-    /// writable parent workspace fails assignment resolution closed, before
-    /// any grant mutation. Uses two external records sharing one canonical
-    /// root prefix but distinct mutation domains — which is exactly the
-    /// ambiguous layout the validator must refuse.
+    /// A nested independent workspace remains protected at the target level
+    /// without denying the parent's unrelated files. Its physical ACL must
+    /// be sealed before the parent's workspace SID grant is applied.
     #[test]
-    fn b2_nested_protected_child_refuses_assignment_resolution() {
+    fn b2_nested_protected_child_keeps_parent_assignment_and_denies_child_target() {
         let temp = TempDir::new().unwrap();
         let paths = paths_for(&temp);
         let parent_root = plain_dir(&temp, "parent");
@@ -10744,12 +12112,13 @@ mod tests {
         let session = "sess-b2-nested-child";
         main_session(&paths, session, Some(&parent_root));
         delegation_binding(&paths, session);
-        let error = resolve_execution_assignment(&paths, session).unwrap_err();
-        let detail = format!("{error:?}");
-        assert!(
-            detail.contains("overlaps protected root"),
-            "nested protected child must fail closed, got: {detail}"
-        );
+        let resolved = resolve_execution_assignment(&paths, session)
+            .expect("independent child does not invalidate the parent's workspace");
+        assert!(resolved.protected_roots.iter().any(|root| root_key(root) == root_key(&text(&child_root))));
+        let grant = WorkspaceGrantAuthorization::from_assignment(&resolved).unwrap();
+        assert!(grant.authorize_path(&text(&parent_root.join("ordinary.rs"))).is_ok());
+        assert!(matches!(grant.authorize_path(&text(&child_root.join("private.rs"))),
+            Err(WorkspaceGrantRefusal::ProtectedRoot(_))));
     }
 
     #[test]

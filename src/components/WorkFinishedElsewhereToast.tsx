@@ -17,7 +17,9 @@ export function WorkFinishedElsewhereToast({
   return (
     <section
       role="status"
-      aria-label={sessionLabel ? `Work finished elsewhere in ${sessionLabel}` : "Work finished elsewhere"}
+      aria-label={record.kind === "permissionRequired"
+        ? `Action needed in ${visibleSessionLabel}`
+        : sessionLabel ? `Work finished elsewhere in ${sessionLabel}` : "Work finished elsewhere"}
       className="pointer-events-auto w-[min(360px,calc(100vw-2rem))] rounded-overlay border border-[var(--glass-border)] bg-[rgba(18,18,22,0.96)] p-3.5 shadow-[0_16px_36px_rgba(0,0,0,0.55),0_0_0_1px_rgba(255,255,255,0.06)] backdrop-blur-[24px]"
     >
       <div className="flex items-start gap-2">

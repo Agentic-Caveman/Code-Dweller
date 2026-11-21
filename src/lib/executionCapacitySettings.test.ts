@@ -1,11 +1,20 @@
 import { describe, expect, it } from "vitest";
 import {
+  describeExecutionCapacityLimits,
   executionCapacityRecommendationIsApplied,
   validateExecutionCapacityCustom,
 } from "./executionCapacitySettings";
 import type { ExecutionCapacityRecommendation, ExecutionCapacityStatus } from "../ipc/executionCapacity";
 
 describe("execution capacity settings", () => {
+  it("explains command limits without exposing internal perHost/perProject field names", () => {
+    expect(describeExecutionCapacityLimits(8, 3)).toBe(
+      "Up to 8 commands at once across Code Dweller; up to 3 from any one project.",
+    );
+    expect(describeExecutionCapacityLimits(1, 1)).toBe(
+      "Up to 1 command at once across Code Dweller; up to 1 from any one project.",
+    );
+  });
   it("accepts positive custom values and allows perHost above the machine default", () => {
     expect(validateExecutionCapacityCustom("32", "24")).toEqual({
       ok: true,
@@ -17,15 +26,15 @@ describe("execution capacity settings", () => {
   it("rejects invalid custom values before sending them to the backend", () => {
     expect(validateExecutionCapacityCustom("0", "1")).toEqual({
       ok: false,
-      error: "perHost and perProject must both be positive whole numbers.",
+      error: "Enter a whole number of 1 or higher for both limits.",
     });
     expect(validateExecutionCapacityCustom("8", "9")).toEqual({
       ok: false,
-      error: "perProject cannot exceed perHost.",
+      error: "The per-project limit cannot be higher than the total limit.",
     });
     expect(validateExecutionCapacityCustom("8.5", "4")).toEqual({
       ok: false,
-      error: "perHost and perProject must both be positive whole numbers.",
+      error: "Enter a whole number of 1 or higher for both limits.",
     });
   });
 

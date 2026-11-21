@@ -1,15 +1,16 @@
 import { Fragment, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { useDismissableOverlay } from "../lib/useDismissableOverlay";
-import { Cloud, Cpu, ExternalLink, FileAudio, Folder, KeyRound, LogIn, MessageCircle, Mic, Plus, Power, RefreshCw, Search, Send, ShieldCheck, Star, Upload, Volume2, X } from "lucide-react";
+import { Cloud, Code2, Cpu, ExternalLink, FileAudio, Folder, KeyRound, LogIn, MessageCircle, Mic, Plus, Power, Puzzle, RefreshCw, Search, ShieldCheck, Star, Upload, Volume2, X } from "lucide-react";
 import { useFavoritesStore } from "../stores/favoritesStore";
 import { invoke } from "@tauri-apps/api/core";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { BridgeOperatorSettings } from "./messaging/BridgeOperatorSettings";
+import { BridgeConversationStatus } from "./messaging/BridgeConversationStatus";
 import { ActiveModelIndicator } from "./ActiveModelIndicator";
 import { Dropdown, MultiDropdown } from "./ui/Dropdown";
 import { Badge, formatBytes, formatMb, Meter, SectionLabel, SmallButton, StatusDot, toneAlpha, toneVar, type Tone } from "./mcc/primitives";
 import type { FrontierProviderCard } from "../ipc/frontier";
-import { deleteLocalModel, planFitPrint } from "../ipc/modelControl";
+import { addModelDirectory, deleteLocalModel, planFitPrint } from "../ipc/modelControl";
 import type { MeasuredModelPlacement, ModelGpuInfo, ModelLoadFailure } from "../ipc/modelControl";
 import { WhatsappQrCanvas } from "./messaging/WhatsappQrCanvas";
 import type { MessagingBridgeCard as MessagingBridge, MessagingBridgeId } from "../ipc/messaging";
@@ -17,18 +18,27 @@ import { cancelModelLoad } from "../ipc/sidecar";
 import type { ModelProfile } from "../ipc/sidecar";
 import type { TtsProviderCard as TtsProvider, VoiceInstallProgress } from "../ipc/tts";
 import { useFrontierStore } from "../stores/frontierStore";
+import { supportsQuotaReset, useQuotaResetRetryStore } from "../stores/quotaResetRetryStore";
 import { usePreferencesStore } from "../stores/preferencesStore";
 import {
-  displayReasoningEffort,
+  describeReasoningBudget,
+  reasoningAutoDescription,
+  reasoningBudgetSelectionState,
+  reasoningPickerOptionLabel,
+  reasoningPickerOptions,
+  resolveReasoningCapabilityView,
   reasoningEffortLabel,
-  reasoningEffortsForRoute,
-  type ReasoningEffort,
+  reasoningSelectionState,
 } from "../lib/reasoningEfforts";
+import type { IpcReasoningCapability } from "../lib/reasoningEfforts";
+import { ReasoningBudgetInput } from "./ReasoningBudgetInput";
 import { useModelControlStore, useModelPoller, type ModelControlTab } from "../stores/modelControlStore";
 import { useActiveModelStore, useActiveModelStatus } from "../stores/activeModelStore";
 import { useMessagingStore } from "../stores/messagingStore";
-import { ensureUiModelActionSessionId, uiModelActionSessionId } from "../stores/chatHistoryStore";
-import { useFocusedSessionStore } from "../stores/surfaceFocusStore";
+import { uiModelActionSessionId, type ChatHistoryStoreHook } from "../stores/chatHistoryStore";
+import { ChatHistoryStoreProvider } from "../stores/chatHistoryContext";
+import { allLiveChatHistoryStores, ensureFocusedModelActionSessionId, useFocusedSessionStore } from "../stores/surfaceFocusStore";
+import { invalidateSessionCatalog, listSessionCatalog, useSessionListRefreshToken } from "../stores/sessionCatalog";
 import { useSubscription } from "../hooks/useSubscription";
 import { useSubscriptionStore } from "../stores/subscriptionStore";
 import { useModelCatalogStore } from "../models/modelCatalogStore";
@@ -40,12 +50,13 @@ import { buildVramMeterRows, vramPanelCopy, isComponentizedPlacement } from "./m
 import { MAX_SPEC_DRAFT_N_MAX, MIN_SPEC_DRAFT_N_MAX, normalizeOptionalInteger, normalizeSpecDraftNMax, parseSpecTypes, resolveKvContext, serializeSpecTypes, SPEC_NGRAM_MOD_DEFAULTS, SPEC_TYPE_LABELS, SPEC_TYPE_NGRAM_MOD, SPEC_TYPE_SELECTABLE } from "./modelControlSettings";
 import { ParserProfilesPanel } from "./mcc/ParserProfilesPanel";
 import { McpServersSection } from "./McpServersPanel";
-import { inferenceActivateFrontierModel, inferenceActivateSubscriptionModel, inferenceClearRoute, inferenceGetStatus, inferenceSetSessionReasoningEffort } from "../ipc/inference";
+import { ExtensionsPanel } from "./ExtensionsPanel";
+import { ProjectLspIntegration } from "./ProjectLspIntegration";
+import { inferenceActivateFrontierModel, inferenceActivateSubscriptionModel, inferenceClearRoute, inferenceGetStatus, inferenceGetSessionReasoningEffort } from "../ipc/inference";
 import type { FrontierPrice } from "../ipc/frontier";
 import { connectTavily, disconnectTavily, getTavilyState, type TavilyIntegrationState } from "../ipc/tavily";
-import { connectBrave, disconnectBrave, getBraveState, getDuckDuckGoState, installDuckDuckGo, type WebSearchIntegrationState } from "../ipc/webSearch";
-import { messagingInstallBridge } from "../ipc/messaging";
-import { dependencyAttributions, installDependency, uninstallDependency, type DepAttribution, type DepInstallProgress } from "../ipc/deps";
+import { connectBrave, disconnectBrave, getBraveState, type WebSearchIntegrationState } from "../ipc/webSearch";
+import { dependencyAttributions, type DepAttribution } from "../ipc/deps";
 import { useDependencyInstall, formatDepProgress } from "../hooks/useDependencyInstall";
 import { ProviderLogo } from "./model/ProviderLogo";
 import clineLogo from "../assets/cline.svg";
@@ -55,6 +66,8 @@ import { ModelRoutingCard } from "./mcc/ModelRoutingCard";
 import { CustomProviderEditor, manualRowsOf } from "./mcc/CustomProviderEditor";
 import { DEFAULT_MODEL_ROLE, ModelRoleDialog, modelRoleOptions, type ModelActivationRole } from "./mcc/ModelRoleDialog";
 import { LocalModelsSection } from "./mcc/LocalModelsSection";
+import { ModelStorageDialog, ModelStorageLauncher, chooseDirectory } from "./mcc/ModelStorageSection";
+import { LocalModelOnboarding } from "./mcc/LocalModelOnboarding";
 import { ExplorerSection } from "./mcc/ExplorerSection";
 import { IntegrationIcon, type BrandKey } from "./mcc/brandMarks";
 import { canonicalModelKey, type CanonicalModel } from "../models/modelCatalog";
@@ -70,6 +83,7 @@ import {
 } from "../ipc/executionCapacity";
 import {
   executionCapacityRecommendationIsApplied,
+  describeExecutionCapacityLimits,
   validateExecutionCapacityCustom,
 } from "../lib/executionCapacitySettings";
 
@@ -99,6 +113,8 @@ interface UnifiedFrontierModel {
   /** Provider-recorded reasoning-effort levels (OpenRouter), when known. */
   supportedReasoningEfforts?: string[] | null;
   defaultReasoningEffort?: string | null;
+  /** §2 ReasoningCapability for this (provider, model, route). */
+  reasoningCapability?: IpcReasoningCapability | null;
 }
 
 // Role vocabulary and the dialog that asks for it live beside each other in
@@ -113,14 +129,17 @@ const formatErrorMessage = (error: unknown, fallback: string) => {
   return typeof error === "string" ? error : fallback;
 };
 
-export function ModelControlCenter() {
-  const centreSessionId = useFocusedSessionStore()((store) => uiModelActionSessionId(store));
+export function ModelControlCenter({ onOpenSession }: { onOpenSession?: (sessionId: string) => Promise<void> }) {
+  const focusedSessionStore = useFocusedSessionStore();
+  const centreSessionId = focusedSessionStore((store) => uiModelActionSessionId(store));
   useTransitionLifecycle("ModelControlCenter");
   // Keeps the local sidecar status (library status dots, Loaded badge) live
   // while the MCC is open — previously driven by the header model indicator.
   useModelPoller();
   const activeTab = useModelControlStore((state) => state.activeTab);
   const setActiveTab = useModelControlStore((state) => state.setActiveTab);
+  const [requestedIntegrationSection, setRequestedIntegrationSection] = useState<ModelControlIntegrationSectionId | null>(null);
+  const consumeIntegrationSectionRequest = useCallback(() => setRequestedIntegrationSection(null), []);
   const refresh = useModelControlStore((state) => state.refresh);
   const error = useModelControlStore((state) => state.error);
   const localState = useModelControlStore((state) => state.state);
@@ -152,17 +171,22 @@ export function ModelControlCenter() {
 
   useEffect(() => {
     const handler = (event: Event) => {
-      const tab = (event as CustomEvent).detail;
+      const detail: unknown = (event as CustomEvent<unknown>).detail;
+      const request = detail && typeof detail === "object" ? detail as Record<string, unknown> : null;
+      const tab = typeof detail === "string" ? detail : request?.tab;
       if (tab === "Local" || tab === "Explorer" || tab === "Frontier" || tab === "Integrations" || tab === "Parser") {
         setActiveTab(tab);
       }
+      if (tab === "Integrations" && isIntegrationSectionId(request?.integrationSection)) {
+        setRequestedIntegrationSection(request.integrationSection);
+      }
     };
-    window.addEventListener("codedweller:model-control-tab", handler);
-    return () => window.removeEventListener("codedweller:model-control-tab", handler);
-  }, []);
+    window.addEventListener(MODEL_CONTROL_TAB_EVENT, handler);
+    return () => window.removeEventListener(MODEL_CONTROL_TAB_EVENT, handler);
+  }, [setActiveTab]);
 
   return (
-    <div className="absolute inset-y-0 left-[60px] right-0 z-10 flex min-h-0 overflow-hidden bg-[var(--bg-base)]" data-model-control-center>
+    <div className="absolute inset-y-0 left-[var(--app-nav-width)] right-0 z-10 flex min-h-0 overflow-hidden bg-[var(--bg-base)]" data-model-control-center>
       <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
         <header className="flex h-[72px] shrink-0 items-center gap-7 bg-[rgba(16,16,18,0.35)] px-6">
           <div data-session-title="Model Control Center" className="min-w-[260px] text-title font-semibold text-[var(--text-primary)]">
@@ -175,10 +199,16 @@ export function ModelControlCenter() {
           </div>
         </header>
         <ModelControlDomProof />
-         {activeTab === "Local" && <LocalModelPanel />}
+         {activeTab === "Local" && <LocalModelPanel onOpenSession={onOpenSession} />}
         {activeTab === "Explorer" && <ExplorerSection />}
         {activeTab === "Frontier" && <FrontierPanel />}
-        {activeTab === "Integrations" && <IntegrationsPanel />}
+        {activeTab === "Integrations" && (
+          <IntegrationsPanel
+            sessionStore={focusedSessionStore}
+            requestedSection={requestedIntegrationSection}
+            onSectionOpened={consumeIntegrationSectionRequest}
+          />
+        )}
         {activeTab === "Parser" && <ParserProfilesPanel />}
       </div>
     </div>
@@ -317,7 +347,7 @@ function TabSwitcher({ activeTab, onChange }: { activeTab: ModelControlTab; onCh
   );
 }
 
-function LocalModelPanel() {
+function LocalModelPanel({ onOpenSession }: { onOpenSession?: (sessionId: string) => Promise<void> }) {
   const state = useModelControlStore((store) => store.state);
   const selectedModelId = useModelControlStore((store) => store.selectedModelId);
   const profile = useModelControlStore((store) => store.profile);
@@ -343,46 +373,132 @@ function LocalModelPanel() {
   // own state rather than rediscovered per call. Incognito sessions bind under
   // their incognito id, which is why this is not just `visibleSessionId`.
   const modelActionSessionId = focusedStore((store) => uiModelActionSessionId(store));
+  const modelActionSessionDisplayName = focusedStore((store) => store.mainAgentDisplayName);
+  const modelActionSessionOrdinal = focusedStore((store) => store.mainAgentOrdinal);
   const updateGenerationParams = focusedStore((store) => store.updateGenerationParams);
   const loadGenerationParamsFromDisk = focusedStore((store) => store.loadGenerationParamsFromDisk);
   const [query, setQuery] = useState("");
   const [loading, setLoading] = useState(false);
   const [loadProgress, setLoadProgress] = useState(0);
   const [advancedOpen, setAdvancedOpen] = useState(false);
-  const [rolePromptOpen, setRolePromptOpen] = useState(false);
-  const [pendingLoadRole, setPendingLoadRole] = useState<ModelRole>(DEFAULT_MODEL_ROLE);
-  const [loadedModelRole, setLoadedModelRole] = useState<ModelRole>(DEFAULT_MODEL_ROLE);
+  const [reloadDecisionOpen, setReloadDecisionOpen] = useState(false);
   // Profile snapshot captured on a successful load, used for Reload-Model
   // dirty detection (parity with the Electron build's loadedProfileDirty).
   const [loadedProfileSnapshot, setLoadedProfileSnapshot] = useState<string | null>(null);
   const [deleteModalOpen, setDeleteModalOpen] = useState(false);
+  const [reasoningSelectionError, setReasoningSelectionError] = useState<string | null>(null);
+  const [boundSessionActionError, setBoundSessionActionError] = useState<string | null>(null);
+  const [pendingUnbindSessionId, setPendingUnbindSessionId] = useState<string | null>(null);
   const [deleteMmproj, setDeleteMmproj] = useState(false);
   const [deleting, setDeleting] = useState(false);
+  const [storageModalOpen, setStorageModalOpen] = useState(false);
+  const [addingModelFolder, setAddingModelFolder] = useState(false);
+  const [addModelFolderError, setAddModelFolderError] = useState<string | null>(null);
   // Frontier models are rendered and activated from the dedicated Frontier
   // tab. The Local tab intentionally has no cross-route selection state.
   const selectedFrontierModelId: string | null = null;
   const [frontierActivating, setFrontierActivating] = useState(false);
+  const chooseModelFolder = async () => {
+    if (addingModelFolder) return;
+    setAddModelFolderError(null);
+    try {
+      const directory = await chooseDirectory("Choose a folder containing GGUF models");
+      if (!directory) return;
+      setAddingModelFolder(true);
+      await addModelDirectory(directory);
+      await refresh(false);
+    } catch (error) {
+      setAddModelFolderError(formatErrorMessage(error, "Could not add this model directory."));
+    } finally {
+      setAddingModelFolder(false);
+    }
+  };
   const [frontierRolePromptModel, setFrontierRolePromptModel] = useState<UnifiedFrontierModel | null>(null);
   const refreshFrontier = useFrontierStore((store) => store.refresh);
+  const subscriptionCatalogError = useSubscriptionStore((store) => store.error);
+  const frontierCatalogError = useFrontierStore((store) => store.error);
   const activeModelStatus = useActiveModelStatus(modelActionSessionId);
   const canonicalCatalog = useModelCatalogStore((store) => store.catalog);
-  const defaultCavemanReasoningEffort = usePreferencesStore((store) => store.preferences?.cavemanReasoningEffort ?? "medium");
-  const defaultSubagentReasoningEffort = usePreferencesStore((store) => store.preferences?.subagentReasoningEffort ?? "medium");
   const sessionCavemanReasoningEffort = focusedStore((store) => store.cavemanReasoningEffort);
   const sessionSubagentReasoningEffort = focusedStore((store) => store.subagentReasoningEffort);
   const setReasoningEffort = focusedStore((store) => store.setReasoningEffort);
-  const cavemanReasoningEffort = sessionCavemanReasoningEffort ?? defaultCavemanReasoningEffort;
-  const subagentReasoningEffort = sessionSubagentReasoningEffort ?? defaultSubagentReasoningEffort;
+  const mainKey = activeModelStatus?.loaded && activeModelStatus.modelId
+    ? canonicalModelKey(activeModelStatus.route === "subscription" ? "subscription" : activeModelStatus.route === "local" ? "local" : "frontier",
+        activeModelStatus.route === "local" ? "local" : activeModelStatus.providerId ?? "", activeModelStatus.modelId)
+    : null;
+  const subKey = activeModelStatus?.subagentModelId
+    ? canonicalModelKey(activeModelStatus.subagentRoute === "subscription" ? "subscription" : activeModelStatus.subagentRoute === "local" ? "local" : "frontier",
+        activeModelStatus.subagentRoute === "local" ? "local" : activeModelStatus.subagentProviderId ?? "", activeModelStatus.subagentModelId)
+    : null;
+  // The MCC and composer share one session store. Refresh its display after
+  // any route switch with the value Rust actually installed, not the value
+  // retained by whichever model was previously selected.
+  useEffect(() => {
+    if (!modelActionSessionId) return;
+    let live = true;
+    const sync = async (role: "caveman" | "subagent", key: string) => {
+      try {
+        const value = await inferenceGetSessionReasoningEffort(modelActionSessionId, role, key);
+        if (!live || uiModelActionSessionId(focusedStore.getState()) !== modelActionSessionId) return;
+        focusedStore.setState(role === "subagent" ? { subagentReasoningEffort: value } : { cavemanReasoningEffort: value });
+      } catch (error) {
+        if (live) setReasoningSelectionError(`Could not restore ${role} reasoning: ${String(error)}`);
+      }
+    };
+    if (mainKey) void sync("caveman", mainKey);
+    if (subKey) void sync("subagent", subKey);
+    return () => { live = false; };
+  }, [modelActionSessionId, mainKey, subKey, focusedStore]);
+  const cavemanReasoningEffort = sessionCavemanReasoningEffort;
+  const subagentReasoningEffort = sessionSubagentReasoningEffort;
   const agentName = usePreferencesStore((store) => store.preferences?.agentName?.trim() || "Caveman");
+  const modelActionSessionLabel = modelActionSessionId
+    ? modelActionSessionDisplayName?.trim() ||
+      (modelActionSessionOrdinal != null
+        ? `${agentName} ${modelActionSessionOrdinal}`
+        : `Session ${modelActionSessionId}`)
+    : null;
+  const sessionCatalogRevision = useSessionListRefreshToken();
+  const [catalogSessionLabels, setCatalogSessionLabels] = useState<Record<string, string>>({});
+  useEffect(() => {
+    let live = true;
+    void listSessionCatalog().then((sessions) => {
+      if (!live) return;
+      const labels: Record<string, string> = {};
+      const byId = new Map(sessions.map((session) => [session.sessionId, session]));
+      for (const session of sessions) {
+        const parent = session.run && byId.get(session.run.parentSessionId);
+        const runLabel = session.run?.displayName?.trim();
+        const parentLabel = parent?.mainAgentDisplayName?.trim();
+        const label = runLabel
+          ? parentLabel ? `${parentLabel} · ${runLabel}` : runLabel
+          : session.mainAgentDisplayName?.trim() || session.title?.trim();
+        if (label) labels[session.sessionId] = label;
+      }
+      setCatalogSessionLabels(labels);
+    }).catch(() => undefined);
+    return () => { live = false; };
+  }, [sessionCatalogRevision]);
+  // Session stores update sooner than the persisted catalog. Use those
+  // identities for currently open panes, including incognito session owners.
+  const sessionLabels = { ...catalogSessionLabels };
+  for (const store of allLiveChatHistoryStores()) {
+    const state = store.getState();
+    const id = uiModelActionSessionId(state);
+    if (id && state.mainAgentDisplayName?.trim()) sessionLabels[id] = state.mainAgentDisplayName.trim();
+  }
+  if (modelActionSessionId && modelActionSessionLabel) {
+    sessionLabels[modelActionSessionId] = modelActionSessionLabel;
+  }
   const roleOptions = modelRoleOptions(agentName);
 
   const { favorites, toggle: toggleFavorite, toggleModel } = useFavoritesStore();
 
-  // The delete-confirm and role-prompt overlays close on an outside click or
+  // The delete-confirm and reload-decision overlays close on an outside click or
   // Escape. The delete-confirm keeps its busy guard so a running delete cannot
   // be dismissed mid-operation.
   const deleteModalRef = useDismissableOverlay<HTMLDivElement>(deleteModalOpen, () => setDeleteModalOpen(false), { disabled: deleting });
-  const rolePromptRef = useDismissableOverlay<HTMLDivElement>(rolePromptOpen, () => setRolePromptOpen(false));
+  const reloadDecisionRef = useDismissableOverlay<HTMLDivElement>(reloadDecisionOpen, () => setReloadDecisionOpen(false));
 
   useEffect(() => {
     void loadGenerationParamsFromDisk();
@@ -408,15 +524,6 @@ function LocalModelPanel() {
     return () => window.clearInterval(timer);
   }, [loading, refresh]);
 
-  // Sync loaded role from profile when selected model changes.
-  useEffect(() => {
-    if (profile.role && (profile.role === "caveman" || profile.role === "subagent" || profile.role === "both")) {
-      setLoadedModelRole(profile.role as ModelRole);
-      setPendingLoadRole(profile.role as ModelRole);
-    } else {
-      setPendingLoadRole(DEFAULT_MODEL_ROLE);
-    }
-  }, [profile.role]);
   const allFiles = state?.models ?? [];
   // The list is chat models only. Projectors, draft modules and embedding
   // models are companion files chosen through their own selectors below, and
@@ -599,13 +706,13 @@ function LocalModelPanel() {
     }
   })();
 
-  const handleLoad = () => {
-    setRolePromptOpen(true);
-  };
-
+  // Runtime residency is independent from a session's main/sub-agent choice.
+  // The role property exists for session pickers but cannot make a resident
+  // model "dirty" or cause a reload by itself.
+  const residencyProfileSnapshot = JSON.stringify({ ...profile, role: undefined });
   const loadedProfileDirty = selectedModelLoaded
     && loadedProfileSnapshot !== null
-    && loadedProfileSnapshot !== JSON.stringify(profile);
+    && loadedProfileSnapshot !== residencyProfileSnapshot;
   const loadButtonLabel = loading
     ? "Loading…"
     : selectedModelLoaded
@@ -620,7 +727,6 @@ function LocalModelPanel() {
     const result = await ejectServer(selectedResidentServer.serverId, false);
     if (result.busy || result.orphanProcessRunning || !result.poolRetired) return;
     setLoadedProfileSnapshot(null);
-    setLoadedModelRole(DEFAULT_MODEL_ROLE);
   };
 
   const forceEjectModel = async () => {
@@ -628,7 +734,6 @@ function LocalModelPanel() {
     const result = await ejectServer(selectedResidentServer.serverId, true);
     if (result.orphanProcessRunning || !result.poolRetired) return;
     setLoadedProfileSnapshot(null);
-    setLoadedModelRole(DEFAULT_MODEL_ROLE);
   };
 
   // Cancel an in-flight load. cancel_model_load skips the lifecycle lock (the
@@ -637,7 +742,6 @@ function LocalModelPanel() {
   const cancelLoad = async () => {
     await cancelModelLoad().catch(() => undefined);
     setLoadedProfileSnapshot(null);
-    setLoadedModelRole(DEFAULT_MODEL_ROLE);
   };
 
   // Associated mmproj projector file living next to the selected model, parity
@@ -675,32 +779,40 @@ function LocalModelPanel() {
     }
   };
 
-  const loadWithRole = async (role: ModelRole, reloadPolicy: "afterCompletion" | "cancelAffectedAndReload" = "afterCompletion") => {
-    setRolePromptOpen(false);
-    setPendingLoadRole(role);
+  const loadResident = async (reloadPolicy: "afterCompletion" | "cancelAffectedAndReload" = "afterCompletion") => {
+    setReloadDecisionOpen(false);
     setLoading(true);
     setLoadProgress(1);
     const progressTimer = window.setInterval(() => {
       setLoadProgress((v) => Math.min(v + 3, 95));
     }, 200);
     try {
-      const actionSessionId = await ensureUiModelActionSessionId(focusedStore);
-      // Persist role into profile before loading so it's saved on disk.
-      updateProfile({ role });
+      // MCC manages only resident runtimes. A null owner must not change any
+      // session or process-default model binding; individual session pickers
+      // send their explicit owner to the same backend load API.
       if (selectedModelLoaded && loadedProfileDirty) {
-        await reloadSelectedModel(actionSessionId, reloadPolicy);
+        await reloadSelectedModel(null, reloadPolicy);
       } else {
-        await loadSelectedModel(actionSessionId);
+        await loadSelectedModel(null);
       }
-      setLoadedModelRole(role);
-      setLoadedProfileSnapshot(JSON.stringify({ ...profile, role }));
+      invalidateSessionCatalog();
+      setLoadedProfileSnapshot(residencyProfileSnapshot);
       setLoadProgress(100);
-    } catch {
+    } catch (error) {
+      useModelControlStore.setState({ error: formatErrorMessage(error, "Could not load this model.") });
       setLoadProgress(100);
     } finally {
       window.clearInterval(progressTimer);
       setLoading(false);
       setTimeout(() => setLoadProgress(0), 400);
+    }
+  };
+
+  const handleLoad = () => {
+    if (selectedModelLoaded && loadedProfileDirty && activeRuns.length > 0) {
+      setReloadDecisionOpen(true);
+    } else {
+      void loadResident();
     }
   };
 
@@ -723,6 +835,7 @@ function LocalModelPanel() {
       isFree: model.isFree,
       supportedReasoningEfforts: model.supportedReasoningEfforts ?? null,
       defaultReasoningEffort: model.defaultReasoningEffort ?? null,
+      reasoningCapability: model.reasoningCapability ?? null,
     }));
   // Track which frontier model is active (set locally on activate, cleared on deactivate).
   const [activeFrontierFmId, setActiveFrontierFmId] = useState<string | null>(null);
@@ -753,7 +866,7 @@ function LocalModelPanel() {
     setFrontierRolePromptModel(null);
     setFrontierActivating(true);
     try {
-      const actionSessionId = await ensureUiModelActionSessionId(focusedStore);
+      const actionSessionId = await ensureFocusedModelActionSessionId(focusedStore);
       if (model.kind === "subscription") {
         await inferenceActivateSubscriptionModel(model.id, role, model.providerId, actionSessionId);
       } else {
@@ -761,8 +874,8 @@ function LocalModelPanel() {
       }
       setActiveFrontierFmId(model.fmId);
       await refresh(false);
-    } catch {
-      // error surfaced via the store
+    } catch (error) {
+      useModelControlStore.setState({ error: formatErrorMessage(error, "Could not activate this model.") });
     } finally {
       setFrontierActivating(false);
     }
@@ -795,6 +908,12 @@ function LocalModelPanel() {
         busy={frontierActivating}
         onChoose={(role) => void activateFrontierWithRole(frontierRolePromptModel, role)}
         onCancel={() => setFrontierRolePromptModel(null)}
+      />
+    )}
+    {storageModalOpen && (
+      <ModelStorageDialog
+        onClose={() => setStorageModalOpen(false)}
+        onLibraryChanged={() => refresh(false)}
       />
     )}
     {deleteModalOpen && selected && (
@@ -838,61 +957,28 @@ function LocalModelPanel() {
         </div>
       </div>
     )}
-    {rolePromptOpen && selected && (
+    {reloadDecisionOpen && selected && (
       <div
-        ref={rolePromptRef}
+        ref={reloadDecisionRef}
         role="presentation"
         style={{ position: "fixed", inset: 0, zIndex: 1000, display: "flex", alignItems: "center", justifyContent: "center", background: "rgba(0,0,0,0.55)" }}
       >
         <div
           role="dialog"
           aria-modal="true"
-          aria-labelledby="model-role-title"
+          aria-labelledby="model-reload-title"
           style={{ width: 420, maxWidth: "calc(100vw - 32px)" }}
           className="rounded-surface border border-[var(--glass-border-hi)] bg-[var(--bg-base)] p-6 shadow-[0_24px_80px_rgba(0,0,0,0.45)]"
         >
-          <div id="model-role-title" className="mb-1 text-title font-bold text-[var(--text-primary)]">Load model for</div>
+          <div id="model-reload-title" className="mb-1 text-title font-bold text-[var(--text-primary)]">Reload model with active requests</div>
           <div className="mono mb-4 text-ui text-[var(--text-muted)]">{selected.name}</div>
-          {selectedModelLoaded && loadedProfileDirty && activeRuns.length > 0 && (
-            <div className="mb-4 rounded-panel border border-[var(--status-amber)]/30 bg-[rgba(217,144,58,0.08)] p-3">
-              <div className="text-body font-semibold text-[var(--text-primary)]">Active requests use this server.</div>
-              <div className="mono mt-1 text-meta text-[var(--text-muted)]">
-                Choose whether to wait for the listed requests or cancel only those requests before reloading.
-              </div>
-              <div className="mt-2 flex flex-wrap justify-end gap-2">
-                <SmallButton tone="amber" onClick={() => void loadWithRole(pendingLoadRole, "afterCompletion")}>
-                  Wait for requests
-                </SmallButton>
-                <SmallButton tone="red" filled onClick={() => void loadWithRole(pendingLoadRole, "cancelAffectedAndReload")}>
-                  Cancel affected &amp; reload
-                </SmallButton>
-              </div>
-            </div>
-          )}
-          <div className="flex flex-col gap-2">
-            {roleOptions.map((option) => (
-              <button
-                key={`role-${option.value}`}
-                type="button"
-                onClick={() => void loadWithRole(option.value)}
-                className={`rounded-panel border px-4 py-3 text-left transition ${
-                  pendingLoadRole === option.value
-                    ? "border-[rgba(var(--mode-accent-rgb),0.4)] bg-[rgba(231,229,224,0.11)]"
-                    : "border-[var(--border)] bg-transparent hover:bg-[rgba(231,229,224,0.05)]"
-                }`}
-              >
-                <div className="flex items-center gap-2">
-                  <span className="text-subhead font-semibold text-[var(--text-primary)]">{option.label}</span>
-                  {option.value === DEFAULT_MODEL_ROLE && (
-                    <span className="mono rounded-control bg-[rgba(var(--mode-accent-rgb),0.15)] px-1.5 py-0.5 text-label font-semibold uppercase tracking-[1px] text-[var(--mode-accent)]">Default</span>
-                  )}
-                </div>
-                <div className="mono mt-0.5 text-meta text-[var(--text-muted)]">{option.description}</div>
-              </button>
-            ))}
+          <div className="mb-4 text-body text-[var(--text-secondary)]">
+            Active requests may be using this server. Reloading is a runtime operation; it does not assign the model to any session.
           </div>
-          <div className="mt-4 flex justify-end">
-            <button type="button" onClick={() => setRolePromptOpen(false)} className="mono rounded-control border border-[var(--border)] bg-transparent px-3 py-1.5 text-ui text-[var(--text-secondary)] hover:bg-[rgba(255,255,255,0.04)]">Cancel</button>
+          <div className="flex flex-wrap justify-end gap-2">
+            <SmallButton tone="amber" onClick={() => void loadResident("afterCompletion")}>Wait for requests</SmallButton>
+            <SmallButton tone="red" filled onClick={() => void loadResident("cancelAffectedAndReload")}>Cancel affected &amp; reload</SmallButton>
+            <button type="button" onClick={() => setReloadDecisionOpen(false)} className="mono rounded-control border border-[var(--border)] bg-transparent px-3 py-1.5 text-ui text-[var(--text-secondary)] hover:bg-[rgba(255,255,255,0.04)]">Cancel</button>
           </div>
         </div>
       </div>
@@ -905,9 +991,7 @@ function LocalModelPanel() {
           <div className="flex items-center gap-2 px-3 py-3">
             <Folder size={13} className="text-[var(--mode-accent)]" />
             <span className="mono text-meta font-semibold uppercase tracking-[2px] text-[var(--text-secondary)]">Local Models</span>
-            <span data-model-library-count className="mono ml-auto text-meta text-[var(--text-muted)]">
-              {models.length}
-            </span>
+            <ModelStorageLauncher onClick={() => setStorageModalOpen(true)} />
           </div>
           <label className="mx-2 mb-2 flex h-9 items-center gap-2 rounded-panel border border-[var(--border)] bg-[rgba(16,16,18,0.34)] px-3">
             <Search size={12} className="shrink-0 text-[var(--text-muted)]" />
@@ -928,7 +1012,7 @@ function LocalModelPanel() {
                   server.modelId.replace(/\\/g, "/") === model.id.replace(/\\/g, "/"),
               ) ?? false;
               return (
-                <div key={model.id} className="group relative mb-1.5">
+                <div key={model.id} data-model-library-row={model.id} className="group relative mb-1.5">
                   <button
                     type="button"
                     data-model-library-row={model.id}
@@ -979,7 +1063,7 @@ function LocalModelPanel() {
           </div>
         </div>
       </aside>
-      <section className="min-h-0 overflow-auto px-7 py-6">
+      <section className={selected ? "min-h-0 overflow-auto px-7 py-6" : "min-h-0 overflow-auto px-4 pb-4 pt-0"}>
         {selectedFrontierModelId && (() => {
           const model = connectedFrontierModels.find((m) => m.fmId === selectedFrontierModelId);
           if (!model) return null;
@@ -1027,18 +1111,24 @@ function LocalModelPanel() {
                     </>
                   )}
                   {(() => {
-                    // Reasoning effort is a per-role preference clamped to this
-                    // model's documented effort set; the dropdowns appear for
-                    // whichever agent role this model currently serves.
-                    const efforts = reasoningEffortsForRoute(
-                      isSub ? "subscription" : "frontier",
-                      model.providerId,
-                      model.id,
-                      model.supportedReasoningEfforts,
-                    );
-                    if (efforts.length === 0) return null;
-                    const servesCaveman = Boolean(activeModelStatus?.loaded) && activeModelStatus?.modelId === model.id;
-                    const servesSubagent = activeModelStatus?.subagentModelId === model.id;
+                    // §2 capability drives every branch below; the legacy
+                    // efforts array is the fallback until the backend
+                    // producer of this shape lands. gateway_vocab yields its
+                    // gateway vocabulary, native_budget a numeric control.
+                    const thisRoute = isSub ? "subscription" : "frontier";
+                    const capability = resolveReasoningCapabilityView(thisRoute, model, null, model.providerId);
+                    const efforts = reasoningPickerOptions(capability.options);
+                    // Model IDs alone are not identities: the same model can
+                    // be reached through a subscription and an API key, or
+                    // via different providers. Reasoning must never be edited
+                    // for a matching name on the wrong connection.
+                    const servesCaveman = Boolean(activeModelStatus?.loaded)
+                      && activeModelStatus?.modelId === model.id
+                      && activeModelStatus?.providerId === model.providerId
+                      && activeModelStatus?.route === thisRoute;
+                    const servesSubagent = activeModelStatus?.subagentModelId === model.id
+                      && activeModelStatus?.subagentProviderId === model.providerId
+                      && activeModelStatus?.subagentRoute === thisRoute;
                     const roleRows = [
                       ...(servesCaveman
                         ? [{ role: "caveman" as const, label: agentName, stored: cavemanReasoningEffort }]
@@ -1047,50 +1137,169 @@ function LocalModelPanel() {
                         ? [{ role: "subagent" as const, label: "Sub-agent", stored: subagentReasoningEffort }]
                         : []),
                     ];
+                    const retryMetadata = () => {
+                      const retry = isSub
+                        ? useSubscriptionStore.getState().refreshModels({ force: true, providerId: model.providerId })
+                        : useFrontierStore.getState().refreshModels(model.providerId as import("../ipc/frontier").FrontierProviderRef);
+                      void Promise.resolve(retry).catch(() => undefined);
+                    };
                     if (roleRows.length === 0) {
                       return (
                         <>
                           <span className="mono text-meta text-[var(--text-muted)]">Reasoning</span>
                           <span className="mono text-meta text-[var(--text-secondary)]">
-                            {efforts.map((value) => reasoningEffortLabel(value, model.providerId)).join(" · ")}
+                            {capability.state === "unknown"
+                              ? "Capability unknown — catalog did not report options"
+                              : capability.state === "unsupported"
+                                ? "No reasoning control reported"
+                                : capability.control.kind === "budget"
+                                  ? `Numeric thinking budget${describeReasoningBudget(capability.control.budget) ? ` (${describeReasoningBudget(capability.control.budget)})` : ""}`
+                                  : efforts.map((value) => reasoningPickerOptionLabel(value, thisRoute)).join(" · ")}
+                            {capability.state === "unknown" && (
+                              <>
+                                <button type="button" onClick={retryMetadata} className="ml-2 text-[var(--mode-accent)] hover:underline">
+                                  Refresh models
+                                </button>
+                                {(isSub ? subscriptionCatalogError : frontierCatalogError) && (
+                                  <span role="status" className="ml-2 text-[var(--status-red)]">{isSub ? subscriptionCatalogError : frontierCatalogError}</span>
+                                )}
+                              </>
+                            )}
                           </span>
                         </>
                       );
                     }
                     return roleRows.map((row) => {
-                      const effort = displayReasoningEffort(
-                        efforts,
-                        row.stored,
-                        model.id,
-                        model.defaultReasoningEffort,
+                      const selection = capability.control.kind === "budget"
+                        ? reasoningBudgetSelectionState(capability.control.budget, row.stored)
+                        : reasoningSelectionState(efforts, row.stored);
+                      const retainedLabel = selection.kind === "unset"
+                        ? ""
+                        : reasoningEffortLabel(selection.value, model.providerId);
+                      const clearButton = (
+                        <button
+                          type="button"
+                          onClick={() => { setReasoningSelectionError(null); void setReasoningEffort(row.role, null).catch((error) => setReasoningSelectionError(formatErrorMessage(error, "Could not clear reasoning choice."))); }}
+                          className="mono text-meta text-[var(--mode-accent)] hover:underline"
+                        >
+                          Clear saved choice
+                        </button>
                       );
+                      const commitBudget = (raw: string) => {
+                        const trimmed = raw.trim();
+                        // Blank input leaves the stored selection alone — only
+                        // the explicit Clear unsets it. Non-integer text is
+                        // rejected rather than coerced into a default, and
+                        // out-of-range numbers pass through verbatim: the
+                        // backend owns range enforcement, the frontend never
+                        // snaps.
+                        if (trimmed === "" || trimmed === row.stored) return;
+                        if (!/^-?\d+$/.test(trimmed)) {
+                          setReasoningSelectionError("Thinking budget must be a whole number of tokens.");
+                          return;
+                        }
+                        setReasoningSelectionError(null);
+                        void setReasoningEffort(row.role, trimmed).catch((error) => setReasoningSelectionError(formatErrorMessage(error, "Could not save reasoning choice.")));
+                      };
+                      if (capability.state === "unknown") {
+                        return (
+                          <Fragment key={row.role}>
+                            <span className="mono text-meta text-[var(--text-muted)]">{row.label} reasoning</span>
+                            <div data-role-reasoning-effort={row.role} data-reasoning-capability="unknown" className="flex items-center gap-2">
+                              <span className="mono text-meta text-[var(--text-secondary)]">
+                                {selection.kind === "unset" ? "Options unknown" : `Saved ${retainedLabel} · support unknown`}
+                              </span>
+                              <button type="button" onClick={retryMetadata} className="mono text-meta text-[var(--mode-accent)] hover:underline">Retry discovery</button>
+                              {selection.kind !== "unset" && clearButton}
+                              {(isSub ? subscriptionCatalogError : frontierCatalogError) && <span role="status" className="text-meta text-[var(--status-red)]">{isSub ? subscriptionCatalogError : frontierCatalogError}</span>}
+                              {reasoningSelectionError && <span role="status" className="text-meta text-[var(--status-red)]">{reasoningSelectionError}</span>}
+                            </div>
+                          </Fragment>
+                        );
+                      }
+                      if (capability.state === "unsupported") {
+                        return (
+                          <Fragment key={row.role}>
+                            <span className="mono text-meta text-[var(--text-muted)]">{row.label} reasoning</span>
+                            <div data-role-reasoning-effort={row.role} data-reasoning-capability={capability.state} className="flex items-center gap-2">
+                              <span className="mono text-meta text-[var(--text-secondary)]">
+                                {selection.kind === "unset"
+                                  ? "No reasoning control reported"
+                                  : `Saved ${retainedLabel} · not offered by this model`}
+                              </span>
+                              {selection.kind !== "unset" && clearButton}
+                              {(isSub ? subscriptionCatalogError : frontierCatalogError) && <span role="status" className="text-meta text-[var(--status-red)]">{isSub ? subscriptionCatalogError : frontierCatalogError}</span>}
+                              {reasoningSelectionError && <span role="status" className="text-meta text-[var(--status-red)]">{reasoningSelectionError}</span>}
+                            </div>
+                          </Fragment>
+                        );
+                      }
+                      if (capability.control.kind === "budget") {
+                        const budget = capability.control.budget;
+                        const selectedValue = selection.kind === "selected" ? selection.value : "";
+                        return (
+                          <Fragment key={row.role}>
+                            <span className="mono text-meta text-[var(--text-muted)]">{row.label} reasoning</span>
+                            <div data-role-reasoning-effort={row.role} data-role-reasoning-value={selectedValue} data-reasoning-capability="native-budget" className="flex items-center gap-2">
+                              <ReasoningBudgetInput
+                                key={`${row.role}:${selectedValue}`}
+                                role={row.role}
+                                budget={budget}
+                                selectedValue={selectedValue}
+                                commit={commitBudget}
+                                ariaLabel={`${row.label} thinking budget (tokens)`}
+                                inputClassName="h-7 w-[120px] rounded-control border border-[var(--border)] bg-[rgba(28,28,32,0.75)] px-2 text-right text-ui font-semibold text-[var(--text-primary)] outline-none"
+                                hintClassName="mono text-meta text-[var(--text-muted)]"
+                              />
+                              {selection.kind === "retained-unavailable" && (
+                                <span className="mono text-meta text-[var(--status-amber)]">Retained {retainedLabel} is not a budget value for this model</span>
+                              )}
+                              {selection.kind !== "unset" && clearButton}
+                              {(isSub ? subscriptionCatalogError : frontierCatalogError) && <span role="status" className="text-meta text-[var(--status-red)]">{isSub ? subscriptionCatalogError : frontierCatalogError}</span>}
+                              {reasoningSelectionError && <span role="status" className="text-meta text-[var(--status-red)]">{reasoningSelectionError}</span>}
+                            </div>
+                          </Fragment>
+                        );
+                      }
+                      if (selection.kind === "retained-unavailable") {
+                        return (
+                          <Fragment key={row.role}>
+                            <span className="mono text-meta text-[var(--text-muted)]">{row.label} reasoning</span>
+                            <div data-role-reasoning-effort={row.role} data-reasoning-capability="supported" className="flex items-center gap-2">
+                              <span className="mono text-meta text-[var(--status-amber)]">Retained {retainedLabel} is not offered by this model</span>
+                              {clearButton}
+                              <Dropdown
+                                value=""
+                                placeholder="Choose a supported option"
+                                triggerClassName="h-7 rounded-control px-2 text-ui"
+                                onChange={(option) => {
+                                  setReasoningSelectionError(null);
+                                  void setReasoningEffort(row.role, option || null).catch((error) => setReasoningSelectionError(formatErrorMessage(error, "Could not save reasoning choice.")));
+                                }}
+                                options={[{ value: "", label: `Auto — ${reasoningAutoDescription(thisRoute)}` }, ...efforts.map((option) => ({ value: option, label: reasoningPickerOptionLabel(option, thisRoute) }))]}
+                              />
+                              {reasoningSelectionError && <span role="status" className="text-meta text-[var(--status-red)]">{reasoningSelectionError}</span>}
+                            </div>
+                          </Fragment>
+                        );
+                      }
+                      const value = selection.kind === "selected" ? selection.value : "";
                       return (
                         <Fragment key={row.role}>
                           <span className="mono text-meta text-[var(--text-muted)]">{row.label} reasoning</span>
-                          <div data-role-reasoning-effort={row.role} data-role-reasoning-value={effort}>
+                          <div data-role-reasoning-effort={row.role} data-role-reasoning-value={value} data-reasoning-capability="supported" className="flex items-center gap-2">
                             <Dropdown
-                              value={effort}
+                              value={value}
+                              placeholder="Not set"
                               triggerClassName="h-7 rounded-control px-2 text-ui"
-                              onChange={(value) => {
-                                // §5.1 — the level belongs to this session. The
-                                // preference stays the value a new session is
-                                // seeded with (§5.2), so both are written: one
-                                // as this session's choice, one as the default.
-                                const owner = modelActionSessionId;
-                                if (owner) {
-                                  void inferenceSetSessionReasoningEffort(
-                                    owner,
-                                    row.role,
-                                    value,
-                                  ).catch(() => undefined);
-                                }
-                                void setReasoningEffort(
-                                  row.role,
-                                  value as ReasoningEffort,
-                                ).catch(() => undefined);
+                              onChange={(option) => {
+                                setReasoningSelectionError(null);
+                                void setReasoningEffort(row.role, option || null).catch((error) => setReasoningSelectionError(formatErrorMessage(error, "Could not save reasoning choice.")));
                               }}
-                              options={efforts.map((value) => ({ value, label: reasoningEffortLabel(value, model.providerId) }))}
+                              options={[{ value: "", label: `Auto — ${reasoningAutoDescription(thisRoute)}` }, ...efforts.map((option) => ({ value: option, label: reasoningPickerOptionLabel(option, thisRoute) }))]}
                             />
+                            {selection.kind === "selected" && clearButton}
+                            {reasoningSelectionError && <span role="status" className="text-meta text-[var(--status-red)]">{reasoningSelectionError}</span>}
                           </div>
                         </Fragment>
                       );
@@ -1113,15 +1322,16 @@ function LocalModelPanel() {
               <span className="mono text-meta text-[var(--text-muted)]">
                 {formatBytes(selected.sizeBytes)} · {selected.layerCount} layers · {selected.contextLength.toLocaleString()} ctx
               </span>
-              {selectedModelLoaded && (
-                <span className="mono text-meta text-[var(--text-secondary)]">
-                  · {roleOptions.find((o) => o.value === loadedModelRole)?.label ?? "Both"}
-                </span>
-              )}
               <span className="ml-auto" />
-              <SmallButton tone="red" onClick={openDeleteModal} data-model-delete-button>
-                Delete
-              </SmallButton>
+                {selected.readOnly ? (
+                  <span className="mono text-meta text-[var(--text-muted)]" title="Models linked from an additional folder cannot be deleted here">
+                    Linked folder · read-only
+                  </span>
+                ) : (
+                  <SmallButton tone="red" onClick={openDeleteModal} data-model-delete-button>
+                    Delete
+                  </SmallButton>
+                )}
               {loading && (
                 <SmallButton tone="amber" onClick={() => void cancelLoad()} data-model-load-cancel>
                   Cancel
@@ -1161,23 +1371,46 @@ function LocalModelPanel() {
                   )}
                 </PanelCard>
                 <PanelCard title="Models In Use">
-                  {/* §11.2 — the Local list carries active session counts, and
-                      §11.3 marks this session's own selection ACTIVE. */}
+                  {/* Each persistent runtime owner is actionable by its own
+                      immutable session id. Focus is only a visual indicator. */}
+                  {boundSessionActionError && (
+                    <p role="alert" className="mb-2 text-meta text-[var(--status-red)]">{boundSessionActionError}</p>
+                  )}
                   <LocalModelsSection
                     models={canonicalCatalog.models.filter(
                       (model) => model.kind === "local" && model.loadedServerIds.length > 0,
                     )}
-                    activeKey={
-                      activeModelStatus?.loaded && activeModelStatus.route === "local"
-                        ? canonicalModelKey("local", "local", activeModelStatus.modelId)
-                        : null
-                    }
+                    localServers={state?.localServers ?? []}
+                    sessionLabels={sessionLabels}
+                    focusedSessionId={modelActionSessionId}
                     onSelect={(model: CanonicalModel) => { void selectModel(model.modelId); }}
                     onToggleFavorite={toggleModel}
-                    onUnbind={() => {
-                      const owner = modelActionSessionId;
-                      if (!owner) return;
-                      void useActiveModelStore.getState().unbind(owner).catch(() => undefined);
+                    pendingUnbindSessionId={pendingUnbindSessionId}
+                    onOpenSession={onOpenSession ? (sessionId) => {
+                      setBoundSessionActionError(null);
+                      void onOpenSession(sessionId).catch((error) => {
+                        setBoundSessionActionError(`Could not open ${sessionLabels[sessionId] ?? sessionId}: ${formatErrorMessage(error, "Unknown error")}`);
+                      });
+                    } : undefined}
+                    onUnbind={(sessionId) => {
+                      if (pendingUnbindSessionId) return;
+                      setPendingUnbindSessionId(sessionId);
+                      setBoundSessionActionError(null);
+                      void (async () => {
+                        try {
+                          await useActiveModelStore.getState().unbind(sessionId);
+                          invalidateSessionCatalog();
+                          try {
+                            await refresh(false);
+                          } catch (error) {
+                            setBoundSessionActionError(`Unbound ${sessionLabels[sessionId] ?? sessionId}, but couldn't refresh server ownership: ${formatErrorMessage(error, "Unknown error")}`);
+                          }
+                        } catch (error) {
+                          setBoundSessionActionError(`Could not unbind ${sessionLabels[sessionId] ?? sessionId}: ${formatErrorMessage(error, "Unknown error")}`);
+                        } finally {
+                          setPendingUnbindSessionId(null);
+                        }
+                      })();
                     }}
                     emptyLabel="No local model is loaded."
                   />
@@ -1291,7 +1524,7 @@ function LocalModelPanel() {
                     const gpus = state?.hardware.gpus ?? [];
                     if (gpus.length === 0) return null;
                     if (gpuLayersMode === "auto") {
-                      return <span className="mono text-meta text-[var(--text-secondary)]">GPU placement Â· fit target</span>;
+                      return <span className="mono text-meta text-[var(--text-secondary)]">GPU placement · fit target</span>;
                     }
                     const tensorSplitArr = profile.tensorSplit;
                     const totalGpuVram = gpus.reduce((sum, gpu) => sum + gpu.vramTotalMb, 0);
@@ -1495,30 +1728,40 @@ function LocalModelPanel() {
                           />
                         </>
                       )}
-                      {/* MoE hot-expert cache. Needs a routing trace captured by
-                          llama-moe-trace; slots come out of the same VRAM the
-                          fitter gives to weights and KV, so raising one lowers
-                          the other. Both must be set for either to take effect. */}
-                      <FieldText
-                        label="MoE Cache Profile"
-                        value={profile.moeCacheProfile ?? ""}
-                        placeholder="path to routing .csv (optional)"
-                        onChange={(moeCacheProfile) => updateProfile({ moeCacheProfile: moeCacheProfile || null })}
+                      <FieldNumber
+                        label="MoE CPU Expert Layers"
+                        value={Number(profile.nCpuMoe ?? 0)}
+                        min={0}
+                        max={4096}
+                        step={1}
+                        onChange={(nCpuMoe) => updateProfile({ nCpuMoe: normalizeOptionalInteger(nCpuMoe, 0) })}
                       />
-                      {Boolean(profile.moeCacheProfile) && (
-                        <FieldNumber
-                          label="MoE Cache Slots"
-                          value={Number(profile.moeCacheSlots ?? 0)}
-                          min={0}
-                          max={4096}
-                          step={8}
-                          onChange={(moeCacheSlots) => updateProfile({ moeCacheSlots: normalizeOptionalInteger(moeCacheSlots, 0) })}
-                        />
+                      <FieldNumber
+                        label="MoE Expert GPU Cache (MiB)"
+                        value={Number(profile.moeCacheMib ?? 0)}
+                        min={0}
+                        max={65536}
+                        step={128}
+                        onChange={(moeCacheMib) => updateProfile({ moeCacheMib: normalizeOptionalInteger(moeCacheMib, 0) })}
+                      />
+                      {Number(profile.moeCacheMib ?? 0) > 0 && Number(profile.nCpuMoe ?? 0) === 0 && (
+                        <div className="text-meta text-[var(--text-secondary)]">
+                          The GPU expert cache needs CPU-resident experts. Set MoE CPU Expert Layers above zero;
+                          otherwise llama.cpp may disable the cache.
+                        </div>
                       )}
-                      {Boolean(profile.moeCacheProfile) && (
-                        <ToggleRow label="Distribute MoE Cache Across GPUs" checked={Boolean(profile.moeCacheMultiGpu)} onChange={(moeCacheMultiGpu) => updateProfile({ moeCacheMultiGpu })} />
+                      {Boolean(profile.moeCacheProfile || profile.moeCacheSlots || profile.moeCacheMultiGpu) && (
+                        <div className="text-meta text-[var(--text-secondary)]">
+                          Previous MoE routing-profile settings are retained in this profile but are no longer used.
+                          Set a cache size in MiB to use the updated llama.cpp expert cache.
+                        </div>
                       )}
-                      <ToggleRow label="Asynchronous CPU Scheduling" checked={Boolean(profile.schedAsyncCpu)} onChange={(schedAsyncCpu) => updateProfile({ schedAsyncCpu })} />
+                      <ToggleRow label="Asynchronous CPU Scheduling (pre-v1.0 only)" checked={Boolean(profile.schedAsyncCpu)} onChange={(schedAsyncCpu) => updateProfile({ schedAsyncCpu })} />
+                      {Boolean(profile.schedAsyncCpu) && (
+                        <div className="text-meta text-[var(--text-secondary)]">
+                          llama.cpp v1.0.0 removed this flag. The saved setting applies only to older patched runtimes.
+                        </div>
+                      )}
                       <FieldNumber label="Batch Size" value={Number(profile.batchSize ?? 2048)} min={1} max={8192} step={64} onChange={(batchSize) => updateProfile({ batchSize: normalizeOptionalInteger(batchSize, 1) })} />
                       <FieldNumber label="Micro Batch Size" value={Number(profile.ubatchSize ?? 512)} min={1} max={4096} step={32} onChange={(ubatchSize) => updateProfile({ ubatchSize: normalizeOptionalInteger(ubatchSize, 1) })} />
                       <ToggleRow label="Warmup" checked={Boolean(profile.warmup)} onChange={(warmup) => updateProfile({ warmup })} />
@@ -1585,11 +1828,20 @@ function LocalModelPanel() {
             </div>
           </>
         ) : (
-          !selectedFrontierModelId && (
-            <div className="rounded-surface border border-[var(--border)] bg-[rgba(22,22,25,0.5)] p-8 text-subhead text-[var(--text-secondary)]">
-              No GGUF models found under the configured data root.
-            </div>
-          )
+          !selectedFrontierModelId && (state ? (
+            <LocalModelOnboarding
+              onDownloadModel={() => useModelControlStore.getState().setActiveTab("Explorer")}
+              onChooseFolder={() => void chooseModelFolder()}
+              onInstallRuntime={() => window.dispatchEvent(new CustomEvent(MODEL_CONTROL_TAB_EVENT, {
+                detail: { tab: "Integrations", integrationSection: "local-runtime" },
+              }))}
+              onOpenStorage={() => setStorageModalOpen(true)}
+              importing={addingModelFolder}
+              error={addModelFolderError}
+            />
+          ) : (
+            <p role="status" className="p-6 text-ui text-[var(--text-secondary)]">Scanning local model directories…</p>
+          ))
         )}
       </section>
     </div>
@@ -1818,7 +2070,7 @@ function FrontierPanel() {
             setModelBusy(true);
             setActivateError(null);
             void (async () => {
-              const actionSessionId = await ensureUiModelActionSessionId(frontierStore);
+              const actionSessionId = await ensureFocusedModelActionSessionId(frontierStore);
               if (selectedModel.kind === "subscription") {
                 await inferenceActivateSubscriptionModel(selectedModel.modelId, role, selectedModel.providerId, actionSessionId);
               } else {
@@ -2020,13 +2272,24 @@ function FrontierPanel() {
   );
 }
 
-type IntegrationSectionId =
+export type ModelControlIntegrationSectionId =
   | "web-search"
   | "local-runtime"
   | "mcp-servers"
+  | "extensions"
   | "messaging-bridges"
   | "voice-stt"
-  | "voice-tts";
+  | "voice-tts"
+  | "language-server-protocol";
+
+type IntegrationSectionId = ModelControlIntegrationSectionId;
+
+export const MODEL_CONTROL_TAB_EVENT = "codedweller:model-control-tab";
+
+export type ModelControlNavigationRequest = ModelControlTab | {
+  tab: "Integrations";
+  integrationSection: ModelControlIntegrationSectionId;
+};
 
 const INTEGRATION_SECTIONS = [
   {
@@ -2048,9 +2311,15 @@ const INTEGRATION_SECTIONS = [
     icon: Power,
   },
   {
+    id: "extensions",
+    label: "Extensions & Plugins",
+    description: "Inspect, install, activate, verify, update, and remove plugin packages.",
+    icon: Puzzle,
+  },
+  {
     id: "messaging-bridges",
     label: "Messaging Bridges",
-    description: "WhatsApp, Telegram, and Discord bridge setup and behavior.",
+    description: "Continue a Code Dweller conversation from your messaging app.",
     icon: MessageCircle,
   },
   {
@@ -2065,12 +2334,41 @@ const INTEGRATION_SECTIONS = [
     description: "Speech synthesis engines, voices, and read-aloud behavior.",
     icon: Volume2,
   },
+  {
+    id: "language-server-protocol",
+    label: "Language Server Protocol",
+    description: "Install and manage language tools for Flint LSP.",
+    icon: Code2,
+  },
 ] as const satisfies ReadonlyArray<{
   id: IntegrationSectionId;
   label: string;
   description: string;
   icon: typeof Search;
 }>;
+
+function isIntegrationSectionId(value: unknown): value is IntegrationSectionId {
+  return typeof value === "string" && INTEGRATION_SECTIONS.some((section) => section.id === value);
+}
+
+export function IntegrationSectionContent({
+  activeSection,
+  sessionStore,
+}: {
+  activeSection: IntegrationSectionId;
+  sessionStore: ChatHistoryStoreHook;
+}) {
+  if (activeSection === "extensions") {
+    return (
+      <div className="h-full min-h-0 max-w-[1200px]" data-extensions-management-section>
+        <ChatHistoryStoreProvider store={sessionStore}>
+          <ExtensionsPanel />
+        </ChatHistoryStoreProvider>
+      </div>
+    );
+  }
+  return null;
+}
 
 const KOKORO_VOICE_LABELS: Record<string, string> = {
   "kokoro-0": "0 · Alloy (US F)",
@@ -2293,17 +2591,24 @@ function ExecutionCapacityIntegrationsCard() {
 
   const activeMode = status?.mode ?? "default";
   const recommendationIsApplied = executionCapacityRecommendationIsApplied(status, recommendation);
+  const activeModeLabel = activeMode === "default"
+    ? "Default (CPU-based)"
+    : activeMode === "custom" ? "Custom" : "Benchmark recommendation";
 
   return (
     <div className="mt-5" data-execution-capacity-integrations>
-      <SectionLabel>Execution Capacity</SectionLabel>
+      <SectionLabel>Parallel Command Limits</SectionLabel>
+      <p className="mt-2 mb-0 text-ui leading-5 text-[var(--text-secondary)]">
+        Choose how many external commands Code Dweller can run at once. Extra commands wait for a free slot.
+        These limits do not control agents, AI models, or managed services.
+      </p>
       <div className="mt-3 rounded-surface border border-[var(--border)] bg-[rgba(22,22,25,0.45)] px-3">
         <IntegrationSettingRow
-          label="Mode"
+          label="How limits are chosen"
           description={
             status
-              ? `Active: ${activeMode} · perHost ${status.effectivePerHost} / perProject ${status.effectivePerProject}`
-              : "Loading execution capacity."
+              ? `Active: ${activeModeLabel}. ${describeExecutionCapacityLimits(status.effectivePerHost, status.effectivePerProject)}`
+              : "Loading current command limits."
           }
         >
           <select
@@ -2313,30 +2618,33 @@ function ExecutionCapacityIntegrationsCard() {
             onChange={(event) => void chooseMode(event.target.value as ExecutionCapacityMode)}
             className="mono rounded-panel border border-[var(--border)] bg-[rgba(16,16,18,0.5)] px-2 py-1 text-label text-[var(--text-primary)] disabled:opacity-50"
           >
-            <option value="default">Default</option>
-            <option value="custom">Custom</option>
-            <option value="auto">Auto</option>
+            <option value="default">Default (CPU-based)</option>
+            <option value="custom">Custom limits</option>
+            <option value="auto">Auto (benchmark)</option>
           </select>
         </IntegrationSettingRow>
 
         {selectedMode === "default" && status && (
           <IntegrationSettingRow
-            label="Default"
-            description={`Based on ${status.logicalProcessors} logical processor${status.logicalProcessors === 1 ? "" : "s"} using ceil(logical CPUs / 2), with no fixed cap.`}
+            label="Default limits"
+            description={`Uses half this PC's ${status.logicalProcessors} logical CPU thread${status.logicalProcessors === 1 ? "" : "s"}, rounded up. This is a starting estimate, not a performance test.`}
           >
-            <div className="mono text-label text-[var(--text-primary)]">
-              perHost {status.defaultPerHost} · perProject {status.defaultPerProject}
+            <div className="text-right text-label text-[var(--text-primary)]">
+              {status.defaultPerHost} total · {status.defaultPerProject} per project
             </div>
           </IntegrationSettingRow>
         )}
 
         {selectedMode === "custom" && (
-          <IntegrationSettingRow label="Custom" description="Positive whole numbers only. perProject cannot exceed perHost.">
+          <IntegrationSettingRow
+            label="Custom limits"
+            description="Set the maximum running commands across Code Dweller and within one project. The per-project limit cannot exceed the total."
+          >
             <div className="flex flex-wrap items-center justify-end gap-2">
               <label className="mono flex items-center gap-1.5 text-label text-[var(--text-secondary)]">
-                perHost
+                Total
                 <input
-                  aria-label="Custom perHost"
+                  aria-label="Maximum simultaneous commands across Code Dweller"
                   inputMode="numeric"
                   type="number"
                   min={1}
@@ -2348,9 +2656,9 @@ function ExecutionCapacityIntegrationsCard() {
                 />
               </label>
               <label className="mono flex items-center gap-1.5 text-label text-[var(--text-secondary)]">
-                perProject
+                Per project
                 <input
-                  aria-label="Custom perProject"
+                  aria-label="Maximum simultaneous commands per project"
                   inputMode="numeric"
                   type="number"
                   min={1}
@@ -2370,16 +2678,16 @@ function ExecutionCapacityIntegrationsCard() {
 
         {selectedMode === "auto" && (
           <IntegrationSettingRow
-            label="Auto"
-            description="Runs one short local calibration to find a sensible operating range for this machine, not an absolute peak."
+            label="Benchmark recommendation"
+            description="Runs a short test on this PC and suggests command limits. Review the result and click Apply to use it; limits do not change continuously."
           >
             <div className="flex max-w-[520px] flex-col items-end gap-2 text-right">
               {busy === "calibrate" ? (
                 <span className="text-label text-[var(--text-secondary)]">Running quick benchmark…</span>
               ) : recommendation ? (
                 <>
-                  <span className="mono text-label text-[var(--text-primary)]">
-                    Recommended: perHost {recommendation.perHost} / perProject {recommendation.perProject}
+                  <span className="text-label text-[var(--text-primary)]">
+                    Recommended: {recommendation.perHost} total · {recommendation.perProject} per project
                   </span>
                   <div className="flex gap-2">
                     <SmallButton
@@ -2396,8 +2704,8 @@ function ExecutionCapacityIntegrationsCard() {
                 </>
               ) : status?.mode === "auto" ? (
                 <>
-                  <span className="mono text-label text-[var(--text-primary)]">
-                    Applied: perHost {status.effectivePerHost} / perProject {status.effectivePerProject}
+                  <span className="text-label text-[var(--text-primary)]">
+                    Active: {status.effectivePerHost} total · {status.effectivePerProject} per project
                   </span>
                   <SmallButton tone="muted" disabled={busy != null} onClick={() => void runCalibration()}>
                     Re-run
@@ -2409,7 +2717,7 @@ function ExecutionCapacityIntegrationsCard() {
                 </SmallButton>
               )}
               {status?.hardwareChanged && (
-                <span className="text-label text-[var(--status-amber)]">Hardware changed — re-run recommended.</span>
+                <span className="text-label text-[var(--status-amber)]">This PC's hardware has changed since the last benchmark. Run it again for updated limits.</span>
               )}
             </div>
           </IntegrationSettingRow>
@@ -2426,37 +2734,31 @@ function MessagingBridgeCards({
   busyBridge,
   depAttributions,
   allowlistDrafts,
+  allowlistNameDrafts,
   onAllowlistDraftChange,
+  onAllowlistNameDraftChange,
   onAddAllowlist,
   onRemoveAllowlist,
+  onSetAllowlistName,
   onAction,
   onSetPolicy,
   onRespondPairing,
-  onInstallError,
 }: {
   bridges: MessagingBridge[];
   busyBridge: MessagingBridgeId | null;
   depAttributions: DepAttribution[];
   allowlistDrafts: Record<MessagingBridgeId, string>;
+  allowlistNameDrafts: Record<MessagingBridgeId, string>;
   onAllowlistDraftChange: (bridge: MessagingBridgeId, value: string) => void;
+  onAllowlistNameDraftChange: (bridge: MessagingBridgeId, value: string) => void;
   onAddAllowlist: (bridge: MessagingBridgeId) => void;
   onRemoveAllowlist: (bridge: MessagingBridgeId, account: string) => void;
+  onSetAllowlistName: (bridge: MessagingBridgeId, account: string, name: string) => Promise<void>;
   onAction: (bridge: MessagingBridge) => void;
   onSetPolicy: (bridge: MessagingBridgeId, policy: "allowlist" | "pairing") => void;
   onRespondPairing: (bridge: MessagingBridgeId, code: string, approve: boolean) => void;
-  onInstallError: (message: string | null) => void;
 }) {
   const bridgeInstall = useDependencyInstall("messaging-bridge");
-
-  const handleBridgeInstall = async () => {
-    onInstallError(null);
-    bridgeInstall.beginInstall();
-    try {
-      await messagingInstallBridge();
-    } catch (error) {
-      onInstallError(formatErrorMessage(error, "Bridge install failed."));
-    }
-  };
 
   return (
     <>
@@ -2467,13 +2769,14 @@ function MessagingBridgeCards({
           busy={busyBridge === bridge.id}
           installed={bridgeInstall.installed}
           installing={bridgeInstall.installing}
-          installProgress={bridgeInstall.progress}
           attribution={depAttributions.find((entry) => entry.name === BRIDGE_LIBRARY[bridge.id])}
           allowlistDraft={allowlistDrafts[bridge.id]}
+          allowlistNameDraft={allowlistNameDrafts[bridge.id]}
           onAllowlistDraftChange={(value) => onAllowlistDraftChange(bridge.id, value)}
+          onAllowlistNameDraftChange={(value) => onAllowlistNameDraftChange(bridge.id, value)}
           onAddAllowlist={() => onAddAllowlist(bridge.id)}
           onRemoveAllowlist={(account) => onRemoveAllowlist(bridge.id, account)}
-          onInstall={() => void handleBridgeInstall()}
+          onSetAllowlistName={(account, name) => onSetAllowlistName(bridge.id, account, name)}
           onAction={() => onAction(bridge)}
           onSetPolicy={(policy) => onSetPolicy(bridge.id, policy)}
           onRespondPairing={(code, approve) => onRespondPairing(bridge.id, code, approve)}
@@ -2483,8 +2786,21 @@ function MessagingBridgeCards({
   );
 }
 
-function IntegrationsPanel() {
+function IntegrationsPanel({
+  sessionStore,
+  requestedSection,
+  onSectionOpened,
+}: {
+  sessionStore: ChatHistoryStoreHook;
+  requestedSection: IntegrationSectionId | null;
+  onSectionOpened: () => void;
+}) {
   const [activeSection, setActiveSection] = useState<IntegrationSectionId>("web-search");
+  useEffect(() => {
+    if (!requestedSection) return;
+    setActiveSection(requestedSection);
+    onSectionOpened();
+  }, [requestedSection, onSectionOpened]);
   const {
     state: ttsState,
     providers,
@@ -2497,7 +2813,6 @@ function IntegrationsPanel() {
     setSttAutoSend,
     setVoice,
     selectEngine,
-    installEngine,
     connectCloud,
     disconnectCloud,
     importVoiceReference,
@@ -2540,7 +2855,7 @@ function IntegrationsPanel() {
   const respondMessagingPairing = useMessagingStore((store) => store.respondPairing);
   const addMessagingAllowlistAccount = useMessagingStore((store) => store.addAllowlistAccount);
   const removeMessagingAllowlistAccount = useMessagingStore((store) => store.removeAllowlistAccount);
-  const sendMessagingProactive = useMessagingStore((store) => store.sendProactive);
+  const setMessagingAllowlistName = useMessagingStore((store) => store.setAllowlistName);
   const setConversationalVoice = useMessagingStore((store) => store.setConversationalVoice);
   const conversationalVoiceReplies = useMessagingStore((store) => store.state?.conversationalVoiceReplies ?? true);
   const [bridgeTokenModal, setBridgeTokenModal] = useState<MessagingBridgeId | null>(null);
@@ -2552,8 +2867,11 @@ function IntegrationsPanel() {
     telegram: "",
     discord: "",
   });
-  const [proactiveText, setProactiveText] = useState("Task complete.");
-  const [proactiveBusy, setProactiveBusy] = useState(false);
+  const [bridgeAllowlistNameDrafts, setBridgeAllowlistNameDrafts] = useState<Record<MessagingBridgeId, string>>({
+    whatsapp: "",
+    telegram: "",
+    discord: "",
+  });
   const [tavilyState, setTavilyState] = useState<TavilyIntegrationState | null>(null);
   const [tavilyLoading, setTavilyLoading] = useState(false);
   const [tavilyApiKey, setTavilyApiKey] = useState("");
@@ -2561,7 +2879,6 @@ function IntegrationsPanel() {
   const [tavilyBusy, setTavilyBusy] = useState(false);
   const [tavilyError, setTavilyError] = useState<string | null>(null);
   const [braveState, setBraveState] = useState<WebSearchIntegrationState | null>(null);
-  const [duckDuckGoState, setDuckDuckGoState] = useState<WebSearchIntegrationState | null>(null);
   const [braveApiKey, setBraveApiKey] = useState("");
   const [braveModalOpen, setBraveModalOpen] = useState(false);
   const [webSearchBusy, setWebSearchBusy] = useState<string | null>(null);
@@ -2585,11 +2902,10 @@ function IntegrationsPanel() {
         .finally(() => {
           if (!cancelled) setTavilyLoading(false);
         });
-      void Promise.all([getBraveState(), getDuckDuckGoState()])
-        .then(([brave, duckduckgo]) => {
+      void getBraveState()
+        .then((brave) => {
           if (cancelled) return;
           setBraveState(brave);
-          setDuckDuckGoState(duckduckgo);
           setWebSearchError(null);
         })
         .catch((error) => {
@@ -2724,27 +3040,15 @@ function IntegrationsPanel() {
     }
   };
 
-  const handleDuckDuckGoInstall = async () => {
-    setWebSearchBusy("duckduckgo");
-    try {
-      const next = await installDuckDuckGo();
-      setDuckDuckGoState(next);
-      setWebSearchError(null);
-    } catch (error) {
-      setWebSearchError(formatErrorMessage(error, "DuckDuckGo dependency install failed."));
-    } finally {
-      setWebSearchBusy(null);
-    }
-  };
-
   const handleMessagingAllowlistAdd = async (bridge: MessagingBridgeId) => {
     const account = bridgeAllowlistDrafts[bridge].trim();
     if (!account) return;
     setBridgeBusy(bridge);
     setBridgeError(null);
     try {
-      await addMessagingAllowlistAccount(bridge, account);
+      await addMessagingAllowlistAccount(bridge, account, bridgeAllowlistNameDrafts[bridge]);
       setBridgeAllowlistDrafts((current) => ({ ...current, [bridge]: "" }));
+      setBridgeAllowlistNameDrafts((current) => ({ ...current, [bridge]: "" }));
     } catch (error) {
       setBridgeError(formatErrorMessage(error, "Failed to add messaging allowlist entry."));
     } finally {
@@ -2764,17 +3068,16 @@ function IntegrationsPanel() {
     }
   };
 
-  const handleMessagingProactive = async () => {
-    const message = proactiveText.trim();
-    if (!message) return;
-    setProactiveBusy(true);
+  const handleMessagingAllowlistName = async (bridge: MessagingBridgeId, account: string, name: string) => {
+    setBridgeBusy(bridge);
     setBridgeError(null);
     try {
-      await sendMessagingProactive(message);
+      await setMessagingAllowlistName(bridge, account, name);
     } catch (error) {
-      setBridgeError(formatErrorMessage(error, "Proactive messaging test failed."));
+      setBridgeError(formatErrorMessage(error, "Failed to update sender display name."));
+      throw error;
     } finally {
-      setProactiveBusy(false);
+      setBridgeBusy(null);
     }
   };
 
@@ -2783,7 +3086,6 @@ function IntegrationsPanel() {
   const selectedVoice = ttsSettings?.selectedVoice ?? "kokoro-0";
   const kokoroVoices = ttsProviders.find((provider) => provider.id === "kokoro")?.voices ?? [];
   const voiceReferenceName = fileBaseName(ttsSettings?.refAudioPath);
-  const anyMessagingConnected = messagingBridges.some((bridge) => bridge.connected);
 
   const chooseVoiceReference = async () => {
     const picked = await invoke<string | string[] | null>("plugin:dialog|open", {
@@ -2800,7 +3102,7 @@ function IntegrationsPanel() {
 
   const sectionError =
     activeSection === "web-search"
-      ? webSearchError ?? braveState?.error ?? duckDuckGoState?.error ?? tavilyError ?? tavilyState?.error
+      ? webSearchError ?? braveState?.error ?? tavilyError ?? tavilyState?.error
       : activeSection === "messaging-bridges"
         ? bridgeError
         : activeSection === "voice-stt" || activeSection === "voice-tts"
@@ -2951,34 +3253,6 @@ function IntegrationsPanel() {
                 </div>
               </article>
 
-              <article
-                data-duckduckgo-card="true"
-                data-duckduckgo-connected={duckDuckGoState?.connected ?? false}
-                className="border-b border-[rgba(255,255,255,0.05)] px-1 py-4 last:border-b-0"
-              >
-                <div className="flex items-start gap-3">
-                  <IntegrationIcon brand="duckduckgo" />
-                  <div className="min-w-0 flex-1">
-                    <h3 className="m-0 truncate text-subhead font-semibold text-[var(--text-primary)]">DuckDuckGo</h3>
-                    <div className="mono mt-1 text-meta" style={{ color: duckDuckGoState?.connected ? toneVar.green : toneVar.muted }}>
-                      {duckDuckGoState?.connected ? "Available" : "Python library missing"} · local Python bridge
-                    </div>
-                    <p className="m-0 mt-2 text-body leading-5 text-[var(--text-secondary)]">
-                      Enables `duckduckgo_search` when Python can import `duckduckgo_search.DDGS`.
-                    </p>
-                    <div className="mt-2 flex flex-wrap gap-1">
-                      <span className="rounded-control border border-[var(--border)] px-2 py-1 text-meta text-[var(--text-secondary)]">
-                        {duckDuckGoState?.account ?? "Managed dependency not installed"}
-                      </span>
-                    </div>
-                  </div>
-                  {!duckDuckGoState?.connected && (
-                    <SmallButton tone="amber" onClick={() => void handleDuckDuckGoInstall()}>
-                      {webSearchBusy === "duckduckgo" ? "Installing..." : "Install"}
-                    </SmallButton>
-                  )}
-                </div>
-              </article>
             </div>
           )}
 
@@ -3007,132 +3281,64 @@ function IntegrationsPanel() {
             </div>
           )}
 
+          {activeSection === "extensions" && (
+            <IntegrationSectionContent activeSection={activeSection} sessionStore={sessionStore} />
+          )}
+
+          {activeSection === "language-server-protocol" && <ProjectLspIntegration />}
+
           {activeSection === "messaging-bridges" && (
-            <div className="grid max-w-[1320px] grid-cols-[minmax(0,1fr)_360px] gap-5">
-              <div className="min-w-0">
-                <BridgeOperatorSettings />
-                <span
-                  className="hidden"
-                  data-messaging-settings-section="true"
-                  data-bridge-count={messagingBridges.length}
-                  data-sidecar-localhost={messagingState?.sidecar.boundToLocalhost ?? false}
-                  data-rust-orchestrator={messagingState?.sidecar.rustOrchestrator ?? false}
-                  data-whatsapp-auth-path={messagingState?.whatsappAuthPath ?? ""}
-                  data-config-path={messagingState?.configPath ?? ""}
+            <div className="max-w-[1080px]" data-messaging-settings-section="true">
+              <div className="mb-4 rounded-panel border border-[var(--border)] bg-[rgba(255,255,255,0.025)] p-4" data-messaging-quickstart>
+                <h3 className="m-0 text-subhead font-semibold text-[var(--text-primary)]">One conversation per service</h3>
+                <p className="mb-0 mt-2 max-w-[76ch] text-body leading-6 text-[var(--text-secondary)]">
+                  Connect a service below and allow your account. Open a Code Dweller conversation with a model and a project or Just Chatting selected, then send
+                  {" "}<code className="text-[var(--mode-accent)]">/whatsapp</code>, <code className="text-[var(--mode-accent)]">/telegram</code> or <code className="text-[var(--mode-accent)]">/discord</code> there.
+                  Using the command in another conversation moves the connection. Keep Code Dweller open while chatting remotely.
+                </p>
+              </div>
+              <DependencyInstallCard
+                componentId="messaging-bridge"
+                title="Messaging support"
+                description="Install once to connect any of the three services below."
+                downloadLabel="One-time setup"
+                icon={<MessageCircle size={15} />}
+                inUse={Boolean(messagingState?.sidecar.started)}
+              />
+              {messagingBridges.length === 0 ? (
+                <div className="py-4 text-body text-[var(--text-secondary)]" data-messaging-empty-state role="status">
+                  {messagingLoading ? "Loading services…" : "No services available. Use Refresh to try again."}
+                </div>
+              ) : (
+                <MessagingBridgeCards
+                  bridges={messagingBridges}
+                  busyBridge={bridgeBusy}
+                  depAttributions={depAttributions}
+                  allowlistDrafts={bridgeAllowlistDrafts}
+                  allowlistNameDrafts={bridgeAllowlistNameDrafts}
+                  onAllowlistDraftChange={(bridge, value) => setBridgeAllowlistDrafts((current) => ({ ...current, [bridge]: value }))}
+                  onAllowlistNameDraftChange={(bridge, value) => setBridgeAllowlistNameDrafts((current) => ({ ...current, [bridge]: value }))}
+                  onAddAllowlist={(bridge) => void handleMessagingAllowlistAdd(bridge)}
+                  onRemoveAllowlist={(bridge, account) => void handleMessagingAllowlistRemove(bridge, account)}
+                  onSetAllowlistName={handleMessagingAllowlistName}
+                  onAction={(bridge) => void handleBridgeAction(bridge)}
+                  onSetPolicy={(bridge, policy) => void setMessagingDmPolicy(bridge, policy).catch(() => undefined)}
+                  onRespondPairing={(bridge, code, approve) => void respondMessagingPairing(bridge, code, approve).catch(() => undefined)}
                 />
-                <div className="flex min-w-0 flex-col gap-3">
-                  {messagingBridges.length === 0 ? (
-                    <div
-                      className="rounded-panel border border-[var(--border)] bg-[rgba(22,22,25,0.5)] p-4 text-body font-semibold text-[var(--text-secondary)]"
-                      data-messaging-empty-state
-                    >
-                      {messagingLoading ? "Loading messaging bridges..." : "No messaging bridges available."}
-                    </div>
-                  ) : (
-                    <MessagingBridgeCards
-                      bridges={messagingBridges}
-                      busyBridge={bridgeBusy}
-                      depAttributions={depAttributions}
-                      allowlistDrafts={bridgeAllowlistDrafts}
-                      onAllowlistDraftChange={(bridge, value) =>
-                        setBridgeAllowlistDrafts((current) => ({ ...current, [bridge]: value }))
-                      }
-                      onAddAllowlist={(bridge) => void handleMessagingAllowlistAdd(bridge)}
-                      onRemoveAllowlist={(bridge, account) => void handleMessagingAllowlistRemove(bridge, account)}
-                      onAction={(bridge) => void handleBridgeAction(bridge)}
-                      onSetPolicy={(bridge, policy) => void setMessagingDmPolicy(bridge, policy).catch(() => undefined)}
-                      onRespondPairing={(bridge, code, approve) =>
-                        void respondMessagingPairing(bridge, code, approve).catch(() => undefined)
-                      }
-                      onInstallError={setBridgeError}
-                    />
-                  )}
-
-                  <button
-                    type="button"
+              )}
+              <details className="mt-4 border-t border-[var(--border)] py-4" data-messaging-advanced>
+                <summary className="cursor-pointer text-body font-semibold text-[var(--text-secondary)]">Advanced settings</summary>
+                <label className="mt-4 flex items-start gap-3 text-body text-[var(--text-primary)]">
+                  <input type="checkbox" className="mt-1" checked={conversationalVoiceReplies}
+                    aria-label="Make voice replies sound more conversational"
                     data-messaging-conversational-voice={conversationalVoiceReplies}
-                    onClick={() => void setConversationalVoice(!conversationalVoiceReplies).catch(() => undefined)}
-                    className="flex items-center justify-between gap-3 border-b border-[rgba(255,255,255,0.05)] px-1 py-4 text-left last:border-b-0"
-                  >
-                    <div className="min-w-0">
-                      <div className="text-body font-semibold text-[var(--text-primary)]">Conversational voice replies</div>
-                      <div className="mono mt-0.5 text-meta text-[var(--text-muted)]">
-                        A contact's voice note is answered with one. The reply is rewritten for speech first; if that rewrite fails, the original wording is spoken.
-                      </div>
-                    </div>
-                    <span
-                      className="shrink-0 rounded-control px-2 py-1 text-meta font-semibold"
-                      style={{
-                        color: conversationalVoiceReplies ? toneVar.green : toneVar.muted,
-                        background: toneAlpha(conversationalVoiceReplies ? "green" : "muted", 0.12),
-                        border: `1px solid ${toneAlpha(conversationalVoiceReplies ? "green" : "muted", 0.42)}`,
-                      }}
-                    >
-                      {conversationalVoiceReplies ? "On" : "Off"}
-                    </span>
-                  </button>
-
-                  <IntegrationSettingRow
-                    label="Proactive test"
-                    description="Sends a test notification to every connected bridge."
-                  >
-                    <div className="flex items-center gap-2">
-                      <input
-                        data-messaging-proactive-input
-                        value={proactiveText}
-                        onChange={(event) => setProactiveText(event.currentTarget.value)}
-                        onKeyDown={(event) => {
-                          if (event.key === "Enter" && anyMessagingConnected && !proactiveBusy) {
-                            void handleMessagingProactive();
-                          }
-                        }}
-                        className="h-8 w-[220px] rounded-panel border border-[var(--border)] bg-[rgba(28,28,32,0.5)] px-2.5 text-ui text-[var(--text-primary)] outline-none"
-                      />
-                      <SmallButton
-                        tone="accent"
-                        disabled={!anyMessagingConnected || proactiveBusy || proactiveText.trim().length === 0}
-                        onClick={() => void handleMessagingProactive()}
-                        data-messaging-proactive-test
-                      >
-                        <span className="inline-flex items-center gap-1.5">
-                          <Send size={11} /> {proactiveBusy ? "Sending..." : "Send"}
-                        </span>
-                      </SmallButton>
-                    </div>
-                  </IntegrationSettingRow>
-                </div>
-              </div>
-
-              <div className="flex min-w-0 flex-col gap-3 self-start">
-                <div
-                  className="rounded-panel border border-[rgba(var(--mode-accent-rgb),0.16)] bg-[rgba(231,229,224,0.06)] p-3"
-                  data-messaging-runtime-card="true"
-                >
-                  <div className="flex items-center gap-2">
-                    <MessageCircle size={14} className="text-[var(--mode-accent)]" />
-                    <span className="text-body font-semibold text-[var(--text-primary)]">Bridge process</span>
-                    <span
-                      className="mono ml-auto shrink-0 text-meta font-semibold"
-                      style={{ color: messagingState?.sidecar.started ? "var(--status-green)" : "var(--text-muted)" }}
-                    >
-                      {messagingState?.sidecar.started ? "running" : "stopped"}
-                    </span>
-                  </div>
-                  <div className="mt-2 text-ui leading-5 text-[var(--text-secondary)]">
-                    Runs your WhatsApp, Telegram and Discord connections. Started and stopped with the app.
-                  </div>
-                  <div className="mono mt-1.5 text-meta text-[var(--text-muted)]">
-                    {[
-                      messagingState?.sidecar.started ? messagingState.sidecar.localChannel : null,
-                      (messagingState?.sidecar.managedSpawnCount ?? 0) > 0
-                        ? `started ${messagingState?.sidecar.managedSpawnCount === 1 ? "once" : `${messagingState?.sidecar.managedSpawnCount} times`}`
-                        : "not started this session",
-                    ]
-                      .filter(Boolean)
-                      .join(" · ")}
-                  </div>
-                </div>
-              </div>
+                    onChange={(event) => void setConversationalVoice(event.currentTarget.checked).catch(() => undefined)} />
+                  <span>Make voice replies sound more conversational
+                    <span className="mt-1 block text-ui text-[var(--text-muted)]">Rephrase spoken replies for natural speech. The written answer stays the same.</span>
+                  </span>
+                </label>
+                <BridgeOperatorSettings />
+              </details>
             </div>
           )}
 
@@ -3149,13 +3355,21 @@ function IntegrationsPanel() {
                     </div>
                   ) : (
                     sttProviders.map((provider) => (
-                      <TtsProviderCard
+                      provider.kind === "local" ? <ManagedVoiceProviderCard
                         key={`${provider.group}:${provider.id}`}
                         provider={provider}
                         progress={installProgress[provider.id]}
                         attribution={depAttributions.find((entry) => entry.component === provider.id)}
                         onSelect={() => void selectEngine(provider.id, provider.group)}
-                        onInstall={() => void installEngine(provider.id)}
+                        onUpdated={() => void refreshTts({ force: true })}
+                        onConnect={() => { setVoiceKeyError(null); setVoiceKeyModalOpen(true); }}
+                        onDisconnect={() => void disconnectCloud(provider.id)}
+                      /> : <TtsProviderCard
+                        key={`${provider.group}:${provider.id}`}
+                        provider={provider}
+                        progress={installProgress[provider.id]}
+                        attribution={depAttributions.find((entry) => entry.component === provider.id)}
+                        onSelect={() => void selectEngine(provider.id, provider.group)}
                         onConnect={() => {
                           setVoiceKeyError(null);
                           setVoiceKeyModalOpen(true);
@@ -3226,13 +3440,21 @@ function IntegrationsPanel() {
                     </div>
                   ) : (
                     ttsProviders.map((provider) => (
-                      <TtsProviderCard
+                      provider.kind === "local" ? <ManagedVoiceProviderCard
                         key={`${provider.group}:${provider.id}`}
                         provider={provider}
                         progress={installProgress[provider.id]}
                         attribution={depAttributions.find((entry) => entry.component === provider.id)}
                         onSelect={() => void selectEngine(provider.id, provider.group)}
-                        onInstall={() => void installEngine(provider.id)}
+                        onUpdated={() => void refreshTts({ force: true })}
+                        onConnect={() => { setVoiceKeyError(null); setVoiceKeyModalOpen(true); }}
+                        onDisconnect={() => void disconnectCloud(provider.id)}
+                      /> : <TtsProviderCard
+                        key={`${provider.group}:${provider.id}`}
+                        provider={provider}
+                        progress={installProgress[provider.id]}
+                        attribution={depAttributions.find((entry) => entry.component === provider.id)}
+                        onSelect={() => void selectEngine(provider.id, provider.group)}
                         onConnect={() => {
                           setVoiceKeyError(null);
                           setVoiceKeyModalOpen(true);
@@ -3349,6 +3571,9 @@ function IntegrationsPanel() {
       </div>
       {bridgeTokenModal && (
         <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Connect messaging bot"
           className="absolute inset-0 z-20 flex items-center justify-center bg-[rgba(13,13,15,0.72)] px-4"
           onClick={() => {
             if (!bridgeBusy) {
@@ -3370,7 +3595,7 @@ function IntegrationsPanel() {
                 <div className="mt-1 text-body leading-5 text-[var(--text-secondary)]">
                   {bridgeTokenModal === "telegram"
                     ? "Message @BotFather → /newbot → name it → copy the token (123456789:ABC…). The token is validated against Telegram before it is stored in the secure keyring."
-                    : "Use the bot token from Developer Portal → Bot → Reset Token, with Message Content Intent enabled. Invite the bot to a shared server using the bot scope, then message it directly. The token is validated against Discord before it is stored in the secure keyring."}
+                    : "In the Discord Developer Portal, open your application → Bot → Reset Token and copy the bot token—not the Application ID or client secret. Keep it private. Code Dweller validates it against Discord before storing it in the secure keyring. For the remaining steps, see How to connect Discord on the Discord card."}
                 </div>
               </div>
               <button
@@ -3414,6 +3639,9 @@ function IntegrationsPanel() {
       )}
       {tavilyModalOpen && (
         <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Connect Tavily"
           className="absolute inset-0 z-20 flex items-center justify-center bg-[rgba(13,13,15,0.72)] px-4"
           onClick={() => {
             if (!tavilyBusy) {
@@ -3484,6 +3712,9 @@ function IntegrationsPanel() {
       )}
       {braveModalOpen && (
         <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Connect Brave Search API"
           className="absolute inset-0 z-20 flex items-center justify-center bg-[rgba(13,13,15,0.72)] px-4"
           onClick={() => {
             if (webSearchBusy !== "brave") {
@@ -3554,6 +3785,9 @@ function IntegrationsPanel() {
       )}
       {voiceKeyModalOpen && (
         <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Connect realtime voice"
           className="absolute inset-0 z-20 flex items-center justify-center bg-[rgba(13,13,15,0.72)] px-4"
           onClick={() => {
             if (!voiceKeyBusy) {
@@ -3674,6 +3908,7 @@ function DependencyInstallCard({
   downloadLabel,
   icon,
   attribution,
+  inUse = false,
 }: {
   componentId: string;
   title: string;
@@ -3681,6 +3916,7 @@ function DependencyInstallCard({
   downloadLabel: string;
   icon: ReactNode;
   attribution?: DepAttribution;
+  inUse?: boolean;
 }) {
   const dep = useDependencyInstall(componentId);
   const stateKnown = dep.installed !== null && !dep.stateLoading;
@@ -3694,13 +3930,10 @@ function DependencyInstallCard({
     if (depInstalled === true) void checkUpdate();
   }, [depInstalled, checkUpdate]);
   const handleInstall = () => {
-    dep.beginInstall();
-    void installDependency(componentId).catch(() => undefined);
+    void dep.install().catch(() => undefined);
   };
   const handleRemove = () => {
-    void uninstallDependency(componentId)
-      .then(() => dep.refresh())
-      .catch(() => undefined);
+    void dep.uninstall().catch(() => undefined);
   };
   return (
     <article
@@ -3709,9 +3942,9 @@ function DependencyInstallCard({
       data-dependency-installing={dep.installing}
       className="border-b border-[rgba(255,255,255,0.05)] px-1 py-4 last:border-b-0"
     >
-      <div className="flex items-start gap-3">
+      <div className="flex flex-wrap items-start gap-3">
         <IntegrationIcon>{icon}</IntegrationIcon>
-        <div className="min-w-0 flex-1">
+        <div className="min-w-0 basis-56 flex-1">
           <h3 className="m-0 truncate text-subhead font-semibold text-[var(--text-primary)]">{title}</h3>
           <div className="mono mt-1 text-meta" style={{ color: toneVar[tone] }}>
             {!stateKnown
@@ -3731,7 +3964,17 @@ function DependencyInstallCard({
             >
               {dep.update?.status === "lane-changed"
                 ? `this machine now uses the ${dep.update.resolvedLane ?? "current"} backend · reinstall to switch`
-                : `update available${dep.update?.availableVersion ? ` · ${dep.update.availableVersion}` : ""}`}
+                : `upgrade available${dep.update?.availableVersion ? ` · ${dep.update.availableVersion}` : ""}`}
+            </div>
+          )}
+          {dep.update?.status === "unknown" && (
+            <div className="mono mt-1 text-meta text-[var(--text-muted)]" data-dependency-update-unknown={componentId} title={dep.update.detail ?? undefined}>
+              Update check unavailable. Try again later.
+            </div>
+          )}
+          {inUse && (
+            <div className="mono mt-1 text-meta text-[var(--status-amber)]" data-dependency-in-use={componentId}>
+              Updates briefly reconnect your accounts. Disconnect all accounts before removing messaging support.
             </div>
           )}
           <p className="m-0 mt-2 text-body leading-5 text-[var(--text-secondary)]">{description}</p>
@@ -3750,20 +3993,27 @@ function DependencyInstallCard({
           )}
           {attribution && <AttributionLine attribution={attribution} />}
         </div>
-        <div className="flex shrink-0 gap-1">
+        <div className="flex max-w-full shrink-0 flex-wrap gap-1">
           {!stateKnown ? null : dep.installed ? (
             <>
               {dep.updateAvailable && (
-                <SmallButton tone="gold" onClick={dep.installing ? () => undefined : handleInstall}>
-                  {dep.installing ? "Updating…" : "Update"}
+                <SmallButton tone="gold" disabled={dep.installing} onClick={handleInstall}>
+                  {dep.installing ? "Upgrading…" : dep.update?.status === "lane-changed" ? "Reinstall" : "Upgrade"}
                 </SmallButton>
               )}
-              <SmallButton tone="red" onClick={handleRemove}>
-                Remove
-              </SmallButton>
+              {!dep.updateAvailable && (
+                <SmallButton tone="muted" disabled={dep.installing} onClick={handleInstall}>
+                  {dep.installing ? "Reinstalling…" : "Reinstall"}
+                </SmallButton>
+              )}
+              {dep.state?.removable !== false && (
+                <SmallButton tone="red" disabled={dep.installing || inUse} onClick={handleRemove}>
+                  Remove
+                </SmallButton>
+              )}
             </>
           ) : (
-            <SmallButton tone="gold" onClick={dep.installing ? () => undefined : handleInstall}>
+            <SmallButton tone="gold" disabled={dep.installing} onClick={handleInstall}>
               {dep.installing ? "Installing…" : "Install"}
             </SmallButton>
           )}
@@ -3773,18 +4023,90 @@ function DependencyInstallCard({
   );
 }
 
+function displayBridgeAccount(bridge: MessagingBridge, account: string): string {
+  const prefix = `${bridge.id}:`;
+  return account.toLowerCase().startsWith(prefix) ? account.slice(prefix.length) : account;
+}
+
+function isConnectedBridgeAccount(bridge: MessagingBridge, account: string): boolean {
+  const connected = bridge.account.trim();
+  if (!connected) return false;
+  const normalized = (value: string) => {
+    const identity = displayBridgeAccount(bridge, value);
+    return bridge.id === "whatsapp" ? identity.replace(/^\+/, "") : identity;
+  };
+  return normalized(account) === normalized(connected);
+}
+
+function BridgeAllowedSender({
+  bridge,
+  account,
+  name,
+  busy,
+  onSave,
+  onRemove,
+}: {
+  bridge: MessagingBridge;
+  account: string;
+  name: string;
+  busy: boolean;
+  onSave: (account: string, name: string) => Promise<void>;
+  onRemove: (account: string) => void;
+}) {
+  const fallbackName = usePreferencesStore((store) => store.preferences?.userName?.trim() || "User");
+  const [draft, setDraft] = useState(name);
+  useEffect(() => setDraft(name), [account, name]);
+  const changed = draft.trim() !== name;
+
+  return (
+    <div className="flex min-w-0 flex-wrap items-center gap-2 py-1" data-messaging-sender={account}>
+      <span className="w-[88px] shrink-0 text-ui font-medium text-[var(--text-secondary)]">User:</span>
+      <span className="mono flex min-h-9 w-[220px] max-w-full items-center rounded-panel border border-[var(--border)] bg-[rgba(28,28,32,0.5)] px-2.5 text-ui text-[var(--text-secondary)] break-all">{displayBridgeAccount(bridge, account)}</span>
+      <input
+        type="text"
+        aria-label={`Display name for ${bridge.label} sender ${account}`}
+        data-messaging-sender-name={`${bridge.id}:${account}`}
+        className="h-9 w-[190px] max-w-full rounded-panel border border-[var(--border)] bg-[rgba(28,28,32,0.5)] px-2.5 text-ui text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--mode-accent)] disabled:opacity-50"
+        placeholder={`${fallbackName} (Your name)`}
+        value={draft}
+        maxLength={120}
+        disabled={busy}
+        onChange={(event) => setDraft(event.currentTarget.value)}
+        onKeyDown={(event) => {
+          if (event.key === "Enter" && changed && !busy) void onSave(account, draft).catch(() => undefined);
+        }}
+      />
+      {changed && (
+        <button type="button" disabled={busy} onClick={() => void onSave(account, draft).catch(() => undefined)} className="rounded-control px-2 py-1 text-ui font-semibold text-[var(--mode-accent)] disabled:opacity-50">Save</button>
+      )}
+      <button
+        type="button"
+        data-messaging-allowlist-remove={`${bridge.id}:${account}`}
+        title={`Remove ${account}`}
+        aria-label={`Remove ${bridge.label} sender ${account}`}
+        disabled={busy}
+        onClick={() => onRemove(account)}
+        className="inline-flex min-h-6 min-w-6 items-center justify-center rounded-control text-[var(--text-muted)] hover:text-[var(--status-red)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--mode-accent)] disabled:opacity-50"
+      >
+        <X size={9} />
+      </button>
+    </div>
+  );
+}
+
 function MessagingBridgeCard({
   bridge,
   busy,
   installed,
   installing,
-  installProgress,
   attribution,
   allowlistDraft,
+  allowlistNameDraft,
   onAllowlistDraftChange,
+  onAllowlistNameDraftChange,
   onAddAllowlist,
   onRemoveAllowlist,
-  onInstall,
+  onSetAllowlistName,
   onAction,
   onSetPolicy,
   onRespondPairing,
@@ -3793,19 +4115,21 @@ function MessagingBridgeCard({
   busy: boolean;
   installed: boolean | null;
   installing: boolean;
-  installProgress: DepInstallProgress | null;
   attribution?: DepAttribution;
   allowlistDraft: string;
+  allowlistNameDraft: string;
   onAllowlistDraftChange: (value: string) => void;
+  onAllowlistNameDraftChange: (value: string) => void;
   onAddAllowlist: () => void;
   onRemoveAllowlist: (account: string) => void;
-  onInstall: () => void;
+  onSetAllowlistName: (account: string, name: string) => Promise<void>;
   onAction: () => void;
   onSetPolicy: (policy: "allowlist" | "pairing") => void;
   onRespondPairing: (code: string, approve: boolean) => void;
 }) {
   const pairing = bridge.status === "pairing";
   const loggedOut = bridge.status === "logged_out";
+  const agentName = usePreferencesStore((store) => store.preferences?.agentName?.trim() || "Caveman");
   const tone: Tone = bridge.connected ? "green" : pairing ? "accent" : bridge.requiresToken ? "amber" : "accent";
   const actionLabel = busy
     ? "Working..."
@@ -3834,36 +4158,22 @@ function MessagingBridgeCard({
       data-messaging-secondary-state={bridge.secondaryStateSignal}
       data-messaging-dm-policy={bridge.dmPolicy}
       data-messaging-pending-pairings={bridge.pendingPairings.length}
-      className="border-b border-[rgba(255,255,255,0.05)] px-1 py-4 last:border-b-0"
+      className="border-b border-[var(--border)] px-1 py-5 last:border-b-0"
     >
-      <div className="flex items-start gap-3">
+      <div className="flex flex-wrap items-start gap-3">
         <IntegrationIcon brand={BRIDGE_BRANDS[bridge.id]}>
           <MessageCircle size={15} />
         </IntegrationIcon>
-        <div className="min-w-0 flex-1">
+        <div className="min-w-0 basis-56 flex-1">
           <h3 className="m-0 truncate text-subhead font-semibold text-[var(--text-primary)]">{bridge.label}</h3>
           <div className="mono mt-1 text-meta" style={{ color: toneVar[tone] }}>
-            {installed === null ? "checking installation…" : installed ? bridge.secondaryStateSignal : "not installed"}
-            {bridge.connected ? ` · ${bridge.account}` : ""}
+            {installed === null ? "Checking messaging support…" : !installed ? "Install messaging support above" : bridge.connected ? "Account connected" : pairing ? (bridge.whatsappQr ? "Waiting for QR scan" : "Getting QR code…") : "Not connected"}
           </div>
 
           {installed === false && (
             <p className="m-0 mt-2 text-ui leading-4 text-[var(--text-muted)]" data-bridge-install-note={bridge.id}>
-              Click Install first, then {bridge.id === "whatsapp" ? "Pair to link your phone" : "Connect to enter your bot token"}.
+              Install the shared Messaging Bridge above first, then {bridge.id === "whatsapp" ? "Pair to link your phone" : "Connect to enter your bot token"}.
             </p>
-          )}
-          {installed === false && installing && installProgress && (
-            <InstallProgressDisplay
-              progress={installProgress}
-              label={formatDepProgress(installProgress)}
-              dataAttribute="data-bridge-install-progress"
-              dataValue={bridge.id}
-            />
-          )}
-          {installed === false && installProgress?.phase === "failed" && (
-            <div className="mono mt-2 truncate text-meta text-[var(--status-red)]">
-              {installProgress.message ?? "Install failed."}
-            </div>
           )}
 
           {pairing && bridge.id === "whatsapp" && bridge.whatsappQr && (
@@ -3876,39 +4186,45 @@ function MessagingBridgeCard({
           )}
           {loggedOut && bridge.id === "whatsapp" && (
             <p className="m-0 mt-2 text-ui leading-5 text-[var(--status-amber)]">
-              WhatsApp invalidated this session. Re-pair to link again.
+              Your WhatsApp connection expired. Click Re-pair to connect again.
             </p>
           )}
           {bridge.id === "whatsapp" && bridge.dedicatedNumberRecommended && (
             <p className="m-0 mt-2 text-ui leading-4 text-[var(--text-muted)]">
-              This uses an unofficial WhatsApp Web connection (Baileys), not the official WhatsApp Business API. WhatsApp may restrict or ban the linked account; the likelihood is unknown. Use a dedicated number and avoid bulk or unsolicited messages.
+              This is an unofficial WhatsApp connection. Use a dedicated number; WhatsApp may restrict the linked account.
             </p>
           )}
-          <details className="mt-3 text-ui leading-5 text-[var(--text-secondary)]" open={!bridge.connected} data-messaging-setup={bridge.id}>
-            <summary className="cursor-pointer font-semibold text-[var(--text-primary)]">Setup and first message</summary>
+          <details className="mt-3 text-ui leading-5 text-[var(--text-secondary)]" data-messaging-setup={bridge.id}>
+            <summary className="cursor-pointer font-semibold text-[var(--text-primary)]">How to connect {bridge.label}</summary>
             <ol className="m-0 mt-2 list-decimal space-y-1 pl-5">
-              <li>Click Install and wait for it to finish. Keep Code Dweller open and online while using the bridge.</li>
               {bridge.id === "whatsapp" ? (
                 <>
                   <li>Have WhatsApp set up on your phone, then click Pair here to display a QR code. No bot token is needed.</li>
                   <li>On your phone, open WhatsApp → Settings (iPhone) or the three-dot menu (Android) → Linked devices → Link a device. Scan the QR code here.</li>
-                  <li>Add the sender’s phone number, including country code, below and click Allow. Use digits such as +14155552671; group names are not supported.</li>
+                  <li>Add the sender’s phone number under Allowed senders, including the country code. Group chats are not supported.</li>
                   <li>Send a direct message to the linked number from a different, allowed WhatsApp account. Messages sent by the linked account itself are ignored. If the session expires, click Re-pair and scan again.</li>
                 </>
               ) : bridge.id === "telegram" ? (
                 <>
                   <li>In Telegram, open @BotFather, send /newbot, and follow the prompts to create a bot and receive its token.</li>
                   <li>Click Connect here and paste the bot token. Code Dweller validates it and stores it in the secure keyring.</li>
-                  <li>Add your personal numeric Telegram user ID below and click Allow. You can obtain it from @userinfobot; your @username and the bot’s username are not sender IDs.</li>
+                  <li>Under Accounts, enter your own numeric Telegram user ID and click Add sender. You can get your ID from @userinfobot.</li>
+                  <li>Open the Code Dweller conversation you want to connect and send <code>/telegram</code>. The Telegram card will show the selected conversation.</li>
                   <li>Open your new bot in Telegram, tap Start, then send a message from the allowed account.</li>
                 </>
               ) : (
                 <>
-                  <li>Open the Discord Developer Portal → New Application → Bot. Use Reset Token to obtain a bot token, and enable Message Content Intent under Privileged Gateway Intents.</li>
-                  <li>Under Installation, enable Guild Install, select the bot scope, and use the install link to add the bot to a server you manage. You and the bot need a shared server for this setup.</li>
-                  <li>Click Connect here and paste the bot token. Code Dweller validates it and stores it in the secure keyring.</li>
-                  <li>In Discord, open User Settings → Advanced → Developer Mode. Right-click your profile → Copy User ID, then paste that numeric ID below and click Allow. Use your own ID, not the bot’s name or ID.</li>
-                  <li>Open the bot’s profile in the shared server and send it a direct message. Enable direct messages for that server if needed. This bridge does not process server-channel messages.</li>
+                  <li><strong>Install messaging support.</strong> In Code Dweller, install the shared Messaging Bridge above if it is not already installed.</li>
+                  <li><strong>Create a Discord application.</strong> Open the Discord Developer Portal using the button below and sign in. Click Applications → New Application, enter a name such as Code Dweller Bot, review and accept Discord’s developer terms, then click Create. If you already created the application, open it instead.</li>
+                  <li><strong>Set up the bot.</strong> In your application’s left sidebar, click Bot. Under Privileged Gateway Intents, enable Message Content Intent and click Save Changes if shown. In the Token section, click Reset Token, confirm any security prompts, and copy the new bot token immediately. Keep it private; do not paste it into a chat. This is not the Application ID or client secret. Resetting the token invalidates the previous one.</li>
+                  <li><strong>Enable server installation.</strong> Open Installation in the application’s left sidebar. Under Installation Contexts, enable Guild Install (Discord’s name for adding an app to a server). Under Install Link, select Discord Provided Link.</li>
+                  <li><strong>Select the bot scope.</strong> Under Default Install Settings → Guild Install → Scopes, open the dropdown and click <code>bot</code>. After the dropdown closes, confirm that a <code>bot</code> tag appears in the field; <code>applications.commands</code> alone does not add the bot account. You can leave <code>applications.commands</code> selected too. Leave Permissions empty: this DM-only bridge needs no additional server-channel permissions. Do not select Administrator. Click Save Changes if shown.</li>
+                  <li><strong>Add the bot to your server.</strong> On the same Installation page, copy the URL under Install Link and open it in your browser. Choose Add to server, select a server you manage, and complete Continue → Authorize and any verification prompts. You and the bot need a shared server. If you installed the app before selecting the <code>bot</code> scope, open the link again and authorize it with that scope selected.</li>
+                  <li><strong>Check that the bot joined.</strong> In Discord—not the Developer Portal—open that server’s Server Settings → Members and find your bot. An entry under Integrations alone does not confirm that its bot account joined. If it is missing from Members, recheck the Guild Install <code>bot</code> scope, save, and authorize the install link again. It does not need access to a private channel.</li>
+                  <li><strong>Connect Code Dweller.</strong> Return to this Discord card, click Connect, and paste the bot token. Code Dweller validates it and stores it in the secure keyring. If you reset the token later, reconnect with the replacement token.</li>
+                  <li><strong>Allow your Discord account.</strong> In the Discord app or web client, open User Settings (the gear beside your name). Find Developer Mode using the settings search, or open Developer (Advanced in some versions), and turn it on. Close Settings, then right-click your own avatar or username on a message or in a server’s member list → Copy User ID. Back here under Accounts, paste that numeric ID into Your Discord user ID and click Add sender. Use your own user ID—not the bot’s ID, a server ID, or your username. Display name is optional.</li>
+                  <li><strong>Choose the Code Dweller conversation.</strong> Open the Code Dweller conversation you want Discord to use, select a working model for it, and send <code>/discord</code> in that conversation—not in Discord. The Discord card should now show the selected conversation. Replies use that conversation’s model and project. Keep Code Dweller running to receive replies.</li>
+                  <li><strong>Send a direct message.</strong> In Discord, open the bot’s profile from the shared server’s member list and choose Message. Send a test message from the account you added. If Discord blocks the DM, check that server’s Privacy Settings / Direct Messages setting. This bridge only processes direct messages to the bot—not messages in server channels or threads.</li>
                 </>
               )}
             </ol>
@@ -3921,53 +4237,65 @@ function MessagingBridgeCard({
                 {bridge.id === "telegram" ? "Open BotFather" : "Open Discord Developer Portal"}
               </button>
             )}
-            <p className="m-0 mt-2">Allowlist processes messages only from listed senders. Switch the policy below to pairing to let an unknown sender request access, then approve their code here. If there is no reply, check the connection and sender access first.</p>
+            {attribution && <AttributionLine attribution={attribution} />}
           </details>
 
-          <div className="mt-2 flex flex-wrap items-center gap-1">
-            {bridge.allowlist.map((account) => (
-              <span
+          <BridgeConversationStatus bridge={bridge.id} />
+          <div className="mt-4 text-ui font-semibold text-[var(--text-primary)]">Accounts</div>
+          <p className="mb-2 mt-1 text-ui leading-5 text-[var(--text-muted)]">Allowed users can message the connected account. Leave their display name blank to use Personalization → Your name.</p>
+          <div className="mt-2 flex flex-col gap-1">
+            {bridge.account.trim() && (
+              <div className="flex min-w-0 flex-wrap items-center gap-2 py-1" data-messaging-connected-account={bridge.id}>
+                <span className="w-[88px] shrink-0 text-ui font-medium text-[var(--text-secondary)]">{bridge.connected ? "Connected:" : "Account:"}</span>
+                <span className="mono flex min-h-9 w-[220px] max-w-full items-center rounded-panel border border-[var(--border)] bg-[rgba(28,28,32,0.5)] px-2.5 text-ui text-[var(--text-secondary)] break-all">{displayBridgeAccount(bridge, bridge.account)}</span>
+                <span className="flex min-h-9 w-[190px] max-w-full items-center rounded-panel border border-[var(--border)] bg-[rgba(28,28,32,0.5)] px-2.5 text-ui text-[var(--text-primary)]" title="Personalization → Agent name">{agentName}</span>
+              </div>
+            )}
+            {bridge.allowlist.filter((account) => !isConnectedBridgeAccount(bridge, account)).map((account) => (
+              <BridgeAllowedSender
                 key={account}
-                className="mono inline-flex items-center gap-1 rounded-control border border-[var(--border)] px-2 py-1 text-meta text-[var(--text-secondary)]"
-              >
-                {account}
-                <button
-                  type="button"
-                  data-messaging-allowlist-remove={`${bridge.id}:${account}`}
-                  title={`Remove ${account}`}
-                  disabled={busy}
-                  onClick={() => onRemoveAllowlist(account)}
-                  className="text-[var(--text-muted)] hover:text-[var(--status-red)] disabled:opacity-50"
-                >
-                  <X size={9} />
-                </button>
-              </span>
+                bridge={bridge}
+                account={account}
+                name={bridge.allowlistNames?.[account] ?? ""}
+                busy={busy}
+                onSave={onSetAllowlistName}
+                onRemove={onRemoveAllowlist}
+              />
             ))}
-            <button
-              type="button"
-              data-messaging-policy-toggle={bridge.id}
-              disabled={busy}
-              className="rounded-control border border-[var(--border)] px-2 py-1 text-meta text-[var(--mode-accent)] disabled:opacity-50"
-              onClick={() => onSetPolicy(bridge.dmPolicy === "pairing" ? "allowlist" : "pairing")}
-              title="allowlist: only listed senders are processed. pairing: unknown senders receive a code you can approve here."
-            >
-              policy: {bridge.dmPolicy}
-            </button>
+
           </div>
 
-          <div className="mt-2 flex max-w-[520px] items-center gap-2">
+          <div className="mt-3 flex max-w-full flex-wrap items-end gap-2">
+            <label className="w-[220px] max-w-full text-ui text-[var(--text-secondary)]">
+              {bridge.id === "whatsapp" ? "Phone number with country code" : `Your ${bridge.label} user ID`}
             <input
               data-messaging-allowlist-input={bridge.id}
               value={allowlistDraft}
-              aria-label={`${bridge.label} allowed sender`}
-              placeholder={bridge.id === "whatsapp" ? "phone number with country code" : "your numeric user ID"}
+              placeholder={bridge.id === "whatsapp" ? "+14155552671" : "e.g. 123456789"}
+              inputMode="numeric"
               disabled={busy}
               onChange={(event) => onAllowlistDraftChange(event.currentTarget.value)}
               onKeyDown={(event) => {
                 if (event.key === "Enter" && allowlistDraft.trim().length > 0 && !busy) onAddAllowlist();
               }}
-              className="h-7 w-[260px] rounded-panel border border-[var(--border)] bg-[rgba(28,28,32,0.5)] px-2.5 text-meta text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)] disabled:opacity-50"
+              className="mt-1 block h-9 w-full rounded-panel border border-[var(--border)] bg-[rgba(28,28,32,0.5)] px-2.5 text-ui text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--mode-accent)] disabled:opacity-50"
             />
+            </label>
+            <label className="w-[190px] max-w-full text-ui text-[var(--text-secondary)]">
+              Display name (optional)
+              <input
+                data-messaging-allowlist-name-input={bridge.id}
+                value={allowlistNameDraft}
+                placeholder="Your name"
+                maxLength={120}
+                disabled={busy}
+                onChange={(event) => onAllowlistNameDraftChange(event.currentTarget.value)}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter" && allowlistDraft.trim().length > 0 && !busy) onAddAllowlist();
+                }}
+                className="mt-1 block h-9 w-full rounded-panel border border-[var(--border)] bg-[rgba(28,28,32,0.5)] px-2.5 text-ui text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--mode-accent)] disabled:opacity-50"
+              />
+            </label>
             <SmallButton
               tone="gold"
               disabled={allowlistDraft.trim().length === 0 || busy}
@@ -3975,17 +4303,25 @@ function MessagingBridgeCard({
               data-messaging-expand-allowlist={bridge.id}
             >
               <span className="inline-flex items-center gap-1">
-                <Plus size={10} /> Allow
+                <Plus size={10} /> Add sender
               </span>
             </SmallButton>
           </div>
+
+          <label className="mt-3 flex items-start gap-2 text-ui text-[var(--text-secondary)]">
+            <input type="checkbox" className="mt-0.5" aria-label={`Let new senders request access to ${bridge.label}`} checked={bridge.dmPolicy === "pairing"} disabled={busy}
+              data-messaging-policy-toggle={bridge.id}
+              onChange={(event) => onSetPolicy(event.currentTarget.checked ? "pairing" : "allowlist")} />
+            Let new senders request access
+          </label>
+          {bridge.dmPolicy === "pairing" && <p className="mb-0 ml-5 mt-1 text-ui text-[var(--text-muted)]">New senders receive a code. Approve them below before they can chat.</p>}
 
           {bridge.pendingPairings.length > 0 && (
             <div className="mt-2 flex flex-col gap-1" data-messaging-pending-list={bridge.id}>
               {bridge.pendingPairings.map((pending) => (
                 <div
                   key={pending.code}
-                  className="flex items-center gap-2 rounded-control border border-[rgba(201,168,76,0.3)] bg-[rgba(201,168,76,0.08)] px-2 py-1"
+                  className="flex flex-wrap items-center gap-2 rounded-control border border-[rgba(201,168,76,0.3)] bg-[rgba(201,168,76,0.08)] px-2 py-1"
                 >
                   <span className="mono text-meta text-[var(--accent-gold)]">{pending.code}</span>
                   <span className="min-w-0 flex-1 truncate text-meta text-[var(--text-secondary)]">
@@ -4002,23 +4338,12 @@ function MessagingBridgeCard({
             </div>
           )}
 
-          {(bridge.lastInboundMessage || bridge.lastOutboundMessage) && (
-            <div className="mono mt-2 truncate text-meta text-[var(--text-muted)]">
-              {bridge.lastInboundMessage ? `in: ${bridge.lastInboundMessage}` : ""}
-              {bridge.lastInboundMessage && bridge.lastOutboundMessage ? " · " : ""}
-              {bridge.lastOutboundMessage ? `out: ${bridge.lastOutboundMessage}` : ""}
-            </div>
-          )}
-          {attribution && <AttributionLine attribution={attribution} />}
+
         </div>
 
-        {installed === null ? null : installed ? (
-          <SmallButton tone={bridge.connected ? "red" : tone} disabled={busy || pairing} onClick={onAction}>
+        {installed === null ? null : (
+          <SmallButton tone={bridge.connected ? "red" : tone} disabled={!installed || installing || busy || pairing} onClick={onAction}>
             {actionLabel}
-          </SmallButton>
-        ) : (
-          <SmallButton tone="gold" disabled={installing} onClick={onInstall}>
-            {installing ? "Installing…" : "Install"}
           </SmallButton>
         )}
       </div>
@@ -4089,26 +4414,49 @@ function InstallProgressDisplay({
   );
 }
 
+/** Local voice engines use the same registered lifecycle as llama.cpp and
+ * Messaging Bridges. The cloud voice card never invokes a managed installer. */
+function ManagedVoiceProviderCard({
+  provider,
+  onUpdated,
+  ...props
+}: Omit<Parameters<typeof TtsProviderCard>[0], "managed"> & {
+  onUpdated: () => void;
+}) {
+  const dep = useDependencyInstall(provider.id);
+  const { installed, checkUpdate } = dep;
+  const onUpdatedRef = useRef(onUpdated);
+  onUpdatedRef.current = onUpdated;
+  useEffect(() => {
+    if (installed === true) void checkUpdate();
+  }, [installed, checkUpdate]);
+  useEffect(() => {
+    if (dep.progress?.phase === "ready") onUpdatedRef.current();
+  }, [dep.progress?.phase]);
+  return <TtsProviderCard {...props} provider={provider} managed={dep} />;
+}
+
 function TtsProviderCard({
   provider,
   progress,
   attribution,
   onSelect,
-  onInstall,
   onConnect,
   onDisconnect,
+  managed,
 }: {
   provider: TtsProvider;
   progress?: VoiceInstallProgress;
   attribution?: DepAttribution;
   onSelect: () => void;
-  onInstall: () => void;
   onConnect: () => void;
   onDisconnect: () => void;
+  managed?: ReturnType<typeof useDependencyInstall>;
 }) {
   const tone: Tone = provider.selected ? "accent" : provider.connected ? "green" : provider.requiresApiKey ? "amber" : "muted";
-  const installing = Boolean(progress && progress.phase !== "ready" && progress.phase !== "failed");
-  const installable = provider.kind === "local" && !provider.connected;
+  const installing = managed?.installing ?? Boolean(progress && progress.phase !== "ready" && progress.phase !== "failed");
+  const installable = managed?.installed === false;
+  const voiceProgress = managed?.progress ?? progress;
   return (
     <article
       data-tts-provider-card={provider.id}
@@ -4118,9 +4466,9 @@ function TtsProviderCard({
       data-tts-selected={provider.selected}
       data-tts-installing={installing}
       data-tts-allows-clone={provider.allowsClone}
-      className="border-b border-[rgba(255,255,255,0.05)] px-1 py-4 last:border-b-0"
+      className="border-b border-[var(--border)] px-1 py-5 last:border-b-0"
     >
-      <div className="flex items-start gap-3">
+      <div className="flex flex-wrap items-start gap-3">
         <IntegrationIcon brand={VOICE_BRANDS[provider.id]}>
           {provider.group === "stt" ? <Mic size={15} /> : <Volume2 size={15} />}
         </IntegrationIcon>
@@ -4130,17 +4478,27 @@ function TtsProviderCard({
             {provider.status}
             {provider.downloadLabel ? ` · ${provider.downloadLabel}` : ""}
           </div>
+          {managed?.updateAvailable && (
+            <div className="mono mt-1 text-meta text-[var(--status-amber)]" data-dependency-update={provider.id}>
+              Upgrade available{managed.update?.availableVersion ? ` · ${managed.update.availableVersion}` : ""}
+            </div>
+          )}
+          {managed?.update?.status === "unknown" && (
+            <div className="mono mt-1 text-meta text-[var(--text-muted)]" data-dependency-update-unknown={provider.id}>
+              Update check unavailable{managed.update.detail ? ` · ${managed.update.detail}` : ""}
+            </div>
+          )}
           <p className="m-0 mt-2 text-body leading-5 text-[var(--text-secondary)]">{provider.recommendation}</p>
-          {installing && progress && (
+          {installing && voiceProgress && (
             <InstallProgressDisplay
-              progress={progress}
-              label={formatInstallProgress(progress)}
+              progress={voiceProgress}
+              label={managed?.progress ? formatDepProgress(managed.progress) : formatInstallProgress(progress!)}
               dataAttribute="data-tts-install-progress"
               dataValue={provider.id}
             />
           )}
-          {progress?.phase === "failed" && (
-            <div className="mono mt-2 truncate text-meta text-[var(--status-red)]">{progress.message ?? "Install failed."}</div>
+          {voiceProgress?.phase === "failed" && (
+            <div className="mono mt-2 truncate text-meta text-[var(--status-red)]">{voiceProgress.message ?? "Install failed."}</div>
           )}
           {provider.voices.length > 1 && (
             <div className="mono mt-2 text-meta text-[var(--text-muted)]">
@@ -4163,8 +4521,13 @@ function TtsProviderCard({
               </SmallButton>
             ))}
           {installable && (
-            <SmallButton tone="gold" onClick={installing ? () => undefined : onInstall}>
+            <SmallButton tone="gold" disabled={installing} onClick={() => void managed?.install().catch(() => undefined)}>
               {installing ? "Installing…" : "Install"}
+            </SmallButton>
+          )}
+          {managed?.installed === true && (
+            <SmallButton tone={managed.updateAvailable ? "gold" : "muted"} disabled={installing} onClick={() => void managed.install().catch(() => undefined)}>
+              {installing ? "Updating…" : managed.updateAvailable ? "Upgrade" : "Reinstall"}
             </SmallButton>
           )}
           {provider.requiresApiKey && (
@@ -4256,6 +4619,9 @@ function ProviderCard({
   onConfigure?: (mode: "custom" | "models") => void;
 }) {
   const [apiKey, setApiKey] = useState("");
+  const retryOnReset = useQuotaResetRetryStore((state) => Boolean(state.enabled[provider.id]));
+  const resetObserved = useQuotaResetRetryStore((state) => state.observed);
+  const setRetryOnReset = useQuotaResetRetryStore((state) => state.setEnabled);
   const [manualCode, setManualCode] = useState("");
   const [busy, setBusy] = useState(false);
   const logos = useModelControlStore((state) => state.logos);
@@ -4289,7 +4655,11 @@ function ProviderCard({
   const subscriptionPending = Boolean(isSubscription && subscriptionStatus?.pendingAuth);
   const subscriptionConnected = Boolean(isSubscription && subscriptionStatus?.connected);
   const subscriptionNeedsReauth = Boolean(isSubscription && subscriptionStatus?.needsReauth);
-  const subscriptionModelCount = isSubscription ? subscriptionStatus?.modelCount ?? provider.modelCount : provider.modelCount;
+  const subscriptionModels = useSubscriptionStore((state) => state.modelsByProvider[provider.id]);
+  const subscriptionModelsHydrated = useSubscriptionStore((state) => state.modelsHydratedByProvider[provider.id] === true);
+  const subscriptionModelCount = isSubscription
+    ? subscriptionModelsHydrated ? subscriptionModels?.length ?? 0 : subscriptionStatus?.modelCount ?? provider.modelCount
+    : provider.modelCount;
   const subscriptionEndpoint = isSubscription ? subscriptionStatus?.responsesEndpoint ?? "" : "";
   const connected = isSubscription ? subscriptionConnected : provider.connected;
   const statusTone: Tone = connected ? tone : subscriptionPending ? "amber" : subscriptionNeedsReauth ? "red" : "muted";
@@ -4342,7 +4712,11 @@ function ProviderCard({
   const handleRefreshModels = async () => {
     setRefreshingModels(true);
     try {
-      await refreshProviderModels(provider.id);
+      if (isSubscription) {
+        await useSubscriptionStore.getState().refreshModels({ force: true, providerId: provider.id });
+      } else {
+        await refreshProviderModels(provider.id);
+      }
     } catch {
       // Store surfaces the error banner.
     } finally {
@@ -4412,6 +4786,37 @@ function ProviderCard({
             {isSubscription && <Badge tone="muted">Expert Setup</Badge>}
           </div>
           <p className="m-0 mt-1 text-ui leading-5 text-[var(--text-muted)]">{provider.description}</p>
+          {supportsQuotaReset(provider.id, resetObserved) && (
+            <label className="mt-2 flex cursor-pointer items-center gap-2 text-ui text-[var(--text-secondary)]">
+              <input
+                type="checkbox"
+                data-provider-quota-reset-retry={provider.id}
+                checked={retryOnReset}
+                onChange={(event) => setRetryOnReset(provider.id, event.currentTarget.checked)}
+              />
+              Try again after usage limit reset
+            </label>
+          )}
+          {provider.id === "claude-subscription" && (
+            <div
+              data-claude-subscription-notice
+              className="mt-3 max-w-[720px] border-l-2 border-[var(--status-amber)] pl-3 text-ui leading-5 text-[var(--text-secondary)]"
+            >
+              <p className="m-0 font-semibold text-[var(--status-amber)]">Recommendation: DO NOT USE</p>
+              <p className="m-0 mt-2">
+                Code Dweller uses a standard OAuth connection for Claude subscriptions. No issues have been
+                reported with Claude subscription usage through Code Dweller to date.
+              </p>
+              <p className="m-0 mt-2">
+                However, due to Anthropic&apos;s restrictions and policies regarding third-party applications,
+                we recommend using your Claude subscription exclusively through the official Claude Code application.
+              </p>
+              <p className="m-0 mt-2">
+                You may still choose to connect your account, but you do so at your own risk. Any additional usage
+                charges, account restrictions, suspension, or termination resulting from this connection are your responsibility.
+              </p>
+            </div>
+          )}
           <div className="mt-2 flex flex-wrap items-center gap-2">
             <StatusDot tone={statusTone} pulse={connected || subscriptionPending} />
             <span data-subscription-status={isSubscription ? statusText : undefined} className="mono text-meta" style={{ color: toneVar[statusTone] }}>{statusText}</span>
@@ -4540,20 +4945,35 @@ function ProviderCard({
             </SmallButton>
           </span>
         ) : (
-          <SmallButton
-            tone={subscriptionPending ? "amber" : connected ? "red" : "accent"}
-            filled={!subscriptionPending && !connected}
-            disabled={busy}
-            onClick={subscriptionPending || connected ? handleDisconnect : handleConnect}
-            data-subscription-connect={!subscriptionPending && !connected ? "true" : undefined}
-            data-subscription-cancel={subscriptionPending ? "true" : undefined}
-            data-subscription-disconnect={connected ? "true" : undefined}
-          >
-            <span className="inline-flex items-center gap-1.5">
-              {subscriptionPending || connected ? <Power size={11} /> : <LogIn size={11} />}
-              {subscriptionPending ? "Cancel" : connected ? "Disconnect" : "Connect"}
-            </span>
-          </SmallButton>
+          <span className="flex shrink-0 items-center gap-2">
+            {isSubscription && connected && !subscriptionPending && !subscriptionNeedsReauth && (
+              <SmallButton
+                tone="accent"
+                disabled={busy || refreshingModels}
+                onClick={handleRefreshModels}
+                data-subscription-refresh-models={provider.id}
+              >
+                <span className="inline-flex items-center gap-1.5">
+                  <RefreshCw size={11} className={refreshingModels ? "animate-spin" : undefined} />
+                  {refreshingModels ? "Refreshing…" : "Refresh models"}
+                </span>
+              </SmallButton>
+            )}
+            <SmallButton
+              tone={subscriptionPending ? "amber" : connected ? "red" : "accent"}
+              filled={!subscriptionPending && !connected}
+              disabled={busy || refreshingModels}
+              onClick={subscriptionPending || connected ? handleDisconnect : handleConnect}
+              data-subscription-connect={!subscriptionPending && !connected ? "true" : undefined}
+              data-subscription-cancel={subscriptionPending ? "true" : undefined}
+              data-subscription-disconnect={connected ? "true" : undefined}
+            >
+              <span className="inline-flex items-center gap-1.5">
+                {subscriptionPending || connected ? <Power size={11} /> : <LogIn size={11} />}
+                {subscriptionPending ? "Cancel" : connected ? "Disconnect" : "Connect"}
+              </span>
+            </SmallButton>
+          </span>
         )}
       </div>
     </article>
@@ -4794,26 +5214,6 @@ function FieldNumber({ label, value, min, max, step, onChange, error }: { label:
           {error}
         </p>
       )}
-    </label>
-  );
-}
-
-// Wider input than FieldNumber: the values here are file paths, which are
-// unreadable in a 110px column.
-function FieldText({ label, value, placeholder, onChange }: { label: string; value: string; placeholder?: string; onChange: (value: string) => void }) {
-  return (
-    <label className="grid grid-cols-[1fr_260px] items-center gap-x-3 gap-y-1">
-      <span className="text-body font-semibold text-[var(--text-primary)]">{label}</span>
-      <input
-        aria-label={label}
-        data-help={`Set ${label}.`}
-        value={value}
-        placeholder={placeholder}
-        type="text"
-        spellCheck={false}
-        onChange={(event) => onChange(event.currentTarget.value)}
-        className="mono h-8 rounded-panel border border-[var(--border)] bg-[rgba(28,28,32,0.75)] px-2 text-left text-meta text-[var(--text-primary)] outline-none"
-      />
     </label>
   );
 }
@@ -5439,6 +5839,8 @@ function placementProfileKey(profile: ModelProfile) {
     specNgramModNMatch: profile.specNgramModNMatch ?? null,
     specNgramModNMin: profile.specNgramModNMin ?? null,
     specNgramModNMax: profile.specNgramModNMax ?? null,
+    moeCacheMib: profile.moeCacheMib ?? null,
+    nCpuMoe: profile.nCpuMoe ?? null,
     moeCacheProfile: profile.moeCacheProfile ?? null,
     moeCacheSlots: profile.moeCacheSlots ?? null,
     moeCacheMultiGpu: profile.moeCacheMultiGpu ?? false,

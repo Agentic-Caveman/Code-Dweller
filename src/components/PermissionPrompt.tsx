@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { AlertTriangle, Shield } from "lucide-react";
 import {
   ensurePermissionSubscription,
@@ -8,56 +8,13 @@ import {
 } from "../stores/permissionStore";
 import { useChatHistoryStoreForSurface } from "../stores/chatHistoryContext";
 import type { PermissionDecision } from "../ipc/permissions";
+import { releaseOverlayFocus } from "../lib/overlayFocus";
 import {
   buildPermissionPromptView,
   logPermissionMissingFields,
   permissionAllowDecision,
   permissionDenyContext,
 } from "./permissionPromptModel";
-
-type TimelineScrollSnapshot = {
-  scrollTop: number;
-  scrollHeight: number;
-  anchorId: string | null;
-  anchorOffset: number | null;
-};
-
-function captureTimelineScroll(root: ParentNode): TimelineScrollSnapshot | null {
-  const timeline = root.querySelector<HTMLElement>("[data-chat-timeline-scroll]");
-  if (!timeline) return null;
-  const timelineRect = timeline.getBoundingClientRect();
-  const anchor = Array.from(timeline.querySelectorAll<HTMLElement>("[data-chat-message-id]")).find((node) => {
-    const rect = node.getBoundingClientRect();
-    return rect.bottom > timelineRect.top + 8 && rect.top < timelineRect.bottom;
-  });
-  const anchorRect = anchor?.getBoundingClientRect();
-  return {
-    scrollTop: timeline.scrollTop,
-    scrollHeight: timeline.scrollHeight,
-    anchorId: anchor?.dataset.chatMessageId ?? null,
-    anchorOffset: anchorRect ? anchorRect.top - timelineRect.top : null,
-  };
-}
-
-function restoreTimelineScroll(root: ParentNode, snapshot: TimelineScrollSnapshot | null): void {
-  if (!snapshot) return;
-  window.requestAnimationFrame(() => {
-    window.requestAnimationFrame(() => {
-      const timeline = root.querySelector<HTMLElement>("[data-chat-timeline-scroll]");
-      if (!timeline) return;
-      const anchor = snapshot.anchorId
-        ? timeline.querySelector<HTMLElement>(`[data-chat-message-id="${snapshot.anchorId}"]`)
-        : null;
-      if (anchor && snapshot.anchorOffset !== null) {
-        const timelineRect = timeline.getBoundingClientRect();
-        const anchorRect = anchor.getBoundingClientRect();
-        timeline.scrollTop += anchorRect.top - timelineRect.top - snapshot.anchorOffset;
-        return;
-      }
-      timeline.scrollTop = snapshot.scrollTop + (timeline.scrollHeight - snapshot.scrollHeight);
-    });
-  });
-}
 
 export function PermissionPrompt() {
   const chatStore = useChatHistoryStoreForSurface();
@@ -100,7 +57,6 @@ export function PermissionPromptCard({
   const [standingChecked, setStandingChecked] = useState(false);
   const [contextOpen, setContextOpen] = useState(false);
   const [context, setContext] = useState("");
-  const cardRef = useRef<HTMLElement>(null);
 
   useEffect(() => {
     setStandingChecked(false);
@@ -129,7 +85,12 @@ export function PermissionPromptCard({
   // than the checkbox delivers. Say what is actually being trusted.
   const { label, command, cwd } = view.standing;
   const standingScope =
-    command && cwd
+    view.presentation
+      ? {
+          headline: `Always allow ${view.presentation.languageServer} for ${view.presentation.operation} in ${view.presentation.project}`,
+          covers: "Allows this exact, reviewed server launch for this project",
+        }
+      : command && cwd
       ? {
           headline: `Always allow "${command}" in ${cwd}`,
           covers: "Allows this exact command in this exact folder",
@@ -155,32 +116,29 @@ export function PermissionPromptCard({
   // while the element is still attached, releases focus without triggering
   // that implicit scroll.
   const releaseFocus = () => {
-    if (document.activeElement instanceof HTMLElement) {
-      document.activeElement.blur();
-    }
+    releaseOverlayFocus("[data-permission-prompt]");
   };
 
-  const respondAndRestoreScroll = async (decision: PermissionDecision, contextNote?: string) => {
-    const root = cardRef.current?.closest<HTMLElement>("[data-chat-surface]") ?? document;
-    const snapshot = captureTimelineScroll(root);
+  const respondWithoutStealingScroll = async (decision: PermissionDecision, contextNote?: string) => {
+    // The timeline already owns bottom-follow and user reading position. A
+    // delayed modal-level scroll restore races resumed tool results, pulling
+    // the conversation back to its pre-approval position after a valid scroll.
+    // Only release DOM focus before dismissing the prompt; never move a chat
+    // surface from here (including a different mounted worker surface).
     releaseFocus();
-    try {
-      await respondToPermission(activeRequest.requestId, decision, contextNote);
-    } finally {
-      restoreTimelineScroll(root, snapshot);
-    }
+    await respondToPermission(activeRequest.requestId, decision, contextNote);
   };
 
   const approve = async () => {
-    await respondAndRestoreScroll(permissionAllowDecision(allowDecision));
+    await respondWithoutStealingScroll(permissionAllowDecision(allowDecision));
   };
 
   const approveSession = async () => {
-    await respondAndRestoreScroll(permissionAllowDecision("session"));
+    await respondWithoutStealingScroll(permissionAllowDecision("session"));
   };
 
   const deny = async () => {
-    await respondAndRestoreScroll("deny", permissionDenyContext(context));
+    await respondWithoutStealingScroll("deny", permissionDenyContext(context));
   };
 
   return (
@@ -192,7 +150,6 @@ export function PermissionPromptCard({
           itself, so it reads as different from an ordinary prompt before any of
           the copy is read. */}
       <section
-        ref={cardRef}
         data-permission-prompt="true"
         data-permission-session-id={activeRequest.sessionId}
         data-permission-action={activeRequest.actionType}
@@ -225,6 +182,26 @@ export function PermissionPromptCard({
           </div>
         </div>
 
+        {view.presentation && (
+          <section className="mb-4 grid gap-1 text-body leading-[1.5] text-[var(--text-secondary)]" data-permission-presentation>
+            <p className="m-0" data-permission-presentation-server>
+              <span className="font-semibold text-[var(--text-primary)]">Language server:</span> {view.presentation.languageServer}
+            </p>
+            <p className="m-0" data-permission-presentation-purpose>
+              <span className="font-semibold text-[var(--text-primary)]">Purpose:</span> {view.presentation.purpose}
+            </p>
+            <p className="m-0" data-permission-presentation-project>
+              <span className="font-semibold text-[var(--text-primary)]">Project:</span> {view.presentation.project}
+            </p>
+            <p className="m-0" data-permission-presentation-operation>
+              <span className="font-semibold text-[var(--text-primary)]">Operation:</span> {view.presentation.operation}
+            </p>
+            <p className="m-0" data-permission-presentation-scope>
+              <span className="font-semibold text-[var(--text-primary)]">Permission scope:</span> {view.presentation.permissionScope}
+            </p>
+          </section>
+        )}
+
         {view.targetDetails.length > 0 && (
           <section className="mb-4" data-permission-detail-section="target">
             <div className="mono grid gap-1 text-meta leading-[1.5] text-[var(--text-muted)]">
@@ -245,6 +222,29 @@ export function PermissionPromptCard({
               )}
             </div>
           </section>
+        )}
+
+        {view.technicalDetails.length > 0 && (
+          <details className="mb-4 rounded-panel border border-[var(--glass-border)] px-3 py-2" data-permission-technical-details>
+            <summary className="cursor-pointer text-meta font-semibold text-[var(--text-secondary)]">Technical details</summary>
+            <div className="mt-2 grid gap-1 mono text-meta leading-[1.5] text-[var(--text-muted)]">
+              {view.technicalDetails.map((entry, index) =>
+                entry.pre ? (
+                  <pre
+                    key={`${entry.label}-${index}`}
+                    data-permission-technical-detail={entry.label}
+                    className="m-0 max-h-[160px] overflow-auto whitespace-pre-wrap break-words rounded-control border border-[var(--glass-border)] bg-[rgba(16,16,18,0.48)] px-2 py-1.5 leading-[1.5]"
+                  >
+                    <span className="font-semibold">{entry.label}: </span>{entry.value}
+                  </pre>
+                ) : (
+                  <p key={`${entry.label}-${index}`} data-permission-technical-detail={entry.label} className="m-0 break-all">
+                    <span className="font-semibold">{entry.label}: </span>{entry.value}
+                  </p>
+                ),
+              )}
+            </div>
+          </details>
         )}
 
         {view.agentIntentAvailable && (
@@ -331,7 +331,7 @@ export function PermissionPromptCard({
           >
             {standingChecked ? "Add Standing Permission & Allow" : "Allow"}
           </button>
-          <button
+          {activeRequest.sessionId && <button
             type="button"
             data-permission-allow-session
             onClick={() => void approveSession()}
@@ -339,7 +339,7 @@ export function PermissionPromptCard({
             className="rounded-panel border border-[var(--border)] bg-[rgba(28,28,32,0.42)] px-4 py-2 text-body font-semibold text-[var(--text-secondary)]"
           >
             Always Allow for This Session
-          </button>
+          </button>}
           <button
             type="button"
             data-permission-deny

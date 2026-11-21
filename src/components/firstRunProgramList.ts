@@ -48,7 +48,9 @@ export function choicesFromScan(
       const executable = entry?.executable ?? candidates[0] ?? null;
       return [
         command,
-        { executable, candidates, selected: executable !== null, source: "automatic" as const },
+        // Discovery is not permission. A user must opt in before these paths
+        // are included in the allowlist passed to Flint.
+        { executable, candidates, selected: false, source: "automatic" as const },
       ];
     }),
   );
@@ -81,6 +83,16 @@ export function withManualProgramChoice(
       source: "manual",
     },
   };
+}
+
+export function withProgramApprovalSelection(
+  choices: Record<string, ProgramChoice>,
+  command: string,
+  selected: boolean,
+): Record<string, ProgramChoice> {
+  const choice = choices[command];
+  if (!choice?.executable) return choices;
+  return { ...choices, [command]: { ...choice, selected } };
 }
 
 export function buildProgramApprovals(

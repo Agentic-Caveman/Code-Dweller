@@ -51,6 +51,27 @@ pub enum Completeness {
     Opaque,
 }
 
+/// Native effects minted by trusted host code, never parsed from an agent's
+/// shell text or from an executable's name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NativeOperationEffect {
+    VerifiedLanguageServerLaunch,
+}
+
+/// Declare first-party effects through the same semantic representation that
+/// the protected-boundary policy uses for Flint commands. This is a statement
+/// of known *intent*, not confinement or permission to execute the process.
+pub fn native_operation_semantics(effect: NativeOperationEffect) -> CommandSemantics {
+    match effect {
+        NativeOperationEffect::VerifiedLanguageServerLaunch => CommandSemantics {
+            completeness: Completeness::Understood,
+            execution_recognized: true,
+            local_process: true,
+            ..CommandSemantics::default()
+        },
+    }
+}
+
 /// A statically named payload whose contents may be inspected by the host-side
 /// classifier without exposing those contents to the model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2644,6 +2665,11 @@ mod tests {
         assert!(create.network);
         assert!(create.external_irreversible);
         assert!(!create.residual_effects);
+        let summarized_body = analyze(
+            "gh pr create --repo owner/repo --base main --head feature --title fix --body sha256:abc123"
+        );
+        assert_eq!(summarized_body.completeness, Completeness::Understood);
+        assert!(summarized_body.external_irreversible);
 
         let view = analyze("gh pr view 42 --repo owner/repo");
         assert_eq!(view.completeness, Completeness::Understood);

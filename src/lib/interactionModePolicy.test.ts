@@ -75,11 +75,17 @@ describe("no security or authority state is derived from the interaction mode", 
     expect(policy).not.toContain("invoke");
   });
 
-  test("workspace isolation and project selection never read the interaction mode", () => {
+  test("workspace authorization ignores interaction mode; only automatic panel presentation uses it", () => {
     const app = source("App.tsx");
     const controls = sourceBetween(app, "function WorkspaceSetupControls", "function DiffReviewChip");
-    expect(controls).not.toContain("interactionMode");
-    expect(controls).not.toContain("modeExperiencePolicy");
+    const displayOpen = sourceBetween(controls,
+      "const openProjectRootForSelectedMode = async",
+      "const handleRootClick");
+    expect(displayOpen).toContain('modeExperiencePolicy(chipChatStore.getState().interactionMode).workspaceInterface === "coding"');
+    expect(displayOpen).toContain('openPanelDocked("projectRoot", ownerSessionId)');
+    const authorityControls = controls.replace(displayOpen, "");
+    expect(authorityControls).not.toContain("interactionMode");
+    expect(authorityControls).not.toContain("modeExperiencePolicy");
     const isolation = source("components/WorkspaceIsolationControls.tsx");
     expect(isolation).not.toContain("interactionMode");
     expect(isolation).not.toContain("modeExperiencePolicy");
