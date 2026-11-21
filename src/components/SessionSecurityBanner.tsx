@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { ShieldAlert, KeyRound, Trash2, RefreshCw } from "lucide-react";
+import { ShieldAlert, KeyRound, Trash2, RefreshCw, ChevronDown, X } from "lucide-react";
 import { listenExecutionEvents, type ExecutionEvent } from "../ipc/executionStream";
 import { useFocusedSessionId } from "../stores/surfaceFocusStore";
 import {
@@ -11,10 +11,11 @@ import {
   type UnresolvedReason,
 } from "../ipc/secrets";
 
-// F3 session-security surface: a tainted-session indicator plus the
-// unresolved-handle recovery path. Taint reflects an explicit Tier-3 plaintext
-// grant; it clears only via `/new` or a successful sanitized compact
-// (backend-owned), never by dismissing this banner.
+// F3 session-security surface: a compact status notice plus the unresolved
+// handle recovery path. Tier-3 approval means the detector found a *possible*
+// secret and the user permitted unhidden text; it does not prove the detected
+// value was actually a credential. Hiding this UI does NOT clear backend taint
+// or relax egress protection.
 //
 // Unresolved handles (F3-6) are grouped by cause and given honest, per-reason
 // copy. None of these reasons detects tampering — three of the four are
@@ -76,11 +77,96 @@ function refreshesOn(event: ExecutionEvent): boolean {
   );
 }
 
+/** Security state and notice presentation are separate: a minimized notice
+ * never changes the backend taint flag or strict egress mode. */
+export function SessionTaintNotice({
+  reason,
+  minimized,
+  details,
+  onMinimize,
+  onRestore,
+  onToggleDetails,
+}: {
+  reason: string | null | undefined;
+  minimized: boolean;
+  details: boolean;
+  onMinimize: () => void;
+  onRestore: () => void;
+  onToggleDetails: () => void;
+}) {
+  // An unreadable taint store must not be presented as a false-positive
+  // detector result. It is a different, fail-closed security condition.
+  const possibleSecret = reason === "tier3-plaintext-grant";
+  const heading = possibleSecret
+    ? "Possible sensitive text approved for sharing"
+    : "Session security state needs attention";
+
+  if (minimized && possibleSecret) {
+    return (
+      <button
+        type="button"
+        data-taint-notice-minimized="true"
+        onClick={onRestore}
+        title="Security protections remain active. Show session notice."
+        className="flex items-center gap-1.5 rounded-control px-2 py-1 text-meta text-[var(--status-amber,#d9a055)] hover:bg-[rgba(217,160,85,0.10)]"
+      >
+        <ShieldAlert size={13} />
+        <span>Security notice</span>
+        <ChevronDown size={12} />
+      </button>
+    );
+  }
+
+  return (
+    <div className="min-w-0" data-taint-notice="true">
+      <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+        <ShieldAlert size={14} className="shrink-0 text-[var(--status-amber,#d9a055)]" />
+        <span className="text-meta font-medium text-[var(--status-amber,#d9a055)]">{heading}</span>
+        <button
+          type="button"
+          aria-expanded={details}
+          onClick={onToggleDetails}
+          className="text-meta underline underline-offset-2 hover:text-[var(--text-primary)]"
+        >
+          {details ? "Less" : "Details"}
+        </button>
+        {possibleSecret ? (
+          <button
+            type="button"
+            data-taint-notice-minimize="true"
+            onClick={onMinimize}
+            aria-label="Minimize security notice without clearing session protection"
+            title="Minimize notice (security protections stay active)"
+            className="ml-auto flex items-center gap-1 rounded-control px-1.5 py-0.5 text-meta text-[var(--text-secondary)] hover:bg-[rgba(217,160,85,0.12)]"
+          >
+            <X size={13} />
+            <span>Minimize</span>
+          </button>
+        ) : null}
+      </div>
+      {details ? (
+        <p className="mt-1 text-meta text-[var(--text-secondary)]">
+          {possibleSecret
+            ? "Code Dweller detected a possible credential and you approved sending the original text. The detection may have been a false positive; it is not proof that a real secret was exposed. Backend protections remain strict until a new session or successful sanitized /compact. Minimizing only hides this notice."
+            : "Code Dweller cannot verify this session's secret-protection history, so it is keeping strict protections active. A new session or a proven sanitized /compact may restore a clean context."}
+        </p>
+      ) : null}
+    </div>
+  );
+}
+
 export function SessionSecurityBanner() {
   // App-level banner, rendered outside every surface: it describes the session
   // on screen. Presentation only.
   const sessionId = useFocusedSessionId();
   const [view, setView] = useState<SessionSecurityView | null>(null);
+  const [minimized, setMinimized] = useState(false);
+  const [details, setDetails] = useState(false);
+
+  useEffect(() => {
+    setMinimized(false);
+    setDetails(false);
+  }, [sessionId]);
 
   const reload = useCallback(async () => {
     if (!sessionId) {
@@ -100,6 +186,15 @@ export function SessionSecurityBanner() {
     let unlisten: (() => void) | null = null;
     void listenExecutionEvents((event) => {
       if (refreshesOn(event)) void reload();
+      if (
+        event.type === "chatPlaintextSecretApproved"
+        && event.confirmationResult === "approved"
+        && event.sessionId === sessionId
+      ) {
+        // A subsequent approved send needs a fresh visible notice, even if
+        // an earlier false-positive notice was minimized.
+        setMinimized(false);
+      }
     }).then((next) => {
       unlisten = next;
     });
@@ -119,21 +214,17 @@ export function SessionSecurityBanner() {
     <div
       data-session-security-banner="true"
       data-tainted={view.tainted}
-      className="mx-auto mt-2 w-full max-w-[1280px] rounded-surface border border-[rgba(217,160,85,0.4)] bg-[rgba(45,32,10,0.92)] px-4 py-2.5 text-[var(--text-primary)]"
+      className={`mx-auto mt-1 rounded-control border border-[rgba(217,160,85,0.3)] bg-[rgba(45,32,10,0.93)] text-[var(--text-primary)] ${groups.length ? "w-full max-w-[1280px] px-3 py-2" : "w-fit max-w-[calc(100%-20px)] px-2 py-1"}`}
     >
       {view.tainted ? (
-        <div className="flex items-center gap-2">
-          <ShieldAlert size={16} className="shrink-0 text-[var(--status-amber,#d9a055)]" />
-          <div className="min-w-0">
-            <div className="mono text-meta font-semibold uppercase tracking-[1.2px] text-[var(--status-amber,#d9a055)]">
-              Context Tainted — Plaintext Secret Exposed
-            </div>
-            <div className="text-body text-[var(--text-secondary)]">
-              A raw secret was sent to the model in this session. Clears on{" "}
-              <span className="mono">/new</span> or a successful <span className="mono">/compact</span>.
-            </div>
-          </div>
-        </div>
+        <SessionTaintNotice
+          reason={view.taintReason}
+          minimized={minimized}
+          details={details}
+          onMinimize={() => { setMinimized(true); setDetails(false); }}
+          onRestore={() => setMinimized(false)}
+          onToggleDetails={() => setDetails((current) => !current)}
+        />
       ) : null}
 
       {groups.map((group, index) => (

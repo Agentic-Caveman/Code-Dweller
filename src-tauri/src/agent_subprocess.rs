@@ -97,6 +97,7 @@ pub(crate) type PreResumeAuthorityCheck = Arc<
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentSubprocessOutput {
+    pub execution_security: Option<serde_json::Value>,
     pub exit_code: Option<i32>,
     pub native_exit_code: Option<u32>,
     pub stdout: String,
@@ -104,6 +105,16 @@ pub struct AgentSubprocessOutput {
     pub containment: &'static str,
     pub containment_warning: Option<String>,
     pub runtime: String,
+}
+
+fn chromium_containment_guidance(contained: bool, native_exit_code: u32, stderr: &str) -> Option<String> {
+    if !contained || native_exit_code == 0 { return None; }
+    let diagnostic = stderr.to_ascii_lowercase().replace('\\', "/");
+    let ipc_denial = diagnostic.contains("mojo/public/cpp/platform/platform_channel")
+        && (diagnostic.contains("access is denied") || diagnostic.contains("error_access_denied"));
+    let token_denial = diagnostic.contains("sbox_error_cannot_create_restricted_token")
+        && (diagnostic.contains("access is denied") || diagnostic.contains("error_access_denied"));
+    (ipc_denial || token_denial).then(|| "Observed diagnostics match a known Chromium/Electron IPC or token incompatibility in Flint containment. The current backend cannot support this observed workflow. Inform the user: they can explicitly disable containment and select PowerShell/WSL2 in Settings, or separately authorize execution outside containment. No host retry or shell switch was attempted. A renderer exit code alone does not establish this diagnosis.".into())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -115,7 +126,8 @@ pub enum AgentSubprocessError {
 impl std::fmt::Display for AgentSubprocessError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::OsSpawn { cause, .. } | Self::Runtime(cause) => formatter.write_str(cause),
+            Self::OsSpawn { code, cause } => write!(formatter, "executable_launch_failure(os_error={code}): {cause}"),
+            Self::Runtime(cause) => formatter.write_str(cause),
         }
     }
 }
@@ -217,9 +229,29 @@ pub(crate) fn spawn_agent_shell_blocking_with_sink_and_lifecycle(
 /// A fresh per-workspace capability SID. Each workspace gets its own SID so
 /// a grant can never cross workers. `None` on platforms without the strict
 /// profile (which keeps `execution_contained` false there).
+#[cfg(windows)]
+pub(crate) unsafe fn native_broker_token_snapshot(
+    process: *mut std::ffi::c_void,
+) -> Result<(usize, String, Vec<String>), String> {
+    windows::native_broker_token_snapshot(process)
+}
+
+#[cfg(windows)]
+pub(crate) fn native_broker_access_check(sid: &str, path: &std::path::Path, access: u32) -> Result<(bool, u32), String> {
+    unsafe { windows::native_broker_access_check(sid, path, access) }
+}
+
+#[cfg(windows)]
+pub(crate) fn native_broker_create_scope_token(sid: &str, source: Option<&str>) -> Result<usize, String> {
+    unsafe { windows::native_broker_create_scope_token(sid, source) }
+}
+
 pub(crate) fn generate_worker_workspace_sid() -> Option<String> {
     #[cfg(windows)]
     {
+        if let Some(sid) = crate::native_broker::issue_sid_if_client().unwrap_or_else(|error| panic!("native broker SID issuance failed: {error}")) {
+            return Some(sid);
+        }
         Some(windows::generate_workspace_sid())
     }
     #[cfg(not(windows))]
@@ -608,13 +640,26 @@ pub(crate) fn apply_worker_workspace_grants_checked(
 ) -> Result<WorkspaceGrantReport, String> {
     #[cfg(windows)]
     {
-        windows::apply_workspace_grants_checked(workspace_sid, paths, authorization)
+        let report = windows::apply_workspace_grants_checked(workspace_sid, paths, authorization)?;
+        crate::native_broker::bind_successful_grants(workspace_sid, &report)?;
+        Ok(report)
     }
     #[cfg(not(windows))]
     {
         let _ = (workspace_sid, paths, authorization);
         Err("strict workspace grants require Windows".to_string())
     }
+}
+
+/// Freeze the ACL inheritance boundary around Code Dweller's private worker
+/// checkout container before creating a private checkout within it. This is
+/// an ACL boundary, not a workspace authorization: other owners never inherit
+/// write capabilities through a parent directory into private checkouts.
+pub(crate) fn protect_worker_checkout_container(path: &std::path::Path) -> Result<(), String> {
+    #[cfg(windows)]
+    { windows::protect_directory_inheritance(path) }
+    #[cfg(not(windows))]
+    { let _ = path; Ok(()) }
 }
 
 pub(crate) fn apply_worker_workspace_grants_as_sandbox_checked(
@@ -654,12 +699,14 @@ pub(crate) fn apply_worker_workspace_source_grants_checked(
 ) -> Result<WorkspaceGrantReport, String> {
     #[cfg(windows)]
     {
-        windows::apply_workspace_source_grants_checked(
+        let report = windows::apply_workspace_source_grants_checked(
             workspace_sid,
             paths,
             authorization,
             recursive_seed,
-        )
+        )?;
+        crate::native_broker::bind_successful_grants(workspace_sid, &report)?;
+        Ok(report)
     }
     #[cfg(not(windows))]
     {
@@ -692,6 +739,9 @@ pub(crate) fn test_worker_workspace_access_check(
     path: &str,
     desired_access: u32,
 ) -> Result<(bool, u32), String> {
+    if let Some(result) = crate::native_broker::access_check_if_client(workspace_sid, std::path::Path::new(path), desired_access)? {
+        return Ok(result);
+    }
     unsafe { windows::worker_workspace_access_check_for_test(workspace_sid, path, desired_access) }
 }
 
@@ -841,7 +891,7 @@ pub(crate) fn revoke_worker_workspace_grants(workspace_sid: &str, paths: &[Strin
 /// outside of -- the authority here is "the user asked for this exact command",
 /// not "this program was authorized by digest".
 #[cfg(not(windows))]
-fn posix_powershell_path() -> Result<PathBuf, AgentSubprocessError> {
+pub(crate) fn posix_powershell_path() -> Result<PathBuf, AgentSubprocessError> {
     let unavailable = || AgentSubprocessError::OsSpawn {
         code: 2,
         cause: POWERSHELL_UNAVAILABLE.to_string(),
@@ -1113,6 +1163,7 @@ pub(crate) fn spawn_agent_program_blocking_with_sink_identity_and_lifecycle(
             return Err(AgentSubprocessError::Runtime(error));
         }
         Ok(AgentSubprocessOutput {
+            execution_security: None,
             exit_code: if timed_out {
                 Some(124)
             } else if cancelled {
@@ -1413,10 +1464,30 @@ fn make_fd_inheritable(fd: std::os::fd::RawFd) -> std::io::Result<()> {
     Ok(())
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, test))]
 pub(crate) fn project_agent_executable(
     source: &std::path::Path,
     destination: &std::path::Path,
+) -> Result<(), String> {
+    if crate::native_broker::publish_if_client(source, destination)? { return Ok(()); }
+    project_agent_executable_on_host(source, destination, true)
+}
+
+/// Broker publication is create-only; a racing worker may not cause the
+/// trusted host to replace an arbitrary file placed at the destination.
+#[cfg(windows)]
+pub(crate) fn project_agent_executable_create_only_on_host(
+    source: &std::path::Path,
+    destination: &std::path::Path,
+) -> Result<(), String> {
+    project_agent_executable_on_host(source, destination, false)
+}
+
+#[cfg(windows)]
+fn project_agent_executable_on_host(
+    source: &std::path::Path,
+    destination: &std::path::Path,
+    allow_replace: bool,
 ) -> Result<(), String> {
     use std::sync::{Mutex, OnceLock};
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
@@ -1429,6 +1500,10 @@ pub(crate) fn project_agent_executable(
     crate::flint::host::check_reparse_safe(dest_parent)?;
     crate::flint::host::check_reparse_safe(source)?;
     crate::flint::host::check_reparse_safe(destination)?;
+
+    if !allow_replace && destination.exists() {
+        return Err("native_broker_authority_denied: destination already exists".to_string());
+    }
 
     std::fs::create_dir_all(dest_parent).map_err(|e| e.to_string())?;
     crate::flint::host::check_reparse_safe(dest_parent)?;
@@ -1493,7 +1568,7 @@ pub(crate) fn project_agent_executable(
         MoveFileExW(
             src_w.as_ptr(),
             dst_w.as_ptr(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            MOVEFILE_WRITE_THROUGH | if allow_replace { MOVEFILE_REPLACE_EXISTING } else { 0 },
         )
     };
     if ok == 0 {
@@ -1513,7 +1588,37 @@ pub(crate) fn project_agent_executable(
     Ok(())
 }
 
-#[cfg(not(windows))]
+/// An independent host-side DACL check for incremental broker bindings.
+/// Unlike the conservative revocation check, an unreadable DACL is denied.
+#[cfg(windows)]
+pub(crate) fn native_broker_verified_workspace_write_grant(
+    sid: &str,
+    path: &std::path::Path,
+) -> Result<bool, String> {
+    windows::native_broker_verified_workspace_write_grant(sid, path)
+}
+
+/// Broker re-publication is idempotent only for the identical, already
+/// protected executable. It must never overwrite an existing file owned by
+/// somebody else or silently replace a different executable.
+#[cfg(windows)]
+pub(crate) fn verify_existing_projected_executable(
+    source: &std::path::Path,
+    destination: &std::path::Path,
+) -> Result<(), String> {
+    crate::flint::host::check_reparse_safe(source)?;
+    crate::flint::host::check_reparse_safe(destination)?;
+    let expected = crate::flint::host::sha256_digest(source)?;
+    let observed = crate::flint::host::sha256_digest(destination)?;
+    if expected != observed {
+        return Err("native_broker_authority_denied: existing executable differs from approved source".to_string());
+    }
+    let runner_sid = windows::load_or_create_runner_sid(None)?;
+    windows::verify_projected_executable_protected(destination, &runner_sid)
+        .map_err(|_| "native_broker_authority_denied: existing executable is not runner-write-protected".to_string())
+}
+
+#[cfg(all(not(windows), test))]
 pub(crate) fn project_agent_executable(
     source: &std::path::Path,
     destination: &std::path::Path,
@@ -1843,8 +1948,8 @@ pub mod windows {
             GetAclInformation, GetLengthSid, GetTokenInformation, ImpersonateLoggedOnUser,
             LookupPrivilegeValueW, SetTokenInformation, TokenDefaultDacl, TokenGroups,
             TokenRestrictedSids, RevertToSelf,
-            TokenIntegrityLevel, TokenUser, WinAuthenticatedUserSid, WinBuiltinAdministratorsSid,
-            WinBuiltinUsersSid, WinWorldSid, WinWriteRestrictedCodeSid,
+            TokenIntegrityLevel, TokenUser, WinBuiltinAdministratorsSid,
+            WinWorldSid, WinWriteRestrictedCodeSid,
             ACL, ACL_SIZE_INFORMATION, AclSizeInformation, DACL_SECURITY_INFORMATION, ACE_HEADER,
             LUID_AND_ATTRIBUTES,
             PSID, SECURITY_ATTRIBUTES, SECURITY_MANDATORY_LABEL_AUTHORITY, SID_AND_ATTRIBUTES,
@@ -1863,17 +1968,15 @@ pub mod windows {
                 ACCESS_DENIED_ACE_TYPE, SECURITY_MANDATORY_MEDIUM_RID, SE_GROUP_INTEGRITY,
             },
             Threading::{
-                CreateProcessAsUserW, GetCurrentProcess, GetExitCodeProcess, OpenProcessToken,
+                CreateProcessAsUserW, CreateProcessW, GetCurrentProcess, GetExitCodeProcess, OpenProcessToken,
                 QueryFullProcessImageNameW, ResumeThread, TerminateProcess,
                 WaitForSingleObject, CREATE_NO_WINDOW, CREATE_SUSPENDED,
-                CREATE_UNICODE_ENVIRONMENT, INFINITE, PROCESS_INFORMATION, PROCESS_NAME_WIN32,
+                CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT, INFINITE, PROCESS_INFORMATION, PROCESS_NAME_WIN32,
                 PROCESS_DUP_HANDLE, PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
                 PROCESS_TERMINATE, PROCESS_VM_READ, STARTF_USESTDHANDLES, STARTUPINFOW,
             },
         },
     };
-    // Used only by the test-only access-check helpers.
-    #[cfg(test)]
     use windows_sys::Win32::{
         Security::{
             AccessCheck, DuplicateToken, SecurityImpersonation, GENERIC_MAPPING, PRIVILEGE_SET,
@@ -1966,205 +2069,15 @@ pub mod windows {
         cancel_check: Option<CancelCheck>,
         lifecycle: Option<ProcessLifecycleSink>,
     ) -> Result<AgentSubprocessOutput, AgentSubprocessError> {
-        unsafe {
-            // No fallback to unrestricted execution
-            let token = restricted_token()?;
-
-            // Host-ACL freeze (F3 blocker fix): NO deny-ACE projection onto
-            // host paths. Containment comes from the restricted token
-            // (WRITE_RESTRICTED + narrow default DACL) lacking authority —
-            // never from mutating the real user's Startup folder, Run keys,
-            // AppData, or profile. The removed block derived
-            // `%APPDATA%\...\Startup` and called `apply_deny_aces`, which
-            // appended a synthetic-SID DENY ACE per spawn with no revoke
-            // path and ALSO wrote registry DENY ACEs onto HKCU Run/RunOnce.
-
-            let (stdout_read, stdout_write) = pipe_pair()?;
-            let (stderr_read, stderr_write) = pipe_pair()?;
-
-            let mut startup: STARTUPINFOW = zeroed();
-            startup.cb = size_of::<STARTUPINFOW>() as u32;
-            startup.dwFlags = STARTF_USESTDHANDLES;
-            startup.hStdOutput = stdout_write.raw();
-            startup.hStdError = stderr_write.raw();
-
-            let mut process_info: PROCESS_INFORMATION = zeroed();
-            let powershell_path = system_powershell_path()?;
-            let application_name = wide_null(powershell_path.as_os_str());
-            let mut command_line =
-                restricted_shell_command_line_with_path(&powershell_path, &command)?;
-            let cwd_wide = spawn_cwd_wide(&cwd);
-            let env_block = environment_block(envs);
-
-            let created = CreateProcessAsUserW(
-                token.raw(),
-                application_name.as_ptr(),
-                command_line.as_mut_ptr(),
-                null(),
-                null(),
-                1,
-                CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW | CREATE_SUSPENDED,
-                env_block.as_ptr() as *const c_void,
-                cwd_wide.as_ptr(),
-                &startup,
-                &mut process_info,
-            );
-
-            drop(stdout_write);
-            drop(stderr_write);
-
-            if created == 0 {
-                let code = last_error();
-                return Err(AgentSubprocessError::OsSpawn {
-                    code,
-                    cause: spawn_failure_cause(code),
-                });
-            }
-
-            let stdout_reader = {
-                let sink = sink.clone();
-                thread::spawn(move || read_all(stdout_read, sink, true))
-            };
-            let stderr_reader = thread::spawn(move || read_all(stderr_read, sink, false));
-            let process = OwnedHandle(process_info.hProcess);
-            let thread = OwnedHandle(process_info.hThread);
-            let mut tree_guard = match ProcessTreeGuard::assign_handle(process.raw()) {
-                Ok(guard) => guard,
-                Err(error) => {
-                    let _ = ProcessTreeGuard::terminate_unowned(process_info.dwProcessId);
-                    let _ = TerminateProcess(process.raw(), 137);
-                    let _ = WaitForSingleObject(process.raw(), INFINITE);
-                    drop(thread);
-                    drop(process);
-                    let _ = stdout_reader.join();
-                    let _ = stderr_reader.join();
-                    return Err(AgentSubprocessError::Runtime(format!(
-                        "process-tree ownership failed: {error}"
-                    )));
-                }
-            };
-            if ResumeThread(thread.raw()) == u32::MAX {
-                let error = last_error();
-                let _ = tree_guard.terminate();
-                let _ = WaitForSingleObject(process.raw(), INFINITE);
-                drop(thread);
-                drop(process);
-                let _ = stdout_reader.join();
-                let _ = stderr_reader.join();
-                return Err(AgentSubprocessError::Runtime(format!(
-                    "resume process failed: {}",
-                    spawn_failure_cause(error)
-                )));
-            }
-            if let Some(observer) = &lifecycle {
-                observer(ProcessLifecycleEvent::Started { pid: process_info.dwProcessId });
-            }
-            let mut timed_out = false;
-            let mut cancelled = false;
-            let mut termination_error = None;
-            match timeout {
-                Some(limit) => {
-                    const WAIT_TIMEOUT_CODE: u32 = 0x0000_0102;
-                    let deadline = std::time::Instant::now() + limit;
-                    loop {
-                        if WaitForSingleObject(process.raw(), 50) != WAIT_TIMEOUT_CODE {
-                            break;
-                        }
-                        if cancel_check.as_ref().is_some_and(|check| check()) {
-                            if let Err(error) = tree_guard.terminate_with_code(137) {
-                                termination_error = Some(format!("terminate process tree: {error}"));
-                                let _ = ProcessTreeGuard::terminate_unowned(process_info.dwProcessId);
-                                let _ = TerminateProcess(process.raw(), 137);
-                            }
-                            cancelled = true;
-                            WaitForSingleObject(process.raw(), INFINITE);
-                            break;
-                        }
-                        if std::time::Instant::now() >= deadline {
-                            if let Err(error) = tree_guard.terminate_with_code(124) {
-                                termination_error = Some(format!("terminate process tree: {error}"));
-                                let _ = ProcessTreeGuard::terminate_unowned(process_info.dwProcessId);
-                                let _ = TerminateProcess(process.raw(), 124);
-                            }
-                            timed_out = true;
-                            WaitForSingleObject(process.raw(), INFINITE);
-                            break;
-                        }
-                    }
-                }
-                None => loop {
-                    const WAIT_TIMEOUT_CODE: u32 = 0x0000_0102;
-                    if WaitForSingleObject(process.raw(), 50) != WAIT_TIMEOUT_CODE {
-                        break;
-                    }
-                    if cancel_check.as_ref().is_some_and(|check| check()) {
-                        if let Err(error) = tree_guard.terminate_with_code(137) {
-                            termination_error = Some(format!("terminate process tree: {error}"));
-                            let _ = ProcessTreeGuard::terminate_unowned(process_info.dwProcessId);
-                            let _ = TerminateProcess(process.raw(), 137);
-                        }
-                        cancelled = true;
-                        WaitForSingleObject(process.raw(), INFINITE);
-                        break;
-                    }
-                },
-            }
-
-            let mut native_exit_code = 1u32;
-            if GetExitCodeProcess(process.raw(), &mut native_exit_code) == 0 {
-                let error = exit_code_read_failure(last_error());
-                let _ = tree_guard.terminate();
-                let _ = WaitForSingleObject(process.raw(), INFINITE);
-                drop(thread);
-                drop(process);
-                let _ = stdout_reader.join();
-                let _ = stderr_reader.join();
-                return Err(AgentSubprocessError::Runtime(error));
-            }
-            if let Some(observer) = &lifecycle {
-                observer(ProcessLifecycleEvent::RootExited {
-                    pid: process_info.dwProcessId, exit_code: Some(native_exit_code as i32),
-                });
-            }
-            if !timed_out && !cancelled {
-                if let Err(error) = tree_guard.terminate() {
-                    termination_error = Some(format!("terminate process tree: {error}"));
-                    let _ = ProcessTreeGuard::terminate_unowned(process_info.dwProcessId);
-                    let _ = TerminateProcess(process.raw(), 1);
-                    WaitForSingleObject(process.raw(), INFINITE);
-                }
-            }
-            drop(thread);
-            drop(process);
-
-            let stdout = stdout_reader
-                .join()
-                .map_err(|_| "stdout reader failed".to_string())?;
-            let stderr = stderr_reader
-                .join()
-                .map_err(|_| "stderr reader failed".to_string())?;
-            if let Some(error) = termination_error {
-                return Err(AgentSubprocessError::Runtime(error));
-            }
-
-            Ok(AgentSubprocessOutput {
-                exit_code: if timed_out {
-                    Some(124)
-                } else if cancelled {
-                    Some(137)
-                } else {
-                    Some(native_exit_code as i32)
-                },
-                native_exit_code: Some(native_exit_code),
-                stdout: String::from_utf8_lossy(&stdout).to_string(),
-                stderr: String::from_utf8_lossy(&stderr).to_string(),
-                containment: "agent-default-windows-restricted-token",
-                containment_warning: None,
-                runtime: powershell_path.to_string_lossy().to_string(),
-            })
-        }
+        spawn_restricted_program_with_lifecycle(
+            system_powershell_path()?,
+            vec![
+                "-NoProfile".into(), "-NonInteractive".into(), "-Command".into(), command,
+            ],
+            cwd, envs, Box::new(std::io::empty()), timeout, None,
+            sink, cancel_check, None, None, None, lifecycle,
+        )
     }
-
 
     pub(super) fn spawn_restricted_program_with_lifecycle(
         program: PathBuf,
@@ -2300,7 +2213,7 @@ pub mod windows {
                 // common strict-spawn backstop even for dynamic Flint heads
                 // and validation commands that bypass ordinary preflight.
                 return Err(AgentSubprocessError::Runtime(
-                    "Windows .cmd/.bat launch requires a separately authorized and hash-pinned interpreter+script execution route; invoke an approved native executable directly instead"
+                    "unsupported_tool_operation: Windows .cmd/.bat launch requires a separately authorized and hash-pinned interpreter+script execution route; invoke an approved native executable directly instead"
                         .to_string(),
                 ));
             }
@@ -2644,22 +2557,22 @@ pub mod windows {
             };
             let (token, containment) = match (&runner, strict_workspace_sid) {
                 (Some(logon), Some(workspace_sid)) => (
-                    dedicated_user_strict_token(
+                    Some(dedicated_user_strict_token(
                         logon.token.raw(),
                         workspace_sid,
                         source_workspace_sid,
                         &logon.account_sid,
                     )
-                    .map_err(AgentSubprocessError::Runtime)?,
+                    .map_err(AgentSubprocessError::Runtime)?),
                     "agent-dedicated-user-workspace-restricted-token",
                 ),
                 (None, Some(workspace_sid)) => (
-                    worker_strict_token(workspace_sid, source_workspace_sid)?,
+                    Some(worker_strict_token(workspace_sid, source_workspace_sid, &cwd)?),
                     "agent-strict-workspace-restricted-token",
                 ),
                 (None, None) => (
-                    restricted_token()?,
-                    "agent-default-windows-restricted-token",
+                    None,
+                    "agent-host-windows-user-token",
                 ),
                 (Some(_), None) => unreachable!("rejected above"),
             };
@@ -2675,10 +2588,20 @@ pub mod windows {
             let application_name = wide_null(program.as_os_str());
             let mut encoded = wide_mut(&command_line(program.to_string_lossy().as_ref(), &args));
             let cwd_wide = spawn_cwd_wide(&cwd);
-            let env_block = environment_block_clean(envs);
+            let mut envs = envs;
+            if let Some(token) = token.as_ref() {
+                crate::native_broker::prepare_root_environment(&mut envs, &token_user_sid_string(token.raw())?)?;
+                crate::native_broker::inherit_client_environment(&mut envs)?;
+            }
+            let env_block = if token.is_some() {
+                environment_block_clean(envs)
+            } else {
+                environment_block(envs)
+            };
             let creation_flags = CREATE_UNICODE_ENVIRONMENT
                 | CREATE_NO_WINDOW
-                | CREATE_SUSPENDED;
+                | CREATE_SUSPENDED
+                | EXTENDED_STARTUPINFO_PRESENT;
             // DEDICATED-USER PRIVILEGE CORRECTION (design §7).
             //
             // The host must NOT call CreateProcessAsUserW for the target:
@@ -2697,6 +2620,42 @@ pub mod windows {
             // CreateProcessAsUserW: that token derives from the CALLER's
             // own user context (worker_strict_token), so no caller
             // privilege is needed there.
+            // Gated per-workspace MSYS compatibility shim. The diagnostic
+            // experiments proved the repair; this stages the exact built
+            // artifact under a protected directory, binds the workspace SID,
+            // and injects it into the suspended target. Disabled unless the
+            // `msys-compat-shim` feature is explicitly enabled.
+            let staged_shim = if crate::msys_compat::enabled() {
+                match strict_workspace_sid {
+                    Some(workspace_sid) => {
+                        let reader_sid = match runner.as_ref() {
+                            Some(logon) => logon.account_sid.clone(),
+                            None => crate::sandbox_account::current_process_user_sid()
+                                .map_err(|error| {
+                                    AgentSubprocessError::Runtime(format!(
+                                        "resolve host user SID for MSYS shim: {error}"
+                                    ))
+                                })?,
+                        };
+                        let source = crate::msys_compat::source_dll_path()
+                            .map_err(AgentSubprocessError::Runtime)?;
+                        let staging_root = crate::msys_compat::staging_root()
+                            .map_err(AgentSubprocessError::Runtime)?;
+                        Some(
+                            crate::msys_compat::stage_for_workspace(
+                                &staging_root,
+                                &source,
+                                workspace_sid,
+                                &reader_sid,
+                            )
+                            .map_err(AgentSubprocessError::Runtime)?,
+                        )
+                    }
+                    None => None,
+                }
+            } else {
+                None
+            };
             let created = if let (Some(pipe), Some(nonce_hex)) =
                 (runner_pipe.as_ref(), runner_nonce_hex.as_deref())
             {
@@ -2732,6 +2691,10 @@ pub mod windows {
                     source_workspace_sid: source_workspace_sid.map(str::to_string),
                     runner_host_process_handle,
                     runner_target_stdio_handles,
+                    shim_dll_path: staged_shim
+                        .as_ref()
+                        .map(|shim| shim.dll_path.to_string_lossy().into_owned()),
+                    shim_dll_sha256: staged_shim.as_ref().map(|shim| shim.sha256.clone()),
                 };
                 crate::runner_ipc::windows_pipe::send_launch_request(
                     pipe,
@@ -2768,12 +2731,11 @@ pub mod windows {
                 process_info.hThread = result.target_thread_handle as *mut c_void;
                 process_info.dwProcessId = result.target_pid;
                 1
-            } else if strict_workspace_sid.is_some() {
+            } else {
                 use windows_sys::Win32::System::Threading::{
                     DeleteProcThreadAttributeList, InitializeProcThreadAttributeList,
                     UpdateProcThreadAttribute, STARTUPINFOEXW,
                 };
-                const EXTENDED_STARTUPINFO_PRESENT: u32 = 0x0008_0000;
                 let mut attr_size = 0usize;
                 let _ = InitializeProcThreadAttributeList(null_mut(), 1, 0, &mut attr_size);
                 if attr_size == 0 {
@@ -2813,41 +2775,27 @@ pub mod windows {
                 startup.StartupInfo.hStdOutput = stdout_write.raw();
                 startup.StartupInfo.hStdError = stderr_write.raw();
                 startup.lpAttributeList = attr_list;
-                let created = CreateProcessAsUserW(
-                    token.raw(),
-                    application_name.as_ptr(),
-                    encoded.as_mut_ptr(),
-                    null(),
-                    null(),
-                    1,
-                    creation_flags | EXTENDED_STARTUPINFO_PRESENT,
-                    env_block.as_ptr() as *const c_void,
-                    cwd_wide.as_ptr(),
-                    &startup as *const STARTUPINFOEXW as *const STARTUPINFOW,
-                    &mut process_info,
-                );
+                // Host launches inherit the caller's actual token. Job ownership and
+                // the stdio-only handle list supervise the process without sandboxing it.
+                let created = if let Some(token) = token.as_ref() {
+                    CreateProcessAsUserW(
+                        token.raw(), application_name.as_ptr(), encoded.as_mut_ptr(),
+                        null(), null(), 1, creation_flags,
+                        env_block.as_ptr() as *const c_void, cwd_wide.as_ptr(),
+                        &startup as *const STARTUPINFOEXW as *const STARTUPINFOW,
+                        &mut process_info,
+                    )
+                } else {
+                    CreateProcessW(
+                        application_name.as_ptr(), encoded.as_mut_ptr(),
+                        null(), null(), 1, creation_flags,
+                        env_block.as_ptr() as *const c_void, cwd_wide.as_ptr(),
+                        &startup as *const STARTUPINFOEXW as *const STARTUPINFOW,
+                        &mut process_info,
+                    )
+                };
                 DeleteProcThreadAttributeList(attr_list);
                 created
-            } else {
-                let mut startup: STARTUPINFOW = zeroed();
-                startup.cb = size_of::<STARTUPINFOW>() as u32;
-                startup.dwFlags = STARTF_USESTDHANDLES;
-                startup.hStdInput = stdin_read.raw();
-                startup.hStdOutput = stdout_write.raw();
-                startup.hStdError = stderr_write.raw();
-                CreateProcessAsUserW(
-                    token.raw(),
-                    application_name.as_ptr(),
-                    encoded.as_mut_ptr(),
-                    null(),
-                    null(),
-                    1,
-                    creation_flags,
-                    env_block.as_ptr() as *const c_void,
-                    cwd_wide.as_ptr(),
-                    &startup,
-                    &mut process_info,
-                )
             };
             drop(stdin_read);
             drop(stdout_write);
@@ -2858,6 +2806,24 @@ pub mod windows {
                     code,
                     cause: spawn_failure_cause(code),
                 });
+            }
+            if let (Some(staged), true) = (staged_shim.as_ref(), runner.is_none()) {
+                let workspace_sid = strict_workspace_sid.expect(
+                    "a staged MSYS shim always belongs to a strict workspace launch",
+                );
+                if let Err(error) = crate::msys_compat::verify_and_inject(
+                    process_info.hProcess,
+                    staged,
+                    workspace_sid,
+                ) {
+                    let _ = TerminateProcess(process_info.hProcess, 137);
+                    let _ = WaitForSingleObject(process_info.hProcess, INFINITE);
+                    let _ = windows_sys::Win32::Foundation::CloseHandle(process_info.hThread);
+                    let _ = windows_sys::Win32::Foundation::CloseHandle(process_info.hProcess);
+                    return Err(AgentSubprocessError::Runtime(format!(
+                        "MSYS compatibility shim injection failed: {error}"
+                    )));
+                }
             }
             let stdin_writer = thread::spawn(move || write_stream(stdin_write, stdin));
             let stdout_reader = {
@@ -2895,6 +2861,16 @@ pub mod windows {
                     )));
                 }
             };
+            if let Err(error) = crate::native_broker::register_root(process.raw(), tree_guard.raw_job_handle()) {
+                let _ = tree_guard.terminate();
+                let _ = WaitForSingleObject(process.raw(), INFINITE);
+                drop(thread);
+                drop(process);
+                let _ = stdin_writer.join();
+                let _ = stdout_reader.join();
+                let _ = stderr_reader.join();
+                return Err(AgentSubprocessError::Runtime(format!("native broker root registration failed: {error}")));
+            }
             if let Some(workspace_sid) = strict_workspace_sid {
                 let verification = verify_process_restricting_sid(
                     process.raw(),
@@ -2923,6 +2899,38 @@ pub mod windows {
                     )));
                 }
             }
+            let process_security = (|| -> Result<serde_json::Value, String> {
+                let mut child_token = null_mut();
+                if OpenProcessToken(process.raw(), TOKEN_QUERY, &mut child_token) == 0 {
+                    return Err(format!("open target token: {}", last_error()));
+                }
+                let child_token = OwnedHandle(child_token);
+                Ok(serde_json::json!({
+                    "accountSid": token_user_sid_string(child_token.raw())?,
+                    "tokenRestricted": windows_sys::Win32::Security::IsTokenRestricted(child_token.raw()) != 0,
+                    "effectiveContainment": containment,
+                    "launchMechanism": if runner.is_some() { "authenticated_runner" } else if token.is_some() { "CreateProcessAsUserW" } else { "CreateProcessW" },
+                    "creationFlags": creation_flags,
+                    "workspaceCapabilitySid": strict_workspace_sid,
+                    "sourceCapabilitySid": source_workspace_sid,
+                    "jobObjectIdentity": job_object_identity,
+                    "executable": program,
+                    "executableVerified": expected_sha256.is_some(),
+                    "preResumeAuthorityCheck": pre_resume_authority_check.is_some(),
+                    "processCreated": true,
+                }))
+            })();
+            let mut process_security = match process_security {
+                Ok(evidence) => evidence,
+                Err(error) => {
+                    let _ = tree_guard.terminate_with_code(126);
+                    WaitForSingleObject(process.raw(), INFINITE);
+                    let _ = stdin_writer.join();
+                    let _ = stdout_reader.join();
+                    let _ = stderr_reader.join();
+                    return Err(AgentSubprocessError::Runtime(format!("target security inspection failed before resume: {error}")));
+                }
+            };
             if let (Some(job_object_identity), Some(launch_identity_sink)) =
                 (job_object_identity.as_ref(), launch_identity_sink.as_ref())
             {
@@ -3114,7 +3122,19 @@ pub mod windows {
             if let Some(error) = termination_error {
                 return Err(AgentSubprocessError::Runtime(error));
             }
+            let stderr = String::from_utf8_lossy(&stderr).to_string();
+            let clr_incompatible = token.is_some() && native_exit_code == 0xFFFF_0000
+                && stderr.replace('\0', "").contains("80070005");
+            let chromium_warning = super::chromium_containment_guidance(token.is_some(), native_exit_code, &stderr);
+            let containment_warning = chromium_warning.clone().or_else(|| clr_incompatible.then(|| "The selected restricted-token backend could not initialize the Windows CLR (80070005). No host retry was attempted; uncontained execution requires separate authorization.".to_string()));
+            process_security["failureClassification"] = serde_json::json!(if cancelled { "user_cancellation" }
+                else if timed_out { "timeout" }
+                else if clr_incompatible || chromium_warning.is_some() { "containment_incompatible" }
+                else if native_exit_code != 0 { "program_failure" } else { "success" });
+            process_security["nativeExitCode"] = serde_json::json!(native_exit_code);
+            process_security["containmentWarning"] = serde_json::json!(containment_warning);
             Ok(AgentSubprocessOutput {
+                execution_security: Some(process_security),
                 exit_code: if timed_out {
                     Some(124)
                 } else if cancelled {
@@ -3124,9 +3144,9 @@ pub mod windows {
                 },
                 native_exit_code: Some(native_exit_code),
                 stdout: String::from_utf8_lossy(&stdout).to_string(),
-                stderr: String::from_utf8_lossy(&stderr).to_string(),
+                stderr,
                 containment,
-                containment_warning: None,
+                containment_warning,
                 runtime: program.to_string_lossy().to_string(),
             })
         }
@@ -3164,211 +3184,6 @@ pub mod windows {
             ));
         }
         Ok(())
-    }
-
-    unsafe fn restricted_token() -> Result<OwnedHandle, String> {
-        let mut current = null_mut();
-        let desired = TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY | TOKEN_QUERY | TOKEN_ADJUST_DEFAULT;
-        if OpenProcessToken(GetCurrentProcess(), desired, &mut current) == 0 {
-            return Err(format!("open process token failed: {}", last_error()));
-        }
-        let current = OwnedHandle(current);
-
-        let mut priv_luids: Vec<LUID_AND_ATTRIBUTES> = Vec::new();
-        for name in PRIVILEGES_TO_DELETE {
-            let mut luid = zeroed();
-            let wname = wide_null_str(name);
-            if LookupPrivilegeValueW(null(), wname.as_ptr(), &mut luid) != 0 {
-                priv_luids.push(LUID_AND_ATTRIBUTES {
-                    Luid: luid,
-                    Attributes: 0,
-                });
-            }
-        }
-
-        let mut admin_sid_buf = vec![0u8; 256];
-        let mut admin_sid_len = admin_sid_buf.len() as u32;
-        if CreateWellKnownSid(
-            WinBuiltinAdministratorsSid,
-            null_mut(),
-            admin_sid_buf.as_mut_ptr() as *mut _,
-            &mut admin_sid_len,
-        ) == 0
-        {
-            return Err(format!(
-                "CreateWellKnownSid(Administrators) failed: {}",
-                last_error()
-            ));
-        }
-
-        let sids_to_disable = [SID_AND_ATTRIBUTES {
-            Sid: admin_sid_buf.as_mut_ptr() as *mut _,
-            Attributes: SE_GROUP_USE_FOR_DENY_ONLY,
-        }];
-
-        let runner_sid_string = load_or_create_runner_sid(None)?;
-        let runner_sid_w = wide_null_str(&runner_sid_string);
-        let mut runner_sid = null_mut();
-        if ConvertStringSidToSidW(runner_sid_w.as_ptr(), &mut runner_sid) == 0 {
-            return Err(format!(
-                "ConvertStringSidToSidW(runner SID) failed: {}",
-                last_error()
-            ));
-        }
-        // Will free runner_sid later
-
-        let mut user_sid_buf = get_token_user_sid_bytes(current.raw())?;
-        let user_sid = user_sid_buf.as_mut_ptr() as *mut _;
-        let mut logon_sid_buf = get_logon_sid_bytes(current.raw())?;
-        let logon_sid = logon_sid_buf.as_mut_ptr() as *mut _;
-
-        let mut world_sid_buf = vec![0u8; 64];
-        let mut world_sid_len = world_sid_buf.len() as u32;
-        if CreateWellKnownSid(
-            WinWorldSid,
-            null_mut(),
-            world_sid_buf.as_mut_ptr() as *mut _,
-            &mut world_sid_len,
-        ) == 0
-        {
-            return Err(format!(
-                "CreateWellKnownSid(Everyone) failed: {}",
-                last_error()
-            ));
-        }
-
-        let mut users_sid_buf = vec![0u8; 64];
-        let mut users_sid_len = users_sid_buf.len() as u32;
-        if CreateWellKnownSid(
-            WinBuiltinUsersSid,
-            null_mut(),
-            users_sid_buf.as_mut_ptr() as *mut _,
-            &mut users_sid_len,
-        ) == 0
-        {
-            return Err(format!(
-                "CreateWellKnownSid(Users) failed: {}",
-                last_error()
-            ));
-        }
-
-        let mut auth_sid_buf = vec![0u8; 64];
-        let mut auth_sid_len = auth_sid_buf.len() as u32;
-        if CreateWellKnownSid(
-            WinAuthenticatedUserSid,
-            null_mut(),
-            auth_sid_buf.as_mut_ptr() as *mut _,
-            &mut auth_sid_len,
-        ) == 0
-        {
-            return Err(format!(
-                "CreateWellKnownSid(Authenticated Users) failed: {}",
-                last_error()
-            ));
-        }
-
-        let sids_to_restrict = [
-            SID_AND_ATTRIBUTES {
-                Sid: runner_sid,
-                Attributes: 0,
-            },
-            SID_AND_ATTRIBUTES {
-                Sid: logon_sid,
-                Attributes: 0,
-            },
-            SID_AND_ATTRIBUTES {
-                Sid: user_sid,
-                Attributes: 0,
-            },
-            SID_AND_ATTRIBUTES {
-                Sid: world_sid_buf.as_mut_ptr() as *mut _,
-                Attributes: 0,
-            },
-            SID_AND_ATTRIBUTES {
-                Sid: users_sid_buf.as_mut_ptr() as *mut _,
-                Attributes: 0,
-            },
-            SID_AND_ATTRIBUTES {
-                Sid: auth_sid_buf.as_mut_ptr() as *mut _,
-                Attributes: 0,
-            },
-        ];
-
-        let mut restricted = null_mut();
-        let ok = CreateRestrictedToken(
-            current.raw(),
-            WRITE_RESTRICTED,
-            sids_to_disable.len() as u32,
-            sids_to_disable.as_ptr(),
-            priv_luids.len() as u32,
-            if priv_luids.is_empty() {
-                null()
-            } else {
-                priv_luids.as_ptr()
-            },
-            sids_to_restrict.len() as u32,
-            sids_to_restrict.as_ptr(),
-            &mut restricted,
-        );
-        let last_err = last_error();
-
-        if ok == 0 {
-            LocalFree(runner_sid as HLOCAL);
-            return Err(format!("CreateRestrictedToken failed: {}", last_err));
-        }
-        let restricted = OwnedHandle(restricted);
-
-        let dacl_sids = [
-            runner_sid as *mut c_void,
-            logon_sid as *mut c_void,
-            user_sid as *mut c_void,
-            world_sid_buf.as_mut_ptr() as *mut c_void,
-            users_sid_buf.as_mut_ptr() as *mut c_void,
-            auth_sid_buf.as_mut_ptr() as *mut c_void,
-        ];
-
-        let res = set_default_dacl(restricted.raw(), &dacl_sids);
-        LocalFree(runner_sid as HLOCAL);
-        res?;
-
-        set_medium_integrity(restricted.raw())?;
-
-        Ok(restricted)
-    }
-
-    unsafe fn get_token_user_sid_bytes(token: HANDLE) -> Result<Vec<u8>, String> {
-        let mut needed = 0u32;
-        let _ = GetTokenInformation(token, TokenUser, null_mut(), 0, &mut needed);
-        if needed == 0 {
-            return Err("GetTokenInformation(TokenUser) size query failed".into());
-        }
-        let mut buf = vec![0u8; needed as usize];
-        if GetTokenInformation(
-            token,
-            TokenUser,
-            buf.as_mut_ptr() as *mut _,
-            needed,
-            &mut needed,
-        ) == 0
-        {
-            return Err(format!(
-                "GetTokenInformation(TokenUser) failed: {}",
-                last_error()
-            ));
-        }
-        let token_user = std::ptr::read_unaligned(buf.as_ptr() as *const TOKEN_USER);
-        let sid_len = GetLengthSid(token_user.User.Sid);
-        if sid_len == 0 {
-            return Err("GetLengthSid(TokenUser) failed".into());
-        }
-        // Instead of CopySid, we can just copy the bytes
-        let mut out = vec![0u8; sid_len as usize];
-        std::ptr::copy_nonoverlapping(
-            token_user.User.Sid as *const u8,
-            out.as_mut_ptr(),
-            sid_len as usize,
-        );
-        Ok(out)
     }
 
     unsafe fn get_logon_sid_and_attributes(token: HANDLE) -> Result<(Vec<u8>, u32), String> {
@@ -3490,6 +3305,39 @@ pub mod windows {
         Ok(std::ptr::read_unaligned(buf.as_ptr() as *const u32) as usize)
     }
 
+    pub(super) unsafe fn native_broker_token_snapshot(
+        process: HANDLE,
+    ) -> Result<(usize, String, Vec<String>), String> {
+        let mut raw = null_mut();
+        if OpenProcessToken(process, TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY, &mut raw) == 0 {
+            return Err(format!("native broker peer token open failed: {}", last_error()));
+        }
+        let token = OwnedHandle(raw);
+        if windows_sys::Win32::Security::IsTokenRestricted(token.raw()) == 0 {
+            return Err("native_broker_authority_denied: caller is not restricted".to_string());
+        }
+        let principal = token_user_sid_string(token.raw())?;
+        let mut needed = 0u32;
+        GetTokenInformation(token.raw(), TokenRestrictedSids, null_mut(), 0, &mut needed);
+        if needed == 0 { return Err("native broker restricting SID size query failed".to_string()); }
+        let mut buf = vec![0u8; needed as usize];
+        if GetTokenInformation(token.raw(), TokenRestrictedSids, buf.as_mut_ptr() as *mut _, needed, &mut needed) == 0 {
+            return Err(format!("native broker restricting SID query failed: {}", last_error()));
+        }
+        let count = std::ptr::read_unaligned(buf.as_ptr() as *const u32) as usize;
+        let align = std::mem::align_of::<SID_AND_ATTRIBUTES>();
+        let start = (buf.as_ptr().add(size_of::<u32>()) as usize + align - 1) & !(align - 1);
+        let entries = start as *const SID_AND_ATTRIBUTES;
+        let mut sids = Vec::new();
+        for index in 0..count {
+            let entry = std::ptr::read_unaligned(entries.add(index));
+            sids.push(sid_to_string(entry.Sid).ok_or("native broker SID conversion failed")?);
+        }
+        let handle = token.raw() as usize;
+        std::mem::forget(token);
+        Ok((handle, principal, sids))
+    }
+
     unsafe fn verify_process_restricting_sid(
         process: HANDLE,
         sid_text: &str,
@@ -3511,7 +3359,6 @@ pub mod windows {
         Ok(())
     }
 
-    #[cfg(test)]
     unsafe fn diagnostic_file_access_check(
         token: HANDLE,
         file_path: &Path,
@@ -3576,6 +3423,31 @@ pub mod windows {
         Ok((allowed != 0, granted))
     }
 
+    pub(super) unsafe fn native_broker_access_check(sid: &str, path: &Path, access: u32) -> Result<(bool, u32), String> {
+        let token = worker_strict_token(sid, None, path)?;
+        diagnostic_file_access_check(token.raw(), path, access)
+    }
+
+    pub(super) fn native_broker_verified_workspace_write_grant(sid: &str, path: &Path) -> Result<bool, String> {
+        let wide = wide_null_str(sid);
+        let mut psid: PSID = null_mut();
+        unsafe {
+            if ConvertStringSidToSidW(wide.as_ptr(), &mut psid) == 0 {
+                return Err(format!("native broker SID verification failed: {}", last_error()));
+            }
+            let exists = sid_grant_matches(psid, &path.to_string_lossy(), false);
+            LocalFree(psid as HLOCAL);
+            Ok(exists)
+        }
+    }
+
+    pub(super) unsafe fn native_broker_create_scope_token(sid: &str, source: Option<&str>) -> Result<usize, String> {
+        let token = worker_strict_token(sid, source, &std::env::current_dir().map_err(|error| error.to_string())?)?;
+        let raw = token.raw() as usize;
+        std::mem::forget(token);
+        Ok(raw)
+    }
+
     pub(super) fn load_or_create_runner_sid(app_data_root: Option<&str>) -> Result<String, String> {
 
         let root = if let Some(root) = app_data_root
@@ -3628,6 +3500,31 @@ pub mod windows {
             (x as u32).max(1)
         };
         format!("S-1-5-21-{}-{}-{}-{}", next(), next(), next(), next())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn probe_logon_default_owner_for_test() -> Result<(), String> {
+        unsafe {
+            let mut token = null_mut();
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_ADJUST_DEFAULT | windows_sys::Win32::Security::TOKEN_ADJUST_GROUPS, &mut token) == 0 {
+                return Err(format!("OpenProcessToken(default owner probe) failed: {}", last_error()));
+            }
+            let token = OwnedHandle(token);
+            let (mut logon, attributes) = get_logon_sid_and_attributes(token.raw())?;
+            #[repr(C)] struct Groups { count: u32, groups: [SID_AND_ATTRIBUTES; 1] }
+            let groups = Groups { count:1, groups:[SID_AND_ATTRIBUTES { Sid:logon.as_mut_ptr().cast(), Attributes:attributes | 8 }] };
+            let adjusted = windows_sys::Win32::Security::AdjustTokenGroups(token.raw(), 0,
+                &groups as *const _ as *const windows_sys::Win32::Security::TOKEN_GROUPS, 0, null_mut(), null_mut());
+            let after = get_logon_sid_and_attributes(token.raw())?.1;
+            println!("PIPE LOGON OWNER GROUP adjusted={adjusted} before={attributes:x} after={after:x}");
+            #[repr(C)] struct Owner { sid: PSID }
+            let owner = Owner { sid: logon.as_mut_ptr().cast() };
+            if SetTokenInformation(token.raw(), windows_sys::Win32::Security::TokenOwner,
+                &owner as *const _ as *const c_void, size_of::<Owner>() as u32) == 0 {
+                return Err(format!("SetTokenInformation(logon owner) failed: {}", last_error()));
+            }
+            Ok(())
+        }
     }
 
     unsafe fn set_default_dacl(token: HANDLE, sids: &[*mut c_void]) -> Result<(), String> {
@@ -4292,19 +4189,7 @@ pub mod windows {
     }
 
     fn environment_block(envs: Vec<(String, String)>) -> Vec<u16> {
-        let mut map: BTreeMap<OsString, OsString> = std::env::vars_os().collect();
-        for (key, value) in envs {
-            map.insert(OsString::from(key), OsString::from(value));
-        }
-        let mut block = Vec::new();
-        for (key, value) in map {
-            block.extend(OsStr::new(&key).encode_wide());
-            block.push('=' as u16);
-            block.extend(OsStr::new(&value).encode_wide());
-            block.push(0);
-        }
-        block.push(0);
-        block
+        encode_environment_block(std::env::vars_os().collect(), envs)
     }
 
     fn environment_block_clean(envs: Vec<(String, String)>) -> Vec<u16> {
@@ -4321,8 +4206,14 @@ pub mod windows {
                 map.insert(OsString::from(key), value);
             }
         }
+        encode_environment_block(map, envs)
+    }
+
+    fn encode_environment_block(mut map: BTreeMap<OsString, OsString>, envs: Vec<(String, String)>) -> Vec<u16> {
         for (key, value) in envs {
-            map.insert(OsString::from(key), OsString::from(value));
+            let key = OsString::from(key);
+            map.retain(|existing, _| !windows_environment_name_cmp(existing, &key).is_eq());
+            map.insert(key, OsString::from(value));
         }
         // Windows requires environment entries to be sorted by variable
         // name using case-insensitive Unicode ordinal ordering.  `BTreeMap`
@@ -4339,6 +4230,9 @@ pub mod windows {
             block.push(0);
         }
         block.push(0);
+        if block.len() == 1 {
+            block.push(0);
+        }
         block
     }
 
@@ -4367,7 +4261,24 @@ pub mod windows {
 
     #[cfg(test)]
     mod environment_block_regressions {
-        use super::environment_block_clean;
+        use super::{environment_block, environment_block_clean, windows_environment_name_cmp};
+
+        #[test]
+        fn host_environment_preserves_values_with_case_insensitive_overrides() {
+            let block = environment_block(vec![
+                ("CD_TEST_VARIABLE".into(), "first".into()),
+                ("cd_test_variable".into(), "override".into()),
+                ("COMSPEC".into(), "cmd-override".into()),
+                ("CommonProgramFiles".into(), "common-override".into()),
+            ]);
+            let text = String::from_utf16(&block).unwrap();
+            let entries = text.split('\0').filter(|entry| !entry.is_empty()).collect::<Vec<_>>();
+            assert_eq!(entries.iter().filter(|entry| entry.to_ascii_lowercase().starts_with("cd_test_variable=")).count(), 1);
+            assert!(entries.contains(&"cd_test_variable=override"));
+            let names = names(&block);
+            assert!(names.windows(2).all(|pair| !windows_environment_name_cmp(&pair[0].clone().into(), &pair[1].clone().into()).is_gt()));
+            assert!(entries.iter().any(|entry| entry.eq_ignore_ascii_case(&format!("USERPROFILE={}", std::env::var("USERPROFILE").unwrap()))));
+        }
 
         fn names(block: &[u16]) -> Vec<String> {
             let mut names = Vec::new();
@@ -4380,13 +4291,11 @@ pub mod windows {
                     .expect("environment entry must be NUL terminated");
                 let entry = String::from_utf16(&block[start..end])
                     .expect("test environment entries are valid UTF-16");
-                names.push(
-                    entry
-                        .split_once('=')
-                        .expect("environment entry has name=value shape")
-                        .0
-                        .to_string(),
-                );
+                // Windows also inherits drive-current-directory keys such as `=C:`.
+                let delimiter = entry.char_indices().skip(1)
+                    .find(|(_, character)| *character == '=')
+                    .expect("environment entry has name=value shape").0;
+                names.push(entry[..delimiter].to_string());
                 start = end + 1;
             }
             names
@@ -4461,7 +4370,7 @@ pub mod windows {
         quoted
     }
 
-    fn system_powershell_path() -> Result<PathBuf, AgentSubprocessError> {
+    pub(crate) fn system_powershell_path() -> Result<PathBuf, AgentSubprocessError> {
         unsafe {
             let required = GetSystemDirectoryW(null_mut(), 0);
             if required == 0 {
@@ -4503,6 +4412,7 @@ pub mod windows {
         format!("agent subprocess exit-code read failed ({code})")
     }
 
+    #[cfg(test)]
     fn restricted_shell_command_line_with_path(
         powershell_path: &Path,
         command: &str,
@@ -4617,6 +4527,137 @@ pub mod windows {
         make_random_capability_sid()
     }
 
+    /// Protect an isolated checkout directory (or its dedicated worker-roots
+    /// container) from all *future* parent ACL inheritance. Retain the exact
+    /// existing DACL: this never replaces the user's ACEs or grants rights.
+    /// Refuse reparse points and verify the protection flag after the write.
+    pub(super) fn protect_directory_inheritance(path: &Path) -> Result<(), String> {
+        use windows_sys::Win32::Security::{GetSecurityDescriptorControl, PROTECTED_DACL_SECURITY_INFORMATION, SE_DACL_PROTECTED};
+        let metadata = std::fs::symlink_metadata(path)
+            .map_err(|error| format!("inspect isolated ACL boundary {}: {error}", path.display()))?;
+        if !metadata.is_dir() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(format!("isolated ACL boundary must be a real directory: {}", path.display()));
+        }
+        let mut name = wide_mut(&path.to_string_lossy());
+        unsafe {
+            let mut descriptor = null_mut();
+            let mut dacl: *mut ACL = null_mut();
+            let status = GetNamedSecurityInfoW(name.as_mut_ptr(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
+                null_mut(), null_mut(), &mut dacl, null_mut(), &mut descriptor);
+            if status != ERROR_SUCCESS || descriptor.is_null() || dacl.is_null() {
+                if !descriptor.is_null() { LocalFree(descriptor); }
+                return Err(format!("read isolated ACL boundary {}: {status}", path.display()));
+            }
+            let mut control = 0u16;
+            let mut revision = 0u32;
+            let readable = GetSecurityDescriptorControl(descriptor, &mut control, &mut revision) != 0;
+            if !readable {
+                LocalFree(descriptor);
+                return Err(format!("read isolated ACL boundary flags failed: {}", path.display()));
+            }
+            if control & SE_DACL_PROTECTED == 0 {
+                let applied = SetNamedSecurityInfoW(name.as_mut_ptr(), SE_FILE_OBJECT,
+                    DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                    null_mut(), null_mut(), dacl, null_mut());
+                if applied != ERROR_SUCCESS {
+                    LocalFree(descriptor);
+                    return Err(format!("seal isolated ACL boundary {}: {applied}", path.display()));
+                }
+            }
+            LocalFree(descriptor);
+            let mut verified_descriptor = null_mut();
+            let mut verified_dacl: *mut ACL = null_mut();
+            let verify = GetNamedSecurityInfoW(name.as_mut_ptr(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
+                null_mut(), null_mut(), &mut verified_dacl, null_mut(), &mut verified_descriptor);
+            if verify != ERROR_SUCCESS || verified_descriptor.is_null() || verified_dacl.is_null() {
+                if !verified_descriptor.is_null() { LocalFree(verified_descriptor); }
+                return Err(format!("verify isolated ACL boundary {}: {verify}", path.display()));
+            }
+            let mut verified_control = 0u16;
+            let mut verified_revision = 0u32;
+            let sealed = GetSecurityDescriptorControl(verified_descriptor, &mut verified_control, &mut verified_revision) != 0
+                && verified_control & SE_DACL_PROTECTED != 0;
+            LocalFree(verified_descriptor);
+            if !sealed { return Err(format!("isolated ACL boundary not protected: {}", path.display())); }
+        }
+        Ok(())
+    }
+
+    /// A parent may be writable while a child checkout remains private.
+    fn protected_barriers_for_ancestor_grant(
+        grant_path: &str,
+        authorization: &crate::workspace_assignment::WorkspaceGrantAuthorization,
+    ) -> Vec<PathBuf> {
+        let mut barriers = Vec::new();
+        for protected in authorization.protected_descendants_of(grant_path) {
+            let protected_path = PathBuf::from(protected);
+            let container = protected_path.ancestors().find(|ancestor| {
+                ancestor.file_name().is_some_and(|part| part.to_string_lossy().eq_ignore_ascii_case("worker-roots"))
+                    && ancestor.is_dir()
+                    && crate::path_safety::contains(Path::new(grant_path), ancestor)
+            });
+            let barrier = container.and_then(|worker_roots| {
+                worker_roots.parent().filter(|parent| {
+                    parent.file_name().is_some_and(|part| part.to_string_lossy().eq_ignore_ascii_case(".codedweller"))
+                        && crate::path_safety::contains(Path::new(grant_path), parent)
+                }).or(Some(worker_roots))
+            }).unwrap_or(&protected_path);
+            if !barriers.iter().any(|existing: &PathBuf| existing == barrier) {
+                barriers.push(barrier.to_path_buf());
+            }
+        }
+        for container in authorization.checkout_containers_beneath(grant_path) {
+            let container = PathBuf::from(container);
+            let barrier = container.parent().filter(|parent| {
+                parent.file_name().is_some_and(|part| part.to_string_lossy().eq_ignore_ascii_case(".codedweller"))
+                    && crate::path_safety::contains(Path::new(grant_path), parent)
+            }).unwrap_or(&container).to_path_buf();
+            if !barriers.contains(&barrier) {
+                barriers.push(barrier);
+            }
+        }
+        barriers
+    }
+
+    /// A parent may be writable while a child checkout remains private.
+    /// Seal the protected roots *before* placing an inheritable SID ACE on
+    /// the parent. Prefer the dedicated worker-roots container so absent old
+    /// checkout paths and future checkouts also remain outside inheritance.
+    unsafe fn shield_protected_descendants(
+        psid: PSID,
+        grant_path: &str,
+        authorization: &crate::workspace_assignment::WorkspaceGrantAuthorization,
+    ) -> Result<(), String> {
+        for barrier in protected_barriers_for_ancestor_grant(grant_path, authorization) {
+            if crate::path_safety::is_within(grant_path, &barrier.to_string_lossy()) {
+                return Err(format!(
+                    "write grant {} overlaps a private checkout container {} itself; only its external parent/siblings may be writable",
+                    grant_path, barrier.display()
+                ));
+            }
+            // This path is backend-owned or explicitly configured for future
+            // private checkouts. Reserve/seal it before a parent SID can
+            // propagate into a workspace allocated later.
+            if authorization.checkout_containers_beneath(grant_path).iter().any(|root| {
+                crate::path_safety::is_within(root, &barrier.to_string_lossy())
+            }) {
+                std::fs::create_dir_all(&barrier)
+                    .map_err(|error| format!("reserve isolated worker container {}: {error}", barrier.display()))?;
+            }
+            crate::flint::host::check_reparse_safe(&barrier)
+                .map_err(|error| format!("unsafe isolated ACL boundary {}: {error}", barrier.display()))?;
+            protect_directory_inheritance(&barrier)?;
+            // A pre-existing ACE for this owner at the barrier would already
+            // defeat the separation. Never silently accept that situation.
+            let observations = sid_ace_observations(psid, &barrier.to_string_lossy())?;
+            if observations.iter().any(|ace| allow_ace_type(ace.ace_type)
+                && ace.mask & BROAD_WRITE_AUTHORITY_MASK != 0) {
+                return Err(format!("isolated workspace already exposes write authority from ancestor grant: {}", barrier.display()));
+            }
+        }
+        Ok(())
+    }
+
     /// Checked grant: mutate every requested path, keep going past individual
     /// failures, then verify each Code Dweller-owned ACE back on the DACL.
     /// Every path lands in exactly one of `applied`/`failures`; a partial
@@ -4640,7 +4681,8 @@ pub mod windows {
             }
             let mut report = WorkspaceGrantReport::empty();
             for path in paths {
-                match apply_file_grant(psid, path, authorization).and_then(|_| {
+                match shield_protected_descendants(psid, path, authorization)
+                    .and_then(|_| apply_file_grant(psid, path, authorization)).and_then(|_| {
                     verify_workspace_grant_present(psid, path).then_some(()).ok_or_else(|| {
                         format!("workspace grant for {path} was not present after mutation")
                     })
@@ -4722,6 +4764,12 @@ pub mod windows {
                     last_error()
                 ));
             }
+            // Seal Code Dweller-owned private boundaries under the host user
+            // BEFORE impersonating the sandbox account to apply its grants.
+            // The sandbox account need not own the independent checkout ACLs.
+            let shields = paths.iter().map(|path| {
+                shield_protected_descendants(psid, path, authorization)
+            }).collect::<Vec<_>>();
             let impersonation = match SandboxImpersonationGuard::begin(sandbox_token.raw()) {
                 Ok(guard) => guard,
                 Err(error) => {
@@ -4730,8 +4778,8 @@ pub mod windows {
                 }
             };
             let mut report = WorkspaceGrantReport::empty();
-            for path in paths {
-                match apply_file_grant(psid, path, authorization).and_then(|_| {
+            for (path, shield) in paths.iter().zip(shields) {
+                match shield.and_then(|_| apply_file_grant(psid, path, authorization)).and_then(|_| {
                     verify_workspace_grant_present(psid, path).then_some(()).ok_or_else(|| {
                         format!(
                             "workspace grant for {path} was not present after sandbox-owner mutation"
@@ -4776,11 +4824,18 @@ pub mod windows {
             }
             let mut report = WorkspaceGrantReport::empty();
             for path in paths {
+                // The SOURCE SID grant also inherits. It needs the same
+                // protected-descendant barrier as ordinary workspace grants.
+                let shield = shield_protected_descendants(psid, path, authorization);
+                if let Err(detail) = shield {
+                    report.failures.push(WorkspaceGrantOutcome { path: path.clone(), verified: false, detail });
+                    continue;
+                }
                 let result = if recursive_seed {
                     apply_workspace_source_grant_tree(psid, path, authorization)
                 } else {
                     apply_source_file_grant(psid, path, authorization).and_then(|_| {
-                        verify_workspace_source_grant_present(psid, path)
+                        verify_workspace_source_grant_present(psid, path, authorization)
                             .then_some(())
                             .ok_or_else(|| {
                                 format!(
@@ -4827,6 +4882,7 @@ pub mod windows {
         | 0x0001_0000 /* DELETE */
         | 0x0004_0000 /* WRITE_DAC */
         | 0x0008_0000 /* WRITE_OWNER */;
+    #[cfg(test)]
     const INHERITED_ACE_FLAG: u8 = 0x10;
     const CONTAINER_INHERIT_ACE_FLAG: u8 = 0x02;
     const OBJECT_INHERIT_ACE_FLAG: u8 = 0x01;
@@ -4840,6 +4896,12 @@ pub mod windows {
 
     fn allow_ace_type(ace_type: u8) -> bool {
         matches!(ace_type, 0 | 5 | 9 | 11)
+    }
+
+    fn applicable_shared_rx_deny(observations: &[SidAceObservation]) -> bool {
+        observations.iter().any(|ace| matches!(ace.ace_type, 1 | 6 | 10 | 12)
+            && ace.ace_flags & 0x08 == 0 // INHERIT_ONLY does not apply to this object.
+            && ace.mask & (SANDBOX_SHARED_READ_EXECUTE_MASK | 0xB000_0000) != 0)
     }
 
     /// Return the SID pointer for the common allow/deny ACE layouts. Object
@@ -5023,10 +5085,7 @@ pub mod windows {
         Ok(observations.len() == 1
             && allow_ace_type(observations[0].ace_type)
             && observations[0].ace_type == 0
-            && observations[0].ace_flags & INHERITED_ACE_FLAG == 0
-            && observations[0].ace_flags
-                & (CONTAINER_INHERIT_ACE_FLAG | OBJECT_INHERIT_ACE_FLAG)
-                == expected_inheritance
+            && observations[0].ace_flags == expected_inheritance
             && observations[0].mask == expected_mask)
     }
 
@@ -5079,11 +5138,15 @@ pub mod windows {
                     ));
                 }
                 let existing = sid_ace_observations(psid, path)?;
+                if applicable_shared_rx_deny(&existing) {
+                    return Ok(super::SandboxOrdinaryAccessPreflight::ConflictingExisting);
+                }
                 if existing.is_empty() {
                     return Ok(super::SandboxOrdinaryAccessPreflight::Absent);
                 }
                 if existing.iter().any(|ace| {
                     allow_ace_type(ace.ace_type)
+                        && ace.ace_flags & 0x08 == 0
                         && ace.mask & SANDBOX_SHARED_READ_EXECUTE_MASK
                             == SANDBOX_SHARED_READ_EXECUTE_MASK
                         && ace.mask & BROAD_WRITE_AUTHORITY_MASK == 0
@@ -5095,6 +5158,126 @@ pub mod windows {
             LocalFree(psid as HLOCAL);
             result
         }
+    }
+
+    pub(crate) fn sandbox_metadata_visibility(launch: &DedicatedUserLaunch, paths: &[String]) -> Result<Vec<bool>, String> {
+        unsafe {
+            let token = logon_sandbox_account(launch).map_err(|error| error.to_string())?;
+            let guard = SandboxImpersonationGuard::begin(token.raw())?;
+            let result = paths.iter().map(|path| {
+                let attributes = windows_sys::Win32::Storage::FileSystem::GetFileAttributesW(wide_null_str(path).as_ptr());
+                if attributes != u32::MAX { return Ok(true); }
+                let error = last_error();
+                if error == 5 { Ok(false) } else { Err(format!("ancestor metadata probe failed for {path}: {error}")) }
+            }).collect();
+            guard.finish()?;
+            result
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sandbox_private_content_probe(launch: &DedicatedUserLaunch, parent: &Path, sibling: &Path) -> Result<(bool, bool), String> {
+        unsafe {
+            let token = logon_sandbox_account(launch).map_err(|error| error.to_string())?;
+            let guard = SandboxImpersonationGuard::begin(token.raw())?;
+            let list = std::fs::read_dir(parent).is_ok();
+            let read = std::fs::read(sibling).is_ok();
+            guard.finish()?;
+            Ok((list, read))
+        }
+    }
+
+    pub(crate) fn change_sandbox_ancestor_metadata_ace(sid: &str, path: &str, add: bool, apply: bool) -> Result<(), String> {
+        unsafe {
+            let mut principal: PSID = null_mut();
+            if ConvertStringSidToSidW(wide_null_str(sid).as_ptr(), &mut principal) == 0 {
+                return Err(format!("invalid ancestor metadata SID: {}", last_error()));
+            }
+            let result = (|| {
+                let observations = sid_ace_observations(principal, path)?;
+                let exact = observations.len() == 1 && observations[0].ace_type == 0
+                    && observations[0].ace_flags == 0 && observations[0].mask == 0x80;
+                if !observations.is_empty() && !exact {
+                    return Err(format!("ancestor metadata ACL ownership changed for {path}; existing ACEs were preserved"));
+                }
+                if add {
+                    let mut descriptor = null_mut();
+                    let mut dacl: *mut ACL = null_mut();
+                    let code = GetNamedSecurityInfoW(wide_mut(path).as_mut_ptr(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
+                        null_mut(), null_mut(), &mut dacl, null_mut(), &mut descriptor);
+                    if code != 0 || dacl.is_null() {
+                        if !descriptor.is_null() { LocalFree(descriptor); }
+                        return Err(format!("read ancestor metadata DACL for {path}: {code}"));
+                    }
+                    let mut denied = false;
+                    for index in 0..(*dacl).AceCount {
+                        let mut ace = null_mut();
+                        if GetAce(dacl, index as u32, &mut ace) == 0 {
+                            LocalFree(descriptor);
+                            return Err("read ancestor metadata ACE failed".into());
+                        }
+                        let header = &*(ace as *const ACE_HEADER);
+                        let mask = *((ace as *const u8).add(4) as *const u32);
+                        if matches!(header.AceType, 1 | 6 | 10 | 12) && header.AceFlags & 0x08 == 0
+                            && mask & (0x80 | 0x90000000) != 0 { denied = true; }
+                    }
+                    LocalFree(descriptor);
+                    if denied { return Err(format!("explicit ancestor metadata deny preserved for {path}")); }
+                    if !apply { return Ok(()); }
+                    if !exact { set_metadata_dacl_without_propagation(principal, path, true)?; }
+                    let after = sid_ace_observations(principal, path)?;
+                    if after.len() != 1 || after[0].mask != 0x80 || after[0].ace_flags != 0 || after[0].ace_type != 0 {
+                        return Err("ancestor metadata grant was not the exact non-inheriting read-attributes ACE".into());
+                    }
+                } else if exact {
+                    set_metadata_dacl_without_propagation(principal, path, false)?;
+                    if !sid_ace_observations(principal, path)?.is_empty() { return Err("ancestor metadata ACE remains after cleanup".into()); }
+                }
+                Ok(())
+            })();
+            LocalFree(principal);
+            result
+        }
+    }
+
+    unsafe fn set_metadata_dacl_without_propagation(principal: PSID, path: &str, add: bool) -> Result<(), String> {
+        use windows_sys::Win32::Security::{GetSecurityDescriptorControl, InitializeSecurityDescriptor, SetSecurityDescriptorControl, SetSecurityDescriptorDacl, SetKernelObjectSecurity, SECURITY_DESCRIPTOR};
+        use windows_sys::Win32::Storage::FileSystem::{CreateFileW, OPEN_EXISTING};
+        let handle = CreateFileW(wide_null_str(path).as_ptr(), 0x60000, 7, null(), OPEN_EXISTING, 0x02200000, null_mut());
+        if handle == windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE { return Err(format!("open metadata directory ACL {path}: {}", last_error())); }
+        let handle = OwnedHandle(handle);
+        let mut descriptor = null_mut();
+        let mut dacl: *mut ACL = null_mut();
+        let code = GetSecurityInfo(handle.raw(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, null_mut(), null_mut(), &mut dacl, null_mut(), &mut descriptor);
+        if code != 0 || dacl.is_null() {
+            if !descriptor.is_null() { LocalFree(descriptor); }
+            return Err(format!("read metadata directory ACL {path}: {code}"));
+        }
+        let entry = EXPLICIT_ACCESS_W {
+            grfAccessPermissions: 0x80,
+            grfAccessMode: if add { GRANT_ACCESS } else { windows_sys::Win32::Security::Authorization::REVOKE_ACCESS },
+            grfInheritance: 0,
+            Trustee: TRUSTEE_W { pMultipleTrustee:null_mut(), MultipleTrusteeOperation:0, TrusteeForm:TRUSTEE_IS_SID,
+                TrusteeType:TRUSTEE_IS_UNKNOWN, ptstrName: principal.cast() },
+        };
+        let mut replacement: *mut ACL = null_mut();
+        let merged = SetEntriesInAclW(1, &entry, dacl, &mut replacement);
+        if merged != 0 { LocalFree(descriptor); return Err(format!("prepare metadata ACL {path}: {merged}")); }
+        let mut absolute: SECURITY_DESCRIPTOR = zeroed();
+        let pointer = &mut absolute as *mut _ as *mut c_void;
+        let mut control = 0u16;
+        let mut revision = 0;
+        let control_ok = GetSecurityDescriptorControl(descriptor, &mut control, &mut revision) != 0;
+        let ok = InitializeSecurityDescriptor(pointer, 1) != 0
+            && control_ok
+            && SetSecurityDescriptorDacl(pointer, 1, replacement, i32::from(control & 8 != 0)) != 0
+            && SetSecurityDescriptorControl(pointer, 0x1500, control & 0x1500) != 0
+            && SetKernelObjectSecurity(handle.raw(), DACL_SECURITY_INFORMATION, pointer) != 0;
+        let error = last_error();
+        LocalFree(replacement.cast());
+        LocalFree(descriptor);
+        if !ok { return Err(format!("set exact directory metadata ACL {path}: {error}")); }
+        Ok(())
     }
 
     pub(super) fn inspect_sandbox_private_git_read_execute_checked(
@@ -5117,11 +5300,15 @@ pub mod windows {
                     ));
                 }
                 let existing = sid_ace_observations(psid, path)?;
+                if applicable_shared_rx_deny(&existing) {
+                    return Ok(super::SandboxOrdinaryAccessPreflight::ConflictingExisting);
+                }
                 if existing.is_empty() {
                     return Ok(super::SandboxOrdinaryAccessPreflight::Absent);
                 }
                 if existing.iter().any(|ace| {
                     allow_ace_type(ace.ace_type)
+                        && ace.ace_flags & 0x08 == 0
                         && ace.mask & SANDBOX_SHARED_READ_EXECUTE_MASK
                             == SANDBOX_SHARED_READ_EXECUTE_MASK
                 }) {
@@ -5199,8 +5386,12 @@ pub mod windows {
                         ));
                     }
                     let existing = sid_ace_observations(psid, path)?;
+                    if applicable_shared_rx_deny(&existing) {
+                        return Err(format!("sandbox shared read/execute access is explicitly denied for {path}; refusing ACL changes"));
+                    }
                     let sufficient = existing.iter().any(|ace| {
                         allow_ace_type(ace.ace_type)
+                            && ace.ace_flags & 0x08 == 0
                             && ace.mask & SANDBOX_SHARED_READ_EXECUTE_MASK
                                 == SANDBOX_SHARED_READ_EXECUTE_MASK
                             && ace.mask & BROAD_WRITE_AUTHORITY_MASK == 0
@@ -5252,6 +5443,86 @@ pub mod windows {
             }
             LocalFree(psid as HLOCAL);
             Ok(report)
+        }
+    }
+
+    pub(crate) fn refresh_owned_shared_read_execute(sandbox_sid: &str, root: &str, executable: &str) -> Result<(), String> {
+        let sid = wide_null_str(sandbox_sid);
+        let mut psid: PSID = null_mut();
+        unsafe {
+            if ConvertStringSidToSidW(sid.as_ptr(), &mut psid) == 0 {
+                return Err(format!("invalid sandbox SID: {}", last_error()));
+            }
+            let result = (|| {
+                if !exact_owned_shared_read_execute_ace_scoped(psid, root, true)? {
+                    return Err("shared RX refresh requires the exact existing owned recursive ACE".to_string());
+                }
+                if path_everyone_has_write_authority(root)? {
+                    return Err("shared RX refresh refused: Everyone has write authority".to_string());
+                }
+                let canonical_root = std::fs::canonicalize(root)
+                    .map_err(|error| format!("canonicalize shared RX root {root}: {error}"))?;
+                let canonical_executable = std::fs::canonicalize(executable)
+                    .map_err(|error| format!("canonicalize shared RX executable {executable}: {error}"))?;
+                let relative = canonical_executable.strip_prefix(&canonical_root)
+                    .map_err(|_| "shared RX executable is outside the owned root".to_string())?;
+                if relative.as_os_str().is_empty() {
+                    return Err("shared RX executable must be a descendant of the owned root".to_string());
+                }
+                let mut current = std::path::PathBuf::from(root);
+                for component in relative.components() {
+                    current.push(component.as_os_str());
+                    let path = current.to_string_lossy();
+                    let metadata = std::fs::symlink_metadata(&current)
+                        .map_err(|error| format!("inspect shared RX descendant {path}: {error}"))?;
+                    if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                        return Err(format!("shared RX refresh refused reparse descendant: {path}"));
+                    }
+                    if path_everyone_has_write_authority(&path)? {
+                        return Err(format!("shared RX refresh refused Everyone-writable descendant: {path}"));
+                    }
+                    if !sid_ace_observations(psid, &path)?.is_empty() {
+                        match inspect_sandbox_shared_read_execute_checked(sandbox_sid, &path)? {
+                            super::SandboxOrdinaryAccessPreflight::SufficientExisting => continue,
+                            _ => return Err(format!("shared RX refresh refused conflicting descendant ACL: {path}")),
+                        }
+                    }
+                    let mut name = wide_mut(&path);
+                    let mut descriptor = null_mut();
+                    let mut dacl = null_mut();
+                    let status = GetNamedSecurityInfoW(name.as_mut_ptr(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
+                        null_mut(), null_mut(), &mut dacl, null_mut(), &mut descriptor);
+                    if status != ERROR_SUCCESS || descriptor.is_null() || dacl.is_null() {
+                        if !descriptor.is_null() { LocalFree(descriptor as HLOCAL); }
+                        return Err(format!("read shared RX descendant DACL failed for {path}: {status}"));
+                    }
+                    let mut control = 0u16;
+                    let mut revision = 0u32;
+                    let control_ok = windows_sys::Win32::Security::GetSecurityDescriptorControl(descriptor, &mut control, &mut revision) != 0;
+                    if !control_ok || control & windows_sys::Win32::Security::SE_DACL_PROTECTED != 0 {
+                        LocalFree(descriptor as HLOCAL);
+                        return Err(format!("shared RX refresh refused protected/unreadable descendant DACL: {path} (control_ok={control_ok}, flags={control:#06x})"));
+                    }
+                    // Force inheritance from the current parent after an atomic move.
+                    let status = SetNamedSecurityInfoW(name.as_mut_ptr(), SE_FILE_OBJECT,
+                        DACL_SECURITY_INFORMATION | windows_sys::Win32::Security::UNPROTECTED_DACL_SECURITY_INFORMATION,
+                        null_mut(), null_mut(), dacl, null_mut());
+                    LocalFree(descriptor as HLOCAL);
+                    if status != ERROR_SUCCESS {
+                        return Err(format!("refresh descendant inheritance failed for {path}: {status}"));
+                    }
+                    if inspect_sandbox_shared_read_execute_checked(sandbox_sid, &path)?
+                        != super::SandboxOrdinaryAccessPreflight::SufficientExisting {
+                        return Err(format!("shared RX inheritance did not reach descendant: {path}"));
+                    }
+                }
+                if !exact_owned_shared_read_execute_ace_scoped(psid, root, true)? {
+                    return Err("shared RX refresh changed the owned ACE shape".to_string());
+                }
+                Ok(())
+            })();
+            LocalFree(psid as HLOCAL);
+            result
         }
     }
 
@@ -5654,6 +5925,13 @@ pub mod windows {
     pub(super) fn workspace_grant_projection_paths_no_follow(
         root: &str,
     ) -> Result<Vec<String>, String> {
+        workspace_grant_projection_paths_no_follow_excluding(root, &[])
+    }
+
+    fn workspace_grant_projection_paths_no_follow_excluding(
+        root: &str,
+        excluded: &[PathBuf],
+    ) -> Result<Vec<String>, String> {
         let root_path = PathBuf::from(root);
         if !root_path.is_absolute() {
             return Err(format!("workspace grant root is not absolute: {root}"));
@@ -5686,6 +5964,11 @@ pub mod windows {
                     )
                 })?;
                 let path = entry.path();
+                if excluded.iter().any(|protected| {
+                    crate::path_safety::contains(protected, &path)
+                }) {
+                    continue;
+                }
                 let metadata = std::fs::symlink_metadata(&path).map_err(|error| {
                     format!("inspect workspace grant descendant {}: {error}", path.display())
                 })?;
@@ -5720,15 +6003,31 @@ pub mod windows {
         root: &str,
         authorization: &crate::workspace_assignment::WorkspaceGrantAuthorization,
     ) -> Result<(), String> {
-        let projected = workspace_grant_projection_paths_no_follow(root)?;
+        let barriers = protected_barriers_for_ancestor_grant(root, authorization);
+        // Never project a SOURCE SID grant into a protected subtree or its
+        // dedicated sealed internal container. This also covers preexisting
+        // descendants that had custom DACLs before the ancestor was granted.
+        let projected = workspace_grant_projection_paths_no_follow_excluding(root, &barriers)?;
         let mut failures = Vec::new();
         for path in &projected {
             if let Err(error) = apply_source_file_grant(psid, path, authorization) {
-                failures.push(format!("{path}: {error}"));
+                // A concurrently removed Git/log artifact is no longer a
+                // grant target. Only an independently confirmed NotFound may
+                // be ignored; access-denied and reparse failures remain hard
+                // failures, as do any paths still present after the error.
+                if !matches!(std::fs::symlink_metadata(path), Err(ref missing) if missing.kind() == std::io::ErrorKind::NotFound) {
+                    failures.push(format!("{path}: {error}"));
+                }
             }
         }
         for path in &projected {
-            if !verify_workspace_source_grant_present(psid, path) {
+            if !verify_workspace_source_grant_present(psid, path, authorization) {
+                // The recursive snapshot is not a live lock on the Git
+                // working tree. Removed objects require no ACL; still-present
+                // objects must verify and may not silently fall back.
+                if matches!(std::fs::symlink_metadata(path), Err(ref missing) if missing.kind() == std::io::ErrorKind::NotFound) {
+                    continue;
+                }
                 failures.push(format!(
                     "{path}: workspace source grant was not present after recursive mutation"
                 ));
@@ -5773,7 +6072,9 @@ pub mod windows {
             .map_err(|refusal| format!("workspace source grant refused for {file_path}: {refusal}"))?;
         let metadata = std::fs::symlink_metadata(file_path)
             .map_err(|error| format!("inspect workspace source grant target {file_path}: {error}"))?;
-        let access_mask = if metadata.is_dir() {
+        let safe_delete_children = authorization.protected_descendants_of(file_path).is_empty()
+            && authorization.checkout_containers_beneath(file_path).is_empty();
+        let access_mask = if metadata.is_dir() && safe_delete_children {
             WORKSPACE_SOURCE_ACCESS_MASK
         } else {
             SANDBOX_ORDINARY_ACCESS_MASK
@@ -5781,7 +6082,10 @@ pub mod windows {
         apply_file_grant_mask(psid, file_path, access_mask)
     }
 
-    unsafe fn verify_workspace_source_grant_present(psid: PSID, file_path: &str) -> bool {
+    unsafe fn verify_workspace_source_grant_present(
+        psid: PSID, file_path: &str,
+        authorization: &crate::workspace_assignment::WorkspaceGrantAuthorization,
+    ) -> bool {
         let metadata = match std::fs::symlink_metadata(file_path) {
             Ok(metadata) => metadata,
             Err(_) => return false,
@@ -5789,7 +6093,9 @@ pub mod windows {
         if metadata.file_type().is_symlink() {
             return false;
         }
-        let expected_mask = if metadata.is_dir() {
+        let safe_delete_children = authorization.protected_descendants_of(file_path).is_empty()
+            && authorization.checkout_containers_beneath(file_path).is_empty();
+        let expected_mask = if metadata.is_dir() && safe_delete_children {
             WORKSPACE_SOURCE_ACCESS_MASK
         } else {
             SANDBOX_ORDINARY_ACCESS_MASK
@@ -5893,7 +6199,7 @@ pub mod windows {
         file_path: &str,
         desired_access: u32,
     ) -> Result<(bool, u32), String> {
-        let token = worker_strict_token(workspace_sid, None)?;
+        let token = worker_strict_token(workspace_sid, None, Path::new(file_path))?;
         diagnostic_file_access_check(token.raw(), Path::new(file_path), desired_access)
     }
 
@@ -6224,7 +6530,11 @@ pub mod windows {
     unsafe fn worker_strict_token(
         workspace_sid: &str,
         source_workspace_sid: Option<&str>,
+        cwd: &Path,
     ) -> Result<OwnedHandle, String> {
+        if let Some(token) = crate::native_broker::token_if_client(cwd, Some(workspace_sid), source_workspace_sid)? {
+            return Ok(OwnedHandle(token as HANDLE));
+        }
         let mut current = null_mut();
         let desired = TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY | TOKEN_QUERY | TOKEN_ADJUST_DEFAULT;
         if OpenProcessToken(GetCurrentProcess(), desired, &mut current) == 0 {
@@ -6479,16 +6789,18 @@ pub mod windows {
         host_handle: *mut c_void,
         target_stdio: [*mut c_void; 3],
     ) -> Result<RunnerTargetHandles, String> {
-        use windows_sys::Win32::Foundation::{DuplicateHandle, DUPLICATE_SAME_ACCESS};
+        use windows_sys::Win32::Foundation::{
+            CloseHandle, DuplicateHandle, DUPLICATE_SAME_ACCESS,
+        };
         use windows_sys::Win32::Security::{
             TOKEN_ADJUST_DEFAULT, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_QUERY,
         };
         use windows_sys::Win32::System::Threading::{
             CreateProcessAsUserW, DeleteProcThreadAttributeList, GetCurrentProcess,
-            InitializeProcThreadAttributeList, OpenProcessToken, UpdateProcThreadAttribute,
-            EXTENDED_STARTUPINFO_PRESENT, PROCESS_INFORMATION, STARTUPINFOEXW,
-            CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT,
-            STARTF_USESTDHANDLES,
+            InitializeProcThreadAttributeList, OpenProcessToken, TerminateProcess,
+            UpdateProcThreadAttribute, WaitForSingleObject, EXTENDED_STARTUPINFO_PRESENT,
+            PROCESS_INFORMATION, STARTUPINFOEXW, CREATE_NO_WINDOW, CREATE_SUSPENDED,
+            CREATE_UNICODE_ENVIRONMENT, STARTF_USESTDHANDLES,
         };
 
         const PROC_THREAD_ATTRIBUTE_HANDLE_LIST: u32 = 0x0002_0002;
@@ -6624,6 +6936,27 @@ pub mod windows {
                 return Err(format!(
                     "runner target spawn failed: {create_error} (restricted own primary token)"
                 ));
+            }
+            if let Some(shim_path) = request.shim_dll_path.as_deref() {
+                let shim_sha256 = request.shim_dll_sha256.as_deref().ok_or_else(|| {
+                    "runner received a MSYS shim path without its pinned hash".to_string()
+                })?;
+                let staged = crate::msys_compat::StagedShim {
+                    dll_path: std::path::PathBuf::from(shim_path),
+                    sha256: shim_sha256.to_string(),
+                    workspace_sid: request.workspace_sid.clone(),
+                };
+                if let Err(error) = crate::msys_compat::verify_and_inject(
+                    process_info.hProcess,
+                    &staged,
+                    &request.workspace_sid,
+                ) {
+                    let _ = TerminateProcess(process_info.hProcess, 137);
+                    let _ = WaitForSingleObject(process_info.hProcess, INFINITE);
+                    let _ = CloseHandle(process_info.hThread);
+                    let _ = CloseHandle(process_info.hProcess);
+                    return Err(format!("MSYS compatibility shim injection failed: {error}"));
+                }
             }
             // 4. Duplicate the target process/thread handles INTO the host
             //    process so the host owns the target. The host process
@@ -7675,7 +8008,146 @@ pub mod windows {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn ancestor_metadata_preflight_preserves_explicit_denies() {
+            let temp = tempfile::tempdir().unwrap();
+            let path = temp.path().to_string_lossy().into_owned();
+            let sid = make_random_capability_sid();
+            unsafe {
+                let mut principal = null_mut();
+                assert_ne!(ConvertStringSidToSidW(wide_null_str(&sid).as_ptr(), &mut principal), 0);
+                let mut descriptor = null_mut();
+                let mut dacl = null_mut();
+                assert_eq!(GetNamedSecurityInfoW(wide_mut(&path).as_mut_ptr(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
+                    null_mut(), null_mut(), &mut dacl, null_mut(), &mut descriptor), 0);
+                let entry = EXPLICIT_ACCESS_W { grfAccessPermissions:0x80, grfAccessMode:windows_sys::Win32::Security::Authorization::DENY_ACCESS,
+                    grfInheritance:0, Trustee:TRUSTEE_W { pMultipleTrustee:null_mut(), MultipleTrusteeOperation:0,
+                        TrusteeForm:TRUSTEE_IS_SID, TrusteeType:TRUSTEE_IS_UNKNOWN, ptstrName:principal.cast() } };
+                let mut replacement = null_mut();
+                assert_eq!(SetEntriesInAclW(1, &entry, dacl, &mut replacement), 0);
+                assert_eq!(SetNamedSecurityInfoW(wide_mut(&path).as_mut_ptr(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
+                    null_mut(), null_mut(), replacement, null_mut()), 0);
+                LocalFree(replacement.cast());
+                LocalFree(descriptor);
+                LocalFree(principal);
+            }
+            let before = crate::sandbox_account::named_security_info(temp.path()).unwrap();
+            assert!(change_sandbox_ancestor_metadata_ace(&sid, &path, true, false).is_err());
+            assert_eq!(crate::sandbox_account::named_security_info(temp.path()).unwrap(), before);
+        }
         use std::path::Path;
+
+        #[test]
+        fn owned_recursive_rx_refresh_repairs_atomically_moved_executable_without_widening_root() {
+            let temporary = tempfile::tempdir().unwrap();
+            let root = temporary.path().join("tools");
+            let staging = temporary.path().join("update");
+            std::fs::create_dir_all(&root).unwrap();
+            std::fs::create_dir_all(&staging).unwrap();
+            let update = staging.join("runtime.exe");
+            std::fs::write(&update, b"updated executable").unwrap();
+            // This scenario exercises repair of inheritable ACLs; protected
+            // updater ACLs must remain a hard refusal requiring user repair.
+            unsafe {
+                let mut name = wide_mut(&update.to_string_lossy());
+                let mut descriptor = null_mut();
+                let mut dacl = null_mut();
+                assert_eq!(GetNamedSecurityInfoW(name.as_mut_ptr(), SE_FILE_OBJECT,
+                    DACL_SECURITY_INFORMATION, null_mut(), null_mut(), &mut dacl,
+                    null_mut(), &mut descriptor), ERROR_SUCCESS);
+                assert_eq!(SetNamedSecurityInfoW(name.as_mut_ptr(), SE_FILE_OBJECT,
+                    DACL_SECURITY_INFORMATION | windows_sys::Win32::Security::UNPROTECTED_DACL_SECURITY_INFORMATION,
+                    null_mut(), null_mut(), dacl, null_mut()), ERROR_SUCCESS);
+                LocalFree(descriptor as HLOCAL);
+            }
+            let sid = generate_workspace_sid();
+            let root_text = root.to_string_lossy().into_owned();
+            let grant = ensure_sandbox_shared_read_execute_checked_scoped(&sid, &[root_text.clone()], true).unwrap();
+            assert!(grant.failures.is_empty());
+            let executable = root.join("runtime.exe");
+            std::fs::rename(update, &executable).unwrap();
+            let executable = executable.to_string_lossy().into_owned();
+            assert_eq!(inspect_sandbox_shared_read_execute_checked(&sid, &executable).unwrap(), super::super::SandboxOrdinaryAccessPreflight::Absent);
+            for _ in 0..2 {
+                refresh_owned_shared_read_execute(&sid, &root_text, &executable).unwrap();
+                assert_eq!(inspect_sandbox_shared_read_execute_checked(&sid, &executable).unwrap(), super::super::SandboxOrdinaryAccessPreflight::SufficientExisting);
+                assert!(sandbox_shared_read_execute_owned_shape_present_scoped(&sid, &root_text, true).unwrap());
+            }
+            assert!(refresh_owned_shared_read_execute(&sid, staging.to_str().unwrap(), &executable).is_err(), "an unowned root must not be changed");
+            let protected_update = staging.join("protected.exe");
+            std::fs::write(&protected_update, b"protected updater").unwrap();
+            unsafe {
+                let mut name = wide_mut(&protected_update.to_string_lossy());
+                let mut descriptor = null_mut();
+                let mut dacl = null_mut();
+                assert_eq!(GetNamedSecurityInfoW(name.as_mut_ptr(), SE_FILE_OBJECT,
+                    DACL_SECURITY_INFORMATION, null_mut(), null_mut(), &mut dacl,
+                    null_mut(), &mut descriptor), ERROR_SUCCESS);
+                assert_eq!(SetNamedSecurityInfoW(name.as_mut_ptr(), SE_FILE_OBJECT,
+                    DACL_SECURITY_INFORMATION | windows_sys::Win32::Security::PROTECTED_DACL_SECURITY_INFORMATION,
+                    null_mut(), null_mut(), dacl, null_mut()), ERROR_SUCCESS);
+                LocalFree(descriptor as HLOCAL);
+            }
+            let protected_executable = root.join("protected.exe");
+            std::fs::rename(protected_update, &protected_executable).unwrap();
+            let protected_executable = protected_executable.to_string_lossy().into_owned();
+            assert_eq!(inspect_sandbox_shared_read_execute_checked(&sid, &protected_executable).unwrap(), super::super::SandboxOrdinaryAccessPreflight::Absent);
+            let original_protection = crate::sandbox_account::named_security_info(Path::new(&protected_executable)).unwrap();
+            assert!(refresh_owned_shared_read_execute(&sid, &root_text, &protected_executable)
+                .unwrap_err().contains("protected/unreadable descendant DACL"));
+            assert_eq!(crate::sandbox_account::named_security_info(Path::new(&protected_executable)).unwrap(), original_protection);
+            assert_eq!(inspect_sandbox_shared_read_execute_checked(&sid, &protected_executable).unwrap(), super::super::SandboxOrdinaryAccessPreflight::Absent);
+
+            let nested = root.join("bin");
+            std::fs::create_dir(&nested).unwrap();
+            let nested_update = staging.join("nested.exe");
+            std::fs::write(&nested_update, b"nested updater").unwrap();
+            unsafe {
+                let mut name = wide_mut(&nested_update.to_string_lossy());
+                let mut descriptor = null_mut();
+                let mut dacl = null_mut();
+                assert_eq!(GetNamedSecurityInfoW(name.as_mut_ptr(), SE_FILE_OBJECT,
+                    DACL_SECURITY_INFORMATION, null_mut(), null_mut(), &mut dacl,
+                    null_mut(), &mut descriptor), ERROR_SUCCESS);
+                assert_eq!(SetNamedSecurityInfoW(name.as_mut_ptr(), SE_FILE_OBJECT,
+                    DACL_SECURITY_INFORMATION | windows_sys::Win32::Security::UNPROTECTED_DACL_SECURITY_INFORMATION,
+                    null_mut(), null_mut(), dacl, null_mut()), ERROR_SUCCESS);
+                LocalFree(descriptor as HLOCAL);
+            }
+            let nested_executable = nested.join("nested.exe");
+            std::fs::rename(nested_update, &nested_executable).unwrap();
+            let nested_executable = nested_executable.to_string_lossy().into_owned();
+            assert_eq!(inspect_sandbox_shared_read_execute_checked(&sid, &nested_executable).unwrap(), super::super::SandboxOrdinaryAccessPreflight::Absent);
+            refresh_owned_shared_read_execute(&sid, &root_text, &nested_executable).unwrap();
+            assert_eq!(inspect_sandbox_shared_read_execute_checked(&sid, &nested_executable).unwrap(), super::super::SandboxOrdinaryAccessPreflight::SufficientExisting);
+            let revoke = revoke_owned_sandbox_shared_read_execute_checked_scoped(&sid, &[root_text], true).unwrap();
+            assert!(revoke.failures.is_empty());
+            assert_eq!(inspect_sandbox_shared_read_execute_checked(&sid, &executable).unwrap(), super::super::SandboxOrdinaryAccessPreflight::Absent);
+            assert_eq!(inspect_sandbox_shared_read_execute_checked(&sid, &nested_executable).unwrap(), super::super::SandboxOrdinaryAccessPreflight::Absent);
+        }
+
+        #[test]
+        fn shared_rx_inspection_rejects_matching_deny_before_allow() {
+            use windows_sys::Win32::Security::{Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW, SetFileSecurityW, PROTECTED_DACL_SECURITY_INFORMATION};
+            let temporary = tempfile::tempdir().unwrap();
+            let file = temporary.path().join("runtime.exe");
+            std::fs::write(&file, "disposable").unwrap();
+            let sid = generate_workspace_sid();
+            let owner = crate::sandbox_account::current_process_user_sid().unwrap();
+            let sddl = wide_null_str(&format!("D:P(D;;FRFX;;;{sid})(A;;FA;;;{owner})(A;;FA;;;SY)(A;;FRFX;;;{sid})"));
+            unsafe {
+                let mut descriptor = null_mut();
+                assert_ne!(ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), 1, &mut descriptor, null_mut()), 0);
+                let result = SetFileSecurityW(wide_null(file.as_os_str()).as_ptr(), DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, descriptor);
+                LocalFree(descriptor as HLOCAL);
+                assert_ne!(result, 0);
+            }
+            assert_eq!(inspect_sandbox_shared_read_execute_checked(&sid, file.to_str().unwrap()).unwrap(), super::super::SandboxOrdinaryAccessPreflight::ConflictingExisting);
+            assert_eq!(inspect_sandbox_private_git_read_execute_checked(&sid, file.to_str().unwrap()).unwrap(), super::super::SandboxOrdinaryAccessPreflight::ConflictingExisting);
+            let grant = ensure_sandbox_shared_read_execute_checked_scoped(&sid, &[file.to_string_lossy().into_owned()], false).unwrap();
+            assert_eq!(grant.failures.len(), 1, "a deny must never be reinterpreted as an existing usable RX grant");
+        }
 
         fn decode_wide_null(value: &[u16]) -> String {
             let end = value.iter().position(|unit| *unit == 0).unwrap_or(value.len());
@@ -8484,7 +8956,7 @@ mod f3_dedicated_user_elevation_regressions {
             .expect("the non-dedicated lanes still spawn host-side");
         let between = &after[..first_spawn];
         assert!(
-            between.contains("} else if strict_workspace_sid.is_some() {"),
+            between.contains("} else {") && between.contains("if let Some(token) = token.as_ref()"),
             "host-side CreateProcessAsUserW must be reachable only on a NON-dedicated lane"
         );
     }
@@ -8943,6 +9415,77 @@ mod f3_dedicated_user_elevation_regressions {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn chromium_containment_guidance_requires_specific_native_evidence() {
+        let diagnostic = "FATAL:mojo/public/cpp/platform/platform_channel.cc:108 Check failed: Access is denied. (0x5)";
+        let guidance = super::chromium_containment_guidance(true, 0x80000003, diagnostic).unwrap();
+        assert!(guidance.contains("Inform the user"));
+        assert!(guidance.contains("No host retry"));
+        assert!(super::chromium_containment_guidance(true, 0x80000003, &diagnostic.replace('/', "\\")).is_some());
+        assert!(super::chromium_containment_guidance(false, 0x80000003, diagnostic).is_none());
+        assert!(super::chromium_containment_guidance(true, 0, diagnostic).is_none());
+        for unrelated in ["electron.exe breakpoint 0x80000003", "render-process-gone: launch-failed 49", "Access is denied", "mojo/public/cpp/platform/platform_channel.cc:108 unrelated assertion"] {
+            assert!(super::chromium_containment_guidance(true, 0x80000003, unrelated).is_none(), "{unrelated}");
+        }
+    }
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "child probe invoked by execution security tests"]
+    fn windows_execution_security_probe() {
+        use windows_sys::Win32::{Foundation::CloseHandle, Security::{IsTokenRestricted, TOKEN_QUERY}, System::Threading::{GetCurrentProcess, OpenProcessToken}};
+        let mut token = std::ptr::null_mut();
+        assert_ne!(unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }, 0);
+        let restricted = unsafe { IsTokenRestricted(token) } != 0;
+        unsafe { CloseHandle(token); }
+        let mut child = std::process::Command::new(std::env::var_os("COMSPEC").unwrap());
+        crate::windows_spawn::mark_no_window(&mut child);
+        let child = child.args(["/d", "/c", "echo child-ok"]).output().unwrap();
+        assert!(child.status.success());
+        assert!(String::from_utf8_lossy(&child.stdout).contains("child-ok"));
+        unsafe {
+            use ::windows::{core::w, Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_OVERLAPPEDWINDOW}};
+            let window = CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!("Execution probe"),
+                WS_OVERLAPPEDWINDOW, 0, 0, 1, 1, None, None, None, None).unwrap();
+            DestroyWindow(window).unwrap();
+        }
+        let output = std::env::var_os("CD_EXECUTION_PROBE_OUTPUT").map(PathBuf::from);
+        if let Some(output) = output {
+            std::fs::write(output, "authorized-write").unwrap();
+        }
+        println!("execution-security-probe:{}", serde_json::json!({
+            "restricted": restricted,
+            "userSid": crate::sandbox_account::current_process_user_sid().unwrap(),
+            "temp": std::env::var("TEMP").ok(),
+            "nativeBrokerConfigured": std::env::var_os("CODE_DWELLER_NATIVE_BROKER_ENDPOINT").is_some(),
+        }));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_host_execution_preserves_token_and_authorized_capability() {
+        let cwd = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let written = outside.path().join("result.txt");
+        let output = super::spawn_agent_program_blocking_with_sink_identity_and_lifecycle(
+            std::env::current_exe().unwrap(),
+            vec!["--exact".into(), "agent_subprocess::tests::windows_execution_security_probe".into(), "--ignored".into(), "--nocapture".into()],
+            cwd.path().to_path_buf(),
+            vec![("CD_EXECUTION_PROBE_OUTPUT".into(), written.to_string_lossy().into_owned())],
+            Box::new(std::io::empty()), Some(std::time::Duration::from_secs(20)),
+            None, None, None, None,
+        ).unwrap();
+        assert_eq!(output.exit_code, Some(0), "{output:?}");
+        assert!(output.stdout.contains("\"restricted\":false"), "{output:?}");
+        assert!(output.stdout.contains(&crate::sandbox_account::current_process_user_sid().unwrap()), "{output:?}");
+        assert_eq!(std::fs::read_to_string(written).unwrap(), "authorized-write");
+        assert_eq!(output.containment, "agent-host-windows-user-token");
+        let security = output.execution_security.unwrap();
+        assert_eq!(security["tokenRestricted"], false);
+        assert_eq!(security["launchMechanism"], "CreateProcessW");
+        assert_eq!(security["failureClassification"], "success");
+        assert_eq!(security["creationFlags"].as_u64().unwrap() & 0x0008_0000, 0x0008_0000);
+    }
+
     #[cfg(windows)]
     #[test]
     fn process_exit_is_observed_before_output_finishes_draining() {
@@ -9249,7 +9792,7 @@ mod tests {
     #[test]
     fn soul_boot_paths_are_not_phase_five_persistence_surfaces() {
         let command =
-            "powershell -Command \"Set-Content E:\\code_dweller_tauri_dev\\boot\\CAVEMAN.md x\"";
+            "powershell -Command \"Set-Content E:\\sample_project\\boot\\CAVEMAN.md x\"";
         assert_eq!(
             decision(command),
             ContainmentDecision::AllowContained(ContainmentProfile::AgentDefault)
@@ -9361,7 +9904,7 @@ mod tests {
 
     #[cfg(windows)]
     #[tokio::test]
-    async fn windows_restricted_runner_executes_normal_dev_command() {
+    async fn windows_host_runner_executes_normal_dev_command() {
         let output = match spawn_agent_shell(
             "Write-Output cd-agent-ok".to_string(),
             std::env::current_dir().expect("current dir"),
@@ -9377,14 +9920,8 @@ mod tests {
 
         assert_eq!(output.exit_code, Some(0));
         assert!(output.stdout.contains("cd-agent-ok"));
-        assert!(matches!(
-            output.containment,
-            "agent-default-windows-restricted-token"
-                | "agent-default-windows-restriction-unavailable"
-        ));
-        if output.containment == "agent-default-windows-restriction-unavailable" {
-            assert!(output.containment_warning.is_some());
-        }
+        assert_eq!(output.containment, "agent-host-windows-user-token");
+        assert!(output.containment_warning.is_none());
     }
 
     #[cfg(windows)]
@@ -9502,8 +10039,12 @@ mod tests {
         std::fs::write(&source, b"approved-runtime").unwrap();
 
         project_agent_executable(&source, &destination).unwrap();
-        std::fs::write(&destination, b"changed-copy").unwrap();
-        assert_eq!(std::fs::read(&source).unwrap(), b"approved-runtime");
+        // A projected executable is deliberately DENY-write protected for the
+        // restricted runner. Mutate the original instead: only a real copy
+        // will retain the verified bytes at the protected destination.
+        std::fs::write(&source, b"changed-source").unwrap();
+        assert_eq!(std::fs::read(&source).unwrap(), b"changed-source");
+        assert_eq!(std::fs::read(&destination).unwrap(), b"approved-runtime");
     }
 
     #[test]
@@ -9515,12 +10056,38 @@ mod tests {
         std::fs::write(&first, vec![b'A'; 1_048_576]).unwrap();
         std::fs::write(&second, vec![b'B'; 1_048_576]).unwrap();
 
-        std::thread::scope(|scope| {
-            for source in [&first, &second, &first, &second] {
-                let destination = destination.clone();
-                scope.spawn(move || project_agent_executable(source, &destination).unwrap());
-            }
+        let broker_client = std::env::var_os("CODE_DWELLER_NATIVE_BROKER_ENDPOINT").is_some();
+        let results = std::thread::scope(|scope| {
+            let workers = [&first, &second, &first, &second]
+                .into_iter()
+                .map(|source| {
+                    let destination = destination.clone();
+                    scope.spawn(move || project_agent_executable(source, &destination))
+                })
+                .collect::<Vec<_>>();
+            workers.into_iter().map(|worker| worker.join().unwrap()).collect::<Vec<_>>()
         });
+
+        if broker_client {
+            // A restricted caller has no authority to replace an already
+            // protected executable with different bytes, even from another
+            // source inside its writable workspace. The first publication
+            // must succeed; simultaneous competing publications may be
+            // refused, without ever publishing partial bytes.
+            assert!(results.iter().any(Result::is_ok), "{results:?}");
+            for result in results {
+                if let Err(error) = result {
+                    assert!(
+                        error.contains("native_broker_authority_denied: existing executable differs")
+                            || error.contains("native_broker_authority_denied: destination already exists"),
+                        "unexpected broker publication failure: {error}"
+                    );
+                }
+            }
+        } else {
+            // Unrestricted host-side refresh is allowed and remains atomic.
+            assert!(results.iter().all(Result::is_ok), "{results:?}");
+        }
 
         let published = std::fs::read(destination).unwrap();
         assert!(
@@ -9561,20 +10128,16 @@ mod tests {
 
         project_agent_executable(&source, &destination).unwrap();
 
-        let cmd = format!(
-            "Remove-Item -Path '{}' -Force; Set-Content -Path '{}' -Value 'hacked'",
-            destination.display(),
-            destination.display()
-        );
+        let sid = generate_worker_workspace_sid().unwrap();
+        let output = spawn_agent_program_strict_blocking_with_sink_and_identity(
+            PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join(r"System32\cmd.exe"),
+            vec!["/d".into(), "/c".into(), r"echo attempted & echo hacked > flint-bin\runtime.exe".into()],
+            temp.path().to_path_buf(), Vec::new(), Box::new(std::io::empty()),
+            Some(std::time::Duration::from_secs(10)), None, &sid, None, None, None, None,
+        ).unwrap();
+        assert!(output.stdout.contains("attempted"), "the contained program must actually start: {output:?}");
 
-        let output = match spawn_agent_shell(cmd, temp.path().to_path_buf(), Vec::new()).await {
-            Ok(output) => output,
-            Err(AgentSubprocessError::Runtime(message))
-                if message.contains("CreateRestrictedToken failed: 87") => return,
-            Err(error) => panic!("restricted command executes: {error}"),
-        };
-
-        assert_ne!(output.exit_code, Some(0), "restricted runner must fail to overwrite/delete destination");
+        assert_ne!(output.exit_code, Some(0), "the restricted probe must prove write denial: {output:?}");
         assert_eq!(std::fs::read(&destination).unwrap(), b"protected-executable-bytes");
     }
 
@@ -9820,9 +10383,11 @@ mod tests {
             // Assignment-bound authorization: the workspace SID ACE may be
             // added only to a path the assignment says is writable. Host
             // surfaces are refused before any security API runs.
-            let assignment = ResolvedExecutionAssignment {
+            let mut assignment = ResolvedExecutionAssignment {
                 owner_session_id: "sess-grant-gate".to_string(),
                 owner_kind: AssignmentOwnerKind::DelegatedRun,
+                parent_session_id: None,
+                additional_capability_source_session: None,
                 process_owner: "sess-grant-gate".to_string(),
                 project_id: None,
                 workspace: WorkspaceRef {
@@ -9863,6 +10428,78 @@ mod tests {
             // Unassigned arbitrary path: refused.
             assert!(auth.authorize_path("C:\\Users\\x").is_err());
             assert!(auth.authorize_path("E:\\unrelated").is_err());
+
+            // Physical Windows ACL regression: the parent and ordinary
+            // sibling are writable while the nested isolated checkout never
+            // receives this owner's inheritable workspace SID ACE.
+            let temp = tempfile::tempdir().unwrap();
+            let parent = temp.path().join("project");
+            let sibling = parent.join("src");
+            let protected = parent.join(".codedweller").join("worker-roots")
+                .join("p-1234").join("sess-private").join("checkout");
+            std::fs::create_dir_all(&sibling).unwrap();
+            std::fs::create_dir_all(&protected).unwrap();
+            let root_text = parent.to_string_lossy().to_string();
+            assignment.base_workspace_root = root_text.clone();
+            assignment.effective_root = root_text.clone();
+            assignment.authorized_source_scope = root_text.clone();
+            assignment.writable_scopes = vec![root_text.clone()];
+            assignment.protected_roots = vec![protected.to_string_lossy().to_string()];
+            let auth = WorkspaceGrantAuthorization::from_assignment(&assignment)
+                .expect("ancestor is writable even though it contains a protected checkout");
+            assert!(auth.authorize_path(&sibling.join("main.rs").to_string_lossy()).is_ok());
+            assert!(auth.authorize_path(&protected.join("secret.rs").to_string_lossy()).is_err());
+            let sid = windows::generate_workspace_sid();
+            let granted = windows::apply_workspace_grants_checked(&sid, &[root_text.clone()], &auth)
+                .expect("checked parent SID grant");
+            assert!(granted.failures.is_empty(), "{:#?}", granted.failures);
+            unsafe {
+                assert!(windows::sid_has_broad_write_authority_for_test(&sid, &root_text).unwrap());
+                assert!(!windows::sid_has_broad_write_authority_for_test(
+                    &sid, &protected.to_string_lossy()).unwrap(),
+                    "protected checkout must not inherit the foreign workspace SID's write ACE");
+                assert!(!windows::sid_has_broad_write_authority_for_test(
+                    &sid, &parent.join(".codedweller").to_string_lossy()).unwrap(),
+                    "the isolated checkout container must not be deletable via a foreign SID");
+                assert!(windows::sid_has_broad_write_authority_for_test(
+                    &sid, &sibling.to_string_lossy()).unwrap(),
+                    "ordinary sibling must keep inherited write access");
+            }
+            let revoked = windows::revoke_workspace_grants_checked(&sid, &[root_text]).unwrap();
+            assert!(revoked.failures.is_empty(), "{:#?}", revoked.failures);
+
+            // Future managed checkouts: no protected child record exists yet.
+            // The owned worker container must be reserved and sealed BEFORE
+            // the parent is granted, so a future checkout cannot inherit it.
+            let future_fixture = tempfile::tempdir().unwrap();
+            let future_project = future_fixture.path().join("future-project");
+            std::fs::create_dir_all(&future_project).unwrap();
+            let future_root = future_project.to_string_lossy().to_string();
+            assignment.base_workspace_root = future_root.clone();
+            assignment.effective_root = future_root.clone();
+            assignment.authorized_source_scope = future_root.clone();
+            assignment.writable_scopes = vec![future_root.clone()];
+            assignment.protected_roots.clear();
+            let data_root = future_project.join(".codedweller");
+            let paths = crate::paths::CodeDwellerPaths::from_roots(
+                data_root.clone(), "test".to_string(), future_fixture.path().join("source")
+            );
+            let future_auth = WorkspaceGrantAuthorization::for_execution_containment(&paths, &assignment)
+                .expect("future checkout container is known to the grant authorizer");
+            let future_sid = windows::generate_workspace_sid();
+            let applied = windows::apply_workspace_grants_checked(
+                &future_sid, &[future_root.clone()], &future_auth
+            ).unwrap();
+            assert!(applied.failures.is_empty(), "{:#?}", applied.failures);
+            let next_checkout = data_root.join("worker-roots").join("project").join("next-run").join("checkout");
+            std::fs::create_dir_all(&next_checkout).unwrap();
+            unsafe {
+                assert!(!windows::sid_has_broad_write_authority_for_test(
+                    &future_sid, &next_checkout.to_string_lossy()).unwrap(),
+                    "future isolated checkouts must not inherit previously granted parent write SIDs");
+            }
+            let cleanup = windows::revoke_workspace_grants_checked(&future_sid, &[future_root]).unwrap();
+            assert!(cleanup.failures.is_empty(), "{:#?}", cleanup.failures);
         }
 
         #[test]

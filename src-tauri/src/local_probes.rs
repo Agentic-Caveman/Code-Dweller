@@ -316,26 +316,32 @@ pub(crate) async fn http_request(args: &BTreeMap<String, Value>) -> Result<Value
 /// A digest rather than a timestamp alone, because mtime lies: a build that
 /// rewrites a file with identical bytes bumps mtime, and an editor that restores a
 /// mtime hides a real change.
-fn file_snapshot(path: &std::path::Path) -> Result<Value, String> {
-    let metadata = std::fs::metadata(path).map_err(|error| format!("{}: {error}", path.display()))?;
+fn file_snapshot(path: &std::path::Path, metadata: &std::fs::Metadata) -> Value {
     let modified_ms = metadata
         .modified()
         .ok()
         .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|delta| delta.as_millis() as u64);
-    Ok(json!({
+    json!({
         "path": path.to_string_lossy(),
         "exists": true,
         "isDirectory": metadata.is_dir(),
         "sizeBytes": metadata.len(),
         "modifiedMs": modified_ms,
-    }))
+    })
 }
 
-fn digest_of(path: &std::path::Path) -> Option<String> {
+fn digest_of(file: &mut std::fs::File) -> Result<String, String> {
     use sha2::{Digest, Sha256};
-    let bytes = std::fs::read(path).ok()?;
-    Some(format!("{:x}", Sha256::digest(&bytes)))
+    use std::io::Read;
+    let mut digest = Sha256::new();
+    let mut buffer = [0u8; 65536];
+    loop {
+        let count = file.read(&mut buffer).map_err(|error| format!("read watch snapshot: {error}"))?;
+        if count == 0 { break; }
+        digest.update(&buffer[..count]);
+    }
+    Ok(format!("{:x}", digest.finalize()))
 }
 
 fn resolved_target(
@@ -356,20 +362,26 @@ fn resolved_target(
 pub(crate) fn watch_file(
     args: &BTreeMap<String, Value>,
     paths: &crate::paths::CodeDwellerPaths,
+    host: &dyn crate::flint::host::FlintHost,
 ) -> Result<Value, String> {
     let target = resolved_target(args, paths)?;
-    if !target.exists() {
-        return Ok(json!({ "path": target.to_string_lossy(), "exists": false }));
-    }
-    if target.is_dir() {
+    let mut file = match crate::flint::search::open_read(host, &target) {
+        Ok(file) => file,
+        Err(error) if error.io_failure == Some(crate::flint::IoFailure::NotFound) => {
+            return Ok(json!({ "path": target.to_string_lossy(), "exists": false }));
+        }
+        Err(error) => return Err(error.to_string()),
+    };
+    let metadata = file.metadata().map_err(|error| format!("{}: {error}", target.display()))?;
+    if metadata.is_dir() {
         return Err(format!(
             "{} is a directory; use watch_directory",
             target.display()
         ));
     }
-    let mut snapshot = file_snapshot(&target)?;
+    let mut snapshot = file_snapshot(&target, &metadata);
     if let Some(object) = snapshot.as_object_mut() {
-        object.insert("digest".to_string(), json!(digest_of(&target)));
+        object.insert("digest".to_string(), json!(digest_of(&mut file)?));
     }
     Ok(snapshot)
 }
@@ -379,22 +391,33 @@ pub(crate) fn watch_file(
 pub(crate) fn watch_directory(
     args: &BTreeMap<String, Value>,
     paths: &crate::paths::CodeDwellerPaths,
+    host: &dyn crate::flint::host::FlintHost,
 ) -> Result<Value, String> {
     use sha2::{Digest, Sha256};
     let target = resolved_target(args, paths)?;
-    if !target.exists() {
-        return Ok(json!({ "path": target.to_string_lossy(), "exists": false }));
-    }
-    if !target.is_dir() {
+    let file = match crate::flint::search::open_read(host, &target) {
+        Ok(file) => file,
+        Err(error) if error.io_failure == Some(crate::flint::IoFailure::NotFound) => {
+            return Ok(json!({ "path": target.to_string_lossy(), "exists": false }));
+        }
+        Err(error) => return Err(error.to_string()),
+    };
+    let metadata = file.metadata().map_err(|error| format!("{}: {error}", target.display()))?;
+    if !metadata.is_dir() {
         return Err(format!("{} is not a directory; use watch_file", target.display()));
     }
 
     let mut entries: Vec<Value> = Vec::new();
+    let tree = crate::flint::search::open_read_tree(host, &target).map_err(|error| error.to_string())?;
+    let mut skipped = 0usize;
     // Sorted, so the digest is stable across filesystem enumeration order.
     let mut rows: Vec<(String, u64, Option<u64>, bool)> = Vec::new();
-    for entry in std::fs::read_dir(&target).map_err(|error| format!("{}: {error}", target.display()))? {
-        let Ok(entry) = entry else { continue };
-        let Ok(metadata) = entry.metadata() else { continue };
+    for entry in tree.read_dir(std::path::Path::new(".")).map_err(|error| error.to_string())? {
+        if entry.is_reparse() { skipped += 1; continue; }
+        let metadata = match tree.metadata(std::path::Path::new(&entry.file_name())) {
+            Ok(metadata) => metadata,
+            Err(_) => { skipped += 1; continue; }
+        };
         let modified_ms = metadata
             .modified()
             .ok()
@@ -427,6 +450,8 @@ pub(crate) fn watch_directory(
         "path": target.to_string_lossy(),
         "exists": true,
         "entryCount": entries.len(),
+        "complete": skipped == 0,
+        "skippedEntryCount": skipped,
         "entriesDigest": format!("{:x}", hasher.finalize()),
         "entries": entries,
     }))
@@ -435,6 +460,14 @@ pub(crate) fn watch_directory(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn watch_file(args: &BTreeMap<String, Value>, paths: &crate::paths::CodeDwellerPaths) -> Result<Value, String> {
+        super::watch_file(args, paths, &crate::flint::host::StandaloneHost::new())
+    }
+
+    fn watch_directory(args: &BTreeMap<String, Value>, paths: &crate::paths::CodeDwellerPaths) -> Result<Value, String> {
+        super::watch_directory(args, paths, &crate::flint::host::StandaloneHost::new())
+    }
 
     fn args(pairs: &[(&str, Value)]) -> BTreeMap<String, Value> {
         pairs
@@ -542,6 +575,42 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_digest_includes_bytes_beyond_the_first_buffer() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = probe_paths(dir.path());
+        let file = dir.path().join("large.bin");
+        let mut bytes = vec![b'a'; 65537];
+        std::fs::write(&file, &bytes).unwrap();
+        let input = args(&[("path", json!("large.bin"))]);
+        let first = watch_file(&input, &paths).unwrap()["digest"].clone();
+        bytes[65536] = b'b';
+        std::fs::write(&file, bytes).unwrap();
+        assert_ne!(watch_file(&input, &paths).unwrap()["digest"], first);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn watch_directory_does_not_follow_an_outside_junction() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("workspace");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("private.txt"), "private").unwrap();
+        let mut junction = std::process::Command::new("cmd.exe");
+        crate::windows_spawn::mark_no_window(&mut junction);
+        let output = junction.args(["/d", "/c", "mklink", "/J"])
+            .arg(root.join("link")).arg(&outside).output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let snapshot = watch_directory(&args(&[("path", json!("."))]), &probe_paths(&root)).unwrap();
+        assert_eq!(snapshot["entryCount"], 0);
+        assert_eq!(snapshot["complete"], false);
+        assert_eq!(snapshot["skippedEntryCount"], 1);
+        std::fs::remove_dir(root.join("link")).unwrap();
+        assert!(outside.join("private.txt").is_file());
+    }
+
+    #[test]
     fn a_directory_digest_moves_on_add_remove_and_resize() {
         let dir = tempfile::tempdir().unwrap();
         let paths = probe_paths(dir.path());
@@ -558,6 +627,15 @@ mod tests {
 
         std::fs::remove_file(dir.path().join("a.txt")).unwrap();
         assert_eq!(snapshot()["entriesDigest"], empty);
+    }
+
+    #[test]
+    fn watch_directory_can_snapshot_an_authorized_volume_root() {
+        let cwd = std::env::current_dir().unwrap();
+        let root = cwd.ancestors().last().unwrap();
+        let snapshot = watch_directory(&args(&[("path", json!(root))]), &probe_paths(root)).unwrap();
+        assert_eq!(snapshot["exists"], true);
+        assert!(snapshot["entryCount"].as_u64().is_some());
     }
 
     #[test]

@@ -722,25 +722,17 @@ pub fn tts_install_engine(
     paths: State<'_, CodeDwellerPaths>,
 ) -> CommandResult<()> {
     let paths = paths.inner().clone();
-    match request.engine.as_str() {
-        "parakeet" | "kokoro" => {
-            let kind = crate::voice_models::VoiceModelKind::from_engine_id(&request.engine)
-                .expect("validated engine id");
-            tauri::async_runtime::spawn_blocking(move || {
-                let _ = crate::voice_models::install_bundle(&app, &paths, kind);
-            });
-            Ok(())
-        }
-        "omnivoice" => {
-            tauri::async_runtime::spawn_blocking(move || {
-                let _ = crate::omnivoice_sidecar::install(&app, &paths);
-            });
-            Ok(())
-        }
-        other => Err(CommandError::ModelControlFailed(format!(
-            "engine {other} has no install flow"
-        ))),
-    }
+    let component = crate::deps_install::ManagedDependency::from_id(&request.engine)
+        .filter(|component| component.is_voice())
+        .ok_or_else(|| CommandError::ModelControlFailed(format!(
+            "engine {} has no managed install flow", request.engine
+        )))?;
+    // Compatibility command, now routed through the same managed installer
+    // and receipt/progress logic as the Integrations upgrade button.
+    tauri::async_runtime::spawn_blocking(move || {
+        let _ = crate::deps_install::install_voice_component(&app, &paths, component);
+    });
+    Ok(())
 }
 
 #[tauri::command]

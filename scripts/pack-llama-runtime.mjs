@@ -123,7 +123,7 @@ const ALLOWED_PATTERNS = [
   // Intel oneAPI runtime shipped in upstream's SYCL bundle. These are the
   // backend's dependencies, not optional extras -- dropping them was how an
   // earlier allow-list silently broke the SYCL lane.
-  /^(sycl8|sycl-ls|dnnl|libmmd|libiomp5md|libhwloc-15|svml_dispmd|pi_.*|ur_.*)\.(dll|exe)$/,
+  /^(sycl[0-9]+|sycl-ls|dnnl|libmmd|libiomp5md|libhwloc-15|svml_dispmd|pi_.*|ur_.*)\.(dll|exe)$/,
   /^mkl_[a-z0-9_.]+\.dll$/,
   /^(tbb12|tbbmalloc|tbbbind[a-z0-9_]*|tcm|tcmalloc|umf)\.dll$/,
   /^libsycl-[a-z0-9-]+\.spv$/,

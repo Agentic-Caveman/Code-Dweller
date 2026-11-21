@@ -82,6 +82,7 @@ pub enum RepairKind {
     UnwrapSingletonPlaceholderObject,
     UnwrapDegenerateMarkdownPathLink,
     RelationalDefault,
+    NormalizeIntegralNumber,
 }
 
 /// One repair applied at exactly one argument path.
@@ -149,6 +150,7 @@ pub struct ValidationIssue {
 pub enum IssueKind {
     MissingRequired,
     TypeMismatch,
+    OutOfRange,
     DegenerateMarkdownPath,
 }
 
@@ -163,6 +165,9 @@ impl ValidationIssue {
                     "{}: expected {}, received {}",
                     self.path, self.expected, self.actual
                 )
+            }
+            IssueKind::OutOfRange => {
+                format!("{}: expected {}, received {}", self.path, self.expected, self.actual)
             }
             IssueKind::DegenerateMarkdownPath => {
                 format!(
@@ -228,6 +233,7 @@ pub fn validate_run_command_semantics(
     let runtime_lower = runtime.trim().to_ascii_lowercase();
     let command_lower = command.to_ascii_lowercase();
     let is_powershell = runtime_lower.contains("powershell") || runtime_lower == "pwsh";
+    if runtime_lower == "wsl2" { return None; }
     if runtime_lower == "flint" {
         if let Err(error) = crate::flint::validate(command) {
             return Some(run_command_rejection(
@@ -646,6 +652,31 @@ fn collect_property_issues(
         return;
     }
 
+    // The published numeric bounds are also checked locally, before command
+    // preflight and permission resolution. A range error is never clamped.
+    if let Some(number) = value.as_f64() {
+        if let Some(minimum) = property.minimum {
+            if number < minimum as f64 {
+                issues.push(ValidationIssue {
+                    path: path.to_string(),
+                    kind: IssueKind::OutOfRange,
+                    expected: format!("at least {minimum}"),
+                    actual: number.to_string(),
+                });
+            }
+        }
+        if let Some(maximum) = property.maximum {
+            if number > maximum as f64 {
+                issues.push(ValidationIssue {
+                    path: path.to_string(),
+                    kind: IssueKind::OutOfRange,
+                    expected: format!("at most {maximum}"),
+                    actual: number.to_string(),
+                });
+            }
+        }
+    }
+
     if is_path_field(field_name) {
         if let Value::String(text) = value {
             if unwrap_degenerate_markdown_path_link(text).is_some() {
@@ -912,6 +943,41 @@ fn apply_shape_repairs(
     repairs: &mut Vec<ToolInputRepair>,
 ) {
     let schema = &definition.input_schema;
+
+    // Lossless representation fix: 300.0 (JSON floating-point) -> 300
+    // (JSON integer). Do not round fractional values, clamp out-of-range
+    // values, or alter arbitrary numeric fields.
+    for issue in issues {
+        if issue.kind != IssueKind::TypeMismatch || issue.expected != "integer" {
+            continue;
+        }
+        let Some(property) = schema.properties.get(&issue.path) else {
+            continue;
+        };
+        let Some(Value::Number(original)) = args.get(&issue.path) else {
+            continue;
+        };
+        let Some(number) = original.as_f64() else { continue };
+        // Restrict conversions to exactly representable JSON-safe integers.
+        if !number.is_finite() || number.fract() != 0.0
+            || number.abs() > 9_007_199_254_740_991.0
+            || property.minimum.is_some_and(|min| number < min as f64)
+            || property.maximum.is_some_and(|max| number > max as f64)
+        {
+            continue;
+        }
+        let final_value = json!(number as i64);
+        let original_summary = summarize_value(&issue.path, &Value::Number(original.clone()));
+        let final_summary = summarize_value(&issue.path, &final_value);
+        args.insert(issue.path.clone(), final_value);
+        repairs.push(ToolInputRepair {
+            path: issue.path.clone(),
+            repair_kind: RepairKind::NormalizeIntegralNumber,
+            reason: "Converted an exact whole-number JSON float into integer form.".to_string(),
+            original_value_summary: original_summary,
+            final_value_summary: final_summary,
+        });
+    }
 
     // 1. optional null -> omit
     for issue in issues {
@@ -1183,6 +1249,9 @@ pub fn model_readable_failure(tool_name: &str, issues: &[ValidationIssue]) -> St
                     issue.path, issue.expected, issue.actual
                 ));
             }
+            IssueKind::OutOfRange => {
+                lines.push(format!("- {}: expected {}, received {}", issue.path, issue.expected, issue.actual));
+            }
         }
     }
     lines.push("Possible correction:".to_string());
@@ -1205,10 +1274,12 @@ fn correction_hint(issue: &ValidationIssue) -> String {
             "array" => format!("send \"{}\" as a JSON array, e.g. [\"value\"].", issue.path),
             "string" => format!("send \"{}\" as a JSON string.", issue.path),
             "number" => format!("send \"{}\" as a JSON number.", issue.path),
+            "integer" => format!("send \"{}\" as a JSON integer without a fractional part.", issue.path),
             "boolean" => format!("send \"{}\" as true or false.", issue.path),
             "object" => format!("send \"{}\" as a JSON object.", issue.path),
             other => format!("send \"{}\" as a {other}.", issue.path),
         },
+        IssueKind::OutOfRange => format!("send \"{}\" within the declared numeric range.", issue.path),
     }
 }
 
@@ -1272,10 +1343,13 @@ mod tests {
     }
 
     fn args(pairs: &[(&str, Value)]) -> BTreeMap<String, Value> {
-        pairs
+        let mut args = pairs
             .iter()
             .map(|(key, value)| (key.to_string(), value.clone()))
-            .collect()
+            .collect::<BTreeMap<_, _>>();
+        args.entry(crate::tools::AGENT_INTENT_PROPERTY.to_string())
+            .or_insert_with(|| json!("Run the requested tool operation."));
+        args
     }
 
     #[test]
@@ -1285,6 +1359,40 @@ mod tests {
         let outcome = repair_tool_call("read_file", &mut input, &definition("read_file"));
         assert!(matches!(outcome, RepairOutcome::Valid));
         assert_eq!(input, before, "valid args must be left untouched");
+    }
+
+    #[test]
+    fn gramm_y_incident_repairs_exact_timeout_float_before_execution() {
+        for seconds in [30.0, 300.0] {
+            let mut input = args(&[
+                ("command", json!("bun install --ignore-scripts")),
+                ("foreground_timeout_seconds", json!(seconds)),
+            ]);
+            let definition = definition("run_command");
+            assert!(collect_issues(&input, &definition).iter().any(|issue|
+                issue.path == "foreground_timeout_seconds" && issue.kind == IssueKind::TypeMismatch));
+            match repair_tool_call("run_command", &mut input, &definition) {
+                RepairOutcome::Repaired(report) => {
+                    assert!(report.repairs.iter().any(|repair|
+                        repair.path == "foreground_timeout_seconds"
+                            && repair.repair_kind == RepairKind::NormalizeIntegralNumber));
+                    assert_eq!(input["foreground_timeout_seconds"], json!(seconds as i64));
+                    assert!(collect_issues(&input, &definition).is_empty());
+                }
+                other => panic!("expected exact integer repair: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn command_timeout_never_rounds_clamps_or_silently_accepts_invalid_values() {
+        for value in [json!(30.5), json!(0), json!(601), json!("300")] {
+            let mut input = args(&[("command", json!("bun --version")),
+                ("foreground_timeout_seconds", value.clone())]);
+            let result = repair_tool_call("run_command", &mut input, &definition("run_command"));
+            assert!(matches!(result, RepairOutcome::Unrepairable { .. }), "accepted {value}");
+            assert_eq!(input["foreground_timeout_seconds"], value);
+        }
     }
 
     #[test]

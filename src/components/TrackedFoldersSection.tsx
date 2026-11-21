@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { pickProjectRootFolder } from "../ipc/sessions";
 import {
+  TRACKED_FOLDERS_CHANGED,
   trackedFoldersAdd,
   trackedFoldersList,
   trackedFoldersRemove,
@@ -45,14 +46,29 @@ export function useTrackedFolders(sessionId: string | null) {
   useEffect(() => {
     if (!sessionId) return;
     let cancelled = false;
-    void trackedFoldersList(sessionId).then((composition) => {
-      if (cancelled) return;
-      setState({ sessionId, folders: composition.folders, busy: false, error: null });
-    }).catch((listError: unknown) => {
-      if (!cancelled) setState({ sessionId, folders: [], busy: false, error: describeError(listError) });
-    });
+    let revision = 0;
+    const refresh = () => {
+      const request = ++revision;
+      void trackedFoldersList(sessionId).then((composition) => {
+        if (cancelled || request !== revision) return;
+        setState((previous) => previous.sessionId === sessionId
+          ? { ...previous, folders: composition.folders, error: null }
+          : { sessionId, folders: composition.folders, busy: false, error: null });
+      }).catch((listError: unknown) => {
+        if (cancelled || request !== revision) return;
+        setState((previous) => previous.sessionId === sessionId
+          ? { ...previous, error: describeError(listError) }
+          : { sessionId, folders: [], busy: false, error: describeError(listError) });
+      });
+    };
+    const changed = (event: Event) => {
+      if ((event as CustomEvent<string>).detail === sessionId) refresh();
+    };
+    window.addEventListener(TRACKED_FOLDERS_CHANGED, changed);
+    refresh();
     return () => {
       cancelled = true;
+      window.removeEventListener(TRACKED_FOLDERS_CHANGED, changed);
     };
   }, [sessionId]);
 

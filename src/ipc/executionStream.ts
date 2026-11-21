@@ -1,6 +1,7 @@
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { invoke } from "../diagnostics/transitionInstrumentation";
-import { recordUiEventActivity } from "../diagnostics/uiLagFlightRecorder";
+import { recordUiEventActivity, recordUiExecutionSubscribers } from "../diagnostics/uiLagFlightRecorder";
+import { useSessionRuntimeStore } from "../stores/sessionRuntimeStore";
 
 export const EXECUTION_EVENT_NAME = "execution-event";
 
@@ -61,10 +62,80 @@ export function normalizeExecutionEvent(event: ExecutionEvent): ExecutionEvent {
   return { ...event, lifecycleStatus };
 }
 
+// Multiple stores used to register independent native Tauri listeners for the
+// same high-volume stream. A single bridge fans out the *same* normalized event
+// to interested consumers, without multiplying WebView IPC callbacks.
+const executionSubscribers = new Set<{ handler: (event: ExecutionEvent) => void }>();
+const reportedSubscriberFailures = new WeakSet<{ handler: (event: ExecutionEvent) => void }>();
+let executionBridge: Promise<UnlistenFn> | null = null;
+let receivedExecutionEvents = 0;
+
+export function executionEventBridgeStats(): { received: number; subscribers: number } {
+  return { received: receivedExecutionEvents, subscribers: executionSubscribers.size };
+}
+
 export async function listenExecutionEvents(handler: (event: ExecutionEvent) => void): Promise<UnlistenFn> {
-  return listen<ExecutionEvent>(EXECUTION_EVENT_NAME, (event) => {
-    recordUiEventActivity("executionEvent");
-    handler(normalizeExecutionEvent(event.payload));
+  const subscriber = { handler };
+  executionSubscribers.add(subscriber);
+  recordUiExecutionSubscribers(executionSubscribers.size);
+  if (!executionBridge) {
+    executionBridge = listen<ExecutionEvent>(EXECUTION_EVENT_NAME, (event) => {
+      receivedExecutionEvents += 1;
+      recordUiEventActivity("executionEvent");
+      const normalized = normalizeExecutionEvent(event.payload);
+      if ((normalized.type === "subscriptionStreamRecovery"
+        || normalized.type === "providerPassRecovery")
+        && typeof normalized.requestId === "string"
+        && (normalized.result === "waiting" || normalized.result === "resuming")) {
+        useSessionRuntimeStore.getState().recordProviderRecovery(
+          normalized.requestId,
+          normalized.result === "waiting",
+        );
+      }
+      // One faulty panel must not prevent permissions, execution history, or
+      // other subscribers from observing the event. Report only the first
+      // exception from that registration to avoid another console flood.
+      for (const subscriber of [...executionSubscribers]) {
+        try {
+          subscriber.handler(normalized);
+        } catch (error) {
+          if (!reportedSubscriberFailures.has(subscriber)) {
+            reportedSubscriberFailures.add(subscriber);
+            console.error("[execution-event] subscriber failed", error);
+          }
+        }
+      }
+    });
+  }
+  const bridge = executionBridge;
+  try {
+    const unlisten = await bridge;
+    let disposed = false;
+    return () => {
+      if (disposed) return;
+      disposed = true;
+      executionSubscribers.delete(subscriber);
+      recordUiExecutionSubscribers(executionSubscribers.size);
+      if (executionSubscribers.size === 0 && executionBridge === bridge) {
+        executionBridge = null;
+        unlisten();
+      }
+    };
+  } catch (error) {
+    executionSubscribers.delete(subscriber);
+    recordUiExecutionSubscribers(executionSubscribers.size);
+    if (executionBridge === bridge) executionBridge = null;
+    throw error;
+  }
+}
+
+if (import.meta.hot) {
+  import.meta.hot.dispose(() => {
+    const bridge = executionBridge;
+    executionBridge = null;
+    executionSubscribers.clear();
+    recordUiExecutionSubscribers(0);
+    if (bridge) void bridge.then((stop) => stop()).catch(() => undefined);
   });
 }
 
@@ -73,4 +144,57 @@ export async function listenExecutionEvents(handler: (event: ExecutionEvent) => 
  *  resolves to null when the evidence has aged out. */
 export async function executionToolCallDetail(toolCallId: string): Promise<ExecutionEvent | null> {
   return invoke<ExecutionEvent | null>("execution_tool_call_detail", { toolCallId });
+}
+
+/** Backend-validated, durable provenance for a model change whose explicit
+ * confirmation is waived by this session's Autonomous/FAFO mode. */
+export async function executionRecordAutonomousModelSwitch(input: {
+  sessionId: string;
+  toModelId: string;
+  toReasoningEffort?: string | null;
+  requestId: string;
+}): Promise<boolean> {
+  return invoke<boolean>("execution_record_autonomous_model_switch", input);
+}
+
+export interface ModelSwitchProvenance {
+  type: "modelSwitched";
+  sessionId: string;
+  requestId?: string;
+  executionId?: string;
+  pulseId?: string;
+  role?: "caveman" | "subagent";
+  fromModelId?: string | null;
+  toModelId?: string | null;
+  fromModelBinding?: { kind: string; providerId: string; modelId: string; contextMax?: number } | null;
+  toModelBinding?: { kind: string; providerId: string; modelId: string; contextMax?: number } | null;
+  fromReasoningEffort?: string | null;
+  toReasoningEffort?: string | null;
+  reason?: string;
+  failureCode?: string | null;
+  initiator?: string;
+  timestamp?: string;
+}
+
+export function executionModelSwitchHistory(sessionId: string): Promise<ModelSwitchProvenance[]> {
+  return invoke<ModelSwitchProvenance[]>("execution_model_switch_history", { sessionId });
+}
+
+export type ToolOutputPage = {
+  found: boolean;
+  reason?: "incomplete" | "not_found" | "no_exact_evidence";
+  content?: string;
+  offset?: number;
+  totalChars?: number;
+  nextOffset?: number | null;
+};
+
+/** Paged access to exact post-policy output in the owning session. The chat
+ * timeline's 10K in-memory display projection is not an output limit. */
+export function executionToolCallOutputPage(
+  sessionId: string,
+  toolCallId: string,
+  offset = 0,
+): Promise<ToolOutputPage> {
+  return invoke<ToolOutputPage>("execution_tool_call_output_page", { sessionId, toolCallId, offset });
 }

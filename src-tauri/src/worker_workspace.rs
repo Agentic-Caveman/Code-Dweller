@@ -300,6 +300,10 @@ pub(crate) struct WorkerWorkspaceMeta {
     /// legacy records and until a first release attempt: cleanup not requested.
     #[serde(default)]
     pub cleanup: Option<CleanupRecord>,
+    /// Metadata reconstructed from independent, verified evidence solely for
+    /// cleanup of a damaged workspace. Never permits worker execution/resume.
+    #[serde(default)]
+    pub damaged_discard_workspace_id: Option<String>,
     /// Project identity the run is delegated under (from the session chain).
     /// `None` on legacy records: identity unknown, never guessed.
     #[serde(default)]
@@ -466,6 +470,7 @@ impl Default for WorkerWorkspaceMeta {
             integrated_commit: None,
             integration: None,
             cleanup: None,
+            damaged_discard_workspace_id: None,
             project_id: None,
             placement: None,
             environment: None,
@@ -597,6 +602,7 @@ pub(crate) fn test_workspace_meta(
         integrated_commit: None,
         integration: None,
         cleanup: None,
+        damaged_discard_workspace_id: None,
         project_id: None,
         placement: None,
         environment: None,
@@ -1522,6 +1528,21 @@ fn load_workspace_settings(paths: &CodeDwellerPaths) -> WorkerWorkspaceSettings 
         .unwrap_or_default()
 }
 
+/// Roots reserved for current and future managed private checkouts. ACL
+/// grants to an ancestor must protect these containers before granting the
+/// ancestor, including when no child checkout has been allocated yet.
+pub(crate) fn private_checkout_container_roots(paths: &CodeDwellerPaths) -> Vec<PathBuf> {
+    let mut roots = vec![paths.data_root.join("worker-roots")];
+    if let Some(configured) = load_workspace_settings(paths).worker_workspace_root
+        .filter(|root| !root.trim().is_empty())
+    {
+        roots.push(PathBuf::from(configured));
+    }
+    roots.sort();
+    roots.dedup();
+    roots
+}
+
 /// Persist placement settings. Validation happens at use; saving an unusable
 /// root is allowed and reported by the resolver so the UI can surface it.
 /// Only tests write the file today — the resolver reads whatever a user or a
@@ -1807,9 +1828,24 @@ fn save_meta_at(dir: &std::path::Path, meta: &WorkerWorkspaceMeta) -> Result<(),
     let path = dir.join(META_FILE);
     let body = serde_json::to_vec_pretty(meta)
         .map_err(|error| format!("serialize worker workspace meta: {error}"))?;
-    let tmp = dir.join(format!("{META_FILE}.tmp"));
-    fs::write(&tmp, &body).map_err(|error| format!("write worker workspace meta: {error}"))?;
-    fs::rename(&tmp, &path).map_err(|error| format!("commit worker workspace meta: {error}"))?;
+    // The old fs::write + rename published bytes without syncing them first.
+    // A hard shutdown can leave a correctly sized, entirely zero-filled
+    // workspace.json. Persist the temporary file before publication, as the
+    // workspace authority store already does. Use a unique temp so concurrent
+    // saves never write through the same in-progress file.
+    use std::io::Write;
+    let tmp = dir.join(format!(".{META_FILE}.tmp-{}", uuid::Uuid::new_v4().simple()));
+    let mut writer = fs::OpenOptions::new().create_new(true).write(true).open(&tmp)
+        .map_err(|error| format!("create worker workspace meta temp: {error}"))?;
+    writer.write_all(&body)
+        .map_err(|error| format!("write worker workspace meta: {error}"))?;
+    writer.sync_all()
+        .map_err(|error| format!("sync worker workspace meta: {error}"))?;
+    drop(writer);
+    fs::rename(&tmp, &path).map_err(|error| {
+        let _ = fs::remove_file(&tmp);
+        format!("commit worker workspace meta: {error}")
+    })?;
     Ok(())
 }
 
@@ -1830,10 +1866,30 @@ fn save_allocation_intent(
     fs::create_dir_all(base_dir).map_err(|error| format!("create workspace allocation dir: {error}"))?;
     let body = serde_json::to_vec_pretty(intent)
         .map_err(|error| format!("serialize workspace allocation intent: {error}"))?;
+    // A bare fs::write + rename publishes bytes without syncing them first:
+    // a hard shutdown can leave a correctly sized, entirely zero-filled
+    // allocation intent whose parse then fails exactly like the 2026-10-10
+    // workspace metadata corruption. Persist the temp before publication,
+    // as save_meta_at and the workspace authority store already do.
+    use std::io::Write;
     let tmp = base_dir.join(ALLOCATION_INTENT_TMP_FILE);
-    fs::write(&tmp, &body).map_err(|error| format!("write workspace allocation intent: {error}"))?;
-    fs::rename(&tmp, allocation_intent_path(base_dir))
-        .map_err(|error| format!("commit workspace allocation intent: {error}"))?;
+    let _ = fs::remove_file(&tmp); // stale temp left by an earlier crash
+    let mut writer = fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&tmp)
+        .map_err(|error| format!("create workspace allocation intent temp: {error}"))?;
+    writer
+        .write_all(&body)
+        .map_err(|error| format!("write workspace allocation intent: {error}"))?;
+    writer
+        .sync_all()
+        .map_err(|error| format!("sync workspace allocation intent: {error}"))?;
+    drop(writer);
+    fs::rename(&tmp, allocation_intent_path(base_dir)).map_err(|error| {
+        let _ = fs::remove_file(&tmp);
+        format!("commit workspace allocation intent: {error}")
+    })?;
     Ok(())
 }
 
@@ -4602,6 +4658,16 @@ fn prepare_owned_workspace_for_owner_with_lineage(
                 location.location_root.display()
             ))
         })?;
+        // Private checkouts created after a broader parent write grant must
+        // have a dedicated inheritance boundary before any checkout files
+        // exist. Protect the owned worker-root container, never the project.
+        let worker_container = location.location_root.parent().ok_or_else(|| {
+            CommandError::SessionFailed("managed workspace has no worker-root container".into())
+        })?;
+        crate::agent_subprocess::protect_worker_checkout_container(worker_container)
+            .map_err(|error| CommandError::SessionFailed(format!(
+                "isolate managed worker-root ACL inheritance: {error}"
+            )))?;
 
         let index_file = base_dir.join("baseline.index");
         let tree = write_tree_from_worktree(&repo, &index_file).map_err(|error| {
@@ -5070,6 +5136,7 @@ pub(crate) fn prepare_for_run_bound(
         integrated_commit: None,
         integration: None,
         cleanup: None,
+        damaged_discard_workspace_id: None,
         project_id: preparation.project_id.clone(),
         environment: None,
         placement: Some(PlacementRecord {
@@ -6833,7 +6900,7 @@ pub(crate) fn release_worker_workspace_with_result(
         CommandError::SessionFailed(format!("record workspace release: {error}"))
     })?;
     if outcome.removed {
-        crate::workspace_assignment::retire_managed_subagent_workspace_for_run(paths, run_id)
+        retire_released_workspace_assignment(paths, &meta)
             .map_err(|error| {
                 CommandError::SessionFailed(format!(
                     "retire released private workspace runtime state: {error}"
@@ -6841,6 +6908,108 @@ pub(crate) fn release_worker_workspace_with_result(
             })?;
     }
     Ok(outcome)
+}
+
+fn retire_released_workspace_assignment(
+    paths: &CodeDwellerPaths,
+    meta: &WorkerWorkspaceMeta,
+) -> Result<(), String> {
+    if let Some(workspace_id) = &meta.damaged_discard_workspace_id {
+        crate::workspace_assignment::retire_verified_damaged_worker_after_release(
+            paths,
+            &meta.run_session_id,
+            workspace_id,
+        )
+        .map_err(|error| format!("{error:?}"))
+    } else {
+        crate::workspace_assignment::retire_managed_subagent_workspace_for_run(
+            paths,
+            &meta.run_session_id,
+        )
+        .map_err(|error| format!("{error:?}"))
+    }
+}
+
+/// One-way repair for the *discard* operation only. The original workspace
+/// metadata and authority record may both have been zeroed by a hard shutdown.
+/// An independently verified session/Result/Git-owner binding permits a
+/// cleanup-only journal, never a replacement execution authority.
+pub(crate) fn release_verified_damaged_worker_after_discard(
+    paths: &CodeDwellerPaths,
+    run_id: &str,
+    evidence: &crate::workspace_assignment::VerifiedDamagedWorkerDiscard,
+    result_revision: u32,
+) -> CommandResult<CleanupOutcome> {
+    validate_run_id(run_id)?;
+    validate_cleanup_authorization(
+        paths,
+        run_id,
+        DisposalReason::ExplicitDiscard,
+        Some(result_revision),
+    )?;
+    if load_meta(paths, run_id).map_err(CommandError::SessionFailed)?.is_some() {
+        return release_worker_workspace_with_result(
+            paths, run_id, DisposalReason::ExplicitDiscard, Some(result_revision),
+        );
+    }
+    let result = crate::worker_results::WorkerResultStore::load(paths, run_id, result_revision)
+        .map_err(|error| CommandError::SessionFailed(format!(
+            "read verified damaged-workspace discard result: {error}"
+        )))?;
+    let source = result.git_source_delta.as_ref().ok_or_else(|| {
+        CommandError::SessionFailed(
+            "damaged private checkout has no immutable Git source record".to_string()
+        )
+    })?;
+    if source.candidate_ref.as_deref() != Some(head_ref(run_id).as_str())
+        || resolve_ref(&evidence.repo, &head_ref(run_id)).as_deref()
+            != Some(source.candidate_commit_oid.as_str())
+        || resolve_ref(&evidence.repo, &baseline_ref(run_id)).as_deref()
+            != Some(source.baseline_commit_oid.as_str())
+    {
+        return Err(CommandError::SessionFailed(
+            "damaged checkout's immutable Git references cannot be verified for discard".to_string()
+        ));
+    }
+    crate::worker_filesystem::verify_worktree_owner(&evidence.repo, &evidence.checkout, run_id)
+        .map_err(|error| CommandError::SessionFailed(error.detail()))?;
+    let run = sessions::read_agent_run(paths, run_id)?.ok_or_else(|| {
+        CommandError::SessionFailed("damaged checkout has no owning run".to_string())
+    })?;
+    if run.parent_session_id != evidence.parent_session_id
+        || run.review_result_revision != Some(result_revision)
+    {
+        return Err(CommandError::SessionFailed(
+            "damaged checkout ownership or result revision changed during discard".to_string()
+        ));
+    }
+    // The Pending journal is durable before any destructive work starts.
+    // A restart uses the normal pending-cleanup reconciliation and can never
+    // mistakenly resume this checkout as an executing worker.
+    let mut meta = WorkerWorkspaceMeta {
+        run_session_id: run_id.to_string(),
+        parent_session_id: run.parent_session_id,
+        soul_id: run.soul_id,
+        display_name: run.display_name,
+        objective: run.objective,
+        repo_root: evidence.repo.to_string_lossy().into_owned(),
+        workspace_root: result.target.effective_workspace_root,
+        workspace_relative: result.target.selected_relative_scope.unwrap_or_default(),
+        baseline_commit: source.baseline_commit_oid.clone(),
+        worker_ref: head_ref(run_id),
+        baseline_ref: baseline_ref(run_id),
+        worktree_path: evidence.checkout.to_string_lossy().into_owned(),
+        state: WorkspaceState::Stopped,
+        damaged_discard_workspace_id: Some(evidence.workspace_id.clone()),
+        project_id: result.target.project_id,
+        created_at: now_stamp(),
+        ..WorkerWorkspaceMeta::default()
+    };
+    begin_cleanup_episode(&mut meta, DisposalReason::ExplicitDiscard, Some(result_revision))?;
+    save_meta(paths, &meta).map_err(CommandError::SessionFailed)?;
+    release_worker_workspace_with_result(
+        paths, run_id, DisposalReason::ExplicitDiscard, Some(result_revision),
+    )
 }
 
 /// F6 shared-member release. A SharedParent run owns no source checkout, so its
@@ -7072,10 +7241,7 @@ fn finalize_released_leftovers(
     let refs_left = resolve_ref(&repo, &meta.worker_ref).is_some()
         || resolve_ref(&repo, &meta.baseline_ref).is_some();
     if !checkout.exists() && !refs_left {
-        crate::workspace_assignment::retire_managed_subagent_workspace_for_run(
-            paths,
-            &meta.run_session_id,
-        )
+        retire_released_workspace_assignment(paths, meta)
         .map_err(|error| {
             CommandError::SessionFailed(format!(
                 "retire released private workspace runtime state: {error}"
@@ -7089,10 +7255,7 @@ fn finalize_released_leftovers(
     save_meta(paths, meta)
         .map_err(|error| CommandError::SessionFailed(format!("record cleanup retry: {error}")))?;
     if outcome.removed {
-        crate::workspace_assignment::retire_managed_subagent_workspace_for_run(
-            paths,
-            &meta.run_session_id,
-        )
+        retire_released_workspace_assignment(paths, meta)
         .map_err(|error| {
             CommandError::SessionFailed(format!(
                 "retire released private workspace runtime state after retry: {error}"
@@ -7927,6 +8090,7 @@ mod tests {
             integrated_commit: None,
             integration: None,
             cleanup: None,
+            damaged_discard_workspace_id: None,
             project_id: None,
             placement: None,
             environment: None,
@@ -8965,6 +9129,25 @@ mod tests {
     }
 
     #[test]
+    fn workspace_meta_save_publishes_readable_complete_record() {
+        let temp = TempDir::new().unwrap();
+        let paths = paths_for(&temp);
+        let run_id = "sess-meta-save-durable";
+        write_meta_json(&paths, run_id, META_SCHEMA);
+        let mut meta = load_meta(&paths, run_id).unwrap().unwrap();
+        meta.display_name = "Updated worker".to_string();
+        save_meta(&paths, &meta).unwrap();
+        let bytes = fs::read(meta_file_path(&paths, run_id)).unwrap();
+        assert!(!bytes.is_empty() && bytes[0] == b'{');
+        assert_eq!(load_meta(&paths, run_id).unwrap().unwrap().display_name, "Updated worker");
+        let leftovers: Vec<_> = fs::read_dir(meta_dir(&paths, run_id)).unwrap()
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().contains(".tmp-"))
+            .collect();
+        assert!(leftovers.is_empty(), "committed worker metadata left temporary files");
+    }
+
+    #[test]
     fn future_schema_record_fails_safely() {
         let temp = TempDir::new().unwrap();
         let paths = paths_for(&temp);
@@ -9514,6 +9697,7 @@ mod tests {
             integrated_commit: None,
             integration: None,
             cleanup: None,
+            damaged_discard_workspace_id: None,
             project_id: None,
             placement: None,
             environment: None,
@@ -10342,6 +10526,7 @@ mod tests {
             integrated_commit: None,
             integration: None,
             cleanup: None,
+            damaged_discard_workspace_id: None,
             project_id: None,
             placement: None,
             environment: None,
@@ -10402,6 +10587,7 @@ mod tests {
             integrated_commit: None,
             integration: None,
             cleanup: None,
+            damaged_discard_workspace_id: None,
             project_id: None,
             placement: None,
             environment: None,
@@ -12290,6 +12476,9 @@ mod tests {
     #[test]
     fn recover_reprovisions_missing_containment_for_verified_workspace() {
         let fx = workspace_fixture("recover-containment", "sess-rec-containment");
+        // Reprovisioning is required only when the user enabled containment.
+        // The default is OFF; recovery must never silently opt into it.
+        crate::execution_containment::set_enabled(&fx.paths, true).unwrap();
         ensure_run_session(&fx.paths, "sess-rec-parent", &fx.run_id);
         assert!(
             !crate::worker_execution::worker_containment_ready(
@@ -12532,6 +12721,7 @@ mod tests {
             integrated_commit: None,
             integration: None,
             cleanup: None,
+            damaged_discard_workspace_id: None,
             project_id: None,
             placement: None,
             environment: None,

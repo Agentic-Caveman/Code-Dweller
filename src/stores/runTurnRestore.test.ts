@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, test } from "bun:test";
-import { restoreSessionMessage, type ChatTimelineMessage } from "./chatHistoryStore";
+import { restoreSessionMessage, serializeSessionMessages, shouldRenderChatMessage, toModelHistory, validGeneratedUIState, type ChatTimelineMessage } from "./chatHistoryStore";
 
 function restored(message: Partial<ChatTimelineMessage>): ChatTimelineMessage {
   return restoreSessionMessage({
@@ -13,6 +13,15 @@ function restored(message: Partial<ChatTimelineMessage>): ChatTimelineMessage {
 }
 
 describe("run turn restore mapping (E2)", () => {
+  test("interactive OpenUI state is display-only and survives session serialization", () => {
+    const original = restored({ openuiState: { "0": { "$choice": "Quiet", budget: 1500 } } });
+    const saved = serializeSessionMessages([original])[0]!;
+    expect(saved.openuiState).toEqual({ "0": { "$choice": "Quiet", budget: 1500 } });
+    expect(restoreSessionMessage(saved).openuiState).toEqual(saved.openuiState);
+    expect(toModelHistory([original]).some((entry) => JSON.stringify(entry).includes("$choice"))).toBe(false);
+    expect(validGeneratedUIState({ "0": { value: "a".repeat(20_000) } })).toBeUndefined();
+    expect(validGeneratedUIState({ bogus: { value: "x" } })).toBeUndefined();
+  });
   test("partial (Case A) provenance survives restore", () => {
     const message = restored({
       recordKind: "partialModelOutput",
@@ -29,7 +38,25 @@ describe("run turn restore mapping (E2)", () => {
     });
     expect(message.recordKind).toBe("hostRecoveredEvidence");
     expect(message.recordKind).not.toBe("partialModelOutput");
+    expect(shouldRenderChatMessage(message)).toBe(true);
     expect(message.recordNote).toContain("not worker-authored output");
+  });
+
+  test("legacy host program approval is retained but hidden from chat and model history", () => {
+    const record = restored({
+      role: "host" as ChatTimelineMessage["role"],
+      recordKind: "programApproval",
+      recordNote: "Host-recorded Flint approval event.",
+      content: "Program approval approved: lsp_lifecycle_test",
+    });
+    expect(record.role).toBe("assistant");
+    expect(record.recordKind).toBe("programApproval");
+    expect(shouldRenderChatMessage(record)).toBe(false);
+    expect(serializeSessionMessages([record])[0]).toMatchObject({
+      recordKind: "programApproval",
+      recordNote: "Host-recorded Flint approval event.",
+    });
+    expect(toModelHistory([record])).toEqual([]);
   });
 
   test("a plain turn carries no provenance", () => {

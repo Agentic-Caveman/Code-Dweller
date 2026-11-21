@@ -41,14 +41,14 @@ impl VoiceModelKind {
         }
     }
 
-    fn archive_url(self) -> &'static str {
+    pub(crate) fn archive_url(self) -> &'static str {
         match self {
             Self::ParakeetStt => "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8.tar.bz2",
             Self::KokoroTts => "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/kokoro-multi-lang-v1_0.tar.bz2",
         }
     }
 
-    fn bundle_dir_name(self) -> &'static str {
+    pub(crate) fn bundle_dir_name(self) -> &'static str {
         match self {
             Self::ParakeetStt => "sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8",
             Self::KokoroTts => "kokoro-multi-lang-v1_0",
@@ -197,14 +197,17 @@ fn emit_progress(app: &AppHandle, progress: &VoiceInstallProgress) {
     let _ = app.emit(VOICE_INSTALL_PROGRESS_EVENT, progress);
 }
 
-/// Download + unpack a model bundle. Blocking (download + bzip2 decode);
-/// callers dispatch through `tauri::async_runtime::spawn_blocking`.
+/// Managed upgrades and explicit reinstalls replace model weights as well as
+/// updating the shared sherpa runtime. The old bundle stays in place until a
+/// new archive is downloaded, unpacked and checked. Blocking; callers dispatch
+/// through `tauri::async_runtime::spawn_blocking`.
 pub fn install_bundle(
     app: &AppHandle,
     paths: &CodeDwellerPaths,
     kind: VoiceModelKind,
+    replace: bool,
 ) -> CommandResult<()> {
-    let result = install_bundle_inner(app, paths, kind);
+    let result = install_bundle_inner(app, paths, kind, replace);
     if let Err(error) = &result {
         let mut progress = VoiceInstallProgress::new(kind, "failed");
         progress.message = Some(format!("{error:?}"));
@@ -217,6 +220,7 @@ fn install_bundle_inner(
     app: &AppHandle,
     paths: &CodeDwellerPaths,
     kind: VoiceModelKind,
+    replace: bool,
 ) -> CommandResult<()> {
     // Parakeet and Kokoro share one native sherpa runtime. Install it only when
     // the user explicitly installs local Voice; it is intentionally absent from
@@ -227,7 +231,7 @@ fn install_bundle_inner(
     // old bundled-sherpa layout. In that case the only missing piece is the new
     // on-demand native runtime; do not make the user re-download 300-640 MB of
     // model data just to migrate to the sidecar boundary.
-    if is_installed(paths, kind) {
+    if !replace && is_installed(paths, kind) {
         emit_progress(app, &VoiceInstallProgress::new(kind, "ready"));
         return Ok(());
     }
@@ -237,23 +241,76 @@ fn install_bundle_inner(
 
     emit_progress(app, &VoiceInstallProgress::new(kind, "resolving"));
 
-    let archive_path = root.join(format!("{}.tar.bz2.partial", kind.bundle_dir_name()));
+    let staging = tempfile::Builder::new()
+        .prefix("voice-model-staging-")
+        .tempdir_in(&root)
+        .map_err(voice_io_error)?;
+    let archive_path = staging.path().join("download.tar.bz2.partial");
     download_archive(app, kind, &archive_path)?;
 
     emit_progress(app, &VoiceInstallProgress::new(kind, "unpacking"));
-    unpack_tar_bz2(&archive_path, &root)?;
+    unpack_tar_bz2(&archive_path, staging.path())?;
     let _ = fs::remove_file(&archive_path);
+    let staged_bundle = staging.path().join(kind.bundle_dir_name());
+    if !valid_bundle_dir(kind, &staged_bundle) {
+        return Err(CommandError::ModelControlFailed(format!(
+            "voice bundle for {} unpacked without its required model files",
+            kind.engine_id()
+        )));
+    }
+    let target = bundle_dir(paths, kind);
+    let backup = root.join(format!(".{}-previous", kind.bundle_dir_name()));
+    if backup.exists() {
+        return Err(CommandError::ModelControlFailed(format!(
+            "old voice model backup still exists at {}; resolve it before upgrading",
+            backup.display()
+        )));
+    }
+    let had_previous = target.exists();
+    if had_previous {
+        fs::rename(&target, &backup).map_err(voice_io_error)?;
+    }
+    if let Err(error) = fs::rename(&staged_bundle, &target) {
+        if had_previous {
+            fs::rename(&backup, &target).map_err(voice_io_error)?;
+        }
+        return Err(voice_io_error(error));
+    }
 
     if !is_installed(paths, kind) {
+        let _ = fs::remove_dir_all(&target);
+        if had_previous {
+            fs::rename(&backup, &target).map_err(voice_io_error)?;
+        }
         return Err(CommandError::ModelControlFailed(format!(
-            "voice bundle for {} unpacked but expected model files were not found in {}",
+            "voice bundle for {} did not verify after replacement in {}",
             kind.engine_id(),
             bundle_dir(paths, kind).display(),
         )));
     }
+    if had_previous {
+        let _ = fs::remove_dir_all(&backup);
+    }
 
     emit_progress(app, &VoiceInstallProgress::new(kind, "ready"));
     Ok(())
+}
+
+fn valid_bundle_dir(kind: VoiceModelKind, dir: &Path) -> bool {
+    match kind {
+        VoiceModelKind::ParakeetStt => {
+            find_model_file(dir, "encoder", ".onnx").is_some()
+                && find_model_file(dir, "decoder", ".onnx").is_some()
+                && find_model_file(dir, "joiner", ".onnx").is_some()
+                && find_model_file(dir, "tokens", ".txt").is_some()
+        }
+        VoiceModelKind::KokoroTts => {
+            find_model_file(dir, "model", ".onnx").is_some()
+                && find_model_file(dir, "voices", ".bin").is_some()
+                && find_model_file(dir, "tokens", ".txt").is_some()
+                && dir.join("espeak-ng-data").is_dir()
+        }
+    }
 }
 
 fn download_archive(
@@ -342,5 +399,23 @@ mod tests {
         let found = find_model_file(&dir, "encoder", ".onnx").unwrap();
         assert!(found.to_string_lossy().contains("int8"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn staged_voice_bundle_must_have_all_required_files_before_replacing_previous_weights() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        assert!(!valid_bundle_dir(VoiceModelKind::ParakeetStt, dir));
+        assert!(!valid_bundle_dir(VoiceModelKind::KokoroTts, dir));
+        for file in ["encoder.int8.onnx", "decoder.onnx", "joiner.onnx", "tokens.txt"] {
+            fs::write(dir.join(file), b"data").unwrap();
+        }
+        assert!(valid_bundle_dir(VoiceModelKind::ParakeetStt, dir));
+        assert!(!valid_bundle_dir(VoiceModelKind::KokoroTts, dir));
+        for file in ["model.onnx", "voices.bin"] {
+            fs::write(dir.join(file), b"data").unwrap();
+        }
+        fs::create_dir_all(dir.join("espeak-ng-data")).unwrap();
+        assert!(valid_bundle_dir(VoiceModelKind::KokoroTts, dir));
     }
 }

@@ -246,6 +246,10 @@ function ContextOccupancyDetails({
   }, [agentRunRows]);
   const scope = scopeLabel(view);
   const composition = view.composition;
+  const lastRequestOnly = composition?.source === "preparedRequest"
+    && Math.abs(
+      composition.systemPromptTokens + composition.toolsTokens + composition.messagesTokens - view.used,
+    ) > 1_000;
   const usageLine = view.sessionUsage ? formatSessionUsage(view.sessionUsage) : null;
 
   return (
@@ -253,9 +257,16 @@ function ContextOccupancyDetails({
       {composition ? (
         <div
           data-context-composition="true"
-          title="Estimated from the most recent prepared request (serialized model-visible regions). Composition estimates never replace an authoritative provider/runtime total."
+          title={composition.source === "retainedContext"
+            ? "Estimated from the context retained after the completed turn. Retired tool results are excluded; full outputs remain retrievable."
+            : "Estimated from the last model request. During a tool turn this can include temporary tool results that are no longer in the retained session context."}
           className="mono space-y-0.5 text-label font-semibold text-[var(--text-muted)]"
         >
+          {lastRequestOnly ? (
+            <div data-context-composition-stale="true" className="mb-1 font-normal text-[var(--text-secondary)]">
+              Last request breakdown — may include temporary tool history
+            </div>
+          ) : null}
           {compositionRows(composition).map((row) => (
             <div
               key={row.label}

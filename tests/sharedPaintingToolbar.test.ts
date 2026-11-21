@@ -165,7 +165,10 @@ describe("painting interaction regressions", () => {
     // user units to the captured frame via viewBox.
     expect(overlay).toContain("svgRef.current?.getBoundingClientRect()");
     expect(overlay).toMatch(/viewBox=\{`0 0 \$\{frameCssWidth\} \$\{frameCssHeight\}`\}/);
-    expect(overlay).toContain('preserveAspectRatio="none"');
+    // Fitted captures preserve their aspect ratio; unrestricted overlays still
+    // use the original frame's coordinate system.
+    expect(overlay).toContain('preserveAspectRatio={fitToViewport ? "xMidYMid meet" : "none"}');
+    expect(overlay).toContain("containedFrameRect(rect.width, rect.height, frameCssWidth, frameCssHeight)");
     // Frame css size derives from the capture, not the live window.
     expect(overlay).toContain("frame.physicalWidth / frame.devicePixelRatio");
     expect(overlay).not.toContain("cssWidth: window.innerWidth");

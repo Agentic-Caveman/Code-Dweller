@@ -96,6 +96,15 @@ describe("local model residency actions", () => {
     expect(reloadCalls).toHaveLength(0);
   });
 
+  test("MCC Load uses residency only, leaving every session unselected", async () => {
+    await useModelControlStore.getState().loadSelectedModel(null);
+
+    expect(loadCalls).toHaveLength(1);
+    expect(loadCalls[0]?.[0]).toBe("model-a.gguf");
+    expect(loadCalls[0]?.[2]).toBeNull();
+    expect(reloadCalls).toHaveLength(0);
+  });
+
   test("Reload explicitly targets the resident server for the selected model", async () => {
     await useModelControlStore.getState().reloadSelectedModel("session-a");
 
@@ -103,5 +112,13 @@ describe("local model residency actions", () => {
     expect(reloadCalls[0]?.[0]).toBe("model-a.gguf");
     expect(reloadCalls[0]?.[3]).toBe("primary");
     expect(loadCalls).toHaveLength(0);
+  });
+
+  test("MCC Reload does not bind a model to the active chat", async () => {
+    await useModelControlStore.getState().reloadSelectedModel(null);
+
+    expect(reloadCalls).toHaveLength(1);
+    expect(reloadCalls[0]?.[3]).toBe("primary");
+    expect(reloadCalls[0]?.[4]).toBeNull();
   });
 });

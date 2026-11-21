@@ -21,9 +21,9 @@ import {
   XCircle,
 } from "lucide-react";
 import { ChatArtifactLink } from "./ChatArtifactLink";
+import { ChatMessageMarkdown } from "./ChatMessageMarkdown";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
-  capToolCallStrings,
   normalizeExecutionEvent,
   type ToolCall,
   type ToolCallStatus,
@@ -35,11 +35,15 @@ import {
   type ToolWorkspaceCheckpoint,
   type SessionCompactionRequired,
 } from "../../lib/toolTimeline";
-import { executionToolCallDetail } from "../../ipc/executionStream";
+import { executionToolCallDetail, executionToolCallOutputPage } from "../../ipc/executionStream";
+import {
+  listBackgroundCommandJobs, readManagedToolCallOutput, type BackgroundCommandUiJob,
+} from "../../ipc/backgroundCommandJobs";
 import { codeModeUndoAssistantTurn } from "../../ipc/codeMode";
 import { DiffTimelineCard, GitDiffBody } from "./DiffTimelineCard";
 import { ChangeSummaryCard } from "./ChangeSummaryCard";
 import { GeneratedImageCard } from "./GeneratedImageCard";
+import { BrowserScreenshotCard } from "./BrowserScreenshotCard";
 import { parseGitDiffLines } from "../../lib/gitDiffModel";
 import type { DetailLevel } from "../../lib/interactionModePolicy";
 import { openLiveDiffSurface } from "../../lib/openWorkspaceSurface";
@@ -53,9 +57,11 @@ import {
   type TurnUndoRun,
 } from "../../lib/turnEditEvidence";
 import { useCodeModeStoreForSurface } from "../../stores/codeModeContext";
-import { useChatHistoryStoreForSurface } from "../../stores/chatHistoryContext";
+import { useChatHistoryStoreForSurface, useOptionalChatHistoryStore } from "../../stores/chatHistoryContext";
 import {
   TECHNICAL_TOOL_CONTEXT,
+  presentFailureDiagnostics,
+  presentFailedStatusLabel,
   presentGroupTitle,
   presentPrimaryEntry,
   presentTaskWorkLabel,
@@ -163,10 +169,13 @@ function preview(value: string, maxLength = 900): string {
   return `${value.slice(0, maxLength).trimEnd()}\n... truncated`;
 }
 
+/** Truncates a value for a summary line. Nothing here clips a `pre` entry:
+ *  the Technical-details disclosure is where a reader goes for the whole
+ *  diagnostic, so stdout/stderr stay intact and scroll instead of being cut. */
 function maybeEntry(label: string, value: string | number | undefined, pre = false): DetailEntry | null {
-  if (typeof value === "number") return { label, value: String(value), pre };
+  if (typeof value === "number") return { label: DETAIL_LABELS[label] ?? label, value: String(value), pre };
   if (!value) return null;
-  return { label: DETAIL_LABELS[label] ?? label, value: pre ? preview(value) : value, pre };
+  return { label: DETAIL_LABELS[label] ?? label, value, pre };
 }
 
 export function toolTargetEntries(target: ToolTargetView): DetailEntry[] {
@@ -194,11 +203,12 @@ function outputEntries(output: ToolOutputView | undefined): DetailEntry[] {
   ].filter((entry): entry is DetailEntry => entry !== null);
 }
 
-export function toolOutputEntries(tool: ToolCall): DetailEntry[] {
+export function toolOutputEntries(tool: ToolCall, backgroundExitCode?: number | null): DetailEntry[] {
   return [
     maybeEntry("runtime", tool.runtime),
     ...outputEntries(tool.output),
-    tool.error ? { label: "error", value: preview(tool.error), pre: true, tone: "error" as const } : null,
+    tool.output?.exitCode == null ? maybeEntry("exitCode", backgroundExitCode ?? undefined) : null,
+    tool.error ? { label: "error", value: tool.error, pre: true, tone: "error" as const } : null,
   ].filter((entry): entry is DetailEntry => entry !== null);
 }
 
@@ -300,10 +310,15 @@ function primaryEntries(tool: ToolCall): DetailEntry[] {
   const entries: Array<DetailEntry | null> = [];
   if (tool.target.agentIntent) entries.push(maybeEntry("Agent Intent", tool.target.agentIntent));
   if (tool.target.path) entries.push(maybeEntry("Path", tool.target.path));
-  if (tool.target.commandPreview) entries.push(maybeEntry("Command", tool.target.commandPreview, true));
+  if (tool.target.commandPreview) {
+    entries.push({ label: "Command", value: preview(tool.target.commandPreview, 900), pre: true });
+  }
   if (tool.target.cwd) entries.push(maybeEntry("Runs from", tool.target.cwd));
   if (tool.permission?.userFacingRisk) entries.push(maybeEntry("Risk", tool.permission.userFacingRisk));
-  if (tool.error) entries.push({ label: "Error", value: preview(tool.error, 240), pre: true, tone: "error" });
+  // The diagnostic, not the recorded error string: for a failing test run the
+  // recorded error is stderr, which is warnings, while the reason is on stdout.
+  const diagnostics = presentFailureDiagnostics(tool);
+  if (diagnostics) entries.push({ label: "Error", value: preview(diagnostics, 900), pre: true, tone: "error" });
   for (const entry of outputEntries(tool.output)) {
     if (PRIMARY_OUTPUT_KEYS.has(entry.label)) entries.push(entry);
   }
@@ -327,19 +342,43 @@ function scrollToToolCall(targetCallId: string | undefined) {
 }
 
 function ToolRow({ tool: retainedTool, context }: { tool: ToolCall; context: ToolRenderContext }) {
+  const owningStore = useOptionalChatHistoryStore();
+  const owningSessionId = owningStore?.getState().sessionId ?? null;
   const [detail, setDetail] = useState<PrunedDetailState>({ phase: "idle" });
+  const [backgroundJob, setBackgroundJob] = useState<BackgroundCommandUiJob | null>(null);
+  const [fullOutput, setFullOutput] = useState<{
+    content: string;
+    nextOffset: number | null;
+    totalChars: number;
+    loading: boolean;
+    error: string | null;
+  } | null>(null);
+  const [liveOutput, setLiveOutput] = useState({
+    stdout: "", stderr: "", stdoutCursor: 0, stderrCursor: 0,
+  });
   const tool = detail.phase === "loaded" ? detail.tool : retainedTool;
   const commandInspection = tool.status === "success" && (
     tool.toolName === "read_command_job" || tool.toolName === "read_command_output" || tool.toolName === "stop_command_job"
   );
-  const status = commandInspection
+  // Supervisor-confirmed command failure is not a failure to start execution.
+  // Keep the numeric exit code in Technical details, never in this badge.
+  const recordedCommandFailure = tool.toolName === "run_command" && tool.status === "failed"
+    && backgroundJob?.status === "failed"
+    ? "failed"
+    : null;
+  const failureLabel = commandInspection ? null : recordedCommandFailure ?? presentFailedStatusLabel(tool);
+  const baseStatus = commandInspection
     ? { ...STATUS_META.pending, label: tool.toolName === "stop_command_job" ? "cancel requested" : "output read", Icon: FileText }
     : STATUS_META[tool.status];
+  const status = failureLabel ? { ...baseStatus, label: failureLabel } : baseStatus;
   const Icon = status.Icon;
   const [open, setOpen] = useState(false);
 
   useEffect(() => {
-    if (!open || !retainedTool.detailPruned || detail.phase !== "idle") return;
+    if (!open || detail.phase !== "idle") return;
+    const cappedOutput = Object.values(retainedTool.output ?? {}).some((value) =>
+      typeof value === "string" && value.includes("… truncated ("));
+    if (!retainedTool.detailPruned && !cappedOutput) return;
     let cancelled = false;
     setDetail({ phase: "loading" });
     executionToolCallDetail(retainedTool.toolCallId)
@@ -352,7 +391,7 @@ function ToolRow({ tool: retainedTool, context }: { tool: ToolCall; context: Too
         }
         setDetail({
           phase: "loaded",
-          tool: capToolCallStrings({
+          tool: {
             ...retainedTool,
             target: normalized.target ?? retainedTool.target,
             runtime: normalized.runtime ?? retainedTool.runtime,
@@ -360,7 +399,7 @@ function ToolRow({ tool: retainedTool, context }: { tool: ToolCall; context: Too
             semantics: normalized.semantics ?? retainedTool.semantics,
             error: normalized.error ?? retainedTool.error,
             detailPruned: false,
-          }),
+          },
         });
       })
       .catch(() => {
@@ -371,6 +410,105 @@ function ToolRow({ tool: retainedTool, context }: { tool: ToolCall; context: Too
     };
   }, [open, retainedTool, detail.phase]);
 
+  // The durable result is independent of the bounded transcript projection.
+  // Read one page only when the person opens the row; more pages are explicit.
+  useEffect(() => {
+    if (!open || !owningSessionId || tool.status === "pending" || tool.status === "running") return;
+    let cancelled = false;
+    setFullOutput({ content: "", nextOffset: null, totalChars: 0, loading: true, error: null });
+    void executionToolCallOutputPage(owningSessionId, tool.toolCallId).then((page) => {
+      if (cancelled) return;
+      setFullOutput(page.found ? {
+        content: page.content ?? "", nextOffset: page.nextOffset ?? null,
+        totalChars: page.totalChars ?? 0, loading: false, error: null,
+      } : null);
+    }).catch((error) => {
+      if (!cancelled) setFullOutput({
+        content: "", nextOffset: null, totalChars: 0, loading: false,
+        error: describeError(error),
+      });
+    });
+    return () => { cancelled = true; };
+  }, [open, owningSessionId, tool.toolCallId, tool.status]);
+
+  useEffect(() => {
+    const requestId = tool.correlation.requestId;
+    if (!open || !owningSessionId || !requestId || tool.toolName !== "run_command"
+      || (tool.status !== "running" && tool.status !== "pending")) return;
+    let cancelled = false;
+    let inFlight = false;
+    let stdoutCursor = 0;
+    let stderrCursor = 0;
+    setLiveOutput({ stdout: "", stderr: "", stdoutCursor: 0, stderrCursor: 0 });
+    const poll = async () => {
+      if (inFlight) return;
+      inFlight = true;
+      try {
+        const page = await readManagedToolCallOutput(
+          owningSessionId, requestId, tool.toolCallId, stdoutCursor, stderrCursor,
+        );
+        if (cancelled || !page) return;
+        stdoutCursor = page.nextStdoutCursor;
+        stderrCursor = page.nextStderrCursor;
+        if (page.stdout || page.stderr) {
+          setLiveOutput((previous) => ({
+            stdout: previous.stdout + page.stdout,
+            stderr: previous.stderr + page.stderr,
+            stdoutCursor, stderrCursor,
+          }));
+        }
+      } catch {
+        // Foreground commands can complete between polls. The completed
+        // toolExecuted event and the retained evidence remain authoritative.
+      } finally {
+        inFlight = false;
+      }
+    };
+    void poll();
+    const timer = globalThis.setInterval(() => void poll(), 800);
+    return () => { cancelled = true; globalThis.clearInterval(timer); };
+  }, [open, owningSessionId, tool.correlation.requestId, tool.toolCallId, tool.toolName, tool.status]);
+
+  const loadMoreOutput = async () => {
+    if (!owningSessionId || !fullOutput || fullOutput.loading || fullOutput.nextOffset === null) return;
+    const offset = fullOutput.nextOffset;
+    setFullOutput((current) => current && { ...current, loading: true, error: null });
+    try {
+      const page = await executionToolCallOutputPage(owningSessionId, tool.toolCallId, offset);
+      if (!page.found) throw new Error("The retained output page is unavailable.");
+      setFullOutput((current) => current && {
+        ...current, loading: false,
+        content: current.content + (page.content ?? ""),
+        nextOffset: page.nextOffset ?? null,
+      });
+    } catch (error) {
+      setFullOutput((current) => current && { ...current, loading: false, error: describeError(error) });
+    }
+  };
+
+  // Run-command handles are durable backend identities, not new tool calls.
+  // When the chat was rehydrated from an old transcript the handle may be
+  // absent, so recover it by toolCallId from this session's managed jobs.
+  useEffect(() => {
+    if (!open || !owningSessionId || tool.toolName !== "run_command") return;
+    let cancelled = false;
+    const refresh = async () => {
+      try {
+        const snapshot = await listBackgroundCommandJobs(owningSessionId);
+        if (!cancelled) setBackgroundJob(snapshot.jobs.find((job) =>
+          job.toolCallId === tool.toolCallId ||
+          (tool.backgroundHandle && job.handle === tool.backgroundHandle),
+        ) ?? null);
+      } catch {
+        // A unavailable job listing is not an execution failure. The original
+        // tool row and its recorded result remain readable.
+      }
+    };
+    void refresh();
+    const timer = globalThis.setInterval(() => void refresh(), 2_000);
+    return () => { cancelled = true; globalThis.clearInterval(timer); };
+  }, [open, owningSessionId, tool.toolCallId, tool.toolName, tool.backgroundHandle]);
+
   const primary = primaryEntries(tool)
     .map((entry) => {
       const presented = presentPrimaryEntry(entry, context);
@@ -379,7 +517,7 @@ function ToolRow({ tool: retainedTool, context }: { tool: ToolCall; context: Too
     .filter((entry): entry is DetailEntry => entry !== null);
   const rawEntries = [
     ...toolTargetEntries(tool.target),
-    ...toolOutputEntries(tool),
+    ...toolOutputEntries(tool, backgroundJob?.exitCode),
     ...permissionEntries(tool),
   ];
   const Chevron = open ? ChevronDown : ChevronRight;
@@ -392,6 +530,8 @@ function ToolRow({ tool: retainedTool, context }: { tool: ToolCall; context: Too
   const summary = presentToolTitle(tool, tool.target.summary || toolTitle(tool.toolName), context);
   const fileEdit = tool.semantics?.kind === "fileEdit" ? tool.semantics : undefined;
   const commandExecution = tool.semantics?.kind === "commandExecution" ? tool.semantics : undefined;
+  const recordedOutputs = outputEntries(tool.output).filter((entry) =>
+    entry.label === "stdout" || entry.label === "stderr" || entry.label === "text");
 
   return (
     <article
@@ -481,6 +621,18 @@ function ToolRow({ tool: retainedTool, context }: { tool: ToolCall; context: Too
       )}
       {open && (
         <div className="border-t border-[var(--glass-border)] px-3 py-2.5">
+          {(backgroundJob || (tool.backgroundHandle && owningSessionId)) && (
+            <button
+              type="button"
+              data-open-background-task={backgroundJob?.handle ?? tool.backgroundHandle}
+              onClick={() => window.dispatchEvent(new CustomEvent("workspace-open-background-task", {
+                detail: { sessionId: owningSessionId, handle: backgroundJob?.handle ?? tool.backgroundHandle },
+              }))}
+              className="mb-2 rounded-control border border-[var(--glass-border)] px-2 py-1 text-label text-[var(--mode-accent)] hover:bg-white/5"
+            >
+              Open Background Tasks · {backgroundJob?.status ?? "tracked"}
+            </button>
+          )}
           {detail.phase === "loading" && (
             <div data-tool-detail-loading="true" className="mono mb-2 text-label text-[var(--text-muted)]">
               Loading full detail from the execution log…
@@ -519,6 +671,33 @@ function ToolRow({ tool: retainedTool, context }: { tool: ToolCall; context: Too
             </div>
           )}
           <DetailList entries={primary} />
+          {(recordedOutputs.length > 0 || fullOutput?.loading || fullOutput?.content) && (
+            <div data-tool-result-output="true" className="mt-2 space-y-1">
+              <div className="mono text-label text-[var(--text-muted)]">
+                {fullOutput?.content ? "Retained result output" : "Result output"}
+              </div>
+              {fullOutput?.content ? (
+                <pre data-tool-full-output="true" className="mono m-0 max-h-[280px] overflow-auto whitespace-pre-wrap break-words rounded-control border border-[var(--glass-border)] p-2 text-label text-[var(--text-secondary)]">{fullOutput.content}</pre>
+              ) : <DetailList entries={recordedOutputs} />}
+              {fullOutput?.nextOffset !== null && fullOutput?.nextOffset !== undefined && (
+                <button type="button" data-tool-output-next="true" disabled={fullOutput.loading}
+                  onClick={() => void loadMoreOutput()}
+                  className="rounded-control border border-[var(--glass-border)] px-2 py-1 text-label text-[var(--mode-accent)] disabled:opacity-60">
+                  Load more output ({fullOutput.content.length.toLocaleString()} / {fullOutput.totalChars.toLocaleString()} characters)
+                </button>
+              )}
+              {fullOutput?.error && <div role="alert" className="text-label text-[var(--status-red)]">{fullOutput.error}</div>}
+              {detail.phase === "loading" && <div className="text-label text-[var(--text-muted)]">Retrieving retained output…</div>}
+              {detail.phase === "missing" && <div className="text-label text-[var(--status-amber)]">The retained full output is unavailable; showing the saved preview.</div>}
+            </div>
+          )}
+          {(liveOutput.stdout || liveOutput.stderr) && (tool.status === "running" || tool.status === "pending") && (
+            <div data-tool-live-output="true" className="mt-2 space-y-1">
+              <div className="mono text-label text-[var(--mode-accent)]">Live command output</div>
+              {liveOutput.stdout && <pre className="mono max-h-[220px] overflow-auto whitespace-pre-wrap break-words p-2 text-label text-[var(--text-secondary)]">{liveOutput.stdout}</pre>}
+              {liveOutput.stderr && <pre className="mono max-h-[220px] overflow-auto whitespace-pre-wrap break-words p-2 text-label text-[var(--status-red)]">{liveOutput.stderr}</pre>}
+            </div>
+          )}
           <details
             data-tool-technical-details="true"
             className="mono mt-2 rounded-control border border-[var(--glass-border)] bg-[rgba(16,16,18,0.3)] px-2 py-1.5 text-label text-[var(--text-muted)]"
@@ -625,7 +804,7 @@ function ToolGroup({
         className="mono inline-flex items-center gap-1.5 self-start text-meta font-semibold uppercase tracking-[1px] text-[var(--text-secondary)] transition-colors hover:text-[var(--text-primary)]"
       >
         <Chevron size={10} className="shrink-0" />
-        {presentGroupTitle(tools, item.title, context)}
+        {presentGroupTitle(tools, context)}
       </button>
       {open && (
         <div className="mt-2 flex flex-col gap-2">
@@ -839,6 +1018,183 @@ export function resolveTaskWorkOpenTransition({
   return { taskOpen: streaming, authoritativeCollapseApplied: false };
 }
 
+function activityTitleFromText(content: string, live: boolean): string | null {
+  const text = content.trim();
+  let title = "";
+  let end = 0;
+  // shortcut: the current stream merges bold summary titles into reasoning text.
+  // Use provider summary boundaries if the timeline starts carrying them.
+  for (const match of text.matchAll(/\s*\*\*([^*\r\n]{1,100})\*\*/gy)) {
+    title = match[1].trim();
+    if (!title) return null;
+    end = match.index + match[0].length;
+  }
+  if (end > 0 && end === text.length) return title;
+  // A following title can arrive over several chunks. Keep the last complete
+  // one visible until the new title closes.
+  if (live && /^\s*(?:\*|\*\*[^*\r\n]{0,100}\*?)$/.test(text.slice(end))) return title;
+  return null;
+}
+
+type Activity = { kind: "activity"; id: string; title: string; tools: ToolCall[] };
+type ReasoningSummary = { kind: "reasoningSummary"; id: string; headings: string[] };
+
+/** Codex reasoning summaries arrive as adjacent bold titles (sometimes all in
+ * one streamed reasoning row). Only classify an entire title-only row: ordinary
+ * reasoning prose, Markdown and inter-round narration must remain untouched. */
+function completeReasoningSummaryHeadings(content: string): string[] | null {
+  const text = content.trim();
+  const headings: string[] = [];
+  let end = 0;
+  for (const match of text.matchAll(/\s*\*\*([^*\r\n]{1,100})\*\*/gy)) {
+    if (match.index !== end) return null;
+    const heading = match[1].trim();
+    if (!heading) return null;
+    headings.push(heading);
+    end = match.index + match[0].length;
+  }
+  return headings.length > 0 && end === text.length ? headings : null;
+}
+
+function activityItems(items: ToolTimelineItem[], live: boolean, compactFallback: boolean): Array<ToolTimelineItem | Activity | ReasoningSummary> | null {
+  // During generation, show the latest provider status as a live activity.
+  // After the answer begins, a tool-free turn has no batch to attach that
+  // status to. Previously this returned [] and the whole reasoning record
+  // vanished. Keep the exact, chronologically ordered headings in a collapsed
+  // disclosure, without claiming that a tool was run.
+  if (!live && !items.some((item) => item.kind === "toolGroup" && item.tools.length > 0)) {
+    const result: Array<ToolTimelineItem | ReasoningSummary> = [];
+    let summary: ReasoningSummary | null = null;
+    let hasSummary = false;
+    for (const item of items) {
+      const headings = item.kind === "reasoning" ? completeReasoningSummaryHeadings(item.content) : null;
+      if (!headings) {
+        // Do not move summaries past narration, checkpoints, or other timeline
+        // evidence. Only adjacent heading rows belong in one disclosure.
+        summary = null;
+        result.push(item);
+        continue;
+      }
+      if (!summary) {
+        summary = { kind: "reasoningSummary", id: `${item.id}:summary`, headings: [] };
+        result.push(summary);
+        hasSummary = true;
+      }
+      summary.headings.push(...headings);
+    }
+    if (hasSummary) return result;
+  }
+
+  const result: Array<ToolTimelineItem | Activity> = [];
+  let activity: Activity | undefined;
+  let pendingTitle: { id: string; title: string } | undefined;
+  let currentTitle = "";
+  let hasTitle = false;
+
+  items.forEach((item, index) => {
+    const title = item.kind === "reasoning"
+      ? activityTitleFromText(item.content, live && index === items.length - 1)
+      : null;
+    if (title !== null) {
+      if (title) {
+        hasTitle = true;
+        currentTitle = title;
+        if (activity) activity.title = title;
+        else pendingTitle = { id: pendingTitle?.id ?? item.id, title };
+      }
+      return;
+    }
+    if (item.kind === "toolGroup") {
+      if (!activity) {
+        activity = { kind: "activity", id: item.id, title: currentTitle, ...pendingTitle, tools: [] };
+        result.push(activity);
+        pendingTitle = undefined;
+      }
+      for (const tool of item.tools) {
+        if (tool.target.activityTitle) {
+          hasTitle = true;
+          currentTitle = tool.target.activityTitle;
+          activity.title = tool.target.activityTitle;
+        }
+        activity.tools.push(tool);
+      }
+      return;
+    }
+    activity = undefined;
+    result.push(item);
+  });
+  // A summary can arrive before the tool batch, with narration in between.
+  // Keep it live, then attach it to the batch instead of leaving an empty row.
+  if (live && pendingTitle) result.push({ kind: "activity", ...pendingTitle, tools: [] });
+  return hasTitle || compactFallback ? result : null;
+}
+
+function ReasoningSummaryDisclosure({ headings }: { headings: readonly string[] }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <div data-reasoning-summary="true" className="flex min-w-0 flex-col gap-1 text-body text-[var(--text-secondary)]">
+      <button
+        type="button"
+        data-reasoning-summary-toggle="true"
+        aria-expanded={open}
+        onClick={() => setOpen((value) => !value)}
+        className="inline-flex min-w-0 items-center gap-2 self-start py-1 text-left transition-colors hover:text-[var(--text-primary)]"
+      >
+        {open ? <ChevronDown size={12} aria-hidden="true" /> : <ChevronRight size={12} aria-hidden="true" />}
+        <span className="font-semibold">Reasoning</span>
+        <span className="text-meta text-[var(--text-muted)]">{headings.length} {headings.length === 1 ? "update" : "updates"}</span>
+      </button>
+      {open && (
+        <div data-reasoning-summary-details="true" className="border-l border-[rgba(var(--mode-accent-rgb),0.28)] pl-3">
+          <p className="mb-1.5 text-meta text-[var(--text-muted)]">Model-reported summaries · No tools used</p>
+          <ol className="flex list-decimal flex-col gap-1 pl-5">
+            {headings.map((heading, index) => <li key={index}>{heading}</li>)}
+          </ol>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function ActivityDisclosure({ activity, context, active }: {
+  activity: Activity;
+  context: ToolRenderContext;
+  active: boolean;
+}) {
+  const [open, setOpen] = useState(false);
+  const tools = uniqueTools(activity.tools);
+  const title = activity.title || (tools.length === 1
+    ? presentToolTitle(tools[0], toolTitle(tools[0].toolName), context)
+    : presentGroupTitle(tools, context));
+  const heading = (
+    <span
+      aria-live="polite"
+      className={`truncate text-[var(--text-secondary)] ${active ? "chat-activity-shimmer" : ""}`}
+    >
+      {title}
+    </span>
+  );
+  if (tools.length === 0) {
+    return <div className="flex min-w-0 pl-[16px] text-body">{heading}</div>;
+  }
+  const Chevron = open ? ChevronDown : ChevronRight;
+  return (
+    <div className="flex min-w-0 flex-col gap-2">
+      <button
+        type="button"
+        data-tool-timeline-task-work="true"
+        aria-expanded={open}
+        onClick={() => setOpen((value) => !value)}
+        className="inline-flex min-w-0 items-center gap-1.5 self-start text-body text-[var(--text-secondary)] transition-colors hover:text-[var(--text-primary)]"
+      >
+        <Chevron size={10} className="shrink-0" />
+        {heading}
+      </button>
+      {open && tools.map((tool) => <ToolRow key={tool.toolCallId} tool={tool} context={context} />)}
+    </div>
+  );
+}
+
 export function ToolTimelineBlock({
   timeline,
   streaming = false,
@@ -851,9 +1207,14 @@ export function ToolTimelineBlock({
   /** Mode-aware wording, injected once here rather than read by each row. */
   context?: ToolRenderContext;
 }) {
-  if (!timeline || timeline.items.length === 0) return null;
-
-  const toolCount = timeline.items.reduce((count, item) => count + (item.kind === "toolGroup" ? uniqueTools(item.tools).length : 0), 0);
+  const activities = useMemo(
+    () => timeline && activityItems(timeline.items, streaming && !answerStarted, context.detail !== "technical"),
+    [timeline, streaming, answerStarted, context.detail],
+  );
+  const detailItems = activities ?? timeline?.items ?? [];
+  const toolCount = detailItems.reduce((count, item) => count + (item.kind === "toolGroup" ? uniqueTools(item.tools).length : 0), 0);
+  const nudgeCount = detailItems.filter((item) => item.kind === "runtimeIntervention" && item.category === "nudge").length;
+  const runtimeStopped = detailItems.some((item) => item.kind === "runtimeIntervention" && item.category === "stop");
   const authoritativeCollapseAppliedRef = useRef(answerStarted);
   const [taskOpen, setTaskOpen] = useState(streaming && !answerStarted);
   useEffect(() => {
@@ -877,14 +1238,17 @@ export function ToolTimelineBlock({
   // history at once — a multi-thousand-item timeline must never fully mount.
   const RENDER_WINDOW = 120;
   const [extraWindow, setExtraWindow] = useState(0);
-  const hiddenCount = Math.max(0, timeline.items.length - RENDER_WINDOW - extraWindow);
-  const renderedItems = hiddenCount > 0 ? timeline.items.slice(hiddenCount) : timeline.items;
+  const hiddenCount = Math.max(0, detailItems.length - RENDER_WINDOW - extraWindow);
+  const renderedItems = hiddenCount > 0 ? detailItems.slice(hiddenCount) : detailItems;
+  // Captured pixels are a user-visible deliverable, not merely a tool log.
+  // Keep the most recent captures visible when Task Work collapses after the
+  // model's answer, without mounting an unlimited image gallery.
+  const collapsedCaptures = detailItems
+    .filter((item): item is Extract<ToolTimelineItem, { kind: "browserCapture" }> => item.kind === "browserCapture")
+    .slice(-3);
 
-  // Reasoning opens a timeline the moment a turn starts thinking, which for a
-  // turn that goes on to call nothing means a timeline holding thinking alone.
-  // There is no task work to head, so it renders bare: no header, no collapse,
-  // just the thinking above the answer it produced.
   const headed = toolCount > 0;
+  if (!headed && detailItems.length === 0) return null;
 
   return (
     <div data-tool-timeline-block="true" className="mb-3 flex min-w-0 flex-col gap-2">
@@ -892,11 +1256,14 @@ export function ToolTimelineBlock({
         <button
           type="button"
           data-tool-timeline-task-work="true"
+          aria-expanded={taskOpen}
           onClick={() => setTaskOpen((value) => !value)}
           className="mono inline-flex items-center gap-1.5 self-start text-meta font-semibold uppercase tracking-[1px] text-[var(--text-secondary)] transition-colors hover:text-[var(--text-primary)]"
         >
           <TaskChevron size={10} className="shrink-0" />
           {presentTaskWorkLabel(toolCount, context)}
+          {nudgeCount > 0 && <span className="text-[var(--text-muted)]">· {nudgeCount} {nudgeCount === 1 ? "nudge" : "nudges"}</span>}
+          {runtimeStopped && <span className="text-[var(--text-muted)]">· stopped</span>}
         </button>
       )}
       {(taskOpen || !headed) && (
@@ -914,7 +1281,39 @@ export function ToolTimelineBlock({
           … show {Math.min(hiddenCount, RENDER_WINDOW)} of {hiddenCount} earlier timeline {hiddenCount === 1 ? "item" : "items"}
         </button>
       )}
-      {renderedItems.map((item) => {
+      {renderedItems.map((item, index) => {
+        if (item.kind === "reasoningSummary") {
+          return <ReasoningSummaryDisclosure key={item.id} headings={item.headings} />;
+        }
+        if (item.kind === "activity") {
+          return (
+            <ActivityDisclosure
+              key={item.id}
+              activity={item}
+              context={context}
+              active={streaming && !answerStarted && index === renderedItems.length - 1}
+            />
+          );
+        }
+        if (item.kind === "browserCapture") {
+          return <BrowserScreenshotCard key={item.id} item={item} />;
+        }
+        if (item.kind === "runtimeIntervention") {
+          return (
+            <div key={item.id} data-runtime-intervention={item.category}
+              className="rounded-md border border-[var(--border-subtle)] px-3 py-2 text-sm text-[var(--text-secondary)]">
+              <div className="flex items-center gap-2 font-medium">
+                <AlertTriangle size={14} aria-hidden="true" />{item.title}
+              </div>
+              <details className="mt-1">
+                <summary className="cursor-pointer text-xs">{item.category === "nudge" ? "View nudge sent to model" : "View runtime details"}</summary>
+                <p className="mt-2 whitespace-pre-wrap text-xs">{item.message}</p>
+                {item.reason && <p className="mt-1 text-xs">Reason: {item.reason}</p>}
+                {item.toolNames?.length ? <p className="mt-1 text-xs">Tools: {item.toolNames.join(", ")}</p> : null}
+              </details>
+            </div>
+          );
+        }
         // Reasoning between tool rounds, rendered where it happened. The accent
         // rule marks the thinking lane. It used to sit on narration instead,
         // because both streams were written as the same `progress` item and the
@@ -934,7 +1333,7 @@ export function ToolTimelineBlock({
               data-tool-timeline-progress="true"
               className="py-1.5 text-body leading-[1.6] text-[var(--text-primary)]"
             >
-              {item.content}
+              <ChatMessageMarkdown content={item.content} streaming={false} />
             </div>
           );
         }
@@ -968,6 +1367,9 @@ export function ToolTimelineBlock({
       })}
         </div>
       )}
+      {headed && !taskOpen && collapsedCaptures.map((item) => (
+        <BrowserScreenshotCard key={item.id} item={item} />
+      ))}
     </div>
   );
 }

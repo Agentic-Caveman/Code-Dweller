@@ -1,7 +1,7 @@
 import { create } from "zustand";
 
 export type CenterStagePayload =
-  | { kind: "code"; path: string; content: string; language?: string }
+  | { kind: "code"; path: string; content: string; language?: string; sessionId?: string }
   | { kind: "diff"; path: string; diff: string }
   // Plain prose with no file behind it — a reasoning stream expanded out of a
   // chat bubble. `title` rather than `path` because there is nothing to open.

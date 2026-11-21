@@ -52,4 +52,32 @@ describe("recentProjects", () => {
       { workspaceRoot: "e:/code/", lastUsedAt: "2026-10-01T12:00:00Z" },
     ]);
   });
+
+  test("merges Windows canonical project roots with ordinary session roots, preserving newest use", () => {
+    const projects: ProjectRecord[] = [
+      { workspaceRoot: "\\\\?\\E:\\sample_project", createdAt: "2026-08-01T00:00:00Z" },
+      { workspaceRoot: "\\\\?\\E:\\codex-chatgpt-web", createdAt: "2026-08-02T00:00:00Z" },
+    ];
+    const sessions = [
+      session("E:\\sample_project\\", "2026-10-26T10:00:00Z"),
+      session("e:/sample_project", "2026-10-26T12:00:00Z"),
+      session("E:/codex-chatgpt-web", "2026-10-25T10:00:00Z"),
+    ];
+
+    expect(recentProjects(projects, sessions)).toEqual([
+      { workspaceRoot: "e:/sample_project", lastUsedAt: "2026-10-26T12:00:00Z" },
+      { workspaceRoot: "E:/codex-chatgpt-web", lastUsedAt: "2026-10-25T10:00:00Z" },
+    ]);
+  });
+
+  test("merges canonical UNC paths with ordinary network-share paths", () => {
+    const projects: ProjectRecord[] = [
+      { workspaceRoot: "\\\\?\\UNC\\server\\share\\repo", createdAt: "2026-08-01T00:00:00Z" },
+    ];
+    const sessions = [session("\\\\server\\share\\repo", "2026-10-26T12:00:00Z")];
+
+    expect(recentProjects(projects, sessions)).toEqual([
+      { workspaceRoot: "\\\\server\\share\\repo", lastUsedAt: "2026-10-26T12:00:00Z" },
+    ]);
+  });
 });

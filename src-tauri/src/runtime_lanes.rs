@@ -50,8 +50,8 @@ impl RuntimeLane {
     /// Name of the published runtime artifact this lane installs.
     ///
     /// NOT the same as `as_str()`. The three CUDA tiers differ only in which GPU
-    /// architectures they target and all install the *same* CUDA package (built
-    /// for sm 86/89/120/121), and the CPU lane's label is `cpu-only` while its
+    /// architecture preferences and all install the *same* CUDA package
+    /// (currently shipping SM 75/80/86/89/90/120a), and the CPU lane's label is `cpu-only` while its
     /// artifact is `cpu`. A test asserting `as_str()` against the published paths
     /// is what surfaced this -- the installer would have requested
     /// `llama/cuda-blackwell/manifest.json`, which does not exist.
@@ -158,9 +158,16 @@ pub struct RuntimeLaneResolution {
     pub binary_file: String,
     pub reason: String,
     pub compatible_fallbacks: Vec<RuntimeLane>,
+    /// Whether the selected runtime passed a real executable/device check.
+    #[serde(default = "default_probe_usable")]
+    pub usable: bool,
+    #[serde(default)]
+    pub probe_failures: Vec<LaneProbeFailure>,
     pub wsl_blocked_by_opt_in: bool,
     pub migration_notice_required: bool,
 }
+
+fn default_probe_usable() -> bool { true }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -194,7 +201,9 @@ pub struct RuntimeLaunchResolution {
     pub detected_gpu_count: usize,
 }
 
-/// The lane this machine actually resolves to, as a manifest/label string.
+/// The backend to *download* is selected from the hardware, not from which
+/// runtime happens to be installed already. Launches probe installed binaries
+/// separately; otherwise a first-time CUDA user would download CPU instead.
 ///
 /// Used by the dependency installer to pick which runtime artifact to download.
 /// It is deliberately the *resolved* lane rather than the preferred one: a
@@ -203,7 +212,7 @@ pub struct RuntimeLaunchResolution {
 pub fn resolved_lane_label(app: &AppHandle, paths: &CodeDwellerPaths) -> Option<String> {
     runtime_lane_state(app.clone(), paths, DEFAULT_MODEL_ESTIMATE_MB)
         .ok()
-        .map(|state| state.resolved.lane.artifact_name().to_string())
+        .map(|state| resolve_lane(&state.detection).lane.artifact_name().to_string())
 }
 
 /// Walk the resolution chain, returning the first lane whose runtime is actually
@@ -214,7 +223,6 @@ pub fn resolved_lane_label(app: &AppHandle, paths: &CodeDwellerPaths) -> Option<
 /// runtime being installed and the backend loading. Those are different
 /// questions, and conflating them is how a user ends up staring at a dead
 /// preferred lane with no explanation.
-#[cfg(test)]
 pub fn resolve_lane_with_probe(
     preferred: RuntimeLane,
     fallbacks: &[RuntimeLane],
@@ -228,6 +236,7 @@ pub fn resolve_lane_with_probe(
                     lane,
                     fell_back: lane != preferred,
                     trail,
+                    usable: true,
                 }
             }
             Err(reason) => trail.push(LaneProbeFailure {
@@ -242,10 +251,10 @@ pub fn resolve_lane_with_probe(
         lane: RuntimeLane::CpuOnly,
         fell_back: preferred != RuntimeLane::CpuOnly,
         trail,
+        usable: false,
     }
 }
 
-#[cfg(test)]
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LaneProbeFailure {
@@ -253,12 +262,12 @@ pub struct LaneProbeFailure {
     pub reason: String,
 }
 
-#[cfg(test)]
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LaneProbeOutcome {
     pub lane: RuntimeLane,
     pub fell_back: bool,
+    pub usable: bool,
     /// Every lane rejected before the chosen one, with why. This is what turns a
     /// failing AMD machine into a usable bug report instead of "it doesn't work".
     pub trail: Vec<LaneProbeFailure>,
@@ -299,7 +308,26 @@ pub(crate) fn resolve_launch_runtime(
     model_estimate_mb: u64,
     profile_parallel: Option<u32>,
 ) -> CommandResult<RuntimeLaunchResolution> {
-    let state = runtime_lane_state(app.clone(), paths, model_estimate_mb)?;
+    let mut state = runtime_lane_state(app.clone(), paths, model_estimate_mb)?;
+    // The 60-second hardware cache must never turn a previously successful
+    // backend probe into a promise about a currently installed executable.
+    // Reprobe at the launch boundary, including immediately after an install.
+    let refreshed = probe_resolution(app, &state.detection);
+    if refreshed.lane != state.resolved.lane || refreshed.usable != state.resolved.usable
+        || refreshed.probe_failures.len() != state.resolved.probe_failures.len()
+    {
+        state.resolved = refreshed;
+        state.last_known_lane = state.resolved.lane;
+        write_store_state(app, paths, &state)?;
+    } else {
+        state.resolved = refreshed;
+    }
+    if !state.resolved.usable {
+        return Err(CommandError::ModelControlFailed(format!(
+            "No usable llama.cpp runtime found: {}",
+            state.resolved.reason
+        )));
+    }
     let parallel = profile_parallel
         .unwrap_or(state.recommended_parallel)
         .max(1);
@@ -353,21 +381,12 @@ fn state_from_detection(
     paths: &CodeDwellerPaths,
     detection: RuntimeDetection,
     _model_estimate_mb: u64,
-    previous: Option<RuntimeLaneState>,
+    _previous: Option<RuntimeLaneState>,
     _fail_lanes: Option<&[RuntimeLane]>,
 ) -> CommandResult<RuntimeLaneState> {
     let _start = Instant::now();
     let signature = detection_signature(&detection);
-    let previous_signature = previous.as_ref().map(|state| state.signature.as_str());
-    let system_changed = previous_signature != Some(signature.as_str());
-    let resolved = if !system_changed {
-        previous
-            .as_ref()
-            .map(|state| state.resolved.clone())
-            .unwrap_or_else(|| resolve_lane(&detection))
-    } else {
-        resolve_lane(&detection)
-    };
+    let resolved = probe_resolution(app, &detection);
     let final_resolved = resolved.clone();
     let state = RuntimeLaneState {
         chunk: "T-28".to_string(),
@@ -389,6 +408,60 @@ fn state_from_detection(
     write_store_state(app, paths, &state)?;
     write_model_launch_config(paths, &state, state.recommended_parallel, false)?;
     Ok(state)
+}
+
+fn probe_resolution(app: &AppHandle, detection: &RuntimeDetection) -> RuntimeLaneResolution {
+    let mut preferred = resolve_lane(detection);
+    // Prefer the hardware-selected artifact once; the CUDA tiers share a
+    // single set of DLLs, so retrying it as "modern" or "legacy" after it
+    // failed as Blackwell cannot fix a missing driver.
+    let mut tried_artifacts = std::collections::BTreeSet::from([preferred.lane.artifact_name()]);
+    let fallbacks = preferred.compatible_fallbacks.iter().copied()
+        .filter(|lane| tried_artifacts.insert(lane.artifact_name()))
+        .collect::<Vec<_>>();
+    let outcome = resolve_lane_with_probe(preferred.lane, &fallbacks,
+        |lane| crate::sidecar::probe_runtime_lane(app, lane));
+    let original = preferred.lane;
+    preferred.lane = outcome.lane;
+    preferred.lane_label = outcome.lane.as_str().to_string();
+    preferred.sidecar_name = outcome.lane.sidecar_name().to_string();
+    preferred.binary_file = outcome.lane.binary_file().to_string();
+    preferred.compatible_fallbacks = fallback_lanes(outcome.lane);
+    preferred.usable = outcome.usable;
+    preferred.probe_failures = outcome.trail;
+    if outcome.fell_back && outcome.usable {
+        preferred.reason = format!(
+            "{} Preferred {} unavailable; launched {} after probing. {}",
+            preferred.reason, original.as_str(), outcome.lane.as_str(),
+            preferred.probe_failures.iter().map(|failure|
+                format!("{}: {}", failure.lane, failure.reason)).collect::<Vec<_>>().join("; ")
+        );
+    } else if !outcome.usable {
+        preferred.reason = format!(
+            "Hardware prefers {}, but no usable installed or bundled runtime passed validation. {}",
+            original.as_str(),
+            preferred.probe_failures.iter().map(|failure|
+                format!("{}: {}", failure.lane, failure.reason)).collect::<Vec<_>>().join("; ")
+        );
+    }
+    preferred
+}
+
+fn fallback_lanes(lane: RuntimeLane) -> Vec<RuntimeLane> {
+    match lane {
+        RuntimeLane::CudaBlackwell => vec![
+            RuntimeLane::CudaModern,
+            RuntimeLane::CudaLegacy,
+            RuntimeLane::Vulkan,
+            RuntimeLane::CpuOnly,
+        ],
+        RuntimeLane::CudaModern => vec![RuntimeLane::CudaLegacy, RuntimeLane::Vulkan, RuntimeLane::CpuOnly],
+        RuntimeLane::CudaLegacy => vec![RuntimeLane::Vulkan, RuntimeLane::CpuOnly],
+        RuntimeLane::Rocm => vec![RuntimeLane::Vulkan, RuntimeLane::CpuOnly],
+        RuntimeLane::Sycl => vec![RuntimeLane::Vulkan, RuntimeLane::CpuOnly],
+        RuntimeLane::Vulkan => vec![RuntimeLane::CpuOnly],
+        RuntimeLane::CpuOnly => Vec::new(),
+    }
 }
 
 fn resolve_lane(detection: &RuntimeDetection) -> RuntimeLaneResolution {
@@ -475,20 +548,7 @@ fn resolve_lane(detection: &RuntimeDetection) -> RuntimeLaneResolution {
             )
         };
 
-    let compatible_fallbacks = match lane {
-        RuntimeLane::CudaBlackwell => vec![
-            RuntimeLane::CudaModern,
-            RuntimeLane::CudaLegacy,
-            RuntimeLane::Vulkan,
-            RuntimeLane::CpuOnly,
-        ],
-        RuntimeLane::CudaModern => vec![RuntimeLane::CudaLegacy, RuntimeLane::Vulkan, RuntimeLane::CpuOnly],
-        RuntimeLane::CudaLegacy => vec![RuntimeLane::Vulkan, RuntimeLane::CpuOnly],
-        RuntimeLane::Rocm => vec![RuntimeLane::Vulkan, RuntimeLane::CpuOnly],
-        RuntimeLane::Sycl => vec![RuntimeLane::Vulkan, RuntimeLane::CpuOnly],
-        RuntimeLane::Vulkan => vec![RuntimeLane::CpuOnly],
-        RuntimeLane::CpuOnly => Vec::new(),
-    };
+    let compatible_fallbacks = fallback_lanes(lane);
 
     RuntimeLaneResolution {
         lane,
@@ -497,6 +557,8 @@ fn resolve_lane(detection: &RuntimeDetection) -> RuntimeLaneResolution {
         binary_file: lane.binary_file().to_string(),
         reason,
         compatible_fallbacks,
+        usable: true, // hardware preference is not a probe result
+        probe_failures: Vec::new(),
         wsl_blocked_by_opt_in,
         migration_notice_required: migration_notice_required(),
     }
@@ -1076,12 +1138,14 @@ mod lane_resolution_tests {
         let out = resolve_lane_with_probe(RuntimeLane::Rocm, &chain(RuntimeLane::Rocm), |_| Ok(()));
         assert_eq!(out.lane, RuntimeLane::Rocm);
         assert!(!out.fell_back);
+        assert!(out.usable);
         // ROCm runtime missing -> Vulkan
         let out = resolve_lane_with_probe(RuntimeLane::Rocm, &chain(RuntimeLane::Rocm), |l| {
             if l == RuntimeLane::Rocm { Err("hip runtime not installed".into()) } else { Ok(()) }
         });
         assert_eq!(out.lane, RuntimeLane::Vulkan);
         assert!(out.fell_back);
+        assert!(out.usable);
         assert_eq!(out.trail.len(), 1);
         assert_eq!(out.trail[0].lane, "rocm");
         // both GPU backends dead -> CPU, with both failures recorded
@@ -1118,6 +1182,7 @@ mod lane_resolution_tests {
         let out = resolve_lane_with_probe(RuntimeLane::CudaBlackwell, &chain(RuntimeLane::CudaBlackwell), |_| Err("nope".into()));
         assert_eq!(out.lane, RuntimeLane::CpuOnly);
         assert_eq!(out.trail.len(), 5);
+        assert!(!out.usable, "a CPU label is not a successful fallback without an executable");
     }
 
     #[test]

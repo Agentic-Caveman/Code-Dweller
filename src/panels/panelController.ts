@@ -15,13 +15,71 @@ import {
   type WorkspaceSurfaceKind,
 } from "../stores/workspaceLayoutStore";
 import { PANEL_CONFIG, PANEL_IDS, type PanelBounds, type PanelId } from "./types";
+import { codeModeStoreForSessionId } from "../stores/codeModeStore";
+import { browserPaneSetTransferTarget } from "../ipc/browserPane";
+import { fitPanelBoundsToWorkArea, physicalBoundsToLogical } from "./panelBounds";
 
 export const PANEL_DOCK_REQUESTED_EVENT = "panel-dock-requested";
+const PANEL_DOCK_RESULT_EVENT = "panel-dock-result";
+const BROWSER_HOST_READY_EVENT = "browser-panel-host-ready";
+const BROWSER_HOST_FAILED_EVENT = "browser-panel-host-failed";
+const BROWSER_RETRY_OPEN_EVENT = "browser-panel-retry-open";
 
 let storePromise: Promise<Store | null> | null = null;
 let runtimePathsPromise: Promise<PanelRuntimePaths> | null = null;
 const registeredBoundsListeners = new Set<string>();
 const panelStatePersistQueues = new Map<string, Promise<void>>();
+const restorationAttemptedSessions = new Set<string>();
+
+/** The new window must own the native browser before its previous host leaves. */
+async function waitForBrowserHost(paneId: string, windowLabel: string) {
+  let resolveReady!: () => void;
+  let rejectReady!: (reason: Error) => void;
+  const ready = new Promise<void>((resolve, reject) => {
+    resolveReady = resolve;
+    rejectReady = reject;
+  });
+  let done = false;
+  let timeout: ReturnType<typeof setTimeout> | null = null;
+  let unlistenFailure: UnlistenFn | null = null;
+  const unlistenReady = await listen<{ paneId: string; windowLabel: string }>(
+    BROWSER_HOST_READY_EVENT, ({ payload }) => {
+      if (done || payload?.paneId !== paneId || payload.windowLabel !== windowLabel) return;
+      done = true;
+      if (timeout) clearTimeout(timeout);
+      unlistenReady();
+      unlistenFailure?.();
+      resolveReady();
+    },
+  );
+  unlistenFailure = await listen<{ paneId: string; windowLabel: string; error: string }>(
+    BROWSER_HOST_FAILED_EVENT, ({ payload }) => {
+      if (done || payload?.paneId !== paneId || payload.windowLabel !== windowLabel) return;
+      done = true;
+      if (timeout) clearTimeout(timeout);
+      unlistenReady();
+      unlistenFailure?.();
+      rejectReady(new Error(`Browser could not transfer: ${payload.error}`));
+    },
+  );
+  timeout = setTimeout(() => {
+    if (done) return;
+    done = true;
+    unlistenReady();
+    unlistenFailure?.();
+    rejectReady(new Error(`Browser did not become ready in ${windowLabel}; its previous host was preserved.`));
+  }, 15_000);
+  return {
+    ready,
+    cancel() {
+      if (done) return;
+      done = true;
+      if (timeout) clearTimeout(timeout);
+      unlistenReady();
+      unlistenFailure?.();
+    },
+  };
+}
 
 function getRuntimePaths(): Promise<PanelRuntimePaths> {
   runtimePathsPromise ??= panelGetRuntimePaths();
@@ -49,6 +107,8 @@ function sessionKey(sessionId?: string): string {
 function boundsKey(panelId: PanelId, sessionId?: string) {
   return `${panelId}.${sessionKey(sessionId)}.bounds`;
 }
+
+const PANEL_BOUNDS_UNITS = "logical-v1";
 
 function panelStateKey(sessionId: string): string {
   return `session.${sessionKey(sessionId)}.state`;
@@ -89,38 +149,48 @@ export function persistPanelSessionState(sessionId: string): Promise<void> {
 async function readBounds(panelId: PanelId, sessionId?: string): Promise<PanelBounds> {
   const store = await getPanelStore();
   const stored = await store?.get<PanelBounds>(boundsKey(panelId, sessionId));
-  if (!stored) return PANEL_CONFIG[panelId].defaultBounds;
-  return (await isOnScreen(stored)) ? stored : PANEL_CONFIG[panelId].defaultBounds;
+  const monitors = await availableMonitors().catch(() => []);
+  const config = PANEL_CONFIG[panelId];
+  if (!monitors.length) {
+    // Legacy values are physical pixels; without a display scale, they
+    // cannot be interpreted safely as window-constructor logical pixels.
+    const units = await store?.get<string>(`${boundsKey(panelId, sessionId)}.units`);
+    return stored && units === PANEL_BOUNDS_UNITS ? stored : config.defaultBounds;
+  }
+  const units = await store?.get<string>(`${boundsKey(panelId, sessionId)}.units`);
+  const legacy = Boolean(stored && units !== PANEL_BOUNDS_UNITS);
+  const matching = monitors.find((monitor) => {
+    const scale = monitor.scaleFactor || 1;
+    const x = !stored ? undefined : legacy ? stored.x : stored.x * scale;
+    const y = !stored ? undefined : legacy ? stored.y : stored.y * scale;
+    return x != null && y != null &&
+      x >= monitor.position.x && x < monitor.position.x + monitor.size.width &&
+      y >= monitor.position.y && y < monitor.position.y + monitor.size.height;
+  });
+  // A disconnected display or invalid old coordinates must not resurrect an
+  // invisible or oversized window. In that case use the ordinary default.
+  const monitor = matching ?? monitors[0];
+  const requested = !stored || !matching ? config.defaultBounds
+    : legacy ? physicalBoundsToLogical(stored, monitor.scaleFactor) : stored;
+  const workArea = monitor.workArea;
+  const workAreaLogical = physicalBoundsToLogical({
+    x: workArea.position.x,
+    y: workArea.position.y,
+    width: workArea.size.width,
+    height: workArea.size.height,
+  }, monitor.scaleFactor);
+  const fitted = fitPanelBoundsToWorkArea(requested, workAreaLogical, {
+    width: config.minWidth,
+    height: config.minHeight,
+  });
+  if (stored && (legacy || !sameBounds(stored, fitted))) {
+    await writeBounds(panelId, fitted, sessionId);
+  }
+  return fitted;
 }
 
-/**
- * Would a window at these bounds be reachable?
- *
- * Geometry is saved against whatever display was attached at the time. Unplug
- * that monitor, or restart with a different arrangement, and the window is
- * restored somewhere the user cannot see or drag it back from — it is simply
- * gone. A window is treated as reachable when a meaningful part of its title
- * bar overlaps some monitor, which is what makes it grabbable.
- *
- * Fails open: if the monitor list is unavailable the saved bounds are honoured,
- * because discarding the user's layout on a transient API failure is worse than
- * the rare off-screen restore this guards against.
- */
-async function isOnScreen(bounds: PanelBounds): Promise<boolean> {
-  const monitors = await availableMonitors().catch(() => []);
-  if (!monitors.length) return true;
-  const GRAB_MARGIN = 80;
-  return monitors.some((monitor) => {
-    const scale = monitor.scaleFactor || 1;
-    const left = monitor.position.x / scale;
-    const top = monitor.position.y / scale;
-    const right = left + monitor.size.width / scale;
-    const bottom = top + monitor.size.height / scale;
-    const overlapsHorizontally =
-      bounds.x + GRAB_MARGIN > left && bounds.x + bounds.width - GRAB_MARGIN < right + bounds.width;
-    const titleBarVisible = bounds.y + GRAB_MARGIN > top && bounds.y < bottom - GRAB_MARGIN;
-    return overlapsHorizontally && titleBarVisible;
-  });
+function sameBounds(a: PanelBounds, b: PanelBounds): boolean {
+  return a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height;
 }
 
 async function writeBounds(panelId: PanelId, bounds: PanelBounds, sessionId?: string): Promise<void> {
@@ -129,6 +199,7 @@ async function writeBounds(panelId: PanelId, bounds: PanelBounds, sessionId?: st
   const store = await getPanelStore();
   if (store) {
     await store.set(boundsKey(panelId, ownerSessionId), bounds);
+    await store.set(`${boundsKey(panelId, ownerSessionId)}.units`, PANEL_BOUNDS_UNITS);
     await store.set(`${panelId}.${sessionKey(ownerSessionId)}.updatedAt`, new Date().toISOString());
     await store.save();
   }
@@ -137,13 +208,16 @@ async function writeBounds(panelId: PanelId, bounds: PanelBounds, sessionId?: st
 }
 
 async function captureAndPersistBounds(panelId: PanelId, win: WebviewWindow, sessionId?: string): Promise<PanelBounds> {
-  const position = await win.outerPosition();
-  const size = await win.outerSize();
+  const [position, size, scaleFactor] = await Promise.all([
+    win.outerPosition(), win.outerSize(), win.scaleFactor(),
+  ]);
+  const logicalPosition = position.toLogical(scaleFactor);
+  const logicalSize = size.toLogical(scaleFactor);
   const bounds = {
-    x: position.x,
-    y: position.y,
-    width: size.width,
-    height: size.height };
+    x: logicalPosition.x,
+    y: logicalPosition.y,
+    width: logicalSize.width,
+    height: logicalSize.height };
   await writeBounds(panelId, bounds, sessionId);
   return bounds;
 }
@@ -163,6 +237,15 @@ function buildPanelUrl(panelId: PanelId, sessionId?: string): string {
   url.searchParams.set("panel", PANEL_CONFIG[panelId].route);
   if (sessionId) url.searchParams.set("sessionId", sessionId);
   else url.searchParams.delete("sessionId");
+  // Each Tauri window has a separate JS heap; the detached Files view needs
+  // the exact selected file that the parent was displaying at pop-out time.
+  if (panelId === "files" && sessionId) {
+    const filePath = codeModeStoreForSessionId(sessionId).getState().activeFilePath;
+    if (filePath) url.searchParams.set("filePath", filePath);
+    else url.searchParams.delete("filePath");
+  } else {
+    url.searchParams.delete("filePath");
+  }
   return url.toString();
 }
 
@@ -177,7 +260,18 @@ async function registerBoundsListeners(panelId: PanelId, sessionId: string | und
   const listenerKey = `${panelId}:${sessionKey(sessionId)}`;
   if (registeredBoundsListeners.has(listenerKey)) return;
   registeredBoundsListeners.add(listenerKey);
-  void win.once("tauri://destroyed", () => registeredBoundsListeners.delete(listenerKey));
+  void win.once("tauri://destroyed", () => {
+    registeredBoundsListeners.delete(listenerKey);
+    const owner = sessionId?.trim();
+    if (!owner) return;
+    if (panelStateForSession(owner, panelId)?.mode !== "detached") return;
+    // Native title-bar X closes a real Tauri window, bypassing closePanel().
+    // Persist its absence so switching/creating sessions cannot revive it.
+    useSessionUiStore.getState().setPanelModeForSession(owner, panelId, "closed");
+    void persistPanelSessionState(owner).catch((error) => {
+      console.error("[panel] could not persist native window close", { panelId, owner, error });
+    });
+  });
   const persist = () => {
     void captureAndPersistBounds(panelId, win, sessionId);
   };
@@ -291,6 +385,49 @@ export async function dockDetachedPanelIntoCurrentWorkstation(
     return;
   }
 
+  const detached = await WebviewWindow.getByLabel(panelLabel(panelId, parent)).catch(() => null);
+  if (panelId === "browser" && detached) {
+    const waiter = await waitForBrowserHost(parent, "main");
+    let transferred = false;
+    try {
+      // Freeze native ownership before creating the replacement React surface.
+      // Without this, an old main-window browserPaneOpen can reclaim the pane
+      // while the detached window is handling its own close/visibility effects.
+      await browserPaneSetTransferTarget(parent, "main");
+      // Hide the outgoing browser before mounting the new one. There must
+      // never be two visible copies while WebView2 rehosts the native tabs.
+      await detached.hide();
+      openSessionWorkspaceSurface(parent, {
+        id: hostedKind,
+        kind: hostedKind,
+        title: PANEL_CONFIG[panelId].chromeTitle,
+      });
+      // If a stale Browser tile survived an earlier failed detach it may
+      // already be mounted and won't run its mount-only open effect again.
+      // Force an ownership refresh in that existing surface. A newly mounted
+      // surface also opens itself normally, so either case can acknowledge.
+      await emit(BROWSER_RETRY_OPEN_EVENT, { paneId: parent, windowLabel: "main" });
+      await waiter.ready;
+      transferred = true;
+      useSessionUiStore.getState().setPanelModeForSession(parent, panelId, "closed");
+      await persistPanelSessionState(parent);
+      await detached.close();
+    } catch (error) {
+      waiter.cancel();
+      if (!transferred) {
+        closeSessionWorkspaceSurface(parent, "browser");
+        await browserPaneSetTransferTarget(parent, panelLabel("browser", parent)).catch(() => undefined);
+        await detached.show().catch(() => undefined);
+        await emit(BROWSER_RETRY_OPEN_EVENT, { paneId: parent, windowLabel: panelLabel("browser", parent) }).catch(console.error);
+      } else {
+        // Ownership has already moved; never resurrect the old window just
+        // because persisting or closing its shell encountered an error.
+        await detached.close().catch(() => undefined);
+      }
+      throw error;
+    }
+    return;
+  }
   openSessionWorkspaceSurface(parent, {
     id: hostedKind,
     kind: hostedKind,
@@ -298,8 +435,6 @@ export async function dockDetachedPanelIntoCurrentWorkstation(
   });
   useSessionUiStore.getState().setPanelModeForSession(parent, panelId, "closed");
   await persistPanelSessionState(parent);
-
-  const detached = await WebviewWindow.getByLabel(panelLabel(panelId, parent)).catch(() => null);
   if (detached) await detached.close().catch(() => undefined);
 }
 
@@ -319,11 +454,11 @@ export async function detachPanel(panelId: PanelId, explicitSessionId: string): 
   const sessionId = explicitSessionId.trim() || null;
   if (!sessionId) return false;
   const hostedKind = workspaceHostedKind(panelId);
-  if (hostedKind) {
+  if (hostedKind && panelId !== "browser") {
     // The window replaces the tile. Leaving the surface behind would show the
     // same panel twice, once in the grid and once in its own window.
     closeSessionWorkspaceSurface(sessionId, hostedKind);
-  } else if (panelStateForSession(sessionId, panelId)?.mode !== "docked") {
+  } else if (panelId !== "browser" && panelStateForSession(sessionId, panelId)?.mode !== "docked") {
     await openPanelDocked(panelId, sessionId);
   }
 
@@ -341,6 +476,15 @@ export async function detachPanel(panelId: PanelId, explicitSessionId: string): 
   }
 
   const bounds = await readBounds(panelId, sessionId);
+  const browserWaiter = panelId === "browser" ? await waitForBrowserHost(sessionId, label) : null;
+  if (browserWaiter) {
+    try {
+      await browserPaneSetTransferTarget(sessionId, label);
+    } catch (error) {
+      browserWaiter.cancel();
+      throw error;
+    }
+  }
   const win = new WebviewWindow(label, {
     url: buildPanelUrl(panelId, sessionId),
     title: config.title,
@@ -348,45 +492,92 @@ export async function detachPanel(panelId: PanelId, explicitSessionId: string): 
     y: bounds.y,
     width: bounds.width,
     height: bounds.height,
+    preventOverflow: true,
     minWidth: config.minWidth,
     minHeight: config.minHeight,
     alwaysOnTop: true,
     decorations: true,
     focus: true,
     resizable: true,
+    // Tauri/WebView2 does not reliably mount the detached React pane while
+    // its native window is hidden. Waiting for its ready event with
+    // visible:false deadlocks Detach; show it so it can initialize/rehost.
     visible: true });
 
-  await waitForWindowCreated(win);
-  await win.setAlwaysOnTop(true);
-  await registerBoundsListeners(panelId, sessionId, win);
-  const persistedBounds = await captureAndPersistBounds(panelId, win, sessionId);
-  const alwaysOnTop = await win.isAlwaysOnTop();
+  try {
+    await waitForWindowCreated(win);
+    if (browserWaiter) {
+      await browserWaiter.ready;
+      closeSessionWorkspaceSurface(sessionId, "browser");
+    }
+    await win.setAlwaysOnTop(true);
+    await registerBoundsListeners(panelId, sessionId, win);
+    const persistedBounds = await captureAndPersistBounds(panelId, win, sessionId);
+    const alwaysOnTop = await win.isAlwaysOnTop();
 
-  useSessionUiStore.getState().setPanelBoundsForSession(sessionId, panelId, persistedBounds, true);
-  useSessionUiStore.getState().setPanelModeForSession(sessionId, panelId, "detached");
-  useSessionUiStore.getState().setPanelAlwaysOnTopForSession(sessionId, panelId, alwaysOnTop);
-  await persistPanelSessionState(sessionId);
-  return alwaysOnTop;
+    useSessionUiStore.getState().setPanelBoundsForSession(sessionId, panelId, persistedBounds, true);
+    useSessionUiStore.getState().setPanelModeForSession(sessionId, panelId, "detached");
+    useSessionUiStore.getState().setPanelAlwaysOnTopForSession(sessionId, panelId, alwaysOnTop);
+    await persistPanelSessionState(sessionId);
+    return alwaysOnTop;
+  } catch (error) {
+    browserWaiter?.cancel();
+    if (browserWaiter) {
+      await browserPaneSetTransferTarget(sessionId, "main").catch(() => undefined);
+      await emit(BROWSER_RETRY_OPEN_EVENT, { paneId: sessionId, windowLabel: "main" }).catch(console.error);
+    }
+    await win.close().catch(() => undefined);
+    throw error;
+  }
 }
 
-export async function requestDockFromDetached(panelId: PanelId, sessionId: string): Promise<void> {
+export async function requestDockFromDetached(panelId: PanelId, sessionId: string, filePath?: string | null): Promise<void> {
   const parentSessionId = sessionId.trim();
   if (!parentSessionId) throw new Error("Detached panels require a parent session.");
+  const requestId = `dock-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  let timeout: ReturnType<typeof setTimeout> | null = null;
+  let unlisten: UnlistenFn | null = null;
+  let finish!: (error?: string) => void;
+  const result = new Promise<void>((resolve, reject) => {
+    finish = (error) => error ? reject(new Error(error)) : resolve();
+  });
   try {
-    await emit(PANEL_DOCK_REQUESTED_EVENT, { panelId, parentSessionId });
+    unlisten = await listen<{ requestId: string; error?: string }>(PANEL_DOCK_RESULT_EVENT, ({ payload }) => {
+      if (payload.requestId !== requestId) return;
+      finish(payload.error);
+    });
+    timeout = setTimeout(() => finish("Dock did not complete; the detached Browser remains available."), 20_000);
+    await emit(PANEL_DOCK_REQUESTED_EVENT, {
+      panelId, parentSessionId, requestId,
+      filePath: panelId === "files" ? filePath ?? null : null,
+    });
+    await result;
   } catch (error) {
     console.warn("[panel] dock request emit failed", { panelId, error });
     throw error;
+  } finally {
+    if (timeout) clearTimeout(timeout);
+    unlisten?.();
   }
   // The main window closes us only after it has inserted the panel into the
   // current workstation layout. Closing here made Dock destructive on any
   // routing failure: the detached panel vanished even though nothing docked.
 }
 
-export async function listenForPanelDockRequests(handler: (panelId: PanelId, sessionId: string) => void): Promise<UnlistenFn> {
-  return listen<{ panelId: PanelId; parentSessionId?: string | null }>(PANEL_DOCK_REQUESTED_EVENT, (event) => {
+export async function listenForPanelDockRequests(handler: (panelId: PanelId, sessionId: string, filePath?: string | null) => Promise<void>): Promise<UnlistenFn> {
+  return listen<{ panelId: PanelId; parentSessionId?: string | null; filePath?: string | null; requestId?: string }>(PANEL_DOCK_REQUESTED_EVENT, (event) => {
     const parentSessionId = event.payload.parentSessionId?.trim();
-    if (PANEL_IDS.includes(event.payload.panelId) && parentSessionId) handler(event.payload.panelId, parentSessionId);
+    if (!PANEL_IDS.includes(event.payload.panelId) || !parentSessionId) return;
+    void handler(event.payload.panelId, parentSessionId, event.payload.filePath).then(
+      () => { if (event.payload.requestId) void emit(PANEL_DOCK_RESULT_EVENT, { requestId: event.payload.requestId }).catch(console.error); },
+      (error: unknown) => {
+        console.error("[panel] dock failed", { parentSessionId, panelId: event.payload.panelId, error });
+        if (event.payload.requestId) void emit(PANEL_DOCK_RESULT_EVENT, {
+          requestId: event.payload.requestId,
+          error: error instanceof Error ? error.message : String(error),
+        }).catch(console.error);
+      },
+    );
   });
 }
 
@@ -442,6 +633,12 @@ export async function loadAllPanelBounds(sessionId: string): Promise<void> {
 export async function restoreDetachedPanels(sessionId: string): Promise<void> {
   const ownerSessionId = sessionId.trim();
   if (!ownerSessionId) return;
+  // Restoring on *every* chat focus change raced a native X and an old saved
+  // snapshot, reopening closed windows one by one. Restore at most once per
+  // session for this application process; subsequent detach/dock is explicit.
+  if (restorationAttemptedSessions.has(ownerSessionId)) return;
+  restorationAttemptedSessions.add(ownerSessionId);
+  await (panelStatePersistQueues.get(ownerSessionId) ?? Promise.resolve()).catch(() => undefined);
   await loadAllPanelBounds(ownerSessionId);
   const state = useSessionUiStore.getState();
   const panels = state.activeSessionId === ownerSessionId
@@ -452,19 +649,18 @@ export async function restoreDetachedPanels(sessionId: string): Promise<void> {
     if (panels[panelId].mode !== "detached") continue;
     const existing = await WebviewWindow.getByLabel(panelLabel(panelId, ownerSessionId)).catch(() => null);
     if (existing) continue;
-    await openPanelDocked(panelId, ownerSessionId);
+    // A Dock or native X may have completed while the async restore loop was
+    // querying an earlier window. The captured panel snapshot is then stale.
+    if (panelStateForSession(ownerSessionId, panelId)?.mode !== "detached") continue;
     await detachPanel(panelId, ownerSessionId).catch(() => undefined);
   }
 }
 
 /**
- * Close every window a session owns, without disturbing its persisted state.
- *
- * Used when the session itself is going away. `closePanel` is the wrong tool
- * there: it also rewrites the persisted mode to "closed", which is meaningful
- * for a session that will be opened again and meaningless for one being
- * deleted. Other sessions' windows share the panel type but not the label, so
- * they are untouched.
+ * Close every window a session owns when its workspace closes. Also persist
+ * the closed state: retaining "detached" resurrected these windows later,
+ * sometimes one at a time while navigating unrelated sessions.
+ * Other sessions' windows share panel types but not their session IDs.
  */
 export async function closeSessionWindows(sessionId: string): Promise<void> {
   const ownerSessionId = sessionId.trim();
@@ -473,6 +669,6 @@ export async function closeSessionWindows(sessionId: string): Promise<void> {
     const existing = await WebviewWindow.getByLabel(panelLabel(panelId, ownerSessionId)).catch(
       () => null,
     );
-    if (existing) await existing.close().catch(() => undefined);
+    if (existing) await closePanel(panelId, ownerSessionId);
   }
 }

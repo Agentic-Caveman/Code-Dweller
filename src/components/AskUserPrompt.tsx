@@ -10,6 +10,7 @@ import {
   useAskUserStore,
 } from "../stores/askUserStore";
 import { useChatHistoryStoreForSurface } from "../stores/chatHistoryContext";
+import { releaseOverlayFocus } from "../lib/overlayFocus";
 
 /**
  * The generic ask-user prompt. The model asked a question with 2-3 choices;
@@ -77,6 +78,8 @@ function AskUserCard({
 
   const answer = async (text: string, choiceIndex: number | null) => {
     if (busy) return;
+    // The selected button/input is about to be disabled and then unmounted.
+    releaseOverlayFocus("[data-ask-user-question-id]");
     setBusy(true);
     setError(null);
     try {

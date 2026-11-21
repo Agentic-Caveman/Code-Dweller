@@ -7,6 +7,7 @@ use super::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, env, path::{Path, PathBuf}, sync::Mutex};
 
 /// Serializes the sanitized-`PATH` shim refresh.
@@ -136,6 +137,13 @@ fn digest_hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
+fn path_scoped_capability_alias(base: &str, identity: &str) -> String {
+    const PREFIX_BYTES: usize = 31;
+    let prefix = &base[..base.len().min(PREFIX_BYTES)];
+    let identity_hash = digest_hex(&Sha256::digest(identity.as_bytes()));
+    format!("{prefix}-{}", &identity_hash[..32])
+}
+
 fn digest_for_path(path: &Path) -> Result<String, FlintError> {
     super::host::sha256_digest(path)
         .map(|digest| digest_hex(&digest))
@@ -255,7 +263,7 @@ pub(crate) const ENVIRONMENT_ALLOWLIST: &[&str] = &[
             "PROCESSOR_ARCHITECTURE", "NUMBER_OF_PROCESSORS",
             // Toolchain homes and an already-configured MSVC environment (a
             // VS developer shell) pass through when the host process has them.
-            "CARGO_HOME", "RUSTUP_HOME",
+            "CARGO_HOME", "RUSTUP_HOME", "RUSTUP_TOOLCHAIN",
             "VSINSTALLDIR", "VCINSTALLDIR", "VCToolsInstallDir",
             "WindowsSdkDir", "WindowsSDKVersion", "WindowsSdkVerBinPath",
             "LIB", "INCLUDE", "LIBPATH",
@@ -549,6 +557,12 @@ impl CapabilityManifest {
             // original tool on its own evidence instead.
         }
         if let Some(capability) = self.commands.get(command) {
+            if host.deny_approved_program(command) {
+                return Err(FlintError::runtime(
+                    FlintErrorCode::PolicyDenied,
+                    format!("FAFO approved-program execution is disabled for '{command}' by user policy"),
+                ));
+            }
             let report = self.health_for(command, capability, host);
             match report.health {
                 CapabilityHealth::Ready => return Ok(capability),
@@ -569,6 +583,11 @@ impl CapabilityManifest {
                     .with_steer(steer::grant_steer(command)));
                 }
                 CapabilityHealth::Changed => {
+                    if host.allow_changed_approved_program(command, &capability.executable) {
+                        // Intentional FAFO choice: run the current verified
+                        // bytes, without rewriting the durable user grant.
+                        return Ok(capability);
+                    }
                     host.capability_request(&capability_request(
                         command,
                         CapabilityRequestKind::Changed,
@@ -716,16 +735,34 @@ impl CapabilityManifest {
                 "qualified executable has no valid program name",
             ));
         };
-        let alias = stem.to_ascii_lowercase();
-        validate_capability_name(&alias)?;
-        if self.denied.contains_key(&alias) {
-            return self.resolve(&alias, host).map(|capability| (alias, capability));
+        let base_alias = stem.to_ascii_lowercase();
+        validate_capability_name(&base_alias)?;
+        if self.denied.contains_key(&base_alias) {
+            return self
+                .resolve(&base_alias, host)
+                .map(|capability| (base_alias, capability));
         }
+        // Keep a separate manifest key when this basename already names a
+        // different executable; the request still pins the exact path and bytes.
+        let alias = if self.commands.contains_key(&base_alias)
+            || self.invalid_commands.contains_key(&base_alias)
+        {
+            path_scoped_capability_alias(&base_alias, &identity)
+        } else {
+            base_alias
+        };
+        validate_capability_name(&alias)?;
         if let Some(capability) = self.commands.get(&alias) {
+            if host.path_identity(&capability.executable) == identity {
+                return self.resolve(&alias, host).map(|capability| (alias, capability));
+            }
             return Err(FlintError::runtime(
                 FlintErrorCode::CapabilityDenied,
-                format!("'{alias}' is approved for {}, not {}; approve the requested executable explicitly before running it", capability.executable.display(), path.display()),
+                format!("path-scoped capability '{alias}' is already approved for {}, not {}", capability.executable.display(), path.display()),
             ));
+        }
+        if self.denied.contains_key(&alias) || self.invalid_commands.contains_key(&alias) {
+            return self.resolve(&alias, host).map(|capability| (alias, capability));
         }
         let io = FlintIo::new(host);
         // Do not manufacture a permission prompt from a nonexistent path,
@@ -799,6 +836,33 @@ impl CapabilityManifest {
             return Err(FlintError::runtime(FlintErrorCode::CapabilityDenied, "program changed after review; refresh the approval request"));
         }
         self.persist(io)
+    }
+
+    /// FAFO may re-pin a previously approved program whose legacy grant has no
+    /// fingerprint. This is not a general invalid-capability repair: a missing,
+    /// changed, malformed or differently located executable cannot acquire
+    /// authority through this path. The caller must have selected FAFO's
+    /// explicit automatic-approval policy.
+    pub(crate) fn repin_legacy_expected(
+        &mut self,
+        command: &str,
+        executable: PathBuf,
+        io: &FlintIo<'_>,
+        expected_sha256: &str,
+    ) -> Result<(), FlintError> {
+        let eligible = self.commands.get(command).is_some_and(|existing| {
+            existing.sha256.trim().is_empty()
+                && existing.executable.is_absolute()
+                && existing.executable == executable
+        }) && !self.denied.contains_key(command)
+            && !self.has_case_collision(command);
+        if !eligible {
+            return Err(FlintError::runtime(
+                FlintErrorCode::CapabilityDenied,
+                format!("'{command}' is not a legacy, unfingerprinted grant at the same approved executable path; manual review is required"),
+            ));
+        }
+        self.grant_expected(command, executable, "fafo-legacy-reapproval", io, expected_sha256)
     }
 
     fn insert_grant(
@@ -900,23 +964,54 @@ impl CapabilityManifest {
         self.sanitized_environment_for(first, additions, io)
     }
 
+    /// Runtime discovery for an authorized process does not authorize Flint command heads.
+    pub(crate) fn native_runtime_directories(
+        &self,
+        host: &dyn FlintHost,
+    ) -> Result<Vec<PathBuf>, FlintError> {
+        let mut directories = Vec::<PathBuf>::new();
+        for (name, capability) in &self.commands {
+            if self.health_for(name, capability, host).health == CapabilityHealth::Ready {
+                if let Some(parent) = capability.executable.parent() {
+                    let parent = crate::paths::strip_windows_verbatim_prefix(parent.to_path_buf());
+                    if !directories.iter().any(|existing| host.path_identity(existing) == host.path_identity(&parent)) {
+                        directories.push(parent);
+                    }
+                }
+            }
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStringExt;
+            use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+            let mut buffer = vec![0u16; 32768];
+            let written = unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) };
+            if written == 0 || written as usize >= buffer.len() {
+                return Err(FlintError::runtime(FlintErrorCode::CapabilityDenied, "Windows system directory unavailable"));
+            }
+            let system = PathBuf::from(std::ffi::OsString::from_wide(&buffer[..written as usize]));
+            for directory in [system.clone(), system.join(r"WindowsPowerShell\v1.0")] {
+                if directory.is_dir() && !directories.contains(&directory) {
+                    directories.push(directory);
+                }
+            }
+        }
+        Ok(directories)
+    }
+
     pub fn sanitized_environment_for(
         &self,
-        root_command: &str,
+        _root_command: &str,
         additions: &[(String, String)],
         io: &FlintIo<'_>,
     ) -> Result<Vec<(String, String)>, FlintError> {
-        let allowed = ENVIRONMENT_ALLOWLIST;
         let mut values = BTreeMap::new();
-        for key in allowed {
+        for key in ENVIRONMENT_ALLOWLIST {
             if let Ok(value) = env::var(key) {
                 values.insert(key.to_string(), value);
             }
         }
-        // One refresh at a time: see `SHIM_REFRESH_LOCK`. Held across the
-        // directory creation, the per-command shim writes, and the root
-        // projection so no concurrent branch can interleave a replace of the
-        // same Flint-owned path.
+        let runtime_directories = self.native_runtime_directories(io.host())?;
         let _refresh = SHIM_REFRESH_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -928,12 +1023,11 @@ impl CapabilityManifest {
         super::host::check_reparse_safe(&shim_dir)
             .map_err(|err| FlintError::runtime(FlintErrorCode::CapabilityDenied, err))?;
         for (name, capability) in &self.commands {
+            #[cfg(windows)]
+            remove_projection_files(&shim_dir, name, io)?;
             if self.health_for(name, capability, io.host()).health != CapabilityHealth::Ready {
-                #[cfg(windows)]
-                remove_projection_files(&shim_dir, name, io)?;
                 continue;
             }
-
             #[cfg(windows)]
             {
                 let shim = shim_dir.join(format!("{name}.cmd"));
@@ -942,44 +1036,16 @@ impl CapabilityManifest {
                 io.write_runtime_owned(&shim, format!("@echo off\r\n\"{target}\" %*\r\n").as_bytes())?;
             }
         }
-
         #[cfg(windows)]
-        for name in self.invalid_commands.keys() {
+        for name in self.invalid_commands.keys().chain(self.denied.keys()) {
             if validate_capability_name(name).is_ok() {
                 remove_projection_files(&shim_dir, name, io)?;
             }
         }
-
-        #[cfg(windows)]
-        if let Some(capability) = self.commands.get(root_command).filter(|capability| {
-            self.health_for(root_command, capability, io.host()).health == CapabilityHealth::Ready
-        }) {
-            let is_exe = capability
-                .executable
-                .extension()
-                .and_then(|ext| ext.to_str())
-                .map_or(false, |ext| ext.eq_ignore_ascii_case("exe"));
-            if is_exe {
-                let destination = shim_dir.join(format!("{root_command}.exe"));
-                let dest_parent = destination
-                    .parent()
-                    .ok_or_else(|| FlintError::runtime(FlintErrorCode::CapabilityDenied, "destination parent missing"))?;
-                if io.host().path_identity(dest_parent) != io.host().path_identity(&shim_dir) {
-                    return Err(FlintError::runtime(
-                        FlintErrorCode::CapabilityDenied,
-                        "projection destination parent does not match shim directory",
-                    ));
-                }
-                io.authorize_path(EffectKind::Write, &destination);
-                io.host()
-                    .project_executable(&capability.executable, &destination)
-                    .map_err(|err| FlintError::runtime(FlintErrorCode::CapabilityDenied, format!("projection failed: {err}")))?;
-            }
-        }
-
-        values.insert("PATH".to_string(), shim_dir.to_string_lossy().to_string());
-        // A child that finds a variable missing can now tell the difference
-        // between "this machine lacks it" and "Flint did not pass it on".
+        // Native tools keep their installation layout; copied EXEs can lose DLLs or sibling tools.
+        let path = env::join_paths(runtime_directories.into_iter().chain(std::iter::once(shim_dir)))
+            .map_err(|err| FlintError::runtime(FlintErrorCode::CapabilityDenied, format!("runtime PATH: {err}")))?;
+        values.insert("PATH".to_string(), path.to_string_lossy().to_string());
         values.insert("FLINT_ENV_FILTERED".to_string(), "1".to_string());
         for (key, value) in additions {
             if matches!(key.to_ascii_uppercase().as_str(), "HTTP_PROXY" | "HTTPS_PROXY" | "NO_PROXY") {
@@ -1089,13 +1155,10 @@ mod tests {
             self.inner.disk_space(path)
         }
 
-        fn project_executable(&self, source: &Path, destination: &Path) -> Result<(), String> {
-            self.inner.project_executable(source, destination)
-        }
     }
 
     #[test]
-    fn sanitized_path_exposes_only_broker_shim_directory() {
+    fn sanitized_path_does_not_inherit_an_unapproved_host_path() {
         let temp = tempfile::tempdir().unwrap();
         let host = StandaloneHost::new();
         let io = FlintIo::new(&host);
@@ -1103,8 +1166,9 @@ mod tests {
         assert!(manifest.resolve("definitely-not-manifested", &host).is_err());
         let env = manifest.sanitized_environment(&[], &io).unwrap();
         let path = env.iter().find(|(key, _)| key == "PATH").map(|(_, value)| value).unwrap();
-        assert_eq!(Path::new(path), temp.path().join("flint-bin"));
-        assert!(!path.contains(';'), "PATH must contain only the broker shim directory");
+        let entries = env::split_paths(path).collect::<Vec<_>>();
+        assert_eq!(entries.last(), Some(&temp.path().join("flint-bin")));
+        assert!(!entries.contains(&temp.path().join("unapproved-bin")));
     }
 
     #[test]
@@ -1131,6 +1195,35 @@ mod tests {
             .find(|(key, _)| key == "LIBCLANG_PATH")
             .map(|(_, value)| value.as_str());
         assert_eq!(value, Some("C:\\some\\clang\\native"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn native_runtime_discovery_excludes_changed_missing_and_denied_grants() {
+        let temp = tempfile::tempdir().unwrap();
+        let host = StandaloneHost::new();
+        let io = FlintIo::new(&host);
+        let mut manifest = CapabilityManifest::load(temp.path(), &io).unwrap();
+        for name in ["ready", "changed", "missing", "denied"] {
+            let directory = temp.path().join(name);
+            std::fs::create_dir_all(&directory).unwrap();
+            let executable = directory.join("tool.cmd");
+            std::fs::write(&executable, b"@echo off\r\nexit /b 0\r\n").unwrap();
+            manifest.grant(name, executable, "test", &io).unwrap();
+        }
+        std::fs::write(temp.path().join("changed/tool.cmd"), b"changed").unwrap();
+        std::fs::remove_file(temp.path().join("missing/tool.cmd")).unwrap();
+        manifest.deny_always("denied", "test denial", &io).unwrap();
+        let shim_dir = temp.path().join("flint-bin");
+        std::fs::create_dir_all(&shim_dir).unwrap();
+        std::fs::write(shim_dir.join("denied.exe"), b"stale denied executable").unwrap();
+        manifest.sanitized_environment_for("ready", &[], &io).unwrap();
+        assert!(!shim_dir.join("denied.exe").exists());
+        let directories = manifest.native_runtime_directories(&host).unwrap();
+        assert!(directories.contains(&temp.path().join("ready")));
+        for name in ["changed", "missing", "denied"] {
+            assert!(!directories.contains(&temp.path().join(name)), "{name} is not runtime discovery authority");
+        }
     }
 
     #[test]
@@ -1503,19 +1596,84 @@ mod tests {
     }
 
     #[test]
-    fn unapproved_qualified_path_does_not_inherit_another_executable_grant() {
+    fn same_basename_node_executables_receive_independent_path_bound_approvals() {
         let temp = tempfile::tempdir().unwrap();
         let host = StandaloneHost::new();
         let io = FlintIo::new(&host);
-        let exe = std::env::current_exe().unwrap();
-        let stem = exe.file_stem().unwrap().to_string_lossy().to_ascii_lowercase();
-        let other = temp.path().join(exe.file_name().unwrap());
-        std::fs::copy(&exe, &other).unwrap();
+        let system_node = temp.path().join("system").join("node.exe");
+        let bundled_node = temp.path().join("bundled").join("node.exe");
+        std::fs::create_dir_all(system_node.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(bundled_node.parent().unwrap()).unwrap();
+        let system_bytes = b"system node executable";
+        let bundled_bytes = b"bundled node executable";
+        std::fs::write(&system_node, system_bytes).unwrap();
+        std::fs::write(&bundled_node, bundled_bytes).unwrap();
         let mut manifest = CapabilityManifest::load(temp.path(), &io).unwrap();
-        manifest.grant(&stem, exe.clone(), "test", &io).unwrap();
-        let error = manifest.resolve_invocation(&other.to_string_lossy(), &host).unwrap_err();
-        assert_eq!(error.code, FlintErrorCode::CapabilityDenied);
-        assert!(error.message.contains("not"), "{error:?}");
+        manifest.grant("node", system_node.clone(), "test", &io).unwrap();
+        let system_sha256 = manifest.commands["node"].sha256.clone();
+        let bundled_path = bundled_node.to_string_lossy().into_owned();
+        let bundled_command = format!("{bundled_path:?} --version");
+
+        let error = crate::flint::preflight(&bundled_command, temp.path(), &host)
+            .expect_err("preflight must request approval for the different node.exe");
+        assert_eq!(error.code, FlintErrorCode::CapabilityRequired, "{error:?}");
+        let requests = host.drain_capability_requests();
+        assert_eq!(requests.len(), 1);
+        let request = &requests[0];
+        assert_eq!(request.kind, CapabilityRequestKind::New);
+        let reviewed_path = request
+            .approved_path
+            .as_deref()
+            .map(Path::new)
+            .expect("the path-scoped Node approval identifies an executable")
+            .canonicalize()
+            .unwrap();
+        assert_eq!(reviewed_path, bundled_node.canonicalize().unwrap());
+        assert_ne!(request.command, "node");
+        assert!(request.command.starts_with("node-"), "{}", request.command);
+        assert!(!manifest.commands.contains_key(&request.command));
+
+        use sha2::{Digest as _, Sha256};
+        let bundled_sha256 = Sha256::digest(bundled_bytes)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        manifest
+            .grant_expected(
+                &request.command,
+                bundled_node.clone(),
+                "path-grant",
+                &io,
+                &bundled_sha256,
+            )
+            .unwrap();
+
+        assert!(
+            crate::flint::preflight(
+                &format!("{:?} --version", system_node.to_string_lossy()),
+                temp.path(),
+                &host,
+            )
+            .is_ok(),
+            "the original system Node approval remains usable"
+        );
+        assert!(
+            crate::flint::preflight(&bundled_command, temp.path(), &host).is_ok(),
+            "the exact bundled Node approval is usable after the normal grant"
+        );
+
+        let (system_name, system) = manifest
+            .resolve_invocation(&system_node.to_string_lossy(), &host)
+            .unwrap();
+        let (bundled_name, bundled) = manifest
+            .resolve_invocation(&bundled_path, &host)
+            .unwrap();
+        assert_eq!(system_name, "node");
+        assert_eq!(system.executable, system_node);
+        assert_eq!(system.sha256, system_sha256);
+        assert_eq!(bundled_name, request.command);
+        assert_eq!(bundled.executable, bundled_node);
+        assert_eq!(bundled.sha256, bundled_sha256);
         assert!(host.drain_capability_requests().is_empty());
     }
 
@@ -1597,6 +1755,68 @@ mod tests {
     }
 
     #[test]
+    fn fafo_repin_restores_legacy_executable_grant_without_weakening_normal_resolution() {
+        let temp = tempfile::tempdir().unwrap();
+        let host = StandaloneHost::new();
+        let io = FlintIo::new(&host);
+        let executable = temp.path().join("nvidia-smi.exe");
+        std::fs::write(&executable, b"previously-approved-gpu-utility").unwrap();
+        let mut manifest = CapabilityManifest::load(temp.path(), &io).unwrap();
+        manifest.grant("nvidia-smi", executable.clone(), "path-grant", &io).unwrap();
+        manifest.commands.get_mut("nvidia-smi").unwrap().sha256.clear();
+        manifest.persist(&io).unwrap();
+        let expected = validate_grant_target(&executable, &io).unwrap();
+
+        let mut legacy = CapabilityManifest::load(temp.path(), &io).unwrap();
+        assert_eq!(legacy.health("nvidia-smi", &host).unwrap().health, CapabilityHealth::Invalid);
+        assert_eq!(legacy.resolve("nvidia-smi", &host).unwrap_err().code, FlintErrorCode::CapabilityDenied);
+        let request = host.drain_capability_requests().pop().unwrap();
+        assert_eq!(request.kind, CapabilityRequestKind::Invalid);
+        assert!(request.detail.contains("predates executable fingerprinting"));
+
+        legacy.repin_legacy_expected("nvidia-smi", executable.clone(), &io, &expected).unwrap();
+        let reloaded = CapabilityManifest::load(temp.path(), &io).unwrap();
+        assert_eq!(reloaded.commands["nvidia-smi"].sha256, expected);
+        assert_eq!(reloaded.health("nvidia-smi", &host).unwrap().health, CapabilityHealth::Ready);
+        assert_eq!(reloaded.resolve("nvidia-smi", &host).unwrap().executable, executable);
+        assert_eq!(reloaded.commands["nvidia-smi"].provenance.as_ref().unwrap().method, "fafo-legacy-reapproval");
+    }
+
+    #[test]
+    fn fafo_repin_rejects_swaps_missing_files_and_nonlegacy_invalid_grants() {
+        let temp = tempfile::tempdir().unwrap();
+        let host = StandaloneHost::new();
+        let io = FlintIo::new(&host);
+        let executable = temp.path().join("nvidia-smi.exe");
+        let other = temp.path().join("other.exe");
+        std::fs::write(&executable, b"approved").unwrap();
+        std::fs::write(&other, b"different").unwrap();
+        let mut manifest = CapabilityManifest::load(temp.path(), &io).unwrap();
+        manifest.grant("nvidia-smi", executable.clone(), "test", &io).unwrap();
+        let digest = validate_grant_target(&executable, &io).unwrap();
+        assert!(manifest.repin_legacy_expected("nvidia-smi", executable.clone(), &io, &digest).is_err(), "fingerprinted grants are not legacy");
+
+        manifest.commands.get_mut("nvidia-smi").unwrap().sha256.clear();
+        manifest.persist(&io).unwrap();
+        let original = std::fs::read(temp.path().join("flint-capabilities.json")).unwrap();
+        let other_digest = validate_grant_target(&other, &io).unwrap();
+        assert!(manifest.repin_legacy_expected("nvidia-smi", other, &io, &other_digest).is_err(), "do not substitute PATH candidate for approved path");
+        assert!(manifest.repin_legacy_expected("nvidia-smi", executable.clone(), &io, &"0".repeat(64)).is_err(), "reject replacement bytes after preview");
+        assert_eq!(std::fs::read(temp.path().join("flint-capabilities.json")).unwrap(), original);
+
+        std::fs::remove_file(&executable).unwrap();
+        assert!(manifest.repin_legacy_expected("nvidia-smi", executable.clone(), &io, &digest).is_err(), "missing program is not silently repaired");
+        assert_eq!(std::fs::read(temp.path().join("flint-capabilities.json")).unwrap(), original);
+
+        std::fs::write(&executable, b"approved").unwrap();
+        manifest.commands.get_mut("nvidia-smi").unwrap().sha256 = "malformed".into();
+        assert!(manifest.repin_legacy_expected("nvidia-smi", executable.clone(), &io, &digest).is_err(), "malformed nonempty digest requires review");
+        manifest.commands.get_mut("nvidia-smi").unwrap().sha256.clear();
+        manifest.deny_always("nvidia-smi", "revoked", &io).unwrap();
+        assert!(manifest.repin_legacy_expected("nvidia-smi", executable, &io, &digest).is_err(), "revoked programs cannot be revived");
+    }
+
+    #[test]
     fn reviewed_digest_cannot_authorize_replacement_bytes() {
         let temp = tempfile::tempdir().unwrap();
         let host = StandaloneHost::new();
@@ -1672,6 +1892,51 @@ mod tests {
             CapabilityHealth::Ready
         );
         assert_eq!(reloaded.resolve("git", &host).unwrap().executable, executable);
+    }
+
+    #[test]
+    fn fafo_changed_program_is_allowed_only_by_explicit_host_policy_without_repinning() {
+        struct FafoHost {
+            inner: StandaloneHost,
+            allow_changed: bool,
+            deny_run: bool,
+        }
+        impl FlintHost for FafoHost {
+            fn path_identity(&self, path: &Path) -> String { self.inner.path_identity(path) }
+            fn normalize_path(&self, raw: &str) -> String { self.inner.normalize_path(raw) }
+            fn identity_within(&self, target: &str, root: &str) -> bool {
+                self.inner.identity_within(target, root)
+            }
+            fn authorize_egress(&self, url: &str, host: &str) -> Result<(), String> {
+                self.inner.authorize_egress(url, host)
+            }
+            fn capability_request(&self, request: &CapabilityRequest) {
+                self.inner.capability_request(request);
+            }
+            fn disk_space(&self, path: &Path) -> Result<(u64, u64), String> {
+                self.inner.disk_space(path)
+            }
+            fn allow_changed_approved_program(&self, _: &str, _: &Path) -> bool {
+                self.allow_changed
+            }
+            fn deny_approved_program(&self, _: &str) -> bool { self.deny_run }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let host = FafoHost { inner: StandaloneHost::new(), allow_changed: false, deny_run: false };
+        let io = FlintIo::new(&host);
+        let executable = temp.path().join("fafo-test.exe");
+        std::fs::write(&executable, b"version-one").unwrap();
+        let mut manifest = CapabilityManifest::load(temp.path(), &io).unwrap();
+        manifest.grant("fixture", executable.clone(), "reviewed", &io).unwrap();
+        let original_pin = manifest.commands["fixture"].sha256.clone();
+        std::fs::write(&executable, b"version-two").unwrap();
+        assert!(manifest.resolve("fixture", &host).is_err());
+        let allowed = FafoHost { inner: StandaloneHost::new(), allow_changed: true, deny_run: false };
+        assert!(manifest.resolve("fixture", &allowed).is_ok());
+        assert_eq!(manifest.commands["fixture"].sha256, original_pin);
+        let denied = FafoHost { inner: StandaloneHost::new(), allow_changed: true, deny_run: true };
+        assert_eq!(manifest.resolve("fixture", &denied).unwrap_err().code, FlintErrorCode::PolicyDenied);
+        assert!(manifest.resolve("fixture", &host).is_err(), "manual mode still enforces its original pin");
     }
 
     #[test]
@@ -1883,23 +2148,29 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn sanitized_environment_projects_only_the_current_native_root() {
+    fn sanitized_environment_preserves_native_installations_and_removes_stale_copies() {
         let temp = tempfile::tempdir().unwrap();
         let host = StandaloneHost::new();
         let io = FlintIo::new(&host);
         let target = std::env::current_exe().unwrap();
         let mut manifest = CapabilityManifest::load(temp.path(), &io).unwrap();
+        let native_directory = target.parent().unwrap().to_path_buf();
         manifest.grant("root-runtime", target.clone(), "test", &io).unwrap();
         manifest.grant("unrelated-runtime", target, "test", &io).unwrap();
 
+        let shim_dir = temp.path().join("flint-bin");
+        std::fs::create_dir_all(&shim_dir).unwrap();
+        std::fs::write(shim_dir.join("root-runtime.exe"), b"stale relocated executable").unwrap();
         let env = manifest
             .sanitized_environment_for("root-runtime", &[], &io)
             .unwrap();
-        let shim_dir = temp.path().join("flint-bin");
         let path = env.iter().find(|(key, _)| key == "PATH").unwrap().1.clone();
 
-        assert_eq!(Path::new(&path), shim_dir);
-        assert!(shim_dir.join("root-runtime.exe").is_file());
+        let entries = env::split_paths(&path).collect::<Vec<_>>();
+        assert_eq!(entries.first(), Some(&native_directory));
+        assert_eq!(entries.last(), Some(&shim_dir));
+        assert!(entries.contains(&native_directory));
+        assert!(!shim_dir.join("root-runtime.exe").exists());
         assert!(!shim_dir.join("unrelated-runtime.exe").exists());
         assert!(shim_dir.join("root-runtime.cmd").is_file());
         assert!(shim_dir.join("unrelated-runtime.cmd").is_file());
@@ -1924,7 +2195,7 @@ mod tests {
             .expect("Flint-owned shims must not be treated as workspace mutations");
 
         assert!(temp.path().join("flint-bin/runtime.cmd").is_file());
-        assert!(temp.path().join("flint-bin/runtime.exe").is_file());
+        assert!(!temp.path().join("flint-bin/runtime.exe").exists());
     }
 
     #[cfg(windows)]

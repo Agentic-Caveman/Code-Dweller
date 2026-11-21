@@ -6,6 +6,7 @@ import {
 import type { CompactRunResult } from "../ipc/compact";
 import { FAFO_CONFIRMATION_TTL_MS, fafoWarningText } from "./fafoWarning";
 import { describeError } from "./describeError";
+import type { ExtensionEntry } from "../ipc/extensions";
 
 export type SlashCommandName = string;
 export type SlashTransport = "desktop" | "bridge";
@@ -59,12 +60,29 @@ export interface SlashCommandDefinition {
 
 
 export interface SlashSkillEntry {
-  /** File stem: the stable /skill invocation key. */
+  /** Package directory name: the stable /skill invocation key. */
   id: string;
   name: string;
   description: string;
-  origin: "user" | "generated" | "sandbox";
+  origin: "user" | "generated" | "sandbox" | "plugin" | "builtin";
   confidence?: number | null;
+  validationError?: string | null;
+  digest?: string;
+  registryRevision?: number;
+}
+
+export interface SlashPaletteItem {
+  key: string;
+  group: "Commands" | "Skills";
+  id: string;
+  name: string;
+  description: string;
+  source: string;
+  availability: "ready" | "disabled" | "invalid";
+  argumentHint?: string | null;
+  collision: boolean;
+  builtin?: SlashCommandDefinition;
+  extension?: ExtensionEntry;
 }
 
 export interface SlashLoopEntry {
@@ -91,16 +109,7 @@ export interface SlashMutationResult {
 export type SlashPermissionDecision = "allow" | "session" | "deny";
 export type SlashPermissionMode = "ask" | "autonomous" | "fafo";
 export type SlashInteractionMode = "caveman" | "agentic" | "code";
-export type SlashSessionTarget = "bridge" | "desktop";
 export type SlashPlanDecision = "accept" | "reject" | "cancel";
-
-export interface SlashSessionRouteResult {
-  ok: boolean;
-  target: SlashSessionTarget;
-  sessionId: string | null;
-  title?: string | null;
-  reason?: string | null;
-}
 
 export interface SlashPlanArtifact {
   planId: string;
@@ -154,7 +163,15 @@ export interface SlashCommandContext {
 
   startNewSession: () => Promise<void>;
   openModelCenter: () => void;
+  /** Desktop-only, human-reviewed issue publisher; does not post on open. */
+  openIssueComposer?: () => Promise<void>;
   interrupt: (replacementText?: string) => Promise<boolean>;
+  /** Durable kill switch, independent of an active renderer request. */
+  stopSession?: (target?: string) => Promise<{ sessionId: string; stopped: boolean; cancelledRequests: number; undeliverable: number }>;
+  resumeSession?: (target?: string) => Promise<{ sessionId: string; resumed: boolean }>;
+  /** Authoritative roster, used to distinguish an exact worker target from
+   * instructions after /resume. Never infer worker names from prompt prose. */
+  listResumeTargets?: () => Promise<Array<{ id: string; name: string }>>;
   /** Inject text into the running turn without stopping it. */
   steer: (text: string) => Promise<boolean>;
   insertAssistantMessage: (content: string) => string;
@@ -164,12 +181,13 @@ export interface SlashCommandContext {
   setSessionGoal: (goal: string | null) => Promise<void>;
 
   listSkills: () => Promise<SlashSkillEntry[]>;
-  readSkill: (id: string) => Promise<{ id: string; name: string; content: string }>;
+  readSkill?: (id: string) => Promise<{ id: string; name: string; content: string }>;
   sendSkill: (
     skill: { id: string; name: string; content: string },
     args: string,
     visible?: string,
   ) => Promise<void>;
+  invokeSkill?: (skill: SlashSkillEntry, args: string, visible?: string) => Promise<void>;
   /** The draft exactly as the user wrote it, when a command was found inside a
    *  sentence rather than at the start. The command still receives clean
    *  arguments, but the transcript keeps the sentence whole — lifting the token
@@ -195,10 +213,7 @@ export interface SlashCommandContext {
   setPermissionMode?: (mode: SlashPermissionMode) => Promise<void>;
   getInteractionMode?: () => Promise<SlashInteractionMode> | SlashInteractionMode;
   setInteractionMode?: (mode: SlashInteractionMode) => Promise<void>;
-  getSessionRoute?: () => Promise<SlashSessionRouteResult> | SlashSessionRouteResult;
-  setSessionRoute?: (
-    target: SlashSessionTarget | "new",
-  ) => Promise<SlashSessionRouteResult>;
+  connectBridgeSession?: (bridge: "discord" | "telegram" | "whatsapp") => Promise<void>;
   getAgentName?: () => string;
   emitRuntimeEvent?: (event: SlashRuntimeEvent) => Promise<void> | void;
 }
@@ -225,7 +240,6 @@ function meta(
 
 const desktopAndBridge: SlashTransport[] = ["desktop", "bridge"];
 const desktopOnly: SlashTransport[] = ["desktop"];
-const bridgeOnly: SlashTransport[] = ["bridge"];
 
 export const SLASH_COMMANDS: SlashCommandDefinition[] = [
   {
@@ -247,7 +261,7 @@ export const SLASH_COMMANDS: SlashCommandDefinition[] = [
     description: "Start a fresh session",
     metadata: meta("new", {
       argumentShape: "none",
-      transports: desktopAndBridge,
+      transports: desktopOnly,
       sideEffectClass: "stateful",
       modelTurn: "never",
       sessionScope: "session",
@@ -256,20 +270,20 @@ export const SLASH_COMMANDS: SlashCommandDefinition[] = [
       replyShape: "assistant-markdown",
     }),
   },
-  {
-    name: "session",
-    description: "Show or change this bridge conversation's session route",
-    metadata: meta("session", {
-      argumentShape: "subcommand",
-      transports: bridgeOnly,
+  ...(["discord", "telegram", "whatsapp"] as const).map((name): SlashCommandDefinition => ({
+    name,
+    description: `Connect ${name === "whatsapp" ? "WhatsApp" : name === "telegram" ? "Telegram" : "Discord"} to this conversation`,
+    metadata: meta(name, {
+      argumentShape: "none",
+      transports: desktopOnly,
       sideEffectClass: "stateful",
       modelTurn: "never",
       sessionScope: "session",
-      authRequirement: "bridge-sender",
+      authRequirement: "none",
       uiRequirement: "none",
       replyShape: "assistant-markdown",
     }),
-  },
+  })),
   {
     name: "mode",
     description: "Show or change Caveman, Agentic Caveman, or Code Dweller mode",
@@ -291,7 +305,7 @@ export const SLASH_COMMANDS: SlashCommandDefinition[] = [
       argumentShape: "optional-text",
       transports: desktopAndBridge,
       sideEffectClass: "stateful",
-      modelTurn: "never",
+      modelTurn: "may",
       sessionScope: "session",
       authRequirement: "bridge-sender",
       uiRequirement: "none",
@@ -309,7 +323,7 @@ export const SLASH_COMMANDS: SlashCommandDefinition[] = [
       argumentShape: "optional-text",
       transports: desktopAndBridge,
       sideEffectClass: "stateful",
-      modelTurn: "never",
+      modelTurn: "may",
       sessionScope: "session",
       authRequirement: "bridge-sender",
       uiRequirement: "none",
@@ -366,7 +380,7 @@ export const SLASH_COMMANDS: SlashCommandDefinition[] = [
     name: "compact",
     description: "Trigger manual session compaction",
     metadata: meta("compact", {
-      argumentShape: "optional-text",
+      argumentShape: "none",
       transports: desktopAndBridge,
       sideEffectClass: "prompt-expand",
       modelTurn: "may",
@@ -424,6 +438,20 @@ export const SLASH_COMMANDS: SlashCommandDefinition[] = [
       modelTurn: "never",
       sessionScope: "none",
       authRequirement: "none",
+      uiRequirement: "desktop-modal",
+      replyShape: "assistant-markdown",
+    }),
+  },
+  {
+    name: "publish-issue",
+    description: "Review and publish a prepared Code Dweller issue to GitHub",
+    metadata: meta("publish-issue", {
+      argumentShape: "none",
+      transports: desktopOnly,
+      sideEffectClass: "local",
+      modelTurn: "never",
+      sessionScope: "session",
+      authRequirement: "bridge-sender",
       uiRequirement: "desktop-modal",
       replyShape: "assistant-markdown",
     }),
@@ -583,6 +611,24 @@ export const SLASH_COMMANDS: SlashCommandDefinition[] = [
     }),
   },
   {
+    name: "stop",
+    description: "Stop this session or a named worker; prevent automatic restart until /resume",
+    metadata: meta("stop", {
+      argumentShape: "optional-text", transports: desktopAndBridge,
+      sideEffectClass: "stateful", modelTurn: "never", sessionScope: "session",
+      authRequirement: "bridge-sender", uiRequirement: "none", replyShape: "assistant-markdown",
+    }),
+  },
+  {
+    name: "resume",
+    description: "Resume this session, resume a named worker, or resume and send instructions",
+    metadata: meta("resume", {
+      argumentShape: "optional-text", transports: desktopAndBridge,
+      sideEffectClass: "stateful", modelTurn: "never", sessionScope: "session",
+      authRequirement: "bridge-sender", uiRequirement: "none", replyShape: "assistant-markdown",
+    }),
+  },
+  {
     name: "steer",
     description: "Queue guidance for the running generation without stopping it",
     metadata: meta("steer", {
@@ -637,6 +683,93 @@ export function filterSlashCommands(
   });
 }
 
+function fuzzyMatch(query: string, text: string): boolean {
+  let offset = 0;
+  for (const character of query) {
+    offset = text.indexOf(character, offset);
+    if (offset < 0) return false;
+    offset += 1;
+  }
+  return true;
+}
+
+export function qualifiedExtensionName(entry: ExtensionEntry): string {
+  return entry.origin === "plugin" && entry.namespace && !entry.id.startsWith(`${entry.namespace}:`)
+    ? `${entry.namespace}:${entry.id}`
+    : entry.id;
+}
+
+/** Friendly composer label only. Registry identity is always the full id.
+ * Collapse plugin:skill when the names are identical and no other skill has
+ * that short name. Do not collapse collisions or change command identifiers. */
+export function displayExtensionName(entry: ExtensionEntry, entries: ExtensionEntry[]): string {
+  const full = qualifiedExtensionName(entry);
+  if (entry.kind !== "skill" || entry.origin !== "plugin" || !entry.namespace ||
+      full !== `${entry.namespace}:${entry.namespace}`) return full;
+  const short = entry.namespace.toLowerCase();
+  return entries.some((other) => other.id !== entry.id && other.kind === "skill" &&
+    qualifiedExtensionName(other).split(":").pop()?.toLowerCase() === short)
+    ? full
+    : entry.namespace;
+}
+
+/** Built-ins and registry entries share one grouped, fuzzy-searchable slash index. */
+export function buildSlashPalette(query: string, entries: ExtensionEntry[]): SlashPaletteItem[] {
+  const normalized = query.trim().replace(/^[/ $]/, "").toLowerCase();
+  const candidates: SlashPaletteItem[] = [
+    ...SLASH_COMMANDS.filter((command) => !command.hidden).map((command) => ({
+      key: `builtin:${command.name}`,
+      group: "Commands" as const,
+      id: command.name,
+      name: command.displayName ?? command.name,
+      description: command.description,
+      source: "Code Dweller",
+      availability: "ready" as const,
+      argumentHint: command.metadata.argumentShape === "none" ? null : command.metadata.argumentShape,
+      collision: false,
+      builtin: command,
+    })),
+    ...entries.map((entry) => ({
+      key: `extension:${entry.kind}:${entry.id}`,
+      group: entry.kind === "command" ? "Commands" as const : "Skills" as const,
+      id: entry.id,
+      name: displayExtensionName(entry, entries),
+      description: entry.description,
+      source: entry.ownerPluginId ?? entry.origin,
+      availability: !entry.valid ? "invalid" as const : !entry.enabled ? "disabled" as const : "ready" as const,
+      argumentHint: entry.argumentHint,
+      collision: false,
+      extension: entry,
+    })),
+  ];
+  const collisions = new Map<string, number>();
+  for (const item of candidates) {
+    const shortName = item.name.split(":").pop()!.toLowerCase();
+    collisions.set(shortName, (collisions.get(shortName) ?? 0) + 1);
+  }
+  return candidates
+    .filter((item) => {
+      if (!normalized) return true;
+      const shortName = item.name.split(":").pop()!.toLowerCase();
+      return [item.name.toLowerCase(), shortName, item.description.toLowerCase(),
+        ...(item.extension ? [qualifiedExtensionName(item.extension).toLowerCase()] : [])].some((text) =>
+        fuzzyMatch(normalized, text),
+      );
+    })
+    .map((item) => {
+      const shortName = item.name.split(":").pop()!.toLowerCase();
+      return { ...item, collision: (collisions.get(shortName) ?? 0) > 1 };
+    })
+    .sort((left, right) => {
+      if (left.group !== right.group) return left.group === "Commands" ? -1 : 1;
+      const leftName = left.name.toLowerCase();
+      const rightName = right.name.toLowerCase();
+      const leftRank = !normalized || leftName.startsWith(normalized) ? 0 : 1;
+      const rightRank = !normalized || rightName.startsWith(normalized) ? 0 : 1;
+      return leftRank - rightRank || leftName.localeCompare(rightName);
+    });
+}
+
 /** COMPOSER-DRAFT-001: resolve a persisted staged-command name (built-in,
  *  alias, or dynamic skill entry) back to its definition. Returns null when the
  *  name no longer exists so a restored draft degrades to plain text. */
@@ -659,7 +792,7 @@ export function resolveSlashCommand(
 
 export function skillSlashCommandDefinitions(skills: SlashSkillEntry[]): SlashCommandDefinition[] {
   return skills
-    .filter((skill) => skill.origin !== "sandbox")
+    .filter((skill) => skill.origin !== "sandbox" && !skill.validationError)
     .map((skill) => ({
       name: skillCommandName(skill.id),
       description: skill.description || skill.name,
@@ -678,7 +811,7 @@ export function skillSlashCommandDefinitions(skills: SlashSkillEntry[]): SlashCo
     }));
 }
 
-export function parseSlashInput(input: string): { name: string; args: string[] } | null {
+export function parseSlashInput(input: string): { name: string; args: string[]; rawArgs: string } | null {
   const trimmed = input.trim();
   if (!trimmed.startsWith("/")) return null;
   const parts = trimmed.slice(1).split(/\s+/).filter(Boolean);
@@ -686,6 +819,7 @@ export function parseSlashInput(input: string): { name: string; args: string[] }
   return {
     name: parts[0].toLowerCase(),
     args: parts.slice(1),
+    rawArgs: trimmed.slice(parts[0].length + 1).trim(),
   };
 }
 
@@ -696,28 +830,33 @@ export interface ActiveSlashToken {
   followsWhitespace: boolean;
 }
 
+export function extractActiveInvocationToken(
+  draft: string,
+  caret: number,
+  prefix: "/" | "$",
+): ActiveSlashToken | null {
+  const boundedCaret = Math.max(0, Math.min(caret, draft.length));
+  const beforeCaret = draft.slice(0, boundedCaret);
+  const escapedPrefix = prefix.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const match = new RegExp(`(?:^|\\s)${escapedPrefix}[^\\s]*$`).exec(beforeCaret);
+  if (!match) return null;
+  const tokenStart = match.index + match[0].search(new RegExp(escapedPrefix));
+  const tokenEnd = tokenStart + (draft.slice(tokenStart).match(/^\S*/)?.[0].length ?? 0);
+  return {
+    tokenStart,
+    tokenEnd,
+    query: draft.slice(tokenStart + prefix.length, boundedCaret),
+    followsWhitespace: tokenStart === 0 || /\s/.test(draft[tokenStart - 1] ?? ""),
+  };
+}
+
 /**
  * Return the slash command token immediately surrounding the caret. A slash
  * is a command opener only at the beginning of the draft or after whitespace;
  * punctuation and ordinary word characters remain ordinary prose.
  */
 export function extractActiveSlashToken(draft: string, caret: number): ActiveSlashToken | null {
-  const boundedCaret = Math.max(0, Math.min(caret, draft.length));
-  const beforeCaret = draft.slice(0, boundedCaret);
-  const slashStart = beforeCaret.search(/(?:^|\s)\/[^\s]*$/);
-  if (slashStart < 0) return null;
-  const tokenStart = beforeCaret[slashStart] === "/" ? slashStart : slashStart + 1;
-  if (tokenStart > 0 && !/\s/.test(draft[tokenStart - 1] ?? "")) return null;
-  const tokenEndMatch = /\S*/.exec(draft.slice(tokenStart));
-  const tokenEnd = tokenStart + (tokenEndMatch?.[0].length ?? 0);
-  const token = draft.slice(tokenStart, tokenEnd);
-  if (!token.startsWith("/")) return null;
-  return {
-    tokenStart,
-    tokenEnd,
-    query: draft.slice(tokenStart + 1, boundedCaret),
-    followsWhitespace: tokenStart === 0 || /\s/.test(draft[tokenStart - 1] ?? ""),
-  };
+  return extractActiveInvocationToken(draft, caret, "/");
 }
 
 /** A slash command found somewhere inside a draft, with the message that
@@ -773,9 +912,70 @@ export function findEmbeddedSlashCommands(
   return resolved.map(({ span, command }, index) => {
     const next = resolved[index + 1]?.span.start ?? draft.length;
     const following = draft.slice(span.end, next);
-    const rest = `${index === 0 ? lead : ""} ${following}`.replace(/\s+/g, " ").trim();
+    // A resume instruction is a real user prompt: retain its paragraph breaks
+    // instead of flattening them as ordinary slash-command arguments.
+    const rest = command.name === "resume"
+      ? `${index === 0 ? lead : ""}${following}`.trim()
+      : `${index === 0 ? lead : ""} ${following}`.replace(/\s+/g, " ").trim();
     return { command, tokenStart: span.start, tokenEnd: span.end, token: draft.slice(span.start, span.end), rest };
   });
+}
+
+/** Selected chips precede inline commands for dispatch. The visible draft is
+ * independent, and text beside a command that takes no arguments stays prose. */
+export function composerSlashSubmission(
+  draft: string,
+  chips: readonly { token: string; definition: SlashCommandDefinition }[],
+  extra: SlashCommandDefinition[] = [],
+) {
+  const visibleMessage = draft.trim();
+  const input = [...chips.map(({ token }) => token), visibleMessage].filter(Boolean).join(" ");
+  const embedded = findEmbeddedSlashCommands(input, extra).map((entry, index) => ({
+    ...entry,
+    command: chips[index]?.definition ?? entry.command,
+  }));
+  const prose: string[] = [];
+  const commands = embedded.map((entry, index) => {
+    if (entry.command.metadata.argumentShape !== "none") {
+      return { definition: entry.command, input: entry.rest ? `${entry.token} ${entry.rest}` : entry.token };
+    }
+    if (index === 0) prose.push(input.slice(0, entry.tokenStart));
+    prose.push(input.slice(entry.tokenEnd, embedded[index + 1]?.tokenStart ?? input.length));
+    return { definition: entry.command, input: entry.token };
+  });
+  return { visibleMessage, commands, message: embedded.length ? prose.join("").trim() : visibleMessage };
+}
+
+export interface ComposerSlashProgress {
+  next: number;
+  forwarded: string[];
+}
+
+export async function dispatchComposerSlashSubmission(
+  submission: ReturnType<typeof composerSlashSubmission>,
+  context: SlashCommandContext,
+  progress: ComposerSlashProgress,
+  send: (content: string, modelContent?: string) => Promise<void>,
+  hasAttachments: boolean,
+): Promise<boolean> {
+  for (const command of submission.commands.slice(progress.next)) {
+    const result = await dispatchSlashCommand(command.input, {
+      ...context,
+      visibleMessage: submission.visibleMessage || undefined,
+    });
+    if (!result.handled || result.keepInput) return false;
+    if (result.forwardMessage) progress.forwarded.push(result.forwardMessage);
+    progress.next += 1;
+  }
+  const modelContent = progress.forwarded.includes(submission.visibleMessage)
+    ? submission.visibleMessage
+    : [submission.message, ...progress.forwarded].filter(Boolean).join("\n\n");
+  const sendsAttachments = hasAttachments &&
+    submission.commands.every(({ definition }) => definition.metadata.argumentShape === "none");
+  if (modelContent || sendsAttachments) {
+    await send(submission.visibleMessage, modelContent && modelContent !== submission.visibleMessage ? modelContent : undefined);
+  }
+  return true;
 }
 
 /** The slash token the caret sits at the end of, if any. Backspace uses this
@@ -865,28 +1065,23 @@ async function handleGoal(args: string[], context: SlashCommandContext): Promise
   const done: SlashDispatchResult = { handled: true, keepInput: false, commandName: "goal" };
   if (!text) {
     const current = context.getSessionGoal();
-    reply(
-      context,
-      current
-        ? `**Session goal**\n\n${current}\n\n_Clear it with_ \`/goal clear\`.`
-        : "No session goal set. Set one with `/goal <objective>`; it rides every turn until you change or clear it.",
-    );
+    bridgeReply(context, current ? `Session goal: ${current}` : "No session goal set.");
     return done;
   }
   const lowered = text.toLowerCase();
   if (lowered === "clear" || lowered === "none" || lowered === "off" || lowered === "reset") {
     await context.setSessionGoal(null);
-    reply(context, "Session goal cleared.");
+    bridgeReply(context, "Session goal cleared.");
     await emitSlashEvent(context, "state_changed", { command: "goal", canonicalCommand: "goal", outcome: "goal_cleared" });
     return done;
   }
   await context.setSessionGoal(text);
-  reply(
-    context,
-    `**Session goal set**\n\n${text}\n\nEvery response stays aligned with this until you change it or run \`/goal clear\`.`,
-  );
+  bridgeReply(context, "Session goal set.");
   await emitSlashEvent(context, "state_changed", { command: "goal", canonicalCommand: "goal", outcome: "goal_set" });
-  return done;
+  // The desktop composer sends this once as a normal user message, not as a
+  // synthetic assistant status panel. Bridge transport retains its reply-only
+  // behavior because its router has no forwardMessage dispatch.
+  return isBridge(context) ? done : { ...done, forwardMessage: text };
 }
 
 async function handleSkills(args: string[], context: SlashCommandContext): Promise<SlashDispatchResult> {
@@ -896,7 +1091,7 @@ async function handleSkills(args: string[], context: SlashCommandContext): Promi
   const done: SlashDispatchResult = { handled: true, keepInput: false, commandName: "skills" };
   const filter = args.join(" ").trim().toLowerCase();
   try {
-    const skills = (await context.listSkills()).filter((skill) => skill.origin !== "sandbox");
+    const skills = (await context.listSkills()).filter((skill) => skill.origin !== "sandbox" && !skill.validationError);
     const matches = filter
       ? skills.filter(
           (skill) =>
@@ -909,12 +1104,29 @@ async function handleSkills(args: string[], context: SlashCommandContext): Promi
       reply(context, filter ? `No skills match **${filter}**.` : "No invocable skills are available.");
       return done;
     }
-    const lines = matches
-      .slice(0, 24)
-      .map((skill) => `/${skillCommandName(skill.id)} - ${skill.description || skill.name}`)
-      .join("\n");
-    const suffix = matches.length > 24 ? `\n\n${matches.length - 24} more hidden; narrow with /skills <prefix>.` : "";
-    reply(context, `**Skills**\n\n${lines}${suffix}`);
+    const shown = matches.slice(0, 10);
+    const conciseDescription = (value: string): string => {
+      const singleLine = value.replace(/\s+/g, " ").trim();
+      if (singleLine.length <= 105) return singleLine;
+      const prefix = singleLine.slice(0, 102);
+      const wordBoundary = prefix.lastIndexOf(" ");
+      return `${prefix.slice(0, wordBoundary > 65 ? wordBoundary : 102).trimEnd()}…`;
+    };
+    // Markdown bullets force one visible row per skill. Bare newlines in
+    // Markdown paragraphs render as spaces and cause the reported text wall.
+    const escapeMarkdown = (value: string) => value.replace(/([\\*_{}\[\]()<>`#+.!|])/g, "\\$1");
+    const rows = shown.map((skill) =>
+      `- \`/${skillCommandName(skill.id)}\` — ${escapeMarkdown(conciseDescription(skill.description || skill.name))}`,
+    );
+    const heading = filter ? `**Skills matching "${escapeMarkdown(filter)}"**` : `**Skills** (${matches.length} available)`;
+    const remainder = matches.length - shown.length;
+    const footer = remainder > 0
+      ? `Showing ${shown.length} of ${matches.length}. Narrow the list with \`/skills <name>\`.`
+      : `Showing ${matches.length} ${matches.length === 1 ? "skill" : "skills"}.`;
+    const pickerHint = isBridge(context)
+      ? "Run a skill with its listed slash command."
+      : "To browse and select a skill without sending a message, type `$` in the composer and search by name.";
+    reply(context, `${heading}\n\n${rows.join("\n")}\n\n${footer}\n\n${pickerHint}`);
   } catch (error) {
     reply(context, `Could not read skills: ${errorText(error)}`);
   }
@@ -928,7 +1140,28 @@ async function handleSkills(args: string[], context: SlashCommandContext): Promi
  * once the skill has actually been dispatched.
  */
 async function runSkill(match: SlashSkillEntry, rest: string, context: SlashCommandContext): Promise<boolean> {
-  let body: Awaited<ReturnType<SlashCommandContext["readSkill"]>>;
+  if (context.invokeSkill) {
+    try {
+      await context.invokeSkill(match, rest, context.visibleMessage);
+      bridgeReply(context, `Running skill **${match.name}**.`);
+      await emitSlashEvent(context, "state_changed", {
+        command: match.id,
+        canonicalCommand: "skill",
+        outcome: "skill_invoked",
+        metadata: { skillId: match.id },
+      });
+      return false;
+    } catch (error) {
+      reply(context, `Could not run **${match.id}**: ${errorText(error)}`);
+      return true;
+    }
+  }
+
+  if (!context.readSkill || !context.sendSkill) {
+    reply(context, `Could not run **${match.id}**: skill invocation is unavailable on this surface.`);
+    return true;
+  }
+  let body: { id: string; name: string; content: string };
   try {
     body = await context.readSkill(match.id);
   } catch (error) {
@@ -1033,7 +1266,7 @@ async function handleSkill(args: string[], context: SlashCommandContext): Promis
     return done;
   }
   const match = skills.find(
-    (skill) => skill.id.toLowerCase() === id.toLowerCase() || skillCommandName(skill.id) === id.toLowerCase(),
+    (skill) => !skill.validationError && (skill.id.toLowerCase() === id.toLowerCase() || skillCommandName(skill.id) === id.toLowerCase()),
   );
   if (!match) {
     reply(context, `No skill named **${id}**. List available skills with \`/skills\`.`);
@@ -1292,64 +1525,6 @@ async function handleInteractionModeCommand(
   return done;
 }
 
-function sessionRouteText(result: SlashSessionRouteResult): string {
-  const title = result.title?.trim();
-  const suffix = title ? ` “${title}”` : result.sessionId ? ` ${result.sessionId}` : "";
-  return result.target === "desktop"
-    ? `Attached to desktop session${suffix}.`
-    : `Using this bridge conversation's private session${suffix}.`;
-}
-
-async function handleSessionCommand(
-  args: string[],
-  context: SlashCommandContext,
-): Promise<SlashDispatchResult> {
-  const done: SlashDispatchResult = { handled: true, keepInput: false, commandName: "session" };
-  if (!context.getSessionRoute || !context.setSessionRoute) {
-    reply(context, "/session is only available from messaging bridges.");
-    return done;
-  }
-  if (args.length === 0) {
-    const current = await context.getSessionRoute();
-    reply(
-      context,
-      `${sessionRouteText(current)}\n\nUsage: /session desktop | bridge | new`,
-    );
-    return done;
-  }
-  const target = args.length === 1 ? args[0]?.toLowerCase() : "";
-  if (target !== "desktop" && target !== "bridge" && target !== "new") {
-    const reason = "Usage: /session desktop | bridge | new";
-    reply(context, reason);
-    await emitSlashEvent(context, "refused", {
-      command: "session",
-      canonicalCommand: "session",
-      reason,
-    });
-    return done;
-  }
-  const result = await context.setSessionRoute(target);
-  if (!result.ok) {
-    const reason = result.reason?.trim() || "Session route could not be changed.";
-    reply(context, reason);
-    await emitSlashEvent(context, "refused", {
-      command: "session",
-      canonicalCommand: "session",
-      reason,
-    });
-    return done;
-  }
-  const message = target === "new" ? `Started a new private bridge session${result.title ? ` “${result.title}”` : ""}.` : sessionRouteText(result);
-  reply(context, message);
-  await emitSlashEvent(context, "state_changed", {
-    command: "session",
-    canonicalCommand: "session",
-    outcome: target === "new" ? "bridge_session_created" : `session_route_${result.target}`,
-    metadata: { sessionId: result.sessionId, target: result.target },
-  });
-  return done;
-}
-
 async function currentMode(context: SlashCommandContext): Promise<SlashPermissionMode> {
   return (await Promise.resolve(context.getPermissionMode?.() ?? "ask")) || "ask";
 }
@@ -1415,7 +1590,7 @@ async function handleModeCommand(
 }
 
 async function dispatchParsedCommand(
-  parsed: { name: string; args: string[] },
+  parsed: { name: string; args: string[]; rawArgs?: string },
   context: SlashCommandContext,
 ): Promise<SlashDispatchResult> {
   switch (parsed.name) {
@@ -1427,8 +1602,24 @@ async function dispatchParsedCommand(
       bridgeReply(context, "Started a fresh session.");
       await emitSlashEvent(context, "state_changed", { command: "new", canonicalCommand: "new", outcome: "session_created" });
       return { handled: true, keepInput: false, commandName: "new" };
-    case "session":
-      return handleSessionCommand(parsed.args, context);
+    case "discord":
+    case "telegram":
+    case "whatsapp": {
+      const name = parsed.name;
+      try {
+        if (parsed.args.length) throw new Error(`/${name} connects the current Code Dweller conversation and takes no arguments.`);
+        if (!context.connectBridgeSession) throw new Error("Bridge connections are available in a saved desktop session.");
+        await context.connectBridgeSession(name);
+        reply(context, `${name === "whatsapp" ? "WhatsApp" : name === "telegram" ? "Telegram" : "Discord"} connected to this session. Its tag has moved here.`);
+        await emitSlashEvent(context, "state_changed", { command: name, canonicalCommand: name, outcome: "bridge_session_connected" });
+        return { handled: true, keepInput: false, commandName: name };
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : String(error);
+        reply(context, reason);
+        await emitSlashEvent(context, "refused", { command: name, canonicalCommand: name, reason });
+        return { handled: true, keepInput: true, commandName: name };
+      }
+    }
     case "mode":
       return handleInteractionModeCommand(parsed.args, context);
     case "goal":
@@ -1457,6 +1648,13 @@ async function dispatchParsedCommand(
     case "model":
       context.openModelCenter();
       return { handled: true, keepInput: false, commandName: "model" };
+    case "publish-issue":
+      if (!context.openIssueComposer) {
+        reply(context, "Issue publishing is available in the Code Dweller desktop app.");
+        return { handled: true, keepInput: false, commandName: "publish-issue" };
+      }
+      await context.openIssueComposer();
+      return { handled: true, keepInput: false, commandName: "publish-issue" };
     case "plan":
       context.armPlanFirst();
       const inlineRequest = parsed.args.join(" ").trim();
@@ -1508,6 +1706,35 @@ async function dispatchParsedCommand(
       await emitSlashEvent(context, "state_changed", { command: "interrupt", canonicalCommand: "interrupt", outcome: stopped ? "interrupted" : "no_active_generation" });
       return { handled: true, keepInput: false, commandName: "interrupt" };
     }
+    case "stop": {
+      if (!context.stopSession) { reply(context, "Session stop is unavailable on this surface."); return { handled: true, keepInput: false, commandName: "stop" }; }
+      const result = await context.stopSession(parsed.args.join(" ").trim() || undefined);
+      reply(context, `Session stopped. Cancelled ${result.cancelledRequests} active request(s). Unread messages remain queued; nothing will restart automatically. Use /resume or send a new message to continue.`);
+      await emitSlashEvent(context, "state_changed", { command: "stop", canonicalCommand: "stop", outcome: "session_stopped" });
+      return { handled: true, keepInput: false, commandName: "stop" };
+    }
+    case "resume": {
+      if (!context.resumeSession) { reply(context, "Session resume is unavailable on this surface."); return { handled: true, keepInput: false, commandName: "resume" }; }
+      const text = (parsed.rawArgs ?? parsed.args.join(" ")).trim();
+      // A worker target is an EXACT roster identity. Arbitrary prose is not
+      // a worker name. The backend checks ownership before lifting the hold.
+      const roster = text ? await context.listResumeTargets?.() ?? [] : [];
+      const matched = roster.find((worker) => [worker.id, worker.name].some((identity) =>
+        identity.toLowerCase() === text.toLowerCase()));
+      // A known worker name followed by more words is ambiguous. Fail before
+      // mutating a session; never send it to the parent by accident.
+      if (!matched && roster.some((worker) =>
+        [worker.id, worker.name].some((identity) =>
+          text.toLowerCase().startsWith(`${identity.toLowerCase()} `)))) {
+        throw new Error("/resume accepts either a worker name or instructions for the current session, not both. Resume the worker first, then send instructions in its session.");
+      }
+      const target = matched?.id;
+      const instructions = matched ? "" : text;
+      const result = await context.resumeSession(target);
+      reply(context, result.resumed ? "Session resumed. Pending messages were preserved and remain available for the next turn." : "Session was not user-stopped.");
+      await emitSlashEvent(context, "state_changed", { command: "resume", canonicalCommand: "resume", outcome: result.resumed ? "session_resumed" : "no_stop_hold" });
+      return { handled: true, keepInput: false, commandName: "resume", ...(instructions ? { forwardMessage: instructions } : {}) };
+    }
     case "steer": {
       const text = parsed.args.join(" ").trim();
       if (!text) {
@@ -1535,7 +1762,7 @@ async function dispatchParsedCommand(
   }
   const match = skills.find(
     (skill) =>
-      skill.origin !== "sandbox" &&
+      skill.origin !== "sandbox" && !skill.validationError &&
       (skill.id.toLowerCase() === parsed.name || skillCommandName(skill.id) === parsed.name),
   );
   if (!match) return { handled: false, keepInput: false };

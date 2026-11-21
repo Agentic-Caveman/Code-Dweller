@@ -35,14 +35,11 @@ export interface MessagingAgentInboundPayload {
   timestamp: string;
   ingressReceipt?: string;
   sessionId?: string;
-  privateSessionId?: string;
 }
 
 export interface MessagingOperatorGrant {
   bridge: MessagingBridgeId;
   senderId: string;
-  sessionIds: string[];
-  allSessions: boolean;
   approvePrograms: boolean;
 }
 
@@ -50,12 +47,29 @@ export async function messagingSetOperator(request: MessagingOperatorGrant, enab
   return invoke("messaging_set_operator", { request, enabled });
 }
 
-export async function messagingValidateIngress(receipt: string): Promise<{ sessionId: string; privateSessionId: string }> {
-  return invoke("messaging_validate_ingress", { receipt });
+export interface MessagingSessionBinding {
+  bridge: MessagingBridgeId;
+  sessionId: string;
+  revision: number;
 }
 
-export async function messagingWatchSession(receipt: string, active: boolean): Promise<void> {
-  return invoke("messaging_watch_session", { receipt, active });
+export async function messagingBindSession(bridge: MessagingBridgeId, sessionId: string): Promise<MessagingSessionBinding[]> {
+  return invoke("messaging_bind_session", { bridge, sessionId });
+}
+
+/** Unlink a conversation only. Unlike disconnectBridge, this does not log out
+ * the bridge account or delete its authentication credentials. */
+export async function messagingUnbindSession(bridge: MessagingBridgeId, sessionId: string): Promise<MessagingSessionBinding[]> {
+  return invoke("messaging_unbind_session", { bridge, sessionId });
+}
+
+export async function messagingPublishSessionReply(sessionId: string, messageId: string, text: string, ingressReceipt?: string): Promise<void> {
+  if (!hasTauriRuntime()) return;
+  return invoke("messaging_publish_session_reply", { sessionId, messageId, text, ingressReceipt });
+}
+
+export async function messagingValidateIngress(receipt: string): Promise<{ sessionId: string }> {
+  return invoke("messaging_validate_ingress", { receipt });
 }
 
 export async function messagingReportIngressError(receipt: string): Promise<void> {
@@ -92,6 +106,8 @@ export interface MessagingBridgeCard {
   status: string;
   account: string;
   allowlist: string[];
+  /** Optional labels keyed by the authorized account ID. Never grants access. */
+  allowlistNames?: Record<string, string>;
   allowlistDefaultOnly: boolean;
   allowlistExpansionAllowed: boolean;
   allowlistExpansionWarning: string;
@@ -134,6 +150,7 @@ export interface MessagingState {
   conversationalVoiceReplies: boolean;
   timestamp: string;
   operators?: MessagingOperatorGrant[];
+  sessionBindings?: MessagingSessionBinding[];
 }
 
 export interface MessagingConnectRequest {
@@ -145,6 +162,7 @@ export interface MessagingConnectRequest {
 export interface MessagingAllowlistRequest {
   bridge: MessagingBridgeId;
   accounts: string[];
+  names?: Record<string, string>;
 }
 
 export interface MessagingReceiveMessageRequest {

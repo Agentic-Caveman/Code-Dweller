@@ -9,6 +9,7 @@ function source(path: string): string {
 describe("Containment is a real setting, separate from workspace isolation", () => {
   const app = source("App.tsx");
   const containment = source("components/ContainmentSetting.tsx");
+  const shell = source("components/IntegratedShellSetting.tsx");
   const isolation = source("components/WorkspaceIsolationControls.tsx");
 
   test("the Settings surface exposes Containment as its own section", () => {
@@ -39,6 +40,13 @@ describe("Containment is a real setting, separate from workspace isolation", () 
     expect(app).toContain("containmentGetState");
     expect(app).toContain("containmentSetEnabled");
     expect(containment).toContain("onChange(event.currentTarget.checked)");
+  });
+
+  test("shell dropdowns stay compact and stale-record maintenance has no manual control", () => {
+    expect(shell).toContain('className="w-[200px] max-w-full self-start"');
+    expect(shell).toContain('className="mt-2 w-[280px] max-w-full"');
+    expect(app).not.toContain("Recheck stale command records");
+    expect(app).not.toContain("executionRecoveryRecheck");
   });
 
   test("the backend keeps the two settings in separate durable records", () => {

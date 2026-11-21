@@ -26,7 +26,7 @@ export function buildWorkstationMenuItems(shortcutsWired: boolean): WorkstationM
   return [
     { action: "newSessionPanel", title: "New session panel", keyHint: null },
     { action: "artifacts", title: "Artifacts", keyHint: null },
-    { action: "projectRoot", title: "Project Root", keyHint: null },
+    { action: "projectRoot", title: "Project Folder", keyHint: null },
     { action: "console", title: "Terminal", keyHint: shortcutsWired ? "Ctrl+`" : null },
     { action: "cavePainting", title: "Cave Painting", keyHint: "Ctrl+Alt+P" },
   ];

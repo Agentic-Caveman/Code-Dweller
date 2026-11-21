@@ -756,14 +756,67 @@ fn stage_file(path: &Path, bytes: &[u8]) -> Result<PathBuf, ToolLoopError> {
     Ok(temporary)
 }
 
+#[derive(Debug)]
+pub(crate) struct StagedReplaceFailure {
+    pub operation: &'static str,
+    pub error: std::io::Error,
+    pub operation_duration_us: u128,
+    pub gate_wait_us: u128,
+    pub initial_move_error: Option<i32>,
+}
+
+impl StagedReplaceFailure {
+    pub(crate) fn new(operation: &'static str, error: std::io::Error, elapsed: std::time::Duration) -> Self {
+        Self { operation, error, operation_duration_us: elapsed.as_micros(), gate_wait_us: 0, initial_move_error: None }
+    }
+}
+
+impl std::fmt::Display for StagedReplaceFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { self.error.fmt(f) }
+}
+
+pub(crate) fn replace_session_staged(temporary: &Path, target: &Path) -> Result<(), StagedReplaceFailure> {
+    #[cfg(windows)]
+    { replace_staged_windows(temporary, target, true) }
+    #[cfg(not(windows))]
+    {
+        let started = std::time::Instant::now();
+        fs::rename(temporary, target).map_err(|error| StagedReplaceFailure::new("rename", error, started.elapsed()))
+    }
+}
+
 #[cfg(windows)]
 pub(crate) fn replace_staged(temporary: &Path, target: &Path) -> std::io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
+    replace_staged_windows(temporary, target, false).map_err(|failure| failure.error)
+}
+
+#[cfg(windows)]
+fn replace_staged_windows(temporary: &Path, target: &Path, allow_open_readers: bool) -> Result<(), StagedReplaceFailure> {
+    use std::os::windows::{ffi::{OsStrExt, OsStringExt}, fs::OpenOptionsExt, io::AsRawHandle};
     use windows_sys::Win32::Storage::FileSystem::{
         MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+        SetFileInformationByHandle, FileRenameInfoEx, FILE_RENAME_INFO, DELETE, FILE_FLAG_OPEN_REPARSE_POINT,
     };
-    let source = temporary.as_os_str().encode_wide().chain(Some(0)).collect::<Vec<_>>();
-    let destination = target.as_os_str().encode_wide().chain(Some(0)).collect::<Vec<_>>();
+    // Windows MoveFileExW does not automatically accept a staged filename that
+    // crosses MAX_PATH. Canonicalize only the existing parent, never the leaf:
+    // the target may be absent or a link that must be replaced, not followed.
+    // On Windows canonicalize returns an absolute verbatim (\\?\) path.
+    let verbatim_parent_path = |path: &Path| -> std::io::Result<Vec<u16>> {
+        let parent = path.parent().filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let leaf = path.file_name().ok_or_else(|| std::io::Error::new(
+            std::io::ErrorKind::InvalidInput, "staged replacement requires a filename",
+        ))?;
+        let absolute = parent.canonicalize()?.join(leaf);
+        Ok(absolute.as_os_str().encode_wide().chain(Some(0)).collect())
+    };
+    let started = std::time::Instant::now();
+    let source = verbatim_parent_path(temporary)
+        .map_err(|error| StagedReplaceFailure::new("canonicalize_source_parent", error, started.elapsed()))?;
+    let started = std::time::Instant::now();
+    let destination = verbatim_parent_path(target)
+        .map_err(|error| StagedReplaceFailure::new("canonicalize_target_parent", error, started.elapsed()))?;
+    let investigation_started = std::time::Instant::now();
     let ok = unsafe {
         MoveFileExW(
             source.as_ptr(),
@@ -772,8 +825,50 @@ pub(crate) fn replace_staged(temporary: &Path, target: &Path) -> std::io::Result
         )
     };
     if ok == 0 {
-        Err(std::io::Error::last_os_error())
+        let error = std::io::Error::last_os_error();
+        #[cfg(test)]
+        crate::sessions::session_persistence_tests::record_operation(
+            "MoveFileExW", 9, target, investigation_started.elapsed(), error.raw_os_error(),
+        );
+        if !allow_open_readers || !matches!(error.raw_os_error(), Some(5 | 32)) {
+            return Err(StagedReplaceFailure::new("MoveFileExW", error, investigation_started.elapsed()));
+        }
+        let initial_move_error = error.raw_os_error();
+        // POSIX replacement keeps an existing reader's old snapshot valid across processes.
+        let result = (|| {
+            use windows_sys::Wdk::Storage::FileSystem::{FILE_RENAME_POSIX_SEMANTICS, FILE_RENAME_REPLACE_IF_EXISTS};
+            let started = std::time::Instant::now();
+            let source_path = std::ffi::OsString::from_wide(&source[..source.len() - 1]);
+            let file = fs::OpenOptions::new().access_mode(DELETE)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(source_path)
+                .map_err(|error| StagedReplaceFailure::new("CreateFileW(staged source)", error, started.elapsed()))?;
+            let size = std::mem::size_of::<FILE_RENAME_INFO>() + destination.len() * 2;
+            let size_u32 = u32::try_from(size).map_err(|_| StagedReplaceFailure::new(
+                "encode_rename_information", std::io::Error::other("rename information exceeds Windows buffer limit"), started.elapsed(),
+            ))?;
+            // usize storage supplies HANDLE alignment plus space for the trailing UTF-16 name.
+            let mut storage = vec![0usize; size.div_ceil(std::mem::size_of::<usize>())];
+            let info = storage.as_mut_ptr().cast::<FILE_RENAME_INFO>();
+            unsafe {
+                (*info).Anonymous.Flags = FILE_RENAME_REPLACE_IF_EXISTS | FILE_RENAME_POSIX_SEMANTICS;
+                (*info).FileNameLength = ((destination.len() - 1) * 2) as u32;
+                std::ptr::copy_nonoverlapping(destination.as_ptr(), std::ptr::addr_of_mut!((*info).FileName).cast::<u16>(), destination.len());
+            }
+            let started = std::time::Instant::now();
+            let ok = unsafe { SetFileInformationByHandle(file.as_raw_handle(), FileRenameInfoEx, info.cast(), size_u32) };
+            let result = if ok == 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) };
+            #[cfg(test)]
+            crate::sessions::session_persistence_tests::record_operation(
+                "SetFileInformationByHandle(FileRenameInfoEx)", 3, target, started.elapsed(), result.as_ref().err().and_then(std::io::Error::raw_os_error),
+            );
+            result.map_err(|error| StagedReplaceFailure::new("SetFileInformationByHandle(FileRenameInfoEx)", error, started.elapsed()))
+        })();
+        result.map_err(|mut failure| { failure.initial_move_error = initial_move_error; failure })
     } else {
+        #[cfg(test)]
+        crate::sessions::session_persistence_tests::record_operation(
+            "MoveFileExW", 9, target, investigation_started.elapsed(), None,
+        );
         Ok(())
     }
 }
@@ -872,6 +967,172 @@ fn transaction_journal_path(directory: &Path) -> PathBuf {
     directory.join("journal.json")
 }
 
+/// A removal marker is intent evidence, never a snapshot of a directory.
+/// This also recognizes schema-3 journals written by older versions.
+fn removal_intent(directory: &Path, journal: &PatchTransactionJournal) -> Option<&'static str> {
+    let [entry] = journal.entries.as_slice() else { return None };
+    if entry.staged_path != directory.join("removed.marker") { return None; }
+    match fs::read(&entry.staged_path).ok()?.as_slice() {
+        b"recursive" => Some("recursive directory removal"),
+        b"single" => Some("single-file removal"),
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct TransactionRecoveryIncident {
+    pub transaction_id: String,
+    pub status: String,
+    pub reason: String,
+    pub evidence_path: String,
+    pub target_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_event_id: Option<String>,
+}
+
+/// Recovery evidence lives at <data>/cache/tool-loop/{transactions,transaction-quarantine}/<id>.
+/// Only that known layout can write to the app's ordinary Runtime Logs.
+fn transaction_incident_log_paths(evidence: &Path) -> Option<crate::paths::CodeDwellerPaths> {
+    let store = evidence.parent()?;
+    if !matches!(store.file_name()?.to_str()?, "transactions" | "transaction-quarantine") {
+        return None;
+    }
+    let tool_loop = store.parent()?;
+    if tool_loop.file_name()?.to_str()? != "tool-loop" { return None; }
+    let cache = tool_loop.parent()?;
+    if cache.file_name()?.to_str()? != "cache" { return None; }
+    Some(crate::paths::CodeDwellerPaths::for_data_root(cache.parent()?.to_path_buf()))
+}
+
+fn record_transaction_incident_in_runtime_logs(incident: &mut TransactionRecoveryIncident) {
+    let evidence = Path::new(&incident.evidence_path);
+    let Some(paths) = transaction_incident_log_paths(evidence) else { return };
+    let marker = evidence.join("runtime-log-recorded.marker");
+    let event_id = format!("transaction-recovery-{}", incident.transaction_id);
+    if marker.is_file() {
+        incident.log_event_id = Some(event_id);
+        return;
+    }
+    let event = json!({
+        "type": "transactionRecoveryIncident",
+        "eventId": event_id,
+        "source": "tool-loop",
+        "status": "unresolved",
+        "cause": "transaction_recovery_failed",
+        "summary": "An earlier file operation was interrupted. Remaining files were left untouched during recovery.",
+        "payload": {
+            "transactionId": incident.transaction_id,
+            "recoveryStatus": incident.status,
+            "reason": incident.reason,
+            "affectedPaths": incident.target_paths,
+            "evidencePath": incident.evidence_path,
+        }
+    });
+    if let Err(error) = crate::execution_stream::append_daily_log_line(&paths, &event) {
+        eprintln!("[transaction-recovery] could not record incident in Runtime Logs: {error:?}");
+        return;
+    }
+    incident.log_event_id = Some(event_id);
+    if let Err(error) = fs::write(&marker, b"recorded") {
+        eprintln!("[transaction-recovery] could not mark Runtime Logs incident recorded: {error}");
+    }
+}
+
+fn quarantine_transaction(
+    directory: &Path,
+    mut journal: Option<&mut PatchTransactionJournal>,
+    status: &str,
+    reason: &str,
+) -> TransactionRecoveryIncident {
+    let transaction_id = journal.as_ref().map(|value| value.transaction_id.clone())
+        .or_else(|| directory.file_name().map(|name| name.to_string_lossy().into_owned()))
+        .unwrap_or_else(|| "unknown".to_string());
+    let target_paths = journal.as_ref().map(|value| value.entries.iter()
+        .map(|entry| entry.target_path.to_string_lossy().into_owned()).collect())
+        .unwrap_or_default();
+    if let Some(journal) = journal.as_deref_mut() {
+        journal.state = status.to_string();
+        journal.updated_at = Utc::now();
+        if let Err(error) = persist_transaction_journal(directory, journal) {
+            eprintln!("[transaction-recovery] could not mark {transaction_id} terminal: {error}");
+        }
+    }
+    let quarantine_root = directory.parent().unwrap_or(directory)
+        .parent().unwrap_or(directory).join("transaction-quarantine");
+    let destination = quarantine_root.join(&transaction_id);
+    let mut evidence = directory.to_path_buf();
+    if let Err(error) = fs::create_dir_all(&quarantine_root) {
+        eprintln!("[transaction-recovery] cannot create quarantine directory: {error}");
+    } else {
+        let destination = if destination.exists() {
+            quarantine_root.join(format!("{transaction_id}-{}", Uuid::new_v4()))
+        } else { destination };
+        match fs::rename(directory, &destination) {
+            Ok(()) => evidence = destination,
+            Err(error) => eprintln!("[transaction-recovery] cannot quarantine {transaction_id}: {error}"),
+        }
+    }
+    let mut incident = TransactionRecoveryIncident {
+        transaction_id,
+        status: status.to_string(),
+        reason: reason.to_string(),
+        evidence_path: evidence.to_string_lossy().into_owned(),
+        target_paths,
+        log_event_id: None,
+    };
+    record_transaction_incident_in_runtime_logs(&mut incident);
+    if let Err(error) = fs::write(evidence.join("incident.json"),
+        serde_json::to_vec_pretty(&incident).unwrap_or_default()) {
+        eprintln!("[transaction-recovery] could not save incident: {error}");
+    }
+    eprintln!("[transaction-recovery] {}: {} (evidence: {})", incident.status, incident.reason, incident.evidence_path);
+    incident
+}
+
+/// Read durable evidence from both the quarantine and an active store that
+/// could not be renamed. Merely listing incidents never changes a live target.
+#[tauri::command]
+pub(crate) fn tool_loop_transaction_incidents(
+    paths: tauri::State<'_, crate::paths::CodeDwellerPaths>,
+) -> Result<Vec<TransactionRecoveryIncident>, String> {
+    let base = paths.cache.join("tool-loop");
+    let mut result = Vec::new();
+    for location in [base.join("transaction-quarantine"), base.join("transactions")] {
+        if !location.exists() { continue; }
+        let entries = fs::read_dir(&location)
+            .map_err(|error| format!("read transaction incident store {}: {error}", location.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|error| error.to_string())?;
+            let directory = entry.path();
+            if !directory.is_dir() { continue; }
+            if let Ok(bytes) = fs::read(directory.join("incident.json")) {
+                if let Ok(mut incident) = serde_json::from_slice::<TransactionRecoveryIncident>(&bytes) {
+                    record_transaction_incident_in_runtime_logs(&mut incident);
+                    result.push(incident);
+                    continue;
+                }
+            }
+            if location.ends_with("transactions") { continue; }
+            let journal = fs::read(transaction_journal_path(&directory)).ok()
+                .and_then(|bytes| serde_json::from_slice::<PatchTransactionJournal>(&bytes).ok());
+            let mut incident = TransactionRecoveryIncident {
+                transaction_id: directory.file_name().unwrap_or_default().to_string_lossy().into_owned(),
+                status: journal.as_ref().map(|value| value.state.clone()).unwrap_or_else(|| "quarantined".into()),
+                reason: "Transaction evidence could not be fully decoded; no files were changed during recovery".into(),
+                evidence_path: directory.to_string_lossy().into_owned(),
+                target_paths: journal.map(|value| value.entries.into_iter()
+                    .map(|entry| entry.target_path.to_string_lossy().into_owned()).collect()).unwrap_or_default(),
+                log_event_id: None,
+            };
+            record_transaction_incident_in_runtime_logs(&mut incident);
+            result.push(incident);
+        }
+    }
+    result.sort_by(|left, right| left.transaction_id.cmp(&right.transaction_id));
+    Ok(result)
+}
+
 fn write_new_synced(path: &Path, bytes: &[u8]) -> Result<(), ToolLoopError> {
     let mut file = fs::OpenOptions::new()
         .create_new(true)
@@ -881,10 +1142,18 @@ fn write_new_synced(path: &Path, bytes: &[u8]) -> Result<(), ToolLoopError> {
             ToolLoopError::new("transaction_prepare_failed", Some(path), true)
                 .detail("rawError", error.to_string())
         })?;
-    file.write_all(bytes).and_then(|_| file.sync_all()).map_err(|error| {
-        ToolLoopError::new("transaction_prepare_failed", Some(path), true)
-            .detail("rawError", error.to_string())
-    })
+    if let Err(error) = file.write_all(bytes).and_then(|_| file.sync_all()) {
+        // create_new succeeded, so this operation created the file. Never
+        // leave its partial contents behind if writing or syncing fails.
+        drop(file);
+        let mut failure = ToolLoopError::new("transaction_prepare_failed", Some(path), true)
+            .detail("rawError", error.to_string());
+        if let Err(cleanup_error) = fs::remove_file(path) {
+            failure = failure.detail("cleanupError", cleanup_error.to_string());
+        }
+        return Err(failure);
+    }
+    Ok(())
 }
 
 fn persist_transaction_journal(
@@ -1020,7 +1289,58 @@ enum RollbackDisposition {
     UntouchedExternal,
 }
 
-fn restore_transaction_entry(entry: &PatchTransactionEntry) -> Result<RollbackDisposition, String> {
+fn restore_transaction_entry(
+    entry: &PatchTransactionEntry,
+    single_file_removal: bool,
+) -> Result<RollbackDisposition, String> {
+    if single_file_removal && entry.state != PatchTransactionEntryState::Prepared {
+        // Removal journals differ from a file-creation journal: the original
+        // definitely existed, even if the pre-delete content was unreadable.
+        // Only a genuinely absent target may be recreated from its saved bytes.
+        match fs::symlink_metadata(&entry.target_path) {
+            Ok(_) => {
+                return if entry.original_identity.as_ref().is_some_and(|original|
+                    identity_matches(&entry.target_path, original)) {
+                    Ok(RollbackDisposition::AlreadyOriginal)
+                } else {
+                    Err(format!("single-file removal target changed; preserving live target: {}",
+                        entry.target_path.display()))
+                };
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(format!("inspect deleted file {}: {error}", entry.target_path.display())),
+        }
+        let (Some(original), Some(backup_path)) =
+            (&entry.original_identity, &entry.backup_path) else {
+            return Err(format!("deleted file has no recoverable backup: {}", entry.target_path.display()));
+        };
+        let bytes = fs::read(backup_path)
+            .map_err(|error| format!("read deleted file backup {}: {error}", backup_path.display()))?;
+        if bytes.len() as u64 != original.byte_length || sha256_bytes(&bytes) != original.sha256 {
+            return Err(format!("deleted file backup is corrupt: {}", backup_path.display()));
+        }
+        // Hard-linking a fully staged file creates the missing name atomically.
+        // Some filesystems cannot create hard links; fall back to create_new,
+        // which still refuses to overwrite a target created in the meantime.
+        let staged = stage_file(&entry.target_path, &bytes).map_err(|error| error.to_string())?;
+        let restored = fs::hard_link(&staged, &entry.target_path).or_else(|link_error| {
+            write_new_synced(&entry.target_path, &bytes).map_err(|write_error| {
+                io::Error::other(format!(
+                    "hard-link restore failed: {link_error}; non-overwriting restore failed: {write_error}"
+                ))
+            })
+        });
+        let _ = fs::remove_file(&staged);
+        restored.map_err(|error| format!("restore deleted file without overwriting {}: {error}",
+            entry.target_path.display()))?;
+        apply_recorded_permissions(&entry.target_path, entry.original_readonly, entry.original_unix_mode)
+            .map_err(|error| format!("restore deleted file permissions {}: {error}", entry.target_path.display()))?;
+        return if identity_matches(&entry.target_path, original) {
+            Ok(RollbackDisposition::Restored)
+        } else {
+            Err(format!("restored deleted file content does not match backup: {}", entry.target_path.display()))
+        };
+    }
     let original_matches = match entry.original_identity.as_ref() {
         Some(original) => identity_matches(&entry.target_path, original),
         None => !entry.target_path.exists(),
@@ -1093,11 +1413,41 @@ fn restore_transaction_entry(entry: &PatchTransactionEntry) -> Result<RollbackDi
     }
 }
 
+fn single_file_removal_cannot_be_recovered(entry: &PatchTransactionEntry) -> bool {
+    if entry.state == PatchTransactionEntryState::Prepared { return false; }
+    match fs::symlink_metadata(&entry.target_path) {
+        Ok(_) => !entry.original_identity.as_ref().is_some_and(|original|
+            identity_matches(&entry.target_path, original)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let (Some(original), Some(backup)) = (&entry.original_identity, &entry.backup_path) else {
+                return true;
+            };
+            match fs::read(backup) {
+                Ok(bytes) => bytes.len() as u64 != original.byte_length || sha256_bytes(&bytes) != original.sha256,
+                Err(error) => error.kind() == io::ErrorKind::NotFound,
+            }
+        }
+        // Sharing violations and other inspection failures may clear later.
+        Err(_) => false,
+    }
+}
+
 fn rollback_transaction(
     directory: &Path,
     journal: &mut PatchTransactionJournal,
     cause: &str,
 ) -> ToolLoopError {
+    let intent = removal_intent(directory, journal);
+    if intent == Some("recursive directory removal")
+        && journal.entries.iter().any(|entry| entry.state != PatchTransactionEntryState::Prepared)
+    {
+        let incident = quarantine_transaction(directory, Some(journal), "abandonedIrreversible",
+            &format!("recursive directory removal was interrupted: {cause}; the live target was preserved"));
+        return ToolLoopError::new("irreversible_delete_abandoned", None, false)
+            .detail("transactionId", incident.transaction_id)
+            .detail("recoveryArtifacts", incident.evidence_path)
+            .detail("transactionRolledBack", false);
+    }
     journal.state = "rollingBack".to_string();
     journal.updated_at = Utc::now();
     let _ = persist_transaction_journal(directory, journal);
@@ -1106,7 +1456,7 @@ fn rollback_transaction(
     let mut untouched = Vec::new();
     let mut restoration_errors = BTreeMap::new();
     for entry in journal.entries.iter().rev() {
-        match restore_transaction_entry(entry) {
+        match restore_transaction_entry(entry, intent == Some("single-file removal")) {
             Ok(RollbackDisposition::Restored) => {
                 restored.push(entry.target_path.to_string_lossy().to_string())
             }
@@ -1143,7 +1493,18 @@ fn rollback_transaction(
             .detail("untouchedFiles", json!(untouched))
     } else {
         journal.state = "partialRollback".to_string();
-        let _ = persist_transaction_journal(directory, journal);
+        let irrecoverable_removal = intent == Some("single-file removal")
+            && journal.entries.iter().any(single_file_removal_cannot_be_recovered);
+        let evidence = if irrecoverable_removal {
+            quarantine_transaction(directory, Some(&mut *journal), "abandonedIrreversible",
+                &format!("Single-file removal cannot be safely restored: {cause}; live target preserved"))
+                .evidence_path
+        } else {
+            // Reversible edits/creates, and single-file removals with a valid
+            // backup, keep their retryable journal for future recovery.
+            let _ = persist_transaction_journal(directory, journal);
+            directory.to_string_lossy().into_owned()
+        };
         ToolLoopError::new("partial_rollback", None, false)
             .detail("rawError", cause)
             .detail("transactionId", journal.transaction_id.clone())
@@ -1152,7 +1513,7 @@ fn rollback_transaction(
             .detail("untouchedFiles", json!(untouched))
             .detail("unrestoredFiles", json!(unrestored))
             .detail("restorationErrors", json!(restoration_errors))
-            .detail("recoveryArtifacts", directory.to_string_lossy().to_string())
+            .detail("recoveryArtifacts", evidence)
     }
 }
 
@@ -1273,7 +1634,9 @@ where
         }
         journal.entries[index].state = PatchTransactionEntryState::ReplacementStarted;
         journal.updated_at = Utc::now();
-        persist_transaction_journal(&directory, &journal)?;
+        if let Err(error) = persist_transaction_journal(&directory, &journal) {
+            return Err(rollback_transaction(&directory, &mut journal, &error.to_string()));
+        }
         if let Err(error) = make_target_replaceable(&replacement.path)
             .and_then(|_| replace_staged(&journal.entries[index].staged_path, &replacement.path))
         {
@@ -1319,7 +1682,9 @@ where
     }
     journal.state = "committed".to_string();
     journal.updated_at = Utc::now();
-    persist_transaction_journal(&directory, &journal)?;
+    if let Err(error) = persist_transaction_journal(&directory, &journal) {
+        return Err(rollback_transaction(&directory, &mut journal, &error.to_string()));
+    }
     let evidence = CommittedWriteEvidence {
         transaction_id: transaction_id.clone(),
         files: journal
@@ -1405,7 +1770,8 @@ pub(crate) fn apply_file_patches(
             tool_name: "apply_patch",
             source_session: "unscoped",
             authorization: None,
-            allow_additional_writable_roots: true,
+            additional_writable_roots: &[],
+            protected_roots: &[],
         },
         |_| Ok(()),
     )
@@ -1672,33 +2038,33 @@ fn commit_bound_file_bytes_inner(
 
     if let Err(error) = target.promote_staged(&mut staged) {
         let _ = staged.discard();
-        journal.state = "rolledBackVerified".to_string();
-        journal.updated_at = Utc::now();
-        let _ = persist_transaction_journal(&directory, &journal);
-        let _ = fs::remove_dir_all(&directory);
-        return Err(ToolLoopError::new("write_conflict", Some(&target_path), true)
-            .detail("rawError", error.to_string())
-            .detail("transactionId", transaction_id)
-            .detail("transactionRolledBack", true));
+        // A failed promotion can have passed the kernel commit boundary.
+        // Never assert a verified rollback until the original target has
+        // actually been checked against the journal's before-image.
+        return Err(rollback_transaction(&directory, &mut journal, &error.to_string()));
     }
 
-    let committed_version = target.version_identity().map_err(|error| {
-        ToolLoopError::new("transaction_journal_failed", Some(&target_path), true)
-            .detail("rawError", error.to_string())
-            .detail("transactionId", transaction_id.clone())
-    })?;
+    let committed_version = match target.version_identity() {
+        Ok(identity) => identity,
+        Err(error) => return Err(rollback_transaction(&directory, &mut journal,
+            &format!("capture bound file version after promotion: {error}"))),
+    };
+    let updated_metadata = match target.metadata() {
+        Ok(metadata) => metadata,
+        Err(error) => return Err(rollback_transaction(&directory, &mut journal,
+            &format!("inspect bound file after promotion: {error}"))),
+    };
     let after = bound_file_base_identity(
-        &target.metadata().map_err(|error| {
-            ToolLoopError::new("read_failed", Some(&target_path), true)
-                .detail("rawError", error.to_string())
-        })?,
+        &updated_metadata,
         &bytes,
     );
     journal.entries[0].committed_version = Some(committed_version);
     journal.entries[0].state = PatchTransactionEntryState::Committed;
     journal.state = "committed".to_string();
     journal.updated_at = Utc::now();
-    persist_transaction_journal(&directory, &journal)?;
+    if let Err(error) = persist_transaction_journal(&directory, &journal) {
+        return Err(rollback_transaction(&directory, &mut journal, &error.to_string()));
+    }
     let _ = fs::remove_dir_all(&directory);
     Ok(FileWriteCommitResult {
         transaction_id,
@@ -1802,10 +2168,21 @@ pub(crate) fn commit_bound_file_remove(
     }
     journal.state = "committing".to_string();
     journal.updated_at = Utc::now();
-    persist_transaction_journal(&directory, &journal)?;
+    if let Err(error) = persist_transaction_journal(&directory, &journal) {
+        // No destructive operation has started. Discarding its intent is
+        // sufficient; there is nothing irreversible to quarantine.
+        let _ = fs::remove_dir_all(&directory);
+        return Err(ToolLoopError::new("transaction_journal_failed", Some(&target_path), false)
+            .detail("rawError", error.to_string()).into());
+    }
     journal.entries[0].state = PatchTransactionEntryState::ReplacementStarted;
     journal.updated_at = Utc::now();
-    persist_transaction_journal(&directory, &journal)?;
+    if let Err(error) = persist_transaction_journal(&directory, &journal) {
+        // A failed journal write occurs before the bound removal call.
+        let _ = fs::remove_dir_all(&directory);
+        return Err(ToolLoopError::new("transaction_journal_failed", Some(&target_path), false)
+            .detail("rawError", error.to_string()).into());
+    }
 
     let result = if recursive {
         target.remove_tree_bound()
@@ -1813,12 +2190,28 @@ pub(crate) fn commit_bound_file_remove(
         target.remove_bound()
     };
     if let Err(error) = result {
+        if recursive {
+            quarantine_transaction(&directory, Some(&mut journal), "abortedIrreversible",
+                &format!("Recursive removal failed: {error}; remaining directory contents were preserved"));
+        } else {
+            // A file with saved contents can be rolled back, including after
+            // the deletion passed the kernel commit boundary but returned Err.
+            let _ = rollback_transaction(&directory, &mut journal, &error.to_string());
+        }
         return Err(BoundFilesystemCommitError::Io(error));
     }
     journal.entries[0].state = PatchTransactionEntryState::Committed;
     journal.state = "committed".to_string();
     journal.updated_at = Utc::now();
-    persist_transaction_journal(&directory, &journal)?;
+    if let Err(error) = persist_transaction_journal(&directory, &journal) {
+        if recursive {
+            let incident = quarantine_transaction(&directory, Some(&mut journal), "abortedIrreversible",
+                &format!("Recursive removal finished, but recording completion failed: {error}"));
+            return Err(ToolLoopError::new("transaction_journal_failed", Some(&target_path), false)
+                .detail("recoveryArtifacts", incident.evidence_path).into());
+        }
+        return Err(rollback_transaction(&directory, &mut journal, &error.to_string()).into());
+    }
     let _ = fs::remove_dir_all(&directory);
     Ok(())
 }
@@ -1834,12 +2227,9 @@ pub(crate) fn recover_incomplete_transactions(
         ToolLoopError::new("transaction_recovery_failed", Some(&store), false)
             .detail("rawError", error.to_string())
     })?;
-    let mut failures = Vec::new();
     for entry in directories.flatten() {
         let directory = entry.path();
-        if !directory.is_dir() {
-            continue;
-        }
+        if !directory.is_dir() { continue; }
         let journal_path = transaction_journal_path(&directory);
         let mut journal = match fs::read(&journal_path)
             .ok()
@@ -1847,35 +2237,79 @@ pub(crate) fn recover_incomplete_transactions(
         {
             Some(journal) => journal,
             None => {
-                failures.push(json!({"directory":directory,"reason":"missing or invalid journal"}));
+                quarantine_transaction(&directory, None, "quarantined",
+                    "Missing or invalid transaction journal; preserved without touching the target");
                 continue;
             }
         };
         if journal.schema_version != PATCH_TRANSACTION_SCHEMA_VERSION {
-            failures.push(json!({"directory":directory,"reason":"unsupported journal schema"}));
+            // Preserve the original unknown-schema bytes untouched.
+            quarantine_transaction(&directory, None, "quarantined",
+                "Unsupported transaction journal schema; no target was touched");
             continue;
         }
         if matches!(journal.state.as_str(), "committed" | "rolledBackVerified") {
             let _ = fs::remove_dir_all(&directory);
             continue;
         }
-        let error = rollback_transaction(&directory, &mut journal, "application interrupted during staged commit");
-        if error.code == "partial_rollback" {
-            failures.push(serde_json::to_value(error).unwrap_or(Value::Null));
+        let intent = removal_intent(&directory, &journal);
+        let recovery = if intent == Some("recursive directory removal") {
+            if journal.entries.iter().any(|entry| entry.state != PatchTransactionEntryState::Prepared) {
+                quarantine_transaction(&directory, Some(&mut journal), "abandonedIrreversible",
+                    "Interrupted recursive directory removal; no further deletion was attempted");
+                continue;
+            } else {
+                rollback_transaction(&directory, &mut journal, "removal never started")
+            }
+        } else {
+            rollback_transaction(&directory, &mut journal, "application interrupted during staged commit")
+        };
+        if recovery.code == "partial_rollback" && journal.state == "partialRollback" && directory.is_dir() {
+            // A reversible transaction still needs attention, but its journal
+            // stays in the active store for the same startup retry as before.
+            // The existing marker/event ID dedupes this log across restarts.
+            let incident_path = directory.join("incident.json");
+            let existing = fs::read(&incident_path).ok()
+                .and_then(|bytes| serde_json::from_slice::<TransactionRecoveryIncident>(&bytes).ok())
+                .filter(|incident| incident.transaction_id == journal.transaction_id);
+            let mut incident = existing.unwrap_or_else(|| TransactionRecoveryIncident {
+                transaction_id: journal.transaction_id.clone(),
+                status: "recoveryDeferred".to_string(),
+                reason: format!("Automatic rollback could not complete; this transaction remains available for retry. {}",
+                    recovery.details.get("restorationErrors").unwrap_or(&Value::Null)),
+                evidence_path: directory.to_string_lossy().into_owned(),
+                target_paths: journal.unrestored_paths.iter()
+                    .map(|path| path.to_string_lossy().into_owned()).collect(),
+                log_event_id: None,
+            });
+            record_transaction_incident_in_runtime_logs(&mut incident);
+            if let Err(error) = fs::write(&incident_path, serde_json::to_vec_pretty(&incident).unwrap_or_default()) {
+                eprintln!("[transaction-recovery] could not save deferred recovery incident: {error}");
+            }
         }
     }
-    if failures.is_empty() {
-        Ok(())
-    } else {
-        Err(ToolLoopError::new("transaction_recovery_failed", Some(&store), false)
-            .detail("failures", json!(failures)))
-    }
+    Ok(())
 }
 
+#[cfg(test)]
 pub(crate) fn resolve_inside_root(root: &Path, raw: &str) -> Result<PathBuf, ToolLoopError> {
+    resolve_inside_root_with_additional(root, raw, &[])
+}
+
+/// Resolve read/validation paths with the execution owner's effective
+/// additional writable-location capability set, resolved once per call by the
+/// common workspace-capability resolver and passed in by the dispatcher.
+/// Callers without a resolved capability set remain inside R.
+pub(crate) fn resolve_inside_root_with_additional(
+    root: &Path,
+    raw: &str,
+    additional_roots: &[String],
+) -> Result<PathBuf, ToolLoopError> {
     let (resolution, root_identity) = resolve_candidate(root, raw);
     if !crate::path_safety::is_within(&resolution.comparison_identity, &root_identity)
-        && !within_additional_writable_root(root, &resolution.comparison_identity)
+        && !additional_roots.iter().any(|additional| {
+            crate::path_safety::is_within(&resolution.comparison_identity, additional)
+        })
     {
         return Err(ToolLoopError::new(
             "path_outside_project",
@@ -1912,17 +2346,6 @@ fn resolve_candidate(root: &Path, raw: &str) -> (RootedResolution, String) {
     )
 }
 
-/// A user-added additional writable location is part of the authorized
-/// filesystem capability set — never of workspace composition. Checked at
-/// call time so a location the user adds mid-session is honored without
-/// restarting the conversation.
-fn within_additional_writable_root(root: &Path, target_identity: &str) -> bool {
-    let workspace_root_id = project_root_id(root);
-    crate::path_authority::additional_root_identities(&workspace_root_id)
-        .iter()
-        .any(|additional| crate::path_safety::is_within(target_identity, additional))
-}
-
 /// Gate context for a mediated mutation: which tool is mutating, the trusted
 /// source session it runs under, and (rarely) a one-shot outside-path
 /// authorization stamped by the dispatcher after a permission-broker Allow.
@@ -1931,9 +2354,17 @@ pub(crate) struct MutationGateContext<'a> {
     pub tool_name: &'a str,
     pub source_session: &'a str,
     pub authorization: Option<&'a crate::tools::OutsidePathAuthorization>,
-    /// Additional writable roots are a Main/user capability, not workspace
-    /// composition. Delegated runs do not inherit them merely by sharing R/M.
-    pub allow_additional_writable_roots: bool,
+    /// The execution owner's effective additional writable-location capability
+    /// set, resolved once per dispatch by the common workspace-capability
+    /// resolver (`workspace_assignment::effective_additional_writable_scopes`).
+    /// A Main session's own saved locations, or — for a delegated run sharing
+    /// the parent's workspace — the parent's currently authorized locations.
+    /// Empty means no additional roots: the gate then admits only the assigned
+    /// workspace scope.
+    pub additional_writable_roots: &'a [String],
+    /// Independent protected workspaces remain inaccessible even when a
+    /// writable ancestor is explicitly added to the owning session.
+    pub protected_roots: &'a [String],
 }
 
 /// Resolve the target of a mediated mutation (`write_file`, `write_file_chunked`,
@@ -1962,7 +2393,8 @@ pub(crate) fn resolve_for_mutation(
         authorization: metadata.outside_path_authorization.as_ref(),
         // Compatibility wrapper only. Production tool dispatch supplies an
         // authority-aware gate directly.
-        allow_additional_writable_roots: true,
+        additional_writable_roots: &[],
+        protected_roots: &[],
     };
     resolve_for_mutation_with(root, raw, &gate)
 }
@@ -1973,10 +2405,21 @@ pub(crate) fn resolve_for_mutation_with(
     gate: &MutationGateContext<'_>,
 ) -> Result<PathBuf, ToolLoopError> {
     let (resolution, root_identity) = resolve_candidate(root, raw);
+    if gate.protected_roots.iter().any(|protected| {
+        crate::path_safety::is_within(&resolution.comparison_identity, protected)
+    }) {
+        return Err(outside_project_denial(
+            gate.tool_name, "write", &resolution.comparison_identity,
+            &root_identity, &project_root_id(root), gate.source_session,
+            Path::new(&resolution.execution_path),
+        ));
+    }
     let workspace_root_id = project_root_id(root);
     if crate::path_safety::is_within(&resolution.comparison_identity, &root_identity)
-        || (gate.allow_additional_writable_roots
-            && within_additional_writable_root(root, &resolution.comparison_identity))
+        || gate
+            .additional_writable_roots
+            .iter()
+            .any(|additional| crate::path_safety::is_within(&resolution.comparison_identity, additional))
     {
         return Ok(resolution.execution_path);
     }
@@ -3495,6 +3938,8 @@ pub(crate) enum ValidationFailureCause {
 #[serde(rename_all = "camelCase")]
 struct ValidationWorkerIdentity {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    background_writes: Option<crate::worker_execution::background_writes::Snapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     execution_owner_session_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     workspace_id: Option<String>,
@@ -3560,6 +4005,7 @@ impl ValidationWorkerIdentity {
     /// current backend profile either.
     fn legacy_unknown() -> Self {
         Self {
+            background_writes: None,
             execution_owner_session_id: None,
             workspace_id: None,
             workspace_incarnation: None,
@@ -3594,6 +4040,7 @@ impl ValidationWorkerIdentity {
 
     fn non_worker() -> Self {
         Self {
+            background_writes: None,
             execution_owner_session_id: None,
             workspace_id: None,
             workspace_incarnation: None,
@@ -3626,6 +4073,7 @@ impl ValidationWorkerIdentity {
 
     fn cache_material(&self) -> Value {
         json!({
+            "backgroundWrites": &self.background_writes,
             "executionOwnerSessionId": &self.execution_owner_session_id,
             "workspaceId": &self.workspace_id,
             "workspaceIncarnation": &self.workspace_incarnation,
@@ -3661,6 +4109,10 @@ impl ValidationWorkerIdentity {
         serde_json::to_vec(&self.cache_material())
             .ok()
             .map(|encoded| sha256_bytes(&encoded))
+    }
+
+    fn background_writes_settled(&self) -> bool {
+        self.background_writes.as_ref().is_some_and(|writes| !writes.active)
     }
 }
 
@@ -4154,14 +4606,14 @@ pub(crate) fn run_validation_evidence_projection(
     candidate_roots: &[std::path::PathBuf],
     session_key: &str,
 ) -> Result<Option<ValidationEvidenceFacetProjection>, ToolLoopError> {
-    let mut durable: Option<DurableValidationState> = None;
+    let mut durable: Option<(DurableValidationState, PathBuf)> = None;
     for root in candidate_roots {
         if let Some(state) = read_validation_state(paths, root)? {
-            durable = Some(state);
+            durable = Some((state, root.clone()));
             break;
         }
     }
-    let Some(state) = durable else {
+    let Some((state, evidence_root)) = durable else {
         if candidate_roots.is_empty() {
             return Ok(None);
         }
@@ -4182,7 +4634,7 @@ pub(crate) fn run_validation_evidence_projection(
     };
 
     let stored_fingerprint = state.validation_identity_fingerprint.clone();
-    let current_fingerprint = resolve_validation_worker_identity(paths, session_key).reuse_fingerprint();
+    let current_fingerprint = resolve_validation_identity_for_root(paths, session_key, &evidence_root).reuse_fingerprint();
     let current = match (&stored_fingerprint, &current_fingerprint) {
         (Some(stored), Some(current)) => Some(stored == current),
         // Evidence exists but cannot be tied to the current identity: it must
@@ -4683,6 +5135,7 @@ fn validation_command_risk(command: &ValidationCommand) -> String {
 pub(crate) fn validation_permission_preview(
     root: &Path,
     args: &BTreeMap<String, Value>,
+    additional_roots: &[String],
 ) -> Result<Value, ToolLoopError> {
     let manifest = load_validation_manifest(root)?;
     let request = serde_json::from_value::<ValidateProjectRequest>(json!(args)).map_err(|error| {
@@ -4702,7 +5155,7 @@ pub(crate) fn validation_permission_preview(
         let cwd = command
             .cwd
             .as_deref()
-            .map(|value| resolve_inside_root(root, value))
+            .map(|value| resolve_inside_root_with_additional(root, value, additional_roots))
             .transpose()?
             .unwrap_or_else(|| root.to_path_buf());
         preview.push(json!({
@@ -4719,45 +5172,16 @@ pub(crate) fn validation_permission_preview(
 }
 
 fn resolve_validation_executable(root: &Path, executable: &str) -> Option<PathBuf> {
-    let raw = PathBuf::from(executable);
-    let has_path_component = raw.is_absolute() || raw.components().count() > 1;
-    if has_path_component {
-        let candidate = if raw.is_absolute() { raw } else { root.join(raw) };
-        return candidate.is_file().then(|| fs::canonicalize(&candidate).unwrap_or(candidate));
-    }
-    let mut names = vec![executable.to_string()];
-    #[cfg(windows)]
-    if Path::new(executable).extension().is_none() {
-        let extensions = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".into());
-        names.extend(
-            extensions
-                .split(';')
-                .filter(|extension| !extension.is_empty())
-                .map(|extension| format!("{executable}{}", extension.to_ascii_lowercase())),
-        );
-        names.extend(
-            extensions
-                .split(';')
-                .filter(|extension| !extension.is_empty())
-                .map(|extension| format!("{executable}{}", extension.to_ascii_uppercase())),
-        );
-    }
-    for directory in std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()) {
-        for name in &names {
-            let candidate = directory.join(name);
-            if candidate.is_file() {
-                return Some(fs::canonicalize(&candidate).unwrap_or(candidate));
-            }
-        }
-    }
-    None
+    resolve_strict_executable(executable, root)
+        .ok()
+        .map(|path| fs::canonicalize(&path).unwrap_or(path))
 }
 
 fn environment_binding_fingerprint(root: &Path, commands: &[&ValidationCommand]) -> String {
     let mut inputs = vec![
         format!("os:{}", std::env::consts::OS),
         format!("arch:{}", std::env::consts::ARCH),
-        format!("path:{}", std::env::var("PATH").unwrap_or_default()),
+        format!("path:{}", crate::mcp::effective_path()),
     ];
     let lock_names = HashSet::from([
         "bun.lock", "bun.lockb", "package-lock.json", "pnpm-lock.yaml", "yarn.lock",
@@ -5336,7 +5760,9 @@ async fn run_validation_process(
             &command_for_admission,
             containment_mode,
             capacity_cancel,
-            false,
+            // Validation runs (including Bun tests) are also subject to the
+            // post-queue source-only re-admission check.
+            true,
         )
     })
     .await
@@ -5364,7 +5790,7 @@ async fn run_validation_process(
     // typed refusal and must never fall back to `run_process_bounded`, which
     // spawns through `std::process::Command` as the real user outside the F3
     // dedicated-user backend.
-    let launch = launch.ok_or_else(|| {
+    let mut launch = launch.ok_or_else(|| {
         ToolLoopError::new("validation_worker_permit_failed", Some(cwd), true)
             .detail(
                 "rawError",
@@ -5477,12 +5903,14 @@ async fn run_validation_process(
             .detail("rawError", error)
             .detail("failureCause", json!(ValidationFailureCause::Cancelled))
     })?;
-    if let Err(error) = crate::worker_execution::revalidate_launching_execution(
+    let post_wait_check = crate::worker_execution::revalidate_or_refresh_launching_source_revision(
         paths,
         &owner_id,
+        launch.owner_revision,
         &permission_fingerprint,
         &command_fingerprint,
-    ) {
+    );
+    if let Err(error) = &post_wait_check {
         crate::worker_execution::finalize_execution_owner(
             paths,
             &owner_id,
@@ -5494,10 +5922,14 @@ async fn run_validation_process(
             ToolLoopError::new("validation_worker_finalization_failed", Some(cwd), true)
                 .detail("rawError", finalization_error)
         })?;
-        let cause = worker_launch_block_cause(&error);
+        let cause = worker_launch_block_cause(error);
         return Err(ToolLoopError::new("validation_execution_permit_stale", Some(cwd), true)
-            .detail("rawError", error)
+            .detail("rawError", error.clone())
             .detail("failureCause", json!(cause)));
+    }
+    if let Ok(refreshed) = post_wait_check {
+        launch.owner_revision = refreshed.revision;
+        launch.permit_id = refreshed.permit.permit_id;
     }
     // PATH is deliberately absent from the strict-child allowlist and must be
     // supplied explicitly by the caller. Use the same machine+user PATH the
@@ -5506,7 +5938,7 @@ async fn run_validation_process(
     let effective_path = crate::mcp::effective_path();
     let mut spawn_env = vec![("PATH".to_string(), effective_path)];
     let program_for_spawn = program.clone();
-    let args_for_spawn = process_args.to_vec();
+    let mut args_for_spawn = process_args.to_vec();
     let cwd_for_spawn = cwd.to_path_buf();
     let process_cancel = resource_monitor.as_ref().map(|monitor| monitor.cancel_check());
     // CONTAINMENT: the dedicated-user backend is used only when the
@@ -5727,6 +6159,8 @@ async fn run_validation_process(
         spawn_env = match crate::sandbox_account::apply_sandbox_shared_toolchain_env(
             &paths.data_root,
             cwd,
+            &program,
+            &mut args_for_spawn,
             spawn_env,
         ) {
             Ok(envs) => envs,
@@ -5832,7 +6266,7 @@ async fn run_validation_process(
         crate::flint_host::external_invocation_requires_source_mutation_epoch(
             &program, process_args, cwd,
         );
-    let mut source_mutation_epoch = if requires_source_epoch {
+    let source_mutation_epoch = if requires_source_epoch {
         Some(match crate::workspace_assignment::begin_source_mutation_epoch_for_owner(paths, session_key) {
             Ok(epoch) => epoch,
             Err(error) => {
@@ -5882,144 +6316,94 @@ async fn run_validation_process(
     // may exist, so no failure can be retried on the host. This is the
     // structural guarantee that one authorized action can never run twice.
     drop(pre_process);
+    struct CancelValidationOnDrop(std::sync::Arc<std::sync::atomic::AtomicBool>);
+    impl Drop for CancelValidationOnDrop {
+        fn drop(&mut self) { self.0.store(true, std::sync::atomic::Ordering::SeqCst); }
+    }
+    let abandoned = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let _cancel_on_drop = CancelValidationOnDrop(abandoned.clone());
+    let prior_cancel = process_cancel;
+    let process_cancel: Option<crate::agent_subprocess::CancelCheck> = Some(std::sync::Arc::new(move ||
+        abandoned.load(std::sync::atomic::Ordering::SeqCst) || prior_cancel.as_ref().is_some_and(|cancel| cancel())));
+    let task_paths = paths.clone();
+    let task_owner = owner_id.clone();
+    let task_session = session_key.to_string();
+    let error_cwd = cwd.to_path_buf();
     let spawned = tokio::task::spawn_blocking(move || {
-        // The authoritative owner/permit/assignment binding the dedicated-user
-        // runner must prove. Refuses placeholders by construction, so the
-        // validation route's runner handshake proves real execution authority.
-        let runner_authority = launch.runner_authority_binding()?;
-        crate::agent_subprocess::spawn_agent_program_strict_blocking_with_sink_identity_and_dedicated_user(
-            program_for_spawn,
-            args_for_spawn,
-            cwd_for_spawn,
-            spawn_env,
-            Box::new(std::io::empty()),
-            Some(timeout),
-            // Validation executables are not manifest-pinned; the launcher
-            // still persists the real image digest into the durable identity
-            // before the process is allowed to run.
-            None,
-            launch.workspace_sid.as_deref(),
-            launch.source_workspace_sid.as_deref(),
-            Some(launch.job_object_identity),
-            Some(identity_sink),
-            None,
-            process_cancel,
-            {
+        // These guards must outlive the process even when the awaiting request is aborted.
+        let _mutation_lease = mutation_lease;
+        let mut source_mutation_epoch = source_mutation_epoch;
+        let mut git_metadata = false;
+        #[cfg(windows)]
+        let mut ancestor_metadata = None;
+        let native = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if contained && program_for_spawn.file_stem().is_some_and(|name| name.eq_ignore_ascii_case("git")) {
+                crate::flint_host::validate_git_invocation(&args_for_spawn, false)
+                    .map_err(crate::agent_subprocess::AgentSubprocessError::Runtime)?;
+                crate::flint_host::preflight_git_target_scope(&task_paths, &task_session, &cwd_for_spawn, &args_for_spawn, None)
+                    .map_err(crate::agent_subprocess::AgentSubprocessError::Runtime)?;
+                git_metadata = crate::worker_execution::acquire_private_git_metadata_access(&task_paths, &task_session, &launch, &args_for_spawn)
+                    .map_err(crate::agent_subprocess::AgentSubprocessError::Runtime)?;
                 #[cfg(windows)]
-                {
-                    validation_dedicated_user
+                if let Some(dedicated) = validation_dedicated_user.as_ref() {
+                    let mut roots = vec![cwd_for_spawn.clone()];
+                    if let Some(identity) = crate::worker_execution::load_worker_containment_identity(&task_paths, &task_session)
+                        .map_err(crate::agent_subprocess::AgentSubprocessError::Runtime)? {
+                        if let Some(metadata) = identity.private_git_metadata {
+                            roots.extend(metadata.read_paths.iter().chain(&metadata.write_paths).map(|path| PathBuf::from(&path.path)));
+                        }
+                    }
+                    ancestor_metadata = Some(crate::sandbox_account::ancestor_metadata::Guard::acquire(&task_paths, &task_owner, dedicated, &roots)
+                        .map_err(crate::agent_subprocess::AgentSubprocessError::Runtime)?);
                 }
-                #[cfg(not(windows))]
+                let root = crate::host_git::repository_root(&cwd_for_spawn).map_err(crate::agent_subprocess::AgentSubprocessError::Runtime)?;
+                let root = crate::paths::strip_windows_verbatim_prefix(root).to_string_lossy().replace('\\', "/");
+                args_for_spawn.splice(0..0, ["-c".into(), format!("safe.directory={root}")]);
+            }
+            let runner_authority = launch.runner_authority_binding()
+                .map_err(crate::agent_subprocess::AgentSubprocessError::Runtime)?;
+            crate::agent_subprocess::spawn_agent_program_strict_blocking_with_sink_identity_and_dedicated_user(
+                program_for_spawn, args_for_spawn, cwd_for_spawn, spawn_env,
+                Box::new(std::io::empty()), Some(timeout), None,
+                launch.workspace_sid.as_deref(), launch.source_workspace_sid.as_deref(),
+                Some(launch.job_object_identity), Some(identity_sink), None, process_cancel,
                 {
-                    None
-                }
-            },
-            Some(runner_authority),
-            Some(pre_resume_authority_check),
-        )
-    })
-    .await;
-    let facade_access_cleanup = crate::flint_host::release_runtime_facade_access_opt(paths, facade_access);
-    let facade_cleanup = crate::flint_host::remove_execution_facade_opt(&facade);
-    let close_source_epoch = source_mutation_epoch
-        .as_mut()
-        .map(|epoch| epoch.close())
-        .transpose();
-    drop(mutation_lease);
-    if let Err(error) = facade_access_cleanup {
-        let _ = crate::worker_execution::finalize_worker_execution_after_spawn(
-            paths,
-            &owner_id,
-            &format!(
-                "validation runtime facade authority cleanup deferred with facade retained for recovery: {error}"
-            ),
-        );
-        return Err(
-            ToolLoopError::new("validation_worker_finalization_failed", Some(cwd), true)
-                .detail("rawError", error.to_string())
-                .detail("failureCause", json!(ValidationFailureCause::ExecutionBackendUnavailable)),
-        );
-    }
-    if let Err(error) = facade_cleanup {
-        let _ = crate::worker_execution::finalize_worker_execution_after_spawn(
-            paths,
-            &owner_id,
-            &format!("validation runtime facade cleanup deferred for startup reap: {error}"),
-        );
-        return Err(
-            ToolLoopError::new("validation_worker_finalization_failed", Some(cwd), true)
-                .detail("rawError", error.to_string())
-                .detail("failureCause", json!(ValidationFailureCause::ExecutionBackendUnavailable)),
-        );
-    }
-    if let Err(error) = close_source_epoch {
-        let _ = crate::worker_execution::finalize_worker_execution_after_spawn(
-            paths,
-            &owner_id,
-            "validation process reached terminal state but source mutation epoch close failed",
-        );
-        return Err(
-            ToolLoopError::new("validation_source_candidate_failed", Some(cwd), true)
-                .detail("rawError", format!("{error:?}"))
-                .detail(
-                    "failureCause",
-                    json!(ValidationFailureCause::ExecutionBackendUnavailable),
-                ),
-        );
-    }
-    let spawned = match spawned {
-        Ok(result) => result,
-        Err(error) => {
-            let _ = crate::worker_execution::finalize_worker_execution_after_spawn(
-                paths,
-                &owner_id,
-                "worker validation launch task failed before terminal evidence",
-            );
-            return Err(
-                ToolLoopError::new("validation_strict_join_failed", Some(cwd), true)
-                    .detail("rawError", error.to_string())
-                    .detail("failureCause", json!(ValidationFailureCause::Unknown)),
-            );
+                    #[cfg(windows)] { validation_dedicated_user }
+                    #[cfg(not(windows))] { None }
+                }, Some(runner_authority), Some(pre_resume_authority_check))
+        }));
+        let panicked = native.is_err();
+        let native = native.unwrap_or_else(|_| Err(crate::agent_subprocess::AgentSubprocessError::Runtime(
+            "validation launcher panicked; owned process-tree guards were dropped".into())));
+        let git_cleanup = if git_metadata { crate::worker_execution::release_private_git_metadata_access(&task_paths, &task_session) } else { Ok(()) };
+        #[cfg(windows)]
+        let ancestor_cleanup = ancestor_metadata.as_mut().map(|guard| guard.close()).transpose().map(|_| ());
+        #[cfg(not(windows))]
+        let ancestor_cleanup: Result<(), String> = Ok(());
+        let access_cleanup = crate::flint_host::release_runtime_facade_access_opt(&task_paths, facade_access);
+        let facade_cleanup = if access_cleanup.is_ok() {
+            crate::flint_host::remove_execution_facade_opt(&facade)
+        } else { Ok(()) };
+        let close_epoch = source_mutation_epoch.as_mut().map(|epoch| epoch.close()).transpose();
+        let interruption = resource_monitor.as_ref().and_then(|monitor| monitor.resource_interruption_reason());
+        let evidence = format!("validation owned tree reached terminal supervision: exit={:?}; panic={panicked}; accessCleanup={access_cleanup:?}; facadeCleanup={facade_cleanup:?}; sourceEpochClose={close_epoch:?}; interruption={interruption:?}", native.as_ref().ok().and_then(|output| output.exit_code));
+        crate::worker_execution::finalize_worker_execution_after_spawn(&task_paths, &task_owner, &evidence)
+            .map_err(|error| ToolLoopError::new("validation_worker_finalization_failed", Some(&error_cwd), true).detail("rawError", error))?;
+        for cleanup in [access_cleanup, facade_cleanup, git_cleanup, ancestor_cleanup, close_epoch.map(|_| ()).map_err(|error| format!("{error:?}"))] {
+            cleanup.map_err(|error| ToolLoopError::new("validation_worker_finalization_failed", Some(&error_cwd), true)
+                .detail("rawError", error).detail("failureCause", json!(ValidationFailureCause::ExecutionBackendUnavailable)))?;
         }
-    };
-    let resource_interruption = resource_monitor
-        .as_ref()
-        .and_then(|monitor| monitor.resource_interruption_reason());
-    let output = match spawned {
-        Ok(output) => {
-            crate::worker_execution::finalize_worker_execution_after_spawn(
-                paths,
-                &owner_id,
-                &format!(
-                    "worker validation process reached terminal state (exit={:?}, nativeExit={:?}, containment={}, resourceInterruption={:?})",
-                    output.exit_code, output.native_exit_code, output.containment, resource_interruption
-                ),
-            )
-            .map_err(|error| {
-                ToolLoopError::new("validation_worker_finalization_failed", Some(cwd), true)
-                    .detail("rawError", error)
-            })?;
-            output
+        if panicked {
+            return Err(ToolLoopError::new("validation_strict_join_failed", Some(&error_cwd), true)
+                .detail("failureCause", json!(ValidationFailureCause::Unknown)));
         }
-        Err(error) => {
-            crate::worker_execution::finalize_worker_execution_after_spawn(
-                paths,
-                &owner_id,
-                &format!(
-                    "worker validation launch/process failed and its owned tree was terminated: {error}"
-                ),
-            )
-            .map_err(|finalization_error| {
-                ToolLoopError::new("validation_worker_finalization_failed", Some(cwd), true)
-                    .detail("rawError", finalization_error)
-            })?;
-            return Err(
-                ToolLoopError::new("validation_strict_spawn_failed", Some(cwd), true)
-                    .detail("rawError", error.to_string())
-                    .detail("failureCause", json!(strict_spawn_failure_cause(&error))),
-            );
-        }
-    };
+        let output = native.map_err(|error| ToolLoopError::new("validation_strict_spawn_failed", Some(&error_cwd), true)
+            .detail("rawError", error.to_string()).detail("failureCause", json!(strict_spawn_failure_cause(&error))))?;
+        Ok((output, interruption))
+    }).await;
+    let (output, resource_interruption) = spawned.map_err(|error|
+        ToolLoopError::new("validation_strict_join_failed", Some(cwd), true)
+            .detail("rawError", error.to_string()).detail("failureCause", json!(ValidationFailureCause::Unknown)))??;
 
     // The strict launcher terminates the owned tree itself: timeout exits
     // 124, cancellation exits 137, and a failed termination surfaces as Err
@@ -6281,6 +6665,44 @@ fn strict_validation_backend_profile() -> Value {
         "workerWriteBoundary": true,
         "networkEnforced": false,
     })
+}
+
+fn resolve_validation_identity_for_root(
+    paths: &crate::paths::CodeDwellerPaths,
+    session_key: &str,
+    root: &Path,
+) -> ValidationWorkerIdentity {
+    let mut identity = resolve_validation_worker_identity(paths, session_key);
+    let write_snapshot = crate::worker_execution::background_writes::snapshot(paths, root);
+    // A lingering write window disables validation reuse. Before accepting
+    // that restriction, retry evidence-based recovery automatically; a live
+    // process or unverifiable record still keeps the restriction intact.
+    let write_snapshot = if write_snapshot.as_ref().is_ok_and(|snapshot| snapshot.active) {
+        if let Err(error) = crate::worker_execution::recheck_stale_execution_records(paths) {
+            eprintln!("[tool-loop] automatic background-write recovery remains unresolved: {error}");
+        }
+        crate::worker_execution::background_writes::snapshot(paths, root)
+    } else {
+        write_snapshot
+    };
+    match write_snapshot {
+        Ok(snapshot) => {
+            if snapshot.active {
+                identity.reuse_safe = false;
+                identity.reuse_disabled_reasons.push(
+                    "overlapping or unbounded background writes are active; validation evidence is unsettled".into(),
+                );
+            }
+            identity.background_writes = Some(snapshot);
+        }
+        Err(error) => {
+            identity.reuse_safe = false;
+            identity.reuse_disabled_reasons.push(format!(
+                "background write evidence is unavailable; validation evidence is unsettled: {error}",
+            ));
+        }
+    }
+    identity
 }
 
 fn resolve_validation_worker_identity(
@@ -6665,10 +7087,20 @@ async fn run_validation_command(
     attempt_id: Option<String>,
 ) -> Result<RawValidationCommandEvidence, ToolLoopError> {
     validate_command_policy(command, manifest)?;
-    let cwd = resolve_inside_root(root, command.cwd.as_deref().unwrap_or("."))?;
+    // The effective workspace-capability set for this validation owner,
+    // resolved once per command through the common resolver. An unresolvable
+    // assignment yields no additional roots (fail closed for the capability,
+    // never for the assigned workspace scope itself).
+    let additional_roots =
+        crate::workspace_assignment::effective_additional_writable_scopes_for_session(paths, session_key);
+    let cwd = resolve_inside_root_with_additional(
+        root,
+        command.cwd.as_deref().unwrap_or("."),
+        &additional_roots,
+    )?;
     let pre_repository_fingerprint = repository_tree_hash(root)?;
     let pre_environment_fingerprint = environment_binding_fingerprint(root, environment_commands);
-    let worker_identity = resolve_validation_worker_identity(paths, session_key);
+    let worker_identity = resolve_validation_identity_for_root(paths, session_key, root);
     let reuse_safety = validation_reuse_safety_for_command(&worker_identity, command, &cwd);
     let key = ToolCacheKey {
         tool: "validate_project".to_string(),
@@ -6730,7 +7162,7 @@ async fn run_validation_command(
     // have moved. Re-read them before doing anything with the resolved plan:
     // executing under a drifted identity would attach predecessor evidence to
     // successor state.
-    let fresh_identity = resolve_validation_worker_identity(paths, session_key);
+    let fresh_identity = resolve_validation_identity_for_root(paths, session_key, root);
     if let Err(stale) = ensure_validation_identity_unchanged(&worker_identity, &fresh_identity) {
         if let Ok(mut outcome) = flight.outcome.lock() {
             *outcome = Some(Err(stale.clone()));
@@ -6877,7 +7309,7 @@ pub(crate) async fn validate_project(
     let workspace = project_root_id(root);
     let manifest_fingerprint = validation_manifest_fingerprint(root)?.unwrap_or_default();
     let policy_fingerprint = effective_policy_fingerprint(paths);
-    let validation_identity_at_start = resolve_validation_worker_identity(paths, session_key);
+    let validation_identity_at_start = resolve_validation_identity_for_root(paths, session_key, root);
     let validation_identity_fingerprint_at_start =
         validation_identity_at_start.reuse_fingerprint();
     let mut durable = read_validation_state(paths, root)?.unwrap_or_else(|| DurableValidationState {
@@ -6978,10 +7410,16 @@ pub(crate) async fn validate_project(
         .filter(|command| command.mandatory)
         .collect::<Vec<_>>();
     let current_environment_binding = environment_binding_fingerprint(root, &manifest_mandatory);
+    let validation_additional_roots =
+        crate::workspace_assignment::effective_additional_writable_scopes_for_session(paths, session_key);
     let mandatory_reuse_safety = manifest_mandatory
         .iter()
         .map(|command| {
-            let cwd = resolve_inside_root(root, command.cwd.as_deref().unwrap_or("."))?;
+            let cwd = resolve_inside_root_with_additional(
+                root,
+                command.cwd.as_deref().unwrap_or("."),
+                &validation_additional_roots,
+            )?;
             Ok::<_, ToolLoopError>((
                 command.id.clone(),
                 validation_reuse_safety_for_command(
@@ -7126,7 +7564,7 @@ pub(crate) async fn validate_project(
     }
     let final_repository_fingerprint = repository_tree_hash(root)?;
     let environment = environment_binding_fingerprint(root, &selected);
-    let final_validation_identity = resolve_validation_worker_identity(paths, session_key);
+    let final_validation_identity = resolve_validation_identity_for_root(paths, session_key, root);
     let validation_identity_settled = validation_identities_match(
         &validation_identity_at_start,
         &final_validation_identity,
@@ -7135,6 +7573,8 @@ pub(crate) async fn validate_project(
     });
     let workspace_settled = final_repository_fingerprint == pass_repository
         && environment == pass_environment
+        && validation_identity_at_start.background_writes_settled()
+        && final_validation_identity.background_writes_settled()
         && validation_identity_settled;
 
     if request.capture_baseline {
@@ -7208,6 +7648,8 @@ pub(crate) async fn validate_project(
         "passed" if mandatory_reuse_safe => "all configured mandatory validation commands produced current evidence for one stable state".to_string(),
         "passed" => "all configured mandatory validation commands produced current evidence for one stable state; reusable validation evidence was withheld because a command depends on un-fingerprintable mutable external state".to_string(),
         "failed" => "one or more mandatory validation commands failed".to_string(),
+        "unsettled" if !final_validation_identity.background_writes_settled() =>
+            "commands completed, but overlapping or unbounded background writes are active or unverified; results do not certify the current workspace".to_string(),
         "unsettled" => if validation_identity_settled {
             "commands completed, but the workspace changed while they ran, so their results are not recorded as verifying the current state".to_string()
         } else {
@@ -7433,6 +7875,24 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn replace_staged_supports_long_windows_paths() {
+        let root = tempfile::tempdir().unwrap();
+        let parent = root.path().join(format!("codedweller-tool-loop-{}", Uuid::new_v4()))
+            .join("extra-long-test-parent-to-cross-the-classic-windows-path-limit")
+            .join("data").join("cache").join("tool-loop").join("validation");
+        fs::create_dir_all(&parent).unwrap();
+        let destination = parent.join(format!("{}.json", "a".repeat(64)));
+        let staged = temp_path_for(&destination);
+        assert!(staged.as_os_str().len() > 260, "fixture must exceed MAX_PATH");
+        fs::write(&staged, b"staged").unwrap();
+        fs::write(&destination, b"old").unwrap();
+        replace_staged(&staged, &destination).unwrap();
+        assert_eq!(fs::read(&destination).unwrap(), b"staged");
+        assert!(!staged.exists());
+    }
+
     /// A workspace root on a different volume than the transaction store, or
     /// `None` when this machine only has one volume.
     fn cross_volume_root() -> Option<PathBuf> {
@@ -7561,6 +8021,23 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn validation_fingerprint_and_launch_use_the_same_fresh_path() {
+        if std::env::var_os("CDW_TEST_VALIDATION_DISCOVERY_CHILD").is_some() {
+            let root = tempfile::tempdir().unwrap();
+            let launch = resolve_strict_executable("whoami.exe", root.path()).unwrap().canonicalize().unwrap();
+            assert_eq!(resolve_validation_executable(root.path(), "whoami.exe"), Some(launch),
+                "a registry-discovered executable must be fingerprinted instead of recorded as missing");
+            return;
+        }
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        crate::windows_spawn::mark_no_window(&mut child);
+        let output = child.args(["--exact", "tool_loop::tests::validation_fingerprint_and_launch_use_the_same_fresh_path", "--nocapture"])
+            .env("PATH", "").env("CDW_TEST_VALIDATION_DISCOVERY_CHILD", "1").output().unwrap();
+        assert!(output.status.success(), "{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+    }
+
     /// F3: validation launches only for an authoritative execution owner, and
     /// Main, shared, and private owners all use the same strict
     /// assigned-workspace backend. Validation selection, cache, and evidence
@@ -7588,8 +8065,41 @@ mod tests {
         session
     }
 
+    #[test]
+    fn validation_write_windows_disable_reuse_and_bind_complete_intervals() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("workspace");
+        fs::create_dir_all(&root).unwrap();
+        let paths = crate::paths::CodeDwellerPaths::for_data_root(temp.path().join("data"));
+        let before = resolve_validation_identity_for_root(&paths, "unscoped", &root);
+        assert!(before.reuse_fingerprint().is_some());
+        crate::worker_execution::background_writes::begin(
+            &paths, "service", crate::worker_execution::background_writes::Scope::Unbounded,
+        ).unwrap();
+        let during = resolve_validation_identity_for_root(&paths, "unscoped", &root);
+        assert!(during.reuse_fingerprint().is_none());
+        assert!(during.reuse_disabled_reasons.iter().any(|reason| reason.contains("background")));
+        crate::worker_execution::background_writes::finish(&paths, "service").unwrap();
+        let after = resolve_validation_identity_for_root(&paths, "unscoped", &root);
+        assert!(after.reuse_fingerprint().is_some());
+        assert!(!validation_identities_match(&before, &after));
+    }
+
+    #[test]
+    fn validation_write_evidence_corruption_prevents_reusable_identity() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = crate::paths::CodeDwellerPaths::for_data_root(temp.path().join("data"));
+        let directory = crate::worker_execution::execution_owners_root(&paths).join("write-windows");
+        fs::create_dir_all(&directory).unwrap();
+        fs::write(directory.join("ledger.json"), b"broken").unwrap();
+        let identity = resolve_validation_identity_for_root(&paths, "unscoped", temp.path());
+        assert!(identity.reuse_fingerprint().is_none());
+        assert!(identity.reuse_disabled_reasons.iter().any(|reason| reason.contains("background")));
+    }
+
     fn validation_identity_for_test(generation: &str, reuse_safe: bool) -> ValidationWorkerIdentity {
         ValidationWorkerIdentity {
+            background_writes: None,
             execution_owner_session_id: Some("worker-1".to_string()),
             workspace_id: Some("ws-worker-1".to_string()),
             workspace_incarnation: Some("inc-worker-1".to_string()),
@@ -7800,7 +8310,7 @@ mod tests {
                 })
                 .unwrap_or_default(),
             validation_identity_fingerprint:
-                resolve_validation_worker_identity(paths, owner).reuse_fingerprint(),
+                resolve_validation_identity_for_root(paths, owner, root).reuse_fingerprint(),
             commands: Vec::new(),
             baselines: BTreeMap::new(),
             updated_at: Utc::now().to_rfc3339(),
@@ -8253,11 +8763,71 @@ mod tests {
 
         assert_eq!(error.code, "partial_rollback");
         assert_eq!(fs::read_to_string(&target).unwrap(), "transaction-x");
+        assert!(directory.join("journal.json").exists());
         assert!(error.details["restorationErrors"]
             .as_object()
             .unwrap()
             .values()
             .any(|value| value.as_str().is_some_and(|message| message.contains("ambiguous"))));
+        // The legacy irreversible deletion marker is recognized without a
+        // schema migration. A partial directory never goes through rollback.
+        let removal_directory = root.join("transactions").join("legacy-remove");
+        fs::create_dir_all(&removal_directory).unwrap();
+        let live_tree = root.join("live-tree");
+        fs::create_dir_all(&live_tree).unwrap();
+        fs::write(live_tree.join("remaining.txt"), b"keep").unwrap();
+        fs::write(removal_directory.join("removed.marker"), b"recursive").unwrap();
+        let mut legacy_removal = PatchTransactionJournal {
+            schema_version: PATCH_TRANSACTION_SCHEMA_VERSION,
+            transaction_id: "legacy-remove".into(),
+            state: "committing".into(),
+            created_at: now,
+            updated_at: now,
+            entries: vec![PatchTransactionEntry {
+                target_path: live_tree.clone(),
+                backup_path: None,
+                staged_path: removal_directory.join("removed.marker"),
+                staged_identity: None,
+                original_identity: None,
+                original_readonly: false,
+                original_unix_mode: None,
+                state: PatchTransactionEntryState::ReplacementStarted,
+                committed_version: None,
+            }],
+            restored_paths: Vec::new(),
+            unrestored_paths: Vec::new(),
+            untouched_paths: Vec::new(),
+        };
+        let error = rollback_transaction(&removal_directory, &mut legacy_removal, "interrupted");
+        assert_eq!(error.code, "irreversible_delete_abandoned");
+        assert_eq!(fs::read(live_tree.join("remaining.txt")).unwrap(), b"keep");
+        assert!(root.join("transaction-quarantine").join("legacy-remove").join("incident.json").exists());
+
+        // The same recovery in the production cache layout must also be
+        // available by its exact event ID in the existing Runtime Logs index.
+        let paths = crate::paths::CodeDwellerPaths::for_data_root(root.join("app-data"));
+        paths.ensure_directories().unwrap();
+        let logged_directory = paths.cache.join("tool-loop/transactions/linked-delete");
+        fs::create_dir_all(&logged_directory).unwrap();
+        fs::write(logged_directory.join("removed.marker"), b"recursive").unwrap();
+        let mut logged_removal = PatchTransactionJournal {
+            transaction_id: "linked-delete".into(),
+            entries: vec![PatchTransactionEntry {
+                target_path: live_tree.clone(),
+                staged_path: logged_directory.join("removed.marker"),
+                ..legacy_removal.entries[0].clone()
+            }],
+            ..legacy_removal.clone()
+        };
+        let incident = quarantine_transaction(&logged_directory, Some(&mut logged_removal),
+            "abandonedIrreversible", "interrupted recursive deletion");
+        let event_id = incident.log_event_id.expect("incident must be logged");
+        let detail = crate::logs_index::get_log_event_detail_for_paths(&paths, &event_id)
+            .unwrap().expect("the exact incident is retrievable from Runtime Logs");
+        assert_eq!(detail.event.event_type, "transactionRecoveryIncident");
+        assert_eq!(detail.event.event_id, event_id);
+        assert_eq!(detail.safe_event_fields["payload"]["reason"], "interrupted recursive deletion");
+        assert_eq!(fs::read(live_tree.join("remaining.txt")).unwrap(), b"keep");
         let _ = fs::remove_dir_all(root);
     }
 
@@ -11646,6 +12216,165 @@ fn main() {
 
     #[cfg(windows)]
     #[tokio::test]
+    #[ignore = "production validation launch after an atomic executable update under an existing RX grant"]
+    async fn validation_repairs_stale_executable_inheritance() {
+        let (temp, paths, run_id, checkout) = strict_validation_worker_fixture("validation-stale-executable");
+        fs::remove_file(crate::sandbox_account::test_shared_toolchain_reconciliation_bypass_file(&paths.data_root)).unwrap();
+        let tools = temp.path().join("tools");
+        let staging = temp.path().join("staging");
+        fs::create_dir_all(&tools).unwrap();
+        fs::create_dir_all(&staging).unwrap();
+        let update = staging.join("identity.exe");
+        fs::copy(PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32/whoami.exe"), &update).unwrap();
+        crate::sandbox_account::establish_test_shared_toolchain_path(&paths.data_root, &tools).unwrap();
+        let executable = tools.join("identity.exe");
+        fs::rename(update, &executable).unwrap();
+        let account = crate::sandbox_account::load_sandbox_record(&paths.data_root).unwrap().unwrap();
+        let before = crate::agent_subprocess::inspect_sandbox_shared_read_execute_checked(&account.account_sid, &executable.to_string_lossy());
+        let result = with_authorized_containment(&run_id, Some(crate::execution_containment::ContainmentMode::Contained),
+            run_validation_process(&paths, &run_id, None, &executable.to_string_lossy(), &["/user".into()], &checkout, Duration::from_secs(30))).await;
+        let after = crate::agent_subprocess::inspect_sandbox_shared_read_execute_checked(&account.account_sid, &executable.to_string_lossy());
+        crate::sandbox_account::release_test_shared_toolchain_path(&paths.data_root, &tools).unwrap();
+        assert_eq!(before.unwrap(), crate::agent_subprocess::SandboxOrdinaryAccessPreflight::Absent);
+        assert_eq!(after.unwrap(), crate::agent_subprocess::SandboxOrdinaryAccessPreflight::SufficientExisting);
+        let result = result.unwrap();
+        assert!(result.success, "{result:?}");
+        assert!(result.stdout.text.to_ascii_lowercase().contains(&account.account_sid.to_ascii_lowercase()));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    #[ignore = "disposable delegated host/contained boundary characterization; host mode has no OS filesystem sandbox"]
+    async fn delegated_host_boundary_diagnosis() {
+        for private in [false, true] {
+            let (temp, paths, run_id, checkout) = if private {
+                strict_validation_worker_fixture("private-host-boundary")
+            } else {
+                let (temp, paths, _parent, child, root) = shared_validation_fixture("shared-host-boundary");
+                (temp, paths, child, root)
+            };
+            let sentinel = temp.path().join("outside-workspace.txt");
+            fs::write(checkout.join("boundary.ts"), format!("await Bun.write({}, 'boundary-probe');", serde_json::to_string(&sentinel).unwrap())).unwrap();
+            for mode in [crate::execution_containment::ContainmentMode::Host, crate::execution_containment::ContainmentMode::Contained] {
+                let result = with_authorized_containment(&run_id, Some(mode), run_validation_process(
+                    &paths, &run_id, None, "bun",
+                    &["boundary.ts".into()],
+                    &checkout, Duration::from_secs(15))).await.unwrap();
+                let wrote = sentinel.is_file();
+                if wrote { fs::remove_file(&sentinel).unwrap(); }
+                assert_eq!(wrote, mode == crate::execution_containment::ContainmentMode::Host, "{result:?}");
+                eprintln!("COMPAT BOUNDARY private={private} mode={mode:?} outsideWrite={wrote} exit={:?}", result.exit_code);
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    #[ignore = "requires an inherited RUSTUP_TOOLCHAIN naming an installed nondefault toolchain"]
+    async fn validation_honors_inherited_rustup_selection() {
+        let selected = std::env::var("RUSTUP_TOOLCHAIN").unwrap();
+        let (_temp, paths, run_id, checkout) = strict_validation_worker_fixture("validation-rust-version");
+        fs::remove_file(crate::sandbox_account::test_shared_toolchain_reconciliation_bypass_file(&paths.data_root)).unwrap();
+        let rustup = crate::mcp::find_binary("rustup", &crate::mcp::effective_path()).unwrap();
+        let mut reference = std::process::Command::new(rustup);
+        crate::windows_spawn::mark_no_window(&mut reference);
+        let reference = reference.args(["run", &selected, "cargo", "--version"]).output().unwrap();
+        assert!(reference.status.success());
+        let result = with_authorized_containment(&run_id, Some(crate::execution_containment::ContainmentMode::Contained),
+            run_validation_process(&paths, &run_id, None, "cargo", &["--version".into()], &checkout, Duration::from_secs(30))).await.unwrap();
+        assert!(result.success, "{result:?}");
+        assert_eq!(result.stdout.text.trim(), String::from_utf8_lossy(&reference.stdout).trim());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    #[ignore = "requires installed CODE_DWELLER_TEST_RUST_TOOLCHAIN and no inherited RUSTUP_TOOLCHAIN"]
+    async fn validation_standard_project_toolchain_files_select_installed_version() {
+        assert!(std::env::var_os("RUSTUP_TOOLCHAIN").is_none());
+        let selected = std::env::var("CODE_DWELLER_TEST_RUST_TOOLCHAIN").unwrap();
+        let (_temp, paths, run_id, checkout) = strict_validation_worker_fixture("validation-project-rust-version");
+        fs::remove_file(crate::sandbox_account::test_shared_toolchain_reconciliation_bypass_file(&paths.data_root)).unwrap();
+        let rustup = crate::mcp::find_binary("rustup", &crate::mcp::effective_path()).unwrap();
+        let nested = checkout.join("nested");
+        fs::create_dir_all(&nested).unwrap();
+        for (name, contents) in [
+            ("rust-toolchain.toml", format!("[toolchain]\nchannel = \"{selected}\"\nprofile = \"minimal\"\n")),
+            ("rust-toolchain", format!("{selected}\n")),
+        ] {
+            fs::write(checkout.join(name), contents).unwrap();
+            for program in ["cargo", "rustc"] {
+                let mut reference = std::process::Command::new(&rustup);
+                crate::windows_spawn::mark_no_window(&mut reference);
+                let reference = reference.args(["run", &selected, program, "--version"]).output().unwrap();
+                assert!(reference.status.success());
+                for cwd in [&checkout, &nested] {
+                    let result = with_authorized_containment(&run_id, Some(crate::execution_containment::ContainmentMode::Contained),
+                        run_validation_process(&paths, &run_id, None, program, &["--version".into()], cwd, Duration::from_secs(30))).await.unwrap();
+                    assert!(result.success, "{name} / {program}: {result:?}");
+                    assert_eq!(result.stdout.text.trim(), String::from_utf8_lossy(&reference.stdout).trim(), "{name} / {program} / {cwd:?}");
+                }
+            }
+            fs::remove_file(checkout.join(name)).unwrap();
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    #[ignore = "actual validation-future cancellation and durable owner cleanup"]
+    async fn aborting_validation_reaps_and_finalizes_its_native_owner() {
+        let (_temp, paths, run_id, checkout) = strict_validation_worker_fixture("validation-abort");
+        let task_paths = paths.clone();
+        let task_run = run_id.clone();
+        let task_cwd = checkout.clone();
+        let task = tokio::spawn(async move {
+            with_authorized_containment(&task_run, Some(crate::execution_containment::ContainmentMode::Host),
+                run_validation_process(&task_paths, &task_run, None, "bun", &[
+                    "-e".into(), "const fs=require('fs');fs.writeFileSync('abort-ready','ready');setInterval(()=>fs.writeFileSync('abort-ticks',String(Date.now())),50);setTimeout(()=>process.exit(0),6000)".into()
+                ], &task_cwd, Duration::from_secs(8))).await
+        });
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while !checkout.join("abort-ready").exists() && tokio::time::Instant::now() < deadline {
+            if task.is_finished() { break; }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let ready = checkout.join("abort-ready").exists();
+        task.abort();
+        let _ = task.await;
+        assert!(ready, "the actual native validator must have reached its fixture before cancellation");
+        let settled = || {
+            let root = crate::worker_execution::execution_owners_root(&paths);
+            let entries = fs::read_dir(root).unwrap();
+            entries.flatten().filter(|entry| entry.path().extension().is_some_and(|extension| extension == "json"))
+                .all(|entry| {
+                    let id = entry.path().file_stem().unwrap().to_string_lossy().into_owned();
+                    crate::worker_execution::load_execution_owner(&paths, &id).is_ok_and(|owner|
+                        matches!(owner.state, crate::worker_execution::ExecutionOwnershipState::Finalized { .. }))
+                })
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while !settled() && tokio::time::Instant::now() < deadline { tokio::time::sleep(Duration::from_millis(25)).await; }
+        let finalized_after_cancel = settled();
+        if !finalized_after_cancel {
+            // The red case's fixture exits itself; retain/reconcile ownership before deleting its workspace.
+            tokio::time::sleep(Duration::from_secs(7)).await;
+            crate::worker_execution::recover_all_execution_owners_after_restart(&paths).unwrap();
+        }
+        assert!(finalized_after_cancel, "dropping a validation future left its native process/owner active");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    #[ignore = "actual contained delegated validation Git in a private worktree"]
+    async fn validation_git_uses_the_private_worktree_metadata_authority() {
+        let (_temp, paths, run_id, checkout) = strict_validation_worker_fixture("validation-private-git");
+        fs::remove_file(crate::sandbox_account::test_shared_toolchain_reconciliation_bypass_file(&paths.data_root)).unwrap();
+        let result = with_authorized_containment(&run_id, Some(crate::execution_containment::ContainmentMode::Contained),
+            run_validation_process(&paths, &run_id, None, "git", &["status".into(), "--porcelain=v1".into()], &checkout, Duration::from_secs(30))).await.unwrap();
+        assert!(result.success, "contained delegated Git validation failed: {result:?}");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
     async fn worker_validation_uses_the_strict_boundary_owned_writes_succeed() {
         // Dedicated-user backend gate: without a provisioned sandbox
         // account (one-time UAC `NetUserAdd` not done in this environment)
@@ -12626,6 +13355,7 @@ mod pre_f2_stabilization_tests {
     /// writes inside it — and a prefix-sibling of it stays denied.
     #[test]
     fn additional_writable_location_accepts_child_and_denies_prefix_sibling() {
+        let _additional_roots_test = crate::path_authority::additional_roots_test_guard();
         crate::path_authority::reset_for_tests();
         crate::path_authority::reset_additional_roots_for_tests();
         let (base, root) = temp_workspace("ws");
@@ -12634,19 +13364,22 @@ mod pre_f2_stabilization_tests {
         let sibling = base.path().join("outside-tooling-notes");
         fs::create_dir_all(&outside).unwrap();
         fs::create_dir_all(&sibling).unwrap();
-        let workspace_root_id = project_root_id(&root);
+        let main_session = "sess-owning-extra-folder";
 
         crate::path_authority::add_additional_root(
             &paths,
-            &workspace_root_id,
+            main_session,
             &outside.to_string_lossy(),
         )
         .expect("a normal folder is addable");
 
         // A child of the additional location passes the gate at call time —
-        // no restart needed.
+        // no restart needed. The dispatcher resolves the effective capability
+        // set once and hands the roots to the resolver.
         let child = outside.join("run_proxy.py");
-        let resolved = resolve_inside_root(&root, &child.to_string_lossy());
+        let effective_roots =
+            crate::workspace_assignment::effective_additional_writable_scopes_for_session(&paths, main_session);
+        let resolved = resolve_inside_root_with_additional(&root, &child.to_string_lossy(), &effective_roots);
         assert!(
             resolved.is_ok(),
             "a write inside a user-added location is authorized: {:?}",
@@ -12655,12 +13388,49 @@ mod pre_f2_stabilization_tests {
 
         // The prefix sibling is NOT covered by the grant.
         let sibling_child = sibling.join("run_proxy.py");
-        let denied = resolve_inside_root(&root, &sibling_child.to_string_lossy());
+        let denied = resolve_inside_root_with_additional(&root, &sibling_child.to_string_lossy(), &effective_roots);
         assert!(
             matches!(denied, Err(ref error) if error.code == "path_outside_project"),
             "a prefix-sibling of the added location stays denied: {:?}",
             denied
         );
+        assert!(resolve_inside_root(&root, &child.to_string_lossy()).is_err(),
+            "a resolver with no session may not reuse another session's +Write");
+        assert!(resolve_inside_root_with_additional(
+            &root,
+            &child.to_string_lossy(),
+            &crate::workspace_assignment::effective_additional_writable_scopes_for_session(&paths, "sess-other"),
+        )
+        .is_err(), "another Main session on the same project must be refused");
+        let own_gate = MutationGateContext {
+            tool_name: "write_file",
+            source_session: main_session,
+            authorization: None,
+            additional_writable_roots: &effective_roots,
+            protected_roots: &[],
+        };
+        let other_roots = crate::workspace_assignment::effective_additional_writable_scopes_for_session(&paths, "sess-other");
+        let other_gate = MutationGateContext {
+            source_session: "sess-other",
+            additional_writable_roots: &other_roots,
+            ..own_gate
+        };
+        assert!(resolve_for_mutation_with(&root, &child.to_string_lossy(), &own_gate).is_ok());
+        assert!(resolve_for_mutation_with(&root, &child.to_string_lossy(), &other_gate).is_err());
+
+        // Explicit +Write on a parent does not authorize mutation inside an
+        // independently protected workspace nested beneath that parent.
+        let protected = outside.join("private-checkout");
+        let protected_roots = vec![crate::path_safety::normalize(&protected.to_string_lossy())];
+        let protected_gate = MutationGateContext {
+            protected_roots: &protected_roots,
+            ..own_gate
+        };
+        assert!(resolve_for_mutation_with(&root, &child.to_string_lossy(), &protected_gate).is_ok());
+        let denied_private = resolve_for_mutation_with(
+            &root, &protected.join("secret.rs").to_string_lossy(), &protected_gate
+        );
+        assert!(matches!(denied_private, Err(ref error) if error.code == "path_outside_project"));
     }
 
     /// The one-shot broker authorization authorizes exactly the matching

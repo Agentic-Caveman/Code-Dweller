@@ -13,7 +13,7 @@ use crate::{
     commands::{CommandError, CommandResult},
     paths::CodeDwellerPaths,
 };
-use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
+use rusqlite::{params, params_from_iter, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::{
@@ -25,7 +25,7 @@ use std::{
 };
 use tauri::State;
 
-const SCHEMA_VERSION: &str = "3";
+const SCHEMA_VERSION: &str = "4";
 const PREVIEW_CAP_CHARS: usize = 512;
 const DETAIL_CAP_CHARS: usize = 4096;
 /// Upper bound on rows returned by the related-events query.
@@ -535,6 +535,7 @@ CREATE TABLE IF NOT EXISTS events(
   status TEXT,
   cause TEXT,
   timestamp TEXT,
+  timestamp_sort TEXT,
   seq INTEGER,
   summary TEXT NOT NULL,
   raw_preview TEXT NOT NULL,
@@ -582,42 +583,121 @@ fn ingest_lock() -> &'static Mutex<()> {
     LOCK.get_or_init(|| Mutex::new(()))
 }
 
+/// Only cold opens and upgrades need a schema writer. In particular, a query
+/// must not execute CREATE statements (or attempt an upgrade) while another
+/// query is indexing or reading the same large database.
+fn schema_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
 fn open_db(paths: &CodeDwellerPaths) -> CommandResult<Connection> {
     let path = db_path(paths);
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .map_err(|error| CommandError::LogsFailed(format!("create logs index dir: {error}")))?;
     }
-    let conn = Connection::open(&path).map_err(db_error("open logs index"))?;
+    let mut conn = Connection::open(&path).map_err(db_error("open logs index"))?;
     conn.busy_timeout(std::time::Duration::from_millis(5000))
         .map_err(db_error("logs index busy timeout"))?;
-    let _: String = conn
-        .pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get(0))
-        .map_err(db_error("logs index WAL"))?;
     conn.pragma_update(None, "synchronous", "NORMAL")
         .map_err(db_error("logs index synchronous"))?;
-    conn.execute_batch(SCHEMA_SQL)
-        .map_err(db_error("create logs index schema"))?;
-    let version: Option<String> = conn
+    // user_version is SQLite's cheap per-database migration marker. Existing
+    // v3/v4 databases predate it and have user_version=0; initialize those once.
+    let user_version: i64 = conn
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .map_err(db_error("read logs index migration marker"))?;
+    if user_version == 4 {
+        return Ok(conn);
+    }
+    let _guard = schema_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    // Recheck after the gate: another concurrent request may have migrated it.
+    let user_version: i64 = conn
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .map_err(db_error("read logs index migration marker"))?;
+    if user_version == 4 {
+        return Ok(conn);
+    }
+    if user_version != 0 {
+        return Err(CommandError::LogsFailed(format!(
+            "unsupported logs index migration marker: {user_version}"
+        )));
+    }
+    let journal_mode: String = conn
+        .pragma_query_value(None, "journal_mode", |row| row.get(0))
+        .map_err(db_error("read logs index journal mode"))?;
+    if !journal_mode.eq_ignore_ascii_case("wal") {
+        let _: String = conn
+            .pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get(0))
+            .map_err(db_error("logs index WAL"))?;
+    }
+
+    // BEGIN IMMEDIATE serializes migration with any other process that opens
+    // the database. Schema, version and marker commit together, so a crash or
+    // competing UI request cannot leave a half-upgraded index.
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(db_error("begin logs index migration"))?;
+    let has_meta: bool = tx
         .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(db_error("inspect logs index metadata"))?;
+    let version: Option<String> = if has_meta {
+        tx.query_row(
             "SELECT value FROM meta WHERE key = 'schema_version'",
             [],
             |row| row.get(0),
         )
         .optional()
-        .map_err(db_error("read logs index version"))?;
-    if version.as_deref() != Some(SCHEMA_VERSION) {
-        conn.execute_batch(
-            "DELETE FROM events; DELETE FROM files; DELETE FROM warnings;
-             DELETE FROM session_corr; DELETE FROM session_files;",
-        )
-        .map_err(db_error("reset logs index"))?;
-        conn.execute(
-            "INSERT OR REPLACE INTO meta(key, value) VALUES('schema_version', ?1)",
-            params![SCHEMA_VERSION],
-        )
-        .map_err(db_error("write logs index version"))?;
+        .map_err(db_error("read logs index version"))?
+    } else {
+        None
+    };
+    if !matches!(version.as_deref(), None | Some("3") | Some("4")) {
+        return Err(CommandError::LogsFailed(format!(
+            "unsupported logs index schema version: {}",
+            version.unwrap_or_default()
+        )));
     }
+    tx.execute_batch(SCHEMA_SQL)
+        .map_err(db_error("create logs index schema"))?;
+    let has_timestamp_sort = {
+        let mut statement = tx
+            .prepare("PRAGMA table_info(events)")
+            .map_err(db_error("inspect logs index schema"))?;
+        let names = statement
+            .query_map([], |row| row.get::<_, String>(1))
+            .map_err(db_error("inspect logs index columns"))?;
+        let mut found = false;
+        for name in names {
+            if name.map_err(db_error("read logs index column"))? == "timestamp_sort" {
+                found = true;
+                break;
+            }
+        }
+        found
+    };
+    if !has_timestamp_sort {
+        tx.execute_batch("ALTER TABLE events ADD COLUMN timestamp_sort TEXT")
+            .map_err(db_error("add logs instant sort column"))?;
+    }
+    // Existing v3 rows and all file byte offsets are retained. Historical rows
+    // with NULL timestamp_sort are sorted by UTC at query time; a bulk backfill
+    // would rewrite the entire 1.43 GB index and stall the application.
+    tx.execute(
+        "INSERT OR REPLACE INTO meta(key, value) VALUES('schema_version', ?1)",
+        params![SCHEMA_VERSION],
+    )
+    .map_err(db_error("write logs index version"))?;
+    tx.pragma_update(None, "user_version", 4)
+        .map_err(db_error("write logs index migration marker"))?;
+    tx.commit()
+        .map_err(db_error("commit logs index migration"))?;
     Ok(conn)
 }
 
@@ -817,8 +897,8 @@ fn insert_event(tx: &rusqlite::Transaction<'_>, record: &LogEventRecord) -> Comm
         "INSERT OR REPLACE INTO events(
             event_id, event_type, category, severity, session_id, request_id, run_id,
             tool_call_id, candidate_id, permission_id, provenance_id, status, cause,
-            timestamp, seq, summary, raw_preview, log_file, line_number, byte_offset, record
-         ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21)",
+            timestamp, timestamp_sort, seq, summary, raw_preview, log_file, line_number, byte_offset, record
+         ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22)",
         params![
             record.event_id,
             record.event_type,
@@ -834,6 +914,7 @@ fn insert_event(tx: &rusqlite::Transaction<'_>, record: &LogEventRecord) -> Comm
             record.status,
             record.cause,
             record.timestamp,
+            timestamp_order_key(record.timestamp.as_deref()),
             record.sequence.map(|value| value as i64),
             record.summary,
             record.raw_preview,
@@ -863,7 +944,7 @@ fn storage_category(event_type: &str) -> &'static str {
         | "structuredcorrection"
         | "structuredfailure" => return "tools",
         "assistantfinalized" | "runtimenormalized" => return "model_reasoning",
-        "erroroccurred" | "securitytamperdetected" | "securityrecovery" => return "errors",
+        "erroroccurred" | "securitytamperdetected" | "securityrecovery" | "transactionrecoveryincident" => return "errors",
         "chatplaintextsecretapproved" | "chatsecretvaulted" => return "permissions",
         _ => {}
     }
@@ -896,41 +977,80 @@ fn storage_category(event_type: &str) -> &'static str {
 
 fn storage_severity(event_type: &str, status: Option<&str>, cause: Option<&str>) -> &'static str {
     let lower = event_type.to_ascii_lowercase();
+    // Runs and assistant finalization can temporarily report "blocked" while
+    // the request continues. Only an explicit failure cause makes that state
+    // an error; a later terminal failure is classified independently.
+    if matches!(lower.as_str(), "runstatuschanged" | "assistantfinalized")
+        && status.is_some_and(|value| value.eq_ignore_ascii_case("blocked"))
+    {
+        return if has_severity_word(
+            cause.unwrap_or_default(),
+            &[
+                "fail", "failed", "failure", "error", "panic", "timeout", "timedout", "denied",
+            ],
+        ) {
+            "error"
+        } else {
+            "info"
+        };
+    }
     if lower.ends_with("failed")
         || lower.ends_with("error")
         || lower.ends_with("rejected")
         || lower.ends_with("timedout")
-        || lower.contains("denied")
-        || lower.contains("tamper")
+        || lower.ends_with("denied")
+        || lower == "securitytamperdetected"
         || lower == "erroroccurred"
         || lower == "taskfailed"
         || lower == "planparseerror"
         || lower == "malformedtoolcall"
+        || lower == "transactionrecoveryincident"
     {
         return "error";
     }
-    let context = format!(
-        "{} {}",
-        status.unwrap_or_default(),
-        cause.unwrap_or_default()
-    )
-    .to_ascii_lowercase();
-    if context.contains("fail")
-        || context.contains("error")
-        || context.contains("panic")
-        || context.contains("timeout")
-        || context.contains("denied")
-        || context.contains("blocked")
-    {
+    let failure_terms = ["fail", "failed", "failure", "error", "panic", "timeout", "timedout", "denied", "blocked"];
+    let warning_terms = ["warn", "warning", "pending", "requested"];
+    let status = status.unwrap_or_default();
+    if has_severity_word(status, &failure_terms) {
         "error"
-    } else if context.contains("warn")
-        || context.contains("pending")
-        || context.contains("requested")
-    {
+    } else if has_severity_word(status, &warning_terms) {
+        "warning"
+    } else if has_severity_word(status, &["success", "succeeded", "completed", "recovered", "approved", "allowed"]) {
+        // An explicit successful outcome wins over historical failure words in
+        // a diagnostic cause (e.g. "error_recovered").
+        "info"
+    } else if has_severity_word(cause.unwrap_or_default(), &failure_terms) {
+        "error"
+    } else if has_severity_word(cause.unwrap_or_default(), &warning_terms) {
         "warning"
     } else {
         "info"
     }
+}
+
+fn has_severity_word(value: &str, words: &[&str]) -> bool {
+    let mut current = String::new();
+    let mut previous: Option<char> = None;
+    let mut chars = value.chars().peekable();
+    while let Some(character) = chars.next() {
+        let boundary = !character.is_ascii_alphanumeric()
+            || (character.is_ascii_uppercase()
+                && !current.is_empty()
+                && (previous.is_some_and(|last| last.is_ascii_lowercase() || last.is_ascii_digit())
+                    || (previous.is_some_and(|last| last.is_ascii_uppercase())
+                        && chars.peek().is_some_and(|next| next.is_ascii_lowercase()))));
+        if boundary {
+            if words.iter().any(|word| current.eq_ignore_ascii_case(word)) {
+                return true;
+            }
+            current.clear();
+        }
+        if character.is_ascii_alphanumeric() {
+            current.push(character);
+        }
+        previous = Some(character);
+    }
+    words.iter().any(|word| current.eq_ignore_ascii_case(word))
 }
 
 /// Translate a UI category filter into a SQL predicate over the typed columns.
@@ -949,7 +1069,7 @@ fn category_predicate(category: &str) -> Option<&'static str> {
 // Query building
 // ---------------------------------------------------------------------------
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct SqlFilter {
     clauses: Vec<String>,
     params: Vec<String>,
@@ -1043,8 +1163,34 @@ fn push_session_filter(
     Ok(true)
 }
 
-const EVENT_ORDER_SQL: &str =
-    " ORDER BY COALESCE(timestamp, ''), COALESCE(seq, 0), log_file, line_number";
+/// RFC3339 offsets and fractional precision vary between producers. Converting
+/// to fixed-width UTC preserves true chronological order in both SQL and Rust.
+fn timestamp_order_key(timestamp: Option<&str>) -> Option<String> {
+    chrono::DateTime::parse_from_rfc3339(timestamp?)
+        .ok()
+        .map(|instant| {
+            instant
+                .with_timezone(&chrono::Utc)
+                .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)
+        })
+}
+
+fn compare_timestamps(left: Option<&str>, right: Option<&str>) -> std::cmp::Ordering {
+    timestamp_order_key(left).cmp(&timestamp_order_key(right))
+}
+
+// Rows written before v4 have no timestamp_sort. SQLite normalizes the date
+// and time-zone offset, while the original RFC3339 fractional digits preserve
+// nanosecond ordering. This avoids a full-table backfill during migration.
+const EVENT_ORDER_SQL: &str = " ORDER BY COALESCE(
+    timestamp_sort,
+    strftime('%Y-%m-%dT%H:%M:%S', timestamp) || '.' ||
+    CASE WHEN substr(timestamp, 20, 1) = '.' THEN
+      replace(printf('%-9.9s', substr(timestamp, 21,
+        max(0, length(timestamp) - 20 -
+          CASE WHEN substr(timestamp, -6, 1) IN ('+', '-') THEN 6 ELSE 1 END))), ' ', '0')
+    ELSE '000000000' END || 'Z',
+    ''), COALESCE(seq, 0), log_file, line_number, event_id";
 
 fn load_records(
     conn: &Connection,
@@ -1075,14 +1221,32 @@ fn load_records(
     Ok(records)
 }
 
-fn load_warnings(conn: &Connection) -> CommandResult<Vec<LogIndexWarning>> {
+fn load_warnings_for_sources(
+    conn: &Connection,
+    sources: Option<&HashSet<String>>,
+) -> CommandResult<Vec<LogIndexWarning>> {
+    let mut source_refs = sources
+        .map(|refs| refs.iter().cloned().collect::<Vec<_>>())
+        .unwrap_or_default();
+    if sources.is_some() && source_refs.is_empty() {
+        return Ok(Vec::new());
+    }
+    source_refs.sort();
+    let source_filter = if sources.is_some() {
+        format!(
+            " WHERE log_file IN ({})",
+            vec!["?"; source_refs.len()].join(",")
+        )
+    } else {
+        String::new()
+    };
     let mut statement = conn
         .prepare(&format!(
-            "SELECT warning_id, message, log_file, line_number FROM warnings LIMIT {WARNING_RESPONSE_CAP}"
+            "SELECT warning_id, message, log_file, line_number FROM warnings{source_filter} ORDER BY log_file, line_number LIMIT {WARNING_RESPONSE_CAP}"
         ))
         .map_err(db_error("prepare warnings query"))?;
     let rows = statement
-        .query_map([], |row| {
+        .query_map(params_from_iter(source_refs.iter()), |row| {
             Ok(LogIndexWarning {
                 warning_id: row.get(0)?,
                 message: row.get(1)?,
@@ -1096,6 +1260,25 @@ fn load_warnings(conn: &Connection) -> CommandResult<Vec<LogIndexWarning>> {
         warnings.push(row.map_err(db_error("read warning row"))?);
     }
     Ok(warnings)
+}
+
+fn load_warnings(conn: &Connection) -> CommandResult<Vec<LogIndexWarning>> {
+    load_warnings_for_sources(conn, None)
+}
+
+fn source_refs_for_filter(conn: &Connection, filter: &SqlFilter) -> CommandResult<HashSet<String>> {
+    let sql = format!("SELECT DISTINCT log_file FROM events{}", filter.where_sql());
+    let mut statement = conn
+        .prepare(&sql)
+        .map_err(db_error("prepare session log sources"))?;
+    let rows = statement
+        .query_map(params_from_iter(filter.params.iter()), |row| row.get::<_, String>(0))
+        .map_err(db_error("list session log sources"))?;
+    let mut sources = HashSet::new();
+    for row in rows {
+        sources.insert(row.map_err(db_error("read session log source"))?);
+    }
+    Ok(sources)
 }
 
 // ---------------------------------------------------------------------------
@@ -1139,6 +1322,25 @@ pub fn query_logs_index_for_paths(
 
     let mut filter = SqlFilter::default();
     push_session_filter(&mut filter, &conn, paths, &query.session_id)?;
+    let selected_session = query
+        .session_id
+        .as_ref()
+        .is_some_and(|value| !value.trim().is_empty());
+    // Scope parser warnings using the session's source files before category,
+    // text, and event filters narrow the returned rows.
+    let warning_sources = if selected_session {
+        let mut source_filter = filter.clone();
+        if let Some(log_file) = query
+            .log_file
+            .as_ref()
+            .filter(|value| !value.trim().is_empty())
+        {
+            source_filter.push("log_file = ?", normalize_ref(log_file));
+        }
+        Some(source_refs_for_filter(&conn, &source_filter)?)
+    } else {
+        None
+    };
     if let Some(category) = query
         .category
         .as_ref()
@@ -1183,15 +1385,7 @@ pub fn query_logs_index_for_paths(
         .into_iter()
         .map(row_without_detail)
         .collect::<Vec<_>>();
-    let warnings = if query
-        .session_id
-        .as_ref()
-        .is_some_and(|value| !value.trim().is_empty())
-    {
-        Vec::new()
-    } else {
-        load_warnings(&conn)?
-    };
+    let warnings = load_warnings_for_sources(&conn, warning_sources.as_ref())?;
     Ok(LogsQueryResult {
         events,
         warnings,
@@ -1216,6 +1410,15 @@ pub fn list_log_facets_for_paths(
     {
         filter.push("log_file = ?", normalize_ref(log_file));
     }
+    let warning_sources = if query
+        .session_id
+        .as_ref()
+        .is_some_and(|value| !value.trim().is_empty())
+    {
+        Some(source_refs_for_filter(&conn, &filter)?)
+    } else {
+        None
+    };
     let distinct = |column: &str| -> CommandResult<Vec<String>> {
         let sql = format!(
             "SELECT DISTINCT {column} FROM events{} ORDER BY {column}",
@@ -1245,15 +1448,7 @@ pub fn list_log_facets_for_paths(
         statuses: distinct("status")?,
         causes: distinct("cause")?,
         log_files: distinct("log_file")?,
-        warnings: if query
-            .session_id
-            .as_ref()
-            .is_some_and(|value| !value.trim().is_empty())
-        {
-            Vec::new()
-        } else {
-            load_warnings(&conn)?
-        },
+        warnings: load_warnings_for_sources(&conn, warning_sources.as_ref())?,
         index_path: db_path(paths).to_string_lossy().to_string(),
     })
 }
@@ -1355,19 +1550,24 @@ fn evidence_coverage(
     selected_session: bool,
     session_linkable: bool,
 ) -> EvidenceCoverage {
-    let from = events.iter().filter_map(|event| event.timestamp.clone()).min();
-    let through = events.iter().filter_map(|event| event.timestamp.clone()).max();
-    let mut missing_sources = warnings
+    let mut timestamps = events
         .iter()
-        .filter_map(|warning| warning.log_file_ref.clone())
+        .filter_map(|event| {
+            let original = event.timestamp.as_ref()?;
+            Some((timestamp_order_key(Some(original))?, original))
+        })
         .collect::<Vec<_>>();
+    timestamps.sort_unstable();
+    let from = timestamps.first().map(|(_, original)| (*original).clone());
+    let through = timestamps.last().map(|(_, original)| (*original).clone());
+    // A malformed JSONL line means some evidence could not be parsed; its
+    // source file still exists. Only actual linkage gaps go in missing_sources.
+    let mut missing_sources = Vec::new();
     if selected_session && !session_linkable {
         missing_sources.push("session-correlation".to_string());
     }
-    missing_sources.sort();
-    missing_sources.dedup();
     EvidenceCoverage {
-        complete: missing_sources.is_empty(),
+        complete: warnings.is_empty() && missing_sources.is_empty(),
         from,
         through,
         event_count: events.len(),
@@ -1634,11 +1834,11 @@ pub fn list_session_activity_for_paths(
     if let Some(status) = query.status.as_deref().filter(|value| !value.trim().is_empty()) {
         items.retain(|item| activity_matches_status(item, status));
     }
-    items.sort_by(|left, right| {
-        right
-            .started_at
-            .cmp(&left.started_at)
-            .then_with(|| right.id.cmp(&left.id))
+    items.sort_by_cached_key(|item| {
+        (
+            std::cmp::Reverse(timestamp_order_key(item.started_at.as_deref())),
+            std::cmp::Reverse(item.id.clone()),
+        )
     });
     let count = items.len();
     let limit = query.limit.unwrap_or(50).max(1);
@@ -1647,20 +1847,11 @@ pub fn list_session_activity_for_paths(
         .as_deref()
         .and_then(decode_activity_cursor)
     {
-        if let Some(position) = items.iter().position(|item| {
-            item.started_at.as_deref().unwrap_or_default() == cursor_timestamp
-                && item.id == cursor_id
-        }) {
-            items.drain(..=position);
-        } else {
-            items.retain(|item| {
-                let key = (
-                    item.started_at.as_deref().unwrap_or_default(),
-                    item.id.as_str(),
-                );
-                key < (cursor_timestamp.as_str(), cursor_id.as_str())
-            });
-        }
+        let cursor_key = timestamp_order_key(Some(&cursor_timestamp));
+        items.retain(|item| {
+            let key = timestamp_order_key(item.started_at.as_deref());
+            (key, item.id.as_str()) < (cursor_key.clone(), cursor_id.as_str())
+        });
     }
     let mut page_end = limit.min(items.len());
     let mut request_ids = items[..page_end]
@@ -1691,12 +1882,17 @@ pub fn list_session_activity_for_paths(
     items.truncate(page_end);
     let next_cursor = has_more.then(|| items.last().map(encode_activity_cursor)).flatten();
     let selected_session = session_id.is_some();
-    let all_index_warnings = load_warnings(&conn)?;
-    let mut warnings = if selected_session {
-        Vec::new()
+    let source_refs = if selected_session {
+        Some(
+            events
+                .iter()
+                .map(|event| event.log_ref.log_file_ref.clone())
+                .collect::<HashSet<_>>(),
+        )
     } else {
-        all_index_warnings.clone()
+        None
     };
+    let mut warnings = load_warnings_for_sources(&conn, source_refs.as_ref())?;
     if count == 0 && !session_linkable {
         warnings.push(LogIndexWarning {
             warning_id: "logs-session-unlinkable".to_string(),
@@ -1710,7 +1906,7 @@ pub fn list_session_activity_for_paths(
     }
     let coverage = evidence_coverage(
         &events,
-        &all_index_warnings,
+        &warnings,
         selected_session,
         session_linkable,
     );
@@ -2184,8 +2380,7 @@ fn derive_activity_items(
     }
     for group in tool_groups.values_mut() {
         group.sort_by(|left, right| {
-            left.timestamp
-                .cmp(&right.timestamp)
+            compare_timestamps(left.timestamp.as_deref(), right.timestamp.as_deref())
                 .then_with(|| left.sequence.cmp(&right.sequence))
                 .then_with(|| left.event_id.cmp(&right.event_id))
         });
@@ -3328,6 +3523,7 @@ mod tests {
     use std::{
         fs,
         path::Path,
+        sync::Barrier,
         time::{SystemTime, UNIX_EPOCH},
     };
 
@@ -3418,6 +3614,242 @@ mod tests {
         assert_eq!(results.events[0].event_id, "event-a");
         assert_eq!(results.events[0].event_type, "ToolResult");
         assert!(results.events[0].summary.contains("tool failed"));
+    }
+
+    #[test]
+    fn existing_v3_index_adds_utc_sort_column_and_reindexes() {
+        let paths = temp_paths("schema-upgrade");
+        let db = db_path(&paths);
+        fs::create_dir_all(db.parent().unwrap()).unwrap();
+        let old_db = Connection::open(&db).unwrap();
+        old_db
+            .execute_batch(&SCHEMA_SQL.replace("  timestamp_sort TEXT,\n", ""))
+            .unwrap();
+        old_db
+            .execute(
+                "INSERT INTO meta(key, value) VALUES('schema_version', '3')",
+                [],
+            )
+            .unwrap();
+        drop(old_db);
+
+        let mut event = sample_runtime_event("migrated-event", "toolExecuted");
+        event["timestamp"] = json!("2026-08-01T08:00:00-04:00");
+        write_jsonl(&paths.logs.join("execution-2026-08-01.log"), &[event]);
+        let result = query_logs_index_for_paths(&paths, LogsQuery::default()).unwrap();
+        assert_eq!(result.events.len(), 1);
+        let db = open_db(&paths).unwrap();
+        let sort_key: String = db
+            .query_row(
+                "SELECT timestamp_sort FROM events WHERE event_id = 'migrated-event'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(sort_key, "2026-08-01T12:00:00.000000000Z");
+    }
+
+    #[test]
+    fn v3_upgrade_keeps_events_offsets_and_exact_utc_order_without_reingest() {
+        let paths = temp_paths("schema-preserves-records");
+        let log = paths.logs.join("execution-2026-08-01.log");
+        let mut later = sample_runtime_event("later", "toolExecuted");
+        later["timestamp"] = json!("2026-08-01T08:00:00.100000002-04:00");
+        let mut earlier = sample_runtime_event("earlier", "toolExecuted");
+        earlier["timestamp"] = json!("2026-08-01T12:00:00.100000001Z");
+        write_jsonl(&log, &[later, earlier]);
+        query_logs_index_for_paths(&paths, LogsQuery::default()).unwrap();
+
+        // Simulate a populated v3 database with a completed ingest cursor.
+        // Neither the old events nor the cursor can be reset on migration.
+        let db = db_path(&paths);
+        let old_db = Connection::open(&db).unwrap();
+        let saved_cursor: (i64, i64, i64) = old_db
+            .query_row(
+                "SELECT byte_offset, line_number, file_size FROM files",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        old_db
+            .execute_batch(
+                "ALTER TABLE events DROP COLUMN timestamp_sort;
+                 UPDATE meta SET value = '3' WHERE key = 'schema_version';
+                 PRAGMA user_version = 0;",
+            )
+            .unwrap();
+        drop(old_db);
+
+        let result = query_logs_index_for_paths(&paths, LogsQuery::default()).unwrap();
+        assert_eq!(
+            result.events.iter().map(|event| event.event_id.as_str()).collect::<Vec<_>>(),
+            ["earlier", "later"],
+            "pre-v4 rows must sort by instant and fractional nanoseconds"
+        );
+        let new_db = open_db(&paths).unwrap();
+        let new_cursor: (i64, i64, i64) = new_db
+            .query_row(
+                "SELECT byte_offset, line_number, file_size FROM files",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(new_cursor, saved_cursor);
+        assert_eq!(
+            new_db.query_row("SELECT COUNT(*) FROM events", [], |row| row.get::<_, i64>(0)).unwrap(),
+            2
+        );
+        assert_eq!(
+            new_db.query_row("SELECT value FROM meta WHERE key = 'schema_version'", [], |row| row.get::<_, String>(0)).unwrap(),
+            "4"
+        );
+        drop(new_db);
+
+        append_jsonl(&log, &[sample_runtime_event("appended", "toolExecuted")]);
+        let after_append = query_logs_index_for_paths(&paths, LogsQuery::default()).unwrap();
+        assert_eq!(after_append.events.len(), 3);
+        assert_eq!(
+            after_append.events.iter().filter(|event| event.event_id == "earlier").count(),
+            1,
+            "migrated rows cannot be ingested twice"
+        );
+    }
+
+    #[test]
+    fn concurrent_v3_upgrade_is_idempotent_across_connections() {
+        let paths = temp_paths("schema-race");
+        let log = paths.logs.join("execution-2026-08-01.log");
+        write_jsonl(&log, &[sample_runtime_event("kept", "toolExecuted")]);
+        query_logs_index_for_paths(&paths, LogsQuery::default()).unwrap();
+        let old_db = Connection::open(db_path(&paths)).unwrap();
+        old_db
+            .execute_batch(
+                "ALTER TABLE events DROP COLUMN timestamp_sort;
+                 UPDATE meta SET value = '3' WHERE key = 'schema_version';
+                 PRAGMA user_version = 0;",
+            )
+            .unwrap();
+        drop(old_db);
+
+        let barrier = Barrier::new(4);
+        std::thread::scope(|scope| {
+            for worker in 0..3 {
+                let barrier = &barrier;
+                let paths = &paths;
+                scope.spawn(move || {
+                    barrier.wait();
+                    match worker {
+                        0 => assert!(!list_log_facets_for_paths(paths, LogsQuery::default())
+                            .unwrap()
+                            .event_types
+                            .is_empty()),
+                        1 => assert!(!list_session_activity_for_paths(paths, LogsActivityQuery::default())
+                            .unwrap()
+                            .items
+                            .is_empty()),
+                        _ => assert_eq!(query_logs_index_for_paths(paths, LogsQuery::default())
+                            .unwrap()
+                            .events
+                            .len(), 1),
+                    }
+                });
+            }
+            barrier.wait();
+        });
+        let db = open_db(&paths).unwrap();
+        assert_eq!(db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0)).unwrap(), 4);
+        assert_eq!(db.query_row("SELECT COUNT(*) FROM events", [], |row| row.get::<_, i64>(0)).unwrap(), 1);
+        assert_eq!(db.query_row("SELECT byte_offset FROM files", [], |row| row.get::<_, i64>(0)).unwrap(), fs::metadata(log).unwrap().len() as i64);
+    }
+
+    #[test]
+    fn v3_migration_preserves_existing_activity_pagination_cursor() {
+        let paths = temp_paths("schema-cursor");
+        write_jsonl(
+            &paths.logs.join("execution-2026-08-01.log"),
+            &[
+                finalized_event("first", "sess-cursor", "req-first", "2026-08-01T12:00:00Z", "completed"),
+                finalized_event("second", "sess-cursor", "req-second", "2026-08-01T13:00:00Z", "completed"),
+                finalized_event("third", "sess-cursor", "req-third", "2026-08-01T14:00:00Z", "completed"),
+            ],
+        );
+        let page = |cursor| {
+            list_session_activity_for_paths(
+                &paths,
+                LogsActivityQuery {
+                    session_id: Some("sess-cursor".into()),
+                    cursor,
+                    limit: Some(1),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+        };
+        let first = page(None);
+        assert_eq!(first.items[0].request_id.as_deref(), Some("req-third"));
+        let old_cursor = first.next_cursor.expect("older activity cursor");
+
+        let old_db = Connection::open(db_path(&paths)).unwrap();
+        old_db
+            .execute_batch(
+                "ALTER TABLE events DROP COLUMN timestamp_sort;
+                 UPDATE meta SET value = '3' WHERE key = 'schema_version';
+                 PRAGMA user_version = 0;",
+            )
+            .unwrap();
+        drop(old_db);
+
+        let second = page(Some(old_cursor));
+        assert_eq!(second.items[0].request_id.as_deref(), Some("req-second"));
+        let third = page(second.next_cursor);
+        assert_eq!(third.items[0].request_id.as_deref(), Some("req-first"));
+        assert!(!third.has_more);
+    }
+
+    #[test]
+    fn transient_run_blocked_does_not_create_incident_but_failed_run_does() {
+        let paths = temp_paths("run-transient-blocked");
+        let log = paths.logs.join("execution-2026-08-01.log");
+        write_jsonl(&log, &[
+            json!({
+                "eventId": "run-blocked", "eventType": "runStatusChanged",
+                "timestamp": "2026-08-01T12:00:00Z", "status": "blocked",
+                "sessionId": "sess-run", "requestId": "req-run",
+                "payload": {"status": "blocked"}
+            }),
+            json!({
+                "eventId": "run-recovered", "eventType": "runStatusChanged",
+                "timestamp": "2026-08-01T12:00:01Z", "status": "executing_tools_parallel",
+                "sessionId": "sess-run", "requestId": "req-run"
+            }),
+            json!({
+                "eventId": "assistant-blocked", "eventType": "assistantFinalized",
+                "timestamp": "2026-08-01T12:00:01.100Z", "status": "blocked",
+                "sessionId": "sess-run", "requestId": "req-run",
+                "payload": {"status": "blocked"}
+            }),
+            json!({
+                "eventId": "run-failed", "eventType": "runStatusChanged",
+                "timestamp": "2026-08-01T12:00:02Z", "status": "failed",
+                "sessionId": "sess-run", "requestId": "req-run"
+            })
+        ]);
+        let response = list_session_activity_for_paths(
+            &paths,
+            LogsActivityQuery {session_id: Some("sess-run".into()), ..Default::default()},
+        ).unwrap();
+        assert_eq!(response.items.len(), 2);
+        let transient = response.items.iter().find(|item| item.raw_event_refs[0].event_id.as_deref() == Some("assistant-blocked")).unwrap();
+        assert_eq!(transient.kind, RuntimeActivityKind::FinalAnswer);
+        assert_eq!(transient.severity.as_deref(), Some("info"));
+        let failure = response.items.iter().find(|item| item.raw_event_refs[0].event_id.as_deref() == Some("run-failed")).unwrap();
+        assert_eq!(failure.kind, RuntimeActivityKind::Error);
+        assert_eq!(storage_severity("runStatusChanged", Some("blocked"), None), "info");
+        assert_eq!(storage_severity("runStatusChanged", Some("blocked"), Some("model_failed")), "error");
+        assert_eq!(storage_severity("assistantFinalized", Some("blocked"), None), "info");
+        assert_eq!(storage_severity("assistantFinalized", Some("blocked"), Some("model_failed")), "error");
+        assert_eq!(storage_severity("assistantFinalized", Some("failed"), None), "error");
+        assert_eq!(storage_severity("toolResult", Some("blocked"), None), "error");
     }
 
     #[test]
@@ -4420,6 +4852,126 @@ mod tests {
     }
 
     #[test]
+    fn mixed_timezone_events_and_activity_pages_use_actual_instant_order() {
+        let paths = temp_paths("mixed-offset-time");
+        write_jsonl(
+            &paths.logs.join("execution-2026-08-01.log"),
+            &[
+                finalized_event("middle", "sess-offset", "req-middle", "2026-08-01T10:30:00-04:00", "completed"),
+                finalized_event("latest", "sess-offset", "req-latest", "2026-08-01T09:00:00-07:00", "completed"),
+                finalized_event("earliest", "sess-offset", "req-earliest", "2026-08-01T12:00:00Z", "completed"),
+            ],
+        );
+        let raw = query_logs_index_for_paths(&paths, LogsQuery::default()).unwrap();
+        assert_eq!(
+            raw.events.iter().map(|event| event.event_id.as_str()).collect::<Vec<_>>(),
+            ["earliest", "middle", "latest"],
+            "SQL must sort by UTC instant even when text ordering is inverted"
+        );
+
+        let query = |cursor: Option<String>| {
+            list_session_activity_for_paths(
+                &paths,
+                LogsActivityQuery {
+                    session_id: Some("sess-offset".into()),
+                    limit: Some(1),
+                    cursor,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+        };
+        let first = query(None);
+        assert_eq!(first.coverage.from.as_deref(), Some("2026-08-01T12:00:00Z"));
+        assert_eq!(first.coverage.through.as_deref(), Some("2026-08-01T09:00:00-07:00"));
+        assert_eq!(first.items[0].request_id.as_deref(), Some("req-latest"));
+        let second = query(first.next_cursor.clone());
+        assert_eq!(second.items[0].request_id.as_deref(), Some("req-middle"));
+        let third = query(second.next_cursor);
+        assert_eq!(third.items[0].request_id.as_deref(), Some("req-earliest"));
+        assert!(!third.has_more);
+
+        // A cursor from a removed activity must still use the same comparison
+        // as the sort. The phantom cursor is 14:00 UTC, between middle/latest
+        // and earliest, despite its lexical value being greater than "09:00".
+        let mut phantom = first.items[0].clone();
+        phantom.id = "request-final|no-longer-present".to_string();
+        phantom.started_at = Some("2026-08-01T14:00:00Z".to_string());
+        let fallback = query(Some(encode_activity_cursor(&phantom)));
+        assert_eq!(fallback.items.len(), 1);
+        assert_eq!(fallback.items[0].request_id.as_deref(), Some("req-earliest"));
+        assert!(!fallback.has_more);
+    }
+
+    #[test]
+    fn mixed_timezone_tool_events_use_instant_order_for_start_finish() {
+        let paths = temp_paths("mixed-offset-tool");
+        let events = [
+            json!({
+                "eventId": "tool-start", "eventType": "toolCallStarted",
+                "timestamp": "2026-08-01T08:00:00-04:00", "sessionId": "sess-tool-offset",
+                "requestId": "req-tool", "runId": "req-tool", "sequence": 1,
+                "payload": {"toolCallId":"call-offset","toolName":"read_file"}
+            }),
+            json!({
+                "eventId": "tool-finish", "eventType": "toolExecuted",
+                "timestamp": "2026-08-01T11:00:00Z", "sessionId": "sess-tool-offset",
+                "requestId": "req-tool", "runId": "req-tool", "sequence": 2,
+                "payload": {"toolCallId":"call-offset","toolName":"read_file","status":"success","ok":true}
+            }),
+        ];
+        write_jsonl(&paths.logs.join("execution-2026-08-01.log"), &events);
+        let response = list_session_activity_for_paths(
+            &paths,
+            LogsActivityQuery { session_id: Some("sess-tool-offset".into()), ..Default::default() },
+        ).unwrap();
+        assert_eq!(response.items.len(), 1);
+        let tool = &response.items[0];
+        assert_eq!(tool.started_at.as_deref(), Some("2026-08-01T11:00:00Z"));
+        assert_eq!(tool.finished_at.as_deref(), Some("2026-08-01T08:00:00-04:00"));
+        let detail = get_activity_detail_for_paths(&paths, &tool.id).unwrap().unwrap();
+        assert_eq!(
+            detail.raw_events.iter().map(|event| event.event.event_id.as_str()).collect::<Vec<_>>(),
+            ["tool-finish", "tool-start"]
+        );
+    }
+
+    #[test]
+    fn equal_instants_with_different_offsets_do_not_disappear_between_pages() {
+        let paths = temp_paths("equivalent-offset-pagination");
+        write_jsonl(
+            &paths.logs.join("execution-2026-08-01.log"),
+            &[
+                finalized_event("event-a", "sess-equal", "req-a", "2026-08-01T12:00:00Z", "completed"),
+                finalized_event("event-b", "sess-equal", "req-b", "2026-08-01T08:00:00-04:00", "completed"),
+            ],
+        );
+        let first = list_session_activity_for_paths(
+            &paths,
+            LogsActivityQuery {
+                session_id: Some("sess-equal".into()),
+                limit: Some(1),
+                ..Default::default()
+            },
+        ).unwrap();
+        assert_eq!(first.items.len(), 1);
+        assert_eq!(first.items[0].id, "request-final|event-b");
+        assert!(first.has_more);
+        let second = list_session_activity_for_paths(
+            &paths,
+            LogsActivityQuery {
+                session_id: Some("sess-equal".into()),
+                limit: Some(1),
+                cursor: first.next_cursor,
+                ..Default::default()
+            },
+        ).unwrap();
+        assert_eq!(second.items.len(), 1);
+        assert_eq!(second.items[0].id, "request-final|event-a");
+        assert!(!second.has_more);
+    }
+
+    #[test]
     fn default_page_of_193_activities_starts_at_true_latest_activity() {
         let paths = temp_paths("activity-193-latest");
         let values = (1..=193)
@@ -4619,7 +5171,9 @@ mod tests {
         let paths = temp_paths("warning-scope");
         let path = paths.logs.join("execution-2026-08-06.log");
         let good = finalized_event("terminal", "sess-warning", "req-warning", "2026-08-06T10:00:00Z", "completed");
-        fs::write(&path, format!("{good}\n{{broken-json\n")).unwrap();
+        fs::write(&path, format!("{good}\n")).unwrap();
+        let unrelated = paths.logs.join("execution-2026-08-07.log");
+        fs::write(&unrelated, "{broken-json\n").unwrap();
 
         let selected = list_session_activity_for_paths(
             &paths,
@@ -4627,17 +5181,36 @@ mod tests {
         )
         .unwrap();
         assert!(selected.warnings.is_empty());
-        assert!(!selected.coverage.complete);
-        assert!(selected
-            .coverage
-            .missing_sources
-            .iter()
-            .any(|source| source.contains("execution-2026-08-06.log")));
+        assert!(selected.coverage.complete);
+        assert!(selected.coverage.missing_sources.is_empty());
 
         let global = list_session_activity_for_paths(&paths, LogsActivityQuery::default()).unwrap();
         assert!(!global.warnings.is_empty());
         assert!(!global.coverage.complete);
-        assert!(global.coverage.missing_sources.iter().any(|source| source.contains("execution-2026-08-06.log")));
+        assert!(global.coverage.missing_sources.is_empty(), "malformed lines are not missing files");
+
+        // A malformed line in a file containing the selected session is
+        // relevant source coverage evidence, although its session is unknown.
+        fs::write(&path, format!("{good}\n{{broken-json\n")).unwrap();
+        let selected = list_session_activity_for_paths(
+            &paths,
+            LogsActivityQuery { session_id: Some("sess-warning".into()), ..Default::default() },
+        ).unwrap();
+        assert_eq!(selected.warnings.len(), 1);
+        assert!(selected.warnings[0].log_file_ref.as_deref().unwrap().contains("execution-2026-08-06.log"));
+        assert!(!selected.coverage.complete);
+        assert!(selected.coverage.missing_sources.is_empty());
+
+        let raw = query_logs_index_for_paths(
+            &paths,
+            LogsQuery { session_id: Some("sess-warning".into()), ..Default::default() },
+        ).unwrap();
+        assert_eq!(raw.warnings.len(), 1);
+        let facets = list_log_facets_for_paths(
+            &paths,
+            LogsQuery { session_id: Some("sess-warning".into()), ..Default::default() },
+        ).unwrap();
+        assert_eq!(facets.warnings.len(), 1);
     }
 
     #[test]
@@ -4763,5 +5336,14 @@ mod tests {
             "error"
         );
         assert_eq!(storage_severity("toolResult", None, None), "info");
+        assert_eq!(storage_severity("toolResult", Some("fulfilled"), None), "info");
+        assert_eq!(storage_severity("toolResult", Some("unblocked"), None), "info");
+        assert_eq!(storage_severity("toolResult", Some("success"), Some("error_recovered")), "info");
+        assert_eq!(storage_severity("toolResult", None, Some("errorless")), "info");
+        assert_eq!(storage_severity("toolResult", Some("validationFailed"), None), "error");
+        assert_eq!(storage_severity("toolResult", None, Some("APIError")), "error");
+        assert_eq!(storage_severity("toolResult", None, Some("requester_pending")), "warning");
+        assert_eq!(storage_severity("toolResult", Some("blocked"), None), "error");
+        assert_eq!(storage_severity("permissionDenied", None, None), "error");
     }
 }

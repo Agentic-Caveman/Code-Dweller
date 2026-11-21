@@ -31,7 +31,9 @@ export const VirtualizedLineSurface = memo(function VirtualizedLineSurface({
   showLineNumbers = true,
   lineClassName,
   focusLine,
+  lineNumberOffset = 0,
   wrap = false,
+  onVisibleRangeChange,
 }: {
   lines: TokenLine[];
   lineHeight?: number;
@@ -39,6 +41,8 @@ export const VirtualizedLineSurface = memo(function VirtualizedLineSurface({
   showLineNumbers?: boolean;
   lineClassName?: (index: number) => string | undefined;
   focusLine?: number | null;
+  /** Original-file line offset for a bounded citation slice. */
+  lineNumberOffset?: number;
   /**
    * Wrap long lines instead of scrolling horizontally.
    *
@@ -48,6 +52,8 @@ export const VirtualizedLineSurface = memo(function VirtualizedLineSurface({
    * pane refuses to load a file past its preview limit).
    */
   wrap?: boolean;
+  /** Half-open range of currently rendered source lines, including overscan. */
+  onVisibleRangeChange?: (start: number, end: number) => void;
 }) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const [scrollTop, setScrollTop] = useState(0);
@@ -64,13 +70,14 @@ export const VirtualizedLineSurface = memo(function VirtualizedLineSurface({
 
   useEffect(() => {
     const container = containerRef.current;
-    if (!container || !focusLine || focusLine < 1 || focusLine > lines.length) return;
-    const nextScrollTop = Math.max(0, (focusLine - 1) * lineHeight - container.clientHeight / 3);
+    const index = focusLine == null ? null : focusLine - lineNumberOffset;
+    if (!container || !index || index < 1 || index > lines.length) return;
+    const nextScrollTop = Math.max(0, (index - 1) * lineHeight - container.clientHeight / 3);
     container.scrollTop = nextScrollTop;
     setScrollTop(nextScrollTop);
-  }, [focusLine, lineHeight, lines.length]);
+  }, [focusLine, lineHeight, lines.length, lineNumberOffset]);
 
-  const gutterChars = showLineNumbers ? Math.max(3, String(lines.length).length) : 0;
+  const gutterChars = showLineNumbers ? Math.max(3, String(lines.length + lineNumberOffset).length) : 0;
   const contentChars = useMemo(() => maxLineLength(lines), [lines]);
   const start = wrap ? 0 : Math.max(0, Math.floor(scrollTop / lineHeight) - overscan);
   const end = wrap
@@ -78,11 +85,15 @@ export const VirtualizedLineSurface = memo(function VirtualizedLineSurface({
     : Math.min(lines.length, Math.ceil((scrollTop + viewportHeight) / lineHeight) + overscan);
   const visible = lines.slice(start, end);
 
+  useEffect(() => {
+    onVisibleRangeChange?.(start, end);
+  }, [start, end, onVisibleRangeChange]);
+
   function renderLine(line: TokenLine, index: number) {
     return (
       <div
         key={index}
-        className={`px-3 ${wrap ? "whitespace-pre-wrap break-words" : "whitespace-pre"} ${focusLine === index + 1 ? "bg-[rgba(var(--mode-accent-rgb),0.18)] outline outline-1 outline-[rgba(var(--mode-accent-rgb),0.45)]" : ""} ${lineClassName?.(index) ?? ""}`}
+        className={`px-3 ${wrap ? "whitespace-pre-wrap break-words" : "whitespace-pre"} ${focusLine === index + lineNumberOffset + 1 ? "bg-[rgba(var(--mode-accent-rgb),0.18)] outline outline-1 outline-[rgba(var(--mode-accent-rgb),0.45)]" : ""} ${lineClassName?.(index) ?? ""}`}
         style={wrap ? { lineHeight: `${lineHeight}px` } : { height: lineHeight, lineHeight: `${lineHeight}px` }}
       >
         {showLineNumbers && (
@@ -90,7 +101,7 @@ export const VirtualizedLineSurface = memo(function VirtualizedLineSurface({
             className="inline-block select-none pr-3 text-right text-[var(--text-muted)] opacity-65"
             style={{ width: `${gutterChars + 1}ch` }}
           >
-            {index + 1}
+            {index + lineNumberOffset + 1}
           </span>
         )}
         {line.map((token, tokenIndex) => (

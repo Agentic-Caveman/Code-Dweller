@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { X } from "lucide-react";
 import { listenExecutionEvents, type ExecutionEvent } from "../ipc/executionStream";
+import { inferenceFailureMessage } from "../lib/inferenceFailureMessage";
 
 interface ErrorMeta {
   message: string;
@@ -70,8 +71,10 @@ const ERROR_META: Record<string, ErrorMeta> = {
   },
 };
 
-function resolveErrorMeta(code: string, rawMessage: string): ErrorMeta {
-  const cleanMessage = cleanErrorMessage(rawMessage);
+function resolveErrorMeta(code: string, rawMessage: string, failureCode?: string, resetAt?: string): ErrorMeta {
+  const cleanMessage = failureCode
+    ? inferenceFailureMessage(rawMessage, { failureCode, resetAt } as import("../ipc/inference").InferenceErrorPayload)
+    : cleanErrorMessage(rawMessage);
   const meta = ERROR_META[code];
   if (!meta) return { message: cleanMessage || ERROR_META.UNKNOWN.message, recovery: null };
   return cleanMessage && cleanMessage !== meta.message
@@ -102,6 +105,8 @@ function getErrorFields(event: ExecutionEvent) {
     module: typeof event.module === "string" ? event.module : "unknown",
     code: typeof event.code === "string" ? event.code : "UNKNOWN",
     message: typeof event.message === "string" ? event.message : "",
+    failureCode: typeof event.failureCode === "string" ? event.failureCode : undefined,
+    resetAt: typeof event.resetAt === "string" ? event.resetAt : undefined,
   };
 }
 
@@ -125,7 +130,7 @@ export function ErrorNotification() {
     void listenExecutionEvents((event) => {
       if (event.type !== "errorOccurred") return;
       const fields = getErrorFields(event);
-      const meta = resolveErrorMeta(fields.code, fields.message);
+      const meta = resolveErrorMeta(fields.code, fields.message, fields.failureCode, fields.resetAt);
       const id = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
       const nextNotification = {
         id,

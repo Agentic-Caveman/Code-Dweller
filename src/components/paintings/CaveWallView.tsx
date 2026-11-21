@@ -46,7 +46,7 @@ import { PaintingLayer } from "./PaintingLayer";
 import { PaintingTextEditor } from "./PaintingTextEditor";
 import { StylePanel } from "./StylePanel";
 import { usePaintingCanvas, type PaintingTool } from "./usePaintingCanvas";
-import { focusedChatHistoryStore } from "../../stores/surfaceFocusStore";
+import { caveWallChatAttachmentTarget, focusedChatHistoryStore } from "../../stores/surfaceFocusStore";
 import {
   clientToFrame,
   clientToLogicalSurface,
@@ -66,6 +66,8 @@ import {
 } from "./SharedPaintingToolbar";
 import { describeError } from "../../lib/describeError";
 import { useCaveWallStore } from "../../stores/caveWallStore";
+import { framelessPaintingExportBounds } from "./paintingExportBounds";
+import { captureSurfaceFrame } from "./surfaceCapture";
 
 /**
  * Cave Wall: the persistent whiteboard home for paintings. New blank
@@ -85,7 +87,7 @@ interface OpenPainting {
   frameBase64: string | null;
 }
 
-export function CaveWallView({ onOpenChat }: { onOpenChat: () => void }) {
+export function CaveWallView({ onOpenChat }: { onOpenChat: (surfaceId: string) => void }) {
   const [summaries, setSummaries] = useState<PaintingSummaryDto[]>([]);
   const [open, setOpen] = useState<OpenPainting | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -167,14 +169,14 @@ export function CaveWallView({ onOpenChat }: { onOpenChat: () => void }) {
 
   if (restoringPainting) {
     return (
-      <div className="absolute bottom-0 left-[60px] right-0 top-0 flex items-center justify-center">
+      <div className="absolute bottom-0 left-[var(--app-nav-width)] right-0 top-0 flex items-center justify-center">
         <div className="mono text-ui text-[var(--text-muted)]">Reopening painting…</div>
       </div>
     );
   }
 
   return (
-    <div className="absolute bottom-0 left-[60px] right-0 top-0 overflow-auto">
+    <div className="absolute bottom-0 left-[var(--app-nav-width)] right-0 top-0 overflow-auto">
       <div className="flex h-12 items-center gap-3 border-b border-[var(--glass-border)] px-6">
         <PenLine size={14} className="text-[var(--mode-accent)]" />
         <span className="mono text-body font-semibold uppercase tracking-[2px] text-[var(--text-primary)]">Cave Wall</span>
@@ -273,7 +275,7 @@ function PaintingCard({ summary, onOpen, onDeleted }: { summary: PaintingSummary
   );
 }
 
-function WallEditor({ source, onClose, onOpenChat }: { source: OpenPainting; onClose: () => void; onOpenChat: () => void }) {
+function WallEditor({ source, onClose, onOpenChat }: { source: OpenPainting; onClose: () => void; onOpenChat: (surfaceId: string) => void }) {
   const [title, setTitle] = useState(source.painting.title);
   const [frameBase64, setFrameBase64] = useState<string | null>(source.frameBase64);
   const [camera, setCamera] = useState({ x: 40, y: 40, zoom: 0.75 });
@@ -658,12 +660,17 @@ function WallEditor({ source, onClose, onOpenChat }: { source: OpenPainting; onC
       }
       // Full composition thumbnail: frame + all marks with image asset resolution
       // so imported images appear on the Cave Wall list card after save.
+      const exportBounds = hasFrame
+        ? { x: 0, y: 0, width: frameWidth, height: frameHeight }
+        : framelessPaintingExportBounds(frameWidth, frameHeight, objects.map((object) => object.mark));
       const thumbPng = await bakeToPng({
         frameBase64: hasFrame ? nextFrame : null,
-        physicalWidth: Math.round(frameWidth * dpr),
-        physicalHeight: Math.round(frameHeight * dpr),
+        physicalWidth: Math.round(exportBounds.width * dpr),
+        physicalHeight: Math.round(exportBounds.height * dpr),
         devicePixelRatio: dpr,
         marks: objects.map((object) => object.mark),
+        originX: exportBounds.x,
+        originY: exportBounds.y,
         containerLookup: canvas.lookup,
         resolveImageAsset,
         resolveImageAssetAsync,
@@ -720,42 +727,43 @@ function WallEditor({ source, onClose, onOpenChat }: { source: OpenPainting; onC
         objects: canvas.objects,
         labelCounters: canvas.counters,
       };
-      // Frameless paintings bake over a plain dark ground so the agent sees
-      // exactly what the wall shows.
-      const imageBase64 = await bakeToPng({
-        frameBase64: hasFrame ? frameBase64 : null,
-        physicalWidth: Math.round(frameWidth * dpr),
-        physicalHeight: Math.round(frameHeight * dpr),
-        devicePixelRatio: dpr,
-        marks: canvas.objects.map((object) => object.mark),
-        containerLookup: canvas.lookup,
-        resolveImageAsset,
-        resolveImageAssetAsync,
-      });
-      await focusedChatHistoryStore()?.getState().addPaintingAttachment({
+      // Send the actual visible editor surface, not the fixed 1920x1080
+      // painting frame. That frame is a starting canvas, while the editor
+      // supports arbitrary pan/zoom and marks outside it. The screenshot is
+      // cropped to the surface below the Cave Wall title/header.
+      const captured = await captureSurfaceFrame(surfaceRef.current);
+      const imageBase64 = captured.pngBase64;
+      const target = caveWallChatAttachmentTarget();
+      if (!target) {
+        throw new Error("No Main chat is available to receive this painting");
+      }
+      const attachment = await target.store.getState().addPaintingAttachment({
         manifest: buildPaintingManifest(painting),
         imageBase64,
         title,
         objectCount: canvas.objects.length,
         imageMeta: {
-          width: Math.round(frameWidth * dpr),
-          height: Math.round(frameHeight * dpr),
+          width: captured.physicalWidth,
+          height: captured.physicalHeight,
           mimeType: "image/png",
           byteLength: Math.floor((imageBase64.length * 3) / 4),
           source: "painting",
         },
         hasUsefulAnchors: Object.keys(painting.objectAnchors ?? {}).length > 0,
       });
+      if (!target.store.getState().smartPasteAttachments.some((item) => item.id === attachment.id)) {
+        throw new Error("Painting was not retained in the target chat composer");
+      }
       setBusy(null);
-      onOpenChat();
+      onOpenChat(target.surfaceId);
     } catch (err) {
       setNotice(`Send failed: ${describeError(err)}`);
       setBusy(null);
     }
-  }, [busy, canvas, frameBase64, hasFrame, frameWidth, frameHeight, dpr, source, title, onOpenChat, resolveImageAsset, resolveImageAssetAsync]);
+  }, [busy, canvas, source, title, onOpenChat]);
 
   return (
-    <div className="absolute bottom-0 left-[60px] right-0 top-0 flex flex-col overflow-hidden">
+    <div className="absolute bottom-0 left-[var(--app-nav-width)] right-0 top-0 flex flex-col overflow-hidden">
       <PaintingToolbarShell
         left={
           <CaveWallTitleCluster
@@ -883,6 +891,7 @@ function WallEditor({ source, onClose, onOpenChat }: { source: OpenPainting; onC
       <div className="relative min-h-0 flex-1">
         <div
           ref={surfaceRef}
+          data-cave-wall-capture-surface
           className={`absolute inset-0 overflow-hidden bg-[#0b0b0d] ${
             wallTool === "pan" ? "cursor-grab active:cursor-grabbing" : wallTool === "select" ? "cursor-default" : "cursor-crosshair"
           }`}

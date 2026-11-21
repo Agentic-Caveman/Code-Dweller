@@ -65,12 +65,23 @@ export function parseSourceReference(href: string | null | undefined): SourceRef
   const decoded = decodeHref(stripCitationBase(href.trim().replace(/^<|>$/g, "")));
   if (/^https?:\/\//i.test(decoded)) return { url: decoded };
 
+  // This parser is also used on every inline-code span. A shell setting or
+  // option is not a citation merely because its value ends in .tsx or an IP
+  // address contains dots. In particular, :62351 on a proxy URL is a port,
+  // not a source-code line number.
+  if (/https?:\/\//i.test(decoded)) return null;
+  if (/^--?[a-z][\w-]*(?:\s|=)/i.test(decoded)) return null;
+  if (/^[a-z_][\w.-]*\s*=/i.test(decoded)) return null;
+
   const withoutFileScheme = decoded.replace(/^file:\/\//i, "");
   const location = lineSuffix(withoutFileScheme);
   const path = location.path.trim();
   if (/^[a-z][a-z0-9+.-]*:/i.test(path) && !/^[a-z]:[\\/]/i.test(path)) return null;
   if (!path || /[\u0000-\u001f]/.test(path) || path.startsWith("#")) return null;
   const basename = path.split(/[\\/]/).pop() ?? path;
+  // IPv4 addresses are dotted but are not filename references. Keep numeric
+  // extensions such as .7z valid for real archives.
+  if (/^(?:\d{1,3}\.){3}\d{1,3}$/.test(basename)) return null;
   const looksLikeFilename = /\.[A-Za-z0-9_-]+$/.test(basename) || /^(Makefile|Dockerfile|LICENSE|README)$/i.test(basename);
   if (!looksLikeFilename) return null;
 

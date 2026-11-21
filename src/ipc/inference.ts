@@ -20,10 +20,13 @@ export const INFERENCE_EVENTS = {
 
 export const INFERENCE_COMMANDS = {
   generate: "inference_generate",
+  generateDetachedStart: "inference_generate_detached_start",
+  generateDetachedStatus: "inference_generate_detached_status",
+  generateDetachedSnapshot: "inference_generate_detached_snapshot",
+  generateDetachedRetire: "inference_generate_detached_retire",
   cancel: "inference_cancel",
   activeRuns: "inference_active_runs",
   cancelAll: "inference_cancel_all",
-  resolveContextPressure: "inference_resolve_context_pressure",
   getStatus: "inference_get_status",
   rebaseTokenCounter: "inference_rebase_token_counter",
   modelChangePreflight: "inference_model_change_preflight",
@@ -33,8 +36,82 @@ export const INFERENCE_COMMANDS = {
   clearRoute: "inference_clear_route",
   unbindSessionModel: "inference_unbind_session_model",
   setSessionReasoningEffort: "inference_set_session_reasoning_effort",
+  getSessionReasoningEffort: "inference_get_session_reasoning_effort",
   restoreSessionBindings: "inference_restore_session_bindings",
 } as const;
+
+export interface DetachedGenerationHandle {
+  requestId: string;
+  sessionId: string | null;
+  hostMessageId: string | null;
+  startedAt: number;
+}
+
+const DETACHED_HANDLE_KEY = "codedweller.detached-generation-handles.v1";
+
+/** Only opaque identities, never prompt/tool payloads, enter sessionStorage. */
+export function pendingDetachedGenerationHandles(): DetachedGenerationHandle[] {
+  try {
+    const raw = window.sessionStorage.getItem(DETACHED_HANDLE_KEY);
+    if (!raw) return [];
+    const handles: unknown = JSON.parse(raw);
+    if (!Array.isArray(handles)) return [];
+    return handles.filter((candidate): candidate is DetachedGenerationHandle =>
+      Boolean(candidate && typeof candidate === "object"
+        && typeof candidate.requestId === "string" && candidate.requestId.length <= 160
+        && (candidate.sessionId === null || typeof candidate.sessionId === "string")
+        && (candidate.hostMessageId === null || typeof candidate.hostMessageId === "string")
+        && typeof candidate.startedAt === "number"
+      )).slice(-50);
+  } catch {
+    return [];
+  }
+}
+
+function rememberDetachedGeneration(handle: DetachedGenerationHandle): void {
+  // Incognito owns a runtime request but never acquires a persistence owner.
+  // sessionStorage survives renderer reloads and must not persist its ID.
+  if (handle.sessionId?.startsWith("incognito-")) return;
+  try {
+    const retained = pendingDetachedGenerationHandles().filter((entry) => entry.requestId !== handle.requestId);
+    window.sessionStorage.setItem(DETACHED_HANDLE_KEY, JSON.stringify([...retained, handle].slice(-50)));
+  } catch {
+    // Native registry is the authority. Storage unavailable only affects
+    // renderer-reload discovery, never backend generation or tool execution.
+  }
+}
+
+export function retireDetachedGenerationHandle(requestId: string): void {
+  try {
+    const matched = pendingDetachedGenerationHandles().find((entry) => entry.requestId === requestId);
+    window.sessionStorage.setItem(
+      DETACHED_HANDLE_KEY,
+      JSON.stringify(pendingDetachedGenerationHandles().filter((entry) => entry.requestId !== requestId)),
+    );
+    if (matched) {
+      void invoke<boolean>(INFERENCE_COMMANDS.generateDetachedRetire, {
+        requestId,
+        sessionId: matched.sessionId,
+      }).catch(() => undefined);
+    }
+  } catch { /* same non-authoritative storage rule as above */ }
+}
+
+export interface DetachedGenerationSnapshot {
+  state: { state: "running" } |
+    { state: "completed"; result: InferenceDonePayload } |
+    { state: "failed"; error: unknown };
+  tokens: Array<InferenceTokenPayload & { seq: number }>;
+  truncated: boolean;
+}
+
+export async function inferenceDetachedSnapshot(handle: DetachedGenerationHandle):
+  Promise<DetachedGenerationSnapshot | { state: "unknown" }> {
+  return invoke(INFERENCE_COMMANDS.generateDetachedSnapshot, {
+    requestId: handle.requestId,
+    sessionId: handle.sessionId,
+  });
+}
 
 export interface ChatMessage {
   role: "system" | "user" | "assistant" | "tool" | string;
@@ -83,6 +160,11 @@ export interface GenerateParams {
    *  skips all authoritative context-meter resets and boundary tokenCount
    *  emissions so the side prompt never clobbers the chat's displayed context. */
   background?: boolean;
+  /** Smart Paste-only utility generation: isolate the submitted source from
+   * workspace/agent context and resolve minimal model-native reasoning. */
+  smartPasteSummary?: boolean;
+  /** Explicit user send/regenerate; never set for background or automatic agent turns. */
+  userInitiated?: boolean;
   /** Per-request llama.cpp thinking-token budget for local models, mirrored
    *  from the Generation panel's Reasoning Budget setting. null/undefined =
    *  Auto (field omitted), positive = token cap, -1 = explicit unlimited.
@@ -186,9 +268,9 @@ export interface ConsumerOccupancy {
   tokens: number;
 }
 
-/** Model-visible context composition of the most recent prepared request.
- *  Estimates over the exact serialized request regions — never a
- *  substitution for an authoritative provider/runtime total. */
+/** Model-visible context composition: prepared request while generating,
+ *  retained next-turn context after indexed-transcript completion.
+ *  Estimates never replace authoritative provider/runtime totals. */
 export interface ContextComposition {
   systemPromptTokens: number;
   toolsTokens: number;
@@ -400,12 +482,15 @@ export function isStreamResetToken(payload: InferenceTokenPayload): boolean {
   return payload.kind === "streamReset";
 }
 
-/** The subscription SSE stages the backend reports for failures AFTER the
- *  response started streaming (the mid-stream recovery family). */
+/** Post-response stream failures on BOTH supported transports. After bounded
+ *  recovery is exhausted the failed pass has no streamReset event, so the UI
+ *  must still discard its uncommitted content/reasoning before persisting. */
 const MID_STREAM_TRANSPORT_STAGES: readonly string[] = [
   "subscription_stream_read",
   "subscription_stream_eof",
   "subscription_stream_idle",
+  "chat_completion_stream_read",
+  "chat_completion_stream_idle",
 ];
 
 /** The typed protocol/safety failure for a provider pass that reused a
@@ -489,6 +574,7 @@ export interface InferenceErrorPayload {
   lastReceivedEvent?: string | null;
   locallyCancelled?: boolean | null;
   httpStatus?: number | null;
+  resetAt?: string | null;
 }
 
 
@@ -527,7 +613,18 @@ export async function inferenceGenerate(
   // tool/permission event the backend emits carries it.
   // sessionId binds an F3 Tier-3 plaintext grant to this exact request; when
   // absent, the backend always vaults secrets before the model sees them.
-  return invoke<InferenceDonePayload>(INFERENCE_COMMANDS.generate, {
+  // Do not attach an hour-long generation to a WebView JS callback. A reload
+  // destroys that callback while Rust keeps processing tool/model turns,
+  // causing Tauri's "Couldn't find callback id" warning. The command starts
+  // backend-owned work and returns a handle immediately; only short status
+  // invokes are tied to renderer callbacks.
+  rememberDetachedGeneration({
+    requestId,
+    sessionId: sessionId ?? null,
+    hostMessageId: hostMessageId ?? null,
+    startedAt: Date.now(),
+  });
+  await invoke<string>(INFERENCE_COMMANDS.generateDetachedStart, {
     messages,
     params,
     requestId,
@@ -536,29 +633,36 @@ export async function inferenceGenerate(
     interactionMode,
     regenerate,
   });
+  for (;;) {
+    const status = await invoke<
+      | { state: "running" }
+      | { state: "completed"; result: InferenceDonePayload }
+      | { state: "failed"; error: unknown }
+      | { state: "interrupted" }
+      | { state: "unknown" }
+    >(INFERENCE_COMMANDS.generateDetachedStatus, { requestId, sessionId: sessionId ?? null });
+    if (status.state === "completed") {
+      // A Main-chat turn still needs to persist its assistant message. Do not
+      // discard the recovery handle until that save has actually succeeded:
+      // a WebView reload between provider completion and session save must
+      // still be able to retrieve the finished output from Rust.
+      if (!sessionId || !hostMessageId) retireDetachedGenerationHandle(requestId);
+      return status.result;
+    }
+    if (status.state === "failed") {
+      if (!sessionId || !hostMessageId) retireDetachedGenerationHandle(requestId);
+      throw status.error;
+    }
+    if (status.state === "unknown" || status.state === "interrupted") {
+      throw new Error("The generation handle was lost after an application restart. Completed tool effects were not replayed; inspect the saved session before resuming.");
+    }
+    await new Promise<void>((resolve) => setTimeout(resolve, 400));
+  }
 }
 
 export async function inferenceCancel(requestId: string, sessionId: string): Promise<boolean> {
   return invoke<boolean>(INFERENCE_COMMANDS.cancel, { requestId, sessionId });
 }
-
-export interface ContextPressureSnapshot {
-  sessionId: string;
-  requestId: string;
-  pressureCycleId: string;
-  retainedTokens: number;
-  projectedTokens: number;
-  nextRequestTokens?: number;
-  projectedSessionTokens?: number;
-  temporaryToolTokens?: number;
-  effectiveMax: number;
-  triggerThreshold: number;
-  hardLimit: number;
-  continuityMode: "fullTranscript" | "replaceTools" | string;
-  suggestedAction: string;
-}
-
-export type ContextPressureDecision = "compact" | "stop" | "continue";
 
 /** Every in-flight generation, including lanes the chat Stop control cannot
  *  address (delegated runs). */
@@ -569,16 +673,6 @@ export async function inferenceActiveRuns(): Promise<ActiveInferenceRun[]> {
 /** Stops every run and releases every gate a stopped run could leave parked. */
 export async function inferenceCancelAll(): Promise<string[]> {
   return invoke<string[]>(INFERENCE_COMMANDS.cancelAll);
-}
-
-export async function inferenceResolveContextPressure(input: {
-  sessionId: string;
-  requestId: string;
-  pressureCycleId: string;
-  decision: ContextPressureDecision;
-  continuationPayload?: string | null;
-}): Promise<boolean> {
-  return invoke<boolean>(INFERENCE_COMMANDS.resolveContextPressure, { input });
 }
 
 export async function inferenceGetStatus(sessionId?: string): Promise<InferenceStatus> {
@@ -647,9 +741,20 @@ export async function inferenceRestoreSessionBindings(
 export async function inferenceSetSessionReasoningEffort(
   sessionId: string,
   role: "caveman" | "subagent",
-  effort: string,
+  effort: string | null,
+  expectedModelKey?: string,
 ): Promise<void> {
-  await invoke(INFERENCE_COMMANDS.setSessionReasoningEffort, { sessionId, role, effort });
+  await invoke(INFERENCE_COMMANDS.setSessionReasoningEffort, { sessionId, role, effort, expectedModelKey });
+}
+
+/** Read the reasoning choice installed by the backend for the selected model.
+ * This is a session-scoped read, not an extra preference write. */
+export async function inferenceGetSessionReasoningEffort(
+  sessionId: string | null,
+  role: "caveman" | "subagent",
+  expectedModelKey?: string,
+): Promise<string> {
+  return invoke<string>(INFERENCE_COMMANDS.getSessionReasoningEffort, { sessionId, role, expectedModelKey });
 }
 
 /** §7.4 unbind — drop one session's model selection.

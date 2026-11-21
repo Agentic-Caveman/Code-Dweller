@@ -22,6 +22,7 @@ use std::{
 
 /// Output of a host-spawned external program.
 pub struct HostSpawnOutput {
+    pub execution_security: Option<serde_json::Value>,
     pub exit_code: Option<i32>,
     pub native_exit_code: Option<u32>,
     pub stdout: String,
@@ -95,6 +96,12 @@ pub const BASIC_AUTH_ROLE: &str = "basic-auth";
 
 /// The narrow host interface Flint core executes against.
 pub trait FlintHost: Sync {
+    /// Native host launches can keep ordinary child-process discovery without
+    /// granting additional Flint command heads. None selects the prepared environment.
+    fn native_host_environment(&self) -> Option<Vec<(String, String)>> {
+        None
+    }
+
     /// Backend-owned identity for the request that created this host, when
     /// available. Flint still creates a distinct execution identity per run.
     fn request_id(&self) -> Option<String> {
@@ -124,6 +131,14 @@ pub trait FlintHost: Sync {
     /// handle. Production hosts leave this as a no-op; it deliberately carries
     /// no pathname so it cannot become another path-based operation.
     fn after_filesystem_authorized(&self) {}
+
+    /// Code Dweller's runtime read boundary, separate from Flint's command
+    /// effect declaration. The caller supplies the already-resolved identity
+    /// (and checks again against a bound handle after opening). Standalone
+    /// Flint has no Code Dweller workspace grants and retains its default.
+    fn authorize_runtime_read(&self, _identity: &str, _logical_path: &Path) -> std::io::Result<()> {
+        Ok(())
+    }
 
     /// Authorize a bound mutation that does not replace a whole file through
     /// `commit_write_bound` — copy destinations and both sides of rename. The
@@ -232,12 +247,27 @@ pub trait FlintHost: Sync {
     /// Deliver a typed capability request to the host's grant surface.
     fn capability_request(&self, request: &CapabilityRequest);
 
+    /// A host-owned FAFO policy may deliberately permit freshly built bytes
+    /// at an already approved absolute executable path. Never alters the
+    /// saved SHA-256, and does not apply to New/Missing/Invalid capabilities.
+    /// The executor must still hash and pin the actual bytes at spawn.
+    fn allow_changed_approved_program(&self, _command: &str, _path: &Path) -> bool {
+        false
+    }
+    /// The authorization decision is separate from whether CreateProcess
+    /// succeeded. Report it as host evidence without asserting execution.
+    fn record_changed_program_fafo_allow(
+        &self, _command: &str, _path: &Path, _sha256: &str,
+    ) {}
+
+    /// An explicit FAFO deny policy can prevent use of a granted program.
+    fn deny_approved_program(&self, _command: &str) -> bool {
+        false
+    }
+
     /// Total and free bytes for the volume containing `path` (`df` builtin).
     fn disk_space(&self, path: &Path) -> Result<(u64, u64), String>;
 
-    /// Publish the exact approved native root executable at a Flint-owned path.
-    /// Implementations must copy rather than hardlink and must not widen PATH.
-    fn project_executable(&self, source: &Path, destination: &Path) -> Result<(), String>;
 }
 
 #[cfg(test)]
@@ -487,6 +517,7 @@ impl StandaloneHost {
             .join()
             .map_err(|_| "stderr reader failed".to_string())?;
         Ok(HostSpawnOutput {
+            execution_security: None,
             exit_code: if timed_out { Some(124) } else { status.code() },
             native_exit_code: status.code().map(|code| code as u32),
             stdout: String::from_utf8_lossy(&stdout).to_string(),
@@ -556,61 +587,6 @@ impl FlintHost for StandaloneHost {
         disk_space_standalone(path)
     }
 
-    fn project_executable(&self, source: &Path, destination: &Path) -> Result<(), String> {
-        static LOCK: std::sync::OnceLock<Mutex<()>> = std::sync::OnceLock::new();
-        let _guard = LOCK.get_or_init(|| Mutex::new(())).lock().unwrap();
-
-        let src_parent = source.parent().ok_or_else(|| "source has no parent".to_string())?;
-        let dest_parent = destination.parent().ok_or_else(|| "destination has no parent".to_string())?;
-
-        check_reparse_safe(src_parent)?;
-        check_reparse_safe(dest_parent)?;
-        check_reparse_safe(source)?;
-        check_reparse_safe(destination)?;
-
-        std::fs::create_dir_all(dest_parent).map_err(|e| e.to_string())?;
-        check_reparse_safe(dest_parent)?;
-
-        let temp_name = format!(".tmp-proj-{}-{}", std::process::id(), uuid::Uuid::new_v4().simple());
-        let temp_path = dest_parent.join(temp_name);
-
-        struct TempCleanup<'a>(&'a Path);
-        impl Drop for TempCleanup<'_> {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_file(self.0);
-            }
-        }
-        let cleanup = TempCleanup(&temp_path);
-
-        std::fs::copy(source, &temp_path).map_err(|e| format!("copy executable failed: {e}"))?;
-
-        check_reparse_safe(&temp_path)?;
-
-        let src_digest = sha256_digest(source)?;
-        let temp_digest = sha256_digest(&temp_path)?;
-        if src_digest != temp_digest {
-            return Err("SHA-256 digest mismatch after copy".to_string());
-        }
-
-        #[cfg(windows)]
-        {
-            use std::os::windows::ffi::OsStrExt;
-            use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW};
-            let src_w: Vec<u16> = temp_path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
-            let dst_w: Vec<u16> = destination.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
-            let ok = unsafe { MoveFileExW(src_w.as_ptr(), dst_w.as_ptr(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) };
-            if ok == 0 {
-                return Err(format!("MoveFileExW failed: {}", unsafe { windows_sys::Win32::Foundation::GetLastError() }));
-            }
-        }
-        #[cfg(not(windows))]
-        {
-            std::fs::rename(&temp_path, destination).map_err(|e| format!("rename failed: {e}"))?;
-        }
-
-        std::mem::forget(cleanup);
-        Ok(())
-    }
 }
 
 pub(crate) fn check_reparse_safe(path: &Path) -> Result<(), String> {
@@ -1032,13 +1008,6 @@ mod c13_spawn_contract_tests {
             fn capability_request(&self, _request: &CapabilityRequest) {}
             fn disk_space(&self, _path: &std::path::Path) -> Result<(u64, u64), String> {
                 Err("no disk".to_string())
-            }
-            fn project_executable(
-                &self,
-                _source: &std::path::Path,
-                _destination: &std::path::Path,
-            ) -> Result<(), String> {
-                Err("no projection".to_string())
             }
         }
 

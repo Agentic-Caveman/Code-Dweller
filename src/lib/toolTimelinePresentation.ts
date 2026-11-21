@@ -55,6 +55,7 @@ const AGENT_TOOLS = new Set([
   "message_agent",
   "stop_agent",
   "takeover_agent",
+  "discard_agent",
   "list_agents",
 ]);
 
@@ -117,6 +118,8 @@ function humanAgentTitle(tool: ToolCall, args: Record<string, string>): string {
       return "Stopped delegated work";
     case "takeover_agent":
       return "Took over delegated work";
+    case "discard_agent":
+      return "Discarded delegated work";
     default:
       return "Checked on delegated work";
   }
@@ -144,6 +147,8 @@ function operationalAgentTitle(tool: ToolCall, args: Record<string, string>, con
       return `${worker} · stopped`;
     case "takeover_agent":
       return `${worker} · taken over`;
+    case "discard_agent":
+      return `${worker} · discarded`;
     default:
       return "Checked worker roster";
   }
@@ -200,6 +205,87 @@ export function presentReadableCause(cause?: string | null): string | null {
   return KNOWN_CAUSES[key] ?? null;
 }
 
+// ---------------------------------------------------------------------------
+// Failure semantics for a tool row
+//
+// `failed` covers two unrelated things, and the row used to call both of them
+// "execution failed". A program that ran and answered with a nonzero exit is
+// not an execution-system failure: the harness did its job and the program
+// reported a result. Only a tool that could not be launched at all is that.
+//
+// The other half is *which* stream to read. The recorded error is stderr,
+// because that is where compilers write. But a failing test run puts its
+// verdicts on stdout and leaves stderr for warnings, so a preview built from
+// stderr alone showed Cargo metadata noise in place of the test that broke.
+// ---------------------------------------------------------------------------
+
+/**
+ * What a failed row should be called, or `null` to keep the row's own badge.
+ *
+ * The badge name stays with the row: `execution failed` is reserved for a tool
+ * the system could not launch. A command which actually ran and failed has a
+ * simple `failed` badge; its numeric exit code belongs in the details.
+ */
+export function presentFailedStatusLabel(tool: ToolCall): string | null {
+  if (tool.status !== "failed") return null;
+  const exit = tool.output?.exitCode;
+  if (typeof exit === "number" && exit !== 0) return "failed";
+  // The background launch receipt survives in old session timelines even
+  // when the later supervisor terminal update changes the row's status.
+  // It proves a managed job was accepted, not that execution never started.
+  if (tool.toolName === "run_command" && typeof tool.output?.text === "string") {
+    try {
+      const receipt: unknown = JSON.parse(tool.output.text);
+      if (receipt && typeof receipt === "object"
+        && "background" in receipt && receipt.background === true
+        && "handle" in receipt && typeof receipt.handle === "string" && receipt.handle.trim()) {
+        return "failed";
+      }
+    } catch {
+      // Plain-text failure payloads are not managed-job receipts.
+    }
+  }
+  return null;
+}
+
+/** A line that reports something going wrong, rather than narrating progress. */
+const ERROR_LINE =
+  /(?:^|[\s(])(?:fatal|error)(?:\[[A-Za-z]\d+\])?:|Traceback \(most recent call last\)|AssertionError|panicked at|^--- FAIL|^FAIL\b|test result: FAILED|^not ok\b/;
+
+/** Enough tail lines to carry a verdict and its subjects, no more. */
+const DIAGNOSTIC_TAIL_LINES = 16;
+
+function tailLines(text: string | undefined): string[] {
+  const lines = (text ?? "")
+    .split(/\r?\n/)
+    .map((line) => line.replace(/\s+$/, ""))
+    .filter((line) => line.trim().length > 0);
+  return lines.slice(-DIAGNOSTIC_TAIL_LINES);
+}
+
+/**
+ * The output that says why the tool failed, or `null` when nothing does.
+ *
+ * Tool output ends with its verdict, so the tail is the diagnostic and the head
+ * is progress. stderr wins only when it carries an error line the other stream
+ * does not — otherwise a `git push` would show its progress bar instead of the
+ * rejection. The recorded `error` is the last resort, not the first answer.
+ */
+export function presentFailureDiagnostics(tool: ToolCall): string | null {
+  // stdout/stderr are normal command output, not evidence of an error by
+  // themselves. Only failure states may promote those streams into an Error
+  // summary. Successful and in-progress tools retain their output in the
+  // technical details without displaying a misleading red failure.
+  if (!["failed", "blocked", "denied", "lost"].includes(tool.status)) return null;
+  const stdout = tailLines(tool.output?.stdout);
+  const stderr = tailLines(tool.output?.stderr);
+  const stderrReports = stderr.some((line) => ERROR_LINE.test(line));
+  if (stderrReports && !stdout.some((line) => ERROR_LINE.test(line))) return stderr.join("\n");
+  if (stdout.length > 0) return stdout.join("\n");
+  if (stderr.length > 0) return stderr.join("\n");
+  return tool.error?.trim() || null;
+}
+
 /**
  * Values that are evidence, not prose.
  *
@@ -222,6 +308,9 @@ export function presentReadableResult(result?: string | null): string | null {
   const text = result?.trim();
   if (!text || isTechnicalPayload(text)) return null;
   if (/^result not recorded$/i.test(text)) return null;
+  // These are lifecycle enum values already communicated by the outcome
+  // badge; appending "failed" as a standalone sentence is not an explanation.
+  if (/^(?:failed|failure|error|blocked|completed|complete|success|succeeded|answered|recorded|unknown)$/i.test(text)) return null;
   const exit = text.match(/^exited\s+(-?\d+)$/i);
   if (exit) return `The command exited with code ${exit[1]}.`;
   return text;
@@ -233,12 +322,15 @@ export function presentReadableOutcome(input: {
   recoveryOutcome?: string | null;
   attentionState?: string | null;
   taskOutcome?: string | null;
+  kind?: "toolExecution" | "permissionDecision" | "error" | "modelRun" | "finalAnswer" | "requestFinalization" | "rawEvent";
+  severity?: string | null;
 }): { label: string; outcome: ActivityOutcome | "cancelled" | "unknown" } {
   const lower = (value?: string | null) => value?.trim().toLowerCase() ?? "";
   const recovery = lower(input.recoveryOutcome);
   const attention = lower(input.attentionState);
   const task = lower(input.taskOutcome);
   const status = lower(input.status);
+  const severity = lower(input.severity);
 
   if ([task, status].some((value) => value.includes("cancel"))) return { label: "Cancelled", outcome: "cancelled" };
   if (recovery === "recovered") return { label: "Recovered", outcome: "recovered" };
@@ -255,6 +347,14 @@ export function presentReadableOutcome(input: {
   if (["success", "succeeded", "ok", "completed"].includes(status)) {
     return { label: "Succeeded", outcome: "succeeded" };
   }
+  // A lifecycle event can be successfully *recorded* without establishing
+  // whether a whole request succeeded. Show what the event proves, not a
+  // fabricated success/failure verdict or a threatening red "unknown" badge.
+  if (input.kind === "finalAnswer") return { label: "Finalized", outcome: "unknown" };
+  if (input.kind === "requestFinalization") return { label: "Finalization recorded", outcome: "unknown" };
+  if (input.kind === "error" || severity === "error") return { label: "Error recorded", outcome: "failed" };
+  if (input.kind === "modelRun" || input.kind === "rawEvent") return { label: "Recorded", outcome: "unknown" };
+  if (input.kind === "toolExecution" || input.kind === "permissionDecision") return { label: "Result not recorded", outcome: "unknown" };
   // "Recorded" is not a verdict. A missing finalization record must not read
   // as a quiet success, so the default stays explicitly unknown.
   return { label: "Outcome unknown", outcome: "unknown" };
@@ -428,12 +528,13 @@ export function presentToolTitle(tool: ToolCall, fallback: string, context: Tool
   return readable === fallback ? presentKnownToolAction(tool.toolName, target, fallback) : readable;
 }
 
-/** A group heading. Delegation reads as work with others; the rest keeps the
- *  existing per-kind heading ("Ran 2 commands / Read 3 files"). */
-export function presentGroupTitle(tools: ToolCall[], fallback: string, context: ToolRenderContext): string {
-  if (context.detail === "technical") return fallback;
+/** A group heading. Compute it from the actual tool rows rather than the
+ *  serialized title: older sessions may retain verbose generic labels. */
+export function presentGroupTitle(tools: ToolCall[], context: ToolRenderContext): string {
+  const summary = groupTitle(tools);
+  if (context.detail === "technical") return summary;
   const agentCalls = tools.filter((tool) => isAgentTool(tool.toolName));
-  if (agentCalls.length === 0) return fallback;
+  if (agentCalls.length === 0) return summary;
   const rest = tools.filter((tool) => !isAgentTool(tool.toolName));
   const delegated = context.detail === "human" ? "Worked with delegated tasks" : "Coordinated workers";
   return rest.length > 0 ? `${delegated} / ${groupTitle(rest)}` : delegated;

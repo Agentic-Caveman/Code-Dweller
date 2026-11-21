@@ -64,6 +64,14 @@ struct WorkerHandle {
 
 static WORKER: Mutex<Option<WorkerHandle>> = Mutex::new(None);
 
+/// Keep package replacement out of a live worker's Python environment.
+/// Conservatively report busy if the worker mutex is poisoned.
+pub(crate) fn worker_running() -> bool {
+    WORKER.lock().map(|mut slot| {
+        slot.as_mut().is_some_and(|worker| matches!(worker.child.try_wait(), Ok(None)))
+    }).unwrap_or(true)
+}
+
 pub fn omnivoice_root(paths: &CodeDwellerPaths) -> PathBuf {
     paths.data_root.join("voice").join("omnivoice")
 }
@@ -153,6 +161,28 @@ fn torch_version(paths: &CodeDwellerPaths) -> Option<String> {
     (!version.is_empty()).then_some(version)
 }
 
+/// Probe the actual installed distribution rather than relying on a wrapper
+/// receipt. OmniVoice is sourced from PyPI, and an unpinned pip installation
+/// can outlive multiple upstream releases without any source-code change.
+pub(crate) fn installed_package_version(paths: &CodeDwellerPaths) -> Option<String> {
+    let output = hidden_command(venv_python(paths))
+        .args(["-c", "import importlib.metadata as m; print(m.version('omnivoice'))"])
+        .env("PYTHONNOUSERSITE", "1")
+        .output()
+        .ok()?;
+    if !output.status.success() { return None; }
+    let version = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    (!version.is_empty()).then_some(version)
+}
+
+pub(crate) fn desired_torch_route() -> &'static str {
+    match select_torch_install_route() {
+        TorchInstallRoute::Cuda13Blackwell => "torch-cu130",
+        TorchInstallRoute::Cuda121 => "torch-cu121",
+        TorchInstallRoute::Cpu => "torch-cpu",
+    }
+}
+
 fn hidden_command(program: PathBuf) -> Command {
     let mut command = Command::new(program);
     crate::windows_spawn::mark_no_window(&mut command);
@@ -186,8 +216,7 @@ fn emit_progress(app: &AppHandle, phase: &str, message: Option<String>) {
 }
 
 /// Find a system Python capable of creating the venv. Windows boxes often
-/// only have the `py` launcher; probe both, same spirit as the DuckDuckGo
-/// integration's python detection.
+/// only have the `py` launcher, so probe both before trying to make a venv.
 fn detect_system_python() -> Result<(String, Vec<String>), String> {
     let candidates: [(&str, &[&str]); 2] = [("python", &[]), ("py", &["-3"])];
     for (program, prefix) in candidates {
@@ -273,6 +302,7 @@ fn install_inner(app: &AppHandle, paths: &CodeDwellerPaths) -> CommandResult<()>
         "-m".into(),
         "pip".into(),
         "install".into(),
+        "--upgrade".into(),
         "--disable-pip-version-check".into(),
         "omnivoice".into(),
         "numpy".into(),

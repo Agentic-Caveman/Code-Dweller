@@ -4,8 +4,10 @@ import type { ContextComposition, SessionUsagePayload } from "./inference";
 import type { EditPolicy } from "./codeMode";
 import type { ChatTimelineMessage } from "../stores/chatHistoryStore";
 import type { InteractionMode } from "../stores/chatHistoryStore";
+import type { SessionGoalTimer } from "../lib/sessionGoalTimer";
 import type { AgentRun } from "./agentRuns";
 import { migrateSessionRecord, SESSION_SCHEMA_VERSION } from "../lib/sessionMigration";
+import { useQuotaResetRetryStore } from "../stores/quotaResetRetryStore";
 
 
 export { SESSION_SCHEMA_VERSION };
@@ -33,11 +35,15 @@ export const SESSION_COMMANDS = {
   inferTitle: "infer_session_title",
   inferGitCommitMessage: "infer_git_commit_message",
   queueHumanInput: "session_queue_human_input",
+  mutatePendingHumanInput: "session_mutate_pending_human_input",
   unreadInput: "session_unread_input",
   claimHumanInput: "session_claim_human_input_for_request",
   claimNonHumanInput: "session_claim_non_human_input_for_request",
   releaseInputLease: "session_release_input_lease_for_request",
   redrivePendingDelivery: "session_redrive_pending_delivery",
+  executionStop: "session_execution_stop",
+  executionResume: "session_execution_resume",
+  autoResumeAllowed: "session_auto_resume_allowed",
   interruptWithInput: "session_interrupt_with_input",
   workspaceStatus: "session_workspace_status",
   setWorkspacePolicy: "set_session_workspace_policy",
@@ -99,10 +105,34 @@ export interface InboxItem {
   messageId?: string | null;
   createdAtMs: number;
   state: {
-    state: "pending" | "queued_to_request" | "consumed";
+    state: "pending" | "queued_to_request" | "consumed" | "undeliverable";
     requestId?: string;
+    reason?: string;
     alreadyInContext?: boolean;
   };
+}
+
+export async function sessionExecutionStop(sessionId: string, target?: string, inferenceOnly = false): Promise<{ sessionId: string; stopped: boolean; cancelledRequests: number; undeliverable: number }> {
+  const result = await invoke<{ sessionId: string; stopped: boolean; cancelledRequests: number; undeliverable: number }>(SESSION_COMMANDS.executionStop, { sessionId, target, inferenceOnly });
+  useQuotaResetRetryStore.getState().cancel(result.sessionId);
+  return result;
+}
+
+export function sessionExecutionResume(sessionId: string, target?: string): Promise<{ sessionId: string; resumed: boolean }> {
+  return invoke(SESSION_COMMANDS.executionResume, { sessionId, target });
+}
+
+/** Preflight for an explicit Human send only. Clears a manual Stop but leaves
+ * terminal provider holds for the inference gate to assess on the real request.
+ * Slash /resume deliberately does not use this option. */
+export function sessionExecutionResumeForUserSend(sessionId: string): Promise<{ sessionId: string; resumed: boolean }> {
+  return invoke(SESSION_COMMANDS.executionResume, { sessionId, forUserSend: true });
+}
+
+/** The persisted execution hold is the source of truth after a process restart.
+ * Failing to read it must never grant permission to restart inference. */
+export async function sessionAutoResumeAllowed(sessionId: string): Promise<boolean> {
+  return invoke<boolean>(SESSION_COMMANDS.autoResumeAllowed, { sessionId });
 }
 
 export interface QueuedInputReceipt {
@@ -134,6 +164,19 @@ export async function queueHumanInput(input: {
   return invoke<QueuedInputReceipt>(SESSION_COMMANDS.queueHumanInput, input);
 }
 
+/** Edit/remove a still-pending Human turn atomically with its transcript bubble.
+ * A leased or consumed message is rejected rather than silently changed. */
+export function mutatePendingHumanInput(input: {
+  sessionId: string;
+  itemId: string;
+  messageId: string;
+  expectedContent: string;
+  content: string | null;
+  modelContent?: string | null;
+}): Promise<{ revision: number; messages: ChatTimelineMessage[] }> {
+  return invoke(SESSION_COMMANDS.mutatePendingHumanInput, input);
+}
+
 export const SESSION_INBOX_CHANGED_EVENT = "session-inbox-changed";
 
 /** The durable unread set for this session changed.
@@ -161,8 +204,9 @@ export async function claimHumanInputForRequest(
   sessionId: string,
   itemId: string,
   requestId: string,
+  expectedContent?: string,
 ): Promise<boolean> {
-  return invoke<boolean>(SESSION_COMMANDS.claimHumanInput, { sessionId, itemId, requestId });
+  return invoke<boolean>(SESSION_COMMANDS.claimHumanInput, { sessionId, itemId, requestId, expectedContent });
 }
 
 export async function claimNonHumanInputForRequest(
@@ -197,6 +241,7 @@ export async function interruptWithInput(
 export interface SessionData {
   schemaVersion?: number;
   sessionId: string;
+  executionHold?: { kind: "terminal_provider" | "user_stopped" } | null;
   mainAgentOrdinal?: number | null;
   mainAgentDisplayName?: string | null;
   createdAt: string;
@@ -212,6 +257,8 @@ export interface SessionData {
   contextComposition?: ContextComposition | null;
   sessionUsage?: SessionUsagePayload | null;
   title: string;
+  /** Set by the first successful model title or an explicit user rename. */
+  titleLocked?: boolean;
   interactionMode: InteractionMode;
   permissionMode: "ask" | "autonomous" | "fafo";
   workspaceRoot?: string | null;
@@ -220,6 +267,7 @@ export interface SessionData {
   projectId?: string | null;
   editPolicy?: EditPolicy | null;
   sessionGoal?: string | null;
+  sessionGoalTimer?: SessionGoalTimer | null;
   pinned?: boolean;
   archived?: boolean;
   /** `/plan` armed but not yet consumed. */
@@ -254,6 +302,8 @@ export interface SessionData {
 export interface SessionSaveInput {
   sessionId: string;
   messages: ChatTimelineMessage[];
+  /** Explicit edit/regeneration discards the prior branch and its queued Human input. */
+  rewindFromMessageId?: string;
   tokenCount: number;
   contextSize: number;
   compactBoundaryMessageCount: number;
@@ -270,6 +320,7 @@ export interface SessionSaveInput {
   projectId?: string | null;
   editPolicy?: EditPolicy | null;
   sessionGoal?: string | null;
+  sessionGoalTimer?: SessionGoalTimer | null;
   pinned?: boolean;
   archived?: boolean;
   /** `/plan` armed but not yet consumed. */
@@ -306,6 +357,9 @@ export interface SessionMetadata {
   editPolicy?: EditPolicy | null;
   pinned: boolean;
   archived: boolean;
+  /** Durable selections, distinct from runtime slots and historical model stamps. */
+  mainModelBinding?: { kind: string; providerId: string; modelId: string; contextMax: number } | null;
+  subagentModelBinding?: { kind: string; providerId: string; modelId: string; contextMax: number } | null;
   /** Delegated runs are sessions too; list_sessions exposes their authoritative parent/run identity. */
   run?: AgentRun | null;
   /** Custody marker: the run whose taken-over workspace this chat operates in. */
@@ -429,6 +483,15 @@ export async function inferGitCommitMessage(
   return invoke<GitCommitMessageInference>(SESSION_COMMANDS.inferGitCommitMessage, { sessionId, changeSummary });
 }
 
+export interface GitCommitPrepSuggestion {
+  message: string;
+  paths: string[];
+  rationale: string;
+}
+export function inferGitCommitPrep(sessionId: string, changeSummary: string): Promise<GitCommitPrepSuggestion> {
+  return invoke<GitCommitPrepSuggestion>("infer_git_commit_prep", { sessionId, changeSummary });
+}
+
 export async function createSession(interactionMode?: InteractionMode): Promise<SessionData> {
   return migrateResponse(await invoke<SessionData>(SESSION_COMMANDS.create, { interactionMode }));
 }
@@ -444,6 +507,60 @@ export async function loadSession(sessionId: string): Promise<SessionData> {
 
 export async function saveSession(session: SessionSaveInput): Promise<SessionData> {
   return migrateResponse(await invoke<SessionData>(SESSION_COMMANDS.save, { session }));
+}
+
+// ---- Bounded session transcript delta ----
+
+export const SESSION_TRANSCRIPT_DELTA_COMMAND = "load_session_transcript_delta";
+
+/** One entry of the caller's per-message fingerprint manifest. Fingerprints
+ * are computed by the BACKEND and echoed back here — the renderer never
+ * re-derives one, so there is exactly one fingerprint implementation. */
+export interface SessionMessageFingerprint {
+  id: string;
+  /** Hex-encoded FNV-1a 64 of the serialized message (a string: 64-bit
+   * values do not survive a JSON round-trip through JS). */
+  fingerprint: string;
+}
+
+export interface SessionTranscriptDeltaMeta {
+  updatedAt: string;
+  workspaceRoot: string | null;
+  workspaceSelection: WorkspaceSelection | null;
+  activeTakeoverRunId: string | null;
+}
+
+/** One bounded page of the transcript delta: only messages that are new or
+ * changed relative to the caller's manifest, in durable order. */
+export interface SessionTranscriptDelta {
+  sessionId: string;
+  revision: number;
+  messages: ChatTimelineMessage[];
+  /** Parallel to `messages`: each record's position in the FULL durable
+   * transcript, so a delta subset can be woven by stable position instead of
+   * appended at the tail. */
+  indexes: number[];
+  fingerprints: SessionMessageFingerprint[];
+  nextCursor: string | null;
+  /** The cursor named a revision that no longer matches the file: the walk
+   * restarted from index 0. Merging is idempotent by stable id. */
+  full: boolean;
+  meta: SessionTranscriptDeltaMeta;
+}
+
+/**
+ * Fetch one bounded page of the transcript delta for a session the renderer
+ * already holds most of. `knownRevision` equal to the file's current revision
+ * short-circuits to an empty page; `cursor` continues a previous page.
+ */
+export async function loadSessionTranscriptDelta(input: {
+  sessionId: string;
+  knownRevision: number | null;
+  known: SessionMessageFingerprint[];
+  cursor: string | null;
+  maxBytes: number;
+}): Promise<SessionTranscriptDelta> {
+  return invoke<SessionTranscriptDelta>(SESSION_TRANSCRIPT_DELTA_COMMAND, input);
 }
 
 let listSessionsInFlight: Promise<SessionMetadata[]> | null = null;
@@ -513,6 +630,9 @@ export async function pickProjectRootFolder(
 export interface SessionOrganizationUpdate {
   sessionId: string;
   title?: string;
+  /** Guarded first model title, distinct from an explicit user rename. */
+  generatedTitle?: boolean;
+  expectedTitle?: string;
   workspaceRoot?: string | null;
   setWorkspaceRoot?: boolean;
   pinned?: boolean;

@@ -22,11 +22,19 @@ export function findPresentedDocumentArtifact(
   const inProject = !absolute && workspaceRoot
     ? pathIdentity(`${workspaceRoot.replace(/[\\/]+$/, "")}/${raw}`)
     : null;
+  const projectPrefix = workspaceRoot
+    ? `${pathIdentity(workspaceRoot).replace(/\/+$/, "")}/`
+    : null;
   const matches = projection.deliverables.filter((artifact) => {
     if (!isDocumentDeliverable(artifact) || !absoluteArtifactPath(artifact.path)) return false;
     const registered = pathIdentity(artifact.path);
     if (registered === exact || (inProject !== null && registered === inProject)) return true;
-    return !absolute && !workspaceRoot && registered.endsWith(`/${exact}`);
+    // The assistant may cite `combined.md` while writing the file under
+    // `reload_recovery_test/combined.md`. A registered, unique suffix is
+    // valid even with a project root, but never cross that root to a private
+    // worker or another project. Ambiguous basenames stay in Files.
+    return !absolute && registered.endsWith(`/${exact}`) &&
+      (projectPrefix === null || registered.startsWith(projectPrefix));
   });
   return matches.length === 1 ? matches[0] : null;
 }

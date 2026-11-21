@@ -1,3 +1,5 @@
+import { CITATION_BASE_ORIGIN } from "./sourceReference";
+
 // Parse an implementation-summary markdown for file artifacts the model
 // produced, so the Artifacts tab can surface and display them (PLAN-GATE-001,
 // bug 7). The backend summary references the deliverable by absolute path
@@ -80,6 +82,24 @@ export function createdDeliverablesLinkedInAnswer(
     if (!decoded || decoded.startsWith("../") || decoded.includes("/../") || decoded.includes("\\..\\")) continue;
     paths.add(pathIdentity(decoded));
   }
+  // Old secret scanning vaulted ordinary newly written paths in final-answer
+  // links, sometimes recursively. The original link label still identifies a
+  // document if and only if trusted write evidence matches it uniquely.
+  for (const match of markdown.matchAll(BROKEN_VAULTED_LINK)) {
+    const resolved = matchingCreatedDocument(match[1], createdPaths);
+    if (resolved) paths.add(pathIdentity(resolved));
+  }
+  // A Code Dweller answer often lists documents as inline code rather than
+  // Markdown links: "Created ... with: `combined.md`". A bare filename
+  // is accepted only if exactly one trusted created-file receipt matches it.
+  // Prose alone never supplies or authorizes a filesystem path.
+  for (const match of markdown.matchAll(/\`([^\`\r\n]+\.[A-Za-z0-9_-]+)\`/g)) {
+    const label = pathIdentity(match[1].replace(/^\.\//, ""));
+    if (label.includes("..")) continue;
+    const matches = createdPaths.filter((path) => absoluteArtifactPath(path) &&
+      (pathIdentity(path) === label || pathIdentity(path).endsWith(`/${label}`)));
+    if (matches.length === 1) paths.add(pathIdentity(matches[0]));
+  }
   const out: DeliverableArtifact[] = [];
   for (const raw of createdPaths) {
     if (!absoluteArtifactPath(raw)) continue;
@@ -89,6 +109,31 @@ export function createdDeliverablesLinkedInAnswer(
     if (artifact) out.push(artifact);
   }
   return out;
+}
+
+const BROKEN_VAULTED_LINK = /\[([^\]\r\n]+)\]\(\{\{secret:[^\r\n]*$/gm;
+
+function matchingCreatedDocument(label: string, createdPaths: readonly string[]): string | null {
+  const matches = createdPaths.filter((path) => {
+    if (!absoluteArtifactPath(path)) return false;
+    const artifact = deliverableFromPath(path);
+    return artifact !== null && isDocumentDeliverable(artifact) &&
+      artifact.filename.toLowerCase() === label.trim().toLowerCase();
+  });
+  return matches.length === 1 ? matches[0] : null;
+}
+
+/** Restore display-only links damaged by historical redaction, using trusted
+ * successful writes. The persisted assistant transcript is never rewritten. */
+export function repairVaultedDocumentLinksForDisplay(
+  markdown: string,
+  createdPaths: readonly string[],
+): string {
+  if (!markdown.includes("]({{secret:") || createdPaths.length === 0) return markdown;
+  return markdown.replace(BROKEN_VAULTED_LINK, (original, label: string) => {
+    const path = matchingCreatedDocument(label, createdPaths);
+    return path ? `[${label}](${CITATION_BASE_ORIGIN}/${encodeURIComponent(path)})` : original;
+  });
 }
 
 /**

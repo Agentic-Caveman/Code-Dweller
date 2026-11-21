@@ -1,0 +1,75 @@
+[package]
+name = "flint-runtime"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(flint_supply_build)'] }
+
+[features]
+default = []
+symbols = ["dep:flint-supply", "dep:notify", "dep:lzma-rust2"]
+release-tools = ["symbols", "dep:tempfile"]
+embedded-symbol-catalog = ["symbols", "flint-supply/embedded-symbol-catalog"]
+
+[dependencies]
+async-trait.workspace = true
+chrono = { version = "0.4", features = ["clock"] }
+flate2.workspace = true
+futures-util.workspace = true
+lzma-rust2 = { workspace = true, optional = true }
+notify = { workspace = true, optional = true }
+md-5.workspace = true
+regex.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tar.workspace = true
+tempfile = { workspace = true, optional = true }
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+toml.workspace = true
+url.workspace = true
+zip.workspace = true
+flint-core = { path = "../flint-core" }
+flint-supply = { path = "../flint-supply", default-features = false, features = ["symbols"], optional = true }
+flint-symbols = { path = "../flint-symbols" }
+windows-sys.workspace = true
+
+[dev-dependencies]
+base64.workspace = true
+tempfile.workspace = true
+
+[[test]]
+name = "symbol_host_contract"
+required-features = ["symbols"]
+
+[[test]]
+name = "symbol_transaction_contract"
+required-features = ["symbols"]
+
+[[test]]
+name = "symbol_materialize_contract"
+required-features = ["release-tools"]
+
+[[test]]
+name = "symbol_supply_contract"
+required-features = ["symbols"]
+
+[[test]]
+name = "source_modes_contract"
+required-features = ["symbols"]
+
+[[test]]
+name = "symbol_shared_facade_live"
+required-features = ["symbols"]
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true

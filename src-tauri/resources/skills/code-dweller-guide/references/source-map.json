@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "slashCommands": ["help", "new", "discord", "telegram", "whatsapp", "mode", "goal", "goal-set", "skills", "loop", "loop-set", "compact", "compact-with-details", "image", "model", "publish-issue", "plan", "accept-plan", "request-changes", "cancel-plan", "allow", "allow-session", "deny", "ask", "autonomous", "fafo", "interrupt", "stop", "resume", "steer"],
+  "dataDirectories": ["sessions", "sessions/.trash", "models", "memory", "knowledge", "knowledge/nodes", "skills", "skills/generated", "skills/sandbox", "commands", "plugins", "plugins-data", "snapshots", "logs", "logs/request-captures", "config", "config/souls", "voices", "boot", "cavemen", "cache", "cache/logos", "pulse", "tasks", "tasks/archive", "tasks/observations"],
+  "toolFamilies": ["browser", "debug", "web_search", "verification", "mcp_tools"],
+  "configFiles": {"extensions": "extensions.json", "mcp": "mcp_servers.json"},
+  "sources": [
+    {"source": "src-tauri/src/paths.rs", "reference": "environment.md", "anchors": ["CODE_DWELLER_APP_DATA_ROOT", "config/souls"]},
+    {"source": "src-tauri/src/extension_registry.rs", "reference": "extensions.md", "anchors": ["extensions-changed", "extensions.json"]},
+    {"source": "src-tauri/src/protected_policy.rs", "reference": "environment.md", "anchors": ["hard deny"]},
+    {"source": "src-tauri/src/execution_stream.rs", "reference": "verification.md", "anchors": ["execution-"]},
+    {"source": "src-tauri/src/tools.rs", "reference": "verification.md", "anchors": ["debug_attach", "debug_screenshot", "debug_drive"]},
+    {"source": "src-tauri/src/mcp.rs", "reference": "extensions.md", "anchors": ["mcp_servers.json", "stdio"]}
+  ]
+}

@@ -1,0 +1,55 @@
+{
+  "schemaVersion": 1,
+  "componentId": "typescript-language-server",
+  "serverVersion": "5.3.0",
+  "target": "linux-glibc-x86_64",
+  "source": "https://registry.npmjs.org/typescript-language-server/-/typescript-language-server-5.3.0.tgz",
+  "artifactSha256": "398cacc17fff2108652e7b4050e3182008d17063246b3fea7dcf5fae2ce1560e",
+  "sourceVerification": {
+    "kind": "sri_sha512",
+    "value": "sha512-5puofxZHgFdAYtfNpmwCAvgtaYgg8wrUnH30m7Ze3QuguId5RNRadKASpOpyDxTyUdAF51FjhTdjntLw/EuWcQ==",
+    "metadataUrl": "https://registry.npmjs.org/typescript-language-server/5.3.0"
+  },
+  "archiveFormat": "tar_gzip",
+  "extractionRoot": ".",
+  "archiveRoot": "package",
+  "layout": "preserve",
+  "embeddedFiles": [],
+  "files": [
+    {
+      "path": "package/LICENSE",
+      "sha256": "899d21038f87dd6243dd33b7ee82a078e639d4325a427c01e64d8116315b9680",
+      "size": 13189,
+      "executable": false
+    },
+    {
+      "path": "package/README.md",
+      "sha256": "2e568930051b3480927c3093b3f664188c170c9b3679b585715c37f1eccd922e",
+      "size": 12009,
+      "executable": false
+    },
+    {
+      "path": "package/lib/cli.mjs",
+      "sha256": "86ef128358dcd71d0c684d786d7751ee09fbbbbb2a521482b160007b8228be2e",
+      "size": 890213,
+      "executable": false
+    },
+    {
+      "path": "package/lib/cli.mjs.map",
+      "sha256": "653940ed0dbfeefa0d1385a17392f0c0297fa8a5ae35ecfbc37f11aac30149dc",
+      "size": 1417192,
+      "executable": false
+    },
+    {
+      "path": "package/package.json",
+      "sha256": "090384304250e5b70e2a3f54aa99c0ae8465ebbdf136b05695c6a60eadcbbbd5",
+      "size": 2848,
+      "executable": false
+    }
+  ],
+  "entrypoint": "package/lib/cli.mjs",
+  "entrypointSha256": "86ef128358dcd71d0c684d786d7751ee09fbbbbb2a521482b160007b8228be2e",
+  "notices": [
+    "package/LICENSE"
+  ]
+}

@@ -2817,8 +2817,28 @@ fn grep(args: &[String], stdin: &[u8], context: &mut BuiltinContext<'_>) -> Resu
         let path = resolve_path(context.cwd, value);
         let metadata = match context.io.metadata(&path) {
             Ok(metadata) => metadata,
-            Err(_) => {
-                stderr.push(format!("grep: {value}: No such file or directory"));
+            // An authorization denial is NOT an ordinary failure and must
+            // never be laundered into "No such file or directory" — the
+            // target may be right there. Same invariant the `cd` builtin and
+            // `read_one_input` pin: IoDenied stays fatal, everything else is
+            // an operand error a script may branch around.
+            Err(error) if error.code == FlintErrorCode::IoDenied => return Err(error),
+            // Only a genuinely absent operand is "No such file or directory".
+            // Every other non-denial failure keeps its own reason through the
+            // shared operand diagnostic helper, so an invalid path, an
+            // unsupported object, or an OS refusal is never misreported as a
+            // missing file.
+            Err(error) => {
+                let failure = match error.io_failure {
+                    Some(IoFailure::NotFound) => OperandFailure::Missing,
+                    Some(IoFailure::PermissionDenied) => OperandFailure::PermissionDenied,
+                    Some(IoFailure::NotADirectory) => OperandFailure::NotADirectory,
+                    Some(IoFailure::Other) | None => OperandFailure::Unreadable(os_reason(&error)),
+                };
+                let reported = operand_failure("grep", value, &failure);
+                stderr.push(
+                    String::from_utf8_lossy(&reported.stderr).trim_end().to_string(),
+                );
                 continue;
             }
         };

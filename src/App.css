@@ -1,5 +1,7 @@
+@layer theme, base, openui, components, utilities;
 @import "./spec-fonts.css";
 @import "tailwindcss";
+@import "@openuidev/react-ui/layered/styles/index.css";
 @source "../node_modules/streamdown/dist/*.js";
 @source "../node_modules/@streamdown/code/dist/*.js";
 
@@ -77,18 +79,36 @@
 }
 
 @theme static {
-  --text-micro: calc(10px * var(--ui-scale, 1));
-  --text-label: calc(11px * var(--ui-scale, 1));
+  --text-micro: calc(12px * var(--ui-scale, 1));
+  --text-label: calc(12px * var(--ui-scale, 1));
   --text-meta: calc(12px * var(--ui-scale, 1));
-  --text-ui: calc(13px * var(--ui-scale, 1));
-  --text-body: calc(14px * var(--ui-scale, 1));
-  --text-subhead: calc(15px * var(--ui-scale, 1));
-  --text-title: calc(17px * var(--ui-scale, 1));
-  --text-display: calc(20px * var(--ui-scale, 1));
+  --text-ui: calc(14px * var(--ui-scale, 1));
+  --text-body: calc(16px * var(--ui-scale, 1));
+  --text-subhead: calc(16px * var(--ui-scale, 1));
+  --text-title: calc(20px * var(--ui-scale, 1));
+  --text-display: calc(32px * var(--ui-scale, 1));
 }
 
 select {
   color-scheme: dark;
+}
+
+/* Match native checkboxes across the app.
+ * Without an explicit color scheme Chromium paints unchecked boxes bright
+ * white, even against Code Dweller's dark surfaces. Apply one treatment to
+ * every native checkbox (MCC, provider cards, permissions, onboarding, etc.)
+ * rather than introducing per-screen lookalikes. Keep the browser's native
+ * checked, indeterminate, disabled, keyboard and forced-colors behavior. */
+input[type="checkbox"] {
+  color-scheme: dark;
+  accent-color: var(--mode-accent);
+}
+
+/* Only unsized boxes inherit the reference control's 16px footprint.
+ * Existing h-3.5/w-3.5 or h-4/w-4 utilities still take precedence. */
+:where(input[type="checkbox"]) {
+  width: 1rem;
+  height: 1rem;
 }
 
 select option {
@@ -174,6 +194,10 @@ select option {
 :root[data-theme="light"] select option {
   background-color: #ffffff;
   color: var(--text-primary);
+}
+
+:root[data-theme="light"] input[type="checkbox"] {
+  color-scheme: light;
 }
 
 /*
@@ -338,22 +362,6 @@ button[aria-disabled="true"] {
   font-family: "Geist Mono", monospace;
 }
 
-/* Streamdown ships a chat code block as three nested bordered boxes: an outer
- * container (rounded-xl, border, p-2), a bordered pill around the header
- * controls, and the code area itself (rounded-md, border, p-4). Rendered, that
- * is a box in a box in a box with the padding doubled — the "russian doll".
- *
- * A code block is one thing, so it gets one container. The inner two lose their
- * border, radius and background; the outer keeps them and adopts the app's own
- * radius token. Nothing is hidden and no control is removed — both header
- * buttons stay exactly where they were.
- *
- * Attribute selectors rather than Streamdown's literal class names because
- * those are build output and can be renamed by a version bump; `bg-sidebar`
- * marks the container and `language-*` the code area, which are the two pieces
- * of structure worth relying on. No !important: Tailwind's utilities live in a
- * cascade layer, and an unlayered rule outranks a layered one whatever the
- * specificity says. */
 /* Long unbroken tokens (tool-call IDs, base64, leaked JSON strings) have no
  * whitespace to wrap at, so `white-space: pre-wrap` alone lets them overflow
  * the bubble's right border. overflow-wrap inherits to every child, so one
@@ -362,18 +370,151 @@ button[aria-disabled="true"] {
   overflow-wrap: anywhere;
 }
 
-.chat-message-markdown [class*="bg-sidebar"] [class*="rounded-"] {
+/* Code Dweller owns the presentation. Streamdown owns the Markdown semantics,
+ * streaming, copy/download controls, table actions and Shiki tokenization.
+ * These data-streamdown attributes are its stable public markup hooks. The
+ * same rules apply in chat and in rendered Markdown files/artifacts.
+ *
+ * Code blocks should grow to their contents instead of becoming a full-width
+ * editor for a three-line assertion. Longer blocks still scroll horizontally.
+ * Keep the action buttons accessible without a nested floating toolbar. */
+.dw-markdown-surface [data-streamdown="code-block"] {
+  box-sizing: border-box;
+  inline-size: fit-content;
+  min-inline-size: min(320px, 100%);
+  max-inline-size: 100%;
+  margin-block: 0.65rem;
+  padding: 0;
+  gap: 0;
+  overflow: hidden;
+  border: 1px solid var(--glass-border);
+  border-radius: var(--radius-panel);
+  background: var(--bg-elevated);
+}
+
+.dw-markdown-surface [data-streamdown="code-block-header"] {
+  height: auto;
+  min-height: 36px;
+  padding: 0.55rem 5.5rem 0.55rem 0.85rem;
+  border-bottom: 1px solid var(--glass-border);
+  color: var(--text-secondary);
+  font-size: var(--text-meta);
+  font-weight: 600;
+  letter-spacing: 0.035em;
+  text-transform: uppercase;
+}
+
+.dw-markdown-surface [data-streamdown="code-block-actions"] {
+  top: 0.22rem;
+  right: 0.4rem;
+  padding: 0.15rem;
+  gap: 0.15rem;
+  border: 0;
+  border-radius: var(--radius-control);
+  background: transparent;
+  backdrop-filter: none;
+}
+
+.dw-markdown-surface [data-streamdown="code-block-body"] {
+  min-inline-size: 0;
+  padding: 0.8rem 0.85rem;
   border: 0;
   border-radius: 0;
   background: transparent;
+  color: var(--text-primary);
+  font-size: var(--text-subhead);
+  line-height: 1.65;
 }
 
-.chat-message-markdown [class*="bg-sidebar"] {
-  border-radius: var(--radius-surface);
+.dw-markdown-surface [data-streamdown="code-block-body"] pre {
+  margin: 0;
+  font-family: "Geist Mono", monospace;
+  tab-size: 2;
 }
 
-.chat-message-markdown [class*="language-"] {
+/* Untyped and explicitly plain-text fences remain visibly identified.
+ * Recognizable assertion/panic output is labeled, not passed off as Rust.
+ * Do not add fake syntax colors to diagnostic text. */
+.dw-markdown-surface [data-streamdown="code-block-header"][data-language="text"] > span,
+.dw-markdown-surface [data-streamdown="code-block-header"][data-language="test-output"] > span {
+  font-size: 0;
+}
+
+.dw-markdown-surface [data-streamdown="code-block-header"][data-language="text"] > span::after {
+  content: "Plain text";
+  font-size: var(--text-meta);
+}
+
+.dw-markdown-surface [data-streamdown="code-block-header"][data-language="test-output"] > span::after {
+  content: "Test failure";
+  font-size: var(--text-meta);
+}
+
+.dw-markdown-surface [data-streamdown="code-block"][data-language="test-output"] {
+  border-inline-start: 3px solid var(--status-red);
+}
+
+.dw-markdown-surface [data-streamdown="code-block"][data-language="test-output"]
+  [data-streamdown="code-block-body"] pre code > span::before {
+  display: none;
+}
+
+.dw-markdown-surface [data-streamdown="code-block"][data-language="test-output"]
+  [data-streamdown="code-block-header"] {
+  color: var(--status-red);
+}
+
+/* Tables are data, not simulated code editors. Short tables have no empty
+ * full-width toolbar. The native table controls remain available on hover
+ * and keyboard focus, and full-screen tables keep their own modal layout. */
+.dw-markdown-surface [data-streamdown="table-wrapper"] {
+  position: relative;
+  inline-size: fit-content;
+  max-inline-size: 100%;
+  margin-block: 0.65rem;
   padding: 0;
+  gap: 0;
+  border: 0;
+  border-radius: var(--radius-panel);
+  background: transparent;
+}
+
+.dw-markdown-surface [data-streamdown="table-wrapper"] > div:first-child:not(:last-child) {
+  position: absolute;
+  z-index: 2;
+  top: 0.2rem;
+  right: 0.35rem;
+  padding: 0.15rem;
+  border: 1px solid var(--glass-border);
+  border-radius: var(--radius-control);
+  background: var(--bg-elevated);
+  opacity: 0;
+  transition: opacity 120ms ease;
+}
+
+.dw-markdown-surface [data-streamdown="table-wrapper"]:hover > div:first-child:not(:last-child),
+.dw-markdown-surface [data-streamdown="table-wrapper"]:focus-within > div:first-child:not(:last-child) {
+  opacity: 1;
+}
+
+.dw-markdown-surface [data-streamdown="table-wrapper"] > div:last-child {
+  max-inline-size: 100%;
+  border: 1px solid var(--glass-border);
+  border-radius: var(--radius-panel);
+  background: var(--bg-elevated);
+}
+
+.dw-markdown-surface [data-streamdown="table"] th,
+.dw-markdown-surface [data-streamdown="table"] td {
+  padding: 0.55rem 0.8rem;
+  color: var(--text-primary);
+  font-size: var(--text-body);
+}
+
+@media (hover: none) {
+  .dw-markdown-surface [data-streamdown="table-wrapper"] > div:first-child:not(:last-child) {
+    opacity: 1;
+  }
 }
 
 /* Inline code is sized in `em` at its call site, not here.
@@ -452,6 +593,28 @@ button[aria-disabled="true"] {
   }
 }
 
+@media (prefers-reduced-motion: no-preference) and (forced-colors: none) {
+  .chat-activity-shimmer {
+    background-image: linear-gradient(
+      90deg,
+      var(--text-secondary) 45%,
+      var(--mode-accent) 50%,
+      var(--text-secondary) 55%
+    );
+    background-size: 300% 100%;
+    background-repeat: no-repeat;
+    background-clip: text;
+    color: transparent;
+    animation: chat-activity-sweep 4.5s linear infinite;
+  }
+}
+
+@keyframes chat-activity-sweep {
+  /* The highlight is fully outside the text at both ends, so reset is invisible. */
+  from { background-position: 86% 0; }
+  to { background-position: 14% 0; }
+}
+
 @keyframes pulse-glow {
   0%,
   100% {
@@ -505,6 +668,92 @@ button[aria-disabled="true"] {
   mask-image: linear-gradient(to bottom, transparent 0%, black 32px);
 }
 
+/* Image-viewer Cave Painting captures should contain the scene, not tooltips
+   that are portalled outside the viewer at document.body level. */
+body:has([data-shared-image-viewer][data-painting-capture="true"]) [data-title-tooltip],
+body:has([data-shared-image-viewer][data-painting-capture="true"]) [data-help-tooltip] {
+  visibility: hidden;
+}
+
+/* Generated map places use a compact label, not generic orange pins.
+   Ratings are shown only when supplied with the map data. */
+.cd-map-place-marker {
+  position: relative;
+  min-width: 28px;
+  padding: 5px 8px;
+  border: 1px solid #96a5b7;
+  border-radius: 999px;
+  color: #f5f7fa;
+  background: #121b2a;
+  box-shadow: 0 2px 7px #07122299;
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.2;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.cd-map-place-marker:hover,
+.cd-map-place-marker:focus-visible,
+.cd-map-place-marker[aria-pressed="true"] {
+  background: #253b55;
+  border-color: #e3ebf5;
+  outline: 2px solid #dce9ff;
+  outline-offset: 2px;
+}
+.cd-map-place-marker::after {
+  content: "";
+  position: absolute;
+  width: 6px;
+  height: 6px;
+  left: calc(50% - 3px);
+  bottom: -4px;
+  background: inherit;
+  border-right: 1px solid #96a5b7;
+  border-bottom: 1px solid #96a5b7;
+  transform: rotate(45deg);
+}
+
+/* Attribution is still one click away, with provider links intact. Keep
+   MapLibre's native compact disclosure dark in both inline and modal maps. */
+.cd-caveman-map .maplibregl-ctrl-attrib.maplibregl-compact {
+  background: #172438;
+  color: #e1e9f4;
+  border: 1px solid #536780;
+  box-shadow: 0 2px 10px #07122288;
+}
+.cd-caveman-map .maplibregl-ctrl-attrib a {
+  color: #b5d3fd;
+}
+.cd-caveman-map .maplibregl-ctrl-attrib .maplibregl-ctrl-attrib-button {
+  background-color: #172438;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24' fill='none' stroke='%23e1e9f4' stroke-width='2'%3E%3Ccircle cx='12' cy='12' r='9'/%3E%3Cpath d='M12 11v6m0-10v2'/%3E%3C/svg%3E");
+}
+.cd-caveman-map .maplibregl-ctrl-attrib .maplibregl-ctrl-attrib-button:hover {
+  background-color: #293b55;
+}
+
+/* OpenUI's image gallery portals to document.body, outside its chat surface.
+   Override only the viewer sizing; retain the vendor gallery interactions. */
+.openui-gallery__modal .openui-gallery__modal-content {
+  width: min(94vw, 1800px);
+  max-width: none;
+  height: min(92vh, 1300px);
+  max-height: none;
+}
+
+.openui-gallery__modal .openui-gallery__modal-carousel {
+  max-width: min(100%, 1000px);
+}
+
+@media (max-width: 768px) {
+  .openui-gallery__modal .openui-gallery__modal-content {
+    width: 100%;
+    height: 100%;
+    border-radius: 0;
+  }
+}
+
 /* Preserve search, selection and disclosure state while skipping offscreen
    layout and paint. Measured heights are remembered by the browser; a live
    response always uses its real size for send-time anchoring and following. */
@@ -536,6 +785,53 @@ button[aria-disabled="true"] {
     animation-iteration-count: 1 !important;
     scroll-behavior: auto !important;
     transition-duration: 0.001ms !important;
+  }
+}
+
+/* Leave the new-session surface transparent so the parent workspace's
+   --bg-base follows every theme. Only the artwork receives depth effects. */
+.new-session-artwork {
+  position: relative;
+  isolation: isolate;
+}
+
+.new-session-artwork::before,
+.new-session-artwork::after {
+  content: "";
+  position: absolute;
+  z-index: -1;
+  pointer-events: none;
+}
+
+.new-session-artwork::before {
+  inset: 23% 4% 19% 44%;
+  background: radial-gradient(ellipse 52% 37% at 65% 68%, rgba(210, 91, 30, 0.13), rgba(156, 60, 19, 0.035) 54%, transparent 86%);
+  filter: blur(12px);
+}
+
+.new-session-artwork::after {
+  inset: 8% 5% 28%;
+  background: radial-gradient(ellipse 70% 70% at 50% 57%, rgba(0, 0, 0, 0.4), transparent 82%);
+  filter: blur(9px);
+}
+
+.new-session-artwork-cave {
+  filter: drop-shadow(0 5px 8px rgba(0, 0, 0, 0.31));
+}
+
+.new-session-artwork-wordmark {
+  filter: drop-shadow(0 3px 5px rgba(0, 0, 0, 0.22));
+}
+
+@media (forced-colors: active) {
+  .new-session-artwork::before,
+  .new-session-artwork::after {
+    display: none;
+  }
+
+  .new-session-artwork-cave,
+  .new-session-artwork-wordmark {
+    filter: none;
   }
 }
 

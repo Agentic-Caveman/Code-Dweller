@@ -326,26 +326,19 @@ pub(crate) fn resolve_local_reasoning_capability(
         .unwrap_or_else(|| "reasoning_effort".to_string());
     let default_value = static_effort.and_then(|effort| effort.default_value.clone());
 
-    let mut static_values = static_effort
+    let static_values = static_effort
         .map(|effort| effort.values.clone())
         .unwrap_or_default();
-    // When the runtime asserts support but static inspection is blind, the
-    // standard vocabulary becomes the probe candidate set (still filtered by
-    // actual acceptance below — never exposed merely because we know it).
-    if static_values.is_empty() && caps_support_effort {
-        static_values = REASONING_EFFORT_VOCAB.iter().map(|value| value.to_string()).collect();
-    }
-
+    // Provider-generic candidates are used only for runtime probes. They are
+    // never exposed unless a validating template probe accepts them.
+    let probe_candidates = if static_values.is_empty() && caps_support_effort {
+        REASONING_EFFORT_VOCAB.iter().map(|value| value.to_string()).collect::<Vec<_>>()
+    } else { static_values.clone() };
     let values = match probe {
         Some(probe) if probe.available => match probe.validates_effort {
-            // Template validates: runtime acceptance is authoritative.
-            Some(true) => ordered_intersection(&static_values, &probe.accepted_values),
-            // Template ignores the kwarg: acceptance proves nothing, so only
-            // statically-proven values survive.
+            Some(true) => ordered_intersection(&probe_candidates, &probe.accepted_values),
             _ => static_values.clone(),
         },
-        // Probes unavailable (older runtime / endpoint failure): fall back to
-        // whatever static inspection proved, inventing nothing.
         _ => static_values.clone(),
     };
     // A proven default that the runtime rejects is contradictory evidence —
@@ -359,20 +352,12 @@ pub(crate) fn resolve_local_reasoning_capability(
     LocalReasoningCapability { thinking_toggle, effort }
 }
 
-/// Values of `candidates` that `accepted` confirms, ordered by the canonical
-/// vocabulary first so menus read low ? high, with any extra accepted values
-/// (outside the known vocabulary) appended in discovery order.
+/// Intersect runtime-accepted values without imposing Code Dweller's preferred
+/// scale. The loaded template's order and exact strings remain authoritative.
 fn ordered_intersection(candidates: &[String], accepted: &[String]) -> Vec<String> {
-    let mut values: Vec<String> = REASONING_EFFORT_VOCAB
-        .iter()
-        .filter(|value| {
-            let value = value.to_string();
-            candidates.contains(&value) && accepted.contains(&value)
-        })
-        .map(|value| value.to_string())
-        .collect();
+    let mut values = Vec::new();
     for value in candidates {
-        if !values.contains(value) && accepted.contains(value) {
+        if accepted.contains(value) && !values.contains(value) {
             values.push(value.clone());
         }
     }
@@ -651,7 +636,7 @@ mod tests {
             Some("enable_thinking")
         );
         let effort = capability.effort.as_ref().unwrap();
-        assert_eq!(effort.values, vec!["low", "medium", "xhigh"]);
+        assert_eq!(effort.values, vec!["xhigh", "medium", "low"]);
         assert_eq!(effort.default_value.as_deref(), Some("xhigh"));
     }
 
@@ -749,8 +734,8 @@ mod tests {
                 }),
                 effort: Some(EffortControl {
                     kwarg: "reasoning_effort".to_string(),
-                    // Canonical low ? high order regardless of tuple order.
-                    values: vec!["low".into(), "medium".into(), "xhigh".into()],
+                    // Preserve the template tuple order even after a runtime probe.
+                    values: vec!["xhigh".into(), "medium".into(), "low".into()],
                     default_value: Some("xhigh".into()),
                 }),
             }
@@ -786,7 +771,7 @@ mod tests {
             Some(&probe(true, Some(true), &["low", "xhigh"], Some(true))),
         );
         let values = &capability.effort.as_ref().unwrap().values;
-        assert_eq!(values, &vec!["low".to_string(), "xhigh".to_string()]);
+        assert_eq!(values, &vec!["xhigh".to_string(), "low".to_string()]);
         assert!(!values.iter().any(|value| value == "medium"));
         assert!(!values.iter().any(|value| value == "high" || value == "max"));
         // The proven default survives because the runtime accepts it.
@@ -845,6 +830,30 @@ mod tests {
         );
         assert!(capability.thinking_toggle.is_none());
         assert!(capability.effort.is_some());
+    }
+
+    #[test]
+    fn boolean_support_and_nonvalidating_probes_never_invent_a_level_set() {
+        let caps = serde_json::json!({ "supports_reasoning_effort": true });
+        for outcome in [
+            None,
+            Some(probe(false, None, &[], None)),
+            Some(probe(true, Some(false), &["low", "medium", "high", "max"], None)),
+        ] {
+            let capability = resolve_local_reasoning_capability(
+                Some("{{ content }}"), Some(&caps), outcome.as_ref(),
+            );
+            assert!(capability.effort.is_none());
+        }
+    }
+
+    #[test]
+    fn runtime_intersection_keeps_template_order_and_opaque_values() {
+        let candidates = ["Vendor-Exact", "max", "low", "xhigh"]
+            .map(str::to_string);
+        let accepted = ["low", "Vendor-Exact", "max"].map(str::to_string);
+        assert_eq!(ordered_intersection(&candidates, &accepted),
+            vec!["Vendor-Exact", "max", "low"]);
     }
 
     #[test]

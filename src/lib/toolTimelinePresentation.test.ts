@@ -71,8 +71,8 @@ describe("delegation tools read as work in Caveman", () => {
   });
 
   test("a delegation group is named as work, not tool usage", () => {
-    expect(presentGroupTitle([DELEGATE, WAIT], "Used 2 tools", human)).toBe("Worked with delegated tasks");
-    expect(presentGroupTitle([DELEGATE, EDIT], "Used 1 tool / Edited 1 file", human)).toBe("Worked with delegated tasks / Edited 1 file");
+    expect(presentGroupTitle([DELEGATE, WAIT], human)).toBe("Worked with delegated tasks");
+    expect(presentGroupTitle([DELEGATE, EDIT], human)).toBe("Worked with delegated tasks / Edited 1 file");
     expect(presentTaskWorkLabel(3, human)).toBe("Work · 3 steps");
   });
 });
@@ -84,7 +84,7 @@ describe("Agentic names workers and their phase", () => {
       .toBe("Started RESEARCH worker — Survey");
     expect(presentToolTitle(READ, "", operational)).toBe("CODING 1 · result inspected");
     expect(presentToolTitle(ACCEPT, "", operational)).toBe("CODING 1 · accepted into Main workspace");
-    expect(presentGroupTitle([DELEGATE], "Used 1 tool", operational)).toBe("Coordinated workers");
+    expect(presentGroupTitle([DELEGATE], operational)).toBe("Coordinated workers");
     expect(presentTaskWorkLabel(1, operational)).toBe("Task work · 1 action");
   });
 
@@ -97,9 +97,28 @@ describe("Agentic names workers and their phase", () => {
 describe("Code keeps the exact technical record", () => {
   test("headline, group and block labels are the canonical ones", () => {
     expect(presentToolTitle(ACCEPT, ACCEPT.target.summary!, technical)).toBe(ACCEPT.target.summary!);
-    expect(presentGroupTitle([DELEGATE], "Used 1 tool", technical)).toBe("Used 1 tool");
+    expect(presentGroupTitle([DELEGATE], technical)).toBe("1 other action");
     expect(presentTaskWorkLabel(2, technical)).toBe("Task work · 2 tool calls");
     expect(technicalDetailsLabel(technical)).toBe("Raw");
+  });
+});
+
+describe("tool group summary", () => {
+  test("aggregates distinct unrecognized tools without repeating a generic label", () => {
+    const tools = [
+      call("list_directory", "Listed project"),
+      call("list_directory", "Listed models"),
+      ...Array.from({ length: 8 }, (_, index) => call(`mcp_extension_${index}`, `Called extension ${index}`)),
+    ];
+    expect(presentGroupTitle(tools, technical)).toBe("Listed 2 folders / 8 other actions");
+    expect(presentGroupTitle(tools, human)).toBe("Listed 2 folders / 8 other actions");
+    expect(presentGroupTitle(tools, technical)).not.toContain("Used 1 tool");
+  });
+
+  test("retains a single unknown action and recognized action counts", () => {
+    expect(presentGroupTitle([call("query_memory", "Queried memory")], technical)).toBe("1 other action");
+    expect(presentGroupTitle([EDIT, call("query_memory", "Queried memory")], technical))
+      .toBe("Edited 1 file / 1 other action");
   });
 });
 

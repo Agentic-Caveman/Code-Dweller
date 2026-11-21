@@ -7,6 +7,7 @@ import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import { planProjectionForSession, usePlanArtifactStore } from "../stores/planArtifactStore";
 import { useChatHistoryStoreForSurface, useOptionalChatHistoryStore } from "../stores/chatHistoryContext";
 import { codeModeReadOutputArtifact } from "../ipc/codeMode";
+import { describeError } from "../lib/describeError";
 import type { AgentRunSource } from "../ipc/agentRuns";
 import { artifactOpenExternal, artifactPreviewOpen } from "../ipc/artifactPreview";
 import { resolveArtifactCitation } from "../lib/artifactCitation";
@@ -118,8 +119,10 @@ function openArtifactSourceLink(
 export function DeliverableCard({
   artifact,
   presentation = "full",
+  sessionId,
 }: {
   artifact: DeliverableArtifact;
+  sessionId?: string | null;
   /**
    * simple (Caveman): the result and how to look at it. workflow (Agentic):
    * plus its type. full (Code): plus the system-browser escape hatch. The
@@ -130,7 +133,7 @@ export function DeliverableCard({
   // The card also renders outside a session surface; the Browser action then
   // simply has no session to open in.
   const ownerStore = useOptionalChatHistoryStore();
-  const ownerSessionId = ownerStore?.getState().sessionId ?? null;
+  const ownerSessionId = sessionId === undefined ? (ownerStore?.getState().sessionId ?? null) : sessionId;
   const displayable = isDisplayableDeliverable(artifact);
   const [content, setContent] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -142,14 +145,23 @@ export function DeliverableCard({
     let cancelled = false;
     setLoading(true);
     setError(null);
-    codeModeReadOutputArtifact(artifact.path)
+    if (!ownerSessionId) {
+      setContent(null);
+      setError("Preview unavailable: no owning session is selected.");
+      setLoading(false);
+      return;
+    }
+    codeModeReadOutputArtifact(artifact.path, ownerSessionId)
       .then((file) => {
         if (cancelled) return;
         setContent(file.tooLarge ? null : file.content);
         if (file.tooLarge) setError(file.message ?? "File too large to preview.");
       })
-      .catch(() => {
-        if (!cancelled) setError("Preview unavailable — use “Reveal” to open the file.");
+      .catch((caught) => {
+        if (!cancelled) {
+          setContent(null);
+          setError(`Preview unavailable: ${describeError(caught)}. Use “Reveal” to open the file.`);
+        }
       })
       .finally(() => {
         if (!cancelled) setLoading(false);
@@ -157,7 +169,7 @@ export function DeliverableCard({
     return () => {
       cancelled = true;
     };
-  }, [artifact.path, displayable]);
+  }, [artifact.path, displayable, ownerSessionId]);
 
   const reveal = () => void revealItemInDir(artifact.path).catch(() => undefined);
   const openInEditor = () => {
@@ -511,7 +523,7 @@ export function ArtifactsTab() {
         ) : null}
         {activeTab?.kind === "deliverable" && activeTab.deliverable ? (
           <div data-testid="deliverables-section">
-            <DeliverableCard artifact={activeTab.deliverable} presentation={artifactPresentation} />
+            <DeliverableCard artifact={activeTab.deliverable} presentation={artifactPresentation} sessionId={activeSessionId} />
           </div>
         ) : null}
         {navigationError ? <p role="alert" className="text-xs text-[var(--accent-red,#d9534f)]">{navigationError}</p> : null}

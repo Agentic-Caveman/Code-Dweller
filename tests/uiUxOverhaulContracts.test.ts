@@ -9,6 +9,7 @@ const chatHistoryStoreSource = readFileSync(new URL("../src/stores/chatHistorySt
 const modeThemeSource = readFileSync(new URL("../src/lib/modeTheme.ts", import.meta.url), "utf8");
 const bootTsSource = readFileSync(new URL("../src/ipc/boot.ts", import.meta.url), "utf8");
 const bootRsSource = readFileSync(new URL("../src-tauri/src/boot.rs", import.meta.url), "utf8");
+const inferenceRsSource = readFileSync(new URL("../src-tauri/src/inference.rs", import.meta.url), "utf8");
 const toolTimelineSource = readFileSync(new URL("../src/components/chat/ToolTimelineBlock.tsx", import.meta.url), "utf8");
 const permissionPromptSource = readFileSync(new URL("../src/components/PermissionPrompt.tsx", import.meta.url), "utf8");
 const activeModelIndicatorSource = readFileSync(new URL("../src/components/ActiveModelIndicator.tsx", import.meta.url), "utf8");
@@ -119,8 +120,10 @@ describe("Phase 1 truth wiring", () => {
     expect(appSource).not.toContain("preferences?.agentViewportOpenByDefault");
     expect(appSource).toContain("preferences?.autoCompactAt75");
     expect(chatHistoryStoreSource).toContain("usePreferencesStore");
-    expect(chatHistoryStoreSource).toContain("autoCompactAt75");
-    expect(chatHistoryStoreSource).toContain('runCompact("auto"');
+    // The renderer no longer decides compaction. Rust owns the threshold and
+    // its execution boundary; the chat store only reports live meter data.
+    expect(inferenceRsSource).toContain("crate::boot::auto_compact_threshold_percent(paths)");
+    expect(chatHistoryStoreSource).not.toContain("onPressureBoundary:");
   });
 
   test("Ctrl+N is a wired Windows shortcut for creating a new session", () => {
@@ -146,9 +149,9 @@ describe("Phase 2 token system", () => {
     // The eight-step scale replaced --font-display/body/ui/label. Each step is
     // a multiple of --ui-scale, which is what makes density resize the whole
     // interface instead of the four tokens almost nothing used to read.
-    expect(appCssSource).toContain("--text-micro: calc(10px * var(--ui-scale, 1))");
-    expect(appCssSource).toContain("--text-body: calc(14px * var(--ui-scale, 1))");
-    expect(appCssSource).toContain("--text-display: calc(20px * var(--ui-scale, 1))");
+    expect(appCssSource).toContain("--text-micro: calc(12px * var(--ui-scale, 1))");
+    expect(appCssSource).toContain("--text-body: calc(16px * var(--ui-scale, 1))");
+    expect(appCssSource).toContain("--text-display: calc(32px * var(--ui-scale, 1))");
     expect(appCssSource).not.toContain("--font-body: 14px");
     // The ramp was dimmed off near-white toward the Ayu register. Muted moved
     // only enough to keep the warm cast consistent — it holds the same 4.3:1
@@ -301,12 +304,15 @@ describe("Phase 6 motion and layout reflow", () => {
     expect(appSource).toContain('const contentLeft = "var(--chat-reflow-left)"');
     expect(appSource).toContain("style={{ left: contentLeft }}");
     expect(appSource).toContain("right-[var(--chat-reflow-right)]");
-    expect(appSource).not.toContain("<AnimatePresence initial={false}>");
+    // Shared popover animations are still valid; only legacy dock chrome is gone.
     expect(appSource).not.toContain("<DockedPanel");
   });
 
   test("permission prompt is scoped to its own re-entrant chat surface", () => {
-    expect(permissionPromptSource).toContain('closest<HTMLElement>("[data-chat-surface]")');
+    // The prompt now reads its owner from the re-entrant ChatSurface store
+    // provider rather than crawling the DOM for the closest surface.
+    expect(permissionPromptSource).toContain("useChatHistoryStoreForSurface");
+    expect(permissionPromptSource).toContain("data-permission-session-id={activeRequest.sessionId}");
     expect(permissionPromptSource).toContain("left-[var(--chat-reflow-left)]");
     expect(permissionPromptSource).toContain("right-[var(--chat-reflow-right)]");
     expect(permissionPromptSource).toContain("px-[clamp(12px,3vw,48px)]");

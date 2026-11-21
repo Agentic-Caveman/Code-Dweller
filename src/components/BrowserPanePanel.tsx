@@ -1,19 +1,17 @@
-import { listen } from "@tauri-apps/api/event";
+import { emit, listen } from "@tauri-apps/api/event";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import {
   ArrowLeft,
   ArrowRight,
-  ExternalLink,
   MousePointerSquareDashed,
   Pencil,
   Plus,
   RotateCw,
   X,
 } from "lucide-react";
-import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import {
   browserPaneCloseTab,
-  browserPaneFocus,
   browserPaneHistory,
   browserPaneMouse,
   browserPaneNavigate,
@@ -36,10 +34,19 @@ import {
   type PaneState,
   type PickedElement,
 } from "../ipc/browserPane";
+import {
+  BrowserPaneInputQueue,
+  mouseButtonTransitions,
+  mouseModifierMask,
+  WheelDeltaAccumulator,
+  type BrowserPaneInput,
+  type BrowserPaneMouseInput,
+} from "../lib/browserPaneInput";
 import { useChatHistoryStoreForSurface } from "../stores/chatHistoryContext";
 import { uiModelActionSessionId } from "../stores/chatHistoryStore";
 import { subscribeBrowserLocalOpen, takeBrowserLocalOpen } from "../lib/browserLocalOpen";
 import { nativeSurfacesSuppressed, subscribeNativeSuppression } from "../lib/nativeOverlaySuppression";
+import { useBrowserActivityStore } from "../stores/browserActivityStore";
 
 const EMPTY: PaneState = { open: false, tabs: [], activeId: null };
 
@@ -88,19 +95,25 @@ function tabLabel(tab: { title: string; url: string }): string {
  */
 export function BrowserPanePanel({
   isActive = true,
-  onPopOut,
   onDock,
-  onClose,
+  ownerSessionIdOverride,
 }: {
   isActive?: boolean;
-  onPopOut?: () => void;
-  onDock?: () => void;
-  onClose?: () => void;
+  onDock?: () => Promise<void>;
+  /** Detached windows know their owner before chat history hydration. */
+  ownerSessionIdOverride?: string | null;
 } = {}) {
   const chatStore = useChatHistoryStoreForSurface();
-  const ownerSessionId = chatStore(uiModelActionSessionId);
+  const sessionFromStore = chatStore(uiModelActionSessionId);
+  const ownerSessionId = ownerSessionIdOverride ?? sessionFromStore;
   const holeRef = useRef<HTMLDivElement | null>(null);
+  const addressRef = useRef<HTMLInputElement | null>(null);
+  const lastMouseFailure = useRef("");
   const ownedRef = useRef(false);
+  const pressedButtonsRef = useRef(0);
+  const pressedTabIdRef = useRef<number | null>(null);
+  const capturedPointerIdRef = useRef<number | null>(null);
+  const wheelDeltaRef = useRef(new WheelDeltaAccumulator());
   const lastSentRef = useRef("");
   // Read live, never cached: the embedded browser is positioned in physical
   // pixels, and `devicePixelRatio` carries both the monitor's scale factor and
@@ -110,16 +123,48 @@ export function BrowserPanePanel({
   const readDpr = () => window.devicePixelRatio || 1;
   const windowLabel = useRef(getCurrentWebviewWindow().label);
   const paneId = ownerSessionId ?? ["unowned-browser", windowLabel.current].join(":");
+  const paneStateOwnerRef = useRef<string | null>(paneId);
+  if (paneStateOwnerRef.current !== paneId) paneStateOwnerRef.current = null;
   const [state, setState] = useState<PaneState>(EMPTY);
   const [address, setAddress] = useState("");
+  const [docking, setDocking] = useState(false);
+  const [dockError, setDockError] = useState<string | null>(null);
+  const [navigationError, setNavigationError] = useState<string | null>(null);
+  const [openAttempt, setOpenAttempt] = useState(0);
   const [editing, setEditing] = useState(false);
   const [picking, setPicking] = useState(false);
   const [inking, setInking] = useState(false);
   const [picked, setPicked] = useState<PickedElement | null>(null);
   const suppressed = useSyncExternalStore(subscribeNativeSuppression, nativeSurfacesSuppressed);
   const visible = isActive && !suppressed;
+  const shouldBeVisibleRef = useRef(visible);
+  shouldBeVisibleRef.current = visible;
 
   const active = state.tabs.find((tab) => tab.active) ?? null;
+  const inputQueueOwner = useMemo(() => {
+    const tabIdRef = { current: null as number | null };
+    const queue = new BrowserPaneInputQueue(
+      (input: BrowserPaneInput) => input.kind === "context-menu"
+        ? browserPaneContextMenu(paneId, input.x, input.y, input.tabId)
+        : browserPaneMouse(
+          paneId, input.kind, input.x, input.y, input.wheel, input.buttons, input.tabId, input.modifiers,
+        ),
+      () => tabIdRef.current,
+      (error, input) => {
+        const message = error instanceof Error ? error.message
+          : typeof error === "object" && error !== null && "message" in error
+            ? String(error.message) : String(error);
+        if (lastMouseFailure.current === message) return;
+        lastMouseFailure.current = message;
+        console.error("[browser-pane] native mouse forwarding failed", {
+          paneId, kind: input.kind, error: message,
+        });
+      },
+    );
+    return { paneId, tabIdRef, queue };
+  }, [paneId]);
+  inputQueueOwner.tabIdRef.current = paneStateOwnerRef.current === paneId ? active?.id ?? null : null;
+  const inputQueue = inputQueueOwner.queue;
 
   const rect = useCallback(() => {
     const node = holeRef.current;
@@ -155,36 +200,129 @@ export function BrowserPanePanel({
   openPendingLocalRef.current = openPendingLocal;
   useEffect(() => subscribeBrowserLocalOpen(() => void openPendingLocalRef.current()), []);
 
+  // A failed transfer may have moved native ownership before its readiness
+  // acknowledgement was lost. Explicit rollback reopens the original host.
+  useEffect(() => {
+    const subscription = listen<{ paneId: string; windowLabel: string }>("browser-panel-retry-open", ({ payload }) => {
+      if (payload.paneId === paneId && payload.windowLabel === windowLabel.current) {
+        setOpenAttempt((attempt) => attempt + 1);
+      }
+    });
+    return () => { void subscription.then((unlisten) => unlisten()).catch(() => undefined); };
+  }, [paneId]);
+
   // Workspace tabs stay mounted while inactive. Release the native surface
   // whenever this tab is hidden, but retain its pages for the next activation.
   useEffect(() => {
     if (!visible) return;
     let cancelled = false;
+    let frame = 0;
     const label = windowLabel.current;
-    void (async () => {
+    const start = () => {
+      if (cancelled) return;
       const bounds = rect();
-      if (!bounds) return;
+      if (!bounds) {
+        // A newly docked workspace surface may mount before its split group
+        // has received its first measurable size. The old one-shot return
+        // meant no browser open and no readiness event, so Dock hung forever.
+        frame = requestAnimationFrame(start);
+        return;
+      }
+      void (async () => {
       try {
         const next = await browserPaneOpen(paneId, label, bounds);
         if (cancelled) return;
         ownedRef.current = true;
-        await browserPaneSetVisible(paneId, true);
+        await browserPaneSetVisible(paneId, true, label);
         if (cancelled) return;
+        paneStateOwnerRef.current = paneId;
+        const previous = useBrowserActivityStore.getState().bySession[paneId];
+        if (previous?.lastError) {
+          useBrowserActivityStore.getState().record({ ...previous, lastError: null });
+        }
         setState(next);
+        const selected = next.tabs.find((tab) => tab.active);
+        setAddress(selected && selected.url !== "about:blank" ? selected.url : "");
+        // The old host must not be discarded until the replacement has
+        // actually completed its native WebView2 rehost. The workstation
+        // controller uses this acknowledgement to finish Detach/Dock.
+        await emit("browser-panel-host-ready", { paneId, windowLabel: label });
         await openPendingLocalRef.current();
-      } catch {
+      } catch (error) {
         ownedRef.current = false;
+        if (!cancelled) {
+          const message = error instanceof Error ? error.message : String(error);
+          const previous = useBrowserActivityStore.getState().bySession[paneId];
+          useBrowserActivityStore.getState().record({
+            sessionId: paneId,
+            activeCalls: previous?.activeCalls ?? 0,
+            used: previous?.used ?? false,
+            lastError: message,
+          });
+          console.error("[browser-pane] native host initialization failed", {
+            paneId, windowLabel: label, error,
+          });
+          // A failed native rehost must abort the detach/dock transaction.
+          // Otherwise the panel controller waits for a success event that
+          // will never arrive, while the receiving Browser looks empty.
+          void emit("browser-panel-host-failed", {
+            paneId,
+            windowLabel: label,
+            error: error instanceof Error ? error.message : String(error),
+          }).catch(() => undefined);
+        }
       }
-    })();
+      })();
+    };
+    frame = requestAnimationFrame(start);
     return () => {
       cancelled = true;
+      cancelAnimationFrame(frame);
       ownedRef.current = false;
       lastSentRef.current = "";
       // Hide, do not close. Switching viewport tabs must not throw away the
       // pages you had open — the host and its tabs stay alive underneath.
-      void browserPaneSetVisible(paneId, false).catch(() => undefined);
+      void browserPaneSetVisible(paneId, false, label).catch(() => undefined);
     };
-  }, [paneId, rect, visible]);
+  }, [paneId, rect, visible, openAttempt]);
+
+  // A late hide from a previous React effect (notably after HMR or a
+  // detach/dock) can land AFTER the replacement's visible=true command.
+  // Then the address bar still has the live page but the composition surface
+  // is blank. Reconcile the native hidden flag while this browser is on
+  // screen. Never expose a browser behind an intentional modal suppression.
+  useEffect(() => {
+    if (!visible) return;
+    let disposed = false;
+    let inFlight = false;
+    const reconcile = async (forceRepaint = false) => {
+      if (inFlight || !ownedRef.current || !shouldBeVisibleRef.current || disposed) return;
+      inFlight = true;
+      try {
+        const native = await browserPaneState(paneId);
+        if (native.open && (native.hidden === true || forceRepaint) && !disposed &&
+            shouldBeVisibleRef.current && ownedRef.current) {
+          await browserPaneSetVisible(paneId, true, windowLabel.current);
+          if (!disposed) setState(await browserPaneState(paneId));
+        }
+      } catch (error) {
+        if (!disposed) console.warn("[browser-pane] visibility reconciliation failed", error);
+      } finally {
+        inFlight = false;
+      }
+    };
+    const interval = globalThis.setInterval(() => void reconcile(), 2000);
+    // A retained DirectComposition controller can lose its visible frame
+    // during a window/display transition without changing pane.hidden.
+    // Reapplying its layout on focus is safe and does not reset navigation.
+    const onFocus = () => void reconcile(true);
+    window.addEventListener?.("focus", onFocus);
+    return () => {
+      disposed = true;
+      globalThis.clearInterval(interval);
+      window.removeEventListener?.("focus", onFocus);
+    };
+  }, [paneId, visible]);
 
   // Follow the hole every frame. Enumerating the events that move it does not
   // work: panel resize writes sibling styles directly, so a pushed panel moves
@@ -203,7 +341,7 @@ export function BrowserPanePanel({
       if (key === lastSentRef.current || inFlight) return;
       lastSentRef.current = key;
       inFlight = true;
-      void browserPaneSetBounds(paneId, bounds)
+      void browserPaneSetBounds(paneId, bounds, windowLabel.current)
         .catch(() => {
           lastSentRef.current = "";
         })
@@ -221,8 +359,11 @@ export function BrowserPanePanel({
   // The page owns the address, not the text box: redirects and link clicks
   // change it without the frontend asking.
   useEffect(() => {
-    const pending = listen<{ paneId: string; tabId: number }>(BROWSER_PANE_NAVIGATED, (event) => {
+    const pending = listen<{ paneId: string; tabId: number; navigationError?: string | null }>(BROWSER_PANE_NAVIGATED, (event) => {
       if (event.payload?.paneId !== paneId) return;
+      if (Object.prototype.hasOwnProperty.call(event.payload, "navigationError")) {
+        setNavigationError(event.payload.navigationError ?? null);
+      }
       void browserPaneState(paneId)
         .then((next) => {
           setState(next);
@@ -269,7 +410,7 @@ export function BrowserPanePanel({
     };
   }, [paneId]);
 
-  const toLocal = useCallback((event: React.PointerEvent | React.WheelEvent) => {
+  const toLocal = useCallback((event: { clientX: number; clientY: number }) => {
     const node = holeRef.current;
     if (!node) return { x: 0, y: 0 };
     const r = node.getBoundingClientRect();
@@ -279,6 +420,144 @@ export function BrowserPanePanel({
       y: Math.round((event.clientY - r.top) * dpr),
     };
   }, []);
+
+  const enqueueMouse = useCallback((
+    kind: BrowserPaneMouseInput["kind"],
+    x: number,
+    y: number,
+    wheel = 0,
+    buttons = 0,
+    modifiers = 0,
+    tabId = inputQueueOwner.tabIdRef.current,
+  ) => {
+    if (tabId === null) return;
+    const input: BrowserPaneMouseInput = { kind, tabId, x, y, wheel, buttons, modifiers };
+    void inputQueue.enqueue(input);
+  }, [inputQueue]);
+
+  const enqueueContextMenu = useCallback((tabId: number, x: number, y: number) => {
+    const input: BrowserPaneInput = { kind: "context-menu", tabId, x, y };
+    void inputQueue.enqueue(input);
+  }, [inputQueue]);
+
+  const releasePointerCapture = useCallback((pointerId = capturedPointerIdRef.current) => {
+    if (pointerId === null || capturedPointerIdRef.current !== pointerId) return;
+    capturedPointerIdRef.current = null;
+    try {
+      const node = holeRef.current;
+      if (node?.hasPointerCapture?.(pointerId)) node.releasePointerCapture?.(pointerId);
+    } catch {
+      // Pointer capture can already be released by the browser during teardown.
+    }
+  }, []);
+
+  const cancelPointer = useCallback((
+    pointerId: number,
+    tabId = pressedTabIdRef.current ?? inputQueueOwner.tabIdRef.current,
+  ) => {
+    if (capturedPointerIdRef.current !== pointerId && pressedButtonsRef.current === 0) return;
+    pressedButtonsRef.current = 0;
+    pressedTabIdRef.current = null;
+    wheelDeltaRef.current.reset();
+    releasePointerCapture(pointerId);
+    if (tabId !== null) enqueueMouse("cancel", 0, 0, 0, 0, 0, tabId);
+  }, [enqueueMouse, releasePointerCapture]);
+
+  useEffect(() => {
+    inputQueue.activate();
+    inputQueueOwner.tabIdRef.current = paneStateOwnerRef.current === paneId ? active?.id ?? null : null;
+    return () => {
+      const tabId = pressedTabIdRef.current ?? inputQueueOwner.tabIdRef.current;
+      const finalCancel = pressedButtonsRef.current !== 0 && tabId !== null
+        ? { kind: "cancel" as const, tabId, x: 0, y: 0, wheel: 0, buttons: 0, modifiers: 0 }
+        : undefined;
+      pressedButtonsRef.current = 0;
+      pressedTabIdRef.current = null;
+      inputQueueOwner.tabIdRef.current = null;
+      wheelDeltaRef.current.reset();
+      releasePointerCapture();
+      inputQueue.dispose(finalCancel);
+    };
+  }, [inputQueueOwner, releasePointerCapture]);
+
+  useEffect(() => {
+    if (visible) return;
+    const tabId = pressedTabIdRef.current ?? inputQueueOwner.tabIdRef.current;
+    if (pressedButtonsRef.current !== 0 && tabId !== null) {
+      pressedButtonsRef.current = 0;
+      pressedTabIdRef.current = null;
+      enqueueMouse("cancel", 0, 0, 0, 0, 0, tabId);
+    }
+    wheelDeltaRef.current.reset();
+    releasePointerCapture();
+  }, [enqueueMouse, inputQueueOwner, releasePointerCapture, visible]);
+
+  const previousTabIdRef = useRef<number | null>(active?.id ?? null);
+  const previousPaneIdRef = useRef(paneId);
+  useEffect(() => {
+    const currentTabId = active?.id ?? null;
+    if (previousPaneIdRef.current !== paneId) {
+      previousPaneIdRef.current = paneId;
+      previousTabIdRef.current = currentTabId;
+      return;
+    }
+    const previousTabId = previousTabIdRef.current;
+    previousTabIdRef.current = currentTabId;
+    if (previousTabId !== null && previousTabId !== currentTabId && pressedButtonsRef.current !== 0) {
+      pressedButtonsRef.current = 0;
+      pressedTabIdRef.current = null;
+      wheelDeltaRef.current.reset();
+      releasePointerCapture();
+      enqueueMouse("cancel", 0, 0, 0, 0, 0, previousTabId);
+    }
+  }, [active?.id, enqueueMouse, paneId, releasePointerCapture]);
+
+  const cancelHeldButtons = useCallback(() => {
+    if (pressedButtonsRef.current === 0) return;
+    const tabId = pressedTabIdRef.current ?? inputQueueOwner.tabIdRef.current;
+    pressedButtonsRef.current = 0;
+    pressedTabIdRef.current = null;
+    wheelDeltaRef.current.reset();
+    releasePointerCapture();
+    if (tabId !== null) enqueueMouse("cancel", 0, 0, 0, 0, 0, tabId);
+  }, [enqueueMouse, inputQueueOwner, releasePointerCapture]);
+
+  const handleWheel = useCallback((event: WheelEvent) => {
+    event.preventDefault();
+    const { x, y } = toLocal(event);
+    const bounds = holeRef.current?.getBoundingClientRect();
+    const modifiers = mouseModifierMask(event);
+    // WebView2 wants 120-unit wheel ticks. DOM pixel deltas are fractional
+    // trackpad motion; the accumulator carries sub-tick remainders forward.
+    const vertical = wheelDeltaRef.current.normalize(-event.deltaY, event.deltaMode, bounds?.height ?? 1, "vertical");
+    const horizontal = wheelDeltaRef.current.normalize(event.deltaX, event.deltaMode, bounds?.width ?? 1, "horizontal");
+    if (vertical !== 0) enqueueMouse("wheel", x, y, vertical, event.buttons, modifiers);
+    if (horizontal !== 0) enqueueMouse("hwheel", x, y, horizontal, event.buttons, modifiers);
+  }, [enqueueMouse, toLocal]);
+
+  useEffect(() => {
+    const node = holeRef.current;
+    if (!node) return;
+    node.addEventListener("wheel", handleWheel, { passive: false });
+    return () => node.removeEventListener("wheel", handleWheel);
+  }, [handleWheel]);
+
+  useEffect(() => {
+    // Tauri reports blur when focus moves into the guest WebView2.
+    // Cancel on native window deactivation and keep capture across the handoff.
+    const pending = listen<{ windowLabel: string }>("browser-pane-window-deactivated", ({ payload }) => {
+      if (payload.windowLabel === windowLabel.current) cancelHeldButtons();
+    });
+    const observedDocument = typeof document === "undefined" ? null : document;
+    const onVisibilityChange = () => {
+      if (observedDocument?.visibilityState === "hidden") cancelHeldButtons();
+    };
+    observedDocument?.addEventListener?.("visibilitychange", onVisibilityChange);
+    return () => {
+      void pending.then((unlisten) => unlisten()).catch(() => undefined);
+      observedDocument?.removeEventListener?.("visibilitychange", onVisibilityChange);
+    };
+  }, [cancelHeldButtons]);
 
   // Cave Paintings, drawn inside the page.
   //
@@ -333,6 +612,7 @@ export function BrowserPanePanel({
   const go = useCallback(async () => {
     if (!active) return;
     setEditing(false);
+    setNavigationError(null);
     try {
       // A local path is authorized and served, never handed over as `file://`.
       // Opening one inside the project is silent; outside it, the ordinary
@@ -343,8 +623,8 @@ export function BrowserPanePanel({
         return;
       }
       setState(await browserPaneNavigate(paneId, active.id, address));
-    } catch {
-      /* refusal surfaces as the page not changing */
+    } catch (error) {
+      setNavigationError(error instanceof Error ? error.message : String(error));
     }
   }, [active, address, ownerSessionId, paneId]);
 
@@ -397,32 +677,26 @@ export function BrowserPanePanel({
           <Plus size={12} />
         </button>
         <span className="min-w-0 flex-1" />
-        {onPopOut && (
-          <button type="button" title="Pop out" onClick={onPopOut} className={chip}>
-            <ExternalLink size={12} />
-          </button>
-        )}
         {onDock && (
           <button
             type="button"
             title="Dock"
-            onClick={onDock}
+            disabled={docking}
+            onClick={() => {
+              if (docking) return;
+              setDockError(null);
+              setDocking(true);
+              void onDock().catch((error) => {
+                setDockError(error instanceof Error ? error.message : String(error));
+              }).finally(() => setDocking(false));
+            }}
             className="mono shrink-0 rounded-panel border border-[rgba(var(--mode-accent-rgb),0.28)] px-2 py-1 text-meta font-semibold uppercase text-[var(--mode-accent)]"
           >
-            Dock
-          </button>
-        )}
-        {onClose && (
-          <button
-            type="button"
-            title="Close"
-            onClick={onClose}
-            className={`${chip} hover:text-[var(--status-red)]`}
-          >
-            <X size={12} />
+            {docking ? "Docking…" : "Dock"}
           </button>
         )}
       </div>
+      {dockError && <div role="alert" className="border-b border-[var(--status-red)] px-3 py-2 text-meta text-[var(--status-red)]">Dock failed: {dockError}</div>}
 
       {/* address bar */}
       <div className="flex h-10 shrink-0 items-center gap-2 border-b border-[var(--glass-border)] px-2">
@@ -451,6 +725,7 @@ export function BrowserPanePanel({
           <RotateCw size={12} />
         </button>
         <input
+          ref={addressRef}
           value={address}
           placeholder="Type a URL"
           spellCheck={false}
@@ -531,44 +806,105 @@ export function BrowserPanePanel({
       <div
         ref={holeRef}
         data-browser-hole
-        className="min-h-0 flex-1"
+        className="relative min-h-0 flex-1"
         onPointerMove={(event) => {
           const { x, y } = toLocal(event);
-          void browserPaneMouse(paneId, "move", x, y, 0, event.buttons);
+          const previousButtons = pressedButtonsRef.current;
+          const ownsGesture = pressedTabIdRef.current !== null && previousButtons !== 0;
+          const tabId = ownsGesture ? pressedTabIdRef.current : inputQueueOwner.tabIdRef.current;
+          if (ownsGesture) {
+            for (const kind of mouseButtonTransitions(previousButtons, event.buttons)) {
+              enqueueMouse(kind, x, y, 0, event.buttons, mouseModifierMask(event), tabId);
+            }
+            pressedButtonsRef.current = event.buttons;
+            if (event.buttons === 0) pressedTabIdRef.current = null;
+          }
+          // A held button may have originated outside the hole, or the gesture
+          // may already have been canceled. Forward only hover movement then;
+          // never adopt the OS button mask or synthesize a new down here.
+          enqueueMouse("move", x, y, 0, ownsGesture ? event.buttons : 0, mouseModifierMask(event), tabId);
         }}
         onPointerDown={(event) => {
+          // Keep the app webview from claiming DOM focus; native down focuses
+          // the guest and sends the button atomically on the UI thread.
+          event.preventDefault();
+          // The host can briefly regain focus during the native handoff.
+          addressRef.current?.blur();
+          const existingPointer = capturedPointerIdRef.current;
+          if (existingPointer !== null && existingPointer !== event.pointerId) {
+            cancelPointer(existingPointer);
+          }
+          try {
+            event.currentTarget.setPointerCapture?.(event.pointerId);
+            if (event.currentTarget.hasPointerCapture?.(event.pointerId)) {
+              capturedPointerIdRef.current = event.pointerId;
+            }
+          } catch {
+            // Pointer capture can fail if a browser/OS transition already canceled the pointer.
+          }
           const { x, y } = toLocal(event);
-          void browserPaneFocus(paneId, true);
-          void browserPaneMouse(paneId, event.button === 2 ? "rightdown" : "down", x, y, 0, event.buttons);
+          const previousButtons = pressedButtonsRef.current;
+          const tabId = pressedTabIdRef.current ?? inputQueueOwner.tabIdRef.current;
+          for (const kind of mouseButtonTransitions(previousButtons, event.buttons)) {
+            enqueueMouse(kind, x, y, 0, event.buttons, mouseModifierMask(event), tabId);
+          }
+          pressedButtonsRef.current = event.buttons;
+          if (event.buttons === 0) pressedTabIdRef.current = null;
+          else pressedTabIdRef.current = tabId;
         }}
         onPointerUp={(event) => {
           const { x, y } = toLocal(event);
-          void browserPaneMouse(paneId, event.button === 2 ? "rightup" : "up", x, y, 0, event.buttons);
+          const previousButtons = pressedButtonsRef.current;
+          const tabId = pressedTabIdRef.current ?? inputQueueOwner.tabIdRef.current;
+          for (const kind of mouseButtonTransitions(previousButtons, event.buttons)) {
+            enqueueMouse(kind, x, y, 0, event.buttons, mouseModifierMask(event), tabId);
+          }
+          pressedButtonsRef.current = event.buttons;
+          if (event.buttons === 0) {
+            pressedTabIdRef.current = null;
+            releasePointerCapture(event.pointerId);
+          }
+        }}
+        onPointerCancel={(event) => cancelPointer(event.pointerId)}
+        onLostPointerCapture={(event) => {
+          if (capturedPointerIdRef.current !== event.pointerId) return;
+          if (pressedButtonsRef.current !== 0) cancelPointer(event.pointerId);
+          else capturedPointerIdRef.current = null;
         }}
         onPointerLeave={(event) => {
-          const { x, y } = toLocal(event);
-          void browserPaneMouse(paneId, "leave", x, y);
+          // Pointer capture delivers the eventual up outside the hole. If
+          // capture was lost while pressed, cancel rather than strand a button.
+          if (pressedButtonsRef.current !== 0) {
+            if (capturedPointerIdRef.current === event.pointerId) return;
+            cancelPointer(event.pointerId);
+            return;
+          }
+          // WebView2 LEAVE has no point; do not pass out-of-bounds DOM coords.
+          enqueueMouse("leave", 0, 0);
         }}
         onContextMenu={(event) => {
           // WebView2's own menu is disabled: in composition hosting it places
           // itself from bounds that sit at the window origin, so it opened in
-          // the middle of the app. This one opens where the click landed.
+          // the middle of the app. Our menu is drawn in the GUEST page, whose
+          // CSS viewport can have a different scale than Code Dweller's UI
+          // (DPI, app zoom, WebView2 zoom). Pass the fractional click position
+          // inside the hole and convert using the GUEST viewport dimensions.
           event.preventDefault();
+          const tabId = inputQueueOwner.tabIdRef.current;
           const host = holeRef.current?.getBoundingClientRect();
-          // CSS pixels: the menu is positioned by the page, not by the
-          // controller, and the page thinks in CSS pixels.
-          void browserPaneContextMenu(
-            paneId,
-            Math.round(event.clientX - (host?.left ?? 0)),
-            Math.round(event.clientY - (host?.top ?? 0)),
-          ).catch(() => undefined);
-        }}
-        onWheel={(event) => {
-          const { x, y } = toLocal(event);
-          // WebView2 wants WHEEL_DELTA units, inverted from DOM deltaY.
-          void browserPaneMouse(paneId, "wheel", x, y, Math.round(-event.deltaY), 0);
+          if (tabId === null || !host || host.width <= 0 || host.height <= 0) return;
+          const fraction = (distance: number, length: number) =>
+            Math.min(1, Math.max(0, distance / length));
+          enqueueContextMenu(
+            tabId,
+            fraction(event.clientX - host.left, host.width),
+            fraction(event.clientY - host.top, host.height),
+          );
         }}
       />
+      {navigationError && <div role="alert" className="mx-3 mb-3 rounded-panel border border-red-500/40 bg-[var(--bg-base)] p-3 text-ui text-[var(--text-primary)]">
+        Could not load this page: {navigationError}
+      </div>}
     </section>
   );
 }

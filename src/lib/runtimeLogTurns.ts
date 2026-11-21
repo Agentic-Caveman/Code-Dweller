@@ -143,11 +143,13 @@ function span(activities: RuntimeActivityItem[]): {
  */
 function titleFor(activities: RuntimeActivityItem[]): string {
   if (activities.some(isCancelled)) return "Cancelled";
-  const unresolved = lastMatching(activities, (activity) => needsAttention(activity) || isUnresolvedFailure(activity));
-  if (unresolved) return unresolved.attentionState === "needs_attention" ? "Needs attention" : unresolved.title;
-  if (activities.some(isInterrupted)) return "Interrupted";
+  const attention = lastMatching(activities, needsAttention);
+  if (attention) return lower(attention.attentionState) === "needs_attention" ? "Needs attention" : attention.title;
   const finalization = lastMatching(activities, (activity) => activity.kind === "requestFinalization");
   if (finalization?.taskOutcome) return humanOutcome(finalization.taskOutcome);
+  const unresolved = lastMatching(activities, isUnresolvedFailure);
+  if (unresolved) return unresolved.title;
+  if (activities.some(isInterrupted)) return "Interrupted";
   const answer = activities.find((activity) => activity.kind === "finalAnswer");
   if (answer) return "Final response";
   const tool = activities.find((activity) => activity.kind === "toolExecution");
@@ -164,14 +166,14 @@ function humanOutcome(value: string): string {
 function outcomeFor(activities: RuntimeActivityItem[]): TurnOutcome {
   if (activities.some(isCancelled)) return "cancelled";
   if (activities.some(needsAttention)) return "needs_attention";
-  if (activities.some(isInterrupted)) return "interrupted";
-  if (activities.some(isUnresolvedFailure)) return "failed";
   const terminal = lastMatching(activities, (activity) => activity.kind === "requestFinalization");
   if (terminal?.taskOutcome) {
     const outcome = lower(terminal.taskOutcome);
     if (["failed", "failure", "error", "blocked"].includes(outcome)) return "failed";
     if (["completed", "complete", "success", "succeeded", "done"].includes(outcome)) return "completed";
   }
+  if (activities.some(isInterrupted)) return "interrupted";
+  if (activities.some(isUnresolvedFailure)) return "failed";
   return "unknown";
 }
 

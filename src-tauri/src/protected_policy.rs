@@ -184,7 +184,15 @@ pub struct ProtectedPolicyConfig {
 impl ProtectedPolicyConfig {
     /// Effective policy for a built-in category key (default `prompt`).
     fn builtin(&self, key: &str) -> ProtectedPolicy {
-        self.builtins.get(key).copied().unwrap_or_default()
+        self.builtins.get(key).copied().unwrap_or_else(|| {
+            // FAFO explicitly opts into no-interruption execution. These two
+            // choices are consulted ONLY for a session actually in FAFO.
+            if matches!(key, registry::FAFO_PROGRAM_APPROVAL | registry::FAFO_APPROVED_PROGRAM_RUN) {
+                ProtectedPolicy::AlwaysAllow
+            } else {
+                ProtectedPolicy::Prompt
+            }
+        })
     }
 }
 
@@ -501,6 +509,9 @@ pub fn read_config(paths: &CodeDwellerPaths) -> CommandResult<ProtectedPolicyCon
         (registry::UNKNOWN_EXECUTION, &["unknown_command"][..]),
         (registry::EXTERNAL_IRREVERSIBLE, &["external_irreversible"][..]),
         (registry::ARBITRARY_CODE_EVALUATION, &["arbitrary_code_evaluation"][..]),
+        (registry::UNCONTAINED_EXECUTION, &[][..]),
+        (registry::FAFO_PROGRAM_APPROVAL, &[][..]),
+        (registry::FAFO_APPROVED_PROGRAM_RUN, &[][..]),
     ] {
         let mut policy = merged(key, legacy);
         if registry::is_protected_action(key) && policy == ProtectedPolicy::ReadOnly {
@@ -532,6 +543,18 @@ fn policy_rank(policy: ProtectedPolicy) -> u8 {
 /// without duplicating the built-in key or the default (`prompt`).
 pub fn host_persistence_policy(paths: &CodeDwellerPaths) -> CommandResult<ProtectedPolicy> {
     Ok(read_config(paths)?.builtin("host_persistence"))
+}
+
+/// FAFO-only executable airlock action. Ordinary/manual modes still use Flint's
+/// existing approval semantics and never consult the FAFO override.
+pub(crate) fn fafo_program_policy(
+    paths: &CodeDwellerPaths,
+    key: &str,
+) -> CommandResult<ProtectedPolicy> {
+    if !matches!(key, registry::FAFO_PROGRAM_APPROVAL | registry::FAFO_APPROVED_PROGRAM_RUN) {
+        return Err(CommandError::PermissionFailed("unknown FAFO program policy".into()));
+    }
+    Ok(read_config(paths)?.builtin(key))
 }
 
 fn write_config(paths: &CodeDwellerPaths, config: &ProtectedPolicyConfig) -> CommandResult<()> {
@@ -680,6 +703,25 @@ mod tests {
     use serde_json::json;
     use std::path::PathBuf;
 
+    #[test]
+    fn fafo_program_policy_defaults_and_overrides_are_independent_action_choices() {
+        let mut config = ProtectedPolicyConfig::default();
+        for key in [
+            registry::FAFO_PROGRAM_APPROVAL,
+            registry::FAFO_APPROVED_PROGRAM_RUN,
+        ] {
+            assert_eq!(config.builtin(key), ProtectedPolicy::AlwaysAllow);
+            let definition = registry::protected(key).expect("FAFO program setting is visible");
+            assert!(matches!(definition.kind, registry::PermissionKind::ProtectedAction));
+            assert_eq!(definition.valid_policies, &["always_allow", "prompt", "always_deny"]);
+        }
+        config.builtins.insert(registry::FAFO_PROGRAM_APPROVAL.into(), ProtectedPolicy::AlwaysDeny);
+        config.builtins.insert(registry::FAFO_APPROVED_PROGRAM_RUN.into(), ProtectedPolicy::Prompt);
+        assert_eq!(config.builtin(registry::FAFO_PROGRAM_APPROVAL), ProtectedPolicy::AlwaysDeny);
+        assert_eq!(config.builtin(registry::FAFO_APPROVED_PROGRAM_RUN), ProtectedPolicy::Prompt);
+        assert_eq!(config.builtin(registry::HOST_PERSISTENCE), ProtectedPolicy::Prompt);
+    }
+
     /// In real usage the autonomous gate always returns `prompt_required = true`
     /// for Manual mode, so the ordinary_decision passed to `route_action` is
     /// Prompt. Autonomous/FAFO may pre-approve ordinary actions (Allow). This
@@ -782,8 +824,13 @@ mod tests {
         let config = read_config(&paths).unwrap();
         assert!(config.builtins.is_empty());
         assert!(config.custom.is_empty());
-        assert!(build_view(&config).builtins.iter()
-            .all(|entry| entry.policy == ProtectedPolicy::Prompt));
+        assert!(build_view(&config).builtins.iter().all(|entry| {
+            if matches!(entry.key.as_str(), registry::FAFO_PROGRAM_APPROVAL | registry::FAFO_APPROVED_PROGRAM_RUN) {
+                entry.policy == ProtectedPolicy::AlwaysAllow
+            } else {
+                entry.policy == ProtectedPolicy::Prompt
+            }
+        }));
         for mode in [AutonomousMode::Manual, AutonomousMode::Autonomous, AutonomousMode::Fafo] {
             let ordinary = route_persisted(&paths, &paths.source_root.join("notes.txt"), mode).unwrap();
             assert_eq!(ordinary.policy_decision, ordinary_for_mode(mode));
@@ -813,6 +860,31 @@ mod tests {
         assert_eq!(loaded.custom, entries);
         assert_eq!(host_persistence_policy(&paths).unwrap(), ProtectedPolicy::AlwaysDeny);
         assert_eq!(fs::read(policy_path(&paths)).unwrap(), before);
+    }
+
+    #[test]
+    fn every_registered_protected_policy_survives_reload() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = persisted_paths(temp.path());
+        let definitions = registry::PROTECTED_LOCATIONS.iter().chain(registry::PROTECTED_ACTIONS);
+        for definition in definitions {
+            let view = set_builtin(&paths, definition.key.to_string(), ProtectedPolicy::AlwaysDeny).unwrap();
+            assert_eq!(
+                view.builtins.iter().find(|entry| entry.key == definition.key).unwrap().policy,
+                ProtectedPolicy::AlwaysDeny,
+                "setting {} must immediately reflect the selected policy",
+                definition.key,
+            );
+        }
+        let reloaded = read_config(&paths).unwrap();
+        for definition in registry::PROTECTED_LOCATIONS.iter().chain(registry::PROTECTED_ACTIONS) {
+            assert_eq!(
+                reloaded.builtin(definition.key),
+                ProtectedPolicy::AlwaysDeny,
+                "setting {} must survive a restart",
+                definition.key,
+            );
+        }
     }
 
     #[test]
@@ -1189,6 +1261,26 @@ mod tests {
             ActionOrigin::AgentSubprocess, &config, &paths, PolicyDecision::Allow,
         );
         assert_eq!(allowed.policy_decision, PolicyDecision::Allow);
+    }
+
+    #[test]
+    fn fafo_explicit_unknown_allow_uses_ordinary_run_authority() {
+        let paths = test_paths();
+        let args = command_args("not_a_known_executable --arbitrary-args");
+        let classified = classify_action("run_command", &args, &paths);
+        assert_eq!(classified.action_class, registry::UNKNOWN_EXECUTION);
+        assert!(classified.required_permissions.is_empty());
+        let config = config_with_builtin(registry::UNKNOWN_EXECUTION, ProtectedPolicy::AlwaysAllow);
+        let allowed = route_action(
+            &classified, "run_command", &args, AutonomousMode::Fafo,
+            ActionOrigin::AgentSubprocess, &config, &paths, PolicyDecision::Allow,
+        );
+        assert_eq!(allowed.policy_decision, PolicyDecision::Allow);
+        let unapproved_run = route_action(
+            &classified, "run_command", &args, AutonomousMode::Autonomous,
+            ActionOrigin::AgentSubprocess, &config, &paths, PolicyDecision::Prompt,
+        );
+        assert_eq!(unapproved_run.policy_decision, PolicyDecision::Prompt);
     }
 
     // 9. FAFO ordinary non-protected action allows without prompt.

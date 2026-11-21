@@ -1,12 +1,32 @@
-import { browserPaneNavigate, browserPaneNewTab, browserPaneState } from "../ipc/browserPane";
-import { listAgentRuns, type AgentRunSource } from "../ipc/agentRuns";
-import { openPanelDocked } from "../panels/panelController";
+import { openUrlInSessionBrowser } from "./openSessionBrowserUrl";
+import { type AgentRunSource } from "../ipc/agentRuns";
 import { codeModeStoreForSessionId, findCodeModeStore } from "../stores/codeModeStore";
 import { findChatHistoryStore } from "../stores/chatHistoryStore";
 import { sessionWorkspaceStatus } from "../ipc/sessions";
 import { parseSourceReference } from "./sourceReference";
 import { ensureSessionWorkspaceCodeHydration } from "../hooks/useWorkspaceCodeHydration";
 import { openPresentedDocumentArtifact } from "./presentedArtifactNavigation";
+import { codeModeReadUserCitationFile, codeModeWorkspaceFileSearch, type WorkspaceFileContent } from "../ipc/codeMode";
+import { type TrackedFolderRecord } from "../ipc/trackedFolders";
+import { describeError } from "./describeError";
+
+/** Only an explicit absolute citation can select an added folder. Never search
+ * by basename or match the suffix against unrelated user-approved folders. */
+export function resolveTrackedCitationFolder(path: string, folders: TrackedFolderRecord[]): {
+  folderId: string; relativePath: string;
+} | null {
+  const normalized = path.replace(/\\/g, "/");
+  if (normalized.split("/").includes("..")) return null;
+  const matching = folders.filter((folder) => {
+    if (folder.availability !== "available") return false;
+    const root = folder.canonicalPath.replace(/\\/g, "/").replace(/\/+$/, "");
+    return normalized.toLowerCase().startsWith(root.toLowerCase() + "/");
+  }).sort((left, right) => right.canonicalPath.length - left.canonicalPath.length);
+  if (!matching.length) return null;
+  if (matching.length > 1 && matching[0].canonicalPath.length === matching[1].canonicalPath.length) return null;
+  const root = matching[0].canonicalPath.replace(/\\/g, "/").replace(/\/+$/, "");
+  return { folderId: matching[0].id, relativePath: normalized.slice(root.length + 1) };
+}
 
 function relativeSourcePath(sourcePath: string, workspaceRoot: string | null): string {
   const normalized = sourcePath.replace(/\\/g, "/");
@@ -19,6 +39,24 @@ function relativeSourcePath(sourcePath: string, workspaceRoot: string | null): s
   return normalized;
 }
 
+/** A legacy bare-filename citation cannot authorize a basename guess. Retry
+ * only for a genuine missing file, against the same session's workspace
+ * search, and only when the EXACT filename has one match. */
+function isMissingWorkspaceFile(error: string | null | undefined): boolean {
+  return Boolean(error && /\b(?:os error 2|ENOENT)\b|no such file or directory/i.test(error)
+    && error.includes("read workspace file metadata"));
+}
+
+export function uniqueWorkspaceFilenameMatch(
+  filename: string,
+  files: ReadonlyArray<{ path: string }>,
+): { path: string } | "ambiguous" | null {
+  if (!filename || /[\\/]/.test(filename) || filename === "." || filename === "..") return null;
+  const matches = files.filter((entry) => entry.path.replace(/\\/g, "/").split("/").pop()?.toLowerCase() === filename.toLowerCase());
+  if (matches.length === 1) return matches[0];
+  return matches.length > 1 ? "ambiguous" : null;
+}
+
 export async function openAgentRunSource(
   source: AgentRunSource,
   parentSessionId: string,
@@ -29,25 +67,22 @@ export async function openAgentRunSource(
   const parsedPath = source.sourcePath ? parseSourceReference(source.sourcePath) : null;
   const sourceUrl = source.sourceUrl ?? parsedPath?.url ?? null;
   if (sourceUrl) {
-    await openPanelDocked("browser", parentSessionId);
-    const browser = await browserPaneState(parentSessionId);
-    const active = browser.tabs.find((tab) => tab.active) ?? browser.tabs[0];
-    if (active) await browserPaneNavigate(parentSessionId, active.id, sourceUrl);
-    else await browserPaneNewTab(parentSessionId, sourceUrl);
+    await openUrlInSessionBrowser(sourceUrl, parentSessionId);
     return;
   }
   const rawPath = parsedPath?.path ?? source.sourcePath;
   if (!rawPath) return;
-  // Relative citations belong to the session that cited them.
+  // The Files panel is a USER-facing view, not the agent's execution tool.
+  // An explicit absolute citation is read by a separate host command that
+  // validates the viewer's authorized roots and durable Main/run relationship.
   let ownerSessionId = parentSessionId;
-  let codeMode = findCodeModeStore(parentSessionId);
-  if (!codeMode) return;
+  const codeMode = findCodeModeStore(parentSessionId) ?? codeModeStoreForSessionId(parentSessionId);
   let effectiveRoot = workspaceRoot ?? codeMode.getState().workspaceRoot;
   try {
     const status = await sessionWorkspaceStatus(parentSessionId);
     if (status.resolution === "assigned" && status.assignment) {
       effectiveRoot = status.assignment.effectiveRoot;
-    } else if (status.resolution === "blocked") {
+    } else if (status.resolution === "blocked" && !/^(?:[A-Za-z]:[\\/]|\/)/.test(rawPath)) {
       // A blocked authoritative assignment must not be projected back to the
       // persisted R root merely to make a source link clickable.
       return;
@@ -57,31 +92,35 @@ export async function openAgentRunSource(
     // remains authoritative when the status IPC is available.
   }
   const normalized = rawPath.replace(/\\/g, "/");
-  if (/^(?:[A-Za-z]:\/|\/)/.test(normalized) && relativeSourcePath(rawPath, effectiveRoot) === normalized) {
-    // An explicit absolute citation can belong to a private worker. Resolve
-    // only against this parent's durable runs and their authoritative roots.
-    const runs = await listAgentRuns(parentSessionId);
-    const matches = (await Promise.all(runs.map(async (run) => {
-      const status = await sessionWorkspaceStatus(run.sessionId).catch(() => null);
-      if (status?.resolution !== "assigned" || !status.assignment) return null;
-      const root = status.assignment.effectiveRoot;
-      return relativeSourcePath(rawPath, root) !== normalized ? { sessionId: run.sessionId, root } : null;
-    }))).filter((match) => match !== null);
-    if (matches.length === 1) {
-      ownerSessionId = matches[0].sessionId;
-      effectiveRoot = matches[0].root;
-      codeMode = codeModeStoreForSessionId(ownerSessionId);
+  const lineStart = source.lineStart ?? parsedPath?.lineStart;
+  const lineEnd = source.lineEnd ?? parsedPath?.lineEnd;
+  // A model-produced document has a dedicated Artifacts presentation. Resolve
+  // it before reading the citation so its existing user-facing Open action
+  // cannot fail because the source viewer is temporarily unavailable.
+  if (!options.preferRawFile && lineStart == null && lineEnd == null &&
+      openPresentedDocumentArtifact(ownerSessionId, rawPath, effectiveRoot)) return;
+  let externalPreview: WorkspaceFileContent | null = null;
+  let externalLineOffset = 0;
+  if (/^(?:[A-Za-z]:\/|\/)/.test(normalized)
+      && !(options.preferRawFile && relativeSourcePath(rawPath, effectiveRoot) !== normalized)) {
+    // The user clicked a cited file: never invoke a child agent's tracked
+    // folder API (or grant the child Main's source authority). The backend
+    // resolves the user-visible read-only preview from durable session state.
+    try {
+      externalPreview = await codeModeReadUserCitationFile(normalized, parentSessionId);
+      if (!externalPreview.tooLarge && lineStart && lineStart > externalPreview.content.split(/\r\n|\r|\n/).length) {
+        throw new Error(`Cited line ${lineStart} is past the end of this file (${externalPreview.content.split(/\r\n|\r|\n/).length} lines).`);
+      }
+    } catch (error) {
+      codeMode.getState().showCitationError(normalized, describeError(error));
+      codeMode.getState().requestCodeTabFocus();
+      openFileSurface(ownerSessionId);
+      return;
     }
   }
   const path = relativeSourcePath(rawPath, effectiveRoot);
   if (!path) return;
-  const lineStart = source.lineStart ?? parsedPath?.lineStart;
-  const lineEnd = source.lineEnd ?? parsedPath?.lineEnd;
-  // Chat and artifact markdown both use this entry point. A produced report
-  // belongs in the session's rendered Artifacts tab, not in the source editor.
-  // Explicit line citations and the card's Open-in-editor action still use Files.
-  if (!options.preferRawFile && lineStart == null && lineEnd == null &&
-      openPresentedDocumentArtifact(ownerSessionId, rawPath, effectiveRoot)) return;
+  // Explicit line citations and Open-in-editor stay in the Files surface.
   // A newly opened Files surface hydrates its selected workspace on mount.
   // That load can reset activeFilePath, so opening the panel BEFORE selecting
   // the citation makes the first click show "No file selected". Join the
@@ -99,7 +138,30 @@ export async function openAgentRunSource(
     // existing owner-root routing instead of guessing a replacement picker root.
     openFileSurface(ownerSessionId);
   }
-  await codeMode.getState().selectFile(path);
+  if (externalPreview) codeMode.getState().selectCitationPreview(externalPreview, externalLineOffset);
+  else {
+    await codeMode.getState().selectFile(path);
+    // Older run transcripts can link `boot.rs` even though the actual file is
+    // `src-tauri/src/boot.rs`. The backend's exact-root read failed; use its
+    // existing session-authorized workspace search rather than probing other
+    // projects or picking the first file with a matching name.
+    if (isMissingWorkspaceFile(codeMode.getState().lastError) && !/[\\/]/.test(path)) {
+      try {
+        const search = await codeModeWorkspaceFileSearch(path, ownerSessionId);
+        const resolved = uniqueWorkspaceFilenameMatch(path, search.files);
+        if (resolved === "ambiguous") {
+          codeMode.getState().showCitationError(path,
+            `Ambiguous file citation "${path}". Multiple files in this workspace have that exact name; cite the complete project-relative path.`);
+        } else if (resolved) {
+          await codeMode.getState().selectFile(resolved.path);
+        }
+        // Zero exact matches: preserve the original file-not-found error.
+      } catch (error) {
+        codeMode.getState().showCitationError(path,
+          `Could not resolve "${path}" in this session's workspace: ${describeError(error)}`);
+      }
+    }
+  }
   if (lineStart !== undefined) {
     codeMode.getState().requestCodeLineFocus(lineStart);
   }

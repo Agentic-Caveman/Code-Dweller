@@ -1,7 +1,7 @@
 import { describe, expect, test, beforeEach } from "vitest";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { PermissionsChip, inheritedPermissionPresentation } from "./PermissionsChip";
+import { PermissionsChip, inheritedPermissionPresentation, presentedSessionPermissionMode } from "./PermissionsChip";
 import { WorkerAuthorityProvider } from "../../stores/workerAuthorityContext";
 import { useAutonomousModeStore } from "../../stores/autonomousModeStore";
 import { ChatHistoryStoreProvider } from "../../stores/chatHistoryContext";
@@ -43,6 +43,26 @@ function renderChip(
 
 describe("worker permission chip authority", () => {
   beforeEach(() => resetStore());
+
+  test("before session creation, the selector displays the global default, not unscoped Ask", () => {
+    const unscopedAsk = { enabled: false, paused: false, fafo: false };
+    expect(presentedSessionPermissionMode(null, unscopedAsk, "fafo")).toBe("fafo");
+    expect(presentedSessionPermissionMode(null, null, "autonomous")).toBe("autonomous");
+    expect(presentedSessionPermissionMode(null, null, "ask")).toBe("ask");
+  });
+
+  test("a real session's Ask posture wins over a global FAFO default", () => {
+    expect(presentedSessionPermissionMode(
+      "session-with-ask",
+      { enabled: false, paused: false, fafo: false },
+      "fafo",
+    )).toBe("ask");
+    expect(presentedSessionPermissionMode(
+      "session-with-fafo",
+      { enabled: true, paused: false, fafo: true },
+      "ask",
+    )).toBe("fafo");
+  });
 
   test("an ordinary chat surface renders the editable chip (no inherited marker)", () => {
     const markup = renderChip({ compact: false });

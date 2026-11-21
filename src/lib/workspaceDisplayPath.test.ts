@@ -17,8 +17,8 @@ describe("logicalWorkspacePath", () => {
   });
 
   test("leaves an ordinary project path alone apart from separators", () => {
-    expect(logicalWorkspacePath("E:\\code_dweller_tauri_dev\\src\\App.tsx")).toBe(
-      "E:/code_dweller_tauri_dev/src/App.tsx",
+    expect(logicalWorkspacePath("E:\\sample_project\\src\\App.tsx")).toBe(
+      "E:/sample_project/src/App.tsx",
     );
     expect(logicalWorkspacePath("src/App.tsx")).toBe("src/App.tsx");
   });

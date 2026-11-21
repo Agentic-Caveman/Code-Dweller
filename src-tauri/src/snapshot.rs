@@ -387,6 +387,7 @@ fn command_error_message(error: &CommandError) -> String {
         | CommandError::SkillFailed(message)
         | CommandError::McpFailed(message)
         | CommandError::RequiredIsolationUnavailable(message)
-        | CommandError::WorkspaceAssignmentRefused(message) => message.clone(),
+        | CommandError::WorkspaceAssignmentRefused(message)
+        | CommandError::ExtensionFailed(message) => message.clone(),
     }
 }

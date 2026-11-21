@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, setSystemTime, test } from "bun:test";
 import { __resetChatExecutionGateForTests } from "../src/lib/chatExecutionGate";
 import type { ChatMessage, InferenceTokenPayload } from "../src/ipc/inference";
 import { dispatchAssistantRenderSegmentRoll } from "../src/lib/assistantRenderSegments";
@@ -6,6 +6,8 @@ import {
   COURSE_CORRECTION_SYSTEM_BLOCK,
   createChatHistoryStore,
   resetChatHistoryRegistryForTests,
+  restoreSessionMessage,
+  toModelHistory,
   type ChatTimelineMessage,
   type SmartPasteAttachment,
 } from "../src/stores/chatHistoryStore";
@@ -59,10 +61,13 @@ type AssetRecord = {
   imageBase64: string;
 };
 
+type FakeExecutionHold = "user_stopped" | "terminal_provider";
+
 class FakeSessionBackend {
   readonly sessions = new Map<string, FakeSession>();
   readonly inbox = new Map<string, FakeInboxItem[]>();
   readonly assets = new Map<string, AssetRecord>();
+  readonly executionHolds = new Map<string, FakeExecutionHold>();
   readonly commands: string[] = [];
   readonly interrupts: Array<{ sessionId: string; itemId: string }> = [];
   failAssetSave = false;
@@ -73,6 +78,8 @@ class FakeSessionBackend {
   /** Model id reported by `inference_get_status`; used to raise the
    * model-change gate by disagreeing with the session's stored model. */
   statusModelId = "test-local";
+  bridgeSessionId: string | null = null;
+  publishedReplies: Array<Record<string, any>> = [];
   private itemCounter = 0;
   private assetCounter = 0;
 
@@ -128,6 +135,38 @@ class FakeSessionBackend {
   async invoke(command: string, args: Record<string, any> = {}): Promise<any> {
     this.commands.push(command);
     switch (command) {
+      case "session_execution_stop": {
+        const sessionId = args.sessionId as string;
+        this.ensureSession(sessionId);
+        // An explicit Stop must not overwrite a recorded terminal-provider hold.
+        if (!this.executionHolds.has(sessionId)) this.executionHolds.set(sessionId, "user_stopped");
+        return { sessionId, stopped: true, cancelledRequests: 0, undeliverable: 0 };
+      }
+      case "session_auto_resume_allowed":
+        // Background delivery and queued successors cannot bypass either hold.
+        return !this.executionHolds.has(args.sessionId);
+      case "session_execution_resume": {
+        const sessionId = args.sessionId as string;
+        const hold = this.executionHolds.get(sessionId);
+        if (hold === "user_stopped") {
+          this.executionHolds.delete(sessionId);
+          return { sessionId, resumed: true };
+        }
+        if (hold === "terminal_provider") {
+          // The *inference* gate, not resume preflight, decides whether a fresh
+          // Human message can retry a terminally failed model.
+          if (args.forUserSend === true) return { sessionId, resumed: false };
+          throw new Error("A terminal provider failure cannot be resumed with /resume.");
+        }
+        return { sessionId, resumed: false };
+      }
+      case "messaging_validate_ingress":
+        if (!this.bridgeSessionId) throw new Error("The bridge tag moved.");
+        return { sessionId: this.bridgeSessionId };
+      case "messaging_publish_session_reply":
+        this.publishedReplies.push(args);
+        return;
+
       case "secret_detect_text":
         return { hadSecrets: false, count: 0, kinds: [] };
       case "inference_get_status":
@@ -140,6 +179,16 @@ class FakeSessionBackend {
           cumulativeInferredTokens: 0,
           frontierCostUsd: 0,
           supportsVision: this.supportsVision,
+        };
+      case "inference_model_change_preflight":
+        // A real model-change gate reads this before showing the user a
+        // confirmation. Don't let a missing fake IPC silently exercise the
+        // fallback path instead of the successful preflight contract.
+        return {
+          modelId: this.statusModelId,
+          contextMax: 8192,
+          projectedPayloadTokens: 1,
+          willCompact: false,
         };
       case "boot_get_context":
         return {
@@ -487,6 +536,36 @@ afterEach(() => {
   __resetChatExecutionGateForTests();
   restoreRuntime();
   restoreRuntime = () => {};
+});
+
+describe("fake backend execution holds", () => {
+  test("a manual Stop blocks queued wake until explicitly resumed", async () => {
+    const sessionId = "stopped-session";
+    backend.ensureSession(sessionId);
+    expect(await backend.invoke("session_auto_resume_allowed", { sessionId })).toBe(true);
+    expect(await backend.invoke("session_execution_resume", { sessionId, forUserSend: true }))
+      .toEqual({ sessionId, resumed: false });
+
+    expect(await backend.invoke("session_execution_stop", { sessionId }))
+      .toMatchObject({ sessionId, stopped: true, undeliverable: 0 });
+    expect(await backend.invoke("session_auto_resume_allowed", { sessionId })).toBe(false);
+    expect(await backend.invoke("session_execution_resume", { sessionId, forUserSend: true }))
+      .toEqual({ sessionId, resumed: true });
+    expect(await backend.invoke("session_auto_resume_allowed", { sessionId })).toBe(true);
+  });
+
+  test("a terminal provider hold survives Stop and fresh-send preflight", async () => {
+    const sessionId = "terminal-session";
+    backend.ensureSession(sessionId);
+    backend.executionHolds.set(sessionId, "terminal_provider");
+    await backend.invoke("session_execution_stop", { sessionId });
+    expect(backend.executionHolds.get(sessionId)).toBe("terminal_provider");
+    expect(await backend.invoke("session_execution_resume", { sessionId, forUserSend: true }))
+      .toEqual({ sessionId, resumed: false });
+    expect(await backend.invoke("session_auto_resume_allowed", { sessionId })).toBe(false);
+    expect(backend.invoke("session_execution_resume", { sessionId }))
+      .rejects.toThrow("terminal provider failure");
+  });
 });
 
 describe("switching interaction mode during a streaming request (three-mode plan §18.1)", () => {
@@ -917,6 +996,7 @@ describe("queued Human production lifecycle", () => {
     expect(await store.getState().scheduleSuccessorTurnIfOwing(sessionId)).toBe(false);
     expect(pendingStreams).toHaveLength(0);
     expect(store.getState().pendingModelChange).not.toBeNull();
+    expect(store.getState().pendingModelChange?.willCompact).toBe(false);
     expect(backend.unread(sessionId)[0]?.state.state).toBe("pending");
 
     // Paused, not looping. While paused there are no saves, so status calls
@@ -1275,5 +1355,64 @@ describe("queued Human production lifecycle", () => {
     expect(store.getState().messages.find((message) => message.id === "assistant-a2")?.content)
       .toContain("A2.");
     expect(store.getState().messages.some((message) => message.id === "assistant-a3")).toBe(false);
+  });
+});
+
+
+describe("tagged bridge turns through the real chat pipeline", () => {
+  test("completed desktop replies publish only final assistant content to the owning session", async () => {
+    const store = makeStore("tagged-session");
+    const sending = store.getState().sendMessage("Continue this conversation");
+    await waitFor(() => pendingStreams.length === 1, "model request");
+    finishStream(0, "The final answer");
+    await sending;
+    expect(backend.publishedReplies).toHaveLength(1);
+    expect(backend.publishedReplies[0]).toMatchObject({ sessionId: "tagged-session", text: "The final answer" });
+    expect(backend.publishedReplies[0].messageId).toBe(pendingStreams[0].hostMessageId);
+  });
+
+  test("retagging while remote input waits prevents it from running in the previous session", async () => {
+    const store = makeStore("previous-session");
+    backend.bridgeSessionId = "previous-session";
+    const desktopTurn = store.getState().sendMessage("Desktop work");
+    await waitFor(() => pendingStreams.length === 1, "desktop turn");
+    const remoteTurn = store.getState().sendMessage("Remote follow-up", { bridgeIngressReceipt: "old-receipt" });
+    const remoteOutcome = remoteTurn.then(() => "unexpected success", (error: Error) => error.message);
+    backend.bridgeSessionId = "new-session";
+    finishStream(0, "Desktop answer");
+    await desktopTurn;
+    expect(await remoteOutcome).toContain("bridge tag moved");
+    expect(pendingStreams).toHaveLength(1);
+    expect(store.getState().messages.some(message => message.content === "Remote follow-up")).toBe(false);
+  });
+
+  test("remote input keeps plain transcript text and preserves its source in model history", async () => {
+    const store = makeStore("connected-session");
+    backend.bridgeSessionId = "connected-session";
+    setSystemTime(new Date(2026, 10, 11, 12));
+    try {
+      const sending = store.getState().sendMessage("Continue", { bridgeIngressReceipt: "verified-receipt", bridgeSource: "Discord · Jay", bridgeSenderId: "123456789" });
+      await waitFor(() => pendingStreams.length === 1, "bridge model request");
+      finishStream(0, "Bridge answer");
+      expect((await sending).kind).toBe("streamed");
+      expect(pendingStreams[0].interactionMode).toBe("caveman");
+      const user = pendingStreams[0].messages.find((message) => message.role === "user");
+      expect(user?.content).toBe("Message source: Discord · Jay\n\nContinue");
+      const stored = backend.sessions.get("connected-session")?.messages.find((message) => message.role === "user");
+      expect(stored).toMatchObject({ content: "Continue", bridgeSource: "Discord · Jay", bridgeSenderId: "123456789" });
+      expect(toModelHistory([restoreSessionMessage(stored!)])[0]).toEqual(user);
+      const system = pendingStreams[0].messages.find((message) => message.role === "system");
+      expect(String(system?.content).includes("Wednesday, November 11, 2026")).toBe(true);
+      expect(backend.publishedReplies[0]).toMatchObject({ sessionId: "connected-session", text: "Bridge answer", ingressReceipt: "verified-receipt" });
+
+      const editing = store.getState().editUserMessage(stored!.id, "Updated question");
+      await waitFor(() => pendingStreams.length === 2, "edited bridge request");
+      finishStream(1, "Updated answer");
+      expect((await editing).kind).toBe("streamed");
+      expect(pendingStreams[1].messages.find((message) => message.role === "user")?.content)
+        .toBe("Message source: Discord · Jay\n\nUpdated question");
+    } finally {
+      setSystemTime();
+    }
   });
 });

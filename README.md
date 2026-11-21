@@ -216,6 +216,18 @@ cd src-tauri
 cargo test
 ```
 
+## License and contributions
+
+The first-party Code Dweller software in the v1 community release is licensed
+by Agentic Caveman under the GNU Affero General Public License, version 3 only
+(`AGPL-3.0-only`). See [LICENSE](LICENSE) for the license and [NOTICE.md](NOTICE.md)
+for copyright attribution. Third-party components and assets retain their
+applicable terms; see [NOTICE.md](NOTICE.md) and
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Release downloads must provide
+access to the Corresponding Source for the exact binary version.
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the external code contribution policy.
+
 ## Repository map
 
 ```text

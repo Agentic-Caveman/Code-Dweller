@@ -155,6 +155,8 @@ pub struct FlintSemanticOutput {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FlintEvidenceEvent {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_security: Option<serde_json::Value>,
     pub request_id: String,
     pub execution_id: String,
     pub sequence: u64,

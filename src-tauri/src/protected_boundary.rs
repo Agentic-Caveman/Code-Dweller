@@ -262,6 +262,41 @@ pub fn classify_action(
     paths: &CodeDwellerPaths,
 ) -> ClassifiedAction {
     match tool_name {
+        "extension_list" | "extension_verify" => ClassifiedAction::new(
+            registry::READ,
+            "Read extension state",
+            "Read registered extensions or verify installed package content.",
+            "extension read tool",
+        ).read(),
+        "extension_search" => ClassifiedAction::new(
+            registry::SEARCH_LIST,
+            "Search extensions",
+            "Read available extension metadata.",
+            "extension search tool",
+        ).read(),
+        "extension_inspect" => {
+            let source = args.get("source").and_then(Value::as_str).unwrap_or("");
+            if source.starts_with("https://") || source.starts_with("git+https://") || source.starts_with("http://")
+                || source.starts_with("ssh://") || source.starts_with("git@") {
+                ClassifiedAction::new(registry::NETWORK_ACCESS, "Inspect remote extension", "Download and inspect an extension source.", "remote extension inspection")
+            } else {
+                ClassifiedAction::new(registry::READ, "Inspect local extension", "Read a local extension package for inspection.", "local extension inspection").read()
+            }
+        }
+        "extension_install" | "extension_update" => {
+            let source = args.get("source").and_then(Value::as_str).unwrap_or("");
+            let remote = source.starts_with("https://") || source.starts_with("git+https://") || source.starts_with("http://")
+                || source.starts_with("ssh://") || source.starts_with("git@");
+            let permissions = if remote { &[registry::WRITE, registry::NETWORK_ACCESS][..] } else { &[registry::WRITE][..] };
+            ClassifiedAction::protected(
+                registry::WRITE,
+                "Install or update Code Dweller extension",
+                RISK_PROTECTED_APP,
+                "app-config-authority",
+                "publish an extension package into managed application data",
+            ).with_permissions(permissions)
+                .with_resolved_paths(vec![normalize(&paths.plugins.to_string_lossy())])
+        }
         "mcp_server_list" => ClassifiedAction::new(
             registry::READ,
             "List MCP servers",
@@ -313,11 +348,13 @@ pub fn classify_action(
         "read_tool_output"
         | "read_command_job"
         | "read_command_output"
+        | "wait_command_job"
         | "knowledge_get_registry"
         | "read_agent"
         | "wait_agent"
         | "run_process_check"
         | "echo_test"
+        | "skill_invoke"
         | "tracked_folder_read_file" => ClassifiedAction::new(
             registry::READ,
             "Read local state",
@@ -327,6 +364,14 @@ pub fn classify_action(
         .read(),
         "context_search" | "list_directory" | "search_files" | "search_large_file" =>
             classify_search_target(args, paths),
+        // Semantic symbol plane. These are read-only queries over project
+        // sources, but the first call in a session may launch a language
+        // server, so `run` is required alongside the read capability and the
+        // nested targets go through the same protected-location rules as
+        // `read_file`. `rename_symbol` receives a second backend write gate
+        // after the server returns its complete affected-file transaction.
+        "get_symbols_overview" | "find_symbol" | "find_references" | "rename_symbol" =>
+            classify_semantic_read(tool_name, args, paths),
         "knowledge_search" | "knowledge_query" | "list_agents" | "git_status"
         | "git_diff" | "git_branches" | "cave_tools_search"
         | "tracked_folders_list" | "tracked_folder_list_directory" | "tracked_folder_search" => ClassifiedAction::new(
@@ -336,7 +381,7 @@ pub fn classify_action(
             "search/list tool",
         )
         .read(),
-        "browser_navigate" | "browser_open_local" | "browser_scrape" | "browser_search"
+        "browser_navigate" | "browser_open_local" | "browser_scrape" | "browser_read_page" | "browser_search"
         | "browser_screenshot" | "browser_snapshot" => ClassifiedAction::new(
             registry::BROWSING,
             "Browsing",
@@ -358,7 +403,7 @@ pub fn classify_action(
             ),
         },
         "browser_fill" | "browser_select" | "browser_scroll" | "browser_press_key"
-        | "browser_wait_for" | "browser_tabs" => ClassifiedAction::new(
+        | "browser_wait_for" | "browser_tabs" | "browser_set_viewport" => ClassifiedAction::new(
             registry::BROWSING,
             "Browsing",
             "Normal browser interaction.",
@@ -383,18 +428,23 @@ pub fn classify_action(
             "Review carefully — runs arbitrary code in the debug target.",
             "debug eval tool",
         ).with_boundary("arbitrary-code-evaluation").with_permissions(&[registry::BROWSING]),
-        "brave_search" | "duckduckgo_search" | "tavily_search" => ClassifiedAction::new(
+        "brave_search" | "tavily_search" => ClassifiedAction::new(
             registry::BROWSING, "Browsing", "Web search.", "web search tool",
         ),
         "http_request" | "create_image" => ClassifiedAction::new(
             registry::NETWORK_ACCESS, "Network access", "Non-browser network access.", "network tool",
         ),
+        "place_media_lookup" => ClassifiedAction::new(
+            registry::NETWORK_ACCESS, "Network access",
+            "Read public Wikidata, Wikimedia Commons and Wikipedia place data.",
+            "free-source place media lookup",
+        ).read(),
         name if name.starts_with("mcp__") => {
             classify_mcp_action(name, crate::mcp::permission_metadata(name))
         }
         "ask_user" | "knowledge_write" | "stop_command_job" | "validate_project" | "delegate_agent"
-        | "message_agent" | "message_session" | "accept_agent" | "stop_agent"
-        | "takeover_agent" | "plan_task_update" | "plan_resume_validate"
+        | "message_agent" | "interrupt_agent" | "message_session" | "accept_agent" | "stop_agent"
+        | "takeover_agent" | "discard_agent" | "plan_task_update" | "plan_resume_validate"
         // Run-lifecycle orchestration: pauses/resumes the run and swaps its
         // capability lease through the preflight/commit contract. The class
         // covers the local state mutation itself; authority widening is
@@ -510,6 +560,119 @@ fn classify_search_target(
         "Search / list local state".to_string()
     };
     classified.reason = "search/list tool".to_string();
+    classified
+}
+
+/// Every filesystem target a semantic request names, in argument order.
+///
+/// The semantic tools carry their targets inside `queries[]` — `path` for
+/// overview/find and `scopePath` for references — or, for rename, inside the
+/// `target` object. There is deliberately no top-level `path`: the strict
+/// decoder in `project_lsp_tools::decode` rejects one.
+fn semantic_request_paths(tool_name: &str, args: &BTreeMap<String, Value>) -> Vec<String> {
+    let mut paths = Vec::new();
+    let mut push = |value: Option<&Value>| {
+        if let Some(raw) = value
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            paths.push(raw.to_string());
+        }
+    };
+    if tool_name == "rename_symbol" {
+        push(args.get("target").and_then(|target| target.get("path")));
+        return paths;
+    }
+    let key = if tool_name == "find_references" {
+        "scopePath"
+    } else {
+        "path"
+    };
+    if let Some(queries) = args.get("queries").and_then(Value::as_array) {
+        for query in queries {
+            push(query.get(key));
+        }
+    }
+    paths
+}
+
+/// Put the launch capability first, then whatever capability the semantic
+/// operation itself needs. A protected classification carries no ordinary
+/// capability of its own, so the caller supplies the fallback.
+fn with_launch_capability(
+    mut classified: ClassifiedAction,
+    fallback: &str,
+) -> ClassifiedAction {
+    let mut permissions = vec![registry::RUN.to_string()];
+    for permission in classified.required_permissions.drain(..) {
+        if !permissions.contains(&permission) {
+            permissions.push(permission);
+        }
+    }
+    if permissions.len() == 1 {
+        permissions.push(fallback.to_string());
+    }
+    classified.required_permissions = permissions;
+    classified
+}
+
+/// Semantic symbol reads (`get_symbols_overview`, `find_symbol`,
+/// `find_references`).
+///
+/// The query itself is read-only, but the first request in a session may launch
+/// a language server, so `run` is required as well. Nested targets are resolved
+/// through the ordinary protected-location rules; a request that spans two
+/// different protected boundaries is refused rather than silently widened.
+fn classify_semantic_read(
+    tool_name: &str,
+    args: &BTreeMap<String, Value>,
+    paths: &CodeDwellerPaths,
+) -> ClassifiedAction {
+    let ordinary = || {
+        with_launch_capability(
+            ClassifiedAction::new(
+                registry::READ,
+                "Semantic symbol query",
+                "Normal read-only access to project symbols.",
+                "semantic read tool",
+            )
+            .read(),
+            registry::READ,
+        )
+    };
+    let targets = semantic_request_paths(tool_name, args);
+    if targets.is_empty() {
+        let mut classified = ordinary();
+        if tool_name == "find_symbol" && !args.contains_key("language") {
+            classified.required_permissions.push(registry::SEARCH_LIST.to_string());
+        }
+        return classified;
+    }
+    let resolved_paths = targets
+        .iter()
+        .map(|raw| resolve_target(raw, paths))
+        .collect::<Vec<_>>();
+    let mut protected: Option<ClassifiedAction> = None;
+    for target in &resolved_paths {
+        let target_args = BTreeMap::from([("path".to_string(), Value::String(target.clone()))]);
+        let classified = classify_read_target(&target_args, paths);
+        if !classified.protected_boundary {
+            continue;
+        }
+        if protected.as_ref().is_some_and(|existing| {
+            existing.matched_boundary != classified.matched_boundary
+        }) {
+            let mut denied = classified;
+            denied.hard_deny = true;
+            denied.reason = "one semantic request spans multiple protected boundaries".to_string();
+            denied.resolved_paths = resolved_paths;
+            return denied;
+        }
+        protected.get_or_insert(classified);
+    }
+    let mut classified = with_launch_capability(protected.unwrap_or_else(ordinary), registry::READ);
+    classified.resolved_paths = resolved_paths;
     classified
 }
 
@@ -1247,8 +1410,10 @@ fn is_permission_control_path(path: &str, config: &str) -> bool {
     // allowed to rewrite the rules that govern whether it may act.
     if under_config
         && (name == "permissions.json"
+            || name == "execution-containment-settings.json"
             || name == "autonomous-preapproval.json"
-            || name == "protected-boundary-policy.json")
+            || name == "protected-boundary-policy.json"
+            || name == "extensions.json")
     {
         return true;
     }
@@ -1279,6 +1444,7 @@ fn is_permission_gate_source(path: &str, paths: &CodeDwellerPaths) -> bool {
 fn command_mutates_permission_controls(command: &str) -> bool {
     let names = [
         "permissions.json",
+        "extensions.json",
         "autonomous-preapproval.json",
         "protected-boundary-policy.json",
     ];
@@ -1653,6 +1819,11 @@ mod tests {
     #[test]
     fn edit_file_is_classified_like_write_file() {
         let paths = test_paths();
+
+        let extension_authority = paths.config.join("extensions.json");
+        let classified = classify_action("edit_file", &write_args(&extension_authority.to_string_lossy()), &paths);
+        assert!(classified.hard_deny, "extension approval records must not be writable by an agent");
+        assert_eq!(classified.action_class, ACTION_PERMISSION_CONTROL);
 
         // Permission store via edit_file -> hard deny.
         let store = paths.config.join("permissions.json");
@@ -2142,6 +2313,7 @@ mod tests {
             "accept_agent",
             "stop_agent",
             "takeover_agent",
+            "discard_agent",
         ] {
             let classified = classify_action(tool, &BTreeMap::new(), &paths);
             assert!(
@@ -3048,5 +3220,137 @@ mod tests {
         // The other protected actions are unchanged.
         assert!(is_hard_boundary_action_class(registry::HOST_PERSISTENCE));
         assert!(is_hard_boundary_action_class(registry::OS_DESTRUCTIVE));
+    }
+
+    fn semantic_args(queries: Value) -> BTreeMap<String, Value> {
+        BTreeMap::from([("queries".to_string(), queries)])
+    }
+
+    #[test]
+    fn semantic_reads_require_the_launch_capability_and_stay_read_only() {
+        let paths = test_paths();
+        // `find_references` scopes by `scopePath`; the two query tools name a
+        // `path`. The strict decoder rejects the other spelling for each tool,
+        // so the classifier must read exactly the key the tool can receive.
+        let cases = [
+            ("get_symbols_overview", "path"),
+            ("find_symbol", "path"),
+            ("find_references", "scopePath"),
+        ];
+        for (tool, key) in cases {
+            let query = Value::Object(serde_json::Map::from_iter([(
+                key.to_string(),
+                Value::String("C:\\cd-test\\project\\src\\lib.rs".to_string()),
+            )]));
+            let classified = classify_action(tool, &semantic_args(json!([query])), &paths);
+            assert_eq!(classified.action_class, registry::READ, "{tool}");
+            assert!(classified.is_read, "{tool} is a read");
+            assert!(!classified.protected_boundary, "{tool} is ordinary");
+            assert!(!classified.hard_deny, "{tool} is not a hard deny");
+            assert_eq!(
+                classified.required_permissions,
+                vec![registry::RUN.to_string(), registry::READ.to_string()],
+                "{tool} must obtain the launch decision before it can read symbols"
+            );
+            assert_eq!(
+                classified.resolved_paths,
+                vec![normalize("C:\\cd-test\\project\\src\\lib.rs")],
+                "{tool} resolves its nested target"
+            );
+        }
+    }
+
+    #[test]
+    fn semantic_nested_targets_use_the_ordinary_protected_read_rules() {
+        let paths = test_paths();
+        let classified = classify_action(
+            "find_symbol",
+            &semantic_args(json!([{ "namePath": "greeting", "path": "C:\\cd-test\\appdata\\config\\souls.json" }])),
+            &paths,
+        );
+        assert!(classified.protected_boundary, "app config is protected");
+        assert!(classified.is_read, "a protected read is still a read");
+        assert_eq!(
+            classified.matched_boundary.as_deref(),
+            Some("app-config-authority")
+        );
+        assert_eq!(
+            classified.required_permissions.first().map(String::as_str),
+            Some(registry::RUN),
+            "the launch capability is still required"
+        );
+    }
+
+    #[test]
+    fn semantic_request_spanning_two_protected_boundaries_is_refused() {
+        let paths = test_paths();
+        let classified = classify_action(
+            "find_references",
+            &semantic_args(json!([
+                { "target": "greeting", "scopePath": "C:\\cd-test\\appdata\\config\\souls.json" },
+                { "target": "greeting", "scopePath": "C:\\cd-test\\appdata\\logs\\run.log" }
+            ])),
+            &paths,
+        );
+        assert!(
+            classified.hard_deny,
+            "one request must not silently widen across two protected boundaries"
+        );
+        assert_eq!(
+            classified.reason,
+            "one semantic request spans multiple protected boundaries"
+        );
+    }
+
+    #[test]
+    fn automatic_rename_initial_gate_is_read_only_and_target_scoped() {
+        let paths = test_paths();
+        let classified = classify_action(
+            "rename_symbol",
+            &BTreeMap::from([(
+                "target".to_string(),
+                json!({ "path": "C:\\cd-test\\project\\src\\lib.rs", "line": 3, "column": 7 }),
+            )]),
+            &paths,
+        );
+        assert_eq!(classified.action_class, registry::READ);
+        assert!(classified.is_read);
+        assert_eq!(
+            classified.required_permissions,
+            vec![registry::RUN.to_string(), registry::READ.to_string()]
+        );
+        assert_eq!(
+            classified.resolved_paths,
+            vec![normalize("C:\\cd-test\\project\\src\\lib.rs")]
+        );
+        assert!(!classified.protected_boundary);
+        assert!(!classified.hard_deny);
+    }
+
+    #[test]
+    fn pathless_language_detection_requires_search_permission() {
+        let paths = test_paths();
+        let classified = classify_action(
+            "find_symbol",
+            &semantic_args(json!([{ "namePath": "greeting" }])),
+            &paths,
+        );
+        assert_eq!(classified.action_class, registry::READ);
+        assert!(classified.is_read);
+        assert!(!classified.protected_boundary);
+        assert!(classified.resolved_paths.is_empty());
+        assert_eq!(
+            classified.required_permissions,
+            vec![registry::RUN.to_string(), registry::READ.to_string(), registry::SEARCH_LIST.to_string()]
+        );
+        let with_language = classify_action(
+            "find_symbol",
+            &BTreeMap::from([
+                ("queries".to_string(), json!([{ "namePath": "greeting" }])),
+                ("language".to_string(), json!("rust")),
+            ]),
+            &paths,
+        );
+        assert!(!with_language.required_permissions.contains(&registry::SEARCH_LIST.to_string()));
     }
 }

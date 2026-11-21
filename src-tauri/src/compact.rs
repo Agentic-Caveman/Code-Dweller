@@ -13,6 +13,7 @@ use chrono::Local;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::fs;
+use std::path::PathBuf;
 use tauri::{AppHandle, State};
 
 const AUTO_TRIGGER_RATIO: f64 = 0.75;
@@ -59,14 +60,14 @@ pub struct CompactAnchorInput {
     rendered: String,
 }
 
-fn session_anchor_inputs(paths: &CodeDwellerPaths, session_id: &str) -> Vec<CompactAnchorInput> {
-    crate::tool_segment_anchors::load_session_anchors(paths, Some(session_id), session_id)
+fn session_anchor_inputs(paths: &CodeDwellerPaths, session_id: &str) -> CommandResult<Vec<CompactAnchorInput>> {
+    Ok(crate::tool_segment_anchors::load_session_anchors(paths, Some(session_id), session_id)?
         .iter()
         .map(|record| CompactAnchorInput {
             anchor_id: record.anchor_id.clone(),
             rendered: crate::tool_segment_anchors::render_anchor_message(record),
         })
-        .collect()
+        .collect())
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -80,6 +81,11 @@ pub struct CompactRunRequest {
     context_max: u32,
     cumulative_inferred_tokens: u32,
     force_validation_failures: Option<u8>,
+    /// Backend-owned in-flight compactions write to a session-specific
+    /// directory. Manual /compact retains its existing artifact locations.
+    /// Not accepted from an IPC caller.
+    #[serde(skip)]
+    artifact_directory: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -215,6 +221,8 @@ pub struct CompactRunResult {
 
 struct TailBuild {
     tail: CompactTailFile,
+    kept_anchors: Vec<CompactAnchorInput>,
+    retired_anchor_ids: Vec<String>,
     bounded_tail_applied: bool,
     most_recent_assistant_preserved: bool,
 }
@@ -307,6 +315,16 @@ fn compact_tail(
             full_transcript: true,
         },
     );
+    let kept_ids: std::collections::HashSet<&str> =
+        plan.kept_anchors.iter().map(|anchor| anchor.anchor_id.as_str()).collect();
+    let kept_anchors = anchors.iter()
+        .filter(|anchor| kept_ids.contains(anchor.anchor_id.as_str()))
+        .cloned()
+        .collect();
+    let retired_anchor_ids = plan.dropped_anchors.iter()
+        .chain(plan.duplicate_anchors.iter())
+        .map(|anchor| anchor.anchor_id.clone())
+        .collect();
 
     let latest_assistant = messages
         .iter()
@@ -340,6 +358,8 @@ fn compact_tail(
         .unwrap_or(true);
 
     TailBuild {
+        kept_anchors,
+        retired_anchor_ids,
         tail: CompactTailFile {
             version: "1.0",
             session_id: session_id.to_string(),
@@ -483,6 +503,44 @@ mod tail_plan_tests {
         }
     }
 
+    #[test]
+    fn compaction_payload_uses_only_planned_anchor_survivors() {
+        let anchors = vec![
+            CompactAnchorInput { anchor_id: "old-1".into(), rendered: "old-A".repeat(2_000) },
+            CompactAnchorInput { anchor_id: "old-2".into(), rendered: "old-B".repeat(2_000) },
+            CompactAnchorInput { anchor_id: "new-1".into(), rendered: "new-C".repeat(1_000) },
+            CompactAnchorInput { anchor_id: "duplicate".into(), rendered: "new-C".repeat(1_000) },
+        ];
+        // At 16K, only 1,600 tokens fit in the anchor chain. The two oldest
+        // anchors are too large; the byte-identical duplicate is eliminated.
+        let messages = vec![message("user", "Continue"), message("assistant", "Ready")];
+        let build = compact_tail("sess-test", "now", &messages, 16_000, &anchors);
+        let kept: Vec<&str> = build.kept_anchors.iter().map(|a| a.anchor_id.as_str()).collect();
+        assert_eq!(kept, vec!["new-1"]);
+        assert!(build.retired_anchor_ids.contains(&"old-1".to_string()));
+        assert!(build.retired_anchor_ids.contains(&"old-2".to_string()));
+        assert!(build.retired_anchor_ids.contains(&"duplicate".to_string()));
+        let state = CompactStateFile {
+            version: "1.0",
+            session_id: "sess-test".into(),
+            created_at: "now".into(),
+            trigger: "auto".into(),
+            reason: "context_compaction".into(),
+            context_before: 12_000,
+            context_max: 16_000,
+            compact_mode: "conversational",
+            current_user_request: None,
+            latest_user_message_id: None,
+            raw_tail_start_message_id: None,
+            raw_tail_message_count: build.tail.message_count,
+            continuation_target: None,
+        };
+        let payload = continuation_payload(&state, &build.kept_anchors, &build.tail, 0);
+        assert!(payload.contains("new-C"));
+        assert!(!payload.contains("old-A"));
+        assert!(!payload.contains("old-B"));
+    }
+
     fn assistant_call(id: &str) -> CompactMessage {
         CompactMessage {
             id: Some(format!("assistant-{id}")),
@@ -574,6 +632,139 @@ mod tail_plan_tests {
             build.tail.messages.last().map(|m| m.content.as_str()),
             Some("the final answer"),
         );
+    }
+}
+
+#[cfg(test)]
+mod backend_compaction_worker_regressions {
+    use super::*;
+
+    #[test]
+    fn durable_replay_restores_the_retained_tail_without_relying_on_a_renderer() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = CodeDwellerPaths::from_roots(
+            root.path().join("data"), "backend-compact-replay".into(),
+            root.path().join("source"),
+        );
+        let session_id = "worker-1";
+        let directory = backend_compact_artifacts(&paths, session_id);
+        fs::create_dir_all(&directory).unwrap();
+        assert!(load_backend_replay_tail(&paths, session_id).unwrap().is_none());
+
+        let first = json!({
+            "version": "1.0", "sessionId": session_id, "messages": [
+                {"role":"system", "content":"Old system guidance"},
+                {"role":"user", "content":"Original objective"},
+                {"role":"assistant", "content":"[Executed tool calls: read_file (call-1)]"},
+                {"role":"tool", "content":"[Tool result for call-1]\nRecent file evidence"}
+            ],
+        });
+        fs::write(directory.join("compact-tail.json"), first.to_string()).unwrap();
+        stage_backend_replay_tail(&paths, session_id).unwrap();
+        let replay = load_backend_replay_tail(&paths, session_id).unwrap().unwrap();
+        assert!(replay.contains("Original objective"));
+        assert!(replay.contains("Recent file evidence"));
+        assert!(replay.contains("read_file (call-1)"));
+        assert!(!replay.contains("Old system guidance"));
+        assert!(replay.contains("not a new user instruction"));
+
+        // A later failed/uncommitted compact must not mutate the replayable
+        // tail from the last successful, durable checkpoint.
+        fs::write(directory.join("compact-tail.json"), json!({
+            "version": "1.0", "sessionId": session_id, "messages": [
+                {"role":"user", "content":"Uncommitted replacement"}
+            ],
+        }).to_string()).unwrap();
+        assert_eq!(load_backend_replay_tail(&paths, session_id).unwrap(), Some(replay));
+        // Once another checkpoint succeeds its tail replaces the previous
+        // one, including on Windows where the destination already exists.
+        stage_backend_replay_tail(&paths, session_id).unwrap();
+        assert!(load_backend_replay_tail(&paths, session_id).unwrap()
+            .unwrap().contains("Uncommitted replacement"));
+        clear_backend_replay_tail(&paths, session_id).unwrap();
+        assert!(load_backend_replay_tail(&paths, session_id).unwrap().is_none(),
+            "an explicit transcript rewind must not replay an abandoned branch");
+    }
+
+    #[test]
+    fn backend_checkpoint_retains_human_objective_not_synthesis_gate_instructions() {
+        let messages = vec![
+            json!({"role": "system", "content": "CODING 1"}),
+            json!({"role": "user", "content": "Check the current document against Git HEAD"}),
+            json!({"role": "user", "content": crate::tool_segment_anchors::synthesis_gate_instruction(14, None)}),
+            json!({"role": "user", "content": crate::tool_segment_anchors::continuation_instruction(true)}),
+            json!({"role": "assistant", "content": "Refreshing the document"}),
+        ];
+        let converted = live_request_messages(&messages);
+        assert_eq!(converted.len(), 3);
+        let tail = compact_tail("worker-one", "now", &converted, 872_000, &[]);
+        let request = CompactRunRequest {
+            session_id: "worker-one".into(),
+            trigger: "auto".into(),
+            directive: None,
+            messages: converted,
+            context_before: 765_473,
+            context_max: 872_000,
+            cumulative_inferred_tokens: 0,
+            force_validation_failures: None,
+            artifact_directory: None,
+        };
+        let state = build_state(&request, "now", &tail.tail);
+        assert_eq!(state.current_user_request.as_ref().unwrap().content,
+            "Check the current document against Git HEAD");
+    }
+
+    #[test]
+    fn working_worker_tool_pairs_survive_backend_compaction() {
+        let mut working = vec![
+            json!({"role": "system", "content": "CODING 1 instructions and workspace"}),
+            json!({"role": "user", "content": "Verify the document against Git HEAD"}),
+        ];
+        // The real failure occurred with ~765k projected tokens. Populate a
+        // heavy, native-tool transcript instead of pretending the request was
+        // limited to the 4,202 retained session tokens.
+        for index in 0..138 {
+            let id = format!("call-{index}");
+            working.push(json!({"role": "assistant", "content": "", "tool_calls": [
+                {"id": id, "type": "function", "function": {"name": "read_file", "arguments": "{}"}}
+            ]}));
+            working.push(json!({"role": "tool", "tool_call_id": id, "content": "x".repeat(22_000)}));
+        }
+        working.push(json!({"role": "assistant", "content": "Refreshing current documentation"}));
+        let parsed = live_request_messages(&working);
+        assert_eq!(parsed.len(), working.len());
+        assert_eq!(parsed[2].tool_calls.as_ref().unwrap()[0].id, "call-0");
+        assert_eq!(parsed[3].tool_call_id.as_deref(), Some("call-0"));
+        let tail = compact_tail("worker-one", "2026-11-13", &parsed, 872_000, &[]);
+        assert!(tail.bounded_tail_applied);
+        assert!(tail.tail.message_count < parsed.len());
+        assert!(tail.tail.messages.iter().any(|message| message.role == "tool"
+            && message.content.contains("x".repeat(20_000).as_str())));
+        assert!(tail.tail.messages.iter().any(|message| message.role == "assistant"
+            && message.content.starts_with("[Executed tool calls: read_file (call-")));
+        assert!(tail.tail.messages.iter().any(|message| message.role == "assistant"
+            && message.content == "Refreshing current documentation"));
+        let request = CompactRunRequest {
+            session_id: "worker-one".into(),
+            trigger: "auto".into(),
+            directive: None,
+            messages: parsed,
+            context_before: 765_473,
+            context_max: 872_000,
+            cumulative_inferred_tokens: 0,
+            force_validation_failures: None,
+            artifact_directory: None,
+        };
+        let state = build_state(&request, "2026-11-13", &tail.tail);
+        let payload = continuation_payload(
+            &state, &tail.kept_anchors, &tail.tail,
+            request.messages.len().saturating_sub(tail.tail.message_count),
+        );
+        assert!(continuation_order_is_correct(&payload));
+        assert!(payload.contains("Refreshing current documentation"));
+        assert!(payload.contains("Verify the document against Git HEAD"));
+        assert!(estimate_tokens(&payload) < 741_200,
+            "the 765473-token worker request should recover below its trigger");
     }
 }
 
@@ -850,7 +1041,8 @@ fn run_compact_inner(
     request: CompactRunRequest,
 ) -> CommandResult<CompactRunResult> {
     use tauri::Manager;
-    fs::create_dir_all(&paths.config)
+    let artifact_directory = request.artifact_directory.clone().unwrap_or_else(|| paths.config.clone());
+    fs::create_dir_all(&artifact_directory)
         .map_err(|error| CommandError::CompactFailed(format!("create config dir: {error}")))?;
     // F3: vault any secret-bearing spans in the compact input BEFORE any compact
     // artifact (state, tail, memory, compact.md, continuation payload) is derived,
@@ -875,7 +1067,7 @@ fn run_compact_inner(
     let budget = output_budget(input_tokens, request.context_max);
     // The chain the model wrote about its own work. It sizes the tail budget
     // and then becomes the checkpoint summary in the rebuilt prompt.
-    let anchors = session_anchor_inputs(paths, &request.session_id);
+    let anchors = session_anchor_inputs(paths, &request.session_id)?;
     let tail_build = compact_tail(
         &request.session_id,
         &created_at,
@@ -1038,11 +1230,11 @@ fn run_compact_inner(
         updated_at: now(),
     };
 
-    let state_path = paths.config.join("compact-state.json");
-    let tail_path = paths.config.join("compact-tail.json");
-    let meta_path = paths.config.join("compact-meta.json");
-    let memory_path = paths.config.join("compact-memory-candidates.json");
-    let compact_path = paths.config.join("compact.md");
+    let state_path = artifact_directory.join("compact-state.json");
+    let tail_path = artifact_directory.join("compact-tail.json");
+    let meta_path = artifact_directory.join("compact-meta.json");
+    let memory_path = artifact_directory.join("compact-memory-candidates.json");
+    let compact_path = artifact_directory.join("compact.md");
     write_json(&state_path, &state)?;
     write_json(&tail_path, &tail)?;
     write_json(&meta_path, &meta)?;
@@ -1051,6 +1243,13 @@ fn run_compact_inner(
         CommandError::CompactFailed(format!("write {}: {error}", compact_path.display()))
     })?;
     let compact_checkpoint_observation_appended = false;
+
+    // The checkpoint has been written successfully. Persist the retention
+    // decision before reporting installation or clearing security taint;
+    // otherwise a later turn would replay excluded anchors.
+    crate::tool_segment_anchors::retire_session_anchors(
+        paths, &request.session_id, &tail_build.retired_anchor_ids,
+    )?;
 
     // F3 taint lifecycle: a tainted session's taint clears ONLY after a successful
     // compact whose replacement context provably holds no vaulted-secret raw value.
@@ -1091,7 +1290,7 @@ fn run_compact_inner(
         .messages
         .len()
         .saturating_sub(tail.messages.len());
-    let payload = continuation_payload(&state, &anchors, &tail, dropped_before_tail);
+    let payload = continuation_payload(&state, &tail_build.kept_anchors, &tail, dropped_before_tail);
     let threshold = ((request.context_max as f64) * AUTO_TRIGGER_RATIO).floor() as u32;
     Ok(CompactRunResult {
         chunk: "T-13",
@@ -1130,6 +1329,189 @@ fn run_compact_inner(
         memory_candidates_pending_reflection,
         timestamp: now(),
     })
+}
+
+/// The inference pressure boundary uses the *same* checkpoint engine as the
+/// /compact command, but supplies the actual in-flight provider messages.
+/// Delegated workers and scheduled Main turns have no foreground renderer to
+/// serialize their tool history or acknowledge a UI-owned compaction gate.
+fn live_request_messages(messages: &[Value]) -> Vec<CompactMessage> {
+    let accepted = crate::tool_segment_anchors::continuation_instruction(true);
+    let rejected = crate::tool_segment_anchors::continuation_instruction(false);
+    messages.iter().enumerate().filter_map(|(index, message)| {
+        let role = message.get("role").and_then(Value::as_str).unwrap_or("user");
+        let tool_calls = message.get("tool_calls").and_then(Value::as_array).map(|calls| {
+            calls.iter().filter_map(|call| call.get("id").and_then(Value::as_str))
+                .map(|id| CompactToolCallRef { id: id.to_string() }).collect::<Vec<_>>()
+        });
+        let tool_call_id = message.get("tool_call_id").and_then(Value::as_str);
+        let raw_content = match message.get("content") {
+            Some(Value::String(text)) => text.clone(),
+            Some(Value::Null) | None => String::new(),
+            Some(other) => other.to_string(),
+        };
+        // Gate and repair messages are generated by the harness, not the
+        // Human. Never let them replace the actual latest user objective in
+        // [next-user-message] when rebuilding context at this boundary.
+        if role == "user" && (
+            raw_content.starts_with("SYNTHESIS GATE —")
+            || raw_content.starts_with("FINALIZE —")
+            || raw_content == accepted
+            || raw_content == rejected
+        ) {
+            return None;
+        }
+        // Native tool-call assistant rows often have empty text, but their
+        // call identities must survive the budgeted tail. Otherwise the
+        // provider resumes with orphaned tool output and no provenance.
+        let content = if role == "assistant" && raw_content.trim().is_empty()
+            && tool_calls.as_ref().is_some_and(|calls| !calls.is_empty()) {
+            let summaries = message.get("tool_calls").and_then(Value::as_array)
+                .into_iter().flatten().take(16).map(|call| {
+                    let id = call.get("id").and_then(Value::as_str).unwrap_or("unknown");
+                    let name = call.pointer("/function/name").and_then(Value::as_str)
+                        .unwrap_or("tool");
+                    format!("{name} ({id})")
+                }).collect::<Vec<_>>().join(", ");
+            format!("[Executed tool calls: {summaries}]")
+        } else if role == "tool" && tool_call_id.is_some() {
+            format!("[Tool result for {}]\n{raw_content}", tool_call_id.unwrap_or_default())
+        } else {
+            raw_content
+        };
+        Some(CompactMessage {
+            id: message.get("id").and_then(Value::as_str)
+                .map(str::to_string).or_else(|| Some(format!("live-request-message-{index}"))),
+            role: role.to_string(),
+            content,
+            timestamp: message.get("timestamp").and_then(Value::as_str).map(str::to_string),
+            tool_calls,
+            tool_call_id: tool_call_id.map(str::to_string),
+        })
+    }).collect()
+}
+
+pub(crate) fn compact_live_request(
+    app: &AppHandle,
+    paths: &CodeDwellerPaths,
+    session_id: &str,
+    messages: &[Value],
+    request_tokens: u32,
+    context_max: u32,
+    cumulative_inferred_tokens: u32,
+) -> CommandResult<(String, u32)> {
+    // The stable hex encoding is a path component, never a caller-provided
+    // filesystem path. Concurrent Main/worker checkpoints cannot overwrite
+    // one another's state, tail, or validation artifacts.
+    let result = run_compact_inner(app, paths, CompactRunRequest {
+        session_id: session_id.to_string(),
+        trigger: "auto".to_string(),
+        directive: None,
+        messages: live_request_messages(messages),
+        context_before: request_tokens,
+        context_max,
+        cumulative_inferred_tokens,
+        force_validation_failures: None,
+        artifact_directory: Some(backend_compact_artifacts(paths, session_id)),
+    })?;
+    Ok((result.continuation_payload, result.estimated_context_after))
+}
+
+fn backend_compact_artifacts(paths: &CodeDwellerPaths, session_id: &str) -> PathBuf {
+    let key = session_id.as_bytes().iter().map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    paths.config.join("compactions").join(key)
+}
+
+/// Snapshot the validated tail *before* advancing the session history
+/// boundary. A failure here leaves all prior history replayable rather than
+/// advancing a boundary that loses the retained tail.
+pub(crate) fn stage_backend_replay_tail(
+    paths: &CodeDwellerPaths,
+    session_id: &str,
+) -> CommandResult<()> {
+    let folder = backend_compact_artifacts(paths, session_id);
+    let source = folder.join("compact-tail.json");
+    let bytes = fs::read(&source).map_err(|error|
+        CommandError::CompactFailed(format!("read retained compaction tail {}: {error}", source.display())))?;
+    let parsed: Value = serde_json::from_slice(&bytes).map_err(|error|
+        CommandError::CompactFailed(format!("decode retained compaction tail: {error}")))?;
+    if parsed.get("sessionId").and_then(Value::as_str) != Some(session_id)
+        || parsed.get("version").and_then(Value::as_str) != Some("1.0")
+        || !parsed.get("messages").is_some_and(Value::is_array)
+    {
+        return Err(CommandError::CompactFailed(
+            "Retained compaction tail belongs to another session or has an invalid schema.".into(),
+        ));
+    }
+    // Separate replay snapshot from the active compactor output: a future
+    // compaction that fails partway through must not overwrite an earlier,
+    // durable checkpoint's retained tail.
+    let target = folder.join("compact-replay-tail.json");
+    let temp = folder.join(format!("compact-replay-tail-{}.tmp", uuid::Uuid::new_v4()));
+    fs::write(&temp, &bytes).map_err(|error|
+        CommandError::CompactFailed(format!("stage retained compaction tail: {error}")))?;
+    if let Err(error) = fs::rename(&temp, &target) {
+        let _ = fs::remove_file(&temp);
+        return Err(CommandError::CompactFailed(format!(
+            "install retained compaction tail {}: {error}", target.display(),
+        )));
+    }
+    Ok(())
+}
+
+/// Replay the bounded raw tail alongside the separately persisted synthesis
+/// anchors. This applies equally to a renderer-owned Main session and a
+/// backend-owned worker on their next top-level inference request.
+pub(crate) fn load_backend_replay_tail(
+    paths: &CodeDwellerPaths,
+    session_id: &str,
+) -> CommandResult<Option<String>> {
+    let target = backend_compact_artifacts(paths, session_id).join("compact-replay-tail.json");
+    let bytes = match fs::read(&target) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(CommandError::CompactFailed(format!(
+            "read retained compaction tail {}: {error}", target.display(),
+        ))),
+    };
+    let parsed: Value = serde_json::from_slice(&bytes).map_err(|error|
+        CommandError::CompactFailed(format!("decode retained compaction tail: {error}")))?;
+    if parsed.get("sessionId").and_then(Value::as_str) != Some(session_id)
+        || parsed.get("version").and_then(Value::as_str) != Some("1.0")
+    {
+        return Err(CommandError::CompactFailed(
+            "The retained compaction tail belongs to another session or schema.".into(),
+        ));
+    }
+    let entries = parsed.get("messages").and_then(Value::as_array)
+        .ok_or_else(|| CommandError::CompactFailed(
+            "The retained compaction tail has no messages array.".into(),
+        ))?;
+    let history = entries.iter().filter_map(|entry| {
+        let role = entry.get("role")?.as_str()?;
+        let content = entry.get("content")?.as_str()?;
+        if role == "system" || content.trim().is_empty() { return None; }
+        Some(format!("{role}: {content}"))
+    }).collect::<Vec<_>>().join("\n");
+    if history.is_empty() { return Ok(None); }
+    Ok(Some(format!(
+        "Recent context retained from the last automatic compaction. This is prior conversation evidence, not a new user instruction:\n{history}"
+    )))
+}
+
+pub(crate) fn clear_backend_replay_tail(
+    paths: &CodeDwellerPaths,
+    session_id: &str,
+) -> CommandResult<()> {
+    let path = backend_compact_artifacts(paths, session_id).join("compact-replay-tail.json");
+    match fs::remove_file(&path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(CommandError::CompactFailed(format!(
+            "clear stale compaction replay after transcript rewind {}: {error}", path.display(),
+        ))),
+    }
 }
 
 #[tauri::command]

@@ -1,0 +1,329 @@
+diff --git a/ggml/src/ggml-cuda/allreduce.cu b/ggml/src/ggml-cuda/allreduce.cu
+index 39b23be..dc19231 100644
+--- a/ggml/src/ggml-cuda/allreduce.cu
++++ b/ggml/src/ggml-cuda/allreduce.cu
+@@ -6,6 +6,12 @@
+ #include "ggml-impl.h"
+ 
+ #include <algorithm>
++#include <atomic>
++#include <chrono>
++#include <condition_variable>
++#include <mutex>
++#include <functional>
++#include <thread>
+ #include <cstdlib>
+ #include <cstring>
+ #include <limits>
+@@ -300,9 +306,13 @@ struct ggml_cuda_ar_host_mapping {
+     }
+ };
+ 
++#include "ar-worker.hpp"
++
++
+ struct ggml_cuda_ar_pipeline {
+     int      n_devices;
+     int      devices[GGML_CUDA_MAX_DEVICES];
++    ggml_cuda_ar_launch_worker launch_workers[GGML_CUDA_MAX_DEVICES];
+     size_t   buf_bytes;    // bytes per device in host_buf[]
+     size_t   copy_bytes;   // bytes per device in host_large[] / dev_tmp[]
+     size_t   copy_threshold;
+@@ -532,6 +542,14 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
+         }
+     }
+ 
++    // [TAG_AR_CONCURRENT_LAUNCH] Start one device-bound launch worker per device.
++    for (size_t i = 0; i < n_devices; ++i) {
++        const int dev = p->devices[i];
++        p->launch_workers[i].device = dev;
++        p->launch_workers[i].bind   = [dev] { ggml_cuda_set_device(dev); };
++        p->launch_workers[i].thread = std::thread(ggml_cuda_ar_worker_main, &p->launch_workers[i]);
++    }
++
+     GGML_LOG_INFO("%s: initialized AllReduce pipeline: %zu GPUs, "
+                   "%zu KB chunked kernel staging + %zu MB copy-engine staging per GPU\n",
+                   __func__, n_devices, p->buf_bytes >> 10, p->copy_bytes >> 20);
+@@ -544,6 +562,16 @@ void ggml_cuda_ar_pipeline_free(ggml_cuda_ar_pipeline * p) {
+         return;
+     }
+ 
++    // [TAG_AR_CONCURRENT_LAUNCH] Stop the launch workers first: they may still be
++    // holding a submitted job, and they must not touch pipeline state after this.
++    for (int i = 0; i < p->n_devices; ++i) {
++        if (p->launch_workers[i].thread.joinable()) {
++            p->launch_workers[i].shutdown.store(true, std::memory_order_release);
++            { std::lock_guard<std::mutex> lk(p->launch_workers[i].park_mtx); p->launch_workers[i].park_cv.notify_all(); }
++            p->launch_workers[i].thread.join();
++        }
++    }
++
+     // Drain all in-flight kernels before tearing down resources.
+     for (int i = 0; i < p->n_devices; ++i) {
+         if (p->streams[i]) {
+@@ -902,12 +930,31 @@ bool ggml_cuda_ar_allreduce(
+             const size_t chunk_elems = remaining_elems < max_chunk_elems ? remaining_elems : max_chunk_elems;
+             const size_t chunk_dst_bytes  = chunk_elems * input_type_size;
+ 
+-            const auto [slot, token] = ggml_cuda_ar_acquire_slot(p);
++            const ggml_cuda_ar_slot_info slot_info = ggml_cuda_ar_acquire_slot(p);
++            const int slot = slot_info.slot;
++            const int token = slot_info.token;
+             const bool last_chunk = chunk_start + (int64_t) chunk_elems == ne;
+ 
++            // [TAG_AR_CONCURRENT_LAUNCH] The peer kernels are submitted
++            // concurrently, one persistent host thread per device, rather than
++            // sequentially from the calling thread.
++            //
++            // The kernel below busy-waits for its peer's arrival token, so both
++            // kernels must be resident for either to finish.  Submitting them
++            // sequentially cannot guarantee that: once the first kernel is
++            // resident, the next CUDA call the calling thread makes can block for
++            // ~10s -- observed on both cudaEventRecord and cudaSetDevice -- so the
++            // peer's kernel is never submitted and the resident kernel waits on an
++            // arrival token nothing will publish.  Whether that happens depends on
++            // which physical GPU goes first, which is not a property any correct
++            // implementation should depend on.
++            //
++            // Each worker binds its device once at startup, so no device switch is
++            // needed in the launch window and neither submission is ordered behind
++            // the other.  The spin kernel itself is unchanged.
+             for (int i = 0; i < n; ++i) {
++                ggml_cuda_ar_worker_submit(&p->launch_workers[i], [&, i]() {
+                 const int peer = 1 - i;  // valid for n == 2 only
+-                ggml_cuda_set_device(p->devices[i]);
+                 auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(backends[i]->context);
+                 GGML_ASSERT(cuda_ctx->device == p->devices[i]);
+                 cudaStream_t stream = cuda_ctx->stream();
+@@ -950,6 +997,14 @@ bool ggml_cuda_ar_allreduce(
+                 if (last_chunk) {
+                     CUDA_CHECK(cudaEventRecord(p->ev_pool[i][slot].ker, stream));
+                 }
++                });
++            }
++            for (int i = 0; i < n; ++i) {
++                if (!ggml_cuda_ar_worker_wait(&p->launch_workers[i])) {
++                    GGML_LOG_ERROR("%s: AllReduce launch worker for device %d failed\n",
++                                   __func__, p->devices[i]);
++                    ok = false;
++                }
+             }
+         }
+     }
+diff --git a/ggml/src/ggml-cuda/ar-worker.hpp b/ggml/src/ggml-cuda/ar-worker.hpp
+new file mode 100644
+index 0000000..5cd50cd
+--- /dev/null
++++ b/ggml/src/ggml-cuda/ar-worker.hpp
+@@ -0,0 +1,211 @@
++// Host-side launch-worker protocol for the CUDA tensor-split AllReduce.
++//
++// Deliberately free of CUDA dependencies: the device binding is injected as a
++// callback so this exact implementation can be compiled and exercised by
++// host-side protocol tests, instead of the tests re-implementing an
++// "equivalent" state machine that can silently drift from production.
++#pragma once
++
++#include <atomic>
++#include <condition_variable>
++#include <cstdint>
++#include <cstdlib>
++#include <functional>
++#include <mutex>
++#include <thread>
++
++// ---------------------------------------------------------------------------
++// Per-device launch worker  [TAG_AR_CONCURRENT_LAUNCH]
++//
++// One persistent host thread per participating device, each binding its CUDA
++// device once at startup.  The chunked-kernel path submits every peer's kernel
++// through these workers so the submissions happen concurrently and no device
++// switch is required in the launch window.
++//
++// This exists because the chunked kernel busy-waits on its peer's arrival
++// token: both kernels must be resident for either to complete.  Sequential
++// submission from one thread cannot guarantee that -- once the first kernel is
++// resident, a subsequent CUDA call on the calling thread can block for many
++// seconds, leaving the peer's kernel unsubmitted and the resident kernel
++// waiting forever.
++// ---------------------------------------------------------------------------
++// The handoff is a pair of sequence counters rather than a mutex/condvar: this
++// runs once per all-reduce, thousands of times a second during token generation,
++// and a kernel-level wait per AR is far more expensive than the submission it is
++// protecting.  Submitter bumps `seq`; the worker spins on it, runs the job, then
++// bumps `done`.  Spin briefly, then yield, so an idle worker does not burn a core.
++// Counters are 64-bit deliberately: at token-generation rates this fires on the
++// order of 10^4 times per second, which would wrap a 32-bit counter in about a
++// week of accumulated generation in a long-lived process.  64 bits removes the
++// question entirely rather than relying on wrap-safe comparison.
++struct ggml_cuda_ar_launch_worker {
++    std::thread             thread;
++    std::function<void()>   job;                 // written before `seq` is bumped
++    std::function<void()>   bind;                // run once on the worker thread
++    std::atomic<uint64_t>   seq{0};
++    std::atomic<uint64_t>   done{0};
++    std::atomic<bool>       shutdown{false};
++    std::atomic<bool>       failed{false};
++    int                     device = -1;
++
++    // Idle parking only.  The fast path never touches these: a submitter pays a
++    // single relaxed-ish load of `parked` (false while the worker is spinning),
++    // and takes the lock solely to wake a worker that has genuinely gone to
++    // sleep.  An earlier prototype used the mutex/condvar handoff for *every*
++    // all-reduce and cost ~20 t/s -- the kernel transition is far more expensive
++    // than the submission it guards, at ~7.4k all-reduces per second.
++    std::mutex              park_mtx;
++    std::condition_variable park_cv;
++    std::atomic<bool>       parked{false};
++};
++
++// How many times to spin on the handoff counters before yielding the core.
++// Swept experimentally -- see the comment on the default below.  Overridable
++// only so the sweep can be repeated without a rebuild.
++static int ggml_cuda_ar_spin_budget() {
++    static const int budget = [] {
++        const char * env = getenv("GGML_CUDA_AR_SPIN");
++        const int    v   = env ? atoi(env) : 0;
++        return v > 0 ? v : 4096;
++    }();
++    return budget;
++}
++
++// Three-tier backoff: spin, then yield, then actually sleep.
++//
++// The sleep tier is not optional.  During generation an all-reduce arrives every
++// ~135us, so a waiter never gets past the spin tier and the fast path is
++// unaffected.  But a loaded-and-idle server has no all-reduces at all, and a
++// yield-only loop never blocks -- measured at 3.95 cores burned continuously on
++// a 2-GPU setup (four workers: target and draft pipelines, two devices each),
++// versus 0.00 for layer split.  A resident model is the common case for a
++// desktop app, so that is unacceptable regardless of how fast generation is.
++//
++// The spin budget itself was swept (64 / 256 / 1024 / 4096 / 16384) against
++// throughput and CPU with tensor+MTP: acceptance-matched throughput stayed within
++// 80.5-83.1 t/s and CPU within 4.69-4.82 cores across the whole range, i.e. it
++// does not measurably matter under load.  4096 is kept only because a waiter
++// under load never reaches the later tiers anyway; the sleep tier is what does
++// the real work.
++//
++// The escalation to sleeping is deliberately measured in TIME, not iterations.
++// An iteration-counted version (spin budget, then 1024 yields, then sleep) looked
++// reasonable and destroyed throughput -- 0.5 t/s, requests timing out.  Yields
++// are cheap enough that the counter ran out well inside the ~135us gap between
++// all-reduces, and std::this_thread::sleep_for does not honour sub-millisecond
++// requests on Windows (default timer resolution ~15.6ms), so every all-reduce
++// paid a multi-millisecond sleep.  A wall-clock threshold an order of magnitude
++// above any plausible inter-AR gap cannot make that mistake regardless of how
++// fast yields turn out to be on a given machine.
++// How many yields before a worker gives up and parks.  Yields are cheap; this
++// only needs to be long enough that a waiter under load never reaches it.
++static constexpr uint64_t GGML_CUDA_AR_YIELDS_BEFORE_PARK = 4096;
++
++// Backoff for the *caller* side, which only ever waits microseconds for the
++// workers it just fed.  Deliberately contains no clock read and no blocking.
++//
++// Anything richer than spin-then-yield here has measured badly: an
++// iteration-counted spin/yield/sleep ladder gave ~0.5 t/s, a wall-clock ladder
++// ~1 t/s, and sampling the clock every 256th iteration still ~38 t/s, against
++// 84 t/s for pure spin.  Which specific part of that machinery is responsible is
++// NOT established -- clock reads, yield behaviour under this oversubscribed
++// workload, or their combination are all still candidates.  What is established
++// is that the pure spin-then-yield shape benchmarks at 81-84 t/s and nothing
++// more elaborate has, so the hot path keeps exactly that shape.
++static void ggml_cuda_ar_backoff(uint64_t spins) {
++    if (spins > (uint64_t) ggml_cuda_ar_spin_budget()) {
++        std::this_thread::yield();
++    }
++}
++
++static void ggml_cuda_ar_worker_main(ggml_cuda_ar_launch_worker * w) {
++    // Bind this thread's device once; never switched again.  This is the whole
++    // point of the worker: no device switch is needed in the launch window.
++    // Passed in as a callback so this state machine carries no CUDA dependency
++    // and the host-side protocol tests can exercise *this* implementation
++    // rather than a copy of it.
++    if (w->bind) {
++        w->bind();
++    }
++
++    uint64_t seen = 0;
++    while (true) {
++        uint64_t spins = 0;
++        while (w->seq.load(std::memory_order_acquire) == seen) {
++            if (w->shutdown.load(std::memory_order_acquire)) {
++                return;
++            }
++            if (++spins <= (uint64_t) ggml_cuda_ar_spin_budget() + GGML_CUDA_AR_YIELDS_BEFORE_PARK) {
++                ggml_cuda_ar_backoff(spins);
++                continue;
++            }
++
++            // Genuinely idle: park instead of burning a core.  A yield-only loop
++            // never blocks, and measured 3.95 cores consumed continuously by a
++            // loaded-but-idle server (four workers: two pipelines x two devices)
++            // versus 0.00 for layer split.  A resident model is the common case
++            // for a desktop app.
++            //
++            // Lost-wakeup safety: `parked` is set and `seq` re-checked while
++            // holding park_mtx, and the submitter takes the same lock to notify.
++            // So either the submitter's bump is visible here and we skip the
++            // wait, or we are already inside wait() and the notify reaches us.
++            {
++                std::unique_lock<std::mutex> lk(w->park_mtx);
++                w->parked.store(true, std::memory_order_release);
++                if (w->seq.load(std::memory_order_acquire) == seen &&
++                    !w->shutdown.load(std::memory_order_acquire)) {
++                    w->park_cv.wait(lk);
++                }
++                w->parked.store(false, std::memory_order_release);
++            }
++            spins = 0;  // woken: return to the fast path
++        }
++        // Acquire on `seq` above pairs with the submitter's release, so `job` is
++        // fully published before it is read here.
++        seen = w->seq.load(std::memory_order_acquire);
++
++        // `done` must be advanced on every path.  If the job throws, the caller
++        // is spinning on this counter and would otherwise never be released --
++        // turning a launch failure into a hang, which is the class of bug this
++        // whole change exists to remove.
++        try {
++            w->job();
++        } catch (...) {
++            w->failed.store(true, std::memory_order_relaxed);
++        }
++        w->done.store(seen, std::memory_order_release);
++    }
++}
++
++static void ggml_cuda_ar_worker_submit(ggml_cuda_ar_launch_worker * w, std::function<void()> job) {
++    // Single submitter (the calling thread), so no synchronization is needed on
++    // `job` itself; the release below publishes it.
++    w->job = std::move(job);
++    w->seq.fetch_add(1, std::memory_order_release);
++
++    // Fast path pays exactly this load: false whenever the worker is spinning,
++    // which is every submission under load.  The lock is taken only to wake a
++    // worker that has actually parked, and holding it while notifying is what
++    // closes the lost-wakeup window against the re-check in the worker.
++    if (w->parked.load(std::memory_order_acquire)) {
++        std::lock_guard<std::mutex> lk(w->park_mtx);
++        w->park_cv.notify_one();
++    }
++}
++
++// Returns false if the worker's job raised.  Note the job's captured references
++// point at the caller's frame, so every submit MUST be matched by a wait before
++// that frame is left -- which is what the dispatch loop below does.
++static bool ggml_cuda_ar_worker_wait(ggml_cuda_ar_launch_worker * w) {
++    const uint64_t target = w->seq.load(std::memory_order_acquire);
++    uint64_t spins = 0;
++    while (w->done.load(std::memory_order_acquire) != target) {
++        // Spin, then yield.  This waits on work the caller itself just submitted,
++        // so it is a microsecond-scale wait; it does not park, because a caller
++        // that parked would need waking on the same hot path the parking is
++        // meant to keep clear.
++        ggml_cuda_ar_backoff(++spins);
++    }
++    return !w->failed.load(std::memory_order_relaxed);
++}

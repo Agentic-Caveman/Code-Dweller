@@ -46,9 +46,10 @@ import { CURATED_LLM_ARCHITECTURES } from "./verify-curated-gguf.mjs";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const CATALOG_PATH = join(ROOT, "src-tauri/resources/recommended-models.json");
-const LOCK_PATH = join(ROOT, "src-tauri/resources/llama-runtime-v060-lock.json");
-export const RUNTIME_COMMIT = "d81235049384534c167caea52b85a694f6103d14";
-export const RUNTIME_IDENTITY = "ddd7c5047b49ef1e64acc51c6fc96fceaf73057f319dc5d54d73b0fd98f1eddf";
+const LOCK_PATH = join(ROOT, "src-tauri/resources/llama-runtime-v080-lock.json");
+const PUBLISHED_LOCK = JSON.parse(readFileSync(LOCK_PATH, "utf8"));
+export const RUNTIME_COMMIT = PUBLISHED_LOCK.upstreamCommit;
+export const RUNTIME_IDENTITY = PUBLISHED_LOCK.lanes.cuda.componentSha256;
 const HEX_SHA = /^[a-f0-9]{64}$/i;
 const REVISION = /^[a-f0-9]{40}$/i;
 const REPO = /^[\w.-]+\/[\w.-]+$/;
@@ -201,15 +202,16 @@ function ggufMagic(path) {
 export async function verifyRuntime(runtimeRoot, lock, hashing = hashFile) {
   requireThat(typeof runtimeRoot === "string" && isAbsolute(runtimeRoot)
     && runtimeRoot === resolve(runtimeRoot), "runtime root must be canonical and absolute");
-  requireThat(lock?.schemaVersion === 1 && lock.component === "llama-runtime"
-    && lock.lane === "cuda" && lock.upstreamCommit === RUNTIME_COMMIT
-    && lock.componentSha256 === RUNTIME_IDENTITY && lock.identityScheme === "artifact-v2"
-    && Array.isArray(lock.files) && lock.files.length >= 8,
-  "runtime lock is not the tested v0.6.0 CUDA artifact");
+  requireThat(lock?.schemaVersion === 2 && lock.component === "llama-runtime"
+    && lock.upstreamCommit === RUNTIME_COMMIT
+    && lock.lanes?.cuda?.componentSha256 === RUNTIME_IDENTITY
+    && lock.identityScheme === "artifact-v2"
+    && Array.isArray(lock.lanes.cuda.files) && lock.lanes.cuda.files.length >= 8,
+  "runtime lock is not the published v0.8.0 CUDA artifact");
   const listed = new Set();
   const rows = [];
   const runtimeFiles = [];
-  for (const entry of lock.files) {
+  for (const entry of lock.lanes.cuda.files) {
     requireThat(typeof entry.path === "string" && !entry.path.includes("\\")
       && !entry.path.startsWith("/") && !entry.path.split("/").some((x) => x === ".." || x === "")
       && !listed.has(entry.path) && HEX_SHA.test(entry.sha256 ?? "")
@@ -226,11 +228,11 @@ export async function verifyRuntime(runtimeRoot, lock, hashing = hashFile) {
       stat: { size: file.size, ino: file.ino, mtimeMs: file.mtimeMs, ctimeMs: file.ctimeMs },
     });
   }
-  rows.sort((a, b) => a[0].localeCompare(b[0], "en"));
+  rows.sort((a, b) => a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0);
   const composite = createHash("sha256");
   for (const [path, sha] of rows) composite.update(`${path}\n${sha}\n`);
   requireThat(composite.digest("hex") === RUNTIME_IDENTITY,
-    "installed runtime composite identity differs from exact tested Oct 7 artifact");
+    "installed runtime composite identity differs from pinned published v0.8.0 artifact");
   const binary = join(runtimeRoot, "llama", "cuda", "llama-server.exe");
   requireThat(listed.has("llama/cuda/llama-server.exe"),
     "locked runtime missing llama-server.exe");

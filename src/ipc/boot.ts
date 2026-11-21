@@ -6,11 +6,9 @@ export const BOOT_COMMANDS = {
   preferencesSet: "preferences_set",
 } as const;
 
-import type { ReasoningEffort } from "../lib/reasoningEfforts";
-
-// Legacy alias: preferences carried this name back when the ChatGPT
-// subscription was the only reasoning-capable route.
-export type ChatGptSubscriptionReasoningEffort = ReasoningEffort;
+// Legacy alias retained for existing preference fields; provider option values
+// are backend-defined and may be arbitrary strings.
+export type ChatGptSubscriptionReasoningEffort = string;
 
 export type AppTheme = "dark" | "light";
 export type AppAccentColor = "orange" | "blue" | "purple" | "green" | "gold";
@@ -26,6 +24,7 @@ export interface AppPreferences {
   firstRun: boolean;
   autoCompactAt75: boolean;
   autoCompactThreshold: AutoCompactThreshold;
+  promptSuggestionsEnabled: boolean;
   cavemanReasoningEffort: ChatGptSubscriptionReasoningEffort;
   subagentReasoningEffort: ChatGptSubscriptionReasoningEffort;
   theme: AppTheme;
@@ -41,6 +40,7 @@ export interface PreferencePatch {
   firstRun?: boolean;
   autoCompactAt75?: boolean;
   autoCompactThreshold?: AutoCompactThreshold;
+  promptSuggestionsEnabled?: boolean;
   cavemanReasoningEffort?: ChatGptSubscriptionReasoningEffort;
   subagentReasoningEffort?: ChatGptSubscriptionReasoningEffort;
   theme?: AppTheme;

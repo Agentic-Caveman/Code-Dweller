@@ -6,6 +6,12 @@ import {
   type SmartPasteAttachment,
 } from "../src/stores/chatHistoryStore";
 import { useInferenceStreamStore } from "../src/stores/inferenceStreamStore";
+import {
+  sessionAutoResumeAllowed,
+  sessionExecutionResume,
+  sessionExecutionResumeForUserSend,
+  sessionExecutionStop,
+} from "../src/ipc/sessions";
 
 const existingUser: ChatTimelineMessage = {
   id: "existing-user",
@@ -38,7 +44,13 @@ function painting(): SmartPasteAttachment {
 
 let restoreTestRuntime = () => {};
 
-function installTestRuntime(options: { supportsVision: boolean; modelId: string }) {
+function installTestRuntime(options: {
+  supportsVision: boolean;
+  modelId: string;
+  permissionMode?: "ask" | "autonomous" | "fafo";
+  provenanceFailure?: boolean;
+  executionHold?: "user_stopped" | "terminal_provider";
+}) {
   const runtime = globalThis as typeof globalThis & {
     window?: unknown;
     __TAURI_INTERNALS__?: unknown;
@@ -48,11 +60,45 @@ function installTestRuntime(options: { supportsVision: boolean; modelId: string 
   const hadInternals = Object.prototype.hasOwnProperty.call(runtime, "__TAURI_INTERNALS__");
   const previousInternals = runtime.__TAURI_INTERNALS__;
   let saveCount = 0;
+  let modelSwitchCount = 0;
+  const executionHolds = new Map<string, "user_stopped" | "terminal_provider">();
+  if (options.executionHold) executionHolds.set("session-1", options.executionHold);
 
   runtime.window = runtime;
   runtime.__TAURI_INTERNALS__ = {
     invoke: async (command: string, args?: Record<string, unknown>) => {
       switch (command) {
+        case "session_execution_stop": {
+          const sessionId = args?.sessionId as string;
+          if (!executionHolds.has(sessionId)) executionHolds.set(sessionId, "user_stopped");
+          return { sessionId, stopped: true, cancelledRequests: 0, undeliverable: 0 };
+        }
+        case "session_auto_resume_allowed":
+          return !executionHolds.has(args?.sessionId as string);
+        case "session_execution_resume": {
+          const sessionId = args?.sessionId as string;
+          const hold = executionHolds.get(sessionId);
+          if (hold === "user_stopped") {
+            executionHolds.delete(sessionId);
+            return { sessionId, resumed: true };
+          }
+          if (hold === "terminal_provider") {
+            if (args?.forUserSend === true) return { sessionId, resumed: false };
+            throw new Error("A terminal provider failure cannot be resumed with /resume.");
+          }
+          return { sessionId, resumed: false };
+        }
+        case "messaging_publish_session_reply": return;
+        case "autonomous_get_state":
+          return {
+            enabled: options.permissionMode === "autonomous" || options.permissionMode === "fafo",
+            paused: false,
+            fafo: options.permissionMode === "fafo",
+          };
+        case "execution_record_autonomous_model_switch":
+          if (options.provenanceFailure) throw new Error("provenance write failed");
+          modelSwitchCount += 1;
+          return true;
         case "secret_detect_text":
           return { hadSecrets: false, count: 0, kinds: [] };
         case "inference_get_status":
@@ -125,7 +171,7 @@ function installTestRuntime(options: { supportsVision: boolean; modelId: string 
     if (hadInternals) runtime.__TAURI_INTERNALS__ = previousInternals;
     else delete runtime.__TAURI_INTERNALS__;
   };
-  return { getSaveCount: () => saveCount };
+  return { getSaveCount: () => saveCount, getModelSwitchCount: () => modelSwitchCount };
 }
 
 function testStore(options: { supportsVision: boolean; sessionModel?: { modelId: string } }) {
@@ -232,5 +278,48 @@ describe("deferred image evidence sends", () => {
     expect((await store.getState().acknowledgeModelChange())?.kind).toBe("streamed");
     expect(runtime.getSaveCount()).toBe(1);
     expect(savedUserAttachment(store)?.imageAsset).toMatchObject({ assetId: "asset-1" });
+  });
+
+  for (const mode of ["autonomous", "fafo"] as const) {
+    test(`${mode} skips the model-change approval while preserving switch provenance`, async () => {
+      const runtime = installTestRuntime({ supportsVision: true, modelId: "model-current", permissionMode: mode });
+      const store = testStore({ supportsVision: true, sessionModel: { modelId: "model-recorded" } });
+      finishNextStream();
+
+      const result = await store.getState().sendMessage("Continue the task");
+      expect(result.kind).toBe("streamed");
+      expect(store.getState().pendingModelChange).toBeNull();
+      expect(runtime.getModelSwitchCount()).toBe(1);
+    });
+  }
+
+  test("an automatic switch without durable provenance falls back to the approval gate", async () => {
+    const runtime = installTestRuntime({ supportsVision: true, modelId: "model-current", permissionMode: "autonomous", provenanceFailure: true });
+    const store = testStore({ supportsVision: true, sessionModel: { modelId: "model-recorded" } });
+
+    const result = await store.getState().sendMessage("Continue the task");
+    expect(result.kind).toBe("modelChange");
+    expect(runtime.getModelSwitchCount()).toBe(0);
+  });
+});
+
+describe("deferred-image fake backend execution holds", () => {
+  test("a manual Stop blocks automatic wake until the user resumes", async () => {
+    installTestRuntime({ supportsVision: true, modelId: "model-current" });
+    expect(await sessionAutoResumeAllowed("session-1")).toBe(true);
+    await sessionExecutionStop("session-1");
+    expect(await sessionAutoResumeAllowed("session-1")).toBe(false);
+    expect(await sessionExecutionResumeForUserSend("session-1"))
+      .toEqual({ sessionId: "session-1", resumed: true });
+    expect(await sessionAutoResumeAllowed("session-1")).toBe(true);
+  });
+
+  test("a terminal hold cannot be cleared by Stop, slash resume, or send preflight", async () => {
+    installTestRuntime({ supportsVision: true, modelId: "model-current", executionHold: "terminal_provider" });
+    await sessionExecutionStop("session-1");
+    expect(await sessionExecutionResumeForUserSend("session-1"))
+      .toEqual({ sessionId: "session-1", resumed: false });
+    expect(await sessionAutoResumeAllowed("session-1")).toBe(false);
+    expect(sessionExecutionResume("session-1")).rejects.toThrow("terminal provider failure");
   });
 });

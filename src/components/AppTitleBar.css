@@ -1,0 +1,92 @@
+.cd-titlebar {
+  --cd-titlebar-height: 36px;
+  position: relative;
+  isolation: isolate;
+  z-index: 130;
+  display: flex;
+  align-items: center;
+  width: 100%;
+  height: var(--cd-titlebar-height);
+  min-height: var(--cd-titlebar-height);
+  color: #f0f1f3;
+  border-bottom: 1px solid rgba(245, 146, 20, .45);
+  background: linear-gradient(180deg, #09090c, #111115 95%);
+  box-shadow: 0 1px 12px rgba(246, 125, 9, .16);
+  user-select: none;
+  -webkit-user-select: none;
+}
+.cd-titlebar-brand {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding-left: 10px;
+  pointer-events: none;
+}
+.cd-titlebar-icon {
+  display: block;
+  width: 28px;
+  height: 28px;
+  object-fit: contain;
+  flex: none;
+}
+.cd-titlebar-wordmark-crop {
+  display: block;
+  position: relative;
+  width: 149px;
+  height: 22px;
+  overflow: hidden;
+  flex: none;
+  pointer-events: none;
+}
+.cd-titlebar-wordmark-crop img {
+  display: block;
+  width: 149px;
+  height: auto;
+  max-width: none;
+}
+.cd-titlebar-drag-surface { flex: 1; align-self: stretch; }
+.cd-titlebar-actions {
+  height: 100%;
+  display: flex;
+  align-items: stretch;
+  flex: none;
+}
+.cd-titlebar-actions button {
+  display: grid;
+  place-items: center;
+  width: 48px;
+  height: 100%;
+  border: 0;
+  background: transparent;
+  color: #e5e5e8;
+  cursor: pointer;
+}
+.cd-titlebar-actions button:hover { background: rgba(255, 255, 255, .1); }
+.cd-titlebar-actions button:focus-visible { outline: 2px solid #f9a934; outline-offset: -3px; }
+.cd-titlebar-actions button.cd-titlebar-close {
+  background: linear-gradient(180deg, #772924, #842e27);
+  color: #fff0ef;
+}
+.cd-titlebar-actions button.cd-titlebar-close:hover {
+  background: #ac332b;
+  color: white;
+}
+.cd-titlebar-error {
+  position: absolute;
+  right: 155px;
+  top: 5px;
+  max-width: min(55vw, 480px);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 3px 7px;
+  color: #ff9797;
+  background: #262026;
+  font-size: 11px;
+  border-radius: 4px;
+}
+@media (max-width: 550px) {
+  .cd-titlebar-wordmark-crop { width: 124px; height: 19px; }
+  .cd-titlebar-wordmark-crop img { width: 124px; }
+  .cd-titlebar-actions button { width: 43px; }
+}

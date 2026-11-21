@@ -16,7 +16,7 @@ use std::{
     env, fs,
     io::{Read, Write},
     net::{TcpStream, ToSocketAddrs},
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
     process::Command as StdCommand,
     sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -85,7 +85,7 @@ impl Default for KvCacheMode {
 pub(crate) struct KvSettings {
     mode: KvCacheMode,
     parallel: u32,
-    total_context: u32,
+    pub(crate) total_context: u32,
     context_per_slot: Option<u32>,
     use_unified: bool,
 }
@@ -436,6 +436,35 @@ impl LlamaSidecarState {
         self.pool.upsert_server(entry);
     }
 
+    /// Reconcile every resident llama-server, not only the primary lane.
+    /// A model can be loaded in an additional resident server after the
+    /// primary was occupied by different weights. Missing that resident pool
+    /// entry makes admission report "0 active claims" and attempt to allocate
+    /// a duplicate copy even though a healthy process is already running.
+    fn register_resident_pool_entries(&self) {
+        if self.local_server_config().is_some() {
+            self.register_pool_entry();
+        } else {
+            // A crashed/unloaded primary must not leave a "healthy" phantom
+            // in the admission pool. Otherwise callers wait forever for a
+            // slot on a process that no longer exists.
+            self.pool.mark_unhealthy(&self.server_id);
+        }
+        let ids = self.servers.lock().unwrap().keys().cloned().collect::<Vec<_>>();
+        for id in ids {
+            if id == self.server_id {
+                continue;
+            }
+            if let Some(server) = self.server_for_id(&id) {
+                if server.local_server_config().is_some() {
+                    server.register_pool_entry();
+                } else {
+                    self.pool.mark_unhealthy(&id);
+                }
+            }
+        }
+    }
+
     pub(crate) fn local_server_statuses(&self) -> Vec<LocalServerStatus> {
         let available_vram_mib = self.pool.available_vram_mib();
         self.pool
@@ -464,6 +493,36 @@ impl LlamaSidecarState {
             .collect()
     }
 
+}
+
+#[cfg(test)]
+mod single_slot_resident_reconciliation_tests {
+    use super::*;
+
+    #[test]
+    fn recovers_missing_additional_resident_pool_entry_without_a_duplicate_load() {
+        let sidecar = LlamaSidecarState::default();
+        let extra = sidecar.create_server("resident-2");
+        extra.set_test_status(true, "minicpm.gguf", 64_000, "unified");
+        extra.set_test_port(62_004);
+        assert!(!sidecar.pool.has_active_compatible_server("minicpm.gguf"));
+        sidecar.register_resident_pool_entries();
+        assert!(sidecar.pool.has_active_compatible_server("minicpm.gguf"));
+        assert_eq!(sidecar.pool.server_ids(), vec!["resident-2".to_string()]);
+        assert_eq!(sidecar.pool.server("resident-2").unwrap().config.parallel_slots, 1);
+    }
+
+    #[test]
+    fn crashed_primary_does_not_leave_a_healthy_phantom_slot() {
+        let sidecar = LlamaSidecarState::default();
+        sidecar.set_test_status(true, "minicpm.gguf", 64_000, "unified");
+        sidecar.set_test_port(62_004);
+        sidecar.register_resident_pool_entries();
+        assert!(sidecar.pool.has_active_compatible_server("minicpm.gguf"));
+        sidecar.set_test_status(false, "minicpm.gguf", 64_000, "unified");
+        sidecar.register_resident_pool_entries();
+        assert!(!sidecar.pool.has_active_compatible_server("minicpm.gguf"));
+    }
 }
 
 /// A request's local-server admission claim. The claim is released when the
@@ -545,7 +604,7 @@ pub(crate) async fn claim_local_server_for_request(
     pulse_execution_id: Option<&str>,
 ) -> CommandResult<LocalServerLease> {
     sidecar.refresh_pool_vram();
-    sidecar.register_pool_entry();
+    sidecar.register_resident_pool_entries();
     loop {
         let notified = sidecar.pool.capacity_freed.notified();
         tokio::pin!(notified);
@@ -575,9 +634,12 @@ pub(crate) async fn claim_local_server_for_request(
             });
         }
 
-        // Subagents wait for available capacity on the resident model instance
-        // rather than starting an extra server process.
-        if is_subagent && sidecar.pool.has_active_compatible_server(model_id) {
+        // Slot exhaustion on an existing healthy instance must NEVER launch
+        // a second copy of the same weights. In particular, parallel=1 with
+        // a foreground turn and a session title is backpressure, not a reason
+        // to allocate another ~18 GiB server. A released request wakes this
+        // waiter even though persistent session ownership remains.
+        if sidecar.pool.has_active_compatible_server(model_id) {
             notified.await;
             continue;
         }
@@ -679,16 +741,10 @@ pub(crate) async fn claim_local_server_for_request(
                     notified.await;
                     continue;
                 }
-                // If there are active claims on an existing healthy server for this model,
-                // this is temporary slot exhaustion (backpressure). Wait for a slot to free up.
-                if sidecar.pool.has_active_compatible_server(model_id) && capacity_err.active_claims > 0 {
-                    if pulse_execution_id.is_some() {
-                        return Err(local_capacity_error(capacity_err));
-                    }
-                    notified.await;
-                    continue;
-                }
-                // Genuine capacity exhaustion: no running server with active claims can free a slot.
+                // No healthy compatible server is registered, and a new
+                // instance cannot fit. An active slot count of zero does not
+                // imply that a title stole capacity; it may mean the existing
+                // process was lost or never registered.
                 return Err(local_capacity_error(capacity_err));
             }
         }
@@ -940,10 +996,14 @@ pub struct ModelProfile {
     pub spec_ngram_mod_n_min: Option<u32>,
     #[serde(alias = "spec_ngram_mod_n_max")]
     pub spec_ngram_mod_n_max: Option<u32>,
-    // MoE hot-expert cache: keep the most-routed experts of each layer resident
-    // in VRAM instead of fetching them from host RAM every token. The profile is
-    // a routing trace captured by llama-moe-trace; without one the runtime has
-    // no basis for choosing which experts are hot, so both must be set together.
+    // Native v0.7.0 GPU LRU cache for host-resident MoE experts. Zero/None
+    // disables it. It is not interchangeable with the old routing CSV/slots.
+    #[serde(alias = "moe_cache_mib")]
+    pub moe_cache_mib: Option<u32>,
+    #[serde(alias = "n_cpu_moe")]
+    pub n_cpu_moe: Option<u32>,
+    // Historical v0.6.0 settings survive deserialization and profile saves,
+    // but are no longer emitted as flags by the v0.7.0 launcher.
     #[serde(alias = "moe_cache_profile")]
     pub moe_cache_profile: Option<String>,
     #[serde(alias = "moe_cache_slots")]
@@ -1232,9 +1292,8 @@ pub async fn load_model(
     sidecar: State<'_, LlamaSidecarState>,
     model_id: String,
     profile: ModelProfile,
-    // Which session is binding this model. A load is a session choosing a
-    // model, not a global mode change (§5.1); omitted, it sets the default a
-    // new session is seeded with.
+    // Explicit session picker owner, if any. MCC omits this: loading residency
+    // must never select the model for a session or process default.
     session_id: Option<String>,
 ) -> CommandResult<SidecarStatus> {
     load_inference_model_preserving_residents(
@@ -1259,9 +1318,8 @@ async fn load_inference_model_preserving_residents(
     sidecar.refresh_pool_vram();
     sidecar.register_pool_entry();
 
-    // Loading is residency, not replacement. If these exact weights are
-    // already healthy, bind the requesting session to that resident runtime
-    // without restarting it or disturbing any other loaded model.
+    // Reuse resident weights without restarting or disturbing other models.
+    // Only a session picker with a concrete owner may bind that owner.
     if let Some(existing) = sidecar.server_for_model(&model_id) {
         let status = sidecar_status(&existing);
         crate::inference::note_local_model_loaded(
@@ -1272,7 +1330,7 @@ async fn load_inference_model_preserving_residents(
             &model_id,
             status.context_max,
             Some((&status.server_id, status.load_generation)),
-        );
+        )?;
         return Ok(status);
     }
 
@@ -2259,6 +2317,26 @@ async fn load_model_inner(
         inner.last_role = profile.role.clone();
     }
 
+    // This is the FIRST proven healthy inference boundary. A profile exists
+    // in the UI before any load, so merely reading model-profiles.json must
+    // never make a pre-picked model eligible. Persist launch settings and
+    // successful health proof here, including CPU-only loads (which produce
+    // no GPU measured-placement evidence). Embedding and repair loads are not
+    // evidence of ordinary inference compatibility.
+    if matches!(kind, SidecarKind::Inference) {
+        let proven_total_context = resolve_kv_settings(
+            &profile, resolved.ctx_size, resolved.recommended_parallel,
+        ).map(|kv| kv.total_context).unwrap_or(resolved.ctx_size);
+        if let Err(error) = crate::model_profiles::record_healthy_inference_load(
+            paths, &model_id, &profile, proven_total_context,
+        ) {
+            // The model IS healthy; a readonly/full config folder must not
+            // turn it into an apparent failed load or leave pool ownership
+            // inconsistent. Readiness remains fail-closed without a receipt.
+            eprintln!("[local-model] could not persist successful-load proof for {model_id}: {error:?}");
+        }
+    }
+
     if let Some(props) = capture_sidecar_props(port).await {
         let mut inner = sidecar.inner.lock().unwrap();
         inner.last_chat_template = props.chat_template;
@@ -2357,9 +2435,9 @@ async fn load_model_inner(
     )?;
 
 
-    // A local inference model is now live — drop the frontier/subscription
-    // route(s) for the role(s) it was loaded for, so it can never be shadowed
-    // in resolve_route while routes assigned to the other role survive.
+    // A local inference model is now live. Runtime residency and KV ledgers
+    // are registered regardless of who loaded it. Only a named session
+    // selection may replace that session's frontier/subscription routes.
     if matches!(kind, SidecarKind::Inference) {
         // Mint the load generation FIRST: (server_id, load_generation) is the
         // identity of this loaded instance. A Unified profile also gets a
@@ -2405,7 +2483,7 @@ async fn load_model_inner(
             &model_id,
             resolved.ctx_size,
             Some((&sidecar.server_id, generation)),
-        );
+        )?;
     }
 
     Ok(sidecar_status(sidecar))
@@ -2868,6 +2946,25 @@ pub(crate) fn parse_spec_types(value: Option<&str>) -> Vec<String> {
     out
 }
 
+fn append_expert_cache_and_cpu_args(
+    args: &mut Vec<String>,
+    profile: &ModelProfile,
+    supports_legacy_async_cpu: bool,
+) {
+    // v0.8.0 manages host-resident experts using an SLRU cache. Legacy routing
+    // CSV/slot fields are preserved in stored profiles, but have no equivalent
+    // runtime flags and must not be mapped to a byte budget implicitly.
+    if let Some(layers) = profile.n_cpu_moe.filter(|layers| *layers > 0) {
+        args.extend(["--n-cpu-moe".to_string(), layers.to_string()]);
+    }
+    if let Some(size_mib) = profile.moe_cache_mib.filter(|size| *size > 0) {
+        args.extend(["--moe-cache-mib".to_string(), size_mib.to_string()]);
+    }
+    if supports_legacy_async_cpu && profile.sched_async_cpu.unwrap_or(false) {
+        args.push("--sched-async-cpu".to_string());
+    }
+}
+
 fn resolve_launch(
     app: &AppHandle,
     paths: &CodeDwellerPaths,
@@ -2998,6 +3095,31 @@ fn resolve_launch(
             "--mmproj".to_string(),
             mmproj_path.to_string_lossy().to_string(),
         ]);
+        // The private custom4 tensor-parallel MiniCPM setup on the developer's
+        // RTX 5070 Ti + RTX 3080 leaves only ~34 MiB free on CUDA0 when the
+        // vision projector is also placed there. This causes intermittent
+        // cuBLAS failures on the very first text prompt. Isolated runs with
+        // the projector on CUDA1 completed while leaving ~650 MiB on CUDA0
+        // and ~1.4 GiB on CUDA1. Do not override an explicit projector
+        // placement, nor apply this hardware-specific workaround elsewhere.
+        if env::var_os("LLAMA_ARG_MMPROJ_DEVICE").is_none()
+            && runtime.cuda_visible_devices.as_deref() == Some("0,1")
+            && command_plan.as_ref().is_some_and(|plan| {
+                installed_private_tensor_runtime(plan, &args)
+            })
+            && verified_minicpm_cuda1_projector(
+                model_id,
+                &runtime.hardware_signature,
+                ctx_size,
+                kv_settings.parallel,
+                profile.n_gpu_layers,
+            )
+        {
+            args.extend(["--mmproj-device".to_string(), "CUDA1".to_string()]);
+            eprintln!(
+                "[llama-runtime] placing MiniCPM vision projector on CUDA1 to preserve CUDA0 headroom (private v0.8.0 custom4 tensor setup)"
+            );
+        }
     }
     if embedding_mode {
         args.push("--embedding".to_string());
@@ -3075,31 +3197,14 @@ fn resolve_launch(
             }
         }
     }
-    // Both or neither: a slot count with no routing profile has nothing to rank
-    // experts by, and a profile with no slots reserves no VRAM to put them in.
-    // Emitted only when set, because these flags exist solely in the
-    // hot-expert-cache runtime -- an unknown flag is a hard startup failure on a
-    // stock llama-server.
-    if let (Some(profile_path), Some(slots)) = (
-        profile
-            .moe_cache_profile
-            .as_deref()
-            .filter(|value| !value.is_empty()),
-        profile.moe_cache_slots.filter(|slots| *slots > 0),
-    ) {
-        args.extend([
-            "--moe-cache-profile".to_string(),
-            profile_path.to_string(),
-            "--moe-cache-slots".to_string(),
-            slots.to_string(),
-        ]);
-        if profile.moe_cache_multi_gpu.unwrap_or(false) {
-            args.push("--moe-cache-multi-gpu".to_string());
-        }
-    }
-    if profile.sched_async_cpu.unwrap_or(false) {
-        args.push("--sched-async-cpu".to_string());
-    }
+    // --sched-async-cpu is a private legacy patch, not an upstream flag.
+    // Only the exact vetted builds that shipped it may receive it. In
+    // particular v1.0.0 and unknown replacements must never see this switch.
+    append_expert_cache_and_cpu_args(
+        &mut args,
+        profile,
+        command_plan.as_ref().is_some_and(installed_runtime_supports_legacy_async_cpu),
+    );
     if !spec_types.is_empty() {
         if let Some(draft_model) = profile
             .spec_draft_model
@@ -3134,52 +3239,14 @@ fn resolve_launch(
     })
 }
 
-fn resolve_model_file(paths: &CodeDwellerPaths, model_id: &str) -> CommandResult<PathBuf> {
-    let relative = Path::new(model_id);
-    if model_id.trim().is_empty()
-        || relative.is_absolute()
-        || relative.components().any(|component| {
-            matches!(
-                component,
-                Component::ParentDir | Component::RootDir | Component::Prefix(_)
-            )
+pub(crate) fn resolve_model_file(paths: &CodeDwellerPaths, model_id: &str) -> CommandResult<PathBuf> {
+    crate::model_storage::resolve_registered_model(paths, model_id)
+        .map(|(file, _)| file)
+        .map_err(|error| match error {
+            CommandError::ModelControlFailed(reason) => CommandError::ModelLoadFailed(reason),
+            other => CommandError::ModelLoadFailed(format!("model {model_id}: {other:?}")),
         })
-    {
-        return Err(CommandError::ModelLoadFailed(format!(
-            "model_id must be relative inside models/: {model_id}"
-        )));
-    }
-
-    let models_dir = fs::canonicalize(&paths.models).map_err(|error| {
-        CommandError::ModelLoadFailed(format!("canonicalize models dir: {error}"))
-    })?;
-    let model_path = paths.models.join(relative);
-    let canonical = fs::canonicalize(&model_path).map_err(|error| {
-        CommandError::ModelLoadFailed(format!(
-            "model file not found inside models/: {model_id}: {error}"
-        ))
-    })?;
-
-    // Containment comparison is owned by the shared path-safety primitive
-    // (SEC-PATHSAFE-001): normalize both canonicalized paths (verbatim-strip,
-    // case-fold, separator-anchor) instead of a raw `Path::starts_with`, which
-    // matched correctly only because both sides happened to be canonicalized.
-    if !crate::path_safety::is_within(
-        &crate::path_safety::normalize(&canonical.to_string_lossy()),
-        &crate::path_safety::normalize(&models_dir.to_string_lossy()),
-    ) {
-        return Err(CommandError::ModelLoadFailed(format!(
-            "model path escaped models dir: {model_id}"
-        )));
-    }
-    if !canonical.is_file() {
-        return Err(CommandError::ModelLoadFailed(format!(
-            "model_id did not resolve to a file: {model_id}"
-        )));
-    }
-    Ok(canonical)
 }
-
 fn spawn_sidecar_watcher(
     app: AppHandle,
     paths: CodeDwellerPaths,
@@ -3325,6 +3392,115 @@ fn resolve_runtime_command_plan(
         })
 }
 
+/// Probe the *actual* executable selected by the sidecar resolver, with the
+/// installed/bundled DLL directory and PATH it would use for inference.
+/// This is a bounded capability check, not a model load or an install check.
+pub(crate) fn probe_runtime_lane(
+    app: &AppHandle,
+    lane: runtime_lanes::RuntimeLane,
+) -> Result<(), String> {
+    let plan = resolve_runtime_command_plan(app, lane, RuntimeBinary::Server)
+        .ok_or_else(|| format!("{} runtime binary is not installed or bundled", lane.as_str()))?;
+    let output_file = std::env::temp_dir().join(format!(
+        "code-dweller-backend-probe-{}-{}.log",
+        std::process::id(),
+        uuid::Uuid::new_v4(),
+    ));
+    let file = std::fs::OpenOptions::new().write(true).create_new(true)
+        .open(&output_file).map_err(|error| format!("create backend probe output: {error}"))?;
+    let stderr = file.try_clone().map_err(|error| format!("duplicate backend probe output: {error}"))?;
+    let mut command = StdCommand::new(&plan.executable_path);
+    crate::windows_spawn::mark_no_window(&mut command);
+    command.current_dir(&plan.current_dir)
+        .arg(if lane == runtime_lanes::RuntimeLane::CpuOnly { "--version" } else { "--list-devices" })
+        .stdout(file)
+        .stderr(stderr);
+    if let Some(path_env) = sidecar_process_path(app, Some(&plan.path_prepend))
+        .map_err(|error| format!("configure runtime probe DLL PATH: {error:?}"))? {
+        command.env("PATH", path_env);
+    }
+    let outcome = (|| -> Result<(), String> {
+        let mut child = command.spawn().map_err(|error| format!("launch backend probe: {error}"))?;
+        let started = Instant::now();
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) if started.elapsed() < Duration::from_secs(8) =>
+                    std::thread::sleep(Duration::from_millis(50)),
+                Ok(None) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("backend capability probe timed out after 8 seconds".into());
+                }
+                Err(error) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("poll backend probe: {error}"));
+                }
+            }
+        };
+        let output = std::fs::read_to_string(&output_file).unwrap_or_default();
+        if !status.success() {
+            return Err(format!(
+                "backend probe exited {status}: {}",
+                output.trim().chars().take(250).collect::<String>()
+            ));
+        }
+        if lane == runtime_lanes::RuntimeLane::CpuOnly {
+            return output.contains("version:").then_some(())
+                .ok_or_else(|| "CPU runtime did not report a version".into());
+        }
+        let prefix = match lane {
+            runtime_lanes::RuntimeLane::CudaBlackwell
+            | runtime_lanes::RuntimeLane::CudaModern
+            | runtime_lanes::RuntimeLane::CudaLegacy => "cuda",
+            runtime_lanes::RuntimeLane::Rocm => "rocm",
+            runtime_lanes::RuntimeLane::Sycl => "sycl",
+            runtime_lanes::RuntimeLane::Vulkan => "vulkan",
+            runtime_lanes::RuntimeLane::CpuOnly => unreachable!(),
+        };
+        // An exit code of zero accompanied by "(none)" must NOT count as a
+        // usable GPU backend. Device enumerations are '<backend>0: ...'.
+        let found = gpu_device_list_contains(&output, prefix)
+            || (lane == runtime_lanes::RuntimeLane::Rocm && gpu_device_list_contains(&output, "hip"));
+        if found { Ok(()) } else {
+            Err(format!("{} backend loaded but enumerated no compatible devices", lane.as_str()))
+        }
+    })();
+    let _ = std::fs::remove_file(&output_file);
+    outcome
+}
+
+fn gpu_device_list_contains(output: &str, prefix: &str) -> bool {
+    output.lines().any(|line| {
+        let line = line.trim_start().to_ascii_lowercase();
+        line.starts_with(prefix)
+            && line[prefix.len()..].chars().next().is_some_and(|ch| ch.is_ascii_digit())
+            && line.contains(':')
+    })
+}
+
+#[cfg(test)]
+mod runtime_backend_probe_tests {
+    use super::gpu_device_list_contains;
+
+    #[test]
+    fn successful_process_without_gpu_is_not_a_usable_backend() {
+        assert!(!gpu_device_list_contains("Available devices:\n  (none)\n", "vulkan"));
+        assert!(!gpu_device_list_contains("Available devices:\n  (none)\n", "cuda"));
+        assert!(!gpu_device_list_contains("warning: backend CUDA loaded\n", "cuda"));
+    }
+
+    #[test]
+    fn recognized_backend_must_have_an_enumerated_device() {
+        let text = "Available devices:\n  Vulkan0: NVIDIA RTX 3080 (10240 MiB)\n";
+        assert!(gpu_device_list_contains(text, "vulkan"));
+        assert!(!gpu_device_list_contains(text, "cuda"));
+        assert!(gpu_device_list_contains("  CUDA1: NVIDIA RTX 5070 Ti\n", "cuda"));
+        assert!(gpu_device_list_contains("  HIP0: AMD Radeon\n", "hip"));
+    }
+}
+
 fn runtime_command_plan_for_binaries(
     lane: runtime_lanes::RuntimeLane,
     binary: RuntimeBinary,
@@ -3354,6 +3530,138 @@ fn runtime_command_plan_for_binaries(
         current_dir: runtime_dir.clone(),
         path_prepend: runtime_dir.clone(),
     })
+}
+
+fn verified_private_tensor_release(version: &str, args: &[String]) -> bool {
+    matches!(version,
+        "cuda-v0.8.0-8642541-custom4-local" |
+        "cuda-e338ea08e99c"
+    )
+        && args.windows(2).any(|pair| pair[0] == "--split-mode" && pair[1] == "tensor")
+}
+
+fn installed_runtime_marker(plan: &RuntimeCommandPlan) -> Option<serde_json::Value> {
+    let component_root = plan.current_dir.parent()?.parent()?;
+    let marker = fs::read_to_string(component_root.join(".dep-installed.json")).ok()?;
+    serde_json::from_str(&marker).ok()
+}
+
+fn installed_runtime_supports_legacy_async_cpu(plan: &RuntimeCommandPlan) -> bool {
+    let Some(marker) = installed_runtime_marker(plan) else {
+        return false;
+    };
+    let Some(version) = marker.get("version").and_then(serde_json::Value::as_str) else {
+        return false;
+    };
+    matches!(version, "cuda-v0.8.0-8642541-custom4-local" | "cuda-e338ea08e99c")
+        || version.starts_with("cuda-v0.7.0-dev-")
+}
+
+/// A deliberately narrow private development workaround, not a general rule
+/// for GPU selection. The actual devices, model, context, and placement must
+/// all match the measured configuration before moving its vision projector.
+fn verified_minicpm_cuda1_projector(
+    model_id: &str,
+    hardware_signature: &str,
+    context: u32,
+    parallel: u32,
+    n_gpu_layers: Option<i32>,
+) -> bool {
+    const MODEL: &str = "gbuzhf/MiniCPM-V-4.7-35B-A3B-Uncensored-Sangreal-ICE/MiniCPM-V-4.7-35B-A3B-Uncensored-Sangreal-19G-ICEv2.gguf";
+    if model_id != MODEL || context != 64_000 || parallel != 1 || n_gpu_layers != Some(41) {
+        return false;
+    }
+    let Ok(identity) = serde_json::from_str::<serde_json::Value>(hardware_signature) else {
+        return false;
+    };
+    let Some(gpus) = identity.get("gpus").and_then(serde_json::Value::as_array) else {
+        return false;
+    };
+    gpus.len() == 2
+        && gpus[0].get("index").and_then(serde_json::Value::as_u64) == Some(0)
+        && gpus[0].get("name").and_then(serde_json::Value::as_str) == Some("NVIDIA GeForce RTX 5070 Ti")
+        && gpus[1].get("index").and_then(serde_json::Value::as_u64) == Some(1)
+        && gpus[1].get("name").and_then(serde_json::Value::as_str) == Some("NVIDIA GeForce RTX 3080")
+}
+
+/// The installed marker is outside llama/cuda, at the component root.
+/// Identify the exact private tensor build used by the MiniCPM projector
+/// placement workaround. Unknown, unmarked, and later builds do not qualify.
+fn installed_private_tensor_runtime(plan: &RuntimeCommandPlan, args: &[String]) -> bool {
+    let Some(parsed) = installed_runtime_marker(plan) else {
+        return false;
+    };
+    parsed.get("version").and_then(serde_json::Value::as_str)
+        .is_some_and(|version| verified_private_tensor_release(version, args))
+}
+
+#[cfg(test)]
+mod private_tensor_runtime_tests {
+    use super::{installed_runtime_supports_legacy_async_cpu, installed_private_tensor_runtime, verified_minicpm_cuda1_projector, verified_private_tensor_release, RuntimeCommandPlan};
+
+    #[test]
+    fn only_explicitly_recognized_private_tensor_builds_match_projector_workaround() {
+        let tensor = ["--split-mode", "tensor", "--tensor-split", "0.614,0.386"]
+            .map(str::to_string);
+        let layer = ["--split-mode", "layer"].map(str::to_string);
+        assert!(verified_private_tensor_release("cuda-v0.8.0-8642541-custom4-local", &tensor));
+        assert!(verified_private_tensor_release("cuda-e338ea08e99c", &tensor));
+        assert!(!verified_private_tensor_release("cuda-e338ea08e99c", &layer));
+        assert!(!verified_private_tensor_release("cuda-v0.8.0-8642541-custom4-local", &layer));
+        assert!(!verified_private_tensor_release("cuda-v0.8.0-8642541-local", &tensor));
+        assert!(!verified_private_tensor_release("cuda-v0.7.0-custom4-local", &tensor));
+        assert!(!verified_private_tensor_release("cuda-v0.8.0-8642541-custom5-local", &tensor));
+    }
+
+    #[test]
+    fn installed_marker_is_read_from_the_component_root_not_the_cuda_directory() {
+        let root = std::env::temp_dir().join(format!(
+            "cd-ar-marker-{}-{}", std::process::id(), uuid::Uuid::new_v4()
+        ));
+        let bin = root.join("llama").join("cuda");
+        std::fs::create_dir_all(&bin).unwrap();
+        let plan = RuntimeCommandPlan {
+            executable_path: bin.join("llama-server.exe"),
+            current_dir: bin.clone(),
+            path_prepend: bin,
+        };
+        let tensor = ["--split-mode", "tensor"].map(str::to_string);
+        assert!(!installed_private_tensor_runtime(&plan, &tensor));
+        assert!(!installed_runtime_supports_legacy_async_cpu(&plan));
+        std::fs::write(
+            root.join(".dep-installed.json"),
+            r#"{"version":"cuda-v0.8.0-8642541-custom4-local"}"#,
+        ).unwrap();
+        assert!(installed_private_tensor_runtime(&plan, &tensor));
+        assert!(installed_runtime_supports_legacy_async_cpu(&plan));
+        std::fs::write(
+            root.join(".dep-installed.json"),
+            r#"{"version":"cuda-123456789abc","upstreamTag":"v1.0.0"}"#,
+        ).unwrap();
+        assert!(!installed_runtime_supports_legacy_async_cpu(&plan));
+        assert!(!installed_private_tensor_runtime(&plan, &tensor));
+        std::fs::write(
+            root.join(".dep-installed.json"),
+            r#"{"version":"cuda-v0.8.0-8642541-custom5-local"}"#,
+        ).unwrap();
+        assert!(!installed_private_tensor_runtime(&plan, &tensor));
+        assert!(!installed_runtime_supports_legacy_async_cpu(&plan));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn minicpm_projector_gpu1_override_requires_the_exact_private_hardware_and_profile() {
+        let model = "gbuzhf/MiniCPM-V-4.7-35B-A3B-Uncensored-Sangreal-ICE/MiniCPM-V-4.7-35B-A3B-Uncensored-Sangreal-19G-ICEv2.gguf";
+        let hardware = r#"{"gpus":[{"index":0,"name":"NVIDIA GeForce RTX 5070 Ti"},{"index":1,"name":"NVIDIA GeForce RTX 3080"}]}"#;
+        assert!(verified_minicpm_cuda1_projector(model, hardware, 64_000, 1, Some(41)));
+        assert!(!verified_minicpm_cuda1_projector(model, hardware, 64_000, 2, Some(41)));
+        assert!(!verified_minicpm_cuda1_projector(model, hardware, 64_000, 1, Some(39)));
+        assert!(!verified_minicpm_cuda1_projector(model, hardware, 32_000, 1, Some(41)));
+        assert!(!verified_minicpm_cuda1_projector("other.gguf", hardware, 64_000, 1, Some(41)));
+        assert!(!verified_minicpm_cuda1_projector(model,
+            r#"{"gpus":[{"index":0,"name":"NVIDIA GeForce RTX 3080"},{"index":1,"name":"NVIDIA GeForce RTX 5070 Ti"}]}"#,
+            64_000, 1, Some(41)));
+    }
 }
 
 pub(crate) fn runtime_build_signature(
@@ -4595,8 +4903,11 @@ fn placement_profile_value(profile: &ModelProfile) -> Value {
         "specNgramModNMax".to_string(),
         json!(profile.spec_ngram_mod_n_max),
     );
-    // Cache slots occupy the same VRAM the fitter would give to weights or KV,
-    // so placement planning has to see them.
+    // Native expert cache competes with model weights and KV for device memory.
+    value.insert("moeCacheMib".to_string(), json!(profile.moe_cache_mib));
+    value.insert("nCpuMoe".to_string(), json!(profile.n_cpu_moe));
+    // Preserve legacy fields for existing saved profiles; do not interpret
+    // their old slot-count semantics as a cache size.
     value.insert(
         "moeCacheProfile".to_string(),
         json!(profile.moe_cache_profile),
@@ -4906,7 +5217,8 @@ fn error_message(error: &CommandError) -> String {
         | CommandError::SkillFailed(message)
         | CommandError::McpFailed(message)
         | CommandError::RequiredIsolationUnavailable(message)
-        | CommandError::WorkspaceAssignmentRefused(message) => message.clone(),
+        | CommandError::WorkspaceAssignmentRefused(message)
+        | CommandError::ExtensionFailed(message) => message.clone(),
     }
 }
 
@@ -4915,6 +5227,37 @@ mod tests {
     use super::*;
     use crate::inference::ActiveInferenceRun;
     use crate::runtime_lanes::RuntimeLane;
+
+    #[test]
+    fn native_moe_cache_and_opt_in_cpu_worker_do_not_forward_legacy_flags() {
+        let mut args = Vec::new();
+        append_expert_cache_and_cpu_args(&mut args, &ModelProfile::default(), true);
+        assert!(args.is_empty(), "both features must default off");
+
+        let legacy_only = ModelProfile {
+            moe_cache_profile: Some("old-routing.csv".to_string()),
+            moe_cache_slots: Some(30),
+            moe_cache_multi_gpu: Some(true),
+            ..ModelProfile::default()
+        };
+        append_expert_cache_and_cpu_args(&mut args, &legacy_only, true);
+        assert!(args.is_empty(), "legacy profile semantics cannot be silently remapped");
+
+        let new_options = ModelProfile {
+            moe_cache_mib: Some(2048),
+            n_cpu_moe: Some(28),
+            sched_async_cpu: Some(true),
+            ..legacy_only
+        };
+        append_expert_cache_and_cpu_args(&mut args, &new_options, true);
+        assert_eq!(
+            args,
+            vec!["--n-cpu-moe", "28", "--moe-cache-mib", "2048", "--sched-async-cpu"]
+        );
+        args.clear();
+        append_expert_cache_and_cpu_args(&mut args, &new_options, false);
+        assert_eq!(args, vec!["--n-cpu-moe", "28", "--moe-cache-mib", "2048"]);
+    }
 
     #[test]
     fn spec_types_parse_as_a_combinable_list() {

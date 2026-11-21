@@ -68,13 +68,14 @@ describe("Code and Live Diff contracts", () => {
     expect(diffViewSource).toContain('wrap ? "w-full" : "w-max min-w-full"');
     expect(diffViewSource).toContain("text-[length:var(--text-ui)]");
     expect(codePanelSource).toContain("<VirtualizedLineSurface");
-    expect(codePanelSource).toContain("wrap={wrap}");
+    expect(codePanelSource).toContain("wrap={effectiveWrap}");
     expect(appCssSource).toContain('@source "../node_modules/@streamdown/code/dist/*.js";');
   });
 
   test("the diff body offers unified, split and wrapping without a second parser", () => {
     const diffViewSource = readFileSync(new URL("../src/components/diff/DiffRowsView.tsx", import.meta.url), "utf8");
     const panelSource = readFileSync(new URL("../src/components/LiveDiffPanel.tsx", import.meta.url), "utf8");
+    const controlsSource = readFileSync(new URL("../src/components/diff/DiffDisplayControls.tsx", import.meta.url), "utf8");
     const rowsSource = readFileSync(new URL("../src/lib/diffRenderRows.ts", import.meta.url), "utf8");
 
     // Both layouts read the one parsed block model.
@@ -85,9 +86,9 @@ describe("Code and Live Diff contracts", () => {
     // Split collapses back to unified rather than becoming unreadable slivers.
     expect(diffViewSource).toContain("MIN_SPLIT_WIDTH");
     expect(diffViewSource).toContain("tooNarrowForSplit");
-    // The controls are the panel's, so every body below inherits them.
-    expect(panelSource).toContain('dataKey="diff-layout"');
-    expect(panelSource).toContain('dataKey="diff-wrap"');
+    expect(panelSource).toContain("<DiffDisplayControls");
+    expect(controlsSource).toContain('data-view-control="diff-layout"');
+    expect(controlsSource).toContain('dataKey="diff-wrap"');
 
     // Wrapping is decided by the code column's *minimum*. At `max-content`
     // the column can never be narrower than the longest line, so the grid
@@ -210,14 +211,21 @@ describe("Code and Live Diff contracts", () => {
   });
 
   test("proposal controls are shown only when they control real Code Mode staged proposals", () => {
-    const appSource = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
     const viewportSource = readFileSync(new URL("../src/components/LiveDiffPanel.tsx", import.meta.url), "utf8");
 
-    expect(appSource).toContain("workspaceRoot && modeExperiencePolicy(interactionMode).promoteCode");
-    // Accept-all belongs to the panel now and gates on the proposals
-    // themselves: a staged diff only exists in code mode, so the presence of
-    // one is the same condition the viewport used to spell out.
-    expect(viewportSource).toContain("pendingDiffs.length > 0 && (");
+    // Proposal actions belong to Live Diff, not the Project Root header.
+    // Only the Code Mode pending-diff ledger may offer Accept All, never
+    // ordinary working-tree or committed Git diffs.
+    expect(viewportSource).toContain("const pendingDiffs = codeMode((state) => state.pendingDiffs);");
+    expect(viewportSource).toMatch(
+      /\{pendingDiffs\.length > 0 && \(\s*<button\b[^>]*data-code-mode-accept-all="true"[^>]*onClick=\{\(\) => void acceptAllDiffs\(\)\}/,
+    );
+    // Per-file accept/reject actions are confined to the pending-proposal
+    // section and invoke the actual staged-diff handlers.
+    expect(viewportSource).toContain('{renderState.kind === "pending" && (');
+    expect(viewportSource).toContain('data-live-diff-section="pending"');
+    expect(viewportSource).toContain('onClick={() => onAcceptDiff(diff.path)}');
+    expect(viewportSource).toContain('onClick={() => onRejectDiff(diff.path)}');
     // Agentic-ledger diffs carry their producing task id in the status label
     // (not a flat "agentic ledger" string) so the user can tell which task
     // wrote the change; plain code-mode diffs stay "applied".
@@ -282,9 +290,9 @@ describe("Code and Live Diff detached parity contracts", () => {
   test("Live Diff waits for a hydrated workspace root before loading git diff", () => {
     const source = readFileSync(new URL("../src/components/LiveDiffPanel.tsx", import.meta.url), "utf8");
 
-    expect(source).toContain("if (!workspaceRoot) return;");
+    expect(source).toContain("if (!workspaceRoot || isSessionDiffView(diffView)) return;");
     expect(source).toContain("void loadGitDiff(scope);");
-    expect(source).toContain("[workspaceRoot, scope, loadGitDiff]");
+    expect(source).toContain("[workspaceRoot, scope, diffView, loadGitDiff]");
   });
 
   test("Live Diff remains a first-class panel", () => {
@@ -317,9 +325,12 @@ describe("standalone Code surface", () => {
     expect(appSource).toContain("function openCodeSurface(sessionId: string)");
     expect(appSource).toContain("if (panelSessionId) openCodeSurface(panelSessionId);");
     expect(codePanelSource).toContain('from "../lib/shikiHighlighter"');
-    expect(codePanelSource).toContain("requestDocumentHighlight");
+    expect(codePanelSource).toContain("useShikiLines(");
     expect(codePanelSource).toContain('data-code-panel="true"');
-    expect(codePanelSource).toContain("data-code-panel-wrap");
+    expect(codePanelSource).toContain("<WrapToggleButton");
+    expect(codePanelSource).toContain("codePanel");
+    const wrapControlSource = readFileSync(new URL("../src/components/ui/WrapToggleButton.tsx", import.meta.url), "utf8");
+    expect(wrapControlSource).toContain('data-code-panel-wrap={codePanel ? (wrap ? "on" : "off") : undefined}');
   });
 });
 

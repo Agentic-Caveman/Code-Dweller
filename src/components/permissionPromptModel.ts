@@ -1,5 +1,6 @@
 import type { PermissionDecision } from "../ipc/permissions";
 import type { PermissionRequestEvent } from "../stores/permissionStore";
+import type { PermissionPromptPresentation } from "../lib/toolTimeline";
 
 export type PermissionPromptDetail = {
   label: string;
@@ -28,6 +29,8 @@ export type PermissionPromptView = {
   agentIntentText: string;
   agentIntentAvailable: boolean;
   targetDetails: PermissionPromptDetail[];
+  presentation: PermissionPromptPresentation | null;
+  technicalDetails: PermissionPromptDetail[];
   warning: PermissionPromptWarning | null;
   standing: PermissionPromptStanding;
   missingFields: string[];
@@ -56,6 +59,10 @@ function targetDetails(targetView: unknown): PermissionPromptDetail[] {
   return [
     detail("summary", target.summary),
     detail("path", target.path),
+    ...(Array.isArray(target.affectedPaths) && target.affectedPaths.every((path) => typeof path === "string")
+      ? [detail("Affected files", target.affectedPaths.join("\n"), true)]
+      : []),
+    detail("Planned changes", target.changeSummary, true),
     detail("Runs from", target.cwd),
     detail("Command", target.commandPreview, true),
     detail("url", target.url),
@@ -123,6 +130,17 @@ export function buildPermissionPromptView(
   const details = targets.filter(
     (entry) => entry.label !== "summary" && !title.includes(entry.value),
   );
+  const presentation = request.targetView?.presentation ?? null;
+  const technicalDetails = presentation
+    ? [
+        ...details,
+        ...(presentation.technicalDetails ?? []).map((entry) => ({
+          label: entry.label,
+          value: entry.value,
+          pre: entry.pre,
+        })),
+      ]
+    : [];
 
   const agentIntentAvailable =
     bool(request.agentIntentAvailable) ??
@@ -148,12 +166,15 @@ export function buildPermissionPromptView(
     title,
     agentIntentText,
     agentIntentAvailable: agentIntentAvailable && agentIntentText.length > 0,
-    targetDetails:
-      details.length > 0
+    targetDetails: presentation
+      ? []
+      : details.length > 0
         ? details
         : targets.length > 0
           ? []
           : [{ label: "targetView", value: MISSING_TARGET }],
+    presentation,
+    technicalDetails,
     warning,
     standing: {
       label: str(request.standingGrant?.label) ?? null,

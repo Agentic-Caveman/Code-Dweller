@@ -1,10 +1,4 @@
-import {
-  inferenceResolveContextPressure,
-  type ContextPressureDecision,
-  type ContextPressureSnapshot,
-  type TokenCountPayload,
-} from "../ipc/inference";
-import type { ExecutionEvent } from "../ipc/executionStream";
+import type { TokenCountPayload } from "../ipc/inference";
 
 export interface LiveRequestPressureSnapshot {
   peakTokens: number;
@@ -79,6 +73,11 @@ export function mergeTokenCountPayload(
   previous: TokenCountPayload | null,
   next: TokenCountPayload,
 ): TokenCountPayload {
+  // Missing values during a turn mean "not recomputed", but a new explicit
+  // physical scope is a model/route boundary. Do not resurrect the previous
+  // local pool's KV fields when this session is now on a frontier model.
+  const resetPool = next.contextScope != null
+    && (next.contextScope !== previous?.contextScope || next.contextScope === "agent");
   return {
     ...next,
     requestId: next.requestId ?? previous?.requestId ?? null,
@@ -92,13 +91,13 @@ export function mergeTokenCountPayload(
     triggerThreshold: next.triggerThreshold ?? previous?.triggerThreshold ?? null,
     forcedThreshold: next.forcedThreshold ?? previous?.forcedThreshold ?? null,
     liveRequestTokens: next.liveRequestTokens ?? previous?.liveRequestTokens ?? null,
-    kvMode: next.kvMode ?? previous?.kvMode ?? null,
-    activeUnifiedContextUsage: next.activeUnifiedContextUsage ?? previous?.activeUnifiedContextUsage ?? null,
-    totalUnifiedContextCapacity: next.totalUnifiedContextCapacity ?? previous?.totalUnifiedContextCapacity ?? null,
+    kvMode: next.kvMode ?? (resetPool ? null : previous?.kvMode) ?? null,
+    activeUnifiedContextUsage: next.activeUnifiedContextUsage ?? (resetPool ? null : previous?.activeUnifiedContextUsage) ?? null,
+    totalUnifiedContextCapacity: next.totalUnifiedContextCapacity ?? (resetPool ? null : previous?.totalUnifiedContextCapacity) ?? null,
     contextScope: next.contextScope ?? previous?.contextScope ?? null,
-    unifiedConsumers: next.unifiedConsumers ?? previous?.unifiedConsumers ?? null,
-    slotConsumers: next.slotConsumers ?? previous?.slotConsumers ?? null,
-    slotCapacity: next.slotCapacity ?? previous?.slotCapacity ?? null,
+    unifiedConsumers: next.unifiedConsumers ?? (resetPool ? null : previous?.unifiedConsumers) ?? null,
+    slotConsumers: next.slotConsumers ?? (resetPool ? null : previous?.slotConsumers) ?? null,
+    slotCapacity: next.slotCapacity ?? (resetPool ? null : previous?.slotCapacity) ?? null,
     contextComposition: next.contextComposition ?? previous?.contextComposition ?? null,
     sessionUsage: next.sessionUsage ?? previous?.sessionUsage ?? null,
   };
@@ -190,124 +189,17 @@ export interface LiveRequestPressureCoordinatorOptions {
   listenTokenCount: (
     handler: (payload: TokenCountPayload) => void,
   ) => Promise<() => void>;
-  autoCompactEnabled: () => boolean;
-  listenPressureBoundaries?: (
-    handler: (event: ExecutionEvent) => void,
-  ) => Promise<() => void>;
-  resolvePressureBoundary?: (input: {
-    sessionId: string;
-    requestId: string;
-    pressureCycleId: string;
-    decision: ContextPressureDecision;
-    continuationPayload?: string | null;
-  }) => Promise<boolean>;
-  onPressureBoundary?: (
-    snapshot: ContextPressureSnapshot,
-  ) => Promise<{
-    decision: ContextPressureDecision;
-    continuationPayload?: string | null;
-  }>;
 }
 
 export function createLiveRequestPressureCoordinator({
   ownerSessionId,
   foregroundRequestIds,
   listenTokenCount,
-  autoCompactEnabled,
-  listenPressureBoundaries = async () => () => undefined,
-  resolvePressureBoundary = inferenceResolveContextPressure,
-  onPressureBoundary,
 }: LiveRequestPressureCoordinatorOptions) {
   const tracker = createLiveRequestPressureTracker();
   let disposed = false;
   let started = false;
-  let compactStarted = false;
   let unlisten: (() => void) | null = null;
-  let unlistenPressure: (() => void) | null = null;
-  const settledPressureCycles = new Set<string>();
-  const pendingPressureBoundaries = new Map<string, ContextPressureSnapshot>();
-
-  const pressureSnapshotFromEvent = (event: ExecutionEvent): ContextPressureSnapshot | null => {
-    if (event.type !== "contextPressureBoundary") return null;
-    const sessionId = typeof event.sessionId === "string" ? event.sessionId : null;
-    const requestId = typeof event.requestId === "string" ? event.requestId : null;
-    const pressureCycleId = typeof event.pressureCycleId === "string" ? event.pressureCycleId : null;
-    if (!sessionId || !requestId || !pressureCycleId) return null;
-    if (sessionId !== (ownerSessionId ?? null) || !foregroundRequestIds.has(requestId)) return null;
-    const numberField = (key: string) => {
-      const value = event[key];
-      return typeof value === "number" && Number.isFinite(value) ? value : null;
-    };
-    const retainedTokens = numberField("retainedTokens");
-    const projectedTokens = numberField("projectedTokens");
-    const effectiveMax = numberField("effectiveMax");
-    const triggerThreshold = numberField("triggerThreshold");
-    const hardLimit = numberField("hardLimit");
-    const continuityMode =
-      event.continuityMode === "fullTranscript" || event.continuityMode === "replaceTools"
-        ? event.continuityMode
-        : null;
-    if (
-      retainedTokens == null ||
-      projectedTokens == null ||
-      effectiveMax == null ||
-      triggerThreshold == null ||
-      hardLimit == null
-      || continuityMode == null
-    ) {
-      return null;
-    }
-    return {
-      sessionId,
-      requestId,
-      pressureCycleId,
-      retainedTokens,
-      projectedTokens,
-      nextRequestTokens: numberField("nextRequestTokens") ?? projectedTokens,
-      projectedSessionTokens: numberField("projectedSessionTokens") ?? retainedTokens,
-      temporaryToolTokens: numberField("temporaryToolTokens") ?? Math.max(0, projectedTokens - retainedTokens),
-      effectiveMax,
-      triggerThreshold,
-      hardLimit,
-      continuityMode,
-      suggestedAction:
-        typeof event.suggestedAction === "string"
-          ? event.suggestedAction
-          : "Use /compact or start a new session.",
-    };
-  };
-
-  const settlePressureBoundary = async (snapshot: ContextPressureSnapshot) => {
-    if (disposed || settledPressureCycles.has(snapshot.pressureCycleId)) return;
-    settledPressureCycles.add(snapshot.pressureCycleId);
-    pendingPressureBoundaries.set(snapshot.pressureCycleId, snapshot);
-    let resolution: { decision: ContextPressureDecision; continuationPayload?: string | null };
-    try {
-      resolution = !autoCompactEnabled()
-        ? { decision: "stop" }
-        : onPressureBoundary
-        ? await onPressureBoundary(snapshot)
-        : { decision: "stop" };
-    } catch {
-      resolution = { decision: "stop" };
-    }
-    if (!disposed) {
-      await resolvePressureBoundary({
-        sessionId: snapshot.sessionId,
-        requestId: snapshot.requestId,
-        pressureCycleId: snapshot.pressureCycleId,
-        decision: resolution.decision,
-        continuationPayload: resolution.continuationPayload ?? null,
-      }).catch(() => undefined);
-    }
-    pendingPressureBoundaries.delete(snapshot.pressureCycleId);
-  };
-
-  const observePressureBoundary = (event: ExecutionEvent) => {
-    const snapshot = pressureSnapshotFromEvent(event);
-    if (!snapshot) return;
-    void settlePressureBoundary(snapshot);
-  };
 
   const observe = (payload: TokenCountPayload) => {
     if (disposed || !tokenCountPayloadBelongsToRun(payload, ownerSessionId, foregroundRequestIds)) {
@@ -326,50 +218,15 @@ export function createLiveRequestPressureCoordinator({
       } else {
         unlisten = nextUnlisten;
       }
-      if (disposed) return;
-      const nextPressureUnlisten = await listenPressureBoundaries(observePressureBoundary);
-      if (disposed) {
-        nextPressureUnlisten();
-      } else {
-        unlistenPressure = nextPressureUnlisten;
-      }
     },
     snapshot(): LiveRequestPressureSnapshot {
       return tracker.snapshot();
-    },
-    async maybeRunAutoCompact(runAutoCompact: () => Promise<unknown>) {
-      if (disposed || compactStarted || !autoCompactEnabled() || !shouldAutoCompactFromLiveRequest(tracker.snapshot())) {
-        return;
-      }
-      compactStarted = true;
-      await runAutoCompact();
     },
     dispose() {
       if (disposed) return;
       disposed = true;
       unlisten?.();
       unlisten = null;
-      unlistenPressure?.();
-      unlistenPressure = null;
-      for (const snapshot of pendingPressureBoundaries.values()) {
-        void resolvePressureBoundary({
-          sessionId: snapshot.sessionId,
-          requestId: snapshot.requestId,
-          pressureCycleId: snapshot.pressureCycleId,
-          decision: "stop",
-          continuationPayload: null,
-        }).catch(() => undefined);
-      }
-      pendingPressureBoundaries.clear();
-      settledPressureCycles.clear();
     },
   };
-}
-
-export function shouldAutoCompactFromLiveRequest(pressure: LiveRequestPressureSnapshot): boolean {
-  // The backend freezes the adaptive trigger for the request. A missing
-  // trigger is an unavailable authority, not permission to recreate the old
-  // raw-window 75% rule in the frontend.
-  const threshold = pressure.triggerThreshold;
-  return threshold != null && threshold > 0 && pressure.peakTokens >= threshold;
 }

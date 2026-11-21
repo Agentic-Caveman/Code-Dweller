@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use crate::messaging::MessagingBridgeId;
 use crate::{commands::{CommandError, CommandResult}, paths::CodeDwellerPaths, sessions};
 use std::{collections::HashMap, fs, sync::{LazyLock, Mutex}};
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -23,8 +23,6 @@ fn route_key(principal: &BridgePrincipal) -> String {
 pub struct OperatorGrant {
     pub bridge: MessagingBridgeId,
     pub sender_id: String,
-    #[serde(default)] pub session_ids: Vec<String>,
-    #[serde(default)] pub all_sessions: bool,
     #[serde(default)] pub approve_programs: bool,
 }
 
@@ -32,7 +30,15 @@ pub struct OperatorGrant {
 #[serde(rename_all = "camelCase")]
 pub struct BridgeRoute {
     pub principal: BridgePrincipal,
-    pub private_session_id: String,
+    #[serde(default)] pub root_session_id: String,
+    pub session_id: String,
+    pub revision: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionBinding {
+    pub bridge: MessagingBridgeId,
     pub session_id: String,
     pub revision: u64,
 }
@@ -49,11 +55,11 @@ struct Records {
     #[serde(default)] seen: Vec<SeenMessage>,
     #[serde(default)] delegated_origins: Vec<BridgeRoute>,
     #[serde(default)] completed_delegations: Vec<String>,
-    #[serde(default)] owned_sessions: Vec<(BridgePrincipal, String)>,
+    #[serde(default)] session_bindings: Vec<SessionBinding>,
 }
 
 #[derive(Clone)]
-struct Receipt { route: BridgeRoute, at: i64, watching: bool, reply_scopes: Vec<String> }
+struct Receipt { route: BridgeRoute, at: i64 }
 static RECORD_LOCK: Mutex<()> = Mutex::new(());
 static RECEIPTS: LazyLock<Mutex<HashMap<String, Receipt>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
@@ -72,11 +78,75 @@ fn save(paths: &CodeDwellerPaths, records: &Records) -> CommandResult<()> {
 fn grant<'a>(records: &'a Records, principal: &BridgePrincipal) -> Option<&'a OperatorGrant> {
     records.operators.iter().find(|g| g.bridge == principal.bridge && g.sender_id == principal.sender_id)
 }
-fn may_access(records: &Records, route: &BridgeRoute, session: &str) -> bool {
-    records.routes.iter().any(|r| r.principal == route.principal && r.private_session_id == session)
-        || grant(records, &route.principal)
-        .is_some_and(|g| g.all_sessions || g.session_ids.iter().any(|id| id == session))
-        || records.owned_sessions.iter().any(|(principal, id)| principal == &route.principal && id == session)
+fn binding_matches(records: &Records, route: &BridgeRoute) -> bool {
+    records.session_bindings.iter().any(|binding| binding.bridge == route.principal.bridge
+        && binding.session_id == route.root_session_id && binding.revision == route.revision)
+}
+
+pub(crate) fn session_bindings(paths: &CodeDwellerPaths) -> CommandResult<Vec<SessionBinding>> {
+    let _guard = RECORD_LOCK.lock().map_err(|_| failed("Bridge record lock unavailable"))?;
+    Ok(load(paths)?.session_bindings)
+}
+
+pub(crate) fn bind_session(paths: &CodeDwellerPaths, bridge: MessagingBridgeId, session_id: &str) -> CommandResult<Vec<SessionBinding>> {
+    if !sessions::session_exists(paths, session_id) { return Err(failed("Session not found; bridge tag was not moved")); }
+    if sessions::read_agent_run(paths, session_id)?.is_some() { return Err(failed("Connect the bridge to a main conversation, not a worker run")); }
+    let _guard = RECORD_LOCK.lock().map_err(|_| failed("Bridge record lock unavailable"))?;
+    let mut records = load(paths)?;
+    if records.session_bindings.iter().any(|binding| binding.bridge == bridge && binding.session_id == session_id) {
+        return Ok(records.session_bindings);
+    }
+    records.operation_sequence += 1;
+    let revision = records.operation_sequence;
+    records.session_bindings.retain(|binding| binding.bridge != bridge);
+    records.session_bindings.push(SessionBinding { bridge, session_id: session_id.into(), revision });
+    for route in records.routes.iter_mut().filter(|route| route.principal.bridge == bridge) {
+        route.session_id = session_id.into();
+        route.root_session_id = session_id.into();
+        route.revision = revision;
+    }
+    save(paths, &records)?;
+    Ok(records.session_bindings)
+}
+
+/// Unlink exactly one bridge's conversation, without touching the bridge
+/// account, credentials, allowlists, or other bridges' session bindings.
+/// Requiring the session ID prevents an old UI from detaching a bridge that
+/// has since been moved to a different conversation.
+pub(crate) fn unbind_session(paths: &CodeDwellerPaths, bridge: MessagingBridgeId, session_id: &str) -> CommandResult<Vec<SessionBinding>> {
+    if session_id.trim().is_empty() { return Err(failed("A session ID is required to disconnect the bridge tag")); }
+    let _guard = RECORD_LOCK.lock().map_err(|_| failed("Bridge record lock unavailable"))?;
+    let mut records = load(paths)?;
+    match records.session_bindings.iter().find(|binding| binding.bridge == bridge) {
+        None => return Ok(records.session_bindings), // already disconnected
+        Some(binding) if binding.session_id != session_id => {
+            return Err(failed("The bridge is now connected to a different session; refresh before disconnecting"));
+        }
+        Some(_) => {}
+    }
+    records.session_bindings.retain(|binding| binding.bridge != bridge);
+    // Existing routes and ingress receipts are denied by binding_matches.
+    // A later rebind gets a fresh revision so none of them regain access.
+    records.operation_sequence += 1;
+    save(paths, &records)?;
+    Ok(records.session_bindings)
+}
+
+/// Desktop-only: never exposed as a model tool or accepted from remote text.
+#[tauri::command]
+pub fn messaging_bind_session(app: AppHandle, paths: State<'_, CodeDwellerPaths>, bridge: MessagingBridgeId, session_id: String) -> CommandResult<Vec<SessionBinding>> {
+    let bindings = bind_session(paths.inner(), bridge, &session_id)?;
+    let _ = app.emit(crate::messaging::MESSAGING_UPDATED_EVENT, ());
+    Ok(bindings)
+}
+
+/// Session routing only. In particular, do not invoke messaging_disconnect_bridge:
+/// that operation logs out the account and removes its stored credentials.
+#[tauri::command]
+pub fn messaging_unbind_session(app: AppHandle, paths: State<'_, CodeDwellerPaths>, bridge: MessagingBridgeId, session_id: String) -> CommandResult<Vec<SessionBinding>> {
+    let bindings = unbind_session(paths.inner(), bridge, &session_id)?;
+    let _ = app.emit(crate::messaging::MESSAGING_UPDATED_EVENT, ());
+    Ok(bindings)
 }
 
 pub(crate) fn run_descends_from(paths: &CodeDwellerPaths, session: &str, ancestor: &str) -> bool {
@@ -93,16 +163,8 @@ pub(crate) fn run_descends_from(paths: &CodeDwellerPaths, session: &str, ancesto
 }
 
 fn may_access_with_ancestry(paths: &CodeDwellerPaths, records: &Records, route: &BridgeRoute, session: &str) -> bool {
-    let mut current = session.to_string();
-    let mut visited = Vec::new();
-    for _ in 0..64 {
-        if may_access(records, route, &current) { return true; }
-        if visited.contains(&current) { return false; }
-        visited.push(current.clone());
-        let Ok(Some(run)) = sessions::read_agent_run(paths, &current) else { return false; };
-        current = run.parent_session_id;
-    }
-    false
+    binding_matches(records, route)
+        && run_descends_from(paths, session, &route.root_session_id)
 }
 
 pub(crate) fn operator_grants(paths: &CodeDwellerPaths) -> CommandResult<Vec<OperatorGrant>> {
@@ -128,30 +190,28 @@ pub fn messaging_set_operator(paths: State<'_, CodeDwellerPaths>, request: Opera
 /// Called only by authenticated platform ingress, never by test/manual receive
 /// IPC. The receipt pins the selected route before the renderer queues a turn.
 pub(crate) fn admit(paths: &CodeDwellerPaths, principal: BridgePrincipal, message_id: Option<&str>) -> CommandResult<Option<(String, BridgeRoute)>> {
+    crate::messaging::require_admitted_sender(paths, principal.bridge, &principal.sender_id)?;
     let _guard = RECORD_LOCK.lock().map_err(|_| failed("Bridge record lock unavailable"))?;
     let mut records = load(paths)?;
     let at = chrono::Utc::now().timestamp();
     records.seen.retain(|seen| at - seen.at < 86_400);
     let message_key = message_id.map(|id| format!("{}:{id}", route_key(&principal)));
     if message_key.as_ref().is_some_and(|key| records.seen.iter().any(|seen| &seen.key == key)) { return Ok(None); }
-    let route = match records.routes.iter().find(|r| r.principal == principal) {
-        Some(route) => route.clone(),
-        None => {
-            let session_id = format!("sess-bridge-{}", uuid::Uuid::new_v4());
-            sessions::ensure_session(paths, &session_id, &format!("{} · {}", principal.bridge.label(), principal.sender_id))?;
-            let route = BridgeRoute { principal, private_session_id: session_id.clone(), session_id, revision: 1 };
-            records.routes.push(route.clone());
-            records.owned_sessions.push((route.principal.clone(), route.private_session_id.clone()));
-            route
-        }
-    };
-    // Route recovery is an explicit command; never redirect submitted work.
+    let binding = records.session_bindings.iter().find(|binding| binding.bridge == principal.bridge)
+        .ok_or_else(|| failed(format!("No session connected. In Code Dweller, open the conversation you want and use /{}.", principal.bridge.as_str())))?;
+    if !sessions::session_exists(paths, &binding.session_id) {
+        return Err(failed(format!("The connected session no longer exists. Use /{} in another Code Dweller session.", principal.bridge.as_str())));
+    }
+    let route = BridgeRoute { principal, root_session_id: binding.session_id.clone(), session_id: binding.session_id.clone(), revision: binding.revision };
+    records.routes.retain(|r| r.principal != route.principal);
+    records.routes.push(route.clone());
+    // Receipts retain this binding revision even if the desktop later moves the tag.
     if let Some(key) = message_key { records.seen.push(SeenMessage { key, at }); }
     save(paths, &records)?;
     let token = uuid::Uuid::new_v4().to_string();
     let mut receipts = RECEIPTS.lock().map_err(|_| failed("Bridge receipt lock unavailable"))?;
     receipts.retain(|_, receipt| at - receipt.at < 86_400);
-    receipts.insert(token.clone(), Receipt { route: route.clone(), at, watching: false, reply_scopes: Vec::new() });
+    receipts.insert(token.clone(), Receipt { route: route.clone(), at });
     Ok(Some((token, route)))
 }
 
@@ -161,8 +221,8 @@ pub(crate) fn verified_route(paths: &CodeDwellerPaths, receipt: &str) -> Command
         .map(|r| r.route.clone()).ok_or_else(|| failed("Unknown or expired platform receipt"))?;
     crate::messaging::require_admitted_sender(paths, route.principal.bridge, &route.principal.sender_id)?;
     let _guard = RECORD_LOCK.lock().map_err(|_| failed("Bridge record lock unavailable"))?;
-    if !may_access_with_ancestry(paths, &load(paths)?, &route, &route.session_id) { return Err(failed("Access to this session was revoked")); }
-    if !sessions::session_exists(paths, &route.session_id) { return Err(failed("Selected session no longer exists. Use /session new.")); }
+    if !may_access_with_ancestry(paths, &load(paths)?, &route, &route.session_id) { return Err(failed("The bridge tag moved or access to this session was revoked")); }
+    if !sessions::session_exists(paths, &route.session_id) { return Err(failed("Connected session no longer exists. Reconnect the bridge from Code Dweller.")); }
     Ok(route)
 }
 
@@ -180,32 +240,20 @@ pub fn messaging_report_ingress_error(app: AppHandle, paths: State<'_, CodeDwell
         .ok_or_else(|| failed("Unknown/expired platform receipt"))?;
     crate::messaging::require_admitted_sender(paths.inner(), origin.principal.bridge, &origin.principal.sender_id)?;
     crate::messaging::send_bridge_text(&app, paths.inner(), origin.principal.bridge, &origin.principal.chat_id,
-        "Code Dweller could not finish handling or confirming this message. Check /status or /requests before repeating a control command. If session access changed, use /session bridge or /session new. No fallback session was used.",
+        "Code Dweller could not finish handling or confirming this message. Check /status or /requests before repeating a control command. If the bridge tag moved, send your message again to the newly connected session.",
         &format!("ingress-error:{receipt}"))
 }
 
-#[tauri::command]
-pub fn messaging_watch_session(paths: State<'_, CodeDwellerPaths>, receipt: String, active: bool) -> CommandResult<()> {
-    verified_route(paths.inner(), &receipt)?;
-    let mut receipts = RECEIPTS.lock().map_err(|_| failed("Bridge receipt lock unavailable"))?;
-    if let Some(entry) = receipts.get_mut(&receipt) { entry.watching = active; }
-    Ok(())
-}
-
-pub(crate) fn watched_routes() -> Vec<BridgeRoute> {
-    RECEIPTS.lock().map(|receipts| {
-        let mut routes = Vec::new();
-        for entry in receipts.values().filter(|r| r.watching) {
-            if !routes.iter().any(|r: &BridgeRoute| r.principal == entry.route.principal && r.session_id == entry.route.session_id) {
-                routes.push(entry.route.clone());
-            }
-        }
-        routes
-    }).unwrap_or_default()
+/// Persistent destinations keep notifications working after a restart or desktop turn.
+pub(crate) fn bound_routes(paths: &CodeDwellerPaths) -> CommandResult<Vec<BridgeRoute>> {
+    let _guard = RECORD_LOCK.lock().map_err(|_| failed("Bridge record lock unavailable"))?;
+    let records = load(paths)?;
+    Ok(records.routes.iter().filter(|route| binding_matches(&records, route)).cloned().collect())
 }
 
 pub(crate) fn verify_origin(paths: &CodeDwellerPaths, route: &BridgeRoute) -> CommandResult<()> {
     crate::messaging::require_admitted_sender(paths, route.principal.bridge, &route.principal.sender_id)?;
+    if !sessions::session_exists(paths, &route.root_session_id) { return Err(failed("Connected session no longer exists")); }
     if !can_access_session(paths, route, &route.session_id)? { return Err(failed("Session access revoked")); }
     Ok(())
 }
@@ -213,12 +261,9 @@ pub(crate) fn verify_origin(paths: &CodeDwellerPaths, route: &BridgeRoute) -> Co
 pub(crate) fn register_delegation(paths: &CodeDwellerPaths, receipt: &str, run_id: &str) -> CommandResult<()> {
     let parent = verified_route(paths, receipt)?;
     let mut origin = parent.clone();
-    origin.private_session_id = parent.session_id.clone();
     origin.session_id = run_id.into();
     let _guard = RECORD_LOCK.lock().map_err(|_| failed("Bridge record lock unavailable"))?;
     let mut records = load(paths)?;
-    records.operation_sequence += 1;
-    origin.revision = records.operation_sequence;
     records.delegated_origins.retain(|r| r.principal != origin.principal || r.session_id != origin.session_id);
     records.delegated_origins.push(origin);
     save(paths, &records)
@@ -275,60 +320,6 @@ fn session_label(paths: &CodeDwellerPaths, session_id: &str) -> String {
     format!("{title} [{session_id}]\nWorkspace: {}", workspace.as_deref().unwrap_or("Just Chatting / no project selected"))
 }
 
-pub(crate) fn select(paths: &CodeDwellerPaths, receipt: &str, target: &str) -> CommandResult<String> {
-    // Authorization is freshly derived, while retaining the admitted principal
-    // even if the previous target was deleted (explicit recovery is allowed).
-    let pinned = RECEIPTS.lock().map_err(|_| failed("Bridge receipt lock unavailable"))?.get(receipt)
-        .map(|r| r.route.clone()).ok_or_else(|| failed("Unknown platform receipt"))?;
-    crate::messaging::require_admitted_sender(paths, pinned.principal.bridge, &pinned.principal.sender_id)?;
-    let _guard = RECORD_LOCK.lock().map_err(|_| failed("Bridge record lock unavailable"))?;
-    let mut records = load(paths)?;
-    let index = records.routes.iter().position(|r| r.principal == pinned.principal).ok_or_else(|| failed("Route not found"))?;
-    let mut route = records.routes[index].clone();
-    let session = match target {
-        "new" => {
-            let id = format!("sess-bridge-{}", uuid::Uuid::new_v4());
-            sessions::ensure_session(paths, &id, &format!("{} · {}", route.principal.bridge.label(), route.principal.sender_id))?;
-            route.private_session_id = id.clone(); id
-        }
-        "bridge" => route.private_session_id.clone(),
-        id if may_access_with_ancestry(paths, &records, &route, id) => id.to_string(),
-        _ => return Err(failed("Session access is not granted. Configure operator access in the desktop app.")),
-    };
-    if !sessions::session_exists(paths, &session) { return Err(failed("Session not found; route was not changed")); }
-    route.session_id = session.clone(); route.revision += 1;
-    if target == "new" { records.owned_sessions.push((route.principal.clone(), session.clone())); }
-    records.routes[index] = route;
-    save(paths, &records)?;
-    Ok(format!("Future messages will use:\n{}\nRunning work keeps its original destination.", session_label(paths, &session)))
-}
-
-pub(crate) fn list_sessions(paths: &CodeDwellerPaths, receipt: &str) -> CommandResult<String> {
-    let route = verified_route(paths, receipt)?;
-    let (text, scopes) = session_catalog(paths, &route)?;
-    if let Some(entry) = RECEIPTS.lock().map_err(|_| failed("Receipt lock unavailable"))?.get_mut(receipt) { entry.reply_scopes = scopes; }
-    Ok(text)
-}
-
-pub(crate) fn reply_scopes(receipt: &str) -> Vec<String> {
-    RECEIPTS.lock().ok().and_then(|receipts| receipts.get(receipt).map(|r| r.reply_scopes.clone())).unwrap_or_default()
-}
-
-pub(crate) fn current_route(paths: &CodeDwellerPaths, captured: &BridgeRoute) -> CommandResult<BridgeRoute> {
-    let _guard = RECORD_LOCK.lock().map_err(|_| failed("Bridge record lock unavailable"))?;
-    load(paths)?.routes.into_iter().find(|r| r.principal == captured.principal).ok_or_else(|| failed("Conversation route unavailable"))
-}
-
-fn session_catalog(paths: &CodeDwellerPaths, route: &BridgeRoute) -> CommandResult<(String, Vec<String>)> {
-    verify_origin(paths, route)?;
-    let _guard = RECORD_LOCK.lock().map_err(|_| failed("Bridge record lock unavailable"))?;
-    let records = load(paths)?;
-    let scopes = sessions::scan_sessions(paths).into_iter().filter(|s| may_access_with_ancestry(paths, &records, route, &s.session_id))
-        .map(|s| s.session_id).collect::<Vec<_>>();
-    let labels = scopes.iter().map(|id| session_label(paths, id)).collect::<Vec<_>>();
-    Ok((format!("Accessible sessions:\n\n{}\n\n/session use <session-id>", labels.join("\n\n")), scopes))
-}
-
 pub(crate) fn can_approve_programs(paths: &CodeDwellerPaths, route: &BridgeRoute) -> CommandResult<bool> {
     let _guard = RECORD_LOCK.lock().map_err(|_| failed("Bridge record lock unavailable"))?;
     Ok(grant(&load(paths)?, &route.principal).is_some_and(|g| g.approve_programs))
@@ -350,17 +341,9 @@ pub(crate) fn handle_command(app: &AppHandle, paths: &CodeDwellerPaths, receipt:
             if command == "/steer" && note.is_empty() { return Err(failed("Usage: /steer <guidance>")); }
             worker_input(app, paths, receipt, &note, command == "/interrupt")?
         }
-        "/sessions" => list_sessions(paths, receipt)?,
-        "/new" => select(paths, receipt, "new")?,
-        "/session" => {
-            let sub = args.next();
-            match sub {
-                None => session_label(paths, &verified_route(paths, receipt)?.session_id),
-                Some("use") => select(paths, receipt, args.next().ok_or_else(|| failed("Usage: /session use <session-id>"))?)?,
-                Some("new" | "bridge") => select(paths, receipt, sub.unwrap())?,
-                Some("desktop") => "Use /sessions, then /session use <session-id>. Desktop focus is not a remote target.".into(),
-                _ => "Usage: /session, /session use <session-id>, /session bridge, /session new".into(),
-            }
+        "/sessions" | "/session" | "/new" | "/discord" | "/telegram" | "/whatsapp" => {
+            let route = verified_route(paths, receipt)?;
+            format!("{}\nOne session is connected to this bridge. To move its tag, use /{} in the desired Code Dweller desktop session.", session_label(paths, &route.session_id), route.principal.bridge.as_str())
         }
         "/status" => {
             let route = verified_route(paths, receipt)?;
@@ -381,7 +364,7 @@ pub(crate) fn handle_command(app: &AppHandle, paths: &CodeDwellerPaths, receipt:
             } else { "State: idle. Send a message to this selected session.".into() };
             format!("{}\n{state}", session_label(paths, session))
         }
-        "/help" => "Messaging controls:\n/sessions\n/session use <session-id>\n/session new | bridge\n/status\n/requests\n/approve <reference>\n/deny <reference> [reason]\n/dismiss <reference>\n/plan <reference>\n/accept-plan <reference>\n/request-changes <reference> <note>\n/cancel-plan <reference>\n/interrupt [replacement text]\n/steer <text>\n\nOnly granted sessions can be selected. Program approval needs a separate desktop grant. Groups and remote software installation are not supported.".into(),
+        "/help" => "Messaging controls:\n/status\n/requests\n/approve <reference>\n/deny <reference> [reason]\n/dismiss <reference>\n/plan <reference>\n/accept-plan <reference>\n/request-changes <reference> <note>\n/cancel-plan <reference>\n/interrupt [replacement text]\n/steer <text>\n\nMove the connection with /discord, /telegram or /whatsapp in the Code Dweller desktop session you want. Program approval needs a separate desktop grant. Groups and remote software installation are not supported.".into(),
         "/ask" | "/autonomous" | "/fafo" => "Permission mode changes are desktop-only. A messaging allowlist is not administrative authority.".into(),
         "/requests" | "/plan" | "/allow" | "/allow-session" | "/deny" | "/approve" | "/dismiss" | "/accept-plan" | "/request-changes" | "/cancel-plan" => {
             return crate::messaging_decisions::handle_command(app, paths, receipt, text).map(Some);
@@ -394,6 +377,97 @@ pub(crate) fn handle_command(app: &AppHandle, paths: &CodeDwellerPaths, receipt:
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn bridge_tags_persist_move_and_revoke_old_receipts() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = CodeDwellerPaths::from_roots(temp.path().join("data"), "fixture".into(), temp.path().join("source"));
+        paths.ensure_directories().unwrap();
+        crate::messaging::seed_bridge_sender_for_test(&paths, "123", true);
+        sessions::ensure_session(&paths, "sess-a", "Project A").unwrap();
+        sessions::ensure_session(&paths, "sess-b", "Project B").unwrap();
+        let principal = BridgePrincipal { bridge: MessagingBridgeId::Telegram, chat_id: "123".into(), sender_id: "123".into() };
+        assert!(admit(&paths, principal.clone(), Some("before-tag")).is_err());
+        bind_session(&paths, MessagingBridgeId::Telegram, "sess-a").unwrap();
+        let (receipt, route) = admit(&paths, principal.clone(), Some("one")).unwrap().unwrap();
+        assert_eq!(route.session_id, "sess-a");
+        assert_eq!(session_bindings(&paths).unwrap()[0].session_id, "sess-a");
+        assert!(verify_origin(&paths, &route).is_ok());
+        assert!(verified_route(&paths, "forged-receipt").is_err());
+        let child = sessions::create_legacy_run_session_fixture(&paths, "sess-a", "GENERALIST", "child").unwrap();
+        let child_id = serde_json::to_value(child).unwrap()["sessionId"].as_str().unwrap().to_string();
+        assert!(can_access_session(&paths, &route, &child_id).unwrap());
+        assert!(!can_access_session(&paths, &route, "sess-b").unwrap());
+        bind_session(&paths, MessagingBridgeId::Telegram, "sess-a").unwrap();
+        assert!(verified_route(&paths, &receipt).is_ok());
+        bind_session(&paths, MessagingBridgeId::Telegram, "sess-b").unwrap();
+        assert!(verified_route(&paths, &receipt).is_err());
+        assert!(verify_origin(&paths, &route).is_err());
+        assert!(!can_access_session(&paths, &route, &child_id).unwrap());
+        assert_eq!(bound_routes(&paths).unwrap()[0].session_id, "sess-b");
+        let (_, moved) = admit(&paths, principal.clone(), Some("two")).unwrap().unwrap();
+        assert_eq!(moved.session_id, "sess-b");
+        assert!(admit(&paths, principal.clone(), Some("two")).unwrap().is_none());
+        assert!(!can_access_session(&paths, &moved, "sess-a").unwrap());
+        assert!(bind_session(&paths, MessagingBridgeId::Telegram, "missing").is_err());
+        assert_eq!(session_bindings(&paths).unwrap()[0].session_id, "sess-b");
+        bind_session(&paths, MessagingBridgeId::Discord, "sess-a").unwrap();
+        assert_eq!(session_bindings(&paths).unwrap().len(), 2);
+        bind_session(&paths, MessagingBridgeId::Telegram, "sess-a").unwrap();
+        assert!(verified_route(&paths, &receipt).is_err());
+        crate::messaging::seed_bridge_sender_for_test(&paths, "123", false);
+        assert!(verify_origin(&paths, &moved).is_err());
+    }
+    #[test]
+    fn unlink_only_selected_session_revokes_ingress_and_replies_without_clearing_other_bridges_or_operator_grants() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = CodeDwellerPaths::from_roots(temp.path().join("data"), "fixture".into(), temp.path().join("source"));
+        paths.ensure_directories().unwrap();
+        crate::messaging::seed_bridge_sender_for_test(&paths, "123", true);
+        let account_config = paths.config.join("messaging-bridges.json");
+        let account_config_before = fs::read(&account_config).unwrap();
+        sessions::ensure_session(&paths, "sess-a", "Project A").unwrap();
+        sessions::ensure_session(&paths, "sess-b", "Project B").unwrap();
+        bind_session(&paths, MessagingBridgeId::Telegram, "sess-a").unwrap();
+        bind_session(&paths, MessagingBridgeId::Discord, "sess-b").unwrap();
+        {
+            let _lock = RECORD_LOCK.lock().unwrap();
+            let mut records = load(&paths).unwrap();
+            records.operators.push(OperatorGrant {
+                bridge: MessagingBridgeId::Telegram, sender_id: "123".into(), approve_programs: true,
+            });
+            save(&paths, &records).unwrap();
+        }
+        let principal = BridgePrincipal {
+            bridge: MessagingBridgeId::Telegram, chat_id: "chat".into(), sender_id: "123".into(),
+        };
+        let (receipt, route) = admit(&paths, principal.clone(), Some("before-unlink")).unwrap().unwrap();
+        assert_eq!(bound_routes(&paths).unwrap().len(), 1);
+        // A stale UI cannot disconnect a tag moved to a new conversation.
+        assert!(unbind_session(&paths, MessagingBridgeId::Telegram, "sess-b").is_err());
+        assert!(verified_route(&paths, &receipt).is_ok());
+        let bindings = unbind_session(&paths, MessagingBridgeId::Telegram, "sess-a").unwrap();
+        assert_eq!(bindings.len(), 1);
+        assert_eq!(bindings[0].bridge, MessagingBridgeId::Discord);
+        assert_eq!(bindings[0].session_id, "sess-b");
+        assert!(bound_routes(&paths).unwrap().is_empty());
+        assert!(verified_route(&paths, &receipt).is_err());
+        assert!(verify_origin(&paths, &route).is_err());
+        assert!(!can_access_session(&paths, &route, "sess-a").unwrap());
+        assert!(admit(&paths, principal.clone(), Some("after-unlink")).is_err());
+        // A session-only unbind must not write to the account configuration,
+        // including its authentication state or sender allowlists.
+        assert_eq!(fs::read(&account_config).unwrap(), account_config_before);
+        assert_eq!(operator_grants(&paths).unwrap().len(), 1);
+        assert!(operator_grants(&paths).unwrap()[0].approve_programs);
+        // Idempotent retry has no effect on any other bridge.
+        assert_eq!(unbind_session(&paths, MessagingBridgeId::Telegram, "sess-a").unwrap().len(), 1);
+        // Reconnecting to the same session must never resurrect old receipts.
+        bind_session(&paths, MessagingBridgeId::Telegram, "sess-a").unwrap();
+        assert!(verified_route(&paths, &receipt).is_err());
+        let (_, new_route) = admit(&paths, principal, Some("after-rebind")).unwrap().unwrap();
+        assert_ne!(route.revision, new_route.revision);
+        assert_eq!(new_route.session_id, "sess-a");
+    }
     #[test]
     fn different_senders_cannot_share_a_route() {
         let mut a = BridgePrincipal { bridge: MessagingBridgeId::Whatsapp, chat_id: "chat".into(), sender_id: "alice".into() };
@@ -408,64 +482,10 @@ mod tests {
         assert_ne!(route_key(&a), route_key(&b));
     }
     #[test]
-    fn admission_is_not_operator_authority_and_grants_are_sender_specific() {
-        let route = BridgeRoute { principal: BridgePrincipal { bridge: MessagingBridgeId::Telegram, chat_id: "10".into(), sender_id: "10".into() }, private_session_id: "private".into(), session_id: "private".into(), revision: 1 };
-        let mut records = Records::default();
-        records.routes.push(route.clone());
-        assert!(may_access(&records, &route, "private"));
-        assert!(!may_access(&records, &route, "desktop"));
-        records.operators.push(OperatorGrant { bridge: MessagingBridgeId::Telegram, sender_id: "20".into(), session_ids: vec!["desktop".into()], all_sessions: true, approve_programs: true });
-        assert!(!may_access(&records, &route, "desktop"));
-        records.operators[0].sender_id = "10".into();
-        records.operators[0].all_sessions = false;
-        assert!(may_access(&records, &route, "desktop"));
-        assert!(!may_access(&records, &route, "another"));
-        records.operators.clear();
-        assert!(!may_access(&records, &route, "desktop"));
-        let mut forged_origin = route.clone(); forged_origin.private_session_id = "desktop".into();
-        assert!(!may_access(&records, &forged_origin, "desktop"));
-    }
-
-    #[test]
-    fn persisted_admission_pins_routes_rejects_redelivery_and_rechecks_revocation() {
-        let temp = tempfile::tempdir().unwrap();
-        let paths = CodeDwellerPaths::from_roots(temp.path().join("data"), "fixture".into(), temp.path().join("source"));
-        paths.ensure_directories().unwrap();
-        crate::messaging::seed_bridge_sender_for_test(&paths, "123", true);
-        let principal = BridgePrincipal { bridge: MessagingBridgeId::Telegram, chat_id: "123".into(), sender_id: "123".into() };
-        let (receipt, old_route) = admit(&paths, principal.clone(), Some("message-1")).unwrap().unwrap();
-        let child = sessions::create_legacy_run_session_fixture(&paths, &old_route.session_id, "GENERALIST", "child fixture").unwrap();
-        let child_id = serde_json::to_value(child).unwrap()["sessionId"].as_str().unwrap().to_string();
-        assert!(can_access_session(&paths, &old_route, &child_id).unwrap());
-        assert!(run_descends_from(&paths, &child_id, &old_route.session_id));
-        sessions::ensure_session(&paths, "sess-other-project", "Other project").unwrap();
-        let other_child = sessions::create_legacy_run_session_fixture(&paths, "sess-other-project", "GENERALIST", "other child").unwrap();
-        let other_id = serde_json::to_value(other_child).unwrap()["sessionId"].as_str().unwrap().to_string();
-        assert!(!can_access_session(&paths, &old_route, &other_id).unwrap());
-        {
-            let _guard = RECORD_LOCK.lock().unwrap();
-            let mut records = load(&paths).unwrap();
-            records.operators.push(OperatorGrant { bridge: MessagingBridgeId::Telegram, sender_id: "123".into(),
-                session_ids: vec!["sess-other-project".into()], all_sessions: false, approve_programs: false });
-            save(&paths, &records).unwrap();
-        }
-        assert!(can_access_session(&paths, &old_route, &other_id).unwrap());
-        {
-            let _guard = RECORD_LOCK.lock().unwrap();
-            let mut records = load(&paths).unwrap(); records.operators.clear(); save(&paths, &records).unwrap();
-        }
-        let mut delivery_origin = old_route.clone(); delivery_origin.session_id = other_id.clone();
-        delivery_origin.private_session_id = "sess-other-project".into();
-        assert!(!can_access_session(&paths, &delivery_origin, &other_id).unwrap());
-        assert!(admit(&paths, principal.clone(), Some("message-1")).unwrap().is_none());
-        select(&paths, &receipt, "new").unwrap();
-        assert_eq!(verified_route(&paths, &receipt).unwrap().session_id, old_route.session_id);
-        let (_, new_route) = admit(&paths, principal.clone(), Some("message-2")).unwrap().unwrap();
-        assert_ne!(new_route.session_id, old_route.session_id);
-        assert!(load(&paths).unwrap().seen.iter().any(|seen| seen.key.ends_with(":message-1")));
-        assert!(admit(&paths, principal, Some("message-1")).unwrap().is_none());
-        assert!(verified_route(&paths, "forged").is_err());
-        crate::messaging::seed_bridge_sender_for_test(&paths, "123", false);
-        assert!(verified_route(&paths, &receipt).is_err());
+    fn legacy_operator_session_grants_do_not_authorize_any_session() {
+        let records: Records = serde_json::from_str(r#"{"operators":[{"bridge":"telegram","senderId":"10","allSessions":true,"sessionIds":["desktop"],"approvePrograms":true}]}"#).unwrap();
+        let route = BridgeRoute { principal: BridgePrincipal { bridge: MessagingBridgeId::Telegram, chat_id: "10".into(), sender_id: "10".into() }, root_session_id: "desktop".into(), session_id: "desktop".into(), revision: 1 };
+        assert!(!binding_matches(&records, &route));
+        assert!(grant(&records, &route.principal).unwrap().approve_programs);
     }
 }

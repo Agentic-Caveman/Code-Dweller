@@ -351,11 +351,86 @@ struct AdditionalWritableLocationsFile {
     #[serde(default)]
     version: u32,
     #[serde(default)]
-    workspaces: HashMap<String, Vec<AdditionalWritableRoot>>,
+    sessions: HashMap<String, Vec<AdditionalWritableRoot>>,
+    // Version 1 grants were keyed by physical project, so their original
+    // session cannot be established. Keep them inert; never import them into
+    // another session's authority.
+    #[serde(default, rename = "workspaces")]
+    _legacy_workspaces: HashMap<String, Vec<AdditionalWritableRoot>>,
 }
 
-static ADDITIONAL_ROOTS: std::sync::LazyLock<Mutex<HashMap<String, Vec<AdditionalWritableRoot>>>> =
-    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+/// The backend-owned additional-writable-location store and its revision
+/// state, held under ONE mutex so a snapshot of the roots and the revision
+/// they were read under is atomic. Splitting them across two locks allowed a
+/// stale-root/new-revision capture (roots read before a mutation, revision
+/// read after it), which could let an authorization carry revoked roots while
+/// claiming a current revision.
+struct AdditionalRootsState {
+    sessions: HashMap<String, Vec<AdditionalWritableRoot>>,
+    /// Per-session mutation counter, advanced in the same lock block as the
+    /// roots mutation it describes. Never cleared: a wholesale replace bumps
+    /// the epoch instead, so a capture can never mistake a post-replace
+    /// revision 0 for its own pre-replace revision 0.
+    revisions: HashMap<String, u64>,
+    /// Global monotonic epoch. Bumped on every wholesale replace (reload,
+    /// test reset) and never reset to zero, so every captured authorization
+    /// records an epoch no later state can reproduce.
+    epoch: u64,
+}
+
+static ADDITIONAL_ROOTS: std::sync::LazyLock<Mutex<AdditionalRootsState>> =
+    std::sync::LazyLock::new(|| {
+        Mutex::new(AdditionalRootsState {
+            sessions: HashMap::new(),
+            revisions: HashMap::new(),
+            epoch: 0,
+        })
+    });
+
+/// The revision identity one capture of the additional-writable-location
+/// store was taken under. Both fields must match at an ACL grant barrier for
+/// the capture to be considered current.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AdditionalRootsRevision {
+    /// Global store epoch at capture time. A reload or test reset advances
+    /// it, so a pre-replace capture can never match post-replace state.
+    pub epoch: u64,
+    /// Capability-source session's mutation counter at capture time. A grant
+    /// or revoke for that session advances it; unrelated sessions do not.
+    pub session_revision: u64,
+}
+
+/// Atomic snapshot of one session's authorized roots plus the revision
+/// identity they were read under. Callers that later mutate ACLs must
+/// revalidate this identity — and recompute the roots — at the grant barrier.
+pub(crate) fn snapshot_root_identities_for_session(session_id: &str) -> (Vec<String>, AdditionalRootsRevision) {
+    let Ok(guard) = ADDITIONAL_ROOTS.lock() else {
+        // A poisoned lock must never read as a stable state: fail closed by
+        // returning an identity no capture can ever match.
+        return (
+            Vec::new(),
+            AdditionalRootsRevision {
+                epoch: u64::MAX,
+                session_revision: u64::MAX,
+            },
+        );
+    };
+    let roots = guard
+        .sessions
+        .get(session_id)
+        .map(|roots| roots.iter().map(|root| root.path.clone()).collect())
+        .unwrap_or_default();
+    let revision = AdditionalRootsRevision {
+        epoch: guard.epoch,
+        session_revision: guard.revisions.get(session_id).copied().unwrap_or(0),
+    };
+    (roots, revision)
+}
+
+fn bump_additional_roots_revision(guard: &mut AdditionalRootsState, session_id: &str) {
+    let revision = guard.revisions.entry(session_id.to_string()).or_insert(0);
+    *revision = revision.saturating_add(1);
+}
 
 fn additional_locations_file_path(paths: &crate::paths::CodeDwellerPaths) -> PathBuf {
     paths.config.join("additional-writable-locations.json")
@@ -368,18 +443,31 @@ pub(crate) fn load_additional_roots(paths: &crate::paths::CodeDwellerPaths) {
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .unwrap_or_default();
-    if let Ok(mut mirror) = ADDITIONAL_ROOTS.lock() {
-        *mirror = parsed.workspaces;
+    if let Ok(mut state) = ADDITIONAL_ROOTS.lock() {
+        state.sessions = parsed.sessions;
+        // A wholesale replace must invalidate every previously captured
+        // authorization. The epoch advances and is never reset, so a capture
+        // taken before the reload can never match post-reload state — even
+        // when a session's per-revision counter happens to read the same.
+        state.epoch = state.epoch.saturating_add(1);
     }
 }
 
 fn persist_additional_roots(
     paths: &crate::paths::CodeDwellerPaths,
-    workspaces: &HashMap<String, Vec<AdditionalWritableRoot>>,
+    sessions: &HashMap<String, Vec<AdditionalWritableRoot>>,
 ) -> Result<(), String> {
+    // Preserve the old records for manual recovery without ever treating
+    // their project-wide authority as belonging to any specific session.
+    let legacy_workspaces = std::fs::read(additional_locations_file_path(paths))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<AdditionalWritableLocationsFile>(&bytes).ok())
+        .map(|saved| saved._legacy_workspaces)
+        .unwrap_or_default();
     let file = AdditionalWritableLocationsFile {
-        version: 1,
-        workspaces: workspaces.clone(),
+        version: 2,
+        sessions: sessions.clone(),
+        _legacy_workspaces: legacy_workspaces,
     };
     let bytes = serde_json::to_vec_pretty(&file).map_err(|error| error.to_string())?;
     std::fs::create_dir_all(&paths.config).map_err(|error| error.to_string())?;
@@ -415,11 +503,11 @@ fn is_drive_root(canonical: &str) -> bool {
     normalized.is_empty() || normalized.ends_with(':')
 }
 
-/// Add a user-selected location for a workspace. Backend-owned: the caller is
+/// Add a user-selected location for a Main session. Backend-owned: the caller is
 /// a Tauri command, never a renderer save.
 pub(crate) fn add_additional_root(
     paths: &crate::paths::CodeDwellerPaths,
-    workspace_root_id: &str,
+    session_id: &str,
     raw_path: &str,
 ) -> Result<AdditionalWritableRoot, String> {
     let canonical = canonicalize_user_root(raw_path)?;
@@ -427,35 +515,52 @@ pub(crate) fn add_additional_root(
         path: canonical,
         added_at: chrono::Local::now().to_rfc3339(),
     };
-    let mut workspaces = current_workspaces();
-    let (updated, already_present) = {
-        let roots = workspaces.entry(workspace_root_id.to_string()).or_default();
+    // Lock order: the launch barrier is taken OUTERMOST. Readers that hold
+    // the barrier (pre-resume authority checks) resolve assignments through
+    // this store, so barrier -> store is the only legal nesting; the reverse
+    // would deadlock. The whole read-modify-write-persist runs under the
+    // store mutex, so two concurrent mutations can never interleave their
+    // clone and persist halves and resurrect a removed root.
+    let _barrier = crate::permissions::acquire_execution_permission_launch_guard()
+        .map_err(|error| format!("additional writable location mutation blocked: {error}"))?;
+    let mut state = ADDITIONAL_ROOTS
+        .lock()
+        .map_err(|_| "additional writable location store lock is poisoned".to_string())?;
+    let mut sessions = state.sessions.clone();
+    {
+        let roots = sessions.entry(session_id.to_string()).or_default();
         if roots.iter().any(|root| root.path == entry.path) {
-            (roots.clone(), true)
-        } else {
-            roots.push(entry.clone());
-            (roots.clone(), false)
+            return Ok(entry);
         }
-    };
-    if already_present {
-        return Ok(entry);
+        roots.push(entry.clone());
     }
-    persist_additional_roots(paths, &workspaces)?;
-    if let Ok(mut mirror) = ADDITIONAL_ROOTS.lock() {
-        mirror.insert(workspace_root_id.to_string(), updated);
-    }
+    // Persist before publishing: a failed persist must not leave the mirror
+    // ahead of the durable file.
+    persist_additional_roots(paths, &sessions)?;
+    state.sessions = sessions;
+    bump_additional_roots_revision(&mut state, session_id);
+    crate::permissions::bump_execution_permission_revision_under_held_barrier(paths);
     Ok(entry)
 }
 
 pub(crate) fn remove_additional_root(
     paths: &crate::paths::CodeDwellerPaths,
-    workspace_root_id: &str,
+    session_id: &str,
     raw_path: &str,
 ) -> Result<bool, String> {
     let canonical = canonicalize_user_root(raw_path)?;
-    let mut workspaces = current_workspaces();
+    // Same lock order and whole-mutation serialization as
+    // `add_additional_root`: barrier outermost, read-modify-write-persist
+    // under the store mutex, so concurrent mutations can never interleave
+    // their clone and persist halves and resurrect a removed root.
+    let _barrier = crate::permissions::acquire_execution_permission_launch_guard()
+        .map_err(|error| format!("additional writable location mutation blocked: {error}"))?;
+    let mut state = ADDITIONAL_ROOTS
+        .lock()
+        .map_err(|_| "additional writable location store lock is poisoned".to_string())?;
+    let mut sessions = state.sessions.clone();
     let removed = {
-        let Some(roots) = workspaces.get_mut(workspace_root_id) else {
+        let Some(roots) = sessions.get_mut(session_id) else {
             return Ok(false);
         };
         let before = roots.len();
@@ -463,46 +568,86 @@ pub(crate) fn remove_additional_root(
         before != roots.len()
     };
     if removed {
-        persist_additional_roots(paths, &workspaces)?;
-        if let Ok(mut mirror) = ADDITIONAL_ROOTS.lock() {
-            mirror.insert(
-                workspace_root_id.to_string(),
-                workspaces.get(workspace_root_id).cloned().unwrap_or_default(),
-            );
-        }
+        // Persist before publishing: a failed persist must not leave the
+        // mirror ahead of the durable file.
+        persist_additional_roots(paths, &sessions)?;
+        state.sessions = sessions;
+        // Revocation must be immediate and total: the store revision
+        // invalidates captured authorizations, and the permission revision
+        // invalidates queued execution admitted under the revoked grant.
+        bump_additional_roots_revision(&mut state, session_id);
+        crate::permissions::bump_execution_permission_revision_under_held_barrier(paths);
+    }
+    drop(state);
+    drop(_barrier);
+    if removed {
+        // Already-issued worker ACEs under the revoked root are contracted
+        // NOW, outside the store mutex and the launch barrier: the
+        // contraction takes the containment-identity lock and pauses
+        // delegated runs, neither of which may nest inside this mutation's
+        // locks. Contraction failure quarantines/pauses the affected owners
+        // and is surfaced as an actionable error instead of being swallowed.
+        crate::worker_execution::contract_revoked_additional_root_immediately(paths, &canonical)?;
     }
     Ok(removed)
 }
 
-pub(crate) fn list_additional_roots(workspace_root_id: &str) -> Vec<AdditionalWritableRoot> {
-    current_workspaces()
-        .get(workspace_root_id)
+pub(crate) fn list_additional_roots(session_id: &str) -> Vec<AdditionalWritableRoot> {
+    current_sessions()
+        .get(session_id)
         .cloned()
         .unwrap_or_default()
 }
 
-fn current_workspaces() -> HashMap<String, Vec<AdditionalWritableRoot>> {
-    ADDITIONAL_ROOTS
-        .lock()
-        .map(|mirror| mirror.clone())
-        .unwrap_or_default()
+fn current_sessions() -> HashMap<String, Vec<AdditionalWritableRoot>> {
+    let Ok(state) = ADDITIONAL_ROOTS.lock() else {
+        return HashMap::new();
+    };
+    state.sessions.clone()
 }
 
-/// Canonical comparison identities of every additional location bound to this
-/// workspace. Consulted by the path gate at call time, so a folder the user
-/// adds mid-session is honored without restarting the conversation.
-pub(crate) fn additional_root_identities(workspace_root_id: &str) -> Vec<String> {
-    list_additional_roots(workspace_root_id)
+/// Additional filesystem access belongs to one durable Main session. Two
+/// sessions pointing at the same physical project have independent grants.
+pub(crate) fn additional_root_identities_for_session(session_id: &str) -> Vec<String> {
+    list_additional_roots(session_id)
         .into_iter()
         .map(|root| root.path)
         .collect()
 }
 
-/// Test-only reset so store state never leaks between tests.
+pub(crate) fn add_additional_root_for_session(
+    paths: &crate::paths::CodeDwellerPaths,
+    session_id: &str,
+    raw_path: &str,
+) -> Result<AdditionalWritableRoot, String> {
+    add_additional_root(paths, session_id, raw_path)
+}
+
+pub(crate) fn remove_additional_root_for_session(
+    paths: &crate::paths::CodeDwellerPaths,
+    session_id: &str,
+    raw_path: &str,
+) -> Result<bool, String> {
+    remove_additional_root(paths, session_id, raw_path)
+}
+
+/// Test-only reset so store state never leaks between tests. The epoch
+/// advances and is never reset, so an authorization captured before the reset
+/// can never match post-reset state — even though the cleared sessions map
+/// makes every per-session revision read as 0 again.
+#[cfg(test)]
+pub(crate) fn additional_roots_test_guard() -> std::sync::MutexGuard<'static, ()> {
+    // Tests have independent data roots but this app-owned store is a singleton.
+    // Hold this guard for the whole test, including its internal writer threads.
+    static GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 #[cfg(test)]
 pub(crate) fn reset_additional_roots_for_tests() {
-    if let Ok(mut mirror) = ADDITIONAL_ROOTS.lock() {
-        mirror.clear();
+    if let Ok(mut state) = ADDITIONAL_ROOTS.lock() {
+        state.sessions.clear();
+        state.epoch = state.epoch.saturating_add(1);
     }
 }
 
@@ -666,6 +811,7 @@ mod tests {
 
     #[test]
     fn additional_roots_round_trip_through_the_backend_owned_store() {
+        let _additional_roots_test = crate::path_authority::additional_roots_test_guard();
         let temp = tempfile::TempDir::new().unwrap();
         let paths = crate::paths::CodeDwellerPaths::from_roots(
             temp.path().to_path_buf(),
@@ -694,5 +840,130 @@ mod tests {
                 .unwrap()
         );
         assert!(list_additional_roots("ws-1").is_empty());
+    }
+
+    #[test]
+    fn additional_writable_grants_follow_session_not_shared_project_root() {
+        let _additional_roots_test = crate::path_authority::additional_roots_test_guard();
+        let temp = tempfile::TempDir::new().unwrap();
+        let paths = crate::paths::CodeDwellerPaths::from_roots(
+            temp.path().to_path_buf(),
+            "test".to_string(),
+            temp.path().join("source"),
+        );
+        let permitted = temp.path().join("permitted");
+        let other = temp.path().join("other");
+        for path in [&permitted, &other] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        paths.ensure_directories().unwrap();
+        reset_additional_roots_for_tests();
+        load_additional_roots(&paths);
+
+        add_additional_root_for_session(&paths, "session-a", &permitted.to_string_lossy()).unwrap();
+        assert_eq!(additional_root_identities_for_session("session-a").len(), 1);
+        assert!(additional_root_identities_for_session("session-b").is_empty());
+        assert!(!additional_root_identities_for_session("session-a")
+            .contains(&other.to_string_lossy().to_string()));
+        // Repeated additions do not create duplicate grants, and a restart
+        // restores only the original owner.
+        add_additional_root_for_session(&paths, "session-a", &permitted.to_string_lossy()).unwrap();
+        assert_eq!(list_additional_roots("session-a").len(), 1);
+        reset_additional_roots_for_tests();
+        load_additional_roots(&paths);
+        assert_eq!(list_additional_roots("session-a").len(), 1);
+        assert!(list_additional_roots("session-b").is_empty());
+        assert!(remove_additional_root_for_session(&paths, "session-a", &permitted.to_string_lossy()).unwrap());
+        assert!(list_additional_roots("session-a").is_empty());
+    }
+
+    #[test]
+    fn legacy_project_wide_grants_never_enter_session_authority() {
+        let _additional_roots_test = crate::path_authority::additional_roots_test_guard();
+        let temp = tempfile::TempDir::new().unwrap();
+        let paths = crate::paths::CodeDwellerPaths::from_roots(
+            temp.path().to_path_buf(), "test".to_string(), temp.path().join("source"),
+        );
+        paths.ensure_directories().unwrap();
+        std::fs::write(
+            additional_locations_file_path(&paths),
+            r#"{"version":1,"workspaces":{"project-hash":[{"path":"E:\\outside","addedAt":"2026-01-01"}]}}"#,
+        ).unwrap();
+        reset_additional_roots_for_tests();
+        load_additional_roots(&paths);
+        assert!(additional_root_identities_for_session("session-a").is_empty());
+        assert!(additional_root_identities_for_session("session-b").is_empty());
+        let new_folder = temp.path().join("new-grant");
+        std::fs::create_dir_all(&new_folder).unwrap();
+        add_additional_root_for_session(&paths, "session-a", &new_folder.to_string_lossy()).unwrap();
+        let stored: AdditionalWritableLocationsFile = serde_json::from_slice(
+            &std::fs::read(additional_locations_file_path(&paths)).unwrap(),
+        ).unwrap();
+        assert_eq!(stored._legacy_workspaces.len(), 1, "historical records stay recoverable but inert");
+        assert!(stored.sessions.contains_key("session-a"));
+        assert!(!stored.sessions.contains_key("session-b"));
+    }
+
+    /// Two writers mutating disjoint sessions concurrently must both survive:
+    /// with the pre-fix clone-outside-the-lock mutation, the second writer's
+    /// persist resurrected its own stale view and dropped the first writer's
+    /// roots. The whole read-modify-write-persist now runs under the store
+    /// mutex, so the durable file agrees with the mirror for both sessions.
+    #[test]
+    fn concurrent_mutations_to_disjoint_sessions_do_not_lose_updates() {
+        let _additional_roots_test = crate::path_authority::additional_roots_test_guard();
+        let temp = tempfile::TempDir::new().unwrap();
+        let paths = crate::paths::CodeDwellerPaths::from_roots(
+            temp.path().to_path_buf(),
+            "test".to_string(),
+            temp.path().join("source"),
+        );
+        paths.ensure_directories().unwrap();
+        reset_additional_roots_for_tests();
+        load_additional_roots(&paths);
+
+        let make_root = |index: usize, prefix: &str| {
+            let dir = temp.path().join(format!("{prefix}-root-{index}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            dir.to_string_lossy().to_string()
+        };
+        let roots_x: Vec<String> = (0..5).map(|index| make_root(index, "x")).collect();
+        let roots_y: Vec<String> = (0..5).map(|index| make_root(index, "y")).collect();
+
+        let paths_x = paths.clone();
+        let paths_y = paths.clone();
+        let x_roots = roots_x.clone();
+        let y_roots = roots_y.clone();
+        let writer_x = std::thread::spawn(move || {
+            for root in &x_roots {
+                add_additional_root(&paths_x, "sess-conc-x", root).unwrap();
+            }
+        });
+        let writer_y = std::thread::spawn(move || {
+            for root in &y_roots {
+                add_additional_root(&paths_y, "sess-conc-y", root).unwrap();
+            }
+        });
+        writer_x.join().unwrap();
+        writer_y.join().unwrap();
+
+        assert_eq!(
+            list_additional_roots("sess-conc-x").len(),
+            5,
+            "the first writer's roots must survive the second writer's mutations"
+        );
+        assert_eq!(
+            list_additional_roots("sess-conc-y").len(),
+            5,
+            "the second writer's roots must survive the first writer's mutations"
+        );
+
+        // The durable file agrees with the mirror: a reload restores both.
+        reset_additional_roots_for_tests();
+        load_additional_roots(&paths);
+        assert_eq!(list_additional_roots("sess-conc-x").len(), 5);
+        assert_eq!(list_additional_roots("sess-conc-y").len(), 5);
+
+        reset_additional_roots_for_tests();
     }
 }

@@ -87,8 +87,8 @@ export interface PermissionRequestEvent extends ExecutionEvent, PermissionReques
 
 interface PermissionStore {
   requests: PermissionRequestEvent[];
-  /** Drop everything held for a session the backend no longer has. */
-  forgetSession: (sessionId: string) => void;
+  /** Drop everything held for a session the backend no longer has. */
+  forgetSession: (sessionId: string) => void;
   requestsBySession: Record<string, PermissionRequestEvent[]>;
   security: PermissionSecurityState | null;
   standing: Record<string, PermissionStandingEntry>;
@@ -264,7 +264,7 @@ let subscribedUnlisten: (() => void) | null = null;
 
 export const usePermissionStore = create<PermissionStore>((set, get) => ({
   requests: [],
-  requestsBySession: {},
+  requestsBySession: {},
 
   forgetSession: (sessionId) =>
     set((state) => {

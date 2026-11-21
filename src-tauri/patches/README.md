@@ -5,6 +5,26 @@ compiled binaries (`llama.dll`, `llama-server-impl.dll`, …) carry the patch;
 this directory preserves the **source diff** so the build is reproducible
 instead of a one-of-a-kind artifact.
 
+## `llama-v1.0.0-cuda-ar.patch` (current development rebase)
+
+- **Base:** upstream `v1.0.0`, commit `b1b770d90d94cad9e9ea5b993bdbc383a522fb28`.
+- **What it carries:** concurrent CUDA tensor AllReduce launch workers and their
+  worker header. The rejected experimental two-phase path is not included.
+- **Source:** the patch is generated against the unmodified upstream release;
+  the original v0.8.0 patch files remain available for rollback.
+- **Build:** `powershell -File scripts/build-llama-v100-dev.ps1` (CUDA 13.3,
+  architectures 86/89/120/121). It compiles into ignored `.llama-v1/`, outside
+  Vite's disposable `dist/` output.
+- **Dev install:** `bun scripts/install-llama-v100-dev.mjs`, after validating
+  the built binaries. It verifies CLI and file hashes and retains the previous
+  runtime as a sibling backup. Experimental testing requires the explicit
+  `--data-root E:\experimental_data_root\.codedweller --allow-experimental`
+  opt-in. Controller and published lanes remain excluded.
+
+The public five-lane v0.8.0 manifest locks are **not** changed by this local
+source rebase. Releasing v1.0.0 publicly requires separately building and
+verifying every backend's artifacts before replacing those locks.
+
 ## `llama-kv-cache-reuse.patch`
 
 - **Base:** upstream release `b10868` (`304665fe7`, 2026-09-09). Rebased from

@@ -3,6 +3,7 @@ import { RefreshCw, RotateCcw, SlidersHorizontal } from "lucide-react";
 import type { ParserHintState, ParserNamedHint, ParserProfile, ParserReasoningTagHint } from "../../ipc/parserProfiles";
 import { useParserProfilesStore } from "../../stores/parserProfilesStore";
 import { Dropdown } from "../ui/Dropdown";
+import { ParserProfilesOpenUIPreview } from "./ParserProfilesOpenUIPreview";
 
 const OBS_LABELS: Record<string, string> = {
   ReasoningTagSeen: "Reasoning tag seen",
@@ -35,6 +36,7 @@ export function ParserProfilesPanel() {
   const setEnabled = useParserProfilesStore((state) => state.setEnabled);
   const reset = useParserProfilesStore((state) => state.reset);
   const [confirmingReset, setConfirmingReset] = useState(false);
+  const [view, setView] = useState<"openui" | "classic">("openui");
 
   useEffect(() => {
     void load();
@@ -75,9 +77,21 @@ export function ParserProfilesPanel() {
       <div className="flex min-h-0 flex-1 flex-col overflow-auto px-6 py-5">
         <div className="mx-auto flex w-full max-w-[1120px] flex-col gap-4">
           <div className="rounded-[var(--r-md)] border border-[var(--glass-border)] bg-[var(--glass-bg-faint)] p-4">
-            <div className="mb-4 flex items-center gap-2 text-title font-semibold text-[var(--text-primary)]">
-              <SlidersHorizontal size={15} className="text-[var(--mode-accent)]" />
-              <span>Parser Profiles</span>
+            <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2 text-title font-semibold text-[var(--text-primary)]">
+                <SlidersHorizontal size={15} className="text-[var(--mode-accent)]" />
+                <span>Parser Profiles</span>
+              </div>
+              <div className="flex items-center gap-1 rounded-panel border border-[var(--glass-border)] p-1" role="group" aria-label="Parser Profiles display">
+                <button type="button" aria-pressed={view === "openui"} onClick={() => setView("openui")}
+                  className={`rounded-panel px-3 py-1.5 text-ui ${view === "openui" ? "bg-[var(--glass-bg-faint)] font-semibold text-[var(--text-primary)]" : "text-[var(--text-secondary)]"}`}>
+                  OpenUI preview
+                </button>
+                <button type="button" aria-pressed={view === "classic"} onClick={() => setView("classic")}
+                  className={`rounded-panel px-3 py-1.5 text-ui ${view === "classic" ? "bg-[var(--glass-bg-faint)] font-semibold text-[var(--text-primary)]" : "text-[var(--text-secondary)]"}`}>
+                  Classic
+                </button>
+              </div>
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
@@ -110,7 +124,11 @@ export function ParserProfilesPanel() {
               </div>
             ) : null}
 
-            {detail ? (
+            {detail && view === "openui" ? (
+              <div className="mt-4">
+                <ParserProfilesOpenUIPreview profile={detail} />
+              </div>
+            ) : detail ? (
               <div className="mt-4 flex flex-col gap-4">
                 <ProfileHeader
                   profile={detail}

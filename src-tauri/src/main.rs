@@ -14,6 +14,7 @@ fn main() {
             "commit": env!("CODE_DWELLER_BUILD_COMMIT"),
             "buildId": env!("CODE_DWELLER_BUILD_ID"),
             "version": env!("CARGO_PKG_VERSION"),
+            "cdpSmokeBuild": cfg!(feature = "release-cdp-smoke"),
         });
         match std::fs::write(&argv[2], serde_json::to_vec(&info).expect("build info serializes")) {
             Ok(()) => std::process::exit(0),

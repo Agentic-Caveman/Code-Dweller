@@ -17,10 +17,10 @@ import {
  * this dialog only reads and calls the add/remove commands.
  */
 export function AdditionalWritableLocationsDialog({
-  workspaceRoot,
+  sessionId,
   onClose,
 }: {
-  workspaceRoot: string;
+  sessionId: string;
   onClose: () => void;
 }) {
   const [locations, setLocations] = useState<AdditionalWritableLocation[]>([]);
@@ -28,12 +28,12 @@ export function AdditionalWritableLocationsDialog({
 
   const refresh = useCallback(async () => {
     try {
-      setLocations(await listAdditionalWritableLocations(workspaceRoot));
+      setLocations(await listAdditionalWritableLocations(sessionId));
       setError(null);
     } catch (listError) {
       setError(String(listError));
     }
-  }, [workspaceRoot]);
+  }, [sessionId]);
 
   useEffect(() => {
     void refresh();
@@ -45,7 +45,7 @@ export function AdditionalWritableLocationsDialog({
     const path = window.prompt("Folder to allow the agent to write to", "")?.trim();
     if (!path) return;
     try {
-      await addAdditionalWritableLocation(workspaceRoot, path);
+      await addAdditionalWritableLocation(sessionId, path);
       await refresh();
     } catch (addError) {
       setError(String(addError));
@@ -54,7 +54,7 @@ export function AdditionalWritableLocationsDialog({
 
   const remove = async (path: string) => {
     try {
-      await removeAdditionalWritableLocation(workspaceRoot, path);
+      await removeAdditionalWritableLocation(sessionId, path);
       await refresh();
     } catch (removeError) {
       setError(String(removeError));

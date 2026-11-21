@@ -2,7 +2,7 @@ import { invoke } from "../diagnostics/transitionInstrumentation";
 
 /**
  * Additional writable locations: user-selected folders the agent may write
- * to on top of the effective workspace. These are filesystem capabilities
+ * to in one Main session. These are filesystem capabilities
  * only — never project roots, never workspace composition (no R/M/Wi, git
  * integration, or ownership change). The store is backend-owned; the UI can
  * only add/remove through these commands.
@@ -18,42 +18,86 @@ export interface AdditionalWritableLocation {
   addedAt: string;
 }
 
+export interface WritableFolderGitView {
+  branch: string | null;
+  /** Git-repository-relative prefix of the granted folder (empty for a repository root). */
+  folderPrefix: string;
+  added: number;
+  removed: number;
+  diff: import("./codeMode").WorkspaceGitDiff | null;
+}
+
+export type WritableFolderDiffView = "uncommitted" | "unstaged" | "staged" | "committed" | "branch";
+
+/** Browsing and diff inspection do not expand the grant, workspace root or commit scope. */
+export async function writableFolderDirectory(sessionId: string, root: string, path = "") {
+  return invoke<import("./codeMode").WorkspaceDirectoryListing>("writable_folder_directory", { sessionId, root, path });
+}
+
+export async function writableFolderFileContent(sessionId: string, root: string, path: string) {
+  return invoke<{ content: string | null; message: string | null }>("writable_folder_file_content", {
+    sessionId, root, path,
+  });
+}
+
+/** User-clicked context-menu actions revalidate the exact live session grant in Rust. */
+export async function writableFolderPathAction(
+  sessionId: string,
+  root: string,
+  path: string,
+  action: "resolve" | "reveal" | "open-default",
+): Promise<string> {
+  return invoke<string>("writable_folder_path_action", { sessionId, root, path, action });
+}
+
+export async function writableFolderGitDiff(
+  sessionId: string,
+  root: string,
+  view: WritableFolderDiffView = "uncommitted",
+  filePath?: string,
+  cursor?: string,
+): Promise<WritableFolderGitView> {
+  return invoke<WritableFolderGitView>("writable_folder_git_diff", {
+    sessionId, root, view, filePath: filePath ?? null, cursor: cursor ?? null,
+  });
+}
+
 export const WRITABLE_LOCATIONS_CHANGED = "codedweller:writable-locations-changed";
 
-function notifyLocationsChanged(workspaceRoot: string) {
-  if (typeof window !== "undefined") {
-    window.dispatchEvent(new CustomEvent(WRITABLE_LOCATIONS_CHANGED, { detail: workspaceRoot }));
+function notifyLocationsChanged(sessionId: string) {
+    if (typeof window !== "undefined") {
+    window.dispatchEvent(new CustomEvent(WRITABLE_LOCATIONS_CHANGED, { detail: sessionId }));
   }
 }
 
 export async function listAdditionalWritableLocations(
-  workspaceRoot: string,
+  sessionId: string,
 ): Promise<AdditionalWritableLocation[]> {
   return invoke<AdditionalWritableLocation[]>(WORKSPACE_LOCATIONS_COMMANDS.list, {
-    workspaceRoot,
+    sessionId,
   });
 }
 
 export async function addAdditionalWritableLocation(
-  workspaceRoot: string,
+  sessionId: string,
   path: string,
 ): Promise<AdditionalWritableLocation> {
   const location = await invoke<AdditionalWritableLocation>(WORKSPACE_LOCATIONS_COMMANDS.add, {
-    workspaceRoot,
+    sessionId,
     path,
   });
-  notifyLocationsChanged(workspaceRoot);
+  notifyLocationsChanged(sessionId);
   return location;
 }
 
 export async function removeAdditionalWritableLocation(
-  workspaceRoot: string,
+  sessionId: string,
   path: string,
 ): Promise<boolean> {
   const removed = await invoke<boolean>(WORKSPACE_LOCATIONS_COMMANDS.remove, {
-    workspaceRoot,
+    sessionId,
     path,
   });
-  notifyLocationsChanged(workspaceRoot);
+  notifyLocationsChanged(sessionId);
   return removed;
 }

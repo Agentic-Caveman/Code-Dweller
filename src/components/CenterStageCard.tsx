@@ -1,28 +1,23 @@
-import { useMemo } from "react";
-import { X } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { ChevronDown, FolderOpen, X } from "lucide-react";
 import { useDismissableOverlay } from "../lib/useDismissableOverlay";
 import { centerStageHeading, useCenterStageStore } from "../stores/centerStageStore";
-import { VirtualizedCode, VirtualizedLineSurface } from "./ui/VirtualizedLineSurface";
+import { VirtualizedLineSurface } from "./ui/VirtualizedLineSurface";
 import type { TokenLine } from "../lib/lineTokenModel";
 import { PatchView, isPatchTooLargeToRender } from "./diff/PatchView";
+import { languageFromPath, MAX_HIGHLIGHT_CHARS, normalizeLanguage } from "../lib/shikiHighlighter";
+import { useShikiLines } from "../hooks/useShikiLines";
+import { WrapToggleButton } from "./ui/WrapToggleButton";
+import { DiffDisplayControls } from "./diff/DiffDisplayControls";
+import { readLiveDiffLayout, readLiveDiffWrap } from "../lib/liveDiffPreferences";
+import type { DiffLayout } from "./diff/DiffRowsView";
+import { useOptionalContextMenu } from "./contextMenu/ContextMenuProvider";
+import { resolveContextMenuTarget } from "./contextMenu/targets";
 
-function languageFromPath(path: string): string {
-  const ext = path.split(".").pop()?.toLowerCase();
-  const map: Record<string, string> = {
-    css: "css",
-    html: "html",
-    js: "javascript",
-    jsx: "jsx",
-    json: "json",
-    md: "markdown",
-    py: "python",
-    rs: "rust",
-    ts: "typescript",
-    tsx: "tsx",
-    yml: "yaml",
-    yaml: "yaml",
-  };
-  return (ext && map[ext]) || "text";
+function CenterStageCode({ content, path, language, wrap }: { content: string; path: string; language?: string; wrap: boolean }) {
+  const resolvedLanguage = normalizeLanguage(language ?? "") ?? languageFromPath(path);
+  const { lines, onVisibleRangeChange } = useShikiLines(content, resolvedLanguage);
+  return <VirtualizedLineSurface lines={lines} wrap={wrap} onVisibleRangeChange={onVisibleRangeChange} />;
 }
 
 function diffLineClass(line: string): string | undefined {
@@ -32,7 +27,7 @@ function diffLineClass(line: string): string | undefined {
   return "text-[var(--text-secondary)]";
 }
 
-function CenterStageDiff({ diff }: { diff: string }) {
+function CenterStageDiff({ diff, layout, wrap }: { diff: string; layout: DiffLayout; wrap: boolean }) {
   const rawLines = useMemo(() => diff.replace(/\r\n/g, "\n").split("\n"), [diff]);
   const lines = useMemo<TokenLine[]>(
     () => rawLines.map((text) => (text.length > 0 ? [{ text }] : [])),
@@ -43,7 +38,7 @@ function CenterStageDiff({ diff }: { diff: string }) {
   if (isPatchTooLargeToRender(diff)) {
     return <VirtualizedLineSurface lines={lines} showLineNumbers={false} lineClassName={(index) => diffLineClass(rawLines[index] ?? "")} />;
   }
-  return <PatchView patch={diff} />;
+  return <PatchView patch={diff} layout={layout} wrap={wrap} />;
 }
 
 /**
@@ -77,12 +72,44 @@ function CenterStageText({ content }: { content: string }) {
 export function CenterStageCard() {
   const payload = useCenterStageStore((state) => state.payload);
   const close = useCenterStageStore((state) => state.closeCenterStage);
+  const contextMenu = useOptionalContextMenu();
+  const [wrapCode, setWrapCode] = useState(false);
+  const [diffLayout, setDiffLayout] = useState<DiffLayout>(readLiveDiffLayout);
+  const [diffWrap, setDiffWrap] = useState(readLiveDiffWrap);
+  const [fileMenuOpen, setFileMenuOpen] = useState(false);
+  const fileActionsRef = useRef<HTMLButtonElement>(null);
 
-  const overlayRef = useDismissableOverlay<HTMLDivElement>(Boolean(payload), close);
+  useEffect(() => {
+    setWrapCode(false);
+    setFileMenuOpen(false);
+    setDiffLayout(readLiveDiffLayout());
+    setDiffWrap(readLiveDiffWrap());
+  }, [payload]);
+
+  const overlayRef = useDismissableOverlay<HTMLDivElement>(Boolean(payload), close, {
+    // Escape closes the file-actions menu first, not the menu AND its parent modal.
+    dismissOnEscape: !fileMenuOpen,
+  });
 
   if (!payload) return null;
 
   const heading = centerStageHeading(payload);
+  const codeWrapAvailable = payload.kind === "code" && payload.content.length <= MAX_HIGHLIGHT_CHARS;
+  const largeDiff = payload.kind === "diff" && isPatchTooLargeToRender(payload.diff);
+  const openFileActions = () => {
+    const button = fileActionsRef.current;
+    if (!button || !contextMenu) return;
+    const target = resolveContextMenuTarget(button);
+    if (!target || target.kind !== "code-editor") throw new Error("This source has no file actions.");
+    const rect = button.getBoundingClientRect();
+    setFileMenuOpen(true);
+    contextMenu.openContextMenu(target, {
+      x: rect.right - 215,
+      y: rect.bottom + 5,
+      targetElement: button,
+      onClose: () => setFileMenuOpen(false),
+    });
+  };
 
   return (
     <div
@@ -93,6 +120,9 @@ export function CenterStageCard() {
       <div
         data-center-stage-card="true"
         data-center-stage-kind={payload.kind}
+        data-code-panel={payload.kind === "code" ? "true" : undefined}
+        data-code-mode-file={payload.kind === "code" ? payload.path : undefined}
+        data-context-session-id={payload.kind === "code" ? payload.sessionId : undefined}
         data-cd-entity="centerStage"
         data-cd-entity-id={`${payload.kind}:${heading}`}
         className="flex h-[80vh] w-[86vw] max-w-[1100px] flex-col overflow-hidden rounded-overlay border border-[var(--glass-border-hi)] bg-[rgba(22,22,25,0.92)] shadow-[0_28px_64px_rgba(0,0,0,0.55)]"
@@ -102,21 +132,45 @@ export function CenterStageCard() {
           <span className="mono ml-2 shrink-0 rounded-control bg-[rgba(231,229,224,0.12)] px-1.5 py-0.5 text-micro uppercase tracking-[0.5px] text-[var(--mode-accent)]">
             read-only
           </span>
+          <div className="ml-auto flex shrink-0 items-center gap-1.5">
+            {payload.kind === "code" && <>
+              {payload.sessionId && <button
+                type="button"
+                ref={fileActionsRef}
+                data-code-file-actions
+                title="File options: Explorer, default application, copy path"
+                aria-label="File options"
+                aria-haspopup="menu"
+                disabled={!contextMenu}
+                onClick={openFileActions}
+                className="flex h-6 shrink-0 items-center gap-1 rounded-control border border-[var(--glass-border)] px-2 text-meta text-[var(--text-secondary)] hover:text-[var(--mode-accent)]"
+              ><FolderOpen size={13}/><ChevronDown size={11}/></button>}
+              <WrapToggleButton codePanel wrap={wrapCode && codeWrapAvailable}
+                onToggle={() => setWrapCode((current) => !current)}
+                disabled={!codeWrapAvailable}
+                disabledReason="Wrapping is unavailable for large files because it disables line virtualization" />
+            </>}
+            {payload.kind === "diff" && <DiffDisplayControls
+              layout={diffLayout} wrap={diffWrap} onLayoutChange={setDiffLayout} onWrapChange={setDiffWrap}
+              showLayout={!largeDiff} wrapDisabled={largeDiff}
+            />}
           <button
             type="button"
             data-center-stage-close="true"
             title="Close (Esc)"
             onClick={close}
-            className="ml-auto flex h-7 w-7 items-center justify-center rounded-control border border-transparent text-[var(--text-secondary)] transition hover:border-[var(--glass-border-hi)] hover:text-[var(--status-red)]"
+            className="flex h-7 w-7 items-center justify-center rounded-control border border-transparent text-[var(--text-secondary)] transition hover:border-[var(--glass-border-hi)] hover:text-[var(--status-red)]"
           >
             <X size={14} />
           </button>
+          </div>
         </div>
         <div className="min-h-0 flex-1 py-1.5" aria-readonly="true" data-read-only="true">
           {payload.kind === "code" ? (
-            <VirtualizedCode code={payload.content} language={payload.language ?? languageFromPath(payload.path)} />
+            <CenterStageCode content={payload.content} path={payload.path}
+              language={payload.language} wrap={wrapCode && codeWrapAvailable} />
           ) : payload.kind === "diff" ? (
-            <CenterStageDiff diff={payload.diff} />
+            <CenterStageDiff diff={payload.diff} layout={diffLayout} wrap={diffWrap && !largeDiff} />
           ) : (
             <CenterStageText content={payload.content} />
           )}

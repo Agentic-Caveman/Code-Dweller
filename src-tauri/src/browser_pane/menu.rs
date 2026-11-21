@@ -1,10 +1,7 @@
 //! The pane's context menu, drawn inside the page.
 //!
-//! WebView2's own menu positions itself from the controller's bounds. In
-//! composition hosting those bounds sit at the window origin rather than where
-//! the pane is, so the menu opened in the middle of the app, nowhere near the
-//! click. The built-in menu is turned off at tab construction and this one
-//! takes its place.
+//! The native context menu request is handled here so the page can display the
+//! app's browser actions at the clicked location.
 //!
 //! It has to live in the page for the same reason the ink surface does: the
 //! browser composites over the app, so a menu built from our own DOM would be
@@ -14,7 +11,11 @@ use super::{on_ui, with_active_tab, with_pane};
 use crate::commands::{CommandError, CommandResult};
 use serde::Deserialize;
 use tauri::{AppHandle, Emitter};
-use windows::core::{HSTRING, PCWSTR};
+use webview2_com::{ContextMenuRequestedEventHandler, Microsoft::Web::WebView2::Win32::{
+    ICoreWebView2, ICoreWebView2_11, ICoreWebView2Controller, ICoreWebView2Controller3,
+}};
+use windows::core::{Interface, HSTRING, PCWSTR};
+use windows::Win32::Foundation::POINT;
 
 pub(crate) const MENU_MARKER: &str = "__codeDwellerMenu";
 const MAX_MESSAGE_BYTES: usize = 4 * 1024;
@@ -73,24 +74,77 @@ pub(crate) fn accept_message(app: &AppHandle, pane_id: &str, raw: &str) -> bool 
     true
 }
 
-/// Open the menu at a point in the page, in CSS pixels.
+/// Install the app menu on WebView2's native context-menu request. Chromium
+/// raises this only when the page did not cancel its DOM `contextmenu` event,
+/// so a page-owned custom menu is never covered by the host menu.
+pub(crate) fn attach_context_menu(
+    core: &ICoreWebView2,
+    controller: &ICoreWebView2Controller,
+    pane_id: &str,
+    tab_id: u32,
+) -> Result<(), String> {
+    let core11: ICoreWebView2_11 = core.cast()
+        .map_err(|error| format!("context menu interface: {error}"))?;
+    let controller: ICoreWebView2Controller3 = controller.cast()
+        .map_err(|error| format!("context menu rasterization interface: {error}"))?;
+    let browser = core.clone();
+    let pane_id = pane_id.to_string();
+    unsafe {
+        let mut token = Default::default();
+        core11.add_ContextMenuRequested(
+            &ContextMenuRequestedEventHandler::create(Box::new(move |_sender, args| {
+                let Some(args) = args else { return Ok(()) };
+                let mut point = POINT::default();
+                args.Location(&mut point)?;
+                let (bounds, active) = match with_pane(&pane_id, |pane| Ok((pane.bounds.clone(), pane.active))) {
+                    Ok(value) => value,
+                    Err(_) => return Ok(()),
+                };
+                if active != Some(tab_id) || bounds.width <= 0.0 || bounds.height <= 0.0 {
+                    return Ok(());
+                }
+                args.SetHandled(true)?;
+                // Cancellation releases the button off-page and can raise a menu request.
+                if point.x < 0 || point.y < 0 {
+                    return Ok(());
+                }
+                // Location is in DIPs. Convert to the physical bounds' units
+                // before projecting the fraction into the guest's zoomed viewport.
+                let mut scale = 1.0;
+                controller.RasterizationScale(&mut scale)?;
+                let x = f64::from(point.x) * scale / bounds.width;
+                let y = f64::from(point.y) * scale / bounds.height;
+                let script = menu_script(x, y);
+                let text = HSTRING::from(script.as_str());
+                browser.ExecuteScript(PCWSTR(text.as_ptr()), None)?;
+                Ok(())
+            })),
+            &mut token,
+        ).map_err(|error| format!("context menu event: {error}"))?;
+    }
+    Ok(())
+}
+
+/// Compatibility endpoint for the host contextmenu event. The actual menu is
+/// opened from WebView2's ContextMenuRequested event above; injecting a menu
+/// here would cover pages whose own DOM handler already displayed one.
 #[tauri::command]
 pub async fn browser_pane_context_menu(
     app: AppHandle,
     pane_id: String,
     x: f64,
     y: f64,
+    tab_id: Option<u32>,
 ) -> CommandResult<()> {
     on_ui(&app, move |_| {
-        with_pane(&pane_id, |_| Ok(()))?;
-        let script = menu_script(x, y);
-        let text = HSTRING::from(script.as_str());
-        with_active_tab(&pane_id, |core| {
-            // SAFETY: UI thread.
-            unsafe {
-                core.ExecuteScript(PCWSTR(text.as_ptr()), None)
-                    .map_err(|error| format!("menu: {error}"))
+        let _ = (x, y);
+        with_pane(&pane_id, |pane| {
+            if let Some(expected) = tab_id {
+                if pane.active != Some(expected) {
+                    return Err(format!("stale browser context menu for tab {expected}"));
+                }
             }
+            Ok(())
         })
     })
     .map_err(CommandError::BrowserFailed)
@@ -99,8 +153,8 @@ pub async fn browser_pane_context_menu(
 fn menu_script(x: f64, y: f64) -> String {
     MENU_SOURCE
         .replace("__MARKER__", MENU_MARKER)
-        .replace("__X__", &format!("{x:.0}"))
-        .replace("__Y__", &format!("{y:.0}"))
+        .replace("__X__", &format!("{:.6}", if x.is_finite() { x.clamp(0.0, 1.0) } else { 0.0 }))
+        .replace("__Y__", &format!("{:.6}", if y.is_finite() { y.clamp(0.0, 1.0) } else { 0.0 }))
 }
 
 const MENU_SOURCE: &str = r####"
@@ -125,9 +179,15 @@ const MENU_SOURCE: &str = r####"
   const root = host.attachShadow({ mode: 'closed' });
   document.documentElement.appendChild(host);
 
+  // Project the app's normalized click into the PAGE's own CSS viewport.
+  // These viewports may differ substantially when Code Dweller is zoomed or
+  // the embedded WebView2 has a different rasterization scale.
+  const clickX = __X__ * window.innerWidth;
+  const clickY = __Y__ * window.innerHeight;
+
   const panel = document.createElement('div');
   Object.assign(panel.style, {
-    position: 'absolute', left: '__X__px', top: '__Y__px',
+    position: 'absolute', left: clickX + 'px', top: clickY + 'px',
     minWidth: '184px', boxSizing: 'border-box',
     padding: '4px', borderRadius: '10px',
     background: 'rgba(24,24,27,0.98)',
@@ -224,10 +284,20 @@ mod tests {
 
     #[test]
     fn the_script_places_itself_at_the_click() {
-        let script = menu_script(120.0, 340.0);
-        assert!(script.contains("left: '120px'"));
-        assert!(script.contains("top: '340px'"));
+        let script = menu_script(0.25, 0.75);
+        assert!(script.contains("const clickX = 0.250000 * window.innerWidth"));
+        assert!(script.contains("const clickY = 0.750000 * window.innerHeight"));
+        assert!(script.contains("left: clickX + 'px'"));
+        assert!(script.contains("top: clickY + 'px'"));
         assert!(script.contains(MENU_MARKER));
+    }
+
+    #[test]
+    fn menu_click_ratios_are_bounded_even_if_called_outside_the_pane() {
+        let script = menu_script(1.5, -0.4);
+        assert!(script.contains("const clickX = 1.000000 * window.innerWidth"));
+        assert!(script.contains("const clickY = 0.000000 * window.innerHeight"));
+        assert!(!menu_script(f64::NAN, f64::INFINITY).contains("NaN"));
     }
 
     #[test]

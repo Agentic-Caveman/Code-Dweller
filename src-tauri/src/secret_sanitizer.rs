@@ -21,6 +21,39 @@
 //!
 //! A detection result carries only spans + detector kind — NEVER the raw value —
 //! so it is safe to place in logs, errors, and event payloads.
+//!
+//! ## issue10 — context-aware classification (three stages, not a flat list)
+//!
+//! Detection classifies every candidate span instead of vaulting on a single
+//! signal:
+//!
+//!   1. **High-confidence credential shapes** — provider-specific prefixes
+//!      (AWS, Stripe, Anthropic, GitHub, Slack, Google), JWTs, PEM private-key
+//!      blocks, authority-aware URL userinfo passwords, and explicit keyword
+//!      assignments (`api_key = …`). These vault on their own shape; no
+//!      surrounding context is required.
+//!   2. **Public structured data** — content digests that are published by
+//!      design (SRI `sha512-…`, Go go.sum `h1:…`, poetry.lock-style
+//!      `sha256:…`), ordinary workspace paths, and diagnostic exit/error
+//!      codes. Never vaulted, whatever their entropy.
+//!   3. **Ambiguous entropy** — a long opaque run with no provider shape and
+//!      no structured exemption is vaulted only when its line carries
+//!      credential vocabulary (a credential word, or an assignment key the
+//!      run itself swallowed, as in `token=<opaque>`). Entropy alone is no
+//!      longer sufficient: random-looking IDs, blobs, and digests stay
+//!      readable instead of being vaulted into Tier-3 prompts.
+//!
+//! The filtering principles follow the established local practice in
+//! `.gitleaksignore` (suppress by reviewed evidence, never blanket) and the
+//! documented behavior of the established scanners, adopted as principles
+//! rather than copied rules or dependencies: gitleaks gates generic rules on
+//! keyword adjacency (stage 3); TruffleHog separates candidate detection from
+//! verification and reports unverified candidates as such — that separation is
+//! adopted here as corroborate-before-vault, while the verification calls
+//! themselves are not, because this sanitizer is offline and performs no
+//! remote checks; and detect-secrets filters known non-secret structures
+//! (integrity hashes, hex digests, paths, placeholders) before its entropy
+//! scoring ever runs (stage 2).
 
 use crate::secret_vault::{find_handles, SecretVault, VaultedHandle};
 use serde_json::Value;
@@ -461,6 +494,13 @@ fn is_vaultable_assignment_value(value: &str) -> bool {
     {
         return false;
     }
+    // Redaction/masking markers such as password = ** or api_key: ****
+    // contain no credential value. Never turn them into Tier-3 prompts.
+    // Only applies to this heuristic assignment detector, not real key
+    // patterns, URL credentials, private keys or the entropy detector.
+    if v.chars().all(|c| !c.is_alphanumeric() && !c.is_whitespace()) {
+        return false;
+    }
     // ALL_CAPS_WITH_UNDERSCORES reads as a placeholder, not a value.
     if v.contains('_')
         && v.chars()
@@ -518,10 +558,39 @@ fn scan_keyword_assignment_line(line: &str, line_start: usize, out: &mut Vec<Sec
         {
             k -= 1;
         }
+        // A JSON-escaped newline is a logical token boundary. Without this,
+        // `\\napi_key=hunter2` is parsed as the unknown key `napi_key`, so
+        // skipping a numeric exit code would miss the next real credential.
+        if bytes.get(k.wrapping_sub(1)) == Some(&b'\\')
+            && line[k..token_end].starts_with('n')
+            && is_secret_assignment_key(&line[k + 1..token_end])
+        {
+            k += 1;
+        }
         let assignment_key = &line[k..token_end];
         if !is_secret_assignment_key(assignment_key) {
             i += 1;
             continue;
+        }
+        // Tool results frequently embed JSON-escaped line breaks inside a
+        // single log line: `exit code: 101)\nerror: ...`. A numeric exit code
+        // is diagnostic, but treating the whole escaped tail as its value
+        // makes `is_diagnostic_code` misclassify it as a credential. Advance
+        // only past the diagnostic line break, then keep scanning the tail:
+        // a real `api_key=...` immediately after `\n` must still be detected.
+        if assignment_key.eq_ignore_ascii_case("code") {
+            let value_start = (i + 1..bytes.len())
+                .find(|&offset| !matches!(bytes[offset], b' ' | b'\t'));
+            if let Some(start) = value_start {
+                if let Some(escaped_break) = line[start..].find("\\n") {
+                    let prefix = &line[start..start + escaped_break];
+                    let prefix = prefix.strip_suffix("\\r").unwrap_or(prefix);
+                    if is_diagnostic_code(assignment_key, prefix) {
+                        i = start + escaped_break + 2;
+                        continue;
+                    }
+                }
+            }
         }
         // Value: quoted → the span inside the quotes; bare → up to whitespace,
         // `;`, or `,`.
@@ -615,7 +684,47 @@ fn first_marker(text: &str, from: usize, markers: &[String]) -> Option<(usize, u
     best
 }
 
+/// An ordinary absolute or relative workspace path can falsely look random
+/// when its slash-separated names are concatenated. The entropy alphabet
+/// includes '/' for Base64, so paths such as
+/// `the_cave/convergence_resume/STATUS_REPORT_2026-10-10` become one supposed
+/// secret even though no component is opaque. Require at least two readable
+/// directories and reject individually high-entropy segments. Recognizable
+/// credential formats still run through their separate detectors. Under the
+/// issue10 pipeline, rejecting the exemption here no longer flags the run by
+/// itself — it routes the run to the stage-3 credential-context gate, which
+/// decides on the surrounding line.
+fn is_structured_workspace_path(run: &[u8]) -> bool {
+    let components: Vec<&[u8]> = run.split(|c| *c == b'/').filter(|s| !s.is_empty()).collect();
+    if components.len() < 3 {
+        return false;
+    }
+    // An opaque, long path component may itself be a secret. Never excuse it
+    // just because it appears under ordinary-looking directory names.
+    if components.iter().any(|part| {
+        part.len() >= ENTROPY_MIN_LEN && shannon_entropy(part) >= ENTROPY_THRESHOLD
+    }) {
+        return false;
+    }
+    components[..components.len() - 1]
+        .iter()
+        .filter(|part| {
+            part.len() >= 3
+                && part.len() <= 48
+                && part.iter().filter(|byte| byte.is_ascii_lowercase()).count() >= 3
+                && part.iter().all(|byte| {
+                    byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'_' | b'-')
+                })
+        })
+        .take(2)
+        .count() == 2
+}
+
 /// Entropy: maximal `[A-Za-z0-9+/=_-]{32,}` runs whose Shannon entropy >= 4.5.
+///
+/// issue10 classification: a qualifying run is vaulted only when it is not
+/// public structured data (stage 2) AND its line carries credential context
+/// (stage 3). Entropy alone is explicitly insufficient.
 fn scan_entropy(bytes: &[u8], out: &mut Vec<SecretMatch>) {
     let mut i = 0usize;
     while i < bytes.len() {
@@ -624,9 +733,11 @@ fn scan_entropy(bytes: &[u8], out: &mut Vec<SecretMatch>) {
             while i < bytes.len() && is_entropy_char(bytes[i]) {
                 i += 1;
             }
+            let run = &bytes[start..i];
             if i - start >= ENTROPY_MIN_LEN
-                && shannon_entropy(&bytes[start..i]) >= ENTROPY_THRESHOLD
-                && !is_integrity_hash(&bytes[start..i])
+                && shannon_entropy(run) >= ENTROPY_THRESHOLD
+                && !is_public_structured_data(bytes, start, run)
+                && entropy_has_credential_context(bytes, start, i)
             {
                 out.push(SecretMatch {
                     start,
@@ -640,18 +751,204 @@ fn scan_entropy(bytes: &[u8], out: &mut Vec<SecretMatch>) {
     }
 }
 
+/// Stage 2 — public structured data that must never be vaulted regardless of
+/// entropy: published content digests and ordinary workspace paths.
+fn is_public_structured_data(bytes: &[u8], run_start: usize, run: &[u8]) -> bool {
+    is_integrity_hash(run)
+        || is_colon_prefixed_digest(bytes, run_start, run)
+        || is_structured_workspace_path(run)
+}
+
 /// Subresource-Integrity / package-lockfile integrity digests
 /// (`sha256-<base64>`, `sha512-<base64>`, …). These are *public* content
 /// digests, not secrets: reading a single `bun.lock` / `package-lock.json`
 /// through a tool result would otherwise vault hundreds of them (the confirmed
-/// F3 flood — see CodeDweller_SecurityFindings_F3_VaultAuthority.md). Matched by
-/// algorithm prefix only, so a genuine unknown secret — which carries no such
-/// prefix — still trips the entropy prong.
+/// F3 flood — see CodeDweller_SecurityFindings_F3_VaultAuthority.md).
+///
+/// The prefix alone is not enough: the body must decode to the algorithm's
+/// digest size in the standard base64 alphabet, so `sha512-` followed by an
+/// arbitrary opaque secret is NOT exempted — it falls through to the stage-3
+/// context gate like any other candidate. The run begins at the prefix (its
+/// first character is an entropy character), so a word character immediately
+/// before it would have extended the run; matching at offset 0 is therefore
+/// already token-boundary safe. Provider detectors never exempt on prefixes
+/// and are unaffected: a provider-shaped token inside an exempted run is
+/// still matched by its own detector.
 fn is_integrity_hash(run: &[u8]) -> bool {
-    const PREFIXES: [&[u8]; 4] = [b"sha1-", b"sha256-", b"sha384-", b"sha512-"];
-    PREFIXES
+    const ALGOS: &[(&[u8], usize)] = &[
+        (b"sha1-", 20),
+        (b"sha256-", 32),
+        (b"sha384-", 48),
+        (b"sha512-", 64),
+    ];
+    ALGOS.iter().any(|(prefix, decoded)| {
+        run.len() > prefix.len()
+            && run[..prefix.len()].eq_ignore_ascii_case(prefix)
+            && is_base64_digest_body(&run[prefix.len()..], *decoded)
+    })
+}
+
+/// Colon-form digest bodies. `:` is not an entropy character, so the body of
+/// `algo:<digest>` starts a fresh run and the algorithm prefix sits
+/// immediately *before* it — invisible to `is_integrity_hash`, which only
+/// sees the run itself. Covers Go `go.sum` module checksums (`h1:…`, base64
+/// of a 32-byte SHA-256) and poetry.lock-style `sha256:…` hex hashes: the
+/// same published-digest class as the SRI forms.
+///
+/// Strictness mirrors `is_integrity_hash`: the byte before the prefix must
+/// not be a word character (`noth1:` is not a go.sum digest) and the body
+/// must decode to the algorithm's digest size in the expected alphabet, so a
+/// malformed digest never exempts a real candidate.
+fn is_colon_prefixed_digest(bytes: &[u8], run_start: usize, run: &[u8]) -> bool {
+    // (prefix, decoded byte length, body is base64 rather than hex)
+    const ALGOS: &[(&[u8], usize, bool)] = &[
+        (b"h1:", 32, true),
+        (b"sha1:", 20, false),
+        (b"sha256:", 32, false),
+        (b"sha384:", 48, false),
+        (b"sha512:", 64, false),
+    ];
+    ALGOS.iter().any(|(prefix, decoded, base64)| {
+        if run_start < prefix.len()
+            || !bytes[run_start - prefix.len()..run_start].eq_ignore_ascii_case(prefix)
+            || (run_start > prefix.len() && is_word_byte(bytes[run_start - prefix.len() - 1]))
+        {
+            return false;
+        }
+        if *base64 {
+            is_base64_digest_body(run, *decoded)
+        } else {
+            is_hex_digest_body(run, *decoded)
+        }
+    })
+}
+
+/// True when `body` is a standard-base64 encoding of exactly `decoded` bytes:
+/// alphabet `[A-Za-z0-9+/]` (never the URL-safe `-`/`_`), with 0–2 trailing
+/// `=` padding, and a bit length that decodes to `decoded * 8` (the raw,
+/// unpadded form may leave up to five unused bits in the final symbol).
+fn is_base64_digest_body(body: &[u8], decoded: usize) -> bool {
+    let pad = body.iter().rev().take_while(|&&b| b == b'=').count();
+    if pad > 2 {
+        return false;
+    }
+    let data = &body[..body.len() - pad];
+    if data.is_empty()
+        || data
+            .iter()
+            .any(|&b| !(b.is_ascii_alphanumeric() || b == b'+' || b == b'/'))
+    {
+        return false;
+    }
+    let bits = data.len() * 6 - pad * 2;
+    let target = decoded * 8;
+    bits >= target && bits < target + 6
+}
+
+/// True when `body` is exactly `decoded` bytes of hex.
+fn is_hex_digest_body(body: &[u8], decoded: usize) -> bool {
+    body.len() == decoded * 2 && body.iter().all(|&b| b.is_ascii_hexdigit())
+}
+
+/// Stage 3 — credential vocabulary that turns an otherwise ambiguous
+/// high-entropy run into a vaultable candidate. Deliberately wider than
+/// `KEYWORD_ASSIGNMENT_KEYS`: the assignment detector needs an exact
+/// `key=value` shape, while context also covers headers and prose such as
+/// `Authorization: Bearer <opaque>`. Matching is case-insensitive with
+/// non-alphanumeric boundaries, so `monkey`/`keyboard` never match `key`
+/// while `API_TOKEN` and `x-api-key` do.
+const ENTROPY_CONTEXT_KEYWORDS: &[&str] = &[
+    "token", "tokens", "secret", "secrets", "password", "passwords", "passwd",
+    "passphrase", "credential", "credentials", "api_key", "api-key", "apikey",
+    "api_secret", "apisecret", "access_token", "accesstoken", "access_key",
+    "access-key", "refresh_token", "refreshtoken", "client_secret",
+    "clientsecret", "private_key", "private-key", "privatekey", "privkey",
+    "signing_key", "signingkey", "secret_key", "secretkey", "auth_key",
+    "auth-key", "authkey", "auth_token", "authtoken", "shared_secret",
+    "sharedsecret", "session_token", "sessiontoken", "authorization",
+    "bearer", "oauth", "jwt", "auth", "key", "keys",
+];
+
+/// True when `haystack` contains `keyword` as a whole word: case-insensitive,
+/// with non-alphanumeric characters (or the string edges) on both sides.
+fn contains_context_keyword(haystack: &[u8], keyword: &[u8]) -> bool {
+    if haystack.len() < keyword.len() {
+        return false;
+    }
+    for i in 0..=haystack.len() - keyword.len() {
+        if haystack[i..i + keyword.len()].eq_ignore_ascii_case(keyword)
+            && (i == 0 || !haystack[i - 1].is_ascii_alphanumeric())
+            && (i + keyword.len() == haystack.len()
+                || !haystack[i + keyword.len()].is_ascii_alphanumeric())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// How many bytes on each side of a run may carry the credential vocabulary
+/// that promotes it. Bounded on purpose: a whole-line scan is quadratic on
+/// long single-line payloads (minified JSON) and lets an unrelated distant
+/// word such as `tokens` flag every opaque run on the line. 64 bytes covers
+/// `Authorization: Bearer `, `export API_TOKEN=`, and short prose, while
+/// keeping the decision local to the candidate.
+const ENTROPY_CONTEXT_WINDOW: usize = 64;
+
+/// How many leading bytes of a run may hold an assignment key the run
+/// swallowed (`token=<opaque>` — `=` is an entropy character). Every keyword
+/// is shorter than this, and a key further into the run is not a leading
+/// assignment.
+const ENTROPY_RUN_KEY_WINDOW: usize = 24;
+
+/// The entropy alphabet includes `=`, so `token=<opaque>` is one run and the
+/// assignment key sits at its head. A credential key directly followed by
+/// `=`/`:` within the run's leading window counts as context.
+fn run_has_leading_assignment_key(key_zone: &[u8], keyword: &[u8]) -> bool {
+    if key_zone.len() <= keyword.len() {
+        return false;
+    }
+    for i in 0..=key_zone.len() - keyword.len() - 1 {
+        let followed_by_operator =
+            key_zone[i + keyword.len()] == b'=' || key_zone[i + keyword.len()] == b':';
+        if followed_by_operator
+            && key_zone[i..i + keyword.len()].eq_ignore_ascii_case(keyword)
+            && (i == 0 || !key_zone[i - 1].is_ascii_alphanumeric())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Stage 3 gate: the candidate's immediate surroundings must carry credential
+/// vocabulary — beside the run (`Authorization: Bearer <opaque>`) or as an
+/// assignment key the run swallowed (`token=<opaque>`). The window is bounded
+/// and never crosses a line break, so a distant unrelated word (`tokens` in a
+/// long diagnostic) cannot decide a run it does not describe, and the check
+/// stays O(window) per run with no line copy instead of O(line).
+fn entropy_has_credential_context(bytes: &[u8], start: usize, end: usize) -> bool {
+    let before = &bytes[start.saturating_sub(ENTROPY_CONTEXT_WINDOW)..start];
+    let before = match before.iter().rposition(|&b| b == b'\n') {
+        Some(pos) => &before[pos + 1..],
+        None => before,
+    };
+    let after = &bytes[end..(end + ENTROPY_CONTEXT_WINDOW).min(bytes.len())];
+    let after = match after.iter().position(|&b| b == b'\n') {
+        Some(pos) => &after[..pos],
+        None => after,
+    };
+    if ENTROPY_CONTEXT_KEYWORDS.iter().any(|kw| {
+        contains_context_keyword(before, kw.as_bytes())
+            || contains_context_keyword(after, kw.as_bytes())
+    }) {
+        return true;
+    }
+    let run = &bytes[start..end];
+    let key_zone = &run[..run.len().min(ENTROPY_RUN_KEY_WINDOW)];
+    ENTROPY_CONTEXT_KEYWORDS
         .iter()
-        .any(|p| run.len() > p.len() && run[..p.len()].eq_ignore_ascii_case(p))
+        .any(|kw| run_has_leading_assignment_key(key_zone, kw.as_bytes()))
 }
 
 fn shannon_entropy(bytes: &[u8]) -> f64 {
@@ -1007,17 +1304,98 @@ mod tests {
     }
 
     #[test]
+    fn punctuation_only_redaction_markers_are_not_credentials() {
+        for line in ["**", "password = **", "api_key: ****", "secret = \"***\"",
+            "token: ********", "password = ••••"] {
+            assert!(detect(line).matches.is_empty(), "false positive: {line}");
+        }
+        assert!(kinds("password = hunter2").contains(&"keyword-assignment"));
+        assert!(kinds("api_key: sk_test_value").contains(&"keyword-assignment"));
+    }
+
+    #[test]
+    fn ordinary_forward_slash_workspace_paths_are_not_credentials() {
+        // Reproduces the convergence peer handoff from the live plaintext
+        // warning: the entropy alphabet includes '/' and '_', so it used to
+        // swallow an entire directory path as one supposed secret.
+        let file = "E:/flint_standalone/the_cave/convergence_resume/CD_C54_AB_RECEIPT_ADDENDUM.md";
+        let message = format!("Verified receipt. Copy: {file}. Updated the report.");
+        let result = detect(&message);
+        assert!(result.matches.is_empty(), "ordinary file path flagged: {:?}", result.matches);
+        let vault = SecretVault::in_memory_for_test();
+        let committed = commit(&message, &vault).unwrap();
+        assert_eq!(committed.text, message, "normal project path must remain usable by agents");
+        assert!(!committed.had_secrets);
+    }
+
+    #[test]
+    fn relative_convergence_report_paths_remain_usable() {
+        let path = "the_cave/convergence_resume/STATUS_REPORT_2026-10-10.md";
+        let message = format!("Created [{path}]({path})");
+        let vault = SecretVault::in_memory_for_test();
+        let outcome = commit(&message, &vault).unwrap();
+        assert_eq!(outcome.text, message, "created report link was vaulted");
+        assert!(!outcome.had_secrets);
+
+        let secret = "Zk9pX2hQ3rT8vYbN2cM5dW7eK1aL4sJ6gH0fU9iO2pQ";
+        let suspicious = format!("the_cave/convergence_resume/{secret}.md");
+        // issue10: an opaque path component is ambiguous — entropy alone no
+        // longer vaults it. A bare path mention stays usable...
+        assert!(
+            !kinds(&suspicious).contains(&"high-entropy"),
+            "context-free opaque path component flagged: {suspicious}"
+        );
+        // ...while the same path beside credential vocabulary still vaults.
+        let with_context = format!("token file: the_cave/convergence_resume/{secret}.md");
+        assert!(
+            kinds(&with_context).contains(&"high-entropy"),
+            "credential-context path token missed: {with_context}"
+        );
+    }
+
+    #[test]
+    fn slash_separated_credentials_still_trigger_the_secret_detectors() {
+        // A real random token with slashes is not a directory path.
+        let opaque = "/Zk9pX2hQ3r/T8vYbN2cM5d/W7eK1aL4sJ6gH0fU9iO2pQ";
+        assert!(kinds(&format!("token={opaque}")).contains(&"high-entropy"));
+
+        // A named credential inside a legitimate directory must still be
+        // vaulted, not exempted alongside its enclosing path.
+        let git_token = format!("ghp_{}", "a".repeat(36));
+        let message = format!("path=/flint_standalone/the_cave/convergence_resume/{git_token}.txt");
+        assert!(kinds(&message).contains(&"github-token"));
+
+        // issue10: an opaque segment under ordinary directories is ambiguous —
+        // entropy alone no longer vaults it; credential context on the same
+        // line decides (asserted below).
+        let opaque_file = "Zk9pX2hQ3rT8vYbN2cM5dW7eK1aL4sJ6gH0fU9iO2pQ";
+        let nested = format!("path=/flint_standalone/the_cave/convergence_resume/{opaque_file}.txt");
+        assert!(
+            !kinds(&nested).contains(&"high-entropy"),
+            "context-free opaque path segment flagged: {nested}"
+        );
+        // The identical run beside credential vocabulary still vaults.
+        let nested_keyed = format!(
+            "the token is at path=/flint_standalone/the_cave/convergence_resume/{opaque_file}.txt"
+        );
+        assert!(
+            kinds(&nested_keyed).contains(&"high-entropy"),
+            "credential context must still vault an opaque path segment"
+        );
+    }
+
+    #[test]
     fn skips_lockfile_integrity_hashes() {
         // A `bun.lock` / `package-lock.json` integrity line: public content
         // digest, not a secret. Must not trip the entropy prong (F3 flood).
         let line =
-            "\"integrity\": \"sha512-Zk9pX2hQ3rT8vYbN2cM5dW7eK1aL4sJ6gH0fU9iO2pQZk9pX2hQ3rT8vYbN2c==\"";
+            "\"integrity\": \"sha512-Zk9pX2hQ3rT8vYbN2cM5dW7eK1aL4sJ6gH0fU9iO2pQZk9pX2hQ3rT8vYbN2cM5dW7eK1aL4sJ6gH0fU9iO2pQ==\"";
         assert!(
             !kinds(line).contains(&"high-entropy"),
             "SRI/integrity digest must not be vaulted"
         );
-        // sha1- variant likewise.
-        let sha1 = "resolved sha1-Zk9pX2hQ3rT8vYbN2cM5dW7eK1aL4sJ6gH0fU9iO2pQ2cM5dW7e=";
+        // sha1- variant likewise (28 base64 chars = 20 decoded bytes).
+        let sha1 = "resolved sha1-Zk9pX2hQ3rT8vYbN2cM5dW7eK1a=";
         assert!(!kinds(sha1).contains(&"high-entropy"));
         // A genuine unknown token with no algorithm prefix still fires.
         let token = "Zk9pX2hQ3rT8vYbN2cM5dW7eK1aL4sJ6gH0fU9iO2pQ";
@@ -1117,11 +1495,16 @@ mod tests {
             "status code: 404",
             "error code: 0x80070005",
             "code: -1",
+            r#"didn't exit successfully: `target\\debug\\code-dweller.exe` (exit code: 101)\nerror: script \"tauri\" exited with code 101\n"#,
+            r#"stderrTail: process failed (exit code: 101)\r\nerror: build failed"#,
         ] {
             let out = commit(line, &vault).unwrap();
             assert_eq!(out.text, line, "diagnostic redacted: {line}");
             assert!(!out.had_secrets);
         }
+        // Escaped newlines are still boundaries between independent values;
+        // ignoring an exit code must not suppress an adjacent real secret.
+        assert!(kinds(r#"exit code: 101)\napi_key=hunter2"#).contains(&"keyword-assignment"));
     }
 
     #[test]
@@ -1296,8 +1679,11 @@ mod tests {
     fn image_base64_fields_are_never_vaulted() {
         let vault = SecretVault::in_memory_for_test();
         let blob = fake_png_base64();
-        // Sanity: without the field skip, this payload reads as a secret.
-        assert!(detect(&blob).has_secret());
+        // Sanity: the payload is entropy-qualifying material. issue10 moved
+        // the bare-entropy decision behind the credential-context gate, so
+        // the check carries context; the field skip below is what actually
+        // protects the payload inside JSON.
+        assert!(detect(&format!("token {blob}")).has_secret());
         let mut value = serde_json::json!({
             "kind": "painting",
             "imageBase64": blob,
@@ -1343,6 +1729,205 @@ mod tests {
             "note": "key AKIAIOSFODNN7EXAMPLE",
         });
         assert!(detect_json_value(&value));
+    }
+
+    #[test]
+    fn go_sum_h1_checksums_are_preserved_exactly() {
+        // issue10: go.sum module checksums are published content digests. A
+        // `go mod` transcript must survive the sanitizer byte-for-byte — the
+        // h1: body is base64 and tripped the entropy prong exactly like the
+        // SRI flood before it.
+        let go_sum = "\
+github.com/aymanbagabas/go-udiff v1.0.0 h1:uEMXKnLJcaJuyF5xQ1l8Y7U5Dxr3/2p9XKz5yJmHbG0=
+github.com/aymanbagabas/go-udiff v1.0.0/go.mod h1:KJnVvL2WnY3ZT8vYbN2cM5dW7eK1aL4sJ6gH0fU9iO2=
+golang.org/x/mod v0.17.0 h1:N0ZNAv3YkLmV7fLqYFJG9xR2T8vYbN2cM5dW7eK1aL4=
+";
+        assert!(
+            detect(go_sum).matches.is_empty(),
+            "go.sum digests flagged: {:?}",
+            detect(go_sum).matches
+        );
+        let vault = SecretVault::in_memory_for_test();
+        let outcome = commit(go_sum, &vault).unwrap();
+        assert_eq!(
+            outcome.text, go_sum,
+            "go.sum content must be preserved byte-for-byte"
+        );
+        assert!(!outcome.had_secrets);
+    }
+
+    #[test]
+    fn colon_form_and_hex_digests_are_not_vaulted() {
+        // poetry.lock-style `sha256:<base64>`: the colon breaks the entropy
+        // run, so the SRI prefix check alone never saw the digest body
+        // (issue10).
+        let poetry = "hash = \"sha256:KJnVvL2WnY3ZT8vYbN2cM5dW7eK1aL4sJ6gH0fU9iO2=\"";
+        assert!(
+            !kinds(poetry).contains(&"high-entropy"),
+            "poetry digest flagged: {poetry}"
+        );
+        // Cargo.lock checksums and git SHAs are pure hex — entropy <= 4.0 can
+        // never trip the 4.5 prong; pinned here so an alphabet or threshold
+        // change cannot silently start vaulting them.
+        let cargo =
+            "checksum = \"d73a4a8b0f1e2a3c4d5e6f708192a3b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9f0\"";
+        assert!(!detect(cargo).has_secret(), "cargo checksum flagged");
+        let git = "Merge commit d73a4a8b0f1e2a3c4d5e6f708192a3b4c5d6e7f8 into main";
+        assert!(!detect(git).has_secret(), "git SHA flagged");
+    }
+
+    #[test]
+    fn well_formed_public_digests_are_exempt_even_beside_credential_wording() {
+        // Stage 2 outranks stage 3: a body that validates as a published
+        // digest (right alphabet, right decoded size) stays public even when
+        // credential vocabulary sits directly beside it.
+        let h1 = "token h1:Zk9pX2hQ3rT8vYbN2cM5dW7eK1aL4sJ6gH0fU9iO2pQ=";
+        assert!(
+            !kinds(h1).contains(&"high-entropy"),
+            "valid go.sum digest vaulted beside credential wording"
+        );
+        let sri = "token sha512-Zk9pX2hQ3rT8vYbN2cM5dW7eK1aL4sJ6gH0fU9iO2pQZk9pX2hQ3rT8vYbN2cM5dW7eK1aL4sJ6gH0fU9iO2pQ==";
+        assert!(
+            !kinds(sri).contains(&"high-entropy"),
+            "valid SRI digest vaulted beside credential wording"
+        );
+        // Token boundary: `noth1:` is not a go.sum digest — the word character
+        // before the prefix defeats the exemption, so the candidate vaults.
+        let smuggler = "token noth1:Zk9pX2hQ3rT8vYbN2cM5dW7eK1aL4sJ6gH0fU9iO2pQ=";
+        assert!(
+            kinds(smuggler).contains(&"high-entropy"),
+            "prefix smuggled inside a word exempted a candidate"
+        );
+    }
+
+    #[test]
+    fn malformed_digest_prefixes_do_not_exempt_a_real_candidate() {
+        // A digest prefix is only an exemption when the body decodes to the
+        // algorithm's digest size in the expected alphabet. Anything else is
+        // an ordinary candidate: with credential context it vaults.
+        // Wrong decoded size: 32 chars is neither 43 nor 44.
+        let short = "token h1:qZ7xK2mP9vB4nR6tW1yC3fH5jL8dG0sA";
+        assert!(
+            kinds(short).contains(&"high-entropy"),
+            "wrong-length h1 body exempted a candidate"
+        );
+        // Wrong alphabet: `-` is URL-safe base64, not the standard alphabet
+        // SRI and go.sum use; the length alone would fit.
+        let urlsafe = "token h1:Zk9pX2hQ3rT8vYbN2cM5dW7eK1aL4sJ6gH0fU9iO2p-";
+        assert!(
+            kinds(urlsafe).contains(&"high-entropy"),
+            "URL-safe alphabet exempted a candidate"
+        );
+        // Wrong length on the dash form: a 63-char body is not a sha512
+        // digest (86 or 88 chars).
+        let short_sri = "token sha512-Zk9pX2hQ3rT8vYbN2cM5dW7eK1aL4sJ6gH0fU9iO2pQZk9pX2hQ3rT8vYbN2c==";
+        assert!(
+            kinds(short_sri).contains(&"high-entropy"),
+            "wrong-length SRI body exempted a candidate"
+        );
+    }
+
+    #[test]
+    fn distant_credential_words_do_not_vault_context_free_runs() {
+        // The context window is bounded: a credential word far to the left of
+        // an opaque run must not turn that run into a secret (and the check
+        // must not copy the whole line per run).
+        let blob = "qZ7xK2mP9vB4nR6tW1yC3fH5jL8dG0sA";
+        let line = format!("tokens noted {}; emitted {blob} then stopped", "x".repeat(80));
+        assert!(
+            !detect(&line).has_secret(),
+            "distant keyword flagged a context-free run: {:?}",
+            detect(&line).matches
+        );
+        // The identical run with the word inside the window still vaults.
+        let near = format!("tokens noted {}; emitted {blob} then stopped", "x".repeat(40));
+        assert!(
+            detect(&near).has_secret(),
+            "nearby keyword failed to promote the run"
+        );
+    }
+
+    #[test]
+    fn ambiguous_entropy_without_credential_context_is_not_vaulted() {
+        // issue10: entropy alone is insufficient. A bare opaque blob — no
+        // provider shape, no assignment, no credential vocabulary on the
+        // line — stays readable. Deliberate trade: context-free randomness
+        // (IDs, blobs, digests) is no longer vaulted; provider shapes,
+        // assignments, and credential vocabulary still are.
+        let blob = "qZ4x8Vb2mK7sW9pR3nJ6fH1dL5gT0cYeAuM2NvXk7Pq=";
+        assert!(
+            kinds(blob).is_empty(),
+            "context-free blob flagged: {:?}",
+            detect(blob).matches
+        );
+        let noted = format!("the build emitted {blob} before failing");
+        assert!(
+            !detect(&noted).has_secret(),
+            "prose blob flagged: {:?}",
+            detect(&noted).matches
+        );
+        let vault = SecretVault::in_memory_for_test();
+        let outcome = commit(&noted, &vault).unwrap();
+        assert_eq!(outcome.text, noted, "context-free blob was vaulted");
+        assert!(!outcome.had_secrets);
+    }
+
+    #[test]
+    fn credential_context_still_vaults_ambiguous_entropy() {
+        // issue10 balance: with credential vocabulary on the line, the same
+        // class of opaque run is vaulted — header, assignment, and prose
+        // forms. `apiKey = "…"` vaults through the stage-1 assignment
+        // detector (keyword-assignment kind); the rest through stage 3.
+        let blob = "qZ4x8Vb2mK7sW9pR3nJ6fH1dL5gT0cYeAuM2NvXk7Pq=";
+        let lines = [
+            format!("Authorization: Bearer {blob}"),
+            format!("token={blob}"),
+            format!("apiKey = \"{blob}\""),
+            format!("export API_TOKEN={blob}"),
+            format!("the deploy used token {blob} for registry push"),
+        ];
+        for line in &lines {
+            assert!(
+                detect(line).has_secret(),
+                "credential-context blob missed: {line}"
+            );
+            let vault = SecretVault::in_memory_for_test();
+            let outcome = commit(line, &vault).unwrap();
+            assert!(outcome.had_secrets, "not vaulted: {line}");
+            assert!(!outcome.text.contains(blob), "raw blob survived: {line}");
+        }
+        // Kind spot-checks where the classification is unambiguous.
+        assert!(kinds(&lines[0]).contains(&"high-entropy"));
+        assert!(kinds(&lines[1]).contains(&"high-entropy"));
+        assert!(kinds(&lines[3]).contains(&"high-entropy"));
+        assert!(kinds(&lines[4]).contains(&"high-entropy"));
+        assert!(kinds(&lines[2]).contains(&"keyword-assignment"));
+    }
+
+    #[test]
+    fn json_ambiguous_blobs_follow_the_same_context_rule() {
+        let vault = SecretVault::in_memory_for_test();
+        let blob = "qZ4x8Vb2mK7sW9pR3nJ6fH1dL5gT0cYeAuM2NvXk7Pq=";
+        // No credential key and no credential vocabulary: an opaque blob in a
+        // note stays readable (entropy alone is insufficient, issue10).
+        let mut value = serde_json::json!({ "note": format!("emitted {blob} mid-run") });
+        let outcome = commit_json_value(&mut value, &vault).unwrap();
+        // commit_json_value returns the Vec<VaultedHandle> it created.
+        assert!(outcome.is_empty(), "context-free blob was vaulted");
+        assert_eq!(
+            value["note"].as_str().unwrap(),
+            format!("emitted {blob} mid-run")
+        );
+        // The same blob under a credential key is vaulted whole — the
+        // object-key rule is stage 1, independent of the stage-3 gate.
+        let mut keyed = serde_json::json!({ "token": blob });
+        let vaulted = commit_json_value(&mut keyed, &vault).unwrap();
+        assert_eq!(vaulted.len(), 1);
+        let stored = keyed["token"].as_str().unwrap();
+        assert_ne!(stored, blob, "raw blob survived in JSON");
+        assert!(!stored.contains(blob), "raw blob survived in JSON");
+        assert!(stored.starts_with("{{secret:"));
+        assert!(!detect_json_value(&keyed));
     }
 
     #[test]

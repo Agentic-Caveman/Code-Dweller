@@ -1,0 +1,933 @@
+{
+  "schemaVersion": 1,
+  "componentId": "rust-toolchain",
+  "serverVersion": "1.97.1",
+  "target": "windows-x86_64",
+  "source": "https://static.rust-lang.org/dist/2026-07-16/rust-1.97.1-x86_64-pc-windows-msvc.tar.xz",
+  "artifactSha256": "a1cdfcfd1e351ba21823d6bd454a297fa95190abca2f432a372e3c47bef8b863",
+  "sourceVerification": {
+    "kind": "sha256",
+    "value": "a1cdfcfd1e351ba21823d6bd454a297fa95190abca2f432a372e3c47bef8b863",
+    "metadataUrl": "https://static.rust-lang.org/dist/channel-rust-1.97.1.toml"
+  },
+  "archiveFormat": "tar_xz",
+  "extractionRoot": ".",
+  "archiveRoot": "rust-1.97.1-x86_64-pc-windows-msvc",
+  "layout": "rust_payloads",
+  "embeddedFiles": [
+    {
+      "path": "THIRD_PARTY_NOTICES.txt",
+      "content": "Rust 1.97.1 upstream attribution record\nSource: https://static.rust-lang.org/dist/2026-07-16/rust-1.97.1-x86_64-pc-windows-msvc.tar.xz\nArchive SHA-256: a1cdfcfd1e351ba21823d6bd454a297fa95190abca2f432a372e3c47bef8b863\n\nComplete upstream COPYRIGHT follows unchanged:\n\nShort version for non-lawyers:\n\nThe Rust Project is dual-licensed under Apache 2.0 and MIT\nterms.\n\nIt is Copyright (c) The Rust Project Contributors.\n\nLonger version:\n\nCopyrights in the Rust project are retained by their contributors. No\ncopyright assignment is required to contribute to the Rust project.\n\nSome files include explicit copyright notices and/or license notices.\nFor full authorship information, see the version control history or\n<https://thanks.rust-lang.org>\n\nExcept as otherwise noted, Rust is licensed under the Apache License, Version\n2.0 <LICENSE-APACHE> or <http://www.apache.org/licenses/LICENSE-2.0> or the MIT\nlicense <LICENSE-MIT> or <http://opensource.org/licenses/MIT>, at your option.\n\nWe track licenses for third-party materials in two ways:\n\n* We use [REUSE](https://reuse.software) to track license information for\n  in-tree source files - both those authored by the Rust project and those\n  authored by third parties. See `REUSE.toml`, and our cached output of the\n  `reuse` tool which is committed to `license-metadata.json`.\n* We use `cargo` to track license information for out-of-tree dependencies.\n\nThese two sources of information are collected by the tool `generate-copyright`\ninto a file called `COPYRIGHT.html`, which is shipped with each binary release\nof Rust. Please refer to that file for detailed information as to the components of\nany given Rust release. We also produce a `COPYRIGHT-library.html` file which only\ncovers the subset of source code used in the Rust Standard Library, as opposed\nto the toolchain as a whole.\n"
+    }
+  ],
+  "files": [
+    {
+      "path": "COPYRIGHT",
+      "sha256": "172020dbfd5b53a226dfde77616190a48dcff519b0bc0e6deb91a8450782c4af",
+      "size": 1571,
+      "executable": false
+    },
+    {
+      "path": "LICENSE-APACHE",
+      "sha256": "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a",
+      "size": 9723,
+      "executable": false
+    },
+    {
+      "path": "LICENSE-MIT",
+      "sha256": "b71bd43a069ca0641a9ecfe585ca7b3c53b5cc1608f8b68321168698e28b5ea1",
+      "size": 1068,
+      "executable": false
+    },
+    {
+      "path": "THIRD_PARTY_NOTICES.txt",
+      "sha256": "d2484868dfaac58027afb5c557c0d57dd05fa3d6f70c424f75f7126e016754a8",
+      "size": 1837,
+      "executable": false
+    },
+    {
+      "path": "bin/cargo.exe",
+      "sha256": "ddfbad20b31b918d3439d070945ec59bbfe037a6ec0ab5b584459e69c8b37d1b",
+      "size": 31278592,
+      "executable": true
+    },
+    {
+      "path": "bin/cargo.pdb",
+      "sha256": "7ed8a6ceff714e181f8f1f5e64ed8274b946816fba126b0d8ec5447512fca60d",
+      "size": 11227136,
+      "executable": false
+    },
+    {
+      "path": "bin/rust-gdb",
+      "sha256": "557985ec5a31f5617d25d26bd6fe23c4b8d6f85b1498e1aae82831ca0d7f17fe",
+      "size": 980,
+      "executable": false
+    },
+    {
+      "path": "bin/rust-gdbgui",
+      "sha256": "bc60613775a098e59b49fa4584cea73631697fe1456c44284c337d6700340315",
+      "size": 2160,
+      "executable": false
+    },
+    {
+      "path": "bin/rust-lldb",
+      "sha256": "142c31bb3900c03b2b71693b6bd16d6da1174971d93628506db8438050fa69d7",
+      "size": 1060,
+      "executable": false
+    },
+    {
+      "path": "bin/rust-windbg.cmd",
+      "sha256": "42607991c8f3040a5e7bbf222272007e741ea96e97499a16bc6ab2fc77ab10f5",
+      "size": 265,
+      "executable": false
+    },
+    {
+      "path": "bin/rustc.exe",
+      "sha256": "cf79cfd77b0a144c56a0a6af6bf10bcdf095a73718cd4bf2b9d4fe2d2cbded55",
+      "size": 110592,
+      "executable": true
+    },
+    {
+      "path": "bin/rustc.pdb",
+      "sha256": "af0da3fcea7caff048f2c34bce675cce792260bcd1daeb22df3211e030962ebf",
+      "size": 3657728,
+      "executable": false
+    },
+    {
+      "path": "bin/rustc_driver-e41b336de1bfe42c.dll",
+      "sha256": "ad3962aa6adb8c2b1d2cf4940d55a9d36e1d9eecfca277471c6f58e7b8ae5782",
+      "size": 197094912,
+      "executable": true
+    },
+    {
+      "path": "bin/rustc_driver-e41b336de1bfe42c.pdb",
+      "sha256": "a45c216732b13efdff801150e0d2b2e3e78897de7e00a7c26f44fda374fe54e2",
+      "size": 45756416,
+      "executable": false
+    },
+    {
+      "path": "bin/rustc_main-efdf253a5f46235b.pdb",
+      "sha256": "af0da3fcea7caff048f2c34bce675cce792260bcd1daeb22df3211e030962ebf",
+      "size": 3657728,
+      "executable": false
+    },
+    {
+      "path": "bin/rustdoc.exe",
+      "sha256": "0c6ccda72363b77afc177b2c9a75ced422e3b88c0930ec1aab552e83a40e381e",
+      "size": 11912192,
+      "executable": true
+    },
+    {
+      "path": "bin/rustdoc.pdb",
+      "sha256": "9ba6109a8ded5f993dca215392e5a6c1fd4f85437fd089a7e4e12d522b4ef872",
+      "size": 7081984,
+      "executable": false
+    },
+    {
+      "path": "bin/std-ad7efb1bc85901be.dll",
+      "sha256": "2761789c2b8403b9e73c7d0753f0d4e4438c79d30e2f4dc5a5999ee3089a2902",
+      "size": 822784,
+      "executable": true
+    },
+    {
+      "path": "bin/std-ad7efb1bc85901be.pdb",
+      "sha256": "b26974adef8b89732f26429bc9d044492ec0a2eb9b9193a8bc3151adbe175456",
+      "size": 5885952,
+      "executable": false
+    },
+    {
+      "path": "etc/bash_completion.d/cargo",
+      "sha256": "5f88be4aa33639147f33999125db6f625a84d70788dffe4adc2b80b7158bc4b4",
+      "size": 11443,
+      "executable": false
+    },
+    {
+      "path": "etc/target-spec-json-schema.json",
+      "sha256": "9c115ca2569f582663844709b6115c608051e24a5bc49bd68c1a78f099e45cdc",
+      "size": 25721,
+      "executable": false
+    },
+    {
+      "path": "lib/rustlib/etc/gdb_load_rust_pretty_printers.py",
+      "sha256": "a32e7857651bc7ed7c52dfc71131cbbea01a5cd1886399876032c4de60fa4886",
+      "size": 504,
+      "executable": true
+    },
+    {
+      "path": "lib/rustlib/etc/gdb_lookup.py",
+      "sha256": "ceb03e1a30a5cefa069d720808634f18a45c38d4fd0ed15d6551661810f5bf24",
+      "size": 3782,
+      "executable": true
+    },
+    {
+      "path": "lib/rustlib/etc/gdb_providers.py",
+      "sha256": "1aa4552fba7d015b46c0f31ef672d5dcf7263f5a902aebf54125dcc3db40da42",
+      "size": 16205,
+      "executable": true
+    },
+    {
+      "path": "lib/rustlib/etc/intrinsic.natvis",
+      "sha256": "b02c8ed02c876061d2ff782fb1517c10c83bf09dd4e7503dcd528515c04e4c62",
+      "size": 30319,
+      "executable": false
+    },
+    {
+      "path": "lib/rustlib/etc/liballoc.natvis",
+      "sha256": "aa59eb147bedcc03a7596e4b08ff386290d824dbd6b60a4076b9c593d84749c6",
+      "size": 8033,
+      "executable": false
+    },
+    {
+      "path": "lib/rustlib/etc/libcore.natvis",
+      "sha256": "840c5d32034d0881337a749a371fda83090a6e871c73c79fce30addf74f72c7a",
+      "size": 4461,
+      "executable": false
+    },
+    {
+      "path": "lib/rustlib/etc/libstd.natvis",
+      "sha256": "2752f6eb93700921f0a08881c8abd9aa6a7354e1c962825070ebe7410dd7f16a",
+      "size": 4773,
+      "executable": false
+    },
+    {
+      "path": "lib/rustlib/etc/lldb_commands",
+      "sha256": "1fe777173773f88ee609347e4e54e6ca87e71c814abab33a85661e3499147184",
+      "size": 4624,
+      "executable": false
+    },
+    {
+      "path": "lib/rustlib/etc/lldb_lookup.py",
+      "sha256": "df541344796bb1f8565cfe411465636f5592e7ac04aa574714c36198f6288ddd",
+      "size": 6649,
+      "executable": true
+    },
+    {
+      "path": "lib/rustlib/etc/lldb_providers.py",
+      "sha256": "0eb29c41034452ec92f84d4aca88cceaeb2305a1d4ed7348151da6d0794db64c",
+      "size": 49659,
+      "executable": true
+    },
+    {
+      "path": "lib/rustlib/etc/rust_types.py",
+      "sha256": "509a296ddfad74763008621aed543a1111d81c709bc4521290ae11cc6da87afe",
+      "size": 4100,
+      "executable": true
+    },
+    {
+      "path": "lib/rustlib/x86_64-pc-windows-msvc/bin/gcc-ld/ld.lld.exe",
+      "sha256": "716f3f3a5c55d76b1c02b41558d498621afc7078f17ba93fcaf286d5f9465e9d",
+      "size": 327168,
+      "executable": true
+    },
+    {
+      "path": "lib/rustlib/x86_64-pc-windows-msvc/bin/gcc-ld/ld.lld.pdb",
+      "sha256": "ad0ebaf4b282c9c6d520ad1a1680a0afc882b70dccd2d1236b7fb6bb15477c6b",
+      "size": 4599808,
+      "executable": false
+    },
+    {
+      "path": "lib/rustlib/x86_64-pc-windows-msvc/bin/gcc-ld/ld64.lld.exe",
+      "sha256": "716f3f3a5c55d76b1c02b41558d498621afc7078f17ba93fcaf286d5f9465e9d",
+      "size": 327168,
+      "executable": true
+    },
+    {
+      "path": "lib/rustlib/x86_64-pc-windows-msvc/bin/gcc-ld/ld64.lld.pdb",
+      "sha256": "ad0ebaf4b282c9c6d520ad1a1680a0afc882b70dccd2d1236b7fb6bb15477c6b",
+      "size": 4599808,
+      "executable": false
+    },
+    {
+      "path": "lib/rustlib/x86_64-pc-windows-msvc/bin/gcc-ld/lld-link.exe",
+      "sha256": "716f3f3a5c55d76b1c02b41558d498621afc7078f17ba93fcaf286d5f9465e9d",
+      "size": 327168,
+      "executable": true
+    },
+    {
+      "path": "lib/rustlib/x86_64-pc-windows-msvc/bin/gcc-ld/lld-link.pdb",
+      "sha256": "ad0ebaf4b282c9c6d520ad1a1680a0afc882b70dccd2d1236b7fb6bb15477c6b",
+      "size": 4599808,
+      "executable": false
+    },
+    {
+      "path": "lib/rustlib/x86_64-pc-windows-msvc/bin/gcc-ld/wasm-ld.exe",
+      "sha256": "716f3f3a5c55d76b1c02b41558d498621afc7078f17ba93fcaf286d5f9465e9d",
+      "size": 327168,
+      "executable": true
+    },
+    {
+      "path": "lib/rustlib/x86_64-pc-windows-msvc/bin/gcc-ld/wasm-ld.pdb",
+      "sha256": "ad0ebaf4b282c9c6d520ad1a1680a0afc882b70dccd2d1236b7fb6bb15477c6b",
+      "size": 4599808,
+      "executable": false
+    },
+    {
+      "path": "lib/rustlib/x86_64-pc-windows-msvc/bin/rust-lld.exe",
+      "sha256": "4e9676b75f0caebde0bc586b0c6b8b62ce7b75ef7fff056c2a463c6c5b4da5bb",
+      "size": 113407488,
+      "executable": true
+    },
+    {
+      "path": "lib/rustlib/x86_64-pc-windows-msvc/bin/rust-objcopy.exe",
+      "sha256": "00ce21e612a3b20571cf27c5a67696a5bfc5e2a9169d7321ea7dedce4fac41aa",
+      "size": 4530176,
+      "executable": true
+    },
+    {
+      "path": "lib/rustlib/x86_64-pc-windows-msvc/bin/wasm-component-ld.exe",
+      "sha256": "49b3cc6310623dc1c68abf3f570076805c1d348ac10871edf56e68e4322b1ac2",
+      "size": 5200896,
+      "executable": true
+    },
+    {
+      "path": "lib/rustlib/x86_64-pc-windows-msvc/bin/wasm-component-ld.pdb",
+      "sha256": "89aa2ed965278f5072a740a9c49800a89f304142270173e4d16f00cb44b48ba5",
+      "size": 5885952,
+      "executable": false
+    },
+    {
+      "path": "lib/rustlib/x86_64-pc-windows-msvc/lib/liballoc-87fb57237703c7e7.rlib",
+      "sha256": "b15f4542d933be7d67d88ce0df84b52a29b374708fcaad6231a6295ca67db9c4",
+      "size": 667476,
+      "executable": false
+    },
+    {
+      "path": "lib/rustlib/x86_64-pc-windows-msvc/lib/liballoc-87fb57237703c7e7.rmeta",
+      "sha256": "73b8576352f459d9d13ae60e842467dd8cf681a2bb040b00b42a3573156b9528",
+      "size": 7406698,
+      "executable": false
+    },
+    {
+      "path": "lib/rustlib/x86_64-pc-windows-msvc/lib/libcfg_if-17b5feb2688e8da7.rlib",
+      "sha256": "3f6a7d0f59ba8394c3191c96c51bbd517910cfb34d3c72e6a0e553c45b93acb7",
+      "size": 4280,
+      "executable": false
+    },
+    {
+      "path": "lib/rustlib/x86_64-pc-windows-msvc/lib/libcfg_if-17b5feb2688e8da7.rmeta",
+      "sha256": "14a70d32a5d2f9353bc6cb31bf700e5c1d1e162f0b3726a6be963c41eb759f3a",
+      "size": 5503,
+      "executable": false
+    },
+    {
+      "path": "lib/rustlib/x86_64-pc-windows-msvc/lib/libcompiler_builtins-ce654cf527ce7df8.rlib",
+      "sha256": "5c2ba0181a45744d4cc1eca6369193443c4682ace39178920cf388ff19704e47",
+      "size": 3059590,
+      "executable": false
+    },
+    {
+      "path": "lib/rustlib/x86_64-pc-windows-msvc/lib/libcompiler_builtins-ce654cf527ce7df8.rmeta",
+      "sha256": "76c4955545a8b06c3ac0591828e1b8f0441c838688c2b3d3230b9c7daeb54a28",
+      "size": 1975489,
+      "executable": false
+    },
+    {
+      "path": "lib/rustlib/x86_64-pc-windows-msvc/lib/libcore-cf5ef8f9edb2b6bd.rlib",
+      "sha256": "3772dc2eb5376d705b81c2746d605fe556961dd38c9d778fc6b244b4923af9fb",
+      "size": 2314352,
+      "executable": false
+    },
+    {
+      "path": "lib/rustlib/x86_64-pc-windows-msvc/lib/libcore-cf5ef8f9edb2b6bd.rmeta",
+      "sha256": "1c4c02023a9ee46b61aea75cf56cb908dbbbaf15ab7cae2c1b054dd9bb368601",
+      "size": 64186735,
+      "executable": false
+    },
+    {
+      "path": "lib/rustlib/x86_64-pc-windows-msvc/lib/libgetopts-63c87bf656180066.rlib",
+      "sha256": "840606f15ae132eb863e174ce6cd75e06d917bd185bd9934c336db1a88f06282",
+      "size": 523230,
+      "executable": false
+    },
+    {
+      "path": "lib/rustlib/x86_64-pc-windows-msvc/lib/libgetopts-63c87bf656180066.rmeta",
+      "sha256": "dc6ba0d00c109bd8d6a26bcd0e2dd0ead2c391a3ac7c2614f3063d206df70b31",
+      "size": 217503,
+      "executable": false
+    },
+    {
+      "path": "lib/rustlib/x86_64-pc-windows-msvc/lib/libhashbrown-d36d08601ec23735.rlib",
+      "sha256": "13db071b97c42c4848a8c7ccb20c66335af63c82104f796a9b66f9df06df86c9",
+      "size": 34540,
+      "executable": false
+    },
+    {
+      "path": "lib/rustlib/x86_64-pc-windows-msvc/lib/libhashbrown-d36d08601ec23735.rmeta",
+      "sha256": "14ae059e4a1e286167782a3fe739c39d400f09304deacd387b170174e6d53fb5",
+      "size": 1700301,
+      "executable": false
+    },
+    {
+      "path": "lib/rustlib/x86_64-pc-windows-msvc/lib/libpanic_abort-7bee198819d30888.rlib",
+      "sha256": "98449f4dc1e30e97b96b55e0085682ee3ca4006d5b293986b5190b440e546b0d",
+      "size": 9030,
+      "executable": false
+    },
+    {
+      "path": "lib/rustlib/x86_64-pc-windows-msvc/lib/libpanic_abort-7bee198819d30888.rmeta",
+      "sha256": "c67694621cd199aad865a4d008815fcc588c6798fedbdd684f7074be5bbafef1",
+      "size": 2906,
+      "executable": false
+    },
+    {
+      "path": "lib/rustlib/x86_64-pc-windows-msvc/lib/libpanic_unwind-f714b742ea2703a4.rlib",
+      "sha256": "140e27cb6243beab7a0b04b27f3e7557154b84ab2ba93a6fcdc37e052e803fad",
+      "size": 29936,
+      "executable": false
+    },
+    {
+      "path": "lib/rustlib/x86_64-pc-windows-msvc/lib/libpanic_unwind-f714b742ea2703a4.rmeta",
+      "sha256": "ca9b6f86ebc123cfa23ffbf4d116b42f305341298c3ba210ee13d577f31ca0a3",
+      "size": 19464,
+      "executable": false
+    },
+    {
+      "path": "lib/rustlib/x86_64-pc-windows-msvc/lib/libproc_macro-eb5361a424d20ef2.rlib",
+      "sha256": "0ea4ce9377518b5f2cc002dca35c8ffb4690ee0abe053dd9886ce462165a694c",
+      "size": 2819072,
+      "executable": false
+    },
+    {
+      "path": "lib/rustlib/x86_64-pc-windows-msvc/lib/libproc_macro-eb5361a424d20ef2.rmeta",
+      "sha256": "3bd0311f8e56fa1fc47a31fe973b5a1e28f52babc92c86027e33207fb5d05e91",
+      "size": 1100460,
+      "executable": false
+    },
+    {
+      "path": "lib/rustlib/x86_64-pc-windows-msvc/lib/libprofiler_builtins-b46d56135138cb58.rlib",
+      "sha256": "faed7f4988dad26f97d007af8a94b582284e1fc8831d393e6ee697a649a952b5",
+      "size": 376468,
+      "executable": false
+    },
+    {
+      "path": "lib/rustlib/x86_64-pc-windows-msvc/lib/libprofiler_builtins-b46d56135138cb58.rmeta",
+      "sha256": "69624356644db7ff797a7646c1f5cb8e19f10bde5d5992eeb2afef4543f6870f",
+      "size": 1343,
+      "executable": false
+    },
+    {
+      "path": "lib/rustlib/x86_64-pc-windows-msvc/lib/librustc_demangle-2b049fac4bb9f18a.rlib",
+      "sha256": "4911acf9428ff5617dfaf757687b84ec44b3be0170db22623b0c650160a39f90",
+      "size": 217496,
+      "executable": false
+    },
+    {
+      "path": "lib/rustlib/x86_64-pc-windows-msvc/lib/librustc_demangle-2b049fac4bb9f18a.rmeta",
+      "sha256": "2df0803a1df83512f22ac2865f95fa6d3b108b40a7a7fecb8fd93429bf7dce77",
+      "size": 90945,
+      "executable": false
+    },
+    {
+      "path": "lib/rustlib/x86_64-pc-windows-msvc/lib/librustc_literal_escaper-3b135b62cfd31bf8.rlib",
+      "sha256": "20eecf937e136d641f837e7c687858505bfe50748c1949ab430da500aaf4a194",
+      "size": 4526,
+      "executable": false
+    },
+    {
+      "path": "lib/rustlib/x86_64-pc-windows-msvc/lib/librustc_literal_escaper-3b135b62cfd31bf8.rmeta",
+      "sha256": "3f8a76aaed44c90d31e9e5b3a4a79cc7396b2fbfc6d6d73575de93aaa36e31dd",
+      "size": 122843,
+      "executable": false
+    },
+    {
+      "path": "lib/rustlib/x86_64-pc-windows-msvc/lib/librustc_std_workspace_alloc-b37431f0b8bc51d4.rlib",
+      "sha256": "60c2b2824234065de8bd024dcac8f1da9e0f80716569899aa2602b1a8d4a5160",
+      "size": 4662,
+      "executable": false
+    },
+    {
+      "path": "lib/rustlib/x86_64-pc-windows-msvc/lib/librustc_std_workspace_alloc-b37431f0b8bc51d4.rmeta",
+      "sha256": "877e9df5bf04fac02464c94f2d8d9c717a91aaec929d1ca45153a8917a966b11",
+      "size": 2165,
+      "executable": false
+    },
+    {
+      "path": "lib/rustlib/x86_64-pc-windows-msvc/lib/librustc_std_workspace_core-60d1e6d1166a33b4.rlib",
+      "sha256": "86c4bc76d2d3722d7ec471a1d32c45d36dbf832e768107b34ad83faa4a85886e",
+      "size": 4652,
+      "executable": false
+    },
+    {
+      "path": "lib/rustlib/x86_64-pc-windows-msvc/lib/librustc_std_workspace_core-60d1e6d1166a33b4.rmeta",
+      "sha256": "83651a6450a1f2431772edec4ab4e57c9faf252f466177d1c62b7ac162bd53b8",
+      "size": 5937,
+      "executable": false
+    },
+    {
+      "path": "lib/rustlib/x86_64-pc-windows-msvc/lib/librustc_std_workspace_std-1aea871a990e777a.rlib",
+      "sha256": "b77783ee78a1babbb146db90840c1d7fe4ce10be671692a7729930b2f3047a90",
+      "size": 4636,
+      "executable": false
+    },
+    {
+      "path": "lib/rustlib/x86_64-pc-windows-msvc/lib/librustc_std_workspace_std-1aea871a990e777a.rmeta",
+      "sha256": "6d4cfebebc16d94b8c4ea13d05bd15b0e580311f181b1015dd4266ac724901d8",
+      "size": 6853,
+      "executable": false
+    },
+    {
+      "path": "lib/rustlib/x86_64-pc-windows-msvc/lib/libstd-ad7efb1bc85901be.rlib",
+      "sha256": "4680f4982f8a2dce11140fa9c3a48d9bc7130b7e0936c03ca458d6e180b2da34",
+      "size": 5646442,
+      "executable": false
+    },
+    {
+      "path": "lib/rustlib/x86_64-pc-windows-msvc/lib/libstd-ad7efb1bc85901be.rmeta",
+      "sha256": "607b34acb4ee0403c7bc32a441e5a6c10f921602b26e666e2b9cee921b3802a0",
+      "size": 9584343,
+      "executable": false
+    },
+    {
+      "path": "lib/rustlib/x86_64-pc-windows-msvc/lib/libstd_detect-5f713681f2cbd266.rlib",
+      "sha256": "89aa6a2c88b93db1af08df1b95a9c016f39ae0b92a8e8bc901c74e4989f28528",
+      "size": 54702,
+      "executable": false
+    },
+    {
+      "path": "lib/rustlib/x86_64-pc-windows-msvc/lib/libstd_detect-5f713681f2cbd266.rmeta",
+      "sha256": "d66ac7b7b9c9d7587b90e90bf79cc592896090177bc707dc57ee2f5a61bbb1e4",
+      "size": 578953,
+      "executable": false
+    },
+    {
+      "path": "lib/rustlib/x86_64-pc-windows-msvc/lib/libsysroot-25bf08ec630a5d59.rlib",
+      "sha256": "983cbe30e3ead621fd4cba4ddc969b46d141e094fc0da7fec475e91edfbc4c14",
+      "size": 4422,
+      "executable": false
+    },
+    {
+      "path": "lib/rustlib/x86_64-pc-windows-msvc/lib/libsysroot-25bf08ec630a5d59.rmeta",
+      "sha256": "7c8992071d352274fc7b92cd1bbab004d7dc62147b6d7f8aac11f97094139e0f",
+      "size": 1961,
+      "executable": false
+    },
+    {
+      "path": "lib/rustlib/x86_64-pc-windows-msvc/lib/libtest-a55db7a77a277664.rlib",
+      "sha256": "b97523c064732c32e322569fdb954a59f40859909a328b76853ee8f06442c293",
+      "size": 5372796,
+      "executable": false
+    },
+    {
+      "path": "lib/rustlib/x86_64-pc-windows-msvc/lib/libtest-a55db7a77a277664.rmeta",
+      "sha256": "6686f2f57582f5fcfa7771dc2f22ceae28d9362bf9141837b65dbd8cd4e97972",
+      "size": 1022512,
+      "executable": false
+    },
+    {
+      "path": "lib/rustlib/x86_64-pc-windows-msvc/lib/libunwind-c0ec228d03fbdf58.rlib",
+      "sha256": "9d4f57be0990d21ecbad5c4f456e3023921d7911af5ee3af9f48f3307fc774e7",
+      "size": 4410,
+      "executable": false
+    },
+    {
+      "path": "lib/rustlib/x86_64-pc-windows-msvc/lib/libunwind-c0ec228d03fbdf58.rmeta",
+      "sha256": "75eee97fc343059ee9f880bb4ca46ccde175a51e0c6e8b6e8a98076cd5aedef0",
+      "size": 1761,
+      "executable": false
+    },
+    {
+      "path": "lib/rustlib/x86_64-pc-windows-msvc/lib/libwindows_link-e554f8198c348704.rlib",
+      "sha256": "bd6807f902778d399ece87c54b78d5af50ed40bb53fd3c2fc501c0bc5dc99ac2",
+      "size": 4486,
+      "executable": false
+    },
+    {
+      "path": "lib/rustlib/x86_64-pc-windows-msvc/lib/libwindows_link-e554f8198c348704.rmeta",
+      "sha256": "b06723a3d23dad85f2d0c402b18200052f37be1ff888007286bbb9050a94bf5b",
+      "size": 3751,
+      "executable": false
+    },
+    {
+      "path": "lib/rustlib/x86_64-pc-windows-msvc/lib/std-ad7efb1bc85901be.dll",
+      "sha256": "2761789c2b8403b9e73c7d0753f0d4e4438c79d30e2f4dc5a5999ee3089a2902",
+      "size": 822784,
+      "executable": true
+    },
+    {
+      "path": "lib/rustlib/x86_64-pc-windows-msvc/lib/std-ad7efb1bc85901be.dll.lib",
+      "sha256": "b0be7430ffc903a17ba1c8249aee65968b6e7354c524d9afcbe12009024b1dce",
+      "size": 769278,
+      "executable": false
+    },
+    {
+      "path": "lib/rustlib/x86_64-pc-windows-msvc/lib/std-ad7efb1bc85901be.pdb",
+      "sha256": "b26974adef8b89732f26429bc9d044492ec0a2eb9b9193a8bc3151adbe175456",
+      "size": 5885952,
+      "executable": false
+    },
+    {
+      "path": "libexec/rust-analyzer-proc-macro-srv.exe",
+      "sha256": "dc5c1b5b024c7a8687a2a6000b38da6378431395ee09f391631b9492ba1e82a9",
+      "size": 1400832,
+      "executable": true
+    },
+    {
+      "path": "libexec/rust-analyzer-proc-macro-srv.pdb",
+      "sha256": "97025c376597e5a73dd1345a9b0e6cc9e03c2ed86c40e8cb84055f0f03ad83a9",
+      "size": 4182016,
+      "executable": false
+    },
+    {
+      "path": "share/doc/cargo/LICENSE-APACHE",
+      "sha256": "8ada45cd9f843acf64e4722ae262c622a2b3b3007c7310ef36ac1061a30f6adb",
+      "size": 10860,
+      "executable": false
+    },
+    {
+      "path": "share/doc/cargo/LICENSE-MIT",
+      "sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3",
+      "size": 1023,
+      "executable": false
+    },
+    {
+      "path": "share/doc/cargo/LICENSE-THIRD-PARTY",
+      "sha256": "cbc759b1f17a2ac38fe3eb9e9563b1a08ba0f900611c49faaf68b46907b6d898",
+      "size": 68430,
+      "executable": false
+    },
+    {
+      "path": "share/doc/cargo/README.md",
+      "sha256": "d9b7b448fdd1bcdff86dc4034733602b8bcb60bdc1a14c37148525b67a157054",
+      "size": 4855,
+      "executable": false
+    },
+    {
+      "path": "share/doc/rust/COPYRIGHT-library.html",
+      "sha256": "0a65bb747c49c7bb816cbc7188319bd6e4e8d08091c1190b8a3c0971c47968ed",
+      "size": 279302,
+      "executable": false
+    },
+    {
+      "path": "share/doc/rust/COPYRIGHT.html",
+      "sha256": "0f5145af4007e81334d8d9777460e7a0c56f6e6bf33fe85159ccf6053ba098c6",
+      "size": 15287199,
+      "executable": false
+    },
+    {
+      "path": "share/doc/rust/README.md",
+      "sha256": "b3f6ef2fef88b98cb9ec013a5c86213095e53e40eb228679574e4d06517f33c8",
+      "size": 3304,
+      "executable": false
+    },
+    {
+      "path": "share/doc/rust/licenses/Apache-2.0.txt",
+      "sha256": "074e6e32c86a4c0ef8b3ed25b721ca23aca83df277cd88106ef7177c354615ff",
+      "size": 10280,
+      "executable": false
+    },
+    {
+      "path": "share/doc/rust/licenses/BSD-2-Clause.txt",
+      "sha256": "f32fb3b417a194167cfad068223fc975ba96c5960513a10f66a3c28720aec1df",
+      "size": 1267,
+      "executable": false
+    },
+    {
+      "path": "share/doc/rust/licenses/CC-BY-SA-4.0.txt",
+      "sha256": "23ee78c8bae49cf08ea2f0c84945c66b987ebe4520881fb51b3dad4fb43d07c2",
+      "size": 20137,
+      "executable": false
+    },
+    {
+      "path": "share/doc/rust/licenses/GCC-exception-3.1.txt",
+      "sha256": "a3966c9410ef94a1efbfa9ec04e9c1994026a70623fbf0885ce36737bfba3b54",
+      "size": 3320,
+      "executable": false
+    },
+    {
+      "path": "share/doc/rust/licenses/GPL-2.0-only.txt",
+      "sha256": "54b212ba1f97f6948fa5486239ab505dd820b02e50cbfd296b4062c8609a70af",
+      "size": 17642,
+      "executable": false
+    },
+    {
+      "path": "share/doc/rust/licenses/GPL-3.0-or-later.txt",
+      "sha256": "05315fce6c35f79b8a35454828995fa26336f235895ac64557abc028f4ffcea2",
+      "size": 34795,
+      "executable": false
+    },
+    {
+      "path": "share/doc/rust/licenses/ISC.txt",
+      "sha256": "0ff61769b238634e042ab759dddfd104a8e69d091e3600ae3410e401a6164381",
+      "size": 730,
+      "executable": false
+    },
+    {
+      "path": "share/doc/rust/licenses/LLVM-exception.txt",
+      "sha256": "e34c58338bd89d43e709e226610d8f32b3e3c47f4ad9a99a8dc1d4ac7842488e",
+      "size": 919,
+      "executable": false
+    },
+    {
+      "path": "share/doc/rust/licenses/MIT.txt",
+      "sha256": "b85dcd3e453d05982552c52b5fc9e0bdd6d23c6f8e844b984a88af32570b0cc0",
+      "size": 1078,
+      "executable": false
+    },
+    {
+      "path": "share/doc/rust/licenses/NCSA.txt",
+      "sha256": "39cb0234065c92b9e6cee3830cbb52b1aa289aa8fe9ba2e66730fec5cf05c630",
+      "size": 1676,
+      "executable": false
+    },
+    {
+      "path": "share/doc/rust/licenses/OFL-1.1.txt",
+      "sha256": "8eea8287e5876b539670cadb82e99f9a7afddec6f6730811be1daf25d2e9bcfd",
+      "size": 4016,
+      "executable": false
+    },
+    {
+      "path": "share/doc/rust/licenses/Unicode-3.0.txt",
+      "sha256": "f5062c9a188d81dfe66b56db4182dcf9e4b17c0d9b0d311a8e20b3a1b075c443",
+      "size": 1995,
+      "executable": false
+    },
+    {
+      "path": "share/man/man1/cargo-add.1",
+      "sha256": "e37eb5889856fcb19ff43dd2a7952aef092d8a5fc1f808b200a3c99d18c7dd79",
+      "size": 10793,
+      "executable": false
+    },
+    {
+      "path": "share/man/man1/cargo-bench.1",
+      "sha256": "51cc284d3718901a71ac8b2e812b2317890b1377f641eaf8989e865ccdcd8c05",
+      "size": 20458,
+      "executable": false
+    },
+    {
+      "path": "share/man/man1/cargo-build.1",
+      "sha256": "ea0cb3adad4278bb427abb8fd7d2a96eff295d5b13a3f1d5c4b0933d5b3da9b0",
+      "size": 16636,
+      "executable": false
+    },
+    {
+      "path": "share/man/man1/cargo-check.1",
+      "sha256": "006c2a65dc3a8a5c56e351511678748c3bbdd3c3eeb5bfcf95b9e20828b04505",
+      "size": 16316,
+      "executable": false
+    },
+    {
+      "path": "share/man/man1/cargo-clean.1",
+      "sha256": "ac1056f03dccba5d6a082f4491e83498507e0984a34551d7be7d4c1b4dfc7273",
+      "size": 7810,
+      "executable": false
+    },
+    {
+      "path": "share/man/man1/cargo-doc.1",
+      "sha256": "679cbbbb74c0352ea0d295a9d573419bb9533d10868866e260781caeffdd97bd",
+      "size": 14756,
+      "executable": false
+    },
+    {
+      "path": "share/man/man1/cargo-fetch.1",
+      "sha256": "014fd2e78b79fe9134f5e3fc38e8a2906d2a3f4ca6ba4a236ae13aefdae70ec5",
+      "size": 6940,
+      "executable": false
+    },
+    {
+      "path": "share/man/man1/cargo-fix.1",
+      "sha256": "5c7c676229879e262a3135298c22800c5c1afb57710ec19cc6dd2c8d23224ea6",
+      "size": 19437,
+      "executable": false
+    },
+    {
+      "path": "share/man/man1/cargo-generate-lockfile.1",
+      "sha256": "9d673faf1b7c2bb645e1711592440da8d681c8a99744a8f8a927d6144446bc48",
+      "size": 5940,
+      "executable": false
+    },
+    {
+      "path": "share/man/man1/cargo-help.1",
+      "sha256": "86b2088f8914fd887f14d3a691110bcd4fa3727ba77d5ace13de2c7cc2860df7",
+      "size": 5769,
+      "executable": false
+    },
+    {
+      "path": "share/man/man1/cargo-info.1",
+      "sha256": "5e0b554a0d87716c2c3314289d225d8dfeaf2baad9ddc2b1666aed190b2761e4",
+      "size": 6117,
+      "executable": false
+    },
+    {
+      "path": "share/man/man1/cargo-init.1",
+      "sha256": "574759d2269dff096b1c04bc1ae906c3a80389830966e6b5b2130410181f3a9d",
+      "size": 5324,
+      "executable": false
+    },
+    {
+      "path": "share/man/man1/cargo-install.1",
+      "sha256": "8aaaef69518265d70d255f14444e43fd2e5b028f1be52934b3c282512add7936",
+      "size": 18310,
+      "executable": false
+    },
+    {
+      "path": "share/man/man1/cargo-locate-project.1",
+      "sha256": "021abaf05ac72ac32bb7373ed9805bba19e204db25675895d2d41c013646f8d4",
+      "size": 4665,
+      "executable": false
+    },
+    {
+      "path": "share/man/man1/cargo-login.1",
+      "sha256": "53a957a73cfcac30b751a5c6277f94b5a8511ce3cc2af144678a285a598c417a",
+      "size": 4791,
+      "executable": false
+    },
+    {
+      "path": "share/man/man1/cargo-logout.1",
+      "sha256": "0f98f10235921e4fd2dd82e76c7fbf551121bef88cf8ef28027072c5d3ff5857",
+      "size": 4843,
+      "executable": false
+    },
+    {
+      "path": "share/man/man1/cargo-metadata.1",
+      "sha256": "572a3e2f8d7753855d6dab6941961deb5ac9b99c9ad7d4d3423d8e5f6bc61196",
+      "size": 21988,
+      "executable": false
+    },
+    {
+      "path": "share/man/man1/cargo-new.1",
+      "sha256": "920fa6698c28a2f5c2b2cfe69d1e4599e2698a0bceb3d514f19d891ec23b446b",
+      "size": 5136,
+      "executable": false
+    },
+    {
+      "path": "share/man/man1/cargo-owner.1",
+      "sha256": "23e71b0c6b5f2701f978b818420835db0e74a938dccdc251ddb2f1c163f20d3d",
+      "size": 5750,
+      "executable": false
+    },
+    {
+      "path": "share/man/man1/cargo-package.1",
+      "sha256": "7c2c62f0aa11d7fbb4a5095377316b9a691deb594168ae886cd0a7aa9ea157ff",
+      "size": 15808,
+      "executable": false
+    },
+    {
+      "path": "share/man/man1/cargo-pkgid.1",
+      "sha256": "f9353443ca1c342f95845579e56dd69410e7517116dd76efda9ab3845c074058",
+      "size": 7457,
+      "executable": false
+    },
+    {
+      "path": "share/man/man1/cargo-publish.1",
+      "sha256": "6d4859d5a12d4a8c814cc50b389d2f3d286bc6baae59d5c70e4cebb40058216c",
+      "size": 12669,
+      "executable": false
+    },
+    {
+      "path": "share/man/man1/cargo-remove.1",
+      "sha256": "ba248f85986b141882454f3313eafb5a64a8f244b6abcbb1f9e7114c56fbfbf2",
+      "size": 6289,
+      "executable": false
+    },
+    {
+      "path": "share/man/man1/cargo-report-future-incompatibilities.1",
+      "sha256": "a7642c840631e5659ef653271035760b1dc6c3fcf998b8d347fb49965a3ad35a",
+      "size": 5917,
+      "executable": false
+    },
+    {
+      "path": "share/man/man1/cargo-report.1",
+      "sha256": "be9d8fe4a569a90e7e5d48c35c5daa74d1728133dc0f43240121654045b6f815",
+      "size": 4918,
+      "executable": false
+    },
+    {
+      "path": "share/man/man1/cargo-run.1",
+      "sha256": "85650a39631df37c75e2d894e723710c39f65b86096c4330ede6a99c3b4fd0be",
+      "size": 12398,
+      "executable": false
+    },
+    {
+      "path": "share/man/man1/cargo-rustc.1",
+      "sha256": "b7fba799920da5bb8c510e8c9e3c91bde56abb6feb705efeca9a3a42d15cccf2",
+      "size": 17558,
+      "executable": false
+    },
+    {
+      "path": "share/man/man1/cargo-rustdoc.1",
+      "sha256": "9c558ed0899cf8e966d417dc2fea86d837c88b854bcdb0c62c30656fc41949d0",
+      "size": 16140,
+      "executable": false
+    },
+    {
+      "path": "share/man/man1/cargo-search.1",
+      "sha256": "4761782dd91b5c471bf1b3fc5a3c7912c3c6935706383f3b2b44efb3a1893bea",
+      "size": 4200,
+      "executable": false
+    },
+    {
+      "path": "share/man/man1/cargo-test.1",
+      "sha256": "daa865ffe6624ad518390a328d2632a4a6eacfafdfacf99b9c13d6f4d0c6a358",
+      "size": 22004,
+      "executable": false
+    },
+    {
+      "path": "share/man/man1/cargo-tree.1",
+      "sha256": "9b0213fbb4e50ccaffc3bf1ab5bd3f7a50204059262f3b194dc99c12535f0ebb",
+      "size": 17052,
+      "executable": false
+    },
+    {
+      "path": "share/man/man1/cargo-uninstall.1",
+      "sha256": "145d9580dc8a5e5a73cc4a8dd27827e0413e2bad589b2e62fa4dff8798ffc980",
+      "size": 4467,
+      "executable": false
+    },
+    {
+      "path": "share/man/man1/cargo-update.1",
+      "sha256": "b4fd2b6269aff5ee8eb696273315056d94c9de231130b7d6d2e68d98298662d9",
+      "size": 8144,
+      "executable": false
+    },
+    {
+      "path": "share/man/man1/cargo-vendor.1",
+      "sha256": "a8c4742f6b0b6d46da8b9cdc69766412efa72e02bf307753242c51394815bce4",
+      "size": 7441,
+      "executable": false
+    },
+    {
+      "path": "share/man/man1/cargo-version.1",
+      "sha256": "1dc8ad353b33ef871660f7d5af5e977b07a32bf718adce2deb85efdd5568e44b",
+      "size": 664,
+      "executable": false
+    },
+    {
+      "path": "share/man/man1/cargo-yank.1",
+      "sha256": "a324983332e33580330c0902af4ee7713940bf219c44a1e3a12fc9b8b0d58309",
+      "size": 8274,
+      "executable": false
+    },
+    {
+      "path": "share/man/man1/cargo.1",
+      "sha256": "c483b800c9aceb307fb15ea4138783838cb379b6f4e306a8dabe84af8fd4b01d",
+      "size": 11180,
+      "executable": false
+    },
+    {
+      "path": "share/man/man1/rustc.1",
+      "sha256": "03a056a5b5041454e837f12027e3002ceee1e452530d17a5c55edf14183b9afb",
+      "size": 9177,
+      "executable": false
+    },
+    {
+      "path": "share/man/man1/rustdoc.1",
+      "sha256": "e259197ea3cbb894a2c11900a72f6bba7f8d0b3d0fb1cec6cc6720ce4bd293d4",
+      "size": 3609,
+      "executable": false
+    },
+    {
+      "path": "share/zsh/site-functions/_cargo",
+      "sha256": "fe411eb92694460db5660d5cadb778bd96822ff310bee0eeb344d11d2a35950b",
+      "size": 24441,
+      "executable": false
+    }
+  ],
+  "entrypoint": "bin/cargo.exe",
+  "entrypointSha256": "ddfbad20b31b918d3439d070945ec59bbfe037a6ec0ab5b584459e69c8b37d1b",
+  "notices": [
+    "LICENSE-APACHE",
+    "LICENSE-MIT",
+    "COPYRIGHT",
+    "THIRD_PARTY_NOTICES.txt"
+  ]
+}

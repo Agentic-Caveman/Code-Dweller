@@ -18,3 +18,14 @@ export function sameWorkspacePath(left: string | null | undefined, right: string
   if (!left || !right) return left == null && right == null;
   return workspacePathIdentity(left) === workspacePathIdentity(right);
 }
+
+/** Human-facing filesystem path for Copy full path. Keep the canonical path
+ * untouched for authorization; Windows' extended-length prefix is only useful
+ * to Win32 APIs, not to someone pasting a path into another application.
+ * Only convert drive and UNC paths that have an ordinary equivalent.
+ */
+export function copyableWorkspacePath(path: string): string {
+  return path
+    .replace(/^\\\\\?\\UNC\\(?=[^\\])/i, "\\\\")
+    .replace(/^\\\\\?\\(?=[A-Za-z]:\\)/i, "");
+}

@@ -51,7 +51,13 @@ export interface ModelProfile {
   specNgramModNMatch?: number | null;
   specNgramModNMin?: number | null;
   specNgramModNMax?: number | null;
-  // MoE hot-expert cache. Both are needed for either to take effect.
+  // Native llama.cpp v0.7.0 host-expert GPU cache budget (MiB).
+  moeCacheMib?: number | null;
+  // MoE expert weights placed in system RAM (first N layers). The GPU cache
+  // requires host-resident experts to have anything to cache.
+  nCpuMoe?: number | null;
+  // Historical v0.6.0 profile fields retained in stored profiles, but no
+  // longer passed to v0.7.0 because they have different semantics.
   moeCacheProfile?: string | null;
   moeCacheSlots?: number | null;
   moeCacheMultiGpu?: boolean | null;
@@ -133,7 +139,8 @@ export interface ActiveInferenceRun {
 export async function loadModel(
   modelId: string,
   profile: ModelProfile,
-  // Loading a local model is a session choosing it (§5.1), not a global switch.
+  // A specific session ID binds the model to that session. Omitted/null means
+  // residency only: no session selection or process-default route change.
   sessionId?: string | null,
 ): Promise<SidecarStatus> {
   return invoke<SidecarStatus>(SIDECAR_COMMANDS.loadModel, {

@@ -1,11 +1,15 @@
 import { invoke as tauriInvoke } from "@tauri-apps/api/core";
+import {
+  benchmarkActivity, benchmarkEventLoopDelay, benchmarkFrame,
+  benchmarkInvoke, benchmarkIpcPing, benchmarkLongTask, benchmarkSubscribers,
+} from "./uiPerformanceBenchmark";
 
 const SCHEMA_VERSION = 1;
 const EVENT_LOOP_INTERVAL_MS = 100;
 const UI_STALL_THRESHOLD_MS = 250;
 const IPC_PING_INTERVAL_MS = 2000;
 const IPC_DELAY_THRESHOLD_MS = 500;
-const CAPTURE_COOLDOWN_MS = 5000;
+const CAPTURE_COOLDOWN_MS = 15000;
 const RECENT_SAMPLE_LIMIT = 24;
 const STREAM_BUCKET_MS = 1000;
 const STREAM_BUCKET_LIMIT = 12;
@@ -71,6 +75,9 @@ let lastEventLoopTickAt = 0;
 let lastFrameAt = 0;
 let pingInFlightStartedAt: number | null = null;
 let pingTimer: number | null = null;
+const probeDisposers: Array<() => void> = [];
+let activeExecutionSubscribers = 0;
+let probeGeneration = 0;
 
 const activeInvokes = new Map<number, InvokeState>();
 const activeStreams = new Set<string>();
@@ -176,6 +183,7 @@ async function persistCapture(kind: LagTriggerKind, durationMs: number): Promise
     activePingAgeMs:
       pingInFlightStartedAt === null ? null : rounded(now() - pingInFlightStartedAt),
     activeStreamCount: activeStreams.size,
+    activeExecutionSubscribers,
     activityBySecond: activityBuckets.slice(),
     recentLongTasks: recentCopy(recentLongTasks),
     recentEventLoopStalls: recentCopy(recentEventLoopStalls),
@@ -185,7 +193,9 @@ async function persistCapture(kind: LagTriggerKind, durationMs: number): Promise
 
   try {
     await tauriInvoke("ui_lag_diagnostics_record", { sample });
-    console.warn("[ui-lag-diag] captured", sample.trigger);
+    // Captures are persisted to the diagnostic log. Logging each sample as a
+    // warning forces DevTools to retain/render huge numbers of expandable
+    // objects and can itself degrade the UI under load.
   } catch (error) {
     console.warn("[ui-lag-diag] capture write failed", error);
   }
@@ -204,29 +214,34 @@ function noteDuration(
 
 function installEventLoopProbe(): void {
   lastEventLoopTickAt = now();
-  window.setInterval(() => {
+  const timer = window.setInterval(() => {
     const at = now();
     const elapsedMs = at - lastEventLoopTickAt;
     lastEventLoopTickAt = at;
     if (document.visibilityState !== "visible") return;
     const stallMs = elapsedMs - EVENT_LOOP_INTERVAL_MS;
+    benchmarkEventLoopDelay(Math.max(0, stallMs));
     if (stallMs >= 50) {
       noteDuration(recentEventLoopStalls, "eventLoopStall", stallMs, UI_STALL_THRESHOLD_MS);
     }
   }, EVENT_LOOP_INTERVAL_MS);
+  probeDisposers.push(() => window.clearInterval(timer));
 }
 
 function installFrameProbe(): void {
   lastFrameAt = now();
+  let frameId = 0;
   const frame = (at: number) => {
+    benchmarkFrame(at);
     const gapMs = at - lastFrameAt;
     lastFrameAt = at;
     if (document.visibilityState === "visible" && gapMs >= 50) {
       noteDuration(recentFrameGaps, "frameGap", gapMs, UI_STALL_THRESHOLD_MS);
     }
-    window.requestAnimationFrame(frame);
+    frameId = window.requestAnimationFrame(frame);
   };
-  window.requestAnimationFrame(frame);
+  frameId = window.requestAnimationFrame(frame);
+  probeDisposers.push(() => window.cancelAnimationFrame(frameId));
 }
 
 function installLongTaskProbe(): void {
@@ -235,10 +250,12 @@ function installLongTaskProbe(): void {
     const observer = new PerformanceObserver((list) => {
       for (const entry of list.getEntries()) {
         if (entry.duration < 50) continue;
+        benchmarkLongTask(entry.duration);
         noteDuration(recentLongTasks, "longTask", entry.duration, UI_STALL_THRESHOLD_MS);
       }
     });
     observer.observe({ entryTypes: ["longtask"] });
+    probeDisposers.push(() => observer.disconnect());
   } catch {
     // Older WebView2 builds can omit Long Tasks. The event-loop and frame probes still work.
   }
@@ -246,11 +263,15 @@ function installLongTaskProbe(): void {
 
 async function pingBackend(): Promise<void> {
   if (pingInFlightStartedAt !== null || document.visibilityState !== "visible") return;
+  const generation = probeGeneration;
   const startedAt = now();
   const startedAtUnixMs = unixNow();
   pingInFlightStartedAt = startedAt;
   try {
     const ping = await tauriInvoke<UiLagPing>("ui_lag_diagnostics_ping");
+    // The invoke callback may settle after a hot reload or pagehide. Do not
+    // resurrect old measurements in the next recorder generation.
+    if (!installed || generation !== probeGeneration) return;
     const resolvedAt = now();
     const resolvedAtUnixMs = unixNow();
     const sample: PingSample = {
@@ -261,6 +282,7 @@ async function pingBackend(): Promise<void> {
       returnDelayMs: rounded(resolvedAtUnixMs - ping.backendReceivedAtMs),
       roundTripMs: rounded(resolvedAt - startedAt),
     };
+    benchmarkIpcPing(sample.roundTripMs, sample.dispatchDelayMs, sample.returnDelayMs);
     pushBounded(recentPings, sample);
     if (sample.roundTripMs >= IPC_DELAY_THRESHOLD_MS) {
       void persistCapture("ipcPingDelay", sample.roundTripMs);
@@ -268,22 +290,44 @@ async function pingBackend(): Promise<void> {
   } catch {
     // The lag recorder must never affect app behavior. A failed ping is only supporting evidence.
   } finally {
-    pingInFlightStartedAt = null;
+    if (generation === probeGeneration) pingInFlightStartedAt = null;
   }
 }
 
 function installIpcPingProbe(): void {
   void pingBackend();
   pingTimer = window.setInterval(() => void pingBackend(), IPC_PING_INTERVAL_MS);
+  probeDisposers.push(() => {
+    if (pingTimer !== null) window.clearInterval(pingTimer);
+    pingTimer = null;
+  });
 }
 
 export function installUiLagFlightRecorder(): void {
   if (installed || typeof window === "undefined" || typeof document === "undefined") return;
   installed = true;
+  probeGeneration++;
   installEventLoopProbe();
   installFrameProbe();
   installLongTaskProbe();
   installIpcPingProbe();
+  window.addEventListener("pagehide", disposeUiLagFlightRecorder);
+  probeDisposers.push(() => window.removeEventListener("pagehide", disposeUiLagFlightRecorder));
+}
+
+export function disposeUiLagFlightRecorder(): void {
+  if (!installed) return;
+  installed = false;
+  probeGeneration++;
+  for (const dispose of probeDisposers.splice(0)) dispose();
+  pingInFlightStartedAt = null;
+  activeInvokes.clear();
+  activeStreams.clear();
+  activeExecutionSubscribers = 0;
+}
+
+if (import.meta.hot) {
+  import.meta.hot.dispose(disposeUiLagFlightRecorder);
 }
 
 export function recordUiLagInvokeStart(command: string): number {
@@ -302,6 +346,7 @@ export function recordUiLagInvokeEnd(id: number, outcome: InvokeOutcome): void {
   const active = activeInvokes.get(id);
   if (!active) return;
   activeInvokes.delete(id);
+  benchmarkInvoke(now() - active.startedAt, outcome === "ok");
   pushBounded(recentInvokes, {
     command: active.command,
     durationMs: rounded(now() - active.startedAt),
@@ -331,6 +376,7 @@ export function recordUiStreamActivity(kind: StreamActivityKind): void {
   if (!installed) return;
   const bucket = currentActivityBucket();
   bucket[kind] += 1;
+  benchmarkActivity(kind, activeStreams.size);
   bucket.maxActiveStreams = Math.max(bucket.maxActiveStreams, activeStreams.size);
 }
 
@@ -338,7 +384,14 @@ export function recordUiEventActivity(kind: EventActivityKind): void {
   if (!installed) return;
   const bucket = currentActivityBucket();
   bucket[kind] += 1;
+  benchmarkActivity(kind, activeStreams.size);
   bucket.maxActiveStreams = Math.max(bucket.maxActiveStreams, activeStreams.size);
+}
+
+export function recordUiExecutionSubscribers(count: number): void {
+  if (!installed) return;
+  activeExecutionSubscribers = count;
+  benchmarkSubscribers(count);
 }
 
 export function uiLagFlightRecorderStateForTests() {

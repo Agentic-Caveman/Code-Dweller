@@ -24,6 +24,13 @@
 
   <body>
     <div id="root"></div>
+    <!-- react-lang auto-mounts OpenUI's vendor debug/deploy widget in development
+         before our React tree exists. Prevent it at document bootstrap, before
+         any module import; this has no effect on OpenUI rendering or Code Dweller
+         debugging. OpenUI 1.0.2 uses this symbol as its auto-mount guard. -->
+    <script>
+      globalThis[Symbol.for("openui.devtools.autoMount")] = true;
+    </script>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

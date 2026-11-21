@@ -91,7 +91,7 @@ describe("independent panel states", () => {
 
   test("project root is a real panel with independent open/closed state", () => {
     expect(PANEL_IDS).toContain("projectRoot");
-    expect(PANEL_CONFIG.projectRoot.chromeTitle).toBe("Project Root");
+    expect(PANEL_CONFIG.projectRoot.chromeTitle).toBe("Project Folder");
 
     withCleanStore(() => {
       useSessionUiStore.getState().setPanelMode("projectRoot", "docked");
@@ -203,7 +203,7 @@ describe("panel control wiring", () => {
   test("project root omits redundant internal title chrome and keeps a user-facing empty state", () => {
     const drawer = appSource.match(/function CodeFilesDrawer\([\s\S]*?\n\}\n\nfunction /)?.[0] ?? "";
     expect(drawer).not.toContain(">\n          Project Root\n        </span>");
-    expect(drawer).toContain("Select a project root folder to begin.");
+    expect(drawer).toContain("Select a project folder to begin.");
     // The composer chip may keep its "select root" label, but the empty state
     // must not surface raw technical copy.
     expect(drawer).not.toContain("No workspace files loaded");
@@ -221,8 +221,8 @@ describe("panel control wiring", () => {
     expect(projectRoot).not.toContain("left-[60px]");
 
     const sessions = appSource.match(/data-session-sidebar="chat"[\s\S]*?className="([^"]*)"/)?.[1] ?? "";
-    expect(sessions).toContain("left-[60px]");
-    expect(sessions).toContain("top-4");
+    expect(sessions).toContain("left-[var(--app-nav-width)]");
+    expect(sessions).toContain("top-0");
     expect(sessions).toContain("z-[110]");
 
     // The temporary panels no longer carry the old 16px offset (left-[76px]).
@@ -295,7 +295,9 @@ describe("detached panel dock routing", () => {
     const source = readFileSync(new URL("../src/panels/panelController.ts", import.meta.url), "utf8");
 
     expect(source).toContain('import { listen, emit, type UnlistenFn } from "@tauri-apps/api/event";');
-    expect(source).toContain("await emit(PANEL_DOCK_REQUESTED_EVENT, { panelId, parentSessionId });");
+    expect(source).toContain("await emit(PANEL_DOCK_REQUESTED_EVENT, {");
+    expect(source).toContain("panelId, parentSessionId, requestId,");
+    expect(source).toContain("await result;");
     expect(source).toContain("event.payload.parentSessionId?.trim()");
     expect(source).not.toContain("await getCurrentWebviewWindow().close();");
     expect(source).toContain("The main window closes us only after it has inserted the panel");

@@ -12,25 +12,36 @@ import type {
   WorkspaceSectionId,
 } from "../lib/workspacePanelProjection";
 import { WorkspaceCard, type WorkspaceCardProps } from "./WorkspaceCard";
-
-const backgroundJobs = vi.hoisted(() => ({
-  list: vi.fn(),
-  cancel: vi.fn(),
-  detail: vi.fn(),
-  read: vi.fn(),
-}));
-const executionEvents = vi.hoisted(() => ({ listen: vi.fn() }));
+import { BackgroundTasksSection, type BackgroundTaskOpenDetail } from "./BackgroundTasksSection";
+import { useChatHistoryStoreForSurface } from "../stores/chatHistoryContext";
+import { useStore } from "zustand";
+import * as backgroundJobIpc from "../ipc/backgroundCommandJobs";
+import * as executionIpc from "../ipc/executionStream";
+import {
+  queueBackgroundTaskOpen,
+  requestOpenBackgroundTask,
+  BACKGROUND_TASK_OPEN_EVENT,
+  subscribePendingBackgroundTaskOpens,
+  takePendingBackgroundTaskOpen,
+} from "./BackgroundTasksSection";
 
 vi.mock("../ipc/backgroundCommandJobs", () => ({
-  listBackgroundCommandJobs: backgroundJobs.list,
-  cancelBackgroundCommandJob: backgroundJobs.cancel,
-  getBackgroundCommandJobSnapshot: backgroundJobs.detail,
-  readBackgroundCommandOutput: backgroundJobs.read,
+  listBackgroundCommandJobs: vi.fn(),
+  cancelBackgroundCommandJob: vi.fn(),
+  getBackgroundCommandJobSnapshot: vi.fn(),
+  readBackgroundCommandOutput: vi.fn(),
 }));
 
 vi.mock("../ipc/executionStream", () => ({
-  listenExecutionEvents: executionEvents.listen,
+  listenExecutionEvents: vi.fn(),
 }));
+const backgroundJobs = {
+  list: backgroundJobIpc.listBackgroundCommandJobs as ReturnType<typeof vi.fn>,
+  cancel: backgroundJobIpc.cancelBackgroundCommandJob as ReturnType<typeof vi.fn>,
+  detail: backgroundJobIpc.getBackgroundCommandJobSnapshot as ReturnType<typeof vi.fn>,
+  read: backgroundJobIpc.readBackgroundCommandOutput as ReturnType<typeof vi.fn>,
+};
+const executionEvents = { listen: executionIpc.listenExecutionEvents as ReturnType<typeof vi.fn> };
 
 function section(
   id: WorkspaceSectionId,
@@ -45,10 +56,30 @@ function model(...sections: WorkspacePanelSection[]): WorkspacePanelModel {
   return { sections, escalation: null };
 }
 
+type TestSurfaceProps = WorkspaceCardProps & {
+  backgroundTasksOpen?: boolean;
+  backgroundTaskTarget?: BackgroundTaskOpenDetail | null;
+};
+
+/** Test the grid-hosted command pane independently of WorkspaceCard. The
+ * Workspace card never mounts background output in production. */
+function TestSurface(props: TestSurfaceProps) {
+  const store = useChatHistoryStoreForSurface();
+  const sessionId = useStore(store, (state) => state.sessionId);
+  const workspace = useStore(store, (state) => state.workspaceRoot);
+  return props.backgroundTasksOpen
+    ? <BackgroundTasksSection
+        sessionId={props.backgroundTaskTarget?.sessionId ?? sessionId}
+        workspace={props.backgroundTaskTarget ? null : workspace}
+        open target={props.backgroundTaskTarget ?? null}
+      />
+    : <WorkspaceCard {...props}/>;
+}
+
 function cardProps(
   panel: WorkspacePanelModel,
-  overrides: Partial<WorkspaceCardProps> = {},
-): WorkspaceCardProps {
+  overrides: Partial<TestSurfaceProps> = {},
+): TestSurfaceProps {
   return {
     model: panel,
     mode: "code",
@@ -84,15 +115,18 @@ afterEach(() => {
 });
 
 async function mount(
-  props: WorkspaceCardProps,
+  props: TestSurfaceProps,
   store = createChatHistoryStore(),
+  mockOutputViewport?: { scrollTop: number; scrollHeight: number },
 ): Promise<TestRenderer.ReactTestRenderer> {
   let renderer!: TestRenderer.ReactTestRenderer;
   await act(async () => {
     renderer = TestRenderer.create(
       <ChatHistoryStoreProvider store={store}>
-        <WorkspaceCard {...props} />
+        <TestSurface {...props} />
       </ChatHistoryStoreProvider>,
+      { createNodeMock: (element) =>
+        element.props["data-background-output-viewport"] ? (mockOutputViewport ?? null) : null },
     );
   });
   mounted.push(renderer);
@@ -195,21 +229,28 @@ function classes(renderer: TestRenderer.ReactTestRenderer): string[] {
 }
 
 describe("WorkspaceCard", () => {
-  test("loads background tasks from its active surface session and hides never-used history", async () => {
+  test("does not load background tasks until the user opens them", async () => {
     const store = createChatHistoryStore();
     store.setState({ sessionId: "workspace-card-session-a", workspaceRoot: "E:/work/project" });
     const props = cardProps(model());
     const renderer = await mount(props, store);
 
-    expect(backgroundJobs.list).toHaveBeenCalledWith("workspace-card-session-a", "E:/work/project");
+    expect(backgroundJobs.list).not.toHaveBeenCalled();
     expect(renderer.root.findAllByProps({ "data-workspace-background-tasks": "true" })).toHaveLength(0);
+
+    await act(async () => renderer.update(
+      <ChatHistoryStoreProvider store={store}>
+        <TestSurface {...props} backgroundTasksOpen />
+      </ChatHistoryStoreProvider>,
+    ));
+    expect(backgroundJobs.list).toHaveBeenCalledWith("workspace-card-session-a", "E:/work/project");
 
     const nextStore = createChatHistoryStore();
     nextStore.setState({ sessionId: "workspace-card-session-b", workspaceRoot: "E:/work/next" });
     await act(async () => {
       renderer.update(
         <ChatHistoryStoreProvider store={nextStore}>
-          <WorkspaceCard {...props} />
+          <TestSurface {...props} backgroundTasksOpen />
         </ChatHistoryStoreProvider>,
       );
     });
@@ -224,11 +265,11 @@ describe("WorkspaceCard", () => {
       hasHistory: true,
       hasEverBackgrounded: true,
     });
-    const renderer = await mount(cardProps(model()), store);
+    const renderer = await mount(cardProps(model(), { backgroundTasksOpen: true }), store);
 
     expect(text(renderer)).toContain("Background Tasks");
-    expect(renderer.root.findByProps({ "data-background-job-status": "starting" })).toBeTruthy();
-    expect(renderer.root.findByProps({ "data-background-job-status": "running" })).toBeTruthy();
+    expect(renderer.root.findByProps({ "data-background-job-select": "starting-handle" })).toBeTruthy();
+    expect(renderer.root.findByProps({ "data-background-job-select": "running-handle" })).toBeTruthy();
     expect(text(renderer)).toContain("running");
     expect(text(renderer)).toContain("1m 5s");
     expect(text(renderer)).not.toContain("bun run build");
@@ -237,7 +278,11 @@ describe("WorkspaceCard", () => {
     click(renderer, { "data-background-history-toggle": "true" });
     expect(text(renderer)).toContain("bun run build");
     expect(text(renderer)).toContain("12s");
-    expect(renderer.root.findByProps({ "data-background-output-toggle": "completed-handle" })).toBeTruthy();
+    expect(renderer.root.findByProps({ "data-background-job-select": "completed-handle" })).toBeTruthy();
+    await clickAsync(renderer, { "data-background-job-select": "completed-handle" });
+    expect(renderer.root.findByProps({ "data-background-output-toggle": "completed-handle" }).props["aria-expanded"]).toBe(false);
+    expect(backgroundJobs.detail).not.toHaveBeenCalled();
+    expect(backgroundJobs.read).not.toHaveBeenCalled();
   });
 
   test("loads full retained output only when requested and pages it by stream cursors", async () => {
@@ -258,20 +303,111 @@ describe("WorkspaceCard", () => {
         stdoutBytes: 28,
         hasMoreStdout: false,
       }));
-    const renderer = await mount(cardProps(model()), store);
+    const renderer = await mount(cardProps(model(), { backgroundTasksOpen: true }), store);
 
-    expect(renderer.root.findByProps({ "data-background-output-toggle": "running-handle" })).toBeTruthy();
+    expect(renderer.root.findByProps({ "data-background-output-toggle": "running-handle" }).props["aria-expanded"]).toBe(false);
     expect(backgroundJobs.detail).not.toHaveBeenCalled();
     expect(backgroundJobs.read).not.toHaveBeenCalled();
     await clickAsync(renderer, { "data-background-output-toggle": "running-handle" });
-
+    expect(renderer.root.findByProps({ "data-background-output-toggle": "running-handle" }).props["aria-expanded"]).toBe(true);
     expect(backgroundJobs.detail).toHaveBeenCalledWith(sessionId, "running-request", "running-handle");
     expect(backgroundJobs.read).toHaveBeenNthCalledWith(1, sessionId, "running-request", "running-handle", 0, 0);
     expect(text(renderer)).toContain("output from the beginning");
-    expect(text(renderer)).toContain("E:/app-data/output/stdout.log");
+    // Paths are available only under an explicitly collapsed technical
+    // disclosure, never as visible primary output metadata.
+    const disclosure = renderer.root.findByType("details");
+    expect(disclosure.props.open).toBeUndefined();
+    const primary = renderer.root.findByProps({ "data-background-primary-meta": "running-handle" });
+    expect(primary.findAllByType("span").flatMap((span) => span.children).join(" ")).not.toContain("E:/work/project");
+    expect(renderer.root.findByProps({ "data-background-technical-workspace": "running-handle" }).props.children)
+      .toEqual(["Workspace: ", "E:/work/project"]);
+    expect(renderer.root.findByProps({ "data-background-output-metadata": "stdout" }))
+      .not.toHaveProperty("children", expect.stringContaining("E:/app-data"));
     await clickAsync(renderer, { "data-background-output-next": "running-handle" });
     expect(backgroundJobs.read).toHaveBeenNthCalledWith(2, sessionId, "running-request", "running-handle", 12, 0);
     expect(text(renderer)).toContain("output from the next page");
+  });
+
+  test("follows a running background command's new output without manual refresh", async () => {
+    const timers = new Map<number, () => void>();
+    const intervalSpy = vi.spyOn(globalThis, "setInterval").mockImplementation((callback, delay) => {
+      timers.set(Number(delay), callback as () => void);
+      return 42 as ReturnType<typeof setInterval>;
+    });
+    try {
+      const sessionId = "workspace-card-live-output";
+      const store = createChatHistoryStore();
+      store.setState({ sessionId, workspaceRoot: "E:/work/project" });
+      backgroundJobs.list.mockResolvedValue({
+        jobs: [backgroundJob("running", { sessionId, stdoutBytes: 28 })],
+        hasHistory: false,
+        hasEverBackgrounded: true,
+      });
+      backgroundJobs.detail.mockResolvedValue(backgroundOutputSnapshot());
+      backgroundJobs.read
+        .mockResolvedValueOnce(backgroundOutputPage({
+          stdout: "initial output\n",
+          nextStdoutCursor: 12,
+          hasMoreStdout: false,
+        }))
+        .mockResolvedValueOnce(backgroundOutputPage({
+          stdout: "new output after backgrounding\n",
+          nextStdoutCursor: 28,
+          hasMoreStdout: false,
+        }));
+      const renderer = await mount(cardProps(model(), { backgroundTasksOpen: true }), store);
+      expect(backgroundJobs.read).not.toHaveBeenCalled();
+      await clickAsync(renderer, { "data-background-output-toggle": "running-handle" });
+      expect(text(renderer)).toContain("initial output");
+      const follow = timers.get(1_500);
+      expect(follow).toBeDefined();
+      await act(async () => {
+        follow?.();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(backgroundJobs.read).toHaveBeenNthCalledWith(
+        2, sessionId, "running-request", "running-handle", 12, 0,
+      );
+      expect(text(renderer)).toContain("new output after backgrounding");
+      expect(renderer.root.findByProps({ "data-background-output-previous": "running-handle" })).toBeTruthy();
+    } finally {
+      intervalSpy.mockRestore();
+    }
+  });
+
+  test("failed jobs open at the retained output tail, not the first thousands of tests", async () => {
+    const sessionId = "workspace-card-failed-tail";
+    const store = createChatHistoryStore();
+    store.setState({ sessionId, workspaceRoot: "E:/work/project" });
+    backgroundJobs.list.mockResolvedValue({
+      jobs: [backgroundJob("failed", {
+        sessionId, stdoutBytes: 379_930, stderrBytes: 307,
+        exitCode: 101, command: "cargo test --locked --all-targets",
+      })],
+      hasHistory: true, hasEverBackgrounded: true,
+    });
+    backgroundJobs.detail.mockResolvedValue(backgroundOutputSnapshot());
+    backgroundJobs.read.mockResolvedValue(backgroundOutputPage({
+      stdout: "failures: symbols::resolver\ntest result: FAILED",
+      stderr: "error: test failed",
+      nextStdoutCursor: 379_930,
+      nextStderrCursor: 307,
+      hasMoreStdout: false,
+      hasMoreStderr: false,
+    }));
+    const viewport = { scrollTop: 0, scrollHeight: 1_280 };
+    const renderer = await mount(cardProps(model(), { backgroundTasksOpen: true }), store, viewport);
+    expect(renderer.root.findByProps({ "data-background-tasks-dedicated-panel": "true" })).toBeTruthy();
+    expect(renderer.root.findByProps({ "data-background-output-toggle": "failed-handle" }).props["aria-expanded"]).toBe(false);
+    expect(backgroundJobs.read).not.toHaveBeenCalled();
+    await clickAsync(renderer, { "data-background-output-toggle": "failed-handle" });
+    expect(backgroundJobs.read).toHaveBeenCalledWith(
+      sessionId, "failed-request", "failed-handle", 379_930 - 65_536, 0,
+    );
+    expect(text(renderer)).toContain("test result: FAILED");
+    expect(viewport.scrollTop).toBe(1_280);
+    expect(renderer.root.findByProps({ "data-background-output-previous": "failed-handle" })).toBeTruthy();
   });
 
   test("keeps an Output action for empty records and reports detail read errors", async () => {
@@ -290,10 +426,9 @@ describe("WorkspaceCard", () => {
     });
     backgroundJobs.detail.mockResolvedValueOnce(backgroundOutputSnapshot());
     backgroundJobs.read.mockRejectedValueOnce(new Error("retained output is unreadable"));
-    const renderer = await mount(cardProps(model()), store);
-    click(renderer, { "data-background-history-toggle": "true" });
-
+    const renderer = await mount(cardProps(model(), { backgroundTasksOpen: true }), store);
     expect(renderer.root.findByProps({ "data-background-output-toggle": "lost-handle" })).toBeTruthy();
+    expect(backgroundJobs.read).not.toHaveBeenCalled();
     await clickAsync(renderer, { "data-background-output-toggle": "lost-handle" });
     expect(text(renderer)).toContain("Could not load output: retained output is unreadable");
   });
@@ -309,7 +444,7 @@ describe("WorkspaceCard", () => {
     let resolveCancel!: (accepted: boolean) => void;
     const cancelPromise = new Promise<boolean>((resolve) => { resolveCancel = resolve; });
     backgroundJobs.cancel.mockReturnValueOnce(cancelPromise);
-    const props = cardProps(model());
+    const props = cardProps(model(), { backgroundTasksOpen: true });
     const renderer = await mount(props, firstStore);
     let pendingCancel!: Promise<void>;
     act(() => {
@@ -321,7 +456,7 @@ describe("WorkspaceCard", () => {
     await act(async () => {
       renderer.update(
         <ChatHistoryStoreProvider store={secondStore}>
-          <WorkspaceCard {...props} />
+          <TestSurface {...props} />
         </ChatHistoryStoreProvider>,
       );
     });
@@ -339,7 +474,7 @@ describe("WorkspaceCard", () => {
     const store = createChatHistoryStore();
     store.setState({ sessionId: "workspace-card-error-load", workspaceRoot: "E:/work/project" });
     backgroundJobs.list.mockRejectedValueOnce(new Error("registry unavailable"));
-    const failedLoad = await mount(cardProps(model()), store);
+    const failedLoad = await mount(cardProps(model(), { backgroundTasksOpen: true }), store);
     expect(text(failedLoad)).toContain("Background tasks could not be loaded: registry unavailable");
 
     const cancelStore = createChatHistoryStore();
@@ -350,21 +485,131 @@ describe("WorkspaceCard", () => {
       hasEverBackgrounded: true,
     });
     backgroundJobs.cancel.mockResolvedValueOnce(false);
-    const renderer = await mount(cardProps(model()), cancelStore);
+    const renderer = await mount(cardProps(model(), { backgroundTasksOpen: true }), cancelStore);
     await clickAsync(renderer, { "data-background-cancel": "running-handle" });
 
     expect(backgroundJobs.cancel).toHaveBeenCalledWith("workspace-card-cancel", "running-request", "running-handle");
     expect(text(renderer)).toContain("This task could not be cancelled.");
   });
 
+  test("publishes the exact workspace-open-background-task contract", () => {
+    let received: unknown;
+    const listener = (event: Event) => { received = (event as CustomEvent).detail; };
+    const eventTarget = {
+      addEventListener: vi.fn((_name: string, handler: (event: Event) => void) => { received = handler; }),
+      removeEventListener: vi.fn(),
+      dispatchEvent: vi.fn((event: Event) => {
+        const handler = received as unknown as ((event: Event) => void) | undefined;
+        handler?.(event);
+        return true;
+      }),
+    };
+    vi.stubGlobal("window", eventTarget);
+    vi.stubGlobal("CustomEvent", class CustomEvent<T> {
+      type: string;
+      detail: T;
+      constructor(type: string, init: { detail: T }) { this.type = type; this.detail = init.detail; }
+    });
+    window.addEventListener(BACKGROUND_TASK_OPEN_EVENT, listener);
+    expect(requestOpenBackgroundTask({ sessionId: "owner-session", handle: "exact-handle" })).toBe(true);
+    window.removeEventListener(BACKGROUND_TASK_OPEN_EVENT, listener);
+    expect(received).toEqual({ sessionId: "owner-session", handle: "exact-handle" });
+  });
+
+  test("keeps an owner target pending until the right session surface consumes it", async () => {
+    const notified = vi.fn(() => { takePendingBackgroundTaskOpen("main-session"); });
+    const unsubscribe = subscribePendingBackgroundTaskOpens(notified);
+    const pending = queueBackgroundTaskOpen(
+      { sessionId: "worker-session", handle: "worker-handle" },
+      "main-session",
+    );
+    expect(pending).toBeInstanceOf(Promise);
+    expect(notified).toHaveBeenCalledTimes(1);
+    await expect(pending).resolves.toBe(true);
+    expect(takePendingBackgroundTaskOpen("main-session")).toBeNull();
+    unsubscribe();
+  });
+
+  test("opens the exact owner-scoped handle from a queued target", async () => {
+    const store = createChatHistoryStore();
+    store.setState({ sessionId: "workspace-card-target", workspaceRoot: "E:/work/project" });
+    backgroundJobs.list.mockResolvedValue({
+      jobs: [backgroundJob("completed", { sessionId: "workspace-card-target", handle: "target-handle" })],
+      hasHistory: true,
+      hasEverBackgrounded: true,
+    });
+    backgroundJobs.detail.mockResolvedValueOnce(backgroundOutputSnapshot());
+    backgroundJobs.read.mockResolvedValueOnce(backgroundOutputPage({ stdout: "target output\n", hasMoreStdout: false }));
+    const renderer = await mount(cardProps(model(), {
+      backgroundTasksOpen: true,
+      backgroundTaskTarget: { sessionId: "workspace-card-target", handle: "target-handle" },
+    }), store);
+    await act(async () => new Promise((resolve) => setTimeout(resolve, 0)));
+
+    expect(renderer.root.findByProps({ "data-background-output-toggle": "target-handle" }).props["aria-expanded"]).toBe(false);
+    expect(backgroundJobs.detail).not.toHaveBeenCalled();
+    expect(backgroundJobs.read).not.toHaveBeenCalled();
+    await clickAsync(renderer, { "data-background-output-toggle": "target-handle" });
+    expect(backgroundJobs.detail).toHaveBeenCalledWith("workspace-card-target", "completed-request", "target-handle");
+    expect(text(renderer)).toContain("target output");
+  });
+
+  test("reopens history for a repeated target without forcing output open again", async () => {
+    const store = createChatHistoryStore();
+    store.setState({ sessionId: "workspace-card-repeat", workspaceRoot: "E:/work/project" });
+    backgroundJobs.list.mockResolvedValue({
+      jobs: [backgroundJob("completed", { sessionId: "workspace-card-repeat", handle: "repeat-handle" })],
+      hasHistory: true,
+      hasEverBackgrounded: true,
+    });
+    backgroundJobs.detail.mockResolvedValue(backgroundOutputSnapshot());
+    backgroundJobs.read.mockResolvedValue(backgroundOutputPage({ stdout: "repeat output\n", hasMoreStdout: false }));
+    const target = { sessionId: "workspace-card-repeat", handle: "repeat-handle" };
+    const props = cardProps(model(), { backgroundTasksOpen: true, backgroundTaskTarget: target });
+    const renderer = await mount(props, store);
+    await act(async () => new Promise((resolve) => setTimeout(resolve, 0)));
+    expect(renderer.root.findByProps({ "data-background-output-toggle": "repeat-handle" }).props["aria-expanded"]).toBe(false);
+    await clickAsync(renderer, { "data-background-output-toggle": "repeat-handle" });
+    expect(renderer.root.findByProps({ "data-background-output-toggle": "repeat-handle" }).props["aria-expanded"]).toBe(true);
+    await clickAsync(renderer, { "data-background-output-toggle": "repeat-handle" });
+    expect(renderer.root.findByProps({ "data-background-output-toggle": "repeat-handle" }).props["aria-expanded"]).toBe(false);
+
+    const historyToggle = renderer.root.findByProps({ "data-background-history-toggle": "true" });
+    expect(historyToggle.props["aria-expanded"]).toBe(true);
+    click(renderer, { "data-background-history-toggle": "true" });
+    expect(renderer.root.findByProps({ "data-background-history-toggle": "true" }).props["aria-expanded"]).toBe(false);
+
+    await act(async () => renderer.update(
+      <ChatHistoryStoreProvider store={store}>
+        <TestSurface {...props} backgroundTaskTarget={{ ...target }} />
+      </ChatHistoryStoreProvider>,
+    ));
+    expect(renderer.root.findByProps({ "data-background-history-toggle": "true" }).props["aria-expanded"]).toBe(true);
+
+    expect(renderer.root.findByProps({ "data-background-output-toggle": "repeat-handle" }).props["aria-expanded"]).toBe(false);
+    expect(backgroundJobs.read).toHaveBeenCalledTimes(1);
+  });
+
+  test("labels the active cancellation control Stop", async () => {
+    const store = createChatHistoryStore();
+    store.setState({ sessionId: "workspace-card-stop", workspaceRoot: "E:/work/project" });
+    backgroundJobs.list.mockResolvedValue({
+      jobs: [backgroundJob("running", { sessionId: "workspace-card-stop" })],
+      hasHistory: false,
+      hasEverBackgrounded: true,
+    });
+    const renderer = await mount(cardProps(model(), { backgroundTasksOpen: true }), store);
+    expect(text(renderer)).toContain("Stop");
+  });
+
   test("uses project identity as the header and keeps section headings visually quiet", async () => {
     const renderer = await mount(cardProps(model(section("sources", "Sources", [
       { id: "source", label: "README.md", attention: "normal" },
     ])), {
-      projectLabel: "code_dweller_tauri_dev",
+      projectLabel: "sample_project",
       workspaceLabel: null,
     }));
-    expect(text(renderer)).toContain("code_dweller_tauri_dev");
+    expect(text(renderer)).toContain("sample_project");
     expect(text(renderer)).not.toContain("Workspace");
     const sourceToggle = renderer.root.findByProps({ "data-workspace-section-toggle": "sources" });
     expect(sourceToggle.findAll((node) => node.type === ChevronRight)).toHaveLength(0);
@@ -449,7 +694,7 @@ describe("WorkspaceCard", () => {
     expect(text(renderer)).toContain("Show less");
   });
 
-  test("keeps a long default card naturally sized and always offers Add source", async () => {
+  test("bounds and scrolls a long default card even without an explicitly expanded section", async () => {
     const sources = Array.from({ length: 24 }, (_, index) => ({
       id: `source-${index}`,
       label: `source-${index}.md`,
@@ -467,14 +712,34 @@ describe("WorkspaceCard", () => {
 
     expect(text(renderer)).toContain("source-23.md");
     expect(text(renderer)).toContain("Attach files");
-    expect(card.props.className).not.toMatch(/max-h-|overflow-y-auto/);
-    expect(body.props.className).not.toContain("overflow-y-auto");
+    // Regression: the ordinary long Sources list was not in the conditional
+    // scrolling states, so the card escaped the viewport behind the composer.
+    expect(card.props.className).toContain("max-h-[calc(100%-4.5rem)]");
+    expect(card.props.className).toContain("overflow-hidden");
+    expect(card.props.className).toContain("z-40");
+    expect(body.props.className).toContain("min-h-0");
+    expect(body.props.className).toContain("overflow-y-auto");
+    expect(body.props.className).toContain("overscroll-contain");
     expect(classes(renderer).some((name) => name.includes("text-body"))).toBe(true);
     expect(classes(renderer).some((name) => name.includes("h-10"))).toBe(true);
 
     click(renderer, { "data-workspace-source-add": true });
     expect(onAddSource).toHaveBeenCalledTimes(1);
   });
+
+  test.each([false, true])(
+    "the %s compact workspace always sits above the composer and scrolls internally",
+    async (compact) => {
+      const renderer = await mount(cardProps(model(section("git", "Git tools", [
+        { id: "git:changes", label: "Changes", attention: "normal" },
+      ])), { compact }));
+      const card = renderer.root.findByProps({ "data-workspace-card": true });
+      const content = renderer.root.findByProps({ "data-workspace-content": true });
+      expect(card.props.className).toContain("z-40");
+      expect(card.props.className).toContain("max-h-[calc(100%-4.5rem)]");
+      expect(content.props.className).toContain("overflow-y-auto");
+    },
+  );
 
   test("an empty Sources header stays static while its add button remains active", async () => {
     const onAddSource = vi.fn();
@@ -588,6 +853,23 @@ describe("WorkspaceCard", () => {
       .toContain("overflow-y-auto");
     const body = renderer.root.findByProps({ "data-workspace-section": "git" });
     expect(body.findAllByProps({ "data-workspace-branch-picker": true })).toHaveLength(1);
+  });
+
+  test("replaces the Git branch row with the session diff selector without removing branch management", async () => {
+    const renderer = await mount(cardProps(model(section("git", "Git tools", [
+      { id: "git:changes", label: "Changes", attention: "normal", action: { kind: "open_diff" }, stats: { added: 3, removed: 2 } },
+      { id: "git:branch", label: "main", attention: "normal", action: { kind: "open_branch" } },
+      { id: "git:action", label: "Commit / Push / PR", attention: "normal", action: { kind: "open_git" } },
+    ])), {
+      gitDiffSelector: <span>Session diff choices</span>,
+      branchPicker: <span>Switch branch menu</span>,
+    }));
+    expect(renderer.root.findAllByProps({ "data-workspace-diff-selector": true })).toHaveLength(1);
+    expect(text(renderer)).toContain("Session diff choices");
+    expect(text(renderer)).not.toContain("main");
+    expect(text(renderer)).toContain("Switch branch menu");
+    expect(text(renderer)).toContain("+3");
+    expect(text(renderer)).toContain("-2");
   });
 
   test("keeps Caveman's supplied model free of Git and toggles sections through the parent", async () => {

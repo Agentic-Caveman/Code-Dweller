@@ -110,7 +110,8 @@ describe("every foreground generation names an owner", () => {
   const source = readFileSync(new URL("../src/stores/chatHistoryStore.ts", import.meta.url), "utf8");
 
   test("smart-paste summarisation is background, so it never holds a foreground slot", () => {
-    expect(source).toContain("maxTokens: 220, temperature: 0, background: true");
+    expect(source).toContain("maxTokens: SMART_PASTE_SUMMARY_MAX_TOKENS, temperature: 0, background: true");
+    expect(source).toContain("enableTools: false, smartPasteSummary: true");
   });
 });
 

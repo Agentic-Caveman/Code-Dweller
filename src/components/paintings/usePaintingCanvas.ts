@@ -62,7 +62,7 @@ export interface MarqueeState {
 type LinearMark = Extract<Mark, { kind: "arrow" | "line" }>;
 
 type Interaction =
-  | { type: "draft"; mark: Mark; moved: boolean }
+  | { type: "draft"; mark: Mark; origin: Point; moved: boolean }
   | { type: "marquee"; origin: Point; current: Point }
   | { type: "move"; objectIds: string[]; last: Point; moved: boolean }
   | { type: "handle"; objectId: string; handle: Handle }
@@ -451,7 +451,7 @@ export function usePaintingCanvas(initial: {
       } else {
         mark = { kind: tool, x: point.x, y: point.y, width: 0, height: 0, seed: newSeed(), style };
       }
-      interaction.current = { type: "draft", mark, moved: false };
+      interaction.current = { type: "draft", mark, origin: point, moved: false };
       setDraft(mark);
     },
     [editingText, multi, tool, objects, selectedIds, zoom, style, commitEditingText, onDirty],
@@ -480,9 +480,12 @@ export function usePaintingCanvas(initial: {
           next = { ...mark, points: [mark.points[0], point] };
           setBindCandidateId(bindCandidateFor(point, modifiers)?.object.id ?? null);
         } else {
-          next = { ...mark, ...normalizedRect({ x: mark.x, y: mark.y }, point) } as Mark;
+          // The normalized x/y moves when dragging toward the top or left.
+          // Keep the pointer-down corner fixed across every pointermove;
+          // using mark.x/y would shrink the box instead of growing it.
+          next = { ...mark, ...normalizedRect(current.origin, point) } as Mark;
         }
-        interaction.current = { type: "draft", mark: next, moved: true };
+        interaction.current = { type: "draft", mark: next, origin: current.origin, moved: true };
         setDraft(next);
         return;
       }

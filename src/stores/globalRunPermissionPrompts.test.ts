@@ -116,6 +116,19 @@ describe("global run permission prompts (B2)", () => {
     expect(globalRunPermissionPrompts(usePermissionStore.getState(), "sess-caveman").length).toBe(0);
   });
 
+  test("operator setup prompts do not create an unauthorized bottom approval bar", () => {
+    const store = usePermissionStore.getState();
+    store.enqueueRequest({
+      type: "permissionRequested", sessionId: null, requestId: "setup-1",
+      actionType: "network", description: "Set up language tools", toolName: "language_server_download",
+    });
+    store.enqueueRequest({
+      type: "permissionRequested", sessionId: null, requestId: "other",
+      actionType: "read", description: "Other action", toolName: "other",
+    });
+    expect(globalRunPermissionPrompts(usePermissionStore.getState(), "sess-caveman")).toEqual([]);
+  });
+
   test("a resolution event clears the run's prompts (global surface and badge state together)", () => {
     const store = usePermissionStore.getState();
     store.enqueueRequest(runRequest("sess-coding-2", "perm-1", "CODING 2", "sess-caveman"));
