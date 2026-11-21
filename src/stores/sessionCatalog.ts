@@ -16,6 +16,15 @@ import { foregroundRequestForSession, useSessionRuntimeStore } from "./sessionRu
 import { useSessionUiStore } from "./sessionUiStore";
 import { WORKSTATION_LAYOUT_ID, isWorkstationPanelRoutingId, sessionSurfaceRoutingId, useWorkspaceLayoutStore, workspaceSurfaces } from "./workspaceLayoutStore";
 
+// Keep the last completed catalog for immediate drawer remounts. The backend
+// remains authoritative: every opening revalidates in the background, and
+// explicit changes invalidate the snapshot.
+let lastSessionCatalog: SessionMetadata[] | null = null;
+
+export function cachedSessionCatalog(): SessionMetadata[] | null {
+  return lastSessionCatalog;
+}
+
 let catalogRefreshToken = 0;
 const catalogRefreshListeners = new Set<() => void>();
 
@@ -40,7 +49,10 @@ function bumpCatalogRefreshToken(): void {
  * report failure rather than substituting one.
  */
 export function listSessionCatalog(): Promise<SessionMetadata[]> {
-  return listSessions();
+  return listSessions().then((sessions) => {
+    lastSessionCatalog = sessions;
+    return sessions;
+  });
 }
 
 /** Ordinary session navigation can target ordinary chat surfaces only. Worker
@@ -65,6 +77,7 @@ export function assertCanCreateOrdinarySessionFromSurface(kind: "subagent" | nul
 
 /** Re-read every surface's session list. A cross-session invalidation. */
 export function invalidateSessionCatalog(): void {
+  lastSessionCatalog = null;
   bumpCatalogRefreshToken();
 }
 
@@ -75,13 +88,25 @@ export function invalidateSessionCatalog(): void {
  * previously displayed session keeps its store, its messages and its live runs;
  * nothing is loaded into a store that belongs to another session.
  */
-export async function openSessionInFocusedSurface(sessionId: string): Promise<boolean> {
+export async function openSessionInFocusedSurface(
+  sessionId: string,
+  options: { refreshFromDisk?: boolean } = {},
+): Promise<boolean> {
   const workstation = useWorkspaceLayoutStore.getState().layoutsBySession[WORKSTATION_LAYOUT_ID];
   const mounted = workstation && workspaceSurfaces(workstation).find((surface) =>
     surface.kind === "main" && surface.resourceId === sessionId);
   const surfaceId = mounted ? sessionSurfaceRoutingId(mounted.id) : sessionCatalogTargetSurfaceId();
   if (!surfaceId) return false;
-  await openSessionStore(sessionId);
+  // Pulse runs can finish while their persistent session store is mounted but
+  // the user is in Cave Workshop. Its transcript was appended by the backend,
+  // not by that already-hydrated frontend store. Reopen Pulse explicitly from
+  // disk to pick up new turns and their durable tool-call recovery.
+  const existing = findChatHistoryStore(sessionId);
+  if (options.refreshFromDisk && existing?.getState().sessionId === sessionId) {
+    await existing.getState().loadSessionById(sessionId);
+  } else {
+    await openSessionStore(sessionId);
+  }
   const routing = useSurfaceFocusStore.getState();
   routing.setSurfaceSession(surfaceId, sessionId);
   routing.focusSurface(surfaceId);

@@ -21,7 +21,7 @@ import {
   resetChatHistoryRegistryForTests,
   type ChatTimelineMessage,
 } from "../src/stores/chatHistoryStore";
-import { useStreamingMessageStore, finalAssistantContent } from "../src/stores/streamingMessageStore";
+import { notifyStreamingMessage, useStreamingMessageStore, finalAssistantContent } from "../src/stores/streamingMessageStore";
 import { useSessionRuntimeStore } from "../src/stores/sessionRuntimeStore";
 import {
   ingestExecutionEvent,
@@ -691,15 +691,14 @@ describe("session persistence round-trip", () => {
     // Load path (normalizeToolTimeline runs inside restoreSessionMessage).
     const restored = restoreSessionMessage(overWire);
 
-    // Anchor rows come back through the durable anchor store
-    // (hydratePersistedAnchorRows), not the timeline JSON — the load path
-    // leaves them to that subsystem, which re-upserts the row by stable
-    // anchor id/segment.
+    // Timeline anchor rows survive restore; durable hydration deduplicates
+    // them by stable anchor id rather than dropping valid saved evidence.
     expect(restored.toolTimeline!.items.map((item) => item.kind)).toEqual([
       "progress",
       "toolGroup",
       "checkpoint",
       "compactionRequired",
+      "anchor",
       "artifactLink",
       "diffCard",
       "imageCard",
@@ -710,6 +709,7 @@ describe("session persistence round-trip", () => {
       "g1",
       "checkpoint-1",
       "compaction-1",
+      "anchor-1",
       "artifact-link-1",
       "diff-1",
       "img-1",
@@ -723,7 +723,7 @@ describe("session persistence round-trip", () => {
     expect(imageCard?.imageBase64).toBeUndefined();
     expect(imageCard?.partial).toBe(false);
 
-    // The anchor row survives reload through its own durable rehydration.
+    // Rehydration must not append a second copy of the saved anchor.
     const hydrated = hydratePersistedAnchorRows(
       [{ ...restored, requestId: "req-1" }],
       [{
@@ -744,6 +744,7 @@ describe("session persistence round-trip", () => {
     );
     const anchorRow = hydrated[0].toolTimeline!.items.find((item) => item.kind === "anchor");
     expect(anchorRow && anchorRow.kind === "anchor" && anchorRow.anchor.anchorId).toBe("anchor-abc");
+    expect(hydrated[0].toolTimeline!.items.filter((item) => item.kind === "anchor")).toHaveLength(1);
   });
 
   test("persists the owner request id and hydrates durable anchors without cross-session rows", () => {
@@ -929,6 +930,50 @@ describe("live assembler moves pre-tool prose OUT of model-facing content", () =
     expect(JSON.stringify(toModelHistory([finalized]))).not.toContain(prose);
   });
 
+  test("continuations preserve answers before new reasoning and survive recovery", () => {
+    const hostId = "assistant-continuation";
+    setupHost(hostId);
+    const streaming = useStreamingMessageStore.getState();
+    streaming.startStream(hostId);
+    const answer = "## Status\n\n**Still working**\n\n```mermaid\ngraph TD\n A --> B\n```";
+    streaming.appendReasoning("First review.");
+    streaming.appendContent(answer);
+    const continuation = {
+      type: "toolLoopIntervention",
+      hostMessageId: hostId,
+      interventionKind: "tool_loop_continuation",
+      trigger: "session_goal_unmet",
+    };
+    ingestExecutionEvent(continuation);
+    ingestExecutionEvent(continuation);
+    streaming.appendReasoning("Second review.");
+    expect(hostMessage(hostId).toolTimeline!.items.map((item) => item.kind))
+      .toEqual(["reasoning", "progress", "reasoning"]);
+    expect(progressItems(hostMessage(hostId).toolTimeline!)[0].content).toBe(answer);
+    expect(streaming.modelFacingContent(hostId)).toBe("");
+    streaming.appendContent("Abandoned answer");
+    streaming.resetToCommittedBoundary(hostId);
+    expect(hostMessage(hostId).toolTimeline!.items.map((item) => item.kind))
+      .toEqual(["reasoning", "progress"]);
+    streaming.appendReasoning("Replacement review.");
+    streaming.appendContent("Final answer");
+    expect(progressItems(hostMessage(hostId).toolTimeline!).map((item) => item.content)).toEqual([answer]);
+    expect(streaming.modelFacingContent(hostId)).toBe("Final answer");
+  });
+
+  test("continuation without reasoning separates successive answers", () => {
+    const hostId = "assistant-no-reasoning-continuation";
+    setupHost(hostId);
+    const streaming = useStreamingMessageStore.getState();
+    streaming.startStream(hostId);
+    streaming.appendContent("First answer");
+    ingestExecutionEvent({ type: "toolLoopIntervention", hostMessageId: hostId,
+      interventionKind: "tool_loop_continuation", trigger: "orphaned_narration" });
+    streaming.appendContent("Second answer");
+    expect(progressItems(hostMessage(hostId).toolTimeline!).map((item) => item.content)).toEqual(["First answer"]);
+    expect(streaming.modelFacingContent(hostId)).toBe("Second answer");
+  });
+
   test("reasoning lands in one row that grows, not a row per sentence", () => {
     const hostId = "assistant-live-reasoning";
     setupHost(hostId);
@@ -956,6 +1001,97 @@ describe("live assembler moves pre-tool prose OUT of model-facing content", () =
         "Read the renderer tests first.\nCheck the store subscription next.\n"
         + "This line is long and discursive, which the old narration-mining filter would have dropped outright.",
     });
+  });
+
+  test("reasoning-content-reasoning keeps token arrival order, without promoting transport commits", () => {
+    const hostId = "assistant-interleaved-worker";
+    setupHost(hostId);
+    const streaming = useStreamingMessageStore.getState();
+    streaming.startStream(hostId);
+
+    streaming.appendReasoning("First review.");
+    streaming.appendContent("I'll inspect the broker next.");
+    streaming.appendReasoning("Wait, double-check the state root.");
+    streaming.appendReasoning(" Then report.");
+
+    const items = hostMessage(hostId).toolTimeline!.items;
+    expect(items.map((item) => item.kind)).toEqual(["reasoning", "progress", "reasoning"]);
+    expect(items.map((item) => item.content)).toEqual([
+      "First review.",
+      "I'll inspect the broker next.",
+      "Wait, double-check the state root. Then report.",
+    ]);
+    // Rendering has pinned the earlier narration, but transport recovery and
+    // the model-facing raw round have NOT been committed by a type switch.
+    expect(streaming.modelFacingContent(hostId)).toBe("I'll inspect the broker next.");
+    expect(streaming.presentationContent(hostId)).toBe("");
+    expect(streaming.getStreamSnapshot(hostId)?.flushedContentLength).toBe(0);
+    expect(streaming.getStreamSnapshot(hostId)?.committedReasoningLength).toBe(0);
+
+    streaming.appendContent("Actual answer.");
+    expect(streaming.presentationContent(hostId)).toBe("Actual answer.");
+    expect(hostMessage(hostId).toolTimeline!.items.map((item) => item.kind))
+      .toEqual(["reasoning", "progress", "reasoning"]);
+
+    // A provider retry rejects that whole uncommitted attempt, including the
+    // earlier reasoning rows closed by channel changes and pinned narration.
+    streaming.resetToCommittedBoundary(hostId);
+    expect(hostMessage(hostId).toolTimeline!.items).toEqual([]);
+    expect(streaming.modelFacingContent(hostId)).toBe("");
+    streaming.appendReasoning("Replacement thought.");
+    streaming.appendContent("Replacement answer.");
+    expect(hostMessage(hostId).toolTimeline!.items.map((item) => item.kind))
+      .toEqual(["reasoning"]);
+    expect(streaming.presentationContent(hostId)).toBe("Replacement answer.");
+  });
+
+  test("a tool boundary commits already-pinned prose exactly once", () => {
+    const hostId = "assistant-interleaved-tool";
+    setupHost(hostId);
+    const streaming = useStreamingMessageStore.getState();
+    streaming.startStream(hostId);
+    streaming.appendReasoning("Plan.");
+    streaming.appendContent("Checking now.");
+    streaming.appendReasoning("One concern.");
+
+    ingestExecutionEvent({
+      type: "toolCallStarted",
+      toolCallId: "interleaved-call",
+      toolName: "read_file",
+      status: "pending",
+      requestId: "interleaved-req",
+      hostMessageId: hostId,
+      targetView: { summary: "Read broker" },
+    });
+    expect(hostMessage(hostId).toolTimeline!.items.map((item) => item.kind))
+      .toEqual(["reasoning", "progress", "reasoning", "toolGroup"]);
+    expect(progressItems(hostMessage(hostId).toolTimeline!)).toHaveLength(1);
+    expect(streaming.modelFacingContent(hostId)).toBe("");
+    streaming.appendReasoning("Post-tool reasoning.");
+    streaming.resetToCommittedBoundary(hostId);
+    expect(hostMessage(hostId).toolTimeline!.items.map((item) => item.kind))
+      .toEqual(["reasoning", "progress", "reasoning", "toolGroup"]);
+  });
+
+  test("attached worker cumulative token notifications preserve each channel switch", () => {
+    const hostId = "assistant-attached-worker-tokens";
+    setupHost(hostId);
+    const streaming = useStreamingMessageStore.getState();
+    streaming.startStream(hostId);
+    // App.tsx receives cumulative content/reasoning strings from its attached
+    // worker adapter. They must follow exactly the same timeline as Main.
+    notifyStreamingMessage(hostId, "", "First thought", "reasoning");
+    notifyStreamingMessage(hostId, "Visible update", "First thought", "content");
+    notifyStreamingMessage(hostId, "Visible update", "First thoughtSecond thought", "reasoning");
+    expect(hostMessage(hostId).toolTimeline!.items.map((item) => item.kind))
+      .toEqual(["reasoning", "progress", "reasoning"]);
+    expect(progressItems(hostMessage(hostId).toolTimeline!)[0].content).toBe("Visible update");
+    expect(streaming.presentationContent(hostId)).toBe("");
+    expect(streaming.modelFacingContent(hostId)).toBe("Visible update");
+    notifyStreamingMessage(hostId, "Visible updateReport complete", "First thoughtSecond thought", "content");
+    expect(streaming.presentationContent(hostId)).toBe("Report complete");
+    expect(finalAssistantContent(streaming.presentationContent(hostId), true, "Visible updateReport complete"))
+      .toBe("Report complete");
   });
 
   test("a round's reasoning is placed whole, ahead of the narration and the call it led to", () => {
@@ -1169,6 +1305,20 @@ describe("planArtifactCreated collapse at gate-time", () => {
 // ---------------------------------------------------------------------------
 
 describe("timeline retention bounds", () => {
+  test("answer source survives timeline transfer, retention, and persistence intact", async () => {
+    const { flushProgress, pruneTimelineForRetention } = await import("../src/lib/toolTimeline");
+    const content = "    indented code\n\n```html\n<div>" + "x".repeat(25_000) + "</div>\n```\n\n";
+    const timeline = flushProgress(createTimeline(CHAT_HOST), content);
+    expect(progressItems(timeline)[0].content === content).toBe(true);
+    const retained = pruneTimelineForRetention(timeline, 0);
+    expect(progressItems(retained)[0].content === content).toBe(true);
+    const [serialized] = serializeSessionMessages([{
+      id: CHAT_HOST.messageId, role: "assistant", content: "", status: "ready", createdAt: 1, toolTimeline: retained,
+    }]);
+    const restored = restoreSessionMessage(JSON.parse(JSON.stringify(serialized)));
+    expect(progressItems(restored.toolTimeline!)[0].content === content).toBe(true);
+  });
+
   test("large output strings are capped at ingestion", async () => {
     const { TIMELINE_STRING_CAPS } = await import("../src/lib/toolTimeline");
     let timeline = createTimeline(CHAT_HOST);

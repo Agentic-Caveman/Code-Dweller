@@ -28,6 +28,9 @@ const APP_DATA_DIRS: &[&str] = &[
     "skills",
     "skills/generated",
     "skills/sandbox",
+    "commands",
+    "plugins",
+    "plugins-data",
     "snapshots",
     "logs",
     "logs/request-captures",
@@ -55,6 +58,16 @@ pub struct CodeDwellerPaths {
     pub memory: PathBuf,
     pub knowledge: PathBuf,
     pub skills: PathBuf,
+    /// User-owned command templates (`<name>.md`, nested dirs join with `:`).
+    pub commands: PathBuf,
+    /// Installed extension packages (immutable after install).
+    pub plugins: PathBuf,
+    /// Per-plugin mutable data, separate from the immutable package files.
+    pub plugins_data: PathBuf,
+    /// Builtin skill package roots, in priority order (resource dir first so a
+    /// bundled build uses shipped packages; the source-tree path covers dev).
+    /// Scanned after user/generated skills — a user copy shadows a builtin.
+    pub builtin_skills: Vec<PathBuf>,
     pub snapshots: PathBuf,
     pub logs: PathBuf,
     pub config: PathBuf,
@@ -95,7 +108,17 @@ impl CodeDwellerPaths {
 
         let source_root = resolve_source_root()?;
 
-        Ok(Self::from_roots(data_root, source, source_root))
+        let mut paths = Self::from_roots(data_root, source, source_root);
+        // A bundled build keeps builtin skill packages under the Tauri
+        // resource dir; candidates that do not exist are skipped at scan time.
+        if let Ok(resource_dir) = app.path().resource_dir() {
+            paths.builtin_skills.insert(
+                0,
+                resource_dir.join("resources").join("skills"),
+            );
+            paths.builtin_skills.push(resource_dir.join("skills"));
+        }
+        Ok(paths)
     }
 
     /// Maintenance constructor: build the layout for a data root only, with a
@@ -114,6 +137,12 @@ impl CodeDwellerPaths {
             memory: data_root.join("memory"),
             knowledge: data_root.join("knowledge"),
             skills: data_root.join("skills"),
+            commands: data_root.join("commands"),
+            plugins: data_root.join("plugins"),
+            plugins_data: data_root.join("plugins-data"),
+            builtin_skills: vec![
+                source_root.join("src-tauri").join("resources").join("skills"),
+            ],
             snapshots: data_root.join("snapshots"),
             logs: data_root.join("logs"),
             config: data_root.join("config"),

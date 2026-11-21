@@ -98,6 +98,18 @@ fn bump_execution_permission_revision(paths: &CodeDwellerPaths) {
     }
 }
 
+/// Advance the execution permission revision for a backend-owned authority
+/// mutation while the caller ALREADY holds the launch barrier. The
+/// additional-writable-location mutations hold the barrier across their
+/// whole read-modify-write-persist (barrier -> store is the legal lock
+/// order), so they must bump the revision without re-acquiring the
+/// non-reentrant barrier.
+pub(crate) fn bump_execution_permission_revision_under_held_barrier(
+    paths: &CodeDwellerPaths,
+) {
+    bump_execution_permission_revision_unlocked(paths);
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum BrokerMode {
@@ -2493,12 +2505,12 @@ mod tests {
 
     #[test]
     fn command_scoped_git_push_display_exposes_command_cwd_without_raw_key() {
-        let raw = r"protected:external_irreversible|cwd:e:\code_dweller_tauri_dev|cmd:git push";
+        let raw = r"protected:external_irreversible|cwd:e:\sample_project|cmd:git push";
         let display = standing_display_projection(raw);
 
         assert_eq!(display.label, "External irreversible actions");
         assert_eq!(display.command.as_deref(), Some("git push"));
-        assert_eq!(display.cwd.as_deref(), Some(r"E:\code_dweller_tauri_dev"));
+        assert_eq!(display.cwd.as_deref(), Some(r"E:\sample_project"));
         let visible = serde_json::to_string(&display).unwrap();
         assert!(!visible.contains(raw));
     }

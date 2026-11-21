@@ -140,7 +140,7 @@ export interface HighlightToken {
 const documentCache = new Map<string, HighlightToken[][]>();
 const DOCUMENT_CACHE_LIMIT = 48;
 /** Past this, tokenizing costs more than the colour is worth. */
-const MAX_HIGHLIGHT_CHARS = 400_000;
+export const MAX_HIGHLIGHT_CHARS = 400_000;
 
 const pendingDocuments = new Map<string, Set<(lines: HighlightToken[][]) => void>>();
 

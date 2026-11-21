@@ -1,0 +1,622 @@
+{
+  "schemaVersion": 1,
+  "fixtureSet": "flint-c44-behavior-v1",
+  "provenance": {
+    "note": "Expectations were captured by running these binaries under a pinned UTF-8 locale, not transcribed by hand.",
+    "perTool": {
+      "nl": "GNU coreutils 8.32",
+      "paste": "GNU coreutils 8.32",
+      "comm": "GNU coreutils 8.32",
+      "rev": "util-linux 2.40.2"
+    }
+  },
+  "refusals": [
+    {
+      "id": "nl-unknown-option",
+      "builtin": "nl",
+      "args": [
+        "--bogus",
+        "one.txt"
+      ],
+      "stderr": "nl: unrecognized option '--bogus'\n"
+    },
+    {
+      "id": "paste-unknown-option",
+      "builtin": "paste",
+      "args": [
+        "--bogus",
+        "p1.txt"
+      ],
+      "stderr": "paste: unrecognized option '--bogus'\n"
+    },
+    {
+      "id": "paste-escape-unknown",
+      "builtin": "paste",
+      "args": [
+        "-d",
+        "\\q",
+        "p1.txt",
+        "p2.txt"
+      ],
+      "stderr": "paste: delimiter list contains an unsupported escape: \\q\n"
+    },
+    {
+      "id": "paste-escape-octal",
+      "builtin": "paste",
+      "args": [
+        "-d",
+        "\\101",
+        "p1.txt",
+        "p2.txt"
+      ],
+      "stderr": "paste: delimiter list contains an unsupported octal escape: \\1\n"
+    },
+    {
+      "id": "paste-escape-trailing",
+      "builtin": "paste",
+      "args": [
+        "-d",
+        "\\",
+        "p1.txt",
+        "p2.txt"
+      ],
+      "stderr": "paste: delimiter list ends with an unescaped backslash\n"
+    },
+    {
+      "id": "comm-unknown-option",
+      "builtin": "comm",
+      "args": [
+        "--bogus",
+        "a1.txt",
+        "a2.txt"
+      ],
+      "stderr": "comm: unrecognized option '--bogus'\n"
+    },
+    {
+      "id": "comm-wrong-operands",
+      "builtin": "comm",
+      "args": [
+        "a1.txt"
+      ],
+      "stderr": "comm: expected exactly two files\n"
+    },
+    {
+      "id": "rev-unknown-option",
+      "builtin": "rev",
+      "args": [
+        "--bogus",
+        "r1.txt"
+      ],
+      "stderr": "rev: unrecognized option '--bogus'\n"
+    }
+  ],
+  "files": {
+    "a1.txt": "c\na\n",
+    "a2.txt": "c\na\n",
+    "d1.txt": "b\na\n",
+    "d2.txt": "c\na\n",
+    "e1.txt": "c\na\n",
+    "e2.txt": "c\nz\n",
+    "f1.txt": "b\n",
+    "f2.txt": "b\nc\na\n",
+    "z1.txt": "z\nc\na\n",
+    "z2.txt": "z\n",
+    "s1.txt": "a\nb\n",
+    "s2.txt": "a\nb\n",
+    "one.txt": "one\n\nthree\n",
+    "two.txt": "alpha\nbeta\n",
+    "p1.txt": "1\n2\n3\n",
+    "p2.txt": "a\nb\nc\n",
+    "short.txt": "only\n",
+    "mid.txt": "p\nq\n",
+    "r1.txt": "one\ntwo\nthree\n",
+    "rb.txt": "a\n\n\nb\n",
+    "rt.txt": "x\nyz",
+    "-ba": "alpha\nbeta\n",
+    "ru.txt": "héllo\nwörld\n日本語\n"
+  },
+  "cases": [
+    {
+      "id": "comm-a-identical-unsorted",
+      "note": "identical unsorted, default",
+      "builtin": "comm",
+      "args": [
+        "a1.txt",
+        "a2.txt"
+      ],
+      "expected": {
+        "status": 0,
+        "stdout": "\t\tc\n\t\ta\n",
+        "stderr": ""
+      }
+    },
+    {
+      "id": "comm-b-check-order",
+      "note": "identical unsorted, --check-order",
+      "builtin": "comm",
+      "args": [
+        "--check-order",
+        "a1.txt",
+        "a2.txt"
+      ],
+      "expected": {
+        "status": 1,
+        "stdout": "\t\tc\n",
+        "stderr": "comm: file 1 is not in sorted order\n"
+      }
+    },
+    {
+      "id": "comm-c-nocheck-order",
+      "note": "identical unsorted, --nocheck-order",
+      "builtin": "comm",
+      "args": [
+        "--nocheck-order",
+        "a1.txt",
+        "a2.txt"
+      ],
+      "expected": {
+        "status": 0,
+        "stdout": "\t\tc\n\t\ta\n",
+        "stderr": ""
+      }
+    },
+    {
+      "id": "comm-d-unpairable-then-descent",
+      "note": "descent AFTER an unpaired line",
+      "builtin": "comm",
+      "args": [
+        "d1.txt",
+        "d2.txt"
+      ],
+      "expected": {
+        "status": 1,
+        "stdout": "b\na\n\tc\n\ta\n",
+        "stderr": "comm: file 1 is not in sorted order\ncomm: file 2 is not in sorted order\ncomm: input is not in sorted order\n"
+      }
+    },
+    {
+      "id": "comm-d2-nocheck-order",
+      "note": "same, --nocheck-order",
+      "builtin": "comm",
+      "args": [
+        "--nocheck-order",
+        "d1.txt",
+        "d2.txt"
+      ],
+      "expected": {
+        "status": 0,
+        "stdout": "b\na\n\tc\n\ta\n",
+        "stderr": ""
+      }
+    },
+    {
+      "id": "comm-e-unpairable-arrives-later",
+      "note": "descent, unpairable arrives later",
+      "builtin": "comm",
+      "args": [
+        "e1.txt",
+        "e2.txt"
+      ],
+      "expected": {
+        "status": 1,
+        "stdout": "\t\tc\na\n\tz\n",
+        "stderr": "comm: file 1 is not in sorted order\ncomm: input is not in sorted order\n"
+      }
+    },
+    {
+      "id": "comm-f-tail-descent-unequal",
+      "note": "file2 tail descent, unequal length",
+      "builtin": "comm",
+      "args": [
+        "f1.txt",
+        "f2.txt"
+      ],
+      "expected": {
+        "status": 1,
+        "stdout": "\t\tb\n\tc\n\ta\n",
+        "stderr": "comm: file 2 is not in sorted order\ncomm: input is not in sorted order\n"
+      }
+    },
+    {
+      "id": "comm-i-multi-descent-unequal",
+      "note": "file1 multi-descent, unequal length",
+      "builtin": "comm",
+      "args": [
+        "z1.txt",
+        "z2.txt"
+      ],
+      "expected": {
+        "status": 1,
+        "stdout": "\t\tz\nc\na\n",
+        "stderr": "comm: file 1 is not in sorted order\ncomm: input is not in sorted order\n"
+      }
+    },
+    {
+      "id": "comm-h-sorted-baseline",
+      "note": "sorted identical (baseline)",
+      "builtin": "comm",
+      "args": [
+        "s1.txt",
+        "s2.txt"
+      ],
+      "expected": {
+        "status": 0,
+        "stdout": "\t\ta\n\t\tb\n",
+        "stderr": ""
+      }
+    },
+    {
+      "id": "nl-a-default-blank",
+      "note": "blank line left unnumbered",
+      "builtin": "nl",
+      "args": [
+        "one.txt"
+      ],
+      "expected": {
+        "status": 0,
+        "stdout": "     1\tone\n       \n     2\tthree\n",
+        "stderr": ""
+      }
+    },
+    {
+      "id": "nl-b-ba-blanks-numbered",
+      "note": "-ba numbers blank lines too",
+      "builtin": "nl",
+      "args": [
+        "-ba",
+        "one.txt"
+      ],
+      "expected": {
+        "status": 0,
+        "stdout": "     1\tone\n     2\t\n     3\tthree\n",
+        "stderr": ""
+      }
+    },
+    {
+      "id": "nl-c-multi-file",
+      "note": "numbering continues across files",
+      "builtin": "nl",
+      "args": [
+        "one.txt",
+        "two.txt"
+      ],
+      "expected": {
+        "status": 0,
+        "stdout": "     1\tone\n       \n     2\tthree\n     3\talpha\n     4\tbeta\n",
+        "stderr": ""
+      }
+    },
+    {
+      "id": "nl-d-dashdash-operand",
+      "note": "after --, -ba is read as a filename",
+      "builtin": "nl",
+      "args": [
+        "--",
+        "-ba"
+      ],
+      "expected": {
+        "status": 0,
+        "stdout": "     1\talpha\n     2\tbeta\n",
+        "stderr": ""
+      }
+    },
+    {
+      "id": "nl-e-dashdash-flag",
+      "note": "-ba before -- still numbers blanks",
+      "builtin": "nl",
+      "args": [
+        "-ba",
+        "one.txt"
+      ],
+      "expected": {
+        "status": 0,
+        "stdout": "     1\tone\n     2\t\n     3\tthree\n",
+        "stderr": ""
+      }
+    },
+    {
+      "id": "paste-a-default",
+      "note": "default tab-delimited paste",
+      "builtin": "paste",
+      "args": [
+        "p1.txt",
+        "p2.txt"
+      ],
+      "expected": {
+        "status": 0,
+        "stdout": "1\ta\n2\tb\n3\tc\n",
+        "stderr": ""
+      }
+    },
+    {
+      "id": "paste-b-dash",
+      "note": "- pastes as many as needed",
+      "builtin": "paste",
+      "args": [
+        "-",
+        "p1.txt",
+        "p2.txt"
+      ],
+      "expected": {
+        "status": 0,
+        "stdout": "\t1\ta\n\t2\tb\n\t3\tc\n",
+        "stderr": ""
+      }
+    },
+    {
+      "id": "paste-c-serial",
+      "note": "-s collapses each input to one line",
+      "builtin": "paste",
+      "args": [
+        "-s",
+        "p1.txt",
+        "p2.txt"
+      ],
+      "expected": {
+        "status": 0,
+        "stdout": "1\t2\t3\na\tb\tc\n",
+        "stderr": ""
+      }
+    },
+    {
+      "id": "paste-d-delimiter",
+      "note": "-d single delimiter",
+      "builtin": "paste",
+      "args": [
+        "-d",
+        ":",
+        "p1.txt",
+        "p2.txt"
+      ],
+      "expected": {
+        "status": 0,
+        "stdout": "1:a\n2:b\n3:c\n",
+        "stderr": ""
+      }
+    },
+    {
+      "id": "paste-e-delim-cycling",
+      "note": "-d list cycles per column",
+      "builtin": "paste",
+      "args": [
+        "-d",
+        "ab",
+        "p1.txt",
+        "p2.txt",
+        "mid.txt"
+      ],
+      "expected": {
+        "status": 0,
+        "stdout": "1aabp\n2abbq\n3acb\n",
+        "stderr": ""
+      }
+    },
+    {
+      "id": "paste-f-serial-delim",
+      "note": "-s honours -d",
+      "builtin": "paste",
+      "args": [
+        "-s",
+        "-d",
+        ":",
+        "p1.txt",
+        "p2.txt"
+      ],
+      "expected": {
+        "status": 0,
+        "stdout": "1:2:3\na:b:c\n",
+        "stderr": ""
+      }
+    },
+    {
+      "id": "paste-g-ragged",
+      "note": "ragged: missing lines are empty fields",
+      "builtin": "paste",
+      "args": [
+        "-d",
+        ",",
+        "p1.txt",
+        "short.txt"
+      ],
+      "expected": {
+        "status": 0,
+        "stdout": "1,only\n2,\n3,\n",
+        "stderr": ""
+      }
+    },
+    {
+      "id": "paste-h-serial-ragged",
+      "note": "-s with ragged inputs",
+      "builtin": "paste",
+      "args": [
+        "-s",
+        "-d",
+        ",",
+        "p1.txt",
+        "short.txt"
+      ],
+      "expected": {
+        "status": 0,
+        "stdout": "1,2,3\nonly\n",
+        "stderr": ""
+      }
+    },
+    {
+      "id": "paste-i-empty-delim",
+      "note": "-d '' yields empty separators",
+      "builtin": "paste",
+      "args": [
+        "-d",
+        "",
+        "p1.txt",
+        "p2.txt"
+      ],
+      "expected": {
+        "status": 0,
+        "stdout": "1a\n2b\n3c\n",
+        "stderr": ""
+      }
+    },
+    {
+      "id": "paste-j-empty-serial",
+      "note": "-s with an empty delimiter list",
+      "builtin": "paste",
+      "args": [
+        "-s",
+        "-d",
+        "",
+        "p1.txt",
+        "p2.txt"
+      ],
+      "expected": {
+        "status": 0,
+        "stdout": "123\nabc\n",
+        "stderr": ""
+      }
+    },
+    {
+      "id": "paste-k-d-consumes-file",
+      "note": "-d consumes the next operand",
+      "builtin": "paste",
+      "args": [
+        "-d",
+        "p1.txt",
+        "p2.txt"
+      ],
+      "expected": {
+        "status": 0,
+        "stdout": "a\nb\nc\n",
+        "stderr": ""
+      }
+    },
+    {
+      "id": "paste-l-escape-tab",
+      "note": "r-d '\\t' expands to a tab",
+      "builtin": "paste",
+      "args": [
+        "-d",
+        "\\t",
+        "p1.txt",
+        "p2.txt"
+      ],
+      "expected": {
+        "status": 0,
+        "stdout": "1\ta\n2\tb\n3\tc\n",
+        "stderr": ""
+      }
+    },
+    {
+      "id": "paste-m-escape-newline",
+      "note": "r-d '\\n' expands to a newline",
+      "builtin": "paste",
+      "args": [
+        "-d",
+        "\\n",
+        "p1.txt",
+        "p2.txt"
+      ],
+      "expected": {
+        "status": 0,
+        "stdout": "1\na\n2\nb\n3\nc\n",
+        "stderr": ""
+      }
+    },
+    {
+      "id": "paste-n-escape-mixed",
+      "note": "rmixed literal and \\t delimiters",
+      "builtin": "paste",
+      "args": [
+        "-d",
+        "a\\nb",
+        "p1.txt",
+        "p2.txt"
+      ],
+      "expected": {
+        "status": 0,
+        "stdout": "1aa\n2ab\n3ac\n",
+        "stderr": ""
+      }
+    },
+    {
+      "id": "rev-a-default",
+      "note": "reverse characters within each line",
+      "builtin": "rev",
+      "args": [
+        "r1.txt"
+      ],
+      "expected": {
+        "status": 0,
+        "stdout": "eno\nowt\neerht\n",
+        "stderr": ""
+      }
+    },
+    {
+      "id": "rev-b-multi-file",
+      "note": "per-line reversal across several inputs",
+      "builtin": "rev",
+      "args": [
+        "r1.txt",
+        "one.txt"
+      ],
+      "expected": {
+        "status": 0,
+        "stdout": "eno\nowt\neerht\neno\n\neerht\n",
+        "stderr": ""
+      }
+    },
+    {
+      "id": "rev-c-unicode",
+      "note": "multibyte characters reverse as characters",
+      "builtin": "rev",
+      "args": [
+        "ru.txt"
+      ],
+      "expected": {
+        "status": 0,
+        "stdout": "olléh\ndlröw\n語本日\n",
+        "stderr": ""
+      }
+    },
+    {
+      "id": "rev-d-blank-lines",
+      "note": "blank lines are preserved",
+      "builtin": "rev",
+      "args": [
+        "rb.txt"
+      ],
+      "expected": {
+        "status": 0,
+        "stdout": "a\n\n\nb\n",
+        "stderr": ""
+      }
+    },
+    {
+      "id": "rev-e-unterminated",
+      "note": "unterminated final line stays unterminated",
+      "builtin": "rev",
+      "args": [
+        "rt.txt"
+      ],
+      "expected": {
+        "status": 0,
+        "stdout": "x\nzy",
+        "stderr": ""
+      }
+    },
+    {
+      "id": "rev-f-mixed-inputs",
+      "note": "all three shapes across several inputs",
+      "builtin": "rev",
+      "args": [
+        "rb.txt",
+        "ru.txt",
+        "rt.txt"
+      ],
+      "expected": {
+        "status": 0,
+        "stdout": "a\n\n\nb\nolléh\ndlröw\n語本日\nx\nzy",
+        "stderr": ""
+      }
+    }
+  ]
+}

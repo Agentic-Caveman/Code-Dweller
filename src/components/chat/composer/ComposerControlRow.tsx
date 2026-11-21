@@ -28,7 +28,7 @@ export function ComposerControlRow({ mode: forcedMode, permission, root, reasoni
       <div data-composer-external-controls="true" className="flex min-w-0 items-center justify-between gap-1 px-2">
         <div className="flex min-w-0 items-center gap-1">
           <ControlShell mode={mode} icon={<Shield size={12} />} label="Permissions">{permission}</ControlShell>
-          <ControlShell mode={mode} icon={<Folder size={12} />} label="Project root">{root}</ControlShell>
+          <ControlShell mode={mode} icon={<Folder size={12} />} label="Project folder">{root}</ControlShell>
         </div>
         <div className="flex min-w-0 items-center justify-end gap-1">
           <ControlShell mode={mode} icon={<Brain size={12} />} label="Reasoning" dataKey="reasoning-control">{reasoning}</ControlShell>

@@ -18,6 +18,30 @@ pub const EXECUTION_EVENT_NAME: &str = "execution-event";
 pub const RUNTIME_EVENT_SCHEMA_VERSION: u32 = 1;
 pub const MAX_PROVENANCE_PREVIEW_CHARS: usize = 512;
 
+// A model failure after a visible token or an initiated tool call cannot
+// safely be replayed as a fresh request. The model may have made progress or
+// a tool may have mutated external state. Pulse fallback consumes this marker
+// and fails closed until a resumable checkpoint is available.
+fn scheduled_tool_activity() -> &'static Mutex<HashMap<String, bool>> {
+    static STARTED: OnceLock<Mutex<HashMap<String, bool>>> = OnceLock::new();
+    STARTED.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub(crate) fn register_scheduled_request_tool_activity(request_id: &str) {
+    scheduled_tool_activity().lock().unwrap().insert(request_id.to_string(), false);
+}
+
+pub(crate) fn note_scheduled_model_progress(request_id: &str) {
+    let mut tracked = scheduled_tool_activity().lock().unwrap();
+    if let Some(active) = tracked.get_mut(request_id) {
+        *active = true;
+    }
+}
+
+pub(crate) fn take_scheduled_tool_activity(request_id: &str) -> bool {
+    scheduled_tool_activity().lock().unwrap().remove(request_id).unwrap_or(false)
+}
+
 // ---------------------------------------------------------------------------
 // Per-run monotonic sequence (TIMELINE-ORDER-001)
 //
@@ -687,6 +711,8 @@ pub enum ExecutionEventType {
     BrowserSnapshotCaptured,
     #[serde(rename = "chatPlaintextSecretApproved")]
     ChatPlaintextSecretApproved,
+    #[serde(rename = "chatSecretFalsePositiveReviewed")]
+    ChatSecretFalsePositiveReviewed,
     #[serde(rename = "codeWritten")]
     CodeWritten,
     #[serde(rename = "commandRan")]
@@ -739,6 +765,10 @@ pub enum ExecutionEventType {
     HintTriggered,
     #[serde(rename = "modelLoaded")]
     ModelLoaded,
+    /// Auditable model transition. Recorded independently of model-visible
+    /// conversation text so a switch never changes the agent's instructions.
+    #[serde(rename = "modelSwitched")]
+    ModelSwitched,
     #[serde(rename = "modelPlacement")]
     ModelPlacement,
     #[serde(rename = "modelRequestPrepared")]
@@ -762,6 +792,10 @@ pub enum ExecutionEventType {
     /// bodies and auth/transport material are never present.
     #[serde(rename = "subscriptionStreamRecovery")]
     SubscriptionStreamRecovery,
+    /// Typed provider-outage recovery on the ordinary chat-completions lane.
+    /// Retries the current uncommitted model pass, never completed tool rounds.
+    #[serde(rename = "providerPassRecovery")]
+    ProviderPassRecovery,
     /// A regenerated model pass re-announced a provider call_id that an
     /// earlier round of the same turn already reached terminal state for. The
     /// committed result is authoritative; the duplicate was suppressed at the
@@ -944,6 +978,18 @@ pub enum ExecutionEventType {
     ToolWorkspaceCheckpointSkipped,
     #[serde(rename = "sessionCompactionRequired")]
     SessionCompactionRequired,
+    #[serde(rename = "skillInvoked")]
+    SkillInvoked,
+    #[serde(rename = "extensionInstalled")]
+    ExtensionInstalled,
+    #[serde(rename = "extensionUpdated")]
+    ExtensionUpdated,
+    #[serde(rename = "extensionUninstalled")]
+    ExtensionUninstalled,
+    #[serde(rename = "extensionStateChanged")]
+    ExtensionStateChanged,
+    #[serde(rename = "hookExecuted")]
+    HookExecuted,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -959,6 +1005,19 @@ pub fn emit_execution_event<R: tauri::Runtime>(
     paths: &CodeDwellerPaths,
     event: &ExecutionEvent,
 ) -> CommandResult<()> {
+    if matches!(event.event_type,
+        ExecutionEventType::ToolCallStarted
+        | ExecutionEventType::ToolExecuted
+        | ExecutionEventType::CodeWritten
+        | ExecutionEventType::CommandRan
+    ) {
+        if let Some(request_id) = execution_event_run_id(&event.payload) {
+            let mut tracked = scheduled_tool_activity().lock().unwrap();
+            if let Some(active) = tracked.get_mut(request_id) {
+                *active = true;
+            }
+        }
+    }
     // Stamp the per-run sequence (TIMELINE-ORDER-001) so the frontend can order
     // this event against the inference-token stream for the same run.
     let mut value = serde_json::to_value(event)
@@ -980,6 +1039,15 @@ pub fn emit_execution_event<R: tauri::Runtime>(
 
     if is_durable_execution_event_value(&value) {
         append_daily_log_line(paths, &value)?;
+    }
+    // A compact per-session index avoids rescanning megabytes of unrelated
+    // runtime logs whenever a user opens a chat. The daily log remains the
+    // independent audit source of truth; this is its reloadable projection.
+    if event.event_type == ExecutionEventType::ModelSwitched {
+        let session_id = value.get("sessionId").and_then(Value::as_str)
+            .ok_or_else(|| CommandError::ExecutionLogWriteFailed("modelSwitched missing sessionId".to_string()))?;
+        let _ = crate::sessions::session_path(paths, session_id)?;
+        append_json_line(&paths.logs.join(format!("model-switch-{}.jsonl", session_id)), &value, "model switch history")?;
     }
     if event.event_type == ExecutionEventType::ToolExecuted {
         crate::run_evidence::record_command_effect_event(paths, &value).map_err(|error| {
@@ -1012,6 +1080,105 @@ pub fn emit_execution_event<R: tauri::Runtime>(
         eprintln!("[execution-stream] renderer event delivery failed after durable record: {error}");
     }
     Ok(())
+}
+
+/// Record an in-session model transition when the session's Autonomous/FAFO
+/// posture waives the interactive model-change dialog. The previous model and
+/// permission mode are read from durable session state, not asserted by the
+/// renderer. This is provenance only: it grants no new execution authority.
+#[tauri::command]
+pub fn execution_record_autonomous_model_switch(
+    app: tauri::AppHandle,
+    paths: tauri::State<'_, CodeDwellerPaths>,
+    session_id: String,
+    to_model_id: String,
+    to_reasoning_effort: Option<String>,
+    request_id: String,
+) -> CommandResult<bool> {
+    if session_id.trim().is_empty() || to_model_id.trim().is_empty() || request_id.trim().is_empty() {
+        return Err(CommandError::ExecutionLogWriteFailed("model switch provenance requires session, model and request ids".to_string()));
+    }
+    let mode = crate::sessions::session_permission_mode(&paths, &session_id)?;
+    if mode != "autonomous" && mode != "fafo" {
+        return Ok(false);
+    }
+    let bindings = crate::sessions::stored_session_bindings(&paths, &session_id);
+    let Some(from_model_id) = bindings.stamp_model_id.filter(|id| !id.trim().is_empty() && id != &to_model_id) else {
+        return Ok(false);
+    };
+    emit_execution_event(&app, &paths, &ExecutionEvent {
+        event_type: ExecutionEventType::ModelSwitched,
+        payload: json!({
+            "sessionId": session_id,
+            "requestId": request_id,
+            "executionId": request_id,
+            "fromModelId": from_model_id,
+            "toModelId": to_model_id,
+            "fromReasoningEffort": bindings.caveman_reasoning_effort,
+            "toReasoningEffort": to_reasoning_effort,
+            "initiator": mode,
+            "reason": "in_session_model_change_auto_authorized",
+            "timestamp": Local::now().to_rfc3339(),
+        }),
+    })?;
+    Ok(true)
+}
+
+/// Session-scoped replay of durable model-transition provenance. This powers
+/// the ordinary chat timeline after restart, rather than relying on an event
+/// that the frontend might have missed while the app was closed. No model
+/// messages or editable session transcript records are added by this query.
+#[tauri::command]
+pub fn execution_model_switch_history(
+    paths: tauri::State<'_, CodeDwellerPaths>,
+    session_id: String,
+) -> CommandResult<Vec<Value>> {
+    model_switch_history_for_paths(paths.inner(), &session_id)
+}
+
+fn model_switch_history_for_paths(paths: &CodeDwellerPaths, session_id: &str) -> CommandResult<Vec<Value>> {
+    // Validate the requested session identity through the existing session
+    // path contract; arbitrary log/search paths are never accepted from UI.
+    let _ = crate::sessions::session_path(paths, session_id)?;
+    let file = match File::open(paths.logs.join(format!("model-switch-{}.jsonl", session_id))) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(CommandError::ExecutionLogWriteFailed(format!("read model-switch provenance: {error}"))),
+    };
+    let mut matches = Vec::new();
+    for line in BufReader::new(file).lines().map_while(Result::ok) {
+        let Ok(value) = serde_json::from_str::<Value>(&line) else { continue; };
+        if value.get("type").and_then(Value::as_str) == Some("modelSwitched")
+            && value.get("sessionId").and_then(Value::as_str) == Some(session_id)
+        {
+            matches.push(value);
+            if matches.len() > 200 {
+                matches.remove(0);
+            }
+        }
+    }
+    Ok(matches)
+}
+
+#[cfg(test)]
+mod model_switch_history_tests {
+    use super::*;
+
+    #[test]
+    fn model_switch_history_is_session_scoped_durable_and_does_not_scan_daily_logs() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = CodeDwellerPaths::from_roots(root.path().to_path_buf(), "test".to_string(), root.path().to_path_buf());
+        fs::create_dir_all(&paths.logs).unwrap();
+        let indexed = paths.logs.join("model-switch-sess-primary.jsonl");
+        let switch = json!({"type":"modelSwitched", "sessionId":"sess-primary", "fromModelId":"one", "toModelId":"two", "timestamp":"2026-11-08T12:00:00Z"});
+        append_json_line(&indexed, &switch, "test switch history").unwrap();
+        append_json_line(&paths.logs.join("execution-2026-11-08.log"), &json!({
+            "type":"modelSwitched", "sessionId":"sess-other", "toModelId":"ignored"
+        }), "unrelated daily log").unwrap();
+        let history = model_switch_history_for_paths(&paths, "sess-primary").unwrap();
+        assert_eq!(history, vec![switch]);
+        assert!(model_switch_history_for_paths(&paths, "sess-other").unwrap().is_empty());
+    }
 }
 
 /// Allocate the durable sequence before a plan lifecycle event reaches either
@@ -1207,6 +1374,76 @@ pub fn execution_tool_call_detail(
     }
 }
 
+/// Human-facing, session-scoped and bounded access to the exact *post-policy*
+/// tool output. The chat timeline keeps small summaries, but the user must not
+/// lose the original result merely because the display projection was capped.
+/// Never use a raw pre-policy record or return a different session's evidence.
+#[tauri::command]
+pub fn execution_tool_call_output_page(
+    paths: tauri::State<'_, CodeDwellerPaths>,
+    session_id: String,
+    tool_call_id: String,
+    offset: usize,
+) -> CommandResult<Value> {
+    let record = match lookup_tool_call_evidence_for_session(&paths, &tool_call_id, &session_id)
+        .map_err(CommandError::SerializationFailed)?
+    {
+        ToolCallLookup::Found(record) => record,
+        ToolCallLookup::Incomplete => return Ok(json!({"found": false, "reason": "incomplete"})),
+        ToolCallLookup::NotFoundInWindow => return Ok(json!({"found": false, "reason": "not_found"})),
+    };
+    retained_tool_output_page(&record, &session_id, offset)
+        .map_err(CommandError::SerializationFailed)
+}
+
+fn retained_tool_output_page(
+    record: &Value,
+    session_id: &str,
+    offset: usize,
+) -> Result<Value, String> {
+    const PAGE_CHARS: usize = 64 * 1024;
+    // Legacy display-only records do not establish this boundary and must not
+    // be used to retrieve purported full output.
+    if record.get("type").and_then(Value::as_str) != Some("toolEvidenceRecorded") {
+        return Ok(json!({"found": false, "reason": "no_exact_evidence"}));
+    }
+    let owner = record.pointer("/provenance/sessionId").and_then(Value::as_str);
+    if owner != Some(session_id) {
+        return Err("tool output does not belong to the requested session".to_string());
+    }
+    let output = record.pointer("/result/output").unwrap_or(&Value::Null);
+    let is_command = record.pointer("/result/toolName").and_then(Value::as_str) == Some("run_command");
+    // A command is read as its actual stdout/stderr rather than dumping the
+    // wrapper JSON in the output viewer. Other tools retain structured JSON.
+    // This remains the exact post-policy output, never a raw subprocess pipe.
+    let stdout = if is_command { output.get("stdout").and_then(Value::as_str) } else { None };
+    let stderr = if is_command { output.get("stderr").and_then(Value::as_str) } else { None };
+    let body = match (stdout, stderr) {
+        (Some(stdout), Some(stderr)) if !stdout.is_empty() && !stderr.is_empty() =>
+            format!(
+                "stdout:\n{stdout}{}stderr:\n{stderr}",
+                if stdout.ends_with('\n') { "" } else { "\n" }
+            ),
+        (Some(stdout), _) if !stdout.is_empty() => stdout.to_string(),
+        (_, Some(stderr)) if !stderr.is_empty() => stderr.to_string(),
+        _ => if let Some(text) = output.as_str() {
+            text.to_string()
+        } else {
+            serde_json::to_string_pretty(output).map_err(|error| error.to_string())?
+        },
+    };
+    let total = body.chars().count();
+    let content: String = body.chars().skip(offset).take(PAGE_CHARS).collect();
+    let next = offset.saturating_add(content.chars().count());
+    Ok(json!({
+        "found": true,
+        "content": content,
+        "offset": offset,
+        "totalChars": total,
+        "nextOffset": if next < total { Some(next) } else { None },
+    }))
+}
+
 /// Distinguishes *why* a tool call's recorded evidence is unavailable, per
 /// docs/specs/tool-evidence-provenance-and-continuity.md §6.2: a bare "not
 /// found" must never be indistinguishable, to the model, from "this call
@@ -1220,21 +1457,73 @@ pub enum ToolCallLookup {
     /// `toolExecuted` completion was ever logged — the call started and
     /// never finished (crash, transport failure, still in flight).
     Incomplete,
-    /// No record of this id exists anywhere in the retained logs. The
+    /// No record of this id exists in the searched owner scope and retained logs. The
     /// daily-log backend has no retention index, so it can never claim that a
     /// missing id definitely existed and aged out — only that it is absent.
     NotFoundInWindow,
 }
 
-/// Scan of all retained daily execution logs for a `toolCallId`, newest-first.
-/// Shared by the `execution_tool_call_detail` IPC command (UI expand-on-demand)
-/// and the `read_tool_output` model-facing tool (§6.2) so both read the same
-/// durable store rather than maintaining separate lookup paths.
+#[derive(Clone, Copy)]
+enum ToolCallLookupScope<'a> {
+    Global,
+    Session(&'a str),
+    Caller {
+        session_id: &'a str,
+        request_id: Option<&'a str>,
+        agent_id: Option<&'a str>,
+    },
+}
+
+/// Global compatibility lookup for id-only evidence consumers. User-visible
+/// result reads should use one of the scoped wrappers below.
 pub fn lookup_tool_call_evidence(
     paths: &CodeDwellerPaths,
     tool_call_id: &str,
 ) -> Result<ToolCallLookup, String> {
-    lookup_tool_call_evidence_mode(paths, tool_call_id, true)
+    lookup_tool_call_evidence_mode(paths, tool_call_id, true, ToolCallLookupScope::Global)
+}
+
+/// Shared session-scoped lookup used by the full-output UI and model reader.
+pub(crate) fn lookup_tool_call_evidence_for_session(
+    paths: &CodeDwellerPaths,
+    tool_call_id: &str,
+    session_id: &str,
+) -> Result<ToolCallLookup, String> {
+    let session_id = session_id.trim();
+    if session_id.is_empty() {
+        return Err("invalid session id".to_string());
+    }
+    lookup_tool_call_evidence_mode(
+        paths,
+        tool_call_id,
+        true,
+        ToolCallLookupScope::Session(session_id),
+    )
+}
+
+/// Model reads use trusted caller metadata. Main callers can retrieve their
+/// session history; workers are additionally tied to their agent or request.
+pub(crate) fn lookup_tool_call_evidence_for_caller(
+    paths: &CodeDwellerPaths,
+    tool_call_id: &str,
+    session_id: &str,
+    request_id: Option<&str>,
+    agent_id: Option<&str>,
+) -> Result<ToolCallLookup, String> {
+    let session_id = session_id.trim();
+    if session_id.is_empty() {
+        return Err("invalid session id".to_string());
+    }
+    lookup_tool_call_evidence_mode(
+        paths,
+        tool_call_id,
+        true,
+        ToolCallLookupScope::Caller {
+            session_id,
+            request_id: request_id.map(str::trim).filter(|value| !value.is_empty()),
+            agent_id: agent_id.map(str::trim).filter(|value| !value.is_empty()),
+        },
+    )
 }
 
 /// Display-only compatibility lookup. It intentionally ignores the exact
@@ -1245,7 +1534,7 @@ pub(crate) fn lookup_tool_call_display_evidence(
     paths: &CodeDwellerPaths,
     tool_call_id: &str,
 ) -> Result<ToolCallLookup, String> {
-    lookup_tool_call_evidence_mode(paths, tool_call_id, false)
+    lookup_tool_call_evidence_mode(paths, tool_call_id, false, ToolCallLookupScope::Global)
 }
 
 /// Durable workspace-relative paths that Code Dweller observed this session family
@@ -1283,6 +1572,10 @@ pub(crate) fn code_written_paths_for_sessions(
             Err(_) => continue,
         };
         for line in BufReader::new(file).lines().flatten() {
+            // Most retained runtime log records are unrelated, often with
+            // large payloads. Only decode JSON containing this event token;
+            // the existing parsed type check below is still authoritative.
+            if !line.contains("\"codeWritten\"") { continue; }
             let Ok(value) = serde_json::from_str::<Value>(&line) else {
                 continue;
             };
@@ -1315,6 +1608,93 @@ pub(crate) fn code_written_paths_for_sessions(
         }
     }
     Ok(written)
+}
+
+/// Successful native file mutations, attributed to the backend execution
+/// session rather than to an untrusted model-supplied path/description.
+/// Historical native worker edits predate CodeWritten's Code Mode projection;
+/// their durable toolExecuted evidence is the migration-free provenance.
+#[derive(Debug, Clone)]
+pub(crate) struct SourceFileEditEvidence {
+    pub(crate) session_id: String,
+    pub(crate) before_sha256: Option<String>,
+    pub(crate) after_sha256: Option<String>,
+}
+
+pub(crate) fn source_file_edits_for_workspace(
+    paths: &CodeDwellerPaths,
+    root: &std::path::Path,
+) -> Result<std::collections::BTreeMap<String, Vec<SourceFileEditEvidence>>, String> {
+    let entries = match fs::read_dir(&paths.logs) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Default::default()),
+        Err(error) => return Err(format!("read execution logs: {error}")),
+    };
+    let mut logs = entries
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|path| path.file_name().and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("execution-") && name.ends_with(".log")))
+        .collect::<Vec<_>>();
+    logs.sort();
+    let root_text = root.to_string_lossy().replace('\\', "/");
+    let root_text = root_text.strip_prefix("//?/").unwrap_or(&root_text).trim_end_matches('/');
+    let mut edits = std::collections::BTreeMap::<String, Vec<SourceFileEditEvidence>>::new();
+    for log in logs {
+        let file = File::open(&log).map_err(|error| format!("read {}: {error}", log.display()))?;
+        for line in BufReader::new(file).lines() {
+            let line = line.map_err(|error| format!("read {}: {error}", log.display()))?;
+            if !line.contains("\"type\":\"toolExecuted\"") { continue; }
+            if !["\"edit_file\"", "\"write_file\"", "\"write_file_chunked\"", "\"apply_patch\""]
+                .iter().any(|name| line.contains(name)) { continue; }
+            let Ok(value) = serde_json::from_str::<Value>(&line) else { continue };
+            if value.get("type").and_then(Value::as_str) != Some("toolExecuted")
+                || value.get("ok").and_then(Value::as_bool) != Some(true)
+                || value.get("status").and_then(Value::as_str) != Some("success")
+                || !matches!(value.get("toolName").and_then(Value::as_str),
+                    Some("edit_file" | "write_file" | "write_file_chunked" | "apply_patch"))
+            {
+                continue;
+            }
+            let Some(session_id) = value.get("sessionId").and_then(Value::as_str)
+                .filter(|id| !id.trim().is_empty()) else { continue };
+            let semantics = value.get("semanticsView");
+            let output = value.get("output");
+            let raw = semantics.filter(|s| s.get("kind").and_then(Value::as_str) == Some("fileEdit"))
+                .and_then(|s| s.get("path").and_then(Value::as_str))
+                .or_else(|| output.and_then(|out| out.get("path").and_then(Value::as_str)));
+            let Some(raw) = raw else { continue };
+            // Only real filesystem paths under the selected project qualify.
+            // Never convert a redacted, synthetic, or relative model preview
+            // into ownership evidence.
+            let clean = raw.replace('\\', "/");
+            let clean = clean.strip_prefix("//?/").unwrap_or(&clean);
+            let prefix = format!("{root_text}/");
+            #[cfg(windows)]
+            let inside = clean.to_ascii_lowercase().starts_with(&prefix.to_ascii_lowercase());
+            #[cfg(not(windows))]
+            let inside = clean.starts_with(&prefix);
+            if !inside { continue; }
+            let relative = &clean[prefix.len()..];
+            if relative.is_empty() || relative.split('/').any(|part| part == "." || part == "..")
+                || super::code_mode::path_inside_root(root, relative).is_err()
+            {
+                continue;
+            }
+            let fingerprint = |field: &str| -> Option<String> {
+                output.and_then(|out| out.get(field))
+                    .and_then(|side| side.get("sha256"))
+                    .and_then(Value::as_str)
+                    .filter(|hash| hash.len() == 64 && hash.bytes().all(|c| c.is_ascii_hexdigit()))
+                    .map(|hash| hash.to_ascii_lowercase())
+            };
+            edits.entry(relative.replace('\\', "/")).or_default().push(SourceFileEditEvidence {
+                session_id: session_id.to_string(),
+                before_sha256: fingerprint("before"),
+                after_sha256: fingerprint("after"),
+            });
+        }
+    }
+    Ok(edits)
 }
 
 /// Enumerate the durable evidence records for one session.  The run Sources
@@ -1428,6 +1808,7 @@ fn lookup_tool_call_evidence_mode(
     paths: &CodeDwellerPaths,
     tool_call_id: &str,
     prefer_exact: bool,
+    scope: ToolCallLookupScope<'_>,
 ) -> Result<ToolCallLookup, String> {
     let tool_call_id = tool_call_id.trim();
     if tool_call_id.is_empty() || tool_call_id.len() > 200 {
@@ -1464,7 +1845,7 @@ fn lookup_tool_call_evidence_mode(
                 continue;
             };
             let line_id = value.get("toolCallId").and_then(Value::as_str);
-            if line_id != Some(tool_call_id) {
+            if line_id != Some(tool_call_id) || !record_matches_lookup_scope(&value, scope) {
                 continue;
             }
             match value.get("type").and_then(Value::as_str) {
@@ -1488,6 +1869,32 @@ fn lookup_tool_call_evidence_mode(
     } else {
         ToolCallLookup::NotFoundInWindow
     })
+}
+
+fn record_field<'a>(record: &'a Value, name: &str) -> Option<&'a str> {
+    record
+        .get("provenance")
+        .and_then(|provenance| provenance.get(name))
+        .and_then(Value::as_str)
+        .or_else(|| record.get(name).and_then(Value::as_str))
+        .or_else(|| record.get("result").and_then(|result| result.get(name)).and_then(Value::as_str))
+}
+
+fn record_matches_lookup_scope(record: &Value, scope: ToolCallLookupScope<'_>) -> bool {
+    match scope {
+        ToolCallLookupScope::Global => true,
+        ToolCallLookupScope::Session(session_id) => record_field(record, "sessionId") == Some(session_id),
+        ToolCallLookupScope::Caller { session_id, request_id, agent_id } => {
+            if record_field(record, "sessionId") != Some(session_id) {
+                return false;
+            }
+            match record_field(record, "agentId") {
+                Some(record_agent_id) => Some(record_agent_id) == agent_id,
+                None if agent_id.is_none() => true,
+                None => request_id.is_some() && record_field(record, "requestId") == request_id,
+            }
+        }
+    }
 }
 
 pub fn current_daily_log_path(paths: &CodeDwellerPaths) -> std::path::PathBuf {
@@ -2385,6 +2792,141 @@ mod seq_tests {
             other => panic!("expected Found, got {other:?}"),
         }
         let _ = fs::remove_dir_all(&paths.data_root);
+    }
+
+    #[test]
+    fn session_scoped_output_lookup_disambiguates_reused_tool_call_ids() {
+        let paths = temp_paths("reused-tool-call-id");
+        append_daily_log_line(
+            &paths,
+            &json!({
+                "type": "toolEvidenceRecorded",
+                "toolCallId": "call-reused",
+                "provenance": { "sessionId": "session-a", "requestId": "request-a" },
+                "result": { "toolName": "read_file", "output": "session-a output" },
+            }),
+        )
+        .unwrap();
+        append_daily_log_line(
+            &paths,
+            &json!({
+                "type": "toolEvidenceRecorded",
+                "toolCallId": "call-reused",
+                "provenance": { "sessionId": "session-b", "requestId": "request-b" },
+                "result": { "toolName": "read_file", "output": "session-b output" },
+            }),
+        )
+        .unwrap();
+
+        let page_a = (|| match lookup_tool_call_evidence_for_session(&paths, "call-reused", "session-a")? {
+            ToolCallLookup::Found(record) => retained_tool_output_page(&record, "session-a", 0),
+            other => Err(format!("expected Found, got {other:?}")),
+        })();
+        let page_b = (|| match lookup_tool_call_evidence_for_session(&paths, "call-reused", "session-b")? {
+            ToolCallLookup::Found(record) => retained_tool_output_page(&record, "session-b", 0),
+            other => Err(format!("expected Found, got {other:?}")),
+        })();
+        let unauthorized = lookup_tool_call_evidence_for_session(&paths, "call-reused", "session-c").unwrap();
+        let _ = fs::remove_dir_all(&paths.data_root);
+
+        assert_eq!(page_a.unwrap()["content"], "session-a output");
+        assert_eq!(page_b.unwrap()["content"], "session-b output");
+        assert!(matches!(unauthorized, ToolCallLookup::NotFoundInWindow));
+    }
+
+    #[test]
+    fn caller_scoped_lookup_preserves_main_and_tagged_worker_history() {
+        let paths = temp_paths("caller-tool-output-history");
+        append_daily_log_line(
+            &paths,
+            &json!({
+                "type": "toolEvidenceRecorded",
+                "toolCallId": "call-main-history",
+                "provenance": { "sessionId": "session-a", "requestId": "request-old" },
+                "result": { "toolName": "read_file", "output": "old main output" },
+            }),
+        )
+        .unwrap();
+        append_daily_log_line(
+            &paths,
+            &json!({
+                "type": "toolEvidenceRecorded",
+                "toolCallId": "call-worker-history",
+                "provenance": {
+                    "sessionId": "session-a",
+                    "requestId": "worker-request-old",
+                    "agentId": "worker-a"
+                },
+                "result": { "toolName": "read_file", "output": "old worker output" },
+            }),
+        )
+        .unwrap();
+        append_daily_log_line(
+            &paths,
+            &json!({
+                "type": "toolEvidenceRecorded",
+                "toolCallId": "call-worker-untagged",
+                "provenance": { "sessionId": "session-a", "requestId": "worker-request-old" },
+                "result": { "toolName": "read_file", "output": "untagged worker output" },
+            }),
+        )
+        .unwrap();
+
+        let main_history = lookup_tool_call_evidence_for_caller(
+            &paths, "call-main-history", "session-a", Some("request-current"), None,
+        ).unwrap();
+        let same_worker_history = lookup_tool_call_evidence_for_caller(
+            &paths, "call-worker-history", "session-a", Some("worker-request-current"), Some("worker-a"),
+        ).unwrap();
+        let other_worker = lookup_tool_call_evidence_for_caller(
+            &paths, "call-worker-history", "session-a", Some("worker-request-current"), Some("worker-b"),
+        ).unwrap();
+        let untagged_other_request = lookup_tool_call_evidence_for_caller(
+            &paths, "call-worker-untagged", "session-a", Some("worker-request-current"), Some("worker-a"),
+        ).unwrap();
+        let _ = fs::remove_dir_all(&paths.data_root);
+
+        assert!(matches!(main_history, ToolCallLookup::Found(_)));
+        assert!(matches!(same_worker_history, ToolCallLookup::Found(_)));
+        assert!(matches!(other_worker, ToolCallLookup::NotFoundInWindow));
+        assert!(matches!(untagged_other_request, ToolCallLookup::NotFoundInWindow));
+    }
+
+    #[test]
+    fn retained_output_pages_are_owner_scoped_and_recover_beyond_chat_summary_cap() {
+        let text = "x".repeat(80_000);
+        let record = json!({
+            "type": "toolEvidenceRecorded",
+            "provenance": { "sessionId": "owning-session" },
+            "result": { "output": text },
+        });
+        assert!(retained_tool_output_page(&record, "wrong-session", 0).is_err());
+        let first = retained_tool_output_page(&record, "owning-session", 0).unwrap();
+        assert_eq!(first["found"], true);
+        assert_eq!(first["content"].as_str().unwrap().len(), 64 * 1024);
+        assert_eq!(first["totalChars"], 80_000);
+        assert_eq!(first["nextOffset"], 64 * 1024);
+        let second = retained_tool_output_page(&record, "owning-session", 64 * 1024).unwrap();
+        assert_eq!(second["content"].as_str().unwrap().len(), 80_000 - 64 * 1024);
+        assert!(second["nextOffset"].is_null());
+        let legacy = json!({"type": "toolExecuted", "outputView": {"stdout": "x"}});
+        assert_eq!(retained_tool_output_page(&legacy, "owning-session", 0).unwrap()["reason"], "no_exact_evidence");
+        let command = json!({
+            "type": "toolEvidenceRecorded",
+            "provenance": { "sessionId": "owning-session" },
+            "result": {
+                "toolName": "run_command",
+                "output": {
+                    "stdout": "test one ... ok\n",
+                    "stderr": "test two ... FAILED\n",
+                    "exitCode": 101
+                }
+            }
+        });
+        assert_eq!(
+            retained_tool_output_page(&command, "owning-session", 0).unwrap()["content"],
+            "stdout:\ntest one ... ok\nstderr:\ntest two ... FAILED\n",
+        );
     }
 
     #[test]

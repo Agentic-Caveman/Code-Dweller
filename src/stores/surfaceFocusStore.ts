@@ -5,13 +5,21 @@ import {
   chatHistoryStoreForSessionId,
   createChatHistoryStore,
   findChatHistoryStore,
+  ensureUiModelActionSessionId,
   subscribeToChatHistoryRegistry,
   uiModelActionSessionId,
   type ChatHistoryStoreHook,
 } from "./chatHistoryStore";
 import { createCodeModeStore, type CodeModeStoreHook } from "./codeModeStore";
 import { useSessionUiStore } from "./sessionUiStore";
-import { useWorkspaceLayoutStore } from "./workspaceLayoutStore";
+import {
+  WORKSTATION_LAYOUT_ID,
+  defaultWorkspaceLayout,
+  sessionSurfaceRoutingId,
+  useWorkspaceLayoutStore,
+  workspaceGroups,
+  workspaceSurfaces,
+} from "./workspaceLayoutStore";
 
 /**
  * Which session each surface is showing, and which surface is being looked at.
@@ -141,6 +149,36 @@ export function useFocusedSessionId(): string | null {
 /** The focused surface's chat store, for app chrome only. Null when none. */
 export function focusedChatHistoryStore(): ChatHistoryStoreHook | null {
   return findChatHistoryStore(focusedSessionId());
+}
+
+/**
+ * The composer that Cave Wall returns to after Send. Cave Wall is an app-level
+ * view, not a chat surface: the globally focused session can be null, or can
+ * belong to a tool/subagent that is NOT the Main chat the user will see on
+ * return. Resolve the actual visible Main tab first, including its blank
+ * pre-session store, and never silently drop an attachment on a null target.
+ */
+export function caveWallChatAttachmentTarget(): {
+  surfaceId: string;
+  store: ChatHistoryStoreHook;
+} | null {
+  const routing = useSurfaceFocusStore.getState();
+  const layout = useWorkspaceLayoutStore.getState().layoutsBySession[WORKSTATION_LAYOUT_ID]
+    ?? defaultWorkspaceLayout();
+  const activeMainSurfaces = workspaceGroups(layout)
+    .map((group) => group.tabs.find((surface) => surface.id === group.activeId))
+    .filter((surface) => surface?.kind === "main");
+  const candidate = activeMainSurfaces.find((surface) =>
+    sessionSurfaceRoutingId(surface!.id) === routing.focusedSurfaceId)
+    ?? activeMainSurfaces[0]
+    ?? workspaceSurfaces(layout).find((surface) => surface.kind === "main");
+  if (!candidate) return null;
+  const surfaceId = sessionSurfaceRoutingId(candidate.id);
+  const sessionId = routing.sessionBySurface[surfaceId] ?? candidate.resourceId ?? null;
+  const store = sessionId
+    ? findChatHistoryStore(sessionId)
+    : storeRenderedBySurface(surfaceId) ?? blankChatStoreForSurface(surfaceId);
+  return store ? { surfaceId, store } : null;
 }
 
 /**
@@ -335,8 +373,13 @@ export function subscribeToRenderedSurfaceStores(listener: () => void): () => vo
 let blankViewStore: ChatHistoryStoreHook | null = null;
 
 export function useFocusedSessionStore(): ChatHistoryStoreHook {
+  const surfaceId = useSurfaceFocusStore((state) => state.focusedSurfaceId);
   const sessionId = useFocusedSessionId();
   if (!sessionId) {
+    // A focused but blank Main surface owns its own pre-session store. Using
+    // the unrelated app-wide blank fallback would create a hidden session
+    // when the user selected a model before sending their first message.
+    if (surfaceId) return storeRenderedBySurface(surfaceId) ?? blankChatStoreForSurface(surfaceId);
     blankViewStore ??= createChatHistoryStore();
     return blankViewStore;
   }
@@ -350,4 +393,31 @@ export function useFocusedSessionStore(): ChatHistoryStoreHook {
     );
   }
   return store;
+}
+
+/**
+ * A model command from app-level chrome must still target the session that is
+ * focused when the command is actually confirmed. The MCC can remain mounted
+ * across surface changes; a captured store from an older render must not
+ * silently rebind the session it used to describe.
+ */
+export async function ensureFocusedModelActionSessionId(store: ChatHistoryStoreHook): Promise<string> {
+  const check = () => {
+    const routing = useSurfaceFocusStore.getState();
+    const surfaceId = routing.focusedSurfaceId;
+    if (!surfaceId) throw new Error("No focused session is available for model selection.");
+    const currentId = routing.sessionBySurface[surfaceId] ?? null;
+    const storeId = uiModelActionSessionId(store.getState());
+    if (currentId) {
+      if (storeId !== currentId) {
+        throw new Error("The focused session changed before model selection. Reopen the model picker and retry.");
+      }
+    } else if ((storeRenderedBySurface(surfaceId) ?? blankChatStoreForSurface(surfaceId)) !== store) {
+      throw new Error("The focused session changed before model selection. Reopen the model picker and retry.");
+    }
+  };
+  check();
+  const sessionId = await ensureUiModelActionSessionId(store);
+  check();
+  return sessionId;
 }

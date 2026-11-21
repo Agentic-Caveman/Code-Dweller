@@ -1,0 +1,449 @@
+{
+  "schemaVersion": 1,
+  "components": [
+    {
+      "componentId": "node-runtime",
+      "language": "shared",
+      "serverVersion": "v24.19.0",
+      "adapterVersion": 1,
+      "protocolProfile": "flint-symbols-v1",
+      "target": "windows-x86_64",
+      "artifactSource": {
+        "kind": "https",
+        "url": "https://nodejs.org/dist/v24.19.0/node-v24.19.0-win-x64.zip"
+      },
+      "manifestSha256": "e29049a70a90db44b73e1c48d49043fc62c074ff483ad5385c6ba22a3d8cff5a",
+      "entrypoint": "node.exe",
+      "argv": [],
+      "runtimeComponent": null,
+      "license": "MIT",
+      "sourceUrl": "https://nodejs.org"
+    },
+    {
+      "componentId": "node-runtime",
+      "language": "shared",
+      "serverVersion": "v24.19.0",
+      "adapterVersion": 1,
+      "protocolProfile": "flint-symbols-v1",
+      "target": "linux-glibc-x86_64",
+      "artifactSource": {
+        "kind": "https",
+        "url": "https://nodejs.org/dist/v24.19.0/node-v24.19.0-linux-x64.tar.xz"
+      },
+      "manifestSha256": "fa41933362f87f2c04ef28c5acc89da4c942e0b89180efdd908d775e61614fb6",
+      "entrypoint": "bin/node",
+      "argv": [],
+      "runtimeComponent": null,
+      "license": "MIT",
+      "sourceUrl": "https://nodejs.org"
+    },
+    {
+      "componentId": "node-runtime",
+      "language": "shared",
+      "serverVersion": "v24.19.0",
+      "adapterVersion": 1,
+      "protocolProfile": "flint-symbols-v1",
+      "target": "linux-glibc-aarch64",
+      "artifactSource": {
+        "kind": "https",
+        "url": "https://nodejs.org/dist/v24.19.0/node-v24.19.0-linux-arm64.tar.xz"
+      },
+      "manifestSha256": "aa664464db0a83f0e376fefeba004d895d16c4989347351b1d16d72eaba74110",
+      "entrypoint": "bin/node",
+      "argv": [],
+      "runtimeComponent": null,
+      "license": "MIT",
+      "sourceUrl": "https://nodejs.org"
+    },
+    {
+      "componentId": "typescript-language-server",
+      "language": "typescript",
+      "serverVersion": "5.3.0",
+      "adapterVersion": 1,
+      "protocolProfile": "flint-symbols-v1",
+      "target": "windows-x86_64",
+      "artifactSource": {
+        "kind": "https",
+        "url": "https://registry.npmjs.org/typescript-language-server/-/typescript-language-server-5.3.0.tgz"
+      },
+      "manifestSha256": "8967cb6fdccedf6a2d8b42e8aa05f43a5981a0efff7f298e3639c866f3f7fbbc",
+      "entrypoint": "package/lib/cli.mjs",
+      "argv": [
+        "--stdio"
+      ],
+      "runtimeComponent": "node-runtime",
+      "license": "Apache-2.0",
+      "sourceUrl": "https://github.com/typescript-language-server/typescript-language-server"
+    },
+    {
+      "componentId": "typescript-language-server",
+      "language": "typescript",
+      "serverVersion": "5.3.0",
+      "adapterVersion": 1,
+      "protocolProfile": "flint-symbols-v1",
+      "target": "linux-glibc-x86_64",
+      "artifactSource": {
+        "kind": "https",
+        "url": "https://registry.npmjs.org/typescript-language-server/-/typescript-language-server-5.3.0.tgz"
+      },
+      "manifestSha256": "0ea133fa2094ecbd5725f2bc9a53b87ff53b1cd998601bb4a2225787c63a1dae",
+      "entrypoint": "package/lib/cli.mjs",
+      "argv": [
+        "--stdio"
+      ],
+      "runtimeComponent": "node-runtime",
+      "license": "Apache-2.0",
+      "sourceUrl": "https://github.com/typescript-language-server/typescript-language-server"
+    },
+    {
+      "componentId": "typescript-language-server",
+      "language": "typescript",
+      "serverVersion": "5.3.0",
+      "adapterVersion": 1,
+      "protocolProfile": "flint-symbols-v1",
+      "target": "linux-glibc-aarch64",
+      "artifactSource": {
+        "kind": "https",
+        "url": "https://registry.npmjs.org/typescript-language-server/-/typescript-language-server-5.3.0.tgz"
+      },
+      "manifestSha256": "dd041833ee216a4671d7d681777a0ed6cbe303c01831a07917c236593c720a85",
+      "entrypoint": "package/lib/cli.mjs",
+      "argv": [
+        "--stdio"
+      ],
+      "runtimeComponent": "node-runtime",
+      "license": "Apache-2.0",
+      "sourceUrl": "https://github.com/typescript-language-server/typescript-language-server"
+    },
+    {
+      "componentId": "typescript",
+      "language": "shared",
+      "serverVersion": "5.9.3",
+      "adapterVersion": 1,
+      "protocolProfile": "flint-symbols-v1",
+      "target": "windows-x86_64",
+      "artifactSource": {
+        "kind": "https",
+        "url": "https://registry.npmjs.org/typescript/-/typescript-5.9.3.tgz"
+      },
+      "manifestSha256": "9a88a2f4c203c9cc33afa29d21a25b8df8934e486bbe3d88e10e6bb37c05c6c0",
+      "entrypoint": "package/lib/tsserver.js",
+      "argv": [],
+      "runtimeComponent": "node-runtime",
+      "license": "Apache-2.0",
+      "sourceUrl": "https://github.com/microsoft/TypeScript"
+    },
+    {
+      "componentId": "typescript",
+      "language": "shared",
+      "serverVersion": "5.9.3",
+      "adapterVersion": 1,
+      "protocolProfile": "flint-symbols-v1",
+      "target": "linux-glibc-x86_64",
+      "artifactSource": {
+        "kind": "https",
+        "url": "https://registry.npmjs.org/typescript/-/typescript-5.9.3.tgz"
+      },
+      "manifestSha256": "6c3d4423ec98d8d085b2ec21510448be28beb3c45b5b769399859337d2a4d8cd",
+      "entrypoint": "package/lib/tsserver.js",
+      "argv": [],
+      "runtimeComponent": "node-runtime",
+      "license": "Apache-2.0",
+      "sourceUrl": "https://github.com/microsoft/TypeScript"
+    },
+    {
+      "componentId": "typescript",
+      "language": "shared",
+      "serverVersion": "5.9.3",
+      "adapterVersion": 1,
+      "protocolProfile": "flint-symbols-v1",
+      "target": "linux-glibc-aarch64",
+      "artifactSource": {
+        "kind": "https",
+        "url": "https://registry.npmjs.org/typescript/-/typescript-5.9.3.tgz"
+      },
+      "manifestSha256": "6913075cd0caa9f77b4c8cf91f72acce34ac5720bb190fca6edfc10d88be90f4",
+      "entrypoint": "package/lib/tsserver.js",
+      "argv": [],
+      "runtimeComponent": "node-runtime",
+      "license": "Apache-2.0",
+      "sourceUrl": "https://github.com/microsoft/TypeScript"
+    },
+    {
+      "componentId": "pyright",
+      "language": "python",
+      "serverVersion": "1.1.411",
+      "adapterVersion": 1,
+      "protocolProfile": "flint-symbols-v1",
+      "target": "windows-x86_64",
+      "artifactSource": {
+        "kind": "https",
+        "url": "https://registry.npmjs.org/pyright/-/pyright-1.1.411.tgz"
+      },
+      "manifestSha256": "4424b65e36292ffefb0bff23b14a999f5a1e909e7d2aec81b694509a92e9ef9d",
+      "entrypoint": "package/langserver.index.js",
+      "argv": [
+        "--stdio"
+      ],
+      "runtimeComponent": "node-runtime",
+      "license": "MIT",
+      "sourceUrl": "https://github.com/microsoft/pyright"
+    },
+    {
+      "componentId": "pyright",
+      "language": "python",
+      "serverVersion": "1.1.411",
+      "adapterVersion": 1,
+      "protocolProfile": "flint-symbols-v1",
+      "target": "linux-glibc-x86_64",
+      "artifactSource": {
+        "kind": "https",
+        "url": "https://registry.npmjs.org/pyright/-/pyright-1.1.411.tgz"
+      },
+      "manifestSha256": "a36c291906493a61cdb4795c051d16faa9e274b09bc9617d0b7b990df2d35711",
+      "entrypoint": "package/langserver.index.js",
+      "argv": [
+        "--stdio"
+      ],
+      "runtimeComponent": "node-runtime",
+      "license": "MIT",
+      "sourceUrl": "https://github.com/microsoft/pyright"
+    },
+    {
+      "componentId": "pyright",
+      "language": "python",
+      "serverVersion": "1.1.411",
+      "adapterVersion": 1,
+      "protocolProfile": "flint-symbols-v1",
+      "target": "linux-glibc-aarch64",
+      "artifactSource": {
+        "kind": "https",
+        "url": "https://registry.npmjs.org/pyright/-/pyright-1.1.411.tgz"
+      },
+      "manifestSha256": "be022e84c5f67a2a4789257d0638639d1cb6ebc1e0f5589a76cd992cb59ab8fe",
+      "entrypoint": "package/langserver.index.js",
+      "argv": [
+        "--stdio"
+      ],
+      "runtimeComponent": "node-runtime",
+      "license": "MIT",
+      "sourceUrl": "https://github.com/microsoft/pyright"
+    },
+    {
+      "componentId": "rust-analyzer",
+      "language": "rust",
+      "serverVersion": "2026-08-10.1",
+      "adapterVersion": 1,
+      "protocolProfile": "flint-symbols-v1",
+      "target": "windows-x86_64",
+      "artifactSource": {
+        "kind": "https",
+        "url": "https://github.com/rust-lang/rust-analyzer/releases/download/2026-08-10.1/rust-analyzer-x86_64-pc-windows-msvc.zip"
+      },
+      "manifestSha256": "83d2a5f9a102b14ec03dfd0812029bb00417574f4061897e2fa1c7284897be36",
+      "entrypoint": "rust-analyzer.exe",
+      "argv": [],
+      "runtimeComponent": null,
+      "license": "Apache-2.0 OR MIT",
+      "sourceUrl": "https://github.com/rust-lang/rust-analyzer"
+    },
+    {
+      "componentId": "rust-analyzer",
+      "language": "rust",
+      "serverVersion": "2026-08-10.1",
+      "adapterVersion": 1,
+      "protocolProfile": "flint-symbols-v1",
+      "target": "linux-glibc-x86_64",
+      "artifactSource": {
+        "kind": "https",
+        "url": "https://github.com/rust-lang/rust-analyzer/releases/download/2026-08-10.1/rust-analyzer-x86_64-unknown-linux-gnu.gz"
+      },
+      "manifestSha256": "c236135487c10d3718d6d3987bd15b304b2369177956ee797cb194619df2d564",
+      "entrypoint": "rust-analyzer",
+      "argv": [],
+      "runtimeComponent": null,
+      "license": "Apache-2.0 OR MIT",
+      "sourceUrl": "https://github.com/rust-lang/rust-analyzer"
+    },
+    {
+      "componentId": "rust-analyzer",
+      "language": "rust",
+      "serverVersion": "2026-08-10.1",
+      "adapterVersion": 1,
+      "protocolProfile": "flint-symbols-v1",
+      "target": "linux-glibc-aarch64",
+      "artifactSource": {
+        "kind": "https",
+        "url": "https://github.com/rust-lang/rust-analyzer/releases/download/2026-08-10.1/rust-analyzer-aarch64-unknown-linux-gnu.gz"
+      },
+      "manifestSha256": "259d186a1fab2671308a8171f9df513fed2b6743a1d7cba0b9957056d3a2d4eb",
+      "entrypoint": "rust-analyzer",
+      "argv": [],
+      "runtimeComponent": null,
+      "license": "Apache-2.0 OR MIT",
+      "sourceUrl": "https://github.com/rust-lang/rust-analyzer"
+    },
+    {
+      "componentId": "rust-toolchain",
+      "language": "shared",
+      "serverVersion": "1.97.1",
+      "adapterVersion": 1,
+      "protocolProfile": "flint-symbols-v1",
+      "target": "windows-x86_64",
+      "artifactSource": {
+        "kind": "https",
+        "url": "https://static.rust-lang.org/dist/2026-07-16/rust-1.97.1-x86_64-pc-windows-msvc.tar.xz"
+      },
+      "manifestSha256": "91687b4916452a89d2ad65b3fe007b79f192a816ee77a7ad77f04964afeb56c1",
+      "entrypoint": "bin/cargo.exe",
+      "argv": [],
+      "runtimeComponent": null,
+      "license": "Apache-2.0 OR MIT",
+      "sourceUrl": "https://www.rust-lang.org"
+    },
+    {
+      "componentId": "rust-toolchain",
+      "language": "shared",
+      "serverVersion": "1.97.1",
+      "adapterVersion": 1,
+      "protocolProfile": "flint-symbols-v1",
+      "target": "linux-glibc-x86_64",
+      "artifactSource": {
+        "kind": "https",
+        "url": "https://static.rust-lang.org/dist/2026-07-16/rust-1.97.1-x86_64-unknown-linux-gnu.tar.xz"
+      },
+      "manifestSha256": "e6960a0a135636251e6ec68be1e5b6091192e396ec1ec4f7aa2314ba7bf6e4ca",
+      "entrypoint": "bin/cargo",
+      "argv": [],
+      "runtimeComponent": null,
+      "license": "Apache-2.0 OR MIT",
+      "sourceUrl": "https://www.rust-lang.org"
+    },
+    {
+      "componentId": "rust-toolchain",
+      "language": "shared",
+      "serverVersion": "1.97.1",
+      "adapterVersion": 1,
+      "protocolProfile": "flint-symbols-v1",
+      "target": "linux-glibc-aarch64",
+      "artifactSource": {
+        "kind": "https",
+        "url": "https://static.rust-lang.org/dist/2026-07-16/rust-1.97.1-aarch64-unknown-linux-gnu.tar.xz"
+      },
+      "manifestSha256": "e27d33b84689c34bf1a3565e1292cc2bfc6c274dbb15f8a8f5af2cacbdf222c9",
+      "entrypoint": "bin/cargo",
+      "argv": [],
+      "runtimeComponent": null,
+      "license": "Apache-2.0 OR MIT",
+      "sourceUrl": "https://www.rust-lang.org"
+    },
+    {
+      "componentId": "go-toolchain",
+      "language": "shared",
+      "serverVersion": "1.26.5",
+      "adapterVersion": 1,
+      "protocolProfile": "flint-symbols-v1",
+      "target": "windows-x86_64",
+      "artifactSource": {
+        "kind": "https",
+        "url": "https://go.dev/dl/go1.26.5.windows-amd64.zip"
+      },
+      "manifestSha256": "94351809add4cf88f15c3a4c2651029372d8120229b1559523475d2d76ebbc72",
+      "entrypoint": "go/bin/go.exe",
+      "argv": [],
+      "runtimeComponent": null,
+      "license": "BSD-3-Clause",
+      "sourceUrl": "https://go.dev"
+    },
+    {
+      "componentId": "go-toolchain",
+      "language": "shared",
+      "serverVersion": "1.26.5",
+      "adapterVersion": 1,
+      "protocolProfile": "flint-symbols-v1",
+      "target": "linux-glibc-x86_64",
+      "artifactSource": {
+        "kind": "https",
+        "url": "https://go.dev/dl/go1.26.5.linux-amd64.tar.gz"
+      },
+      "manifestSha256": "8bd72363e5e85f92e7c5302978bdcf69f5d94e93746b606cbb03fdf583503c65",
+      "entrypoint": "go/bin/go",
+      "argv": [],
+      "runtimeComponent": null,
+      "license": "BSD-3-Clause",
+      "sourceUrl": "https://go.dev"
+    },
+    {
+      "componentId": "go-toolchain",
+      "language": "shared",
+      "serverVersion": "1.26.5",
+      "adapterVersion": 1,
+      "protocolProfile": "flint-symbols-v1",
+      "target": "linux-glibc-aarch64",
+      "artifactSource": {
+        "kind": "https",
+        "url": "https://go.dev/dl/go1.26.5.linux-arm64.tar.gz"
+      },
+      "manifestSha256": "ff0427bb108d8a795157f4af5f51870baa397e8d50e476669c7ba2a55c789473",
+      "entrypoint": "go/bin/go",
+      "argv": [],
+      "runtimeComponent": null,
+      "license": "BSD-3-Clause",
+      "sourceUrl": "https://go.dev"
+    },
+    {
+      "componentId": "gopls",
+      "language": "go",
+      "serverVersion": "v0.23.0",
+      "adapterVersion": 1,
+      "protocolProfile": "flint-symbols-v1",
+      "target": "windows-x86_64",
+      "artifactSource": {
+        "kind": "https",
+        "url": "https://dl.agenticcaveman.com/flint/symbol-components-v1.0.0/e01e1b62d95ba54eb1fcbdb06aa0b7410d8fed59387591dd26f21816e5af7fa6.gz"
+      },
+      "manifestSha256": "1e8b839aae159ef41f2a99bfab2a8d72b201b9b67bd022d4f4a4d1f94a84ba26",
+      "entrypoint": "gopls.exe",
+      "argv": [],
+      "runtimeComponent": null,
+      "license": "BSD-3-Clause",
+      "sourceUrl": "https://go.dev"
+    },
+    {
+      "componentId": "gopls",
+      "language": "go",
+      "serverVersion": "v0.23.0",
+      "adapterVersion": 1,
+      "protocolProfile": "flint-symbols-v1",
+      "target": "linux-glibc-x86_64",
+      "artifactSource": {
+        "kind": "https",
+        "url": "https://dl.agenticcaveman.com/flint/symbol-components-v1.0.0/7ab980103e94d37fa710c6108abb6841ca4b787dafc77f61e45fc6968d609508.gz"
+      },
+      "manifestSha256": "007410fd4f36e89305ab66eb3be441f4bd1333fc6448477d4c5681f05e43e9f4",
+      "entrypoint": "gopls",
+      "argv": [],
+      "runtimeComponent": null,
+      "license": "BSD-3-Clause",
+      "sourceUrl": "https://go.dev"
+    },
+    {
+      "componentId": "gopls",
+      "language": "go",
+      "serverVersion": "v0.23.0",
+      "adapterVersion": 1,
+      "protocolProfile": "flint-symbols-v1",
+      "target": "linux-glibc-aarch64",
+      "artifactSource": {
+        "kind": "https",
+        "url": "https://dl.agenticcaveman.com/flint/symbol-components-v1.0.0/c020ddbd9a376e044f9c131b5833bf13b054eb8bea90b9be602f42a62f085628.gz"
+      },
+      "manifestSha256": "11d89257e7d7040183c39405c19aeb9aa22d56c5c23a089f4d1b8bb760458d9d",
+      "entrypoint": "gopls",
+      "argv": [],
+      "runtimeComponent": null,
+      "license": "BSD-3-Clause",
+      "sourceUrl": "https://go.dev"
+    }
+  ]
+}

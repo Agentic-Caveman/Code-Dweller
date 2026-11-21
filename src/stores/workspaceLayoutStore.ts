@@ -18,6 +18,7 @@ export type WorkspaceSurfaceKind =
   | "browser"
   | "console"
   | "agents"
+  | "backgroundTasks"
   | "projectRoot";
 
 export type WorkspaceSurface = {
@@ -60,6 +61,11 @@ export const MAIN_WORKSPACE_SURFACE: WorkspaceSurface = {
 
 const RESTORE_POLICY_KEY = "codedweller.workspace.restore-policy.v1";
 const LAYOUT_KEY_PREFIX = "codedweller.workspace.layout.v1:";
+// Before native background hosting, browser tools automatically inserted a
+// visible workstation tile. A Pulse-owned tile could then recursively trigger
+// list_agent_runs during restore. Retire only those legacy auto-opened tiles
+// once; user-opened Pulse browser tiles from the new version restore normally.
+const LEGACY_PULSE_BROWSER_RESTORE_MIGRATION_KEY = "codedweller.workspace.legacy-pulse-browser-cleanup.v1";
 export const WORKSTATION_LAYOUT_ID = "__workstation__";
 export const WORKSTATION_PANEL_ROUTING_PREFIX = "panel:";
 
@@ -242,6 +248,22 @@ export function placeNewWorkspaceSurface(
     : candidate);
 }
 
+/** The rectangle a Browser would receive if opened *now*, without opening
+ * it or mutating the workspace. Used to size the agent's background viewport
+ * exactly like the default workspace placement, including existing splits. */
+export function prospectiveBrowserSurfaceRect(node: WorkspaceLayoutNode, aspect = WORKSTATION_ASPECT): WorkspaceRect {
+  const groups = workspaceLayoutGeometry(node).groups;
+  const area = (rect: WorkspaceRect) => rect.width * rect.height;
+  const target = groups.reduce((largest, candidate) =>
+    area(candidate.rect) >= area(largest.rect) ? candidate : largest);
+  const rowSplit = target.rect.width * aspect >= target.rect.height;
+  return rowSplit
+    ? { x: target.rect.x + target.rect.width / 2, y: target.rect.y,
+        width: target.rect.width / 2, height: target.rect.height }
+    : { x: target.rect.x, y: target.rect.y + target.rect.height / 2,
+        width: target.rect.width, height: target.rect.height / 2 };
+}
+
 /**
  * Open a surface: focus it where it already is, never duplicate it, and give
  * a brand-new one a space of its own.
@@ -278,6 +300,12 @@ export function closeWorkspaceSurface(
   surfaceId: string,
 ): WorkspaceLayoutNode {
   return removeWorkspaceSurface(node, surfaceId) ?? defaultWorkspaceLayout();
+}
+
+export function removeLegacyPulseBrowserSurfaces(layout: WorkspaceLayoutNode): WorkspaceLayoutNode {
+  return workspaceSurfaces(layout)
+    .filter((surface) => surface.kind === "browser" && surface.ownerSessionId?.startsWith("sess-pulse-"))
+    .reduce((current, surface) => closeWorkspaceSurface(current, surface.id), layout);
 }
 
 export function moveWorkspaceSurface(
@@ -405,8 +433,23 @@ export const useWorkspaceLayoutStore = create<WorkspaceLayoutStore>((set) => ({
     const source = state.layoutsBySession[WORKSTATION_LAYOUT_ID]
       ?? (state.restorePolicy === "restore" ? persistedLayout(WORKSTATION_LAYOUT_ID) : null)
       ?? defaultWorkspaceLayout();
-    const layout = sanitizeWorkspaceLayout(source, new Set(workspaceSurfaces(source).map((surface) => surface.id)));
+    // A command monitor is deliberately opened only from an explicit tool
+    // row. Restore normal workspace layout, but never auto-reopen old command
+    // monitors from localStorage after restart.
+    const sanitized = sanitizeWorkspaceLayout(source, new Set(workspaceSurfaces(source).map((surface) => surface.id)));
+    let layout = workspaceSurfaces(sanitized)
+      .filter((surface) => surface.kind === "backgroundTasks")
+      .reduce((node, surface) => closeWorkspaceSurface(node, surface.id), sanitized);
+    let migrateLegacyPulseBrowser = true;
+    try {
+      migrateLegacyPulseBrowser = window.localStorage.getItem(LEGACY_PULSE_BROWSER_RESTORE_MIGRATION_KEY) !== "done";
+    } catch { /* Without storage, clean the in-memory restore every time. */ }
+    if (migrateLegacyPulseBrowser) layout = removeLegacyPulseBrowserSurfaces(layout);
     state.replaceLayout(WORKSTATION_LAYOUT_ID, layout);
+    if (migrateLegacyPulseBrowser) {
+      try { window.localStorage.setItem(LEGACY_PULSE_BROWSER_RESTORE_MIGRATION_KEY, "done"); }
+      catch { /* An unavailable storage backend must not block startup. */ }
+    }
     return layout;
   },
   replaceLayout: (layoutId, layout) => updateSessionLayout(set, layoutId, () => layout),

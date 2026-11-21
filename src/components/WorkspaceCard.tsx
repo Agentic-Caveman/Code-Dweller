@@ -1,5 +1,4 @@
-import { Fragment, useState, type ReactNode } from "react";
-import { useStore } from "zustand";
+import { Fragment, type ReactNode } from "react";
 import {
   Check,
   ChevronDown,
@@ -16,8 +15,6 @@ import {
 } from "lucide-react";
 import { cn } from "../lib/cn";
 import { modeExperiencePolicy } from "../lib/interactionModePolicy";
-import { BackgroundTasksSection } from "./BackgroundTasksSection";
-import { useChatHistoryStoreForSurface } from "../stores/chatHistoryContext";
 import type { InteractionMode } from "../stores/chatHistoryStore";
 import type {
   WorkspaceAttention,
@@ -49,6 +46,7 @@ export interface WorkspaceCardProps {
   onToggleHistory: (open: boolean) => void;
   onEscalate: () => void;
   branchPicker?: ReactNode;
+  gitDiffSelector?: ReactNode;
 }
 
 const ROW_TONE: Record<WorkspaceRowTone, string> = {
@@ -100,20 +98,10 @@ export function WorkspaceCard({
   onToggleHistory,
   onEscalate,
   branchPicker,
+  gitDiffSelector,
 }: WorkspaceCardProps) {
-  const chatStore = useChatHistoryStoreForSurface();
-  const sessionId = useStore(chatStore, (state) => state.sessionId);
-  const workspace = useStore(chatStore, (state) => state.workspaceRoot);
-  const [backgroundTasksScrollable, setBackgroundTasksScrollable] = useState(false);
   const sections = model.sections;
   const policy = modeExperiencePolicy(mode);
-  const scrolling = backgroundTasksScrollable || (Boolean(branchPicker) && sections.some((section) => section.id === "git" && sectionOpen(section))) || sections.some((section) => {
-    const open = sectionOpen(section);
-    return open && (
-      section.expandable?.expanded
-      || (historyOpen && Boolean(section.history?.length))
-    );
-  });
 
   const sectionHeader = (section: WorkspacePanelSection, open: boolean) => {
     const hasContent = hasSectionContent(section, sourceActionsOpen, sourceActions);
@@ -164,6 +152,11 @@ export function WorkspaceCard({
   };
 
   const renderRow = (row: WorkspacePanelRow) => {
+    if (row.id === "git:branch" && gitDiffSelector) {
+      return <Fragment key={row.id}><div data-workspace-diff-selector className="relative">{gitDiffSelector}</div>
+        {branchPicker && <div data-workspace-branch-picker className="pb-2">{branchPicker}</div>}
+      </Fragment>;
+    }
     const action = row.action;
     const busy = action?.kind === "open_source" && Boolean(isSourceBusy?.(action.sourceId));
     const BranchIcon = action?.kind === "open_branch" ? GitBranch : null;
@@ -300,9 +293,10 @@ export function WorkspaceCard({
       data-workspace-section-count={sections.length}
       style={{ right: "calc(var(--chat-reflow-right, 0px) + 12px)" }}
       className={cn(
-        "absolute top-14 z-20 flex w-80 max-w-[calc(100%-24px)] flex-col rounded-2xl border border-[var(--glass-border-hi)] bg-[rgba(24,24,28,0.94)] text-[var(--text-primary)] shadow-[0_18px_44px_rgba(0,0,0,0.42)] backdrop-blur-[28px] transition-[right] duration-200 ease-in-out",
+        // The composer is z-30. Keep the workspace above it and bound the
+        // entire card to the chat surface, regardless of which sections expand.
+        "absolute top-14 z-40 flex max-h-[calc(100%-4.5rem)] w-80 max-w-[calc(100%-24px)] flex-col overflow-hidden rounded-2xl border border-[var(--glass-border-hi)] bg-[rgba(24,24,28,0.94)] text-[var(--text-primary)] shadow-[0_18px_44px_rgba(0,0,0,0.42)] backdrop-blur-[28px] transition-[right] duration-200 ease-in-out",
         compact && "w-[min(320px,calc(100%-24px))]",
-        scrolling && "max-h-[calc(100%-4.5rem)]",
       )}
     >
       <header className="flex shrink-0 items-start justify-between gap-3 px-4 pb-2 pt-3">
@@ -314,7 +308,7 @@ export function WorkspaceCard({
       </header>
       <div
         data-workspace-content
-        className={cn("space-y-3 px-2 pb-2", scrolling && "min-h-0 flex-1 overflow-y-auto")}
+        className="min-h-0 space-y-3 overflow-y-auto overscroll-contain px-2 pb-2"
       >
         {model.escalation && (
           <button
@@ -342,12 +336,6 @@ export function WorkspaceCard({
             </section>
           );
         })}
-        <BackgroundTasksSection
-          key={`${sessionId ?? "no-session"}:${workspace ?? ""}`}
-          sessionId={sessionId}
-          workspace={workspace}
-          onScrollChange={setBackgroundTasksScrollable}
-        />
       </div>
     </aside>
   );

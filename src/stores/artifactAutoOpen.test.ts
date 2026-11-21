@@ -14,6 +14,8 @@ import {
 import { useSurfaceFocusStore } from "./surfaceFocusStore";
 import { useSessionUiStore } from "./sessionUiStore";
 import { takeBrowserLocalOpen } from "../lib/browserLocalOpen";
+import { repairVaultedDocumentLinksForDisplay } from "../lib/deliverableArtifacts";
+import { parseSourceReference } from "../lib/sourceReference";
 import {
   closeSessionWorkspaceSurface,
   openSessionWorkspaceSurface,
@@ -281,7 +283,7 @@ describe("arrival follows the session's mode, never prose alone", () => {
   });
 
   test("Code: completed no-crash report arrives from relative markdown link and trusted absolute write target", () => {
-    const report = String.raw`E:\code_dweller_tauri_dev\the_cave\2026-10-07-top-10-agent-harnesses-vs-code-dweller.md`;
+    const report = String.raw`E:\sample_project\the_cave\2026-10-07-top-10-agent-harnesses-vs-code-dweller.md`;
     deliver({
       type: "toolExecuted", sessionId: SESSION, toolName: "write_file", ok: true,
       output: { path: "the_cave/2026-10-07-top-10-agent-harnesses-vs-code-dweller.md", existed: false },
@@ -302,7 +304,7 @@ describe("arrival follows the session's mode, never prose alone", () => {
   });
 
   test("reopening an older completed session restores its report from its saved tool timeline", () => {
-    const report = String.raw`E:\code_dweller_tauri_dev\the_cave\comparison.md`;
+    const report = String.raw`E:\sample_project\the_cave\comparison.md`;
     const message = {
       role: "assistant", status: "ready",
       content: "Completed [the comparison](the_cave/comparison.md)",
@@ -327,13 +329,58 @@ describe("arrival follows the session's mode, never prose alone", () => {
   });
 
   test("a saved created-file manifest restores docs even when tool detail was pruned", () => {
-    const report = String.raw`E:\code_dweller_tauri_dev\the_cave\later-report.md`;
+    const report = String.raw`E:\sample_project\the_cave\later-report.md`;
     usePlanArtifactStore.getState().restoreCompletedDeliverables(SESSION, [{
       role: "assistant", status: "ready", content: "[Result](the_cave/later-report.md)",
       producedArtifactPaths: [report],
     }], "presented_created_documents");
     expect(projection().deliverables.map((artifact) => artifact.path)).toEqual([report]);
     expect(projection().artifactFocusNonce).toBe(0);
+  });
+
+  test("restores a proven report whose tool path and final link were vaulted", () => {
+    const report = String.raw`E:\flint_standalone\the_cave\convergence_resume\STATUS_REPORT_2026-10-10.md`;
+    const token = "{{secret:ref-94d97e96-b1c3-4e4e-a8ea-4d1ad9eb4051}}";
+    const event = {
+      type: "toolExecuted", sessionId: SESSION, toolName: "write_file", ok: true,
+      output: { path: token + ".md", existed: false },
+      targetView: { path: report },
+    } as unknown as ExecutionEvent;
+    deliver(event);
+    expect(projection().createdPaths).toContain(report);
+
+    const content = `Report: [STATUS_REPORT_2026-10-10.md]({{secret:${token}\n`;
+    answerIn("presented_created_documents", content);
+    expect(projection().deliverables.map((artifact) => artifact.path)).toContain(report);
+    const repaired = repairVaultedDocumentLinksForDisplay(content, projection().createdPaths);
+    expect(repaired).not.toContain("]({{secret:");
+    const href = repaired.match(/\]\(([^)]+)\)/)?.[1] ?? null;
+    expect(parseSourceReference(href)?.path).toBe(report);
+    expect(repairVaultedDocumentLinksForDisplay(content, [])).toBe(content);
+
+    usePlanArtifactStore.setState({ projections: {}, activeProjectionBySession: {} });
+    usePlanArtifactStore.getState().restoreCompletedDeliverables(SESSION, [{
+      role: "assistant", status: "ready", content,
+      toolTimeline: {
+        schemaVersion: 2, host: { messageId: "assistant-1", source: "code" },
+        items: [{ kind: "toolGroup", id: "tool-group", title: "Wrote 1 file", tools: [{
+          toolCallId: "call-write", toolName: "write_file", status: "success",
+          target: { path: report, summary: "Write status report" },
+          correlation: { toolCallId: "call-write" },
+          output: { text: JSON.stringify(event.output) },
+        }] }],
+      },
+    }], "presented_created_documents");
+    expect(projection().createdPaths).toContain(report);
+    expect(projection().deliverables.map((artifact) => artifact.path)).toContain(report);
+  });
+
+  test("ambiguous or unproven redacted file links are never revived", () => {
+    const report = "[report.md]({{secret:{{secret:ref-11111111-1111-1111-1111-111111111111}}";
+    const a = String.raw`E:\a\report.md`;
+    const b = String.raw`E:\b\report.md`;
+    expect(repairVaultedDocumentLinksForDisplay(report, [a, b])).toBe(report);
+    expect(repairVaultedDocumentLinksForDisplay(report, [String.raw`E:\a\other.md`])).toBe(report);
   });
 });
 

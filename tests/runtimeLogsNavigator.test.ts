@@ -98,6 +98,17 @@ describe("Runtime Logs navigator model", () => {
     expect(row.severity).toBe("error");
   });
 
+  test("diagnostic prose and negated error names do not fabricate failures", () => {
+    for (const value of ["0 errors", "no_error", "errorless", "fulfilled", "unblocked"]) {
+      const row = buildReadableEventRow(event({
+        eventType: "modelRequestPrepared", status: value, cause: null, summary: `Prepared: ${value}`,
+      }));
+      expect(row.severity).toBe("info");
+      expect(row.category).not.toBe("Issues");
+    }
+    expect(buildReadableEventRow(event({ eventType: "modelUnloadFailed", status: "recorded" })).severity).toBe("error");
+  });
+
   test("detail model puts human-readable fields before advanced raw JSON", () => {
     const detail: LogEventDetail = {
       event: event(),

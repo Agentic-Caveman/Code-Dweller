@@ -103,6 +103,11 @@ pub enum CommandError {
     /// tell an already-bound or stale-revision refusal from an unresolved
     /// assignment without parsing prose. Never a silent fallback signal.
     WorkspaceAssignmentRefused(String),
+    /// Unified extension registry failures: install/update/uninstall, plugin
+    /// validation, skill invocation, always-on toggles. Messages carry the
+    /// typed failure layer (download/validation/activation/…) so a partial
+    /// install can never read as success.
+    ExtensionFailed(String),
 }
 
 /// Where an inference call died.
@@ -123,6 +128,9 @@ pub enum InferenceFailureCode {
     // Provider and network
     ProviderAuthenticationRejected,
     ProviderRateLimited,
+    /// Provider explicitly says an account/plan allowance is exhausted. A
+    /// different model binding is required; ordinary 429 backoff is invalid.
+    ProviderQuotaExhausted,
     ProviderRequestRejected,
     ProviderUnavailable,
     ProviderTimeout,
@@ -173,6 +181,23 @@ pub struct InferenceFailureProvenance {
 
 #[allow(dead_code)]
 impl InferenceCallFailure {
+    /// Stable provider response codes indicating that waiting/retrying cannot
+    /// make this account/model eligible. Never infer exhaustion from HTTP 429.
+    pub fn terminal_provider_code(body: &str) -> Option<String> {
+        let parsed: serde_json::Value = serde_json::from_str(body).ok()?;
+        let error = parsed.get("error").unwrap_or(&parsed);
+        for field in ["code", "type"] {
+            let Some(code) = error.get(field).and_then(serde_json::Value::as_str) else { continue };
+            if matches!(code.to_ascii_lowercase().as_str(),
+                "inference_cap_error" | "usage_limit_reached" | "insufficient_quota"
+                    | "billing_hard_limit_reached" | "credit_balance_exhausted"
+                    | "subscription_exhausted" | "account_disabled"
+            ) {
+                return Some(code.to_string());
+            }
+        }
+        None
+    }
     pub fn new(
         code: InferenceFailureCode,
         http_status: Option<u16>,
@@ -269,6 +294,10 @@ impl InferenceCallFailure {
     ) -> CommandError {
         let code = match status {
             401 | 403 => InferenceFailureCode::ProviderAuthenticationRejected,
+            // HTTP 402 is a billing/credit refusal, not a malformed request.
+            // Providers need not supply a recognized JSON quota code for a
+            // terminal Payment Required response to be classified correctly.
+            402 => InferenceFailureCode::ProviderQuotaExhausted,
             429 => InferenceFailureCode::ProviderRateLimited,
             408 | 504 => InferenceFailureCode::ProviderTimeout,
             500..=599 => InferenceFailureCode::ProviderUnavailable,
@@ -284,6 +313,71 @@ impl InferenceCallFailure {
             "provider_http",
             "response_status",
             None,
+            true,
+            None,
+            false,
+        )
+    }
+
+    pub fn provider_quota_exhausted(
+        status: u16,
+        provider_code: &str,
+        detail: impl Into<String>,
+    ) -> CommandError {
+        Self::provider_quota_exhausted_at(status, provider_code, None, detail)
+    }
+
+    pub fn quota_reset_at(body: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+        let parsed: serde_json::Value = serde_json::from_str(body).ok()?;
+        let details = parsed.get("error").unwrap_or(&parsed);
+        let reset = details.get("resets_at").or_else(|| details.get("reset_at"))
+            .or_else(|| parsed.get("resets_at")).or_else(|| parsed.get("reset_at"));
+        if let Some(timestamp) = reset {
+            let raw = timestamp.as_i64().or_else(|| timestamp.as_str()?.parse::<i64>().ok());
+            if let Some(raw) = raw {
+                let seconds = if raw > 100_000_000_000 { raw / 1000 } else { raw };
+                return chrono::DateTime::from_timestamp(seconds, 0);
+            }
+            if let Some(raw) = timestamp.as_str() {
+                return chrono::DateTime::parse_from_rfc3339(raw).ok().map(|time| time.with_timezone(&chrono::Utc));
+            }
+        }
+        let delay = details.get("resets_in_seconds")
+            .or_else(|| parsed.get("resets_in_seconds"))
+            .and_then(serde_json::Value::as_i64)
+            .or_else(|| {
+                // Cline Pass reports its weekly reset as "limit resets in 1d 9h".
+                let message = details.get("message")?.as_str()?.to_ascii_lowercase();
+                let (_, remainder) = message.split_once("limit resets in ")?;
+                let mut seconds = 0_i64;
+                for part in remainder.split_whitespace().take(4) {
+                    let split = part.len().checked_sub(1)?;
+                    let (number, unit) = (part.get(..split)?, part.get(split..)?);
+                    let amount = number.parse::<i64>().ok()?;
+                    seconds = seconds.checked_add(amount.checked_mul(match unit {
+                        "d" => 86400, "h" => 3600, "m" => 60, "s" => 1, _ => return None,
+                    })?)?;
+                }
+                Some(seconds)
+            })?;
+        if !(1..=60 * 60 * 24 * 30).contains(&delay) { return None; }
+        Some(chrono::Utc::now() + chrono::Duration::seconds(delay))
+    }
+
+    pub fn provider_quota_exhausted_at(
+        status: u16,
+        provider_code: &str,
+        reset_at: Option<chrono::DateTime<chrono::Utc>>,
+        detail: impl Into<String>,
+    ) -> CommandError {
+        Self::with_provenance_state(
+            InferenceFailureCode::ProviderQuotaExhausted,
+            Some(status),
+            reset_at,
+            detail,
+            "provider_http",
+            "response_status",
+            Some(provider_code),
             true,
             None,
             false,
@@ -505,6 +599,7 @@ impl InferenceFailureCode {
         match self {
             Self::ProviderAuthenticationRejected => "provider_authentication_rejected",
             Self::ProviderRateLimited => "provider_rate_limited",
+            Self::ProviderQuotaExhausted => "provider_quota_exhausted",
             Self::ProviderRequestRejected => "provider_request_rejected",
             Self::ProviderUnavailable => "provider_unavailable",
             Self::ProviderTimeout => "provider_timeout",
@@ -526,42 +621,250 @@ impl InferenceFailureCode {
     }
 }
 
+#[cfg(test)]
+mod provider_terminal_lane_tests {
+    use super::{CommandError, InferenceCallFailure, InferenceFailureCode};
+
+    #[test]
+    fn weekly_cline_cap_is_terminal_but_ordinary_429_is_transient() {
+        let body = r#"{"error":{"code":"INFERENCE_CAP_ERROR","message":"Error 429: You have reached your weekly Clinepass limit. The limit resets in 1d 9h"}}"#;
+        assert_eq!(InferenceCallFailure::terminal_provider_code(body).as_deref(), Some("INFERENCE_CAP_ERROR"));
+        assert_eq!(InferenceCallFailure::terminal_provider_code(r#"{"error":{"type":"usage_limit_reached"}}"#).as_deref(), Some("usage_limit_reached"));
+        assert!(InferenceCallFailure::terminal_provider_code(r#"{"error":{"type":"rate_limit_exceeded"}}"#).is_none());
+        let hard = InferenceCallFailure::provider_quota_exhausted(429, "INFERENCE_CAP_ERROR", "weekly cap");
+        assert!(matches!(hard, CommandError::InferenceCallFailed(f) if f.code == InferenceFailureCode::ProviderQuotaExhausted));
+        let transient = InferenceCallFailure::provider(429, None, "try again soon");
+        assert!(matches!(transient, CommandError::InferenceCallFailed(f) if f.code == InferenceFailureCode::ProviderRateLimited));
+    }
+
+    #[test]
+    fn http_402_payment_required_is_quota_exhaustion_but_http_400_is_validation() {
+        // Grok and other providers can report depleted credits with a plain
+        // HTTP 402 even when their JSON code is not in terminal_provider_code.
+        let payment = InferenceCallFailure::provider(402, None, "Payment Required: credits exhausted");
+        let CommandError::InferenceCallFailed(failure) = payment else { panic!("typed provider error expected") };
+        assert_eq!(failure.code, InferenceFailureCode::ProviderQuotaExhausted);
+        assert_eq!(failure.http_status, Some(402));
+        assert_eq!(failure.provenance.as_ref().map(|p| p.source.as_str()), Some("provider_http"));
+
+        for status in [400, 422] {
+            let invalid = InferenceCallFailure::provider(status, None, "invalid request body");
+            assert!(matches!(invalid, CommandError::InferenceCallFailed(f)
+                if f.code == InferenceFailureCode::ProviderRequestRejected && f.http_status == Some(status)));
+        }
+        let transient = InferenceCallFailure::provider(429, None, "slow down");
+        assert!(matches!(transient, CommandError::InferenceCallFailed(f)
+            if f.code == InferenceFailureCode::ProviderRateLimited));
+    }
+
+    #[test]
+    fn quota_reset_is_parsed_only_from_explicit_provider_reset_metadata() {
+        let body = r#"{"error":{"type":"usage_limit_reached","resets_at":1793065054,"resets_in_seconds":9217}}"#;
+        assert_eq!(InferenceCallFailure::quota_reset_at(body).unwrap().timestamp(), 1793065054);
+        assert_eq!(InferenceCallFailure::quota_reset_at(r#"{"error":{"resets_at":"1793065054000"}}"#).unwrap().timestamp(), 1793065054);
+        assert!(InferenceCallFailure::quota_reset_at(r#"{"error":{"type":"rate_limit_exceeded"}}"#).is_none());
+        let now = chrono::Utc::now();
+        let relative = InferenceCallFailure::quota_reset_at(r#"{"error":{"resets_in_seconds":30}}"#).unwrap();
+        assert!(relative >= now + chrono::Duration::seconds(29));
+        assert!(relative <= chrono::Utc::now() + chrono::Duration::seconds(31));
+        let now = chrono::Utc::now();
+        let cline = InferenceCallFailure::quota_reset_at(
+            r#"{"error":{"code":"INFERENCE_CAP_ERROR","message":"Error 429: You have reached your weekly Clinepass limit. The limit resets in 1d 9h"}}"#,
+        ).unwrap();
+        assert!(cline >= now + chrono::Duration::hours(33) - chrono::Duration::seconds(1));
+        assert!(cline <= chrono::Utc::now() + chrono::Duration::hours(33) + chrono::Duration::seconds(1));
+    }
+}
+
 // ---- Additional writable locations (backend-owned) ----
 //
-// User-selected filesystem capabilities for a workspace. Deliberately NOT
+// User-selected filesystem capabilities for a Main session. Deliberately NOT
 // workspace composition: these never become project roots, never affect
 // R/M/Wi, Git integration edges, or workspace ownership. The only writer of
 // the store is this backend-owned API — generic renderer saves cannot forge
-// an additional writable root.
+// an additional writable root. A different session selecting the same project
+// does not inherit the grants.
+
+pub(crate) fn verify_writable_locations_owner(
+    paths: &CodeDwellerPaths,
+    session_id: &str,
+) -> Result<(), String> {
+    let state = crate::sessions::read_session_workspace_state(paths, session_id)
+        .map_err(|_| "Could not read this session's project settings. Reopen the session and try again.".to_string())?
+        .ok_or("Select a project in an existing session before adding write folders.")?;
+    if state.session_id != session_id || state.run.is_some() {
+        return Err("Only the Main session can manage its write folders.".to_string());
+    }
+    let Some(root) = state.workspace_root.as_deref() else {
+        return Err("Select a project before adding write folders.".to_string());
+    };
+
+    // Project selection precedes the first inference turn. A verified, unbound
+    // Main may set up its own folder grants without binding the workspace,
+    // freezing its policy, or creating an isolated checkout. The authoritative
+    // status resolver also recognizes unbound Main isolation as `pre_bind`.
+    // Never treat another failure (corrupt policy, custody, stale assignment,
+    // or a previously bound owner) as permission to bypass resolution.
+    if state.workspace_assignment.is_none() && state.active_takeover_run_id.is_none() {
+        if !matches!(state.workspace_selection, Some(crate::sessions::WorkspaceSelection::Project) | None) {
+            return Err("Select a project before adding write folders.".to_string());
+        }
+        if !std::path::Path::new(root).is_dir() {
+            return Err("The selected project folder is unavailable. Check the project path before adding write folders.".to_string());
+        }
+        let status = crate::workspace_assignment::workspace_status_for_session(paths, session_id)
+            .map_err(|_| "Could not verify this session's project settings. Check its workspace status before changing write folders.".to_string())?;
+        if status.owner_kind == "main_session"
+            && status.resolution == "unassigned"
+            && status.reason.as_deref() == Some("pre_bind")
+            && status.policy.as_ref().is_some_and(|policy| !policy.bound)
+        {
+            return Ok(());
+        }
+    }
+    let assignment = crate::workspace_assignment::resolve_execution_assignment(paths, session_id)
+        .map_err(|_| "This session's workspace could not be verified. Check its workspace status or recovery details before changing write folders.".to_string())?;
+    if assignment.owner_kind != crate::workspace_assignment::AssignmentOwnerKind::MainSession {
+        return Err("Only the Main session can manage its write folders.".to_string());
+    }
+    Ok(())
+}
 
 #[tauri::command]
 pub fn additional_writable_locations_list(
-    workspace_root: String,
-) -> Vec<crate::path_authority::AdditionalWritableRoot> {
-    crate::path_authority::list_additional_roots(&workspace_root_id(&workspace_root))
+    paths: State<'_, CodeDwellerPaths>,
+    session_id: String,
+) -> Result<Vec<crate::path_authority::AdditionalWritableRoot>, String> {
+    verify_writable_locations_owner(&paths, &session_id)?;
+    Ok(crate::path_authority::list_additional_roots(&session_id))
 }
 
 #[tauri::command]
 pub fn additional_writable_locations_add(
     paths: State<'_, CodeDwellerPaths>,
-    workspace_root: String,
+    session_id: String,
     path: String,
 ) -> Result<crate::path_authority::AdditionalWritableRoot, String> {
-    crate::path_authority::add_additional_root(&paths, &workspace_root_id(&workspace_root), &path)
+    verify_writable_locations_owner(&paths, &session_id)?;
+    crate::path_authority::add_additional_root_for_session(&paths, &session_id, &path)
 }
 
 #[tauri::command]
 pub fn additional_writable_locations_remove(
     paths: State<'_, CodeDwellerPaths>,
-    workspace_root: String,
+    session_id: String,
     path: String,
 ) -> Result<bool, String> {
-    crate::path_authority::remove_additional_root(&paths, &workspace_root_id(&workspace_root), &path)
+    verify_writable_locations_owner(&paths, &session_id)?;
+    crate::path_authority::remove_additional_root_for_session(&paths, &session_id, &path)
 }
 
-/// The workspace binding for an additional-writable-location grant: the same
-/// backend-derived id the path gate uses, computed from the workspace root
-/// the UI passes. The renderer never sends or forges the id itself.
-fn workspace_root_id(workspace_root: &str) -> String {
-    crate::tool_loop::project_root_id(std::path::Path::new(workspace_root))
+#[cfg(test)]
+mod writable_location_owner_tests {
+    use super::*;
+    use crate::sessions;
+    use crate::workspace_assignment::{self, ProjectOperation};
+    use serde_json::{json, Value};
+    use tempfile::TempDir;
+
+    fn paths(temp: &TempDir) -> CodeDwellerPaths {
+        let paths = CodeDwellerPaths::from_roots(
+            temp.path().join("data"),
+            "test".to_string(),
+            temp.path().join("source"),
+        );
+        std::fs::create_dir_all(&paths.source_root).unwrap();
+        paths.ensure_directories().unwrap();
+        paths
+    }
+
+    fn main_with_project(paths: &CodeDwellerPaths, session_id: &str, root: &std::path::Path) {
+        std::fs::create_dir_all(root).unwrap();
+        sessions::ensure_session(paths, session_id, "Main").unwrap();
+        let root = root.to_string_lossy().to_string();
+        sessions::set_session_workspace_root_raw(paths, session_id, Some(root.clone())).unwrap();
+        sessions::apply_session_root_command(paths, session_id, Some(&root)).unwrap();
+    }
+
+    #[test]
+    fn selected_project_can_grant_before_first_turn_without_binding_workspace() {
+        let temp = TempDir::new().unwrap();
+        let paths = paths(&temp);
+        let root = temp.path().join("project");
+        let extra = temp.path().join("extra");
+        std::fs::create_dir_all(&extra).unwrap();
+        let id = "sess-prebind-write-folder";
+        main_with_project(&paths, id, &root);
+        let before = workspace_assignment::workspace_status_for_session(&paths, id).unwrap();
+        assert_eq!(before.resolution, "unassigned");
+        assert_eq!(before.reason.as_deref(), Some("pre_bind"));
+        assert!(!before.policy.unwrap().bound);
+
+        verify_writable_locations_owner(&paths, id).unwrap();
+        crate::path_authority::add_additional_root_for_session(&paths, id, &extra.to_string_lossy()).unwrap();
+        let after = workspace_assignment::workspace_status_for_session(&paths, id).unwrap();
+        assert!(after.assignment.is_none(), "granting write access must not bind the workspace");
+        assert!(!after.policy.unwrap().bound, "policy must remain adjustable before inference");
+
+        workspace_assignment::bind_session_for_project_operation(
+            &paths, id, Some(&root.to_string_lossy()), ProjectOperation::MainTurn,
+        ).unwrap();
+        verify_writable_locations_owner(&paths, id).unwrap();
+        let resolved = workspace_assignment::resolve_execution_assignment(&paths, id).unwrap();
+        assert_eq!(resolved.owner_session_id, id);
+        assert!(crate::path_authority::additional_root_identities_for_session(id).contains(
+            &crate::path_authority::canonicalize_user_root(&extra.to_string_lossy()).unwrap(),
+        ), "explicitly authorized location remains attached to the Main session after first bind");
+    }
+
+    #[test]
+    fn isolated_main_can_configure_write_folders_without_preparing_a_checkout() {
+        let temp = TempDir::new().unwrap();
+        let paths = paths(&temp);
+        let root = temp.path().join("project");
+        let id = "sess-prebind-isolated-write-folder";
+        main_with_project(&paths, id, &root);
+        workspace_assignment::update_session_workspace_policy(&paths, id, 1, true, false).unwrap();
+        verify_writable_locations_owner(&paths, id).unwrap();
+        let state = sessions::read_session_workspace_state(&paths, id).unwrap().unwrap();
+        assert!(state.workspace_assignment.is_none());
+        let status = workspace_assignment::workspace_status_for_session(&paths, id).unwrap();
+        assert_eq!(status.reason.as_deref(), Some("pre_bind"));
+        assert!(!status.policy.unwrap().bound);
+    }
+
+    #[test]
+    fn rootless_nonexistent_and_delegated_sessions_cannot_manage_write_folders() {
+        let temp = TempDir::new().unwrap();
+        let paths = paths(&temp);
+        let rootless = "sess-prebind-rootless-write-folder";
+        sessions::ensure_session(&paths, rootless, "Main").unwrap();
+        assert!(verify_writable_locations_owner(&paths, rootless).is_err());
+        assert!(verify_writable_locations_owner(&paths, "sess-does-not-exist").is_err());
+
+        let parent = "sess-prebind-parent-write-folder";
+        main_with_project(&paths, parent, &temp.path().join("project"));
+        let worker = sessions::create_legacy_run_session_fixture(&paths, parent, "CODING", "test").unwrap();
+        let error = verify_writable_locations_owner(&paths, worker.session_id())
+            .expect_err("delegated runs never own writable-folder grant controls");
+        assert!(error.contains("Main session"), "{error}");
+    }
+
+    #[test]
+    fn bound_without_assignment_and_corrupt_policy_do_not_gain_prebind_access() {
+        let temp = TempDir::new().unwrap();
+        let paths = paths(&temp);
+        let id = "sess-prebind-invalid-write-folder";
+        main_with_project(&paths, id, &temp.path().join("project"));
+        let file = sessions::session_path_for_test(&paths, id);
+        let mut session: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        session["workspacePolicy"]["bound"] = json!(true);
+        std::fs::write(&file, serde_json::to_vec_pretty(&session).unwrap()).unwrap();
+        assert!(verify_writable_locations_owner(&paths, id).is_err(), "bound epoch must not fall back to prebind");
+
+        session["workspacePolicy"]["bound"] = json!(false);
+        session["workspacePolicy"]["schema"] = json!(9999);
+        std::fs::write(&file, serde_json::to_vec_pretty(&session).unwrap()).unwrap();
+        assert!(verify_writable_locations_owner(&paths, id).is_err(), "future policy must fail closed");
+    }
 }

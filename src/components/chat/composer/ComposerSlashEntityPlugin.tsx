@@ -12,10 +12,48 @@ import {
   $createSlashCommandNode,
   $isSlashCommandNode,
 } from "./SlashCommandNode";
+import { ExtensionInvocationNode } from "./ExtensionInvocationNode";
+import type { ExtensionEntry } from "../../../ipc/extensions";
+import { displayExtensionName, qualifiedExtensionName } from "../../../lib/slashCommands";
 
 export interface ComposerSlashEntityPluginProps {
   commands: SlashCommandDefinition[];
+  extensionEntries: ExtensionEntry[];
   agents?: MentionAgent[];
+}
+
+export function registerExtensionInvocations(editor: LexicalEditor, entries: ExtensionEntry[]) {
+  return editor.registerNodeTransform(TextNode, (node) => {
+    if (node instanceof ExtensionInvocationNode || node.isTextEntity()) return;
+    const text = node.getTextContent();
+    const pattern = /(^|\s)(\$[^\s$]+)(?=$|\s|[.,!?;:)}\]])/g;
+    let match: RegExpExecArray | null;
+    while ((match = pattern.exec(text)) !== null) {
+      const name = match[2].slice(1).toLowerCase();
+      const entry = entries.find((candidate) =>
+        candidate.kind === "skill" && candidate.enabled && candidate.valid &&
+        (qualifiedExtensionName(candidate).toLowerCase() === name || candidate.id.toLowerCase() === name ||
+          displayExtensionName(candidate, entries).toLowerCase() === name),
+      );
+      if (!entry) continue;
+      const start = match.index + match[1].length;
+      const end = start + match[2].length;
+      let part = node;
+      if (start > 0) [, part] = part.splitText(start);
+      if (end - start < part.getTextContentSize()) part.splitText(end - start);
+      part.replace(new ExtensionInvocationNode({
+        id: entry.id,
+        kind: "skill",
+        namespace: entry.namespace,
+        name: qualifiedExtensionName(entry),
+        tokenText: match[2],
+        digest: entry.digest,
+        registryRevision: entry.registryRevision,
+        invocationId: crypto.randomUUID(),
+      }, match[2]));
+      return;
+    }
+  });
 }
 
 export function registerAgentMentions(editor: LexicalEditor, agents: MentionAgent[]) {
@@ -47,11 +85,13 @@ export function registerAgentMentions(editor: LexicalEditor, agents: MentionAgen
  */
 export function ComposerSlashEntityPlugin({
   commands,
+  extensionEntries,
   agents,
 }: ComposerSlashEntityPluginProps) {
   const [editor] = useLexicalComposerContext();
 
   useEffect(() => registerAgentMentions(editor, agents ?? []), [editor, agents]);
+  useEffect(() => registerExtensionInvocations(editor, extensionEntries), [editor, extensionEntries]);
 
   useEffect(() => {
     return editor.registerNodeTransform(TextNode, (node: TextNode) => {

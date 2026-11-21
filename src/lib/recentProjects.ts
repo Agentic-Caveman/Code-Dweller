@@ -1,4 +1,5 @@
 import type { ProjectRecord, SessionMetadata } from "../ipc/sessions";
+import { workspacePathIdentity } from "./workspacePathIdentity";
 
 export interface RecentProject {
   workspaceRoot: string;
@@ -6,7 +7,9 @@ export interface RecentProject {
 }
 
 function projectKey(root: string): string {
-  return root.trim().replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+  // Registered roots can use the Windows canonical \\?\ form while session
+  // history uses ordinary drive/UNC paths. Both spellings identify one folder.
+  return workspacePathIdentity(root.trim());
 }
 
 function timestamp(value: string | null | undefined): number {

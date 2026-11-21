@@ -80,6 +80,13 @@ fn runtime_asset() -> Result<RuntimeAsset, String> {
     }
 }
 
+/// Stable install identity: change only when the pinned native runtime
+/// artifact changes, not on unrelated source edits or test additions.
+pub(crate) fn desired_runtime_recipe() -> Result<String, String> {
+    let asset = runtime_asset()?;
+    Ok(format!("{SHERPA_VERSION}:{}:{}", asset.archive_name, asset.sha256))
+}
+
 pub fn runtime_root(paths: &CodeDwellerPaths) -> PathBuf {
     paths
         .data_root

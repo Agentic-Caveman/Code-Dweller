@@ -3,10 +3,9 @@
 //! Deterministic segment metadata is authoritative; the model-authored
 //! synthesis is advisory and validated against it. Accepted syntheses live
 //! in-band as plain assistant messages (the anchor at the recency position),
-//! which the mechanical tool-workspace checkpoint never collapses — the full
-//! chain therefore survives every compaction for the life of the run
-//! (losslessness invariant: the chain is never truncated or rolled up; the
-//! per-anchor size bound is the only cost control).
+//! which the mechanical tool-workspace checkpoint does not collapse. A session
+//! compaction retains a budgeted subset for future model replay, while the full
+//! original synthesis chain stays append-only on disk for historical evidence.
 
 use crate::generation_config::{ContinuityThresholds, ContinuityTier};
 use crate::commands::{CommandError, CommandResult};
@@ -144,6 +143,8 @@ pub struct SegmentAnchorRecordSummary {
     pub anchor_id: String,
     pub session_id: Option<String>,
     pub request_id: String,
+    pub run_id: String,
+    pub route: String,
     pub created_at: String,
     pub segment_index: u32,
     pub tool_call_count: u32,
@@ -159,6 +160,8 @@ impl From<&AnchorRecord> for SegmentAnchorRecordSummary {
             anchor_id: record.anchor_id.clone(),
             session_id: record.session_id.clone(),
             request_id: record.request_id.clone(),
+            run_id: record.run_id.clone(),
+            route: record.route.clone(),
             created_at: record.created_at.clone(),
             segment_index: record.segment_index,
             tool_call_count: record.tool_calls.len() as u32,
@@ -194,6 +197,9 @@ pub struct SegmentAnchorState {
     pub segment_evidence_views: Vec<AnchorEvidenceReference>,
     pub calls_at_last_anchor: u32,
     pub pending_trigger: Option<&'static str>,
+    /// Full serialized request measurement captured before tools were withheld
+    /// for synthesis. None for tool-loop recovery gates that are not pressure-driven.
+    pub pending_request_tokens: Option<u32>,
     pub finalization_attempted: bool,
     eligible: bool,
     /// Continuity tier captured ONCE at run start (see `SegmentAnchorState::new`
@@ -232,6 +238,7 @@ impl SegmentAnchorState {
             segment_evidence_views: Vec::new(),
             calls_at_last_anchor: 0,
             pending_trigger: None,
+            pending_request_tokens: None,
             finalization_attempted: false,
             // Off disables periodic gating outright, same as `eligible: false`
             // for the purposes of should_fire_gate, but the tier is still kept
@@ -408,6 +415,7 @@ impl SegmentAnchorState {
         self.calls_at_last_anchor = total_calls;
         self.phase = GatePhase::Idle;
         self.pending_trigger = None;
+        self.pending_request_tokens = None;
         record
     }
 }
@@ -541,6 +549,7 @@ fn trim_synthesis_tail(synthesis: &mut ModelSynthesis) -> u32 {
 fn validate_synthesis_fields(
     synthesis: &ModelSynthesis,
     segment_tool_calls: &[SegmentToolCall],
+    prior_anchors: &[AnchorRecord],
 ) -> Result<(), String> {
     if synthesis.current_objective.trim().is_empty() {
         return Err("missing required field currentObjective".to_string());
@@ -567,10 +576,11 @@ fn validate_synthesis_fields(
         }
         let known = segment_tool_calls
             .iter()
-            .any(|call| reference.contains(&call.id) || reference.contains(call.name.as_str()));
+            .chain(prior_anchors.iter().flat_map(|anchor| anchor.tool_calls.iter()))
+            .any(|call| reference.contains(&call.id) || reference == call.name);
         if !known {
             return Err(format!(
-                "evidence ref \"{reference}\" references tool calls outside this segment"
+                "evidence ref \"{reference}\" is not in this segment or any verified earlier anchor"
             ));
         }
     }
@@ -578,9 +588,22 @@ fn validate_synthesis_fields(
 }
 
 /// Detailed synthesis validation with coercion and bounded tail trimming.
+/// The production path uses validate_synthesis_detailed_with_history instead.
+#[cfg(test)]
 pub fn validate_synthesis_detailed(
     raw: &str,
     segment_tool_calls: &[SegmentToolCall],
+) -> Result<ValidatedSynthesis, String> {
+    validate_synthesis_detailed_with_history(raw, segment_tool_calls, &[])
+}
+
+/// Previous, session-verified anchors remain valid evidence even after their
+/// original tool pairs have been compacted into anchored context. A current
+/// synthesis must not reject a real citation solely for being older.
+pub fn validate_synthesis_detailed_with_history(
+    raw: &str,
+    segment_tool_calls: &[SegmentToolCall],
+    prior_anchors: &[AnchorRecord],
 ) -> Result<ValidatedSynthesis, String> {
     // Reasoning models wrap the synthesis in prose, code fences, and sometimes
     // emit a second concatenated object. Reuse the planner's string-aware
@@ -594,7 +617,7 @@ pub fn validate_synthesis_detailed(
     let (value, coerced_entries) = normalize_synthesis_value(value)?;
     let mut synthesis: ModelSynthesis = serde_json::from_value(value)
         .map_err(|error| synthesis_json_error_reason(&error))?;
-    validate_synthesis_fields(&synthesis, segment_tool_calls)?;
+    validate_synthesis_fields(&synthesis, segment_tool_calls, prior_anchors)?;
     let trimmed_chars = trim_synthesis_tail(&mut synthesis);
     if synthesis_size(&synthesis) > SYNTHESIS_REJECT_CHARS {
         return Err(format!(
@@ -602,7 +625,7 @@ pub fn validate_synthesis_detailed(
             chars = synthesis_size(&synthesis),
         ));
     }
-    validate_synthesis_fields(&synthesis, segment_tool_calls)?;
+    validate_synthesis_fields(&synthesis, segment_tool_calls, prior_anchors)?;
     Ok(ValidatedSynthesis {
         synthesis,
         normalization: SynthesisNormalization {
@@ -629,8 +652,30 @@ pub fn synthesis_gate_instruction(segment_index: u32, repair_reason: Option<&str
         .map(|reason| format!("\nYour previous synthesis was rejected: {reason}. Correct it.\n"))
         .unwrap_or_default();
     format!(
-        "SYNTHESIS GATE — pause the task. Summarize ONLY the work segment just completed as periodic synthesis {segment_index}.{repair}\nReturn a single JSON object, no prose.\nString fields: userGoal, currentObjective, toolsUsedSummary, nextIntendedStep.\nArray-of-string fields (each entry a plain string, never an object): findings (cite evidence when tool evidence exists), evidenceRefsUsed (tool call ids/names from this segment only; use [] when this segment has no tool calls), ruledOutTheories, openQuestions, doNotRepeat (work that must not be redone).\nOptional: currentPlanTask — the plan checklist task id (\"task-N\") this segment worked on. Omit it or use null when the work is not part of a plan checklist.\nThe object is rejected past {SYNTHESIS_REJECT_CHARS} characters — stay well under that. Do not call tools. Do not answer the task itself."
+        "SYNTHESIS GATE — pause the task. Summarize ONLY the work segment just completed as periodic synthesis {segment_index}.{repair}\nReturn a single JSON object, no prose.\nString fields: userGoal, currentObjective, toolsUsedSummary, nextIntendedStep.\nArray-of-string fields (each entry a plain string, never an object): findings (cite evidence when tool evidence exists), evidenceRefsUsed (exact verified tool call ids from this segment OR earlier recorded anchors; use [] when no tool evidence exists), ruledOutTheories, openQuestions, doNotRepeat (work that must not be redone).\nOlder verified evidence is allowed; invented or unanchored tool call IDs are not.\nOptional: currentPlanTask — the plan checklist task id (\"task-N\") this segment worked on. Omit it or use null when the work is not part of a plan checklist.\nThe object is rejected past {SYNTHESIS_REJECT_CHARS} characters — stay well under that. Do not call tools. Do not answer the task itself."
     )
+}
+
+pub fn synthesis_gate_instruction_with_evidence(
+    segment_index: u32,
+    repair_reason: Option<&str>,
+    segment_tool_calls: &[SegmentToolCall],
+    prior_anchors: &[AnchorRecord],
+) -> String {
+    let mut instruction = synthesis_gate_instruction(segment_index, repair_reason);
+    // Bound feedback to keep it useful under pressure. The validator still
+    // accepts ALL verified historic call IDs, not only the displayed subset.
+    let recent = segment_tool_calls.iter().rev()
+        .chain(prior_anchors.iter().rev().flat_map(|anchor| anchor.tool_calls.iter().rev()))
+        .take(20)
+        .map(|call| call.id.as_str())
+        .collect::<Vec<_>>();
+    if !recent.is_empty() {
+        instruction.push_str("\nExamples of allowed evidence IDs (newest first): ");
+        instruction.push_str(&recent.join(", "));
+        instruction.push_str(". Other IDs from previously recorded anchors are also allowed.");
+    }
+    instruction
 }
 
 /// The continuation instruction after an anchor is committed.
@@ -780,6 +825,74 @@ fn valid_anchor_record(record: &AnchorRecord, requested_session_id: Option<&str>
     }
 }
 
+/// Compaction retires anchors from model replay without deleting the original
+/// append-only evidence. Each checkpoint appends one retirement batch.
+fn retired_anchor_ids(
+    paths: &CodeDwellerPaths,
+    key: &str,
+) -> CommandResult<std::collections::HashSet<String>> {
+    let path = paths.sessions.join("anchors").join(format!("{key}.retired.jsonl"));
+    let raw = match fs::read_to_string(&path) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Default::default()),
+        Err(error) => return Err(CommandError::CompactFailed(format!(
+            "read anchor retirement ledger {}: {error}", path.display()
+        ))),
+    };
+    let mut retired = std::collections::HashSet::new();
+    for (index, line) in raw.lines().enumerate() {
+        let batch: Vec<String> = serde_json::from_str(line).map_err(|error| {
+            CommandError::CompactFailed(format!(
+                "invalid anchor retirement ledger {} line {}: {error}",
+                path.display(),
+                index + 1
+            ))
+        })?;
+        retired.extend(batch);
+    }
+    Ok(retired)
+}
+
+pub fn retire_session_anchors(
+    paths: &CodeDwellerPaths,
+    session_id: &str,
+    anchor_ids: &[String],
+) -> CommandResult<()> {
+    if anchor_ids.is_empty() {
+        return Ok(());
+    }
+    let key = safe_anchor_storage_key(session_id).ok_or_else(|| {
+        CommandError::InvalidInput("invalid session id for anchor retirement".to_string())
+    })?;
+    // Refuse a corrupt/unreadable ledger instead of pretending anchors were retired.
+    let already_retired = retired_anchor_ids(paths, &key)?;
+    let additions: Vec<&String> = anchor_ids
+        .iter()
+        .filter(|id| !already_retired.contains(id.as_str()))
+        .collect();
+    if additions.is_empty() {
+        return Ok(());
+    }
+    let dir = paths.sessions.join("anchors");
+    fs::create_dir_all(&dir).map_err(|error| {
+        CommandError::CompactFailed(format!("create anchor retirement directory: {error}"))
+    })?;
+    let path = dir.join(format!("{key}.retired.jsonl"));
+    let line = serde_json::to_string(&additions).map_err(|error| {
+        CommandError::CompactFailed(format!("serialize anchor retirement: {error}"))
+    })?;
+    use std::io::Write;
+    let mut handle = fs::OpenOptions::new().create(true).append(true).open(&path).map_err(|error| {
+        CommandError::CompactFailed(format!("open anchor retirement ledger {}: {error}", path.display()))
+    })?;
+    writeln!(handle, "{line}").map_err(|error| {
+        CommandError::CompactFailed(format!("append anchor retirement ledger {}: {error}", path.display()))
+    })?;
+    handle.sync_all().map_err(|error| {
+        CommandError::CompactFailed(format!("sync anchor retirement ledger {}: {error}", path.display()))
+    })
+}
+
 /// Load the newest bounded set of anchors for a scope and return them in
 /// segment order. The request-ID fallback is intentionally retained for
 /// explicitly unscoped background/test runs; a session-scoped read always
@@ -788,20 +901,39 @@ pub fn load_session_anchors(
     paths: &CodeDwellerPaths,
     session_id: Option<&str>,
     request_id: &str,
-) -> Vec<AnchorRecord> {
+) -> CommandResult<Vec<AnchorRecord>> {
+    load_session_anchors_with_retired(paths, session_id, request_id, false)
+}
+
+/// Model replay excludes retired anchors; historical UI hydration includes
+/// them. Retirement never deletes evidence or rewrites the chat timeline.
+fn load_session_anchors_with_retired(
+    paths: &CodeDwellerPaths,
+    session_id: Option<&str>,
+    request_id: &str,
+    include_retired: bool,
+) -> CommandResult<Vec<AnchorRecord>> {
     let key = anchor_file_key(session_id, request_id);
     let Some(key) = safe_anchor_storage_key(&key) else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
+    // Validate the retirement ledger even if the original anchor file is
+    // absent. Corrupt checkpoint metadata must never look like an empty chain.
+    let retired = retired_anchor_ids(paths, &key)?;
     let file = paths.sessions.join("anchors").join(format!("{key}.jsonl"));
-    let Ok(raw) = fs::read_to_string(&file) else {
-        return Vec::new();
+    let raw = match fs::read_to_string(&file) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(CommandError::CompactFailed(format!(
+            "read session anchors {}: {error}", file.display()
+        ))),
     };
     let mut records: Vec<AnchorRecord> = raw
         .lines()
         .rev()
         .filter_map(|line| serde_json::from_str::<AnchorRecord>(line).ok())
         .filter(|record| valid_anchor_record(record, session_id))
+        .filter(|record| include_retired || !retired.contains(&record.anchor_id))
         .take(MAX_SESSION_ANCHOR_RECORDS)
         .collect();
     records.sort_by(|left, right| {
@@ -810,7 +942,7 @@ pub fn load_session_anchors(
             .then_with(|| left.created_at.cmp(&right.created_at))
             .then_with(|| left.anchor_id.cmp(&right.anchor_id))
     });
-    records
+    Ok(records)
 }
 
 /// Read-only session-scoped anchor hydration command. The caller supplies an
@@ -828,7 +960,7 @@ pub fn segment_anchors_for_session(
             "sessionId must be a non-empty opaque session identifier".to_string(),
         ));
     }
-    Ok(load_session_anchors(paths.inner(), Some(session_id), "")
+    Ok(load_session_anchors_with_retired(paths.inner(), Some(session_id), "", true)?
         .iter()
         .map(SegmentAnchorRecordSummary::from)
         .collect())
@@ -1082,6 +1214,21 @@ mod tests {
     }
 
     #[test]
+    fn synthesis_accepts_real_evidence_from_prior_anchored_segment() {
+        let mut anchored = state(true);
+        anchored.record_executed_calls(calls());
+        let earlier = anchored.commit_anchor("context_pressure", 81, None, 2);
+        let current = vec![SegmentToolCall {
+            id: "call-current".to_string(), name: "git_diff".to_string(), ok: true,
+        }];
+        let raw = r#"{"currentObjective":"audit","findings":["Earlier finding remains relevant"],"evidenceRefsUsed":["call-1 / read_file"],"nextIntendedStep":"report"}"#;
+        assert!(validate_synthesis_detailed(raw, &current).is_err());
+        assert!(validate_synthesis_detailed_with_history(raw, &current, &[earlier.clone()]).is_ok());
+        let fabricated = raw.replace("call-1 / read_file", "call-invented / read_file");
+        assert!(validate_synthesis_detailed_with_history(&fabricated, &current, &[earlier]).is_err());
+    }
+
+    #[test]
     fn synthesis_normalizes_object_nested_and_scalar_entries() {
         let seg = calls();
         let raw = json!({
@@ -1278,10 +1425,59 @@ mod tests {
         let second = s2.commit_anchor("call_count", 20, None, 8);
         persist_anchor(&paths, &second);
 
-        let loaded = load_session_anchors(&paths, Some("sess-carry"), "req-turn-2");
+        let loaded = load_session_anchors(&paths, Some("sess-carry"), "req-turn-2").unwrap();
         assert_eq!(loaded.len(), 2, "both turns' anchors must accumulate");
         assert_eq!(loaded[0].anchor_id, first.anchor_id);
         assert_eq!(loaded[1].anchor_id, second.anchor_id);
+        let _ = std::fs::remove_dir_all(&paths.data_root);
+    }
+
+    #[test]
+    fn retired_anchors_remain_on_disk_but_never_replay_after_compaction() {
+        let paths = temp_anchor_paths("retirement");
+        let mut state = SegmentAnchorState::with_carried_anchors(
+            true, "req-1", "local", false, Some("sess-retire".into()), None,
+            ContinuityTier::Aggressive, Vec::new(),
+        );
+        state.record_executed_calls(calls());
+        let first = state.commit_anchor("call_count", 10, None, 8);
+        persist_anchor(&paths, &first);
+        let second = state.commit_anchor("call_count", 10, None, 8);
+        persist_anchor(&paths, &second);
+        retire_session_anchors(&paths, "sess-retire", &[first.anchor_id.clone()]).unwrap();
+        // An idempotent retry must not duplicate the retirement.
+        retire_session_anchors(&paths, "sess-retire", &[first.anchor_id.clone()]).unwrap();
+        let active = load_session_anchors(&paths, Some("sess-retire"), "req-2").unwrap();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].anchor_id, second.anchor_id);
+        let visible = load_session_anchors_with_retired(&paths, Some("sess-retire"), "", true).unwrap();
+        assert_eq!(visible.len(), 2, "compaction retirement must not erase historical UI anchors");
+        assert!(visible.iter().any(|anchor| anchor.anchor_id == first.anchor_id));
+        let summary = SegmentAnchorRecordSummary::from(&visible[0]);
+        let serialized = serde_json::to_value(&summary).unwrap();
+        assert_eq!(serialized["runId"], json!(visible[0].run_id));
+        assert_eq!(serialized["route"], json!(visible[0].route));
+        let historical = std::fs::read_to_string(
+            paths.sessions.join("anchors").join("sess-retire.jsonl")
+        ).unwrap();
+        assert!(historical.contains(&first.anchor_id), "retirement must preserve evidence");
+        // Fresh anchors written after compaction are still visible.
+        let third = state.commit_anchor("call_count", 10, None, 8);
+        persist_anchor(&paths, &third);
+        let active = load_session_anchors(&paths, Some("sess-retire"), "req-3").unwrap();
+        assert_eq!(active.len(), 2);
+        assert!(active.iter().any(|anchor| anchor.anchor_id == third.anchor_id));
+        let _ = std::fs::remove_dir_all(&paths.data_root);
+    }
+
+    #[test]
+    fn corrupt_retirement_ledger_does_not_silently_resurrect_anchors() {
+        let paths = temp_anchor_paths("retirement-corrupt");
+        let dir = paths.sessions.join("anchors");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("sess-corrupt.retired.jsonl"), b"invalid-json\n").unwrap();
+        let error = load_session_anchors(&paths, Some("sess-corrupt"), "").unwrap_err();
+        assert!(format!("{error:?}").contains("invalid anchor retirement ledger"));
         let _ = std::fs::remove_dir_all(&paths.data_root);
     }
 
@@ -1312,7 +1508,7 @@ mod tests {
         foreign.segment_index = 999;
         writeln!(handle, "{}", serde_json::to_string(&foreign).unwrap()).unwrap();
 
-        let loaded = load_session_anchors(&paths, Some("sess-bounded"), "ignored");
+        let loaded = load_session_anchors(&paths, Some("sess-bounded"), "ignored").unwrap();
         assert_eq!(loaded.len(), MAX_SESSION_ANCHOR_RECORDS);
         assert_eq!(loaded.first().map(|record| record.segment_index), Some(45));
         assert_eq!(loaded.last().map(|record| record.segment_index), Some(300));

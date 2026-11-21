@@ -86,10 +86,11 @@ describe("F7 mounted workspace controls", () => {
     expect(rootHandler).toContain("ownerSessionId = await ensureSession()");
     expect(rootHandler).toContain("setRootError(workspaceSetupErrorMessage(error))");
     expect(rootHandler).not.toContain("setModeOpen(true)");
-    // Selecting a project selects it; it never rearranges the interface.
-    expect(rootHandler).not.toContain("openPanelDocked");
-    expect(rootHandler).not.toContain("projectRoot");
-    expect(rootHandler).not.toContain("interactionMode");
+    // Project Root automatically opens only for Agentic Caveman and Code
+    // Dweller. Caveman's ordinary chat interface remains unchanged.
+    expect(controls).toContain('openPanelDocked("projectRoot", ownerSessionId)');
+    expect(controls).toContain('modeExperiencePolicy(chipChatStore.getState().interactionMode).workspaceInterface === "coding"');
+    expect(rootHandler).toContain("await openProjectRootForSelectedMode(ownerSessionId)");
     expect(controls).toContain("Locked after work starts.");
     expect(app).toContain("This project is locked because work has already started.");
   });
@@ -98,6 +99,9 @@ describe("F7 mounted workspace controls", () => {
     const controlsStart = app.indexOf("function WorkspaceSetupControls");
     const controlsEnd = app.indexOf('// "Restore workspace to before this turn"', controlsStart);
     const controls = app.slice(controlsStart, controlsEnd);
+    const pickerStart = controls.indexOf('data-project-picker="true"');
+    const pickerEnd = controls.indexOf('data-project-picker-open-folder="true"', pickerStart);
+    const picker = controls.slice(pickerStart, pickerEnd);
     expect(app).toContain('return fallbackRoot ? workspacePrimaryLabel(fallbackRoot, null).label : "select project";');
     expect(controls).toContain("recentProjects(projects, sessions, 6)");
     expect(controls).toContain('data-project-picker="true"');
@@ -106,12 +110,44 @@ describe("F7 mounted workspace controls", () => {
     expect(controls).toContain("Open folder…");
     expect(controls).toContain('data-project-picker-just-chatting="true"');
     expect(controls).toContain("Just Chatting");
+    expect(picker).not.toContain("ProjectLspCheckbox");
+    expect(picker).not.toContain("ProjectLspComponentsPanel");
+    expect(controls).not.toContain("data-project-picker-review-rename");
+    expect(controls).not.toContain("ProjectLspRenameReview");
+    expect(picker).not.toContain('title="Per-project language-aware code tools"');
     expect(controls).toContain('workspaceSelection === "just_chatting"');
+  });
+
+  test("Just Chatting Project Root browses its own cave without registering a project", () => {
+    const drawer = app.slice(app.indexOf("function CodeFilesDrawer"), app.indexOf("function WorkspaceTreeRows"));
+    expect(drawer).toContain('state.workspaceSelection === "just_chatting"');
+    expect(drawer).toContain("void codeModeWorkspaceTree(surfaceSessionId)");
+    expect(drawer).toContain("const visibleTree = justChatting ? caveTree : tree");
+    expect(drawer).toContain("const browseRoot = justChatting ? caveTree?.root ?? null : workspaceRoot");
+    expect(drawer).toContain('justChatting\n    ? "the_cave"');
+    expect(drawer).toContain('data-workspace-root={browseRoot ?? ""}');
+    expect(drawer).toContain("!browseRoot && justChatting");
+    expect(drawer).not.toContain("setWorkspaceRoot(paths.the_cave)");
   });
 
   test("an unresolved Select Project state cannot send a Main message", () => {
     expect(app).toContain('workspaceSelection !== "unselected"');
     expect(chatHistoryStore).toContain("Choose a project or Just Chatting before starting this session.");
+  });
+
+  test("rejecting a first send without a project leaves its typed draft intact", () => {
+    const submitStart = app.indexOf("const handleSubmit = async (event?: FormEvent) => {");
+    const submitEnd = app.indexOf("handleSubmitRef.current =", submitStart);
+    const submit = app.slice(submitStart, submitEnd);
+    const rejection = submit.indexOf('chatStore.getState().workspaceSelection === "unselected"');
+    const firstClear = submit.indexOf("clearDraft(draftKey)");
+    expect(rejection).toBeGreaterThan(0);
+    expect(firstClear).toBeGreaterThan(rejection);
+    expect(submit.slice(rejection, firstClear)).toContain('setSendError("Choose a project or Just Chatting before starting this session.");');
+    expect(submit.slice(rejection, firstClear)).toContain("return;");
+    // The guard also precedes staged extensions, so these cannot consume a
+    // draft on the same failed send path.
+    expect(submit.indexOf("if (validStagedInvocations.length > 0) {")).toBeGreaterThan(rejection);
   });
 
   test("the Workspace pane renders the projection, not a permanent capability inventory", () => {
@@ -146,6 +182,27 @@ describe("F7 mounted workspace controls", () => {
     const panel = app.slice(panelStart, panelEnd);
     expect(panel).toContain(".map(toWorkspaceRunInput)");
     expect(panel).toContain('classifyRun(run).lifecycle !== "historical"');
+  });
+
+  test("background-task opens a separate docked grid view without opening the Workspace card", () => {
+    expect(app).toContain('id: "backgroundTasks", kind: "backgroundTasks"');
+    expect(app).toContain('surface.kind === "backgroundTasks"');
+    expect(app).toContain('<BackgroundTasksSection');
+    expect(app).not.toContain('backgroundTasksOpen={backgroundTasksOpen}');
+    const attentionRoute = app.slice(app.indexOf('const openBackgroundTask = useCallback'), app.indexOf('const panelRoute = getDetachedPanelRoute();'));
+    expect(attentionRoute).not.toContain('setPaneOpen(');
+    expect(attentionRoute).toContain('queueBackgroundTaskOpen(');
+  });
+
+  test("background-task event routing survives roster rerenders", () => {
+    const layoutStart = app.indexOf("function SessionWorkspaceLayout");
+    const layoutEnd = app.indexOf("function MainSessionPanel", layoutStart);
+    const layout = app.slice(layoutStart, layoutEnd);
+    expect(layout).toContain("const byIdRef = useRef(byId);");
+    expect(layout).toContain("const surfacesRef = useRef(surfaces);");
+    expect(layout).toContain("byIdRef.current.get(sessionId)");
+    expect(layout).toContain("surfacesRef.current.find");
+    expect(layout).toContain("}, []);");
   });
 
   test("the composer tiers its chrome by mode while Project, Isolation and Permissions stay in every mode", () => {

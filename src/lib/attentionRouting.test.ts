@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { routeForAttention } from "./attentionRouting";
+import { backgroundTaskForRoute, routeForAttention } from "./attentionRouting";
 import type { AttentionRecord } from "../ipc/sessionAttention";
 
 function record(owner: AttentionRecord["owner"]): AttentionRecord {
@@ -15,6 +15,29 @@ function record(owner: AttentionRecord["owner"]): AttentionRecord {
 }
 
 describe("attention routing (B2)", () => {
+  test("a background completion routes to the owner-scoped task output", () => {
+    const route = routeForAttention({
+      ...record({
+        sessionId: "sess-owner",
+        requestId: "request-owner",
+        runId: null,
+        subagentId: null,
+      }),
+      attentionId: "background-job:job-42",
+      targetPanel: "chat",
+    });
+    expect(route).toEqual({
+      kind: "backgroundTask",
+      sessionId: "sess-owner",
+      jobId: "job-42",
+      requestId: "request-owner",
+    });
+    expect(backgroundTaskForRoute(route, [
+      { sessionId: "other-session", jobId: "job-42", handle: "wrong-handle", requestId: "request-owner" },
+      { sessionId: "sess-owner", jobId: "job-42", handle: "cmd-exact", requestId: "request-owner" },
+    ])?.handle).toBe("cmd-exact");
+  });
+
   test("a run-owned record routes to the run surface, never to loadSessionById", () => {
     const route = routeForAttention(
       record({

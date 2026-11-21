@@ -22,15 +22,7 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Mutex;
 use std::time::Duration;
-use tauri::{AppHandle, Emitter, Manager};
-
-/// Emitted when a tool needs the pane and the pane is not open. The frontend
-/// opens the Browser panel in response; the tool waits for it rather than
-/// failing with an instruction the agent would have to relay to the user.
-pub const OPEN_REQUESTED_EVENT: &str = "browser-pane-open-requested";
-
-/// How long to wait for the panel to come up before giving up on it.
-const OPEN_TIMEOUT: Duration = Duration::from_secs(8);
+use tauri::{AppHandle, Manager};
 
 /// How long to wait for a popup request to become a managed tab.
 ///
@@ -98,6 +90,7 @@ pub(crate) fn handles(tool_name: &str) -> bool {
         "browser_navigate"
             | "browser_open_local"
             | "browser_scrape"
+            | "browser_read_page"
             | "browser_search"
             | "browser_screenshot"
             | "browser_snapshot"
@@ -109,6 +102,7 @@ pub(crate) fn handles(tool_name: &str) -> bool {
             | "browser_press_key"
             | "browser_wait_for"
             | "browser_tabs"
+            | "browser_set_viewport"
     )
 }
 
@@ -126,7 +120,11 @@ pub(crate) async fn execute(
         .filter(|value| !value.is_empty())
         .ok_or_else(|| "browser pane tools require an owning session".to_string())?
         .to_string();
-    ensure_pane_open(app, &pane_id, session_id.as_deref()).await?;
+    let activity = super::activity::BrowserUseGuard::start(app, &pane_id);
+    if let Err(error) = ensure_pane_open(app, &pane_id, session_id.as_deref()).await {
+        activity.report_error(&error);
+        return Err(error);
+    }
 
     let result = match tool_name {
         "browser_navigate" => {
@@ -174,6 +172,7 @@ pub(crate) async fn execute(
             let value = eval_json(app, &pane_id, &script).await?;
             Ok(value)
         }
+        "browser_read_page" => read_page(app, &pane_id, args).await,
         "browser_search" => {
             let query = string_arg(args, "query")?;
             let resolved = super::trust::resolve_address(&query)?;
@@ -181,52 +180,100 @@ pub(crate) async fn execute(
             page_summary(app, &pane_id, "searched").await
         }
         "browser_screenshot" => {
-            // CapturePreview only completes while the webview is actually
-            // compositing. A hidden pane stops rendering, so the capture
-            // handler never fires and capture_frame burns its full 20s
-            // deadline. Read the state first, unhide before capturing — the
-            // same mechanism the frontend uses when the Browser tab is
-            // selected — and tell the caller the pane had to come on screen.
+            // Offscreen browsers use CDP rather than WebView2 CapturePreview;
+            // neither the user-visible Browser surface nor its compositing
+            // status may be changed merely because the agent needs evidence.
             let state = super::browser_pane_state(app.clone(), pane_id.clone())
                 .await
                 .map_err(|error| format!("pane state: {error:?}"))?;
             if !state.open {
-                return Err("no browser pane is open — call browser_navigate or \
-                            browser_open_local first"
+                return Err("browser host unavailable for screenshot"
                     .to_string());
             }
             let was_hidden = state.hidden;
-            if was_hidden {
-                super::browser_pane_set_visible(app.clone(), pane_id.clone(), true)
-                    .await
-                    .map_err(|error| format!("unhide pane: {error:?}"))?;
-            }
             let frame = tauri::async_runtime::spawn_blocking({
                 let app = app.clone();
                 let pane = pane_id.clone();
-                move || super::capture_frame(&app, &pane)
+                let background = state.background;
+                move || if background {
+                    super::capture_background_frame(&app, &pane)
+                } else {
+                    super::capture_frame(&app, &pane)
+                }
             })
             .await
             .map_err(|error| error.to_string())?
             .map_err(|error| error.to_string())?;
+            // Persist pixels before reporting success. Chat uses a tiny asset
+            // reference; no base64 image data is persisted in session JSON.
+            let image_asset = crate::session_image_assets::save_asset(
+                paths, &pane_id, &frame.png_base64, "image/png",
+            )?;
+            let source = page_summary(app, &pane_id, "screenshot").await.unwrap_or(Value::Null);
+            crate::execution_stream::emit_execution_event(app, paths, &crate::execution_stream::ExecutionEvent {
+                event_type: crate::execution_stream::ExecutionEventType::BrowserScreenshotCaptured,
+                payload: json!({
+                    "sessionId": pane_id,
+                    "requestId": metadata.request_id,
+                    "hostMessageId": metadata.host_message_id,
+                    "toolName": "browser_screenshot",
+                    "url": source.get("url"),
+                    "title": source.get("title"),
+                    "assetId": image_asset.asset_id,
+                    "sha256": image_asset.sha256,
+                    "width": image_asset.width,
+                    "height": image_asset.height,
+                    "mimeType": "image/png",
+                    "timestamp": chrono::Local::now().to_rfc3339(),
+                }),
+            }).map_err(|error| format!("screenshot evidence event: {error:?}"))?;
             Ok(json!({
                 "captured": true,
                 "paneWasHidden": was_hidden,
+                "background": state.background,
                 "width": frame.physical_width,
                 "height": frame.physical_height,
-                "imageBase64": frame.png_base64,
+                "pngBase64": frame.png_base64,
+                "assetId": image_asset.asset_id,
+                "sha256": image_asset.sha256,
             }))
         }
         "browser_eval" => {
             let expression = string_arg(args, "expression").or_else(|_| string_arg(args, "script"))?;
-            let script = format!("return String(eval({}));", json_str(&expression));
+            // Wrap arbitrary JSON-serializable values in an envelope. Returning
+            // String(eval(...)) and then JSON-parsing it rejected plain strings,
+            // numbers, booleans and undefined as malformed JSON.
+            let script = format!(
+                "const value = eval({}); return JSON.stringify({{value: value === undefined ? null : value}});",
+                json_str(&expression)
+            );
             eval_json(app, &pane_id, &script).await
         }
         "browser_click" => {
             let selector = selector_for(app, &pane_id, args).await?;
-            act(app, &pane_id, &selector, "el.click();", "clicked").await
+            click_browser_element(app, &pane_id, &selector).await
         }
         "browser_tabs" => tabs_report(app, &pane_id, args).await,
+        "browser_set_viewport" => {
+            let width = args.get("width").and_then(Value::as_u64)
+                .and_then(|value| u32::try_from(value).ok())
+                .ok_or_else(|| "width must be an integer between 320 and 3840".to_string())?;
+            let height = args.get("height").and_then(Value::as_u64)
+                .and_then(|value| u32::try_from(value).ok())
+                .ok_or_else(|| "height must be an integer between 240 and 2160".to_string())?;
+            super::set_agent_viewport(app, &pane_id, width, height)?;
+            let visible_panel = super::on_ui(app, {
+                let pane = pane_id.clone();
+                move |_| super::with_pane(&pane, |state| Ok(!state.background))
+            })?;
+            Ok(json!({
+                "width": width, "height": height,
+                "applied": !visible_panel,
+                "note": if visible_panel {
+                    "The visible Browser panel keeps its actual dimensions. This override takes effect during background browsing."
+                } else { "Background browser viewport updated." },
+            }))
+        }
         "browser_fill" => {
             let selector = selector_for(app, &pane_id, args).await?;
             let text = string_arg(args, "text").or_else(|_| string_arg(args, "value"))?;
@@ -234,11 +281,17 @@ pub(crate) async fn execute(
             // `.value` alone leaves React's state untouched and the field
             // silently reverts.
             let body = format!(
-                "const proto = el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;\
-                 const setter = Object.getOwnPropertyDescriptor(proto, 'value');\
-                 if (setter && setter.set) {{ setter.set.call(el, {value}); }} else {{ el.value = {value}; }}\
+                "if (!(el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement || el.isContentEditable)) \
+                    return JSON.stringify({{ok:false,reason:'not an editable element'}});\
+                 if (el.isContentEditable) {{el.textContent = {value};}} else {{\
+                   const proto = el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;\
+                   const setter = Object.getOwnPropertyDescriptor(proto, 'value');\
+                   if (setter && setter.set) {{ setter.set.call(el, {value}); }} else {{ el.value = {value}; }}\
+                 }}\
                  el.dispatchEvent(new Event('input', {{ bubbles: true }}));\
-                 el.dispatchEvent(new Event('change', {{ bubbles: true }}));",
+                 el.dispatchEvent(new Event('change', {{ bubbles: true }}));\
+                 if ((el.isContentEditable ? el.textContent : el.value) !== {value}) \
+                    return JSON.stringify({{ok:false,reason:'value was not accepted'}});",
                 value = json_str(&text)
             );
             act(app, &pane_id, &selector, &body, "filled").await
@@ -247,24 +300,27 @@ pub(crate) async fn execute(
             let selector = selector_for(app, &pane_id, args).await?;
             let value = string_arg(args, "value")?;
             let body = format!(
-                "el.value = {value}; el.dispatchEvent(new Event('change', {{ bubbles: true }}));",
+                "if (!(el instanceof HTMLSelectElement)) return JSON.stringify({{ok:false,reason:'not a select element'}});\
+                 if (!Array.from(el.options).some(option => option.value === {value})) \
+                    return JSON.stringify({{ok:false,reason:'option value does not exist'}});\
+                 el.value = {value}; el.dispatchEvent(new Event('input', {{ bubbles: true }}));\
+                 el.dispatchEvent(new Event('change', {{ bubbles: true }}));\
+                 if (el.value !== {value}) return JSON.stringify({{ok:false,reason:'selection did not stick'}});",
                 value = json_str(&value)
             );
             act(app, &pane_id, &selector, &body, "selected").await
         }
         "browser_scroll" => {
             if let Ok(selector) = selector_for(app, &pane_id, args).await {
-                act(
-                    app,
-                    &pane_id,
-                    &selector,
-                    "el.scrollIntoView({ behavior: 'instant', block: 'center' });",
-                    "scrolled to",
-                )
-                .await
+                if let Some(delta) = args.get("delta").or_else(|| args.get("amount")).and_then(Value::as_f64) {
+                    let body = format!("el.scrollBy({{top:{delta},behavior:'instant'}});");
+                    act(app, &pane_id, &selector, &body, "scrolled").await
+                } else {
+                    act(app, &pane_id, &selector, "el.scrollIntoView({ behavior: 'instant', block: 'center' });", "scrolled to").await
+                }
             } else {
                 let amount = args
-                    .get("amount")
+                    .get("delta").or_else(|| args.get("amount"))
                     .and_then(Value::as_f64)
                     .unwrap_or(600.0);
                 let script = format!(
@@ -275,25 +331,24 @@ pub(crate) async fn execute(
         }
         "browser_press_key" => {
             let key = string_arg(args, "key")?;
-            let script = format!(
-                "const target = document.activeElement || document.body;\
-                 for (const type of ['keydown', 'keypress', 'keyup']) {{\
-                   target.dispatchEvent(new KeyboardEvent(type, {{ key: {key}, bubbles: true }}));\
-                 }}\
-                 return JSON.stringify({{ pressed: {key} }});",
-                key = json_str(&key)
-            );
-            eval_json(app, &pane_id, &script).await
+            dispatch_browser_key(app, &pane_id, &key).await
         }
         "browser_wait_for" => {
             let selector = args.get("selector").and_then(Value::as_str).map(str::to_string);
             let text = args.get("text").and_then(Value::as_str).map(str::to_string);
+            let url_contains = args.get("urlContains").and_then(Value::as_str).map(str::to_string);
+            // Accept the documented older `condition` as either a selector
+            // or URL substring, but distinguish the two explicitly for new
+            // calls to avoid assuming a URL can be queried as a CSS selector.
+            let condition = args.get("condition").and_then(Value::as_str);
+            let selector = selector.or_else(|| condition.filter(|value| !value.starts_with('/') && !value.starts_with("http")).map(str::to_string));
+            let url_contains = url_contains.or_else(|| condition.filter(|value| value.starts_with('/') || value.starts_with("http")).map(str::to_string));
             let timeout_ms = args
                 .get("timeout")
                 .and_then(Value::as_u64)
                 .unwrap_or(10_000)
                 .min(30_000);
-            wait_for(app, &pane_id, selector, text, timeout_ms).await
+            wait_for(app, &pane_id, selector, text, url_contains, timeout_ms).await
         }
         other => Err(format!("{other} is not a browser pane tool")),
     };
@@ -303,7 +358,7 @@ pub(crate) async fn execute(
     // read-only tools still drain anything already queued so popup state can
     // never leak into a later, unrelated action.
     let wait_for_new_target = action_may_open_new_target(tool_name);
-    match result {
+    let outcome = match result {
         Ok(mut value) => {
             attach_new_targets(app, &pane_id, &mut value, wait_for_new_target).await?;
             Ok(value)
@@ -318,7 +373,12 @@ pub(crate) async fn execute(
                 Err(popup_error) => Err(format!("{action_error}; {popup_error}")),
             }
         }
+    };
+    match &outcome {
+        Ok(_) => activity.report_success(),
+        Err(error) => activity.report_error(error),
     }
+    outcome
 }
 
 fn action_may_open_new_target(tool_name: &str) -> bool {
@@ -340,11 +400,7 @@ fn action_may_open_new_target(tool_name: &str) -> bool {
 // Pieces
 // ---------------------------------------------------------------------------
 
-/// Ask the frontend to open the Browser panel, and wait for it.
-///
-/// A tool that fails with "open the browser first" makes the agent relay an
-/// instruction the user should never have had to receive. The panel is part of
-/// the app; asking for it is the app's job.
+/// Validate the session owner before activating a native browser host.
 fn open_requested_payload(session_id: Option<&str>) -> Result<Value, String> {
     let session_id = session_id
         .map(str::trim)
@@ -358,24 +414,10 @@ async fn ensure_pane_open(
     pane_id: &str,
     session_id: Option<&str>,
 ) -> Result<(), String> {
-    let open_requested = open_requested_payload(session_id)?;
-    if pane_ready(app, pane_id) {
-        return Ok(());
-    }
-    let _ = app.emit(OPEN_REQUESTED_EVENT, open_requested);
-    let deadline = std::time::Instant::now() + OPEN_TIMEOUT;
-    while std::time::Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(120)).await;
-        if pane_ready(app, pane_id) {
-            return Ok(());
-        }
-    }
-    Err("the Code Dweller browser did not open in time".to_string())
-}
-
-fn pane_ready(app: &AppHandle, pane_id: &str) -> bool {
-    let pane_id = pane_id.to_string();
-    super::on_ui(app, move |_| Ok(super::active_core(&pane_id).is_ok())).unwrap_or(false)
+    open_requested_payload(session_id)?;
+    // Tools use the native host directly. Mounting a React Browser surface is
+    // a separate, explicit user action, not a prerequisite for browser tools.
+    super::ensure_background_pane(app, pane_id)
 }
 
 fn generation(app: &AppHandle, pane_id: &str) -> u64 {
@@ -457,12 +499,155 @@ async fn snapshot(app: &AppHandle, pane_id: &str) -> Result<Value, String> {
     )
     .await
     .unwrap_or_else(|_| json!({}));
+    // Controls alone are not a readable page. Include a bounded excerpt and
+    // explicit coverage metadata so the model knows what is missing.
+    let reading = read_page(app, pane_id, &BTreeMap::from([
+        ("limit".to_string(), json!(8_000)),
+    ])).await.unwrap_or_else(|error| json!({
+        "available": false,
+        "error": error,
+        "note": "The interactive-element snapshot succeeded, but page-text extraction failed. Call browser_read_page separately for the detailed error.",
+    }));
     Ok(json!({
         "url": page.get("url").cloned().unwrap_or(Value::Null),
         "title": page.get("title").cloned().unwrap_or(Value::Null),
         "refCount": count,
         "elements": elements,
+        "controlsLimitedTo": 80,
+        "controlsMayBeTruncated": count >= 80,
+        "readablePage": reading,
     }))
+}
+
+/// Read visible document content, without demanding a model guess a CSS
+/// selector or obtain debug-eval permissions. Traverses open shadow roots and
+/// accessible same-origin frames; it cannot claim completeness for others.
+async fn read_page(
+    app: &AppHandle,
+    pane_id: &str,
+    args: &BTreeMap<String, Value>,
+) -> Result<Value, String> {
+    let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0).min(2_000_000) as usize;
+    let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(16_000).clamp(100, 48_000) as usize;
+    let script = format!(r#"
+      const collected = [];
+      let inaccessibleFrames = 0;
+      let nodesVisited = 0;
+      const collect = (root, depth) => {{
+        if (!root || depth > 5 || nodesVisited >= 10000) return;
+        const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
+        let el;
+        while ((el = walker.nextNode()) && nodesVisited++ < 10000) {{
+          const tag = el.tagName?.toLowerCase();
+          if (['script', 'style', 'noscript', 'template'].includes(tag)) continue;
+          const style = getComputedStyle(el);
+          if (style.display === 'none' || style.visibility === 'hidden') continue;
+          if (/^(h[1-6]|p|li|blockquote|pre|td|th|figcaption|dt|dd)$/.test(tag || '')) {{
+            const text = (el.innerText || el.textContent || '').trim();
+            if (text) collected.push(`${{tag}}: ${{text.slice(0, 10000)}}`);
+          }} else if (tag === 'a' && el.href && (el.innerText || '').trim()) {{
+            collected.push(`link: ${{el.innerText.trim().slice(0, 240)}} (${{el.href}})`);
+          }}
+          if (el.shadowRoot) collect(el.shadowRoot, depth + 1);
+          if (tag === 'iframe') {{
+            try {{
+              const iframeDocument = el.contentDocument;
+              if (iframeDocument) collect(iframeDocument, depth + 1);
+              else inaccessibleFrames++;
+            }}
+            catch (_) {{ inaccessibleFrames++; }}
+          }}
+        }}
+      }};
+      collect(document.body, 0);
+      let body = collected.join('\n');
+      if (!body.trim()) body = document.body?.innerText || '';
+      const chars = Array.from(body);
+      const offset = {offset};
+      const limit = {limit};
+      return JSON.stringify({{
+        url: location.href, title: document.title, readyState: document.readyState,
+        content: chars.slice(offset, offset + limit).join(''), offset,
+        returnedChars: Math.max(0, Math.min(limit, chars.length - offset)),
+        totalChars: chars.length,
+        truncated: offset + limit < chars.length,
+        nextOffset: offset + limit < chars.length ? offset + limit : null,
+        inaccessibleFrames, nodesVisited, nodeLimitReached: nodesVisited >= 10000,
+        note: inaccessibleFrames > 0 ? 'Cross-origin iframe contents cannot be read here.' : undefined
+      }});
+    "#);
+    eval_json(app, pane_id, &script).await
+}
+
+fn browser_key_spec(key: &str) -> Result<(&'static str, u32, &'static str), String> {
+    match key {
+        "Enter" => Ok(("Enter", 13, "\r")),
+        "Tab" => Ok(("Tab", 9, "")),
+        "Escape" => Ok(("Escape", 27, "")),
+        "Backspace" => Ok(("Backspace", 8, "")),
+        "Delete" => Ok(("Delete", 46, "")),
+        "ArrowUp" => Ok(("ArrowUp", 38, "")),
+        "ArrowDown" => Ok(("ArrowDown", 40, "")),
+        "ArrowLeft" => Ok(("ArrowLeft", 37, "")),
+        "ArrowRight" => Ok(("ArrowRight", 39, "")),
+        "Home" => Ok(("Home", 36, "")),
+        "End" => Ok(("End", 35, "")),
+        "PageUp" => Ok(("PageUp", 33, "")),
+        "PageDown" => Ok(("PageDown", 34, "")),
+        "F5" => Ok(("F5", 116, "")),
+        _ => Err(format!("unsupported browser key: {key}; use a documented key name")),
+    }
+}
+
+async fn dispatch_browser_key(app: &AppHandle, pane_id: &str, key: &str) -> Result<Value, String> {
+    let (code, virtual_key, text) = browser_key_spec(key)?;
+    let pane = pane_id.to_string();
+    for direction in ["keyDown", "keyUp"] {
+        let payload = json!({
+            "type": direction, "key": key, "code": code,
+            "windowsVirtualKeyCode": virtual_key,
+            "nativeVirtualKeyCode": virtual_key,
+            "text": if direction == "keyDown" { text } else { "" },
+        });
+        dispatch_devtools(app, &pane, "Input.dispatchKeyEvent", payload).await?;
+    }
+    Ok(json!({ "key": key, "dispatched": true, "transport": "chromium-input", "note": "Input dispatched. Inspect the page or use browser_wait_for to verify its effect." }))
+}
+
+async fn dispatch_devtools(app: &AppHandle, pane_id: &str, method: &str, payload: Value) -> Result<Value, String> {
+    let app = app.clone();
+    let pane = pane_id.to_string();
+    let method = method.to_string();
+    tauri::async_runtime::spawn_blocking(move || {
+        super::on_ui(&app, move |_| super::devtools_method_blocking(&pane, &method, &payload))
+    }).await.map_err(|error| error.to_string())?
+}
+
+async fn click_browser_element(app: &AppHandle, pane_id: &str, selector: &str) -> Result<Value, String> {
+    let script = format!(
+        "const el = document.querySelector({selector}); \
+         if (!el) return JSON.stringify({{ok:false,reason:'element no longer exists'}}); \
+         el.scrollIntoView({{block:'center',inline:'center',behavior:'instant'}}); \
+         const rect = el.getBoundingClientRect(); \
+         const x = rect.left + rect.width / 2, y = rect.top + rect.height / 2; \
+         const hit = document.elementFromPoint(x,y); \
+         return JSON.stringify({{ok:rect.width>0 && rect.height>0 && !!hit && (el===hit || el.contains(hit)),x,y,tag:el.tagName.toLowerCase()}});",
+        selector = json_str(selector)
+    );
+    let hit = eval_json(app, pane_id, &script).await?;
+    if hit.get("ok").and_then(Value::as_bool) != Some(true) {
+        return Err("browser click target is missing, covered, or not visible; take a fresh browser_snapshot".to_string());
+    }
+    let (x, y) = (hit["x"].as_f64().ok_or("click target has no x coordinate")?,
+                  hit["y"].as_f64().ok_or("click target has no y coordinate")?);
+    for event_type in ["mousePressed", "mouseReleased"] {
+        dispatch_devtools(app, pane_id, "Input.dispatchMouseEvent", json!({
+            "type": event_type, "x": x, "y": y,
+            "button": "left", "clickCount": 1,
+        })).await?;
+    }
+    Ok(json!({ "dispatched": true, "transport": "chromium-input", "x": x, "y": y,
+        "tag": hit["tag"], "note": "Click dispatched to the visible target. Inspect the page to confirm the intended result." }))
 }
 
 /// The selector an interaction should act on: a ref from the last snapshot, or
@@ -500,6 +685,9 @@ async fn act(
         sel = json_str(selector),
     );
     let mut value = eval_json(app, pane_id, &script).await?;
+    if value.get("ok").and_then(Value::as_bool) == Some(false) {
+        return Err(format!("browser {verb} failed: {}", value.get("reason").and_then(Value::as_str).unwrap_or("unknown reason")));
+    }
     if let Some(map) = value.as_object_mut() {
         map.insert("action".to_string(), json!(verb));
         map.insert("selector".to_string(), json!(selector));
@@ -663,16 +851,18 @@ async fn wait_for(
     pane_id: &str,
     selector: Option<String>,
     text: Option<String>,
+    url_contains: Option<String>,
     timeout_ms: u64,
 ) -> Result<Value, String> {
     let deadline = std::time::Instant::now() + Duration::from_millis(timeout_ms);
-    let condition = match (selector.as_deref(), text.as_deref()) {
-        (Some(selector), _) => format!("Boolean(document.querySelector({}))", json_str(selector)),
-        (None, Some(text)) => format!(
+    let condition = match (selector.as_deref(), text.as_deref(), url_contains.as_deref()) {
+        (Some(selector), _, _) => format!("Boolean(document.querySelector({}))", json_str(selector)),
+        (None, Some(text), _) => format!(
             "String(document.body && document.body.innerText || '').includes({})",
             json_str(text)
         ),
-        (None, None) => return Err("give a selector or text to wait for".to_string()),
+        (None, None, Some(url)) => format!("location.href.includes({})", json_str(url)),
+        (None, None, None) => return Err("give a selector, text, or urlContains to wait for".to_string()),
     };
     let script = format!("return JSON.stringify({{ ready: {condition} }});");
     while std::time::Instant::now() < deadline {
@@ -753,9 +943,12 @@ mod tests {
             "browser_navigate",
             "browser_open_local",
             "browser_snapshot",
+            "browser_read_page",
+            "browser_screenshot",
             "browser_click",
             "browser_fill",
             "browser_wait_for",
+            "browser_set_viewport",
         ] {
             assert!(handles(tool), "{tool} should route to the pane");
         }
@@ -764,6 +957,15 @@ mod tests {
         for tool in ["debug_attach", "debug_eval", "read_file"] {
             assert!(!handles(tool), "{tool} must not route to the pane");
         }
+    }
+
+    #[test]
+    fn browser_keys_are_validated_for_real_chromium_dispatch() {
+        assert_eq!(browser_key_spec("Enter").unwrap(), ("Enter", 13, "\r"));
+        assert_eq!(browser_key_spec("Tab").unwrap(), ("Tab", 9, ""));
+        assert_eq!(browser_key_spec("Escape").unwrap(), ("Escape", 27, ""));
+        assert!(browser_key_spec("enter").is_err());
+        assert!(browser_key_spec("Control+Shift+I").is_err());
     }
 
     #[test]
@@ -888,6 +1090,7 @@ mod tests {
     #[test]
     fn the_tab_tool_is_claimed_by_the_pane() {
         assert!(handles("browser_tabs"));
+        assert!(handles("browser_set_viewport"));
     }
 
     #[test]

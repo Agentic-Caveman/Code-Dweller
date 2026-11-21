@@ -1,4 +1,4 @@
-import { describe, expect, test } from "vitest";
+import { describe, expect, test, vi } from "vitest";
 import {
   MAIN_WORKSPACE_SURFACE,
   activateWorkspaceSurface,
@@ -8,6 +8,8 @@ import {
   moveWorkspaceSurface,
   openWorkspaceSurface,
   openSessionWorkspaceSurface,
+  prospectiveBrowserSurfaceRect,
+  removeLegacyPulseBrowserSurfaces,
   resizeWorkspaceSplit,
   sanitizeWorkspaceLayout,
   sessionPanelSurfaceId,
@@ -37,6 +39,43 @@ function rectsAreValid(layout: ReturnType<typeof defaultWorkspaceLayout>) {
 }
 
 describe("parent-owned workspace layout", () => {
+  test("restoration removes only legacy auto-opened Pulse browsers, once", () => {
+    const storage = new Map<string, string>();
+    const localStorage = {
+      getItem: (key: string) => storage.get(key) ?? null,
+      setItem: (key: string, value: string) => { storage.set(key, value); },
+    };
+    vi.stubGlobal("window", { localStorage });
+    try {
+      let before = defaultWorkspaceLayout();
+      before = openWorkspaceSurface(before, {
+        id: "sess-pulse-old:browser", kind: "browser", title: "Browser", ownerSessionId: "sess-pulse-old",
+      });
+      before = openWorkspaceSurface(before, {
+        id: "sess-pulse-old:artifacts", kind: "artifacts", title: "Artifacts", ownerSessionId: "sess-pulse-old",
+      });
+      before = openWorkspaceSurface(before, {
+        id: "sess-main:browser", kind: "browser", title: "Browser", ownerSessionId: "sess-main",
+      });
+      const cleaned = removeLegacyPulseBrowserSurfaces(before);
+      expect(workspaceSurfaces(cleaned).map((surface) => surface.id).sort())
+        .toEqual(["main", "sess-main:browser", "sess-pulse-old:artifacts"]);
+      storage.set("codedweller.workspace.layout.v1:__workstation__", JSON.stringify(before));
+      const store = useWorkspaceLayoutStore;
+      store.setState({ layoutsBySession: {}, restorePolicy: "restore" });
+      const restored = store.getState().restoreWorkstation();
+      expect(workspaceSurfaces(restored).map((surface) => surface.id).sort())
+        .toEqual(["main", "sess-main:browser", "sess-pulse-old:artifacts"]);
+      expect(storage.get("codedweller.workspace.legacy-pulse-browser-cleanup.v1")).toBe("done");
+      // A subsequent user-opened Pulse Browser is not removed on later restore.
+      openSessionWorkspaceSurface("sess-pulse-old", { id: "browser", kind: "browser", title: "Browser" });
+      expect(workspaceSurfaces(store.getState().restoreWorkstation())
+        .some((surface) => surface.id === "sess-pulse-old:browser")).toBe(true);
+    } finally {
+      vi.unstubAllGlobals();
+      useWorkspaceLayoutStore.setState({ layoutsBySession: {} });
+    }
+  });
   test("a session-owned panel docks into the shared workstation layout, not a private session layout", () => {
     const store = useWorkspaceLayoutStore;
     let currentWorkspace = openWorkspaceSurface(defaultWorkspaceLayout(), {
@@ -72,10 +111,33 @@ describe("parent-owned workspace layout", () => {
     expect(store.getState().layoutsBySession["sess-1"]).toBeUndefined();
   });
 
+  test("background tasks dock only on demand and are not restored as an open panel", () => {
+    const store = useWorkspaceLayoutStore;
+    store.setState({ layoutsBySession: { [WORKSTATION_LAYOUT_ID]: defaultWorkspaceLayout() } });
+    openSessionWorkspaceSurface("sess-1", {
+      id: "backgroundTasks", kind: "backgroundTasks", title: "Background Tasks",
+    });
+    let layout = store.getState().layoutsBySession[WORKSTATION_LAYOUT_ID];
+    expect(workspaceSurfaces(layout).some((surface) => surface.kind === "backgroundTasks")).toBe(true);
+    layout = store.getState().restoreWorkstation();
+    expect(workspaceSurfaces(layout).some((surface) => surface.kind === "backgroundTasks")).toBe(false);
+    expect(workspaceSurfaces(layout).some((surface) => surface.kind === "main")).toBe(true);
+  });
+
   test("a brand-new surface gets a space of its own beside Main", () => {
     const layout = openWorkspaceSurface(defaultWorkspaceLayout(), research);
     expect(workspaceGroups(layout).map((group) => group.tabs.map((tab) => tab.id))).toEqual([["main"], ["subagent:r1"]]);
     expect(layout.type === "split" && layout.axis).toBe("row");
+  });
+  test("background Browser default uses the actual would-be visible Browser rectangle", () => {
+    let layout = defaultWorkspaceLayout();
+    for (const additional of [[], [research], [research, coding]] as WorkspaceSurface[][]) {
+      layout = additional.reduce((node, surface) => openWorkspaceSurface(node, surface), defaultWorkspaceLayout());
+      const preview = prospectiveBrowserSurfaceRect(layout);
+      const opened = openWorkspaceSurface(layout, { id: "preview-browser", kind: "browser", title: "Browser" });
+      const actual = workspaceLayoutGeometry(opened).groups.find(({group}) => group.tabs.some((tab) => tab.id === "preview-browser"))?.rect;
+      expect(preview).toEqual(actual);
+    }
   });
 
   test("second and later brand-new surfaces also get their own spaces rather than auto-tabbing", () => {

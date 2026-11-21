@@ -1,6 +1,7 @@
 import type { FrontierProviderCard } from "../ipc/frontier";
 import type { LocalServerStatus, ModelLibraryEntry } from "../ipc/modelControl";
 import type { SubscriptionModel } from "../ipc/subscription";
+import type { IpcReasoningCapability } from "../lib/reasoningEfforts";
 import { apiModelSupportsFast } from "../lib/fastMode";
 
 export type ModelKind = "local" | "frontier" | "subscription";
@@ -53,11 +54,16 @@ export interface CanonicalModel {
   pricing?: unknown;
   isFree?: boolean;
   /** Reasoning-effort levels the provider's catalog records for this model
-   *  (OpenRouter only today). `null`/absent = unknown — the composer keeps
-   *  the generic effort set. */
+   *  (OpenRouter only today). `null`/absent = unknown — the composer then
+   *  shows no selector at all and offers a refresh; there is no generic
+   *  fallback effort scale anywhere in the app. */
   supportedReasoningEfforts?: string[] | null;
   /** Provider/account catalog default for the same reasoning vocabulary. */
   defaultReasoningEffort?: string | null;
+  /** §2 ReasoningCapability for this (provider, model, route) when the
+   *  backend producer supplies it; drives gateway_vocab options and the
+   *  native numeric budget control through reasoningCapabilityView(). */
+  reasoningCapability?: IpcReasoningCapability | null;
   /** The route offers fast mode for this model: the ChatGPT subscription's
    *  account catalog says so, or the documented per-model table does
    *  (lib/fastMode.ts). Drives the ⚡ badge and the composer's toggle. */
@@ -449,6 +455,7 @@ export function buildCanonicalCatalog(sources: CatalogSources): CanonicalCatalog
         pricing: source.pricing,
         supportedReasoningEfforts: source.supportedReasoningEfforts ?? null,
         defaultReasoningEffort: source.defaultReasoningEffort ?? null,
+        reasoningCapability: source.reasoningCapability ?? null,
         supportsFast: apiModelSupportsFast(provider.id, source.id),
         declaredReleaseAt: source.declaredReleaseAt ?? null,
         hostedAt: source.hostedAt ?? null,
@@ -485,6 +492,7 @@ export function buildCanonicalCatalog(sources: CatalogSources): CanonicalCatalog
         isFree: source.is_free === true,
         supportedReasoningEfforts: source.supported_reasoning_efforts ?? null,
         defaultReasoningEffort: source.default_reasoning_effort ?? null,
+        reasoningCapability: source.reasoningCapability ?? source.reasoning_capability ?? null,
         supportsFast: source.supports_fast === true || apiModelSupportsFast(providerId, source.id),
         declaredReleaseAt: source.declared_release_at ?? null,
       });

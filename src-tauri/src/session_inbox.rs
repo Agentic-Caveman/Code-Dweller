@@ -118,6 +118,10 @@ pub(crate) enum InputPriority {
     #[default]
     Normal,
     Now,
+    /// Explicit, parent-owned worker interrupt. Staged before cancellation
+    /// but not eligible for absorption by the worker turn being cancelled.
+    /// Human Now always outranks it.
+    AgentInterrupt,
 }
 
 /// Lifecycle of one unread item.
@@ -154,11 +158,18 @@ pub(crate) enum InputState {
         request_id: String,
         consumed_at: String,
     },
+    /// Delivery could not happen because the destination's selected inference
+    /// model entered a terminal state. Preserve the message and exact cause;
+    /// never automatically resend after a binding change.
+    Undeliverable {
+        reason: String,
+        recorded_at: String,
+    },
 }
 
 impl InputState {
     pub(crate) fn is_unread(&self) -> bool {
-        !matches!(self, InputState::Consumed { .. })
+        !matches!(self, InputState::Consumed { .. } | InputState::Undeliverable { .. })
     }
 
     /// The state name for instrumentation. Kept deliberately: delivery-trace
@@ -170,6 +181,7 @@ impl InputState {
             InputState::Pending => "pending",
             InputState::QueuedToRequest { .. } => "queued_to_request",
             InputState::Consumed { .. } => "consumed",
+            InputState::Undeliverable { .. } => "undeliverable",
         }
     }
 }
@@ -255,6 +267,9 @@ pub(crate) struct SessionInbox {
     pub items: Vec<InboxItem>,
     /// Dedupe keys of retired items, oldest first. Bounded.
     pub retired_keys: Vec<String>,
+    /// A queued Human bubble removed before delivery must not be resurrected
+    /// by a renderer save that was prepared before the removal.
+    pub deleted_queued_message_ids: Vec<String>,
 }
 
 impl SessionInbox {
@@ -273,7 +288,8 @@ impl SessionInbox {
             (
                 match item.priority {
                     InputPriority::Now => 0u8,
-                    InputPriority::Normal => 1,
+                    InputPriority::AgentInterrupt => 1,
+                    InputPriority::Normal => 2,
                 },
                 *index,
             )
@@ -285,7 +301,7 @@ impl SessionInbox {
         self.items.iter().any(|item| item.state.is_unread())
     }
 
-    fn retire(&mut self, item_id: &str) {
+    pub(crate) fn retire(&mut self, item_id: &str) {
         if let Some(position) = self.items.iter().position(|item| item.item_id == item_id) {
             let item = self.items.remove(position);
             if let Some(key) = item.dedupe_key {
@@ -447,7 +463,10 @@ pub(crate) fn has_unread_non_human(paths: &CodeDwellerPaths, session_id: &str) -
             inbox
                 .unread()
                 .iter()
-                .any(|item| item.kind != InputKind::Human)
+                .any(|item| {
+                    item.kind != InputKind::Human
+                        && item.priority != InputPriority::AgentInterrupt
+                })
         })
         .unwrap_or(false)
 }
@@ -471,7 +490,7 @@ pub(crate) fn lease_one_human_for_request(
                 item.kind == InputKind::Human && match &item.state {
                     InputState::Pending => true,
                     InputState::QueuedToRequest { request_id: holder, .. } => holder == request_id,
-                    InputState::Consumed { .. } => false,
+                    InputState::Consumed { .. } | InputState::Undeliverable { .. } => false,
                 }
             })
             .map(|item| item.item_id.clone());
@@ -489,7 +508,7 @@ pub(crate) fn lease_one_human_for_request(
             InputState::Pending => {}
             InputState::QueuedToRequest { request_id: holder, .. } if holder == request_id => {}
             InputState::QueuedToRequest { .. } => return Ok(None),
-            InputState::Consumed { .. } => return Ok(None),
+            InputState::Consumed { .. } | InputState::Undeliverable { .. } => return Ok(None),
         }
         item.state = InputState::QueuedToRequest {
             request_id: request_id.to_string(),
@@ -507,11 +526,25 @@ pub(crate) fn lease_one_human_for_request(
 /// item on the caller's behalf. The renderer/successor scheduler has already
 /// selected the concrete user message and built the transcript cut around it;
 /// the backend only verifies and records that exact ownership.
+#[cfg(test)]
 pub(crate) fn lease_human_item_for_request(
     paths: &CodeDwellerPaths,
     session_id: &str,
     item_id: &str,
     request_id: &str,
+) -> CommandResult<Option<InboxItem>> {
+    lease_human_item_for_request_matching_content(paths, session_id, item_id, request_id, None)
+}
+
+/// An in-progress successor may have snapshotted the parked bubble before the
+/// user edited it. Claim must compare the text under the same inbox lock as
+/// edits; otherwise the request can unknowingly deliver the old version.
+pub(crate) fn lease_human_item_for_request_matching_content(
+    paths: &CodeDwellerPaths,
+    session_id: &str,
+    item_id: &str,
+    request_id: &str,
+    expected_content: Option<&str>,
 ) -> CommandResult<Option<InboxItem>> {
     crate::sessions::mutate_session_inbox(paths, session_id, |inbox| {
         let Some(item) = inbox
@@ -526,6 +559,10 @@ pub(crate) fn lease_human_item_for_request(
                 "only Human inbox items can own a Human successor turn".to_string(),
             ));
         }
+        if expected_content.is_some_and(|expected| expected != item.content) {
+            // Leave it pending; the next successor attempt can read the edit.
+            return Ok(None);
+        }
         match &item.state {
             InputState::Pending => {
                 item.state = InputState::QueuedToRequest {
@@ -535,7 +572,7 @@ pub(crate) fn lease_human_item_for_request(
                 };
             }
             InputState::QueuedToRequest { request_id: holder, .. } if holder == request_id => {}
-            InputState::QueuedToRequest { .. } | InputState::Consumed { .. } => return Ok(None),
+            InputState::QueuedToRequest { .. } | InputState::Consumed { .. } | InputState::Undeliverable { .. } => return Ok(None),
         }
         Ok(Some(item.clone()))
     })
@@ -564,9 +601,9 @@ pub(crate) fn lease_non_human_item_for_request(
         else {
             return Ok(None);
         };
-        if item.kind == InputKind::Human {
+        if item.kind == InputKind::Human || item.priority == InputPriority::AgentInterrupt {
             return Err(crate::commands::CommandError::InvalidInput(
-                "Human inbox items must use the Human successor-turn claim".to_string(),
+                "Human and interrupt inbox items must use their successor-turn claim".to_string(),
             ));
         }
         match &item.state {
@@ -578,7 +615,7 @@ pub(crate) fn lease_non_human_item_for_request(
                 };
             }
             InputState::QueuedToRequest { request_id: holder, .. } if holder == request_id => {}
-            InputState::QueuedToRequest { .. } | InputState::Consumed { .. } => return Ok(None),
+            InputState::QueuedToRequest { .. } | InputState::Consumed { .. } | InputState::Undeliverable { .. } => return Ok(None),
         }
         Ok(Some(item.clone()))
     })
@@ -634,7 +671,7 @@ pub(crate) fn lease_human_for_post_tool_batch(
                 InputState::Pending => {}
                 InputState::QueuedToRequest { request_id: holder, .. } if holder == request_id => {}
                 InputState::QueuedToRequest { .. } => continue,
-                InputState::Consumed { .. } => continue,
+                InputState::Consumed { .. } | InputState::Undeliverable { .. } => continue,
             }
             item.state = InputState::QueuedToRequest {
                 request_id: request_id.to_string(),
@@ -677,7 +714,10 @@ fn lease_non_human_for_request_with_context(
         let order: Vec<String> = inbox
             .unread()
             .into_iter()
-            .filter(|item| item.kind != InputKind::Human)
+            .filter(|item| {
+                item.kind != InputKind::Human
+                    && item.priority != InputPriority::AgentInterrupt
+            })
             .map(|item| item.item_id.clone())
             .collect();
         for item_id in order {
@@ -698,7 +738,7 @@ fn lease_non_human_for_request_with_context(
                 }
                 InputState::QueuedToRequest { request_id: holder, .. } if holder == request_id => {}
                 InputState::QueuedToRequest { .. } => continue,
-                InputState::Consumed { .. } => continue,
+                InputState::Consumed { .. } | InputState::Undeliverable { .. } => continue,
             }
             claimed.push(item.clone());
         }
@@ -721,6 +761,7 @@ pub(crate) fn lease_preloaded_non_human_for_request(
         let mut claimed = Vec::new();
         for item in &mut inbox.items {
             if item.kind == InputKind::Human
+                || item.priority == InputPriority::AgentInterrupt
                 || !item.state.is_unread()
                 || !item
                     .message_id
@@ -738,7 +779,7 @@ pub(crate) fn lease_preloaded_non_human_for_request(
                     };
                 }
                 InputState::QueuedToRequest { request_id: holder, .. } if holder == request_id => {}
-                InputState::QueuedToRequest { .. } | InputState::Consumed { .. } => continue,
+                InputState::QueuedToRequest { .. } | InputState::Consumed { .. } | InputState::Undeliverable { .. } => continue,
             }
             claimed.push(item.clone());
         }
@@ -798,7 +839,7 @@ pub(crate) fn lease_for_request(
                 InputState::QueuedToRequest { request_id: holder, .. } if holder == request_id => {}
                 // Held by a different live request: leave it alone.
                 InputState::QueuedToRequest { .. } => continue,
-                InputState::Consumed { .. } => continue,
+                InputState::Consumed { .. } | InputState::Undeliverable { .. } => continue,
             }
             item.state = InputState::QueuedToRequest {
                 request_id: request_id.to_string(),
@@ -1133,6 +1174,34 @@ pub fn session_queue_human_input(
     })
 }
 
+/// Modify only a still-Pending Human turn. Leased items are already subject to
+/// an in-flight model-payload snapshot and cannot be safely changed here.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingHumanMutationReceipt {
+    revision: u64,
+    messages: Vec<crate::sessions::PersistedMessage>,
+}
+
+#[tauri::command]
+pub fn session_mutate_pending_human_input(
+    app: tauri::AppHandle,
+    paths: tauri::State<'_, CodeDwellerPaths>,
+    session_id: String,
+    item_id: String,
+    message_id: String,
+    expected_content: String,
+    content: Option<String>,
+    model_content: Option<String>,
+) -> CommandResult<PendingHumanMutationReceipt> {
+    let (revision, messages) = crate::sessions::mutate_pending_human_input(
+        paths.inner(), &session_id, &item_id, &message_id, &expected_content,
+        content.as_deref(), model_content.as_deref(),
+    )?;
+    emit_inbox_changed(&app, &session_id);
+    Ok(PendingHumanMutationReceipt { revision, messages })
+}
+
 /// Everything still unread for a session, for the composer/transcript to
 /// render pending state truthfully.
 #[tauri::command]
@@ -1153,12 +1222,14 @@ pub fn session_claim_human_input_for_request(
     session_id: String,
     item_id: String,
     request_id: String,
+    expected_content: Option<String>,
 ) -> CommandResult<bool> {
-    Ok(lease_human_item_for_request(
+    Ok(lease_human_item_for_request_matching_content(
         paths.inner(),
         &session_id,
         &item_id,
         &request_id,
+        expected_content.as_deref(),
     )?
     .is_some())
 }
@@ -1267,6 +1338,20 @@ mod tests {
             .map(|item| item.content.as_str())
             .collect();
         assert_eq!(order, vec!["urgent", "first", "second", "third"]);
+    }
+
+    #[test]
+    fn parent_interrupt_is_successor_only_and_never_outranks_human_now() {
+        let mut inbox = SessionInbox::default();
+        inbox.items.push(item(InputKind::Agent, "normal-agent"));
+        let mut parent_urgent = item(InputKind::Agent, "parent-urgent");
+        parent_urgent.priority = InputPriority::AgentInterrupt;
+        inbox.items.push(parent_urgent);
+        let mut human_urgent = item(InputKind::Human, "human-now");
+        human_urgent.priority = InputPriority::Now;
+        inbox.items.push(human_urgent);
+        let ordered: Vec<&str> = inbox.unread().iter().map(|item| item.content.as_str()).collect();
+        assert_eq!(ordered, vec!["human-now", "parent-urgent", "normal-agent"]);
     }
 
     #[test]
@@ -2012,6 +2097,64 @@ mod tests {
             revision,
             crate::sessions::session_revision_for_test(&paths, session_id)
         );
+    }
+
+    #[test]
+    fn queued_human_edit_changes_both_durable_views_without_starting_a_turn() {
+        let (_root, paths) = inbox_paths("queued-edit");
+        let session_id = "sess-queued-edit";
+        crate::sessions::ensure_session(&paths, session_id, "Chat").unwrap();
+        let mut item = new_item(InputKind::Human, session_id, "before");
+        item.message_id = Some("user-edit".to_string());
+        let (outcome, before, _, _) = crate::sessions::commit_queued_human_input(
+            &paths, session_id, item, "user-edit", "before", None, None, None,
+        ).unwrap();
+        let item_id = outcome.item_id().unwrap();
+
+        let (after, messages) = crate::sessions::mutate_pending_human_input(
+            &paths, session_id, item_id, "user-edit", "before", Some("after"), None,
+        ).unwrap();
+        assert!(after > before);
+        assert_eq!(messages.iter().find(|m| m.id() == "user-edit").unwrap().content(), "after");
+        assert_eq!(unread_items(&paths, session_id).unwrap()[0].content, "after");
+        assert!(crate::sessions::mutate_pending_human_input(
+            &paths, session_id, item_id, "user-edit", "before", Some("stale"), None,
+        ).is_err(), "an outdated editor must not replace new text");
+
+        // A scheduler that snapshotted the old content cannot claim the new
+        // bubble and send the stale string in its model payload.
+        assert!(lease_human_item_for_request_matching_content(
+            &paths, session_id, item_id, "req-stale", Some("before"),
+        ).unwrap().is_none());
+        assert!(lease_human_item_for_request_matching_content(
+            &paths, session_id, item_id, "req-current", Some("after"),
+        ).unwrap().is_some());
+        assert!(crate::sessions::mutate_pending_human_input(
+            &paths, session_id, item_id, "user-edit", "after", None, None,
+        ).is_err(), "a leased message may already be in the next request");
+    }
+
+    #[test]
+    fn removing_a_pending_human_retires_it_and_its_transcript_bubble() {
+        let (_root, paths) = inbox_paths("queued-remove");
+        let session_id = "sess-queued-remove";
+        crate::sessions::ensure_session(&paths, session_id, "Chat").unwrap();
+        let mut item = new_item(InputKind::Human, session_id, "not this one");
+        item.message_id = Some("user-delete".to_string());
+        let (outcome, _, _, _) = crate::sessions::commit_queued_human_input(
+            &paths, session_id, item, "user-delete", "not this one", None, None, None,
+        ).unwrap();
+        let item_id = outcome.item_id().unwrap();
+        let (_, messages) = crate::sessions::mutate_pending_human_input(
+            &paths, session_id, item_id, "user-delete", "not this one", None, None,
+        ).unwrap();
+        assert!(!messages.iter().any(|m| m.id() == "user-delete"));
+        assert!(unread_items(&paths, session_id).unwrap().is_empty());
+        assert!(lease_human_item_for_request(&paths, session_id, item_id, "req")
+            .unwrap().is_none());
+        let inbox = crate::sessions::read_session_inbox(&paths, session_id).unwrap();
+        assert!(inbox.deleted_queued_message_ids.contains(&"user-delete".to_string()));
+        assert!(inbox.retired_keys.contains(&"msg:user-delete".to_string()));
     }
 
     /// REVIEW #3 (second pass) — an attachment-only park must reach the model.

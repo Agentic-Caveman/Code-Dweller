@@ -1,9 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { listen } from "@tauri-apps/api/event";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import { Plug, RefreshCw, Trash2 } from "lucide-react";
+import parallelSymbol from "../assets/parallel-symbol.svg";
 import {
   MCP_STATE_EVENT,
+  MCP_OAUTH_EVENT,
   mcpConnect,
   mcpDisconnect,
   mcpGetState,
@@ -11,6 +14,9 @@ import {
   mcpRemoveServer,
   mcpSetEnabled,
   mcpUpsertServer,
+  mcpOAuthStart,
+  mcpOAuthStatus,
+  mcpOAuthDisconnect,
   type McpInstallSuggestion,
   type McpPreflightReport,
   type McpServerSnapshot,
@@ -20,6 +26,7 @@ import { consoleStart, consoleStateSnapshot, consoleSubmitCommand } from "../ipc
 import { toneAlpha, toneVar, type Tone } from "./ui/tones";
 import { Dropdown } from "./ui/Dropdown";
 import { describeError } from "../lib/describeError";
+import { previewMcpImport, type McpImportCandidate } from "../ipc/mcpImport";
 
 function SmallButton({
   children,
@@ -63,6 +70,7 @@ function statusLabel(snapshot: McpServerSnapshot): string {
     return `Connected · ${snapshot.tools.length} tool${snapshot.tools.length === 1 ? "" : "s"}`;
   }
   if (snapshot.status === "connecting") return "Connecting";
+  if (snapshot.status === "idle") return `Sleeping · ${snapshot.tools.length} cached tools`;
   if (snapshot.status === "error") return "Error";
   return snapshot.config.enabled ? "Disconnected" : "Disabled";
 }
@@ -77,6 +85,14 @@ interface FormState {
 }
 
 const EMPTY_FORM: FormState = { id: "", name: "", transport: "stdio", command: "", url: "", envText: "" };
+
+const PARALLEL_MCP_URL = "https://search.parallel.ai/mcp";
+const PARALLEL_INFO_URL = "https://parallel.ai/mcp";
+
+function isParallelSearchServer(snapshot: McpServerSnapshot): boolean {
+  return snapshot.config.transport === "http" &&
+    snapshot.config.url.trim().replace(/\/+$/, "") === PARALLEL_MCP_URL;
+}
 
 function parseEnvText(text: string): Record<string, string> {
   const env: Record<string, string> = {};
@@ -144,10 +160,89 @@ function PreflightCard({
   );
 }
 
+function McpOAuthControls({ serverId, enabled }: { serverId: string; enabled: boolean }) {
+  const [clientId, setClientId] = useState("");
+  const [scope, setScope] = useState("");
+  const [authenticated, setAuthenticated] = useState(false);
+  const [pending, setPending] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [expanded, setExpanded] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    void mcpOAuthStatus(serverId).then((state) => { if (active) setAuthenticated(state.connected); }).catch(() => {});
+    const unlisten = listen<{serverId: string; status: string; error?: string}>(MCP_OAUTH_EVENT, (event) => {
+      if (event.payload.serverId !== serverId || !active) return;
+      setPending(false);
+      setAuthenticated(event.payload.status === "connected");
+      if (event.payload.error) setError(event.payload.error);
+    });
+    return () => { active = false; void unlisten.then((stop) => stop()); };
+  }, [serverId]);
+
+  const signIn = async () => {
+    setBusy(true); setError(null);
+    try {
+      const { authorizationUrl } = await mcpOAuthStart(serverId, clientId, scope);
+      setPending(true);
+      await openUrl(authorizationUrl);
+    } catch (reason) { setPending(false); setError(describeError(reason)); }
+    finally { setBusy(false); }
+  };
+
+  const signOut = async () => {
+    setBusy(true); setError(null);
+    try { await mcpOAuthDisconnect(serverId); setAuthenticated(false); setPending(false); }
+    catch (reason) { setError(describeError(reason)); }
+    finally { setBusy(false); }
+  };
+
+  return (
+    <div className="mt-2 text-ui" data-mcp-oauth={serverId}>
+      <div className="flex flex-wrap items-center gap-2">
+        <SmallButton tone="muted" disabled={busy} onClick={() => setExpanded(!expanded)}>
+          {authenticated ? "OAuth connected" : "OAuth sign-in"}
+        </SmallButton>
+        {pending && <span className="text-[var(--text-muted)]">Complete sign-in in your browser</span>}
+      </div>
+      {expanded && (
+        <div className="mt-2 rounded-panel border border-[var(--border)] p-2">
+          <p className="m-0 text-[var(--text-secondary)]">
+            {authenticated ? "OAuth credentials are secured in the OS credential store." :
+              "OAuth uses protected-resource discovery and PKCE. Leave client ID blank for dynamic registration; enter a pre-registered public client ID if required."}
+          </p>
+          {!authenticated ? (
+            <>
+              <input className="mt-2 w-full rounded-control border border-[var(--border)] bg-transparent px-2 py-1" value={clientId}
+                onChange={(event) => setClientId(event.target.value)} placeholder="Optional registered OAuth client ID" aria-label="OAuth client ID" />
+              <input className="mt-2 w-full rounded-control border border-[var(--border)] bg-transparent px-2 py-1" value={scope}
+                onChange={(event) => setScope(event.target.value)} placeholder="Optional scopes, separated by spaces" aria-label="OAuth scopes" />
+              <div className="mt-2"><SmallButton tone="green" disabled={busy || !enabled || pending} onClick={() => void signIn()}>
+                {busy ? "Preparing..." : "Authorize in browser"}
+              </SmallButton></div>
+            </>
+          ) : (
+            <div className="mt-2"><SmallButton tone="red" disabled={busy} onClick={() => void signOut()}>Sign out</SmallButton></div>
+          )}
+          {error && <p className="mt-2 text-[var(--status-amber)]" role="alert">{error}</p>}
+        </div>
+      )}
+    </div>
+  );
+}
+
 export function McpServersSection() {
   const [servers, setServers] = useState<McpServerSnapshot[]>([]);
+  const parallelServer = servers.find((server) => server.config.id === "parallel-search" && isParallelSearchServer(server))
+    ?? servers.find(isParallelSearchServer);
+  const otherServers = servers.filter((server) => server.config.id !== parallelServer?.config.id);
+  const parallelIdTaken = !parallelServer && servers.some((server) => server.config.id === "parallel-search");
   const [form, setForm] = useState<FormState>(EMPTY_FORM);
   const [formOpen, setFormOpen] = useState(false);
+  const [importOpen, setImportOpen] = useState(false);
+  const [importText, setImportText] = useState("");
+  const [importCandidates, setImportCandidates] = useState<McpImportCandidate[]>([]);
   const [formPreflight, setFormPreflight] = useState<McpPreflightReport | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [installBusy, setInstallBusy] = useState(false);
@@ -254,6 +349,44 @@ export function McpServersSection() {
     }
   }, [form]);
 
+  const handleImport = useCallback(async () => {
+    setBusyId("mcp-import");
+    setError(null);
+    let imported = 0;
+    try {
+      for (const candidate of importCandidates) {
+        // Generate a new identifier rather than risk overwriting an existing
+        // user-owned or plugin-owned MCP server with the same display name.
+        const id = `import-${crypto.randomUUID().replace(/-/g, "")}`;
+        setServers(await mcpUpsertServer({ ...candidate.input, id, enabled: false, env: {} }));
+        imported += 1;
+      }
+      setImportCandidates([]);
+      setImportOpen(false);
+    } catch (importError) {
+      setError(`Imported ${imported} of ${importCandidates.length} servers. ${describeError(importError)}`);
+      setImportCandidates((items) => items.slice(imported));
+    } finally {
+      setBusyId(null);
+    }
+  }, [importCandidates]);
+
+  // The official hosted endpoint needs no local installation or API key.
+  // This is opt-in and goes through the same MCP registration/permission path
+  // as a manually entered server; Code Dweller hosts no Parallel binaries.
+  const addParallelSearch = useCallback(() => {
+    void runAction("parallel-search", () => mcpUpsertServer({
+      id: "parallel-search",
+      name: "Parallel Search",
+      transport: "http",
+      command: "",
+      args: [],
+      env: {},
+      url: PARALLEL_MCP_URL,
+      enabled: true,
+    }));
+  }, [runAction]);
+
   const handleEdit = useCallback((snapshot: McpServerSnapshot) => {
     const { config } = snapshot;
     setForm({
@@ -283,21 +416,69 @@ export function McpServersSection() {
         <span className="mono text-meta font-semibold uppercase tracking-[1.3px]" style={{ color: toneVar.accent }}>
           MCP Servers
         </span>
-        <SmallButton
-          tone="accent"
-          onClick={() => {
+        <div className="flex flex-wrap gap-2">
+          <SmallButton tone="muted" onClick={() => { setImportOpen((open) => !open); setImportCandidates([]); setImportText(""); }}>
+            {importOpen ? "Close Import" : "Import JSON"}
+          </SmallButton>
+          <SmallButton tone="accent" onClick={() => {
             setForm(EMPTY_FORM);
             setFormPreflight(null);
             setFormOpen((open) => !open);
-          }}
-        >
-          {formOpen ? "Close" : "Add Server"}
-        </SmallButton>
+          }}>
+            {formOpen ? "Close" : "Add Server"}
+          </SmallButton>
+        </div>
       </div>
       {error && (
         <div className="text-ui font-semibold text-[var(--status-amber)]" data-mcp-error>
           {error}
         </div>
+      )}
+      {importOpen && (
+        <article className="rounded-surface border border-[var(--glass-border)] bg-[rgba(22,22,25,0.42)] p-4" data-mcp-import>
+          <h3 className="m-0 text-subhead font-semibold">Import MCP client configuration</h3>
+          <p className="mt-1 text-ui text-[var(--text-secondary)]">
+            Paste a Claude, Cursor, or compatible JSON configuration containing mcpServers or servers.
+            Review before importing. Servers are saved disabled. Environment variables and headers are excluded;
+            inspect command arguments and URLs for embedded credentials before importing.
+          </p>
+          {importCandidates.length === 0 ? (
+            <>
+              <textarea className={`${inputClass} mono mt-2 min-h-[90px] resize-y`} value={importText}
+                placeholder={'{"mcpServers": {"docs": {"command": "bunx", "args": ["my-mcp-server"]}}}'}
+                onChange={(event) => setImportText(event.target.value)} />
+              <div className="mt-2 flex justify-end">
+                <SmallButton tone="accent" disabled={!importText.trim()} onClick={() => {
+                  try {
+                    setImportCandidates(previewMcpImport(importText));
+                    setImportText("");
+                    setError(null);
+                  } catch (error) { setError(describeError(error)); }
+                }}>Preview Import</SmallButton>
+              </div>
+            </>
+          ) : (
+            <>
+              <div className="mt-3 space-y-2">
+                {importCandidates.map((candidate, index) => (
+                  <div key={`${candidate.sourceName}-${index}`} className="rounded-panel border border-[var(--border)] p-2 text-ui">
+                    <div className="font-semibold">{candidate.sourceName} · {candidate.input.transport}</div>
+                    <div className="mono break-all text-[var(--text-muted)]">{candidate.input.url || [candidate.input.command, ...candidate.input.args].join(" ")}</div>
+                    {candidate.omittedCredentials.length > 0 && (
+                      <div className="text-[var(--status-amber)]">Credentials excluded: {candidate.omittedCredentials.join(", ")}. Configure them separately before enabling.</div>
+                    )}
+                  </div>
+                ))}
+              </div>
+              <div className="mt-3 flex justify-end gap-2">
+                <SmallButton tone="muted" onClick={() => setImportCandidates([])}>Back</SmallButton>
+                <SmallButton tone="green" filled disabled={busyId !== null} onClick={() => void handleImport()}>
+                  {busyId === "mcp-import" ? "Importing..." : `Import ${importCandidates.length} Disabled`}
+                </SmallButton>
+              </div>
+            </>
+          )}
+        </article>
       )}
       {formOpen && (
         <article className="rounded-surface border border-[var(--glass-border)] bg-[rgba(22,22,25,0.42)] p-4" data-mcp-form>
@@ -306,7 +487,10 @@ export function McpServersSection() {
               className={inputClass}
               placeholder="Server name (e.g. Filesystem)"
               value={form.name}
-              onChange={(event) => setForm((prev) => ({ ...prev, name: event.target.value }))}
+              onChange={(event) => {
+                const name = event.target.value;
+                setForm((prev) => ({ ...prev, name }));
+              }}
             />
             <Dropdown
               className="w-full"
@@ -335,14 +519,20 @@ export function McpServersSection() {
               className={`${inputClass} mono mt-2`}
               placeholder="URL (e.g. https://example.com/mcp)"
               value={form.url}
-              onChange={(event) => setForm((prev) => ({ ...prev, url: event.target.value }))}
+              onChange={(event) => {
+                const url = event.target.value;
+                setForm((prev) => ({ ...prev, url }));
+              }}
             />
           )}
           <textarea
             className={`${inputClass} mono mt-2 min-h-[54px] resize-y`}
             placeholder={"Environment variables, one per line:\nAPI_KEY=..."}
             value={form.envText}
-            onChange={(event) => setForm((prev) => ({ ...prev, envText: event.target.value }))}
+            onChange={(event) => {
+              const envText = event.target.value;
+              setForm((prev) => ({ ...prev, envText }));
+            }}
           />
           {form.transport === "stdio" && formPreflight && (
             <PreflightCard
@@ -358,16 +548,78 @@ export function McpServersSection() {
           </div>
         </article>
       )}
-      {servers.length === 0 && !formOpen ? (
-        <div
-          className="rounded-panel border border-[var(--border)] bg-[rgba(22,22,25,0.5)] p-4 text-body font-semibold text-[var(--text-secondary)]"
-          data-mcp-empty-state
-        >
-          No MCP servers configured. Add one to give the model extra tools — servers run as local processes or remote
-          endpoints you control.
+      <article
+        className="rounded-surface border border-[var(--glass-border)] bg-[rgba(22,22,25,0.42)] p-4"
+        data-parallel-integration-card
+        data-parallel-status={parallelServer?.status ?? "not-configured"}
+      >
+        <div className="flex flex-wrap items-start gap-3">
+          <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-panel border border-[var(--border)] bg-[rgba(16,16,18,0.55)]">
+            <img src={parallelSymbol} alt="Parallel logo" width={28} height={28} />
+          </div>
+          <div className="min-w-0 flex-[1_1_300px]">
+            <h3 className="m-0 text-subhead font-semibold text-[var(--text-primary)]">Parallel AI</h3>
+            <p className="m-0 mt-0.5 text-ui font-semibold text-[var(--text-secondary)]">Web Search & Page Reading</p>
+            <div className="mono mt-1 text-meta" style={{ color: parallelServer ? toneVar[statusTone(parallelServer)] : toneVar.muted }}>
+              {parallelServer ? statusLabel(parallelServer) : "Not connected"}
+              {" · Hosted service"}
+            </div>
+            <p className="m-0 mt-2 text-body leading-5 text-[var(--text-secondary)]">
+              Give your agents up-to-date web search results with source links, and let them read the contents of web pages. No local installation or API key needed for basic access.
+            </p>
+            <div className="mt-3 flex flex-wrap items-center gap-1.5">
+              <span className="rounded-control border border-[var(--border)] px-2 py-1 text-meta text-[var(--text-secondary)]">Web search</span>
+              <span className="rounded-control border border-[var(--border)] px-2 py-1 text-meta text-[var(--text-secondary)]">Read pages</span>
+              <span className="text-meta text-[var(--text-muted)]">Free access has usage limits</span>
+            </div>
+            <div className="mt-2 flex flex-wrap items-center gap-3 text-meta">
+              <button type="button" className="text-[var(--text-secondary)] underline decoration-[var(--border)] underline-offset-2 hover:text-[var(--text-primary)]"
+                onClick={() => void openUrl(PARALLEL_INFO_URL).catch((err) => setError(describeError(err)))}>
+                About Parallel Search
+              </button>
+              <span className="text-[var(--text-muted)]">Provided by Parallel · Uses MCP automatically</span>
+            </div>
+            {parallelServer?.error && (
+              <p className="m-0 mt-2 text-ui leading-5 text-[var(--status-amber)]" data-parallel-error>{parallelServer.error}</p>
+            )}
+            {parallelServer && <McpOAuthControls key={`${parallelServer.config.id}:${parallelServer.config.url}`} serverId={parallelServer.config.id} enabled={parallelServer.config.enabled} />}
+            {parallelIdTaken && (
+              <p className="m-0 mt-2 text-ui leading-5 text-[var(--status-amber)]">
+                An unrelated server already uses this connection ID. Edit that server's ID before connecting Parallel.
+              </p>
+            )}
+          </div>
+          <div className="flex shrink-0 flex-col items-end gap-2">
+            {!parallelServer ? (
+              <SmallButton tone="green" filled disabled={busyId !== null || parallelIdTaken} onClick={addParallelSearch}>
+                {busyId === "parallel-search" ? "Connecting..." : "Connect"}
+              </SmallButton>
+            ) : parallelServer.status === "connected" ? (
+              <SmallButton tone="red" disabled={busyId !== null} onClick={() => void runAction(parallelServer.config.id, () => mcpDisconnect(parallelServer.config.id))}>
+                Disconnect
+              </SmallButton>
+            ) : !parallelServer.config.enabled ? (
+              <SmallButton tone="green" disabled={busyId !== null} onClick={() => void runAction(parallelServer.config.id, () => mcpSetEnabled(parallelServer.config.id, true))}>
+                Enable
+              </SmallButton>
+            ) : (
+              <SmallButton tone="green" filled disabled={busyId !== null || parallelServer.status === "connecting"}
+                onClick={() => void runAction(parallelServer.config.id, () => mcpConnect(parallelServer.config.id))}>
+                {busyId === parallelServer.config.id || parallelServer.status === "connecting" ? "Connecting..." : parallelServer.status === "error" ? "Retry" : "Connect"}
+              </SmallButton>
+            )}
+            {parallelServer && (
+              <SmallButton tone="muted" disabled={busyId !== null} onClick={() => void runAction(parallelServer.config.id, () => mcpRemoveServer(parallelServer.config.id))}>
+                Remove
+              </SmallButton>
+            )}
+          </div>
         </div>
-      ) : (
-        servers.map((snapshot) => {
+      </article>
+      {otherServers.length > 0 && (
+        <div className="mono mt-2 text-meta font-semibold uppercase tracking-[1.3px] text-[var(--text-muted)]">Other MCP Servers</div>
+      )}
+      {otherServers.map((snapshot) => {
           const tone = statusTone(snapshot);
           const busy = busyId === snapshot.config.id;
           return (
@@ -400,6 +652,7 @@ export function McpServersSection() {
                       {snapshot.error}
                     </p>
                   )}
+                  {snapshot.config.transport === "http" && <McpOAuthControls key={`${snapshot.config.id}:${snapshot.config.url}`} serverId={snapshot.config.id} enabled={snapshot.config.enabled} />}
                   {snapshot.preflight && !snapshot.preflight.found && (
                     <PreflightCard
                       report={snapshot.preflight}
@@ -474,8 +727,7 @@ export function McpServersSection() {
               </div>
             </article>
           );
-        })
-      )}
+        })}
     </div>
   );
 }

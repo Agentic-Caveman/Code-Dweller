@@ -1,9 +1,11 @@
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { invoke } from "../diagnostics/transitionInstrumentation";
+import type { PermissionPromptPresentation } from "../lib/toolTimeline";
 
 /** WS-D airlock: a typed capability request emitted when the agent invoked a
  *  registry-recognized external command that has no grant yet. */
 export const FLINT_CAPABILITY_REQUEST_EVENT = "flint-capability-request";
+export const FLINT_CAPABILITY_ENDED_EVENT = "flint-capability-ended";
 
 export type FlintCapabilityRequest = {
   command: string;
@@ -17,6 +19,12 @@ export type FlintCapabilityRequest = {
   sessionId?: string | null;
   candidatePath?: string | null;
   candidateSha256?: string | null;
+  presentation?: PermissionPromptPresentation;
+};
+
+export type FlintCapabilityEnded = {
+  requestId: string;
+  outcome: "cancelled" | "timed_out" | "dismissed" | "surface_unavailable";
 };
 
 export async function flintCapabilityResolveReviewed(request: FlintCapabilityRequest, action: "approve" | "deny" | "dismiss", note?: string): Promise<boolean> {
@@ -32,6 +40,22 @@ export type FlintCapabilityGrantReport = {
   executable: string | null;
   detail: string;
 };
+
+export type FlintCapabilityPreviewEntry = {
+  executable: string;
+  sha256: string;
+};
+
+/** Discover hashable candidates without changing the Approved Program List. */
+export async function flintCapabilityPreview(
+  command: string,
+  preferredPath?: string | null,
+): Promise<FlintCapabilityPreviewEntry[]> {
+  return invoke<FlintCapabilityPreviewEntry[]>("flint_capability_preview", {
+    command,
+    preferredPath: preferredPath ?? null,
+  });
+}
 
 export type FlintCapabilityEntry = {
   command: string;
@@ -64,18 +88,28 @@ export async function listenFlintCapabilityRequests(
   );
 }
 
+export async function listenFlintCapabilityEnded(
+  handler: (event: FlintCapabilityEnded) => void,
+): Promise<UnlistenFn> {
+  return listen<FlintCapabilityEnded>(FLINT_CAPABILITY_ENDED_EVENT, (event) =>
+    handler(event.payload),
+  );
+}
+
 /** Resolve the command from the (registry-refreshed) PATH and pin it. */
 export async function flintCapabilityGrant(
   command: string,
   method: "path-grant" | "winget-grant" = "path-grant",
   executable?: string | null,
   requestId?: string,
+  expectedSha256?: string | null,
 ): Promise<FlintCapabilityGrantReport> {
   return invoke<FlintCapabilityGrantReport>("flint_capability_grant", {
     command,
     method,
     executable: executable ?? null,
     requestId: requestId ?? null,
+    expectedSha256: expectedSha256 ?? null,
   });
 }
 

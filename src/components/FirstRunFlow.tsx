@@ -1,63 +1,61 @@
 import { useEffect, useState } from "react";
-import { Check, FolderOpen, Search, ShieldCheck, UserRound } from "lucide-react";
+import { ArrowLeft, ArrowRight, Boxes, Check, ChevronRight, Code2, FolderOpen, Info, Layers3, LoaderCircle, Rocket, ScanSearch, ShieldCheck } from "lucide-react";
 import { invoke } from "../diagnostics/transitionInstrumentation";
-import {
-  flintCapabilityInitialize,
-  flintCapabilityScan,
-} from "../ipc/flint";
+import { flintCapabilityInitialize, flintCapabilityScan } from "../ipc/flint";
 import { describeError } from "../lib/describeError";
 import { usePreferencesStore } from "../stores/preferencesStore";
 import {
-  blankProgramChoices,
-  buildProgramApprovals,
-  choicesFromScan,
-  INITIAL_PROGRAMS,
-  type ProgramDefinition,
-  type ProgramSource,
-  withAutomaticProgramChoice,
-  withManualProgramChoice,
+  blankProgramChoices, buildProgramApprovals, choicesFromScan, INITIAL_PROGRAMS,
+  type ProgramDefinition, type ProgramSource, withAutomaticProgramChoice, withManualProgramChoice,
+  withProgramApprovalSelection,
 } from "./firstRunProgramList";
+import "./FirstRunFlow.css";
+
+type SetupStep = "welcome" | "programs";
+const PROGRAM_PURPOSE: Record<string, string> = {
+  git: "Inspect repository history, branches, and changes",
+  cargo: "Build, test, and manage Rust projects",
+  rustc: "Compile Rust source code",
+  bun: "Run JavaScript and TypeScript projects",
+  node: "Run Node.js applications and tooling",
+  python: "Run Python scripts and development tools",
+  python3: "Run programs using the Python 3 command",
+  rg: "Search project files quickly with Ripgrep",
+};
+const FEATURES = [
+  { title: "AI Agents", description: "Plan, build, and execute real tasks in your projects.", Icon: Code2, tone: "amber" },
+  { title: "Local Models", description: "Run powerful open models on your own hardware.", Icon: Layers3, tone: "blue" },
+  { title: "Controlled Tools", description: "Secure, configurable access to external programs via Flint.", Icon: ShieldCheck, tone: "purple" },
+  { title: "A Unified Workspace", description: "Code, run, test, and iterate in one place.", Icon: Boxes, tone: "green" },
+] as const;
 
 export function FirstRunFlow() {
   const preferences = usePreferencesStore((store) => store.preferences);
   const loaded = usePreferencesStore((store) => store.loaded);
   const loadPreferences = usePreferencesStore((store) => store.loadPreferences);
-  const updatePreferences = usePreferencesStore((store) => store.updatePreferences);
   const completeFirstRun = usePreferencesStore((store) => store.completeFirstRun);
-  const [agentName, setAgentName] = useState("Agent");
-  const [userName, setUserName] = useState("User");
-  const [mode, setMode] = useState<ProgramSource | null>(null);
+  const [step, setStep] = useState<SetupStep>("welcome");
+  const [mode, setMode] = useState<ProgramSource>("automatic");
   const [choices, setChoices] = useState(() => blankProgramChoices("automatic"));
-  const [busy, setBusy] = useState(false);
+  const [scanAttempted, setScanAttempted] = useState(false);
+  const [scanning, setScanning] = useState(false);
+  const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [scanStatus, setScanStatus] = useState<string | null>(null);
 
   useEffect(() => {
-    void loadPreferences().catch(() => undefined);
-  }, [loadPreferences]);
-
-  useEffect(() => {
-    if (!preferences) return;
-    setAgentName(preferences.agentName || "Agent");
-    setUserName(preferences.userName || "User");
-  }, [preferences]);
+    if (!loaded) void loadPreferences().catch(() => undefined);
+  }, [loaded, loadPreferences]);
 
   if (!loaded || !preferences?.firstRun) return null;
-
-  const saveIdentity = async () => {
-    setBusy(true);
-    setError(null);
-    try {
-      await updatePreferences({ agentName, userName });
-    } catch (caught) {
-      setError(describeError(caught));
-    } finally {
-      setBusy(false);
-    }
-  };
+  const busy = scanning || saving;
+  const selectedCount = buildProgramApprovals(choices).length;
+  const foundCount = INITIAL_PROGRAMS.filter((program) => Boolean(choices[program.command]?.executable)).length;
 
   const findPrograms = async () => {
-    setBusy(true);
+    if (busy) return;
+    setScanAttempted(true);
+    setScanning(true);
     setError(null);
     setScanStatus("Scanning installed programs…");
     try {
@@ -65,267 +63,191 @@ export function FirstRunFlow() {
       setChoices(choicesFromScan(found));
       setMode("automatic");
       const matched = found.filter((entry) => Boolean(entry.executable)).length;
-      setScanStatus(`Found ${matched} of ${INITIAL_PROGRAMS.length} programs on PATH.`);
+      setScanStatus(matched
+        ? "Found " + matched + " of " + INITIAL_PROGRAMS.length + " programs on PATH. Choose which ones to approve."
+        : "No programs found on PATH. External programs are optional; you can continue or choose them manually.");
     } catch (caught) {
       const message = describeError(caught);
-      setError(message);
-      setScanStatus(`Automatic scan failed: ${message}`);
+      setError("Automatic discovery failed: " + message);
+      setScanStatus("You can choose programs manually or continue without external program access.");
     } finally {
-      setBusy(false);
+      setScanning(false);
     }
   };
-
+  const openProgramAccess = () => {
+    setStep("programs");
+    if (!scanAttempted) void findPrograms();
+  };
   const chooseProgramsManually = () => {
-    setChoices(blankProgramChoices("manual"));
     setMode("manual");
     setError(null);
-    setScanStatus("Manual selection enabled. Choose an executable for each program you want Flint to use.");
+    setScanStatus("Choose an executable for any program you want to approve. Unconfigured programs are optional.");
   };
-
   const chooseExecutable = async (program: ProgramDefinition) => {
-    setBusy(true);
+    if (busy) return;
     setError(null);
     try {
       const picked = await invoke<string | string[] | null>("plugin:dialog|open", {
-        options: {
-          directory: false,
-          multiple: false,
-          title: `Choose ${program.label} program`,
-          defaultPath: choices[program.command]?.executable ?? undefined,
-        },
+        options: { directory: false, multiple: false, title: "Choose " + program.label + " program",
+          defaultPath: choices[program.command]?.executable ?? undefined },
       });
       const executable = Array.isArray(picked) ? picked[0] : picked;
-      if (!executable) return;
-      setChoices((current) => withManualProgramChoice(current, program.command, executable));
-    } catch (caught) {
-      setError(describeError(caught));
-    } finally {
-      setBusy(false);
-    }
+      if (executable) setChoices((current) => withManualProgramChoice(current, program.command, executable));
+    } catch (caught) { setError(describeError(caught)); }
   };
-
-  const toggleAutomaticChoice = (command: string) => {
-    setChoices((current) => {
-      const choice = current[command];
-      if (!choice?.executable) return current;
-      return {
-        ...current,
-        [command]: { ...choice, selected: !choice.selected },
-      };
-    });
+  const toggleChoice = (command: string) => {
+    setChoices((current) => withProgramApprovalSelection(current, command, !current[command]?.selected));
   };
-
-  const chooseAutomaticCandidate = (command: string, executable: string) => {
-    setChoices((current) => withAutomaticProgramChoice(current, command, executable));
-  };
-
-  const completeSetup = async () => {
-    if (!mode) return;
-    setBusy(true);
+  const finishSetup = async (skip: boolean) => {
+    if (saving) return;
+    setSaving(true);
     setError(null);
     try {
-      await flintCapabilityInitialize(buildProgramApprovals(choices));
-      await updatePreferences({ agentName, userName });
+      // Discovery never grants permission. Only this deliberate confirmation
+      // writes the approved list; skip writes an explicitly empty list.
+      await flintCapabilityInitialize(skip ? [] : buildProgramApprovals(choices));
       await completeFirstRun();
     } catch (caught) {
       setError(describeError(caught));
-    } finally {
-      setBusy(false);
-    }
+    } finally { setSaving(false); }
   };
 
   return (
-    <div className="fixed inset-0 z-[70] flex items-center justify-center bg-[rgba(10,10,12,0.58)] px-5 backdrop-blur-[10px]">
-      <section
-        data-first-run-flow="true"
-        data-approved-program-list="true"
-        data-agent-name={preferences.agentName || "Agent"}
-        className="w-full max-w-[920px] overflow-hidden rounded-panel border border-[rgba(var(--mode-accent-rgb),0.28)] bg-[rgba(17,17,20,0.94)] shadow-[0_22px_70px_rgba(0,0,0,0.45)]"
-      >
-        <div className="grid gap-0 md:grid-cols-[280px_minmax(0,1fr)]">
-          <div className="border-b border-[var(--glass-border)] bg-[rgba(231,229,224,0.065)] p-5 md:border-b-0 md:border-r">
-            <div className="mb-4 flex h-10 w-10 items-center justify-center rounded-panel border border-[rgba(var(--mode-accent-rgb),0.34)] bg-[rgba(231,229,224,0.12)] text-[var(--mode-accent)]">
-              <UserRound size={18} />
+    <div className="first-run-backdrop" data-first-run-overlay>
+      <section className="first-run-shell" role="dialog" aria-modal="true" aria-labelledby="first-run-heading"
+        data-first-run-flow="true" data-approved-program-list="true" data-first-run-step={step}
+        data-agent-name={preferences.agentName || "Agent"}>
+        <aside className="first-run-sidebar">
+          <div className="first-run-brand">
+            <div className="first-run-emblem-glow" aria-hidden="true">
+              <img src="/code-dweller-cave-icon.png" alt="" className="first-run-emblem" />
             </div>
-            <h1 className="m-0 text-display font-semibold text-[var(--text-primary)]">First Run</h1>
-            <p className="mt-2 text-body leading-5 text-[var(--text-secondary)]">
-              Set the display names used in chat, then choose which installed programs agents may run through Flint.
-            </p>
-            <div className="mt-5 grid gap-3">
-              <label className="grid gap-1.5 text-ui font-semibold uppercase tracking-[1.2px] text-[var(--text-muted)]">
-                Agent
-                <input
-                  data-first-run-agent-name-input
-                  value={agentName}
-                  onChange={(event) => setAgentName(event.currentTarget.value)}
-                  className="h-9 rounded-panel border border-[var(--border)] bg-[rgba(22,22,25,0.76)] px-3 text-subhead normal-case tracking-normal text-[var(--text-primary)] outline-none"
-                />
-              </label>
-              <label className="grid gap-1.5 text-ui font-semibold uppercase tracking-[1.2px] text-[var(--text-muted)]">
-                User
-                <input
-                  data-first-run-user-name-input
-                  value={userName}
-                  onChange={(event) => setUserName(event.currentTarget.value)}
-                  className="h-9 rounded-panel border border-[var(--border)] bg-[rgba(22,22,25,0.76)] px-3 text-subhead normal-case tracking-normal text-[var(--text-primary)] outline-none"
-                />
-              </label>
-              <button
-                type="button"
-                onClick={() => void saveIdentity()}
-                disabled={busy}
-                className="inline-flex h-9 items-center justify-center gap-2 rounded-panel border border-[rgba(var(--mode-accent-rgb),0.28)] bg-[rgba(231,229,224,0.11)] px-3 text-body font-semibold text-[var(--mode-accent)] disabled:opacity-60"
-              >
-                <Check size={14} />
-                Save Names
-              </button>
+            <div className="first-run-wordmark-frame">
+              <img src="/code-dweller-wordmark.png" alt="Code Dweller" className="first-run-wordmark" />
+            </div>
+            <p>First-Run Setup</p>
+          </div>
+          <nav className="first-run-steps" aria-label="First-run setup steps">
+            <button type="button" className={"first-run-step " + (step === "welcome" ? "is-active" : "")}
+              aria-current={step === "welcome" ? "step" : undefined} onClick={() => setStep("welcome")} disabled={saving}>
+              <span className="first-run-step-number">{step === "programs" ? <Check size={17} /> : "1"}</span>
+              <span><strong>Welcome</strong><small>Get oriented and see what Code Dweller can do.</small></span>
+            </button>
+            <button type="button" className={"first-run-step " + (step === "programs" ? "is-active" : "")}
+              aria-current={step === "programs" ? "step" : undefined} onClick={openProgramAccess} disabled={busy}>
+              <span className="first-run-step-number">2</span>
+              <span><strong>Program Access</strong><small>Choose which external programs agents can use through Flint.</small></span>
+            </button>
+          </nav>
+          <div className="first-run-about"><Info size={22} aria-hidden="true" />
+            <div><strong>About Flint</strong>
+              <p>Flint is Code Dweller&apos;s controlled execution layer. Agents use it to run approved external programs with permission checks.</p>
             </div>
           </div>
-
-          <div className="max-h-[78vh] overflow-y-auto p-5" data-first-run-approved-program-panel>
-            <div className="mb-4 flex items-center gap-3">
-              <div className="flex h-9 w-9 items-center justify-center rounded-panel border border-[rgba(201,168,76,0.32)] bg-[rgba(201,168,76,0.1)] text-[var(--accent-gold)]">
-                <ShieldCheck size={17} />
+        </aside>
+        <div className="first-run-main">
+          {step === "welcome" && <div className="first-run-cave-scene" aria-hidden="true" />}
+          {step === "welcome" ? (
+            <div className="first-run-welcome">
+              <h1 id="first-run-heading" className="sr-only">Welcome</h1>
+              <div className="first-run-features">
+                {FEATURES.map(({ title, description, Icon, tone }) => (
+                  <article className="first-run-feature" key={title}>
+                    <Icon size={34} strokeWidth={2} className={"first-run-feature-icon is-" + tone} aria-hidden="true" />
+                    <h2>{title}</h2><p>{description}</p>
+                  </article>
+                ))}
               </div>
-              <div>
-                <div className="text-title font-semibold text-[var(--text-primary)]">Approved Program List</div>
-                <div className="text-ui font-semibold uppercase tracking-[1.3px] text-[var(--text-muted)]">
-                  Flint program access
+              <div className="first-run-intro"><Rocket size={36} aria-hidden="true" />
+                <div><h2>Let&apos;s get you set up</h2>
+                  <p>Next, we&apos;ll detect developer tools on your system and let you choose which ones Code Dweller&apos;s agents may use. You can change these settings later.</p>
                 </div>
               </div>
             </div>
-
-            <p className="m-0 text-body leading-5 text-[var(--text-secondary)]">
-              Flint uses an approved program list to control which installed programs agents are allowed to run. Instead
-              of searching your computer freely, agents use only the specific programs and locations you approve.
-            </p>
-
-            <div className="mt-4 flex flex-wrap gap-2">
-              <button
-                type="button"
-                data-first-run-program-scan
-                onClick={() => void findPrograms()}
-                disabled={busy}
-                className="inline-flex h-9 items-center justify-center gap-2 rounded-panel border border-[rgba(79,157,217,0.3)] bg-[rgba(79,157,217,0.11)] px-3 text-body font-semibold text-[var(--accent-blue)] disabled:opacity-60"
-              >
-                <Search size={14} />
-                Find programs automatically
-              </button>
-              <button
-                type="button"
-                data-first-run-program-manual
-                onClick={chooseProgramsManually}
-                disabled={busy}
-                className="inline-flex h-9 items-center justify-center gap-2 rounded-panel border border-[rgba(201,168,76,0.3)] bg-[rgba(201,168,76,0.09)] px-3 text-body font-semibold text-[var(--accent-gold)] disabled:opacity-60"
-              >
-                Choose programs manually
-              </button>
-            </div>
-
-            {scanStatus && (
-              <p
-                className="mt-2 mb-0 text-ui text-[var(--text-secondary)]"
-                data-first-run-program-scan-status
-              >
-                {scanStatus}
-              </p>
-            )}
-
-            <div className="mt-4 grid gap-2" data-first-run-program-list>
-              {INITIAL_PROGRAMS.map((program) => {
-                const choice = choices[program.command];
-                const found = Boolean(choice?.executable);
-                return (
-                  <div
-                    key={program.command}
-                    data-first-run-program={program.command}
-                    className="grid gap-2 rounded-panel border border-[var(--border)] bg-[rgba(231,229,224,0.045)] px-3 py-2.5 sm:grid-cols-[110px_minmax(0,1fr)_auto] sm:items-center"
-                  >
-                    <div>
-                      <div className="text-body font-semibold text-[var(--text-primary)]">{program.label}</div>
-                      <div className="mono text-meta text-[var(--text-muted)]">{program.command}</div>
-                    </div>
-                    <div className="flex min-w-0 items-center gap-2">
-                      <button
-                        type="button"
-                        onClick={() => void chooseExecutable(program)}
-                        disabled={busy || mode === null}
-                        title={`Choose ${program.label} executable`}
-                        aria-label={`Choose ${program.label} executable`}
-                        data-first-run-program-browse={program.command}
-                        className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-panel border border-[var(--border)] bg-[rgba(28,28,32,0.42)] text-[var(--text-secondary)] disabled:opacity-40"
-                      >
-                        <FolderOpen size={14} />
-                      </button>
-                      {mode === "automatic" && (choice?.candidates?.length ?? 0) > 1 ? (
-                        <select
-                          value={choice?.executable ?? ""}
-                          onChange={(event) => chooseAutomaticCandidate(program.command, event.currentTarget.value)}
-                          disabled={busy}
-                          data-first-run-program-candidate={program.command}
-                          className="min-w-0 flex-1 rounded-panel border border-[var(--border)] bg-[rgba(22,22,25,0.76)] px-2 py-1.5 mono text-meta text-[var(--text-secondary)] outline-none"
-                        >
-                          {(choice.candidates ?? []).map((candidate) => (
-                            <option key={candidate} value={candidate}>{candidate}</option>
-                          ))}
-                        </select>
-                      ) : (
-                        <div
-                          className="min-w-0 flex-1 break-all text-ui text-[var(--text-secondary)]"
-                          data-first-run-program-path={program.command}
-                        >
-                          {mode === null
-                            ? "Not checked yet"
-                            : choice?.executable ?? "Not found / not configured"}
-                        </div>
-                      )}
-                    </div>
-                    {found ? (
-                      <label className="flex items-center gap-2 text-ui font-semibold text-[var(--text-secondary)]">
-                        <input
-                          type="checkbox"
-                          checked={choice.selected}
-                          onChange={() => toggleAutomaticChoice(program.command)}
-                          data-first-run-program-selected={program.command}
-                        />
-                        Use
-                      </label>
-                    ) : (
-                      <span className="text-meta font-semibold uppercase tracking-[1px] text-[var(--text-muted)]">
-                        {mode === "automatic" ? (found ? "Found" : "Not found") : ""}
-                      </span>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
-
-            {error && (
-              <p className="mt-3 rounded-panel border border-[rgba(217,85,85,0.32)] bg-[rgba(217,85,85,0.08)] px-3 py-2 text-ui text-[var(--status-red)]">
-                {error}
-              </p>
-            )}
-
-            <div className="mt-4 rounded-panel border border-[rgba(201,168,76,0.24)] bg-[rgba(201,168,76,0.06)] p-3 text-ui leading-5 text-[var(--text-secondary)]">
-              If an approved program is later removed, moved, or changed, Code Dweller will ask you before allowing
-              agents to use the new version or location.
-            </div>
-
-            {mode && (
-              <div className="mt-4 flex justify-end">
-                <button
-                  type="button"
-                  data-first-run-program-confirm
-                  onClick={() => void completeSetup()}
-                  disabled={busy}
-                  className="inline-flex h-9 items-center justify-center gap-2 rounded-panel border border-[rgba(201,168,76,0.45)] bg-[var(--accent-gold)] px-4 text-body font-semibold text-[var(--bg-base)] disabled:opacity-60"
-                >
-                  <Check size={14} />
-                  {busy ? "Saving…" : "Use these programs"}
-                </button>
+          ) : (
+            <div className="first-run-programs" data-first-run-approved-program-panel>
+              <div className="first-run-program-header">
+                <h1 id="first-run-heading">Approved Program List</h1>
+                <p>Choose the external tools you trust. Code Dweller routes agent commands through Flint, which limits execution to the exact programs you approve.</p>
               </div>
+              <div className="first-run-scan-controls">
+                <button type="button" data-first-run-program-scan onClick={() => void findPrograms()}
+                  disabled={busy} className="first-run-utility-button is-primary">
+                  {scanning ? <LoaderCircle className="first-run-spin" size={16} /> : <ScanSearch size={16} />}
+                  Find programs automatically
+                </button>
+                <button type="button" data-first-run-program-manual onClick={chooseProgramsManually}
+                  disabled={busy} className="first-run-utility-button"><FolderOpen size={16} /> Choose programs manually</button>
+              </div>
+              <div className="first-run-scan-summary" role="status">
+                <span data-first-run-program-scan-status>{scanStatus ?? "Ready to check installed programs."}</span>
+                <strong>{selectedCount} approved · {foundCount} found</strong>
+              </div>
+              <div className="first-run-program-list" data-first-run-program-list>
+                {INITIAL_PROGRAMS.map((program) => {
+                  const choice = choices[program.command];
+                  const found = Boolean(choice?.executable);
+                  return (
+                    <div className="first-run-program" key={program.command} data-first-run-program={program.command}>
+                      <div className="first-run-program-info">
+                        <div className="first-run-program-heading">
+                          <strong>{program.label}</strong>
+                          <span className={"first-run-program-badge " + (found ? "is-found" : "")}>{found ? "Detected" : scanning ? "Checking…" : "Not found"}</span>
+                        </div>
+                        <p>{PROGRAM_PURPOSE[program.command]}</p>
+                        {mode === "automatic" && choice?.source === "automatic" && (choice?.candidates?.length ?? 0) > 1 ? (
+                          <select value={choice.executable ?? ""}
+                            onChange={(event) => {
+                              // React resets currentTarget after dispatch. Capture it
+                              // before queuing a potentially deferred state updater.
+                              const executable = event.currentTarget.value;
+                              setChoices((current) => withAutomaticProgramChoice(current, program.command, executable));
+                            }}
+                            disabled={busy} data-first-run-program-candidate={program.command} aria-label={program.label + " executable"}>
+                            {choice.candidates.map((candidate) => <option key={candidate} value={candidate}>{candidate}</option>)}
+                          </select>
+                        ) : (
+                          <span className="first-run-program-path" data-first-run-program-path={program.command}>
+                            {choice?.executable ?? "Not installed or configured · optional"}
+                          </span>
+                        )}
+                      </div>
+                      <div className="first-run-program-actions">
+                        <button type="button" className="first-run-browse" data-first-run-program-browse={program.command}
+                          title={"Choose " + program.label + " executable"} aria-label={"Choose " + program.label + " executable"}
+                          onClick={() => void chooseExecutable(program)} disabled={busy}><FolderOpen size={17} /></button>
+                        <label className="first-run-program-switch" title={found ? "Approve " + program.label + " for Flint" : "Choose an executable before approving"}>
+                          <input type="checkbox" data-first-run-program-selected={program.command}
+                            checked={Boolean(choice?.selected)} disabled={!found || busy}
+                            onChange={() => toggleChoice(program.command)} aria-label={"Approve " + program.label} />
+                          <span aria-hidden="true" />
+                        </label>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+              <p className="first-run-security-note"><ShieldCheck size={17} aria-hidden="true" />
+                All programs are optional. Flint&apos;s built-in commands still work without external approvals. If an approved program is later removed, moved, or changed, Code Dweller will ask before using the new version or location.
+              </p>
+            </div>
+          )}
+          {error && <div className="first-run-error" role="alert">{error}</div>}
+          <footer className="first-run-footer">
+            {step === "programs" && <button type="button" className="first-run-back" onClick={() => setStep("welcome")} disabled={saving}><ArrowLeft size={16} /> Back</button>}
+            <button type="button" className="first-run-skip" onClick={() => void finishSetup(true)} disabled={saving}
+              data-first-run-skip>Skip setup · No external programs</button>
+            {step === "welcome" ? (
+              <button type="button" className="first-run-next" onClick={openProgramAccess} disabled={busy}
+                data-first-run-continue>Continue to Program Access <ChevronRight size={21} /></button>
+            ) : (
+              <button type="button" className="first-run-next" data-first-run-program-confirm
+                onClick={() => void finishSetup(false)} disabled={busy}>
+                {saving ? "Saving…" : selectedCount === 0 ? "Continue without approved programs" : "Use these programs"}
+                <ArrowRight size={19} />
+              </button>
             )}
-          </div>
+          </footer>
         </div>
       </section>
     </div>

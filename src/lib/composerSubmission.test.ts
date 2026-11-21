@@ -15,7 +15,7 @@ describe("composer submission lifecycle", () => {
     // is awaited, and a failed dispatch restores it.
     expect(implementation.indexOf("clearDraft(draftKey)")).toBeGreaterThan(-1);
     expect(implementation.indexOf("clearDraft(draftKey)")).toBeLessThan(
-      implementation.indexOf("await dispatchSlashCommand"),
+      implementation.indexOf("await dispatchComposerSlashSubmission"),
     );
     expect(implementation).toContain("catch");
     expect(implementation).toContain("restoreComposer");

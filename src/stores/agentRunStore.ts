@@ -7,6 +7,7 @@ import {
 } from "../ipc/agentRuns";
 import { findChatHistoryStore } from "./chatHistoryStore";
 import { useSessionRuntimeStore } from "./sessionRuntimeStore";
+import { convergeWorkerTranscript } from "../lib/workerTranscriptReconciliation";
 
 /** Statuses in which a run's `activeRequestId` names a request that is live. */
 const RUN_IS_INFERRING = new Set(["working", "correcting"]);
@@ -35,6 +36,26 @@ function projectRunsToRuntime(runs: AgentRunSession[]): void {
 
 let agentRunsListenerBound = false;
 
+/**
+ * Reconcile every registered worker transcript store under this parent.
+ *
+ * A run session is a chat session of its own, with its own transcript store —
+ * reconciling only the parent left a worker pane converging on the parent's
+ * transcript while its OWN durable transcript (the one it renders) drifted.
+ * The event carries only the parent id, so the run ids come from the roster;
+ * `reconcileSession` refuses a foreign session id, so a stale or mismatched
+ * registration cannot pour one run's transcript into another's store.
+ */
+function reconcileWorkerTranscripts(parentSessionId: string): void {
+  for (const session of agentRunsFor(useAgentRunStore.getState(), parentSessionId)) {
+    const workerStore = findChatHistoryStore(session.sessionId);
+    // The bounded delta convergence, not the store's full-read reconcile: a
+    // worker transcript can carry hundreds of thousands of reasoning
+    // characters, and this runs on every roster event.
+    if (workerStore) void convergeWorkerTranscript(workerStore, session.sessionId);
+  }
+}
+
 function bindAgentRunsListener() {
   if (agentRunsListenerBound) return;
   agentRunsListenerBound = true;
@@ -44,13 +65,28 @@ function bindAgentRunsListener() {
     // Comparing it against "the session currently open" meant a run delegated
     // by a background or second-surface session reloaded nothing.
     if (payload.parentSessionId) {
-      void useAgentRunStore.getState().load(payload.parentSessionId);
+      const parentSessionId = payload.parentSessionId;
+      const owner = findChatHistoryStore(parentSessionId);
+      if (owner) void owner.getState().reconcileSession(parentSessionId);
+      // ONE roster read per event serves both consumers: the reload keeps the
+      // parent's roster fresh, and the worker's own transcript converges once
+      // that read names its runs — the run ids are only authoritative after it.
+      void useAgentRunStore
+        .getState()
+        .load(parentSessionId)
+        .catch(() => undefined)
+        .then(() => reconcileWorkerTranscripts(parentSessionId));
     }
-    const owner = findChatHistoryStore(payload.parentSessionId);
-    if (owner) void owner.getState().reconcileSession(payload.parentSessionId);
   }).catch(() => {
     agentRunsListenerBound = false;
   });
+}
+
+/** Test seam: the agentRunsChanged listener binds once per process, so a test
+ * that clears its mock handler registry cannot receive events again. Reset the
+ * flag so the next `load` re-arms the listener against the fresh registry. */
+export function rebindAgentRunsListenerForTests(): void {
+  agentRunsListenerBound = false;
 }
 
 /** One parent session's delegated runs. */
@@ -141,6 +177,11 @@ export async function resolveRunOwnersFromMainRosters(
 
   for (const parentSessionId of candidates) {
     if (remaining.size === 0) break;
+    // Owner discovery must never refresh the same roster repeatedly. A load
+    // patches this bucket *before* its IPC begins; subsequent render effects
+    // must neither start a duplicate in-flight read nor retry a negative
+    // result forever. Actual agent-run changes refresh through the event.
+    if (useAgentRunStore.getState().rostersBySession[parentSessionId]) continue;
     await useAgentRunStore.getState().load(parentSessionId);
     capture(agentRunsFor(useAgentRunStore.getState(), parentSessionId));
   }

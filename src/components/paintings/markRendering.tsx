@@ -503,6 +503,9 @@ export async function bakeToPng(input: {
   physicalHeight: number;
   devicePixelRatio: number;
   marks: Mark[];
+  /** Canvas-space origin for expanded frameless paintings; zero by default. */
+  originX?: number;
+  originY?: number;
   /** Extra scale applied to marks (painting-layer zoom); the frame is unaffected. */
   marksScale?: number;
   redactionsOnly?: boolean;
@@ -528,6 +531,7 @@ export async function bakeToPng(input: {
   }
   const markScale = input.devicePixelRatio * (input.marksScale ?? 1);
   ctx.scale(markScale, markScale);
+  if (input.originX || input.originY) ctx.translate(-(input.originX ?? 0), -(input.originY ?? 0));
 
   for (const mark of input.marks) {
     if (mark.kind === "redact") {

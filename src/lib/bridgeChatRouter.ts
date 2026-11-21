@@ -1,13 +1,8 @@
-// Bridge → live chat routing (messaging-bridges spec §5).
+// Bridge messages run in the desktop-tagged session through the shared store.
 //
-// Rust policy accepts an inbound bridge message and emits
-// MESSAGING_AGENT_INBOUND_EVENT (the sender already got a temporary
-// "Received — processing…" ack). This module injects it into the active
-// caveman chat session as a user-originated external message with bridge
-// metadata, resolves that conversation's private or desktop-attached session,
-// lets the normal chat/agentic pipeline run, and sends the final assistant
-// bubble content — never reasoning or tool narration — back to the exact
-// originating chat via messaging_send_bridge_reply.
+// Admitted bridge messages enter the tagged session as user messages with
+// separate source attribution. Final assistant content goes back to the
+// admitted chat via messaging_send_bridge_reply.
 //
 // Messages for one bridge conversation are processed in order. Separate bridge
 // conversations have independent queues and may use their own session runtime
@@ -18,7 +13,6 @@ import {
   MESSAGING_AGENT_INBOUND_EVENT,
   messagingSendBridgeReply,
   messagingValidateIngress,
-  messagingWatchSession,
   messagingReportIngressError,
   type MessagingAgentInboundPayload,
 } from "../ipc/messaging";
@@ -32,6 +26,8 @@ import {
   type ChatHistoryStoreHook,
 } from "../stores/chatHistoryStore";
 import { inferenceRebaseTokenCounter } from "../ipc/inference";
+import { sessionExecutionStop, sessionExecutionResume } from "../ipc/sessions";
+import { listAgentRuns } from "../ipc/agentRuns";
 import { useMessagingStore } from "../stores/messagingStore";
 import { sessionLoopCreate, sessionLoopList, sessionLoopStop } from "../ipc/sessionLoops";
 import { planProjectionForSession, usePlanArtifactStore } from "../stores/planArtifactStore";
@@ -41,14 +37,9 @@ import {
   dispatchSlashCommand,
   type SlashCommandContext,
   type SlashLoopEntry,
-  type SlashSessionRouteResult,
   type SlashSkillEntry,
 } from "./slashCommands";
-import {
-  bridgeConversationKey,
-  bridgeRouteSessionId,
-  type BridgeSessionRoute,
-} from "./bridgeSessionRoutes";
+import { bridgeConversationKey } from "./bridgeSessionRoutes";
 
 const BRIDGE_LABELS: Record<string, string> = {
   whatsapp: "WhatsApp",
@@ -65,7 +56,7 @@ let routerStarted = false;
 
 interface RoutedBridgeSession {
   conversationKey: string;
-  route: BridgeSessionRoute;
+  sessionId: string;
   store: ChatHistoryStoreHook;
 }
 
@@ -95,17 +86,13 @@ async function storeForSession(sessionId: string): Promise<ChatHistoryStoreHook>
 }
 
 async function resolveBridgeSession(payload: MessagingAgentInboundPayload): Promise<RoutedBridgeSession> {
-  if (!payload.ingressReceipt || !payload.sessionId || !payload.privateSessionId) {
+  if (!payload.ingressReceipt || !payload.sessionId) {
     throw new Error("Bridge message has no authenticated session receipt");
   }
   const verified = await messagingValidateIngress(payload.ingressReceipt);
   if (verified.sessionId !== payload.sessionId) throw new Error("Bridge target changed before dispatch");
   const conversationKey = bridgeConversationKey(payload);
-  const route: BridgeSessionRoute = {
-    conversationKey, privateSessionId: verified.privateSessionId, target: "desktop",
-    attachedSessionId: verified.sessionId, updatedAt: payload.timestamp,
-  };
-  return { conversationKey, route, store: await storeForSession(verified.sessionId) };
+  return { conversationKey, sessionId: verified.sessionId, store: await storeForSession(verified.sessionId) };
 }
 
 async function restoreDesktopInferenceCounter(store: ChatHistoryStoreHook): Promise<void> {
@@ -136,11 +123,11 @@ async function routeInbound(payload: MessagingAgentInboundPayload, control = fal
     return;
   }
   try {
+    await messagingValidateIngress(payload.ingressReceipt!);
     if (payload.text.trim().startsWith("/")) {
       await routeBridgeSlash(payload, routed);
       return;
     }
-    await messagingWatchSession(payload.ingressReceipt!, true);
     const reply = await runChatTurn(payload, label, routed.store);
     if (!reply) return;
 
@@ -164,10 +151,9 @@ async function routeInbound(payload: MessagingAgentInboundPayload, control = fal
       console.error("bridge reply delivery failed", error);
     }
   } finally {
-    if (!control && payload.ingressReceipt) await messagingWatchSession(payload.ingressReceipt, false).catch(() => undefined);
     // Only a bridge-owned background store needs the borrowed-from session's
     // counter restored; a turn that ran in a mounted surface never moved it.
-    const attached = findChatHistoryStore(bridgeRouteSessionId(routed.route) ?? "");
+    const attached = findChatHistoryStore(routed.sessionId);
     if (attached && routed.store !== attached) {
       await restoreDesktopInferenceCounter(attached);
     }
@@ -184,6 +170,12 @@ async function routeBridgeSlash(
     const result = await dispatchSlashCommand(payload.text, context);
     if (!result.handled && replies.length === 0) {
       replies.push(`Unknown slash command: ${payload.text.trim().split(/\s+/, 1)[0]}`);
+    }
+    if (result.commandName === "resume" && result.forwardMessage) {
+      // /resume <instructions> is a control followed by a real user turn.
+      // Unlike a status-only slash reply, its text must reach the model via
+      // the same authenticated, source-attributed bridge send path.
+      replies.push(await runChatTurn({ ...payload, text: result.forwardMessage }, BRIDGE_LABELS[payload.bridge] ?? payload.bridge, routed.store));
     }
   } catch (error) {
     console.error("bridge slash dispatch failed", error);
@@ -209,22 +201,7 @@ function bridgeSlashContext(
   replies: string[],
   routed: RoutedBridgeSession,
 ): SlashCommandContext {
-  const currentRoute = routed.route;
   const chatStore = routed.store;
-  const routeResult = async (route: BridgeSessionRoute): Promise<SlashSessionRouteResult> => {
-    const sessionId = bridgeRouteSessionId(route);
-    const store = await storeForSession(sessionId);
-    return {
-      ok: true,
-      target: route.target,
-      sessionId,
-      title: store.getState().sessionTitle || "New session",
-    };
-  };
-
-  const setSessionRoute: NonNullable<SlashCommandContext["setSessionRoute"]> = async () => {
-    throw new Error("Use /sessions and /session use as a standalone command. Routes are backend-owned.");
-  };
 
   return {
     transport: "bridge",
@@ -233,7 +210,7 @@ function bridgeSlashContext(
     bridgeConversationId: routed.conversationKey,
     bridgeAuthorized: true,
     startNewSession: async () => {
-      await setSessionRoute("new");
+      throw new Error("Move the bridge tag from a Code Dweller desktop session.");
     },
     openModelCenter: () => {
       replies.push("/model is only available in the desktop app.");
@@ -242,6 +219,20 @@ function bridgeSlashContext(
       replacementText
         ? chatStore.getState().interruptActive(replacementText)
         : chatStore.getState().stopActive(),
+    stopSession: async (target) => {
+      const sid = chatStore.getState().sessionId;
+      if (!sid) throw new Error("No session selected.");
+      return sessionExecutionStop(sid, target);
+    },
+    resumeSession: async (target) => {
+      const sid = chatStore.getState().sessionId;
+      if (!sid) throw new Error("No session selected.");
+      return sessionExecutionResume(sid, target);
+    },
+    listResumeTargets: async () => {
+      const sid = chatStore.getState().sessionId;
+      return sid ? (await listAgentRuns(sid)).map(({ sessionId: id, run }) => ({ id, name: run.displayName })) : [];
+    },
     steer: (text) => chatStore.getState().steerActive(text),
     insertAssistantMessage: (content) => {
       replies.push(content);
@@ -332,8 +323,6 @@ function bridgeSlashContext(
     setInteractionMode: async (mode) => {
       await chatStore.getState().setInteractionMode(mode, { remember: false });
     },
-    getSessionRoute: () => routeResult(currentRoute),
-    setSessionRoute,
     getAgentName: () => "Code Dweller",
     emitRuntimeEvent: slashRecordRuntimeEvent,
   };
@@ -352,21 +341,26 @@ async function runChatTurn(
   label: string,
   chatStore: ChatHistoryStoreHook,
 ): Promise<string> {
-  const store = chatStore.getState();
   try {
-    // Never drop into logs only: reuse the active session or create one.
-    await store.ensureSession();
     if (!(await waitForIdleChat(chatStore))) {
       return `Code Dweller is busy with another task right now — try again in a bit. Your message was received: "${payload.text}"`;
     }
     const marker = payload.isVoiceTranscript ? " (voice note transcript)" : "";
-    const content = `[via ${label} · ${payload.senderDisplay}${marker}] ${payload.text}`;
-    const result = await chatStore.getState().sendMessage(content);
+    const sender = payload.senderDisplay.replace(/\s+/g, " ").trim().slice(0, 120);
+    const bridgeSource = `${label}${sender ? ` · ${sender}` : ""}${marker}`;
+    await messagingValidateIngress(payload.ingressReceipt!);
+    const result = await chatStore.getState().sendMessage(payload.text, {
+      bridgeIngressReceipt: payload.ingressReceipt,
+      bridgeSource,
+      bridgeSenderId: payload.senderId,
+    });
     if (result.kind === "noModel") {
       return result.noModelMessage ?? "No model is loaded in Code Dweller right now, so this message could not be answered.";
     }
     if (result.kind !== "streamed") {
-      return "Code Dweller could not process that message right now.";
+      if (result.kind === "modelChange") return "Confirm the model change in the connected Code Dweller session, then resend this message.";
+      if (result.kind === "visionWarning") return "Review the image warning in the connected Code Dweller session, then resend this message.";
+      return chatStore.getState().lastError || "Code Dweller could not process that message right now. Check the connected session in the desktop app.";
     }
     // Prefer the persisted assistant bubble; fall back to the run's content
     // stream. Both carry assistant content only — reasoning and tool tokens
@@ -378,7 +372,7 @@ async function runChatTurn(
     return text || "Done. (The agent finished without a text response.)";
   } catch (error) {
     console.error("bridge chat turn failed", error);
-    return "Code Dweller hit an error processing that message.";
+    return error instanceof Error ? `Code Dweller could not process this message: ${error.message}` : "Code Dweller hit an error processing that message. Check the connected session in the desktop app.";
   }
 }
 
@@ -387,6 +381,7 @@ export async function initBridgeChatRouter(): Promise<void> {
   if (routerStarted) return;
   if (!(globalThis as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__) return;
   routerStarted = true;
+  void useMessagingStore.getState().refresh().catch((error) => console.error("bridge state refresh failed", error));
   const dispatch = createBridgeDispatcher<MessagingAgentInboundPayload>(
     (payload) => payload.sessionId ?? bridgeConversationKey(payload),
     (payload) => classifyBridgeDispatch(payload.text), async (payload, control) => {

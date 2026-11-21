@@ -427,11 +427,13 @@ pub(crate) fn trace_for_final_tool_calls(
         } else {
             ToolCallRepairDecision::NotNeeded
         },
-        reasons: call
-            .repair
-            .as_ref()
-            .map(|report| report.notes.clone())
-            .unwrap_or_default(),
+        reasons: call.repair.as_ref().map(|report| {
+            let mut reasons = report.repairs.iter()
+                .map(|repair| format!("{}:{:?}", repair.path, repair.repair_kind))
+                .collect::<Vec<_>>();
+            reasons.extend(report.notes.clone());
+            reasons
+        }).unwrap_or_default(),
     };
     let final_call = ToolCallFinalPayload {
         candidate_id: candidate_id.clone(),
@@ -964,7 +966,7 @@ mod tests {
 
     #[test]
     fn active_inline_repair_emits_repair_started_and_resolved_events() {
-        let content = r#"{"tool":"read_file","arguments":{"path":"src/main.rs"}}"#;
+        let content = r#"{"tool":"read_file","arguments":{"path":"src/main.rs","agentIntent":"Read the source file for the pipeline test."}}"#;
         let outcome = evaluate_inline_tool_call("request-ws3", "run-ws3", content);
         let trace = trace_for_inline_outcome("request-ws3", "run-ws3", content, &outcome);
         assert!(trace.repair_started.is_some());
@@ -973,7 +975,7 @@ mod tests {
 
     #[test]
     fn active_inline_repair_emits_tool_call_final_event() {
-        let content = r#"{"tool":"read_file","arguments":{"path":"src/main.rs"}}"#;
+        let content = r#"{"tool":"read_file","arguments":{"path":"src/main.rs","agentIntent":"Read the source file for the pipeline test."}}"#;
         let outcome = evaluate_inline_tool_call("request-ws3", "run-ws3", content);
         let trace = trace_for_inline_outcome("request-ws3", "run-ws3", content, &outcome);
         assert_eq!(
@@ -1128,7 +1130,7 @@ mod tests {
     #[test]
     fn inline_canonical_tool_call_becomes_candidate_and_final() {
         let (payload, call) =
-            final_call(r#"{"name":"read_file","arguments":{"path":"src/main.rs"}}"#);
+            final_call(r#"{"name":"read_file","arguments":{"path":"src/main.rs","agentIntent":"Read the source file for the pipeline test."}}"#);
         assert_eq!(
             payload.status_source_tuple(),
             ("read_file", ToolCallCandidateSource::InlineCanonical)
@@ -1185,26 +1187,26 @@ mod tests {
 
     #[test]
     fn repair_tool_key_to_name() {
-        let (payload, _) = final_call(r#"{"tool":"read_file","arguments":{"path":"src/main.rs"}}"#);
+        let (payload, _) = final_call(r#"{"tool":"read_file","arguments":{"path":"src/main.rs","agentIntent":"Read the source file for the pipeline test."}}"#);
         assert_eq!(payload.repair.reasons, vec!["tool_key_to_name"]);
     }
 
     #[test]
     fn repair_tool_name_key_to_name() {
         let (payload, _) =
-            final_call(r#"{"tool_name":"read_file","arguments":{"path":"src/main.rs"}}"#);
+            final_call(r#"{"tool_name":"read_file","arguments":{"path":"src/main.rs","agentIntent":"Read the source file for the pipeline test."}}"#);
         assert_eq!(payload.repair.reasons, vec!["tool_name_key_to_name"]);
     }
 
     #[test]
     fn repair_args_to_arguments() {
-        let (payload, _) = final_call(r#"{"name":"read_file","args":{"path":"src/main.rs"}}"#);
+        let (payload, _) = final_call(r#"{"name":"read_file","args":{"path":"src/main.rs","agentIntent":"Read the source file for the pipeline test."}}"#);
         assert_eq!(payload.repair.reasons, vec!["args_to_arguments"]);
     }
 
     #[test]
     fn repair_shallow_top_level_args_into_arguments() {
-        let (payload, call) = final_call(r#"{"name":"read_file","path":"src/main.rs"}"#);
+        let (payload, call) = final_call(r#"{"name":"read_file","path":"src/main.rs","agentIntent":"Read the source file for the pipeline test."}"#);
         assert_eq!(
             payload.repair.reasons,
             vec!["shallow_top_level_args_into_arguments"]
@@ -1215,7 +1217,7 @@ mod tests {
     #[test]
     fn repair_stringified_arguments_json_object() {
         let (payload, call) =
-            final_call(r#"{"name":"read_file","arguments":"{\"path\":\"src/main.rs\"}"}"#);
+            final_call(r#"{"name":"read_file","arguments":"{\"path\":\"src/main.rs\",\"agentIntent\":\"Read the source file for the pipeline test.\"}"}"#);
         assert_eq!(
             payload.repair.reasons,
             vec!["stringified_arguments_json_object"]
@@ -1226,7 +1228,7 @@ mod tests {
     #[test]
     fn conflicting_arguments_refuses_repair() {
         let (payload, _) =
-            malformed(r#"{"name":"read_file","arguments":{"path":"a"},"args":{"path":"b"}}"#);
+            malformed(r#"{"name":"read_file","arguments":{"path":"a","agentIntent":"Read the source file for the pipeline test."},"args":{"path":"b"}}"#);
         assert_eq!(payload.reason_code, "conflicting_arguments");
     }
 
@@ -1238,13 +1240,13 @@ mod tests {
 
     #[test]
     fn missing_required_arg_refuses_repair() {
-        let (payload, _) = malformed(r#"{"name":"read_file","arguments":{}}"#);
+        let (payload, _) = malformed(r#"{"name":"read_file","arguments":{"agentIntent":"Read the source file for the pipeline test."}}"#);
         assert_eq!(payload.reason_code, "missing_required_arg");
     }
 
     #[test]
     fn path_ambiguity_refuses_repair() {
-        let (payload, _) = malformed(r#"{"name":"read_file","arguments":{"path":"."}}"#);
+        let (payload, _) = malformed(r#"{"name":"read_file","arguments":{"path":".","agentIntent":"Read the source file for the pipeline test."}}"#);
         assert_eq!(payload.reason_code, "path_ambiguity");
     }
 
@@ -1258,7 +1260,7 @@ mod tests {
 
     #[test]
     fn structured_correction_not_persisted_as_chat_message() {
-        let (_, correction) = malformed(r#"{"name":"read_file","arguments":{}}"#);
+        let (_, correction) = malformed(r#"{"name":"read_file","arguments":{"agentIntent":"Read the source file for the pipeline test."}}"#);
         assert!(!correction.persist_as_chat_message);
     }
 
@@ -1347,7 +1349,7 @@ mod tests {
     #[test]
     fn repaired_tool_call_still_goes_through_permission_path() {
         let (_, call) =
-            final_call(r#"{"tool":"write_file","arguments":{"path":"src/out.txt","content":"x"}}"#);
+            final_call(r#"{"tool":"write_file","arguments":{"path":"src/out.txt","content":"x","agentIntent":"Write the requested output file for the pipeline test."}}"#);
         assert_eq!(call.name, "write_file");
         assert_eq!(call.source, ToolTransportSource::TextEnvelope);
         assert!(call.repair.is_none());
@@ -1355,7 +1357,7 @@ mod tests {
 
     #[test]
     fn permission_decision_logic_unchanged() {
-        let (_, call) = final_call(r#"{"name":"run_command","arguments":{"command":"echo hi"}}"#);
+        let (_, call) = final_call(r#"{"name":"run_command","arguments":{"command":"echo hi","agentIntent":"Run the simple command for the pipeline test."}}"#);
         assert_eq!(call.name, "run_command");
         assert!(tools::registry()
             .into_iter()
@@ -1364,7 +1366,7 @@ mod tests {
 
     #[test]
     fn scheduler_parallel_execution_unchanged() {
-        let (payload, _) = final_call(r#"{"name":"read_file","arguments":{"path":"src/main.rs"}}"#);
+        let (payload, _) = final_call(r#"{"name":"read_file","arguments":{"path":"src/main.rs","agentIntent":"Read the source file for the pipeline test."}}"#);
         let serialized = serde_json::to_value(payload).unwrap();
         assert!(serialized.get("parallel").is_none());
         assert!(serialized.get("schedule").is_none());
@@ -1389,7 +1391,7 @@ mod tests {
     #[test]
     fn reasoning_parser_behavior_from_ws2_still_passes() {
         let outcome =
-            evaluate_inline_tool_call("request-ws3", "run-ws3", "<thought>hidden</thought>{\"name\":\"read_file\",\"arguments\":{\"path\":\"src/main.rs\"}}");
+            evaluate_inline_tool_call("request-ws3", "run-ws3", "<thought>hidden</thought>{\"name\":\"read_file\",\"arguments\":{\"path\":\"src/main.rs\",\"agentIntent\":\"Read the source file for the pipeline test.\"}}");
         assert!(matches!(outcome, CandidatePipelineOutcome::Final(_, _)));
     }
 

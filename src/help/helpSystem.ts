@@ -9,6 +9,10 @@ const INTERACTIVE_SELECTOR = [
   "[tabindex]:not([tabindex='-1'])",
 ].join(",");
 
+export const TOOLTIP_HOVER_DELAY_MS = 600;
+// Help mode can still read a title while the shared layer suppresses the native popup.
+export const suppressedTooltipTitles = new Map<HTMLElement, string>();
+
 export interface HelpAuditResult {
   total: number;
   covered: number;
@@ -45,7 +49,7 @@ function labelFor(element: HTMLElement): string {
   const explicit =
     clean(element.getAttribute("data-help")) ||
     clean(element.getAttribute("aria-label")) ||
-    clean(element.getAttribute("title")) ||
+    clean(element.getAttribute("title") ?? suppressedTooltipTitles.get(element)) ||
     clean(element.getAttribute("placeholder"));
   if (explicit) return explicit;
 

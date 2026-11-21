@@ -659,6 +659,9 @@ pub(super) fn is_behaviour_altering_env(name: &str) -> bool {
 /// Path identity/containment semantics come from the host (WS-0).
 pub struct FlintIo<'h> {
     host: &'h dyn FlintHost,
+    /// Manifest/preflight IO is host-internal; execution IO must also honor
+    /// Code Dweller's session filesystem permissions.
+    enforce_runtime_read_scope: bool,
     effects: Mutex<Vec<(AuthorizedPathEffect, String)>>,
     non_path_effects: Mutex<Vec<NonPathEffect>>,
     output_sink: Option<Arc<dyn FlintOutputSink>>,
@@ -698,6 +701,7 @@ impl<'h> FlintIo<'h> {
     pub fn new(host: &'h dyn FlintHost) -> Self {
         Self {
             host,
+            enforce_runtime_read_scope: false,
             effects: Mutex::new(Vec::new()),
             non_path_effects: Mutex::new(Vec::new()),
             output_sink: None,
@@ -715,6 +719,7 @@ impl<'h> FlintIo<'h> {
     ) -> Self {
         Self {
             host,
+            enforce_runtime_read_scope: true,
             effects: Mutex::new(Vec::new()),
             non_path_effects: Mutex::new(Vec::new()),
             output_sink,
@@ -832,6 +837,12 @@ impl<'h> FlintIo<'h> {
     /// Normalization still happens — see `identity_of` — but only to decide
     /// whether an effect was authorized, never to decide what to touch.
     fn absolute_preserving_case(&self, path: &Path) -> PathBuf {
+        #[cfg(windows)]
+        if let Some(raw) = path.to_str() {
+            if let Some(drive_path) = windows_msys_drive_path(raw) {
+                return drive_path;
+            }
+        }
         if path.is_absolute() {
             path.to_path_buf()
         } else {
@@ -1163,6 +1174,15 @@ impl<'h> FlintIo<'h> {
                     target.display()
                 ),
             ));
+        }
+        drop(effects);
+        if self.enforce_runtime_read_scope && matches!(kind, EffectKind::Read | EffectKind::Cwd) {
+            self.host
+                .authorize_runtime_read(target_identity, target)
+                .map_err(|error| FlintError::runtime(
+                    FlintErrorCode::IoDenied,
+                    format!("Flint read scope denied {}: {error}", target.display()),
+                ))?;
         }
         Ok(())
     }
@@ -1531,7 +1551,12 @@ impl<'h> FlintIo<'h> {
     /// capability never reopens the root pathname and never follows reparse
     /// entries.
     pub(crate) fn bind_read_tree(&self, path: &Path) -> Result<FlintBoundReadTree, FlintError> {
-        let (requested, file, bound_path, _) = self.open_bound_read_entry(path)?;
+        // Volume roots have no parent/name; their verified handle is already the tree anchor.
+        let (requested, file, bound_path, _) = if path.is_absolute() && path.parent().is_none() {
+            self.open_verified_handle(EffectKind::Read, path, false)?
+        } else {
+            self.open_bound_read_entry(path)?
+        };
         bound_read_tree_from_parts(requested, file, bound_path)
     }
 
@@ -2306,11 +2331,7 @@ impl<'h> FlintIo<'h> {
         // existing traversal path for an entirely active pattern, but fail
         // closed when a protected parent metacharacter would otherwise be
         // reinterpreted by the legacy unmasked walker.
-        if parent
-            .to_string_lossy()
-            .chars()
-            .any(|character| matches!(character, '*' | '?' | '['))
-        {
+        if has_glob_meta_in_normal_components(parent) {
             // C04 REGRESSION FIX. This asked whether EVERY character of the
             // pattern was mask-active. The mask marks unquoted glob syntax per
             // character, including `-`, `!` and `^` when they can be class
@@ -2463,7 +2484,29 @@ fn debit_observed_bytes(counter: &AtomicU64, bytes: u64) -> u64 {
         .saturating_add(bytes)
 }
 
+/// Git Bash/MSYS `/c/Users/...` syntax refers to a DRIVE root on Windows,
+/// not a `c` subdirectory on the current drive. Only accept the unambiguous
+/// slash-letter-slash form. This never changes Flint read/write authorization:
+/// the resulting native target still goes through the same bound-path checks.
+#[cfg(windows)]
+fn windows_msys_drive_path(value: &str) -> Option<PathBuf> {
+    let bytes = value.as_bytes();
+    (bytes.len() >= 3 && bytes[0] == b'/' && bytes[1].is_ascii_alphabetic() && bytes[2] == b'/')
+        .then(|| PathBuf::from(format!(
+            "{}:\\{}",
+            (bytes[1] as char).to_ascii_uppercase(),
+            value[3..].replace('/', "\\"),
+        )))
+}
+
 pub fn resolve_path(cwd: &Path, value: &str) -> PathBuf {
+    // Builtins, globbing, and declared-effect preflight all use resolve_path.
+    // Translating at this seam makes their requested target match the OS path
+    // that FlintIo subsequently authorizes and opens.
+    #[cfg(windows)]
+    if let Some(drive_path) = windows_msys_drive_path(value) {
+        return drive_path;
+    }
     let path = PathBuf::from(value.replace('/', std::path::MAIN_SEPARATOR_STR));
     if path.is_absolute() {
         path
@@ -2491,6 +2534,14 @@ fn io_error(action: &str, path: &Path, error: std::io::Error) -> FlintError {
 
 fn has_glob_meta(value: &str) -> bool {
     value.contains('*') || value.contains('?') || value.contains('[')
+}
+
+// The Windows extended-path prefix (\\?\) is a structural prefix, not a
+// glob pattern. Only normal pathname components can contain shell wildcards.
+fn has_glob_meta_in_normal_components(path: &Path) -> bool {
+    path.components().any(|component| {
+        matches!(component, std::path::Component::Normal(name) if has_glob_meta(&name.to_string_lossy()))
+    })
 }
 
 fn has_active_glob(value: &str, mask: &[bool]) -> bool {
@@ -2937,25 +2988,6 @@ fn open_delete_bound_child_handle(parent: &fs::File, name: &OsStr) -> io::Result
 }
 
 #[cfg(windows)]
-fn open_delete_tree_child_handle(parent: &fs::File, name: &OsStr) -> io::Result<fs::File> {
-    use windows_sys::Win32::Storage::FileSystem::{
-        DELETE, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, SYNCHRONIZE,
-    };
-    use windows_sys::Wdk::Storage::FileSystem::{
-        FILE_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT,
-    };
-
-    nt_open_child(
-        parent,
-        name,
-        DELETE | FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
-        FILE_OPEN,
-        FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
-        0,
-    )
-}
-
-#[cfg(windows)]
 fn nt_open_child(
     parent: &fs::File,
     name: &OsStr,
@@ -3235,29 +3267,74 @@ fn is_reparse_open_error(_error: &io::Error) -> bool {
 #[cfg(windows)]
 fn remove_tree_bound_object(
     file: &fs::File,
-    parent: Option<&fs::File>,
-    name: Option<&std::ffi::OsStr>,
+    _parent: Option<&fs::File>,
+    _name: Option<&std::ffi::OsStr>,
 ) -> io::Result<()> {
-    let directory = match (parent, name) {
-        (Some(parent), Some(name)) => open_delete_tree_child_handle(parent, name)?,
-        _ => file.try_clone()?,
+    let path = bound_path_for_handle(file)?;
+    let mut failures = Vec::new();
+    remove_tree_bound_object_collect(file, &path, &mut failures);
+    if failures.is_empty() { Ok(()) } else {
+        Err(io::Error::other(format!("recursive deletion failed for {}: {}",
+            path.display(), failures.join("; "))))
+    }
+}
+
+#[cfg(windows)]
+fn remove_tree_bound_object_collect(file: &fs::File, path: &Path, failures: &mut Vec<String>) {
+    // Each child is opened relative to the already-bound parent handle. A
+    // failed child does not justify reopening a pathname, following a reparse
+    // point, or deleting an incompletely emptied parent. Independent siblings
+    // can still be attempted and every failure is preserved for the caller.
+    let mut entries = match read_directory_from_handle(file, Path::new(".")) {
+        Ok(entries) => entries,
+        Err(error) => {
+            record_tree_delete_failure(path, &error, failures);
+            return;
+        }
     };
-    let mut entries = read_directory_from_handle(&directory, Path::new("."))?;
     entries.sort_by(|left, right| {
         left.file_name
             .to_string_lossy()
             .as_bytes()
             .cmp(right.file_name.to_string_lossy().as_bytes())
     });
+    let before = failures.len();
     for entry in entries {
-        let child = open_delete_bound_child_handle(&directory, &entry.file_name)?;
-        if entry.is_reparse() || !child.metadata()?.is_dir() {
-            remove_bound_object(&child, None, None, false)?;
+        let child_path = path.join(&entry.file_name);
+        let child = match open_delete_bound_child_handle(file, &entry.file_name) {
+            Ok(child) => child,
+            Err(error) => {
+                record_tree_delete_failure(&child_path, &error, failures);
+                continue;
+            }
+        };
+        let metadata = match child.metadata() {
+            Ok(metadata) => metadata,
+            Err(error) => {
+                record_tree_delete_failure(&child_path, &error, failures);
+                continue;
+            }
+        };
+        if entry.is_reparse() || !metadata.is_dir() {
+            if let Err(error) = remove_bound_object(&child, None, None, false) {
+                record_tree_delete_failure(&child_path, &error, failures);
+            }
         } else {
-            remove_tree_bound_object(&child, Some(&directory), Some(&entry.file_name))?;
+            remove_tree_bound_object_collect(&child, &child_path, failures);
         }
     }
-    remove_bound_object(file, None, None, true)
+    if failures.len() == before {
+        if let Err(error) = remove_bound_object(file, None, None, true) {
+            record_tree_delete_failure(path, &error, failures);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn record_tree_delete_failure(path: &Path, error: &io::Error, failures: &mut Vec<String>) {
+    let code = error.raw_os_error().map(|code| code.to_string())
+        .unwrap_or_else(|| "unavailable".to_string());
+    failures.push(format!("{} (OS error {}): {}", path.display(), code, error));
 }
 
 #[cfg(not(any(unix, windows)))]
@@ -3971,7 +4048,11 @@ fn glob_base_and_segments(path: &Path) -> (PathBuf, Vec<String>) {
     let mut found_meta = false;
     for component in path.components() {
         let text = component.as_os_str().to_string_lossy().to_string();
-        if !found_meta && !has_glob_meta(&text) {
+        let component_has_glob = matches!(
+            component,
+            std::path::Component::Normal(name) if has_glob_meta(&name.to_string_lossy())
+        );
+        if !found_meta && !component_has_glob {
             base.push(component.as_os_str());
         } else {
             found_meta = true;
@@ -3979,6 +4060,21 @@ fn glob_base_and_segments(path: &Path) -> (PathBuf, Vec<String>) {
         }
     }
     (base, segments)
+}
+
+#[cfg(all(test, windows))]
+mod windows_glob_prefix_tests {
+    use super::*;
+
+    #[test]
+    fn extended_path_prefix_is_not_a_glob_component() {
+        let parent = Path::new(r"\\?\E:\flint_LSP\adapters\flint-mcp\src");
+        let pattern = parent.join("*.rs");
+        assert!(!has_glob_meta_in_normal_components(parent));
+        let (base, segments) = glob_base_and_segments(&pattern);
+        assert_eq!(base, parent);
+        assert_eq!(segments, vec!["*.rs"]);
+    }
 }
 
 /// One element of a pathname pattern.
@@ -4136,6 +4232,36 @@ mod tests {
     use super::*;
     use crate::flint::host::StandaloneHost;
 
+    #[cfg(windows)]
+    #[test]
+    fn msys_drive_paths_resolve_to_the_requested_drive_for_execution_and_preflight() {
+        let cwd = Path::new(r"E:\codex-chatgpt-web");
+        let requested = "/c/Users/sampleuser/.codex-chatgpt-web/config.json";
+        let expected = PathBuf::from(r"C:\Users\sampleuser\.codex-chatgpt-web\config.json");
+        assert_eq!(resolve_path(cwd, requested), expected);
+        assert_eq!(resolve_path(cwd, "/C/Users/sampleuser/config.json"), PathBuf::from(r"C:\Users\sampleuser\config.json"));
+
+        let host = StandaloneHost::new();
+        let io = FlintIo::new(&host);
+        assert_eq!(io.absolute_preserving_case(Path::new(requested)), expected);
+        // An effect declaration and its subsequent IO must resolve the same
+        // object. Authorization is still separately enforced by FlintHost.
+        io.authorize_path(EffectKind::Read, &resolve_path(cwd, requested));
+        let declared = io.declared_path_effects();
+        assert_eq!(declared.len(), 1);
+        assert_eq!(declared[0].path, expected);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn msys_drive_fix_does_not_rewrite_native_unc_or_other_rooted_paths() {
+        let cwd = Path::new(r"E:\project");
+        assert_eq!(resolve_path(cwd, r"C:\Users\abc\file"), PathBuf::from(r"C:\Users\abc\file"));
+        assert_eq!(resolve_path(cwd, "//server/share/file"), PathBuf::from(r"\\server\share\file"));
+        assert_eq!(resolve_path(cwd, "/work/file"), PathBuf::from(r"E:\work\file"));
+        assert_eq!(resolve_path(cwd, r"\c\Users\file"), PathBuf::from(r"E:\c\Users\file"));
+    }
+
         /// Every write and delete must reach the host's commit hook. Flint's
     /// builtins are a real editor - `sed -i`, `tee`, `cp`, `>` - and when they
     /// wrote straight to disk their edits had no undo snapshot and never
@@ -4183,9 +4309,6 @@ mod tests {
             fn disk_space(&self, path: &Path) -> Result<(u64, u64), String> {
                 self.inner.disk_space(path)
             }
-            fn project_executable(&self, source: &Path, destination: &Path) -> Result<(), String> {
-                self.inner.project_executable(source, destination)
-            }
             fn commit_write_bound(
                 &self,
                 target: &mut FlintBoundFile,
@@ -4214,6 +4337,13 @@ mod tests {
                     false,
                 )
                 .map_err(crate::tool_loop::BoundFilesystemCommitError::into_io_error)
+            }
+            fn commit_remove_tree_bound(&self, target: &mut FlintBoundFile) -> std::io::Result<()> {
+                crate::tool_loop::commit_bound_file_remove(
+                    &self.transactions,
+                    target,
+                    true,
+                ).map_err(crate::tool_loop::BoundFilesystemCommitError::into_io_error)
             }
         }
 
@@ -4247,6 +4377,35 @@ two
         assert_eq!(host.removes.lock().unwrap().len(), 1);
         assert!(temp.path().join("transactions").is_dir());
         assert_eq!(fs::read_dir(temp.path().join("transactions")).unwrap().count(), 0);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+
+            let tree = temp.path().join("partially-removed");
+            fs::create_dir_all(&tree).unwrap();
+            let locked = tree.join("locked.txt");
+            let independent = tree.join("independent.txt");
+            fs::write(&locked, b"held open without FILE_SHARE_DELETE").unwrap();
+            fs::write(&independent, b"safe sibling").unwrap();
+            let held_open = fs::OpenOptions::new().read(true)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+                .open(&locked).unwrap();
+            let failure = io.remove(&tree, true).unwrap_err();
+            assert!(failure.message.contains("locked.txt"), "{failure:?}");
+            assert!(failure.message.contains("OS error 32"), "{failure:?}");
+            assert_eq!(fs::read(&locked).unwrap(), b"held open without FILE_SHARE_DELETE");
+            assert!(!independent.exists(), "independent siblings should be attempted safely");
+            assert_eq!(fs::read_dir(temp.path().join("transactions")).unwrap().count(), 0,
+                "handled removal failure must leave no active transaction");
+            let quarantined = temp.path().join("transaction-quarantine");
+            let incident_dir = fs::read_dir(quarantined).unwrap().next().unwrap().unwrap().path();
+            let incident: crate::tool_loop::TransactionRecoveryIncident =
+                serde_json::from_slice(&fs::read(incident_dir.join("incident.json")).unwrap()).unwrap();
+            assert_eq!(incident.status, "abortedIrreversible");
+            assert!(incident.reason.contains("locked.txt"), "{incident:?}");
+            drop(held_open);
+        }
     }
 
     #[test]
@@ -4826,9 +4985,6 @@ two
             self.inner.disk_space(path)
         }
 
-        fn project_executable(&self, source: &Path, destination: &Path) -> Result<(), String> {
-            self.inner.project_executable(source, destination)
-        }
     }
 
     #[cfg(any(unix, windows))]
@@ -4922,9 +5078,6 @@ two
             self.inner.disk_space(path)
         }
 
-        fn project_executable(&self, source: &Path, destination: &Path) -> Result<(), String> {
-            self.inner.project_executable(source, destination)
-        }
     }
 
     #[cfg(any(unix, windows))]
@@ -5382,9 +5535,6 @@ two
                 self.inner.disk_space(path)
             }
 
-            fn project_executable(&self, source: &Path, destination: &Path) -> Result<(), String> {
-                self.inner.project_executable(source, destination)
-            }
         }
 
         let temp = tempfile::tempdir().unwrap();

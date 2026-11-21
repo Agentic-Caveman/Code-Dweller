@@ -58,6 +58,7 @@ impl ManifestComponent {
         }
     }
 
+    #[cfg(test)]
     pub fn from_id(id: &str) -> Option<Self> {
         match id {
             "llama-runtime" => Some(Self::LlamaRuntime),
@@ -84,15 +85,84 @@ impl ManifestComponent {
     /// so a user downloads only the runtime their hardware resolves to -- the
     /// ROCm artifact alone is ~919 MB, so a combined bundle would be indefensible.
     ///
-    /// The lane here MUST be the one the resolver actually settled on after
-    /// probe/fallback, not the preferred lane: installing a CUDA runtime for a
-    /// machine that fell back to Vulkan would download ~679 MB that never runs.
+    /// Installation uses the hardware-preferred lane, unlike launch resolution:
+    /// probing only currently installed binaries would otherwise choose CPU on
+    /// a first-time CUDA machine before CUDA has been downloaded.
     fn manifest_url_for_lane(self, lane: &str) -> String {
         match self {
             Self::LlamaRuntime => {
                 format!("https://dl.agenticcaveman.com/llama/{lane}/manifest.json")
             }
         }
+    }
+}
+
+pub const MESSAGING_BRIDGE_ID: &str = "messaging-bridge";
+
+/// Every dependency exposed through the managed lifecycle must be registered
+/// here before its generic commands can install or remove it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ManagedDependency {
+    LlamaRuntime,
+    MessagingBridge,
+    Parakeet,
+    Kokoro,
+    OmniVoice,
+    LspRust,
+    LspPython,
+    LspTypeScript,
+    LspGo,
+}
+
+impl ManagedDependency {
+    pub const ALL: &'static [Self] = &[
+        Self::LlamaRuntime, Self::MessagingBridge, Self::Parakeet, Self::Kokoro,
+        Self::OmniVoice, Self::LspRust, Self::LspPython, Self::LspTypeScript,
+        Self::LspGo,
+    ];
+
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::LlamaRuntime => "llama-runtime",
+            Self::MessagingBridge => MESSAGING_BRIDGE_ID,
+            Self::Parakeet => "parakeet",
+            Self::Kokoro => "kokoro",
+            Self::OmniVoice => "omnivoice",
+            Self::LspRust => "lsp-rust",
+            Self::LspPython => "lsp-python",
+            Self::LspTypeScript => "lsp-typescript",
+            Self::LspGo => "lsp-go",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|component| component.id() == id)
+    }
+
+    pub(crate) fn is_voice(self) -> bool {
+        matches!(self, Self::Parakeet | Self::Kokoro | Self::OmniVoice)
+    }
+
+    fn lsp_language(self) -> Option<flint_symbols::LanguageKey> {
+        use flint_symbols::LanguageKey;
+        match self {
+            Self::LspRust => Some(LanguageKey::Rust),
+            Self::LspPython => Some(LanguageKey::Python),
+            Self::LspTypeScript => Some(LanguageKey::TypeScript),
+            Self::LspGo => Some(LanguageKey::Go),
+            _ => None,
+        }
+    }
+
+    /// Lifecycle capabilities are declared with the component, not guessed by
+    /// each Integrations card. Reviewed LSP installs use their plan token;
+    /// voice removal is not exposed until its shared runtime has safe cleanup.
+    fn install_mode(self) -> &'static str {
+        if self.lsp_language().is_some() { "reviewed" } else { "direct" }
+    }
+
+    fn removable(self) -> bool {
+        matches!(self, Self::LlamaRuntime | Self::MessagingBridge)
     }
 }
 
@@ -116,6 +186,11 @@ pub fn component_dir(paths: &CodeDwellerPaths, id: &str) -> PathBuf {
 #[serde(rename_all = "camelCase")]
 struct InstalledMarker {
     version: String,
+    /// Source release of the installed artifact, independently of its content
+    /// identity. Old markers omit this, so existing installs remain compatible.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    upstream_tag: Option<String>,
+    #[serde(default)]
     installed_at: String,
     /// sha256 of the component's identity file, recorded at install.
     ///
@@ -144,6 +219,14 @@ struct InstalledMarker {
 const IDENTITY_SCHEME_V2: &str = "artifact-v2";
 const IDENTITY_SCHEME_V1: &str = "impl-anchor-v1";
 
+#[derive(Debug)]
+enum MarkerRead {
+    Missing,
+    Legacy(InstalledMarker),
+    Current(InstalledMarker),
+    Corrupt(String),
+}
+
 fn marker_path(paths: &CodeDwellerPaths, id: &str) -> PathBuf {
     component_dir(paths, id).join(MARKER_NAME)
 }
@@ -164,6 +247,16 @@ pub fn write_installed_marker(
     version: &str,
     lane: Option<&str>,
 ) -> CommandResult<()> {
+    write_installed_marker_with_source(paths, id, version, lane, None)
+}
+
+fn write_installed_marker_with_source(
+    paths: &CodeDwellerPaths,
+    id: &str,
+    version: &str,
+    lane: Option<&str>,
+    upstream_tag: Option<&str>,
+) -> CommandResult<()> {
     // Prefer the whole-artifact identity; fall back to the single-file anchor
     // only if the component directory cannot be walked, so a component always
     // records which scheme its hash came from.
@@ -176,6 +269,7 @@ pub fn write_installed_marker(
     };
     let marker = InstalledMarker {
         version: version.to_string(),
+        upstream_tag: upstream_tag.map(str::to_string),
         installed_at: chrono::Utc::now().to_rfc3339(),
         identity_sha256,
         identity_scheme,
@@ -192,8 +286,31 @@ pub fn write_installed_marker(
     Ok(())
 }
 
+fn read_marker(paths: &CodeDwellerPaths, id: &str) -> MarkerRead {
+    let path = marker_path(paths, id);
+    if !path.exists() {
+        return MarkerRead::Missing;
+    }
+    if !path.is_file() {
+        return MarkerRead::Corrupt("installed marker is not a regular file".to_string());
+    }
+    let raw = match fs::read_to_string(&path) {
+        Ok(raw) => raw,
+        Err(error) => return MarkerRead::Corrupt(format!("could not read installed marker: {error}")),
+    };
+    let marker = match serde_json::from_str::<InstalledMarker>(&raw) {
+        Ok(marker) => marker,
+        Err(error) => return MarkerRead::Corrupt(format!("installed marker is invalid: {error}")),
+    };
+    match marker.identity_scheme.as_deref() {
+        Some(IDENTITY_SCHEME_V2) => MarkerRead::Current(marker),
+        Some(IDENTITY_SCHEME_V1) | None => MarkerRead::Legacy(marker),
+        Some(scheme) => MarkerRead::Corrupt(format!("unsupported installed marker identity scheme: {scheme}")),
+    }
+}
+
 pub fn is_installed(paths: &CodeDwellerPaths, id: &str) -> bool {
-    marker_path(paths, id).is_file()
+    matches!(read_marker(paths, id), MarkerRead::Legacy(_) | MarkerRead::Current(_))
 }
 
 /// The file whose bytes identify what a component actually is. Only the llama
@@ -388,14 +505,17 @@ fn component_artifact_sha256(paths: &CodeDwellerPaths, id: &str) -> Option<Strin
 /// version would report an update for a component whose version matches
 /// perfectly and is merely annotated, so the update check reads this instead.
 fn installed_version_raw(paths: &CodeDwellerPaths, id: &str) -> Option<String> {
-    let raw = fs::read_to_string(marker_path(paths, id)).ok()?;
-    let marker = serde_json::from_str::<InstalledMarker>(&raw).ok()?;
-    Some(marker.version)
+    match read_marker(paths, id) {
+        MarkerRead::Legacy(marker) | MarkerRead::Current(marker) => Some(marker.version),
+        MarkerRead::Missing | MarkerRead::Corrupt(_) => None,
+    }
 }
 
 pub fn installed_version(paths: &CodeDwellerPaths, id: &str) -> Option<String> {
-    let raw = fs::read_to_string(marker_path(paths, id)).ok()?;
-    let marker = serde_json::from_str::<InstalledMarker>(&raw).ok()?;
+    let marker = match read_marker(paths, id) {
+        MarkerRead::Legacy(marker) | MarkerRead::Current(marker) => marker,
+        MarkerRead::Missing | MarkerRead::Corrupt(_) => return None,
+    };
     // Markers written by the old single-file scheme cannot be compared against a
     // whole-artifact hash -- the numbers describe different things. Report those
     // as legacy and leave them alone: changing the identity algorithm must not
@@ -437,6 +557,211 @@ pub fn remove_component(paths: &CodeDwellerPaths, id: &str) -> CommandResult<()>
     }
     Ok(())
 }
+
+const BRIDGE_IDENTITY_FILES: [&str; 7] = [
+    "package.json",
+    "package-lock.json",
+    "server.mjs",
+    "message-parts.mjs",
+    "adapters/discord.mjs",
+    "adapters/telegram.mjs",
+    "adapters/whatsapp.mjs",
+];
+
+/// The bridge app version is intentionally stable; npm dependencies and bundled
+/// sidecar code are jointly the desired release identity. A changed adapter,
+/// message handler, or grammY lock triggers the shared Upgrade action.
+fn bridge_package_lock_identity(dir: &Path) -> Result<String, String> {
+    let mut hasher = Sha256::new();
+    for name in BRIDGE_IDENTITY_FILES {
+        let path = dir.join(name);
+        let bytes = fs::read(&path).map_err(|error| format!("{name}: {error}"))?;
+        if name.ends_with(".json") {
+            serde_json::from_slice::<serde_json::Value>(&bytes)
+                .map_err(|error| format!("{name} is invalid JSON: {error}"))?;
+        }
+        hasher.update(name.as_bytes());
+        hasher.update([0u8]);
+        hasher.update(&bytes);
+        hasher.update([0u8]);
+    }
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
+/// Managed voice artifacts live in their existing voice directories, rather
+/// than under deps/. A small recipe receipt in deps/ tracks which bundled
+/// installer specification produced them. Hash only the pinned model URL and
+/// native runtime identity (or bundled OmniVoice worker); changing tests or
+/// an unrelated error message must not trigger a 300–640 MB re-download.
+fn voice_recipe_version(component: ManagedDependency) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(component.id().as_bytes());
+    match component {
+        ManagedDependency::Parakeet | ManagedDependency::Kokoro => {
+            let kind = crate::voice_models::VoiceModelKind::from_engine_id(component.id())
+                .expect("registered voice model");
+            hasher.update(kind.archive_url().as_bytes());
+            hasher.update(kind.bundle_dir_name().as_bytes());
+            hasher.update(crate::voice_sidecar::desired_runtime_recipe()
+                .unwrap_or_else(|error| format!("unsupported:{error}")).as_bytes());
+        }
+        ManagedDependency::OmniVoice => {
+            hasher.update(include_str!("../resources/voice/omnivoice_worker.py").as_bytes());
+            hasher.update(crate::omnivoice_sidecar::desired_torch_route().as_bytes());
+        }
+        _ => unreachable!("only voice components have voice recipes"),
+    }
+    let hash = format!("{:x}", hasher.finalize());
+    format!("recipe-{}", &hash[..16])
+}
+
+fn voice_ready(paths: &CodeDwellerPaths, component: ManagedDependency) -> bool {
+    match component {
+        ManagedDependency::Parakeet | ManagedDependency::Kokoro => {
+            let kind = crate::voice_models::VoiceModelKind::from_engine_id(component.id())
+                .expect("registered voice model");
+            crate::voice_sidecar::is_installed(paths) && crate::voice_models::is_installed(paths, kind)
+        }
+        ManagedDependency::OmniVoice => crate::omnivoice_sidecar::is_installed(paths),
+        _ => false,
+    }
+}
+
+fn voice_update(paths: &CodeDwellerPaths, component: ManagedDependency) -> DependencyUpdate {
+    let mut out = DependencyUpdate::new(component.id(), "not-installed");
+    let recipe = voice_recipe_version(component);
+    out.available_version = Some(recipe.clone());
+    let installed = voice_ready(paths, component);
+    match read_marker(paths, component.id()) {
+        MarkerRead::Current(marker) | MarkerRead::Legacy(marker) => {
+            out.installed_version = Some(marker.version.clone());
+            out.status = if installed && marker.version == recipe {
+                "current"
+            } else {
+                "update-available"
+            }.to_string();
+            if !installed {
+                out.detail = Some("installed voice files are missing or incomplete; reinstall to repair".to_string());
+            }
+        }
+        MarkerRead::Missing if installed => {
+            out.status = "update-available".to_string();
+            out.detail = Some("legacy voice installation needs a managed upgrade receipt".to_string());
+        }
+        MarkerRead::Corrupt(detail) => {
+            out.status = "unknown".to_string();
+            out.detail = Some(format!("voice installation receipt is invalid: {detail}"));
+        }
+        MarkerRead::Missing => {}
+    }
+    if component == ManagedDependency::OmniVoice && installed {
+        // Unlike the pinned sherpa archives, OmniVoice is installed from an
+        // upstream PyPI package with rolling releases. A matching local receipt
+        // cannot prove that the upstream release is current.
+        let installed_package = match crate::omnivoice_sidecar::installed_package_version(paths) {
+            Some(version) => version,
+            None => {
+                out.status = "unknown".to_string();
+                out.detail = Some("could not identify the installed OmniVoice package version".to_string());
+                return out;
+            }
+        };
+        out.installed_version = Some(installed_package.clone());
+        let latest = match latest_pypi_version("omnivoice") {
+            Ok(version) => version,
+            Err(error) => {
+                if out.status == "current" {
+                    out.status = "unknown".to_string();
+                }
+                out.detail = Some(format!("could not check OmniVoice on PyPI: {error}"));
+                return out;
+            }
+        };
+        out.available_version = Some(latest.clone());
+        if installed_package != latest {
+            out.status = "update-available".to_string();
+        }
+    }
+    out
+}
+
+fn latest_pypi_version(package: &str) -> Result<String, String> {
+    // Fixed package URL: never derive this from a remote response or user
+    // input. The registry is only queried when its managed card is visible.
+    if package != "omnivoice" {
+        return Err("unsupported managed PyPI package".into());
+    }
+    let client = reqwest::blocking::Client::builder()
+        .user_agent(DOWNLOAD_USER_AGENT)
+        .timeout(Duration::from_secs(12))
+        .build()
+        .map_err(|error| error.to_string())?;
+    let response = client.get("https://pypi.org/pypi/omnivoice/json")
+        .send()
+        .and_then(reqwest::blocking::Response::error_for_status)
+        .map_err(|error| error.to_string())?;
+    let metadata: serde_json::Value = response.json().map_err(|error| error.to_string())?;
+    let version = metadata.get("info").and_then(|info| info.get("version"))
+        .and_then(serde_json::Value::as_str)
+        .filter(|version| !version.trim().is_empty())
+        .ok_or_else(|| "PyPI metadata has no valid release version".to_string())?;
+    Ok(version.to_string())
+}
+
+/// LSP installation is already governed by Flint's reviewed, single-use plan
+/// tokens. Share the lifecycle status, but NEVER substitute an unreviewed
+/// generic installer for its operator-approved plan/apply flow.
+fn lsp_update(paths: &CodeDwellerPaths, component: ManagedDependency) -> DependencyUpdate {
+    let mut out = DependencyUpdate::new(component.id(), "unknown");
+    let Some(language) = component.lsp_language() else { return out };
+    let status = match crate::project_lsp_components::component_status(paths) {
+        Ok(status) => status,
+        Err(error) => {
+            out.detail = Some(format!("could not verify Flint LSP components: {error}"));
+            return out;
+        }
+    };
+    out.available_version = status.catalog_sha256;
+    let Some(entry) = status.languages.iter().find(|entry| entry.language == language) else {
+        out.detail = Some("language is absent from the verified LSP catalog".to_string());
+        return out;
+    };
+    if entry.components.is_empty() {
+        out.detail = Some("catalog has no components for this platform".to_string());
+        return out;
+    }
+    // Shared runtimes can serve multiple languages; a language only counts
+    // as installed if its own server is present, not merely node-runtime.
+    let primary_server = match language {
+        flint_symbols::LanguageKey::Rust => "rust-analyzer",
+        flint_symbols::LanguageKey::Python => "pyright",
+        flint_symbols::LanguageKey::TypeScript => "typescript-language-server",
+        flint_symbols::LanguageKey::Go => "gopls",
+    };
+    let installed = entry.components.iter().any(|part| {
+        part.component_id == primary_server && part.installed
+    });
+    let verified = entry.components.iter().all(|part| part.verified);
+    out.status = if verified { "current" } else if installed { "update-available" } else { "not-installed" }.to_string();
+    if verified {
+        out.installed_version = out.available_version.clone();
+    }
+    if installed && !verified {
+        out.detail = Some("installed Flint LSP components need a reviewed update or repair".to_string());
+    }
+    out
+}
+
+fn registered_dependency(id: &str) -> CommandResult<ManagedDependency> {
+    ManagedDependency::from_id(id).ok_or_else(|| {
+        CommandError::ModelControlFailed(format!("unknown managed dependency '{id}'"))
+    })
+}
+
+// Parakeet and Kokoro share a sherpa native runtime; OmniVoice owns a Python
+// venv. Serialize managed voice installs so two cards/legacy IPC callers
+// cannot race a runtime replacement or its receipt.
+static VOICE_INSTALL_LOCK: Mutex<()> = Mutex::new(());
 
 // ---------------------------------------------------------------------------
 // Progress event
@@ -480,6 +805,8 @@ pub fn emit_progress(app: &AppHandle, progress: &DepInstallProgress) {
 #[derive(Debug, Deserialize)]
 struct Manifest {
     version: String,
+    #[serde(default, rename = "upstreamTag")]
+    upstream_tag: Option<String>,
     files: Vec<ManifestFile>,
 }
 
@@ -525,9 +852,9 @@ struct ManifestPart {
 /// manifest the installer would never have fetched -- reporting an update that
 /// installing cannot deliver, or hiding one it would.
 ///
-/// The lane must be the one the resolver actually settled on after probe and
-/// fallback, not the preferred lane. A machine that fell back to Vulkan is not
-/// waiting for a CUDA update.
+/// Installation and update checks both use the hardware-preferred artifact.
+/// Launch selection independently probes the installed/bundled runtimes and
+/// can fall back when the preferred backend is unusable.
 /// `None` when this machine could not settle on a lane. There is deliberately no
 /// fallback manifest to reach for — see the note on `manifest_url_for_lane`.
 fn resolve_manifest_source(
@@ -564,9 +891,8 @@ fn install_manifest_inner(
     let id = component.id();
     emit_progress(app, &DepInstallProgress::new(id, "resolving"));
 
-    // Which backend this machine actually resolved to, after probe + fallback.
-    // No lane means no manifest we could install and have the sidecar find, so
-    // this fails here rather than downloading a runtime into a dead directory.
+    // Download the hardware-preferred backend. A missing/not-yet-installed
+    // binary is not evidence the hardware cannot run it.
     let (lane, manifest_url) = resolve_manifest_source(app, paths, component).ok_or_else(|| {
         CommandError::ModelControlFailed(format!(
             "could not determine a runtime lane for {id}; nothing to install"
@@ -670,7 +996,13 @@ fn install_manifest_inner(
         ensure_llama_license_notice(&dir)?;
     }
 
-    write_installed_marker(paths, id, &manifest.version, lane.as_deref())?;
+    write_installed_marker_with_source(
+        paths,
+        id,
+        &manifest.version,
+        lane.as_deref(),
+        manifest.upstream_tag.as_deref(),
+    )?;
 
     let mut ready = DepInstallProgress::new(id, "ready");
     ready.message = Some(format!("Installed {} {}", id, manifest.version));
@@ -968,6 +1300,8 @@ pub struct DependencyState {
     pub installed: bool,
     pub version: Option<String>,
     pub path: String,
+    pub install_mode: &'static str,
+    pub removable: bool,
 }
 
 /// Decide what an installed version means against the published one.
@@ -1010,6 +1344,24 @@ fn update_status(
     }
 }
 
+/// Content identities have no ordering, but upstream release tags do. A local
+/// v1 build must not be advertised as needing an upgrade to a published v0.8
+/// artifact merely because their content hashes differ.
+fn upstream_release_triplet(tag: &str) -> Option<(u32, u32, u32)> {
+    let values = tag.strip_prefix('v')?.split('.').collect::<Vec<_>>();
+    if values.len() != 3 {
+        return None;
+    }
+    Some((values[0].parse().ok()?, values[1].parse().ok()?, values[2].parse().ok()?))
+}
+
+fn local_source_newer_than_published(local: Option<&str>, published: Option<&str>) -> bool {
+    match (local.and_then(upstream_release_triplet), published.and_then(upstream_release_triplet)) {
+        (Some(local), Some(published)) => local > published,
+        _ => false,
+    }
+}
+
 /// Result of asking the network whether an installed component is current.
 ///
 /// `status` is the whole answer; the other fields explain it. Deliberately NOT a
@@ -1020,7 +1372,7 @@ fn update_status(
 #[serde(rename_all = "camelCase")]
 pub struct DependencyUpdate {
     pub id: String,
-    /// not-installed | current | update-available | lane-changed | unknown
+    /// not-installed | current | update-available | local-newer | lane-changed | unknown
     pub status: String,
     pub installed_version: Option<String>,
     pub available_version: Option<String>,
@@ -1046,18 +1398,66 @@ impl DependencyUpdate {
     }
 }
 
-/// Ask the published manifest whether an installed component is still current.
+fn check_bridge_update(
+    app: &AppHandle,
+    paths: &CodeDwellerPaths,
+    marker: &InstalledMarker,
+) -> DependencyUpdate {
+    let mut out = DependencyUpdate::new(MESSAGING_BRIDGE_ID, "unknown");
+    out.installed_version = Some(marker.version.clone());
+
+    let source = match crate::messaging::bridge_source_dir(app) {
+        Ok(source) => source,
+        Err(error) => {
+            out.detail = Some(format!("could not locate bundled bridge: {error:?}"));
+            return out;
+        }
+    };
+    // The bridge package's own version stays at 0.2.0 when only grammY or
+    // another locked dependency changes. Displaying that as the available
+    // update version would be actively misleading. The lock identity below
+    // is the authority, and the UI labels the result as an upgrade.
+
+    let bundled_identity = match bridge_package_lock_identity(&source) {
+        Ok(identity) => identity,
+        Err(error) => {
+            out.detail = Some(format!("could not read bundled bridge identity: {error}"));
+            return out;
+        }
+    };
+    let installed_dir = component_dir(paths, MESSAGING_BRIDGE_ID);
+    let installed_identity = match bridge_package_lock_identity(&installed_dir) {
+        Ok(identity) => identity,
+        Err(error) => {
+            out.detail = Some(format!("installed bridge needs repair: {error}"));
+            return out;
+        }
+    };
+
+    out.status = if installed_identity == bundled_identity {
+        if installed_dir.join("node_modules").is_dir() {
+            "current"
+        } else {
+            out.detail = Some("installed bridge dependencies are incomplete; reinstall to repair".to_string());
+            "update-available"
+        }
+    } else {
+        "update-available"
+    }
+    .to_string();
+    out
+}
+
+/// Ask the registered component source whether an installed component is still current.
 ///
 /// This exists because `is_installed` only asks whether the marker file exists.
 /// Nothing compared the installed build against the published one, so a runtime
 /// installed once was never updated again: new users got new builds, existing
 /// users stayed where they were indefinitely, and no surface said so.
 ///
-/// Versions are content identities, not ordered releases -- `cuda-99742acec4c6`
-/// is not "greater than" `cuda-08f3e4c26773`. So the comparison is equality:
-/// different means the published artifact is not the installed one. That is the
-/// right test anyway, because it also catches a rollback, which an ordered
-/// comparison would report as up to date.
+/// Content identities are compared for equality, while explicit upstream
+/// version tags prevent an older published runtime from being falsely shown
+/// as an upgrade to a newer locally built runtime.
 ///
 /// Network cost is why this is a separate command rather than part of
 /// `dependency_state`, which is synchronous and called on every render.
@@ -1069,23 +1469,39 @@ pub async fn check_dependency_update(
 ) -> CommandResult<DependencyUpdate> {
     let paths = paths.inner().clone();
     let result = tauri::async_runtime::spawn_blocking(move || {
-        if !is_installed(&paths, &id) {
-            return DependencyUpdate::new(&id, "not-installed");
-        }
-
-        let Some(component) = ManifestComponent::from_id(&id) else {
-            // Registry components (bridge, omnivoice) install through their own
-            // cards and have no published manifest to compare against.
+        let Some(component) = ManagedDependency::from_id(&id) else {
             let mut out = DependencyUpdate::new(&id, "unknown");
-            out.installed_version = installed_version_raw(&paths, &id);
-            out.detail = Some("not a manifest-installed dependency".to_string());
+            out.detail = Some("unknown managed dependency id".to_string());
             return out;
         };
 
-        let installed = installed_version_raw(&paths, &id);
+        if component.is_voice() {
+            return voice_update(&paths, component);
+        }
+        if component.lsp_language().is_some() {
+            return lsp_update(&paths, component);
+        }
+
+        let marker = match read_marker(&paths, &id) {
+            MarkerRead::Missing => return DependencyUpdate::new(&id, "not-installed"),
+            MarkerRead::Corrupt(detail) => {
+                let mut out = DependencyUpdate::new(&id, "unknown");
+                out.detail = Some(format!("installed dependency needs repair: {detail}"));
+                return out;
+            }
+            MarkerRead::Legacy(marker) | MarkerRead::Current(marker) => marker,
+        };
+
+        let manifest_component = match component {
+            ManagedDependency::MessagingBridge => return check_bridge_update(&app, &paths, &marker),
+            ManagedDependency::LlamaRuntime => ManifestComponent::LlamaRuntime,
+            _ => unreachable!("voice and LSP components are handled before marker lookup"),
+        };
+
+        let installed = Some(marker.version.clone());
         let recorded_lane = installed_lane(&paths, &id);
 
-        let Some((resolved_lane, manifest_url)) = resolve_manifest_source(&app, &paths, component)
+        let Some((resolved_lane, manifest_url)) = resolve_manifest_source(&app, &paths, manifest_component)
         else {
             let mut out = DependencyUpdate::new(&id, "unknown");
             out.installed_version = installed;
@@ -1134,15 +1550,28 @@ pub async fn check_dependency_update(
         // are from different artifacts and comparing them says nothing. It still
         // needs a re-install, so it gets its own status rather than being folded
         // into update-available with a misleading version pair.
-        let status = update_status(
+        let mut status = update_status(
             installed.as_deref(),
             &manifest.version,
             recorded_lane.as_deref(),
             resolved_lane.as_deref(),
-            matches!(component, ManifestComponent::LlamaRuntime),
+            true,
         );
 
+        if status == "update-available" && local_source_newer_than_published(
+            marker.upstream_tag.as_deref(), manifest.upstream_tag.as_deref(),
+        ) {
+            status = "local-newer";
+        }
+
         let mut out = DependencyUpdate::new(&id, status);
+        if status == "local-newer" {
+            out.detail = Some(format!(
+                "Installed llama.cpp {} is newer than the published {} release",
+                marker.upstream_tag.as_deref().unwrap_or("unknown"),
+                manifest.upstream_tag.as_deref().unwrap_or("unknown"),
+            ));
+        }
         out.installed_version = installed;
         out.available_version = Some(manifest.version);
         out.installed_lane = recorded_lane;
@@ -1163,42 +1592,148 @@ pub async fn dependency_state(
     id: String,
 ) -> CommandResult<DependencyState> {
     let paths = paths.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || DependencyState {
-        installed: is_installed(&paths, &id),
-        version: installed_version(&paths, &id),
-        path: component_dir(&paths, &id).to_string_lossy().to_string(),
-        id,
+    tauri::async_runtime::spawn_blocking(move || {
+        let component = registered_dependency(&id)?;
+        let (installed, version) = if component.is_voice() {
+            (
+                voice_ready(&paths, component) || is_installed(&paths, &id),
+                installed_version_raw(&paths, &id),
+            )
+        } else if component.lsp_language().is_some() {
+            let update = lsp_update(&paths, component);
+            if update.status == "unknown" {
+                return Err(CommandError::ModelControlFailed(
+                    update.detail.unwrap_or_else(|| "Flint LSP install state could not be verified".into())
+                ));
+            }
+            (
+                update.status == "current" || update.status == "update-available",
+                update.installed_version,
+            )
+        } else {
+            (is_installed(&paths, &id), installed_version(&paths, &id))
+        };
+        Ok::<_, CommandError>(DependencyState {
+            installed,
+            version,
+            path: component_dir(&paths, &id).to_string_lossy().to_string(),
+            id,
+            install_mode: component.install_mode(),
+            removable: component.removable(),
+        })
     })
     .await
     .map_err(|error| {
         CommandError::ModelControlFailed(format!("dependency state task failed: {error}"))
-    })
+    })?
 }
 
-/// Kick off a manifest-backed install (llama-runtime).
-/// Registry-backed components (messaging-bridge, omnivoice) have their own
-/// install commands. Returns immediately; watch `deps-install:progress`.
+pub(crate) fn install_voice_component(
+    app: &AppHandle,
+    paths: &CodeDwellerPaths,
+    component: ManagedDependency,
+) -> CommandResult<()> {
+    let id = component.id();
+    let _install_lock = VOICE_INSTALL_LOCK.lock().map_err(|_| {
+        CommandError::ModelControlFailed("voice installation lock is poisoned".into())
+    })?;
+    emit_progress(app, &DepInstallProgress::new(id, "resolving"));
+    let result = match component {
+        ManagedDependency::Parakeet | ManagedDependency::Kokoro => {
+            let kind = crate::voice_models::VoiceModelKind::from_engine_id(id)
+                .expect("registered voice model");
+            let replace = matches!(
+                read_marker(paths, id),
+                MarkerRead::Current(_) | MarkerRead::Legacy(_)
+            );
+            crate::voice_models::install_bundle(app, paths, kind, replace)
+        }
+        ManagedDependency::OmniVoice => {
+            if crate::omnivoice_sidecar::worker_running() {
+                Err(CommandError::ModelControlFailed(
+                    "OmniVoice is running. Stop voice generation before upgrading.".into(),
+                ))
+            } else {
+                crate::omnivoice_sidecar::install(app, paths)
+            }
+        }
+        _ => unreachable!("install_voice_component only called for voice entries"),
+    };
+    let result = result.and_then(|()| {
+        if !voice_ready(paths, component) {
+            return Err(CommandError::ModelControlFailed(format!(
+                "{id} installer returned success but the engine is not ready"
+            )));
+        }
+        write_installed_marker(paths, id, &voice_recipe_version(component), None)
+    });
+    match &result {
+        Ok(()) => {
+            let mut progress = DepInstallProgress::new(id, "ready");
+            progress.message = Some(format!("{id} installed and verified"));
+            emit_progress(app, &progress);
+        }
+        Err(error) => {
+            let mut progress = DepInstallProgress::new(id, "failed");
+            progress.message = Some(format!("{error:?}"));
+            emit_progress(app, &progress);
+        }
+    }
+    result
+}
+
+/// Kick off an install for a registered managed dependency. Returns
+/// immediately; watch `deps-install:progress`.
 #[tauri::command]
 pub fn install_dependency(
     app: AppHandle,
     paths: State<'_, CodeDwellerPaths>,
     id: String,
 ) -> CommandResult<()> {
-    let component = ManifestComponent::from_id(&id).ok_or_else(|| {
-        CommandError::ModelControlFailed(format!(
-            "'{id}' is not a manifest-installed dependency (registry components install via their own card)"
-        ))
-    })?;
+    let component = registered_dependency(&id)?;
+    if component.install_mode() == "reviewed" {
+        return Err(CommandError::ModelControlFailed(
+            "Flint LSP installation requires the existing operator-reviewed plan/apply flow".into(),
+        ));
+    }
     let paths = paths.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let _ = install_manifest_component(&app, &paths, component);
+        let _ = match component {
+            ManagedDependency::LlamaRuntime => {
+                install_manifest_component(&app, &paths, ManifestComponent::LlamaRuntime)
+            }
+            ManagedDependency::MessagingBridge => crate::messaging::install_bridge(&app, &paths),
+            ManagedDependency::Parakeet | ManagedDependency::Kokoro | ManagedDependency::OmniVoice => {
+                install_voice_component(&app, &paths, component)
+            }
+            ManagedDependency::LspRust | ManagedDependency::LspPython |
+            ManagedDependency::LspTypeScript | ManagedDependency::LspGo => {
+                let mut progress = DepInstallProgress::new(component.id(), "failed");
+                progress.message = Some(
+                    "Flint LSP installation requires a reviewed plan; use the language's Install/Upgrade action".into(),
+                );
+                emit_progress(&app, &progress);
+                Err(CommandError::ModelControlFailed(
+                    "Flint LSP install must use the operator-reviewed plan/apply flow".into(),
+                ))
+            }
+        };
     });
     Ok(())
 }
 
-/// Remove an installed dependency (any component id).
+/// Remove an installed registered dependency.
 #[tauri::command]
-pub fn uninstall_dependency(paths: State<'_, CodeDwellerPaths>, id: String) -> CommandResult<()> {
+pub fn uninstall_dependency(app: AppHandle, paths: State<'_, CodeDwellerPaths>, id: String) -> CommandResult<()> {
+    let component = registered_dependency(&id)?;
+    if component.is_voice() || component.lsp_language().is_some() {
+        return Err(CommandError::ModelControlFailed(
+            "This component uses its specialized lifecycle for removal; generic removal is not permitted".into(),
+        ));
+    }
+    if component == ManagedDependency::MessagingBridge {
+        return crate::messaging::uninstall_bridge(&app, paths.inner());
+    }
     remove_component(paths.inner(), &id)
 }
 
@@ -1211,6 +1746,23 @@ pub fn dependency_attributions() -> Vec<DepAttribution> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn upstream_provenance_keeps_a_local_v1_build_from_being_offered_v08() {
+        assert!(local_source_newer_than_published(Some("v1.0.0"), Some("v0.8.0")));
+        assert!(!local_source_newer_than_published(Some("v0.8.0"), Some("v1.0.0")));
+        assert!(!local_source_newer_than_published(Some("v1.0.0"), Some("v1.0.0")));
+        assert!(!local_source_newer_than_published(None, Some("v0.8.0")));
+        assert!(!local_source_newer_than_published(Some("v1.0.0"), None));
+        assert!(!local_source_newer_than_published(Some("v1.0.0-rc1"), Some("v0.8.0")));
+
+        let old: InstalledMarker = serde_json::from_str(r#"{"version":"cuda-old"}"#).unwrap();
+        assert!(old.upstream_tag.is_none(), "older marker formats must still load");
+        let manifest: Manifest = serde_json::from_str(
+            r#"{"version":"cuda-v1","upstreamTag":"v1.0.0","files":[]}"#,
+        ).unwrap();
+        assert_eq!(manifest.upstream_tag.as_deref(), Some("v1.0.0"));
+    }
 
     #[test]
     fn update_status_compares_identities_not_order() {
@@ -1303,6 +1855,141 @@ mod tests {
             assert_eq!(ManifestComponent::from_id(component.id()), Some(component));
         }
         assert_eq!(ManifestComponent::from_id("messaging-bridge"), None);
+    }
+
+    #[test]
+    fn managed_dependency_catalog_registers_every_managed_integration() {
+        assert_eq!(
+            ManagedDependency::from_id("llama-runtime"),
+            Some(ManagedDependency::LlamaRuntime)
+        );
+        assert_eq!(
+            ManagedDependency::from_id("messaging-bridge"),
+            Some(ManagedDependency::MessagingBridge)
+        );
+        for component in ManagedDependency::ALL {
+            assert_eq!(ManagedDependency::from_id(component.id()), Some(*component));
+        }
+        assert_eq!(ManagedDependency::ALL.len(), 9);
+        assert_eq!(ManagedDependency::LspRust.install_mode(), "reviewed");
+        assert_eq!(ManagedDependency::Kokoro.install_mode(), "direct");
+        assert!(!ManagedDependency::OmniVoice.removable());
+        assert!(ManagedDependency::MessagingBridge.removable());
+        assert!(registered_dependency("future-component").is_err());
+    }
+
+    #[test]
+    fn voice_recipe_is_stable_and_distinguishes_engines() {
+        let parakeet = voice_recipe_version(ManagedDependency::Parakeet);
+        let kokoro = voice_recipe_version(ManagedDependency::Kokoro);
+        let omnivoice = voice_recipe_version(ManagedDependency::OmniVoice);
+        assert!(parakeet.starts_with("recipe-"));
+        assert_eq!(parakeet, voice_recipe_version(ManagedDependency::Parakeet));
+        assert_ne!(parakeet, kokoro);
+        assert_ne!(kokoro, omnivoice);
+    }
+
+    #[test]
+    fn voice_install_receipts_do_not_hide_missing_voice_runtime_files() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = CodeDwellerPaths::for_data_root(root.path().join("data"));
+        let component = ManagedDependency::Parakeet;
+        let absent = voice_update(&paths, component);
+        assert_eq!(absent.status, "not-installed");
+        write_installed_marker(&paths, component.id(), &voice_recipe_version(component), None).unwrap();
+        let broken = voice_update(&paths, component);
+        assert_eq!(broken.status, "update-available");
+        assert!(broken.detail.unwrap_or_default().contains("incomplete"));
+    }
+
+    #[test]
+    fn bridge_package_lock_identity_catches_a_dependency_change_with_a_fixed_app_version() {
+        let root = tempfile::tempdir().unwrap();
+        let bundled = root.path().join("bundled");
+        let installed = root.path().join("installed");
+        fs::create_dir_all(&bundled).unwrap();
+        fs::create_dir_all(&installed).unwrap();
+        for dir in [&bundled, &installed] {
+            fs::write(dir.join("package.json"), r#"{"version":"0.2.0"}"#).unwrap();
+            fs::create_dir_all(dir.join("adapters")).unwrap();
+            for name in BRIDGE_IDENTITY_FILES.iter().copied().filter(|name| name.ends_with(".mjs")) {
+                fs::write(dir.join(name), b"// unchanged").unwrap();
+            }
+        }
+        fs::write(bundled.join("package-lock.json"), r#"{"packages":{"node_modules/grammy":{"version":"1.46.0"}}}"#).unwrap();
+        fs::write(installed.join("package-lock.json"), r#"{"packages":{"node_modules/grammy":{"version":"1.44.0"}}}"#).unwrap();
+
+        let bundled_identity = bridge_package_lock_identity(&bundled).unwrap();
+        let installed_identity = bridge_package_lock_identity(&installed).unwrap();
+        assert_ne!(bundled_identity, installed_identity);
+        assert_eq!(
+            update_status(Some(&installed_identity), &bundled_identity, None, None, false),
+            "update-available"
+        );
+    }
+
+    #[test]
+    fn bridge_package_lock_identity_matches_when_bundled_and_installed_contents_match() {
+        let root = tempfile::tempdir().unwrap();
+        let bundled = root.path().join("bundled");
+        let installed = root.path().join("installed");
+        fs::create_dir_all(&bundled).unwrap();
+        fs::create_dir_all(&installed).unwrap();
+        for dir in [&bundled, &installed] {
+            fs::write(dir.join("package.json"), r#"{"version":"0.2.0"}"#).unwrap();
+            fs::write(dir.join("package-lock.json"), r#"{"packages":{"node_modules/grammy":{"version":"1.46.0"}}}"#).unwrap();
+            fs::create_dir_all(dir.join("adapters")).unwrap();
+            for name in BRIDGE_IDENTITY_FILES.iter().copied().filter(|name| name.ends_with(".mjs")) {
+                fs::write(dir.join(name), b"// unchanged").unwrap();
+            }
+        }
+
+        let identity = bridge_package_lock_identity(&bundled).unwrap();
+        assert_eq!(identity, bridge_package_lock_identity(&installed).unwrap());
+        assert_eq!(update_status(Some(&identity), &identity, None, None, false), "current");
+    }
+
+    #[test]
+    fn bridge_identity_detects_code_changes_without_a_package_version_bump() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        fs::create_dir_all(dir.join("adapters")).unwrap();
+        for name in BRIDGE_IDENTITY_FILES {
+            let bytes = if name.ends_with(".json") { b"{}".as_slice() } else { b"// previous".as_slice() };
+            fs::write(dir.join(name), bytes).unwrap();
+        }
+        let before = bridge_package_lock_identity(dir).unwrap();
+        fs::write(dir.join("adapters/telegram.mjs"), b"// updated Telegram adapter").unwrap();
+        assert_ne!(before, bridge_package_lock_identity(dir).unwrap());
+    }
+
+    #[test]
+    fn legacy_markers_remain_valid_but_are_identified_as_legacy() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = CodeDwellerPaths::for_data_root(root.path().join("data"));
+        let dir = component_dir(&paths, "messaging-bridge");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            marker_path(&paths, "messaging-bridge"),
+            r#"{"version":"0.2.0","installedAt":"2026-01-01T00:00:00Z"}"#,
+        )
+        .unwrap();
+
+        assert!(is_installed(&paths, "messaging-bridge"));
+        assert!(matches!(read_marker(&paths, "messaging-bridge"), MarkerRead::Legacy(_)));
+        assert_eq!(installed_version_raw(&paths, "messaging-bridge").as_deref(), Some("0.2.0"));
+    }
+
+    #[test]
+    fn corrupt_markers_are_not_installed() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = CodeDwellerPaths::for_data_root(root.path().join("data"));
+        let dir = component_dir(&paths, "messaging-bridge");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(marker_path(&paths, "messaging-bridge"), b"not-json").unwrap();
+
+        assert!(!is_installed(&paths, "messaging-bridge"));
+        assert!(matches!(read_marker(&paths, "messaging-bridge"), MarkerRead::Corrupt(_)));
     }
 
     #[test]

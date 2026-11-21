@@ -6,15 +6,108 @@ import {
   flushProgress,
   flushReasoning,
   hydratePersistedAnchors,
+  mergeDurableToolTimeline,
   isTerminalStatus,
   normalizeToolCallStatus,
   normalizeExecutionEvent,
+  normalizeToolTimeline,
   pruneTimelineForRetention,
   removeProgressItemsById,
   upsertOpenReasoning,
   withoutReasoning,
   type ToolTimeline,
 } from "./toolTimeline";
+
+describe("durable tool recovery on detached session reattachment", () => {
+  it("restores missing durable reasoning around tools without duplicating a live row", () => {
+    const host = { messageId: "assistant-reasoning", source: "chat" as const, requestId: "req-reasoning" };
+    const tool = { kind: "toolGroup" as const, id: "tool-group", title: "Read", tools: [{
+      toolCallId: "read-1", toolName: "read_file", status: "success" as const,
+      target: { summary: "Read file" }, correlation: { toolCallId: "read-1" },
+    }] };
+    const held = { ...createTimeline(host), items: [tool] };
+    const durable = { ...createTimeline(host), items: [
+      { kind: "reasoning" as const, id: "durable-before", content: "Verifying document line count" },
+      tool,
+      { kind: "reasoning" as const, id: "durable-after", content: "Reviewing diff" },
+    ] };
+    const restored = mergeDurableToolTimeline(held, durable)!;
+    expect(restored.items.map((item) => item.kind)).toEqual(["reasoning", "toolGroup", "reasoning"]);
+    expect(mergeDurableToolTimeline(restored, durable)).toBe(restored);
+    const live = { ...held, items: [
+      { kind: "reasoning" as const, id: "live-before", content: "Verifying document line count now" }, tool,
+      { kind: "reasoning" as const, id: "live-after", content: "Reviewing diff" },
+    ] };
+    expect(mergeDurableToolTimeline(live, durable)).toBe(live);
+  });
+  it("restores missing failed rows ahead of later successful calls without losing live narration", () => {
+    const row = (id: string, status: "success" | "failed" | "running") => ({
+      toolCallId: id, toolName: "run_command", status,
+      correlation: { toolCallId: id, requestId: "req-1", hostMessageId: "answer-1" },
+      target: { summary: id },
+    });
+    const held: ToolTimeline = {
+      ...createTimeline({ messageId: "answer-1", source: "code", requestId: "req-1" }),
+      items: [
+        { kind: "progress", id: "live-prose", content: "Still working" },
+        { kind: "toolGroup", id: "first", title: "Initial", tools: [row("first", "success")] },
+        { kind: "toolGroup", id: "later", title: "Later", tools: [row("later", "success")] },
+      ],
+    };
+    const authoritative: ToolTimeline = {
+      ...held,
+      items: [
+        held.items[1]!,
+        { kind: "toolGroup", id: "recovered", title: "Recovered tool calls",
+          tools: [row("failed-bun", "failed"), row("failed-node", "failed")] },
+        held.items[2]!,
+      ],
+    };
+    const combined = mergeDurableToolTimeline(held, authoritative)!;
+    expect(combined.items.flatMap((item) => item.kind === "toolGroup" ? item.tools.map((tool) => tool.toolCallId) : []))
+      .toEqual(["first", "failed-bun", "failed-node", "later"]);
+    expect(combined.items[0]).toEqual(held.items[0]);
+    expect(mergeDurableToolTimeline(combined, authoritative)).toBe(combined);
+    expect(mergeDurableToolTimeline(held, { ...authoritative,
+      host: { ...authoritative.host, messageId: "other-assistant" } })).toBe(held);
+  });
+  it("upgrades a pending row to a durable failure without losing live output", () => {
+    const held: ToolTimeline = {
+      ...createTimeline({ messageId: "answer-1", source: "code", requestId: "req-1" }),
+      items: [{ kind: "toolGroup", id: "tool-group", title: "Tests", tools: [{
+        toolCallId: "test-1", toolName: "run_command", status: "running",
+        correlation: { toolCallId: "test-1" }, target: { summary: "Run tests" },
+        output: { stdout: "Running" },
+      }] }],
+    };
+    const initialItem = held.items[0]!;
+    if (initialItem.kind !== "toolGroup") throw new Error("test fixture must be a tool group");
+    const authoritative: ToolTimeline = { ...held, items: [{ ...initialItem,
+      tools: [{ ...initialItem.tools[0]!, status: "failed", output: { stderr: "exit 1" } }] }] };
+    const combined = mergeDurableToolTimeline(held, authoritative)!;
+    const item = combined.items[0];
+    expect(item.kind).toBe("toolGroup");
+    if (item.kind !== "toolGroup") return;
+    expect(item.tools[0]?.status).toBe("failed");
+    expect(item.tools[0]?.output?.stdout).toBe("Running");
+  });
+});
+
+describe("runtime intervention persistence", () => {
+  it("keeps nudge text and exact stop reason when restoring a saved timeline", () => {
+    const timeline = createTimeline({ messageId: "assistant-1", source: "chat", requestId: "request-1" });
+    const restored = normalizeToolTimeline({ ...timeline, items: [
+      { kind: "runtimeIntervention", id: "evt-nudge", category: "nudge",
+        title: "Redundancy detected · Nudge sent", message: "These results seem redundant" },
+      { kind: "runtimeIntervention", id: "evt-stop", category: "stop",
+        title: "Code Dweller stopped this turn", message: "No-progress limit reached",
+        reason: "tool_loop_no_progress" },
+    ] });
+    expect(restored?.items).toHaveLength(2);
+    expect(restored?.items[0]).toMatchObject({ kind: "runtimeIntervention", category: "nudge" });
+    expect(restored?.items[1]).toMatchObject({ kind: "runtimeIntervention", reason: "tool_loop_no_progress" });
+  });
+});
 
 describe("lost tool execution status", () => {
   it("keeps a lost terminal event distinct from failure", () => {
@@ -41,10 +134,35 @@ describe("lost tool execution status", () => {
       status: "success",
       ok: true,
       background: true,
-      output: { status: "running", stdout: "still working" },
+      output: { status: "running", handle: "cmd-managed-1", stdout: "still working" },
     });
     expect(event?.kind).toBe("executed");
-    if (event?.kind === "executed") expect(event.status).toBe("running");
+    if (event?.kind === "executed") {
+      expect(event.status).toBe("running");
+      expect(event.backgroundHandle).toBe("cmd-managed-1");
+    }
+    const timeline = applyToolEvent(createTimeline({ messageId: "m-bg", source: "chat" }), event!);
+    const group = timeline.items.find((item) => item.kind === "toolGroup");
+    expect(group?.kind === "toolGroup" && group.tools[0].backgroundHandle).toBe("cmd-managed-1");
+  });
+
+  it("preserves the same background handle after a terminal update", () => {
+    const start = normalizeExecutionEvent({
+      type: "toolExecuted", toolCallId: "background-call", toolName: "run_command",
+      background: true, status: "success", ok: true,
+      output: { status: "running", handle: "cmd-managed-2" },
+    })!;
+    const completed = normalizeExecutionEvent({
+      type: "toolExecuted", toolCallId: "background-call", toolName: "run_command",
+      background: true, status: "success", ok: true,
+      output: { status: "completed", handle: "cmd-managed-2" },
+    })!;
+    const timeline = applyToolEvent(
+      applyToolEvent(createTimeline({ messageId: "m-bg", source: "chat" }), start), completed,
+    );
+    const group = timeline.items.find((item) => item.kind === "toolGroup");
+    expect(group?.kind === "toolGroup" && group.tools[0].backgroundHandle).toBe("cmd-managed-2");
+    expect(group?.kind === "toolGroup" && group.tools[0].status).toBe("success");
   });
 
   it("terminates an output inspection while the inspected job keeps running", () => {

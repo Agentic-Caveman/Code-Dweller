@@ -1,0 +1,38 @@
+[package]
+name = "flint-supply"
+build = "build.rs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(flint_supply_build)'] }
+
+[features]
+default = ["symbols", "embedded-symbol-catalog"]
+symbols = []
+embedded-symbol-catalog = []
+release-tools = []
+
+[dependencies]
+async-trait.workspace = true
+flate2.workspace = true
+futures-util.workspace = true
+libc.workspace = true
+lzma-rust2.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tar.workspace = true
+tokio.workspace = true
+url.workspace = true
+windows-sys.workspace = true
+zip.workspace = true
+
+flint-core = { path = "../flint-core" }
+flint-symbols = { path = "../flint-symbols" }
+
+[dev-dependencies]
+tempfile.workspace = true

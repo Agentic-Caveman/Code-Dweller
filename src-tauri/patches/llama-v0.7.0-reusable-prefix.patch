@@ -1,0 +1,102 @@
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index a18b754..4c6af14 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -305,6 +305,10 @@ struct server_slot {
+ 
+     server_prompt prompt;
+ 
++    // A reusable prefix may have no covering checkpoint after a forced reset.
++    // Keep the boundary so the next pass records a restorable checkpoint.
++    int32_t reusable_prefix_n_tokens = -1;
++
+     bool prompt_save(server_prompt_cache & prompt_cache) const {
+         if (prompt.tokens.size() == 0) {
+             return false;
+@@ -380,6 +384,8 @@ struct server_slot {
+ 
+         spec_is_replay = false;
+ 
++        reusable_prefix_n_tokens = -1;
++
+         last_nl_pos    = 0;
+         generated      = {};
+         has_new_line   = false;
+@@ -3850,7 +3856,9 @@ private:
+                                             // guarantee that a checkpoint will result in at least one token being processed [TAG_PROMPT_LOGITS]
+                                             SLT_TRC(slot, "checking checkpoint with [%d, %d] against %d...\n", cur.pos_min, cur.pos_max, pos_min_thold);
+                                             // workaround for [TAG_CHECKPOINTS_FIX_POS_MIN]
+-                                            if (cur.pos_max > pos_next) {
++                                            // The pos_min workaround is needed for SWA. A checkpoint
++                                            // covering the prefix remains reusable without SWA.
++                                            if (cur.pos_max > pos_next && n_swa > 0) {
+                                                 return false;
+                                             }
+                                             return cur.pos_min < pos_min_thold || cur.pos_min == 0;
+@@ -3882,6 +3890,15 @@ private:
+                                     }
+ 
+                                     if (do_reset) {
++                                        if (n_swa == 0 && pos_min_thold > 0 &&
++                                            params_base.n_ctx_checkpoints > 0 &&
++                                            slot.task->type == SERVER_TASK_TYPE_COMPLETION &&
++                                            (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
++                                             ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS)) {
++                                            slot.reusable_prefix_n_tokens = (int32_t) pos_min_thold;
++                                            SLT_TRC(slot, "armed reusable-prefix checkpoint at n_tokens = %d\n", slot.reusable_prefix_n_tokens);
++                                        }
++
+                                         SLT_TRC(slot, "forcing full prompt re-processing due to lack of cache data (likely due to SWA or hybrid/recurrent memory, see %s)\n",
+                                                 "https://github.com/ggml-org/llama.cpp/pull/13194#issuecomment-2868343055");
+                                         pos_next = 0;
+@@ -4091,6 +4108,11 @@ private:
+                         }
+                         slot.prompt.tokens.push_back(cur_tok);
+ 
++                        if (do_checkpoint && slot.reusable_prefix_n_tokens > 0 &&
++                            slot.prompt.n_tokens() == slot.reusable_prefix_n_tokens) {
++                            break;
++                        }
++
+                         // break at the last user message, or at user messages at least min step past the last checkpoint
+                         if (do_checkpoint && spans.is_user_start(slot.prompt.n_tokens())) {
+                             const auto pos = slot.prompt.n_tokens();
+@@ -4132,6 +4154,9 @@ private:
+ 
+                     const bool is_user_start = spans.is_user_start(n_tokens_start);
+                     const bool is_last_user_message = n_tokens_start == last_user_pos;
++                    const bool is_reusable_prefix =
++                        slot.reusable_prefix_n_tokens > 0 &&
++                        n_tokens_start == slot.reusable_prefix_n_tokens;
+ 
+                     // entire prompt has been processed
+                     if (slot.prompt.n_tokens() == slot.task->n_tokens()) {
+@@ -4149,7 +4174,7 @@ private:
+                     } else {
+                         // skip ordinary mid-prompt checkpoints, unless the batch starts a user
+                         // message or we are near the end of the prompt
+-                        if (!is_user_start && !near_prompt_end) {
++                        if (!is_user_start && !near_prompt_end && !is_reusable_prefix) {
+                             do_checkpoint = false;
+                         }
+                     }
+@@ -4169,7 +4194,7 @@ private:
+                     // no need to create checkpoints that are too close together, unless it's the last user message
+                     do_checkpoint = do_checkpoint && (
+                             slot.prompt.checkpoints.empty() ||
+-                            is_last_user_message || near_prompt_end ||
++                            is_last_user_message || near_prompt_end || is_reusable_prefix ||
+                             n_tokens_start > slot.prompt.checkpoints.back().n_tokens + params_base.checkpoint_min_step);
+                     SLT_DBG(slot, "main/do_checkpoint = %s, pos_min = %d, pos_max = %d\n", do_checkpoint ? "yes" : "no", pos_min, pos_max);
+ 
+@@ -4177,6 +4202,10 @@ private:
+                     //       yet processed and therefore it is not part of the checkpoint.
+                     if (do_checkpoint) {
+                         create_checkpoint(slot, n_tokens_cur, pos_min, pos_max);
++                        if (is_reusable_prefix) {
++                            SLT_TRC(slot, "created reusable-prefix checkpoint at n_tokens = %d\n", slot.reusable_prefix_n_tokens);
++                            slot.reusable_prefix_n_tokens = -1;
++                        }
+                     }
+                 }
+ 

@@ -20,6 +20,8 @@ export type PulseBehaviorId =
   | "skill_sandbox_cleanup";
 
 export type PulseIntervalUnit = "minutes" | "hours" | "days";
+/** Scheduled Pulse interaction experience; defaults to Caveman. */
+export type PulseMode = "caveman" | "agentic" | "code";
 export type PulseMissedRunBehavior = "run_on_startup" | "skip";
 export type PulseRunStatus =
   | "queued"
@@ -41,12 +43,35 @@ export interface PulseBehaviorDescriptor {
   unavailableReason?: string | null;
 }
 
+/** The persisted identity of a model route. Keep the original field shape
+ * because existing Pulse sessions still carry a single modelBinding. */
+export interface PulseModelBinding {
+  kind: "local" | "frontier" | "api_key" | "subscription";
+  providerId: string;
+  modelId: string;
+  contextMax: number;
+}
+
+/** Ordered per-Pulse fallback choices. Index zero is attempted first on each
+ * tick; backend failure handling decides whether to advance to another rank. */
+export interface PulseModelRoutingEntry {
+  modelBinding: PulseModelBinding;
+  role: "both" | "caveman" | "subagent";
+  reasoningEffort?: string | null;
+}
+
 export interface Pulse {
   id: string;
+  ordinal: number;
   sessionId: string;
   title: string;
   behavior: PulseBehaviorId;
   taskDescription?: string | null;
+  interactionMode?: PulseMode;
+  /** New snapshots include persisted ranked model choices. Older snapshots
+   * may only expose the original primary binding. */
+  modelRouting?: PulseModelRoutingEntry[];
+  modelBinding?: PulseModelBinding | null;
   intervalSeconds: number;
   intervalCount: number;
   intervalUnit: PulseIntervalUnit;
@@ -77,8 +102,12 @@ export interface PulseRun {
   finishedAt: string | null;
   status: PulseRunStatus;
   runId: string | null;
+  initialModelId?: string | null;
+  completedModelId?: string | null;
   summary: string | null;
   error: string | null;
+  failureCode?: string | null;
+  httpStatus?: number | null;
   deferReason: string | null;
 }
 
@@ -91,12 +120,9 @@ export interface PulseCreateInput {
   startAtMinute: number;
   missedRunBehavior: PulseMissedRunBehavior;
   taskDescription?: string;
-  modelBinding: {
-    kind: "local" | "frontier" | "api_key" | "subscription";
-    providerId: string;
-    modelId: string;
-    contextMax: number;
-  };
+  interactionMode?: PulseMode;
+  modelBinding: PulseModelBinding;
+  modelRouting?: PulseModelRoutingEntry[];
   permissionMode: "autonomous" | "fafo";
   requireUserReview?: boolean;
   notifyOnFailure?: boolean;
@@ -106,7 +132,7 @@ export interface PulseCreateInput {
   enabled?: boolean;
 }
 
-export type PulseUpdateInput = Partial<Omit<PulseCreateInput, "enabled" | "modelBinding" | "permissionMode">>;
+export type PulseUpdateInput = Partial<Omit<PulseCreateInput, "enabled" | "permissionMode">>;
 
 export interface PulseMutationResult {
   ok: boolean;

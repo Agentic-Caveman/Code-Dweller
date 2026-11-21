@@ -1,4 +1,5 @@
 import { Component, type ErrorInfo, type ReactNode } from "react";
+import { flushFrontendErrorLogs } from "../diagnostics/frontendErrorDiagnostics";
 
 interface Props {
   children: ReactNode;
@@ -27,7 +28,8 @@ export class ErrorBoundary extends Component<Props, State> {
     console.error("[ErrorBoundary] render exception:", error, info.componentStack);
   }
 
-  private handleReload = () => {
+  private handleReload = async () => {
+    await flushFrontendErrorLogs();
     window.location.reload();
   };
 

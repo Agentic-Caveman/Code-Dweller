@@ -26,7 +26,7 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub(crate) const COMMAND_EFFECT_POLICY_SCHEMA_VERSION: u32 = 1;
 
@@ -494,6 +494,21 @@ pub(crate) fn file_edit_evidence_for_run(
     if run_session_id.is_empty() {
         return Err("invalid session id".to_string());
     }
+    let wanted = HashSet::from([run_session_id.to_string()]);
+    Ok(file_edit_evidence_for_runs(paths, &wanted)?
+        .remove(run_session_id)
+        .unwrap_or_default())
+}
+
+/// One historical-log pass for ALL missing reports in a boot recovery batch,
+/// rather than one full JSON parse of the same logs per actionable run.
+pub(crate) fn file_edit_evidence_for_runs(
+    paths: &CodeDwellerPaths,
+    wanted: &HashSet<String>,
+) -> Result<HashMap<String, Vec<FileEditEvidence>>, String> {
+    if wanted.is_empty() {
+        return Ok(HashMap::new());
+    }
     let mut log_files: Vec<std::path::PathBuf> = std::fs::read_dir(&paths.logs)
         .map_err(|error| format!("read logs dir: {error}"))?
         .filter_map(|entry| entry.ok().map(|entry| entry.path()))
@@ -509,7 +524,7 @@ pub(crate) fn file_edit_evidence_for_run(
     log_files.reverse();
 
     // toolCallId -> (evidence, sort key). Deduped: one row per tool call.
-    let mut by_tool_call: BTreeMap<String, (FileEditEvidence, String)> = BTreeMap::new();
+    let mut by_run: HashMap<String, BTreeMap<String, (FileEditEvidence, String)>> = HashMap::new();
     for path in &log_files {
         let Ok(content) = std::fs::read_to_string(path) else {
             continue;
@@ -518,7 +533,13 @@ pub(crate) fn file_edit_evidence_for_run(
             let Ok(value) = serde_json::from_str::<Value>(line) else {
                 continue;
             };
-            if !belongs_to_session(&value, run_session_id) {
+            let candidate_sessions = [
+                value.get("sessionId").and_then(Value::as_str),
+                value.get("provenance").and_then(|v| v.get("sessionId")).and_then(Value::as_str),
+                value.get("payload").and_then(|v| v.get("sessionId")).and_then(Value::as_str),
+                value.get("result").and_then(|v| v.get("sessionId")).and_then(Value::as_str),
+            ];
+            if !candidate_sessions.iter().flatten().any(|id| wanted.contains(*id)) {
                 continue;
             }
             let Some(edit) = file_edit_from_record(&value) else {
@@ -528,25 +549,27 @@ pub(crate) fn file_edit_evidence_for_run(
                 .recorded_at
                 .clone()
                 .unwrap_or_else(|| String::new());
-            by_tool_call
-                .entry(edit.tool_call_id.clone())
-                .and_modify(|(existing, existing_key)| {
-                    if sort_key >= *existing_key {
-                        *existing = edit.clone();
-                        *existing_key = sort_key.clone();
-                    }
-                })
-                .or_insert((edit, sort_key));
+            for session_id in candidate_sessions.into_iter().flatten().filter(|id| wanted.contains(*id)) {
+                by_run.entry(session_id.to_owned()).or_default()
+                    .entry(edit.tool_call_id.clone())
+                    .and_modify(|(existing, existing_key)| {
+                        if sort_key >= *existing_key {
+                            *existing = edit.clone();
+                            *existing_key = sort_key.clone();
+                        }
+                    })
+                    .or_insert((edit.clone(), sort_key.clone()));
+            }
         }
     }
-    let mut edits: Vec<FileEditEvidence> = by_tool_call.into_values().map(|(edit, _)| edit).collect();
-    // First-touched order for stable display.
-    edits.sort_by(|a, b| {
-        a.recorded_at
-            .cmp(&b.recorded_at)
-            .then_with(|| a.tool_call_id.cmp(&b.tool_call_id))
-    });
-    Ok(edits)
+    Ok(by_run.into_iter().map(|(id, calls)| {
+        let mut edits: Vec<FileEditEvidence> = calls.into_values().map(|(edit, _)| edit).collect();
+        edits.sort_by(|a, b| {
+            a.recorded_at.cmp(&b.recorded_at)
+                .then_with(|| a.tool_call_id.cmp(&b.tool_call_id))
+        });
+        (id, edits)
+    }).collect())
 }
 
 /// Session attribution, mirroring `tool_evidence_for_session`: the stamped
@@ -659,6 +682,15 @@ pub(crate) fn project_run_evidence(
     run_session_id: &str,
 ) -> RunEvidenceProjection {
     let files = file_edit_evidence_for_run(paths, run_session_id).unwrap_or_default();
+    project_run_evidence_from_files(run, run_session_id, files)
+}
+
+/// Use a pre-scanned per-run evidence set when recovery has multiple reports.
+pub(crate) fn project_run_evidence_from_files(
+    run: &AgentRun,
+    run_session_id: &str,
+    files: Vec<FileEditEvidence>,
+) -> RunEvidenceProjection {
     let mut projection = RunEvidenceProjection {
         run_session_id: run_session_id.to_string(),
         display_name: run.display_name.clone(),
@@ -1217,6 +1249,41 @@ fn collect_request_tool_rows(
     request_id: &str,
     rows: &mut Vec<ToolCall>,
 ) {
+    let requests = std::collections::HashSet::from([request_id.to_string()]);
+    match tool_rows_for_session_requests(paths, run_session_id, &requests) {
+        Ok(mut by_request) => rows.extend(by_request.remove(request_id).unwrap_or_default()),
+        Err(error) => eprintln!("[run-evidence] tool timeline replay failed for {run_session_id}: {error}"),
+    }
+}
+
+/// Reconstruct terminal tool calls in ONE pass over the append-only execution
+/// logs. Chat session restoration uses this for all request IDs at once; doing
+/// a separate full log scan for each message made restoring long chats slow.
+/// Every row comes from a real toolExecuted record, not a guessed outcome.
+pub(crate) fn tool_rows_for_session_requests(
+    paths: &CodeDwellerPaths,
+    session_id: &str,
+    request_ids: &std::collections::HashSet<String>,
+) -> Result<std::collections::HashMap<String, Vec<ToolCall>>, String> {
+    tool_and_capture_rows_for_session_requests(paths, session_id, request_ids)
+        .map(|(tools, _)| tools)
+}
+
+/// Single-pass replay of tool results and their separately recorded browser
+/// images. Captures are keyed by the exact request AND assistant host; a
+/// successful screenshot tool row alone is not proof of a delivered image.
+pub(crate) fn tool_and_capture_rows_for_session_requests(
+    paths: &CodeDwellerPaths,
+    session_id: &str,
+    request_ids: &std::collections::HashSet<String>,
+) -> Result<(
+    std::collections::HashMap<String, Vec<ToolCall>>,
+    std::collections::HashMap<String, Vec<(String, crate::tool_timeline::ToolTimelineItem)>>,
+), String> {
+    use std::io::{BufRead, BufReader};
+    if request_ids.is_empty() {
+        return Ok(Default::default());
+    }
     let mut log_files: Vec<std::path::PathBuf> = match std::fs::read_dir(&paths.logs) {
         Ok(entries) => entries
             .filter_map(|entry| entry.ok().map(|entry| entry.path()))
@@ -1227,19 +1294,25 @@ fn collect_request_tool_rows(
                     .unwrap_or(false)
             })
             .collect(),
-        Err(_) => return,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Default::default()),
+        Err(error) => return Err(format!("list execution log files: {error}")),
     };
     log_files.sort();
-    let mut by_tool_call: BTreeMap<String, (ToolCall, String)> = BTreeMap::new();
+    let mut by_tool_call: BTreeMap<(String, String), (ToolCall, String, u64)> = BTreeMap::new();
+    let mut captures: std::collections::HashMap<String, Vec<(String, crate::tool_timeline::ToolTimelineItem)>> = Default::default();
     for path in &log_files {
-        let Ok(content) = std::fs::read_to_string(path) else {
-            continue;
-        };
-        for line in content.lines().rev() {
-            let Ok(value) = serde_json::from_str::<Value>(line) else {
+        let file = std::fs::File::open(path)
+            .map_err(|error| format!("open execution log {}: {error}", path.display()))?;
+        for line in BufReader::new(file).lines() {
+            let line = line.map_err(|error| format!("read execution log {}: {error}", path.display()))?;
+            // Keep unrelated log entries out of JSON decoding. A malformed
+            // (e.g. crash-truncated) line cannot invent a missing tool call.
+            if !line.contains(session_id) ||
+                !(line.contains("toolExecuted") || line.contains("browserScreenshotCaptured")) { continue; }
+            let Ok(value) = serde_json::from_str::<Value>(&line) else {
                 continue;
             };
-            if !belongs_to_session(&value, run_session_id) {
+            if !belongs_to_session(&value, session_id) {
                 continue;
             }
             // The production ExecutionEvent serialization puts the record type
@@ -1250,7 +1323,7 @@ fn collect_request_tool_rows(
                 .get("type")
                 .and_then(Value::as_str)
                 .or_else(|| value.get("eventType").and_then(Value::as_str));
-            if record_type != Some("toolExecuted") {
+            if record_type != Some("toolExecuted") && record_type != Some("browserScreenshotCaptured") {
                 continue;
             }
             let payload = value.get("payload").unwrap_or(&value);
@@ -1259,7 +1332,25 @@ fn collect_request_tool_rows(
                 .or_else(|| payload.get("requestId"))
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            if payload_request != request_id {
+            if !request_ids.contains(payload_request) {
+                continue;
+            }
+            if record_type == Some("browserScreenshotCaptured") {
+                let Some(host_id) = payload.get("hostMessageId").and_then(Value::as_str) else { continue };
+                let Some(asset_id) = payload.get("assetId").and_then(Value::as_str) else { continue };
+                let Some(sha256) = payload.get("sha256").and_then(Value::as_str) else { continue };
+                if asset_id.is_empty() || sha256.is_empty() { continue; }
+                let item = crate::tool_timeline::ToolTimelineItem::BrowserCapture {
+                    id: format!("browser-capture:{asset_id}"),
+                    session_id: session_id.to_string(), asset_id: asset_id.to_string(),
+                    sha256: sha256.to_string(),
+                    width: payload.get("width").and_then(Value::as_u64).unwrap_or(0) as u32,
+                    height: payload.get("height").and_then(Value::as_u64).unwrap_or(0) as u32,
+                    captured_at: payload.get("timestamp").and_then(Value::as_str).unwrap_or("").to_string(),
+                    tool_name: payload.get("toolName").and_then(Value::as_str).map(str::to_string),
+                    url: payload.get("url").and_then(Value::as_str).map(str::to_string),
+                };
+                captures.entry(payload_request.to_string()).or_default().push((host_id.to_string(), item));
                 continue;
             }
             let Some(tool_call_id) = payload.get("toolCallId").and_then(Value::as_str) else {
@@ -1272,19 +1363,20 @@ fn collect_request_tool_rows(
                 Some("denied") => ToolCallStatus::Denied,
                 Some("cancelled") => ToolCallStatus::Cancelled,
                 Some("running") => ToolCallStatus::Running,
-                _ => ToolCallStatus::Success,
+                Some("blocked") => ToolCallStatus::Blocked,
+                Some("review") => ToolCallStatus::Review,
+                Some("redirect") => ToolCallStatus::Redirect,
+                Some("repaired") => ToolCallStatus::Repaired,
+                Some("repairing") => ToolCallStatus::Repairing,
+                Some("pending") => ToolCallStatus::Pending,
+                _ => continue, // Never turn an unknown status into a success.
             };
             let target = serde_json::from_value::<ToolTargetView>(
                 payload.get("targetView").cloned().unwrap_or(json!({})),
             )
             .unwrap_or_else(|_| ToolTargetView {
                 summary: "tool call".to_string(),
-                path: None,
-                cwd: None,
-                command_preview: None,
-                url: None,
-                query: None,
-                agent_intent: None,
+                ..Default::default()
             });
             let output = payload
                 .get("outputView")
@@ -1296,6 +1388,7 @@ fn collect_request_tool_rows(
                 .and_then(|view| serde_json::from_value::<ToolSemanticsView>(view).ok());
             let updated_at = value.get("timestamp").and_then(Value::as_str).map(str::to_string);
             let sort_key = updated_at.clone().unwrap_or_default();
+            let sequence = value.get("seq").and_then(Value::as_u64).unwrap_or_default();
             let row = ToolCall {
                 tool_call_id: tool_call_id.to_string(),
                 tool_name: payload
@@ -1307,7 +1400,7 @@ fn collect_request_tool_rows(
                 target,
                 correlation: ToolCorrelation {
                     tool_call_id: tool_call_id.to_string(),
-                    request_id: Some(request_id.to_string()),
+                    request_id: Some(payload_request.to_string()),
                     host_message_id: payload
                         .get("hostMessageId")
                         .and_then(Value::as_str)
@@ -1323,17 +1416,27 @@ fn collect_request_tool_rows(
                 detail_pruned: None,
             };
             by_tool_call
-                .entry(tool_call_id.to_string())
-                .and_modify(|(existing, existing_key)| {
-                    if sort_key >= *existing_key {
+                .entry((payload_request.to_string(), tool_call_id.to_string()))
+                .and_modify(|(existing, existing_key, existing_seq)| {
+                    if (sort_key.as_str(), sequence) >= (existing_key.as_str(), *existing_seq) {
                         *existing = row.clone();
                         *existing_key = sort_key.clone();
+                        *existing_seq = sequence;
                     }
                 })
-                .or_insert((row, sort_key));
+                .or_insert((row, sort_key, sequence));
         }
     }
-    rows.extend(by_tool_call.into_values().map(|(row, _)| row));
+    let mut grouped: std::collections::HashMap<String, Vec<(ToolCall, String, u64)>> = Default::default();
+    for ((request_id, _), row) in by_tool_call {
+        grouped.entry(request_id).or_default().push(row);
+    }
+    let tools = grouped.into_iter().map(|(request_id, mut rows)| {
+        rows.sort_by(|left, right| (left.1.as_str(), left.2, left.0.tool_call_id.as_str())
+            .cmp(&(right.1.as_str(), right.2, right.0.tool_call_id.as_str())));
+        (request_id, rows.into_iter().map(|(row, _, _)| row).collect())
+    }).collect();
+    Ok((tools, captures))
 }
 
 pub(crate) fn status_publishes_evidence(status: RunStatus) -> bool {
@@ -2017,6 +2120,17 @@ mod tests {
         );
 
         let projection = project_run_evidence(&paths, &run_a, &run_a_id);
+        let batched = file_edit_evidence_for_runs(
+            &paths, &HashSet::from([run_a_id.clone(), run_b_id.clone()]),
+        ).unwrap();
+        assert_eq!(
+            batched.get(&run_a_id), Some(&projection.files),
+            "a batched boot scan must preserve the per-run diff provenance and order"
+        );
+        let sibling = batched.get(&run_b_id).expect("sibling evidence retained");
+        assert_eq!(sibling.len(), 1);
+        assert_eq!(sibling[0].tool_call_id, "t-sibling");
+        assert!(file_edit_evidence_for_runs(&paths, &HashSet::new()).unwrap().is_empty());
 
         // Per-run provenance: the sibling's tool call never appears.
         assert!(projection

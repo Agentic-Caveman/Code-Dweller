@@ -20,6 +20,8 @@ mod boot;
 mod bootstrap;
 mod brave_search;
 mod browser_controller;
+#[cfg(windows)]
+mod cdp_launch_guard;
 // The browser pane is WebView2 + DirectComposition, so it is Windows-only today
 // (`browser_pane.rs` is `#![cfg(windows)]`). TEMPORARY LINUX PORT PROBE: gated so a
 // non-Windows build compiles. The agent browser tools are already `#[cfg(windows)]`-only
@@ -31,22 +33,30 @@ mod browser_pane;
 mod chatgpt_image_probe;
 mod code_mode;
 mod commands;
+mod writable_folder_inspection;
+#[cfg(windows)]
+mod context_menu_clipboard;
+#[cfg(windows)]
+mod context_menu_native;
 mod compact;
 mod compaction_plan;
 mod console;
 mod credential_spend;
 mod data_portability;
 mod deps_install;
-mod duckduckgo_search;
 mod embeddings;
 mod execution_stream;
 mod execution_capacity;
 mod execution_containment;
+mod execution_shell;
 mod fast_mode;
+mod model_reasoning_memory;
 mod frontier;
 mod frontier_usage;
+mod local_usage;
 mod flint;
 mod flint_host;
+mod native_broker;
 mod generation_config;
 mod gguf;
 mod goalkeeper;
@@ -56,11 +66,13 @@ mod host_git;
 mod http_client;
 mod image_generation;
 mod session_image_assets;
+mod viewer_image_save;
 mod image_tokens;
 mod local_probes;
 mod local_server_pool;
 mod logs_index;
 mod reasoning_template;
+mod reasoning_loop_guard;
 
 mod assistant_finalizer;
 mod background_commands;
@@ -69,11 +81,14 @@ mod dpapi_vault_store;
 mod inference;
 mod knowledge;
 mod mcp;
+mod mcp_oauth;
 mod messaging;
+mod msys_compat;
 mod messaging_control;
 mod messaging_decisions;
 mod messaging_delivery;
 mod model_control;
+mod model_storage;
 mod model_profiles;
 mod model_releases;
 mod model_windows;
@@ -81,9 +96,23 @@ mod omnivoice_sidecar;
 mod orphaned_narration;
 mod paintings;
 mod paintings_capture;
+mod place_media;
 mod parser_profiles;
 mod path_safety;
 mod paths;
+mod project_lsp;
+mod flint_language_sources;
+mod project_lsp_tools;
+mod project_lsp_paths;
+mod project_lsp_lifecycle;
+mod project_lsp_service;
+mod project_lsp_runtime;
+mod project_lsp_components;
+mod project_lsp_setup;
+mod project_lsp_rename;
+mod flint_lsp_host;
+mod flint_lsp_io;
+mod flint_lsp_workspace;
 mod permissions;
 mod path_authority;
 mod permission_registry;
@@ -113,6 +142,11 @@ mod session_inbox;
 mod session_loops;
 mod sidecar;
 mod skills;
+mod command_templates;
+mod plugin_packages;
+mod hooks_engine;
+mod extension_registry;
+mod extension_lifecycle;
 mod slash;
 mod snapshot;
 mod soul_capability_matrix;
@@ -271,8 +305,11 @@ fn register_platform_state(_app: &tauri::AppHandle) {}
 fn browser_pane_invoke_handler(invoke: tauri::ipc::Invoke<tauri::Wry>) -> bool {
     let handler: fn(tauri::ipc::Invoke<tauri::Wry>) -> bool = tauri::generate_handler![
         browser_pane::browser_pane_open,
+        browser_pane::browser_pane_set_transfer_target,
         browser_pane::browser_pane_set_bounds,
         browser_pane::browser_pane_state,
+        browser_pane::browser_pane_set_default_viewport,
+        browser_pane::activity::browser_activity_snapshot,
         browser_pane::browser_pane_navigate,
         browser_pane::browser_pane_new_tab,
         browser_pane::browser_pane_select_tab,
@@ -315,7 +352,17 @@ fn clone_invoke(invoke: &tauri::ipc::Invoke<tauri::Wry>) -> tauri::ipc::Invoke<t
 }
 
 pub fn run() {
+    let context = tauri::generate_context!();
+    // This runs before the Tauri/WebView2 window is created. A normal packaged
+    // release refuses both inherited and baked-in remote-debugging switches.
+    #[cfg(windows)]
+    if let Err(error) = cdp_launch_guard::check(context.config()) {
+        eprintln!("{error}");
+        std::process::exit(61);
+    }
     tauri::Builder::default()
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_dialog::init())
@@ -345,6 +392,7 @@ pub fn run() {
         .manage(execution_capacity::ExecutionCapacityRuntimeState::default())
         .manage(model_control::ModelDownloadManager::default())
         .manage(mcp::McpState::default())
+        .manage(extension_registry::ExtensionRegistry::default())
         .register_uri_scheme_protocol(artifact_preview::PROTOCOL, |ctx, request| {
             artifact_preview::protocol_response(&ctx.app_handle().clone(), &request)
         })
@@ -360,9 +408,32 @@ pub fn run() {
         .invoke_handler({
             let base: fn(tauri::ipc::Invoke<tauri::Wry>) -> bool = tauri::generate_handler![
             commands::ping,
+            extension_lifecycle::extensions_inspect_installed,
+            extension_registry::extensions_plugin_skill_set_included,
+            #[cfg(windows)]
+            context_menu_clipboard::context_menu_read_clipboard_text,
+            #[cfg(windows)]
+            context_menu_native::context_menu_native_reply,
+            #[cfg(windows)]
+            context_menu_native::context_menu_native_ready,
+            project_lsp::project_lsp_get,
+            project_lsp::project_lsp_global_get,
+            project_lsp::project_lsp_global_set,
+            project_lsp::project_lsp_setup_status,
+            project_lsp::project_lsp_detect,
+            flint_language_sources::project_lsp_source_modes,
+            flint_language_sources::project_lsp_source_mode_pick_explicit,
+            flint_language_sources::project_lsp_source_mode_set,
+            project_lsp_components::project_lsp_components_status,
+            project_lsp_components::project_lsp_components_plan,
+            project_lsp_components::project_lsp_components_apply,
             commands::additional_writable_locations_list,
             commands::additional_writable_locations_add,
             commands::additional_writable_locations_remove,
+            writable_folder_inspection::writable_folder_directory,
+            writable_folder_inspection::writable_folder_file_content,
+            writable_folder_inspection::writable_folder_git_diff,
+            writable_folder_inspection::writable_folder_path_action,
             ask_user::list_pending_ask_user,
             ask_user::respond_ask_user,
             commands::panel_get_runtime_paths,
@@ -378,9 +449,14 @@ pub fn run() {
             paintings::painting_save_asset,
             paintings::painting_read_asset,
             boot::boot_get_context,
+            place_media::place_media_lookup,
             boot::preferences_get,
             boot::preferences_set,
             execution_stream::execution_tool_call_detail,
+            execution_stream::execution_record_autonomous_model_switch,
+            execution_stream::execution_model_switch_history,
+            execution_stream::execution_tool_call_output_page,
+            background_commands::read_managed_tool_call_output,
             execution_capacity::execution_capacity_get,
             execution_capacity::execution_capacity_use_default,
             execution_capacity::execution_capacity_use_custom,
@@ -396,7 +472,9 @@ pub fn run() {
             logs_index::logs_get_activity_detail,
             ui_lag_diagnostics::ui_lag_diagnostics_ping,
             ui_lag_diagnostics::ui_lag_diagnostics_record,
+            ui_lag_diagnostics::frontend_error_diagnostics_record,
             tool_loop::tool_loop_runtime_doctor,
+            tool_loop::tool_loop_transaction_incidents,
             parser_profiles::parser_profiles_list,
             parser_profiles::parser_profiles_get,
             parser_profiles::parser_profiles_set_enabled,
@@ -413,17 +491,24 @@ pub fn run() {
             sidecar::embedding_sidecar_get_status,
             embeddings::embedding_embed_texts,
             inference::inference_generate,
+            inference::inference_generate_detached_start,
+            inference::inference_generate_detached_status,
+            inference::inference_generate_detached_snapshot,
+            inference::inference_generate_detached_retire,
             inference::inference_cancel,
             inference::inference_active_runs,
             inference::inference_cancel_all,
+            sessions::session_execution_stop,
+            sessions::session_auto_resume_allowed,
+            sessions::session_execution_resume,
             inference::inference_get_status,
-            inference::inference_resolve_context_pressure,
             chatgpt_image_probe::probe_chatgpt_subscription_image_generation,
             image_generation::generated_image_data,
             image_generation::image_generation_availability,
             session_image_assets::session_image_asset_save,
             session_image_assets::session_image_asset_read,
             session_image_assets::session_image_asset_delete,
+            viewer_image_save::save_viewer_image,
             session_attention::session_attention_list,
             session_attention::session_attention_list_many,
             session_attention::session_attention_read,
@@ -436,6 +521,7 @@ pub fn run() {
             inference::inference_clear_route,
             inference::inference_unbind_session_model,
             inference::inference_set_session_reasoning_effort,
+            inference::inference_get_session_reasoning_effort,
             fast_mode::fast_mode_list_models,
             fast_mode::fast_mode_set_model,
             inference::inference_restore_session_bindings,
@@ -444,16 +530,22 @@ pub fn run() {
             inference::inference_forget_session_accounting,
             inference::infer_session_title,
             inference::infer_git_commit_message,
+            inference::infer_git_commit_prep,
             tool_segment_anchors::segment_anchors_for_session,
             frontier::frontier_refresh_provider_models,
             frontier::frontier_list_model_endpoints,
             frontier::frontier_set_model_routing,
             model_control::model_control_get_state,
+            model_storage::model_storage_get_state,
+            model_storage::model_storage_set_download_directory,
+            model_storage::model_storage_add_directory,
+            model_storage::model_storage_remove_directory,
             model_control::model_control_search_huggingface,
             model_control::model_control_list_gguf_files,
             model_control::model_control_model_card,
             model_control::model_control_get_logo,
             model_control::model_control_delete_model,
+            model_control::model_control_reveal_model,
             model_control::model_download_start,
             model_control::model_download_list,
             model_control::model_download_pause,
@@ -482,9 +574,11 @@ pub fn run() {
             tts::tts_stop,
             messaging::messaging_get_state,
             messaging_control::messaging_set_operator,
+            messaging_control::messaging_bind_session,
+            messaging_control::messaging_unbind_session,
+            messaging_delivery::messaging_publish_session_reply,
             messaging_control::messaging_validate_ingress,
             messaging_control::messaging_report_ingress_error,
-            messaging_control::messaging_watch_session,
             flint_host::flint_capability_resolve_reviewed,
             messaging::messaging_install_bridge,
             messaging::messaging_connect_bridge,
@@ -503,8 +597,6 @@ pub fn run() {
             brave_search::brave_get_state,
             brave_search::brave_connect,
             brave_search::brave_disconnect,
-            duckduckgo_search::duckduckgo_get_state,
-            duckduckgo_search::duckduckgo_install,
             frontier::frontier_list_providers,
             frontier::frontier_connect_provider,
             frontier::frontier_disconnect_provider,
@@ -542,6 +634,8 @@ pub fn run() {
             protected_policy::protected_policy_set_custom_entries,
             execution_containment::containment_get_state,
             execution_containment::containment_set_enabled,
+            execution_containment::integrated_shell_set,
+            execution_shell::integrated_shell_distributions,
             host_persistence::host_persistence_request,
             host_persistence::host_persistence_list_pending,
             host_persistence::host_persistence_resolve,
@@ -557,9 +651,11 @@ pub fn run() {
             secret_session::secret_session_get_state,
             secret_session::secret_request_plaintext_grant,
             secret_session::secret_confirm_plaintext_grant,
+            secret_session::secret_confirm_nonsecret_review,
             secret_session::secret_revault_handle,
             secret_session::secret_discard_handle,
             flint_host::flint_capability_scan,
+            flint_host::flint_capability_preview,
             flint_host::flint_capability_initialize,
             flint_host::flint_capability_grant,
             flint_host::flint_capability_deny_always,
@@ -571,14 +667,17 @@ pub fn run() {
             tools::dev_verify_tracked_folder_tool_call,
             model_profiles::load_model_profile,
             model_profiles::save_model_profile,
+            model_profiles::get_local_model_prepick_statuses,
             generation_config::load_generation_config,
             generation_config::save_generation_config,
             sessions::create_session,
             sessions::load_session,
+            sessions::load_session_transcript_delta,
             sessions::workspace_authority_recovery_preview,
             sessions::workspace_authority_recover_session,
             sessions::save_session,
             session_inbox::session_queue_human_input,
+            session_inbox::session_mutate_pending_human_input,
             session_inbox::session_unread_input,
             session_inbox::session_claim_human_input_for_request,
             session_inbox::session_claim_non_human_input_for_request,
@@ -623,6 +722,10 @@ pub fn run() {
             tracked_folders::tracked_folder_list_directory,
             tracked_folders::tracked_folder_read_file,
             tracked_folders::tracked_folder_search,
+            code_mode::read_additional_citation_file,
+            code_mode::read_user_citation_file,
+            code_mode::act_on_user_citation_file,
+            code_mode::act_on_additional_citation_file,
             sessions::discard_empty_session,
             sessions::delete_session,
             sessions::delete_all_sessions,
@@ -696,23 +799,37 @@ pub fn run() {
             turn_edits::undo_assistant_turn,
             turn_edits::turn_edit_diff_page,
             code_mode::workspace_git_diff,
+            code_mode::workspace_git_recent_commits,
             code_mode::workspace_git_action_state,
+            code_mode::workspace_git_review_file,
             code_mode::workspace_git_commit,
             code_mode::workspace_git_push,
             code_mode::workspace_git_create_pr,
+            code_mode::github_create_issue,
             code_mode::workspace_git_status,
             code_mode::workspace_git_branches,
             code_mode::workspace_git_checkout_branch,
             code_mode::workspace_git_create_and_checkout_branch,
             code_mode::workspace_absolute_path,
             code_mode::reveal_workspace_path,
+            code_mode::open_workspace_file_default,
             soul_registry::soul_registry_list,
             soul_registry::soul_registry_read_prompt,
             soul_registry::soul_registry_save_prompt,
+            soul_registry::soul_registry_list_versions,
+            soul_registry::soul_registry_read_version,
+            soul_registry::soul_registry_save_version,
+            soul_registry::soul_registry_create_version,
+            soul_registry::soul_registry_activate_version,
+            soul_registry::soul_registry_set_model_preference,
+            soul_registry::soul_registry_set_model_preferences,
             soul_registry::soul_registry_save_manifest,
             soul_registry::soul_registry_set_enabled,
             soul_registry::soul_registry_create,
             mcp::mcp_get_state,
+            mcp_oauth::mcp_oauth_start,
+            mcp_oauth::mcp_oauth_status,
+            mcp_oauth::mcp_oauth_disconnect,
             mcp::mcp_upsert_server,
             mcp::mcp_remove_server,
             mcp::mcp_set_enabled,
@@ -721,7 +838,23 @@ pub fn run() {
             mcp::mcp_preflight,
             skills::skills_list,
             skills::skills_read,
+            skills::skills_read_for_edit,
             skills::skills_create,
+            skills::skills_update,
+            skills::skills_delete,
+            extension_registry::extensions_snapshot,
+            extension_registry::extensions_set_enabled,
+            extension_registry::extensions_review_hooks,
+            extension_registry::extensions_set_hook_approval,
+            extension_registry::extensions_set_always_on,
+            extension_registry::extensions_skill_invoke,
+            extension_registry::extensions_expand_command,
+            extension_lifecycle::extensions_inspect,
+            extension_lifecycle::extensions_install,
+            extension_lifecycle::extensions_update,
+            extension_lifecycle::extensions_plugin_set_enabled,
+            extension_lifecycle::extensions_uninstall,
+            extension_lifecycle::extensions_verify,
             sandbox_account::sandbox_execution_status,
             sandbox_account::sandbox_execution_provision,
             sandbox_account::sandbox_execution_refresh,
@@ -742,6 +875,16 @@ pub fn run() {
             register_platform_state(app.handle());
             #[cfg(windows)]
             if let Some(window) = app.get_webview_window("main") {
+                // Platform-specific and local debug configs can replace the
+                // app.windows array. Enforce frameless main-window chrome after
+                // all configuration merges, before the hidden window is shown.
+                // Detached panel windows retain their native decorations.
+                window.set_decorations(false).map_err(|error| {
+                    std::io::Error::other(format!("configure main window title bar: {error}"))
+                })?;
+                if let Err(error) = context_menu_native::install(&window) {
+                    eprintln!("failed to install native composer menu bridge: {error}");
+                }
                 if let Err(error) = set_windows_main_window_icon(&window) {
                     eprintln!("failed to set Windows app icon: {error}");
                 }
@@ -779,9 +922,11 @@ pub fn run() {
             plan_gate::reconcile_stale_plan_runs(&paths, &paths.source_root).map_err(|error| {
                 std::io::Error::other(format!("reconcile stale plan runs: {error}"))
             })?;
-            tool_loop::recover_incomplete_transactions(&paths).map_err(|error| {
-                std::io::Error::other(format!("recover staged file transactions: {error}"))
-            })?;
+            // Unresolved transaction evidence may suspend that *mutation*, but
+            // it must never prevent the UI from starting to report the incident.
+            if let Err(error) = tool_loop::recover_incomplete_transactions(&paths) {
+                eprintln!("[transaction-recovery] startup recovery deferred: {error}");
+            }
             // Worker subsystem reconciliation, in contract order: durable
             // execution-owner evidence is reconciled FIRST (finalized exited,
             // quarantined ambiguous, converged never-launched) — before any
@@ -852,7 +997,10 @@ pub fn run() {
             app.manage(egress_state);
             app.manage(secret_session_state);
             ui_lag_diagnostics::start_native_window_watchdog(app.handle(), &paths);
+            project_lsp_runtime::start(app.handle(), &paths);
             app.manage(paths);
+            extension_registry::start(app.handle())
+                .map_err(|error| std::io::Error::other(format!("extension registry startup: {error:?}")))?;
             // Reconciliation runs off the setup thread so the window can draw,
             // but delegated turns must not race that scanner. Arm the run gate
             // synchronously before any post-setup caller can start a fresh
@@ -923,14 +1071,25 @@ pub fn run() {
                 .set_app_handle(app.handle().clone());
             Ok(())
         })
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("error while building tauri application")
         .run(|app_handle, event| match event {
+            #[cfg(windows)]
+            tauri::RunEvent::WindowEvent { label, event, .. } => match event {
+                tauri::WindowEvent::CloseRequested { .. } => {
+                    browser_pane::close_window_host(&label);
+                }
+                tauri::WindowEvent::Destroyed => {
+                    browser_pane::forget_destroyed_window(&label);
+                }
+                _ => {}
+            },
             tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit => {
                 // Kill every child we spawned so closing the app never leaves an
                 // orphan holding VRAM (llama-server) or a shell (console PTY).
                 // Browser tools use the in-app pane; the debug bridge attaches to
                 // an external CDP endpoint and never owns that browser process.
+                project_lsp_runtime::shutdown(app_handle);
                 sidecar::terminate_sidecars_on_exit(app_handle);
                 console::terminate_console_on_exit(app_handle);
                 browser_controller::terminate_browser_on_exit(app_handle);

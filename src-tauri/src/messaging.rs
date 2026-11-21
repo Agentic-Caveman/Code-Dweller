@@ -24,6 +24,7 @@ use chrono::Local;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
+    collections::BTreeMap,
     fs,
     io::{BufRead, BufReader, Read, Write},
     net::TcpListener,
@@ -63,16 +64,51 @@ pub struct MessagingRuntimeState {
     worker: Mutex<Option<BridgeWorker>>,
     managed_spawn_count: AtomicU64,
     sidecar_started: AtomicBool,
+    maintenance: AtomicBool,
     delivery_shutdown: AtomicBool,
 }
+
+struct BridgeMaintenanceGuard<'a>(&'a MessagingRuntimeState);
+impl Drop for BridgeMaintenanceGuard<'_> {
+    fn drop(&mut self) {
+        self.0.maintenance.store(false, Ordering::Release);
+    }
+}
+
+impl MessagingRuntimeState {
+    fn begin_upgrade(&self) -> CommandResult<BridgeMaintenanceGuard<'_>> {
+        self.maintenance.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .map_err(|_| CommandError::MessagingFailed("Messaging Bridge upgrade is already in progress".into()))?;
+        Ok(BridgeMaintenanceGuard(self))
+    }
+}
+
+static BRIDGE_INSTALL_LOCK: Mutex<()> = Mutex::new(());
 
 impl MessagingRuntimeState {
     fn spawn_count(&self) -> u64 {
         self.managed_spawn_count.load(Ordering::Relaxed)
     }
 
-    fn started(&self) -> bool {
+    pub(crate) fn started(&self) -> bool {
         self.sidecar_started.load(Ordering::Relaxed)
+    }
+
+    /// Suspend only the Node gateway for a managed package upgrade. Unlike
+    /// app shutdown this does not disable delivery or clear saved connections:
+    /// ensure_sidecar reconnects them after a successful replacement.
+    fn stop_worker_for_upgrade(&self) -> CommandResult<()> {
+        let mut worker = self.worker.lock().map_err(|_| {
+            CommandError::MessagingFailed("bridge worker slot poisoned".into())
+        })?;
+        if let Some(mut current) = worker.take() {
+            let _ = current.child.kill();
+            current.child.wait().map_err(|error| {
+                CommandError::MessagingFailed(format!("stop bridge worker for upgrade: {error}"))
+            })?;
+        }
+        self.sidecar_started.store(false, Ordering::Relaxed);
+        Ok(())
     }
 
     fn current_port(&self) -> Option<u16> {
@@ -177,6 +213,8 @@ struct MessagingBridgeConfig {
     status: String,
     registered_account: String,
     allowlist: Vec<String>,
+    #[serde(default)]
+    allowlist_names: BTreeMap<String, String>,
     allowlist_expanded: bool,
     allowlist_expansion_warning: String,
     whatsapp_qr: Option<String>,
@@ -250,6 +288,7 @@ pub struct MessagingBridgeCard {
     pub status: String,
     pub account: String,
     pub allowlist: Vec<String>,
+    pub allowlist_names: BTreeMap<String, String>,
     pub allowlist_default_only: bool,
     pub allowlist_expansion_allowed: bool,
     pub allowlist_expansion_warning: String,
@@ -287,6 +326,7 @@ pub struct MessagingState {
     pub conversational_voice_replies: bool,
     pub timestamp: String,
     pub operators: Vec<crate::messaging_control::OperatorGrant>,
+    pub session_bindings: Vec<crate::messaging_control::SessionBinding>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -309,6 +349,8 @@ pub struct MessagingDisconnectRequest {
 pub struct MessagingAllowlistRequest {
     pub bridge: MessagingBridgeId,
     pub accounts: Vec<String>,
+    #[serde(default)]
+    pub names: Option<BTreeMap<String, String>>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -707,7 +749,7 @@ pub fn messaging_send_proactive_notification(
 // ---------------------------------------------------------------------------
 
 /// Shared dependency-manager component id for the bridge sidecar deps.
-pub(crate) const BRIDGE_COMPONENT_ID: &str = "messaging-bridge";
+pub(crate) const BRIDGE_COMPONENT_ID: &str = crate::deps_install::MESSAGING_BRIDGE_ID;
 
 /// Locate the *runnable* bridge sidecar dir — needs `server.mjs` **and**
 /// `node_modules`. Prefers the on-demand install under `data_root/deps`
@@ -749,7 +791,7 @@ fn bridge_dir(app: &AppHandle, paths: &CodeDwellerPaths) -> CommandResult<PathBu
 /// Locate the bundled bridge **source** (server.mjs, adapters, package files) —
 /// no `node_modules` required. This is what the installer copies into
 /// `data_root/deps/messaging-bridge` before running the package install.
-fn bridge_source_dir(app: &AppHandle) -> CommandResult<PathBuf> {
+pub(crate) fn bridge_source_dir(app: &AppHandle) -> CommandResult<PathBuf> {
     let mut candidates: Vec<PathBuf> = Vec::new();
     if let Ok(resource_dir) = app.path().resource_dir() {
         candidates.push(resource_dir.join("resources").join("bridge"));
@@ -788,7 +830,12 @@ pub fn messaging_install_bridge(
     Ok(())
 }
 
-fn install_bridge(app: &AppHandle, paths: &CodeDwellerPaths) -> CommandResult<()> {
+pub(crate) fn install_bridge(app: &AppHandle, paths: &CodeDwellerPaths) -> CommandResult<()> {
+    let _install_lock = BRIDGE_INSTALL_LOCK.lock().map_err(|_| {
+        CommandError::MessagingFailed("bridge installation lock is poisoned".into())
+    })?;
+    // Downloads are prepared while the old bridge is still serving messages.
+    // install_bridge_inner stops/restarts it only for the final verified swap.
     let result = install_bridge_inner(app, paths);
     if let Err(error) = &result {
         let mut progress =
@@ -797,6 +844,27 @@ fn install_bridge(app: &AppHandle, paths: &CodeDwellerPaths) -> CommandResult<()
         crate::deps_install::emit_progress(app, &progress);
     }
     result
+}
+
+/// The managed Remove action shares the same lock and maintenance gate as
+/// Install/Upgrade. Checking only a running flag in the generic command would
+/// race an in-flight bridge restart or staged upgrade.
+pub(crate) fn uninstall_bridge(app: &AppHandle, paths: &CodeDwellerPaths) -> CommandResult<()> {
+    let _install_lock = BRIDGE_INSTALL_LOCK.lock().map_err(|_| {
+        CommandError::MessagingFailed("bridge installation lock is poisoned".into())
+    })?;
+    let runtime = app.try_state::<MessagingRuntimeState>();
+    let _maintenance = runtime.as_ref().map(|runtime| runtime.begin_upgrade()).transpose()?;
+    if runtime.as_ref().is_some_and(|runtime| runtime.started()) {
+        return Err(CommandError::MessagingFailed(
+            "Messaging Bridge is running. Disconnect or stop it before removal.".into(),
+        ));
+    }
+    crate::deps_install::remove_component(paths, BRIDGE_COMPONENT_ID)?;
+    let mut completed = crate::deps_install::DepInstallProgress::new(BRIDGE_COMPONENT_ID, "ready");
+    completed.message = Some("Messaging Bridge removed".into());
+    crate::deps_install::emit_progress(app, &completed);
+    Ok(())
 }
 
 fn install_bridge_inner(app: &AppHandle, paths: &CodeDwellerPaths) -> CommandResult<()> {
@@ -814,12 +882,16 @@ fn install_bridge_inner(app: &AppHandle, paths: &CodeDwellerPaths) -> CommandRes
 
     let source = bridge_source_dir(app)?;
     let target = crate::deps_install::component_dir(paths, BRIDGE_COMPONENT_ID);
-
-    // Clean install: wipe any prior copy so a re-install/upgrade never leaves a
-    // stale node_modules or lockfile behind.
-    crate::deps_install::remove_component(paths, BRIDGE_COMPONENT_ID)?;
-    fs::create_dir_all(&target)
+    let deps_root = crate::deps_install::deps_root(paths);
+    fs::create_dir_all(&deps_root)
         .map_err(|error| CommandError::MessagingFailed(format!("bridge install dir: {error}")))?;
+    // npm installs into a separate staging directory. The existing bridge
+    // remains usable until the replacement is complete and verified.
+    let staging = tempfile::Builder::new()
+        .prefix("messaging-bridge-staging-")
+        .tempdir_in(&deps_root)
+        .map_err(|error| CommandError::MessagingFailed(format!("stage bridge upgrade: {error}")))?;
+    let staged = staging.path();
 
     {
         let mut progress = DepInstallProgress::new(BRIDGE_COMPONENT_ID, "unpacking");
@@ -829,38 +901,114 @@ fn install_bridge_inner(app: &AppHandle, paths: &CodeDwellerPaths) -> CommandRes
     for file in ["server.mjs", "package.json", "package-lock.json"] {
         let from = source.join(file);
         if from.is_file() {
-            fs::copy(&from, target.join(file)).map_err(|error| {
+            fs::copy(&from, staged.join(file)).map_err(|error| {
                 CommandError::MessagingFailed(format!("copy bridge {file}: {error}"))
             })?;
         }
     }
-    copy_bridge_source(&source, &target)?;
+    copy_bridge_source(&source, staged)?;
 
-    // `npm ci` when the lockfile came along (reproducible, pinned); else install.
-    let has_lock = target.join("package-lock.json").is_file();
-    let args: Vec<&str> = if has_lock {
-        vec!["ci", "--omit=dev", "--no-audit", "--no-fund"]
-    } else {
-        vec!["install", "--omit=dev", "--no-audit", "--no-fund"]
-    };
+    // Managed upgrades are pinned. A missing bundled lockfile is a broken
+    // release, never permission to pull unconstrained latest npm packages.
+    if !staged.join("package-lock.json").is_file() {
+        return Err(CommandError::MessagingFailed(
+            "bundled Messaging Bridge is missing package-lock.json".into(),
+        ));
+    }
+    let args = ["ci", "--omit=dev", "--no-audit", "--no-fund"];
     {
         let mut progress = DepInstallProgress::new(BRIDGE_COMPONENT_ID, "downloading");
         progress.message = Some("Installing bridge dependencies from npm…".to_string());
         crate::deps_install::emit_progress(app, &progress);
     }
-    run_npm_streaming(app, &npm, &target, &args)?;
+    run_npm_streaming(app, &npm, staged, &args)?;
 
-    if !target.join("node_modules").is_dir() {
+    if !staged.join("node_modules").is_dir() {
         return Err(CommandError::MessagingFailed(
             "bridge dependency install finished but node_modules is missing".to_string(),
         ));
     }
 
+    // Files are now ready. Stop the live Node process only for the swap, then
+    // resume its saved connections. A failed download never causes downtime.
+    let backup = deps_root.join(".messaging-bridge-previous");
+    if backup.exists() {
+        return Err(CommandError::MessagingFailed(format!(
+            "previous bridge upgrade backup exists at {}; resolve it before upgrading",
+            backup.display()
+        )));
+    }
+    let runtime = app.try_state::<MessagingRuntimeState>();
+    let _maintenance = runtime.as_ref().map(|runtime| runtime.begin_upgrade()).transpose()?;
+    let was_running = runtime.as_ref().is_some_and(|runtime| runtime.started());
+    // A killed worker can emit a final disconnected status. Preserve the
+    // operator's intended connected bridges BEFORE stopping it, so Telegram
+    // and Discord still reconnect even if that status updates the config.
+    let reconnect_ids: Vec<MessagingBridgeId> = if was_running {
+        load_config(paths).map(|config| config.bridges.into_iter()
+            .filter(|bridge| bridge.connected)
+            .map(|bridge| bridge.bridge)
+            .collect()).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    if was_running {
+        runtime.as_ref().expect("checked runtime").stop_worker_for_upgrade()?;
+    }
+    let had_previous = target.exists();
+    if had_previous {
+        if let Err(error) = fs::rename(&target, &backup) {
+            if was_running {
+                let _ = ensure_sidecar_inner(app, paths, runtime.as_ref().expect("checked runtime"), true, &reconnect_ids);
+            }
+            return Err(CommandError::MessagingFailed(format!("back up installed bridge: {error}")));
+        }
+    }
+    if let Err(error) = fs::rename(staged, &target) {
+        if had_previous {
+            if let Err(restore) = fs::rename(&backup, &target) {
+                return Err(CommandError::MessagingFailed(format!(
+                    "bridge activation failed ({error}) and rollback failed ({restore}); previous installation retained at {}",
+                    backup.display()
+                )));
+            }
+        }
+        if was_running {
+            let _ = ensure_sidecar_inner(app, paths, runtime.as_ref().expect("checked runtime"), true, &reconnect_ids);
+        }
+        return Err(CommandError::MessagingFailed(format!("activate upgraded bridge: {error}")));
+    }
+
     let version = read_bridge_version(&target).unwrap_or_else(|| "0.0.0".to_string());
-    crate::deps_install::write_installed_marker(paths, BRIDGE_COMPONENT_ID, &version, None)?;
+    let activation = crate::deps_install::write_installed_marker(paths, BRIDGE_COMPONENT_ID, &version, None)
+        .and_then(|()| {
+            if was_running {
+                ensure_sidecar_inner(app, paths, runtime.as_ref().expect("checked runtime"), true, &reconnect_ids).map(|_| ())
+            } else {
+                Ok(())
+            }
+        });
+    if let Err(error) = activation {
+        // Never leave an installed marker that claims a failed activation.
+        let _ = fs::remove_dir_all(&target);
+        if had_previous {
+            fs::rename(&backup, &target).map_err(|restore| CommandError::MessagingFailed(
+                format!("bridge upgrade failed ({error:?}) and rollback failed: {restore}; backup at {}", backup.display())
+            ))?;
+        }
+        if was_running {
+            let _ = ensure_sidecar_inner(app, paths, runtime.as_ref().expect("checked runtime"), true, &reconnect_ids);
+        }
+        return Err(error);
+    }
+    let cleanup_warning = if had_previous {
+        fs::remove_dir_all(&backup).err().map(|error|
+            format!("Previous bridge backup could not be removed at {}: {error}", backup.display()))
+    } else { None };
 
     let mut ready = DepInstallProgress::new(BRIDGE_COMPONENT_ID, "ready");
-    ready.message = Some("Messaging bridge installed. Connect an account to begin.".to_string());
+    ready.message = Some(cleanup_warning.unwrap_or_else(||
+        "Messaging Bridge upgraded; reconnecting saved accounts.".to_string()));
     crate::deps_install::emit_progress(app, &ready);
     Ok(())
 }
@@ -940,7 +1088,7 @@ fn run_npm_streaming(
     Ok(())
 }
 
-fn read_bridge_version(dir: &std::path::Path) -> Option<String> {
+pub(crate) fn read_bridge_version(dir: &std::path::Path) -> Option<String> {
     let raw = fs::read_to_string(dir.join("package.json")).ok()?;
     let value: Value = serde_json::from_str(&raw).ok()?;
     value
@@ -1049,10 +1197,25 @@ fn ensure_sidecar(
     paths: &CodeDwellerPaths,
     runtime: &MessagingRuntimeState,
 ) -> CommandResult<(u16, String)> {
+    ensure_sidecar_inner(app, paths, runtime, false, &[])
+}
+
+fn ensure_sidecar_inner(
+    app: &AppHandle,
+    paths: &CodeDwellerPaths,
+    runtime: &MessagingRuntimeState,
+    during_upgrade: bool,
+    reconnect_ids: &[MessagingBridgeId],
+) -> CommandResult<(u16, String)> {
     let mut guard = runtime
         .worker
         .lock()
         .map_err(|_| CommandError::MessagingFailed("bridge worker slot poisoned".to_string()))?;
+    if !during_upgrade && runtime.maintenance.load(Ordering::Acquire) {
+        return Err(CommandError::MessagingFailed(
+            "Messaging Bridge upgrade is in progress; retry after it completes".into(),
+        ));
+    }
     if let Some(worker) = guard.as_mut() {
         match worker.child.try_wait() {
             Ok(None) => return Ok((worker.port, worker.secret.clone())),
@@ -1062,14 +1225,10 @@ fn ensure_sidecar(
         }
     }
 
+    // The managed dependency install is the ONLY path that replaces sidecar
+    // source/dependencies. An app restart must not partly upgrade JavaScript
+    // behind the installed marker or without matching npm dependencies.
     let dir = bridge_dir(app, paths)?;
-    let source = bridge_source_dir(app)?;
-    if read_bridge_version(&dir) != read_bridge_version(&source) {
-        copy_bridge_source(&source, &dir)?;
-        if let Some(version) = read_bridge_version(&dir) {
-            crate::deps_install::write_installed_marker(paths, BRIDGE_COMPONENT_ID, &version, None)?;
-        }
-    }
     let port = free_port()?;
     let secret = new_secret();
     // Sidecar stdout/stderr carry the adapters' inbound-drop diagnostics —
@@ -1133,13 +1292,13 @@ fn ensure_sidecar(
     drop(guard);
 
     spawn_event_listener(app.clone(), paths.clone(), port, secret.clone());
-    reconnect_saved_bridges(paths, port, &secret);
+    reconnect_saved_bridges(paths, port, &secret, reconnect_ids);
     Ok((port, secret))
 }
 
 /// After a (re)spawn, bring previously-connected bridges back up so a manual
 /// sidecar kill or app relaunch reconnects without user action.
-fn reconnect_saved_bridges(paths: &CodeDwellerPaths, port: u16, secret: &str) {
+fn reconnect_saved_bridges(paths: &CodeDwellerPaths, port: u16, secret: &str, reconnect_ids: &[MessagingBridgeId]) {
     let Ok(config) = load_config(paths) else {
         return;
     };
@@ -1147,7 +1306,9 @@ fn reconnect_saved_bridges(paths: &CodeDwellerPaths, port: u16, secret: &str) {
         match bridge.bridge {
             MessagingBridgeId::Whatsapp => {
                 let auth_dir = whatsapp_auth_path(paths);
-                if bridge.connected || auth_dir.join("creds.json").is_file() {
+                if !whatsapp_auth_expired(bridge)
+                    && (bridge.connected || reconnect_ids.contains(&MessagingBridgeId::Whatsapp) || auth_dir.join("creds.json").is_file())
+                {
                     let _ = sidecar_post(
                         port,
                         secret,
@@ -1156,7 +1317,7 @@ fn reconnect_saved_bridges(paths: &CodeDwellerPaths, port: u16, secret: &str) {
                     );
                 }
             }
-            id if bridge.connected => {
+            id if bridge.connected || reconnect_ids.contains(&id) => {
                 if let Ok(Some(token)) = secure_keyring::get(id.keyring_target()) {
                     let _ = sidecar_post(
                         port,
@@ -1357,7 +1518,7 @@ fn allowlist_matches(allowlist: &[String], bridge: MessagingBridgeId, sender_id:
 pub(crate) fn require_admitted_sender(paths: &CodeDwellerPaths, id: MessagingBridgeId, sender: &str) -> CommandResult<()> {
     let config = load_config(paths)?;
     let bridge = config_bridge(&config, id)?;
-    if !allowlist_matches(&bridge.allowlist, id, sender) {
+    if !bridge.connected || !allowlist_matches(&bridge.allowlist, id, sender) {
         return Err(CommandError::MessagingFailed("Sender access was revoked or the bridge disconnected".into()));
     }
     Ok(())
@@ -1544,7 +1705,15 @@ fn process_inbound(
     let principal = crate::messaging_control::BridgePrincipal {
         bridge: bridge_id, sender_id: envelope.sender_id.clone(), chat_id: envelope.chat_id.clone(),
     };
-    let Some((receipt, route)) = crate::messaging_control::admit(paths, principal, envelope.provider_message_id.as_deref())? else {
+    let admitted = match crate::messaging_control::admit(paths, principal, envelope.provider_message_id.as_deref()) {
+        Ok(admitted) => admitted,
+        Err(error) => {
+            let detail = format!("{error:?}");
+            deliver_reply(sidecar, bridge_id, &envelope.chat_id, &detail);
+            return Ok(rejected_message(bridge_id, envelope.sender_id, &detail));
+        }
+    };
+    let Some((receipt, route)) = admitted else {
         return Ok(rejected_message(bridge_id, envelope.sender_id, "Duplicate platform message"));
     };
     let command_result = crate::messaging_control::handle_command(app, paths, &receipt, &body);
@@ -1553,15 +1722,12 @@ fn process_inbound(
         Err(error) => Some(format!("Could not process that command: {error:?}")),
     } {
         let command = body.split_whitespace().next().unwrap_or("").to_ascii_lowercase();
-        let mut reply_origin = if command == "/session" || command == "/new" {
-            crate::messaging_control::current_route(paths, &route)?
-        } else { route.clone() };
+        let mut reply_origin = route.clone();
         if command == "/status" {
             if let Some(target) = body.split_whitespace().nth(1) { reply_origin.session_id = target.into(); }
         }
-        let scopes = (command == "/sessions").then(|| crate::messaging_control::reply_scopes(&receipt));
-        if crate::messaging_delivery::enqueue_scoped(paths, reply_origin, format!("command:{receipt}"), reply.clone(), None,
-            Some(body.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase()), scopes).is_err() {
+        if crate::messaging_delivery::enqueue(paths, reply_origin, format!("command:{receipt}"), reply.clone(), None,
+            Some(body.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase())).is_err() {
             let _ = crate::messaging_control::messaging_report_ingress_error(app.clone(), app.state(), receipt.clone());
         }
         return Ok(MessagingMessageResult { bridge: bridge_id, account: envelope.sender_id,
@@ -1615,14 +1781,7 @@ fn process_inbound(
             None => format!("Run not found: {run_id}"),
         }
     } else {
-        // Agent path: temporary ack now, real answer when the chat turn ends.
-        // Slash commands skip the ack because the renderer returns their
-        // deterministic command response immediately without a model turn.
-        if !slash_command {
-            crate::messaging_delivery::enqueue(paths, route.clone(), format!("accepted:{receipt}"),
-                "Message queued for this session. /status, /requests, /interrupt and /steer remain available.".into(), None, None)?;
-        }
-        let _ = app.emit(
+        if let Err(error) = app.emit(
             MESSAGING_AGENT_INBOUND_EVENT,
             json!({
                 "bridge": bridge_id.as_str(),
@@ -1634,9 +1793,13 @@ fn process_inbound(
                 "timestamp": now(),
                 "ingressReceipt": receipt,
                 "sessionId": route.session_id,
-                "privateSessionId": route.private_session_id,
             }),
-        );
+        ) {
+            eprintln!("[messaging] inbound dispatch failed: {error}");
+            let detail = "Code Dweller couldn't start this chat turn. Try again.";
+            deliver_reply(sidecar, bridge_id, &envelope.chat_id, detail);
+            return Ok(rejected_message(bridge_id, envelope.sender_id, detail));
+        }
         return Ok(MessagingMessageResult {
             bridge: bridge_id,
             account: envelope.sender_id,
@@ -1807,6 +1970,7 @@ fn messaging_state(
         .collect::<CommandResult<Vec<_>>>()?;
     Ok(MessagingState {
         operators: crate::messaging_control::operator_grants(paths)?,
+        session_bindings: crate::messaging_control::session_bindings(paths)?,
         chunk: "T-30",
         data_root: paths.data_root.to_string_lossy().to_string(),
         config_path: config_path(paths).to_string_lossy().to_string(),
@@ -1820,6 +1984,55 @@ fn messaging_state(
     })
 }
 
+fn whatsapp_auth_expired(bridge: &MessagingBridgeConfig) -> bool {
+    !bridge.connected && (bridge.status == "logged_out" || bridge.whatsapp_session_expires_at.is_some())
+}
+
+fn start_whatsapp_pairing(
+    paths: &CodeDwellerPaths,
+    mut post: impl FnMut(&str, &Value) -> CommandResult<Value>,
+) -> CommandResult<MessagingConfig> {
+    let auth_dir = whatsapp_auth_path(paths);
+    let id = MessagingBridgeId::Whatsapp;
+    let mut config = load_config(paths)?;
+    let expired = whatsapp_auth_expired(config_bridge(&config, id)?);
+    if expired {
+        post("/bridges/whatsapp/stop", &json!({}))?;
+        match fs::remove_dir_all(&auth_dir) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(CommandError::MessagingFailed(format!("Clear expired WhatsApp login: {error}"))),
+        }
+        config = load_config(paths)?;
+    }
+    fs::create_dir_all(&auth_dir).map_err(|error| {
+        CommandError::MessagingFailed(format!("Create WhatsApp auth directory: {error}"))
+    })?;
+    let bridge = config_bridge_mut(&mut config, id)?;
+    if expired {
+        bridge.whatsapp_qr = None;
+        bridge.whatsapp_session_expires_at = None;
+    }
+    if !bridge.connected {
+        bridge.status = "pairing".to_string();
+    }
+    bridge.unofficial_disclaimer_shown = true;
+    bridge.dedicated_number_recommended = true;
+    // Save before starting so an early QR or logout event remains authoritative.
+    save_config(paths, &mut config)?;
+    let started = post("/bridges/whatsapp/start", &json!({ "authDir": auth_dir.to_string_lossy() }));
+    let mut config = load_config(paths)?;
+    if let Err(error) = started {
+        let bridge = config_bridge_mut(&mut config, id)?;
+        if bridge.status == "pairing" && bridge.whatsapp_qr.is_none() {
+            bridge.status = "disconnected".to_string();
+            save_config(paths, &mut config)?;
+        }
+        return Err(error);
+    }
+    Ok(config)
+}
+
 fn connect_bridge_inner(
     app: &AppHandle,
     paths: &CodeDwellerPaths,
@@ -1829,27 +2042,7 @@ fn connect_bridge_inner(
     let (port, secret) = ensure_sidecar(app, paths, runtime)?;
 
     if request.bridge == MessagingBridgeId::Whatsapp {
-        // QR pairing: start Baileys against the auth dir. A fresh dir makes
-        // the sidecar stream rotating QR events; an existing session
-        // reconnects with no QR.
-        let auth_dir = whatsapp_auth_path(paths);
-        fs::create_dir_all(&auth_dir).map_err(|error| {
-            CommandError::MessagingFailed(format!("create whatsapp auth dir: {error}"))
-        })?;
-        sidecar_post(
-            port,
-            &secret,
-            "/bridges/whatsapp/start",
-            &json!({ "authDir": auth_dir.to_string_lossy() }),
-        )?;
-        let mut config = load_config(paths)?;
-        let bridge = config_bridge_mut(&mut config, MessagingBridgeId::Whatsapp)?;
-        if !bridge.connected {
-            bridge.status = "pairing".to_string();
-        }
-        bridge.unofficial_disclaimer_shown = true;
-        bridge.dedicated_number_recommended = true;
-        save_config(paths, &mut config)?;
+        let config = start_whatsapp_pairing(paths, |endpoint, body| sidecar_post(port, &secret, endpoint, body))?;
         let bridge = config_bridge(&config, request.bridge)?;
         return bridge_card(paths, runtime, bridge);
     }
@@ -1881,11 +2074,7 @@ fn connect_bridge_inner(
     let bridge = config_bridge_mut(&mut config, request.bridge)?;
     bridge.connected = true;
     bridge.status = "connected".to_string();
-    if !account.is_empty() {
-        bridge.registered_account = account.clone();
-        bridge.allowlist = vec![account];
-    }
-    bridge.allowlist_expanded = false;
+    set_registered_account_on_connect(bridge, &account);
     bridge.allowlist_expansion_warning = allowlist_warning();
     bridge.last_inbound_message = None;
     bridge.last_outbound_message = None;
@@ -1928,6 +2117,18 @@ fn disconnect_bridge_inner(
     bridge_card(paths, runtime, bridge)
 }
 
+fn set_registered_account_on_connect(bridge: &mut MessagingBridgeConfig, account: &str) {
+    if !account.is_empty() {
+        if bridge.registered_account != account {
+            bridge.allowlist = vec![account.to_string()];
+        } else if !bridge.allowlist.iter().any(|entry| entry == account) {
+            bridge.allowlist.push(account.to_string());
+        }
+        bridge.registered_account = account.to_string();
+    }
+    bridge.allowlist_expanded = bridge.allowlist.len() > 1;
+}
+
 fn update_allowlist_inner(
     paths: &CodeDwellerPaths,
     runtime: &MessagingRuntimeState,
@@ -1950,6 +2151,9 @@ fn update_allowlist_inner(
     accounts.sort();
     accounts.dedup();
     bridge.allowlist = accounts;
+    if let Some(names) = request.names {
+        bridge.allowlist_names = names;
+    }
     bridge.allowlist_expanded = bridge.allowlist.len() > 1;
     bridge.allowlist_expansion_warning = allowlist_warning();
     save_config(paths, &mut config)?;
@@ -2306,6 +2510,7 @@ fn bridge_card(
         },
         account: bridge.registered_account.clone(),
         allowlist: bridge.allowlist.clone(),
+        allowlist_names: bridge.allowlist_names.clone(),
         allowlist_default_only: bridge.allowlist == vec![bridge.registered_account.clone()],
         allowlist_expansion_allowed: true,
         allowlist_expansion_warning: allowlist_warning_named(paths),
@@ -2484,6 +2689,12 @@ fn normalize_config(config: &mut MessagingConfig) {
         }
         bridge.allowlist.sort();
         bridge.allowlist.dedup();
+        bridge.allowlist_names.retain(|account, name| {
+            bridge.allowlist.contains(account) && !name.trim().is_empty()
+        });
+        for name in bridge.allowlist_names.values_mut() {
+            *name = name.trim().to_string();
+        }
         bridge.allowlist_expanded = bridge.allowlist.len() > 1;
         if bridge.allowlist_expansion_warning.trim().is_empty() {
             bridge.allowlist_expansion_warning = allowlist_warning();
@@ -2501,6 +2712,7 @@ fn default_bridge(bridge: MessagingBridgeId) -> MessagingBridgeConfig {
         status: "disconnected".to_string(),
         registered_account: String::new(),
         allowlist: Vec::new(),
+        allowlist_names: BTreeMap::new(),
         allowlist_expanded: false,
         allowlist_expansion_warning: allowlist_warning(),
         whatsapp_qr: None,
@@ -2571,10 +2783,53 @@ fn now() -> String {
 #[cfg(test)]
 mod tests {
     use super::bridge_run_authority_policy;
+    use std::collections::BTreeMap;
     use crate::soul_capability_matrix::{
         all_permitted_tools, attenuate_tools_for_profile, derive_semantic_authority,
         DelegationProfile, SemanticAuthority,
     };
+
+    #[test]
+    fn whatsapp_repair_starts_with_fresh_auth_and_keeps_the_new_qr() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = crate::paths::CodeDwellerPaths::from_roots(
+            temp.path().join("data"), "fixture".into(), temp.path().join("source"),
+        );
+        let auth_dir = super::whatsapp_auth_path(&paths);
+        std::fs::create_dir_all(&auth_dir).unwrap();
+        let creds = auth_dir.join("creds.json");
+        std::fs::write(&creds, r#"{"me":{"id":"expired"}}"#).unwrap();
+        let mut config = super::load_config(&paths).unwrap();
+        let bridge = super::config_bridge_mut(&mut config, super::MessagingBridgeId::Whatsapp).unwrap();
+        bridge.status = "logged_out".into();
+        bridge.whatsapp_session_expires_at = Some(super::now());
+        bridge.allowlist = vec!["123456789".into()];
+        super::save_config(&paths, &mut config).unwrap();
+
+        let mut requests = Vec::new();
+        super::start_whatsapp_pairing(&paths, |endpoint, _| {
+            requests.push(endpoint.to_string());
+            if endpoint.ends_with("/stop") {
+                assert!(creds.is_file());
+            } else {
+                assert!(auth_dir.is_dir());
+                assert!(!creds.exists());
+                let mut config = super::load_config(&paths).unwrap();
+                let bridge = super::config_bridge_mut(&mut config, super::MessagingBridgeId::Whatsapp).unwrap();
+                assert_eq!(bridge.status, "pairing");
+                assert!(bridge.whatsapp_session_expires_at.is_none());
+                bridge.whatsapp_qr = Some("new-qr".into());
+                super::save_config(&paths, &mut config).unwrap();
+            }
+            Ok(serde_json::json!({"ok": true}))
+        }).unwrap();
+
+        assert_eq!(requests, ["/bridges/whatsapp/stop", "/bridges/whatsapp/start"]);
+        let config = super::load_config(&paths).unwrap();
+        let bridge = super::config_bridge(&config, super::MessagingBridgeId::Whatsapp).unwrap();
+        assert_eq!(bridge.whatsapp_qr.as_deref(), Some("new-qr"));
+        assert_eq!(bridge.allowlist, ["123456789"]);
+    }
 
     #[test]
     fn bridge_code_update_includes_helpers_and_preserves_dependencies() {
@@ -2618,6 +2873,91 @@ mod tests {
         bridge.allowlist = vec![bridge.registered_account.clone()];
         super::normalize_config(&mut config);
         assert_eq!(config.bridges[2].allowlist, vec!["discord:LisaDM#0001"]);
+    }
+
+    #[test]
+    fn sender_names_are_backward_compatible_with_existing_config_and_requests() {
+        let mut saved = serde_json::to_value(super::default_config()).unwrap();
+        for bridge in saved["bridges"].as_array_mut().unwrap() {
+            bridge.as_object_mut().unwrap().remove("allowlistNames");
+        }
+        let mut restored: super::MessagingConfig = serde_json::from_value(saved).unwrap();
+        super::normalize_config(&mut restored);
+        assert!(restored.bridges.iter().all(|bridge| bridge.allowlist_names.is_empty()));
+
+        let request: super::MessagingAllowlistRequest = serde_json::from_value(
+            serde_json::json!({"bridge":"telegram", "accounts":["telegram:123"]}),
+        ).unwrap();
+        assert!(request.names.is_none());
+    }
+
+    #[test]
+    fn allowlist_names_are_trimmed_scoped_and_updated_independently_for_each_bridge() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = crate::paths::CodeDwellerPaths::from_roots(
+            temp.path().join("data"), "fixture".into(), temp.path().join("source"),
+        );
+        let runtime = super::MessagingRuntimeState::default();
+        let mut config = super::default_config();
+
+        for id in [super::MessagingBridgeId::Whatsapp, super::MessagingBridgeId::Telegram, super::MessagingBridgeId::Discord] {
+            let bridge = super::config_bridge_mut(&mut config, id).unwrap();
+            bridge.registered_account = format!("{}:owner", id.as_str());
+            bridge.allowlist.push(bridge.registered_account.clone());
+        }
+        super::save_config(&paths, &mut config).unwrap();
+
+        for id in [super::MessagingBridgeId::Whatsapp, super::MessagingBridgeId::Telegram, super::MessagingBridgeId::Discord] {
+            let owner = format!("{}:owner", id.as_str());
+            let alice = format!("{}:alice", id.as_str());
+            let bob = format!("{}:bob", id.as_str());
+            let mut names = BTreeMap::new();
+            names.insert(owner.clone(), "  Owner  ".into());
+            names.insert(alice.clone(), "  Alice  ".into());
+            names.insert(bob.clone(), "  ".into());
+            names.insert(format!("{}:unauthorized", id.as_str()), "Rejected".into());
+            let card = super::update_allowlist_inner(&paths, &runtime, super::MessagingAllowlistRequest {
+                bridge: id, accounts: vec![owner.clone(), alice.clone(), bob.clone()], names: Some(names),
+            }).unwrap();
+            assert_eq!(card.allowlist_names.len(), 2);
+            assert_eq!(card.allowlist_names.get(&owner).map(String::as_str), Some("Owner"));
+            assert_eq!(card.allowlist_names.get(&alice).map(String::as_str), Some("Alice"));
+            assert_eq!(serde_json::to_value(&card).unwrap()["allowlistNames"][&owner], "Owner");
+
+            // Older callers omit `names`: keep names for entries still allowed.
+            let card = super::update_allowlist_inner(&paths, &runtime, super::MessagingAllowlistRequest {
+                bridge: id, accounts: vec![owner.clone(), bob.clone()], names: None,
+            }).unwrap();
+            assert_eq!(card.allowlist_names, BTreeMap::from([(owner.clone(), "Owner".into())]));
+            let persisted = super::load_config(&paths).unwrap();
+            assert_eq!(super::config_bridge(&persisted, id).unwrap().allowlist_names, card.allowlist_names);
+
+            // Sending names is authoritative even if the owner is still allowed.
+            let card = super::update_allowlist_inner(&paths, &runtime, super::MessagingAllowlistRequest {
+                bridge: id, accounts: vec![owner.clone(), bob.clone()],
+                names: Some(BTreeMap::from([(bob.clone(), " Bob ".into())])),
+            }).unwrap();
+            assert_eq!(card.allowlist_names, BTreeMap::from([(bob, "Bob".into())]));
+        }
+    }
+
+    #[test]
+    fn reconnect_preserves_names_for_surviving_accounts_only() {
+        let mut bridge = super::default_bridge(super::MessagingBridgeId::Discord);
+        bridge.registered_account = "discord:bot".into();
+        bridge.allowlist = vec!["discord:bot".into(), "discord:alice".into()];
+        bridge.allowlist_names.insert("discord:alice".into(), "Alice".into());
+
+        super::set_registered_account_on_connect(&mut bridge, "discord:bot");
+        assert_eq!(bridge.allowlist.len(), 2);
+        assert_eq!(bridge.allowlist_names.get("discord:alice").map(String::as_str), Some("Alice"));
+
+        super::set_registered_account_on_connect(&mut bridge, "discord:new-bot");
+        let mut config = super::default_config();
+        config.bridges[2] = bridge;
+        super::normalize_config(&mut config);
+        assert_eq!(config.bridges[2].allowlist, vec!["discord:new-bot"]);
+        assert!(config.bridges[2].allowlist_names.is_empty());
     }
 
     #[test]

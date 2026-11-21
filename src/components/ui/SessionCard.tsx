@@ -2,6 +2,7 @@ import type { MouseEvent } from "react";
 import { X } from "lucide-react";
 import type { SessionMetadata } from "../../ipc/sessions";
 import { toneAlpha, toneVar } from "./tones";
+import { SessionBridgeTags } from "../messaging/SessionBridgeTags";
 
 function formatSessionTimestamp(value: string): string {
   const date = new Date(value);
@@ -99,6 +100,7 @@ export function SessionCard({
         >
           {session.title}
         </div>
+        <SessionBridgeTags sessionId={session.sessionId} />
         <div
           className={[
             "mono text-meta leading-[1.45] tracking-[0.3px] text-[var(--text-muted)]",

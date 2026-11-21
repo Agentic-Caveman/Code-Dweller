@@ -292,7 +292,7 @@ describe("bounded fail-closed execution report", () => {
       schemaVersion: 1, component: "llama-runtime", lane: "cuda",
       upstreamCommit: "old-llama-build", componentSha256: "f".repeat(64),
       identityScheme: "artifact-v2", files: [],
-    })).rejects.toThrow(/not the tested v0.6.0/);
+    })).rejects.toThrow(/not the published v0.8.0/);
   });
 
   test("gated HF revision, wrong LFS oid, or changed local bytes fail without a success", async () => {

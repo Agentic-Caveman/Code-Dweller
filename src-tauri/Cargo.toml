@@ -1,8 +1,9 @@
 [package]
 name = "code-dweller"
-version = "0.1.0"
+version = "1.0.0"
 description = "A Tauri App"
 authors = ["you"]
+license = "AGPL-3.0-only"
 edition = "2021"
 default-run = "code-dweller"
 
@@ -39,11 +40,22 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 # See `heavy_flint_acceptance_stays_out_of_the_default_test_gate`, which fails
 # if a heavy test loses its gate or a new one is added without it.
 flint-heavy = []
+msys-compat-shim = []
+# Internal acceptance executable only. The public packaged EXE must never be
+# compiled with this feature; the release gate builds a separate smoke binary.
+release-cdp-smoke = []
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
+sha2 = "0.10"
 
 [dependencies]
+# Standalone Symbol Intelligence; deliberately separate from crate::flint's shell.
+# Portable snapshot of f14b557 with host-adapter patches; see vendor receipt.
+flint-core = { path = "vendor/flint-symbol-intelligence/crates/flint-core" }
+flint-symbols = { path = "vendor/flint-symbol-intelligence/crates/flint-symbols" }
+flint-supply = { path = "vendor/flint-symbol-intelligence/crates/flint-supply", features = ["embedded-symbol-catalog"] }
+async-trait = "0.1"
 tauri = { version = "=2.12.1", features = ["unstable"] }
 tauri-plugin-opener = "2.7.0"
 tauri-plugin-fs = "2.6.0"
@@ -126,11 +138,15 @@ windows-sys = { version = "0.61.2", features = [
   "Win32_Security_Authorization",
   "Win32_Security_Cryptography",
   "Win32_Storage_FileSystem",
+  "Win32_System_Diagnostics_Debug",
   "Win32_System_Diagnostics_ToolHelp",
   "Win32_System_Environment",
   "Win32_System_IO",
   "Win32_System_Ioctl",
   "Win32_System_JobObjects",
+  "Win32_System_LibraryLoader",
+  "Win32_System_Memory",
+  "Win32_System_DataExchange",
   "Win32_System_Pipes",
   "Win32_System_Registry",
   "Win32_System_SystemInformation",
@@ -169,3 +185,7 @@ keyring = { version = "3", default-features = false, features = ["apple-native"]
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+tauri-plugin-updater = "2"
+tauri-plugin-process = "2"

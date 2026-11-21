@@ -1,5 +1,6 @@
-import { useEffect, useRef, useState } from "react";
-import { ChevronLeft, ChevronRight, ChevronDown, CircleDashed, Search, Star } from "lucide-react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
+import { ChevronLeft, ChevronRight, ChevronDown, CircleDashed, Plus, Search, Star } from "lucide-react";
 import type { CanonicalModel } from "../../models/modelCatalog";
 import {
   favoriteModels,
@@ -12,6 +13,13 @@ import {
 } from "./composer/composerModelPickerModel";
 import { FastModeToggle } from "../model/FastTierBadge";
 import { ProviderLogo } from "../model/ProviderLogo";
+import {
+  calculateModelPickerPosition,
+  MODEL_PICKER_MENU_MAX_HEIGHT,
+  MODEL_PICKER_MENU_WIDTH,
+} from "./composer/modelPickerPosition";
+
+const useIsomorphicLayoutEffect = typeof window === "undefined" ? useEffect : useLayoutEffect;
 
 export type ComposerModelRole = "caveman" | "subagent" | "both";
 
@@ -24,12 +32,19 @@ export interface ComposerModelPickerProps {
   busyKey?: string | null;
   roleChoice?: { model: CanonicalModel; kind: "local" | "frontier" } | null;
   roleLabels?: { caveman: string; subagent: string };
+  /** Optional action label for pickers that add ranked models instead of binding a chat. */
+  triggerLabel?: string;
   onToggle: () => void;
   onClose: () => void;
   onSelect: (model: CanonicalModel) => void;
+  /** Optional surface-specific gate. Pulse uses this for verified local model
+   * pre-picks; normal composer selection never supplies it. */
+  modelDisabledReason?: (model: CanonicalModel) => string | null;
   onToggleFavorite: (model: CanonicalModel) => void;
   onCancelRoleChoice?: () => void;
   onChooseRole?: (role: ComposerModelRole) => void;
+  /** Clear this session's effective model, even if it owns no server slot. */
+  onUnbindSession?: () => void;
   /** Whether this model is marked to run fast — per model, like a favourite. */
   isModelFast?: (model: CanonicalModel) => boolean;
   /** Flip one model's mark. Absent, fast-capable rows show no ⚡. */
@@ -76,31 +91,98 @@ export function ComposerModelPicker({
   busyKey = null,
   roleChoice = null,
   roleLabels = { caveman: "Caveman", subagent: "Sub-agent" },
+  triggerLabel,
   onToggle,
   onClose,
   onSelect,
+  modelDisabledReason,
   onToggleFavorite,
   onCancelRoleChoice,
   onChooseRole,
+  onUnbindSession,
   isModelFast,
   onToggleFastMode,
 }: ComposerModelPickerProps) {
-  const [section, setSection] = useState<"favorites" | "local" | "frontier">("favorites");
+  // Exactly one section can be open, but clicking the open header closes it.
+  const [section, setSection] = useState<"favorites" | "local" | "frontier" | null>("favorites");
   const [providerId, setProviderId] = useState<string | null>(null);
   const [query, setQuery] = useState("");
   // Newest first is the default everywhere: a model list is read to find what
   // is new far more often than to find a name alphabetically.
   const [sort, setSort] = useState<PickerSortMode>("newest");
   const ref = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
+  const [menuPosition, setMenuPosition] = useState<{
+    left: number;
+    top: number;
+    width: number;
+    maxHeight: number;
+    placement: "above" | "below";
+  } | null>(null);
 
   useEffect(() => {
     if (!open) return;
     const handlePointer = (event: PointerEvent) => {
-      if (!ref.current?.contains(event.target as Node)) onClose();
+      const target = event.target as Node;
+      if (!ref.current?.contains(target) && !menuRef.current?.contains(target)) onClose();
     };
     document.addEventListener("pointerdown", handlePointer);
     return () => document.removeEventListener("pointerdown", handlePointer);
   }, [onClose, open]);
+
+  useIsomorphicLayoutEffect(() => {
+    if (!open) {
+      setMenuPosition(null);
+      return;
+    }
+    const anchor = triggerRef.current;
+    const menu = menuRef.current;
+    if (!anchor || !menu) return;
+
+    const updatePosition = () => {
+      const anchorRect = anchor.getBoundingClientRect();
+      const menuRect = menu.getBoundingClientRect();
+      const next = calculateModelPickerPosition(
+        anchorRect,
+        { width: menuRect.width, contentHeight: Math.max(menu.scrollHeight, menuRect.height) },
+        {
+          width: document.documentElement.clientWidth || window.innerWidth,
+          height: document.documentElement.clientHeight || window.innerHeight,
+        },
+      );
+      setMenuPosition((current) =>
+        current && current.left === next.left && current.top === next.top &&
+        current.width === next.width && current.maxHeight === next.maxHeight &&
+        current.placement === next.placement
+          ? current
+          : next,
+      );
+    };
+
+    updatePosition();
+    window.addEventListener("resize", updatePosition);
+    // Capture scroll from nested panes too; their scrolling moves the trigger
+    // even though the portalled menu is no longer inside that scroll container.
+    window.addEventListener("scroll", updatePosition, true);
+    const visualViewport = window.visualViewport;
+    visualViewport?.addEventListener("resize", updatePosition);
+    visualViewport?.addEventListener("scroll", updatePosition);
+
+    const resizeObserver = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(updatePosition);
+    for (let element: HTMLElement | null = anchor; element && element !== document.body; element = element.parentElement) {
+      resizeObserver?.observe(element);
+    }
+    resizeObserver?.observe(menu);
+
+    return () => {
+      window.removeEventListener("resize", updatePosition);
+      window.removeEventListener("scroll", updatePosition, true);
+      visualViewport?.removeEventListener("resize", updatePosition);
+      visualViewport?.removeEventListener("scroll", updatePosition);
+      resizeObserver?.disconnect();
+    };
+  }, [open]);
 
   const visibleModels = filterPickerModels(models, query);
   const favorites = favoriteModels(visibleModels);
@@ -120,12 +202,14 @@ export function ComposerModelPicker({
   const renderFavoriteButton = (model: CanonicalModel) => renderModelButton(model, "favorite");
   const renderModelButton = (model: CanonicalModel, prefix: string) => {
     const selected = activeModelKey === model.key;
+    const disabledReason = modelDisabledReason?.(model) ?? null;
+    const unavailable = Boolean(model.missing || model.pending || disabledReason);
     const label = availabilityLabel(model);
     const status = label && model.loadedServerIds.length > 0
       ? `${label}${model.activeSessionCount > 0 ? ` · ${model.activeSessionCount} session${model.activeSessionCount === 1 ? "" : "s"}` : ""}`
       : label;
     return (
-      <div key={`${prefix}:${model.key}`} className="group flex items-center gap-1" data-model-picker-row={model.key}>
+      <div key={`${prefix}:${model.key}`} className="group flex items-center gap-1" data-model-picker-row={model.key} data-model-prepick-disabled={disabledReason ? "true" : undefined}>
         <button
           type="button"
           role="menuitemradio"
@@ -133,9 +217,9 @@ export function ComposerModelPicker({
           // A favourite whose file is gone cannot be loaded; the star is the
           // only thing left to do with the row.
           onClick={() => {
-            if (!model.missing && !model.pending) onSelect(model);
+            if (!unavailable) onSelect(model);
           }}
-          aria-disabled={model.missing || model.pending ? true : undefined}
+          aria-disabled={unavailable ? true : undefined}
           aria-busy={model.pending ? true : undefined}
           // The row truncates at this width whatever we do, so the whole name
           // and its quantisation are available on hover.
@@ -148,10 +232,11 @@ export function ComposerModelPicker({
             // subscription row names a thing that never existed.
             model.missing ? missingReason(model) : null,
             model.pending ? "loading model catalog…" : null,
+            disabledReason,
           ]
             .filter(Boolean)
             .join(" · ")}
-          className={`flex min-w-0 flex-1 items-center gap-2 rounded-panel px-2.5 py-2 text-left transition hover:bg-[rgba(255,255,255,0.05)] ${selected ? "bg-[rgba(255,255,255,0.07)]" : ""}`}
+          className={`flex min-w-0 flex-1 items-center gap-2 rounded-panel px-2.5 py-2 text-left transition ${unavailable ? "cursor-not-allowed opacity-40" : "hover:bg-[rgba(255,255,255,0.05)]"} ${selected ? "bg-[rgba(255,255,255,0.07)]" : ""}`}
         >
           <ProviderLogo logoKey={model.logoKey} providerLabel={model.providerLabel} size="sm" />
           <span className="flex min-w-0 flex-1 flex-col">
@@ -159,7 +244,7 @@ export function ComposerModelPicker({
               className={`mono truncate text-meta font-semibold ${
                 model.missing
                   ? "text-[var(--text-muted)] line-through"
-                  : model.pending
+                  : model.pending || disabledReason
                     ? "text-[var(--text-muted)]"
                     : "text-[var(--text-primary)]"
               }`}
@@ -171,6 +256,11 @@ export function ComposerModelPicker({
                 name several times over. */}
             {model.detail && (
               <span className="mono truncate text-micro text-[var(--text-muted)]">{model.detail}</span>
+            )}
+            {disabledReason && (
+              <span className="mono text-micro leading-snug text-[var(--status-amber)]" data-model-prepick-hint={model.modelId}>
+                {disabledReason}
+              </span>
             )}
           </span>
           {status && (
@@ -277,19 +367,27 @@ export function ComposerModelPicker({
           <Search size={11} className="shrink-0 text-[var(--text-muted)]" />
           <input value={query} onChange={(event) => setQuery(event.currentTarget.value)} placeholder="Search models…" className="mono min-w-0 flex-1 border-0 bg-transparent text-meta text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)]" />
         </label>
-        <AccordionButton label="Favorites" open={section === "favorites"} onClick={() => setSection("favorites")} />
+        {activeModelKey && onUnbindSession && (
+          <button type="button" data-composer-model-unbind
+            disabled={Boolean(busyKey)} onClick={onUnbindSession}
+            title="Remove this session's model and release its context slot. The shared server remains running."
+            className="mono mb-1 w-full rounded-panel border border-[var(--border)] px-3 py-2 text-left text-meta text-[var(--text-secondary)] hover:bg-[rgba(255,255,255,0.05)] disabled:opacity-50">
+            No model · Unbind this session
+          </button>
+        )}
+        <AccordionButton label="Favorites" open={section === "favorites"} onClick={() => setSection((current) => current === "favorites" ? null : "favorites")} />
         {section === "favorites" && (
           <div className="px-0.5">
             {favorites.length === 0 ? <div className="px-3 py-2 text-meta text-[var(--text-muted)]">No favorites yet.</div> : favorites.map(renderFavoriteButton)}
           </div>
         )}
-        <AccordionButton label="Local" open={section === "local"} onClick={() => setSection("local")} />
+        <AccordionButton label="Local" open={section === "local"} onClick={() => setSection((current) => current === "local" ? null : "local")} />
         {section === "local" && (
           <div className="px-0.5">
             {local.length === 0 ? <div className="px-3 py-2 text-meta text-[var(--text-muted)]">No local models found.</div> : local.map((model) => renderModelButton(model, "local"))}
           </div>
         )}
-        <AccordionButton label="Frontier" open={section === "frontier"} onClick={() => setSection("frontier")} />
+        <AccordionButton label="Frontier" open={section === "frontier"} onClick={() => setSection((current) => current === "frontier" ? null : "frontier")} />
         {section === "frontier" && (
           <div className="px-0.5">
             {providers.length === 0 ? <div className="px-3 py-2 text-meta text-[var(--text-muted)]">No frontier providers available.</div> : providers.map((provider) => (
@@ -306,9 +404,29 @@ export function ComposerModelPicker({
     );
   };
 
+  const menuElement = open ? (
+    <div
+      ref={menuRef}
+      role="menu"
+      data-composer-model-picker-menu="true"
+      data-placement={menuPosition?.placement}
+      style={{
+        left: menuPosition?.left ?? 0,
+        top: menuPosition?.top ?? 0,
+        width: menuPosition?.width ?? MODEL_PICKER_MENU_WIDTH,
+        maxHeight: menuPosition?.maxHeight ?? MODEL_PICKER_MENU_MAX_HEIGHT,
+        visibility: menuPosition ? "visible" : "hidden",
+      }}
+      className="fixed z-50 max-h-[420px] w-[380px] max-w-[calc(100vw-16px)] overflow-auto rounded-overlay border border-[var(--glass-border-hi)] bg-[rgba(16,16,18,0.94)] p-1.5 shadow-[0_18px_46px_rgba(0,0,0,0.48)] backdrop-blur-[28px]"
+    >
+      {error && <div className="px-3 py-2 text-meta font-semibold text-[var(--status-red)]">{error}</div>}
+      {renderBody()}
+    </div>
+  ) : null;
+
   return (
     <div className="relative" ref={ref}>
-      <button type="button" data-model-picker="true" aria-expanded={open} aria-haspopup="menu" onClick={onToggle} title="Choose model" className={`flex h-7 max-w-[260px] items-center gap-1.5 rounded-panel border border-transparent bg-transparent px-2 transition hover:bg-[rgba(var(--mode-accent-rgb),0.09)] ${compact ? "w-7 justify-center px-1" : ""}`}>
+      <button ref={triggerRef} type="button" data-model-picker="true" aria-expanded={open} aria-haspopup="menu" onClick={onToggle} title="Choose model" className={`flex h-7 max-w-[260px] items-center gap-1.5 rounded-panel border border-transparent bg-transparent px-2 transition hover:bg-[rgba(var(--mode-accent-rgb),0.09)] ${compact ? "w-7 justify-center px-1" : ""}`}>
         {(() => {
           const active = models.find((model) => model.key === activeModelKey);
           // No model, no logo. The placeholder used to be the word "Model",
@@ -316,18 +434,13 @@ export function ComposerModelPicker({
           return active ? (
             <ProviderLogo logoKey={active.logoKey} providerLabel={active.providerLabel} size="sm" />
           ) : (
-            <CircleDashed size={13} className="shrink-0 text-[var(--text-muted)]" />
+            triggerLabel ? <Plus size={13} className="shrink-0 text-[var(--text-muted)]" /> : <CircleDashed size={13} className="shrink-0 text-[var(--text-muted)]" />
           );
         })()}
-        {!compact && <span className="mono min-w-0 truncate text-meta font-semibold text-[var(--text-primary)]">{models.find((model) => model.key === activeModelKey)?.label ?? "No model"}</span>}
+        {!compact && <span className="mono min-w-0 truncate text-meta font-semibold text-[var(--text-primary)]">{triggerLabel ?? models.find((model) => model.key === activeModelKey)?.label ?? "No model"}</span>}
         {!compact && <ChevronDown size={11} className="shrink-0 text-[var(--text-muted)]" />}
       </button>
-      {open && (
-        <div role="menu" data-composer-model-picker-menu="true" className="absolute bottom-[calc(100%+8px)] left-0 z-50 max-h-[420px] w-[380px] overflow-auto rounded-overlay border border-[var(--glass-border-hi)] bg-[rgba(16,16,18,0.94)] p-1.5 shadow-[0_18px_46px_rgba(0,0,0,0.48)] backdrop-blur-[28px]">
-          {error && <div className="px-3 py-2 text-meta font-semibold text-[var(--status-red)]">{error}</div>}
-          {renderBody()}
-        </div>
-      )}
+      {menuElement && typeof document !== "undefined" ? createPortal(menuElement, document.body) : menuElement}
     </div>
   );
 }
@@ -365,7 +478,7 @@ function AccessPathBadge({ kind, isFree }: { kind: "frontier" | "subscription" |
 
 function AccordionButton({ label, open, onClick }: { label: string; open: boolean; onClick: () => void }) {
   return (
-    <button type="button" onClick={onClick} className="flex w-full items-center gap-2 rounded-panel px-2.5 py-2 text-left text-label font-semibold uppercase tracking-[1.2px] text-[var(--text-muted)] hover:bg-[rgba(255,255,255,0.04)]">
+    <button type="button" onClick={onClick} data-model-picker-section={label.toLowerCase()} aria-expanded={open} className="flex w-full items-center gap-2 rounded-panel px-2.5 py-2 text-left text-label font-semibold uppercase tracking-[1.2px] text-[var(--text-muted)] hover:bg-[rgba(255,255,255,0.04)]">
       <ChevronDown size={11} className={open ? "rotate-0" : "-rotate-90"} />
       {label}
     </button>

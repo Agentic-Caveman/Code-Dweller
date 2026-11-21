@@ -14,9 +14,10 @@ use std::{
     io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
 };
 use tauri::{AppHandle, Emitter, Manager, State};
+use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
 
 const CONFIG_FILE: &str = "code-mode.json";
 const MAX_WORKSPACE_PREVIEW_BYTES: u64 = 1_000_000;
@@ -25,6 +26,31 @@ const WATCH_DEBOUNCE_MS: u64 = 300;
 const DEFAULT_TREE_SKIP: &[&str] = &[".git", "node_modules", "target", "dist"];
 const APPLIED_DIFF_LEDGER_VERSION: u32 = 2;
 const APPLIED_DIFF_UNSCOPED_STATE_KEY: &str = "<legacy-unscoped>";
+static GIT_REVIEW_RECEIPT_SECRET: OnceLock<[u8; 16]> = OnceLock::new();
+
+// The modal has already paid for the full durable-ownership scan to display
+// its candidates. An exact-file preview is read-only: reuse that authenticated
+// snapshot instead of scanning every historical session/log again. Commit is
+// still the authority and recomputes the entire scope and revision.
+fn git_review_state_cache() -> &'static Mutex<Vec<((PathBuf, String), WorkspaceGitActionState)>> {
+    static CACHE: OnceLock<Mutex<Vec<((PathBuf, String), WorkspaceGitActionState)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn remember_git_review_state(root: &Path, session_id: &str, state: &WorkspaceGitActionState) {
+    let mut cache = git_review_state_cache().lock().unwrap_or_else(|err| err.into_inner());
+    let key = (root.to_path_buf(), session_id.to_string());
+    cache.retain(|(existing, _)| existing != &key);
+    if cache.len() >= 16 { cache.remove(0); }
+    cache.push((key, state.clone()));
+}
+
+fn recent_git_review_state(root: &Path, session_id: &str, revision: &str) -> Option<WorkspaceGitActionState> {
+    let cache = git_review_state_cache().lock().unwrap_or_else(|err| err.into_inner());
+    cache.iter().rev().find(|((cached_root, cached_session), state)|
+        cached_root == root && cached_session == session_id && state.revision == revision
+    ).map(|(_, state)| state.clone())
+}
 
 #[derive(Default)]
 pub struct CodeModeState {
@@ -266,6 +292,28 @@ pub enum GitDiffScope {
     All,
 }
 
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GitDiffView {
+    Uncommitted,
+    Unstaged,
+    Staged,
+    Committed,
+    Branch,
+}
+
+impl GitDiffView {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Uncommitted => "uncommitted",
+            Self::Unstaged => "unstaged",
+            Self::Staged => "staged",
+            Self::Committed => "committed",
+            Self::Branch => "branch",
+        }
+    }
+}
+
 pub const DEFAULT_GIT_DIFF_PAGE_BYTES: usize = 64 * 1024;
 const MAX_GIT_DIFF_PAGE_BYTES: usize = 64 * 1024;
 
@@ -291,6 +339,9 @@ pub struct WorkspaceGitDiffFile {
 #[serde(rename_all = "camelCase")]
 pub struct WorkspaceGitDiff {
     pub(crate) scope_kind: String,
+    pub(crate) view: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) commit_oid: Option<String>,
     pub(crate) head_oid: String,
     pub(crate) path: Option<String>,
     pub(crate) diff: String,
@@ -361,6 +412,9 @@ pub struct WorkspaceGitPushTargetView {
 pub struct WorkspaceGitActionState {
     status: WorkspaceGitStatus,
     files: Vec<WorkspaceGitActionFile>,
+    /// Accepted-session edits whose current whole-file Git diff cannot be
+    /// proven to contain only this session family's mutations.
+    review_required_files: Vec<WorkspaceGitActionFile>,
     excluded_count: u32,
     excluded_files: Vec<WorkspaceGitActionFile>,
     can_commit: bool,
@@ -436,6 +490,13 @@ pub fn set_workspace_root(
 /// is the user's choice) without muting the entire watch.
 fn watched_path_is_visible(root: &Path, path: &Path) -> bool {
     let relative = path.strip_prefix(root).unwrap_or(path);
+    // A newly created .git directory/file marks a workspace becoming a repo.
+    // Wake once for that transition, but not for noisy .git internals.
+    if relative.components().count() == 1
+        && relative.file_name().is_some_and(|name| name.eq_ignore_ascii_case(".git"))
+    {
+        return true;
+    }
     !relative.components().any(|component| {
         matches!(component, std::path::Component::Normal(name)
             if DEFAULT_TREE_SKIP.iter().any(|skip| name.eq_ignore_ascii_case(skip)))
@@ -871,6 +932,39 @@ pub fn reveal_workspace_path(
     Ok(())
 }
 
+/// Open an existing workspace file in the OS default app. Unlike merely
+/// revealing a path in Explorer, this follows the final file itself, so the
+/// canonical target must remain inside the owning session's effective root.
+fn authorized_external_workspace_file(root: &Path, path: &str) -> CommandResult<PathBuf> {
+    let target = path_inside_root(root, path)?
+        .canonicalize()
+        .map_err(|error| CommandError::ToolFailed(format!("resolve workspace file: {error}")))?;
+    let canonical_root = root.canonicalize()
+        .map_err(|error| CommandError::ToolFailed(format!("resolve workspace root: {error}")))?;
+    if !crate::path_safety::is_within(
+        &crate::path_safety::normalize(&target.to_string_lossy()),
+        &crate::path_safety::normalize(&canonical_root.to_string_lossy()),
+    ) || !target.is_file() {
+        return Err(CommandError::ToolFailed(
+            "default app may only open a real file inside this session's authorized workspace".to_string(),
+        ));
+    }
+    Ok(target)
+}
+
+#[tauri::command(async)]
+pub fn open_workspace_file_default(
+    paths: State<'_, CodeDwellerPaths>,
+    state: State<'_, CodeModeState>,
+    path: String,
+    session_id: Option<String>,
+) -> CommandResult<()> {
+    let root = read_only_root(&paths, &state, session_id.as_deref())?;
+    let target = authorized_external_workspace_file(&root, &path)?;
+    tauri_plugin_opener::open_path(target.to_string_lossy().as_ref(), None::<&str>)
+        .map_err(|error| CommandError::ToolFailed(format!("open workspace file in default app: {error}")))
+}
+
 #[tauri::command]
 pub fn get_edit_policy(
     state: State<'_, CodeModeState>,
@@ -1056,23 +1150,15 @@ pub fn read_workspace_file(
     })
 }
 
-/// Reads a produced artifact by absolute path for the Artifacts-card preview.
-///
-/// Unlike `read_workspace_file`, this is deliberately NOT bound to the selected
-/// code-mode workspace root: deliverables live under the agentic output root
-/// (`the_cave`) or, for `source_root_write` tasks, under the source root — and
-/// either can sit outside a user-chosen workspace root, which is exactly the
-/// case where the in-card preview used to fail with "Preview unavailable".
-///
-/// Reads stay confined to those two app-owned output roots. Arbitrary absolute
-/// paths are rejected, so this widens the preview to the run's own output
-/// without opening a general "read any file" surface.
+/// Preview a produced artifact scoped to the session that owns its card.
+/// A persisted session project may live outside the app's own output folders.
 #[tauri::command(async)]
 pub fn read_output_artifact(
     paths: State<'_, CodeDwellerPaths>,
     path: String,
+    session_id: Option<String>,
 ) -> CommandResult<WorkspaceFileContent> {
-    let target = artifact_within_output_roots(&paths, &path)?;
+    let target = artifact_within_output_roots(&paths, &path, session_id.as_deref())?;
     let metadata = fs::metadata(&target)
         .map_err(|error| CommandError::ToolFailed(format!("read artifact metadata: {error}")))?;
     let label = target.to_string_lossy().replace('\\', "/");
@@ -1103,23 +1189,38 @@ pub fn read_output_artifact(
     })
 }
 
-/// Canonicalizes an absolute artifact path and confirms it lives inside one of
-/// the app-owned output roots (`the_cave` or the source root). Rejects relative
-/// paths, missing files, and anything outside those roots.
-fn artifact_within_output_roots(paths: &CodeDwellerPaths, path: &str) -> CommandResult<PathBuf> {
+/// Require durable session ownership before previewing a file. The frontend's
+/// workspace root and the transient code-mode picker are never authorization.
+fn artifact_within_output_roots(
+    paths: &CodeDwellerPaths,
+    path: &str,
+    session_id: Option<&str>,
+) -> CommandResult<PathBuf> {
+    let session_id = session_id.filter(|id| !id.trim().is_empty()).ok_or_else(|| {
+        CommandError::ToolFailed("artifact preview requires an owning sessionId".to_string())
+    })?;
+    let session = crate::sessions::read_session_workspace_state(paths, session_id)?
+        .ok_or_else(|| CommandError::ToolFailed("artifact preview session does not exist".to_string()))?;
     let candidate = PathBuf::from(path);
     if !candidate.is_absolute() {
         return Err(CommandError::ToolFailed(
             "artifact path must be absolute".to_string(),
         ));
     }
-    // Deliverables exist on disk, so canonicalize the file itself — this also
-    // collapses any `..` before the containment check (SEC-PATHSAFE-001).
+    // Canonicalize both sides: an artifact symlink or junction pointing beyond
+    // an authorized root must fail the final containment test.
     let canonical = candidate
         .canonicalize()
         .map_err(|error| CommandError::ToolFailed(format!("resolve artifact: {error}")))?;
     let normalized_target = crate::path_safety::normalize(&canonical.to_string_lossy());
-    for root in [&paths.the_cave, &paths.source_root] {
+    let project_root = session
+        .workspace_root
+        .as_deref()
+        .and_then(crate::sessions::canonical_session_root);
+    for root in [Some(&paths.the_cave), Some(&paths.source_root), project_root.as_ref()]
+        .into_iter()
+        .flatten()
+    {
         let Ok(canonical_root) = root.canonicalize() else {
             continue;
         };
@@ -1131,8 +1232,240 @@ fn artifact_within_output_roots(paths: &CodeDwellerPaths, path: &str) -> Command
         }
     }
     Err(CommandError::ToolFailed(
-        "artifact is outside the run output roots".to_string(),
+        "artifact is outside this session's authorized project and app output roots".to_string(),
     ))
+}
+
+/// Read-only citation preview for a path in a folder explicitly granted as an
+/// additional writable root to this Main session. This is not a general file
+/// reader: it never searches by basename and cannot read a sibling session's
+/// roots. Primary-workspace citations use read_workspace_file instead.
+#[tauri::command(async)]
+pub fn read_additional_citation_file(
+    paths: State<'_, CodeDwellerPaths>,
+    session_id: String,
+    path: String,
+) -> CommandResult<WorkspaceFileContent> {
+    // Reuse the durable Main-session gate; a worker/session string does not
+    // confer another session's additional-root authority.
+    crate::tracked_folders::list_for_main(&paths, &session_id)?;
+    let roots = crate::path_authority::list_additional_roots(&session_id);
+    let canonical_file = authorized_added_citation_target(&path, &roots)?;
+    let metadata = fs::metadata(&canonical_file).map_err(|error| {
+        CommandError::ToolFailed(format!("Citation file metadata: {error}"))
+    })?;
+    if !metadata.is_file() {
+        return Err(CommandError::ToolFailed("Citation does not point to a file".to_string()));
+    }
+    if metadata.len() > MAX_WORKSPACE_PREVIEW_BYTES {
+        return Ok(WorkspaceFileContent {
+            path,
+            content: String::new(),
+            read_only: true,
+            too_large: true,
+            size_bytes: metadata.len(),
+            limit_bytes: MAX_WORKSPACE_PREVIEW_BYTES,
+            message: Some("File too large for the citation viewer".to_string()),
+        });
+    }
+    let content = fs::read_to_string(&canonical_file).map_err(|error| {
+        CommandError::ToolFailed(format!("Read cited file: {error}"))
+    })?;
+    Ok(WorkspaceFileContent {
+        path,
+        content,
+        read_only: true,
+        too_large: false,
+        size_bytes: metadata.len(),
+        limit_bytes: MAX_WORKSPACE_PREVIEW_BYTES,
+        message: None,
+    })
+}
+
+/// Read a citation that the HUMAN explicitly clicked in a message, including
+/// a delegated run's report. This is a read-only Files viewer command, never
+/// an agent tool or a grant to the run that authored the citation. The file
+/// must be inside the originating session's project, its Main parent's
+/// project, or one of the user's existing Main-authorized folder roots.
+/// The source->Main relationship is read from durable session state, not a
+/// caller-provided parent ID or a model-authored citation.
+#[tauri::command(async)]
+pub fn read_user_citation_file(
+    paths: State<'_, CodeDwellerPaths>,
+    state: State<'_, CodeModeState>,
+    source_session_id: String,
+    path: String,
+) -> CommandResult<WorkspaceFileContent> {
+    let file = user_citation_target(&paths, &state, &source_session_id, &path)?;
+    let metadata = fs::metadata(&file).map_err(|error| {
+        CommandError::ToolFailed(format!("Read cited file metadata: {error}"))
+    })?;
+    if !metadata.is_file() {
+        return Err(CommandError::ToolFailed("Citation does not point to a file".into()));
+    }
+    if metadata.len() > MAX_WORKSPACE_PREVIEW_BYTES {
+        return Ok(WorkspaceFileContent {
+            path, content: String::new(), read_only: true, too_large: true,
+            size_bytes: metadata.len(), limit_bytes: MAX_WORKSPACE_PREVIEW_BYTES,
+            message: Some("File too large for the read-only citation viewer".into()),
+        });
+    }
+    let content = fs::read_to_string(&file)
+        .map_err(|error| CommandError::ToolFailed(format!("Read cited file: {error}")))?;
+    Ok(WorkspaceFileContent {
+        path, content, read_only: true, too_large: false,
+        size_bytes: metadata.len(), limit_bytes: MAX_WORKSPACE_PREVIEW_BYTES,
+        message: None,
+    })
+}
+
+/// A human's Files context-menu action uses the same user-viewing boundary
+/// as clicking a citation. It does not execute under a delegated agent's
+/// workspace grants or expose arbitrary paths to the agent tool registry.
+#[tauri::command]
+pub fn act_on_user_citation_file(
+    paths: State<'_, CodeDwellerPaths>,
+    state: State<'_, CodeModeState>,
+    source_session_id: String,
+    path: String,
+    action: String,
+) -> CommandResult<()> {
+    let file = user_citation_target(&paths, &state, &source_session_id, &path)?;
+    if !file.is_file() {
+        return Err(CommandError::ToolFailed("Citation does not point to a file".into()));
+    }
+    match action.as_str() {
+        "reveal" => {
+            #[cfg(target_os = "windows")]
+            Command::new("explorer").arg("/select,").arg(&file).spawn()
+                .map_err(|error| CommandError::ToolFailed(format!("reveal cited file in Explorer: {error}")))?;
+            #[cfg(target_os = "macos")]
+            Command::new("open").arg("-R").arg(&file).spawn()
+                .map_err(|error| CommandError::ToolFailed(format!("reveal cited file in Finder: {error}")))?;
+            #[cfg(all(unix, not(target_os = "macos")))]
+            Command::new("xdg-open").arg(file.parent().unwrap_or_else(|| Path::new("/"))).spawn()
+                .map_err(|error| CommandError::ToolFailed(format!("reveal cited file: {error}")))?;
+        }
+        "open-default" => tauri_plugin_opener::open_path(file.to_string_lossy().as_ref(), None::<&str>)
+            .map_err(|error| CommandError::ToolFailed(format!("open cited file in default app: {error}")))?,
+        _ => return Err(CommandError::ToolFailed("Unsupported user citation action".into())),
+    }
+    Ok(())
+}
+
+fn user_citation_target(
+    paths: &CodeDwellerPaths,
+    state: &CodeModeState,
+    source_session_id: &str,
+    raw_path: &str,
+) -> CommandResult<PathBuf> {
+    let requested = PathBuf::from(raw_path);
+    if !requested.is_absolute() {
+        return Err(CommandError::ToolFailed("User citation viewer requires an explicit absolute file path".into()));
+    }
+    let main_id = crate::sessions::citation_viewer_main_session(paths, source_session_id)?;
+    let canonical_file = requested.canonicalize()
+        .map_err(|error| CommandError::ToolFailed(format!("Cited file is unavailable: {error}")))?;
+    let authorized_by_root = |root: &Path| root.canonicalize().ok().is_some_and(|canonical_root| {
+        crate::path_safety::contains(&canonical_root, &canonical_file)
+    });
+
+    // A user viewing a private worker's own source is not subject to that
+    // worker's execution policy. The user sees its read-only file preview.
+    if read_only_root(paths, state, Some(source_session_id))
+        .ok().is_some_and(|root| authorized_by_root(&root))
+        || (main_id != source_session_id && read_only_root(paths, state, Some(&main_id))
+            .ok().is_some_and(|root| authorized_by_root(&root)))
+    {
+        return Ok(canonical_file);
+    }
+    // User-added folders are intentionally Main-owned; resolve against that
+    // approval after establishing the durable source->Main relationship.
+    if crate::tracked_folders::read_roots_for_main(paths, &main_id)?
+        .iter().any(|root| authorized_by_root(root))
+    {
+        return Ok(canonical_file);
+    }
+    if authorized_added_citation_target(raw_path, &crate::path_authority::list_additional_roots(&main_id))
+        .is_ok()
+    {
+        return Ok(canonical_file);
+    }
+    Err(CommandError::ToolFailed(
+        "Cited file is outside the user's authorized viewing folders".into(),
+    ))
+}
+
+/// OS actions on an explicit absolute citation must pass the same owning Main
+/// session and canonical added-folder checks as read_additional_citation_file.
+/// A short filename or an arbitrary absolute path cannot authorize an action.
+#[tauri::command]
+pub fn act_on_additional_citation_file(
+    paths: State<'_, CodeDwellerPaths>,
+    session_id: String,
+    path: String,
+    action: String,
+) -> CommandResult<()> {
+    crate::tracked_folders::list_for_main(&paths, &session_id)?;
+    let roots = crate::path_authority::list_additional_roots(&session_id);
+    let file = authorized_added_citation_target(&path, &roots)?;
+    if !file.is_file() {
+        return Err(CommandError::ToolFailed("Citation does not point to a file".into()));
+    }
+    match action.as_str() {
+        "reveal" => {
+            #[cfg(target_os = "windows")]
+            Command::new("explorer").arg("/select,").arg(&file).spawn()
+                .map_err(|error| CommandError::ToolFailed(format!("reveal cited file in Explorer: {error}")))?;
+            #[cfg(target_os = "macos")]
+            Command::new("open").arg("-R").arg(&file).spawn()
+                .map_err(|error| CommandError::ToolFailed(format!("reveal cited file in Finder: {error}")))?;
+            #[cfg(all(unix, not(target_os = "macos")))]
+            Command::new("xdg-open").arg(file.parent().unwrap_or_else(|| std::path::Path::new("/"))).spawn()
+                .map_err(|error| CommandError::ToolFailed(format!("reveal cited file: {error}")))?;
+        }
+        "open-default" => tauri_plugin_opener::open_path(file.to_string_lossy().as_ref(), None::<&str>)
+            .map_err(|error| CommandError::ToolFailed(format!("open cited file in default app: {error}")))?,
+        _ => return Err(CommandError::ToolFailed("Unsupported citation file action".into())),
+    }
+    Ok(())
+}
+
+fn authorized_added_citation_target(
+    path: &str,
+    roots: &[crate::path_authority::AdditionalWritableRoot],
+) -> CommandResult<PathBuf> {
+    let requested = PathBuf::from(path);
+    if !requested.is_absolute() {
+        return Err(CommandError::ToolFailed("Citation needs an absolute path in an added folder".to_string()));
+    }
+    let requested_identity = crate::path_safety::normalize(&path);
+    let mut authorized = roots.iter().filter(|root| {
+        crate::path_safety::is_within(&requested_identity, &crate::path_safety::normalize(&root.path))
+    }).collect::<Vec<_>>();
+    authorized.sort_by(|a, b| b.path.len().cmp(&a.path.len()));
+    if authorized.is_empty() ||
+        (authorized.len() > 1 && authorized[0].path.len() == authorized[1].path.len()) {
+        return Err(CommandError::ToolFailed("Citation does not identify a unique authorized added folder".to_string()));
+    }
+    let root = PathBuf::from(&authorized[0].path);
+    let canonical_root = root.canonicalize().map_err(|error| {
+        CommandError::ToolFailed(format!("Citation folder is unavailable: {error}"))
+    })?;
+    if crate::path_safety::normalize(&canonical_root.to_string_lossy())
+        != crate::path_safety::normalize(&authorized[0].path) {
+        return Err(CommandError::ToolFailed("Citation folder identity changed since approval".to_string()));
+    }
+    let canonical_file = requested.canonicalize().map_err(|error| {
+        CommandError::ToolFailed(format!("Citation file is unavailable: {error}"))
+    })?;
+    if !crate::path_safety::is_within(
+        &crate::path_safety::normalize(&canonical_file.to_string_lossy()),
+        &crate::path_safety::normalize(&canonical_root.to_string_lossy()),
+    ) {
+        return Err(CommandError::ToolFailed("Citation points outside its authorized folder".to_string()));
+    }
+    Ok(canonical_file)
 }
 
 #[tauri::command]
@@ -1745,18 +2078,83 @@ pub fn workspace_git_diff(
     paths: State<'_, CodeDwellerPaths>,
     state: State<'_, CodeModeState>,
     scope: GitDiffScope,
+    view: Option<GitDiffView>,
+    commit_oid: Option<String>,
     max_bytes: Option<u64>,
     cursor: Option<String>,
     session_id: Option<String>,
 ) -> CommandResult<WorkspaceGitDiff> {
     let root = read_only_root(&paths, &state, session_id.as_deref())?;
-    git_diff_page_for_scope(
+    git_diff_page_for_scope_view(
         &root,
         &scope,
         max_bytes.map(|value| value as usize),
         cursor.as_deref(),
         &[],
+        view.unwrap_or(GitDiffView::Uncommitted),
+        commit_oid.as_deref(),
     )
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitReviewedFile {
+    pub path: String,
+    pub revision: String,
+    pub content_hash: String,
+    pub review_receipt: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitFileReview {
+    pub path: String,
+    pub revision: String,
+    pub content_hash: String,
+    pub review_receipt: String,
+    pub diff: String,
+    pub include_unstaged: bool,
+}
+
+// The content hash is not an authorization token: a caller who can read a
+// workspace file could calculate it. Bind each exact review preview to a
+// process-secret receipt which the commit boundary can independently verify.
+// The UI still requires an explicit Approve click, and commit remains subject
+// to the existing Git permission broker.
+fn git_review_receipt(session_id: &str, path: &str, revision: &str, content_hash: &str, include_unstaged: bool) -> String {
+    let secret = GIT_REVIEW_RECEIPT_SECRET.get_or_init(|| uuid::Uuid::new_v4().into_bytes());
+    let mut hash = Sha256::new();
+    for value in [session_id, path, revision, content_hash] {
+        hash.update((value.len() as u64).to_be_bytes());
+        hash.update(value.as_bytes());
+    }
+    hash.update([u8::from(include_unstaged)]);
+    // Secret is last, avoiding length-extension of a known prefix.
+    hash.update(secret);
+    format!("{:x}", hash.finalize())
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitRecentCommit {
+    oid: String,
+    subject: String,
+}
+
+#[tauri::command(async)]
+pub fn workspace_git_recent_commits(
+    paths: State<'_, CodeDwellerPaths>,
+    state: State<'_, CodeModeState>,
+    session_id: Option<String>,
+) -> CommandResult<Vec<GitRecentCommit>> {
+    let root = read_only_root(&paths, &state, session_id.as_deref())?;
+    let raw = run_git_checked(&root, &["log", "-n", "30", "--format=%H%x09%s"])
+        .map_err(CommandError::GitFailed)?;
+    Ok(raw.lines().filter_map(|line| {
+        let (oid, subject) = line.split_once('\t')?;
+        (oid.len() >= 40 && oid.chars().all(|c| c.is_ascii_hexdigit()))
+            .then(|| GitRecentCommit { oid: oid.to_string(), subject: subject.to_string() })
+    }).collect())
 }
 
 #[tauri::command(async)]
@@ -1772,6 +2170,125 @@ pub fn workspace_git_action_state(
     git_action_state_for_session(&paths, &session_id, &root)
 }
 
+fn git_review_content_hash(root: &Path, path: &str, include_unstaged: bool) -> CommandResult<String> {
+    path_inside_root(root, path)?;
+    if !include_unstaged {
+        let status = run_git_checked(root, &["ls-files", "--stage", "--", &literal_git_pathspec(path)])
+            .map_err(CommandError::GitFailed)?;
+        if !status.is_empty() {
+            let entries = status.lines().collect::<Vec<_>>();
+            let mode = entries.first().and_then(|line| line.split_whitespace().next());
+            if entries.len() != 1 || !matches!(mode, Some("100644" | "100755")) {
+                return Err(CommandError::GitFailed(
+                    "This staged file is a symlink, submodule, or unresolved entry. Review it in your Git client.".to_string()));
+            }
+        }
+    }
+    let bytes = if include_unstaged {
+        match fs::symlink_metadata(root.join(path)) {
+            Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() =>
+                Some(fs::read(root.join(path)).map_err(|err| CommandError::GitFailed(err.to_string()))?),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+            _ => return Err(CommandError::GitFailed(
+                "Only ordinary files and file deletions can be approved in this review.".to_string())),
+        }
+    } else {
+        let mut git = crate::host_git::command(root).map_err(CommandError::GitFailed)?;
+        let output = git.args(["show", &format!(":{path}")])
+            .output().map_err(|err| CommandError::GitFailed(err.to_string()))?;
+        output.status.success().then_some(output.stdout)
+    };
+    let mut hash = Sha256::new();
+    hash.update(path.as_bytes());
+    hash.update([0]);
+    if let Some(bytes) = bytes {
+        hash.update([1]);
+        hash.update(bytes);
+    } else {
+        hash.update([0]);
+    }
+    Ok(format!("{:x}", hash.finalize()))
+}
+
+fn git_patch_has_binary_record(diff: &str) -> bool {
+    // These are Git-generated patch records, not arbitrary substrings of
+    // source code. An added or unchanged source line is always prefixed by
+    // '+' or ' ', so it must not be mistaken for binary patch metadata.
+    diff.lines().any(|line| line.starts_with("Binary files ") && line.ends_with(" differ")
+        || line == "GIT binary patch")
+}
+
+fn git_file_review_for_session(
+    paths: &CodeDwellerPaths,
+    session_id: &str,
+    root: &Path,
+    path: &str,
+    include_unstaged: bool,
+    expected_revision: &str,
+) -> CommandResult<GitFileReview> {
+    const MAX_REVIEW_DIFF_BYTES: u64 = 2 * 1024 * 1024;
+    let state = match recent_git_review_state(root, session_id, expected_revision) {
+        Some(state) => state,
+        None => git_action_state_for_session(paths, session_id, root)?,
+    };
+    ensure_git_action_revision(&state, expected_revision)?;
+    if !state.files.iter().chain(&state.review_required_files).chain(&state.excluded_files)
+        .any(|file| file.path == path && (file.staged || include_unstaged && file.unstaged))
+    {
+        return Err(CommandError::GitFailed("That file is not in the selected Git change scope.".to_string()));
+    }
+    path_inside_root(root, path)?;
+    if state.status.head_oid.is_some() && !git_tree_entry_is_regular_or_missing(root, "HEAD", path)? {
+        return Err(CommandError::GitFailed("This change uses a special Git entry. Review it in your Git client.".to_string()));
+    }
+    let view = if include_unstaged { GitDiffView::Uncommitted } else { GitDiffView::Staged };
+    let (_, candidates) = git_diff_file_descriptors_view(root, Some(path), &[], true, view, None)
+        .map_err(CommandError::GitFailed)?;
+    let candidate = candidates.iter().find(|candidate| candidate.path == path)
+        .ok_or_else(|| CommandError::GitFailed("The selected file's Git diff is unavailable.".to_string()))?;
+    let head = state.status.head_oid.as_deref().unwrap_or("(initial)");
+    let materialized = materialize_git_diff_view(root, candidate, head, view)
+        .map_err(CommandError::GitFailed)?;
+    if materialized.total_bytes > MAX_REVIEW_DIFF_BYTES {
+        return Err(CommandError::GitFailed(
+            "This file's diff is too large for the built-in exact review. Use your Git client for this change.".to_string()));
+    }
+    let diff = fs::read_to_string(materialized.file.path())
+        .map_err(|err| CommandError::GitFailed(format!("Cannot display this Git diff: {err}")))?;
+    if diff.trim().is_empty() || git_patch_has_binary_record(&diff) {
+        return Err(CommandError::GitFailed(
+            "This file has no reviewable text diff. Review binary or special changes in your Git client.".to_string()));
+    }
+    // An exact preview does not mutate or authorize a Git commit. Recheck its
+    // bytes after materializing the diff; the commit command independently
+    // validates the full fresh Git revision and all provenance constraints.
+    let content_hash = git_review_content_hash(root, path, include_unstaged)?;
+    if candidate.identity.as_ref().is_some_and(|identity| include_unstaged
+        && fs::read(root.join(path)).ok()
+            .is_some_and(|bytes| format!("{:x}", Sha256::digest(bytes)) != identity.sha256)) {
+        return Err(CommandError::GitFailed(
+            "File changed while opening its exact Git diff. Refresh the dialog.".to_string()));
+    }
+    Ok(GitFileReview {
+        path: path.to_string(), revision: expected_revision.to_string(),
+        review_receipt: git_review_receipt(session_id, path, expected_revision, &content_hash, include_unstaged),
+        content_hash, diff, include_unstaged,
+    })
+}
+
+#[tauri::command(async)]
+pub fn workspace_git_review_file(
+    paths: State<'_, CodeDwellerPaths>,
+    state: State<'_, CodeModeState>,
+    session_id: String,
+    path: String,
+    include_unstaged: bool,
+    expected_revision: String,
+) -> CommandResult<GitFileReview> {
+    let root = read_only_root(&paths, &state, Some(&session_id))?;
+    git_file_review_for_session(&paths, &session_id, &root, &path, include_unstaged, &expected_revision)
+}
+
 #[tauri::command]
 pub async fn workspace_git_commit(
     app: AppHandle,
@@ -1781,6 +2298,9 @@ pub async fn workspace_git_commit(
     message: String,
     include_unstaged: bool,
     expected_revision: String,
+    reviewed_paths: Vec<String>,
+    reviewed_files: Vec<GitReviewedFile>,
+    selected_automatic: Option<Vec<String>>,
 ) -> CommandResult<WorkspaceGitStatus> {
     if session_id.trim().is_empty() {
         return Err(CommandError::ToolFailed("session id is required".to_string()));
@@ -1793,13 +2313,20 @@ pub async fn workspace_git_commit(
 
     let _mutation_lease = code_mode_mutation_lease(&paths, Some(&session_id), &root)?;
     let mut source_mutation_epoch = begin_code_mode_source_mutation(&paths, Some(&session_id), &root)?;
-    let status = git_commit_for_session(
+    if !reviewed_paths.is_empty() {
+        return Err(CommandError::GitFailed(
+            "Open each review-required file's exact diff and approve it before committing.".to_string()));
+    }
+    let status = git_commit_for_session_with_review(
         &paths,
         &session_id,
         &root,
         &message,
         include_unstaged,
         &expected_revision,
+        &reviewed_paths,
+        &reviewed_files,
+        selected_automatic.as_deref(),
     )?;
     source_mutation_epoch.close()?;
     if let Err(error) = crate::tool_loop::invalidate_validation_after_mutation(&paths, &root, "workspace_git_commit") {
@@ -1929,6 +2456,7 @@ pub async fn workspace_git_create_pr(
     base_branch: String,
     title: String,
     expected_revision: String,
+    body: Option<String>,
 ) -> CommandResult<WorkspaceGitPrResult> {
     if session_id.trim().is_empty() {
         return Err(CommandError::ToolFailed("session id is required".to_string()));
@@ -1951,6 +2479,8 @@ pub async fn workspace_git_create_pr(
             "PR title must be one non-empty line.".to_string(),
         ));
     }
+    let body = body.unwrap_or_default();
+    validate_pr_publication_text(title, &body)?;
 
     let root = require_root(&paths, &state, Some(&session_id))?;
     let reviewed = git_action_state_for_session(&paths, &session_id, &root)?;
@@ -1977,8 +2507,15 @@ pub async fn workspace_git_create_pr(
 
     let reviewed_title = serde_json::to_string(title)
         .map_err(|error| CommandError::GitFailed(error.to_string()))?;
+    // Do not place the potentially private PR body in the permission log.
+    // The authorization classifier sees valid gh syntax containing only a
+    // digest placeholder. Actual bytes are reviewed in the UI and independently
+    // confirmed by the native publication dialog below.
+    let body_sha256 = format!("{:x}", Sha256::digest(body.as_bytes()));
+    let classified_body = serde_json::to_string(&format!("sha256:{body_sha256}"))
+        .map_err(|error| CommandError::GitFailed(error.to_string()))?;
     let permission_command = format!(
-        "gh pr create --repo {repository} --base {base_branch} --head {} --title {reviewed_title}",
+        "gh pr create --repo {repository} --base {base_branch} --head {} --title {reviewed_title} --body {classified_body}",
         target.source_branch
     );
     crate::tools::authorize_workspace_git_action(
@@ -2023,6 +2560,29 @@ pub async fn workspace_git_create_pr(
         ));
     }
 
+    // UI approval reviews all outbound bytes. This independent native
+    // confirmation cannot be silently skipped by session-wide grants.
+    let confirmed = app.dialog()
+        .message(format!(
+            "Publish this pull request to {repository}?\n\nTitle: {title}\nBase: {base_branch}\nHead: {}\nSource commit: {source_oid}\nBody SHA-256: {body_sha256}\n\nReview the complete description and selected files in the Commit / Push / PR dialog before confirming.",
+            target.source_branch
+        ))
+        .title("Confirm GitHub pull request publication")
+        .buttons(MessageDialogButtons::OkCancel)
+        .blocking_show();
+    if !confirmed {
+        return Err(CommandError::PermissionFailed(
+            "Pull request publication cancelled by user.".into()
+        ));
+    }
+
+    let mut body_file = tempfile::NamedTempFile::new()
+        .map_err(|error| CommandError::GitFailed(format!("Prepare PR description: {error}")))?;
+    body_file.write_all(body.as_bytes())
+        .map_err(|error| CommandError::GitFailed(format!("Write PR description: {error}")))?;
+    body_file.flush()
+        .map_err(|error| CommandError::GitFailed(format!("Flush PR description: {error}")))?;
+    let body_file_path = body_file.path().to_string_lossy().into_owned();
     let mut command = github_cli_command(&root)?;
     // PR creation is fully specified by explicit GitHub arguments and the
     // branch has already been proven published at the reviewed OID. Do not
@@ -2039,8 +2599,8 @@ pub async fn workspace_git_create_pr(
         &target.source_branch,
         "--title",
         title,
-        "--body",
-        "",
+        "--body-file",
+        &body_file_path,
     ]);
     let output = command
         .output()
@@ -2073,14 +2633,186 @@ pub async fn workspace_git_create_pr(
     })
 }
 
+fn validate_pr_publication_text(title: &str, body: &str) -> CommandResult<()> {
+    if title.trim().is_empty() || title.contains('\n') || title.contains('\r') || title.contains('\0') {
+        return Err(CommandError::GitFailed("PR title must be one non-empty line.".into()));
+    }
+    if body.len() > 64 * 1024 {
+        return Err(CommandError::GitFailed(
+            "PR description exceeds the 64 KiB publishing limit.".to_string(),
+        ));
+    }
+    if title.contains("{{secret:") || body.contains("{{secret:")
+        || crate::secret_sanitizer::detect(title).has_secret()
+        || crate::secret_sanitizer::detect(body).has_secret()
+    {
+        return Err(CommandError::GitFailed(
+            "The PR title or description contains secret-shaped content or an unresolved secret handle. Review and sanitize it before publishing.".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// A separate issue submission path: an issue doesn't require selecting a Git
+/// project, staging files or creating a branch. The destination is explicit.
+#[tauri::command]
+pub async fn github_create_issue(
+    app: AppHandle,
+    paths: State<'_, CodeDwellerPaths>,
+    session_id: String,
+    repository: String,
+    title: String,
+    body: String,
+) -> CommandResult<WorkspaceGitPrResult> {
+    if session_id.trim().is_empty() {
+        return Err(CommandError::GitFailed("Issue submission requires an owning session.".into()));
+    }
+    let repository = repository.trim();
+    if !valid_github_repository(repository) {
+        return Err(CommandError::GitFailed(
+            "Enter the exact GitHub owner/repository destination for the Code Dweller issue.".into()
+        ));
+    }
+    validate_pr_publication_text(&title, &body)?;
+    if title.trim().len() > 256 || body.trim().is_empty() {
+        return Err(CommandError::GitFailed(
+            "Issue title must be at most 256 characters and the issue description cannot be empty.".into()
+        ));
+    }
+    let root = &paths.source_root;
+    if !github_cli_authenticated(root) {
+        return Err(CommandError::GitFailed(
+            "GitHub CLI must be installed and authenticated before publishing an issue.".into()
+        ));
+    }
+    let digest = format!("{:x}", Sha256::digest(format!("{repository}\0{title}\0{body}").as_bytes()));
+    // Unlike ordinary session permissions, this native dialog cannot be
+    // bypassed by standing Autonomous/FAFO grants. The UI shows full content.
+    let accepted = app.dialog()
+        .message(format!(
+            "Publish this reviewed Code Dweller issue to {repository}?\n\nTitle: {title}\nPayload SHA-256: {digest}\n\nThe complete description must be reviewed in the submission window before continuing."
+        ))
+        .title("Confirm GitHub issue publication")
+        .buttons(MessageDialogButtons::OkCancel)
+        .blocking_show();
+    if !accepted {
+        return Err(CommandError::PermissionFailed("Issue publication cancelled by user.".into()));
+    }
+    let mut body_file = tempfile::NamedTempFile::new()
+        .map_err(|error| CommandError::GitFailed(format!("Prepare issue description: {error}")))?;
+    body_file.write_all(body.as_bytes())
+        .map_err(|error| CommandError::GitFailed(format!("Write issue description: {error}")))?;
+    body_file.flush()
+        .map_err(|error| CommandError::GitFailed(format!("Flush issue description: {error}")))?;
+    let path = body_file.path().to_string_lossy().into_owned();
+    let output = github_cli_command(root)?
+        .current_dir(std::env::temp_dir())
+        .args(["issue", "create", "--repo", repository, "--title", &title, "--body-file", &path])
+        .output()
+        .map_err(|error| CommandError::GitFailed(format!("Create issue: {error}")))?;
+    if !output.status.success() {
+        let detail = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        return Err(CommandError::GitFailed(if detail.is_empty() {
+            "GitHub CLI did not create the issue.".into()
+        } else { detail }));
+    }
+    let url = String::from_utf8_lossy(&output.stdout).lines()
+        .map(str::trim)
+        .find(|line| valid_github_issue_url(repository, line))
+        .ok_or_else(|| CommandError::GitFailed(
+            "GitHub CLI reported success without a matching issue URL; check the repository before retrying.".into()
+        ))?
+        .to_owned();
+    Ok(WorkspaceGitPrResult {
+        url,
+        repository: repository.into(),
+        base_branch: String::new(),
+        head_branch: String::new(),
+    })
+}
+
+fn valid_github_repository(repository: &str) -> bool {
+    let mut parts = repository.split('/');
+    let (Some(owner), Some(name), None) = (parts.next(), parts.next(), parts.next()) else { return false };
+    // No URLs, control characters, flags, additional path segments or shell
+    // metacharacters. Validation is still worthwhile with argument-array exec.
+    let valid = |component: &str| !component.is_empty() && component.len() <= 100
+        && !component.starts_with('-') && !component.ends_with('.')
+        && component.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.');
+    valid(owner) && valid(name) && name != "." && name != ".."
+}
+
+fn valid_github_issue_url(repository: &str, url: &str) -> bool {
+    // GitHub canonicalizes owner/repo casing. Exact-case URL checks could
+    // report a *successfully created* issue as failed, causing duplicate
+    // publication when a user retries.
+    let prefix = format!("https://github.com/{repository}/issues/");
+    url.get(..prefix.len()).is_some_and(|start| start.eq_ignore_ascii_case(&prefix))
+        && url.get(prefix.len()..).is_some_and(|number| {
+            !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())
+        })
+}
+
+#[cfg(test)]
+mod github_issue_submission_tests {
+    use super::{valid_github_repository, valid_github_issue_url, validate_pr_publication_text};
+    #[test]
+    fn requires_an_unambiguous_hosted_repository() {
+        for invalid in ["", "repo", "../repo", "a/b/c", "a/../b", "--repo/x", "https://github.com/a/b", "a/b space"] {
+            assert!(!valid_github_repository(invalid), "{invalid}");
+        }
+        assert!(valid_github_repository("owner/code-dweller"));
+        assert!(validate_pr_publication_text("Bug report", "Reproduction unknown").is_ok());
+        assert!(validate_pr_publication_text("Bug report", "{{secret:ref-123}}").is_err());
+    }
+    #[test]
+    fn canonical_github_casing_does_not_turn_success_into_an_error() {
+        assert!(valid_github_issue_url(
+            "agentic-caveman/code-dweller",
+            "https://github.com/Agentic-Caveman/Code-Dweller/issues/17"
+        ));
+        assert!(!valid_github_issue_url(
+            "agentic-caveman/code-dweller",
+            "https://github.com/Agentic-Caveman/other-repo/issues/17"
+        ));
+        assert!(!valid_github_issue_url(
+            "agentic-caveman/code-dweller",
+            "https://github.com/Agentic-Caveman/Code-Dweller/issues/not-a-number"
+        ));
+    }
+}
+
+#[cfg(test)]
+mod pr_publication_text_tests {
+    use super::validate_pr_publication_text;
+
+    #[test]
+    fn benign_structured_body_can_be_published() {
+        assert!(validate_pr_publication_text(
+            "Fix task state",
+            "## Summary\nFixed state tracking.\n\n<!-- code-dweller-contribution:v1 -->\n```json\n{}\n```"
+        ).is_ok());
+    }
+
+    #[test]
+    fn refuses_unresolved_secrets_and_oversize_body() {
+        assert!(validate_pr_publication_text("Fix task state", "token: {{secret:ref-1234}}").is_err());
+        assert!(validate_pr_publication_text("Fix task state", "a".repeat(64 * 1024 + 1).as_str()).is_err());
+        assert!(validate_pr_publication_text("Bad\ntitle", "").is_err());
+    }
+}
+
 #[tauri::command(async)]
 pub fn workspace_git_status(
     paths: State<'_, CodeDwellerPaths>,
     state: State<'_, CodeModeState>,
     session_id: Option<String>,
-) -> CommandResult<WorkspaceGitStatus> {
+) -> CommandResult<Option<WorkspaceGitStatus>> {
     let root = read_only_root(&paths, &state, session_id.as_deref())?;
-    git_status_for_root(&root)
+    if !passive_git_available(&root)? {
+        return Ok(None);
+    }
+    git_status_for_root(&root).map(Some)
 }
 
 #[tauri::command(async)]
@@ -2088,9 +2820,12 @@ pub fn workspace_git_branches(
     paths: State<'_, CodeDwellerPaths>,
     state: State<'_, CodeModeState>,
     session_id: Option<String>,
-) -> CommandResult<WorkspaceGitBranches> {
+) -> CommandResult<Option<WorkspaceGitBranches>> {
     let root = read_only_root(&paths, &state, session_id.as_deref())?;
-    git_branches_for_root(&root)
+    if !passive_git_available(&root)? {
+        return Ok(None);
+    }
+    git_branches_for_root(&root).map(Some)
 }
 
 #[tauri::command]
@@ -2383,6 +3118,19 @@ fn read_only_root(
     };
     let legacy = legacy_chosen_root_for_session(paths, state, session_id);
     let legacy_text = legacy.as_ref().map(|root| root.to_string_lossy().to_string());
+    // Just Chatting has no registered project, but its read-only browser must
+    // still use the app-owned cave rather than falling back to source_root.
+    // Preserve any authoritative isolated assignment when one exists.
+    let unassigned_root = || {
+        if matches!(
+            crate::sessions::session_workspace_selection(paths, session_id),
+            Ok(crate::sessions::WorkspaceSelection::JustChatting)
+        ) {
+            paths.the_cave.clone()
+        } else {
+            legacy.clone().unwrap_or_else(|| paths.source_root.clone())
+        }
+    };
     match crate::workspace_assignment::resolve_effective_workspace(
         paths,
         session_id,
@@ -2391,11 +3139,11 @@ fn read_only_root(
         Ok(crate::workspace_assignment::EffectiveWorkspace::Assigned(resolved)) => {
             Ok(assigned_root_path(&resolved.effective_root))
         }
-        Ok(_) => Ok(legacy.unwrap_or_else(|| paths.source_root.clone())),
+        Ok(_) => Ok(unassigned_root()),
         Err(error @ crate::workspace_assignment::WorkspaceAssignmentError::MainIsolationUnavailable { .. }) => {
             let status = crate::workspace_assignment::workspace_status_for_session(paths, session_id)?;
             if status.policy.as_ref().is_some_and(|policy| !policy.bound) {
-                Ok(legacy.unwrap_or_else(|| paths.source_root.clone()))
+                Ok(unassigned_root())
             } else {
                 Err(error.into())
             }
@@ -2522,14 +3270,38 @@ fn write_workspace_config(paths: &CodeDwellerPaths, root: &Path) -> CommandResul
     .map_err(|error| CommandError::ToolFailed(format!("write config: {error}")))
 }
 
+/// A folder without Git metadata is a valid workspace. Only passive Git UI
+/// reads treat that absence as normal; explicit Git operations still report
+/// that a repository is required. Malformed or unsafe metadata remains an error.
+pub(crate) fn passive_git_available(root: &Path) -> CommandResult<bool> {
+    match crate::host_git::repository_root(root) {
+        Ok(_) => Ok(true),
+        Err(error) if error.starts_with("not a Git worktree:") => Ok(false),
+        Err(error) => Err(CommandError::GitFailed(error)),
+    }
+}
+
 fn build_tree(
     root: &Path,
     pending: &BTreeMap<String, PendingDiff>,
 ) -> CommandResult<WorkspaceTree> {
-    let git_stats = git_diff_stats(root).map_err(CommandError::GitFailed)?;
-    let untracked = git_untracked_paths(root).map_err(CommandError::GitFailed)?;
+    let has_git = passive_git_available(root)?;
+    let git_stats = if has_git {
+        git_diff_stats(root).map_err(CommandError::GitFailed)?
+    } else {
+        BTreeMap::new()
+    };
+    let untracked = if has_git {
+        git_untracked_paths(root).map_err(CommandError::GitFailed)?
+    } else {
+        std::collections::HashSet::new()
+    };
     let files = collect_status_files(pending, &git_stats, &untracked);
-    let branch = git_branch(root).map_err(CommandError::GitFailed)?;
+    let branch = if has_git {
+        git_branch(root).map_err(CommandError::GitFailed)?
+    } else {
+        String::new()
+    };
     let (aggregate_added, aggregate_removed) = aggregate_diff_counts(&git_stats, pending);
     let directory_stats = aggregate_directory_stats(&git_stats, pending);
     Ok(WorkspaceTree {
@@ -2630,7 +3402,7 @@ fn workspace_file_entry(
     }
 }
 
-fn build_directory_listing(
+pub(crate) fn build_directory_listing(
     root: &Path,
     relative: &str,
 ) -> CommandResult<WorkspaceDirectoryListing> {
@@ -2820,7 +3592,7 @@ pub(crate) fn git_untracked_paths(root: &Path) -> Result<std::collections::HashS
         .collect())
 }
 
-fn git_branch(root: &Path) -> Result<String, String> {
+pub(crate) fn git_branch(root: &Path) -> Result<String, String> {
     Ok(run_git(root, &["rev-parse", "--abbrev-ref", "HEAD"])?
         .map(|stdout| stdout.trim().to_string())
         .filter(|branch| !branch.is_empty())
@@ -2978,7 +3750,7 @@ pub(crate) fn record_committed_workspace_edit_with_evidence(
     paths: &CodeDwellerPaths,
     state: &CodeModeState,
     root: &Path,
-    target: &Path,
+    _target: &Path,
     before: &[u8],
     after: &[u8],
     _operation_added: u32,
@@ -2995,8 +3767,8 @@ pub(crate) fn record_committed_workspace_edit_with_evidence(
         Some(prepared.session_id.as_str()),
     )?;
     restore_applied_diffs(paths, state, root, session_id.as_deref());
-    let relative = normalize_relative(root, target);
-    let snapshot_path = write_content_snapshot(paths, &relative, before)?;
+    let display_path = prepared.path.clone();
+    let snapshot_path = write_content_snapshot(paths, &display_path, before)?;
     let before_hash = content_hash(before);
     let after_hash = content_hash(after);
     let canonical_turn_id = evidence_context
@@ -3009,11 +3781,11 @@ pub(crate) fn record_committed_workspace_edit_with_evidence(
     let (added, removed) = crate::turn_edits::turn_path_net_counts(
         paths,
         &prepared.evidence_id,
-        &relative,
+        &display_path,
     )
     .map_err(CommandError::ToolFailed)?;
     let applied = AppliedDiff {
-        path: relative.clone(),
+        path: display_path.clone(),
         snapshot_path: snapshot_path.to_string_lossy().to_string(),
         added,
         removed,
@@ -3026,6 +3798,35 @@ pub(crate) fn record_committed_workspace_edit_with_evidence(
         before_hash,
         after_hash,
     };
+    // The workspace Live Diff ledger is rooted at the assigned project and
+    // cannot safely make a secondary authorized folder look like that tree.
+    // Exact-turn evidence still emits the transcript event and remains the
+    // sole Undo authority for this file.
+    if prepared.root.is_some() {
+        emit_code_mode_event_with_provenance(
+            app,
+            paths,
+            "codeModeDiffApplied",
+            json!({
+                "path": display_path,
+                "snapshotPath": applied.snapshot_path.clone(),
+                "added": added,
+                "removed": removed,
+                "turnId": applied.turn_id.clone(),
+                "hostMessageId": applied.turn_id.clone(),
+                "evidenceId": applied.evidence_id.clone(),
+                "coverage": "tracked",
+                "sessionId": applied.session_id.clone(),
+                "requestId": applied.request_id.clone(),
+                "externalRoot": true,
+            }),
+            applied.session_id.as_deref(),
+            applied.request_id.as_deref(),
+            applied.turn_id.as_deref(),
+            applied.evidence_id.as_deref(),
+        )?;
+        return Ok(applied);
+    }
     let key = applied_diff_state_key(session_id.as_deref());
     let mut by_session = state.applied_diffs.lock().unwrap();
     let records = by_session.entry(key).or_default();
@@ -3037,7 +3838,7 @@ pub(crate) fn record_committed_workspace_edit_with_evidence(
         paths,
         "codeModeDiffApplied",
         json!({
-            "path": relative,
+            "path": display_path,
             "snapshotPath": applied.snapshot_path.clone(),
             "added": added,
             "removed": removed,
@@ -3949,6 +4750,114 @@ mod tests {
     use super::*;
 
     #[test]
+    fn default_app_open_requires_real_contained_file_even_after_canonicalization() {
+        let root = temp_dir("external-app-authorized");
+        let outside = temp_dir("external-app-outside");
+        write(&root, "docs/report.md", "# Report\n");
+        write(&outside, "private.md", "private\n");
+        let allowed = authorized_external_workspace_file(&root, "docs/report.md").unwrap();
+        assert_eq!(allowed, root.join("docs/report.md").canonicalize().unwrap());
+        let escape = format!("../{}/private.md", outside.file_name().unwrap().to_string_lossy());
+        assert!(authorized_external_workspace_file(&root, &escape).is_err());
+        assert!(authorized_external_workspace_file(&root, "missing.md").is_err());
+        assert!(authorized_external_workspace_file(&root, "docs").is_err());
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(outside.join("private.md"), root.join("linked.md")).unwrap();
+            assert!(authorized_external_workspace_file(&root, "linked.md").is_err());
+        }
+        #[cfg(windows)]
+        {
+            if std::os::windows::fs::symlink_file(outside.join("private.md"), root.join("linked.md")).is_ok() {
+                assert!(authorized_external_workspace_file(&root, "linked.md").is_err());
+            }
+        }
+        let _ = fs::remove_dir_all(root);
+        let _ = fs::remove_dir_all(outside);
+    }
+
+    #[test]
+    fn cited_added_folder_file_requires_exact_in_root_path_and_rejects_escapes() {
+        let root = temp_dir("citation-authorized");
+        let outside = temp_dir("citation-unapproved");
+        write(&root, "src/executor.rs", "fn execute() {}\n");
+        write(&outside, "src/executor.rs", "secret\n");
+        let roots = vec![crate::path_authority::AdditionalWritableRoot {
+            path: root.to_string_lossy().to_string(),
+            added_at: String::new(),
+        }];
+        let allowed = root.join("src/executor.rs");
+        assert_eq!(
+            authorized_added_citation_target(&allowed.to_string_lossy(), &roots).unwrap(),
+            allowed.canonicalize().unwrap(),
+        );
+        // Nested approvals still address one exact file; prefer the narrowest
+        // approved root instead of rejecting a legitimate citation.
+        let mut nested_roots = roots.clone();
+        nested_roots.push(crate::path_authority::AdditionalWritableRoot {
+            path: root.join("src").canonicalize().unwrap().to_string_lossy().to_string(),
+            added_at: String::new(),
+        });
+        assert_eq!(
+            authorized_added_citation_target(&allowed.to_string_lossy(), &nested_roots).unwrap(),
+            allowed.canonicalize().unwrap(),
+        );
+        assert!(authorized_added_citation_target("executor.rs", &roots).is_err());
+        assert!(authorized_added_citation_target(
+            &outside.join("src/executor.rs").to_string_lossy(), &roots,
+        ).is_err());
+        assert!(authorized_added_citation_target(
+            &root.join("..").join(outside.file_name().unwrap()).join("src/executor.rs").to_string_lossy(), &roots,
+        ).is_err());
+        // A path in another folder with an identical basename never falls back
+        // to the approved folder just because that basename exists there.
+        let _ = fs::remove_dir_all(root);
+        let _ = fs::remove_dir_all(outside);
+    }
+
+    #[test]
+    fn user_clicked_worker_citation_reads_main_approved_folder_without_granting_worker_access() {
+        let _roots_guard = crate::path_authority::additional_roots_test_guard();
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("project");
+        let approved = temp.path().join("approved");
+        let outside = temp.path().join("outside");
+        fs::create_dir_all(&project).unwrap();
+        fs::create_dir_all(&approved).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        write(&approved, "src/App.css", "table { border-collapse: collapse; }");
+        write(&outside, "src/App.css", "secret");
+        let paths = CodeDwellerPaths::from_roots(
+            temp.path().join("data"), "user-citation-view".to_string(), project.clone(),
+        );
+        paths.ensure_directories().unwrap();
+        crate::sessions::ensure_session(&paths, "sess-user-parent", "Parent").unwrap();
+        crate::sessions::set_session_workspace_root_raw(&paths, "sess-user-parent",
+            Some(project.to_string_lossy().to_string())).unwrap();
+        let worker = crate::sessions::create_legacy_run_session_fixture(
+            &paths, "sess-user-parent", "CODING", "Inspect citation").unwrap();
+        let worker_id = worker.session_id().to_string();
+        crate::path_authority::reset_additional_roots_for_tests();
+        crate::path_authority::load_additional_roots(&paths);
+        crate::path_authority::add_additional_root_for_session(
+            &paths, "sess-user-parent", &approved.to_string_lossy()).unwrap();
+        let state = CodeModeState::default();
+        let target = approved.join("src/App.css");
+        assert_eq!(
+            user_citation_target(&paths, &state, &worker_id, &target.to_string_lossy()).unwrap(),
+            target.canonicalize().unwrap(),
+        );
+        assert!(crate::path_authority::list_additional_roots(&worker_id).is_empty(),
+            "opening a user citation must not grant the worker Main's folders");
+        assert!(user_citation_target(&paths, &state, &worker_id,
+            &outside.join("src/App.css").to_string_lossy()).is_err(),
+            "the user viewer must still enforce user-approved roots");
+        assert!(user_citation_target(&paths, &state, &worker_id, "App.css").is_err());
+        assert!(user_citation_target(&paths, &state, "sess-unknown", &target.to_string_lossy()).is_err());
+        crate::path_authority::reset_additional_roots_for_tests();
+    }
+
+    #[test]
     fn diff_counts_uses_shared_line_semantics_for_shifted_large_file() {
         let old: String = (0..1000).map(|i| format!("line {i}\n")).collect();
         let new = old.replacen("line 4\n", "inserted\nline 4\n", 1);
@@ -4012,7 +4921,7 @@ mod tests {
         );
 
         // A path with no prefix is already usable and must survive untouched.
-        let root = PathBuf::from(r"E:\code_dweller_tauri_dev");
+        let root = PathBuf::from(r"E:\sample_project");
         assert_eq!(strip_verbatim(&root), root);
     }
 
@@ -4571,6 +5480,13 @@ line three
     }
 
     #[test]
+    fn creating_repository_metadata_wakes_workspace_without_watching_git_internals() {
+        let root = Path::new("E:\\project");
+        assert!(watched_path_is_visible(root, &root.join(".git")));
+        assert!(!watched_path_is_visible(root, &root.join(".git").join("index")));
+    }
+
+    #[test]
     fn watched_source_paths_stay_visible() {
         let root = Path::new("E:\\project");
         for visible in [
@@ -4759,6 +5675,36 @@ line three
         git(&root, &["add", "."]);
         git(&root, &["commit", "-m", "initial"]);
         root
+    }
+
+    #[test]
+    fn ordinary_folder_has_a_tree_and_becomes_a_git_workspace_after_init() {
+        let root = temp_dir("ordinary-folder-git-transition");
+        write(&root, "notes.txt", "unversioned work is valid\n");
+        assert!(!passive_git_available(&root).unwrap());
+        let tree = build_tree(&root, &BTreeMap::new()).unwrap();
+        assert_eq!(tree.root, root.to_string_lossy());
+        assert!(tree.branch.is_empty(), "no Git branch must be shown");
+        assert_eq!((tree.aggregate_added, tree.aggregate_removed), (0, 0));
+
+        git(&root, &["init", "--initial-branch=main"]);
+        git(&root, &["config", "user.email", "test@example.com"]);
+        git(&root, &["config", "user.name", "Code Dweller Test"]);
+        git(&root, &["config", "commit.gpgsign", "false"]);
+        git(&root, &["add", "notes.txt"]);
+        git(&root, &["commit", "-m", "initial"]);
+        assert!(passive_git_available(&root).unwrap());
+        assert_eq!(build_tree(&root, &BTreeMap::new()).unwrap().branch, "main");
+        assert_eq!(git_status_for_root(&root).unwrap().current_branch, "main");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn malformed_git_metadata_is_not_treated_as_an_ordinary_folder() {
+        let root = temp_dir("malformed-git-metadata");
+        fs::write(root.join(".git"), "invalid gitdir pointer\n").unwrap();
+        assert!(build_tree(&root, &BTreeMap::new()).is_err());
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
@@ -5071,6 +6017,34 @@ line three
     }
 
     #[test]
+    fn just_chatting_read_only_tree_uses_only_the_cave_before_first_turn() {
+        let data_root = temp_dir("just-chatting-project-panel-data");
+        let source_root = temp_dir("just-chatting-project-panel-source");
+        let paths = CodeDwellerPaths::from_roots(
+            data_root.clone(), "test".to_string(), source_root.clone(),
+        );
+        paths.ensure_directories().unwrap();
+        write(&source_root, "source-only.txt", "not part of Just Chatting");
+        write(&paths.the_cave, "cave-only.md", "just chatting file");
+        let session_id = "sess-just-chatting-project-panel";
+        crate::sessions::ensure_session(&paths, session_id, "Main").unwrap();
+        crate::sessions::select_session_just_chatting(&paths, session_id).unwrap();
+        let state = CodeModeState::default();
+
+        let resolved = read_only_root(&paths, &state, Some(session_id)).unwrap();
+        assert_eq!(normalized(&resolved), normalized(&paths.the_cave));
+        let listing = build_directory_listing(&resolved, "").unwrap();
+        assert!(listing.entries.iter().any(|entry| entry.path == "cave-only.md"));
+        assert!(!listing.entries.iter().any(|entry| entry.path == "source-only.txt"));
+        let status = crate::workspace_assignment::workspace_status_for_session(&paths, session_id).unwrap();
+        assert!(status.assignment.is_none(), "browsing must not bind a Main workspace");
+        assert!(!status.policy.unwrap().bound);
+
+        let _ = fs::remove_dir_all(data_root);
+        let _ = fs::remove_dir_all(source_root);
+    }
+
+    #[test]
     fn session_root_lookup_does_not_inherit_another_sessions_picker() {
         let data_root = temp_dir("workspace-session-root-data");
         let source_root = temp_dir("workspace-session-root-source");
@@ -5102,6 +6076,97 @@ line three
         let _ = fs::remove_dir_all(data_root);
         let _ = fs::remove_dir_all(source_root);
         let _ = fs::remove_dir_all(root_a);
+    }
+
+    #[test]
+    fn artifact_preview_allows_only_its_persisted_session_project_or_app_roots() {
+        let data_root = temp_dir("artifact-preview-data");
+        let source_root = temp_dir("artifact-preview-source");
+        let project_a = temp_dir("artifact-preview-project-a");
+        let project_b = temp_dir("artifact-preview-project-b");
+        let paths = CodeDwellerPaths::from_roots(
+            data_root.clone(),
+            "test".to_string(),
+            source_root.clone(),
+        );
+        paths.ensure_directories().unwrap();
+        let owner = "sess-artifact-owner-a";
+        let other = "sess-artifact-owner-b";
+        for (session_id, root) in [(owner, &project_a), (other, &project_b)] {
+            crate::sessions::ensure_session(&paths, session_id, "Main").unwrap();
+            crate::sessions::set_session_workspace_root_raw(
+                &paths,
+                session_id,
+                Some(root.to_string_lossy().to_string()),
+            )
+            .unwrap();
+        }
+        write(&project_a, "handoff/report.md", "authorized report");
+        write(&project_b, "handoff/report.md", "other session report");
+        write(&paths.the_cave, "generated.md", "app output");
+        let own_report = project_a.join("handoff/report.md");
+        let other_report = project_b.join("handoff/report.md");
+        let own_text = own_report.to_string_lossy();
+        let other_text = other_report.to_string_lossy();
+
+        assert_eq!(
+            artifact_within_output_roots(&paths, &own_text, Some(owner)).unwrap(),
+            own_report.canonicalize().unwrap(),
+        );
+        assert_eq!(
+            artifact_within_output_roots(&paths, &paths.the_cave.join("generated.md").to_string_lossy(), Some(other)).unwrap(),
+            paths.the_cave.join("generated.md").canonicalize().unwrap(),
+        );
+        assert!(artifact_within_output_roots(&paths, &own_text, Some(other)).is_err());
+        assert!(artifact_within_output_roots(&paths, &other_text, Some(owner)).is_err());
+        assert!(artifact_within_output_roots(&paths, &own_text, None).is_err());
+        assert!(artifact_within_output_roots(&paths, &own_text, Some("sess-not-found")).is_err());
+        assert!(artifact_within_output_roots(&paths, "handoff/report.md", Some(owner)).is_err());
+        assert!(artifact_within_output_roots(
+            &paths,
+            &project_a.join("..")
+                .join(project_b.file_name().unwrap())
+                .join("handoff/report.md").to_string_lossy(),
+            Some(owner),
+        ).is_err());
+
+        let _ = fs::remove_dir_all(data_root);
+        let _ = fs::remove_dir_all(source_root);
+        let _ = fs::remove_dir_all(project_a);
+        let _ = fs::remove_dir_all(project_b);
+    }
+
+    #[test]
+    fn artifact_preview_rejects_a_symlink_outside_the_sessions_project() {
+        let data_root = temp_dir("artifact-symlink-data");
+        let source_root = temp_dir("artifact-symlink-source");
+        let project_root = temp_dir("artifact-symlink-project");
+        let outside = temp_dir("artifact-symlink-outside");
+        let paths = CodeDwellerPaths::from_roots(
+            data_root.clone(),
+            "test".to_string(),
+            source_root.clone(),
+        );
+        paths.ensure_directories().unwrap();
+        let owner = "sess-artifact-symlink-owner";
+        crate::sessions::ensure_session(&paths, owner, "Main").unwrap();
+        crate::sessions::set_session_workspace_root_raw(
+            &paths, owner, Some(project_root.to_string_lossy().to_string()),
+        ).unwrap();
+        write(&outside, "private.md", "outside project");
+        let link = project_root.join("linked.md");
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_file(outside.join("private.md"), &link);
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(outside.join("private.md"), &link);
+        if linked.is_ok() {
+            assert!(artifact_within_output_roots(&paths, &link.to_string_lossy(), Some(owner)).is_err());
+        } // Windows may deny symlink creation without Developer Mode.
+
+        let _ = fs::remove_dir_all(data_root);
+        let _ = fs::remove_dir_all(source_root);
+        let _ = fs::remove_dir_all(project_root);
+        let _ = fs::remove_dir_all(outside);
     }
 
     /// An incognito chat is a live session with a runtime id, but it has no
@@ -6203,7 +7268,7 @@ line three
         assert_eq!(selected.as_ref().map(|target| target.remote.as_str()), Some("origin"));
         assert!(reason.is_none());
 
-        let state = git_action_state_for_scope(&root, None, true).unwrap();
+        let state = git_action_state_for_scope(&root, None, None, true).unwrap();
         assert_eq!(state.push_targets.len(), 1);
         assert_eq!(state.push_remote.as_deref(), Some("origin"));
         assert_eq!(state.github_repository.as_deref(), Some("example/code-dweller"));
@@ -6224,7 +7289,7 @@ line three
         assert!(selected.is_none());
         assert!(reason.unwrap().contains("Multiple hosted push remotes"));
 
-        let state = git_action_state_for_scope(&root, None, true).unwrap();
+        let state = git_action_state_for_scope(&root, None, None, true).unwrap();
         assert_eq!(state.push_targets.len(), 2);
         assert!(state.push_remote.is_none());
         assert!(state.push_blocked_reason.unwrap().contains("Multiple hosted push remotes"));
@@ -6346,13 +7411,32 @@ line three
     }
 
     #[test]
+    fn git_commit_respects_worktree_signing_override() {
+        let root = temp_repo("git-worktree-signing");
+        write(&root, "readme.md", "changed\n");
+        git(&root, &["config", "extensions.worktreeConfig", "true"]);
+        git(&root, &["config", "--worktree", "commit.gpgsign", "true"]);
+        let signed = git_action_state_for_root(&root).unwrap();
+        assert!(!signed.can_commit);
+        assert!(signed.commit_blocked_reason.unwrap().contains("Signing is enabled"));
+        git(&root, &["config", "--worktree", "commit.gpgsign", "false"]);
+        assert!(git_action_state_for_root(&root).unwrap().can_commit);
+    }
+
+    #[test]
     fn git_live_totals_count_a_staged_rename_as_a_rename() {
         let root = temp_repo("git-rename-totals");
         git(&root, &["mv", "src/app.ts", "src/renamed.ts"]);
         let state = git_action_state_for_root(&root).unwrap();
         assert_eq!((state.status.added_lines, state.status.removed_lines), (Some(0), Some(0)));
-        assert_eq!(state.files[0].path, "src/renamed.ts");
-        assert_eq!((state.files[0].staged_added_lines, state.files[0].staged_removed_lines), (0, 0));
+        // Commit selection deliberately presents both halves of the rename,
+        // but the net change is still zero added/removed content lines.
+        assert_eq!(state.files.len(), 2);
+        for path in ["src/app.ts", "src/renamed.ts"] {
+            let file = state.files.iter().find(|file| file.path == path).unwrap();
+            assert!(file.staged);
+            assert_eq!((file.staged_added_lines, file.staged_removed_lines), (0, 0));
+        }
     }
 
     #[test]
@@ -6441,6 +7525,423 @@ line three
         .unwrap();
     }
 
+    fn record_native_edit(
+        paths: &CodeDwellerPaths,
+        session_id: &str,
+        root: &Path,
+        path: &str,
+        before: Option<&[u8]>,
+        after: &[u8],
+    ) {
+        use sha2::Digest;
+        let file = root.join(path);
+        fs::write(&file, after).unwrap();
+        let before = before.map(|bytes| format!("{:x}", Sha256::digest(bytes)));
+        let after = format!("{:x}", Sha256::digest(after));
+        let event = serde_json::json!({
+            "type": "toolExecuted", "toolName": "edit_file", "ok": true, "status": "success",
+            "sessionId": session_id,
+            "semanticsView": {"kind": "fileEdit", "path": file.to_string_lossy()},
+            "output": { "before": before.map(|sha256| serde_json::json!({"sha256": sha256})),
+                        "after": {"sha256": after} }
+        });
+        let mut output = fs::OpenOptions::new().create(true).append(true)
+            .open(paths.logs.join("execution-session-source-attribution.log")).unwrap();
+        use std::io::Write;
+        writeln!(output, "{}", event).unwrap();
+    }
+
+    #[test]
+    fn git_diff_view_uses_distinct_git_baselines_and_bounded_file_pages() {
+        let root = temp_repo("git-diff-view-baselines");
+        // A second commit provides a real history patch for Committed.
+        write(&root, "readme.md", "hello\ncommitted line\n");
+        git(&root, &["add", "readme.md"]);
+        git(&root, &["commit", "-m", "second"]);
+        let previous_commit = git_output(&root, &["rev-parse", "HEAD"]).trim().to_string();
+        write(&root, "readme.md", "hello\ncommitted line\nthird commit line\n");
+        git(&root, &["add", "readme.md"]);
+        git(&root, &["commit", "-m", "third"]);
+
+        let scope = GitDiffScope::All;
+        let view = |kind, commit| git_diff_page_for_scope_view(
+            &root, &scope, None, None, &[], kind, commit,
+        ).unwrap();
+        let latest = view(GitDiffView::Committed, None);
+        assert_eq!(latest.view, "committed");
+        assert_eq!(latest.file_index.len(), 1);
+        assert!(latest.diff.contains("+third commit line"));
+        let previous = view(GitDiffView::Committed, Some(&previous_commit));
+        assert_eq!(previous.commit_oid.as_deref(), Some(previous_commit.as_str()));
+        assert!(previous.diff.contains("+committed line"));
+        assert!(!previous.diff.contains("+third commit line"));
+        assert!(view(GitDiffView::Branch, None).file_index.is_empty(),
+            "main compared with itself should have no branch changes");
+
+        write(&root, "readme.md", "hello\ncommitted line\nthird commit line\nstaged line\n");
+        git(&root, &["add", "readme.md"]);
+        write(&root, "readme.md", "hello\ncommitted line\nthird commit line\nstaged line\nworking line\n");
+        write(&root, "untracked.md", "untracked line\n");
+        let staged = view(GitDiffView::Staged, None);
+        assert!(staged.diff.contains("+staged line"));
+        assert!(!staged.diff.contains("+working line"));
+        assert_eq!(staged.file_index.len(), 1);
+        let unstaged = view(GitDiffView::Unstaged, None);
+        assert!(unstaged.diff.contains("+working line"));
+        assert!(!unstaged.diff.contains("+staged line"));
+        assert_eq!(unstaged.file_index.len(), 2);
+        assert!(unstaged.diff.contains("+untracked line"),
+            "untracked files have not been staged and must appear in Unstaged");
+        let uncommitted = view(GitDiffView::Uncommitted, None);
+        assert!(uncommitted.diff.contains("+working line"));
+        assert!(uncommitted.diff.contains("+staged line"));
+        assert_eq!(uncommitted.file_index.len(), 2);
+        let file = git_diff_page_for_scope_view(
+            &root, &GitDiffScope::File { path: "readme.md".to_string() },
+            Some(512), None, &[], GitDiffView::Staged, None,
+        ).unwrap();
+        assert!(file.diff.contains("+staged line"), "file-scoped Git diff follows the same selected view");
+        assert!(!file.diff.contains("+working line"));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    fn record_turn_checkpoint(
+        paths: &CodeDwellerPaths,
+        session_id: &str,
+        root: &Path,
+        path: &str,
+        after: &str,
+        ordinal: usize,
+    ) {
+        let file = root.join(path);
+        let existed = file.exists();
+        let before = fs::read(&file).unwrap_or_default();
+        let context = crate::turn_edits::context_for_test(
+            session_id, format!("assistant-{session_id}-{ordinal}"), root,
+        );
+        let operation = crate::turn_edits::prepare_operation(
+            paths, &context, root, path, &before, after.as_bytes(),
+            existed, true, "edit_file", 1, 1,
+        ).unwrap();
+        fs::write(&file, after.as_bytes()).unwrap();
+        crate::turn_edits::finalize_operation(paths, &operation, after.as_bytes()).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn git_scope_matches_a_lowercased_checkpoint_to_the_tracked_file() {
+        let root = temp_repo("git-checkpoint-windows-casing");
+        let session = "sess-checkpoint-windows";
+        let paths = session_git_paths(&root, "git-checkpoint-windows-casing", session);
+        write(&root, "ModelControlCenter.tsx", "first\nx\ny\nlast\n");
+        git(&root, &["add", "ModelControlCenter.tsx"]);
+        git(&root, &["commit", "-m", "add implementation"]);
+        let updated = "updated\ny\nx\nlast\n";
+        record_turn_checkpoint(&paths, session, &root, "modelcontrolcenter.tsx", updated, 1);
+        record_turn_checkpoint(&paths, session, &root, "newTest.ts", "new test\n", 2);
+
+        let state = git_action_state_for_session(&paths, session, &root).unwrap();
+        assert_eq!(state.files.iter().map(|file| file.path.as_str()).collect::<Vec<_>>(),
+            ["ModelControlCenter.tsx", "newTest.ts"]);
+        assert!(state.review_required_files.is_empty());
+        assert!(state.excluded_files.is_empty());
+
+        write(&root, "ModelControlCenter.tsx", &format!("{updated}foreign edit\n"));
+        let state = git_action_state_for_session(&paths, session, &root).unwrap();
+        assert_eq!(state.files.len(), 1);
+        assert_eq!(state.review_required_files[0].path, "ModelControlCenter.tsx");
+    }
+
+    #[test]
+    fn git_scope_checkpoints_prove_disjoint_accepted_writes_without_path_only_trust() {
+        let root = temp_repo("git-checkpoint-accepted-writers");
+        let paths = session_git_paths(&root, "git-checkpoint-accepted-writers", "sess-checkpoint-main");
+        let base = git_output(&root, &["show", "HEAD:readme.md"]);
+        let parent = "sess-checkpoint-main";
+        let worker = "sess-checkpoint-accepted-worker";
+        let first = format!("{base}main line\n");
+        record_turn_checkpoint(&paths, parent, &root, "readme.md", &first, 1);
+        let second = format!("{base}main line\nworker line\n");
+        record_turn_checkpoint(&paths, worker, &root, "readme.md", &second, 2);
+        let both = BTreeSet::from([parent.to_string(), worker.to_string()]);
+        let attribution = crate::turn_edits::git_attributed_files_for_sessions(&paths, &root, &both).unwrap();
+        assert!(attribution.automatic.contains("readme.md"),
+            "two accepted writers can prove the entire current diff using immutable checkpoints");
+        let only_parent = BTreeSet::from([parent.to_string()]);
+        let attribution = crate::turn_edits::git_attributed_files_for_sessions(
+            &paths, &root, &only_parent,
+        ).unwrap();
+        assert!(!attribution.automatic.contains("readme.md"),
+            "an unaccepted worker's lines are not silently owned by Main");
+        assert!(attribution.review_required.contains("readme.md"));
+
+        // A third, unrelated contributor changes the same file. Review is
+        // required even though the two accepted changes are still present.
+        let third = format!("{second}other session line\n");
+        record_turn_checkpoint(&paths, "sess-checkpoint-other", &root, "readme.md", &third, 3);
+        assert!(!crate::turn_edits::git_attributed_files_for_sessions(&paths, &root, &both)
+            .unwrap().automatic.contains("readme.md"));
+        // An unrelated edit to an unrelated file is not an ownership veto.
+        let other_base = git_output(&root, &["show", "HEAD:src/util.ts"]);
+        record_turn_checkpoint(&paths, "sess-checkpoint-other", &root, "src/util.ts",
+            &format!("{other_base}unrelated\n"), 4);
+        assert!(!crate::turn_edits::git_attributed_files_for_sessions(&paths, &root, &both)
+            .unwrap().automatic.contains("src/util.ts"));
+    }
+
+    #[test]
+    fn git_scope_checkpoint_acceptance_gates_real_commit_of_shared_file() {
+        use crate::worker_results::{
+            WorkerObservedSourceRevision, WorkerResultDispositionUpdate, WorkerResultDraft,
+            WorkerResultFalloutDisposition, WorkerResultPortionDisposition,
+            WorkerResultReviewDisposition, WorkerResultSourceDisposition,
+            WorkerResultStore, WorkerResultTargetIdentity,
+        };
+        let root = temp_repo("git-checkpoint-acceptance-commit");
+        let parent = "sess-checkpoint-main";
+        let paths = session_git_paths(&root, "git-checkpoint-acceptance-commit", parent);
+        let run = crate::sessions::create_legacy_run_session_fixture(
+            &paths, parent, "CODING", "shared line edit",
+        ).unwrap();
+        let worker = run.session_id().to_string();
+        crate::sessions::set_run_status(&paths, &worker, crate::sessions::RunStatus::TakenOver).unwrap();
+        WorkerResultStore::publish(&paths, &worker, 1, WorkerResultDraft {
+            capability_lease_revision: 1,
+            target: WorkerResultTargetIdentity {
+                effective_workspace_root: root.to_string_lossy().to_string(),
+                repository_root: Some(root.to_string_lossy().to_string()),
+                selected_relative_scope: None,
+                project_id: None, integration_target: None,
+            },
+            source_disposition: WorkerResultSourceDisposition::AlreadyInEffectiveWorkspace,
+            observed_source_revision: Some(WorkerObservedSourceRevision {
+                workspace: crate::workspace_assignment::WorkspaceRef {
+                    workspace_id: "fixture".to_string(), incarnation: "1".to_string(),
+                },
+                assignment_revision: 1, source_mutation_revision: 1,
+            }),
+            git_source_delta: None,
+            evidence_references: vec!["request:accepted-worker".to_string()],
+            fallout_disposition: WorkerResultFalloutDisposition::None,
+        }, &[]).unwrap();
+        crate::sessions::bind_takeover_result_revision(&paths, &worker, 1).unwrap();
+
+        let baseline = git_output(&root, &["show", "HEAD:readme.md"]);
+        let main = format!("{baseline}main change\n");
+        let accepted = format!("{main}worker change\n");
+        record_turn_checkpoint(&paths, parent, &root, "readme.md", &main, 1);
+        record_turn_checkpoint(&paths, &worker, &root, "readme.md", &accepted, 1);
+
+        let pending = git_action_state_for_session(&paths, parent, &root).unwrap();
+        assert!(pending.review_required_files.iter().any(|file| file.path == "readme.md"));
+        assert!(!pending.files.iter().any(|file| file.path == "readme.md"));
+        let disposition = WorkerResultStore::load_disposition(&paths, &worker, 1).unwrap();
+        WorkerResultStore::update_disposition(&paths, &worker, 1,
+            disposition.disposition_revision, WorkerResultDispositionUpdate {
+                review: WorkerResultReviewDisposition::Accepted,
+                git: WorkerResultPortionDisposition::NotApplicable,
+                retained: WorkerResultPortionDisposition::NotApplicable,
+                fallout: WorkerResultFalloutDisposition::None,
+            }).unwrap();
+        let ready = git_action_state_for_session(&paths, parent, &root).unwrap();
+        assert!(ready.files.iter().any(|file| file.path == "readme.md"));
+        assert!(ready.review_required_files.is_empty());
+
+        // No whole-workspace stage: the unrelated file must remain unstaged
+        // and absent from the committed tree.
+        fs::write(root.join("src/util.ts"), "unrelated local change\n").unwrap();
+        let ready = git_action_state_for_session(&paths, parent, &root).unwrap();
+        assert_eq!(ready.excluded_count, 1);
+        git_commit_for_session(&paths, parent, &root, "accepted checkpoint scope",
+            true, &ready.revision, &[]).unwrap();
+        assert_eq!(git_output(&root, &["show", "HEAD:readme.md"]), accepted);
+        assert_ne!(git_output(&root, &["show", "HEAD:src/util.ts"]), "unrelated local change\n");
+        assert_eq!(fs::read_to_string(root.join("src/util.ts")).unwrap(),
+            "unrelated local change\n");
+    }
+
+    #[test]
+    fn git_scope_checkpoint_refuses_unlogged_or_preexisting_changes() {
+        let root = temp_repo("git-checkpoint-unknown-gaps");
+        let paths = session_git_paths(&root, "git-checkpoint-unknown-gaps", "sess-checkpoint-main");
+        let parent = "sess-checkpoint-main";
+        let allowed = BTreeSet::from([parent.to_string()]);
+        let base = git_output(&root, &["show", "HEAD:readme.md"]);
+
+        // If a user/other process changed the file before the first
+        // checkpoint, those bytes must never be attributed to the agent.
+        write(&root, "readme.md", &format!("{base}unlogged preimage\n"));
+        record_turn_checkpoint(&paths, parent, &root, "readme.md",
+            &format!("{base}unlogged preimage\nagent line\n"), 1);
+        assert!(!crate::turn_edits::git_attributed_files_for_sessions(&paths, &root, &allowed)
+            .unwrap().automatic.contains("readme.md"));
+
+        // A tracked first write from HEAD is legitimate, but a subsequent
+        // unobserved same-file mutation cannot inherit its attribution.
+        let other = "src/util.ts";
+        let util = git_output(&root, &["show", &format!("HEAD:{other}")]);
+        record_turn_checkpoint(&paths, parent, &root, other, &format!("{util}owned line\n"), 2);
+        assert!(crate::turn_edits::git_attributed_files_for_sessions(&paths, &root, &allowed)
+            .unwrap().automatic.contains(other));
+        let auto_state = git_action_state_for_session(&paths, parent, &root).unwrap();
+        assert!(auto_state.files.iter().any(|file| file.path == other));
+        fs::write(root.join(other), format!("{util}owned line\nother process\n")).unwrap();
+        assert!(!crate::turn_edits::git_attributed_files_for_sessions(&paths, &root, &allowed)
+            .unwrap().automatic.contains(other));
+        let reviewed = git_action_state_for_session(&paths, parent, &root).unwrap();
+        assert!(reviewed.review_required_files.iter().any(|file| file.path == other));
+        assert!(git_commit_for_session(&paths, parent, &root,
+            "unreviewed concurrent change", true, &reviewed.revision, &[]).is_err());
+    }
+
+    #[test]
+    fn git_scope_checkpoint_does_not_launder_unrelated_same_line_content() {
+        let root = temp_repo("git-checkpoint-no-foreign-line-laundering");
+        let parent = "sess-checkpoint-main";
+        let paths = session_git_paths(&root, "git-checkpoint-no-foreign-line-laundering", parent);
+        let path = "readme.md";
+        let baseline = git_output(&root, &["show", "HEAD:readme.md"]);
+        let other = format!("{baseline}unrelated helper content\n");
+        record_turn_checkpoint(&paths, "sess-foreign", &root, path, &other, 1);
+        // Main edits a line it did NOT introduce, leaving some unrelated
+        // content in the resulting line. Same-line replacement isn't a
+        // license to take ownership of its foreign preimage.
+        let rewritten = format!("{baseline}unrelated helper content with Main edit\n");
+        record_turn_checkpoint(&paths, parent, &root, path, &rewritten, 2);
+        let family = BTreeSet::from([parent.to_string()]);
+        let scope = crate::turn_edits::git_attributed_files_for_sessions(&paths, &root, &family).unwrap();
+        assert!(!scope.automatic.contains(path));
+        assert!(scope.review_required.contains(path));
+        let status = git_action_state_for_session(&paths, parent, &root).unwrap();
+        assert!(status.files.is_empty());
+        assert!(status.review_required_files.iter().any(|file| file.path == path));
+    }
+
+    #[test]
+    fn git_scope_code_written_path_requires_proof_and_staged_content_match() {
+        let root = temp_repo("git-path-evidence-must-not-own-file");
+        let parent = "sess-git-codewritten-only";
+        let paths = session_git_paths(&root, "git-path-evidence", parent);
+        let baseline = git_output(&root, &["show", "HEAD:readme.md"]);
+        let edited = format!("{baseline}session edit\n");
+        write(&root, "readme.md", &edited);
+        record_session_code_write(&paths, parent, "readme.md");
+        let path_only = git_action_state_for_session(&paths, parent, &root).unwrap();
+        assert!(path_only.files.is_empty(), "CodeWritten alone is not exclusive whole-file provenance");
+        assert_eq!(path_only.review_required_files.len(), 1);
+        assert!(git_commit_for_session(&paths, parent, &root, "unsafe path", true,
+            &path_only.revision, &[]).is_err());
+
+        // Native before/after fingerprints prove the same bytes and promote
+        // the path, without relying on CodeWritten's bare filename.
+        record_native_edit(&paths, parent, &root, "readme.md",
+            Some(baseline.as_bytes()), edited.as_bytes());
+        let verified = git_action_state_for_session(&paths, parent, &root).unwrap();
+        assert_eq!(verified.files.len(), 1);
+        assert!(verified.review_required_files.is_empty());
+
+        // Index content is independently editable. An automatic disk-proven
+        // file may not silently commit different staged bytes.
+        git(&root, &["add", "readme.md"]);
+        let updated = format!("{edited}further session edit\n");
+        record_native_edit(&paths, parent, &root, "readme.md",
+            Some(edited.as_bytes()), updated.as_bytes());
+        let index_diverged = git_action_state_for_session(&paths, parent, &root).unwrap();
+        assert!(index_diverged.files.is_empty());
+        assert_eq!(index_diverged.review_required_files.len(), 1);
+        assert_eq!(index_diverged.review_required_files[0].path, "readme.md");
+        assert!(git_commit_for_session(&paths, parent, &root, "unsafe staged", false,
+            &index_diverged.revision, &[]).is_err());
+    }
+
+    #[test]
+    fn git_scope_recognizes_accepted_taken_over_worker_and_requires_review_for_mixed_edits() {
+        use crate::worker_results::{
+            WorkerObservedSourceRevision, WorkerResultDispositionUpdate,
+            WorkerResultDraft, WorkerResultFalloutDisposition, WorkerResultPortionDisposition,
+            WorkerResultReviewDisposition, WorkerResultSourceDisposition,
+            WorkerResultStore, WorkerResultTargetIdentity,
+        };
+        let root = temp_repo("git-accepted-takeover-scope");
+        let parent = "sess-git-accepted-parent";
+        let paths = session_git_paths(&root, "git-accepted-takeover-scope", parent);
+        let run = crate::sessions::create_legacy_run_session_fixture(
+            &paths, parent, "CODING", "edit shared workspace",
+        ).unwrap();
+        let worker = run.session_id().to_string();
+        crate::sessions::set_run_status(&paths, &worker, crate::sessions::RunStatus::TakenOver).unwrap();
+        WorkerResultStore::publish(&paths, &worker, 1, WorkerResultDraft {
+            capability_lease_revision: 1,
+            target: WorkerResultTargetIdentity {
+                effective_workspace_root: root.to_string_lossy().to_string(),
+                repository_root: Some(root.to_string_lossy().to_string()),
+                selected_relative_scope: None,
+                project_id: None,
+                integration_target: None,
+            },
+            source_disposition: WorkerResultSourceDisposition::AlreadyInEffectiveWorkspace,
+            observed_source_revision: Some(WorkerObservedSourceRevision {
+                workspace: crate::workspace_assignment::WorkspaceRef {
+                    workspace_id: "fixture".to_string(), incarnation: "1".to_string(),
+                },
+                assignment_revision: 1, source_mutation_revision: 1,
+            }),
+            git_source_delta: None,
+            evidence_references: vec!["request:worker".to_string()],
+            fallout_disposition: WorkerResultFalloutDisposition::None,
+        }, &[]).unwrap();
+        crate::sessions::bind_takeover_result_revision(&paths, &worker, 1).unwrap();
+
+        let baseline = git_output(&root, &["show", "HEAD:readme.md"]);
+        let changed = format!("{baseline}accepted worker edit\n");
+        record_native_edit(&paths, &worker, &root, "readme.md",
+            Some(baseline.as_bytes()), changed.as_bytes());
+        let pending = git_action_state_for_session(&paths, parent, &root).unwrap();
+        assert!(pending.files.iter().all(|file| file.path != "readme.md"),
+            "pending review cannot expand Main's Git authority");
+        assert!(pending.review_required_files.is_empty());
+
+        let disposition = WorkerResultStore::load_disposition(&paths, &worker, 1).unwrap();
+        WorkerResultStore::update_disposition(&paths, &worker, 1,
+            disposition.disposition_revision, WorkerResultDispositionUpdate {
+                review: WorkerResultReviewDisposition::Accepted,
+                git: WorkerResultPortionDisposition::NotApplicable,
+                retained: WorkerResultPortionDisposition::NotApplicable,
+                fallout: WorkerResultFalloutDisposition::None,
+            }).unwrap();
+        let accepted = git_action_state_for_session(&paths, parent, &root).unwrap();
+        assert!(accepted.files.iter().any(|file| file.path == "readme.md"),
+            "accepted taken-over run must contribute its complete verified native edit");
+        assert_eq!(accepted.excluded_count, 0);
+
+        let unrelated_base = git_output(&root, &["show", "HEAD:src/util.ts"]);
+        let unrelated_change = format!("{unrelated_base}unrelated session edit\n");
+        record_native_edit(&paths, "sess-unrelated", &root, "src/util.ts",
+            Some(unrelated_base.as_bytes()), unrelated_change.as_bytes());
+
+        // A different session overwrote the file after worker acceptance.
+        // Even though the worker contributed, the whole-file Git diff is now
+        // mixed and must not silently enter the parent's automatic commit.
+        let mixed = format!("{changed}other session edit\n");
+        record_native_edit(&paths, "sess-unrelated", &root, "readme.md",
+            Some(changed.as_bytes()), mixed.as_bytes());
+        let state = git_action_state_for_session(&paths, parent, &root).unwrap();
+        assert!(state.files.is_empty());
+        assert_eq!(state.review_required_files.len(), 1);
+        assert_eq!(state.review_required_files[0].path, "readme.md");
+        assert_eq!(state.excluded_count, 1);
+        assert_eq!(state.excluded_files[0].path, "src/util.ts");
+        assert!(git_commit_for_session(&paths, parent, &root, "without review", true,
+            &state.revision, &[]).is_err());
+        assert!(git_commit_for_session(&paths, parent, &root, "wrong review", true,
+            &state.revision, &["src/util.ts".to_string()]).is_err());
+        git_commit_for_session(&paths, parent, &root, "explicitly reviewed mixed file", true,
+            &state.revision, &["readme.md".to_string()]).unwrap();
+        assert_eq!(git_output(&root, &["show", "HEAD:readme.md"]), mixed);
+        assert_eq!(git_output(&root, &["show", "HEAD:src/util.ts"]), unrelated_base,
+            "explicitly reviewing the mixed worker file must not commit an unrelated session's separate file");
+    }
+
     #[test]
     fn session_git_commit_keeps_unrelated_staged_changes_out_and_staged() {
         let root = temp_repo("git-session-staged-scope");
@@ -6450,6 +7951,9 @@ line three
         write(&root, "src/util.ts", "unrelated staged\n");
         git(&root, &["add", "readme.md", "src/util.ts"]);
         record_session_code_write(&paths, session_id, "readme.md");
+        let baseline = git_output(&root, &["show", "HEAD:readme.md"]);
+        record_native_edit(&paths, session_id, &root, "readme.md",
+            Some(baseline.as_bytes()), b"owned change\n");
 
         let state = git_action_state_for_session(&paths, session_id, &root).unwrap();
         assert_eq!(
@@ -6466,6 +7970,7 @@ line three
             "commit owned staged change",
             false,
             &state.revision,
+            &[],
         )
         .unwrap();
 
@@ -6491,6 +7996,9 @@ line three
         write(&root, "readme.md", "owned unstaged\n");
         write(&root, "src/util.ts", "unrelated unstaged\n");
         record_session_code_write(&paths, session_id, "readme.md");
+        let baseline = git_output(&root, &["show", "HEAD:readme.md"]);
+        record_native_edit(&paths, session_id, &root, "readme.md",
+            Some(baseline.as_bytes()), b"owned unstaged\n");
 
         let state = git_action_state_for_session(&paths, session_id, &root).unwrap();
         assert_eq!(state.files.len(), 1);
@@ -6502,6 +8010,7 @@ line three
             "commit owned worktree change",
             true,
             &state.revision,
+            &[],
         )
         .unwrap();
 
@@ -6583,6 +8092,214 @@ line three
         let output = git_result(root, args);
         assert!(output.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&output.stderr));
         String::from_utf8_lossy(&output.stdout).to_string()
+    }
+    #[test]
+    fn git_human_review_can_commit_unattributed_work_without_scooping_other_dirty_files() {
+        let root = temp_repo("git-human-unattributed-review");
+        let session_id = "sess-human-review";
+        let paths = session_git_paths(&root, "git-human-unattributed-review", session_id);
+        write(&root, "readme.md", "human reviewed content\n");
+        write(&root, "src/util.ts", "unrelated staged content\n");
+        git(&root, &["add", "src/util.ts"]);
+        let state = git_action_state_for_session(&paths, session_id, &root).unwrap();
+        assert!(state.files.is_empty());
+        assert_eq!(state.excluded_count, 2);
+        assert!(state.can_commit, "a user must not be stranded merely because ownership evidence is missing");
+        assert!(git_commit_for_session_with_review(
+            &paths, session_id, &root, "unapproved work", true,
+            &state.revision, &[], &[], Some(&[]),
+        ).is_err());
+        let guessed_hash = git_review_content_hash(&root, "readme.md", true).unwrap();
+        assert!(git_commit_for_session_with_review(
+            &paths, session_id, &root, "synthetic proof", true, &state.revision,
+            &[], &[GitReviewedFile {
+                path: "readme.md".to_string(), revision: state.revision.clone(),
+                content_hash: guessed_hash, review_receipt: "fabricated".to_string(),
+            }], Some(&[]),
+        ).is_err(), "a caller must not mint Git approval by hashing workspace bytes");
+
+        let review = git_file_review_for_session(
+            &paths, session_id, &root, "readme.md", true, &state.revision,
+        ).unwrap();
+        assert!(review.diff.contains("+human reviewed content"));
+        let approval = GitReviewedFile {
+            path: review.path.clone(),
+            revision: review.revision.clone(),
+            content_hash: review.content_hash.clone(),
+            review_receipt: review.review_receipt.clone(),
+        };
+        write(&root, "readme.md", "changed after approval\n");
+        assert!(git_commit_for_session_with_review(
+            &paths, session_id, &root, "stale approval", true,
+            &state.revision, &[], &[approval.clone()], Some(&[]),
+        ).is_err(), "a stale human review must never commit changed bytes");
+        write(&root, "readme.md", "human reviewed content\n");
+
+        git_commit_for_session_with_review(
+            &paths, session_id, &root, "explicitly approved file", true,
+            &state.revision, &[], &[approval], Some(&[]),
+        ).unwrap();
+        assert_eq!(git_output(&root, &["show", "HEAD:readme.md"]), "human reviewed content\n");
+        assert_eq!(git_output(&root, &["show", "HEAD:src/util.ts"]), "util one\n");
+        assert_eq!(git_output(&root, &["diff", "--cached", "--name-only"]), "src/util.ts\n");
+    }
+
+    #[test]
+    fn git_human_review_rejects_wrong_scope_and_special_file_entries() {
+        let root = temp_repo("git-human-review-scope");
+        let session_id = "sess-human-scope";
+        let paths = session_git_paths(&root, "git-human-review-scope", session_id);
+        write(&root, "readme.md", "changed line\n");
+        let state = git_action_state_for_session(&paths, session_id, &root).unwrap();
+        let preview = git_file_review_for_session(
+            &paths, session_id, &root, "readme.md", true, &state.revision,
+        ).unwrap();
+        assert!(git_commit_for_session_with_review(
+            &paths, session_id, &root, "wrong scope", false, &state.revision,
+            &[], &[GitReviewedFile {
+                path: preview.path, revision: preview.revision, content_hash: preview.content_hash,
+                review_receipt: preview.review_receipt,
+            }], Some(&[]),
+        ).is_err());
+        assert!(git_file_review_for_session(
+            &paths, session_id, &root, "../outside.rs", true, &state.revision,
+        ).is_err());
+    }
+
+    #[test]
+    fn git_human_review_of_staged_content_preserves_unstaged_work() {
+        let root = temp_repo("git-human-staged-review");
+        let session_id = "sess-human-staged";
+        let paths = session_git_paths(&root, "git-human-staged-review", session_id);
+        write(&root, "readme.md", "hello\nstaged line\n");
+        git(&root, &["add", "readme.md"]);
+        write(&root, "readme.md", "hello\nstaged line\nunstaged line\n");
+        let state = git_action_state_for_session(&paths, session_id, &root).unwrap();
+        let preview = git_file_review_for_session(
+            &paths, session_id, &root, "readme.md", false, &state.revision,
+        ).unwrap();
+        assert!(preview.diff.contains("+staged line"));
+        assert!(!preview.diff.contains("+unstaged line"));
+        git_commit_for_session_with_review(
+            &paths, session_id, &root, "approve only staged content", false,
+            &state.revision, &[], &[GitReviewedFile {
+                path: preview.path, revision: preview.revision, content_hash: preview.content_hash,
+                review_receipt: preview.review_receipt,
+            }], Some(&[]),
+        ).unwrap();
+        assert_eq!(git_output(&root, &["show", "HEAD:readme.md"]), "hello\nstaged line\n");
+        assert!(git_output(&root, &["diff", "--", "readme.md"]).contains("+unstaged line"));
+    }
+
+    #[test]
+    fn git_human_review_accepts_source_containing_binary_patch_marker_strings() {
+        let root = temp_repo("git-human-review-marker-text");
+        let session_id = "sess-human-marker-text";
+        let paths = session_git_paths(&root, "git-human-review-marker-text", session_id);
+        write(&root, "src/app.ts",
+            "line one\nline two\nconst marker = \"Binary files a and b differ\";\nconst label = \"GIT binary patch\";\n");
+        let state = git_action_state_for_session(&paths, session_id, &root).unwrap();
+        let review = git_file_review_for_session(
+            &paths, session_id, &root, "src/app.ts", true, &state.revision,
+        ).expect("Git patch containing marker strings in source must still be reviewable");
+        assert!(review.diff.contains("Binary files a and b differ"));
+        assert!(review.diff.contains("GIT binary patch"));
+        assert!(!git_patch_has_binary_record(&review.diff));
+    }
+
+    #[test]
+    fn git_human_review_still_rejects_actual_binary_git_patch() {
+        let root = temp_repo("git-human-review-real-binary");
+        let session_id = "sess-human-real-binary";
+        let paths = session_git_paths(&root, "git-human-review-real-binary", session_id);
+        fs::write(root.join("readme.md"), b"hello\0binary bytes\0").unwrap();
+        let state = git_action_state_for_session(&paths, session_id, &root).unwrap();
+        let error = git_file_review_for_session(
+            &paths, session_id, &root, "readme.md", true, &state.revision,
+        ).expect_err("a real binary patch must not be approved through text review");
+        assert!(format!("{error:?}").contains("no reviewable text diff"));
+    }
+    #[test]
+    fn git_human_review_exposes_both_sides_of_a_rename_without_scooping_other_index_changes() {
+        let root = temp_repo("git-human-review-rename");
+        let session_id = "sess-human-rename";
+        let paths = session_git_paths(&root, "git-human-rename", session_id);
+        git(&root, &["mv", "src/util.ts", "src/renamed.ts"]);
+        write(&root, "readme.md", "unrelated staged change\n");
+        git(&root, &["add", "readme.md"]);
+        let state = git_action_state_for_session(&paths, session_id, &root).unwrap();
+        let names = state.excluded_files.iter().map(|file| file.path.as_str())
+            .collect::<BTreeSet<_>>();
+        assert!(names.contains("src/util.ts"), "rename source deletion must be selectable");
+        assert!(names.contains("src/renamed.ts"), "rename destination must be selectable");
+        let approvals = ["src/util.ts", "src/renamed.ts"].iter().map(|path| {
+            let preview = git_file_review_for_session(
+                &paths, session_id, &root, path, false, &state.revision,
+            ).expect("both sides of a staged rename must have an exact text review");
+            assert!(!preview.diff.is_empty());
+            GitReviewedFile { path: preview.path, revision: preview.revision,
+                content_hash: preview.content_hash, review_receipt: preview.review_receipt }
+        }).collect::<Vec<_>>();
+        git_commit_for_session_with_review(
+            &paths, session_id, &root, "rename both reviewed paths", false,
+            &state.revision, &[], &approvals, Some(&[]),
+        ).unwrap();
+        assert!(!git_result(&root, &["show", "HEAD:src/util.ts"]).status.success());
+        assert_eq!(git_output(&root, &["show", "HEAD:src/renamed.ts"]), "util one\n");
+        assert_eq!(git_output(&root, &["diff", "--cached", "--name-only"]), "readme.md\n");
+    }
+
+    #[test]
+    fn git_human_review_commits_crlf_worktree_with_normalized_index_blob() {
+        let root = temp_repo("git-human-review-crlf");
+        let session_id = "sess-human-crlf";
+        let paths = session_git_paths(&root, "git-human-crlf", session_id);
+        write(&root, ".gitattributes", "*.txt text eol=crlf\n");
+        git(&root, &["add", ".gitattributes"]);
+        git(&root, &["commit", "-m", "configure line endings"]);
+        fs::write(root.join("notes.txt"), b"one\r\ntwo\r\n").unwrap();
+        let state = git_action_state_for_session(&paths, session_id, &root).unwrap();
+        let preview = git_file_review_for_session(
+            &paths, session_id, &root, "notes.txt", true, &state.revision,
+        ).unwrap();
+        git_commit_for_session_with_review(
+            &paths, session_id, &root, "commit reviewed normalized text", true,
+            &state.revision, &[], &[GitReviewedFile {
+                path: preview.path, revision: preview.revision, content_hash: preview.content_hash,
+                review_receipt: preview.review_receipt,
+            }], Some(&[]),
+        ).unwrap();
+        assert_eq!(git_output(&root, &["show", "HEAD:notes.txt"]), "one\ntwo\n");
+        assert_eq!(fs::read(root.join("notes.txt")).unwrap(), b"one\r\ntwo\r\n");
+    }
+
+    #[test]
+    fn git_human_review_supports_staged_first_commit_with_unstaged_work_preserved() {
+        let root = temp_dir("git-human-review-first-commit");
+        git(&root, &["init", "--initial-branch=main"]);
+        git(&root, &["config", "user.email", "test@example.com"]);
+        git(&root, &["config", "user.name", "Code Dweller Test"]);
+        git(&root, &["config", "commit.gpgsign", "false"]);
+        let session_id = "sess-human-first-commit";
+        let paths = session_git_paths(&root, "git-human-first-commit", session_id);
+        write(&root, "notes.txt", "staged first line\n");
+        git(&root, &["add", "notes.txt"]);
+        write(&root, "notes.txt", "staged first line\nunstaged second line\n");
+        let state = git_action_state_for_session(&paths, session_id, &root).unwrap();
+        let preview = git_file_review_for_session(
+            &paths, session_id, &root, "notes.txt", false, &state.revision,
+        ).expect("first commit staged patch must be reviewable without a HEAD tree");
+        assert!(preview.diff.contains("+staged first line"));
+        assert!(!preview.diff.contains("+unstaged second line"));
+        git_commit_for_session_with_review(
+            &paths, session_id, &root, "first reviewed commit", false,
+            &state.revision, &[], &[GitReviewedFile {
+                path: preview.path, revision: preview.revision, content_hash: preview.content_hash,
+                review_receipt: preview.review_receipt,
+            }], Some(&[]),
+        ).unwrap();
+        assert_eq!(git_output(&root, &["show", "HEAD:notes.txt"]), "staged first line\n");
+        assert!(git_output(&root, &["diff", "--", "notes.txt"]).contains("+unstaged second line"));
     }
 }
 
@@ -6676,6 +8393,18 @@ pub(crate) fn git_diff_page_for_scope(
     cursor: Option<&str>,
     excluded_paths: &[String],
 ) -> CommandResult<WorkspaceGitDiff> {
+    git_diff_page_for_scope_view(root, scope, max_bytes, cursor, excluded_paths, GitDiffView::Uncommitted, None)
+}
+
+pub(crate) fn git_diff_page_for_scope_view(
+    root: &Path,
+    scope: &GitDiffScope,
+    max_bytes: Option<usize>,
+    cursor: Option<&str>,
+    excluded_paths: &[String],
+    view: GitDiffView,
+    commit_oid: Option<&str>,
+) -> CommandResult<WorkspaceGitDiff> {
     ensure_git_repo(root)?;
     let max_bytes = max_bytes
         .unwrap_or(DEFAULT_GIT_DIFF_PAGE_BYTES)
@@ -6696,13 +8425,15 @@ pub(crate) fn git_diff_page_for_scope(
         GitDiffScope::Folder { path } => ("folder", Some(validate_scope_path(root, path)?)),
         GitDiffScope::All => ("all", None),
     };
-    let (head_oid, descriptors) = git_diff_file_descriptors(root, path.as_deref(), excluded_paths, true)
+    let (head_oid, descriptors) = git_diff_file_descriptors_view(root, path.as_deref(), excluded_paths, true, view, commit_oid)
         .map_err(CommandError::GitFailed)?;
 
     if matches!(scope, GitDiffScope::File { .. }) {
         let Some(descriptor) = descriptors.first() else {
             return Ok(WorkspaceGitDiff {
                 scope_kind: scope_kind.to_string(),
+                view: view.name().to_owned(),
+                commit_oid: commit_oid.map(str::to_owned),
                 head_oid,
                 path,
                 diff: String::new(),
@@ -6713,7 +8444,7 @@ pub(crate) fn git_diff_page_for_scope(
                 complete: true,
             });
         };
-        let materialized = materialize_git_diff(root, descriptor, &head_oid)
+        let materialized = materialize_git_diff_view(root, descriptor, &head_oid, view)
             .map_err(|error| CommandError::GitFailed(format!("diff page: {error}")))?;
         let page = read_git_diff_page(materialized, cursor, max_bytes)
             .map_err(|error| CommandError::GitFailed(format!("diff page: {error}")))?;
@@ -6726,6 +8457,8 @@ pub(crate) fn git_diff_page_for_scope(
         );
         return Ok(WorkspaceGitDiff {
             scope_kind: scope_kind.to_string(),
+            view: view.name().to_owned(),
+            commit_oid: commit_oid.map(str::to_owned),
             head_oid,
             path,
             diff: page.content,
@@ -6763,7 +8496,7 @@ pub(crate) fn git_diff_page_for_scope(
             continue;
         }
 
-        let materialized = materialize_git_diff(root, &descriptor, &head_oid)
+        let materialized = materialize_git_diff_view(root, &descriptor, &head_oid, view)
             .map_err(|error| CommandError::GitFailed(format!("diff index: {error}")))?;
         let total_file_bytes = materialized.total_bytes;
         if total_file_bytes as usize > remaining {
@@ -6797,6 +8530,8 @@ pub(crate) fn git_diff_page_for_scope(
     let aggregate_bytes = aggregate.as_bytes().len() as u64;
     Ok(WorkspaceGitDiff {
         scope_kind: scope_kind.to_string(),
+        view: view.name().to_owned(),
+        commit_oid: commit_oid.map(str::to_owned),
         head_oid,
         path,
         returned_bytes: aggregate_bytes,
@@ -6814,29 +8549,111 @@ fn git_diff_file_descriptors(
     excluded_paths: &[String],
     include_identity: bool,
 ) -> Result<(String, Vec<GitDiffFileDescriptor>), String> {
+    git_diff_file_descriptors_view(root, path, excluded_paths, include_identity, GitDiffView::Uncommitted, None)
+}
+
+fn git_diff_view_args(root: &Path, view: GitDiffView, head: &str) -> Result<Vec<String>, String> {
+    match view {
+        GitDiffView::Uncommitted => Ok(vec![head.to_string()]),
+        GitDiffView::Unstaged => Ok(vec![]),
+        GitDiffView::Staged => Ok(if head == "(initial)" {
+            vec!["--cached".to_string()]
+        } else {
+            vec!["--cached".to_string(), head.to_string()]
+        }),
+        GitDiffView::Committed => {
+            let parent_ref = format!("{head}^");
+            let parent = run_git_checked(root, &["rev-parse", "--verify", &parent_ref])?;
+            Ok(vec![parent.trim().to_string(), head.to_string()])
+        }
+        GitDiffView::Branch => {
+            let base = run_git_checked(root, &["symbolic-ref", "-q", "refs/remotes/origin/HEAD"])
+                .ok().map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty())
+                .or_else(|| ["refs/heads/main", "refs/heads/master"].into_iter().find(|reference|
+                    run_git_checked(root, &["rev-parse", "--verify", reference]).is_ok()
+                ).map(str::to_owned))
+                .ok_or_else(|| "Branch comparison needs an existing default/base branch.".to_string())?;
+            let merge_base = run_git_checked(root, &["merge-base", "HEAD", &base])?;
+            Ok(vec![merge_base.trim().to_string(), head.to_string()])
+        }
+    }
+
+
+}
+
+fn git_diff_file_descriptors_view(
+    root: &Path,
+    path: Option<&str>,
+    excluded_paths: &[String],
+    include_identity: bool,
+    view: GitDiffView,
+    commit_oid: Option<&str>,
+) -> Result<(String, Vec<GitDiffFileDescriptor>), String> {
     let status = run_git_checked(root, &["status", "--porcelain=v2", "--branch"])?;
-    let head_oid = status.lines()
+    let mut head_oid = status.lines()
         .find_map(|line| line.strip_prefix("# branch.oid "))
         .ok_or_else(|| "Git did not report the diff baseline revision".to_string())?
         .to_string();
     let initial = head_oid == "(initial)";
-    let mut name_status_args = vec!["diff", head_oid.as_str(), "--name-status", "-z", "--"];
-    if let Some(path) = path {
-        name_status_args.push(path);
+    if matches!(view, GitDiffView::Committed) {
+        if let Some(oid) = commit_oid {
+            if !(oid.len() == 40 || oid.len() == 64)
+                || !oid.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                return Err("Invalid commit identifier.".to_string());
+            }
+            if run_git_checked(root, &["cat-file", "-t", oid])?.trim() != "commit" {
+                return Err("Selected Git object is not a commit.".to_string());
+            }
+            head_oid = oid.to_string();
+        }
     }
-    let name_status = if initial {
+    if initial && matches!(view, GitDiffView::Committed | GitDiffView::Branch) {
+        return Err("This diff view requires a repository with a HEAD commit.".to_string());
+    }
+    let compare = if initial && matches!(view, GitDiffView::Uncommitted) {
+        Vec::new()
+    } else {
+        git_diff_view_args(root, view, &head_oid)?
+    };
+    let mut name_status_args = vec!["diff".to_string(), "--no-ext-diff".to_string()];
+    if matches!(view, GitDiffView::Unstaged | GitDiffView::Staged) {
+        name_status_args.push("--no-renames".to_string());
+    } else if matches!(view, GitDiffView::Uncommitted) {
+        // Net line totals describe actual content changes. A pure staged
+        // rename contributes zero lines, even though the commit-review list
+        // intentionally exposes its source and destination separately.
+        name_status_args.push("--find-renames".to_string());
+    }
+    name_status_args.extend(compare.iter().cloned());
+    name_status_args.extend(["--name-status", "-z", "--"].iter().map(|value| value.to_string()));
+    if let Some(path) = path {
+        name_status_args.push(path.to_string());
+    }
+    let name_status = if initial && matches!(view, GitDiffView::Uncommitted) {
         let mut args = vec!["ls-files", "--cached", "-z", "--"];
         if let Some(path) = path { args.push(path); }
         run_git_checked(root, &args)?.split('\0').filter(|path| !path.is_empty() && root.join(path).is_file())
             .map(|path| format!("A\0{path}\0")).collect::<String>()
-    } else { run_git_checked(root, &name_status_args)? };
+    } else { run_git_checked(root, &name_status_args.iter().map(String::as_str).collect::<Vec<_>>())? };
     let mut descriptors = parse_git_name_status(&name_status);
 
-    let mut numstat_args = vec!["diff", head_oid.as_str(), "--numstat", "-z", "--"];
-    if let Some(path) = path {
-        numstat_args.push(path);
+    let mut numstat_args = vec!["diff".to_string(), "--no-ext-diff".to_string()];
+    if matches!(view, GitDiffView::Unstaged | GitDiffView::Staged) {
+        numstat_args.push("--no-renames".to_string());
+    } else if matches!(view, GitDiffView::Uncommitted) {
+        numstat_args.push("--find-renames".to_string());
     }
-    let stats = if initial { HashMap::new() } else { parse_git_numstat(&run_git_checked(root, &numstat_args)?) };
+    numstat_args.extend(compare.iter().cloned());
+    numstat_args.extend(["--numstat", "-z", "--"].iter().map(|value| value.to_string()));
+    if let Some(path) = path {
+        numstat_args.push(path.to_string());
+    }
+    let stats = if initial && matches!(view, GitDiffView::Uncommitted) {
+        HashMap::new()
+    } else {
+        parse_git_numstat(&run_git_checked(root, &numstat_args.iter().map(String::as_str).collect::<Vec<_>>())?)
+    };
     for descriptor in &mut descriptors {
         if let Some((added, removed)) = stats.get(&descriptor.path) {
             descriptor.added_lines = *added;
@@ -6857,7 +8674,7 @@ fn git_diff_file_descriptors(
         if include_identity {
             descriptor.identity = existing_path.as_deref().and_then(identity_for_diff_path);
         }
-        if initial {
+        if initial && matches!(view, GitDiffView::Uncommitted) {
             // The initial working tree has the empty tree as its baseline.
             descriptor.untracked = true;
             descriptor.added_lines = count_file_lines(&root.join(&descriptor.path))
@@ -6865,7 +8682,9 @@ fn git_diff_file_descriptors(
         }
     }
 
-    let untracked = git_untracked_paths_for_scope(root, path)?;
+    let untracked = if matches!(view, GitDiffView::Uncommitted | GitDiffView::Unstaged) {
+        git_untracked_paths_for_scope(root, path)?
+    } else { Vec::new() };
     for untracked_path in untracked {
         if excluded_paths
             .iter()
@@ -6898,6 +8717,11 @@ fn git_diff_file_descriptors(
             .iter()
             .any(|excluded| excluded.replace('\\', "/") == entry.path)
     });
+    // Non-working-tree views must not use disk fingerprints as cache keys:
+    // index and historical content can differ from the current disk bytes.
+    if matches!(view, GitDiffView::Staged | GitDiffView::Committed | GitDiffView::Branch) {
+        for descriptor in &mut descriptors { descriptor.identity = None; }
+    }
     Ok((head_oid, descriptors))
 }
 
@@ -7042,15 +8866,26 @@ fn workspace_git_diff_file(
     }
 }
 
+#[cfg(test)]
 fn materialize_git_diff(root: &Path, descriptor: &GitDiffFileDescriptor, head_oid: &str) -> Result<MaterializedGitDiff, String> {
+    materialize_git_diff_view(root, descriptor, head_oid, GitDiffView::Uncommitted)
+}
+
+fn materialize_git_diff_view(root: &Path, descriptor: &GitDiffFileDescriptor, head_oid: &str, view: GitDiffView) -> Result<MaterializedGitDiff, String> {
+    // Live views are verified against disk; staged content is verified
+    // against the index, not against potentially different working bytes.
+    let staged_before = if matches!(view, GitDiffView::Staged) {
+        Some(run_git_checked(root, &["ls-files", "--stage", "--", &descriptor.path])?)
+    } else { None };
     let mut command = crate::host_git::command(root)?;
     command.args(["diff", "--no-ext-diff", "--no-textconv"]);
     if descriptor.untracked {
         command.args(["--no-index", "--no-color", "--", "/dev/null"]);
         command.arg(&descriptor.path);
     } else {
-        command.args([head_oid, "--no-color", "--"]);
-        command.arg(&descriptor.path);
+        command.args(git_diff_view_args(root, view, head_oid)?);
+        command.args(["--no-color", "--"]);
+        command.arg(literal_git_pathspec(&descriptor.path));
     }
     let mut child = command
         .stdout(Stdio::piped())
@@ -7087,8 +8922,15 @@ fn materialize_git_diff(root: &Path, descriptor: &GitDiffFileDescriptor, head_oi
     let status = child
         .wait()
         .map_err(|error| format!("wait for git diff: {error}"))?;
-    let current_identity = identity_for_diff_path(&root.join(&descriptor.path));
-    if current_identity != descriptor.identity {
+    let changed = match view {
+        GitDiffView::Uncommitted | GitDiffView::Unstaged =>
+            identity_for_diff_path(&root.join(&descriptor.path)) != descriptor.identity,
+        GitDiffView::Staged => Some(run_git_checked(
+            root, &["ls-files", "--stage", "--", &descriptor.path],
+        )?) != staged_before,
+        GitDiffView::Committed | GitDiffView::Branch => false,
+    };
+    if changed {
         return Err(format!(
             "file changed while reading diff for {}; refresh/retry",
             descriptor.path,
@@ -7547,6 +9389,8 @@ pub(crate) fn git_diff_for_scope_excluding_paths(
     let diff_bytes = diff.as_bytes().len() as u64;
     Ok(WorkspaceGitDiff {
         scope_kind: scope_kind.to_string(),
+        view: "uncommitted".to_string(),
+        commit_oid: None,
         head_oid,
         path,
         diff,
@@ -7898,12 +9742,18 @@ fn git_config_value_in_scope(root: &Path, key: &str, scope: Option<&str>) -> Com
 }
 
 fn git_identity_value(root: &Path, key: &str) -> CommandResult<Option<String>> {
-    let local = if key == "commit.gpgsign" {
-        git_config_value_in_scope(root, key, Some("--worktree"))?
-            .or(git_config_value_in_scope(root, key, Some("--local"))?)
-    } else { git_config_value(root, key)? };
+    // Git's normal merged lookup already honors config.worktree over the
+    // common repository config when extensions.worktreeConfig is enabled.
+    // Forcing --worktree on an ordinary linked checkout is a fatal Git error
+    // unless that optional extension is enabled.
+    let local = git_config_value(root, key)?;
     if let Some(value) = local { return Ok(Some(value)); }
-    // Read identity scalars only; global hooks, helpers and includes stay disabled for execution.
+    git_global_scalar_value(key)
+}
+
+fn git_global_scalar_value(key: &str) -> CommandResult<Option<String>> {
+    // Read scalar policy/identity values only. This does not enable global
+    // hooks, helpers or includes for any host Git execution.
     let mut command = crate::host_git::standalone_command().map_err(CommandError::GitFailed)?;
     command.env_remove("GIT_CONFIG_GLOBAL");
     let output = command.args(["config", "--global", "--no-includes", "--get", key]).output()
@@ -7912,6 +9762,39 @@ fn git_identity_value(root: &Path, key: &str) -> CommandResult<Option<String>> {
         Some(0) => Ok(Some(String::from_utf8_lossy(&output.stdout).trim().to_string())),
         Some(1) => Ok(None),
         _ => Err(CommandError::GitFailed(String::from_utf8_lossy(&output.stderr).trim().to_string())),
+    }
+}
+
+fn git_config_bool(value: &str) -> CommandResult<bool> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "true" | "yes" | "on" | "1" | "" => Ok(true),
+        "false" | "no" | "off" | "0" => Ok(false),
+        _ => Err(CommandError::GitFailed(
+            "Unrecognized Git boolean configuration; refusing an unsigned commit.".to_string(),
+        )),
+    }
+}
+
+fn git_commit_signing_required(root: &Path) -> CommandResult<bool> {
+    // Guarded host Git always passes `-c commit.gpgsign=false` to prevent
+    // executing signing programs. An ordinary merged `config --get` sees that
+    // forced value, hiding a real repository signing requirement. Explicit
+    // scopes read the configuration without overriding the execution guard.
+    let worktree_enabled = git_config_value_in_scope(root, "extensions.worktreeConfig", Some("--local"))?
+        .map(|value| git_config_bool(&value))
+        .transpose()?
+        .unwrap_or(false);
+    if worktree_enabled {
+        if let Some(value) = git_config_value_in_scope(root, "commit.gpgsign", Some("--worktree"))? {
+            return git_config_bool(&value);
+        }
+    }
+    if let Some(value) = git_config_value_in_scope(root, "commit.gpgsign", Some("--local"))? {
+        return git_config_bool(&value);
+    }
+    match git_global_scalar_value("commit.gpgsign")? {
+        Some(value) => git_config_bool(&value),
+        None => Ok(false),
     }
 }
 
@@ -8008,84 +9891,262 @@ fn git_remote_branch_oid(root: &Path, target: &GitPushTarget) -> CommandResult<O
     Ok(oid)
 }
 
-fn session_commit_scope(
+#[derive(Default)]
+pub(crate) struct SessionCommitScope {
+    pub(crate) automatic: BTreeSet<String>,
+    pub(crate) review_required: BTreeSet<String>,
+}
+
+fn verified_native_edit_paths(
+    root: &Path,
+    allowed: &BTreeSet<String>,
+    scope: &mut SessionCommitScope,
+    edit_paths: &BTreeMap<String, Vec<crate::execution_stream::SourceFileEditEvidence>>,
+) -> CommandResult<()> {
+    use sha2::Digest;
+    for (path, events) in edit_paths {
+        if !events.iter().any(|event| allowed.contains(&event.session_id)) {
+            continue;
+        }
+        let current_file = root.join(&path);
+        let current = match fs::symlink_metadata(&current_file) {
+            Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() =>
+                fs::read(&current_file).ok().map(|bytes| format!("{:x}", Sha256::digest(bytes))),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            _ => {
+                scope.automatic.remove(path.as_str());
+                scope.review_required.insert(path.clone());
+                continue;
+            }
+        };
+        if !git_tree_entry_is_regular_or_missing(root, "HEAD", &path)? {
+            scope.automatic.remove(path.as_str());
+            scope.review_required.insert(path.clone());
+            continue;
+        }
+        let mut baseline_command = crate::host_git::command(root).map_err(CommandError::GitFailed)?;
+        let baseline_output = baseline_command.args(["show", &format!("HEAD:{path}")])
+            .output().map_err(|error| CommandError::GitFailed(error.to_string()))?;
+        let baseline = baseline_output.status.success()
+            .then(|| format!("{:x}", Sha256::digest(&baseline_output.stdout)));
+
+        // Find a complete, contiguous digest chain from the current Git HEAD
+        // (or creation of an untracked file) to the on-disk bytes. A match to
+        // the last worker write alone is not enough: it could include earlier
+        // changes by an unrelated session. Missing/non-file tool evidence,
+        // later external edits, or mixed owners require explicit human review.
+        let verified = events.iter().enumerate().any(|(start, first)| {
+            if first.before_sha256 != baseline { return false; }
+            let mut cursor = baseline.clone();
+            for event in &events[start..] {
+                if !allowed.contains(&event.session_id)
+                    || event.before_sha256 != cursor
+                    || event.after_sha256.is_none()
+                {
+                    return false;
+                }
+                cursor = event.after_sha256.clone();
+            }
+            cursor == current
+        });
+        if verified {
+            scope.automatic.insert(path.clone());
+        } else {
+            scope.automatic.remove(path.as_str());
+            scope.review_required.insert(path.clone());
+        }
+    }
+    Ok(())
+}
+
+// The immutable private Worker Result describes what W accepted, not what
+// another session may subsequently have written to M. Compare actual blob
+// content, not merely the changed path. When the worker was forked from a
+// dirty parent snapshot, the path is deliberately left for review unless
+// normal native edit evidence separately proves the complete HEAD -> disk
+// chain.
+pub(crate) fn git_tree_entry_is_regular_or_missing(
+    root: &Path,
+    tree: &str,
+    path: &str,
+) -> CommandResult<bool> {
+    let raw = run_git_checked(root, &["ls-tree", "-z", tree, "--", path])
+        .map_err(CommandError::GitFailed)?;
+    let mut entries = raw.split('\0').filter(|part| !part.is_empty());
+    let Some(entry) = entries.next() else { return Ok(true); };
+    if entries.next().is_some() { return Ok(false); }
+    let Some((header, found)) = entry.split_once('\t') else { return Ok(false); };
+    if found != path { return Ok(false); }
+    let mut parts = header.split_whitespace();
+    let mode = parts.next();
+    let entry_type = parts.next();
+    Ok(matches!(mode, Some("100644" | "100755")) && entry_type == Some("blob"))
+}
+
+fn git_blob_sha256(root: &Path, tree: &str, path: &str) -> CommandResult<Option<String>> {
+    use sha2::Digest;
+    let mut command = crate::host_git::command(root).map_err(CommandError::GitFailed)?;
+    let output = command.args(["show", &format!("{tree}:{path}")])
+        .output().map_err(|error| CommandError::GitFailed(error.to_string()))?;
+    Ok(output.status.success().then(|| format!("{:x}", Sha256::digest(&output.stdout))))
+}
+
+fn verified_private_delta_path(
+    root: &Path,
+    path: &str,
+    baseline_tree: &str,
+    candidate_tree: &str,
+    allowed: &BTreeSet<String>,
+    events: Option<&Vec<crate::execution_stream::SourceFileEditEvidence>>,
+) -> CommandResult<bool> {
+    use sha2::Digest;
+    path_inside_root(root, path)?;
+    if !git_tree_entry_is_regular_or_missing(root, baseline_tree, path)?
+        || !git_tree_entry_is_regular_or_missing(root, candidate_tree, path)?
+        || !git_tree_entry_is_regular_or_missing(root, "HEAD", path)?
+    {
+        return Ok(false);
+    }
+    let baseline = git_blob_sha256(root, baseline_tree, path)?;
+    let head = git_blob_sha256(root, "HEAD", path)?;
+    if baseline != head {
+        return Ok(false);
+    }
+    let candidate = git_blob_sha256(root, candidate_tree, path)?;
+    // Only ordinary files or deletions qualify. Gitlinks and symlinks need
+    // entry-kind/mode-aware identity proof, not a followed filesystem read.
+    let disk_path = root.join(path);
+    let current = match fs::symlink_metadata(&disk_path) {
+        Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() =>
+            Some(format!("{:x}", Sha256::digest(
+                fs::read(&disk_path).map_err(|error| CommandError::GitFailed(error.to_string()))?
+            ))),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        _ => return Ok(false),
+    };
+    if candidate == current {
+        return Ok(true);
+    }
+    // Integration materialized the frozen candidate. A subsequent chain is
+    // valid only when every write from that content to the present is by the
+    // accepted session family. Missing or competing writes require review.
+    Ok(events.is_some_and(|events| events.iter().enumerate().any(|(start, first)| {
+        if first.before_sha256 != candidate { return false; }
+        let mut cursor = candidate.clone();
+        for event in &events[start..] {
+            if !allowed.contains(&event.session_id)
+                || event.before_sha256 != cursor || event.after_sha256.is_none()
+            {
+                return false;
+            }
+            cursor = event.after_sha256.clone();
+        }
+        cursor == current
+    })))
+}
+
+pub(crate) fn session_commit_scope(
     paths: &CodeDwellerPaths,
     session_id: &str,
     root: &Path,
-) -> CommandResult<BTreeSet<String>> {
+) -> CommandResult<SessionCommitScope> {
     let mut session_ids = BTreeSet::from([session_id.to_string()]);
-    let mut completed_runs = Vec::new();
+    let mut accepted_private_runs = Vec::new();
     let mut queue = vec![session_id.to_string()];
+    let root_identity = crate::path_safety::normalize(&root.to_string_lossy());
 
     while let Some(parent) = queue.pop() {
         for (run_id, run) in crate::sessions::agent_runs_for_parent(paths, &parent)? {
-            // A live/reviewable worker is not yet part of the parent's commit
-            // authority. Only a completed child can contribute source to the
-            // parent's explicit Git action.
-            if run.status != crate::sessions::RunStatus::Completed {
+            // A taken-over worker can have an explicitly accepted result. The
+            // historical status is not the acceptance decision. Conversely,
+            // merely completing a run does not authorize its pending result.
+            if !matches!(run.status, crate::sessions::RunStatus::Completed
+                | crate::sessions::RunStatus::TakenOver)
+            {
                 continue;
             }
+            // An accepted pre-takeover review is not authority for the later
+            // taken-over workspace. Its separately frozen takeover revision
+            // must be accepted; never fall back to the older review result.
+            let revision = match run.status {
+                crate::sessions::RunStatus::TakenOver => run.takeover_result_revision,
+                crate::sessions::RunStatus::Completed => run.review_result_revision,
+                _ => None,
+            };
+            let Some(revision) = revision else { continue };
+            let Ok(result) = crate::worker_results::WorkerResultStore::load(paths, &run_id, revision)
+                else { continue };
+            let Ok(disposition) = crate::worker_results::WorkerResultStore::load_disposition(
+                paths, &run_id, revision) else { continue };
+            if disposition.review != crate::worker_results::WorkerResultReviewDisposition::Accepted {
+                continue;
+            }
+            let Ok(source) = crate::worker_results::WorkerResultStore::source_disposition_checked(&result)
+                else { continue };
+            let in_shared_root = source == crate::worker_results::WorkerResultSourceDisposition::AlreadyInEffectiveWorkspace
+                && crate::path_safety::normalize(&result.target.effective_workspace_root) == root_identity;
+            let in_integrated_root = source == crate::worker_results::WorkerResultSourceDisposition::PendingPrivateIntegration
+                && disposition.git == crate::worker_results::WorkerResultPortionDisposition::Accepted
+                && result.target.integration_target.as_ref().is_some_and(|target|
+                    crate::path_safety::normalize(&target.effective_root) == root_identity);
+            if !in_shared_root && !in_integrated_root { continue; }
             if session_ids.insert(run_id.clone()) {
                 queue.push(run_id.clone());
-                completed_runs.push((run_id, run));
+                if in_integrated_root { accepted_private_runs.push((run_id, revision)); }
             }
         }
     }
 
-    let mut scope = crate::execution_stream::code_written_paths_for_sessions(paths, &session_ids)
+    // CodeWritten supplies path-level participation evidence, not exclusive
+    // ownership of today's whole-file diff. Require review until stronger
+    // before/after or frozen-source evidence proves the content.
+    let mut scope = SessionCommitScope {
+        automatic: BTreeSet::new(),
+        review_required: crate::execution_stream::code_written_paths_for_sessions(paths, &session_ids)
+            .map_err(CommandError::ToolFailed)?,
+    };
+    // Native ownership and accepted private-worker evidence consume the same
+    // durable edits. Do not scan all historical execution logs a second time.
+    let root_edits = crate::execution_stream::source_file_edits_for_workspace(paths, root)
         .map_err(CommandError::ToolFailed)?;
+    verified_native_edit_paths(root, &session_ids, &mut scope, &root_edits)?;
+    // Exact turn snapshots permit content-based attribution when independent
+    // accepted workers edit disjoint lines in one file. Unlike path-only
+    // participation they also preserve unknown/foreign ranges, so a mixed
+    // file still requires whole-file review under today's Commit UI.
+    let attributed = crate::turn_edits::git_attributed_files_for_sessions(
+        paths, root, &session_ids,
+    ).map_err(CommandError::ToolFailed)?;
+    for path in attributed.review_required {
+        if !scope.automatic.contains(&path) {
+            scope.review_required.insert(path);
+        }
+    }
+    for path in attributed.automatic {
+        scope.review_required.remove(&path);
+        scope.automatic.insert(path);
+    }
+    let native_verified = scope.automatic.clone();
 
-    // Private workers wrote in W, so their CodeWritten paths are still useful
-    // but their immutable Git result is the stronger proof of exactly what was
-    // accepted into this parent workspace. Add both sides of renames.
-    let root_identity = crate::path_safety::normalize(&root.to_string_lossy());
-    for (run_id, run) in completed_runs {
-        let Some(revision) = run.review_result_revision.or(run.takeover_result_revision) else {
-            continue;
-        };
+    // A private W has no native write events under M. Its accepted frozen
+    // delta can confer automatic authority only when integration is recorded
+    // and the exact source blobs can be reconciled with M's current content.
+    // The changed-name list alone is NEVER exclusive edit provenance.
+    for (run_id, revision) in accepted_private_runs {
         let Ok(result) = crate::worker_results::WorkerResultStore::load(paths, &run_id, revision) else {
             continue;
         };
-        let Ok(disposition) = crate::worker_results::WorkerResultStore::load_disposition(
-            paths,
-            &run_id,
-            revision,
-        ) else {
-            continue;
-        };
-        if disposition.review != crate::worker_results::WorkerResultReviewDisposition::Accepted {
-            continue;
-        }
-        let Ok(source_disposition) =
-            crate::worker_results::WorkerResultStore::source_disposition_checked(&result)
-        else {
-            continue;
-        };
-        let target_root = match source_disposition {
-            crate::worker_results::WorkerResultSourceDisposition::PendingPrivateIntegration
-                if disposition.git == crate::worker_results::WorkerResultPortionDisposition::Accepted =>
-            {
-                result
-                    .target
-                    .integration_target
-                    .as_ref()
-                    .map(|target| target.effective_root.as_str())
-            }
-            crate::worker_results::WorkerResultSourceDisposition::AlreadyInEffectiveWorkspace => {
-                Some(result.target.effective_workspace_root.as_str())
-            }
-            _ => None,
-        };
-        if target_root
-            .map(crate::path_safety::normalize)
-            .as_deref()
-            != Some(root_identity.as_str())
-        {
-            continue;
-        }
         let Some(delta) = result.git_source_delta.as_ref() else {
             continue;
         };
+        let integrated = crate::worker_workspace::load_meta(paths, &run_id)
+            .map_err(CommandError::ToolFailed)?
+            .is_some_and(|meta| {
+                matches!(meta.state, crate::worker_workspace::WorkspaceState::Integrated
+                    | crate::worker_workspace::WorkspaceState::Released)
+                    && crate::path_safety::normalize(&meta.repo_root) == root_identity
+                    && meta.run_session_id == run_id
+            });
         let raw = match run_git_checked(
             root,
             &[
@@ -8101,16 +10162,46 @@ fn session_commit_scope(
             Err(_) => continue,
         };
         for file in parse_git_name_status(&raw) {
-            scope.insert(file.path.replace('\\', "/"));
-            if let Some(old_path) = file.old_path {
-                scope.insert(old_path.replace('\\', "/"));
-            }
-            if let Some(new_path) = file.new_path {
-                scope.insert(new_path.replace('\\', "/"));
+            let mut paths_to_check = BTreeSet::from([file.path.replace('\\', "/")]);
+            if let Some(old_path) = file.old_path { paths_to_check.insert(old_path.replace('\\', "/")); }
+            if let Some(new_path) = file.new_path { paths_to_check.insert(new_path.replace('\\', "/")); }
+            for path in paths_to_check {
+                let verified = integrated && verified_private_delta_path(
+                    root, &path, &delta.baseline_tree_oid, &delta.candidate_tree_oid,
+                    &session_ids, root_edits.get(&path),
+                )?;
+                if verified || native_verified.contains(&path) {
+                    scope.review_required.remove(&path);
+                    scope.automatic.insert(path);
+                } else {
+                    scope.automatic.remove(&path);
+                    scope.review_required.insert(path);
+                }
             }
         }
     }
-
+    // The staging area is a separate editable source. A path whose index
+    // content differs from the verified working file must not become an
+    // automatic staged-only commit (or bypass review in a full commit).
+    let staged = run_git_checked(root, &["diff", "--cached", "--name-only", "-z", "--"])
+        .map_err(CommandError::GitFailed)?;
+    for path in staged.split('\0').filter(|path| !path.is_empty()) {
+        if !scope.automatic.contains(path) { continue; }
+        let mut index_command = crate::host_git::command(root).map_err(CommandError::GitFailed)?;
+        use sha2::Digest;
+        let output = index_command.args(["show", &format!(":{path}")])
+            .output().map_err(|error| CommandError::GitFailed(error.to_string()))?;
+        let index_hash = output.status.success()
+            .then(|| format!("{:x}", Sha256::digest(&output.stdout)));
+        let disk_hash = fs::read(root.join(path)).ok()
+            .map(|bytes| format!("{:x}", Sha256::digest(bytes)));
+        if index_hash != disk_hash {
+            scope.automatic.remove(path);
+            scope.review_required.insert(path.to_string());
+        }
+    }
+    // Native verified paths may have been in CodeWritten's provisional review set.
+    for path in &scope.automatic { scope.review_required.remove(path); }
     Ok(scope)
 }
 
@@ -8149,6 +10240,7 @@ fn direct_ui_push_target_for_root(
 fn git_action_state_for_scope(
     root: &Path,
     scope: Option<&BTreeSet<String>>,
+    review_required: Option<&BTreeSet<String>>,
     direct_ui: bool,
 ) -> CommandResult<WorkspaceGitActionState> {
     let status = git_status_for_root(root)?;
@@ -8158,7 +10250,10 @@ fn git_action_state_for_scope(
         &run_git_checked(root, &["diff", "--cached", "--numstat", "-z", "--"])
             .map_err(CommandError::GitFailed)?,
     );
-    let raw = run_git_checked(root, &["status", "--porcelain=v1", "-z", "--untracked-files=all"])
+    // A porcelain rename record carries two paths, but committing only its
+    // destination silently leaves the source deletion behind. Expose both
+    // sides as independently reviewable changes so selection is exact.
+    let raw = run_git_checked(root, &["status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all"])
         .map_err(CommandError::GitFailed)?;
     let mut parts = raw.split('\0').filter(|part| !part.is_empty());
     let mut flags = BTreeMap::<String, (bool, bool)>::new();
@@ -8217,10 +10312,17 @@ fn git_action_state_for_scope(
             .collect::<Vec<_>>(),
         None => all_files.clone(),
     };
+    let review_required_files = match review_required {
+        Some(review_required) => all_files.iter()
+            .filter(|file| review_required.contains(&file.path))
+            .cloned().collect::<Vec<_>>(),
+        None => Vec::new(),
+    };
     let excluded_files = match scope {
         Some(scope) => all_files
             .iter()
-            .filter(|file| !scope.contains(&file.path))
+            .filter(|file| !scope.contains(&file.path)
+                && !review_required.is_some_and(|review| review.contains(&file.path)))
             .cloned()
             .collect::<Vec<_>>(),
         None => Vec::new(),
@@ -8233,8 +10335,7 @@ fn git_action_state_for_scope(
         .map_err(|error| CommandError::GitFailed(error.to_string()))?
         == repo_root;
     let identity = git_commit_identity(root)?.is_some();
-    let signing = git_identity_value(root, "commit.gpgsign")?
-        .is_some_and(|value| value == "true" || value == "yes" || value == "1");
+    let signing = git_commit_signing_required(root)?;
     let operation = [
         "MERGE_HEAD",
         "CHERRY_PICK_HEAD",
@@ -8341,13 +10442,8 @@ fn git_action_state_for_scope(
             Some(
                 "Signing is enabled. Use your Git client for signed commits.".to_string(),
             )
-        } else if files.is_empty() && excluded_count > 0 {
-            Some(
-                "No current changes are owned by this session. Other workspace changes were left out of the commit scope."
-                    .to_string(),
-            )
-        } else if files.is_empty() {
-            Some("There are no session-owned changes to commit.".to_string())
+        } else if all_files.is_empty() {
+            Some("There are no Git changes to commit.".to_string())
         } else {
             None
         }
@@ -8385,7 +10481,7 @@ fn git_action_state_for_scope(
         && !signing
         && !conflicts
         && !operation
-        && files.iter().any(|file| file.staged || file.unstaged);
+        && all_files.iter().any(|file| file.staged || file.unstaged);
     let raw_status =
         run_git_checked(root, &["status", "--porcelain=v2", "--branch", "-z"])
             .map_err(CommandError::GitFailed)?;
@@ -8410,6 +10506,12 @@ fn git_action_state_for_scope(
             revision.update([0]);
         }
     }
+    if let Some(review_required) = review_required {
+        for path in review_required {
+            revision.update(path.as_bytes());
+            revision.update([1]);
+        }
+    }
     revision.update(format!("{target:?}").as_bytes());
     revision.update(format!("{raw_target:?}").as_bytes());
     revision.update(format!("{push_target_candidates:?}").as_bytes());
@@ -8417,6 +10519,7 @@ fn git_action_state_for_scope(
     Ok(WorkspaceGitActionState {
         status,
         files,
+        review_required_files,
         excluded_count,
         excluded_files,
         can_commit,
@@ -8445,7 +10548,7 @@ fn git_action_state_for_scope(
 
 #[cfg(test)]
 fn git_action_state_for_root(root: &Path) -> CommandResult<WorkspaceGitActionState> {
-    git_action_state_for_scope(root, None, false)
+    git_action_state_for_scope(root, None, None, false)
 }
 
 fn git_action_state_for_session(
@@ -8454,7 +10557,20 @@ fn git_action_state_for_session(
     root: &Path,
 ) -> CommandResult<WorkspaceGitActionState> {
     let scope = session_commit_scope(paths, session_id, root)?;
-    git_action_state_for_scope(root, Some(&scope), true)
+    let state = git_action_state_for_scope(root, Some(&scope.automatic), Some(&scope.review_required), true)?;
+    remember_git_review_state(root, session_id, &state);
+    Ok(state)
+}
+
+#[cfg(test)]
+pub(crate) fn commit_verified_session_scope_for_test(
+    paths: &CodeDwellerPaths,
+    session_id: &str,
+    root: &Path,
+) -> CommandResult<WorkspaceGitStatus> {
+    let state = git_action_state_for_session(paths, session_id, root)?;
+    git_commit_for_session(paths, session_id, root,
+        "commit verified accepted-worker changes", true, &state.revision, &[])
 }
 
 fn ensure_git_action_revision(state: &WorkspaceGitActionState, expected: &str) -> CommandResult<()> {
@@ -8496,6 +10612,7 @@ fn literal_git_pathspec(path: &str) -> String {
     format!(":(literal){path}")
 }
 
+#[cfg(test)]
 fn git_commit_for_session(
     paths: &CodeDwellerPaths,
     session_id: &str,
@@ -8503,6 +10620,22 @@ fn git_commit_for_session(
     message: &str,
     include_unstaged: bool,
     expected: &str,
+    reviewed_paths: &[String],
+) -> CommandResult<WorkspaceGitStatus> {
+    git_commit_for_session_with_review(paths, session_id, root, message,
+        include_unstaged, expected, reviewed_paths, &[], None)
+}
+
+fn git_commit_for_session_with_review(
+    paths: &CodeDwellerPaths,
+    session_id: &str,
+    root: &Path,
+    message: &str,
+    include_unstaged: bool,
+    expected: &str,
+    reviewed_paths: &[String],
+    reviewed_files: &[GitReviewedFile],
+    selected_automatic: Option<&[String]>,
 ) -> CommandResult<WorkspaceGitStatus> {
     const MAX_COMMIT_SCOPE_PATHS: usize = 256;
 
@@ -8522,21 +10655,62 @@ fn git_commit_for_session(
         ));
     }
 
-    let scope = session_commit_scope(paths, session_id, root)?;
-    if scope.is_empty() {
+    let raw_scope = session_commit_scope(paths, session_id, root)?;
+    let proofs = reviewed_files.iter().map(|proof| (proof.path.clone(), proof))
+        .collect::<BTreeMap<_, _>>();
+    let legacy = reviewed_paths.iter().cloned().collect::<BTreeSet<_>>();
+    let mut reviewed = legacy.clone();
+    reviewed.extend(proofs.keys().cloned());
+    let eligible_review = raw_scope.review_required.iter().cloned()
+        .chain(state.excluded_files.iter().map(|file| file.path.clone()))
+        .collect::<BTreeSet<_>>();
+    if reviewed.len() != reviewed_paths.len() + reviewed_files.len()
+        || !legacy.is_subset(&raw_scope.review_required)
+        || !reviewed.is_subset(&eligible_review)
+    {
         return Err(CommandError::GitFailed(
-            "No session-owned changes are available to commit.".to_string(),
+            "Selected review files are no longer in this workspace's review scope. Refresh the dialog."
+                .to_string(),
         ));
     }
-    if scope.len() > MAX_COMMIT_SCOPE_PATHS {
+    for proof in reviewed_files {
+        if proof.revision != expected
+            || proof.review_receipt != git_review_receipt(session_id, &proof.path, &proof.revision, &proof.content_hash, include_unstaged)
+            || git_review_content_hash(root, &proof.path, include_unstaged)? != proof.content_hash
+        {
+            return Err(CommandError::GitFailed(
+                "An approved file changed after its exact diff was reviewed. Review it again.".to_string()));
+        }
+    }
+    let selected_auto = selected_automatic.map(|paths| paths.iter().cloned().collect::<BTreeSet<_>>());
+    if selected_automatic.is_some_and(|paths|
+        paths.len() != selected_auto.as_ref().map_or(0, BTreeSet::len)
+    ) || selected_auto.as_ref().is_some_and(|set|
+        !set.is_subset(&state.files.iter().map(|file| file.path.clone()).collect())
+    ) {
+        return Err(CommandError::GitFailed("Commit proposal contains a file outside verified session ownership.".to_string()));
+    }
+    let eligible_files = state.files.iter().filter(|file|
+        selected_auto.as_ref().is_none_or(|selected| selected.contains(&file.path))
+    ).chain(
+        state.review_required_files.iter().chain(&state.excluded_files)
+            .filter(|file| reviewed.contains(&file.path)),
+    ).filter(|file| file.staged || include_unstaged && file.unstaged)
+        .map(|file| file.path.clone()).collect::<BTreeSet<_>>();
+    if eligible_files.is_empty() {
+        return Err(CommandError::GitFailed(
+                "Select a verified file or approve an exact Git diff before committing.".to_string(),
+        ));
+    }
+    if eligible_files.len() > MAX_COMMIT_SCOPE_PATHS {
         return Err(CommandError::GitFailed(format!(
             "This session changed more than {MAX_COMMIT_SCOPE_PATHS} paths. Use your Git client to review and commit that unusually large scope."
         )));
     }
-    for path in &scope {
+    for path in &eligible_files {
         path_inside_root(root, path)?;
     }
-    let pathspecs = scope
+    let pathspecs = eligible_files
         .iter()
         .map(|path| literal_git_pathspec(path))
         .collect::<Vec<_>>();
@@ -8581,7 +10755,7 @@ fn git_commit_for_session(
                 "filter".to_string(),
                 "--".to_string(),
             ];
-            attr_args.extend(current.files.iter().map(|file| file.path.clone()));
+            attr_args.extend(eligible_files.iter().cloned());
             let refs = attr_args.iter().map(String::as_str).collect::<Vec<_>>();
             let attributes = run_git_checked(root, &refs).map_err(CommandError::GitFailed)?;
             let fields = attributes
@@ -8621,6 +10795,7 @@ fn git_commit_for_session(
             let mut deleted_args = vec![
                 "diff".to_string(),
                 "--cached".to_string(),
+                "--no-renames".to_string(),
                 "--name-only".to_string(),
                 "-z".to_string(),
                 "--diff-filter=D".to_string(),
@@ -8632,7 +10807,9 @@ fn git_commit_for_session(
             let deleted_paths = deleted
                 .split('\0')
                 .filter(|path| !path.is_empty())
-                .map(literal_git_pathspec)
+                // update-index takes literal filenames, not Git pathspec
+                // magic; passing :(literal)foo silently misses the entry.
+                .map(str::to_owned)
                 .collect::<Vec<_>>();
             if !deleted_paths.is_empty() {
                 let mut args = vec![
@@ -8657,6 +10834,92 @@ fn git_commit_for_session(
             return Err(CommandError::GitFailed(
                 "No session-owned changes are selected for this commit.".to_string(),
             ));
+        }
+
+        // The temp index is now the exact object set Git will commit. Verify
+        // ownership again AFTER materializing it: a concurrent writer must
+        // not be able to race between the earlier UI refresh and 'git add'
+        // and smuggle changed bytes into an automatic commit.
+        let final_scope = session_commit_scope(paths, session_id, root)?;
+        if eligible_files.iter().any(|path| {
+            !reviewed.contains(path) && !final_scope.automatic.contains(path)
+        }) {
+            return Err(CommandError::GitFailed(
+                "A selected file changed while preparing the commit. Refresh the review before committing."
+                    .to_string(),
+            ));
+        }
+        if include_unstaged {
+            for path in &eligible_files {
+                let mut inspect = crate::host_git::command(root).map_err(CommandError::GitFailed)?;
+                let output = inspect.envs(commit_env.iter().cloned())
+                    .args(["show", &format!(":{path}")])
+                    .output().map_err(|error| CommandError::GitFailed(error.to_string()))?;
+                let index_bytes = output.status.success().then_some(output.stdout);
+                let disk_bytes = match fs::symlink_metadata(root.join(path)) {
+                    Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() =>
+                        Some(fs::read(root.join(path))
+                            .map_err(|error| CommandError::GitFailed(error.to_string()))?),
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                    _ => return Err(CommandError::GitFailed(
+                        "A selected file is not an ordinary file. Refresh the review.".to_string(),
+                    )),
+                };
+                // Git can normalize worktree bytes (e.g. CRLF -> LF). Verify
+                // that its canonical blob matches the one in our temp index,
+                // rather than demanding byte equality with the disk file.
+                let matches_index = match (index_bytes.as_deref(), disk_bytes.as_deref()) {
+                    (None, None) => true,
+                    (Some(staged), Some(disk)) => {
+                        let path_arg = format!("--path={path}");
+                        let expected = run_git_with_env_input(
+                            root, &["hash-object", &path_arg, "--stdin"], &[], disk,
+                        ).map_err(CommandError::GitFailed)?;
+                        let actual = run_git_with_env_input(
+                            root, &["hash-object", "--stdin"], &[], staged,
+                        ).map_err(CommandError::GitFailed)?;
+                        expected.trim() == actual.trim()
+                    }
+                    _ => false,
+                };
+                if !matches_index {
+                    return Err(CommandError::GitFailed(
+                        "A selected file changed during Git staging. No commit was created; refresh the review."
+                            .to_string(),
+                    ));
+                }
+            }
+        }
+        // The exact staged file content is the object that Git commits. It
+        // must still match the preview the human approved, including when a
+        // different session's changes were explicitly selected.
+        for proof in reviewed_files {
+            if include_unstaged {
+                // The review binds the actual worktree bytes, while Git's
+                // canonical index blob has already been checked above.
+                if git_review_content_hash(root, &proof.path, true)? != proof.content_hash {
+                    return Err(CommandError::GitFailed(
+                        "An approved file changed while Git staged it. Review the file again.".to_string()));
+                }
+                continue;
+            }
+            let mut inspect = crate::host_git::command(root).map_err(CommandError::GitFailed)?;
+            let bytes = inspect.envs(commit_env.iter().cloned())
+                .args(["show", &format!(":{}", proof.path)])
+                .output().map_err(|err| CommandError::GitFailed(err.to_string()))?;
+            let mut hash = Sha256::new();
+            hash.update(proof.path.as_bytes());
+            hash.update([0]);
+            if bytes.status.success() {
+                hash.update([1]);
+                hash.update(bytes.stdout);
+            } else {
+                hash.update([0]);
+            }
+            if format!("{:x}", hash.finalize()) != proof.content_hash {
+                return Err(CommandError::GitFailed(
+                    "The staged file no longer matches the exact diff approved for this commit.".to_string()));
+            }
         }
 
         let (name, email) = git_commit_identity(root)?

@@ -1,7 +1,7 @@
 import { invoke } from "../diagnostics/transitionInstrumentation";
 
 export interface WebSearchIntegrationState {
-  id: "brave" | "duckduckgo";
+  id: "brave";
   connected: boolean;
   account?: string | null;
   error?: string | null;
@@ -17,12 +17,4 @@ export async function connectBrave(apiKey: string): Promise<WebSearchIntegration
 
 export async function disconnectBrave(): Promise<WebSearchIntegrationState> {
   return invoke<WebSearchIntegrationState>("brave_disconnect");
-}
-
-export async function getDuckDuckGoState(): Promise<WebSearchIntegrationState> {
-  return invoke<WebSearchIntegrationState>("duckduckgo_get_state");
-}
-
-export async function installDuckDuckGo(): Promise<WebSearchIntegrationState> {
-  return invoke<WebSearchIntegrationState>("duckduckgo_install");
 }

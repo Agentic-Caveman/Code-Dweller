@@ -126,6 +126,11 @@ interface PlanArtifactStore {
   /** Record created-file evidence for one owning session. Production execution
    * events and regression tests both use this exact path. */
   recordWriteEvent: (sessionId: string | null, event: ExecutionEvent) => void;
+  /** Reconcile trusted completed tool evidence before recognizing the final
+   * answer. WebView reattachment may miss write events emitted pre-reload. */
+  recordCompletedWriteEvidence: (sessionId: string | null, messages: readonly CompletedArtifactMessage[]) => void;
+  /** Backend-verified shell output, never inferred from model prose alone. */
+  recordVerifiedDocumentPaths: (sessionId: string | null, paths: readonly string[]) => void;
   ensureSubscribed: (sessionId: string | null) => void;
   /** Restore this session's most recent durable plan from disk. Called on
    *  session load — the only path that survives a restart. */
@@ -189,6 +194,15 @@ function provenCreatedFile(
     const resolved = pathIdentity(targetPath);
     const expected = pathIdentity(reported);
     if (resolved === expected || (!absoluteArtifactPath(reported) && resolved.endsWith(`/${expected}`))) {
+      return targetPath;
+    }
+    // Older secret scanning vaulted ordinary relative paths in successful
+    // write_file results. That destroyed their identity even while the tool's
+    // independently resolved absolute target remained available. Recover only
+    // this exact vault-handle shape from a successful created-file write, and
+    // require the surviving extension to match the trusted target.
+    const vaulted = reported.match(/^\{\{secret:ref-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\}\}(\.[A-Za-z0-9_-]+)?$/i);
+    if (vaulted && (!vaulted[1] || targetPath.toLowerCase().endsWith(vaulted[1].toLowerCase()))) {
       return targetPath;
     }
   }
@@ -698,10 +712,39 @@ export const usePlanArtifactStore = create<PlanArtifactStore>((set, get) => ({
   projections: {},
   activeProjectionBySession: {},
   subscribed: false,
-  recordWriteEvent: (sessionId, event) => set((state) => {
+  recordWriteEvent: (sessionId, event) => {
+    const state = get();
     const fromWrite = applyWriteEvent(planProjectionForSession(state, sessionId), event);
-    return fromWrite ? updateSessionProjection(state, sessionId, fromWrite) ?? {} : {};
-  }),
+    if (!fromWrite) return;
+    const update = updateSessionProjection(state, sessionId, fromWrite);
+    if (update) set(update);
+  },
+  recordCompletedWriteEvidence: (sessionId, messages) => {
+    if (!sessionId) return;
+    const observed = createdPathsFromCompletedMessages(messages);
+    if (!observed.length) return;
+    const state = get();
+    const projection = planProjectionForSession(state, sessionId);
+    const created = new Map(projection.createdPaths.map((path) => [pathIdentity(path), path]));
+    for (const path of observed) created.set(pathIdentity(path), path);
+    if (created.size === projection.createdPaths.length) return;
+    const update = updateSessionProjection(state, sessionId, { createdPaths: [...created.values()].slice(-64) });
+    if (update) set(update);
+  },
+  recordVerifiedDocumentPaths: (sessionId, paths) => {
+    if (!sessionId || !paths.length) return;
+    const state = get();
+    const projection = planProjectionForSession(state, sessionId);
+    const created = new Map(projection.createdPaths.map((path) => [pathIdentity(path), path]));
+    for (const path of paths) {
+      if (absoluteArtifactPath(path)) created.set(pathIdentity(path), path);
+    }
+    if (created.size === projection.createdPaths.length) return;
+    const update = updateSessionProjection(state, sessionId, {
+      createdPaths: [...created.values()].slice(-64),
+    });
+    if (update) set(update);
+  },
   ensureSubscribed: (sessionId) => {
     if (get().subscribed) return;
     set({ subscribed: true });
@@ -813,7 +856,10 @@ export const usePlanArtifactStore = create<PlanArtifactStore>((set, get) => ({
     const state = get();
     const projection = planProjectionForSession(state, sessionId);
     const paths = createdPathsFromCompletedMessages(messages);
-    if (paths.length === 0) return;
+    // Reopened sessions may have backend-verified shell output receipts
+    // collected just before this call. Those files have no write_file rows in
+    // their original timeline, but their paths are already trusted here.
+    if (paths.length === 0 && projection.createdPaths.length === 0) return;
     const created = new Map(projection.createdPaths.filter(absoluteArtifactPath).map((p) => [pathIdentity(p), p]));
     for (const path of paths) created.set(pathIdentity(path), path);
     const createdPaths = [...created.values()].slice(-64);
@@ -841,7 +887,7 @@ export const usePlanArtifactStore = create<PlanArtifactStore>((set, get) => ({
       deliverables: restored,
       // A reload must never auto-open a previously dismissed workspace pane.
       artifactFocusNonce: projection.artifactFocusNonce,
-      activeArtifactKey: projection.activeArtifactKey ?? (restored[0] ? `file:${restored[0].path}` : null),
+      activeArtifactKey: projection.activeArtifactKey ?? (restored.length ? `file:${restored[restored.length - 1].path}` : null),
     });
     if (update) set(update);
   },
@@ -970,7 +1016,10 @@ export const usePlanArtifactStore = create<PlanArtifactStore>((set, get) => ({
     // Everything in the list is clickable regardless, so missing one here costs
     // a click, not the file. That is the right way to be wrong.
     const created = new Set(projection.createdPaths.map(pathIdentity));
-    const named = added.find(
+    // Multiple files can be handed over in one answer. The last newly
+    // created document is typically the requested combined/final deliverable
+    // rather than one of the intermediate source notes listed before it.
+    const named = [...added].reverse().find(
       (artifact) =>
         isDisplayableDeliverable(artifact) &&
         created.has(pathIdentity(artifact.path)) &&

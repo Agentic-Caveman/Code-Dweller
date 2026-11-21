@@ -4,14 +4,13 @@ use crate::{commands::{CommandError, CommandResult}, paths::CodeDwellerPaths,
     messaging_control::{self, BridgeRoute}, messaging_decisions};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, fs, sync::Mutex, thread, time::Duration};
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Manager, State};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Delivery {
     key: String, origin: BridgeRoute, text: String,
     review_reference: Option<String>, review_command: Option<String>,
     created_at: i64, next_at: i64, attempts: u32, sent: bool,
-    #[serde(default)] scopes: Option<Vec<String>>,
 }
 static QUEUE_LOCK: Mutex<()> = Mutex::new(());
 fn failed(text: impl Into<String>) -> CommandError { CommandError::MessagingFailed(text.into()) }
@@ -37,30 +36,44 @@ fn insert(queue: &mut Vec<Delivery>, entry: Delivery, now: i64) -> CommandResult
 }
 pub(crate) fn enqueue(paths: &CodeDwellerPaths, origin: BridgeRoute, key: String, text: String,
     review_reference: Option<String>, review_command: Option<String>) -> CommandResult<()> {
-    enqueue_scoped(paths, origin, key, text, review_reference, review_command, None)
-}
-
-pub(crate) fn enqueue_scoped(paths: &CodeDwellerPaths, origin: BridgeRoute, key: String, text: String,
-    review_reference: Option<String>, review_command: Option<String>, scopes: Option<Vec<String>>) -> CommandResult<()> {
     messaging_control::verify_origin(paths, &origin)?;
     let _guard = QUEUE_LOCK.lock().map_err(|_| failed("Delivery lock unavailable"))?;
     let mut queue = load(paths)?;
     let now = chrono::Utc::now().timestamp();
     let before = queue.len();
     let inserted = insert(&mut queue, Delivery { key, origin, text, review_reference, review_command,
-        created_at: now, next_at: now, attempts: 0, sent: false, scopes }, now)?;
+        created_at: now, next_at: now, attempts: 0, sent: false }, now)?;
     if inserted || queue.len() != before { save(paths, &queue)?; }
     Ok(())
 }
 
 pub(crate) fn notify_status(app: &AppHandle, session_id: &str, source: &str, text: &str) {
     let paths = app.state::<CodeDwellerPaths>();
-    for origin in messaging_control::watched_routes().into_iter().filter(|r| r.session_id == session_id) {
-        let key = format!("{source}:{}", serde_json::to_string(&origin.principal).unwrap_or_default());
+    for origin in messaging_control::bound_routes(paths.inner()).unwrap_or_default().into_iter().filter(|r| r.session_id == session_id) {
+        let key = format!("{source}:{}:{}", serde_json::to_string(&origin.principal).unwrap_or_default(), origin.revision);
         if let Err(error) = enqueue(paths.inner(), origin, key, text.into(), None, None) {
             eprintln!("[messaging] status enqueue failed: {error:?}");
         }
     }
+}
+
+fn publish_reply(paths: &CodeDwellerPaths, session_id: &str, message_id: &str, text: &str, ingress_receipt: Option<&str>) -> CommandResult<()> {
+    let excluded = ingress_receipt.map(|receipt| messaging_control::verified_route(paths, receipt)).transpose()?;
+    if excluded.as_ref().is_some_and(|route| route.session_id != session_id) { return Err(failed("Reply session does not match the admitted message")); }
+    if text.trim().is_empty() { return Ok(()); }
+    for origin in messaging_control::bound_routes(paths)?.into_iter().filter(|route| route.session_id == session_id) {
+        if excluded.as_ref().is_some_and(|route| route.principal == origin.principal) { continue; }
+        if messaging_control::verify_origin(paths, &origin).is_err() { continue; }
+        let key = format!("session-reply:{session_id}:{message_id}:{}:{}", serde_json::to_string(&origin.principal).unwrap_or_default(), origin.revision);
+        enqueue(paths, origin, key, text.into(), None, None)?;
+    }
+    Ok(())
+}
+
+/// Final assistant content only; desktop turns use the same durable bridge destinations.
+#[tauri::command]
+pub fn messaging_publish_session_reply(paths: State<'_, CodeDwellerPaths>, session_id: String, message_id: String, text: String, ingress_receipt: Option<String>) -> CommandResult<()> {
+    publish_reply(paths.inner(), &session_id, &message_id, &text, ingress_receipt.as_deref())
 }
 
 fn pump(app: &AppHandle, paths: &CodeDwellerPaths) -> CommandResult<()> {
@@ -71,7 +84,8 @@ fn pump(app: &AppHandle, paths: &CodeDwellerPaths) -> CommandResult<()> {
         // parts/replies from overtaking the context they belong to.
         let mut destinations = Vec::new();
         let mut queue = load(paths)?;
-        let before = queue.len(); queue.retain(|d| now - d.created_at < 86_400);
+        let before = queue.len();
+        queue.retain(|d| now - d.created_at < 86_400 && !d.key.starts_with("accepted:"));
         if before != queue.len() { save(paths, &queue)?; }
         queue.into_iter().filter(|d| !d.sent)
             .filter(|d| {
@@ -81,13 +95,11 @@ fn pump(app: &AppHandle, paths: &CodeDwellerPaths) -> CommandResult<()> {
     };
     for delivery in pending {
         let allowed = messaging_control::verify_origin(paths, &delivery.origin).is_ok()
-            && delivery.scopes.as_ref().is_none_or(|ids| ids.iter().all(|id| messaging_control::can_access_session(paths, &delivery.origin, id).unwrap_or(false)))
-            && (delivery.review_command.as_deref() != Some("/sessions") || delivery.scopes.is_some())
             && messaging_decisions::review_delivery_allowed(app, paths, &delivery.origin,
                 delivery.review_reference.as_deref(), delivery.review_command.as_deref(), &delivery.text);
         let sent = allowed && crate::messaging::send_bridge_text(app, paths,
             delivery.origin.principal.bridge, &delivery.origin.principal.chat_id,
-            &format!("[{}]\n{}", delivery.origin.session_id, delivery.text), &delivery.key).is_ok();
+            &delivery.text, &delivery.key).is_ok();
         if sent {
             if let Some(id) = &delivery.review_reference { messaging_decisions::mark_reviewed(id, &delivery.origin.principal); }
             if let Some(command) = &delivery.review_command {
@@ -113,7 +125,7 @@ pub(crate) fn start(app: &AppHandle) {
         loop {
             if app.state::<crate::messaging::MessagingRuntimeState>().delivery_stopped() { break; }
             let paths = app.state::<CodeDwellerPaths>();
-            let mut origins = messaging_control::watched_routes();
+            let mut origins = messaging_control::bound_routes(paths.inner()).unwrap_or_default();
             let delegated = messaging_control::delegated_origins(paths.inner()).unwrap_or_default();
             origins.extend(delegated.iter().cloned());
             let active_keys = origins.iter().filter_map(|r| serde_json::to_string(r).ok()).collect::<Vec<_>>();
@@ -160,11 +172,35 @@ pub(crate) fn start(app: &AppHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn session_replies_are_durable_deduplicated_and_stop_after_retagging() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = CodeDwellerPaths::from_roots(temp.path().join("data"), "fixture".into(), temp.path().join("source"));
+        paths.ensure_directories().unwrap();
+        crate::messaging::seed_bridge_sender_for_test(&paths, "123", true);
+        crate::sessions::ensure_session(&paths, "sess-a", "A").unwrap();
+        crate::sessions::ensure_session(&paths, "sess-b", "B").unwrap();
+        messaging_control::bind_session(&paths, crate::messaging::MessagingBridgeId::Telegram, "sess-a").unwrap();
+        let principal = messaging_control::BridgePrincipal { bridge: crate::messaging::MessagingBridgeId::Telegram, chat_id: "123".into(), sender_id: "123".into() };
+        let (receipt, _) = messaging_control::admit(&paths, principal, Some("incoming")).unwrap().unwrap();
+        publish_reply(&paths, "sess-a", "answer-1", "Hello", None).unwrap();
+        publish_reply(&paths, "sess-a", "answer-1", "Hello", None).unwrap();
+        assert_eq!(load(&paths).unwrap().len(), 1);
+        publish_reply(&paths, "sess-a", "answer-2", "Direct reply handled by router", Some(&receipt)).unwrap();
+        assert_eq!(load(&paths).unwrap().len(), 1);
+        messaging_control::bind_session(&paths, crate::messaging::MessagingBridgeId::Telegram, "sess-b").unwrap();
+        assert!(publish_reply(&paths, "sess-a", "answer-3", "Old remote reply", Some(&receipt)).is_err());
+        publish_reply(&paths, "sess-a", "answer-4", "Old desktop reply", None).unwrap();
+        assert_eq!(load(&paths).unwrap().len(), 1);
+        assert!(messaging_control::verify_origin(&paths, &load(&paths).unwrap()[0].origin).is_err());
+        publish_reply(&paths, "sess-b", "answer-5", "New session", None).unwrap();
+        assert_eq!(load(&paths).unwrap().len(), 2);
+    }
     fn item(key: &str) -> Delivery {
         Delivery { key: key.into(), origin: BridgeRoute {
             principal: messaging_control::BridgePrincipal { bridge: crate::messaging::MessagingBridgeId::Telegram, chat_id: "10".into(), sender_id: "10".into() },
-            private_session_id: "p".into(), session_id: "p".into(), revision: 1,
-        }, text: "review".into(), review_reference: None, review_command: None, created_at: 0, next_at: 0, attempts: 0, sent: false, scopes: None }
+            root_session_id: "p".into(), session_id: "p".into(), revision: 1,
+        }, text: "review".into(), review_reference: None, review_command: None, created_at: 0, next_at: 0, attempts: 0, sent: false }
     }
     #[test]
     fn retry_keeps_one_logical_notification_and_enforces_retention_capacity() {

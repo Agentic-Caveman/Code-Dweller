@@ -471,6 +471,7 @@ mod tests {
 
     #[test]
     fn a_normal_selection_grants_no_filesystem_authority() {
+        let _additional_roots_test = crate::path_authority::additional_roots_test_guard();
         crate::path_authority::reset_for_tests();
         crate::path_authority::reset_additional_roots_for_tests();
         // Simulate the answer path's authority review for a question that

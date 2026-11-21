@@ -43,5 +43,5 @@ export function workspacePrimaryLabel(
   if (workspaceRoot) {
     return { label: rootLabel(workspaceRoot), physicalPath: workspaceRoot };
   }
-  return { label: "No project root", physicalPath: null };
+  return { label: "No project folder", physicalPath: null };
 }

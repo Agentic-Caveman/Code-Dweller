@@ -42,3 +42,11 @@ target/
 .ds-sync/
 .design-sync/
 ds-bundle/
+
+# First-party Flint source required by Cargo path dependencies.
+!src-tauri/vendor/flint-symbol-intelligence/
+!src-tauri/vendor/flint-symbol-intelligence/**
+
+# Exclude transient test workspaces and local-only llama installers.
+/src-tauri/.tmp*/
+/scripts/*-dev.mjs

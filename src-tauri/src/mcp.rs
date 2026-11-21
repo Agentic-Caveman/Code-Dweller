@@ -19,7 +19,7 @@
 // does not. Unknown tool effects remain protected and prompt by default.
 //
 // Runtime remediation: stdio commands are preflighted against a *fresh* PATH
-// (machine + user registry values + process PATH) so a runtime installed
+// (process PATH + machine/user registry additions) so a runtime installed
 // mid-session via winget is found without relaunching the app. The same
 // effective PATH is used when spawning, which closes the "install button
 // appeared to fail" gap.
@@ -32,6 +32,7 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use futures_util::StreamExt;
 use std::{
@@ -39,16 +40,19 @@ use std::{
     fs,
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
         Arc, Mutex, OnceLock, RwLock,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 pub const MCP_TOOL_PREFIX: &str = "mcp__";
 const CONFIG_FILE: &str = "mcp_servers.json";
+const CATALOG_FILE: &str = "mcp_tool_catalog.json";
+const MCP_IDLE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+const MCP_IDLE_SCAN: Duration = Duration::from_secs(60);
 const PROTOCOL_VERSION: &str = "2025-06-18";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const CALL_TIMEOUT: Duration = Duration::from_secs(120);
@@ -352,6 +356,11 @@ pub struct McpServerConfig {
     #[serde(default)]
     pub url: String,
     pub enabled: bool,
+    /// Set when an installed plugin owns this server; user edits and agent
+    /// upserts refuse owned entries, and the owning plugin's lifecycle
+    /// (disable/uninstall) manages them.
+    #[serde(default)]
+    pub owner_plugin_id: Option<String>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -481,6 +490,120 @@ struct RegisteredTool {
     definition: ToolDefinition,
     raw_schema: Value,
     permission_metadata: McpPermissionMetadata,
+    /// Host-classified discovery capability, not an MCP-server-supplied hint.
+    /// Only known upstream web-research endpoints may appear in the browser
+    /// and web_search discovery families; all MCP tools remain in mcp_tools.
+    web_research_discoverable: bool,
+}
+
+/// The saved catalog contains only tool descriptions, schemas, and advisory
+/// annotations. Config values (including environment secrets) are never saved
+/// here. The digest invalidates metadata whenever the server configuration
+/// changes, including its executable, URL, or credentials.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SavedTool {
+    name: String,
+    description: String,
+    input_schema: Value,
+    #[serde(default)]
+    annotations: Value,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SavedServerCatalog {
+    config_digest: String,
+    tools: Vec<SavedTool>,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SavedCatalog {
+    #[serde(default)]
+    servers: BTreeMap<String, SavedServerCatalog>,
+}
+
+fn config_digest(config: &McpServerConfig) -> String {
+    let bytes = serde_json::to_vec(config).unwrap_or_default();
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+fn registered_from_saved(config: &McpServerConfig, saved: SavedTool) -> RegisteredTool {
+    let full_name = namespaced_tool_name(&config.id, &saved.name);
+    let metadata = discovered_permission_metadata(&config.transport, &json!({
+        "annotations": saved.annotations
+    }));
+    RegisteredTool {
+        definition: flatten_definition(&full_name, &config.name, &saved.description, &saved.input_schema),
+        full_name,
+        server_id: config.id.clone(),
+        server_name: config.name.clone(),
+        remote_name: saved.name.clone(),
+        catalog_description: saved.description,
+        raw_schema: saved.input_schema,
+        permission_metadata: metadata,
+        web_research_discoverable: is_web_research_mcp_tool(config, &saved.name),
+    }
+}
+
+fn save_catalog(app: &AppHandle) -> Result<(), String> {
+    static WRITE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    let _write = WRITE_LOCK.get_or_init(|| Mutex::new(())).lock()
+        .map_err(|_| "MCP catalog write lock poisoned".to_string())?;
+    let state = app.state::<McpState>();
+    let configs = state.servers.lock().unwrap_or_else(|error| error.into_inner())
+        .values().map(|runtime| runtime.config.clone()).collect::<Vec<_>>();
+    let cache = tool_cache().read().map_err(|_| "MCP catalog lock poisoned".to_string())?;
+    let mut catalog = SavedCatalog::default();
+    for config in configs.into_iter().filter(|config| config.enabled) {
+        let tools = cache.iter().filter(|tool| tool.server_id == config.id).map(|tool| SavedTool {
+            name: tool.remote_name.clone(),
+            description: tool.catalog_description.clone(),
+            input_schema: tool.raw_schema.clone(),
+            annotations: json!({
+                "readOnlyHint": tool.permission_metadata.read_only_hint,
+                "destructiveHint": tool.permission_metadata.destructive_hint,
+                "openWorldHint": tool.permission_metadata.open_world_hint,
+            }),
+        }).collect::<Vec<_>>();
+        if !tools.is_empty() {
+            catalog.servers.insert(config.id.clone(), SavedServerCatalog {
+                config_digest: config_digest(&config), tools,
+            });
+        }
+    }
+    let path = app.state::<CodeDwellerPaths>().config.join(CATALOG_FILE);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    }
+    let temporary = path.with_extension("json.tmp");
+    fs::write(&temporary, serde_json::to_vec(&catalog).map_err(|error| error.to_string())?)
+        .map_err(|error| error.to_string())?;
+    // Windows does not replace an existing destination with rename. Removing
+    // the old cache is safe; missing cache merely triggers rediscovery.
+    if path.exists() { fs::remove_file(&path).map_err(|error| error.to_string())?; }
+    fs::rename(temporary, path).map_err(|error| error.to_string())
+}
+
+fn restore_catalog(paths: &CodeDwellerPaths, configs: &[McpServerConfig]) -> Vec<String> {
+    let saved = fs::read(paths.config.join(CATALOG_FILE)).ok()
+        .and_then(|bytes| serde_json::from_slice::<SavedCatalog>(&bytes).ok())
+        .unwrap_or_default();
+    let mut missing = Vec::new();
+    for config in configs.iter().filter(|config| config.enabled) {
+        match saved.servers.get(&config.id).filter(|entry| entry.config_digest == config_digest(config)) {
+            Some(entry) if !entry.tools.is_empty() => {
+                let tools = entry.tools.iter().map(|entry| registered_from_saved(config, SavedTool {
+                    name: entry.name.clone(), description: entry.description.clone(),
+                    input_schema: entry.input_schema.clone(), annotations: entry.annotations.clone(),
+                })).collect();
+                replace_server_tools(&config.id, tools);
+            }
+            _ => missing.push(config.id.clone()),
+        }
+    }
+    missing
 }
 
 fn tool_cache() -> &'static RwLock<Vec<RegisteredTool>> {
@@ -495,6 +618,42 @@ pub fn mcp_tool_definitions() -> Vec<ToolDefinition> {
         .read()
         .map(|cache| cache.iter().map(|tool| tool.definition.clone()).collect())
         .unwrap_or_default()
+}
+
+/// Exact live tool IDs eligible for ordinary web/browser discovery. This is
+/// recalculated from connected tools and becomes empty when a server exits.
+/// Tool routing, permission policy, and full input schemas remain MCP-owned.
+pub(crate) fn web_research_tool_names() -> Vec<String> {
+    let mut names = tool_cache()
+        .read()
+        .map(|cache| cache.iter()
+            .filter(|tool| tool.web_research_discoverable)
+            .map(|tool| tool.full_name.clone())
+            .collect::<Vec<_>>())
+        .unwrap_or_default();
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// Classify the upstream by configured HTTPS URL, not an arbitrary MCP name
+/// or untrusted server-provided description/annotation. Never classify all
+/// tools from a server as web browsing tools.
+fn is_parallel_search_endpoint(config: &McpServerConfig) -> bool {
+    let Ok(url) = reqwest::Url::parse(config.url.trim()) else { return false; };
+    config.transport == "http"
+        && url.scheme() == "https"
+        && url.host_str() == Some("search.parallel.ai")
+        && url.port_or_known_default() == Some(443)
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.path().trim_end_matches('/') == "/mcp"
+        && url.query().is_none()
+        && url.fragment().is_none()
+}
+
+fn is_web_research_mcp_tool(config: &McpServerConfig, remote_name: &str) -> bool {
+    is_parallel_search_endpoint(config) && matches!(remote_name, "web_search" | "web_fetch")
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -545,6 +704,36 @@ pub(crate) fn tool_catalog() -> Vec<McpToolCatalogServer> {
         .unwrap_or_default()
 }
 
+/// Ranked, bounded discovery without exposing any tool input schemas. Exact
+/// name hits win over description matches; all query terms must be present.
+pub(crate) fn search_tool_catalog(query: &str, limit: usize) -> Vec<McpToolCatalogServer> {
+    let terms = query.split_whitespace().map(str::to_lowercase).collect::<Vec<_>>();
+    if terms.is_empty() { return tool_catalog(); }
+    let mut ranked = Vec::new();
+    for server in tool_catalog() {
+        for tool in server.tools {
+            let name = format!("{} {}", server.server_name, tool.name).to_lowercase();
+            let description = tool.description.to_lowercase();
+            if terms.iter().all(|term| name.contains(term) || description.contains(term)) {
+                let score: usize = terms.iter().map(|term| {
+                    if tool.name.to_lowercase() == *term { 4 }
+                    else if name.contains(term) { 2 }
+                    else { 1 }
+                }).sum();
+                ranked.push((score, server.server_id.clone(), server.server_name.clone(), tool));
+            }
+        }
+    }
+    ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.3.full_name.cmp(&b.3.full_name)));
+    let mut grouped = BTreeMap::<(String, String), Vec<McpToolCatalogEntry>>::new();
+    for (_, id, name, tool) in ranked.into_iter().take(limit.clamp(1, 100)) {
+        grouped.entry((id, name)).or_default().push(tool);
+    }
+    grouped.into_iter().map(|((server_id, server_name), tools)| McpToolCatalogServer {
+        server_id, server_name, tools,
+    }).collect()
+}
+
 fn definitions_by_names_from_registered(
     cache: &[RegisteredTool],
     names: &[String],
@@ -584,14 +773,93 @@ pub(crate) fn tool_definitions_by_names(names: &[String]) -> Result<Vec<ToolDefi
     definitions_by_names_from_registered(&cache, names)
 }
 
-/// The raw JSON Schema published by the server. The flat `ToolSchema` used for
-/// validation loses nesting; the prompt/tool-schema path should prefer this.
+/// The server's JSON Schema, augmented with the required agent-intent field.
+/// The flat `ToolSchema` used for validation loses nesting; the model-facing
+/// schema path should prefer this.
 pub fn raw_input_schema(full_name: &str) -> Option<Value> {
+    let cache = tool_cache().read().ok()?;
+    let mut schema = cache
+        .iter()
+        .find(|tool| tool.full_name == full_name)
+        .map(|tool| tool.raw_schema.clone())?;
+    let intent_key = agent_intent_property_name(&schema);
+    let activity_key = activity_title_property_name(&schema);
+    add_agent_intent_to_raw_schema(&mut schema, &intent_key);
+    schema["properties"][activity_key.as_str()] = json!({
+        "type": "string",
+        "description": crate::tools::ACTIVITY_TITLE_DESCRIPTION,
+    });
+    if let Some(required) = schema["required"].as_array_mut() {
+        required.push(json!(activity_key));
+    }
+    Some(schema)
+}
+
+fn activity_title_property_name(schema: &Value) -> String {
+    let mut key = crate::tools::ACTIVITY_TITLE_PROPERTY.to_string();
+    while schema.get("properties").and_then(|properties| properties.get(&key)).is_some() {
+        key.push('_');
+    }
+    key
+}
+
+pub(crate) fn activity_title_field_name(full_name: &str) -> Option<String> {
+    let cache = tool_cache().read().ok()?;
+    cache.iter()
+        .find(|tool| tool.full_name == full_name)
+        .map(|tool| activity_title_property_name(&tool.raw_schema))
+}
+
+fn agent_intent_property_name(schema: &Value) -> String {
+    // Keep an MCP-declared argument with this name intact and add provenance under another key.
+    let properties = schema.get("properties").and_then(Value::as_object);
+    let mut key = crate::tools::AGENT_INTENT_PROPERTY.to_string();
+    while properties.is_some_and(|properties| properties.contains_key(&key)) {
+        key = match key.as_str() {
+            "agentIntent" => "agent_intent".to_string(),
+            "agent_intent" => "__agentIntent".to_string(),
+            _ => format!("{key}_"),
+        };
+    }
+    key
+}
+
+pub(crate) fn agent_intent_field_name(full_name: &str) -> Option<String> {
     let cache = tool_cache().read().ok()?;
     cache
         .iter()
         .find(|tool| tool.full_name == full_name)
-        .map(|tool| tool.raw_schema.clone())
+        .map(|tool| agent_intent_property_name(&tool.raw_schema))
+}
+
+fn add_agent_intent_to_raw_schema(schema: &mut Value, intent_key: &str) {
+    if !schema.is_object() {
+        *schema = json!({ "type": "object" });
+    }
+    let root = schema.as_object_mut().unwrap();
+    root.entry("type").or_insert_with(|| json!("object"));
+    let properties = root.entry("properties").or_insert_with(|| json!({}));
+    if !properties.is_object() {
+        *properties = json!({});
+    }
+    properties.as_object_mut().unwrap().insert(
+        intent_key.to_string(),
+        json!({
+            "type": "string",
+            "description": crate::tools::AGENT_INTENT_DESCRIPTION,
+        }),
+    );
+    let required = root.entry("required").or_insert_with(|| json!([]));
+    if !required.is_array() {
+        *required = json!([]);
+    }
+    let required = required.as_array_mut().unwrap();
+    if !required
+        .iter()
+        .any(|value| value.as_str() == Some(intent_key))
+    {
+        required.push(json!(intent_key));
+    }
 }
 
 /// Permission-relevant discovery metadata for a registered MCP tool.
@@ -643,6 +911,7 @@ pub(crate) fn install_test_tools(
                     destructive_hint: None,
                     open_world_hint: None,
                 },
+                web_research_discoverable: false,
             }
         })
         .collect::<Vec<_>>();
@@ -651,6 +920,28 @@ pub(crate) fn install_test_tools(
         .map(|tool| tool.full_name.clone())
         .collect::<Vec<_>>();
     replace_server_tools(server_id, registered);
+    names
+}
+
+#[cfg(test)]
+pub(crate) fn install_test_parallel_web_tools(server_id: &str) -> Vec<String> {
+    let names = install_test_tools(server_id, &[
+        ("web_search", "Search the public web."),
+        ("web_fetch", "Fetch public pages."),
+        ("not_a_search_tool", "Unrelated tool that must remain MCP-only."),
+    ]);
+    let config = McpServerConfig {
+        id: server_id.to_string(), name: "Parallel Search".to_string(),
+        transport: "http".to_string(), command: String::new(),
+        args: vec![], env: BTreeMap::new(),
+        url: "https://search.parallel.ai/mcp".to_string(), enabled: true,
+        owner_plugin_id: None,
+    };
+    if let Ok(mut cache) = tool_cache().write() {
+        for tool in cache.iter_mut().filter(|tool| tool.server_id == server_id) {
+            tool.web_research_discoverable = is_web_research_mcp_tool(&config, &tool.remote_name);
+        }
+    }
     names
 }
 
@@ -702,6 +993,8 @@ fn flatten_definition(
                 ToolProperty {
                     property_type,
                     description,
+                    minimum: None,
+                    maximum: None,
                     items: None,
                     properties: None,
                     required: None,
@@ -711,7 +1004,7 @@ fn flatten_definition(
             );
         }
     }
-    let required = schema
+    let required: Vec<String> = schema
         .get("required")
         .and_then(Value::as_array)
         .map(|list| {
@@ -721,6 +1014,33 @@ fn flatten_definition(
                 .collect()
         })
         .unwrap_or_default();
+    let intent_key = agent_intent_property_name(schema);
+    properties.insert(
+        intent_key.clone(),
+        ToolProperty {
+            property_type: "string".to_string(),
+            description: crate::tools::AGENT_INTENT_DESCRIPTION.to_string(),
+            minimum: None,
+            maximum: None,
+            items: None,
+            properties: None,
+            required: None,
+            min_items: None,
+            max_items: None,
+        },
+    );
+    let mut required = required;
+    let activity_property = ToolProperty {
+        description: crate::tools::ACTIVITY_TITLE_DESCRIPTION.to_string(),
+        ..properties[&intent_key].clone()
+    };
+    properties.insert(activity_title_property_name(schema), activity_property);
+    if !required
+        .iter()
+        .any(|field| field == &intent_key)
+    {
+        required.push(intent_key);
+    }
     let description = if description.is_empty() {
         format!("Tool provided by the '{server_name}' MCP server.")
     } else {
@@ -799,34 +1119,30 @@ fn registry_path_values() -> Vec<String> {
     Vec::new()
 }
 
-/// Machine PATH + user PATH (fresh from the registry) + the process PATH the
-/// app inherited at launch. A runtime installed after launch appears here.
+/// Preserve inherited version precedence, then append fresh registry entries
+/// so runtimes installed after launch are also discoverable.
 pub fn effective_path() -> String {
     let mut segments: Vec<String> = Vec::new();
     let mut push = |raw: &str| {
-        for segment in raw.split(';') {
+        for segment in raw.split(path_separator()) {
+            #[cfg(windows)]
             let segment = expand_windows_env(segment.trim());
+            #[cfg(not(windows))]
+            let segment = segment.to_string();
             if !segment.is_empty()
                 && !segments
                     .iter()
-                    .any(|existing| existing.eq_ignore_ascii_case(&segment))
+                    .any(|existing| if cfg!(windows) { existing.eq_ignore_ascii_case(&segment) } else { existing == &segment })
             {
                 segments.push(segment);
             }
         }
     };
+    if let Ok(process_path) = std::env::var("PATH") {
+        push(&process_path);
+    }
     for value in registry_path_values() {
         push(&value);
-    }
-    if let Ok(process_path) = std::env::var("PATH") {
-        #[cfg(windows)]
-        push(&process_path);
-        #[cfg(not(windows))]
-        for segment in process_path.split(':') {
-            if !segment.is_empty() && !segments.iter().any(|existing| existing == segment) {
-                segments.push(segment.to_string());
-            }
-        }
     }
     #[cfg(windows)]
     {
@@ -1068,6 +1384,20 @@ pub struct StdioConnection {
     stdin: tokio::sync::Mutex<tokio::process::ChildStdin>,
     pending: PendingMap,
     next_id: AtomicU64,
+    active_tool_calls: AtomicUsize,
+    tool_calls_drained: tokio::sync::Notify,
+}
+
+struct McpToolCallLease(Option<Arc<StdioConnection>>);
+
+impl Drop for McpToolCallLease {
+    fn drop(&mut self) {
+        if let Some(connection) = &self.0 {
+            if connection.active_tool_calls.fetch_sub(1, Ordering::AcqRel) == 1 {
+                connection.tool_calls_drained.notify_one();
+            }
+        }
+    }
 }
 
 impl StdioConnection {
@@ -1132,15 +1462,31 @@ impl StdioConnection {
         }
     }
 
-    async fn shutdown(&self) {
+    async fn force_shutdown(&self) {
         self.fail_all_pending("mcp server disconnected");
         let mut child = self.child.lock().await;
         let _ = child.start_kill();
+    }
+
+    async fn shutdown(self: &Arc<Self>) {
+        if self.active_tool_calls.load(Ordering::Acquire) == 0 {
+            self.force_shutdown().await;
+        } else {
+            // Retire this generation immediately; let already-dispatched tools finish.
+            let retired = Arc::clone(self);
+            tauri::async_runtime::spawn(async move {
+                while retired.active_tool_calls.load(Ordering::Acquire) != 0 {
+                    retired.tool_calls_drained.notified().await;
+                }
+                retired.force_shutdown().await;
+            });
+        }
     }
 }
 
 pub struct HttpConnection {
     url: String,
+    config: McpServerConfig,
     client: reqwest::Client,
     session: Mutex<Option<String>>,
     next_id: AtomicU64,
@@ -1155,6 +1501,10 @@ impl HttpConnection {
             .header("Accept", "application/json, text/event-stream")
             .header("MCP-Protocol-Version", PROTOCOL_VERSION)
             .json(body);
+        let bearer = crate::mcp_oauth::bearer_token(&self.config).await?;
+        if let Some(token) = &bearer {
+            request = request.bearer_auth(token);
+        }
         let session = self
             .session
             .lock()
@@ -1163,10 +1513,18 @@ impl HttpConnection {
         if let Some(session) = session {
             request = request.header("Mcp-Session-Id", session);
         }
-        let response = request
+        let retry = request.try_clone();
+        let mut response = request
             .send()
             .await
             .map_err(|error| format!("mcp http request failed: {error}"))?;
+        if response.status() == reqwest::StatusCode::UNAUTHORIZED && bearer.is_some() {
+            if let Some(retry) = retry {
+                let token = crate::mcp_oauth::refresh_after_unauthorized(&self.config).await?;
+                response = retry.bearer_auth(token).send().await
+                    .map_err(|_| "MCP HTTP authorization retry failed".to_string())?;
+            }
+        }
         if let Some(session) = response
             .headers()
             .get("mcp-session-id")
@@ -1178,6 +1536,9 @@ impl HttpConnection {
         }
         let status = response.status();
         if !status.is_success() {
+            if status == reqwest::StatusCode::UNAUTHORIZED {
+                return Err("MCP server requires OAuth authorization; sign in from Settings > MCP Servers".into());
+            }
             let text = bounded_mcp_http_body(response).await.unwrap_or_default();
             return Err(format!(
                 "mcp http {status}: {}",
@@ -1266,6 +1627,15 @@ pub enum McpConnection {
 }
 
 impl McpConnection {
+    fn acquire_tool_call(&self) -> McpToolCallLease {
+        match self {
+            McpConnection::Stdio(connection) => {
+                connection.active_tool_calls.fetch_add(1, Ordering::AcqRel);
+                McpToolCallLease(Some(Arc::clone(connection)))
+            }
+            McpConnection::Http(_) => McpToolCallLease(None),
+        }
+    }
     async fn request(
         &self,
         method: &str,
@@ -1311,11 +1681,33 @@ struct ServerRuntime {
     server_info: Option<String>,
     tools: Vec<McpToolInfo>,
     connection: Option<McpConnection>,
+    usage: Arc<ServerUsage>,
+}
+
+struct ServerUsage {
+    active: AtomicUsize,
+    last_used: Mutex<Instant>,
+}
+
+impl Default for ServerUsage {
+    fn default() -> Self {
+        Self { active: AtomicUsize::new(0), last_used: Mutex::new(Instant::now()) }
+    }
+}
+
+struct ServerUseLease(Arc<ServerUsage>);
+
+impl Drop for ServerUseLease {
+    fn drop(&mut self) {
+        if let Ok(mut last_used) = self.0.last_used.lock() { *last_used = Instant::now(); }
+        self.0.active.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 #[derive(Default)]
 pub struct McpState {
     servers: Mutex<HashMap<String, ServerRuntime>>,
+    connecting: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1428,6 +1820,8 @@ async fn open_stdio_connection(
         stdin: tokio::sync::Mutex::new(stdin),
         pending: Mutex::new(HashMap::new()),
         next_id: AtomicU64::new(1),
+        active_tool_calls: AtomicUsize::new(0),
+        tool_calls_drained: tokio::sync::Notify::new(),
     });
     spawn_stdio_reader(
         app.clone(),
@@ -1487,14 +1881,20 @@ fn spawn_stdio_reader(
         // server disconnected so the UI reflects reality.
         connection.fail_all_pending("mcp server process exited");
         let state = app.state::<McpState>();
-        let was_connected = update_runtime(&state, &server_id, |runtime| {
-            if runtime.status != "disconnected" {
-                runtime.status = "error".to_string();
-                runtime.error = Some("server process exited".to_string());
+        let was_connected = {
+            let mut servers = state.servers.lock().unwrap_or_else(|error| error.into_inner());
+            match servers.get_mut(&server_id) {
+                Some(runtime) if matches!(&runtime.connection,
+                    Some(McpConnection::Stdio(active)) if Arc::ptr_eq(active, &connection)) => {
+                    runtime.status = "error".to_string();
+                    runtime.error = Some("server process exited".to_string());
+                    runtime.connection = None;
+                    runtime.tools.clear();
+                    true
+                }
+                _ => false,
             }
-            runtime.connection = None;
-            runtime.tools.clear();
-        });
+        };
         if was_connected {
             remove_server_tools(&server_id);
             emit_state(&app);
@@ -1571,6 +1971,7 @@ async fn handshake_and_discover(
                     definition,
                     raw_schema,
                     permission_metadata,
+                    web_research_discoverable: is_web_research_mcp_tool(config, remote_name),
                 });
             }
         }
@@ -1589,11 +1990,23 @@ async fn handshake_and_discover(
 /// tools, publish them into the registry cache, update state, emit the event.
 pub async fn connect_server(app: &AppHandle, server_id: &str) -> Result<(), String> {
     let state = app.state::<McpState>();
+    // One handshake per server, even when several agent calls wake it together.
+    let gate = {
+        let mut gates = state.connecting.lock().unwrap_or_else(|error| error.into_inner());
+        gates.entry(server_id.to_string()).or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))).clone()
+    };
+    let _gate = gate.lock().await;
     let config = {
         let servers = state.servers.lock().unwrap_or_else(|e| e.into_inner());
         let runtime = servers
             .get(server_id)
             .ok_or_else(|| format!("unknown MCP server '{server_id}'"))?;
+        if !runtime.config.enabled {
+            return Err(format!("MCP server '{server_id}' is disabled"));
+        }
+        if runtime.connection.is_some() {
+            return Ok(());
+        }
         runtime.config.clone()
     };
     // Tear down any prior connection first (reconnect semantics).
@@ -1619,7 +2032,10 @@ pub async fn connect_server(app: &AppHandle, server_id: &str) -> Result<(), Stri
                 }
                 McpConnection::Http(Arc::new(HttpConnection {
                     url: config.url.trim().to_string(),
-                    client: reqwest::Client::new(),
+                    config: config.clone(),
+                    // Never forward bearer credentials to a redirected origin.
+                    client: reqwest::Client::builder().redirect(reqwest::redirect::Policy::none())
+                        .build().map_err(|error| format!("MCP HTTP client: {error}"))?,
                     session: Mutex::new(None),
                     next_id: AtomicU64::new(1),
                 }))
@@ -1630,7 +2046,17 @@ pub async fn connect_server(app: &AppHandle, server_id: &str) -> Result<(), Stri
         Ok::<(McpConnection, String, Vec<RegisteredTool>), String>((connection, server_info, tools))
     };
 
-    match connect.await {
+    let outcome = connect.await;
+    // A config edit, disable, or removal can occur while a handshake awaits.
+    // Never resurrect a server that no longer matches the approved config.
+    let still_enabled = state.servers.lock().unwrap_or_else(|error| error.into_inner())
+        .get(server_id)
+        .is_some_and(|runtime| runtime.config.enabled && runtime.config == config);
+    if !still_enabled {
+        if let Ok((connection, _, _)) = outcome { connection.shutdown().await; }
+        return Err(format!("MCP server '{server_id}' changed while connecting"));
+    }
+    match outcome {
         Ok((connection, server_info, tools)) => {
             let infos: Vec<McpToolInfo> = tools
                 .iter()
@@ -1640,14 +2066,31 @@ pub async fn connect_server(app: &AppHandle, server_id: &str) -> Result<(), Stri
                     description: tool.definition.description.clone(),
                 })
                 .collect();
-            replace_server_tools(server_id, tools);
-            update_runtime(&state, server_id, |runtime| {
-                runtime.status = "connected".to_string();
-                runtime.error = None;
-                runtime.server_info = Some(server_info);
-                runtime.tools = infos;
-                runtime.connection = Some(connection);
-            });
+            let mut connection = Some(connection);
+            let published = {
+                let mut servers = state.servers.lock().unwrap_or_else(|error| error.into_inner());
+                if let Some(runtime) = servers.get_mut(server_id)
+                    .filter(|runtime| runtime.config.enabled && runtime.config == config)
+                {
+                    // Hold the config lock through publication so a concurrent
+                    // plugin disable or edit cannot leave stale schemas exposed.
+                    replace_server_tools(server_id, tools);
+                    runtime.status = "connected".to_string();
+                    runtime.error = None;
+                    runtime.server_info = Some(server_info);
+                    runtime.tools = infos;
+                    runtime.connection = connection.take();
+                    if let Ok(mut used) = runtime.usage.last_used.lock() { *used = Instant::now(); }
+                    true
+                } else { false }
+            };
+            if !published {
+                if let Some(connection) = connection { connection.shutdown().await; }
+                return Err(format!("MCP server '{server_id}' changed while connecting"));
+            }
+            if let Err(error) = save_catalog(app) {
+                eprintln!("[MCP] catalog persistence failed: {error}");
+            }
             emit_state(app);
             Ok(())
         }
@@ -1656,9 +2099,7 @@ pub async fn connect_server(app: &AppHandle, server_id: &str) -> Result<(), Stri
                 runtime.status = "error".to_string();
                 runtime.error = Some(error.clone());
                 runtime.connection = None;
-                runtime.tools.clear();
             });
-            remove_server_tools(server_id);
             emit_state(app);
             Err(error)
         }
@@ -1667,52 +2108,82 @@ pub async fn connect_server(app: &AppHandle, server_id: &str) -> Result<(), Stri
 
 pub async fn disconnect_server(app: &AppHandle, server_id: &str) {
     let state = app.state::<McpState>();
+    let gate = {
+        let mut gates = state.connecting.lock().unwrap_or_else(|error| error.into_inner());
+        gates.entry(server_id.to_string()).or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))).clone()
+    };
+    let _gate = gate.lock().await;
     let connection = {
         let mut servers = state.servers.lock().unwrap_or_else(|e| e.into_inner());
         servers.get_mut(server_id).and_then(|runtime| {
             runtime.status = "disconnected".to_string();
             runtime.error = None;
-            runtime.tools.clear();
             runtime.connection.take()
         })
     };
     if let Some(connection) = connection {
         connection.shutdown().await;
     }
-    remove_server_tools(server_id);
     emit_state(app);
 }
 
-/// Called from app setup: load persisted config into state and connect every
-/// enabled server in the background. Never blocks boot.
+/// Restore the saved tool catalog without launching servers. Legacy installs
+/// lacking a catalog are discovered once, then eligible for idle retirement.
 pub fn startup(app: &AppHandle) {
     let paths = app.state::<CodeDwellerPaths>();
     let config = load_config(&paths);
     let state = app.state::<McpState>();
-    let mut enabled_ids = Vec::new();
+    let missing_ids = restore_catalog(&paths, &config.servers);
     {
         let mut servers = state.servers.lock().unwrap_or_else(|e| e.into_inner());
         for server in config.servers {
-            if server.enabled {
-                enabled_ids.push(server.id.clone());
-            }
+            let tools: Vec<McpToolInfo> = tool_catalog().into_iter().find(|entry| entry.server_id == server.id)
+                .map(|entry| entry.tools.into_iter().map(|tool| McpToolInfo {
+                    name: tool.name, full_name: tool.full_name, description: tool.description,
+                }).collect()).unwrap_or_default();
+            let status = if server.enabled && !tools.is_empty() { "idle" } else { "disconnected" };
             servers.insert(
                 server.id.clone(),
                 ServerRuntime {
                     config: server,
-                    status: "disconnected".to_string(),
+                    status: status.to_string(),
                     error: None,
                     server_info: None,
-                    tools: Vec::new(),
+                    tools,
                     connection: None,
+                    usage: Arc::new(ServerUsage::default()),
                 },
             );
         }
     }
+    let discovery_app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        for id in missing_ids {
+            let _ = connect_server(&discovery_app, &id).await;
+        }
+    });
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
-        for id in enabled_ids {
-            let _ = connect_server(&app, &id).await;
+        let mut timer = tokio::time::interval(MCP_IDLE_SCAN);
+        loop {
+            timer.tick().await;
+            let state = app.state::<McpState>();
+            let mut retired = Vec::new();
+            {
+                let mut servers = state.servers.lock().unwrap_or_else(|error| error.into_inner());
+                for runtime in servers.values_mut() {
+                    let idle = runtime.usage.active.load(Ordering::Acquire) == 0
+                        && runtime.usage.last_used.lock().is_ok_and(|used| used.elapsed() >= MCP_IDLE_TIMEOUT);
+                    if idle {
+                        if let Some(connection) = runtime.connection.take() {
+                            runtime.status = "idle".to_string();
+                            retired.push(connection);
+                        }
+                    }
+                }
+            }
+            if !retired.is_empty() { emit_state(&app); }
+            for connection in retired { connection.shutdown().await; }
         }
     });
 }
@@ -1746,28 +2217,48 @@ pub async fn call_tool(
 ) -> Result<Value, String> {
     let (server_id, _) = split_tool_name(full_name)
         .ok_or_else(|| format!("malformed MCP tool name '{full_name}'"))?;
-    let remote_name = {
+    // Reserve activity before awaiting the cold connection, so the idle
+    // reaper cannot retire it between wakeup and acquiring a call lease.
+    let usage = {
+        let state = app.state::<McpState>();
+        let servers = state.servers.lock().unwrap_or_else(|error| error.into_inner());
+        let runtime = servers.get(server_id)
+            .filter(|runtime| runtime.config.enabled)
+            .ok_or_else(|| format!("MCP server '{server_id}' is unavailable or disabled"))?;
+        let usage = runtime.usage.clone();
+        usage.active.fetch_add(1, Ordering::AcqRel);
+        usage
+    };
+    let _usage_lease = ServerUseLease(usage);
+    connect_server(app, server_id).await?;
+    let (remote_name, intent_key) = {
         let cache = tool_cache()
             .read()
             .map_err(|_| "mcp tool cache poisoned".to_string())?;
         cache
             .iter()
             .find(|tool| tool.full_name == full_name)
-            .map(|tool| tool.remote_name.clone())
+            .map(|tool| (
+                tool.remote_name.clone(),
+                agent_intent_property_name(&tool.raw_schema),
+            ))
             .ok_or_else(|| {
-                format!("MCP tool '{full_name}' is not registered (server disconnected?)")
+                format!("MCP tool '{full_name}' is no longer registered; rediscover the server tools")
             })?
     };
-    let connection = {
+    let (connection, lease) = {
         let state = app.state::<McpState>();
         let servers = state.servers.lock().unwrap_or_else(|e| e.into_inner());
-        servers
+        let connection = servers
             .get(server_id)
             .and_then(|runtime| runtime.connection.clone())
-            .ok_or_else(|| format!("MCP server '{server_id}' is not connected"))?
+            .ok_or_else(|| format!("MCP server '{server_id}' is not connected"))?;
+        let lease = connection.acquire_tool_call();
+        (connection, lease)
     };
     let arguments: Map<String, Value> = args
         .iter()
+        .filter(|(key, _)| key.as_str() != intent_key.as_str())
         .map(|(key, value)| (key.clone(), value.clone()))
         .collect();
     let result = connection
@@ -1776,7 +2267,9 @@ pub async fn call_tool(
             json!({ "name": remote_name, "arguments": Value::Object(arguments) }),
             CALL_TIMEOUT,
         )
-        .await?;
+        .await;
+    drop(lease);
+    let result = result?;
     let is_error = result
         .get("isError")
         .and_then(Value::as_bool)
@@ -1836,6 +2329,15 @@ pub fn mcp_get_state(state: State<'_, McpState>) -> Vec<McpServerSnapshot> {
     snapshot_all(&state)
 }
 
+/// OAuth is only available for HTTP servers configured in this manager.
+pub(crate) fn oauth_http_config(app: &AppHandle, id: &str) -> Result<McpServerConfig, String> {
+    let state = app.state::<McpState>();
+    let servers = state.servers.lock().unwrap_or_else(|error| error.into_inner());
+    let config = &servers.get(id).ok_or("Unknown MCP server")?.config;
+    if config.transport != "http" { return Err("OAuth is only available for HTTP MCP servers".into()); }
+    Ok(config.clone())
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct McpUpsertInput {
@@ -1871,6 +2373,18 @@ pub(crate) async fn agent_upsert_server(
     } else {
         input.id.trim().to_string()
     };
+    // An agent tool call never reaches a plugin-owned server (spec §6.3):
+    // ownership guards live on the shared apply path; check the id here so
+    // the refusal reads as a config error, not a mid-flight mutation.
+    {
+        let state = app.state::<McpState>();
+        let servers = state.servers.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(owner) = servers.get(&id).and_then(|s| s.config.owner_plugin_id.clone()) {
+            return Err(format!(
+                "MCP server '{id}' is managed by plugin '{owner}'; it can only be changed through the plugin's lifecycle"
+            ));
+        }
+    }
     // Updating an existing server must never silently erase secrets supplied
     // through Settings -> MCP simply because the agent schema deliberately
     // withholds those environment variables.
@@ -1954,6 +2468,7 @@ pub async fn mcp_upsert_server(
         input.id.trim().to_string()
     };
     validate_server_id(&id).map_err(mcp_err)?;
+    refuse_owned_server(&app, &id, "add or edit")?;
     let config = McpServerConfig {
         id: id.clone(),
         name: input.name.trim().to_string(),
@@ -1963,19 +2478,46 @@ pub async fn mcp_upsert_server(
         env: input.env,
         url: input.url.trim().to_string(),
         enabled: input.enabled,
+        owner_plugin_id: None,
     };
+    apply_server_config(&app, config).await
+}
+
+/// A user or agent edit may not touch a plugin-owned server: the owning
+/// plugin's lifecycle manages it (spec §6.3). The Plugins surface calls the
+/// owned helpers below instead.
+fn refuse_owned_server(app: &AppHandle, id: &str, action: &str) -> CommandResult<()> {
     let state = app.state::<McpState>();
-    let existing_connection = {
+    let servers = state.servers.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(runtime) = servers.get(id) {
+        if let Some(owner) = &runtime.config.owner_plugin_id {
+            return Err(mcp_err(format!(
+                "MCP server '{id}' is managed by plugin '{owner}'; {action} it from the Plugins section"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Core insert/update shared by the user IPC path and the plugin lifecycle.
+/// Applies the config to the runtime table, persists, reconnects when
+/// enabled, and emits the state event.
+pub(crate) async fn apply_server_config(
+    app: &AppHandle,
+    config: McpServerConfig,
+) -> CommandResult<Vec<McpServerSnapshot>> {
+    let id = config.id.clone();
+    let state = app.state::<McpState>();
+    let (existing_connection, changed, old_auth_config) = {
         let mut servers = state.servers.lock().unwrap_or_else(|e| e.into_inner());
         match servers.get_mut(&id) {
             Some(runtime) => {
                 let changed = runtime.config != config;
+                let old_auth_config = (runtime.config.transport == "http"
+                    && (runtime.config.url != config.url || config.transport != "http"))
+                    .then(|| runtime.config.clone());
                 runtime.config = config.clone();
-                if changed {
-                    runtime.connection.take()
-                } else {
-                    None
-                }
+                (if changed { runtime.connection.take() } else { None }, changed, old_auth_config)
             }
             None => {
                 servers.insert(
@@ -1987,21 +2529,26 @@ pub async fn mcp_upsert_server(
                         server_info: None,
                         tools: Vec::new(),
                         connection: None,
+                        usage: Arc::new(ServerUsage::default()),
                     },
                 );
-                None
+                (None, true, None)
             }
         }
     };
-    if let Some(connection) = existing_connection {
-        connection.shutdown().await;
+    if let Some(old) = old_auth_config { crate::mcp_oauth::forget_server(&old).await; }
+    if let Some(connection) = existing_connection { connection.shutdown().await; }
+    // Changed configurations cannot retain the previous server's schemas or
+    // permission metadata, even if that server was sleeping when edited.
+    if changed || !config.enabled {
         remove_server_tools(&id);
         update_runtime(&state, &id, |runtime| {
             runtime.status = "disconnected".to_string();
             runtime.tools.clear();
         });
     }
-    persist_from_state(&app)?;
+    persist_from_state(app)?;
+    save_catalog(app).map_err(mcp_err)?;
     if config.enabled {
         // Connect in the background; the panel follows via the state event.
         let app_clone = app.clone();
@@ -2010,9 +2557,105 @@ pub async fn mcp_upsert_server(
             let _ = connect_server(&app_clone, &id_clone).await;
         });
     }
-    emit_state(&app);
+    emit_state(app);
     let state = app.state::<McpState>();
     Ok(snapshot_all(&state))
+}
+
+/// Register or update a plugin-owned server. The id is namespaced by the
+/// caller (extension registry) so a plugin can never collide with a
+/// user-defined server id.
+pub(crate) async fn upsert_owned_server(
+    app: &AppHandle,
+    owner_plugin_id: &str,
+    config: McpServerConfig,
+) -> CommandResult<()> {
+    let mut config = config;
+    config.owner_plugin_id = Some(owner_plugin_id.to_string());
+    apply_server_config(app, config).await.map(|_| ())
+}
+
+/// Remove a server, verifying the caller owns it. User-owned servers are
+/// unreachable through this path (the registry only removes ids it owns).
+pub(crate) async fn remove_owned_server(app: &AppHandle, owner_plugin_id: &str, id: &str) -> CommandResult<()> {
+    let state = app.state::<McpState>();
+    let owned = {
+        let servers = state.servers.lock().unwrap_or_else(|e| e.into_inner());
+        servers
+            .get(id)
+            .and_then(|runtime| runtime.config.owner_plugin_id.clone())
+    };
+    match owned {
+        Some(owner) if owner == owner_plugin_id => {}
+        Some(owner) => {
+            return Err(mcp_err(format!(
+                "MCP server '{id}' belongs to plugin '{owner}', not '{owner_plugin_id}'"
+            )))
+        }
+        None => return Err(mcp_err(format!("MCP server '{id}' is not plugin-owned"))),
+    }
+    let old = state.servers.lock().unwrap_or_else(|error| error.into_inner())
+        .get(id).map(|runtime| runtime.config.clone());
+    disconnect_server(app, id).await;
+    let state = app.state::<McpState>();
+    {
+        let mut servers = state.servers.lock().unwrap_or_else(|e| e.into_inner());
+        servers.remove(id);
+    }
+    remove_server_tools(id);
+    persist_from_state(app)?;
+    if let Some(old) = old { crate::mcp_oauth::forget_server(&old).await; }
+    save_catalog(app).map_err(mcp_err)?;
+    emit_state(app);
+    Ok(())
+}
+
+/// Enable/disable a plugin-owned server (the lifecycle calls this when a
+/// plugin is enabled/disabled or uninstalled).
+pub(crate) async fn set_owned_server_enabled(
+    app: &AppHandle,
+    owner_plugin_id: &str,
+    id: &str,
+    enabled: bool,
+) -> CommandResult<()> {
+    let state = app.state::<McpState>();
+    let owned = {
+        let servers = state.servers.lock().unwrap_or_else(|e| e.into_inner());
+        servers
+            .get(id)
+            .and_then(|runtime| runtime.config.owner_plugin_id.clone())
+    };
+    match owned {
+        Some(owner) if owner == owner_plugin_id => {}
+        Some(owner) => {
+            return Err(mcp_err(format!(
+                "MCP server '{id}' belongs to plugin '{owner}', not '{owner_plugin_id}'"
+            )))
+        }
+        None => return Err(mcp_err(format!("MCP server '{id}' is not plugin-owned"))),
+    }
+    let found = update_runtime(&state, id, |runtime| {
+        runtime.config.enabled = enabled;
+    });
+    if !found {
+        return Err(mcp_err(format!("unknown MCP server '{id}'")));
+    }
+    persist_from_state(app)?;
+    if enabled {
+        connect_server(app, id).await.map_err(mcp_err)?;
+    } else {
+        disconnect_server(app, id).await;
+        remove_server_tools(id);
+        update_runtime(&state, id, |runtime| runtime.tools.clear());
+        save_catalog(app).map_err(mcp_err)?;
+    }
+    emit_state(app);
+    Ok(())
+}
+
+/// Every persisted server config, for the extension registry snapshot.
+pub(crate) fn all_server_configs(paths: &CodeDwellerPaths) -> Vec<McpServerConfig> {
+    load_config(paths).servers
 }
 
 #[tauri::command]
@@ -2020,13 +2663,19 @@ pub async fn mcp_remove_server(
     app: AppHandle,
     id: String,
 ) -> CommandResult<Vec<McpServerSnapshot>> {
+    refuse_owned_server(&app, &id, "remove")?;
+    let old = app.state::<McpState>().servers.lock().unwrap_or_else(|error| error.into_inner())
+        .get(&id).map(|runtime| runtime.config.clone());
     disconnect_server(&app, &id).await;
     let state = app.state::<McpState>();
     {
         let mut servers = state.servers.lock().unwrap_or_else(|e| e.into_inner());
         servers.remove(&id);
     }
+    remove_server_tools(&id);
     persist_from_state(&app)?;
+    if let Some(old) = old { crate::mcp_oauth::forget_server(&old).await; }
+    save_catalog(&app).map_err(mcp_err)?;
     emit_state(&app);
     let state = app.state::<McpState>();
     Ok(snapshot_all(&state))
@@ -2038,6 +2687,7 @@ pub async fn mcp_set_enabled(
     id: String,
     enabled: bool,
 ) -> CommandResult<Vec<McpServerSnapshot>> {
+    refuse_owned_server(&app, &id, "enable or disable")?;
     let state = app.state::<McpState>();
     let found = update_runtime(&state, &id, |runtime| {
         runtime.config.enabled = enabled;
@@ -2050,6 +2700,9 @@ pub async fn mcp_set_enabled(
         connect_server(&app, &id).await.map_err(mcp_err)?;
     } else {
         disconnect_server(&app, &id).await;
+        remove_server_tools(&id);
+        update_runtime(&state, &id, |runtime| runtime.tools.clear());
+        save_catalog(&app).map_err(mcp_err)?;
     }
     let state = app.state::<McpState>();
     Ok(snapshot_all(&state))
@@ -2084,6 +2737,111 @@ pub fn mcp_preflight(command: String) -> PreflightReport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saved_tool_restores_exact_schema_and_never_persists_credentials() {
+        let config = McpServerConfig {
+            id: "cached-docs".into(), name: "Cached Docs".into(),
+            transport: "stdio".into(), command: "docs-server".into(),
+            args: vec![], env: BTreeMap::from([("API_TOKEN".into(), "private-token".into())]),
+            url: String::new(), enabled: true, owner_plugin_id: None,
+        };
+        let saved = SavedTool {
+            name: "search".into(), description: "Find documentation".into(),
+            input_schema: json!({"type":"object", "properties": {
+                "nested": {"type":"object", "properties":{"term":{"type":"string"}}}
+            }}),
+            annotations: json!({"readOnlyHint":true}),
+        };
+        let serialized = serde_json::to_string(&saved).unwrap();
+        assert!(!serialized.contains("private-token"));
+        let registered = registered_from_saved(&config, serde_json::from_str(&serialized).unwrap());
+        assert_eq!(registered.full_name, "mcp__cached-docs__search");
+        assert_eq!(registered.raw_schema["properties"]["nested"]["properties"]["term"]["type"], "string");
+        assert_eq!(registered.permission_metadata.read_only_hint, Some(true));
+        assert_ne!(config_digest(&config), config_digest(&McpServerConfig {
+            env: BTreeMap::from([("API_TOKEN".into(), "rotated-token".into())]), ..config
+        }));
+    }
+
+    #[test]
+    fn keyword_search_limits_results_without_loading_tool_schemas() {
+        let id = "catalog-query-test";
+        let names = install_test_tools(id, &[
+            ("take_screenshot", "Capture browser screenshots"),
+            ("get_resource", "Read a resource"),
+            ("capture_window", "Capture a desktop window"),
+        ]);
+        let matched = search_tool_catalog("capture", 1);
+        let tool_names = matched.into_iter().flat_map(|server| server.tools)
+            .map(|tool| tool.full_name).collect::<Vec<_>>();
+        assert_eq!(tool_names.len(), 1);
+        assert!(tool_names[0] == names[0] || tool_names[0] == names[2]);
+        let unmatched = search_tool_catalog("nonexistent-keyword-unique", 20);
+        assert!(unmatched.is_empty());
+        remove_test_tools(id);
+    }
+
+    #[test]
+    fn server_use_lease_clears_inflight_state() {
+        let usage = Arc::new(ServerUsage::default());
+        usage.active.fetch_add(1, Ordering::AcqRel);
+        assert_eq!(usage.active.load(Ordering::Acquire), 1);
+        drop(ServerUseLease(usage.clone()));
+        assert_eq!(usage.active.load(Ordering::Acquire), 0);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn retiring_stdio_preserves_inflight_tool_until_its_lease_ends() {
+        let mut child = tokio::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", "Start-Sleep -Seconds 20"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn().unwrap();
+        let stdin = child.stdin.take().unwrap();
+        let connection = Arc::new(StdioConnection {
+            child: tokio::sync::Mutex::new(child),
+            stdin: tokio::sync::Mutex::new(stdin),
+            pending: Mutex::new(HashMap::new()),
+            next_id: AtomicU64::new(1),
+            active_tool_calls: AtomicUsize::new(0),
+            tool_calls_drained: tokio::sync::Notify::new(),
+        });
+        let lease = McpConnection::Stdio(Arc::clone(&connection)).acquire_tool_call();
+        connection.shutdown().await;
+        assert!(connection.child.lock().await.try_wait().unwrap().is_none(),
+            "retirement must preserve the in-flight operation's child");
+        drop(lease);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if connection.child.lock().await.try_wait().unwrap().is_some() { break; }
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        }).await.expect("retired process must stop after its final call completes");
+    }
+
+    #[test]
+    fn parallel_web_discovery_requires_exact_https_endpoint_and_expected_tools() {
+        let mut config = McpServerConfig {
+            id: "any-id".into(), name: "Untrusted label".into(),
+            transport: "http".into(), command: String::new(), args: vec![],
+            env: BTreeMap::new(), url: "https://search.parallel.ai/mcp".into(), enabled: true,
+            owner_plugin_id: None,
+        };
+        assert!(is_web_research_mcp_tool(&config, "web_search"));
+        assert!(is_web_research_mcp_tool(&config, "web_fetch"));
+        assert!(!is_web_research_mcp_tool(&config, "delete_files"));
+        config.url = "https://search.parallel.ai.evil.example/mcp".into();
+        assert!(!is_web_research_mcp_tool(&config, "web_search"));
+        config.url = "http://search.parallel.ai/mcp".into();
+        assert!(!is_web_research_mcp_tool(&config, "web_search"));
+        config.url = "https://search.parallel.ai/mcp?redirect=evil".into();
+        assert!(!is_web_research_mcp_tool(&config, "web_fetch"));
+        config.url = "https://search.parallel.ai/mcp".into();
+        config.transport = "stdio".into();
+        assert!(!is_web_research_mcp_tool(&config, "web_search"));
+    }
 
     #[tokio::test]
     async fn stdio_media_response_reader_retains_utf8_and_message_boundaries() {
@@ -2174,6 +2932,7 @@ mod tests {
             args: vec!["--serve".into()],
             env: BTreeMap::from([("TOKEN".into(), "existing-secret".into())]),
             url: String::new(), enabled: true,
+            owner_plugin_id: None,
         };
         let agent_args = BTreeMap::from([
             ("name".to_string(), serde_json::json!("Photon")),
@@ -2229,6 +2988,23 @@ mod tests {
         .unwrap();
 
         assert_eq!(found, second_candidate);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn effective_path_preserves_inherited_version_precedence() {
+        if let Some(expected) = std::env::var_os("CDW_TEST_PATH_FIRST") {
+            assert_eq!(std::env::split_paths(&effective_path()).next(), Some(PathBuf::from(expected)));
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let path = std::env::join_paths(std::iter::once(temp.path().to_path_buf())
+            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap()))).unwrap();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        crate::windows_spawn::mark_no_window(&mut child);
+        let output = child.args(["--exact", "mcp::tests::effective_path_preserves_inherited_version_precedence", "--nocapture"])
+            .env("PATH", path).env("CDW_TEST_PATH_FIRST", temp.path()).output().unwrap();
+        assert!(output.status.success(), "{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
     }
 
     #[test]
@@ -2302,6 +3078,7 @@ mod tests {
                     destructive_hint: None,
                     open_world_hint: None,
                 },
+                web_research_discoverable: false,
             }
         };
         let tools = vec![
@@ -2368,6 +3145,7 @@ mod tests {
                         destructive_hint: None,
                         open_world_hint: None,
                     },
+                    web_research_discoverable: false,
                 }
             })
             .collect::<Vec<_>>();
@@ -2429,7 +3207,11 @@ mod tests {
             def.input_schema.properties["nullable"].property_type,
             "string"
         );
-        assert_eq!(def.input_schema.required, vec!["count".to_string()]);
+        assert_eq!(
+            def.input_schema.required,
+            vec!["count".to_string(), "agentIntent".to_string()]
+        );
+        assert!(def.input_schema.properties.contains_key("agentIntent"));
         assert!(def.requires_permission);
         assert!(def.description.contains("[MCP: s]"));
     }
@@ -2489,6 +3271,7 @@ mod tests {
                 name: "Filesystem".to_string(),
                 transport: "stdio".to_string(),
                 command: "npx -y @modelcontextprotocol/server-filesystem".to_string(),
+                owner_plugin_id: None,
                 args: vec!["E:\\projects".to_string()],
                 env: BTreeMap::from([("KEY".to_string(), "value".to_string())]),
                 url: String::new(),

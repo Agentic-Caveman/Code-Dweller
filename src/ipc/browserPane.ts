@@ -1,4 +1,5 @@
 import { invoke } from "../diagnostics/transitionInstrumentation";
+import type { BrowserPaneMouseKind } from "../lib/browserPaneInput";
 
 export interface TabInfo {
   id: number;
@@ -11,6 +12,8 @@ export interface PaneState {
   open: boolean;
   tabs: TabInfo[];
   activeId: number | null;
+  /** Native WebView2 visibility, not inferred from a populated URL bar. */
+  hidden?: boolean;
 }
 
 export interface Bounds extends Record<string, unknown> {
@@ -26,8 +29,12 @@ export const BROWSER_PANE_NAVIGATED = "browser-pane-navigated";
 export const browserPaneOpen = (paneId: string, windowLabel: string, bounds: Bounds, url?: string) =>
   invoke<PaneState>("browser_pane_open", { paneId, windowLabel, bounds, url });
 
-export const browserPaneSetBounds = (paneId: string, bounds: Bounds) =>
-  invoke<void>("browser_pane_set_bounds", { paneId, bounds });
+/** Prevent the previous WebView from reclaiming a pane during detach/dock. */
+export const browserPaneSetTransferTarget = (paneId: string, windowLabel: string) =>
+  invoke<void>("browser_pane_set_transfer_target", { paneId, windowLabel });
+
+export const browserPaneSetBounds = (paneId: string, bounds: Bounds, windowLabel?: string) =>
+  invoke<void>("browser_pane_set_bounds", { paneId, bounds, windowLabel });
 
 export const browserPaneState = (paneId: string) =>
   invoke<PaneState>("browser_pane_state", { paneId });
@@ -50,12 +57,18 @@ export const browserPaneHistory = (paneId: string, id: number, delta: number) =>
 
 export const browserPaneMouse = (
   paneId: string,
-  kind: "move" | "down" | "up" | "rightdown" | "rightup" | "wheel" | "leave",
+  kind: BrowserPaneMouseKind,
   x: number,
   y: number,
   wheel = 0,
   buttons = 0,
-) => invoke<void>("browser_pane_mouse", { paneId, kind, x, y, wheel, buttons });
+  tabId?: number,
+  modifiers?: number,
+) => invoke<void>("browser_pane_mouse", {
+  paneId, kind, x, y, wheel, buttons,
+  ...(tabId === undefined ? {} : { tabId }),
+  ...(modifiers === undefined ? {} : { modifiers }),
+});
 
 export const browserPaneFocus = (paneId: string, focused: boolean) =>
   invoke<void>("browser_pane_focus", { paneId, focused });
@@ -68,8 +81,8 @@ export const browserPaneCapture = (paneId: string) =>
   invoke<import("./paintings").CapturedFrame>("browser_pane_capture", { paneId });
 
 /** Hide without discarding tabs — used when the Browser tab is switched away. */
-export const browserPaneSetVisible = (paneId: string, visible: boolean) =>
-  invoke<void>("browser_pane_set_visible", { paneId, visible });
+export const browserPaneSetVisible = (paneId: string, visible: boolean, windowLabel?: string) =>
+  invoke<void>("browser_pane_set_visible", { paneId, visible, windowLabel });
 
 export const browserPaneClose = (paneId: string) =>
   invoke<void>("browser_pane_close", { paneId });
@@ -135,15 +148,20 @@ export const BROWSER_PANE_INK_COMMITTED = "browser-pane-ink-committed";
 export const BROWSER_PANE_INK_CLOSED = "browser-pane-ink-closed";
 
 /**
- * Open the pane's context menu at a point inside the page.
+ * Open the pane's context menu at a normalized point (0–1) in the browser
+ * hole. The guest page has its own CSS pixel scale; converting to its viewport
+ * locally avoids displaced menus at non-100% zoom and mixed-monitor DPI.
  *
  * WebView2's own menu is disabled: in composition hosting it positions itself
  * from bounds that sit at the window origin, so it opened nowhere near the
  * click. Ours is drawn in the page, because the browser composites over the
  * app and a menu built from our DOM would be behind the page.
  */
-export const browserPaneContextMenu = (paneId: string, x: number, y: number) =>
-  invoke<void>("browser_pane_context_menu", { paneId, x, y });
+export const browserPaneContextMenu = (paneId: string, x: number, y: number, tabId?: number) =>
+  invoke<void>("browser_pane_context_menu", {
+    paneId, x, y,
+    ...(tabId === undefined ? {} : { tabId }),
+  });
 
 /** The two menu entries that belong to the pane's chrome, not to the page. */
 export const BROWSER_PANE_MENU_ACTION = "browser-pane-menu-action";

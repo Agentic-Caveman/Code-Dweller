@@ -8,6 +8,7 @@ import type { PermissionRequestEvent } from "../src/stores/permissionStore";
 const request: PermissionRequestEvent = {
   type: "permissionRequested",
   requestId: "standing-copy-1",
+  sessionId: "sess-standing-copy",
   actionType: "action:read-file",
   description: "Read a file",
   userFacingTitle: "Inspect local project files",

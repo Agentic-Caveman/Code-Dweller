@@ -234,6 +234,9 @@ pub struct SandboxAccountRecord {
 }
 
 const SANDBOX_ORDINARY_ACCESS_LEDGER_SCHEMA_VERSION: u32 = 1;
+
+#[cfg(windows)]
+pub(crate) mod ancestor_metadata;
 const SANDBOX_ORDINARY_ACCESS_LEDGER_FILE: &str = "sandbox-ordinary-access.json";
 const SANDBOX_SHARED_TOOLCHAIN_LEDGER_SCHEMA_VERSION: u32 = 1;
 const SANDBOX_SHARED_TOOLCHAIN_LEDGER_FILE: &str = "sandbox-shared-toolchain-access.json";
@@ -1483,6 +1486,46 @@ pub(crate) fn ensure_sandbox_shared_toolchain_access_for_launch(
     )
 }
 
+#[cfg(windows)]
+pub(crate) fn ensure_sandbox_shared_executable_access_for_launch(
+    data_root: &std::path::Path,
+    executable: &std::path::Path,
+) -> Result<(), String> {
+    #[cfg(test)]
+    if test_shared_toolchain_reconciliation_bypass_file(data_root).is_file() { return Ok(()); }
+    let account = load_sandbox_record(data_root).map_err(|error| error.to_string())?
+        .ok_or("sandbox account is missing for executable access inspection")?;
+    let executable = crate::worker_workspace::canonical_root_str_strict(&executable.to_string_lossy())?;
+    let ledger_root = sandbox_shared_toolchain_ledger_root(data_root, &account);
+    let _guard = sandbox_shared_toolchain_ledger_lock()?;
+    let ledger = load_sandbox_shared_toolchain_ledger_unlocked(&ledger_root)?;
+    let Some(record) = ledger.records.iter().filter(|record|
+        record.state == SandboxOrdinaryAccessState::Established
+        && record.provenance == SandboxOrdinaryAccessProvenance::CodeDwellerOwned
+        && record.account_sid == account.account_sid && record.account_generation == account.account_generation
+        && record.grant_scope == SandboxSharedToolchainGrantScope::Recursive
+        && crate::path_safety::is_within(&executable, &record.path)
+    ).max_by_key(|record| record.path.len()) else {
+        return Ok(()); // Workspace programs may have writable ACLs; shared RX rules do not grant their authority.
+    };
+    match crate::agent_subprocess::inspect_sandbox_shared_read_execute_checked(&account.account_sid, &executable)? {
+        crate::agent_subprocess::SandboxOrdinaryAccessPreflight::SufficientExisting => return Ok(()),
+        crate::agent_subprocess::SandboxOrdinaryAccessPreflight::ConflictingExisting =>
+            return Err(format!("sandbox executable has conflicting access controls: {executable}")),
+        _ => {},
+    }
+    if directory_identity_for_ordinary_access(&record.path)? != record.directory_identity {
+        return Err("shared executable root identity changed; refusing ACL refresh".to_string());
+    }
+    crate::agent_subprocess::windows::refresh_owned_shared_read_execute(&account.account_sid, &record.path, &executable)?;
+    if crate::agent_subprocess::inspect_sandbox_shared_read_execute_checked(&account.account_sid, &executable)?
+        != crate::agent_subprocess::SandboxOrdinaryAccessPreflight::SufficientExisting
+    {
+        return Err(format!("sandbox executable still lacks read/execute access after refreshing its existing shared RX grant: {executable}; explicit deny/protected child ACLs require user repair"));
+    }
+    Ok(())
+}
+
 fn ensure_sandbox_shared_toolchain_roots_for_launch(
     data_root: &std::path::Path,
     account: &SandboxAccountRecord,
@@ -1630,6 +1673,7 @@ fn verified_shared_rustup_toolchain_root(
     rustup_root: &std::path::Path,
     cargo_bin: &std::path::Path,
     workspace_root: &std::path::Path,
+    selection: Option<&str>,
 ) -> Result<Option<PathBuf>, String> {
     let rustup = cargo_bin.join("rustup.exe");
     if !rustup.is_file() {
@@ -1637,10 +1681,13 @@ fn verified_shared_rustup_toolchain_root(
     }
     let mut command = std::process::Command::new(&rustup);
     crate::windows_spawn::mark_no_window(&mut command);
+    command.env_remove("RUSTUP_TOOLCHAIN");
+    if let Some(selection) = selection {
+        command.env("RUSTUP_TOOLCHAIN", selection);
+    }
     let output = command
         .env("RUSTUP_HOME", rustup_root)
         .env("RUSTUP_AUTO_INSTALL", "0")
-        .env_remove("RUSTUP_TOOLCHAIN")
         .current_dir(workspace_root)
         .args(["which", "rustc"])
         .output()
@@ -1816,17 +1863,17 @@ fn flint_broker_path_from_env(envs: &[(String, String)]) -> Option<PathBuf> {
         .find(|(key, _)| key.eq_ignore_ascii_case("PATH"))
         .map(|(_, value)| value)?;
     let entries = std::env::split_paths(path).collect::<Vec<_>>();
-    (entries.len() == 1
-        && entries[0]
+    entries.last().filter(|entry| entry
             .file_name()
             .and_then(|name| name.to_str())
             .is_some_and(|name| name.eq_ignore_ascii_case("flint-bin")))
-    .then(|| entries[0].clone())
+        .cloned()
 }
 
 #[cfg(windows)]
 fn compose_sandbox_runtime_path(
     flint_broker_path: Option<PathBuf>,
+    approved_runtime_directories: &[PathBuf],
     shared_roots: &[String],
     toolchain: Option<&Path>,
     system_root: Option<PathBuf>,
@@ -1846,11 +1893,9 @@ fn compose_sandbox_runtime_path(
         }
     };
 
-    // flint-bin is the root-command broker, not the complete runtime PATH for
-    // the already-authorized child process. Keep it first; everything appended
-    // after it is a host-vetted read/execute root.
-    if let Some(broker) = flint_broker_path {
-        push_path(broker);
+    // Original installations precede aliases so native discovery cannot select a batch shim.
+    for directory in approved_runtime_directories {
+        push_path(directory.clone());
     }
     for root in shared_roots {
         let path = PathBuf::from(root);
@@ -1879,6 +1924,9 @@ fn compose_sandbox_runtime_path(
             push_path(entry);
         }
     }
+    if let Some(broker) = flint_broker_path {
+        push_path(broker);
+    }
 
     if path_entries.is_empty() {
         return Ok(None);
@@ -1891,6 +1939,8 @@ fn compose_sandbox_runtime_path(
 pub(crate) fn apply_sandbox_shared_toolchain_env(
     data_root: &std::path::Path,
     workspace_root: &std::path::Path,
+    executable: &std::path::Path,
+    args: &mut Vec<String>,
     mut envs: Vec<(String, String)>,
 ) -> Result<Vec<(String, String)>, String> {
     #[cfg(windows)]
@@ -1902,17 +1952,53 @@ pub(crate) fn apply_sandbox_shared_toolchain_env(
         let account = load_sandbox_record(data_root)
             .map_err(|error| format!("shared-toolchain env sandbox record unavailable: {error}"))?
             .ok_or_else(|| "shared-toolchain env sandbox record is missing".to_string())?;
-        let flint_broker_path = flint_broker_path_from_env(&envs);
+        let flint_broker_path = flint_broker_path_from_env(&envs).filter(|path| {
+            crate::path_safety::normalize(&path.to_string_lossy()).eq_ignore_ascii_case(
+                &crate::path_safety::normalize(&data_root.join("config/flint-bin").to_string_lossy()),
+            )
+        });
+        // Reconstruct discovery from pinned grants; a supplied PATH tail is never authority.
+        let approved_runtime_directories = if flint_broker_path.is_some() {
+            let host = crate::flint::host::StandaloneHost::new();
+            let io = crate::flint::io::FlintIo::new(&host);
+            crate::flint::manifest::CapabilityManifest::load(&data_root.join("config"), &io)
+                .and_then(|manifest| manifest.native_runtime_directories(&host))
+                .map_err(|error| format!("approved native runtime discovery: {error}"))?
+        } else {
+            Vec::new()
+        };
         let discovery = trusted_shared_toolchain_discovery()?;
         let shared_roots = discovery.read_only_roots;
         let cargo_bin = discovery.cargo_bin;
         let rustup_root = discovery.rustup_root;
-        let toolchain = match (rustup_root.as_deref(), cargo_bin.as_deref()) {
-            (Some(rustup_root), Some(cargo_bin)) if rustup_root.is_dir() => {
-                verified_shared_rustup_toolchain_root(rustup_root, cargo_bin, workspace_root)?
+        let cli_selection = match (cargo_bin.as_deref(), args.first().and_then(|arg| arg.strip_prefix('+'))) {
+            (Some(bin), Some(selection)) if !executable.file_stem().is_some_and(|name| name.eq_ignore_ascii_case("rustup")) => {
+                let program = executable.canonicalize().map(crate::paths::strip_windows_verbatim_prefix)
+                    .map_err(|error| format!("resolve Rustup proxy image: {error}"))?;
+                let rustup = bin.join("rustup.exe");
+                if program.parent() == Some(bin) && rustup.is_file()
+                    && crate::flint::host::sha256_digest(&program)? == crate::flint::host::sha256_digest(&rustup)? {
+                    Some(selection.to_string())
+                } else { None }
             }
             _ => None,
         };
+        if cli_selection.as_deref() == Some("") {
+            return Err("Rustup +toolchain selector must not be empty".into());
+        }
+        let inherited_selection = std::env::var("RUSTUP_TOOLCHAIN").ok();
+        let selection = cli_selection.as_deref().or_else(|| envs.iter().rev()
+            .find(|(key, _)| key.eq_ignore_ascii_case("RUSTUP_TOOLCHAIN")).map(|(_, value)| value.as_str()))
+            .or(inherited_selection.as_deref());
+        let toolchain = match (rustup_root.as_deref(), cargo_bin.as_deref()) {
+            (Some(rustup_root), Some(cargo_bin)) if rustup_root.is_dir() => {
+                verified_shared_rustup_toolchain_root(rustup_root, cargo_bin, workspace_root, selection)?
+            }
+            _ => None,
+        };
+        if cli_selection.is_some() && toolchain.is_none() {
+            return Err("Rustup +toolchain selection has no verified installed toolchain".into());
+        }
         if let Some(toolchain) = toolchain.as_ref() {
             let toolchains_root = rustup_root
                 .as_deref()
@@ -2036,6 +2122,7 @@ pub(crate) fn apply_sandbox_shared_toolchain_env(
         envs.retain(|(key, _)| !key.eq_ignore_ascii_case("PATH"));
         if let Some(path) = compose_sandbox_runtime_path(
             flint_broker_path,
+            &approved_runtime_directories,
             &shared_roots,
             toolchain.as_deref(),
             std::env::var_os("SystemRoot").map(PathBuf::from),
@@ -2044,10 +2131,16 @@ pub(crate) fn apply_sandbox_shared_toolchain_env(
         )? {
             envs.push(("PATH".to_string(), path));
         }
+        ensure_sandbox_shared_executable_access_for_launch(data_root, executable)
+            .map_err(|error| format!("authorized executable read/execute access unavailable: {error}"))?;
+        if cli_selection.is_some() {
+            // The isolated Rustup home has no named installs; the verified absolute env binding replaces this selector.
+            args.remove(0);
+        }
     }
     #[cfg(not(windows))]
     {
-        let _ = (data_root, workspace_root);
+        let _ = (data_root, workspace_root, executable, args);
     }
     Ok(envs)
 }
@@ -6730,7 +6823,7 @@ pub(crate) fn grant_access_mask(
 }
 
 #[cfg(windows)]
-fn named_security_info(path: &std::path::Path) -> Result<String, SandboxProvisionError> {
+pub(crate) fn named_security_info(path: &std::path::Path) -> Result<String, SandboxProvisionError> {
     use windows_sys::Win32::Security::Authorization::{
         ConvertSidToStringSidW, GetNamedSecurityInfoW,
     };
@@ -6889,6 +6982,21 @@ fn cleanup_missing_test_shared_toolchain_residue(data_root: &std::path::Path) ->
         save_sandbox_shared_toolchain_ledger_unlocked(&ledger_root, &mut ledger)?;
     }
     Ok(())
+}
+
+#[cfg(all(test, windows))]
+pub(crate) fn establish_test_shared_toolchain_path(
+    data_root: &std::path::Path,
+    path: &std::path::Path,
+) -> Result<(), String> {
+    let fixture = data_root.parent().ok_or("test data root has no fixture parent")?;
+    if !crate::path_safety::contains(fixture, path) || path == fixture {
+        return Err("test toolchain grant must be inside its disposable fixture".into());
+    }
+    let account = load_sandbox_record(data_root).map_err(|error| error.to_string())?
+        .ok_or("test sandbox account is missing")?;
+    ensure_sandbox_shared_toolchain_roots_for_launch(data_root, &account,
+        vec![crate::worker_workspace::canonical_root_str_strict(&path.to_string_lossy())?])
 }
 
 #[cfg(all(test, windows))]
@@ -8411,7 +8519,7 @@ mod tests {
     }
 
     #[test]
-    fn f3_flint_broker_path_is_only_one_exact_flint_bin_entry() {
+    fn f3_flint_broker_path_recognizes_the_last_entry_without_trusting_other_paths() {
         let exact = vec![(
             "PATH".to_string(),
             std::path::Path::new("C:\\tmp")
@@ -8424,16 +8532,16 @@ mod tests {
         let widened = vec![(
             "PATH".to_string(),
             std::env::join_paths([
-                std::path::PathBuf::from("C:\\tmp\\flint-bin"),
                 std::path::PathBuf::from("C:\\Windows\\System32"),
+                std::path::PathBuf::from("C:\\tmp\\flint-bin"),
             ])
             .unwrap()
             .to_string_lossy()
             .to_string(),
         )];
         assert!(
-            flint_broker_path_from_env(&widened).is_none(),
-            "a Flint child PATH with any second directory is no longer the broker boundary"
+            flint_broker_path_from_env(&widened).is_some(),
+            "only the broker entry is extracted; runtime directories are reconstructed from grants"
         );
         assert!(flint_broker_path_from_env(&[(
             "PATH".to_string(),
@@ -8454,6 +8562,7 @@ mod tests {
         let git_cmd = program_files.join("Git").join("cmd");
         let build_bin = program_files.join("VS").join("bin");
         let arbitrary = temp.path().join("arbitrary-user-bin");
+        let approved_program_directory = temp.path().join("custom-installation");
         for directory in [
             &broker,
             &shared_bin,
@@ -8462,6 +8571,7 @@ mod tests {
             &git_cmd,
             &build_bin,
             &arbitrary,
+            &approved_program_directory,
         ] {
             std::fs::create_dir_all(directory).unwrap();
         }
@@ -8472,6 +8582,7 @@ mod tests {
 
         let path = compose_sandbox_runtime_path(
             Some(broker.clone()),
+            &[approved_program_directory.clone()],
             &[shared_bin.to_string_lossy().to_string()],
             Some(&toolchain),
             Some(system_root.clone()),
@@ -8482,12 +8593,14 @@ mod tests {
         .expect("trusted runtime PATH");
         let entries = std::env::split_paths(&path).collect::<Vec<_>>();
 
-        assert_eq!(entries.first(), Some(&broker));
+        assert_eq!(entries.first(), Some(&approved_program_directory));
+        assert_eq!(entries.last(), Some(&broker));
         assert!(entries.contains(&shared_bin));
         assert!(entries.contains(&toolchain.join("bin")));
         assert!(entries.contains(&system_root.join("System32")));
         assert!(entries.contains(&git_cmd));
         assert!(entries.contains(&build_bin));
+        assert!(entries.contains(&approved_program_directory));
         assert!(!entries.contains(&arbitrary));
     }
 
@@ -10819,6 +10932,7 @@ mod tests {
             schema_version: crate::worker_execution::EXECUTION_OWNER_SCHEMA_VERSION,
             revision: 1,
             owner_id: "execution-owner-uninstall-live".to_string(),
+            role: crate::worker_execution::ExecutionRole::Command,
             permit: crate::worker_execution::ExecutionPermitIdentity {
                 schema_version: crate::worker_execution::EXECUTION_OWNER_SCHEMA_VERSION,
                 permit_id: "permit-uninstall-live".to_string(),

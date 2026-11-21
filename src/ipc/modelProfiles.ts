@@ -4,7 +4,23 @@ import type { ModelProfile } from "./sidecar";
 export const MODEL_PROFILE_COMMANDS = {
   load: "load_model_profile",
   save: "save_model_profile",
+  getLocalPrepickStatuses: "get_local_model_prepick_statuses",
 } as const;
+
+/** Only a local model with a successfully validated load profile can be
+ * selected as a scheduled Pulse route. `contextMax` is that profile's ctxSize,
+ * not the model's GGUF-advertised context length. */
+export interface LocalModelPrepickStatus {
+  ready: boolean;
+  reason?: string | null;
+  contextMax?: number | null;
+}
+
+export type LocalModelPrepickStatuses = Record<string, LocalModelPrepickStatus>;
+
+export async function getLocalModelPrepickStatuses(): Promise<LocalModelPrepickStatuses> {
+  return invoke<LocalModelPrepickStatuses>(MODEL_PROFILE_COMMANDS.getLocalPrepickStatuses);
+}
 
 export interface ModelProfileSaveResult {
   modelId: string;

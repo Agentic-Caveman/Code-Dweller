@@ -172,6 +172,13 @@ struct OperationProvenance {
 struct OperationRecord {
     operation_id: String,
     path: String,
+    /// Canonical additional writable root for a non-primary file.  `None` is
+    /// the legacy/primary-workspace representation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    root: Option<String>,
+    /// Root-relative path for rooted records.  Legacy records use `path`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    relative_path: Option<String>,
     tool_name: String,
     provenance: OperationProvenance,
     before: SnapshotRef,
@@ -194,6 +201,12 @@ struct PathSummary {
     operation_ids: Vec<String>,
     added: u32,
     removed: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    root: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    relative_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    display_path: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -309,6 +322,10 @@ pub(crate) struct PreparedEvidenceOperation {
     pub workspace_id: String,
     pub workspace_incarnation: String,
     pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relative_path: Option<String>,
     pub before: SnapshotRef,
     pub after: SnapshotRef,
 }
@@ -402,15 +419,19 @@ fn rebuild_path_summaries(
         .iter()
         .filter(|operation| operation.state == OperationState::Committed)
     {
+        let key = operation_path_key(operation);
         let summary = record
             .paths
-            .entry(operation.path.clone())
+            .entry(key)
             .or_insert_with(|| PathSummary {
                 first_before: operation.before.clone(),
                 last_after: operation.after.clone(),
                 operation_ids: Vec::new(),
                 added: 0,
                 removed: 0,
+                root: operation.root.clone(),
+                relative_path: operation.relative_path.clone(),
+                display_path: operation.root.as_ref().map(|_| operation.path.clone()),
             });
         summary.last_after = operation.after.clone();
         summary.operation_ids.push(operation.operation_id.clone());
@@ -430,7 +451,7 @@ fn rebuild_path_summaries(
 pub(crate) fn turn_path_net_counts(
     paths: &CodeDwellerPaths,
     evidence_id: &str,
-    relative_path: &str,
+    path: &str,
 ) -> Result<(u32, u32), String> {
     let _guard = store_lock()
         .lock()
@@ -441,8 +462,14 @@ pub(crate) fn turn_path_net_counts(
     let record = read_record(paths, evidence_id)?;
     let summary = record
         .paths
-        .get(relative_path)
-        .ok_or_else(|| format!("path is not committed in this turn evidence: {relative_path}"))?;
+        .get(path)
+        .or_else(|| {
+            record
+                .paths
+                .values()
+                .find(|summary| summary.display_path.as_deref() == Some(path))
+        })
+        .ok_or_else(|| format!("path is not committed in this turn evidence: {path}"))?;
     Ok((summary.added, summary.removed))
 }
 
@@ -627,6 +654,50 @@ fn find_record_for_turn_locked(
     Ok(None)
 }
 
+fn normalized_root_identity(root: &Path) -> String {
+    crate::path_safety::resolve_with_execution_path(root).comparison_identity
+}
+
+fn relative_path_from_identity(root: &str, target: &str) -> Result<String, String> {
+    if root == target {
+        return Err("turn-edit evidence target cannot be a writable root".to_string());
+    }
+    let separator = if cfg!(windows) { '\\' } else { '/' };
+    let prefix = format!("{root}{separator}");
+    target
+        .strip_prefix(&prefix)
+        .filter(|relative| !relative.is_empty())
+        .map(|relative| relative.replace('\\', "/"))
+        .ok_or_else(|| "turn-edit evidence target is outside its root".to_string())
+}
+
+fn rooted_display_path(root: &str, relative: &str) -> String {
+    format!("{root}/{relative}").replace('\\', "/")
+}
+
+fn evidence_path_key(path: &str, root: Option<&str>, relative: Option<&str>) -> String {
+    match (root, relative) {
+        (Some(root), Some(relative)) => format!("{root}\0{relative}"),
+        _ => path.to_string(),
+    }
+}
+
+fn operation_path_key(operation: &OperationRecord) -> String {
+    evidence_path_key(
+        &operation.path,
+        operation.root.as_deref(),
+        operation.relative_path.as_deref(),
+    )
+}
+
+fn summary_display_path<'a>(key: &'a str, summary: &'a PathSummary) -> &'a str {
+    summary.display_path.as_deref().unwrap_or(key)
+}
+
+fn summary_relative_path<'a>(key: &'a str, summary: &'a PathSummary) -> &'a str {
+    summary.relative_path.as_deref().unwrap_or(key)
+}
+
 fn validate_path(root: &Path, relative: &str) -> Result<PathBuf, String> {
     if relative.trim().is_empty() {
         return Err("turn-edit evidence path is empty".to_string());
@@ -643,6 +714,9 @@ fn validate_path(root: &Path, relative: &str) -> Result<PathBuf, String> {
     }
     let target = crate::code_mode::path_inside_root(root, relative)
         .map_err(|error| format!("turn-edit evidence path is outside workspace: {error:?}"))?;
+    if !crate::path_safety::contains(root, &target) {
+        return Err("turn-edit evidence path resolves outside its root".to_string());
+    }
     Ok(target)
 }
 
@@ -912,6 +986,22 @@ pub(crate) fn prepare_operation(
     context.validate()?;
     ensure_store(paths)?;
     let target = validate_path(root, relative_path)?;
+    let root_identity = normalized_root_identity(root);
+    let primary_identity = normalized_root_identity(Path::new(&context.workspace.effective_root));
+    let (display_path, serialized_root, serialized_relative) = if root_identity == primary_identity {
+        (relative_path.to_string(), None, None)
+    } else {
+        (
+            rooted_display_path(&root_identity, relative_path),
+            Some(root_identity.clone()),
+            Some(relative_path.to_string()),
+        )
+    };
+    let path_key = evidence_path_key(
+        &display_path,
+        serialized_root.as_deref(),
+        serialized_relative.as_deref(),
+    );
     let (actual_existed, actual_hash, actual_len) = current_snapshot(&target)?;
     if actual_existed != before_existed
         || (before_existed
@@ -961,12 +1051,14 @@ pub(crate) fn prepare_operation(
         if record.operations.len() >= MAX_TURN_EDIT_OPERATIONS {
             return Err("turn edit evidence operation budget exceeded".to_string());
         }
-        if !record.paths.contains_key(relative_path) && record.paths.len() >= MAX_TURN_EDIT_FILES {
+        if !record.paths.contains_key(&path_key) && record.paths.len() >= MAX_TURN_EDIT_FILES {
             return Err("turn edit evidence file budget exceeded".to_string());
         }
         let operation = OperationRecord {
             operation_id: operation_id.clone(),
-            path: relative_path.to_string(),
+            path: display_path.clone(),
+            root: serialized_root.clone(),
+            relative_path: serialized_relative.clone(),
             tool_name: tool_name.to_string(),
             provenance: context.operation_provenance(),
             before: before_snapshot.clone(),
@@ -1001,10 +1093,70 @@ pub(crate) fn prepare_operation(
         assistant_message_id: context.assistant_message_id.clone(),
         workspace_id: context.workspace.workspace_id.clone(),
         workspace_incarnation: context.workspace.incarnation.clone(),
-        path: relative_path.to_string(),
+        path: display_path,
+        root: serialized_root,
+        relative_path: serialized_relative,
         before: before_snapshot,
         after: after_snapshot,
     })
+}
+
+/// Prepare evidence for a target that was already admitted by the file
+/// mutation gate. The same authorized root list is used to choose the rooted
+/// serialization; no outside path becomes evidence merely because it is
+/// absolute.
+pub(crate) fn prepare_operation_for_target(
+    paths: &CodeDwellerPaths,
+    context: &TurnEditContext,
+    workspace_root: &Path,
+    target: &Path,
+    additional_writable_roots: &[String],
+    before: &[u8],
+    after: &[u8],
+    before_existed: bool,
+    after_existed: bool,
+    tool_name: &str,
+    added: u32,
+    removed: u32,
+) -> Result<PreparedEvidenceOperation, String> {
+    let target_identity = crate::path_safety::resolve_with_execution_path(target).comparison_identity;
+    let workspace_identity = normalized_root_identity(workspace_root);
+    if workspace_identity
+        != normalized_root_identity(Path::new(&context.workspace.effective_root))
+    {
+        return Err("turn-edit evidence workspace root does not match its authoritative context".to_string());
+    }
+    let evidence_root = if crate::path_safety::is_within(&target_identity, &workspace_identity) {
+        workspace_root.to_path_buf()
+    } else {
+        let root = additional_writable_roots
+            .iter()
+            .filter(|root| crate::path_safety::is_within(&target_identity, root))
+            .max_by_key(|root| root.len())
+            .ok_or_else(|| "turn-edit evidence target is not in an authorized writable root".to_string())?;
+        PathBuf::from(root)
+    };
+    let evidence_root_identity = normalized_root_identity(&evidence_root);
+    let relative = relative_path_from_identity(&evidence_root_identity, &target_identity)?;
+    let checked_target = validate_path(&evidence_root, &relative)?;
+    if crate::path_safety::resolve_with_execution_path(&checked_target).comparison_identity
+        != target_identity
+    {
+        return Err("turn-edit evidence target changed while rooted evidence was prepared".to_string());
+    }
+    prepare_operation(
+        paths,
+        context,
+        &evidence_root,
+        &relative,
+        before,
+        after,
+        before_existed,
+        after_existed,
+        tool_name,
+        added,
+        removed,
+    )
 }
 
 fn find_operation<'a>(
@@ -1266,9 +1418,10 @@ pub(crate) fn mark_unsupported(
     Ok(record.evidence_id)
 }
 
-/// Workspace-relative paths whose surviving committed operations belong to
-/// this evidence turn. The Code Mode ledger reconciliation uses this rather
-/// than trusting a legacy path-wide record.
+/// Paths whose surviving committed operations belong to this evidence turn.
+/// Primary-root records retain their legacy relative spelling; rooted records
+/// return their stable display spelling so the transcript can fetch the exact
+/// historical diff without receiving the private blob location.
 pub(crate) fn committed_paths_for_evidence(
     paths: &CodeDwellerPaths,
     session_id: &str,
@@ -1277,7 +1430,11 @@ pub(crate) fn committed_paths_for_evidence(
     let Some(record) = record_for_session(paths, session_id, evidence_id)? else {
         return Ok(Vec::new());
     };
-    Ok(record.paths.keys().cloned().collect())
+    Ok(record
+        .paths
+        .iter()
+        .map(|(key, summary)| summary_display_path(key, summary).to_string())
+        .collect())
 }
 
 fn record_for_session(
@@ -1297,6 +1454,286 @@ fn record_for_session(
         return Ok(None);
     }
     Ok(Some(record))
+}
+
+// The authorship tracker is intentionally independent of Git AI: it uses our
+// own immutable, backend-authored turn snapshots and Code Dweller's accepted
+// session-family set. Git AI's checkpoint/replay design is the reference, not
+// a source of trust or a runtime dependency.
+#[derive(Clone)]
+struct GitAttributionLine {
+    text: String,
+    baseline_index: Option<usize>,
+    author: Option<String>,
+    tainted: bool,
+}
+
+fn git_attribution_lines(bytes: &[u8]) -> Option<Vec<String>> {
+    let content = std::str::from_utf8(bytes).ok()?;
+    Some(content.split_inclusive('\n').map(str::to_owned).collect())
+}
+
+/// Map unchanged lines with a bounded LCS. When different optimal mappings
+/// could carry different ownership across duplicate lines, do not guess.
+fn git_attribution_matches(before: &[GitAttributionLine], after: &[String]) -> Option<Vec<(usize, usize)>> {
+    const MAX_DIFF_CELLS: usize = 500_000;
+    let mut prefix = 0;
+    while prefix < before.len() && prefix < after.len()
+        && before[prefix].text == after[prefix]
+    { prefix += 1; }
+    let mut old_end = before.len();
+    let mut new_end = after.len();
+    while old_end > prefix && new_end > prefix
+        && before[old_end - 1].text == after[new_end - 1]
+    { old_end -= 1; new_end -= 1; }
+    let n = old_end - prefix;
+    let m = new_end - prefix;
+    let width = m.checked_add(1)?;
+    if n.checked_add(1)?.checked_mul(width)? > MAX_DIFF_CELLS { return None; }
+    let mut lengths = vec![0u32; (n + 1) * width];
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            lengths[i * width + j] = if before[prefix + i].text == after[prefix + j] {
+                1 + lengths[(i + 1) * width + j + 1]
+            } else {
+                lengths[(i + 1) * width + j].max(lengths[i * width + j + 1])
+            };
+        }
+    }
+    let mut matches = (0..prefix).map(|i| (i, i)).collect::<Vec<_>>();
+    let (mut i, mut j) = (0, 0);
+    while i < n && j < m {
+        if before[prefix + i].text == after[prefix + j] {
+            matches.push((prefix + i, prefix + j));
+            i += 1; j += 1;
+        } else {
+            let skip_old = lengths[(i + 1) * width + j];
+            let skip_new = lengths[i * width + j + 1];
+            if skip_old == skip_new && skip_old != 0 {
+                return None; // Ambiguous repeated-line mapping.
+            }
+            if skip_old >= skip_new { i += 1; } else { j += 1; }
+        }
+    }
+    matches.extend((0..before.len() - old_end).map(|offset| (old_end + offset, new_end + offset)));
+    Some(matches)
+}
+
+/// Replay a checkpoint transition, preserving ownership of unchanged lines.
+/// A previously unowned inserted line taints replacements derived from it:
+/// the next agent must not launder an unrelated author's content simply by
+/// editing the same line.
+fn apply_git_attribution_transition(
+    state: &mut Vec<GitAttributionLine>,
+    deleted_baseline: &mut [Option<String>],
+    after: &[u8],
+    actor: Option<&str>,
+    allowed: &BTreeSet<String>,
+) -> Option<()> {
+    let new_lines = git_attribution_lines(after)?;
+    let matches = git_attribution_matches(state, &new_lines)?;
+    let mut next = Vec::with_capacity(new_lines.len());
+    let mut old_at = 0;
+    let mut new_at = 0;
+    for (old_stop, new_stop) in matches.into_iter()
+        .chain(std::iter::once((state.len(), new_lines.len())))
+    {
+        let replaced = &state[old_at..old_stop];
+        let tainted = actor.is_none() || replaced.iter().any(|line|
+            line.tainted || line.baseline_index.is_none()
+                && !line.author.as_ref().is_some_and(|id| allowed.contains(id))
+        );
+        for line in replaced {
+            if let Some(index) = line.baseline_index {
+                deleted_baseline[index] = actor.map(str::to_owned);
+            }
+        }
+        for text in &new_lines[new_at..new_stop] {
+            next.push(GitAttributionLine {
+                text: text.clone(),
+                baseline_index: None,
+                author: actor.map(str::to_owned),
+                tainted,
+            });
+        }
+        if old_stop < state.len() {
+            next.push(state[old_stop].clone());
+        }
+        old_at = old_stop + usize::from(old_stop < state.len());
+        new_at = new_stop + usize::from(new_stop < new_lines.len());
+    }
+    *state = next;
+    Some(())
+}
+
+struct GitAttributionCheckpoint {
+    when: String,
+    operation_id: String,
+    session_id: String,
+    before: SnapshotRef,
+    after: SnapshotRef,
+}
+
+#[derive(Default)]
+pub(crate) struct GitCheckpointScope {
+    pub(crate) automatic: BTreeSet<String>,
+    pub(crate) review_required: BTreeSet<String>,
+}
+
+#[cfg(windows)]
+fn git_checkpoint_path(root: &Path, target: &Path, recorded: &str) -> Option<String> {
+    // Checkpoints may store folded Windows paths, but Git tree paths are case-sensitive.
+    // Recover spelling only when Windows resolves the recorded name to the same path.
+    if !fs::symlink_metadata(target).ok()?.is_file() { return None; }
+    let actual = target.canonicalize().ok()?;
+    let relative = actual.strip_prefix(root).ok()?.to_str()?.replace('\\', "/");
+    relative.eq_ignore_ascii_case(recorded).then_some(relative)
+}
+
+/// Files whose *entire present Git diff* is attributable to committed,
+/// immutable turn snapshots from an accepted session family. Historical
+/// fingerprints remain a separate fallback; a path-only log is not proof.
+///
+/// A gap between two checkpoints is replayed as an UNOWNED edit. The result
+/// is intentionally whole-file eligibility (not hunk staging), matching the
+/// current Commit UI's explicit whole-file review semantics.
+pub(crate) fn git_attributed_files_for_sessions(
+    paths: &CodeDwellerPaths,
+    root: &Path,
+    allowed: &BTreeSet<String>,
+) -> Result<GitCheckpointScope, String> {
+    let root_id = crate::path_safety::normalize(&root.to_string_lossy());
+    #[cfg(windows)]
+    let canonical_root = root.canonicalize().map_err(|error| error.to_string())?;
+    let mut by_file = BTreeMap::<String, Vec<GitAttributionCheckpoint>>::new();
+    for record_path in all_record_paths(paths)? {
+        let Some(id) = record_path.file_stem().and_then(|name| name.to_str()) else { continue };
+        // Fail closed on corrupt records. Accepting a partial ledger could
+        // incorrectly certify a diff after silently dropping another writer.
+        let record = read_record(paths, id)?;
+        if crate::path_safety::normalize(&record.workspace.effective_root) != root_id { continue; }
+        for op in record.operations {
+            if op.state != OperationState::Committed { continue; }
+            // Secondary-root edits are not part of this primary Git tree's
+            // attribution proof. They remain exact-turn evidence, but must
+            // never become fake automatic coverage for the workspace Git UI.
+            if op.root.is_some() { continue; }
+            let relative = op.relative_path.as_deref().unwrap_or(&op.path);
+            let Ok(_target) = crate::code_mode::path_inside_root(root, relative) else { continue };
+            let Some(when) = op.committed_at else { continue };
+            #[cfg(windows)]
+            let canonical_path = git_checkpoint_path(&canonical_root, &_target, relative);
+            #[cfg(windows)]
+            let relative = canonical_path.as_deref().unwrap_or(relative);
+            by_file.entry(relative.to_string()).or_default().push(GitAttributionCheckpoint {
+                when, operation_id: op.operation_id,
+                session_id: record.session_id.clone(),
+                before: op.before, after: op.after,
+            });
+        }
+    }
+    let mut verified = GitCheckpointScope::default();
+    for (path, mut operations) in by_file {
+        if !operations.iter().any(|op| allowed.contains(&op.session_id)) { continue; }
+        // Participation is proven even when exclusive authorship is not.
+        // Preserve review eligibility for accepted edits with incomplete
+        // checkpoints; never silently exclude them from the Commit dialog.
+        verified.review_required.insert(path.clone());
+        let target = root.join(&path);
+        let current_bytes = match fs::symlink_metadata(&target) {
+            Ok(info) if info.is_file() && !info.file_type().is_symlink() => fs::read(&target).ok(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            _ => None,
+        };
+        let Some(current_bytes) = current_bytes else { continue };
+        // A Git symlink or submodule is not an ordinary text file, even if
+        // 'git show HEAD:path' can return bytes for its object. Never confer
+        // ownership without a mode-aware proof of that entry type.
+        if !crate::code_mode::git_tree_entry_is_regular_or_missing(root, "HEAD", &path)
+            .map_err(|error| format!("{error:?}"))?
+        { continue; }
+        let mut head = crate::host_git::command(root).map_err(|error| error.to_string())?;
+        let base = match head.args(["show", &format!("HEAD:{path}")]).output() {
+            Ok(result) if result.status.success() => Some(result.stdout),
+            _ => None,
+        };
+        // A Git read failure for an existing path is not an absent baseline.
+        // The ordinary-entry check above has already ruled out special modes.
+        if base.is_none() {
+            let mut inspect = crate::host_git::command(root).map_err(|error| error.to_string())?;
+            let output = inspect.args(["ls-tree", "-z", "HEAD", "--", &path])
+                .output().map_err(|error| error.to_string())?;
+            if !output.status.success() || !output.stdout.is_empty() { continue; }
+        }
+        // A file created with no baseline is eligible only after its first
+        // checkpoint actually creates it. Deleted files and Git special
+        // entries require mode-aware proof, so stay on the review path.
+        let baseline_existed = base.is_some();
+        let baseline = base.unwrap_or_default();
+        if baseline == current_bytes { continue; }
+        operations.sort_by(|a, b| (&a.when, &a.operation_id).cmp(&(&b.when, &b.operation_id)));
+        // Commits that predate today's HEAD are not replayable against it.
+        // Require an exact HEAD anchor; never treat a dirty first preimage
+        // as though the accepted worker created its existing unowned edits.
+        let baseline_hash = sha256_bytes(&baseline);
+        let anchor = operations.iter().position(|op|
+            op.before.existed == baseline_existed
+                && op.before.sha256 == baseline_hash
+                && op.before.byte_length == baseline.len() as u64
+        );
+        let Some(anchor) = anchor else { continue };
+        let checkpoints = &operations[anchor..];
+        let first = &checkpoints[0].before;
+        // Exact snapshots prove ownership without matching individual lines when
+        // every write from HEAD to disk belongs to the accepted session family.
+        let end = checkpoints.iter().try_fold(first, |previous, op| {
+            (previous == &op.before && op.after.existed && allowed.contains(&op.session_id))
+                .then_some(&op.after)
+        });
+        if end.is_some_and(|last| last.byte_length == current_bytes.len() as u64
+            && last.sha256 == sha256_bytes(&current_bytes))
+            && read_snapshot(paths, first).is_ok_and(|bytes| std::str::from_utf8(&bytes).is_ok())
+            && checkpoints.iter().all(|op| read_snapshot(paths, &op.after)
+                .is_ok_and(|bytes| std::str::from_utf8(&bytes).is_ok()))
+        {
+            verified.review_required.remove(&path);
+            verified.automatic.insert(path);
+            continue;
+        }
+
+        let Some(lines) = git_attribution_lines(&baseline) else { continue };
+        let mut state = lines.iter().enumerate().map(|(i, text)| GitAttributionLine {
+            text: text.clone(), baseline_index: Some(i), author: None, tainted: false,
+        }).collect::<Vec<_>>();
+        let mut deleted = vec![None; lines.len()];
+        let mut cursor = baseline;
+        let mut failed = false;
+        for op in checkpoints {
+            let Ok(before) = read_snapshot(paths, &op.before) else { failed = true; break };
+            let Ok(after) = read_snapshot(paths, &op.after) else { failed = true; break };
+            if cursor != before
+                && apply_git_attribution_transition(&mut state, &mut deleted, &before, None, allowed).is_none()
+            { failed = true; break; }
+            if apply_git_attribution_transition(&mut state, &mut deleted, &after, Some(&op.session_id), allowed).is_none()
+            { failed = true; break; }
+            cursor = after;
+        }
+        if failed { continue; }
+        if cursor != current_bytes
+            && apply_git_attribution_transition(&mut state, &mut deleted, &current_bytes, None, allowed).is_none()
+        { continue; }
+        let surviving = state.iter().filter_map(|line| line.baseline_index).collect::<BTreeSet<_>>();
+        let owned_additions = state.iter().filter(|line| line.baseline_index.is_none())
+            .all(|line| !line.tainted && line.author.as_ref().is_some_and(|id| allowed.contains(id)));
+        let owned_deletions = deleted.iter().enumerate()
+            .filter(|(i, _)| !surviving.contains(i))
+            .all(|(_, owner)| owner.as_ref().is_some_and(|id| allowed.contains(id)));
+        if owned_additions && owned_deletions {
+            verified.review_required.remove(&path);
+            verified.automatic.insert(path);
+        }
+    }
+    Ok(verified)
 }
 
 fn push_diff_line(output: &mut String, truncated: &mut bool, line: String) {
@@ -1355,19 +1792,74 @@ fn make_diff(
     (output, truncated)
 }
 
+fn summary_target_without_current_authority(
+    record: &TurnEditEvidence,
+    key: &str,
+    summary: &PathSummary,
+) -> Result<PathBuf, String> {
+    let root = PathBuf::from(
+        summary
+            .root
+            .as_deref()
+            .unwrap_or(&record.workspace.effective_root),
+    );
+    validate_path(&root, summary_relative_path(key, summary))
+}
+
+/// Resolve one recorded target and prove that the exact root captured for it
+/// is still authorized. Primary workspace authority comes from the already
+/// checked assignment; secondary authority must still contain the exact
+/// canonical root that was captured when the file was written.
+fn summary_target_for_undo(
+    record: &TurnEditEvidence,
+    key: &str,
+    summary: &PathSummary,
+    additional_writable_roots: &[String],
+) -> Result<PathBuf, String> {
+    let primary_root = PathBuf::from(&record.workspace.effective_root);
+    let root = PathBuf::from(
+        summary
+            .root
+            .as_deref()
+            .unwrap_or(&record.workspace.effective_root),
+    );
+    let target = validate_path(&root, summary_relative_path(key, summary))?;
+    let root_identity = normalized_root_identity(&root);
+    let primary_identity = normalized_root_identity(&primary_root);
+    let target_identity = crate::path_safety::resolve_with_execution_path(&target).comparison_identity;
+    if root_identity == primary_identity {
+        if !crate::path_safety::is_within(&target_identity, &primary_identity) {
+            return Err("turn-edit evidence primary target escaped its workspace".to_string());
+        }
+    } else if !additional_writable_roots.iter().any(|candidate| {
+        crate::path_safety::normalize(candidate) == root_identity
+    }) {
+        return Err("turn-edit evidence secondary writable root is no longer authorized".to_string());
+    } else if !crate::path_safety::is_within(&target_identity, &root_identity) {
+        return Err("turn-edit evidence secondary target escaped its authorized root".to_string());
+    }
+    Ok(target)
+}
+
 fn read_page_bytes(
     paths: &CodeDwellerPaths,
     record: &TurnEditEvidence,
-    relative: &str,
+    path: &str,
 ) -> Result<(String, u64, bool), String> {
     let summary = record
         .paths
-        .get(relative)
-        .ok_or_else(|| format!("path is not part of this evidence: {relative}"))?;
+        .get(path)
+        .or_else(|| {
+            record
+                .paths
+                .values()
+                .find(|summary| summary.display_path.as_deref() == Some(path))
+        })
+        .ok_or_else(|| format!("path is not part of this evidence: {path}"))?;
     let before = read_snapshot(paths, &summary.first_before)?;
     let after = read_snapshot(paths, &summary.last_after)?;
     let (diff, truncated) = make_diff(
-        relative,
+        path,
         &before,
         &after,
         summary.first_before.existed,
@@ -1695,13 +2187,13 @@ fn rollback_journal(
 fn undo_journal_for_record(
     paths: &CodeDwellerPaths,
     record: &TurnEditEvidence,
-    root: &Path,
+    additional_writable_roots: &[String],
 ) -> Result<UndoJournal, String> {
     ensure_store(paths)?;
     let recovery_id = Uuid::new_v4().to_string();
     let mut entries = Vec::with_capacity(record.paths.len());
-    for (relative, summary) in &record.paths {
-        let target = validate_path(root, relative)?;
+    for (key, summary) in &record.paths {
+        let target = summary_target_for_undo(record, key, summary, additional_writable_roots)?;
         let preimage = summary.last_after.clone();
         let desired = summary.first_before.clone();
         let staged = if desired.existed {
@@ -1739,9 +2231,9 @@ fn undo_journal_for_record(
 
 fn promote_undo(
     paths: &CodeDwellerPaths,
-    root: &Path,
     record: &TurnEditEvidence,
     journal: &mut UndoJournal,
+    additional_writable_roots: &[String],
 ) -> Result<(), PromotionFailure> {
     let journal_path = journal_path(paths, &journal.recovery_id);
     journal.state = "committing".to_string();
@@ -1750,12 +2242,17 @@ fn promote_undo(
         return Err(PromotionFailure::Partial {
             recovery_id: journal.recovery_id.clone(),
             restored_paths: Vec::new(),
-            unrestored_paths: record.paths.keys().cloned().collect(),
+            unrestored_paths: record
+                .paths
+                .iter()
+                .map(|(key, summary)| summary_display_path(key, summary).to_string())
+                .collect(),
             detail: error,
         });
     }
-    for (index, relative) in record.paths.keys().enumerate() {
-        let target = match validate_path(root, relative) {
+    for (index, (key, summary)) in record.paths.iter().enumerate() {
+        let display_path = summary_display_path(key, summary);
+        let target = match summary_target_for_undo(record, key, summary, additional_writable_roots) {
             Ok(target) => target,
             Err(error) => return Err(rollback_journal(paths, &journal_path, journal, &error)),
         };
@@ -1763,8 +2260,8 @@ fn promote_undo(
             let entry = &mut journal.entries[index];
             if !current_matches_path(&target, &entry.preimage).unwrap_or(false) {
                 let conflict =
-                    conflict_for(relative, &target, &entry.preimage).unwrap_or(TurnUndoConflict {
-                        path: relative.clone(),
+                    conflict_for(display_path, &target, &entry.preimage).unwrap_or(TurnUndoConflict {
+                        path: display_path.to_string(),
                         expected_sha256: entry.preimage.sha256.clone(),
                         actual_sha256: String::new(),
                         expected_existed: entry.preimage.existed,
@@ -1857,13 +2354,17 @@ fn promote_undo(
 
 fn validate_record_for_undo(
     record: &TurnEditEvidence,
-    root: &Path,
+    additional_writable_roots: &[String],
 ) -> Result<Vec<TurnUndoConflict>, String> {
     let mut conflicts = Vec::new();
-    for (relative, summary) in &record.paths {
-        let target = validate_path(root, relative)?;
+    for (key, summary) in &record.paths {
+        let target = summary_target_for_undo(record, key, summary, additional_writable_roots)?;
         if !current_matches_path(&target, &summary.last_after)? {
-            conflicts.push(conflict_for(relative, &target, &summary.last_after)?);
+            conflicts.push(conflict_for(
+                summary_display_path(key, summary),
+                &target,
+                &summary.last_after,
+            )?);
         }
     }
     Ok(conflicts)
@@ -1975,7 +2476,15 @@ pub(crate) fn undo_evidence(
             ));
         }
     }
-    let conflicts = match validate_record_for_undo(&record, &root) {
+    // Secondary roots are a live capability, not part of the workspace
+    // assignment identity. Resolve them again at Undo time so revocation or a
+    // changed delegation boundary cannot reuse yesterday's write authority.
+    let additional_writable_roots =
+        crate::workspace_assignment::effective_additional_writable_scopes_for_session(
+            paths,
+            session_id,
+        );
+    let conflicts = match validate_record_for_undo(&record, &additional_writable_roots) {
         Ok(conflicts) => conflicts,
         Err(error) => {
             let mut result = empty_undo_result(evidence_id.to_string(), TurnUndoStatus::Unsupported);
@@ -2000,7 +2509,7 @@ pub(crate) fn undo_evidence(
             return Ok(result);
         }
     }
-    let mut journal = match undo_journal_for_record(paths, &record, &root) {
+    let mut journal = match undo_journal_for_record(paths, &record, &additional_writable_roots) {
         Ok(journal) => journal,
         Err(error) => {
             let mut result = empty_undo_result(evidence_id.to_string(), TurnUndoStatus::Unsupported);
@@ -2008,12 +2517,16 @@ pub(crate) fn undo_evidence(
             return Ok(result);
         }
     };
-    match promote_undo(paths, &root, &record, &mut journal) {
+    match promote_undo(paths, &record, &mut journal, &additional_writable_roots) {
         Ok(()) => {
             let result = TurnUndoResult {
                 evidence_id: evidence_id.to_string(),
                 status: TurnUndoStatus::Undone,
-                restored_paths: record.paths.keys().cloned().collect(),
+                restored_paths: record
+                    .paths
+                    .iter()
+                    .map(|(key, summary)| summary_display_path(key, summary).to_string())
+                    .collect(),
                 unrestored_paths: Vec::new(),
                 conflicts: Vec::new(),
                 recovery_id: Some(journal.recovery_id.clone()),
@@ -2106,7 +2619,16 @@ pub(crate) fn reconcile_startup(paths: &CodeDwellerPaths) -> Result<(), String> 
             if operation.state != OperationState::Prepared {
                 continue;
             }
-            let Ok(target) = validate_path(&root, &operation.path) else {
+            let operation_root = operation
+                .root
+                .as_deref()
+                .map(PathBuf::from)
+                .unwrap_or_else(|| root.clone());
+            let operation_relative = operation
+                .relative_path
+                .as_deref()
+                .unwrap_or(&operation.path);
+            let Ok(target) = validate_path(&operation_root, operation_relative) else {
                 operation.state = OperationState::Uncertain;
                 record.coverage = TurnEditCoverage::UntrackedMutation;
                 changed = true;
@@ -2165,30 +2687,39 @@ pub(crate) fn reconcile_startup(paths: &CodeDwellerPaths) -> Result<(), String> 
             }
             continue;
         }
-        if journal.state == "rolledBack" {
+        if matches!(journal.state.as_str(), "rolledBack" | "quarantined") {
+            // Quarantined journals failed ownership validation. A partialUndo
+            // still has its recorded before-images and MUST be reconciled.
             continue;
         }
         // A journal with staged paths but no promotion is safe to roll back. If
         // ownership is ambiguous, the rollback routine records the exact paths
         // and leaves the journal in place for a later repair pass.
-        let root = record_for_session(paths, &journal.session_id, &journal.evidence_id)
+        let Some(record) = record_for_session(paths, &journal.session_id, &journal.evidence_id)
             .ok()
             .flatten()
-            .map(|record| PathBuf::from(record.workspace.effective_root));
-        let Some(root) = root else {
+        else {
             failures.push(format!(
                 "undo journal {} has no durable evidence",
                 journal.recovery_id
             ));
             continue;
         };
-        let root_identity = crate::path_safety::normalize(&root.to_string_lossy());
-        let journal_targets_valid = journal.entries.iter().all(|entry| {
-            crate::path_safety::is_within(
-                &crate::path_safety::normalize(&entry.target_path.to_string_lossy()),
-                &root_identity,
-            )
-        });
+        let journal_targets_valid = journal.entries.len() == record.paths.len()
+            && record
+                .paths
+                .iter()
+                .zip(journal.entries.iter())
+                .all(|((key, summary), entry)| {
+                    summary_target_without_current_authority(&record, key, summary)
+                        .map(|target| {
+                            crate::path_safety::normalize(&target.to_string_lossy())
+                                == crate::path_safety::normalize(
+                                    &entry.target_path.to_string_lossy(),
+                                )
+                        })
+                        .unwrap_or(false)
+                });
         if !journal_targets_valid {
             journal.state = "quarantined".to_string();
             journal.detail = Some("undo journal target escaped the evidence workspace".to_string());
@@ -2227,7 +2758,6 @@ pub(crate) fn reconcile_startup(paths: &CodeDwellerPaths) -> Result<(), String> 
                 }
             }
         }
-        let _ = root;
     }
     if failures.is_empty() {
         remove_unreferenced_blobs(paths)?;
@@ -2314,19 +2844,17 @@ pub(crate) fn remove_session_evidence(
     remove_unreferenced_blobs(paths)
 }
 
+// Failure injections are local to the current test thread. A process-global
+// setting made unrelated parallel undo tests fail as PartialUndo.
 #[cfg(test)]
-static FORCE_UNDO_FAILURE_INDEX: OnceLock<Mutex<Option<usize>>> = OnceLock::new();
-#[cfg(test)]
-static FORCE_PARTIAL_ROLLBACK: OnceLock<Mutex<bool>> = OnceLock::new();
-
-#[cfg(test)]
-fn force_undo_failure_index() -> &'static Mutex<Option<usize>> {
-    FORCE_UNDO_FAILURE_INDEX.get_or_init(|| Mutex::new(None))
+thread_local! {
+    static FORCE_UNDO_FAILURE_INDEX: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    static FORCE_PARTIAL_ROLLBACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[cfg(test)]
 pub(crate) fn set_force_undo_failure_index(index: Option<usize>) {
-    *force_undo_failure_index().lock().unwrap() = index;
+    FORCE_UNDO_FAILURE_INDEX.with(|failure| failure.set(index));
 }
 
 #[cfg(not(test))]
@@ -2336,27 +2864,17 @@ fn should_force_partial_rollback() -> bool {
 
 #[cfg(test)]
 fn should_force_partial_rollback() -> bool {
-    FORCE_PARTIAL_ROLLBACK
-        .get_or_init(|| Mutex::new(false))
-        .lock()
-        .unwrap()
-        .to_owned()
+    FORCE_PARTIAL_ROLLBACK.with(std::cell::Cell::get)
 }
 
 #[cfg(test)]
 pub(crate) fn set_force_partial_rollback(value: bool) {
-    *FORCE_PARTIAL_ROLLBACK
-        .get_or_init(|| Mutex::new(false))
-        .lock()
-        .unwrap() = value;
+    FORCE_PARTIAL_ROLLBACK.with(|failure| failure.set(value));
 }
 
 #[cfg(test)]
 fn should_force_undo_failure(index: usize) -> bool {
-    force_undo_failure_index()
-        .lock()
-        .unwrap()
-        .is_some_and(|wanted| wanted == index)
+    FORCE_UNDO_FAILURE_INDEX.with(|failure| failure.get() == Some(index))
 }
 
 #[cfg(test)]
@@ -2543,6 +3061,37 @@ mod tests {
     }
 
     #[test]
+    fn legacy_primary_evidence_without_root_fields_remains_undoable() {
+        let (temp, paths) = test_paths("legacy-primary-record");
+        let root = temp.join("workspace");
+        fs::create_dir_all(&root).unwrap();
+        let file = root.join("file.txt");
+        write_test_file(&file, b"before");
+        let context = context_for_test("session-a", "assistant-a", &root);
+        let prepared = prepare_test_operation(&paths, &root, &context, "file.txt", b"before", b"after");
+        write_test_file(&file, b"after");
+        finalize_operation(&paths, &prepared, b"after").unwrap();
+
+        let record_path = record_path(&paths, &prepared.evidence_id);
+        let mut legacy = serde_json::to_value(read_record(&paths, &prepared.evidence_id).unwrap()).unwrap();
+        for operation in legacy["operations"].as_array_mut().unwrap() {
+            operation.as_object_mut().unwrap().remove("root");
+            operation.as_object_mut().unwrap().remove("relativePath");
+        }
+        for summary in legacy["paths"].as_object_mut().unwrap().values_mut() {
+            summary.as_object_mut().unwrap().remove("root");
+            summary.as_object_mut().unwrap().remove("relativePath");
+            summary.as_object_mut().unwrap().remove("displayPath");
+        }
+        fs::write(&record_path, serde_json::to_vec_pretty(&legacy).unwrap()).unwrap();
+
+        let undo = undo_evidence(&paths, "session-a", &prepared.evidence_id).unwrap();
+        assert_eq!(undo.status, TurnUndoStatus::Undone);
+        assert_eq!(fs::read(&file).unwrap(), b"before");
+        let _ = fs::remove_dir_all(temp);
+    }
+
+    #[test]
     fn apply_patch_transaction_can_be_exact_turn_evidence() {
         let (temp, paths) = test_paths("apply-patch-evidence");
         let root = temp.join("workspace");
@@ -2578,7 +3127,8 @@ mod tests {
                 tool_name: "apply_patch",
                 source_session: "session-a",
                 authorization: None,
-                allow_additional_writable_roots: true,
+                additional_writable_roots: &[],
+                protected_roots: &[],
             },
         )
         .unwrap();
@@ -2642,6 +3192,471 @@ mod tests {
         assert!(page.diff.contains("alpha new"));
         assert_eq!(fs::read(&a).unwrap(), b"alpha new\n");
         assert_eq!(fs::read(&b).unwrap(), b"beta new\n");
+        let _ = fs::remove_dir_all(temp);
+    }
+
+    #[test]
+    fn cross_root_apply_patch_evidence_preserves_each_root_for_diff_and_undo() {
+        let _additional_roots_test = crate::path_authority::additional_roots_test_guard();
+        crate::path_authority::reset_additional_roots_for_tests();
+        let (temp, paths) = test_paths("cross-root-apply-patch");
+        let primary = temp.join("primary");
+        let secondary = temp.join("secondary");
+        fs::create_dir_all(&primary).unwrap();
+        fs::create_dir_all(secondary.join("nested")).unwrap();
+        let primary_file = primary.join("primary.txt");
+        let secondary_file = secondary.join("nested/secondary.txt");
+        write_test_file(&primary_file, b"primary before\n");
+        write_test_file(&secondary_file, b"secondary before\n");
+        crate::path_authority::add_additional_root(
+            &paths,
+            "session-a",
+            &secondary.to_string_lossy(),
+        )
+        .unwrap();
+        let additional_roots =
+            crate::workspace_assignment::effective_additional_writable_scopes_for_session(
+                &paths,
+                "session-a",
+            );
+
+        let context = context_for_test("session-a", "assistant-a", &primary);
+        let primary_prepared = prepare_test_operation(
+            &paths,
+            &primary,
+            &context,
+            "primary.txt",
+            b"primary before\n",
+            b"primary after\n",
+        );
+        let secondary_prepared = prepare_operation_for_target(
+            &paths,
+            &context,
+            &primary,
+            &secondary_file,
+            &additional_roots,
+            b"secondary before\n",
+            b"secondary after\n",
+            true,
+            true,
+            "apply_patch",
+            1,
+            1,
+        )
+        .unwrap();
+        write_test_file(&primary_file, b"primary after\n");
+        write_test_file(&secondary_file, b"secondary after\n");
+        finalize_operations(
+            &paths,
+            &[
+                (&primary_prepared, b"primary after\n".as_slice()),
+                (&secondary_prepared, b"secondary after\n".as_slice()),
+            ],
+        )
+        .unwrap();
+
+        let record = read_record(&paths, &primary_prepared.evidence_id).unwrap();
+        let secondary_summary = record
+            .paths
+            .values()
+            .find(|summary| summary.display_path.as_deref() == Some(secondary_prepared.path.as_str()))
+            .expect("secondary path is stored with its root identity");
+        assert_eq!(
+            secondary_summary.root.as_deref(),
+            Some(crate::path_safety::resolve_with_execution_path(&secondary).comparison_identity.as_str())
+        );
+        assert_eq!(secondary_summary.relative_path.as_deref(), Some("nested/secondary.txt"));
+        assert_eq!(
+            turn_path_net_counts(
+                &paths,
+                &primary_prepared.evidence_id,
+                &secondary_prepared.path,
+            )
+            .unwrap(),
+            (1, 1)
+        );
+
+        let secondary_page = read_turn_edit_diff_page(
+            &paths,
+            "session-a",
+            &primary_prepared.evidence_id,
+            &secondary_prepared.path,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(secondary_page.diff.contains("secondary before"));
+        assert!(secondary_page.diff.contains("secondary after"));
+
+        let undo = undo_evidence(&paths, "session-a", &primary_prepared.evidence_id).unwrap();
+        assert_eq!(undo.status, TurnUndoStatus::Undone);
+        assert_eq!(fs::read(&primary_file).unwrap(), b"primary before\n");
+        assert_eq!(fs::read(&secondary_file).unwrap(), b"secondary before\n");
+        crate::path_authority::reset_additional_roots_for_tests();
+        let _ = fs::remove_dir_all(temp);
+    }
+
+    #[test]
+    fn cross_root_undo_refuses_after_secondary_permission_is_revoked() {
+        let _additional_roots_test = crate::path_authority::additional_roots_test_guard();
+        crate::path_authority::reset_additional_roots_for_tests();
+        let (temp, paths) = test_paths("cross-root-revoked");
+        let primary = temp.join("primary");
+        let secondary = temp.join("secondary");
+        fs::create_dir_all(&primary).unwrap();
+        fs::create_dir_all(&secondary).unwrap();
+        let primary_file = primary.join("primary.txt");
+        let secondary_file = secondary.join("secondary.txt");
+        write_test_file(&primary_file, b"primary before");
+        write_test_file(&secondary_file, b"secondary before");
+        crate::path_authority::add_additional_root(
+            &paths,
+            "session-a",
+            &secondary.to_string_lossy(),
+        )
+        .unwrap();
+        let additional_roots =
+            crate::workspace_assignment::effective_additional_writable_scopes_for_session(
+                &paths,
+                "session-a",
+            );
+        let context = context_for_test("session-a", "assistant-a", &primary);
+        let primary_prepared = prepare_test_operation(
+            &paths,
+            &primary,
+            &context,
+            "primary.txt",
+            b"primary before",
+            b"primary after",
+        );
+        let secondary_prepared = prepare_operation_for_target(
+            &paths,
+            &context,
+            &primary,
+            &secondary_file,
+            &additional_roots,
+            b"secondary before",
+            b"secondary after",
+            true,
+            true,
+            "apply_patch",
+            1,
+            1,
+        )
+        .unwrap();
+        write_test_file(&primary_file, b"primary after");
+        write_test_file(&secondary_file, b"secondary after");
+        finalize_operations(
+            &paths,
+            &[
+                (&primary_prepared, b"primary after".as_slice()),
+                (&secondary_prepared, b"secondary after".as_slice()),
+            ],
+        )
+        .unwrap();
+        crate::path_authority::remove_additional_root_for_session(
+            &paths,
+            "session-a",
+            &secondary.to_string_lossy(),
+        )
+        .unwrap();
+
+        let undo = undo_evidence(&paths, "session-a", &primary_prepared.evidence_id).unwrap();
+        assert_eq!(undo.status, TurnUndoStatus::Unsupported);
+        assert_eq!(fs::read(&primary_file).unwrap(), b"primary after");
+        assert_eq!(fs::read(&secondary_file).unwrap(), b"secondary after");
+        crate::path_authority::reset_additional_roots_for_tests();
+        let _ = fs::remove_dir_all(temp);
+    }
+
+    #[test]
+    fn cross_root_undo_reports_conflict_for_changed_secondary_target_without_writes() {
+        let _additional_roots_test = crate::path_authority::additional_roots_test_guard();
+        crate::path_authority::reset_additional_roots_for_tests();
+        let (temp, paths) = test_paths("cross-root-conflict");
+        let primary = temp.join("primary");
+        let secondary = temp.join("secondary");
+        fs::create_dir_all(&primary).unwrap();
+        fs::create_dir_all(&secondary).unwrap();
+        let primary_file = primary.join("primary.txt");
+        let secondary_file = secondary.join("secondary.txt");
+        write_test_file(&primary_file, b"primary before");
+        write_test_file(&secondary_file, b"secondary before");
+        crate::path_authority::add_additional_root(
+            &paths,
+            "session-a",
+            &secondary.to_string_lossy(),
+        )
+        .unwrap();
+        let additional_roots =
+            crate::workspace_assignment::effective_additional_writable_scopes_for_session(
+                &paths,
+                "session-a",
+            );
+        let context = context_for_test("session-a", "assistant-a", &primary);
+        let primary_prepared = prepare_test_operation(
+            &paths,
+            &primary,
+            &context,
+            "primary.txt",
+            b"primary before",
+            b"primary after",
+        );
+        let secondary_prepared = prepare_operation_for_target(
+            &paths,
+            &context,
+            &primary,
+            &secondary_file,
+            &additional_roots,
+            b"secondary before",
+            b"secondary after",
+            true,
+            true,
+            "apply_patch",
+            1,
+            1,
+        )
+        .unwrap();
+        write_test_file(&primary_file, b"primary after");
+        write_test_file(&secondary_file, b"secondary after");
+        finalize_operations(
+            &paths,
+            &[
+                (&primary_prepared, b"primary after".as_slice()),
+                (&secondary_prepared, b"secondary after".as_slice()),
+            ],
+        )
+        .unwrap();
+        write_test_file(&secondary_file, b"external change");
+
+        let undo = undo_evidence(&paths, "session-a", &primary_prepared.evidence_id).unwrap();
+        assert_eq!(undo.status, TurnUndoStatus::Conflict);
+        assert_eq!(fs::read(&primary_file).unwrap(), b"primary after");
+        assert_eq!(fs::read(&secondary_file).unwrap(), b"external change");
+        crate::path_authority::reset_additional_roots_for_tests();
+        let _ = fs::remove_dir_all(temp);
+    }
+
+    #[test]
+    fn rooted_evidence_rejects_parent_traversal_before_reading_outside_bytes() {
+        let (temp, paths) = test_paths("rooted-traversal");
+        let primary = temp.join("primary");
+        let secondary = temp.join("secondary");
+        let outside = temp.join("outside.txt");
+        fs::create_dir_all(&primary).unwrap();
+        fs::create_dir_all(&secondary).unwrap();
+        write_test_file(&outside, b"outside");
+        let context = context_for_test("session-a", "assistant-a", &primary);
+        let result = prepare_operation(
+            &paths,
+            &context,
+            &secondary,
+            "../outside.txt",
+            b"outside",
+            b"tampered",
+            true,
+            true,
+            "apply_patch",
+            1,
+            1,
+        );
+        assert!(result.is_err());
+        assert_eq!(fs::read(&outside).unwrap(), b"outside");
+        let _ = fs::remove_dir_all(temp);
+    }
+
+    #[test]
+    fn rooted_evidence_rejects_a_workspace_root_that_does_not_match_turn_identity() {
+        let (temp, paths) = test_paths("rooted-context-mismatch");
+        let primary = temp.join("primary");
+        let secondary = temp.join("secondary");
+        fs::create_dir_all(&primary).unwrap();
+        fs::create_dir_all(&secondary).unwrap();
+        let file = secondary.join("file.txt");
+        write_test_file(&file, b"before");
+        let context = context_for_test("session-a", "assistant-a", &primary);
+        let roots = vec![normalized_root_identity(&secondary)];
+        let result = prepare_operation_for_target(
+            &paths,
+            &context,
+            &secondary,
+            &file,
+            &roots,
+            b"before",
+            b"after",
+            true,
+            true,
+            "apply_patch",
+            1,
+            1,
+        );
+        assert!(result.is_err());
+        assert_eq!(fs::read(&file).unwrap(), b"before");
+        let _ = fs::remove_dir_all(temp);
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn rooted_evidence_rejects_symlink_target_escape() {
+        let _additional_roots_test = crate::path_authority::additional_roots_test_guard();
+        crate::path_authority::reset_additional_roots_for_tests();
+        let (temp, paths) = test_paths("rooted-symlink");
+        let primary = temp.join("primary");
+        let secondary = temp.join("secondary");
+        let outside = temp.join("outside.txt");
+        fs::create_dir_all(&primary).unwrap();
+        fs::create_dir_all(&secondary).unwrap();
+        write_test_file(&outside, b"outside");
+        let link = secondary.join("link.txt");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        #[cfg(windows)]
+        if std::os::windows::fs::symlink_file(&outside, &link).is_err() {
+            crate::path_authority::reset_additional_roots_for_tests();
+            let _ = fs::remove_dir_all(temp);
+            return;
+        }
+        let context = context_for_test("session-a", "assistant-a", &primary);
+        let roots = vec![normalized_root_identity(&secondary)];
+        let result = prepare_operation_for_target(
+            &paths,
+            &context,
+            &primary,
+            &link,
+            &roots,
+            b"outside",
+            b"tampered",
+            true,
+            true,
+            "apply_patch",
+            1,
+            1,
+        );
+        assert!(result.is_err());
+        assert_eq!(fs::read(&outside).unwrap(), b"outside");
+        crate::path_authority::reset_additional_roots_for_tests();
+        let _ = fs::remove_dir_all(temp);
+    }
+
+    #[test]
+    fn cross_root_undo_partial_rollback_reconciles_without_fake_coverage() {
+        let _additional_roots_test = crate::path_authority::additional_roots_test_guard();
+        crate::path_authority::reset_additional_roots_for_tests();
+        let (temp, paths) = test_paths("cross-root-partial");
+        let primary = temp.join("primary");
+        let secondary = temp.join("secondary");
+        fs::create_dir_all(&primary).unwrap();
+        fs::create_dir_all(&secondary).unwrap();
+        let primary_file = primary.join("primary.txt");
+        let secondary_file = secondary.join("secondary.txt");
+        write_test_file(&primary_file, b"primary before");
+        write_test_file(&secondary_file, b"secondary before");
+        crate::path_authority::add_additional_root(
+            &paths,
+            "session-a",
+            &secondary.to_string_lossy(),
+        )
+        .unwrap();
+        let roots = crate::workspace_assignment::effective_additional_writable_scopes_for_session(
+            &paths,
+            "session-a",
+        );
+        let context = context_for_test("session-a", "assistant-a", &primary);
+        let primary_prepared = prepare_test_operation(
+            &paths,
+            &primary,
+            &context,
+            "primary.txt",
+            b"primary before",
+            b"primary after",
+        );
+        let secondary_prepared = prepare_operation_for_target(
+            &paths,
+            &context,
+            &primary,
+            &secondary_file,
+            &roots,
+            b"secondary before",
+            b"secondary after",
+            true,
+            true,
+            "apply_patch",
+            1,
+            1,
+        )
+        .unwrap();
+        write_test_file(&primary_file, b"primary after");
+        write_test_file(&secondary_file, b"secondary after");
+        finalize_operations(
+            &paths,
+            &[
+                (&primary_prepared, b"primary after".as_slice()),
+                (&secondary_prepared, b"secondary after".as_slice()),
+            ],
+        )
+        .unwrap();
+
+        set_force_undo_failure_index(Some(1));
+        set_force_partial_rollback(true);
+        let partial = undo_evidence(&paths, "session-a", &primary_prepared.evidence_id).unwrap();
+        set_force_partial_rollback(false);
+        set_force_undo_failure_index(None);
+        assert_eq!(partial.status, TurnUndoStatus::PartialUndo);
+        assert_eq!(evidence_coverage(&paths, &primary_prepared.evidence_id), TurnEditCoverage::Tracked);
+        reconcile_startup(&paths).unwrap();
+        let final_undo = undo_evidence(&paths, "session-a", &primary_prepared.evidence_id).unwrap();
+        assert_eq!(final_undo.status, TurnUndoStatus::Undone);
+        assert_eq!(fs::read(&primary_file).unwrap(), b"primary before");
+        assert_eq!(fs::read(&secondary_file).unwrap(), b"secondary before");
+        crate::path_authority::reset_additional_roots_for_tests();
+        let _ = fs::remove_dir_all(temp);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rooted_evidence_normalizes_windows_verbatim_secondary_root() {
+        let _additional_roots_test = crate::path_authority::additional_roots_test_guard();
+        crate::path_authority::reset_additional_roots_for_tests();
+        let (temp, paths) = test_paths("rooted-verbatim");
+        let primary = temp.join("primary");
+        let secondary = temp.join("secondary");
+        fs::create_dir_all(&primary).unwrap();
+        fs::create_dir_all(&secondary).unwrap();
+        let file = secondary.join("file.txt");
+        write_test_file(&file, b"before");
+        crate::path_authority::add_additional_root(
+            &paths,
+            "session-a",
+            &secondary.to_string_lossy(),
+        )
+        .unwrap();
+        let roots = crate::workspace_assignment::effective_additional_writable_scopes_for_session(
+            &paths,
+            "session-a",
+        );
+        let prefixed_root = PathBuf::from(format!(r"\\?\{}", secondary.display()));
+        let prefixed_file = prefixed_root.join("file.txt");
+        let context = context_for_test("session-a", "assistant-a", &primary);
+        let prepared = prepare_operation_for_target(
+            &paths,
+            &context,
+            &primary,
+            &prefixed_file,
+            &roots,
+            b"before",
+            b"after",
+            true,
+            true,
+            "apply_patch",
+            1,
+            1,
+        )
+        .unwrap();
+        write_test_file(&file, b"after");
+        finalize_operation(&paths, &prepared, b"after").unwrap();
+        assert_eq!(undo_evidence(&paths, "session-a", &prepared.evidence_id).unwrap().status, TurnUndoStatus::Undone);
+        assert_eq!(fs::read(&file).unwrap(), b"before");
+        crate::path_authority::reset_additional_roots_for_tests();
         let _ = fs::remove_dir_all(temp);
     }
 
@@ -2740,7 +3755,7 @@ mod tests {
         write_test_file(&file, b"v2");
         finalize_operation(&paths, &prepared, b"v2").unwrap();
         let record = read_record(&paths, &prepared.evidence_id).unwrap();
-        let journal = undo_journal_for_record(&paths, &record, &root).unwrap();
+        let journal = undo_journal_for_record(&paths, &record, &[]).unwrap();
         let staged = PathBuf::from(journal.entries[0].staged_path.as_ref().unwrap());
         assert!(staged.starts_with(evidence_root(&paths)));
         assert!(!staged.starts_with(&root));
@@ -3100,7 +4115,7 @@ mod tests {
         write_test_file(&file, b"v2");
         finalize_operation(&paths, &prepared, b"v2").unwrap();
         let record = read_record(&paths, &prepared.evidence_id).unwrap();
-        let journal = undo_journal_for_record(&paths, &record, &root).unwrap();
+        let journal = undo_journal_for_record(&paths, &record, &[]).unwrap();
         assert_eq!(journal.state, "prepared");
         reconcile_startup(&paths).unwrap();
         assert_eq!(fs::read(&file).unwrap(), b"v2");

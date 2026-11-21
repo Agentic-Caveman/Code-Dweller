@@ -23,6 +23,15 @@ const runs = new Map([
 ]);
 
 describe("workstation ownership labels", () => {
+  test("each configured Pulse keeps a separate label for every owned panel", () => {
+    const names = new Map([...mainNames, ["sess-pulse-one", "Pulse 1"], ["sess-pulse-two", "Pulse 2"]]);
+    for (const kind of ["browser", "artifacts", "files", "diff"] as const) {
+      for (const [id, ordinal] of [["sess-pulse-one", 1], ["sess-pulse-two", 2]] as const) {
+        expect(workstationSurfaceDisplayName({ id: `${id}:${kind}`, kind, title: "Old label", ownerSessionId: id }, null, names, runs))
+          .toBe(`Pulse ${ordinal} · ${workstationPanelLabel(kind)}`);
+      }
+    }
+  });
   test("main tabs use persisted Main Agent identity instead of conversation title", () => {
     const first: WorkspaceSurface = {
       id: "session:sess-a",
@@ -48,7 +57,7 @@ describe("workstation ownership labels", () => {
       browser: "Browser",
       console: "Console",
       agents: "Subagents",
-      projectRoot: "Project Root",
+      projectRoot: "Project Folder",
     } as const;
     for (const [kind, label] of Object.entries(labels)) {
       const panel: WorkspaceSurface = {
@@ -113,12 +122,12 @@ describe("workstation ownership labels", () => {
     const mainGroup = workspaceGroups(layout).find((group) => group.tabs.some((tab) => tab.id === main.id))!;
 
     const before = workspaceSurfaces(layout).find((surface) => surface.id === project.id)!;
-    expect(workstationSurfaceDisplayName(before, null, mainNames, runs)).toBe("CAVEMAN 2 · Project Root");
+    expect(workstationSurfaceDisplayName(before, null, mainNames, runs)).toBe("CAVEMAN 2 · Project Folder");
 
     layout = moveWorkspaceSurface(layout, project.id, mainGroup.id, "center");
     const after = workspaceSurfaces(layout).find((surface) => surface.id === project.id)!;
     expect(after.ownerSessionId).toBe("sess-b");
-    expect(workstationSurfaceDisplayName(after, null, mainNames, runs)).toBe("CAVEMAN 2 · Project Root");
+    expect(workstationSurfaceDisplayName(after, null, mainNames, runs)).toBe("CAVEMAN 2 · Project Folder");
   });
 
   test("missing hydration falls back without inventing ownership", () => {

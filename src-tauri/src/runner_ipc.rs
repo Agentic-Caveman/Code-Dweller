@@ -219,6 +219,13 @@ pub(crate) struct RunnerLaunchRequest {
     /// inherit flag set, then sends the runner-local values over this already
     /// authenticated channel. The target receives only this trio.
     pub runner_target_stdio_handles: [u64; 3],
+    /// Host-staged MSYS compatibility shim. Present only when the gated
+    /// `msys-compat-shim` feature is enabled. The runner re-verifies the bytes
+    /// and the target's restricting SID before injecting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shim_dll_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shim_dll_sha256: Option<String>,
 }
 
 /// Runner→host launch result. On success the runner has created the target
@@ -390,7 +397,7 @@ fn parse_nonce_hex(hex: &str) -> Result<Vec<u8>, RunnerIpcError> {
     Ok(out)
 }
 
-fn constant_time_equal(left: &[u8], right: &[u8]) -> bool {
+pub(crate) fn constant_time_equal(left: &[u8], right: &[u8]) -> bool {
     if left.len() != right.len() {
         return false;
     }
@@ -408,7 +415,7 @@ fn constant_time_equal(left: &[u8], right: &[u8]) -> bool {
 /// backslash, dot, backslash — `"\\\\.\\pipe\\cdw-f3-"`. A raw string
 /// `r"\\.\pipe\..."` has DOUBLED backslashes and does NOT match. Always
 /// use the escaped form (or a `concat!`) for both the validator and tests.
-fn is_valid_local_endpoint(endpoint: &str) -> bool {
+pub(crate) fn is_valid_local_endpoint(endpoint: &str) -> bool {
     const PREFIX: &str = "\\\\.\\pipe\\cdw-f3-";
     let Some(suffix) = endpoint.strip_prefix(PREFIX) else {
         return false;
@@ -1006,6 +1013,26 @@ pub mod windows_pipe {
         sandbox_sid: &str,
         logon_sid: &str,
     ) -> Result<PipeHandle, RunnerIpcError> {
+        create_local_pipe(endpoint, owner_sid, sandbox_sid, logon_sid, 1, true)
+    }
+
+    pub(crate) fn create_broker_pipe(
+        endpoint: &str,
+        owner_sid: &str,
+        principal_sid: &str,
+        first: bool,
+    ) -> Result<PipeHandle, RunnerIpcError> {
+        create_local_pipe(endpoint, owner_sid, principal_sid, "S-1-5-33", 255, first)
+    }
+
+    fn create_local_pipe(
+        endpoint: &str,
+        owner_sid: &str,
+        sandbox_sid: &str,
+        logon_sid: &str,
+        instances: u32,
+        first: bool,
+    ) -> Result<PipeHandle, RunnerIpcError> {
         use windows_sys::Win32::Foundation::{
             GetLastError, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_PIPE_BUSY,
         };
@@ -1058,12 +1085,12 @@ pub mod windows_pipe {
             // each way), handshake deadline as the default timeout.
             let handle = CreateNamedPipeW(
                 endpoint_wide.as_ptr(),
-                RENDEZVOUS_PIPE_OPEN_MODE,
+                if first { RENDEZVOUS_PIPE_OPEN_MODE } else { RENDEZVOUS_PIPE_OPEN_MODE & !windows_sys::Win32::Storage::FileSystem::FILE_FLAG_FIRST_PIPE_INSTANCE },
                 PIPE_TYPE_BYTE
                     | PIPE_READMODE_BYTE
                     | PIPE_WAIT
                     | PIPE_REJECT_REMOTE_CLIENTS,
-                1,
+                instances,
                 RUNNER_IPC_MAX_FRAME_BYTES as u32,
                 RUNNER_IPC_MAX_FRAME_BYTES as u32,
                 // milliseconds; u32 saturation keeps the 30s deadline exact.
@@ -1089,6 +1116,47 @@ pub mod windows_pipe {
                 raw: handle as *mut std::ffi::c_void,
             })
         }
+    }
+
+    pub(crate) unsafe fn broker_connect(
+        handle: *mut std::ffi::c_void,
+        deadline: std::time::Instant,
+    ) -> Result<(), RunnerIpcError> {
+        use windows_sys::Win32::{Foundation::{GetLastError, ERROR_IO_PENDING, ERROR_PIPE_CONNECTED}, System::Pipes::ConnectNamedPipe};
+        let mut operation = OverlappedOperation::new("native broker connect")?;
+        if ConnectNamedPipe(handle, &mut operation.state) != 0 { return Ok(()); }
+        match GetLastError() {
+            ERROR_PIPE_CONNECTED => Ok(()),
+            ERROR_IO_PENDING => wait_pending_overlapped(handle, &mut operation, None, deadline, "native broker connect").map(|_| ()),
+            code => Err(RunnerIpcError::OsError(format!("native broker connect failed: {code}"))),
+        }
+    }
+
+    pub(crate) unsafe fn broker_read_frame(
+        handle: *mut std::ffi::c_void,
+        deadline: std::time::Instant,
+    ) -> Result<Vec<u8>, RunnerIpcError> {
+        let mut header = [0u8; 4];
+        read_exact_deadlined(handle, &mut header, None, deadline, "native broker frame header")?;
+        let size = u32::from_le_bytes(header) as usize;
+        if size == 0 || size > RUNNER_IPC_MAX_FRAME_BYTES {
+            return Err(RunnerIpcError::FrameTooLarge(format!("native broker frame size {size}")));
+        }
+        let mut frame = vec![0u8; size];
+        read_exact_deadlined(handle, &mut frame, None, deadline, "native broker frame body")?;
+        Ok(frame)
+    }
+
+    pub(crate) unsafe fn broker_write_frame(
+        handle: *mut std::ffi::c_void,
+        frame: &[u8],
+        deadline: std::time::Instant,
+    ) -> Result<(), RunnerIpcError> {
+        if frame.is_empty() || frame.len() > RUNNER_IPC_MAX_FRAME_BYTES {
+            return Err(RunnerIpcError::FrameTooLarge(format!("native broker frame size {}", frame.len())));
+        }
+        write_all_deadlined(handle, &(frame.len() as u32).to_le_bytes(), None, deadline, "native broker frame header")?;
+        write_all_deadlined(handle, frame, None, deadline, "native broker frame body")
     }
 
     fn verify_connected_runner_process(
@@ -2733,6 +2801,8 @@ mod tests {
             source_workspace_sid: Some("S-1-5-21-1-2-3-2000".to_string()),
             runner_host_process_handle: 0x111,
             runner_target_stdio_handles: [0x222, 0x333, 0x444],
+            shim_dll_path: None,
+            shim_dll_sha256: None,
         };
         let encoded = encode_runner_launch_request(&request).expect("launch request encodes");
         // Bounded: the delegation never exceeds the control frame cap.
@@ -2800,6 +2870,8 @@ mod tests {
             source_workspace_sid: Some("S-1-5-21-1-2-3-2000".to_string()),
             runner_host_process_handle: 1,
             runner_target_stdio_handles: [2, 3, 4],
+            shim_dll_path: None,
+            shim_dll_sha256: None,
         };
         assert!(matches!(
             encode_runner_launch_request(&request),
@@ -3240,6 +3312,8 @@ mod tests {
             source_workspace_sid: None,
             runner_host_process_handle: 1,
             runner_target_stdio_handles: [2, 3, 4],
+            shim_dll_path: None,
+            shim_dll_sha256: None,
         }
     }
 

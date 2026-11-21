@@ -7,6 +7,7 @@ import {
   INITIAL_PROGRAMS,
   withAutomaticProgramChoice,
   withManualProgramChoice,
+  withProgramApprovalSelection,
 } from "./firstRunProgramList";
 
 describe("Approved Program List first run", () => {
@@ -34,13 +35,14 @@ describe("Approved Program List first run", () => {
 
     expect(choices.git.executable).toBe("C:\\Program Files\\Git\\cmd\\git.exe");
     expect(choices.git.candidates).toEqual(["C:\\Program Files\\Git\\cmd\\git.exe"]);
-    expect(choices.git.selected).toBe(true);
+    expect(choices.git.selected).toBe(false);
     expect(choices.python3.executable).toBeNull();
     expect(choices.python3.selected).toBe(false);
     expect(choices.bun.executable).toBeNull();
     // This helper only stages user-visible choices. Persistence is performed
     // later by FirstRunFlow after the explicit confirmation click.
-    expect(buildProgramApprovals(choices)).toEqual([
+    expect(buildProgramApprovals(choices)).toEqual([]);
+    expect(buildProgramApprovals(withProgramApprovalSelection(choices, "git", true))).toEqual([
       {
         command: "git",
         executable: "C:\\Program Files\\Git\\cmd\\git.exe",
@@ -60,7 +62,10 @@ describe("Approved Program List first run", () => {
     const changed = withAutomaticProgramChoice(choices, "python", python313);
     expect(changed.python.executable).toBe(python313);
     expect(changed.python.source).toBe("automatic");
-    expect(changed.python.selected).toBe(true);
+    expect(changed.python.selected).toBe(false);
+    expect(withProgramApprovalSelection(changed, "python", true).python.selected).toBe(true);
+    expect(withProgramApprovalSelection(changed, "missing", true)).toBe(changed);
+    expect(withProgramApprovalSelection(changed, "python3", true)).toBe(changed);
   });
 
   test("manual linking keeps the exact chosen executable and leaves missing programs optional", () => {
@@ -81,25 +86,32 @@ describe("Approved Program List first run", () => {
     expect(choices.python.executable).toBeNull();
   });
 
-  test("the first-run component contains no Nomic setup and confirms programs before completing first run", () => {
+  test("the two-step first run uses branded assets, keeps names in settings, and confirms before completion", () => {
     const source = readFileSync(new URL("./FirstRunFlow.tsx", import.meta.url), "utf8");
 
     expect(source).not.toMatch(/nomic/i);
     expect(source).not.toContain("searchExplorer");
     expect(source).not.toContain("Embedding Model");
     expect(source).toContain("Approved Program List");
+    expect(source).toContain('src="/code-dweller-cave-icon.png"');
+    expect(source).toContain('src="/code-dweller-wordmark.png"');
+    expect(source).toContain('className="first-run-cave-scene"');
+    expect(source).not.toContain("Welcome to Code Dweller</h1>");
+    expect(source).not.toContain("Step 1 of 2");
+    expect(source).not.toContain("Step 2 of 2");
+    expect(source).toContain("Continue to Program Access");
     expect(source).toContain("Find programs automatically");
     expect(source).toContain("Choose programs manually");
     expect(source).toContain("Use these programs");
     expect(source).toContain("data-first-run-program-browse");
     expect(source).toContain("data-first-run-program-candidate");
     expect(source).toContain("data-first-run-program-scan-status");
-    expect(source).toContain("data-first-run-agent-name-input");
-    expect(source).toContain("data-first-run-user-name-input");
+    expect(source).not.toContain("data-first-run-agent-name-input");
+    expect(source).not.toContain("data-first-run-user-name-input");
     expect(source).toContain("removed, moved, or changed");
     expect(source).toContain('invoke<string | string[] | null>("plugin:dialog|open"');
 
-    const initializeAt = source.indexOf("await flintCapabilityInitialize(buildProgramApprovals(choices))");
+    const initializeAt = source.indexOf("await flintCapabilityInitialize(skip ? [] : buildProgramApprovals(choices))");
     const completeAt = source.indexOf("await completeFirstRun()");
     expect(initializeAt).toBeGreaterThan(-1);
     expect(completeAt).toBeGreaterThan(initializeAt);

@@ -11,8 +11,9 @@
 //! drift out of date once written. A model released after this table was last
 //! touched simply is not in it, and sorts with the undated rows.
 //!
-//! Sources are the vendor announcements and release timelines current at
-//! 2026-09-05.
+//! Sources are vendor announcements and release timelines. The initial table
+//! covered releases through 2026-09-05; later verified entries are added as
+//! models appear. It is not an exhaustive live release catalog.
 
 /// `(id fragment, release date, rank)`, matched against a normalized model id.
 ///
@@ -27,6 +28,13 @@
 /// for anything that shipped alone.
 const RELEASE_DATES: &[(&str, &str, i8)] = &[
     // OpenAI. Same-day family variants follow the lab's capability order.
+    // GPT-6.2 Astra/Sol: Nov 17 model release notes:
+    // https://help.openai.com/en/articles/9624314-model-release-notes
+    ("gpt62astra", "2026-11-17", 2),
+    ("gpt62sol", "2026-11-17", 1),
+    // GPT-6.1 Terra: Oct 26 release notes (later than GPT-6.1 Sol):
+    // https://help.openai.com/en/articles/9624314-model-release-notes
+    ("gpt61terra", "2026-10-26", 0),
     ("gpt61sol", "2026-09-29", 0),
     ("gpt6sol", "2026-09-22", 2),
     ("gpt6luna", "2026-09-22", 1),
@@ -174,6 +182,47 @@ mod tests {
             ("gemini-3.8-flash", "2026-09-02"),
         ] {
             assert_eq!(date(model_id).as_deref(), Some(expected), "{model_id}");
+        }
+    }
+
+    #[test]
+    fn chatgpt_subscription_recent_models_sort_before_the_previous_generation() {
+        // Regression: absent rows fell into the undated/alphabetical bucket
+        // *after* GPT-5.6 even though GPT-6.2 and GPT-6.1 Terra are newer.
+        let model_ids = [
+            "gpt-6.1-sol",
+            "gpt-6-sol",
+            "gpt-6-luna",
+            "gpt-6-astra",
+            "gpt-5.6-sol",
+            "gpt-5.6-terra",
+            "gpt-5.6-luna",
+            "gpt-6.1-terra",
+            "gpt-6.2-astra",
+            "gpt-6.2-sol",
+        ];
+        let mut sorted = model_ids.to_vec();
+        sorted.sort_by(|a, b| {
+            declared_release_date(b).cmp(&declared_release_date(a)).then_with(|| a.cmp(b))
+        });
+        assert_eq!(sorted, [
+            "gpt-6.2-astra",
+            "gpt-6.2-sol",
+            "gpt-6.1-terra",
+            "gpt-6.1-sol",
+            "gpt-6-sol",
+            "gpt-6-luna",
+            "gpt-6-astra",
+            "gpt-5.6-sol",
+            "gpt-5.6-terra",
+            "gpt-5.6-luna",
+        ]);
+        for (model, expected_date) in [
+            ("gpt-6.2-astra", "2026-11-17"),
+            ("gpt-6.2-sol", "2026-11-17"),
+            ("gpt-6.1-terra", "2026-10-26"),
+        ] {
+            assert_eq!(self::date(model).as_deref(), Some(expected_date));
         }
     }
 }

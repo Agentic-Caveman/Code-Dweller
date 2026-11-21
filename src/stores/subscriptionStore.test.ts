@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import type { SubscriptionStatus } from "../ipc/subscription";
+import { REASONING_CAPABILITY_SCHEMA_VERSION } from "../lib/reasoningEfforts";
 import { buildCanonicalCatalog } from "../models/modelCatalog";
 import { subscriptionCatalogSources } from "../models/subscriptionCatalogSources";
 
@@ -63,6 +64,54 @@ test("remembered Luna remains selectable throughout a two-minute refresh", async
   } finally { vi.useRealTimers(); }
 });
 
+test("manual subscription refresh bypasses the stale window and replaces only that provider's catalog", async () => {
+  const { useSubscriptionStore: store } = await import("./subscriptionStore");
+  const terra = [{ id: "gpt-6.1-terra", label: "GPT-6.1 Terra", context_window: 272000 }];
+  mocks.models.mockResolvedValue(terra);
+
+  await store.getState().refreshModels({ force: true, providerId: "chatgpt" });
+  expect(mocks.models).toHaveBeenCalledWith("chatgpt", true);
+  expect(store.getState().modelsByProvider.chatgpt).toEqual(terra);
+  expect(store.getState().modelsHydratedByProvider.chatgpt).toBe(true);
+  expect(JSON.stringify(storage.get("cd_subscription_models"))).toContain("gpt-6.1-terra");
+
+  // A second explicit click must fetch again, even inside the normal 30-second TTL.
+  const updated = [{ id: "gpt-6.1-sol", label: "GPT-6.1 Sol", context_window: 272000 }];
+  mocks.models.mockResolvedValue(updated);
+  await store.getState().refreshModels({ force: true, providerId: "chatgpt" });
+  expect(mocks.models).toHaveBeenCalledTimes(2);
+  expect(store.getState().modelsByProvider.chatgpt).toEqual(updated);
+
+  await store.getState().refreshModels({ providerId: "chatgpt" });
+  expect(mocks.models).toHaveBeenCalledTimes(2);
+  // A different connected subscription refresh uses its own identity.
+  mocks.models.mockResolvedValue([{ id: "claude-model", label: "Claude", context_window: 200000 }]);
+  await store.getState().refreshModels({ force: true, providerId: "claude-subscription" });
+  expect(mocks.models).toHaveBeenLastCalledWith("claude-subscription", true);
+  expect(store.getState().modelsByProvider.chatgpt).toEqual(updated);
+});
+
+test("a forced refresh arriving during a background request runs a separate forced fetch", async () => {
+  const { useSubscriptionStore: store } = await import("./subscriptionStore");
+  let finishBackground!: (rows: typeof models) => void;
+  mocks.models.mockImplementationOnce(() =>
+    new Promise<typeof models>((resolve) => { finishBackground = resolve; }));
+  const background = store.getState().refreshModels({ providerId: "chatgpt" });
+  expect(mocks.models).toHaveBeenCalledWith("chatgpt", false);
+
+  const terra = [{ id: "gpt-6.1-terra", label: "Terra", context_window: 272000 }];
+  mocks.models.mockResolvedValueOnce(terra);
+  const forced = store.getState().refreshModels({ providerId: "chatgpt", force: true });
+  const secondClick = store.getState().refreshModels({ providerId: "chatgpt", force: true });
+  expect(mocks.models).toHaveBeenCalledTimes(1);
+  finishBackground(models);
+  await background;
+  await Promise.all([forced, secondClick]);
+  expect(mocks.models).toHaveBeenCalledTimes(2);
+  expect(mocks.models).toHaveBeenLastCalledWith("chatgpt", true);
+  expect(store.getState().modelsByProvider.chatgpt).toEqual(terra);
+});
+
 test("live disconnect overrides the remembered flag and survives restart", async () => {
   const { useSubscriptionStore: store } = await import("./subscriptionStore");
   mocks.status.mockResolvedValue(status(false));
@@ -77,7 +126,7 @@ test("a failed background refresh preserves the last usable catalog and connecti
   mocks.status.mockRejectedValue(new Error("temporarily offline"));
   mocks.models.mockRejectedValue(new Error("temporarily offline"));
   const { useSubscriptionStore: store } = await import("./subscriptionStore");
-  await Promise.all([store.getState().refresh(), store.getState().refreshModels()]);
+  await Promise.allSettled([store.getState().refresh(), store.getState().refreshModels()]);
   expect(availability(store.getState())).toBe("available");
   expect(store.getState().models).toEqual(models);
 });
@@ -158,4 +207,155 @@ test("pending Claude OAuth does not refresh models with the stale credential", a
     vi.clearAllTimers();
     vi.useRealTimers();
   }
+});
+
+test("pending ChatGPT device authorization retains the code and never refreshes the old credential", async () => {
+  const pendingChatGPT: SubscriptionStatus = {
+    ...status(false),
+    pendingAuth: true,
+    needsReauth: false,
+    pending: {
+      userCode: "ABCD-EFGH",
+      verificationUri: "https://auth.openai.com/codex/device",
+      verificationUriComplete: "https://auth.openai.com/codex/device?user_code=ABCD-EFGH",
+      expiresAt: new Date(Date.now() + 60_000).toISOString(),
+    },
+  };
+  mocks.start.mockResolvedValue(pendingChatGPT);
+  const { useSubscriptionStore: store } = await import("./subscriptionStore");
+  const result = await store.getState().startDeviceFlow("chatgpt");
+  expect(result.pending?.userCode).toBe("ABCD-EFGH");
+  expect(store.getState().status?.pending?.userCode).toBe("ABCD-EFGH");
+  expect(mocks.models).not.toHaveBeenCalled();
+  expect(store.getState().statusMessage).toBe("Device flow pending");
+});
+
+test("ChatGPT catalogs refresh only after the pending device code completes", async () => {
+  vi.stubGlobal("__TAURI_INTERNALS__", {});
+  let onEvent!: (event: Record<string, unknown>) => void;
+  mocks.listen.mockImplementation(async (handler) => {
+    onEvent = handler;
+    return vi.fn();
+  });
+  const { useSubscriptionStore: store, ensureSubscriptionStatusSubscription } = await import("./subscriptionStore");
+  const stop = await ensureSubscriptionStatusSubscription();
+  store.getState().applyStatus({
+    ...status(false), pendingAuth: true, needsReauth: false,
+    pending: { userCode: "ABCD-EFGH", verificationUri: "https://example.test/auth",
+      verificationUriComplete: "https://example.test/auth?code=ABCD-EFGH", expiresAt: "future" },
+  });
+  expect(mocks.models).not.toHaveBeenCalled();
+  mocks.models.mockResolvedValue(models);
+  onEvent({ type: "subscriptionStatusChanged", ...status(true) });
+  await vi.waitFor(() => expect(mocks.models).toHaveBeenCalledTimes(1));
+  expect(store.getState().status?.pendingAuth).toBe(false);
+  onEvent({ type: "subscriptionStatusChanged", ...status(true) });
+  expect(mocks.models).toHaveBeenCalledTimes(1);
+  stop();
+});
+
+test("capability cache: a current envelope keeps fresh cacheVersions and strips stale or versionless ones", async () => {
+  const fresh = { discovery: "exact", efforts: ["low"], cacheVersion: REASONING_CAPABILITY_SCHEMA_VERSION };
+  const stale = { discovery: "exact", efforts: ["max"], cacheVersion: 0 };
+  const versionless = { discovery: "gateway_vocab" };
+  storage.set(
+    "cd_subscription_models",
+    JSON.stringify({
+      capabilityCacheVersion: REASONING_CAPABILITY_SCHEMA_VERSION,
+      providers: {
+        chatgpt: [
+          { id: "fresh-model", label: "Fresh", context_window: 1, supported_reasoning_efforts: ["low"], reasoningCapability: fresh },
+          { id: "stale-model", label: "Stale", context_window: 1, supported_reasoning_efforts: ["max"], reasoningCapability: stale },
+          { id: "versionless-model", label: "Versionless", context_window: 1, reasoningCapability: versionless },
+          { id: "legacy-model", label: "Legacy", context_window: 1, supported_reasoning_efforts: ["high"] },
+        ],
+      },
+    }),
+  );
+  const { useSubscriptionStore: store } = await import("./subscriptionStore");
+  const rows = store.getState().modelsByProvider.chatgpt;
+  // Rows survive: the remembered catalog list is still the honest list.
+  expect(rows.map((row) => row.id)).toEqual(["fresh-model", "stale-model", "versionless-model", "legacy-model"]);
+  // Only a capability whose own cacheVersion matches §2 is shown as current.
+  expect(rows[0].reasoningCapability).toEqual(fresh);
+  expect(rows[1].reasoningCapability).toBeUndefined();
+  expect(rows[1].supported_reasoning_efforts).toBeUndefined();
+  expect(rows[2].reasoningCapability).toBeUndefined();
+  // Legacy rows written under the current schema keep their array metadata.
+  expect(rows[3].supported_reasoning_efforts).toEqual(["high"]);
+});
+
+test("capability cache: an envelope written under another schema version strips every reasoning field", async () => {
+  storage.set(
+    "cd_subscription_models",
+    JSON.stringify({
+      capabilityCacheVersion: REASONING_CAPABILITY_SCHEMA_VERSION + 1,
+      providers: {
+        chatgpt: [
+          {
+            id: "row",
+            label: "Row",
+            context_window: 1,
+            supported_reasoning_efforts: ["low"],
+            default_reasoning_effort: "low",
+            reasoningCapability: {
+              discovery: "exact",
+              efforts: ["low"],
+              cacheVersion: REASONING_CAPABILITY_SCHEMA_VERSION + 1,
+            },
+          },
+        ],
+      },
+    }),
+  );
+  const { useSubscriptionStore: store } = await import("./subscriptionStore");
+  const rows = store.getState().modelsByProvider.chatgpt;
+  // The row stays listed; nothing reasoning-shaped inside may be shown as
+  // current when the cache was written under a different capability schema.
+  expect(rows.map((row) => row.id)).toEqual(["row"]);
+  expect(rows[0].reasoningCapability).toBeUndefined();
+  expect(rows[0].supported_reasoning_efforts).toBeUndefined();
+  expect(rows[0].default_reasoning_effort).toBeUndefined();
+});
+
+test("capability cache: legacy v1 Cline Pass no-control results cannot hide newly discovered efforts", async () => {
+  storage.set(
+    "cd_subscription_models",
+    JSON.stringify({
+      capabilityCacheVersion: 1,
+      providers: {
+        "cline-pass": [{
+          id: "cline-pass/mimo-v2.6-flash",
+          label: "MiMo V2.6 Flash",
+          context_window: 1000000,
+          supported_reasoning_efforts: [],
+          reasoningCapability: { discovery: "no_control", cacheVersion: 1 },
+        }],
+      },
+    }),
+  );
+  const { useSubscriptionStore: store } = await import("./subscriptionStore");
+  const [model] = store.getState().modelsByProvider["cline-pass"];
+  expect(model.id).toBe("cline-pass/mimo-v2.6-flash");
+  expect(model.reasoningCapability).toBeUndefined();
+  expect(model.supported_reasoning_efforts).toBeUndefined();
+  expect(store.getState().modelsHydratedByProvider["cline-pass"]).not.toBe(true);
+});
+
+test("a failed models refresh surfaces the discovery failure so a retry sees it", async () => {
+  mocks.models.mockRejectedValue(new Error("catalog offline"));
+  const { useSubscriptionStore: store } = await import("./subscriptionStore");
+  await expect(store.getState().refreshModels({ force: true })).rejects.toThrow("catalog offline");
+  // The remembered rows stay visible, without pretending discovery succeeded.
+  expect(store.getState().models).toEqual(models);
+  // ...but the failure is NOT swallowed: the store reports it, so the
+  // composer's retry path can display the discovery failure.
+  expect(store.getState().error).toContain("catalog offline");
+  // A retry actually refetches (the failure never became a cache hit) and a
+  // success clears the surfaced error.
+  mocks.models.mockResolvedValue(models);
+  const retried = await store.getState().refreshModels({ force: true });
+  expect(retried).toEqual(models);
+  expect(mocks.models).toHaveBeenCalledTimes(2);
+  expect(store.getState().error).toBeNull();
 });

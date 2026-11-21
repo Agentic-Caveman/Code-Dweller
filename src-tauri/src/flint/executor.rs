@@ -127,6 +127,7 @@ impl OperationIdentity {
 
     fn event(&self, kind: FlintEvidenceEventKind) -> FlintEvidenceEvent {
         FlintEvidenceEvent {
+            execution_security: None,
             request_id: String::new(),
             execution_id: String::new(),
             sequence: 0,
@@ -252,6 +253,7 @@ fn build_execution_result(
     let stdout_owned = owned_output(stdout, forwarded_stdout.clone());
     let stderr_owned = owned_output(stderr, forwarded_stderr.clone());
     events.push(FlintEvidenceEvent {
+        execution_security: None,
         request_id: identity.request_id.clone(),
         execution_id: identity.execution_id.clone(),
         sequence: 0,
@@ -1905,13 +1907,39 @@ fn dispatch_argv(
     resolution.resolution = Some("granted".to_string());
     resolution.capability = Some(capability.executable.to_string_lossy().to_string());
     events.push(resolution);
-    let expected_sha256 = capability.sha256.clone();
-    let mut child_env: BTreeMap<String, String> = manifest
-        .sanitized_environment_for(&capability_name, additions, io)?
-        .into_iter()
-        .collect();
+    let expected_sha256 = if io.host().allow_changed_approved_program(
+        &capability_name, &capability.executable,
+    ) {
+        // The user chose FAFO execution of changed approved programs.
+        // Snapshot CURRENT bytes, then the normal verified-spawn API rejects
+        // any replacement between this hash and actual CreateProcess.
+        crate::flint::host::sha256_digest(&capability.executable)
+            .map(|hash| hash.iter().map(|byte| format!("{byte:02x}")).collect::<String>())
+            .map_err(|error| FlintError::runtime(FlintErrorCode::CapabilityDenied,
+                format!("FAFO launch could not verify executable: {error}")))?
+    } else {
+        capability.sha256.clone()
+    };
+    if expected_sha256 != capability.sha256 {
+        io.host().record_changed_program_fafo_allow(
+            &capability_name, &capability.executable, &expected_sha256,
+        );
+    }
+    // Projection refresh touches Flint-owned config/flint-bin shims (including
+    // probes of other approved commands' .cmd files). Those are backend
+    // maintenance operations, not model-requested file reads. Do not run them
+    // through the executing command's session read scope; use the same
+    // non-execution IO as manifest loading, while keeping every user-command
+    // filesystem effect on the scope-enforced `io` above.
+    let manifest_io = FlintIo::new(io.host());
+    let host_environment = io.host().native_host_environment();
+    let native_host = host_environment.is_some();
+    let mut child_env: BTreeMap<String, String> = match host_environment {
+        Some(environment) => environment,
+        None => manifest.sanitized_environment_for(&capability_name, additions, &manifest_io)?,
+    }.into_iter().collect();
     for (key, value) in &state.env {
-        if key.eq_ignore_ascii_case("PATH") || key.eq_ignore_ascii_case("FLINT_ENV_FILTERED") {
+        if (!native_host && key.eq_ignore_ascii_case("PATH")) || key.eq_ignore_ascii_case("FLINT_ENV_FILTERED") {
             continue;
         }
         #[cfg(windows)]
@@ -1939,8 +1967,29 @@ fn dispatch_argv(
         Err(_) if output_sink.limit_exceeded() => {
             return Err(io.observed_output_limit_error());
         }
-        Err(error) => return Err(builtins::external_failure(error)),
+        Err(error) => {
+            let os_spawn_failure = error.starts_with("executable_launch_failure(");
+            let mut failure = operation.event(FlintEvidenceEventKind::CapabilityResolution);
+            failure.resolution = Some("native_execution_failure".to_string());
+            failure.execution_security = Some(serde_json::json!({
+                "executable": capability.executable,
+                "processCreated": if os_spawn_failure { Some(false) } else { None },
+                "failureClassification": if os_spawn_failure { "executable_launch_failure" }
+                    else if error.contains("containment_unavailable") { "containment_unavailable" }
+                    else if error.starts_with("unsupported_tool_operation:") { "unsupported_tool_operation" }
+                    else { "native_launch_or_supervision_failure" },
+                "detail": error,
+            }));
+            events.push(failure);
+            return Err(builtins::external_failure(error));
+        }
     };
+    if let Some(security) = output.execution_security.as_ref() {
+        let mut launch = operation.event(FlintEvidenceEventKind::CapabilityResolution);
+        launch.resolution = Some("native_execution_security".to_string());
+        launch.execution_security = Some(security.clone());
+        events.push(launch);
+    }
     if output_sink.limit_exceeded() {
         return Err(io.observed_output_limit_error());
     }
@@ -4179,6 +4228,7 @@ mod tests {
             }
             *self.spawned_program.lock().unwrap() = Some(program.clone());
             Ok(crate::flint::host::HostSpawnOutput {
+                execution_security: None,
                 exit_code: Some(0),
                 native_exit_code: Some(0),
                 stdout: String::from_utf8_lossy(&observed_bytes).to_string(),
@@ -4198,9 +4248,6 @@ mod tests {
             self.inner.disk_space(path)
         }
 
-        fn project_executable(&self, source: &Path, destination: &Path) -> Result<(), String> {
-            self.inner.project_executable(source, destination)
-        }
     }
 
     #[test]
@@ -7383,6 +7430,97 @@ two
     }
 
     #[test]
+    fn external_launch_refreshes_private_shims_without_granting_agent_config_reads() {
+        use crate::flint::host::{CapabilityRequest, FlintHost, FlintOutputSink, HostSpawnOutput};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct ReadScopedHost {
+            inner: StandaloneHost,
+            project: std::path::PathBuf,
+            launches: AtomicUsize,
+        }
+        impl FlintHost for ReadScopedHost {
+            fn path_identity(&self, path: &Path) -> String { self.inner.path_identity(path) }
+            fn normalize_path(&self, raw: &str) -> String { self.inner.normalize_path(raw) }
+            fn identity_within(&self, target: &str, root: &str) -> bool {
+                self.inner.identity_within(target, root)
+            }
+            fn authorize_runtime_read(&self, target: &str, _path: &Path) -> std::io::Result<()> {
+                if self.identity_within(target, &self.path_identity(&self.project)) {
+                    Ok(())
+                } else {
+                    Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "not an agent read folder"))
+                }
+            }
+            fn spawn_program_streaming_verified(
+                &self, _program: std::path::PathBuf, _sha256: &str, _args: Vec<String>,
+                _cwd: std::path::PathBuf, _env: Vec<(String, String)>,
+                _stdin: Box<dyn std::io::Read + Send>, _timeout: Option<std::time::Duration>,
+                _sink: Option<std::sync::Arc<dyn FlintOutputSink>>,
+            ) -> Result<HostSpawnOutput, String> {
+                self.launches.fetch_add(1, Ordering::SeqCst);
+                Ok(HostSpawnOutput {
+                    execution_security: None,
+                    exit_code: Some(0), native_exit_code: Some(0),
+                    stdout: "mock external invocation\n".into(), stderr: String::new(),
+                })
+            }
+            fn authorize_egress(&self, _url: &str, _host: &str) -> Result<(), String> { Ok(()) }
+            fn capability_request(&self, _request: &CapabilityRequest) {}
+            fn disk_space(&self, path: &Path) -> Result<(u64, u64), String> { self.inner.disk_space(path) }
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("project");
+        let config = temp.path().join("protected-config");
+        std::fs::create_dir_all(&project).unwrap();
+        let host = ReadScopedHost {
+            inner: StandaloneHost::new(), project: project.clone(),
+            launches: AtomicUsize::new(0),
+        };
+        let setup = FlintIo::new(&host);
+        let mut manifest = CapabilityManifest::load(&config, &setup).unwrap();
+        let executable = std::env::current_exe().unwrap();
+        for name in ["bun", "git"] {
+            manifest.grant(name, executable.clone(), "approved-test-program", &setup).unwrap();
+        }
+        for command in [
+            "git --version".to_string(),
+            "git status".to_string(),
+            format!("git -C '{}' log -1", project.to_string_lossy().replace('\\', "/")),
+        ] {
+            let output = execute(&command, &project, &config, &[], &host)
+                .unwrap_or_else(|error| panic!("{command} blocked before external launch: {error:?}"));
+            assert_eq!(output.shell_exit_code, 0, "{command}");
+        }
+        assert_eq!(host.launches.load(Ordering::SeqCst), 3);
+        #[cfg(windows)]
+        let shim = config.join("flint-bin").join("bun.cmd");
+        #[cfg(windows)]
+        assert!(shim.is_file(), "the shim refresh must complete before each external launch");
+        // Internal maintenance is not a user grant: the very same target must
+        // still be denied to an ordinary built-in read.
+        #[cfg(windows)]
+        {
+            let error = execute(
+                &format!("cat '{}'", shim.to_string_lossy().replace('\\', "/")),
+                &project, &config, &[], &host,
+            ).expect_err("an agent cannot read Code Dweller's private runtime shims");
+            assert!(error.message.contains("Flint read scope denied"), "{error:?}");
+
+            // An MSYS `/c/...` target must resolve to C:, NOT the current
+            // drive's `E:\c\...`. That does not grant access to the home
+            // folder: the same read-scope gate still rejects it.
+            let error = execute(
+                "cat /c/Users/alice/.codex-chatgpt-web/config.json",
+                &project, &config, &[], &host,
+            ).expect_err("drive-alias interpretation must not bypass read scope");
+            assert!(error.message.contains("Flint read scope denied"), "{error:?}");
+            assert!(error.message.contains(r"C:\Users\alice\.codex-chatgpt-web\config.json"), "{error:?}");
+        }
+    }
+
+    #[test]
     fn manifested_cargo_reaches_its_brokered_rustc_child() {
         let temp = tempfile::tempdir().unwrap();
         let config = temp.path().join("config");
@@ -7409,6 +7547,23 @@ two
         let temp=tempfile::tempdir().unwrap(); let config=temp.path().join("config");
         let output=run_standalone("touch a.txt b.rs; echo *.txt; echo \"*.txt\"",temp.path(),&config,&[]).unwrap();
         assert_eq!(output.stdout,"a.txt\n*.txt\n");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn glob_after_cd_does_not_read_process_working_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("flint_lsp");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("symbols.rs"), "pub fn symbol() {}\n").unwrap();
+        let command = format!(
+            "cd '{}' && grep -n symbol *.rs | head -5",
+            root.to_string_lossy().replace('\\', "/")
+        );
+        let output = run_standalone(&command, temp.path(), &temp.path().join("config"), &[])
+            .unwrap();
+        assert_eq!(output.shell_exit_code, 0, "{}", output.stderr);
+        assert!(output.stdout.contains("1:pub fn symbol()"), "{}", output.stdout);
     }
 
     #[test]
@@ -9383,6 +9538,7 @@ two
                     }
                 }
                 Ok(crate::flint::host::HostSpawnOutput {
+                    execution_security: None,
                     exit_code: Some(137),
                     native_exit_code: Some(137),
                     stdout: String::from_utf8(stdout).unwrap(),
@@ -9402,9 +9558,6 @@ two
                 self.inner.disk_space(path)
             }
 
-            fn project_executable(&self, source: &Path, destination: &Path) -> Result<(), String> {
-                self.inner.project_executable(source, destination)
-            }
         }
 
         let temp = tempfile::tempdir().unwrap();
@@ -9718,6 +9871,7 @@ two
             }
             self.emitted_chunks.lock().unwrap().push(emitted);
             Ok(crate::flint::host::HostSpawnOutput {
+                execution_security: None,
                 exit_code: Some(0),
                 native_exit_code: Some(0),
                 stdout: plan.returned_stdout,
@@ -9737,9 +9891,6 @@ two
             self.inner.disk_space(path)
         }
 
-        fn project_executable(&self, source: &Path, destination: &Path) -> Result<(), String> {
-            self.inner.project_executable(source, destination)
-        }
     }
 
     /// Records what the request sink actually forwarded. All-`x` filler chunks
@@ -13994,8 +14145,8 @@ printf 'substitution:<%s>\n' $(printf '%s\n' ./CaseDir/*.txt)"#,
         assert!(report["env"]["FLINT_C19_REMOVE"].is_null());
         assert_eq!(report["env"]["FLINT_C19_OVERRIDE"], "request");
         assert_eq!(
-            Path::new(report["env"]["PATH"].as_str().unwrap()),
-            config.join("flint-bin")
+            std::env::split_paths(report["env"]["PATH"].as_str().unwrap()).last(),
+            Some(config.join("flint-bin"))
         );
     }
 
@@ -14046,7 +14197,7 @@ printf 'substitution:<%s>\n' $(printf '%s\n' ./CaseDir/*.txt)"#,
                 .expect("controlled external process report");
             let report: serde_json::Value = serde_json::from_str(report).unwrap();
             assert_eq!(report["env"]["FLINT_C19_PREFIX"], expected, "{script}");
-            assert_eq!(report["env"]["PATH"], config.join("flint-bin").to_string_lossy().as_ref(), "{script}");
+            assert!(!report["env"]["PATH"].as_str().unwrap().contains("hostile-request-path"), "{script}");
             assert_eq!(
                 Path::new(report["cwd"].as_str().unwrap()).canonicalize().unwrap(),
                 child_cwd.canonicalize().unwrap(),
@@ -14058,8 +14209,8 @@ printf 'substitution:<%s>\n' $(printf '%s\n' ./CaseDir/*.txt)"#,
                 "{script}"
             );
             assert_eq!(
-                Path::new(report["env"]["PATH"].as_str().unwrap()),
-                config.join("flint-bin"),
+                std::env::split_paths(report["env"]["PATH"].as_str().unwrap()).last(),
+                Some(config.join("flint-bin")),
                 "{script}"
             );
         }

@@ -1,6 +1,7 @@
-// Real bundled Tauri/WebView2 startup acceptance (not Vite, a fake backend,
-// Puppeteer, or a browser-only test). Invoke from the Windows release gate
-// after the release executable has been built.
+// Real release-profile Tauri/WebView2 startup/IPC acceptance (not Vite, a fake
+// backend, Puppeteer, or a browser-only test). The UI/IPC run uses a separate
+// unbundled, compile-time CDP smoke executable, NOT the shipped binary. The
+// shipped binary is tested here for fail-closed debugger refusal.
 //
 // Uses a disposable app-data root and a freshly allocated CDP port, so it
 // never opens the user's existing Code Dweller sessions or preferences.
@@ -23,19 +24,20 @@ const options = new Map();
 for (let i = 2; i < process.argv.length; i += 2) {
   const key = process.argv[i];
   const value = process.argv[i + 1];
-  if (!["--exe", "--commit", "--build-id"].includes(key) || !value || options.has(key)) {
+  if (!["--exe", "--production-exe", "--commit", "--build-id"].includes(key) || !value || options.has(key)) {
     throw new Error(
-      "Usage: bun scripts/windows-release-ui-smoke.mjs --exe <release-executable> --commit <full-git-sha> --build-id <id>",
+      "Usage: bun scripts/windows-release-ui-smoke.mjs --exe <test-only-executable> --production-exe <shipped-executable> --commit <full-git-sha> --build-id <id>",
     );
   }
   options.set(key, value);
 }
-if (options.size !== 3 || !/^[0-9a-f]{40}$/i.test(options.get("--commit") ?? "")) {
-  throw new Error("release UI smoke requires an executable, a full 40-digit commit and a build ID");
+if (options.size !== 4 || !/^[0-9a-f]{40}$/i.test(options.get("--commit") ?? "")) {
+  throw new Error("release UI smoke requires two executables, a full 40-digit commit and a build ID");
 }
 const expectedCommit = options.get("--commit");
 const expectedBuildId = options.get("--build-id");
 const exe = path.resolve(options.get("--exe"));
+const productionExe = path.resolve(options.get("--production-exe"));
 const timeoutMs = 90_000;
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "cdw-release-webview-"));
 let child;
@@ -74,9 +76,11 @@ function stopApp() {
 async function run() {
   assert.equal(process.platform, "win32", "release WebView2 smoke requires Windows");
   assert.ok(fs.statSync(exe).isFile(), `release executable not found: ${exe}`);
-  // Make sure the app is the *release* executable, not an old debug worktree
-  // process, an installed copy from a previous build, or a Vite dev server.
-  assert.ok(path.basename(exe).toLowerCase() === "code-dweller.exe");
+  assert.ok(fs.statSync(productionExe).isFile(), `shipped executable not found: ${productionExe}`);
+  // Require the explicitly named test-only executable and the normal shipped
+  // executable; neither may be an old debug worktree app or a Vite mock.
+  assert.ok(path.basename(exe).toLowerCase() === "code-dweller-cdp-smoke.exe");
+  assert.ok(path.basename(productionExe).toLowerCase() === "code-dweller.exe");
   // Run the exact compiled executable's no-UI provenance probe before
   // launching its window. This catches stale worktree binaries even when the
   // package version string and frontend assets are otherwise unchanged.
@@ -95,6 +99,62 @@ async function run() {
     "release binary Git SHA does not match the candidate source commit");
   assert.equal(buildInfo.buildId, expectedBuildId,
     "release binary build ID does not match the candidate build");
+  assert.equal(buildInfo.cdpSmokeBuild, true,
+    "isolated WebView2/IPC test executable must have the compile-time smoke feature");
+  // The *same shipped executable* must fail closed if a normal launch
+  // inherits a debugger port. No test-only authorization is supplied here.
+  const deniedEnv = {
+    ...process.env,
+    CODE_DWELLER_APP_DATA_ROOT: root,
+    CODE_DWELLER_SOURCE_ROOT: root,
+    WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: "--remote-debugging-port=9222",
+  };
+  delete deniedEnv.CODE_DWELLER_RELEASE_CDP_SMOKE;
+  delete deniedEnv.CODE_DWELLER_DISPOSABLE_TEST_ROOT;
+  const denied = spawnSync(productionExe, [], {
+    cwd: path.dirname(productionExe),
+    windowsHide: true,
+    timeout: 8_000,
+    env: deniedEnv,
+  });
+  assert.equal(denied.status, 61,
+    `ordinary release did not refuse inherited CDP (status=${denied.status}, error=${denied.error?.message ?? "none"})`);
+  // Refusal by itself isn't sufficient: a CDP switch baked into the shipped
+  // config would also refuse every normal launch. Prove the shipped executable
+  // can start without any debugging flags, using a separate disposable root.
+  const ordinaryEnv = {
+    ...process.env,
+    CODE_DWELLER_APP_DATA_ROOT: path.join(root, "ordinary-profile"),
+    CODE_DWELLER_SOURCE_ROOT: root,
+    WEBVIEW2_USER_DATA_FOLDER: path.join(root, "ordinary-webview2"),
+  };
+  delete ordinaryEnv.WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS;
+  delete ordinaryEnv.CODE_DWELLER_RELEASE_CDP_SMOKE;
+  delete ordinaryEnv.CODE_DWELLER_DISPOSABLE_TEST_ROOT;
+  const ordinary = spawn(productionExe, [], {
+    cwd: path.dirname(productionExe),
+    windowsHide: true,
+    stdio: "ignore",
+    env: ordinaryEnv,
+  });
+  try {
+    const premature = await Promise.race([
+      new Promise((resolve) => {
+        ordinary.once("error", (error) => resolve(`launch error: ${error.message}`));
+        ordinary.once("exit", (code, signal) => resolve(`exit: code=${code}, signal=${signal}`));
+      }),
+      new Promise((resolve) => setTimeout(() => resolve(null), 3_000)),
+    ]);
+    assert.equal(premature, null, `ordinary shipped release must remain running: ${premature}`);
+  } finally {
+    if (ordinary.pid) {
+      spawnSync("taskkill", ["/PID", String(ordinary.pid), "/T", "/F"], {
+        windowsHide: true,
+        stdio: "ignore",
+        timeout: 8_000,
+      });
+    }
+  }
   const port = await unusedPort();
   const endpoint = `http://127.0.0.1:${port}`;
   const started = performance.now();
@@ -106,6 +166,9 @@ async function run() {
       ...process.env,
       CODE_DWELLER_APP_DATA_ROOT: root,
       CODE_DWELLER_SOURCE_ROOT: root,
+      CODE_DWELLER_RELEASE_CDP_SMOKE: "1",
+      CODE_DWELLER_DISPOSABLE_TEST_ROOT: root,
+      WEBVIEW2_USER_DATA_FOLDER: path.join(root, "webview2"),
       WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${port}`,
     },
   });

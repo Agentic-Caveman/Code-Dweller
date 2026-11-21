@@ -14,6 +14,17 @@ const bridge = readFileSync("src/lib/bridgeChatRouter.ts", "utf8");
 const panel = readFileSync("src/components/PulsePanel.tsx", "utf8");
 
 describe("bounded Pulse revamp contracts", () => {
+  test("Workshop Pulse form shows Task without a redundant Behavior selector", () => {
+    const form = app.slice(app.indexOf("function PulseForm({"), app.indexOf("const NEW_PULSE_FORM:"));
+    expect(form).not.toContain('>behavior</span>');
+    expect(form).not.toContain("needsDescription");
+    expect(form).toContain('>Task</span>');
+    expect(form).toContain("!form.taskDescription.trim()");
+    expect(app).toContain('behavior: "custom_task"');
+    expect(app).not.toContain("createForm.behavior");
+    expect(app).not.toContain("form.behavior");
+  });
+
   test("Pulse owns an explicit stable session and never delegates fake CAVEMAN", () => {
     expect(pulse).toContain("pub session_id: String");
     expect(pulse).toContain("create_automation_session");
@@ -28,6 +39,26 @@ describe("bounded Pulse revamp contracts", () => {
     expect(panel).toContain("data-pulse-model-selector");
     expect(panel).not.toContain("ModelChangeGateModal");
     expect(app).toContain("Ask — unavailable for Pulse");
+  });
+
+  test("Pulse role, reasoning, interval and permission menus use the shared app dropdown", () => {
+    expect(panel).toContain('import { Dropdown } from "./ui/Dropdown"');
+    expect(panel).not.toMatch(/<select\b/);
+    expect(panel).toContain('ariaLabel={`Model ${index + 1} role`}');
+    expect(panel).toContain('ariaLabel={`Model ${index + 1} reasoning`}');
+    expect(panel).toContain('ariaLabel="Pulse interval unit"');
+    expect(panel).toContain('ariaLabel="Pulse permission mode"');
+    expect(panel).toContain('label: "Ask — unavailable for Pulse", disabled: true');
+  });
+
+  test("Workshop saves a Pulse-specific interaction mode without changing the user's chat mode", () => {
+    expect(app).toContain("PulseInteractionModePicker");
+    expect(app).toContain('interactionMode: pulse.interactionMode ?? "caveman"');
+    expect(app).toContain('interactionMode: "caveman"');
+    expect(app).toContain("interactionMode: createForm.interactionMode");
+    expect(app).toContain("interactionMode: form.interactionMode");
+    expect(pulse).toContain("set_automation_interaction_mode");
+    expect(turn).toContain("session_interaction_mode");
   });
 
   test("Run Now and scheduled ticks converge on one execution path", () => {

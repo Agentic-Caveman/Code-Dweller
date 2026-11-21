@@ -14,13 +14,14 @@ const loaded: string[] = [];
 // load path makes. Everything else in the IPC surface stays real, so this
 // exercises production navigation rather than a reimplementation of it.
 const actualSessions = await import("../ipc/sessions");
+const originalLoadSession = actualSessions.loadSession;
 
 mock.module("../ipc/sessions", () => ({
   ...actualSessions,
   loadSession: async (sessionId: string) => {
     loaded.push(sessionId);
     return {
-      ...(await actualSessions.loadSession.call(null, sessionId).catch(() => ({}))),
+      ...(await originalLoadSession(sessionId).catch(() => ({}))),
       sessionId,
       revision: 1,
       title: `title-${sessionId}`,
@@ -113,6 +114,19 @@ describe("production navigation keeps each session's store", () => {
 
     expect(again).toBe(first);
     expect(loaded).toEqual([]); // already hydrated; no second backend read
+  });
+
+  test("opening an already-mounted Pulse from Workshop refreshes backend-appended tool history", async () => {
+    const pulseId = "sess-pulse-tech";
+    const pulseStore = await openSessionStore(pulseId);
+    useSurfaceFocusStore.getState().setSurfaceSession("surface-1", "ordinary-main");
+    loaded.length = 0;
+
+    const opened = await openSessionInFocusedSurface(pulseId, { refreshFromDisk: true });
+    expect(opened).toBe(true);
+    expect(loaded.length).toBe(1);
+    expect(findChatHistoryStore(pulseId)).toBe(pulseStore);
+    expect(useSurfaceFocusStore.getState().sessionBySurface["surface-1"]).toBe(pulseId);
   });
 
   test("the registry never maps two sessions to one store", async () => {

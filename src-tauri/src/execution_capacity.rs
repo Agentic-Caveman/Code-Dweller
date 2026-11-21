@@ -672,6 +672,7 @@ fn run_assigned_cpu_workload(
     }
     let containment_mode = containment.authorized_mode(true)?;
     let authority = FlintWorkerExecutionAuthority {
+            execution_settings_revision: None,
         route: crate::worker_execution::WorkerExecutionRoute::ForegroundFlint,
         permission_fingerprint: hash_label(&format!("capacity-calibration-{label}-permission")),
         command_fingerprint: hash_label(&format!("capacity-calibration-{label}-command")),

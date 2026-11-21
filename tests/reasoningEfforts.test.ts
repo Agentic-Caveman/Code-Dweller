@@ -1,122 +1,120 @@
 import { describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import {
-  defaultReasoningEffortForModel,
+  GATEWAY_VOCAB_EFFORTS,
   displayReasoningEffort,
-  REASONING_EFFORT_LABELS,
-  reasoningEffortsForModel,
+  reasoningCapabilityView,
   reasoningEffortsForRoute,
+  reasoningSelectionForControl,
 } from "../src/lib/reasoningEfforts";
 
-// Frontend mirror of the backend catalog (src-tauri/src/inference.rs
-// reasoning_efforts_for_model). These contracts pin the per-model sets so a
-// drift between the picker and what the backend sends fails loudly.
-describe("reasoningEffortsForModel", () => {
-  test("GPT-6 Astra starts at low and supports through max", () => {
-    expect(reasoningEffortsForModel("gpt-6-astra")).toEqual(["low", "medium", "high", "xhigh", "max"]);
-    expect(defaultReasoningEffortForModel("gpt-6-astra")).toBe("low");
-  });
-  test("gpt-5.6 family exposes the full documented set including none and max", () => {
-    for (const id of ["gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna"]) {
-      expect(reasoningEffortsForModel(id)).toEqual(["none", "low", "medium", "high", "xhigh", "max"]);
-    }
+// Backend/provider capability data stays exact. The composer stays compact,
+// while the Model Control Center owns numeric budgets and retained choices.
+
+const root = resolve(import.meta.dir, "..");
+
+describe("exact selection never clamps or substitutes", () => {
+  test("a stored value displays verbatim even when the model does not offer it", () => {
+    // "none" stored while the main agent was on GPT must not be rewritten on
+    // a model that cannot disable reasoning — it becomes retained state.
+    expect(displayReasoningEffort(["low", "high"], "none", "grok-4.5")).toBe("none");
+    expect(displayReasoningEffort(["low", "high"], "max", "grok-4.5")).toBe("max");
+    // An unset selection stays unset even when a catalog default exists.
+    expect(displayReasoningEffort(["low", "high"], undefined, "future-model", "high")).toBe("");
+    expect(displayReasoningEffort(["low", "high"], null, "future-model", "high")).toBe("");
   });
 
-  test("gpt-5.5 API supports none through Extra High but no max/minimal", () => {
-    expect(reasoningEffortsForModel("gpt-5.5")).toEqual(["none", "low", "medium", "high", "xhigh"]);
-  });
-
-  test("grok-4.5 cannot disable reasoning and has no xhigh", () => {
-    expect(reasoningEffortsForModel("grok-4.5")).toEqual(["low", "medium", "high"]);
-  });
-
-  test("grok-4.6 adds xhigh while keeping high as default", () => {
-    expect(reasoningEffortsForModel("grok-4.6")).toEqual(["low", "medium", "high", "xhigh"]);
-    expect(defaultReasoningEffortForModel("grok-4.6")).toBe("high");
-  });
-
-  test("grok multi-agent exposes xhigh (agent-count scaling)", () => {
-    expect(reasoningEffortsForModel("grok-4.20-multi-agent-0309")).toEqual(["low", "medium", "high", "xhigh"]);
-  });
-
-  test("xAI Grok CLI-proxy models expose no effort control (bare and path-qualified)", () => {
-    for (const id of [
-      "grok-build",
-      "grok-composer-2.5-fast",
-      "xai/grok-build",
-      "xai/grok-composer-2.5-fast",
-      "XAI/Grok-Build",
-    ]) {
-      expect(reasoningEffortsForModel(id)).toEqual([]);
-    }
-  });
-
-  test("anthropic flagships expose effort through xhigh/max; older tiers narrow", () => {
-    for (const id of ["claude-fable-5", "claude-fable-5-1", "claude-opus-4-8", "claude-sonnet-5"]) {
-      expect(reasoningEffortsForModel(id)).toEqual(["low", "medium", "high", "xhigh", "max"]);
-    }
-    expect(reasoningEffortsForModel("claude-sonnet-4-6")).toEqual(["low", "medium", "high", "max"]);
-    expect(reasoningEffortsForModel("claude-opus-4-5")).toEqual(["low", "medium", "high"]);
-    expect(reasoningEffortsForModel("claude-haiku-4-5-20251001")).toEqual([]);
-  });
-
-  test("gemini families expose thinkingLevel sets", () => {
-    expect(reasoningEffortsForModel("gemini-3-pro-preview")).toEqual(["low", "high"]);
-    expect(reasoningEffortsForModel("gemini-3.5-flash")).toEqual(["minimal", "low", "medium", "high"]);
-    expect(reasoningEffortsForModel("gemini-2.5-pro")).toEqual(["low", "medium", "high"]);
-    expect(reasoningEffortsForModel("gemini-1.5-pro")).toEqual([]);
-  });
-
-  test("non-reasoning and unknown models expose no control", () => {
-    expect(reasoningEffortsForModel("grok-4.20-0309-non-reasoning")).toEqual([]);
-    expect(reasoningEffortsForModel("gpt-4o")).toEqual([]);
-  });
-
-  test("every effort value has a display label", () => {
-    for (const id of ["gpt-5.6-sol", "gpt-5.5", "grok-4.5", "grok-4.20-multi-agent-0309"]) {
-      for (const effort of reasoningEffortsForModel(id)) {
-        expect(REASONING_EFFORT_LABELS[effort]).toBeTruthy();
-      }
-    }
-  });
-});
-
-describe("reasoningEffortsForRoute", () => {
-  test("subscription and openai key routes are per-model; openrouter is generic; others none", () => {
-    expect(reasoningEffortsForRoute("subscription", "chatgpt", "gpt-5.6-sol")).toContain("max");
-    expect(reasoningEffortsForRoute("frontier", "openai", "gpt-5.6-sol")).toContain("none");
-    expect(reasoningEffortsForRoute("frontier", "openrouter", "anything/vendor-model")).toEqual([
-      "low",
-      "medium",
-      "high",
-      "xhigh",
-    ]);
-    expect(reasoningEffortsForRoute("frontier", "anthropic", "claude-fable-5")).toContain("max");
-    expect(reasoningEffortsForRoute("frontier", "google", "gemini-3.5-flash")).toContain("minimal");
+  test("unknown models receive no options — there is no generic route-wide scale", () => {
+    expect(reasoningEffortsForRoute("frontier", "openrouter", "vendor/model", null)).toEqual([]);
+    expect(reasoningEffortsForRoute("frontier", "openai", "model-x", undefined)).toEqual([]);
     expect(reasoningEffortsForRoute("local", "", "qwen3.gguf")).toEqual([]);
+    // Backend metadata, when present, is the exact list in the exact order.
+    expect(reasoningEffortsForRoute("frontier", "openai", "model-x", ["low", "high"])).toEqual(["low", "high"]);
+    expect(reasoningEffortsForRoute("subscription", "chatgpt", "model-y", ["custom-z", "custom-a"]))
+      .toEqual(["custom-z", "custom-a"]);
+    // The gateway vocabulary is only reachable through discovery gateway_vocab.
+    expect(reasoningCapabilityView({ discovery: "gateway_vocab" }).options).toEqual([...GATEWAY_VOCAB_EFFORTS]);
+    expect(reasoningCapabilityView(null, ["only-this"]).options).toEqual(["only-this"]);
   });
 
-  test("subscription routes prefer account catalog reasoning and ignore Codex ultra orchestration", () => {
-    expect(reasoningEffortsForRoute("subscription", "chatgpt", "future-model", ["low", "high", "ultra"])).toEqual(["low", "high"]);
+  test("a retained selection survives a model switch visibly and is never swapped for a neighbour", () => {
+    const before = reasoningCapabilityView({ discovery: "exact", efforts: ["low", "medium", "high"] });
+    const after = reasoningCapabilityView({ discovery: "exact", efforts: ["minimal", "low"] });
+    expect(reasoningSelectionForControl(before.control, "high")).toEqual({ kind: "selected", value: "high" });
+    expect(reasoningSelectionForControl(after.control, "high")).toEqual({ kind: "retained-unavailable", value: "high" });
+    expect(reasoningSelectionForControl(after.control, "medium")).toEqual({ kind: "retained-unavailable", value: "medium" });
   });
 });
 
-describe("displayReasoningEffort", () => {
-  test("keeps a stored preference the model supports", () => {
-    const efforts = reasoningEffortsForModel("gpt-5.6-sol");
-    expect(displayReasoningEffort(efforts, "xhigh", "gpt-5.6-sol")).toBe("xhigh");
+describe("consumer sites render the contract", () => {
+  const app = readFileSync(resolve(root, "src/App.tsx"), "utf8");
+  const mcc = readFileSync(resolve(root, "src/components/ModelControlCenter.tsx"), "utf8");
+
+  test("the existing composer picker uses exact capability data without changing its UI", () => {
+    expect(app).toContain("resolveReasoningCapabilityView(route, catalogModel, localCapability, providerId)");
+    expect(app).toContain('const options = capability.control.kind === "level" ? reasoningPickerOptions(capability.options) : []');
+    expect(app).toContain('data-composer-reasoning-picker={role}');
+    expect(app).toContain('className="relative" ref={menuRef}');
+    expect(app).toContain('data-reasoning-option={value}');
+    expect(app).not.toContain('data-composer-reasoning-state="unknown"');
+    expect(app).not.toContain('data-composer-reasoning-state="unsupported"');
+    expect(app).not.toContain("Saved choice not offered by this model");
+    expect(app).not.toContain("Reasoning options unknown");
+    expect(app).not.toContain("Retry discovery");
+    expect(app).not.toContain("Clear choice");
+    expect(app).not.toContain("<ReasoningBudgetInput");
+    expect(app).not.toContain('?? "medium"');
+    expect(app).not.toContain("?? 'medium'");
   });
 
-  test("clamps an unsupported stored preference to the model default", () => {
-    // "none" stored while main agent was on GPT must not display on Grok,
-    // whose reasoning cannot be disabled — mirror of the backend clamp.
-    const efforts = reasoningEffortsForModel("grok-4.5");
-    expect(displayReasoningEffort(efforts, "none", "grok-4.5")).toBe("high");
-    expect(displayReasoningEffort(efforts, "max", "grok-4.5")).toBe("high");
-    expect(defaultReasoningEffortForModel("grok-4.5")).toBe("high");
-    expect(defaultReasoningEffortForModel("gpt-5.6-sol")).toBe("medium");
+  test("unknown and non-discrete reasoning do not add footer controls", () => {
+    expect(app).toContain('if (options.length === 0) return null');
+    expect(app).toContain('const unavailableSelection = reasoningSelectionForControl(capability.control, effort).kind === "retained-unavailable"');
+    expect(app).toContain('unavailableSelection ? " (unavailable)" : ""');
+    expect(app).toContain('title={reasoningError ?? `Reasoning effort — ${activeLabel}`}');
+    expect(app).not.toContain('data-composer-reasoning-control="native-budget"');
   });
 
-  test("uses a live catalog default when the static model table does not know the model", () => {
-    expect(displayReasoningEffort(["low", "high"], undefined, "future-model", "high")).toBe("high");
+  test("the active model refreshes stale provider capability data without opening the model picker", () => {
+    expect(app).toContain('if (route !== "subscription" || !providerId || !modelId || subscriptionCatalogHydrated) return;');
+    expect(app).toContain('refreshSubscriptionCapability({ providerId })');
+    expect(app).toContain('if (route !== "frontier" || !providerId || !modelId || frontierCatalogHydrated) return;');
+    expect(app).toContain('refreshFrontierCapabilities()');
+    // Still a compact dropdown, no new placeholder or control in the footer.
+    expect(app).toContain('data-composer-reasoning-picker={role}');
+  });
+
+  test("Model Control Center splits unsupported from retained and shows real options for retained", () => {
+    expect(mcc).toContain('if (capability.state === "unsupported")');
+    expect(mcc).toContain('if (selection.kind === "retained-unavailable")');
+    // The retained branch surfaces the warning AND the supported options.
+    expect(mcc).toContain("Retained {retainedLabel} is not offered by this model");
+    expect(mcc).toContain('placeholder="Choose a supported option"');
+    expect(mcc).toContain('...efforts.map((option) => ({ value: option, label: reasoningPickerOptionLabel(option, thisRoute) }))');
+    expect(mcc).toContain('reasoningAutoDescription(thisRoute)');
+    // A Clear exists even when the stored selection IS supported.
+    expect(mcc).toContain("Clear saved choice");
+    // The numeric native-budget control renders instead of a level menu.
+    expect(mcc).toContain('data-reasoning-capability="native-budget"');
+    expect(mcc).toContain("<ReasoningBudgetInput");
+    // The local panel never resurrects a cleared choice as a default.
+    expect(mcc).not.toContain("reasoningEffort ?? ");
+    expect(mcc).not.toContain('?? "medium"');
+    expect(mcc).not.toContain("?? 'medium'");
+  });
+
+  test("send control retains its original layout and disabled behavior", () => {
+    expect(app).toContain("disabled={!isStreaming && !canSend}");
+    expect(app).not.toContain("reasoningBlocked");
+    expect(app).not.toContain("setSendError(reasoningSendBlock)");
+  });
+
+  test("no Windows-1252 mojibake survives in the reasoning strings", () => {
+    for (const [name, source] of [["App.tsx", app], ["ModelControlCenter.tsx", mcc]] as const) {
+      expect(source).not.toContain("\uFFFD");
+      expect(source).not.toContain("\u00C2");
+      expect(source).not.toContain("\u20AC");
+    }
   });
 });

@@ -8,6 +8,7 @@ import {
   projectSources,
   projectWorkspacePanel,
   workspaceMenuActions,
+  workspaceToggleAttention,
   type WorkspaceProjectionInput,
   type WorkspaceRunInput,
 } from "./workspacePanelProjection";
@@ -32,7 +33,7 @@ function idle(mode: InteractionMode, overrides: Partial<WorkspaceProjectionInput
   };
 }
 
-const project = { label: "code_dweller_tauri_dev", branch: "main" };
+const project = { label: "sample_project", branch: "main" };
 const direct = { state: "ready" as const, value: { placement: "direct" as const, finalization: null } };
 
 function project3(mode: InteractionMode, input: WorkspaceProjectionInput) {
@@ -63,6 +64,16 @@ describe("an idle session shows no dead capability rows", () => {
     for (const mode of ["caveman", "agentic", "code"] as const) {
       for (const id of ids(mode, { project, workspace: direct })) expect(every).toContain(id);
     }
+  });
+
+  test("an ordinary project folder shows no Git section or unavailable warning", () => {
+    const model = view("code", {
+      project: { label: "notes", branch: null },
+      workspace: direct,
+      git: null,
+    });
+    expect(model.sections.some((section) => section.id === "git")).toBe(false);
+    expect(model.sections.flatMap((section) => section.rows).some((row) => /git/i.test(row.label))).toBe(false);
   });
 });
 
@@ -209,12 +220,12 @@ describe("Subagent lifecycle: active and actionable surface, resolved history co
     }
   });
 
-  test("conflict, fallout, failed cleanup, failure and unavailable truth are actionable in every mode", () => {
+  test("conflict, fallout, failed cleanup, unresolved failure and unavailable truth are actionable in every mode", () => {
     const broken = [
       run({ id: "c", status: "completed", integrationState: "conflict" }),
       run({ id: "f", status: "completed", falloutUnresolved: true }),
       run({ id: "k", status: "completed", cleanupFailed: true }),
-      run({ id: "x", status: "failed" }),
+      run({ id: "x", status: "failed", sourceDisposition: "pending_private_integration" }),
       run({ id: "u", status: "completed", truthUnavailable: true }),
     ];
     for (const entry of broken) expect(classifyRun(entry)).toMatchObject({ lifecycle: "actionable", attention: "error" });
@@ -234,10 +245,36 @@ describe("Subagent lifecycle: active and actionable surface, resolved history co
     expect(classifyRun(run({ id: "x", status: "failed", resultState: "discarded" })).lifecycle).toBe("historical");
   });
 
+  test("a failed run without work left to review decays to history rather than pinning attention", () => {
+    expect(classifyRun(run({ id: "x", status: "failed" }))).toMatchObject({ lifecycle: "historical", attention: "normal" });
+    expect(classifyRun(run({ id: "x", status: "failed", sourceDisposition: "already_in_effective_workspace" })))
+      .toMatchObject({ lifecycle: "historical", attention: "normal" });
+  });
+
   test("a stopped run with unreviewed private changes still needs a decision", () => {
     expect(classifyRun(run({ id: "s", status: "stopped", sourceDisposition: "pending_private_integration", resultState: "ready_for_review" })))
       .toMatchObject({ lifecycle: "actionable", attention: "action_required" });
-    expect(classifyRun(run({ id: "s", status: "stopped" })).lifecycle).toBe("historical");
+    expect(classifyRun(run({ id: "s", status: "stopped" }))).toMatchObject({ lifecycle: "historical", attention: "normal" });
+  });
+
+  test("the closed Workspace toggle's dot signals attention, never mere content", () => {
+    const attention = (overrides: { runs?: WorkspaceRunInput[]; tasks?: PlanTask[]; pendingFiles?: number }) =>
+      workspaceToggleAttention({
+        runs: overrides.runs ?? [],
+        tasks: overrides.tasks ?? [],
+        pendingFiles: overrides.pendingFiles ?? 0,
+      });
+    expect(attention({
+      runs: [run({ id: "x", status: "failed" }), run({ id: "d", status: "completed", resultState: "accepted" })],
+      tasks: [{ id: "t1", label: "Task 1", status: "done" }],
+    })).toBe("normal");
+    expect(attention({ runs: [run({ id: "r", status: "ready_for_review" })] })).toBe("action_required");
+    expect(attention({ runs: [run({ id: "s", status: "stopped", sourceDisposition: "pending_private_integration", resultState: "ready_for_review" })] }))
+      .toBe("action_required");
+    expect(attention({ tasks: [{ id: "t1", label: "Task 1", status: "blocked" }] })).toBe("action_required");
+    expect(attention({ pendingFiles: 2 })).toBe("action_required");
+    expect(attention({ runs: [run({ id: "c", status: "completed", integrationState: "conflict" })] })).toBe("error");
+    expect(attention({ runs: [run({ id: "x", status: "failed", sourceDisposition: "pending_private_integration" })] })).toBe("error");
   });
 
   test("significant multi-agent work offers the automation view without switching", () => {
@@ -622,7 +659,7 @@ describe("Office/Coding interface, sources, outputs and menu", () => {
       run({ id: "r1", status: "working" }),
       run({ id: "r2", status: "working" }),
       run({ id: "r3", status: "working" }),
-      run({ id: "r4", status: "failed" }),
+      run({ id: "r4", status: "failed", sourceDisposition: "pending_private_integration" }),
       run({ id: "r5", status: "ready_for_review" }),
       run({ id: "history", status: "completed", resultState: "accepted" }),
     ];
@@ -692,6 +729,8 @@ describe("Office/Coding interface, sources, outputs and menu", () => {
     expect(workspaceMenuActions(modeExperiencePolicy("agentic"), true))
       .toEqual(workspaceMenuActions(modeExperiencePolicy("code"), true));
     expect(workspaceMenuActions(modeExperiencePolicy("code"), true)[0].label).toBe("Code");
+    expect(workspaceMenuActions(modeExperiencePolicy("code"), true).map((action) => action.id))
+      .not.toContain("backgroundTasks");
     expect(workspaceMenuActions(modeExperiencePolicy("caveman"), false).map((action) => action.id)).not.toContain("projectRoot");
   });
 

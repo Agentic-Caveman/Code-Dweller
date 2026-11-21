@@ -1,4 +1,5 @@
 import { invoke } from "../diagnostics/transitionInstrumentation";
+import type { IpcReasoningCapability } from "../lib/reasoningEfforts";
 
 export const FRONTIER_COMMANDS = {
   listProviders: "frontier_list_providers",
@@ -96,6 +97,11 @@ export interface FrontierModel {
   supportedReasoningEfforts?: string[] | null;
   /** The default level for that same vocabulary, when known. */
   defaultReasoningEffort?: string | null;
+  /** §2 ReasoningCapability for this (provider, model, route): the richer
+   *  discovery object (exact | gateway_vocab | native_budget | no_control |
+   *  unknown). Absent until the backend producer lands; the array above is
+   *  the legacy fallback consumed by reasoningCapabilityView(). */
+  reasoningCapability?: IpcReasoningCapability | null;
   /** Explicit capability metadata for custom/manual rows. */
   capabilities?: FrontierModelCapabilities | null;
   /** Explicit reasoning configuration for custom/manual rows. */

@@ -5,13 +5,16 @@ import { useFlintCapabilityStore } from "./flintCapabilityStore";
 function request(
   detail: string,
   kind: FlintCapabilityRequest["kind"] = "new",
+  command = "rtk",
+  requestId?: string,
 ): FlintCapabilityRequest {
   return {
-    command: "rtk",
+    command,
     category: "other",
     risk: "process_execution",
     kind,
     detail,
+    requestId,
   };
 }
 
@@ -37,5 +40,16 @@ describe("Flint capability request queue", () => {
 
     useFlintCapabilityStore.getState().remove(revalidated);
     expect(useFlintCapabilityStore.getState().requests).toEqual([]);
+  });
+
+  it("clears only the program card whose backend waiter timed out or was cancelled", () => {
+    const first = request("first", "new", "node-one", "flintcap-one");
+    const second = request("second", "new", "node-two", "flintcap-two");
+    useFlintCapabilityStore.getState().enqueue(first);
+    useFlintCapabilityStore.getState().enqueue(second);
+
+    useFlintCapabilityStore.getState().removeByRequestId("flintcap-one");
+
+    expect(useFlintCapabilityStore.getState().requests).toEqual([second]);
   });
 });

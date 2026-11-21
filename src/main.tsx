@@ -4,25 +4,39 @@ import ReactDOM from "react-dom/client";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import App from "./App";
 import { ErrorBoundary } from "./components/ErrorBoundary";
+import { ContextMenuProvider } from "./components/contextMenu/ContextMenuProvider";
+import { NativeOverlaySuppressionRuntime } from "./components/NativeOverlaySuppressionRuntime";
+import { TitleTooltipLayer } from "./components/TitleTooltipLayer";
+import { HelpTooltipLayer } from "./components/HelpTooltipLayer";
 import { ensureToolTimelineSubscription } from "./stores/toolTimelineStore";
 import { usePlanArtifactStore } from "./stores/planArtifactStore";
 import { ensureSessionAttentionSubscription } from "./stores/sessionAttentionStore";
-import { ensureBrowserPaneOpenRequests } from "./lib/browserPaneOpenRequest";
+import { ensureBrowserActivitySubscription } from "./stores/browserActivityStore";
+import { installBrowserDefaultViewportSync } from "./lib/browserDefaultViewport";
 import { ensureResultArrivalPresenter } from "./lib/resultArrivalPresenter";
 import { installPerformanceMeasureCloneGuard } from "./diagnostics/performanceMeasureGuard";
 import { installUiLagFlightRecorder } from "./diagnostics/uiLagFlightRecorder";
+import { installUiPerformanceBenchmark } from "./diagnostics/uiPerformanceBenchmark";
+import { executionEventBridgeStats } from "./ipc/executionStream";
 import { findCodeModeStore } from "./stores/codeModeStore";
+import { recordFrontendError } from "./diagnostics/frontendErrorDiagnostics";
 
 if (import.meta.env.DEV) installPerformanceMeasureCloneGuard();
 if (import.meta.env.DEV && "__TAURI_INTERNALS__" in globalThis) installUiLagFlightRecorder();
+// The benchmark toolbar is opt-in even in normal development. Leave the
+// underlying lag flight recorder active, but do not occupy chat chrome unless
+// explicitly benchmarking: VITE_UI_PERFORMANCE_BENCHMARK=true bun tauri dev.
+if (import.meta.env.DEV && import.meta.env.VITE_UI_PERFORMANCE_BENCHMARK === "true" && "__TAURI_INTERNALS__" in globalThis) {
+  installUiPerformanceBenchmark("after-dev", () => executionEventBridgeStats().subscribers);
+}
 
 // Subscribe the workflow coordinator store before any panel mounts so status
 // events and completed-message delivery pokes are never lost. Listen-only.
 void ensureSessionAttentionSubscription();
 
-// An agent browser tool needs the pane before it can drive it, and asks for it
-// rather than failing with an instruction for the user to carry out.
-ensureBrowserPaneOpenRequests();
+ensureBrowserActivitySubscription();
+const stopBrowserViewportSync = installBrowserDefaultViewportSync();
+if (import.meta.hot) import.meta.hot.dispose(stopBrowserViewportSync);
 
 // A file the agent wrote, or a plan waiting on a decision, brings the
 // Artifacts panel in. A filename it merely mentioned does not.
@@ -92,6 +106,9 @@ function describeThrown(value: unknown): string {
 }
 
 window.addEventListener("error", (event) => {
+  recordFrontendError("window-error", event.error ?? event.message, {
+    source: `${event.filename || "unknown"}:${event.lineno}:${event.colno}`,
+  });
   console.error(
     "[global] uncaught error:",
     describeThrown(event.error),
@@ -102,6 +119,7 @@ window.addEventListener("error", (event) => {
   );
 });
 window.addEventListener("unhandledrejection", (event) => {
+  recordFrontendError("unhandled-rejection", event.reason);
   console.error("[global] unhandled promise rejection:", describeThrown(event.reason), "\n  raw reason:", event.reason);
 });
 
@@ -111,19 +129,27 @@ window.addEventListener("unhandledrejection", (event) => {
 // a timer or event handler, and the ErrorBoundary only ever sees the caught kind.
 const root = ReactDOM.createRoot(document.getElementById("root") as HTMLElement, {
   onUncaughtError: (error, errorInfo) => {
+    recordFrontendError("react-uncaught", error, { componentStack: errorInfo.componentStack });
     console.error("[react] UNCAUGHT (tree torn down):", describeThrown(error), "\n  componentStack:", errorInfo.componentStack);
   },
   onCaughtError: (error, errorInfo) => {
+    recordFrontendError("react-caught", error, { componentStack: errorInfo.componentStack });
     console.error("[react] caught by a boundary:", describeThrown(error), "\n  componentStack:", errorInfo.componentStack);
   },
   onRecoverableError: (error, errorInfo) => {
+    recordFrontendError("react-recoverable", error, { componentStack: errorInfo.componentStack });
     console.warn("[react] recoverable:", describeThrown(error), "\n  componentStack:", errorInfo.componentStack);
   },
 });
 root.render(
   <React.StrictMode>
     <ErrorBoundary>
-      <App />
+      <ContextMenuProvider>
+        <NativeOverlaySuppressionRuntime />
+        <TitleTooltipLayer />
+        <HelpTooltipLayer />
+        <App />
+      </ContextMenuProvider>
     </ErrorBoundary>
   </React.StrictMode>,
 );

@@ -18,12 +18,15 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 
 const catalogPath = resolve(import.meta.dir, "../src-tauri/resources/recommended-models.json");
-export const RUNTIME_SOURCE_COMMIT = "d81235049384534c167caea52b85a694f6103d14";
+const publishedLock = JSON.parse(readFileSync(
+  resolve(import.meta.dir, "../src-tauri/resources/llama-runtime-v080-lock.json"), "utf8",
+));
+export const RUNTIME_SOURCE_COMMIT = publishedLock.upstreamCommit;
 // SHA-256 of the upstream source *at that exact commit*. The compiled
 // experimental runtime may have local patches; this is an architecture-table
 // upper bound, not a binary-load test. Revise only with an explicit runtime
 // update and independent verification.
-export const ARCH_SOURCE_SHA256 = "3e3768da61fc3cff0b946c29fe7b60d0158d648b74d0b15a72e5ff2dbe22daba";
+export const ARCH_SOURCE_SHA256 = publishedLock.sourceArchitectureSha256;
 export const ARCH_SOURCE_URL =
   `https://raw.githubusercontent.com/ggml-org/llama.cpp/${RUNTIME_SOURCE_COMMIT}/src/llama-arch.cpp`;
 // Architectures actually used by the reviewed curated language-model entries.
@@ -71,10 +74,10 @@ export function parsePinnedArchitectures(source) {
     assert(!architectures.has(match[1]), `llama.cpp duplicate architecture ${match[1]}`);
     architectures.add(match[1]);
   }
-  assert(architectures.size === 154,
-    `pinned llama.cpp source must define 154 architectures; found ${architectures.size}`);
+  assert(architectures.size === publishedLock.sourceArchitectureCount,
+    `pinned llama.cpp source must define ${publishedLock.sourceArchitectureCount} architectures; found ${architectures.size}`);
   assert(architectures.has("glm5-next") && architectures.has("deepseek4")
-    && architectures.has("kimi-k3") && !architectures.has("deepseek41"),
+    && architectures.has("kimi-k3") && architectures.has("deepseek41"),
   "pinned llama.cpp architecture contract unexpectedly changed");
   assert([...CURATED_LLM_ARCHITECTURES].every((architecture) => architectures.has(architecture)),
     "pinned llama.cpp source is missing a reviewed curated LLM architecture");

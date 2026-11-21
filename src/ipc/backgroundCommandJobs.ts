@@ -132,3 +132,18 @@ export function readBackgroundCommandOutput(
     stderrCursor,
   });
 }
+
+/** Read output from the same managed execution while it is still running in
+ * the foreground. The backend resolves the handle from the owning
+ * session/request/tool-call triple; it never exposes another session's job. */
+export function readManagedToolCallOutput(
+  sessionId: string,
+  requestId: string,
+  toolCallId: string,
+  stdoutCursor: number,
+  stderrCursor: number,
+) {
+  return invoke<BackgroundCommandOutputPage | null>("read_managed_tool_call_output", {
+    sessionId, requestId, toolCallId, stdoutCursor, stderrCursor,
+  });
+}

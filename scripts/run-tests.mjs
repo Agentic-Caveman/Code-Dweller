@@ -15,7 +15,7 @@
 
 import { spawnSync } from "node:child_process";
 import { readdirSync, readFileSync, statSync } from "node:fs";
-import { join, relative } from "node:path";
+import { join, relative, resolve } from "node:path";
 
 const ROOTS = ["src", "tests"];
 const TEST_FILE = /\.test\.(ts|tsx|js|jsx)$/;
@@ -69,17 +69,17 @@ function run(label, command, args) {
     return true;
   }
   console.log(`\n=== ${label}: ${args.length} files ===`);
-  const result = spawnSync(command[0], [...command.slice(1), ...args], {
+  const result = spawnSync(process.execPath, [...command, ...args.map((file) => resolve(file))], {
     stdio: "inherit",
-    shell: process.platform === "win32",
+    shell: false,
   });
   return result.status === 0;
 }
 
 // Both run even when the first fails: one red runner should not hide the other
 // runner's state, which is the whole failure this script exists to prevent.
-const bunOk = run("bun:test", ["bun", "test"], bun);
-const vitestOk = run("vitest", ["bunx", "vitest", "run"], vitest);
+const bunOk = run("bun:test", ["test", "--isolate"], bun);
+const vitestOk = run("vitest", ["x", "vitest", "run", "--exclude", "**/target/**"], vitest);
 
 console.log(
   `\n=== frontend suite: bun:test ${bunOk ? "pass" : "FAIL"} · vitest ${vitestOk ? "pass" : "FAIL"} ===`,

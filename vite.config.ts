@@ -5,9 +5,11 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { createViteSessionDiagnostics } from "./scripts/lib/vite-session-diagnostics.mjs";
 
 const host = process.env.TAURI_DEV_HOST;
 const dataRoot = process.env.CODE_DWELLER_APP_DATA_ROOT || path.join(os.homedir(), ".codedweller");
+const sessionReadDiagnostics = createViteSessionDiagnostics(dataRoot);
 const sourceRoot = process.env.CODE_DWELLER_SOURCE_ROOT;
 const inRepoWatchIgnore = (target: string | undefined) => {
   if (!target) return null;
@@ -353,11 +355,11 @@ function sessionPreview(session: DevSessionData) {
   return String(message?.content ?? "No messages yet").trim().slice(0, 120);
 }
 
-async function readDevSession(sessionId: string): Promise<DevSessionData | null> {
+async function readDevSession(sessionId: string, request?: IncomingMessage): Promise<DevSessionData | null> {
   if (!isSafeSessionId(sessionId)) return null;
   const sessionPath = path.join(dataRoot, "sessions", `${sessionId}.json`);
   try {
-    const session = JSON.parse(await fs.readFile(sessionPath, "utf-8")) as DevSessionData;
+    const session = JSON.parse(await sessionReadDiagnostics.read(sessionPath, request)) as DevSessionData;
     return {
       ...session,
       interactionMode:
@@ -370,7 +372,7 @@ async function readDevSession(sessionId: string): Promise<DevSessionData | null>
   }
 }
 
-async function readDevSessionList() {
+async function readDevSessionList(request?: IncomingMessage) {
   const sessionsDir = path.join(dataRoot, "sessions");
   const pulseSessionIds = new Set<string>();
   try {
@@ -389,7 +391,7 @@ async function readDevSessionList() {
       .filter((entry) => entry.isFile() && entry.name.endsWith(".json") && !pulseSessionIds.has(entry.name.replace(/\.json$/, "")))
       .map(async (entry) => {
         const sessionId = entry.name.replace(/\.json$/, "");
-        const session = await readDevSession(sessionId);
+        const session = await readDevSession(sessionId, request);
         if (!session) return null;
         return {
           sessionId: session.sessionId,
@@ -1984,6 +1986,7 @@ async function defaultDevMessagingBridge(bridge: DevMessagingBridgeId) {
     status: "disconnected",
     registeredAccount: "",
     allowlist: [] as string[],
+    allowlistNames: {} as Record<string, string>,
     allowlistExpanded: false,
     allowlistExpansionWarning: await devMessagingWarning(),
     whatsappQr: null as string | null,
@@ -2019,14 +2022,14 @@ async function normalizeDevMessagingConfig(existing: Partial<DevMessagingConfig>
       merged.bridge = bridge;
       merged.registeredAccount = String(merged.registeredAccount ?? "");
       merged.allowlist = Array.from(new Set((Array.isArray(merged.allowlist) ? merged.allowlist : []).map(String).filter(Boolean)));
-      // Disconnected bridges carry no fabricated identity or allowlist; a
-      // connected one seeds its allowlist from its real account (mirrors Rust).
-      if (!merged.connected) {
-        merged.registeredAccount = "";
-        merged.allowlist = [];
-      } else if (merged.allowlist.length === 0 && merged.registeredAccount) {
+      // Preserve configured senders through disconnect/reconnect, as Rust does.
+      if (merged.connected && merged.allowlist.length === 0 && merged.registeredAccount) {
         merged.allowlist = [merged.registeredAccount];
       }
+      const storedNames = merged.allowlistNames && typeof merged.allowlistNames === "object" ? merged.allowlistNames : {};
+      merged.allowlistNames = Object.fromEntries(merged.allowlist
+        .filter((account) => typeof storedNames[account] === "string" && storedNames[account].trim())
+        .map((account) => [account, storedNames[account].trim()]));
       merged.allowlistExpanded = merged.allowlist.length > 1;
       merged.allowlistExpansionWarning = await devMessagingWarning();
       if (merged.dmPolicy !== "pairing") merged.dmPolicy = "allowlist";
@@ -2071,6 +2074,7 @@ async function buildDevMessagingCard(bridge: DevMessagingBridge) {
     status: connected || bridge.status === "pairing" || bridge.status === "logged_out" ? bridge.status : "disconnected",
     account: bridge.registeredAccount,
     allowlist: bridge.allowlist,
+    allowlistNames: bridge.allowlistNames,
     allowlistDefaultOnly: bridge.allowlist.length === 1 && bridge.allowlist[0] === bridge.registeredAccount,
     allowlistExpansionAllowed: true,
     allowlistExpansionWarning: bridge.allowlistExpansionWarning,
@@ -2139,9 +2143,15 @@ async function runDevMessagingConnect(request: IncomingMessage) {
   }
   bridge.connected = true;
   bridge.status = "connected";
-  bridge.registeredAccount = String(body.account || devMessagingMockConnectedAccount(body.bridge));
-  bridge.allowlist = [bridge.registeredAccount];
-  bridge.allowlistExpanded = false;
+  const account = String(body.account || devMessagingMockConnectedAccount(body.bridge));
+  if (account !== bridge.registeredAccount) {
+    bridge.allowlist = [account];
+    bridge.allowlistNames = {};
+  } else if (!bridge.allowlist.includes(account)) {
+    bridge.allowlist.push(account);
+  }
+  bridge.registeredAccount = account;
+  bridge.allowlistExpanded = bridge.allowlist.length > 1;
   bridge.whatsappQr = null;
   bridge.whatsappSessionExpiresAt = null;
   bridge.lastChatId = body.bridge === "whatsapp" ? "15550100@s.whatsapp.net" : null;
@@ -2175,11 +2185,15 @@ async function runDevMessagingDisconnect(request: IncomingMessage) {
 }
 
 async function runDevMessagingAllowlist(request: IncomingMessage) {
-  const body = await readRequestJson<{ bridge?: unknown; accounts?: string[] }>(request);
+  const body = await readRequestJson<{ bridge?: unknown; accounts?: string[]; names?: Record<string, string> }>(request);
   if (!isDevMessagingBridge(body?.bridge)) throw new Error("invalid messaging bridge");
   const config = await readDevMessagingConfig();
   const bridge = config.bridges.find((candidate) => candidate.bridge === body.bridge)!;
   bridge.allowlist = Array.from(new Set([bridge.registeredAccount, ...(body.accounts ?? [])].map(String).filter(Boolean)));
+  const names = body.names ?? bridge.allowlistNames;
+  bridge.allowlistNames = Object.fromEntries(bridge.allowlist
+    .filter((account) => typeof names[account] === "string" && names[account].trim())
+    .map((account) => [account, names[account].trim()]));
   bridge.allowlistExpanded = bridge.allowlist.length > 1;
   await writeDevMessagingConfig(config);
   const state = await readDevMessagingState();
@@ -2779,7 +2793,9 @@ function codeDwellerVerificationPlugin() {
       if (!ctx.server) return html;
       return html.replace("</body>", `${DEV_BOUNDARY_BANNER}</body>`);
     },
-    configureServer(server) {
+    async configureServer(server) {
+      const stopSessionDiagnostics = await sessionReadDiagnostics.watchFailures();
+      server.httpServer?.once("close", stopSessionDiagnostics);
       server.middlewares.use("/__codedweller/verification-state", async (_request, response) => {
         const verificationPath = path.join(dataRoot, "cache", "verification-state.json");
         try {
@@ -3874,9 +3890,9 @@ function codeDwellerVerificationPlugin() {
           sendJson(response, 404, { error: "model control download unavailable" });
         }
       });
-      server.middlewares.use("/__codedweller/session-list", async (_request, response) => {
+      server.middlewares.use("/__codedweller/session-list", async (request, response) => {
         try {
-          const sessions = await readDevSessionList();
+          const sessions = await readDevSessionList(request);
           response.statusCode = 200;
           response.setHeader("content-type", "application/json; charset=utf-8");
           response.setHeader("cache-control", "no-store");
@@ -3889,7 +3905,7 @@ function codeDwellerVerificationPlugin() {
       });
       server.middlewares.use("/__codedweller/session/", async (request, response) => {
         const sessionId = decodeURIComponent((request.url ?? "").replace(/^\/+/, ""));
-        const session = await readDevSession(sessionId);
+        const session = await readDevSession(sessionId, request);
         if (!session) {
           response.statusCode = 404;
           response.setHeader("content-type", "application/json; charset=utf-8");

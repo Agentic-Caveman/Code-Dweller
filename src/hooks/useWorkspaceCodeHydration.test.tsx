@@ -141,6 +141,7 @@ describe("Live Diff body rendering", () => {
     vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
     const code = createCodeModeStore("live-diff-pending-controls");
     code.setState({
+      diffView: "session",
       pendingDiffs: [{
         path: diffPath,
         oldContent: "old value",
@@ -181,6 +182,7 @@ describe("Live Diff body rendering", () => {
     const sessionId = "live-diff-applied-controls";
     const code = createCodeModeStore(sessionId);
     code.setState({
+      diffView: "session",
       appliedDiffs: [{
         path: diffPath,
         snapshotPath: "snapshot/app.ts",
@@ -222,6 +224,7 @@ describe("Live Diff body rendering", () => {
     const code = createCodeModeStore(sessionId);
     const appliedAt = "2026-10-02T00:00:00Z";
     code.setState({
+      diffView: "session",
       appliedDiffs: [{
         path: diffPath,
         snapshotPath: "snapshot/app.ts",
@@ -290,6 +293,19 @@ describe("Live Diff body rendering", () => {
     await act(async () => renderer.unmount());
   });
 
+  test("an empty or metadata-only fetched body is not mistaken for a visible diff", async () => {
+    for (const bodyText of ["", "diff --git a/src/app.ts b/src/app.ts\nindex abc..def 100644"]) {
+      const renderer = await mountLiveDiff(fileBody({ pages: [bodyText], loading: false }));
+      const diff = renderer.root.findByProps({ "data-live-diff-tab": "true" });
+      const text = textContent(diff);
+      expect(text).toContain("1 file changed");
+      expect(text).toContain("2 changed lines");
+      expect(renderer.root.findByProps({ "data-git-diff-load-file": diffPath })).toBeDefined();
+      expect(renderer.root.findAllByProps({ "data-git-diff-view": "live-diff" })).toHaveLength(0);
+      await act(async () => renderer.unmount());
+    }
+  });
+
   test("a body refresh error stays visible beside the cached body", async () => {
     const loadFileBody = vi.fn(async () => {});
     const renderer = await mountLiveDiff(
@@ -303,6 +319,47 @@ describe("Live Diff body rendering", () => {
     expect(text).toContain("Body refresh failed");
     await act(async () => renderer.root.findByProps({ "data-git-diff-retry-file": diffPath }).props.onClick());
     expect(loadFileBody).toHaveBeenCalledWith(diffPath, undefined);
+    await act(async () => renderer.unmount());
+  });
+
+  test("switches the same Live Diff viewer between Git and session records without mixing them", async () => {
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    const code = createCodeModeStore("live-diff-selector-test");
+    const gitDiff = {
+      scopeKind: "all" as const, view: "uncommitted" as const, diff: cachedPatch,
+      fileIndex: [{
+        path: diffPath, status: "modified", addedLines: 1, removedLines: 1,
+        summary: "git diff", bodyOmitted: false, contentAvailable: true, contentComplete: true,
+      }],
+    };
+    code.setState({
+      gitDiff,
+      loadGitDiff: vi.fn(async () => {}),
+      appliedDiffs: [{
+        path: "history.md", snapshotPath: "snapshot/history.md",
+        added: 5, removed: 0, appliedAt: "2026-10-18", existed: false, turnId: "task-a",
+      }],
+    });
+    preview.applied.mockResolvedValue({ path: "history.md", diff: "", missing: false, truncated: false });
+    const chat = createChatHistoryStore();
+    let renderer!: ReturnType<typeof create>;
+    await act(async () => {
+      renderer = create(<ChatHistoryStoreProvider store={chat}>
+        <CodeModeStoreProvider store={code}><LiveDiffPanel /></CodeModeStoreProvider>
+      </ChatHistoryStoreProvider>);
+    });
+    expect(renderer.root.findAllByProps({ "data-live-diff-git-file": diffPath })).toHaveLength(1);
+    expect(renderer.root.findAllByProps({ "data-live-diff-applied-file": "history.md" })).toHaveLength(0);
+    expect(renderer.root.findByProps({ "data-live-diff-view-header": "true" }).props.className)
+      .toContain("pt-1.5"); // Keep the focused select ring inside the scroll viewport.
+    const selector = renderer.root.findByProps({ "aria-label": "Diff view" });
+    await act(async () => selector.props.onChange({ currentTarget: { value: "session" } }));
+    expect(code.getState().diffView).toBe("session");
+    expect(renderer.root.findAllByProps({ "data-live-diff-git-file": diffPath })).toHaveLength(0);
+    expect(renderer.root.findAllByProps({ "data-live-diff-applied-file": "history.md" })).toHaveLength(1);
+    await act(async () => selector.props.onChange({ currentTarget: { value: "staged" } }));
+    expect(renderer.root.findAllByProps({ "data-live-diff-applied-file": "history.md" })).toHaveLength(0);
+    expect(renderer.root.findByProps({ "aria-label": "Diff view" }).props.value).toBe("staged");
     await act(async () => renderer.unmount());
   });
 });

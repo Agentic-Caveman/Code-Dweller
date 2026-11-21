@@ -10,6 +10,7 @@ import {
   codeModeGetWorkspaceRoot,
   codeModePendingDiffs,
   codeModeReadWorkspaceFile,
+  codeModeReadOutputArtifact,
   codeModeRegisterPendingDiff,
   codeModeRejectDiff,
   codeModeSetEditPolicy,
@@ -22,11 +23,13 @@ import {
   codeModeWorkspaceGitCheckoutBranch,
   codeModeWorkspaceGitCreateAndCheckoutBranch,
   codeModeWorkspaceGitDiff,
+  codeModeWorkspaceGitRecentCommits,
   codeModeWorkspaceGitStatus,
   codeModeWorkspaceTree,
   type AppliedDiff,
   type EditPolicy,
   type GitDiffScopeInput,
+  type GitRecentCommit,
   type PendingDiff,
   type WorkspaceGitBranches,
   type WorkspaceGitDiff,
@@ -37,11 +40,14 @@ import {
 } from "../ipc/codeMode";
 import type { ExecutionEvent } from "../ipc/executionStream";
 import { gitDiffScopeForSelection, parseGitDiffFiles } from "../lib/gitDiffModel";
+import { isSessionDiffView, type DiffView } from "../lib/diffView";
 import { performBranchAction } from "../lib/gitBranchModel";
 import { createRefreshQueue } from "../lib/refreshQueue";
 import { parseSourceReference } from "../lib/sourceReference";
 import { sameWorkspacePath } from "../lib/workspacePathIdentity";
 import { findChatHistoryStore } from "./chatHistoryStore";
+import { planProjectionForSession, usePlanArtifactStore } from "./planArtifactStore";
+import { absoluteArtifactPath, isDocumentDeliverable, pathIdentity } from "../lib/deliverableArtifacts";
 import { listen } from "@tauri-apps/api/event";
 
 const TREE_CHANGED_EVENT = "codeModeTreeChanged";
@@ -94,8 +100,10 @@ function gitFileSourceIdentity(file: WorkspaceGitDiffFile | undefined, headOid: 
   ]);
 }
 
-function gitDiffMatchesRequest(gitDiff: WorkspaceGitDiff | null, request: GitDiffScopeInput): boolean {
+function gitDiffMatchesRequest(gitDiff: WorkspaceGitDiff | null, request: GitDiffScopeInput, view: DiffView, commitOid: string | null): boolean {
   if (!gitDiff) return false;
+  if ((gitDiff.view ?? "uncommitted") !== view) return false;
+  if (view === "committed" && (gitDiff.commitOid ?? null) !== commitOid) return false;
   if (request.kind === "all") return gitDiff.scopeKind === "all";
   return gitDiff.scopeKind === request.kind && gitDiff.path === request.path;
 }
@@ -149,8 +157,18 @@ interface CodeModeStore {
   activeFileContent: string;
   activeFilePreview: WorkspaceFileContent | null;
   activeFileObservation: ObservedFileRead | null;
+  /** 0-based original-file line offset for a bounded, authorized citation read. */
+  activeCitationLineOffset: number;
+  activeCitationPath: string | null;
   observedReads: Record<string, ObservedFileRead>;
   diffScope: DiffScope;
+  diffView: DiffView;
+  setDiffView: (view: DiffView) => void;
+  gitCommitOid: string | null;
+  gitCommits: GitRecentCommit[];
+  gitCommitError: string | null;
+  setGitCommitOid: (oid: string) => void;
+  loadGitCommits: () => Promise<void>;
   /** Monotonic per instance: only this session's later request supersedes it. */
   gitDiffRequestSequence: number;
   gitDiff: WorkspaceGitDiff | null;
@@ -208,6 +226,8 @@ interface CodeModeStore {
   /** Re-read this session's applied-diff ledger from the backend. */
   refreshAppliedDiffs: () => Promise<void>;
   selectFile: (path: string) => Promise<void>;
+  selectCitationPreview: (preview: WorkspaceFileContent, lineOffset: number) => void;
+  showCitationError: (path: string, message: string) => void;
   recordObservedRead: (event: ExecutionEvent) => void;
   registerPendingDiff: (path: string, newContent: string) => Promise<PendingDiff>;
   acceptDiff: (path: string) => Promise<void>;
@@ -504,8 +524,14 @@ export function createCodeModeStore(initialSessionId: string | null = null): Cod
   activeFileContent: "",
   activeFilePreview: null,
   activeFileObservation: null,
+  activeCitationLineOffset: 0,
+  activeCitationPath: null,
   observedReads: {},
   diffScope: null,
+  diffView: "uncommitted",
+  gitCommitOid: null,
+  gitCommits: [],
+  gitCommitError: null,
   gitDiff: null,
   gitFileBodies: {},
   diffComments: [],
@@ -531,6 +557,39 @@ export function createCodeModeStore(initialSessionId: string | null = null): Cod
     set({ diffScope: scope });
     void get().loadGitDiff(scope);
   },
+  setDiffView: (view) => {
+    if (get().diffView === view) return;
+    bodyRequests.clear();
+    set((state) => ({
+      diffView: view,
+      gitDiffRequestSequence: state.gitDiffRequestSequence + 1,
+      gitDiff: null,
+      gitFileBodies: {},
+      gitDiffError: null,
+      gitDiffLoading: false,
+    }));
+    if (!isSessionDiffView(view)) void get().loadGitDiff();
+    if (view === "committed") void get().loadGitCommits();
+  },
+  setGitCommitOid: (oid) => {
+    if (oid && !get().gitCommits.some((item) => item.oid === oid)) return;
+    const resolved = oid || null;
+    if (get().gitCommitOid === resolved) return;
+    bodyRequests.clear();
+    set((state) => ({ gitCommitOid: resolved, gitDiff: null, gitFileBodies: {}, gitDiffRequestSequence: state.gitDiffRequestSequence + 1 }));
+    if (get().diffView === "committed") void get().loadGitDiff();
+  },
+  loadGitCommits: async () => {
+    const sessionId = get().sessionId;
+    if (!sessionId || !get().workspaceRoot || get().tree?.branch === "") return;
+    try {
+      const gitCommits = await codeModeWorkspaceGitRecentCommits(sessionId);
+      if (get().sessionId !== sessionId) return;
+      set({ gitCommits, gitCommitError: null });
+    } catch (error) {
+      if (get().sessionId === sessionId) set({ gitCommitError: errorText(error) });
+    }
+  },
 
   loadGitDiff: async (scope = get().diffScope) => {
     await get().loadGitDiffPage(gitDiffScopeForSelection(scope));
@@ -538,7 +597,12 @@ export function createCodeModeStore(initialSessionId: string | null = null): Cod
 
   loadGitDiffPage: async (request, cursor = null) => {
     const sessionId = get().sessionId;
-    if (!get().workspaceRoot) {
+    const view = get().diffView;
+    if (isSessionDiffView(view)) return;
+    const commitOid = view === "committed" ? get().gitCommitOid : null;
+    // A project need not be a Git repository. Its files and edit ledger still
+    // work; no passive Git-diff request (or error) is appropriate until init/clone.
+    if (!get().workspaceRoot || get().tree?.branch === "") {
       bodyRequests.clear();
       set((state) => ({
         gitDiffRequestSequence: state.gitDiffRequestSequence + 1,
@@ -554,15 +618,18 @@ export function createCodeModeStore(initialSessionId: string | null = null): Cod
     const requestSequence = get().gitDiffRequestSequence + 1;
     set({ gitDiffRequestSequence: requestSequence });
     const workspaceRoot = get().workspaceRoot;
-    const previous = gitDiffMatchesRequest(get().gitDiff, request) ? get().gitDiff : null;
+    const previous = gitDiffMatchesRequest(get().gitDiff, request, view, commitOid) ? get().gitDiff : null;
     if (!previous) bodyRequests.clear();
     set({ gitDiff: previous, gitDiffLoading: true, gitDiffError: null, ...(!previous ? { gitFileBodies: {} } : {}) });
     try {
-      const gitDiff = await codeModeWorkspaceGitDiff(request, { cursor }, sessionId);
-      if (requestSequence !== get().gitDiffRequestSequence || get().workspaceRoot !== workspaceRoot || get().sessionId !== sessionId) return;
+      const gitDiff = await codeModeWorkspaceGitDiff(request, { cursor, view, commitOid }, sessionId);
+      if (requestSequence !== get().gitDiffRequestSequence || get().workspaceRoot !== workspaceRoot || get().sessionId !== sessionId || get().diffView !== view || (view === "committed" && get().gitCommitOid !== commitOid)) return;
+      if ((gitDiff.view ?? "uncommitted") !== view || (view === "committed" && (gitDiff.commitOid ?? null) !== commitOid)) {
+        throw new Error("Git diff response did not match the selected view. Reload the workspace.");
+      }
       applyGitDiff(gitDiff);
     } catch (error) {
-      if (requestSequence !== get().gitDiffRequestSequence || get().workspaceRoot !== workspaceRoot || get().sessionId !== sessionId) return;
+      if (requestSequence !== get().gitDiffRequestSequence || get().workspaceRoot !== workspaceRoot || get().sessionId !== sessionId || get().diffView !== view || (view === "committed" && get().gitCommitOid !== commitOid)) return;
       set({ gitDiff: previous, gitDiffLoading: false, gitDiffError: errorText(error) });
     }
   },
@@ -582,6 +649,9 @@ export function createCodeModeStore(initialSessionId: string | null = null): Cod
 
   loadGitFileBody: async (path, cursor = null) => {
     const sessionId = get().sessionId;
+    const view = get().diffView;
+    if (isSessionDiffView(view)) return;
+    const commitOid = view === "committed" ? get().gitCommitOid : null;
     const workspaceRoot = get().workspaceRoot;
     if (!workspaceRoot) return;
     const existing = get().gitFileBodies[path];
@@ -633,11 +703,14 @@ export function createCodeModeStore(initialSessionId: string | null = null): Cod
       }));
     const bodyRequest = { sourceIdentity };
     bodyRequests.set(path, bodyRequest);
-    const isCurrent = () => get().workspaceRoot === workspaceRoot && get().sessionId === sessionId && bodyRequests.get(path) === bodyRequest;
+    const isCurrent = () => get().workspaceRoot === workspaceRoot && get().sessionId === sessionId && get().diffView === view && (view !== "committed" || get().gitCommitOid === commitOid) && bodyRequests.get(path) === bodyRequest;
     patch({ loading: true, error: null, nextCursor: null });
     try {
-      const response = await codeModeWorkspaceGitDiff({ kind: "file", path }, { cursor }, sessionId);
+      const response = await codeModeWorkspaceGitDiff({ kind: "file", path }, { cursor, view, commitOid }, sessionId);
       if (!isCurrent()) return;
+      if ((response.view ?? "uncommitted") !== view || (view === "committed" && (response.commitOid ?? null) !== commitOid)) {
+        throw new Error("Git diff file response belongs to another view.");
+      }
       const responseIdentity = gitFileSourceIdentity(response.fileIndex?.find((file) => file.path === path), response.headOid);
       if (sourceIdentity !== null && responseIdentity !== sourceIdentity) {
         throw new Error("File changed while loading changes. Refresh the diff to try again.");
@@ -673,7 +746,7 @@ export function createCodeModeStore(initialSessionId: string | null = null): Cod
       try {
         const gitStatus = await codeModeWorkspaceGitStatus(sessionId);
         if (!current()) return;
-        set({ gitStatus, gitStatusError: null, gitBranchError: null });
+        set({ gitStatus, gitStatusError: null, gitBranchError: null, ...(gitStatus === null ? { gitBranches: null } : {}) });
       } catch (error) {
         if (!current()) return;
         set({ gitStatus: null, gitStatusError: errorText(error), gitBranchError: errorText(error) });
@@ -719,9 +792,10 @@ export function createCodeModeStore(initialSessionId: string | null = null): Cod
       set({ gitBranchLoading: false, gitBranchError: result.error });
       throw new Error(result.error);
     }
-    set({ gitStatus: result.status });
+    set({ gitStatus: result.status, gitCommitOid: null, gitCommits: [], gitCommitError: null });
     try {
       await get().refresh();
+      if (get().diffView === "committed") void get().loadGitCommits();
       set({ gitBranchLoading: false, gitBranchError: null });
     } catch (error) {
       set({ gitBranchLoading: false, lastError: errorText(error) });
@@ -744,9 +818,10 @@ export function createCodeModeStore(initialSessionId: string | null = null): Cod
       set({ gitBranchLoading: false, gitBranchError: result.error });
       throw new Error(result.error);
     }
-    set({ gitStatus: result.status });
+    set({ gitStatus: result.status, gitCommitOid: null, gitCommits: [], gitCommitError: null });
     try {
       await get().refresh();
+      if (get().diffView === "committed") void get().loadGitCommits();
       set({ gitBranchLoading: false, gitBranchError: null });
     } catch (error) {
       set({ gitBranchLoading: false, lastError: errorText(error) });
@@ -780,6 +855,9 @@ export function createCodeModeStore(initialSessionId: string | null = null): Cod
           activeFileObservation: null,
           observedReads: {},
           diffScope: null,
+          gitCommitOid: null,
+          gitCommits: [],
+          gitCommitError: null,
           gitDiff: null,
           gitFileBodies: {},
           diffComments: [],
@@ -828,6 +906,9 @@ export function createCodeModeStore(initialSessionId: string | null = null): Cod
           activeFileObservation: null,
           observedReads: {},
           diffScope: null,
+          gitCommitOid: null,
+          gitCommits: [],
+          gitCommitError: null,
           gitDiff: null,
           gitFileBodies: {},
           diffComments: [],
@@ -878,6 +959,7 @@ export function createCodeModeStore(initialSessionId: string | null = null): Cod
         workspaceRoot,
         dialogAvailable: rootState.dialogAvailable,
         diffScope: null,
+        ...(unchangedRoot ? {} : { gitCommitOid: null, gitCommits: [], gitCommitError: null }),
         gitDiff: null,
         gitFileBodies: {},
         diffComments: [],
@@ -1024,6 +1106,7 @@ export function createCodeModeStore(initialSessionId: string | null = null): Cod
 
   selectFile: async (path) => {
     const cleanPath = parseSourceReference(path)?.path ?? path;
+    set({ activeCitationLineOffset: 0, activeCitationPath: null });
     const observed = get().observedReads[cleanPath];
     if (observed) {
       set({
@@ -1040,6 +1123,53 @@ export function createCodeModeStore(initialSessionId: string | null = null): Cod
       const file = await codeModeReadWorkspaceFile(cleanPath, get().sessionId);
       set({ activeFilePath: file.path, activeFileContent: file.content, activeFilePreview: file, activeFileObservation: null, codeFocusLine: null, lastError: null });
     } catch (error) {
+      // A Just Chatting session has no project root, but a generated report
+      // under the app output area is still a readable session-owned artifact.
+      // Use the separate backend-authorized artifact reader ONLY for an
+      // already registered document, never for an arbitrary model-supplied
+      // absolute path. This also supports Files' explicit Open action.
+      const ownerSessionId = get().sessionId;
+      const identity = pathIdentity(cleanPath);
+      const ownerArtifacts = ownerSessionId
+        ? planProjectionForSession(usePlanArtifactStore.getState(), ownerSessionId)
+        : null;
+      const created = new Set((ownerArtifacts?.createdPaths ?? []).map(pathIdentity));
+      const matchingDocuments = ownerArtifacts
+        ? ownerArtifacts.deliverables
+            .filter((artifact) =>
+              isDocumentDeliverable(artifact) &&
+              absoluteArtifactPath(artifact.path) &&
+              // Prose alone can register a suggested path as a tab. It must
+              // never grant this rootless workspace file-reader fallback.
+              created.has(pathIdentity(artifact.path)) &&
+              (pathIdentity(artifact.path) === identity ||
+                (!absoluteArtifactPath(cleanPath) && pathIdentity(artifact.path).endsWith(`/${identity}`)))
+            )
+        : [];
+      if (ownerSessionId && matchingDocuments.length === 1) {
+        try {
+          const artifact = await codeModeReadOutputArtifact(matchingDocuments[0].path, ownerSessionId);
+          set({
+            activeFilePath: artifact.path,
+            activeFileContent: artifact.content,
+            activeFilePreview: artifact,
+            activeFileObservation: null,
+            codeFocusLine: null,
+            lastError: null,
+          });
+          return;
+        } catch (artifactError) {
+          set({
+            activeFilePath: cleanPath,
+            activeFileContent: "",
+            activeFilePreview: null,
+            activeFileObservation: null,
+            codeFocusLine: null,
+            lastError: errorText(artifactError),
+          });
+          return;
+        }
+      }
       const pending = get().pendingDiffs.find((diff) => diff.path === cleanPath);
       set({
         activeFilePath: cleanPath,
@@ -1051,6 +1181,27 @@ export function createCodeModeStore(initialSessionId: string | null = null): Cod
     }
   },
 
+  selectCitationPreview: (preview, lineOffset) => set({
+    activeFilePath: preview.path,
+    activeFileContent: preview.content,
+    activeFilePreview: { ...preview, readOnly: true },
+    activeFileObservation: null,
+    activeCitationLineOffset: Math.max(0, Math.floor(lineOffset)),
+    activeCitationPath: preview.path,
+    codeFocusLine: null,
+    lastError: null,
+  }),
+  showCitationError: (path, message) => set({
+    activeFilePath: path,
+    activeFileContent: "",
+    activeFilePreview: null,
+    activeFileObservation: null,
+    activeCitationLineOffset: 0,
+    activeCitationPath: null,
+    codeFocusLine: null,
+    lastError: message,
+  }),
+
   recordObservedRead: (event) => {
     const sessionId = get().sessionId;
     if (event.sessionId && event.sessionId !== sessionId) return;
@@ -1061,7 +1212,7 @@ export function createCodeModeStore(initialSessionId: string | null = null): Cod
     const observed = recordFromExecutionEvent(event, get().tree?.root ?? get().workspaceRoot);
     const gitState = gitStateFromCodeModeEvent(event);
     if (!observed && !gitState) return;
-    if (gitState?.gitDiff) {
+    if (gitState?.gitDiff && get().diffView === "uncommitted") {
       set((state) => ({ gitDiffRequestSequence: state.gitDiffRequestSequence + 1 }));
       applyGitDiff(gitState.gitDiff);
     } else if (gitState) set(gitState);
@@ -1077,15 +1228,10 @@ export function createCodeModeStore(initialSessionId: string | null = null): Cod
       ) {
         return {};
       }
-      const observedReads = { ...state.observedReads, [observed.path]: observed };
-      return {
-        observedReads,
-        activeFilePath: observed.path,
-        activeFileContent: observed.content,
-        activeFilePreview: previewFromObservation(observed),
-        activeFileObservation: observed,
-        lastError: null,
-      };
+      // Agent reads provide evidence for explicit file selection. They must
+      // not navigate the user's Files viewer or replace its current preview.
+      // selectFile() uses these observations when the user opens that path.
+      return { observedReads: { ...state.observedReads, [observed.path]: observed } };
     });
   },
 

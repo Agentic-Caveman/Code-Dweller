@@ -35,3 +35,17 @@ test("a restored panel can resolve its main owner from the catalog without query
   expect(names.get("parent")).toBe("CAVEMAN 1");
   expect(resolveOwners).not.toHaveBeenCalled();
 });
+
+test("Pulse browser and artifacts never request Main/Subagent rosters, including before snapshot hydration", async () => {
+  const pulse = "sess-pulse-0740574e-5f31-4463-8d9e-8c5f49105a6d";
+  const surfaces = [
+    { id: "main", kind: "main" as const, title: "Main", resourceId: "ordinary-main" },
+    { id: `${pulse}:browser`, kind: "browser" as const, title: "Browser", ownerSessionId: pulse },
+    { id: `${pulse}:artifacts`, kind: "artifacts" as const, title: "Artifacts", ownerSessionId: pulse },
+  ];
+  for (let update = 0; update < 100; update += 1) {
+    await resolveWorkstationSurfaceRunOwners(surfaces, {}, new Map(), new Map(), update === 0 ? new Set() : new Set([pulse]));
+  }
+  expect(listCatalog).not.toHaveBeenCalled();
+  expect(resolveOwners).not.toHaveBeenCalled();
+});

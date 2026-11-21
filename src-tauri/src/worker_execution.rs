@@ -11,6 +11,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Condvar, Mutex, OnceLock};
 use uuid::Uuid;
 
+pub(crate) mod background_writes;
+pub(crate) mod background_handoff;
+
 #[derive(Debug, Clone)]
 struct PendingBackgroundPromotion {
     paths: crate::paths::CodeDwellerPaths,
@@ -901,6 +904,477 @@ fn contract_containment_grants_checked(
     Ok(())
 }
 
+/// Contract every already-issued worker ACE under a just-revoked additional
+/// writable location, immediately — not at the owner's next launch.
+///
+/// Revoking the store alone leaves running native workers holding real
+/// Windows ACEs on the revoked tree until their next launch re-reconciles.
+/// The user's revocation must be total, so this walks every durable
+/// containment identity, and for each owner whose recorded grants include a
+/// path under the revoked root AND whose CURRENT authoritative capability set
+/// no longer includes it, performs a checked revoke-then-verify contraction
+/// of exactly those grants. An owner whose current set still includes the
+/// root (it is authorized through a different capability source) keeps its
+/// ACE — that is not a stale grant.
+///
+/// On contraction failure the owner is quarantined by the checked contraction
+/// itself; delegated-run owners are additionally paused durably
+/// (`stop_worker_workspace`) so a running process cannot keep using authority
+/// that could not be proven revoked. The returned error is actionable: it
+/// names every affected owner and the recovery path (restart reconciliation
+/// completes or quarantines the pending mutation before any new admission).
+pub(crate) fn contract_revoked_additional_root_immediately(
+    paths: &crate::paths::CodeDwellerPaths,
+    revoked_root: &str,
+) -> Result<(), String> {
+    // Comparison identities are normalized (path_safety::normalize): granted
+    // paths are stored normalized and `is_within` requires BOTH sides
+    // normalized — it does not normalize internally. A display-form root
+    // would silently match nothing: a silent no-op that claims the
+    // revocation complete. Production passes the canonicalized store
+    // identity; normalizing here makes that contract explicit and keeps the
+    // raw-path test fixture honest.
+    let revoked_root = crate::path_safety::normalize(revoked_root);
+    let revoked_root = revoked_root.as_str();
+    let identities_dir = containment_identities_root(paths);
+    let entries = match fs::read_dir(&identities_dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(format!(
+                "enumerate worker containment identities for revocation of {revoked_root}: {error}"
+            ))
+        }
+    };
+    let mut failures: Vec<String> = Vec::new();
+    let mut pause_ids: Vec<String> = Vec::new();
+    let _guard = containment_identity_lock()?;
+    for entry in entries {
+        // A per-entry enumeration error is not a skippable record: it may be
+        // an identity this revocation cannot see. Report it instead of
+        // claiming the revocation complete.
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                failures.push(format!(
+                    "enumerate worker containment identities for revocation of {revoked_root}: {error}"
+                ));
+                continue;
+            }
+        };
+        let path = entry.path();
+        if path.extension().and_then(|name| name.to_str()) != Some("json") {
+            continue;
+        }
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                failures.push(format!(
+                    "read containment identity {}: {error}",
+                    path.display()
+                ));
+                continue;
+            }
+        };
+        let identity: WorkerContainmentIdentity = match serde_json::from_slice(&bytes) {
+            Ok(identity) => identity,
+            Err(error) => {
+                // A malformed record may still name live grants this
+                // revocation cannot see. Never silently skip it and claim
+                // the revocation complete.
+                failures.push(format!(
+                    "decode containment identity {}: {error}",
+                    path.display()
+                ));
+                continue;
+            }
+        };
+        // Only owners whose recorded grants reach under the revoked root are
+        // concerned by this revocation at all.
+        let concerned = identity
+            .granted_paths
+            .iter()
+            .any(|granted| crate::path_safety::is_within(granted, revoked_root));
+        if !concerned {
+            continue;
+        }
+        let current = match crate::workspace_assignment::resolve_execution_assignment(
+            paths,
+            &identity.run_session_id,
+        ) {
+            Ok(current) => current,
+            Err(error) => {
+                // The owner's authority can no longer be proven: fail closed
+                // by pausing the run (after the lock is released) and
+                // reporting, never by leaving an unprovable grant in force.
+                pause_ids.push(identity.run_session_id.clone());
+                failures.push(format!(
+                    "owner {} authority unavailable during revocation of {revoked_root}: {error:?}",
+                    identity.run_session_id
+                ));
+                continue;
+            }
+        };
+        // The desired set comes from the production containment reconcile
+        // origin: it includes the workspace cache root alongside the source
+        // scope, so a granted cache root is never misread as stale here.
+        let authorization =
+            match crate::workspace_assignment::WorkspaceGrantAuthorization::for_execution_containment(
+                paths,
+                &current,
+            ) {
+                Ok(authorization) => authorization,
+                Err(error) => {
+                    pause_ids.push(identity.run_session_id.clone());
+                    failures.push(format!(
+                        "owner {} authorization unavailable during revocation of {revoked_root}: {error:?}",
+                        identity.run_session_id
+                    ));
+                    continue;
+                }
+            };
+        // Reconcile exactly the desired grant set: a granted path stays when
+        // it lies within any CURRENTLY authorized root, so siblings and the
+        // workspace scopes are preserved even when they sit inside the
+        // revoked root's span, and a still-authorized child of the revoked
+        // root keeps its grant while the rest of the revoked span is
+        // contracted.
+        let desired_roots = authorization.grantable_roots().to_vec();
+        let current_paths = identity.granted_paths.clone();
+        let Some(to_remove) =
+            revocation_removal_plan(&current_paths, &desired_roots, revoked_root)
+        else {
+            continue;
+        };
+        if to_remove.is_empty() {
+            // Concerned, but every grant is still authorized: nothing to
+            // contract, and no churn.
+            continue;
+        }
+        let mut mutable_identity = identity;
+        let reason = format!("additional writable location {revoked_root} revoked by the user");
+        if let Err(error) = contract_containment_grants_checked(
+            paths,
+            &mut mutable_identity,
+            &current_paths,
+            &to_remove,
+            &[],
+            &reason,
+            &authorization,
+        ) {
+            // Contraction unproven: the checked contraction quarantined the
+            // owner. The delegated run is paused after the lock is released.
+            pause_ids.push(mutable_identity.run_session_id.clone());
+            failures.push(format!(
+                "owner {}: {error}",
+                mutable_identity.run_session_id
+            ));
+        }
+    }
+    // Release the containment-identity lock BEFORE the pause phase. The guard
+    // above is a named binding that would otherwise live until the end of the
+    // function, and a pause callback that re-enters containment machinery
+    // would self-deadlock on the non-reentrant lock. The explicit drop IS the
+    // scoping fix; the behavioral test
+    // `revocation_pause_callback_can_acquire_the_containment_identity_lock`
+    // proves a callback can acquire the lock here.
+    drop(_guard);
+    for run_session_id in &pause_ids {
+        if let Err(error) = pause_revocation_owner(paths, run_session_id) {
+            failures.push(format!("owner {run_session_id}: {error}"));
+        }
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "revocation of {revoked_root} could not be proven complete for every running owner; \
+             affected owners are quarantined (delegated runs paused) and restart reconciliation \
+             must finish or quarantine the recorded pending mutations before any new admission: {}",
+            failures.join("; ")
+        ))
+    }
+}
+
+/// Durably pause a delegated run whose revoked authority could not be
+/// contracted, so a live process cannot keep exercising unproven authority.
+/// A Main session has no worker workspace to pause; its in-process tool gates
+/// already read the store at call time, so `Ok(())` is correct there.
+fn pause_delegated_run_for_revocation(
+    paths: &crate::paths::CodeDwellerPaths,
+    run_session_id: &str,
+) -> Result<(), String> {
+    match crate::sessions::read_agent_run(paths, run_session_id) {
+        Ok(Some(_)) => crate::worker_workspace::stop_worker_workspace(paths, run_session_id)
+            .map_err(|error| format!("durable pause failed: {error:?}")),
+        // Not a delegated run (or the record is unreadable): nothing to pause.
+        Ok(None) | Err(_) => Ok(()),
+    }
+}
+
+/// Test-only seam for the revocation pause phase. When installed, the pause
+/// phase invokes this callback instead of the production pause, so a test can
+/// prove the containment-identity lock is RELEASED before the callback runs:
+/// a callback that acquires that lock self-deadlocks under the pre-fix
+/// function-scoped guard, and completes under the explicit-drop scoping.
+#[cfg(test)]
+static TEST_PAUSE_CALLBACK: std::sync::LazyLock<
+    Mutex<Option<Box<dyn Fn(&crate::paths::CodeDwellerPaths, &str) -> Result<(), String> + Send>>>,
+> = std::sync::LazyLock::new(|| Mutex::new(None));
+
+/// Dispatch one revocation pause. Test builds honor the seam; production
+/// builds pause through the durable worker-workspace path directly.
+#[cfg(test)]
+fn pause_revocation_owner(
+    paths: &crate::paths::CodeDwellerPaths,
+    run_session_id: &str,
+) -> Result<(), String> {
+    if let Ok(hook) = TEST_PAUSE_CALLBACK.lock() {
+        if let Some(callback) = hook.as_ref() {
+            return callback(paths, run_session_id);
+        }
+    }
+    pause_delegated_run_for_revocation(paths, run_session_id)
+}
+
+/// Dispatch one revocation pause. Production builds pause through the durable
+/// worker-workspace path directly.
+#[cfg(not(test))]
+fn pause_revocation_owner(
+    paths: &crate::paths::CodeDwellerPaths,
+    run_session_id: &str,
+) -> Result<(), String> {
+    pause_delegated_run_for_revocation(paths, run_session_id)
+}
+
+/// Compute the exact contraction a revocation owes one containment owner.
+///
+/// `granted_paths` are the ACEs the owner currently holds; `desired_roots`
+/// are the owner's CURRENT authoritative grantable roots. A granted path
+/// stays when it lies within (or equals) some desired root, so siblings and
+/// the current workspace scopes are preserved even when they sit inside the
+/// revoked root's span; everything else is removed — including a revoked
+/// parent's span when only one of its children remains authorized.
+/// `None` means this revocation does not concern the owner at all (no
+/// granted path under the revoked root); an empty `Some` means the owner is
+/// concerned but every grant is still authorized, so there is nothing to
+/// contract.
+fn revocation_removal_plan(
+    granted_paths: &[String],
+    desired_roots: &[String],
+    revoked_root: &str,
+) -> Option<Vec<String>> {
+    let concerned = granted_paths
+        .iter()
+        .any(|granted| crate::path_safety::is_within(granted, revoked_root));
+    if !concerned {
+        return None;
+    }
+    Some(
+        granted_paths
+            .iter()
+            .filter(|granted| {
+                !desired_roots
+                    .iter()
+                    .any(|desired| crate::path_safety::is_within(granted, desired))
+            })
+            .cloned()
+            .collect(),
+    )
+}
+
+#[cfg(test)]
+mod revocation_removal_tests {
+    use super::*;
+
+    #[test]
+    fn revocation_removal_plan_preserves_a_still_authorized_child() {
+        let plan = revocation_removal_plan(
+            &[
+                r"E:\revoked".to_string(),
+                r"E:\revoked\kept-child".to_string(),
+                r"E:\workspace".to_string(),
+            ],
+            &[
+                r"E:\revoked\kept-child".to_string(),
+                r"E:\workspace".to_string(),
+            ],
+            r"E:\revoked",
+        )
+        .expect("the owner is concerned by the revoked root");
+        assert_eq!(
+            plan,
+            vec![r"E:\revoked".to_string()],
+            "the still-authorized child and the workspace scope must survive the contraction"
+        );
+    }
+
+    #[test]
+    fn revocation_removal_plan_removes_the_whole_revoked_span_when_no_child_remains() {
+        let plan = revocation_removal_plan(
+            &[
+                r"E:\revoked".to_string(),
+                r"E:\sibling".to_string(),
+                r"E:\workspace".to_string(),
+            ],
+            &[r"E:\sibling".to_string(), r"E:\workspace".to_string()],
+            r"E:\revoked",
+        )
+        .expect("the owner is concerned by the revoked root");
+        assert_eq!(
+            plan,
+            vec![r"E:\revoked".to_string()],
+            "the sibling and the workspace scope must survive; only the revoked span goes"
+        );
+    }
+
+    #[test]
+    fn revocation_removal_plan_ignores_owners_with_no_grant_under_the_revoked_root() {
+        assert!(
+            revocation_removal_plan(
+                &[r"E:\workspace".to_string()],
+                &[r"E:\workspace".to_string()],
+                r"E:\revoked",
+            )
+            .is_none(),
+            "an owner with no grant under the revoked root is not concerned"
+        );
+    }
+
+    #[test]
+    fn revocation_removal_plan_requests_no_churn_when_every_grant_stays_authorized() {
+        let plan = revocation_removal_plan(
+            &[r"E:\revoked\kept-child".to_string()],
+            &[r"E:\revoked\kept-child".to_string()],
+            r"E:\revoked",
+        )
+        .expect("the owner is concerned by the revoked root");
+        assert!(
+            plan.is_empty(),
+            "every grant is still authorized, so there is nothing to contract"
+        );
+    }
+
+    #[test]
+    fn revocation_reports_a_malformed_containment_identity_instead_of_silently_skipping() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = crate::paths::CodeDwellerPaths::from_roots(
+            temp.path().join("data"),
+            "test".to_string(),
+            temp.path().join("source"),
+        );
+        paths.ensure_directories().unwrap();
+        let dir = paths.data_root.join("worker-containment");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("broken.json"), b"{ not json").unwrap();
+        let error = contract_revoked_additional_root_immediately(&paths, r"E:\revoked")
+            .expect_err("a malformed identity record must not be silently skipped");
+        assert!(
+            error.contains("decode containment identity"),
+            "the revocation must name the malformed record: {error}"
+        );
+    }
+
+    #[test]
+    fn revocation_with_no_containment_identities_succeeds() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = crate::paths::CodeDwellerPaths::from_roots(
+            temp.path().join("data"),
+            "test".to_string(),
+            temp.path().join("source"),
+        );
+        paths.ensure_directories().unwrap();
+        assert!(
+            contract_revoked_additional_root_immediately(&paths, r"E:\revoked").is_ok(),
+            "no containment identities means nothing to contract"
+        );
+    }
+
+    /// Behavioral proof for the guard-lifetime fix: the pause phase runs AFTER
+    /// the containment-identity lock is released, so a pause callback that
+    /// acquires that lock completes instead of self-deadlocking. Under the
+    /// pre-fix function-scoped `let _guard` this test deadlocks and fails on
+    /// its channel timeout.
+    #[test]
+    fn revocation_pause_callback_can_acquire_the_containment_identity_lock() {
+        struct ResetHook;
+        impl Drop for ResetHook {
+            fn drop(&mut self) {
+                if let Ok(mut hook) = TEST_PAUSE_CALLBACK.lock() {
+                    *hook = None;
+                }
+            }
+        }
+        let _reset = ResetHook;
+
+        let temp = tempfile::tempdir().unwrap();
+        let paths = crate::paths::CodeDwellerPaths::from_roots(
+            temp.path().join("data"),
+            "test".to_string(),
+            temp.path().join("source"),
+        );
+        paths.ensure_directories().unwrap();
+        let revoked_root = temp.path().join("revoked-root");
+        std::fs::create_dir_all(&revoked_root).unwrap();
+        let identity = WorkerContainmentIdentity {
+            schema_version: CONTAINMENT_IDENTITY_SCHEMA_VERSION,
+            run_session_id: "sess-deadlock-probe".to_string(),
+            workspace_sid: "S-1-5-90000-deadlock-probe".to_string(),
+            granted_paths: vec![crate::path_safety::normalize(
+                &revoked_root.to_string_lossy(),
+            )],
+            workspace_id: None,
+            workspace_incarnation: None,
+            assignment_revision: None,
+            pending_acl_mutation: None,
+            private_git_metadata: None,
+            quarantined: false,
+            created_at: crate::worker_workspace::now_stamp_public(),
+        };
+        let identities_dir = containment_identities_root(&paths);
+        std::fs::create_dir_all(&identities_dir).unwrap();
+        std::fs::write(
+            identities_dir.join("sess-deadlock-probe.json"),
+            serde_json::to_vec_pretty(&identity).unwrap(),
+        )
+        .unwrap();
+
+        let callback_ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = std::sync::Arc::clone(&callback_ran);
+        *TEST_PAUSE_CALLBACK.lock().unwrap() = Some(Box::new(move |_paths, _run_session_id| {
+            // The property under test: acquiring the containment-identity lock
+            // from the pause callback must succeed. Under the pre-fix scoping
+            // the revocation still held the lock here and this self-deadlocks.
+            let _guard = containment_identity_lock().map_err(|error| format!("lock: {error}"))?;
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }));
+
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let thread_paths = paths.clone();
+        let revoked = revoked_root.to_string_lossy().to_string();
+        std::thread::spawn(move || {
+            let result = contract_revoked_additional_root_immediately(&thread_paths, &revoked);
+            let _ = sender.send(result);
+        });
+
+        let result = receiver
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect(
+                "revocation deadlocked: the pause callback could not acquire the containment identity lock (guard scope regressed)",
+            );
+        // The probe owner has no session record, so its authority is
+        // unprovable: the revocation reports that failure AND still ran the
+        // pause callback with the lock released.
+        let error = result.expect_err("an unresolvable owner must be reported");
+        assert!(error.contains("authority unavailable"), "{error}");
+        assert!(
+            callback_ran.load(std::sync::atomic::Ordering::SeqCst),
+            "the pause callback must have run and acquired the containment identity lock"
+        );
+    }
+}
+
 fn cleanup_private_git_metadata_unlocked(
     paths: &crate::paths::CodeDwellerPaths,
     identity: &mut WorkerContainmentIdentity,
@@ -1202,10 +1676,11 @@ pub(crate) fn acquire_private_git_metadata_access(
     };
     let assignment = crate::workspace_assignment::resolve_execution_assignment(paths, session_id)
         .map_err(|error| format!("private Git assignment unavailable: {error:?}"))?;
-    if assignment.placement != crate::workspace_assignment::WorkspacePlacement::PrivateChild {
+    if !matches!(assignment.placement, crate::workspace_assignment::WorkspacePlacement::PrivateChild
+        | crate::workspace_assignment::WorkspacePlacement::MainIsolated) {
         return Ok(false);
     }
-    if assignment.source_access != crate::workspace_assignment::SourceAccess::ReadWrite
+    if (write_objects && assignment.source_access != crate::workspace_assignment::SourceAccess::ReadWrite)
         || assignment.workspace.workspace_id != launch.workspace_id
         || assignment.workspace.incarnation != launch.workspace_incarnation
         || assignment.assignment_revision != launch.assignment_revision
@@ -1213,16 +1688,37 @@ pub(crate) fn acquire_private_git_metadata_access(
     {
         return Err("private Git launch no longer matches its authoritative assignment".to_string());
     }
-    let meta = crate::worker_workspace::load_meta(paths, session_id)?
-        .ok_or_else(|| "private Git workspace metadata is missing".to_string())?;
-    if crate::path_safety::normalize(&meta.worktree_path)
+    let (repo_root, worktree_path) = if assignment.placement == crate::workspace_assignment::WorkspacePlacement::MainIsolated {
+        let main = crate::workspace_assignment::find_managed_main_record(paths, session_id)
+            .map_err(|error| format!("managed Main Git record unavailable: {error:?}"))?
+            .ok_or("managed Main Git workspace is missing")?;
+        if main.workspace_id != launch.workspace_id || main.incarnation != launch.workspace_incarnation
+            || main.managed_owner_session_id.as_deref() != Some(session_id) {
+            return Err("managed Main Git workspace identity changed".into());
+        }
+        let parent = main.parent_workspace.as_ref().ok_or("managed Main Git parent is missing")?;
+        let source = crate::workspace_assignment::load_workspace_record(paths, &parent.workspace_id)
+            .map_err(|error| format!("managed Main Git parent unavailable: {error:?}"))?
+            .ok_or("managed Main Git parent record is missing")?;
+        if source.incarnation != parent.incarnation {
+            return Err("managed Main Git parent incarnation changed".into());
+        }
+        let target = crate::worker_workspace::resolve_run_target_binding(&source.root, source.project_id.clone())
+            .map_err(|error| format!("managed Main Git repository unavailable: {error:?}"))?;
+        (target.repository_root.unwrap_or(source.root), main.root)
+    } else {
+        let meta = crate::worker_workspace::load_meta(paths, session_id)?
+            .ok_or_else(|| "private Git workspace metadata is missing".to_string())?;
+        (meta.repo_root, meta.worktree_path)
+    };
+    if crate::path_safety::normalize(&worktree_path)
         != crate::path_safety::normalize(&assignment.base_workspace_root)
     {
         return Err("private Git worktree path disagrees with assignment".to_string());
     }
     let topology = crate::worker_filesystem::verified_private_git_metadata(
-        Path::new(&meta.repo_root),
-        Path::new(&meta.worktree_path),
+        Path::new(&repo_root),
+        Path::new(&worktree_path),
         session_id,
     )
     .map_err(|error| format!("verify private Git metadata topology: {}", error.detail()))?;
@@ -2502,6 +2998,7 @@ pub(crate) const WORKER_DIRECT_ARGV_UNAVAILABLE: &str = "execution blocked: dire
 /// incompatibility instead of spawning through any lane. `Err` means worker
 /// ownership could not be established; callers must treat that as a refusal
 /// too (fail closed) rather than launching an uncontained process.
+#[cfg(test)]
 pub(crate) fn worker_powershell_blocked(
     paths: &crate::paths::CodeDwellerPaths,
     session_id: &str,
@@ -2571,12 +3068,35 @@ pub(crate) fn worker_lifecycle_cancel_check(
 pub(crate) enum WorkerExecutionRoute {
     ForegroundFlint,
     BackgroundFlint,
+    LanguageServer,
     ForegroundPowerShell,
     BackgroundPowerShell,
     ForegroundArgv,
     BackgroundArgv,
     Validation,
 }
+
+/// What an execution owner is, for capacity accounting only.
+///
+/// `Command` is every ordinary external command: it consumes the configured
+/// per-host/per-project execution slots exactly as before. `ManagedService` is
+/// an approved long-lived language server: it is admitted against a separate,
+/// fixed, bounded service cap so a server that lives for hours can never hold
+/// the ordinary execution slot that a `run_command` needs. The role is durable
+/// on the owner record and is never derived from a caller-supplied string.
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ExecutionRole {
+    #[default]
+    Command,
+    ManagedService,
+}
+
+/// Managed services are bounded independently of the user's execution-capacity
+/// settings. These are product constants, not user limits: a language server
+/// never consumes an ordinary command slot, and it can never be unbounded.
+const MANAGED_SERVICE_CAPACITY_PER_HOST: usize = 8;
+const MANAGED_SERVICE_CAPACITY_PER_PROJECT: usize = 4;
 
 /// Exact authority/candidate snapshot bound into an execution permit before a
 /// worker waits on an execution slot. The same fields are captured again after
@@ -2727,6 +3247,10 @@ pub(crate) struct DurableExecutionOwner {
     pub owner_id: String,
     pub permit: ExecutionPermitIdentity,
     pub state: ExecutionOwnershipState,
+    /// Capacity role. Historical records decode as `Command`, so every
+    /// pre-existing owner keeps its exact ordinary-command accounting.
+    #[serde(default)]
+    pub role: ExecutionRole,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -3167,6 +3691,9 @@ fn validate_execution_owner(owner: &DurableExecutionOwner) -> Result<(), String>
 
 fn required_route_authority(route: WorkerExecutionRoute) -> crate::soul_capability_matrix::SemanticAuthority {
     match route {
+        WorkerExecutionRoute::LanguageServer => {
+            crate::soul_capability_matrix::SemanticAuthority::ProjectRead
+        }
         WorkerExecutionRoute::Validation => {
             crate::soul_capability_matrix::SemanticAuthority::ValidationExecute
         }
@@ -3334,7 +3861,9 @@ pub(crate) fn issue_worker_execution_permit(
 
 /// The post-queue check is intentionally exact. If any authority, target,
 /// candidate, permission, command, or route input changed while waiting, the
-/// old permit is stale and cannot be used to spawn.
+/// old permit is stale and cannot be used to spawn. Candidate-only monotonic
+/// source revision drift can instead issue a NEW permit before any subprocess
+/// exists, after independently verifying every other authority field.
 pub(crate) fn revalidate_execution_permit(
     permit: &ExecutionPermitIdentity,
     current: &ExecutionAdmissionSnapshot,
@@ -3485,10 +4014,20 @@ impl ExecutionCapacityLimits {
     }
 }
 
+/// One waiting capacity request. The role travels with the ticket so
+/// admission can preserve per-role ordering without letting a blocked role
+/// starve another.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct QueuedCapacityTicket {
+    ticket: u64,
+    role: ExecutionRole,
+    owner_id: String,
+}
+
 #[derive(Debug, Default)]
 struct ExecutionCapacityQueue {
     next_ticket: u64,
-    waiting: std::collections::VecDeque<u64>,
+    waiting: std::collections::VecDeque<QueuedCapacityTicket>,
 }
 
 static EXECUTION_CAPACITY_QUEUE: OnceLock<(Mutex<ExecutionCapacityQueue>, Condvar)> =
@@ -3858,16 +4397,15 @@ fn worker_resource_snapshot(
 
     // Source and Code Dweller-owned run state can live on different volumes.
     // Protect the tightest known reserve across every volume this owner can
-    // grow, rather than checking only the assigned source checkout.
+    // grow, rather than checking only the assigned source checkout. The
+    // effective writable capability set covers Main's own saved locations and
+    // a shared-workspace delegated run's inherited parent locations.
     let mut free_roots = vec![source_root, paths.data_root.clone()];
-    if assignment.owner_kind == crate::workspace_assignment::AssignmentOwnerKind::MainSession {
-        let root_id = crate::tool_loop::project_root_id(Path::new(&assignment.effective_root));
-        free_roots.extend(
-            crate::path_authority::additional_root_identities(&root_id)
-                .into_iter()
-                .map(PathBuf::from),
-        );
-    }
+    free_roots.extend(
+        crate::workspace_assignment::effective_additional_writable_scopes(&assignment)
+            .into_iter()
+            .map(PathBuf::from),
+    );
     if scratch_root.exists() {
         free_roots.push(scratch_root);
     }
@@ -4052,18 +4590,36 @@ fn execution_owner_consumes_capacity(state: &ExecutionOwnershipState) -> bool {
     )
 }
 
+/// Capacity reconstructed from durable ownership, split by role.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct ExecutionCapacityUsage {
+    /// Ordinary command owners on this host.
+    host: usize,
+    /// Ordinary command owners in this project.
+    project: usize,
+    /// Managed-service owners on this host.
+    host_services: usize,
+    /// Managed-service owners in this project.
+    project_services: usize,
+    /// Every capacity-consuming owner on this host, whatever its role. Used by
+    /// calibration, which must not measure while any process is running.
+    host_all_roles: usize,
+}
+
 /// Reconstruct capacity from durable ownership rather than replaying an
 /// in-memory counter. That makes a restart conservative: a verified-live or
 /// unresolved/quarantined owner still consumes capacity, while queued work
 /// from the dead process is reconciled separately and never looks active.
-fn execution_capacity_usage(
+fn execution_capacity_usage_by_role(
     paths: &crate::paths::CodeDwellerPaths,
     target_fingerprint: &str,
-) -> Result<(usize, usize), String> {
+) -> Result<ExecutionCapacityUsage, String> {
     let root = execution_owners_root(paths);
     let entries = match fs::read_dir(&root) {
         Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok((0, 0)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(ExecutionCapacityUsage::default())
+        }
         Err(error) => {
             return Err(format!(
                 "read execution owner store for capacity admission {}: {error}",
@@ -4071,8 +4627,7 @@ fn execution_capacity_usage(
             ))
         }
     };
-    let mut host = 0usize;
-    let mut project = 0usize;
+    let mut usage = ExecutionCapacityUsage::default();
     for entry in entries {
         let entry = entry.map_err(|error| {
             format!(
@@ -4092,10 +4647,16 @@ fn execution_capacity_usage(
         let name = entry.file_name();
         let name = name.to_string_lossy();
         if name.contains(".json.quarantined-") {
-            // The record is unreadable, so its project is unknowable. It may
-            // still represent one live process; count one host slot rather
-            // than silently treating unknown ownership as free capacity.
-            host = host.saturating_add(1);
+            // The record is unreadable, so its project and role are
+            // unknowable. It may still represent one live process, and it may
+            // be a managed service. Count it against BOTH host caps rather
+            // than silently treating unknown ownership as free capacity in
+            // either role: a quarantined service must never let the bounded
+            // service cap be exceeded. Its project is unknowable, so only the
+            // host caps (the authoritative outer bound) are charged.
+            usage.host = usage.host.saturating_add(1);
+            usage.host_services = usage.host_services.saturating_add(1);
+            usage.host_all_roles = usage.host_all_roles.saturating_add(1);
             continue;
         }
         let Some(owner_id) = name.strip_suffix(".json") else {
@@ -4109,12 +4670,35 @@ fn execution_capacity_usage(
         if !execution_owner_consumes_capacity(&owner.state) {
             continue;
         }
-        host = host.saturating_add(1);
-        if owner.permit.admission.target_fingerprint == target_fingerprint {
-            project = project.saturating_add(1);
+        usage.host_all_roles = usage.host_all_roles.saturating_add(1);
+        let in_project = owner.permit.admission.target_fingerprint == target_fingerprint;
+        match owner.role {
+            ExecutionRole::Command => {
+                usage.host = usage.host.saturating_add(1);
+                if in_project {
+                    usage.project = usage.project.saturating_add(1);
+                }
+            }
+            ExecutionRole::ManagedService => {
+                usage.host_services = usage.host_services.saturating_add(1);
+                if in_project {
+                    usage.project_services = usage.project_services.saturating_add(1);
+                }
+            }
         }
     }
-    Ok((host, project))
+    Ok(usage)
+}
+
+/// Test-only view of ordinary command capacity. A managed service never appears
+/// here, so a running language server cannot consume the slot a `run_command` needs.
+#[cfg(test)]
+fn execution_capacity_usage(
+    paths: &crate::paths::CodeDwellerPaths,
+    target_fingerprint: &str,
+) -> Result<(usize, usize), String> {
+    execution_capacity_usage_by_role(paths, target_fingerprint)
+        .map(|usage| (usage.host, usage.project))
 }
 
 #[cfg(test)]
@@ -4134,17 +4718,53 @@ pub(crate) fn execution_capacity_limits_for_test(
     Ok((limits.per_host, limits.per_project))
 }
 
+/// Every capacity-consuming owner on this host, whatever its role. Calibration
+/// requires a genuinely idle host, so a live managed service still counts here
+/// even though it never consumes an ordinary command slot.
 pub(crate) fn active_execution_capacity_host_usage(
     paths: &crate::paths::CodeDwellerPaths,
 ) -> Result<usize, String> {
-    execution_capacity_usage(paths, "__execution_capacity_calibration_no_project__")
-        .map(|(host, _)| host)
+    execution_capacity_usage_by_role(paths, "__execution_capacity_calibration_no_project__")
+        .map(|usage| usage.host_all_roles)
 }
 
 fn remove_capacity_ticket(queue: &mut ExecutionCapacityQueue, ticket: u64) {
-    if let Some(position) = queue.waiting.iter().position(|queued| *queued == ticket) {
+    if let Some(position) = queue
+        .waiting
+        .iter()
+        .position(|queued| queued.ticket == ticket)
+    {
         queue.waiting.remove(position);
     }
+}
+
+/// True when `ticket` is the earliest waiting request of its own role. Per-role
+/// ordering is preserved, and a request blocked on a full cap for one role can
+/// never hold back an admissible request of the other role.
+fn is_role_queue_head(queue: &ExecutionCapacityQueue, ticket: u64, role: ExecutionRole) -> bool {
+    queue
+        .waiting
+        .iter()
+        .find(|queued| queued.role == role)
+        .is_some_and(|queued| queued.ticket == ticket)
+}
+
+/// Test-only view of the waiting tickets, so a regression can wait for a real
+/// registration signal instead of guessing a delay, and can assert that its own
+/// waiters left no ticket behind.
+#[cfg(test)]
+pub(crate) fn execution_capacity_waiting_tickets_for_test() -> Vec<(u64, ExecutionRole, String)> {
+    let (mutex, _) = execution_capacity_queue();
+    mutex
+        .lock()
+        .map(|queue| {
+            queue
+                .waiting
+                .iter()
+                .map(|queued| (queued.ticket, queued.role, queued.owner_id.clone()))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn finalize_capacity_waiter(
@@ -4174,6 +4794,7 @@ fn wait_for_execution_capacity_and_begin<F>(
     expected_revision: u32,
     target_fingerprint: &str,
     limits: ExecutionCapacityLimits,
+    role: ExecutionRole,
     cancel_check: Option<crate::agent_subprocess::CancelCheck>,
     mut begin: F,
 ) -> Result<DurableExecutionOwner, String>
@@ -4186,7 +4807,17 @@ where
         .map_err(|_| "execution capacity queue lock poisoned".to_string())?;
     let ticket = queue.next_ticket;
     queue.next_ticket = queue.next_ticket.wrapping_add(1);
-    queue.waiting.push_back(ticket);
+    queue.waiting.push_back(QueuedCapacityTicket {
+        ticket,
+        role,
+        owner_id: owner_id.to_string(),
+    });
+    // An interrupted host can leave a durable owner occupying a capacity slot
+    // even after its process/Job has exited. Retry verification while blocked
+    // instead of requiring an unrelated Settings button or an app restart.
+    // Never infer exit from elapsed time: the evidence verifier decides.
+    let mut next_stale_recheck = std::time::Instant::now()
+        + std::time::Duration::from_secs(2);
 
     loop {
         if cancel_check.as_ref().is_some_and(|check| check()) {
@@ -4203,14 +4834,30 @@ where
             return Err("cancelled while waiting for execution capacity".to_string());
         }
 
-        if queue.waiting.front().copied() == Some(ticket) {
-            let (active_host, active_project) = execution_capacity_usage(paths, target_fingerprint)?;
-            if active_host < limits.per_host && active_project < limits.per_project {
+        // Per-role FIFO. A managed service waiting on the full service cap is
+        // not the head of the command role's queue, so an ordinary command
+        // behind it is still admitted. Neither role's cap is bypassed: each
+        // role is admitted only against its own cap.
+        if is_role_queue_head(&queue, ticket, role) {
+            let usage = execution_capacity_usage_by_role(paths, target_fingerprint)?;
+            // Ordinary commands keep the configured per-host/per-project
+            // slots. Managed services are admitted against their own fixed,
+            // bounded cap and never against the command slots.
+            let available = match role {
+                ExecutionRole::Command => {
+                    usage.host < limits.per_host && usage.project < limits.per_project
+                }
+                ExecutionRole::ManagedService => {
+                    usage.host_services < MANAGED_SERVICE_CAPACITY_PER_HOST
+                        && usage.project_services < MANAGED_SERVICE_CAPACITY_PER_PROJECT
+                }
+            };
+            if available {
                 // Serialize the durable Queued -> Launching transition with the
                 // capacity queue. Once it commits, subsequent waiters observe
                 // this owner as consuming a slot even after a crash/restart.
                 let result = begin();
-                queue.waiting.pop_front();
+                remove_capacity_ticket(&mut queue, ticket);
                 condvar.notify_all();
                 if result.is_err() {
                     drop(queue);
@@ -4223,6 +4870,28 @@ where
                     );
                 }
                 return result;
+            }
+            if std::time::Instant::now() >= next_stale_recheck {
+                next_stale_recheck = std::time::Instant::now()
+                    + std::time::Duration::from_secs(5);
+                // Do not hold the admission queue mutex during durable I/O or
+                // Windows process/Job verification. The ticket remains queued.
+                drop(queue);
+                // This request itself has a durable Queued owner, so the
+                // command-wide write ledger (which requires every owner to
+                // settle) cannot recover here. Recheck only stale process
+                // ownership to free capacity; write-ledger recovery occurs at
+                // its own validation-blocking boundary.
+                if let Err(error) = recheck_execution_owners(paths) {
+                    eprintln!(
+                        "[worker-execution] automatic blocked-capacity recovery preserved unverified execution records: {error}"
+                    );
+                }
+                queue = mutex
+                    .lock()
+                    .map_err(|_| "execution capacity queue lock poisoned".to_string())?;
+                condvar.notify_all();
+                continue;
             }
         }
 
@@ -4242,12 +4911,16 @@ fn wait_for_execution_capacity_and_begin_launch_with_snapshot(
     limits: ExecutionCapacityLimits,
     cancel_check: Option<crate::agent_subprocess::CancelCheck>,
 ) -> Result<DurableExecutionOwner, String> {
+    // The role is durable on the owner record, so a queued managed service is
+    // admitted against the service cap without any caller-supplied hint.
+    let role = load_execution_owner(paths, owner_id)?.role;
     wait_for_execution_capacity_and_begin(
         paths,
         owner_id,
         expected_revision,
         &current.target_fingerprint,
         limits,
+        role,
         cancel_check,
         || begin_execution_launch_with_snapshot(paths, owner_id, expected_revision, current),
     )
@@ -4539,9 +5212,20 @@ pub(crate) fn execution_blockers_for_workspace(
     Ok(blockers)
 }
 
+#[cfg(test)]
 pub(crate) fn queue_execution_owner(
     paths: &crate::paths::CodeDwellerPaths,
     permit: ExecutionPermitIdentity,
+) -> Result<DurableExecutionOwner, String> {
+    queue_execution_owner_with_role(paths, permit, ExecutionRole::Command)
+}
+
+/// Queue an owner under an explicit capacity role. Only the approved daemon
+/// lane passes `ManagedService`; ordinary command paths use `Command`.
+pub(crate) fn queue_execution_owner_with_role(
+    paths: &crate::paths::CodeDwellerPaths,
+    permit: ExecutionPermitIdentity,
+    role: ExecutionRole,
 ) -> Result<DurableExecutionOwner, String> {
     validate_permit(&permit)?;
     let _guard = execution_owner_store_lock()
@@ -4565,6 +5249,7 @@ pub(crate) fn queue_execution_owner(
         owner_id: format!("execution-owner-{}", Uuid::new_v4().simple()),
         permit,
         state: ExecutionOwnershipState::Queued,
+        role,
         created_at: now.clone(),
         updated_at: now,
     };
@@ -4642,7 +5327,8 @@ fn begin_execution_launch_with_snapshot_and_read_only_refresh(
             }
             // Under the durable owner lock, before process creation: preserve
             // every authorization and command field; only refresh a changed
-            // workspace candidate for a separately proven read-only command.
+            // workspace candidate after a fresh exact admission capture.
+            // Changed permissions, commands or assignments never qualify.
             owner.permit = issue_execution_permit(current.clone())?;
         }
         owner.state = ExecutionOwnershipState::Launching {
@@ -4770,10 +5456,12 @@ fn execution_candidate_only_drift(
     permitted == *current
 }
 
-/// Called only with an acquired workspace read lease and an independently
-/// proven strictly read-only command. Reissues a durable permit on a candidate
-/// change, then all subsequent live permission/policy/pre-resume checks run.
-pub(crate) fn revalidate_or_refresh_launching_read_only(
+/// Called only AFTER acquiring the command's actual workspace mutation/read
+/// lease and BEFORE any target process exists. Reissues the durable permit
+/// only when an intervening writer advanced the source epoch monotonically;
+/// every other live permission/command/assignment/policy field must match.
+/// The following pre-spawn and pre-resume authority gates are unchanged.
+pub(crate) fn revalidate_or_refresh_launching_source_revision(
     paths: &crate::paths::CodeDwellerPaths,
     owner_id: &str,
     expected_revision: u32,
@@ -4784,12 +5472,29 @@ pub(crate) fn revalidate_or_refresh_launching_read_only(
     if owner.revision != expected_revision
         || !matches!(owner.state, ExecutionOwnershipState::Launching { .. })
     {
-        return Err("read-only permit refresh requires the current launching owner".into());
+        return Err("source-revision permit refresh requires the current launching owner".into());
     }
     let current = capture_execution_admission(
         paths, &owner.permit.admission.run_session_id, owner.permit.admission.route,
         permission_fingerprint, command_fingerprint,
     )?;
+    revalidate_or_refresh_launching_source_snapshot(paths, owner_id, expected_revision, &current)
+}
+
+/// Pure snapshot seam for regression tests and the real post-lock admission.
+/// It never retries an executed process or changes permission authority.
+fn revalidate_or_refresh_launching_source_snapshot(
+    paths: &crate::paths::CodeDwellerPaths,
+    owner_id: &str,
+    expected_revision: u32,
+    current: &ExecutionAdmissionSnapshot,
+) -> Result<DurableExecutionOwner, String> {
+    let owner = load_execution_owner(paths, owner_id)?;
+    if owner.revision != expected_revision
+        || !matches!(owner.state, ExecutionOwnershipState::Launching { .. })
+    {
+        return Err("source-revision permit refresh requires the current launching owner".into());
+    }
     if revalidate_execution_permit(&owner.permit, &current).is_ok() {
         return Ok(owner);
     }
@@ -4801,9 +5506,9 @@ pub(crate) fn revalidate_or_refresh_launching_read_only(
             || stored.permit.permit_id != owner.permit.permit_id
             || !execution_candidate_only_drift(&stored.permit, &current)
         {
-            return Err("launching execution authority changed during read-only permit refresh".into());
+            return Err("launching execution authority changed during source-revision permit refresh".into());
         }
-        stored.permit = issue_execution_permit(current)?;
+        stored.permit = issue_execution_permit(current.clone())?;
         Ok(())
     })
 }
@@ -5033,6 +5738,46 @@ pub(crate) fn prepare_worker_execution_launch_with_cancel_and_containment(
     cancel_check: Option<crate::agent_subprocess::CancelCheck>,
     allow_read_only_candidate_refresh: bool,
 ) -> Result<Option<PreparedWorkerExecutionLaunch>, String> {
+    prepare_worker_execution_launch_with_role(
+        paths, run_session_id, route, permission_fingerprint, command_fingerprint,
+        containment_mode, ExecutionRole::Command, cancel_check, allow_read_only_candidate_refresh,
+    )
+}
+
+/// Approved managed-service admission. Identical to the ordinary prepare path —
+/// same assignment proof, permit, containment provisioning and capacity queue —
+/// except that the durable owner is recorded as a managed service, so it is
+/// admitted against the bounded service cap instead of the command slots.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn prepare_managed_service_launch_with_cancel_and_containment(
+    paths: &crate::paths::CodeDwellerPaths,
+    run_session_id: &str,
+    route: WorkerExecutionRoute,
+    permission_fingerprint: &str,
+    command_fingerprint: &str,
+    containment_mode: crate::execution_containment::ContainmentMode,
+    cancel_check: Option<crate::agent_subprocess::CancelCheck>,
+    allow_read_only_candidate_refresh: bool,
+) -> Result<Option<PreparedWorkerExecutionLaunch>, String> {
+    prepare_worker_execution_launch_with_role(
+        paths, run_session_id, route, permission_fingerprint, command_fingerprint,
+        containment_mode, ExecutionRole::ManagedService, cancel_check,
+        allow_read_only_candidate_refresh,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_worker_execution_launch_with_role(
+    paths: &crate::paths::CodeDwellerPaths,
+    run_session_id: &str,
+    route: WorkerExecutionRoute,
+    permission_fingerprint: &str,
+    command_fingerprint: &str,
+    containment_mode: crate::execution_containment::ContainmentMode,
+    role: ExecutionRole,
+    cancel_check: Option<crate::agent_subprocess::CancelCheck>,
+    allow_read_only_candidate_refresh: bool,
+) -> Result<Option<PreparedWorkerExecutionLaunch>, String> {
     let assignment = match crate::workspace_assignment::resolve_execution_assignment(paths, run_session_id) {
         Ok(assignment) => assignment,
         Err(crate::workspace_assignment::WorkspaceAssignmentError::UnassignedOwner { .. }) => {
@@ -5076,7 +5821,7 @@ pub(crate) fn prepare_worker_execution_launch_with_cancel_and_containment(
         // made Containment=Off fail on unrelated generated/build trees.
         (None, None)
     };
-    let queued = queue_execution_owner(paths, permit)?;
+    let queued = queue_execution_owner_with_role(paths, permit, role)?;
     let target_fingerprint = queued.permit.admission.target_fingerprint.clone();
     let launching = wait_for_execution_capacity_and_begin(
         paths,
@@ -5088,6 +5833,7 @@ pub(crate) fn prepare_worker_execution_launch_with_cancel_and_containment(
             assignment.project_id.as_deref(),
             Some(run_session_id),
         )?,
+        role,
         cancel_check,
         || {
             begin_execution_launch_with_read_only_refresh(
@@ -5198,11 +5944,18 @@ pub(crate) fn promote_registered_background_execution(
         pending.owner_revision,
         background_handle,
     )?;
-    pending_background_promotions()
-        .lock()
-        .map_err(|_| "background promotion registry lock is poisoned".to_string())?
-        .remove(background_handle);
+    discard_transferred_background_promotion(background_handle, &pending.owner_id, pending.owner_revision)?;
     Ok(true)
+}
+
+fn discard_transferred_background_promotion(handle: &str, owner_id: &str, revision: u32) -> Result<(), String> {
+    let mut pending = pending_background_promotions()
+        .lock()
+        .map_err(|_| "background promotion registry lock is poisoned".to_string())?;
+    if pending.get(handle).is_some_and(|entry| entry.owner_id == owner_id && entry.owner_revision == revision) {
+        pending.remove(handle);
+    }
+    Ok(())
 }
 
 pub(crate) fn registered_background_execution_ready(
@@ -5282,7 +6035,7 @@ pub(crate) fn transfer_execution_to_background(
     if background_handle.trim().is_empty() || background_handle.len() > 256 {
         return Err("background execution transfer requires a valid handle".to_string());
     }
-    mutate_execution_owner(paths, owner_id, expected_revision, |owner| {
+    let owner = mutate_execution_owner(paths, owner_id, expected_revision, |owner| {
         let process = match &owner.state {
             ExecutionOwnershipState::ForegroundOwned { process } => process.clone(),
             _ => {
@@ -5301,7 +6054,12 @@ pub(crate) fn transfer_execution_to_background(
         };
         owner.state = ExecutionOwnershipState::BackgroundOwned { process, lease };
         Ok(())
-    })
+    })?;
+    if background_writes::command_active(paths, background_handle)? {
+        background_writes::attach_owner(paths, background_handle, owner_id)?;
+        background_handoff::transferred(paths, owner_id, background_handle)?;
+    }
+    Ok(owner)
 }
 
 fn terminal_evidence_from_state(
@@ -6056,6 +6814,58 @@ fn cleanup_execution_runtime_after_restart(
         .map_err(|error| format!("remove settled execution runtime facade: {error}"))
 }
 
+pub(crate) fn recheck_execution_owners(
+    paths: &crate::paths::CodeDwellerPaths,
+) -> Result<(Vec<String>, Vec<(String, String)>), String> {
+    let mut recovered = Vec::new();
+    let mut blocked = Vec::new();
+    for id in execution_owner_ids(paths)? {
+        let owner = match load_execution_owner(paths, &id) {
+            Ok(owner) => owner,
+            Err(error) => { blocked.push((id, format!("Ownership record is unreadable and was preserved: {error}. Restore verified ownership evidence; do not delete the record or assume its process exited."))); continue; }
+        };
+        let (process, reason, quarantined) = match &owner.state {
+            ExecutionOwnershipState::Quarantined { process:Some(process), reason, .. } => (process, reason.as_str(), true),
+            ExecutionOwnershipState::Quarantined { process:None, reason, .. } => {
+                blocked.push((id, format!("No process identity can be verified: {reason}. This record requires the supported ownership-maintenance/verified-backup recovery path; recheck cannot discard unknown authority.")));
+                continue;
+            }
+            ExecutionOwnershipState::ForegroundOwned { process } | ExecutionOwnershipState::BackgroundOwned { process, .. } => (process, "retained execution ownership", false),
+            _ => continue, // A live Queued/Launching request must never be cancelled by a recovery recheck.
+        };
+        let guard = crate::permissions::acquire_execution_permission_launch_guard()?;
+        let kind = match observe_durable_process_after_restart(process) {
+            RestartProcessObservation::NotFoundVerified => Some(ExecutionFinalizationKind::RestartObservedExited),
+            RestartProcessObservation::PidReused { .. } => Some(ExecutionFinalizationKind::PidReusedVerifiedGone),
+            _ => None,
+        };
+        if let Some(kind) = kind.filter(|_| matches!(observe_launch_job_after_restart(&process.job_object_identity), RestartJobObservation::GoneVerified)) {
+            let evidence = "explicit recovery recheck verified the recorded process and its owned Job are gone; no process was killed or ownership discarded";
+            if quarantined { finalize_quarantined_execution_owner(paths, &id, owner.revision, kind, evidence)?; }
+            else { finalize_execution_owner(paths, &id, owner.revision, kind, evidence)?; }
+            drop(guard);
+            cleanup_execution_runtime_after_restart(paths, &id)?;
+            recovered.push(id);
+        } else if quarantined {
+            blocked.push((id, format!("Process/Job absence is not verified: {reason}. Stop the corresponding owned job or close its owning app, then recheck. Live or uncertain execution was preserved.")));
+        }
+    }
+    Ok((recovered, blocked))
+}
+
+/// Non-destructive, evidence-gated retry for blocked execution paths. This is
+/// narrower than boot recovery: only already-owned processes with verified
+/// absent process *and* Job identity may settle; queued/launching, live and
+/// unverifiable owners remain intact. A stale write window likewise settles
+/// only after its host and every native owner are verified finished.
+pub(crate) fn recheck_stale_execution_records(
+    paths: &crate::paths::CodeDwellerPaths,
+) -> Result<(), String> {
+    let _ = recheck_execution_owners(paths)?;
+    let _ = background_writes::recover_settled_commands(paths)?;
+    Ok(())
+}
+
 pub fn recover_all_execution_owners_after_restart(
     paths: &crate::paths::CodeDwellerPaths,
 ) -> Result<Vec<(String, RestartOwnershipDecision)>, String> {
@@ -6145,6 +6955,7 @@ pub fn recover_all_execution_owners_after_restart(
         }
         outcomes.push((owner_id, decision));
     }
+    background_writes::recover_settled_after_restart(paths)?;
     Ok(outcomes)
 }
 
@@ -6154,6 +6965,33 @@ mod tests {
     use std::path::PathBuf;
     use std::time::Duration;
     use tempfile::TempDir;
+
+    #[test]
+    fn language_server_route_uses_project_read_not_general_command_authority() {
+        let route = serde_json::from_str::<WorkerExecutionRoute>("\"language_server\"");
+        assert!(route.is_ok(), "native language-server route must be a durable execution route");
+        assert_eq!(
+            required_route_authority(route.unwrap()),
+            crate::soul_capability_matrix::SemanticAuthority::ProjectRead,
+        );
+    }
+
+    #[test]
+    fn completing_promotion_does_not_discard_a_newer_child_registration() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = crate::paths::CodeDwellerPaths::for_data_root(temp.path().to_path_buf());
+        let handle = format!("promotion-race-{}", Uuid::new_v4());
+        pending_background_promotions().lock().unwrap().insert(handle.clone(), PendingBackgroundPromotion {
+            paths, owner_id: "successor-child".into(), owner_revision: 7,
+        });
+        discard_transferred_background_promotion(&handle, "previous-child", 3).unwrap();
+        discard_transferred_background_promotion(&handle, "successor-child", 6).unwrap();
+        let retained = pending_background_promotions().lock().unwrap().get(&handle).cloned();
+        discard_transferred_background_promotion(&handle, "successor-child", 7).unwrap();
+        assert!(!registered_background_execution_ready(&handle).unwrap());
+        assert!(retained.is_some_and(|entry| entry.owner_id == "successor-child" && entry.owner_revision == 7),
+            "a child admitted after lease release must keep its pending durable custody transfer");
+    }
 
     fn digest(byte: char) -> String {
         std::iter::repeat(byte).take(64).collect()
@@ -6520,6 +7358,40 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn automatic_stale_execution_recheck_settles_verified_dead_owner_but_not_queued_owner() {
+        let temp = TempDir::new().unwrap();
+        let paths = crate::worker_workspace::paths_for_test(temp.path());
+        let permit = issue_execution_permit(admission_fixture()).unwrap();
+        let queued = queue_execution_owner(&paths, permit).unwrap();
+        let launching = begin_execution_launch_with_snapshot(
+            &paths, &queued.owner_id, queued.revision, &queued.permit.admission,
+        ).unwrap();
+        let mut dead = process_fixture();
+        dead.pid = 4_000_000;
+        dead.job_object_identity = format!("auto-recheck-{}", uuid::Uuid::new_v4());
+        let owned = bind_foreground_process(
+            &paths, &queued.owner_id, launching.revision, dead,
+        ).unwrap();
+        let still_queued = queue_execution_owner(
+            &paths, issue_execution_permit(admission_fixture()).unwrap(),
+        ).unwrap();
+        recheck_stale_execution_records(&paths).unwrap();
+        assert!(matches!(
+            load_execution_owner(&paths, &owned.owner_id).unwrap().state,
+            ExecutionOwnershipState::Finalized {
+                kind: ExecutionFinalizationKind::RestartObservedExited
+                    | ExecutionFinalizationKind::PidReusedVerifiedGone,
+                ..
+            }
+        ));
+        assert!(matches!(
+            load_execution_owner(&paths, &still_queued.owner_id).unwrap().state,
+            ExecutionOwnershipState::Queued
+        ));
+    }
+
     /// A disposable-state grant authorization for TEMP-rooted test paths.
     fn disposable_grant_authorization(
         roots: &[String],
@@ -6544,6 +7416,7 @@ mod tests {
             schema_version: EXECUTION_OWNER_SCHEMA_VERSION,
             revision: 7,
             owner_id: "execution-owner-binding-1".to_string(),
+            role: ExecutionRole::Command,
             permit: ExecutionPermitIdentity {
                 schema_version: EXECUTION_OWNER_SCHEMA_VERSION,
                 permit_id: "permit-binding-1".to_string(),
@@ -9234,6 +10107,319 @@ mod tests {
         assert!(begin_execution_launch_with_snapshot_and_read_only_refresh(
             &paths, &queued.owner_id, queued.revision, &after_other_writer, true,
         ).is_err(), "a queued permit must never be replayed");
+    }
+
+    /// Wait until a capacity ticket for `owner_id` is really registered in the
+    /// queue. This is a real registration signal, never a fixed delay guess.
+    fn await_capacity_registration(owner_id: &str, deadline: Duration) -> bool {
+        let started = std::time::Instant::now();
+        while started.elapsed() < deadline {
+            if execution_capacity_waiting_tickets_for_test()
+                .iter()
+                .any(|(_, _, queued_owner)| queued_owner == owner_id)
+            {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        false
+    }
+
+    /// Capacity regression for the approved daemon lane, driven through the real
+    /// queued admission path. With the user's configured limits at their
+    /// strictest (1 host / 1 project):
+    ///
+    /// * a managed service blocked on the FULL service cap must not hold back an
+    ///   ordinary command queued behind it (per-role FIFO, not one global FIFO);
+    /// * the ordinary command is admitted and completes while every service slot
+    ///   is occupied;
+    /// * the service cap itself stays bounded;
+    /// * every waiter is cancelled, joined and finalized, leaving no ticket.
+    #[test]
+    fn managed_services_do_not_consume_the_ordinary_execution_slot() {
+        let temp = TempDir::new().unwrap();
+        let paths = crate::worker_workspace::paths_for_test(temp.path());
+        let limits = ExecutionCapacityLimits { per_host: 1, per_project: 1 };
+        let admission = admission_fixture();
+
+        // Fill the bounded service cap. These are already admitted, so they are
+        // setup rather than the behaviour under test.
+        let mut services = Vec::new();
+        for _ in 0..MANAGED_SERVICE_CAPACITY_PER_PROJECT {
+            let owner = queue_execution_owner_with_role(
+                &paths,
+                issue_execution_permit(admission.clone()).unwrap(),
+                ExecutionRole::ManagedService,
+            )
+            .unwrap();
+            let launching = begin_execution_launch_with_snapshot(
+                &paths, &owner.owner_id, owner.revision, &admission,
+            )
+            .unwrap();
+            services.push(launching);
+        }
+        let usage =
+            execution_capacity_usage_by_role(&paths, &admission.target_fingerprint).unwrap();
+        assert_eq!(
+            usage.project_services, MANAGED_SERVICE_CAPACITY_PER_PROJECT,
+            "the service cap is full"
+        );
+        assert_eq!(
+            (usage.host, usage.project),
+            (0, 0),
+            "live language servers must not consume an ordinary command slot"
+        );
+
+        // A further service must WAIT on the full service cap. It is registered
+        // through the real wait path with a cancellable check.
+        let overflow = queue_execution_owner_with_role(
+            &paths,
+            issue_execution_permit(admission.clone()).unwrap(),
+            ExecutionRole::ManagedService,
+        )
+        .unwrap();
+        let overflow_cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let overflow_cancel_for_lane = overflow_cancel.clone();
+        let (overflow_tx, overflow_rx) = std::sync::mpsc::channel();
+        let overflow_paths = paths.clone();
+        let overflow_owner = overflow.owner_id.clone();
+        let overflow_revision = overflow.revision;
+        let overflow_target = admission.target_fingerprint.clone();
+        let overflow_admission = admission.clone();
+        let overflow_handle = std::thread::spawn(move || {
+            let check: crate::agent_subprocess::CancelCheck = std::sync::Arc::new(move || {
+                overflow_cancel_for_lane.load(std::sync::atomic::Ordering::Acquire)
+            });
+            let result = wait_for_execution_capacity_and_begin(
+                &overflow_paths,
+                &overflow_owner,
+                overflow_revision,
+                &overflow_target,
+                limits,
+                ExecutionRole::ManagedService,
+                Some(check),
+                || {
+                    begin_execution_launch_with_snapshot(
+                        &overflow_paths, &overflow_owner, overflow_revision, &overflow_admission,
+                    )
+                },
+            );
+            let _ = overflow_tx.send(result);
+        });
+        assert!(
+            await_capacity_registration(&overflow.owner_id, Duration::from_secs(10)),
+            "the blocked service never registered a capacity ticket"
+        );
+        assert!(
+            overflow_rx.recv_timeout(Duration::from_millis(50)).is_err(),
+            "the managed-service cap must stay bounded, not admit unbounded servers"
+        );
+
+        // THE REGRESSION: with that service blocked at the queue, an ordinary
+        // command goes through the same real wait path and must be admitted.
+        let command = queue_execution_owner(
+            &paths,
+            issue_execution_permit(admission.clone()).unwrap(),
+        )
+        .unwrap();
+        let (command_tx, command_rx) = std::sync::mpsc::channel();
+        let command_paths = paths.clone();
+        let command_owner = command.owner_id.clone();
+        let command_revision = command.revision;
+        let command_target = admission.target_fingerprint.clone();
+        let command_admission = admission.clone();
+        let command_handle = std::thread::spawn(move || {
+            let result = wait_for_execution_capacity_and_begin(
+                &command_paths,
+                &command_owner,
+                command_revision,
+                &command_target,
+                limits,
+                ExecutionRole::Command,
+                None,
+                || {
+                    begin_execution_launch_with_snapshot(
+                        &command_paths, &command_owner, command_revision, &command_admission,
+                    )
+                },
+            );
+            let _ = command_tx.send(result);
+        });
+        let command_launch = command_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("a blocked managed service must never hold back an ordinary command")
+            .expect("the ordinary command must be admitted while every service slot is full");
+        assert!(matches!(
+            command_launch.state,
+            ExecutionOwnershipState::Launching { .. }
+        ));
+        assert_eq!(
+            execution_capacity_usage(&paths, &admission.target_fingerprint).unwrap(),
+            (1, 1),
+            "the ordinary command takes the one configured slot"
+        );
+
+        // The command finishes and releases its slot while the servers keep running.
+        finalize_execution_owner(
+            &paths,
+            &command.owner_id,
+            command_launch.revision,
+            ExecutionFinalizationKind::LaunchFailedBeforeProcess,
+            "normal external command finished while every language-server slot was occupied",
+        )
+        .unwrap();
+        assert_eq!(
+            execution_capacity_usage(&paths, &admission.target_fingerprint).unwrap(),
+            (0, 0),
+            "the command slot is released while the servers keep running"
+        );
+        command_handle.join().expect("the command waiter must terminate");
+
+        // Cancel the blocked service, join it, and prove it left no ticket.
+        overflow_cancel.store(true, std::sync::atomic::Ordering::Release);
+        let overflow_result = overflow_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the cancelled service waiter must terminate");
+        assert!(
+            overflow_result
+                .unwrap_err()
+                .contains("cancelled while waiting for execution capacity"),
+            "a cancelled service waiter must report cancellation"
+        );
+        overflow_handle.join().expect("the service waiter must terminate");
+        let overflow_owner_record = load_execution_owner(&paths, &overflow.owner_id).unwrap();
+        assert!(
+            matches!(
+                overflow_owner_record.state,
+                ExecutionOwnershipState::Finalized { .. }
+            ),
+            "a cancelled waiter must be finalized, not left queued: {:?}",
+            overflow_owner_record.state
+        );
+
+        // Finalize the admitted services and prove the queue holds none of our
+        // waiters any more.
+        for service in &services {
+            finalize_execution_owner(
+                &paths,
+                &service.owner_id,
+                service.revision,
+                ExecutionFinalizationKind::LaunchFailedBeforeProcess,
+                "language server stopped after the capacity regression",
+            )
+            .unwrap();
+        }
+        let leftover: Vec<String> = execution_capacity_waiting_tickets_for_test()
+            .into_iter()
+            .map(|(_, _, owner)| owner)
+            .filter(|owner| {
+                owner == &overflow.owner_id
+                    || owner == &command.owner_id
+                    || services.iter().any(|service| &service.owner_id == owner)
+            })
+            .collect();
+        assert!(
+            leftover.is_empty(),
+            "capacity tickets leaked for owners: {leftover:?}"
+        );
+        assert_eq!(
+            execution_capacity_usage_by_role(&paths, &admission.target_fingerprint).unwrap(),
+            ExecutionCapacityUsage::default(),
+            "no capacity of either role may remain held"
+        );
+    }
+
+    /// Simulate a build/test overlap without running project scripts. The
+    /// queued second request receives a newly validated permit after capacity
+    /// admission and again after the physical workspace lease wait.
+    #[test]
+    fn queued_build_and_bun_test_revalidate_source_only_drift_at_both_waits() {
+        for route in [WorkerExecutionRoute::ForegroundFlint, WorkerExecutionRoute::Validation] {
+            let temp = TempDir::new().unwrap();
+            let paths = crate::worker_workspace::paths_for_test(temp.path());
+            let limits = ExecutionCapacityLimits { per_host: 1, per_project: 1 };
+            let mut initial = admission_fixture();
+            initial.route = route;
+            initial.source_mutation_revision = Some(10);
+            initial.workspace_projection_fingerprint = Some(digest('f'));
+            let build_owner = queue_execution_owner(
+                &paths, issue_execution_permit(initial.clone()).unwrap(),
+            ).unwrap();
+            let build_launch = begin_execution_launch_with_snapshot(
+                &paths, &build_owner.owner_id, build_owner.revision, &initial,
+            ).unwrap();
+
+            let test_owner = queue_execution_owner(
+                &paths, issue_execution_permit(initial.clone()).unwrap(),
+            ).unwrap();
+            let future = std::sync::Arc::new(std::sync::Mutex::new(initial.clone()));
+            let future_for_waiter = future.clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let waiter_paths = paths.clone();
+            let owner_id = test_owner.owner_id.clone();
+            let queued_revision = test_owner.revision;
+            let capacity_target = initial.target_fingerprint.clone();
+            let handle = std::thread::spawn(move || {
+                let result = wait_for_execution_capacity_and_begin(
+                    &waiter_paths, &owner_id, queued_revision,
+                    &capacity_target, limits, ExecutionRole::Command, None,
+                    || {
+                        let current = future_for_waiter.lock().unwrap().clone();
+                        begin_execution_launch_with_snapshot_and_read_only_refresh(
+                            &waiter_paths, &owner_id, queued_revision, &current, true,
+                        )
+                    },
+                );
+                tx.send(result).unwrap();
+            });
+            assert!(
+                rx.recv_timeout(Duration::from_millis(125)).is_err(),
+                "test must queue behind an active build, not run concurrently"
+            );
+            {
+                let mut revision = future.lock().unwrap();
+                revision.source_mutation_revision = Some(12);
+                revision.workspace_candidate_fingerprint = digest('a');
+            }
+            finalize_execution_owner(
+                &paths, &build_owner.owner_id, build_launch.revision,
+                ExecutionFinalizationKind::LaunchFailedBeforeProcess,
+                "completed build source epoch before queued test admission",
+            ).unwrap();
+            let launching = rx.recv_timeout(Duration::from_secs(3))
+                .expect("queued test must be admitted after the build finishes").unwrap();
+            handle.join().unwrap();
+            assert_ne!(launching.permit.permit_id, test_owner.permit.permit_id);
+            assert_eq!(launching.permit.admission.source_mutation_revision, Some(12));
+            assert!(matches!(launching.state, ExecutionOwnershipState::Launching { .. }));
+
+            let mut after_workspace_wait = launching.permit.admission.clone();
+            after_workspace_wait.source_mutation_revision = Some(14);
+            after_workspace_wait.workspace_candidate_fingerprint = digest('c');
+            let admitted = revalidate_or_refresh_launching_source_snapshot(
+                &paths, &test_owner.owner_id, launching.revision,
+                &after_workspace_wait,
+            ).unwrap();
+            assert_ne!(admitted.permit.permit_id, launching.permit.permit_id);
+            assert_eq!(admitted.permit.admission, after_workspace_wait);
+            assert!(revalidate_execution_permit(&admitted.permit, &after_workspace_wait).is_ok());
+
+            let mut changed_permission = after_workspace_wait.clone();
+            changed_permission.permission_fingerprint = digest('9');
+            changed_permission.source_mutation_revision = Some(16);
+            changed_permission.workspace_candidate_fingerprint = digest('e');
+            assert!(revalidate_or_refresh_launching_source_snapshot(
+                &paths, &test_owner.owner_id, admitted.revision, &changed_permission,
+            ).unwrap_err().contains("permissionFingerprint"));
+            let stored = load_execution_owner(&paths, &test_owner.owner_id).unwrap();
+            assert_eq!(stored.permit.permit_id, admitted.permit.permit_id);
+            assert_eq!(stored.revision, admitted.revision);
+            finalize_execution_owner(
+                &paths, &test_owner.owner_id, admitted.revision,
+                ExecutionFinalizationKind::RejectedBeforeLaunch,
+                "test finished without spawning external process",
+            ).unwrap();
+        }
     }
 
     #[test]

@@ -24,6 +24,13 @@ use tokio::{
 };
 use uuid::Uuid;
 
+#[path = "subscription_client_versions.rs"]
+mod versions;
+
+pub(crate) fn claude_compatible_client_version(paths: &CodeDwellerPaths) -> String {
+    versions::compatible_version(paths, CLAUDE_SUBSCRIPTION_PROVIDER)
+}
+
 const OAUTH_CONFIG_FILE: &str = "oauth-providers.json";
 const PENDING_XAI_OAUTH_FILE: &str = "xai-oauth-pending.json";
 const SUBSCRIPTION_STATE_FILE: &str = "subscription-state.json";
@@ -38,7 +45,7 @@ const CLINE_PASS_CATALOG_ERROR_PREFIX: &str = "Cline Pass model catalog unavaila
 const CLINE_PASS_ACCOUNT_ERROR_PREFIX: &str = "Cline Pass account check failed:";
 const XAI_SUBSCRIPTION_PROVIDER: &str = "xai";
 const CLAUDE_SUBSCRIPTION_PROVIDER: &str = "claude-subscription";
-const CODEX_CATALOG_COMPAT_VERSION: &str = "0.155.1";
+const CLAUDE_CALLBACK_PREFERRED_PORT: u16 = 53692;
 
 const ACCESS_TOKEN_SAFETY_WINDOW_MS: u64 = 60_000;
 const MODEL_CATALOG_CACHE_TTL_MS: u64 = 15 * 60 * 1000;
@@ -67,7 +74,11 @@ struct ProviderSubscriptionInner {
     claude_oauth_flow: Option<ClaudeOAuthFlowState>,
     model_catalog: Option<CachedSubscriptionModelCatalog>,
     catalog_refresh: Arc<tokio::sync::Mutex<()>>,
-    cline_token_refresh: Arc<tokio::sync::Mutex<()>>,
+    // Refresh tokens rotate on use. Serialize refreshes for EVERY provider,
+    // not only Cline Pass, or parallel catalog/inference calls can consume
+    // the same credential twice and force an unnecessary new sign-in.
+    token_refresh: Arc<tokio::sync::Mutex<()>>,
+    token_revision: u64,
 }
 
 #[derive(Clone)]
@@ -131,13 +142,15 @@ pub struct SubscriptionModel {
     effective_context_window: Option<u32>,
     #[serde(default)]
     max_output_tokens: Option<u32>,
-    /// Account/model-specific reasoning levels from the live catalog. Unknown
-    /// values (notably Codex `ultra`, which is orchestration rather than a
-    /// plain reasoning effort) are filtered during normalization.
+    /// Account/model-specific reasoning levels from the live catalog. Harness
+    /// orchestration modes (Codex Ultra / Claude Code Ultracode) are excluded;
+    /// they do not grant orchestration to another host.
     #[serde(default)]
     supported_reasoning_efforts: Option<Vec<String>>,
     #[serde(default)]
     default_reasoning_effort: Option<String>,
+    #[serde(default)]
+    reasoning_capability: Option<crate::frontier::ReasoningCapability>,
     /// The model's release date from the declared table. The subscription
     /// catalogs do not send one, so this is what actually orders these lists.
     #[serde(default)]
@@ -658,8 +671,15 @@ pub async fn subscription_list_models(
     paths: State<'_, CodeDwellerPaths>,
     state: State<'_, SubscriptionState>,
     provider_id: Option<String>,
+    force: Option<bool>,
 ) -> CommandResult<Vec<SubscriptionModel>> {
     let provider_id = normalize_provider_id(provider_id.as_deref());
+    if force == Some(true) {
+        // Preserve rows and ETag for conditional revalidation, but bypass TTL.
+        if let Some(cached) = state.inner.lock().unwrap().providers.get_mut(&provider_id).and_then(|p| p.model_catalog.as_mut()) {
+            cached.fetched_at_ms = 0;
+        }
+    }
     subscription_models_for_provider(&app, paths.inner(), state.inner(), &provider_id).await
 }
 
@@ -932,12 +952,52 @@ async fn subscription_models_for_provider_inner(
         .filter(|_| provider_id != CLINE_PASS_SUBSCRIPTION_PROVIDER);
     let client = subscription_client()?;
     let mut token = subscription_access_token(app, paths, state, &provider_id, false).await?;
+    // Query official npm release metadata, but only promote a new advertised
+    // CLI version after the authenticated account's model catalog successfully
+    // returns a non-empty, supported response. Validation failures leave the
+    // last working version unchanged.
+    let prior_version = if matches!(provider_id.as_str(), DEFAULT_SUBSCRIPTION_PROVIDER | CLAUDE_SUBSCRIPTION_PROVIDER) {
+        Some(versions::compatible_version(paths, &provider_id))
+    } else {
+        None
+    };
+    let mut catalog_version = prior_version.clone();
+    if let Some(candidate) = versions::discover_candidate(&client, paths, &provider_id).await {
+        if catalog_version.as_deref() != Some(candidate.as_str())
+            && !versions::candidate_rejected(paths, &provider_id, &candidate)
+        {
+            let validation = match fetch_subscription_model_catalog(
+                &client, &provider_id, endpoint, &token, None, Some(&candidate),
+            ).await {
+                Ok(response) if response.status().is_success() => response.json::<Value>().await.ok()
+                    .map(|body| !normalize_subscription_model_catalog(&provider_id, &body).is_empty()),
+                Ok(response) if response.status().is_client_error()
+                    && response.status() != reqwest::StatusCode::UNAUTHORIZED
+                    && response.status() != reqwest::StatusCode::FORBIDDEN => Some(false),
+                // Authentication, transport, and upstream 5xx errors are not
+                // evidence that the release itself is incompatible.
+                _ => None,
+            };
+            match validation {
+                Some(true) => {
+                    versions::record_verified(paths, &provider_id, &candidate).await;
+                    catalog_version = Some(candidate);
+                }
+                Some(false) => versions::reject_candidate(paths, &provider_id, &candidate).await,
+                None => {}
+            }
+        }
+    }
+    // ETags are catalog-version-specific. Never apply a conditional response
+    // from an older CLI version to one whose list may contain newer models.
+    let request_etag = if catalog_version == prior_version { cached_etag.as_deref() } else { None };
     let mut response = fetch_subscription_model_catalog(
         &client,
         &provider_id,
         endpoint,
         &token,
-        cached_etag.as_deref(),
+        request_etag,
+        catalog_version.as_deref(),
     )
     .await?;
     if response.status() == reqwest::StatusCode::UNAUTHORIZED {
@@ -947,7 +1007,8 @@ async fn subscription_models_for_provider_inner(
             &provider_id,
             endpoint,
             &token,
-            cached_etag.as_deref(),
+            request_etag,
+            catalog_version.as_deref(),
         )
         .await?;
     }
@@ -1059,6 +1120,7 @@ async fn fetch_subscription_model_catalog(
     endpoint: &str,
     access_token: &str,
     etag: Option<&str>,
+    client_version: Option<&str>,
 ) -> CommandResult<reqwest::Response> {
     let mut request = client
         .get(endpoint)
@@ -1072,7 +1134,7 @@ async fn fetch_subscription_model_catalog(
             request = request
                 .bearer_auth(access_token)
                 .header("originator", "codex_cli_rs")
-                .query(&[("client_version", CODEX_CATALOG_COMPAT_VERSION)]);
+                .query(&[("client_version", client_version.unwrap_or(versions::CODEX_FALLBACK))]);
             if let Some(account_id) = chatgpt_account_id_from_access_token(access_token) {
                 request = request.header("chatgpt-account-id", account_id);
             }
@@ -1082,7 +1144,7 @@ async fn fetch_subscription_model_catalog(
                 .bearer_auth(access_token)
                 .header("anthropic-version", "2023-06-01")
                 .header("anthropic-beta", "claude-code-20250219,oauth-2025-04-20")
-                .header("user-agent", "claude-cli/2.1.75")
+                .header("user-agent", format!("claude-cli/{}", client_version.unwrap_or(versions::CLAUDE_FALLBACK)))
                 .header("x-app", "cli");
         }
         CLINE_PASS_SUBSCRIPTION_PROVIDER => {
@@ -1140,9 +1202,12 @@ pub(crate) fn cline_pass_error_message(body: &str) -> Option<String> {
         && lower.contains("you have reached your")
         && lower.contains("please try again later")
     {
-        return Some(
-            "Your Cline Pass usage limit has been reached. Please try again later.".to_string(),
-        );
+        let reset_hint = serde_json::from_str::<Value>(body).ok()
+            .and_then(|value| value.pointer("/error/message").and_then(Value::as_str).map(str::to_string))
+            .map(|text| redact_token_like_values(&text).chars().take(220).collect::<String>());
+        return Some(reset_hint.unwrap_or_else(||
+            "Your Cline Pass usage limit has been reached. Please try again later.".to_string()
+        ));
     }
     let redacted = redact_token_like_values(body)
         .chars()
@@ -1194,6 +1259,98 @@ fn enrich_cline_pass_model_catalog(feed: &Value, catalog: &Value) -> Value {
         }
     }
     serde_json::json!({"clinePass": models})
+}
+
+/// Parse once for both IPC and outgoing requests. Missing and malformed
+/// metadata remain unknown; no family table fills another route's gaps.
+pub(crate) fn is_harness_orchestration_reasoning(provider: &str, value: &str) -> bool {
+    (provider == DEFAULT_SUBSCRIPTION_PROVIDER && value.eq_ignore_ascii_case("ultra"))
+        || (provider == CLAUDE_SUBSCRIPTION_PROVIDER && value.eq_ignore_ascii_case("ultracode"))
+}
+
+fn subscription_reasoning_from_row(provider: &str, raw: &Value, id: &str) -> crate::frontier::ReasoningCapability {
+    use crate::frontier::{ReasoningSource, FrontierModelReasoning};
+    let mut source = ReasoningSource::Catalog;
+    let mut efforts = raw.get("supported_reasoning_levels").or_else(|| raw.get("supported_reasoning_efforts"))
+        .and_then(Value::as_array).and_then(|values| values.iter().map(|value| {
+            value.as_str().or_else(|| value.get("effort").and_then(Value::as_str))
+                .filter(|value| !value.is_empty()).map(str::to_string)
+        }).collect::<Option<Vec<_>>>());
+    let mut default = raw.get("default_reasoning_level").or_else(|| raw.get("default_reasoning_effort"))
+        .and_then(Value::as_str).map(str::to_string);
+    let mandatory = raw.get("reasoning").and_then(|v| v.get("mandatory")).and_then(Value::as_bool);
+    if provider == CLINE_PASS_SUBSCRIPTION_PROVIDER {
+        if let Some(reasoning) = raw.get("reasoning") {
+            if let Some(value) = reasoning.get("supported_efforts") {
+                // Prefer exact model-specific limits when the catalog states
+                // them; null/absence instead delegates to the *Cline Pass*
+                // provider's own published reasoning controls, not Xiaomi's
+                // direct API or OpenRouter's distinct gateway vocabulary.
+                efforts = value.as_array().and_then(|v| crate::frontier::exact_effort_array(v));
+            }
+            if let Some(value) = reasoning.get("default_effort").and_then(Value::as_str) {
+                default = Some(value.to_string());
+            }
+        }
+        if efforts.is_none() {
+            // Cline CLI documents --thinking none|low|medium|high|xhigh for
+            // its Cline Pass route; the SDK's standard effort encoder accepts
+            // those values. This provider-level contract applies when the
+            // account model feed has no more-specific supported_efforts list.
+            // Source: https://docs.cline.bot/usage/cli-overview
+            efforts = Some(["none", "low", "medium", "high", "xhigh"]
+                .into_iter().map(str::to_string).collect());
+            source = ReasoningSource::Doc;
+        }
+    }
+    if provider == XAI_SUBSCRIPTION_PROVIDER {
+        if let Some(value) = raw.pointer("/capabilities/reasoning_effort") {
+            efforts = value.as_array().and_then(|v| crate::frontier::exact_effort_array(v));
+        }
+        if let Some(value) = raw.pointer("/capabilities/default_reasoning_effort").and_then(Value::as_str) {
+            default = Some(value.to_string());
+        }
+    }
+    if provider == CLAUDE_SUBSCRIPTION_PROVIDER {
+        if raw.pointer("/capabilities/effort").is_some() {
+            efforts = crate::frontier::anthropic_catalog_efforts(raw);
+        }
+        if efforts.is_none() {
+            if let Some(FrontierModelReasoning::Levels { values, default: documented }) = crate::frontier::documented_reasoning(provider, id) {
+                efforts = Some(values); default = default.or(documented); source = ReasoningSource::Doc;
+            }
+        }
+    }
+    if mandatory == Some(true) {
+        if let Some(values) = &mut efforts { values.retain(|v| v != "none"); }
+    }
+    // The catalog includes Codex's `ultra` orchestration mode in the reasoning
+    // list. Code Dweller owns its own orchestration; keep only model reasoning
+    // efforts without changing another provider's similarly named values.
+    if let Some(values) = &mut efforts {
+        values.retain(|value| !is_harness_orchestration_reasoning(provider, value));
+    }
+    default = default.filter(|value| !is_harness_orchestration_reasoning(provider, value));
+    let mut cap = crate::frontier::capability_from_parts(provider, id, efforts, default, None, source, now_ms(), mandatory);
+    if provider == CLAUDE_SUBSCRIPTION_PROVIDER && raw.pointer("/capabilities/thinking/types/adaptive/supported").and_then(Value::as_bool) == Some(true) {
+        cap.wire = crate::frontier::ReasoningWire::AnthropicEffort { thinking_mode: crate::frontier::AnthropicThinkingMode::Adaptive };
+    }
+    cap
+}
+
+pub(crate) fn lookup_subscription_reasoning_capability(
+    state: &SubscriptionState, provider_id: &str, model_id: &str,
+) -> crate::frontier::ReasoningCapability {
+    let provider_id = normalize_provider_id(Some(provider_id));
+    let inner = state.inner.lock().unwrap();
+    if let Some(capability) = inner.providers.get(&provider_id)
+        .and_then(|p| p.model_catalog.as_ref())
+        .and_then(|c| c.models.iter().find(|m| m.id == model_id))
+        .and_then(|m| m.reasoning_capability.clone()) {
+        return capability;
+    }
+    crate::frontier::capability_from_parts(&provider_id, model_id, None, None, None,
+        crate::frontier::ReasoningSource::Unverified, 0, None)
 }
 
 fn normalize_subscription_model_catalog(provider_id: &str, body: &Value) -> Vec<SubscriptionModel> {
@@ -1304,80 +1461,9 @@ fn normalize_subscription_model_catalog(provider_id: &str, body: &Value) -> Vec<
                 .and_then(|value| u32::try_from(value).ok())
                 .filter(|value| *value > 0)
                 .or_else(|| (provider_id == CLINE_PASS_SUBSCRIPTION_PROVIDER).then_some(8_192));
-            let mut supported_reasoning_efforts = raw
-                .get("supported_reasoning_levels")
-                .or_else(|| raw.get("supported_reasoning_efforts"))
-                .and_then(Value::as_array)
-                .map(|levels| {
-                    levels
-                        .iter()
-                        .filter_map(|level| {
-                            level
-                                .as_str()
-                                .or_else(|| level.get("effort").and_then(Value::as_str))
-                        })
-                        .filter(|effort| is_reasoning_effort_vocabulary(effort))
-                        .map(str::to_string)
-                        .collect::<Vec<_>>()
-                })
-                .filter(|levels| !levels.is_empty());
-            let mut default_reasoning_effort = raw
-                .get("default_reasoning_level")
-                .or_else(|| raw.get("default_reasoning_effort"))
-                .and_then(Value::as_str)
-                .filter(|effort| is_reasoning_effort_vocabulary(effort))
-                .map(str::to_string);
-
-            if provider_id == CLINE_PASS_SUBSCRIPTION_PROVIDER {
-                if let Some(reasoning) = raw.get("reasoning").filter(|value| value.is_object()) {
-                    let mandatory = reasoning.get("mandatory").and_then(Value::as_bool) == Some(true);
-                    let mut choices = reasoning.get("supported_efforts").and_then(Value::as_array)
-                        .map(|efforts| efforts.iter().filter_map(Value::as_str)
-                            .filter(|effort| is_reasoning_effort_vocabulary(effort) && *effort != "none")
-                            .map(str::to_string).collect::<Vec<_>>())
-                        .unwrap_or_default();
-                    if reasoning.get("supported_efforts") == Some(&Value::Null) {
-                        choices = ["minimal", "low", "medium", "high", "xhigh", "max"]
-                            .iter().map(|effort| (*effort).to_string()).collect();
-                    }
-                    // Cline exposes a portable effort scale even where the
-                    // underlying router catalog only records a toggle.
-                    if choices.is_empty() {
-                        choices = ["low", "medium", "high", "xhigh"]
-                            .iter().map(|effort| (*effort).to_string()).collect();
-                    }
-                    if !mandatory {
-                        choices.insert(0, "none".to_string());
-                    }
-                    default_reasoning_effort = if !mandatory && (
-                        reasoning.get("default_enabled").and_then(Value::as_bool) == Some(false)
-                        || reasoning.get("default_effort").and_then(Value::as_str) == Some("none")
-                    ) {
-                        Some("none".to_string())
-                    } else {
-                        reasoning.get("default_effort").and_then(Value::as_str)
-                            .filter(|effort| choices.iter().any(|choice| choice == effort))
-                            .map(str::to_string)
-                            .or_else(|| choices.iter().find(|choice| choice.as_str() == "medium").cloned())
-                    };
-                    supported_reasoning_efforts = Some(choices);
-                }
-            }
-
-            // xAI's model list currently reports model identity/context but not
-            // the effort vocabulary, so keep the provider-documented fallback
-            // on the normalized live row rather than throwing the capability
-            // away. The row itself still comes only from the account's live
-            // entitlement catalog.
-            if provider_id == XAI_SUBSCRIPTION_PROVIDER && supported_reasoning_efforts.is_none() {
-                let levels = crate::inference::reasoning_efforts_for_model(&id);
-                if !levels.is_empty() {
-                    supported_reasoning_efforts = Some(levels.iter().map(|level| (*level).to_string()).collect());
-                    default_reasoning_effort = Some(
-                        crate::inference::default_reasoning_effort_for_model(&id).to_string(),
-                    );
-                }
-            }
+            let reasoning_capability = subscription_reasoning_from_row(provider_id, raw, &id);
+            let supported_reasoning_efforts = reasoning_capability.efforts.clone();
+            let default_reasoning_effort = reasoning_capability.default_effort.clone();
             // Filled in for every route at the `subscription_models_for_provider`
             // boundary; a normalized row need not carry it.
             let declared_release_at = None;
@@ -1399,6 +1485,7 @@ fn normalize_subscription_model_catalog(provider_id: &str, body: &Value) -> Vec<
                 max_output_tokens,
                 supported_reasoning_efforts,
                 default_reasoning_effort,
+                reasoning_capability: Some(reasoning_capability),
                 declared_release_at,
                 supports_fast,
                 is_free,
@@ -1443,10 +1530,6 @@ fn catalog_row_advertises_fast(raw: &Value) -> bool {
         .and_then(Value::as_array)
         .is_some_and(|tiers| tiers.iter().any(|tier| tier.as_str() == Some("fast")));
     explicit || service_tier || speed_tier
-}
-
-fn is_reasoning_effort_vocabulary(effort: &str) -> bool {
-    matches!(effort, "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max")
 }
 
 pub(crate) fn chatgpt_account_id_from_access_token(token: &str) -> Option<String> {
@@ -1850,6 +1933,23 @@ pub(crate) fn subscription_access_token_will_refresh(
         .is_some_and(|cached| !cached.token.is_empty() && cached.expires_at_ms > now_ms())
 }
 
+// A force refresh is only necessary if the token rejected by an upstream
+// request still belongs to the current credential generation. If another
+// caller has already rotated it, reuse that new access token instead.
+fn usable_coalesced_access_token(
+    provider: &ProviderSubscriptionInner,
+    force_refresh: bool,
+    observed_revision: u64,
+) -> Option<&str> {
+    if force_refresh && provider.token_revision == observed_revision {
+        return None;
+    }
+    provider.access_token.as_ref().and_then(|cached| {
+        (!cached.token.is_empty() && cached.expires_at_ms > now_ms())
+            .then_some(cached.token.as_str())
+    })
+}
+
 pub(crate) async fn subscription_access_token(
     app: &AppHandle,
     paths: &CodeDwellerPaths,
@@ -1858,26 +1958,22 @@ pub(crate) async fn subscription_access_token(
     force_refresh: bool,
 ) -> CommandResult<String> {
     let provider_id = normalize_provider_id(Some(provider_id));
-    let cline_refresh = (provider_id == CLINE_PASS_SUBSCRIPTION_PROVIDER).then(|| {
-        state.inner.lock().unwrap().providers
-            .entry(provider_id.clone()).or_default().cline_token_refresh.clone()
-    });
-    let _cline_refresh_guard = if let Some(lock) = cline_refresh.as_ref() {
-        Some(lock.lock().await)
-    } else {
-        None
+    let (refresh_lock, observed_revision) = {
+        let mut inner = state.inner.lock().unwrap();
+        let provider = inner.providers.entry(provider_id.clone()).or_default();
+        (provider.token_refresh.clone(), provider.token_revision)
     };
+    let _refresh_guard = refresh_lock.lock().await;
     {
         let inner = state.inner.lock().unwrap();
-        if !force_refresh {
-            if let Some(cached) = inner
-                .providers
-                .get(&provider_id)
-                .and_then(|provider| provider.access_token.as_ref())
-            {
-                if !cached.token.is_empty() && cached.expires_at_ms > now_ms() {
-                    return Ok(cached.token.clone());
-                }
+        if let Some(provider) = inner.providers.get(&provider_id) {
+            if provider.pending.is_some() {
+                return Err(CommandError::SubscriptionFailed(
+                    "Sign-in is already in progress; wait for the new authorization.".to_string(),
+                ));
+            }
+            if let Some(token) = usable_coalesced_access_token(provider, force_refresh, observed_revision) {
+                return Ok(token.to_string());
             }
         }
     }
@@ -1897,7 +1993,19 @@ pub(crate) async fn subscription_access_token(
     });
 
     let Some(refresh) = refresh else {
-        handle_subscription_unauthorized(app, paths, state, &provider_id)?;
+        // No stored credential means disconnected, not revoked authorization.
+        // Keep real rejected-token handling below intact.
+        {
+            let mut inner = state.inner.lock().unwrap();
+            let provider = inner.providers.entry(provider_id.clone()).or_default();
+            provider.connected = false;
+            provider.needs_reauth = false;
+            provider.last_error = None;
+            provider.access_token = None;
+            invalidate_model_catalog(provider);
+        }
+        persist_reauth_required(paths, &provider_id, false);
+        emit_status_changed(app, paths, state, &provider_id)?;
         return Err(CommandError::SubscriptionFailed(format!(
             "{} is not connected.",
             config.label
@@ -1944,6 +2052,29 @@ pub(crate) async fn subscription_access_token(
     let response = request.send().await.map_err(|error| {
         CommandError::SubscriptionFailed(format!("refresh access token: {error}"))
     })?;
+    // A new authorization may have succeeded while this HTTP request was in
+    // flight. Never overwrite newer credentials or let an old 401 destroy an
+    // active replacement device flow.
+    {
+        let inner = state.inner.lock().unwrap();
+        if let Some(provider) = inner.providers.get(&provider_id) {
+            if provider.token_revision != observed_revision {
+                if let Some(cached) = provider.access_token.as_ref() {
+                    if !cached.token.is_empty() && cached.expires_at_ms > now_ms() {
+                        return Ok(cached.token.clone());
+                    }
+                }
+                return Err(CommandError::SubscriptionFailed(
+                    "Token refresh was superseded by newer authorization.".to_string(),
+                ));
+            }
+            if provider.pending.is_some() {
+                return Err(CommandError::SubscriptionFailed(
+                    "Previous token refresh was superseded by sign-in in progress.".to_string(),
+                ));
+            }
+        }
+    }
     if provider_id == CLINE_PASS_SUBSCRIPTION_PROVIDER {
         let inner = state.inner.lock().unwrap();
         let provider = inner.providers.get(&provider_id);
@@ -2015,8 +2146,7 @@ pub(crate) fn handle_subscription_unauthorized(
     if provider_id == CLAUDE_SUBSCRIPTION_PROVIDER && claude_oauth_is_pending(&state.inner) {
         return Ok(());
     }
-    if provider_id == CLINE_PASS_SUBSCRIPTION_PROVIDER
-        && state.inner.lock().unwrap().providers.get(&provider_id)
+    if state.inner.lock().unwrap().providers.get(&provider_id)
             .is_some_and(|provider| provider.pending.is_some())
     {
         return Ok(());
@@ -2319,22 +2449,11 @@ async fn start_claude_callback_server(
     cancellation: watch::Receiver<bool>,
     deadline_ms: u64,
 ) -> CommandResult<ClaudeCallbackServer> {
-    let bind_deadline_ms = now_ms() + 1_000;
-    let listener = loop {
-        match TcpListener::bind("127.0.0.1:53692").await {
-            Ok(listener) => break listener,
-            Err(error) => {
-                if now_ms() + 25 >= bind_deadline_ms {
-                    return Err(CommandError::SubscriptionFailed(format!(
-                        "Claude OAuth callback port 53692 is unavailable: {}",
-                        error
-                    )));
-                }
-                tokio::time::sleep(Duration::from_millis(25)).await;
-            }
-        }
-    };
-    let redirect_uri = "http://localhost:53692/callback".to_string();
+    // Match Pi's Anthropic login: prefer the stable port for forwarding/SSH,
+    // but allow the OS to select an available loopback port when it is occupied
+    // or excluded (notably Windows WSAEACCES / os error 10013).
+    let listener = bind_claude_callback_listener(CLAUDE_CALLBACK_PREFERRED_PORT).await?;
+    let redirect_uri = claude_callback_redirect_uri(&listener)?;
     let (sender, receiver) = oneshot::channel::<Result<ClaudeCallbackInput, String>>();
     async_runtime::spawn(async move {
         let result =
@@ -2345,6 +2464,29 @@ async fn start_claude_callback_server(
         redirect_uri,
         waiter: ClaudeCallbackWaiter { receiver },
     })
+}
+
+async fn bind_claude_callback_listener(preferred_port: u16) -> CommandResult<TcpListener> {
+    match TcpListener::bind(("127.0.0.1", preferred_port)).await {
+        Ok(listener) => Ok(listener),
+        Err(preferred_error) => TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .map_err(|fallback_error| {
+                CommandError::SubscriptionFailed(format!(
+                    "Claude OAuth callback could not bind preferred port {preferred_port} \
+                     ({preferred_error}) or an OS-assigned loopback port ({fallback_error})"
+                ))
+            }),
+    }
+}
+
+fn claude_callback_redirect_uri(listener: &TcpListener) -> CommandResult<String> {
+    let address = listener.local_addr().map_err(|error| {
+        CommandError::SubscriptionFailed(format!(
+            "Claude OAuth callback listener has no local address: {error}"
+        ))
+    })?;
+    Ok(format!("http://localhost:{}/callback", address.port()))
 }
 
 async fn wait_for_claude_callback(
@@ -3374,6 +3516,7 @@ fn persist_cline_tokens(
         expires_at_ms: now_ms() + tokens.expires_in.unwrap_or(0)
             .saturating_mul(1000).saturating_sub(ACCESS_TOKEN_SAFETY_WINDOW_MS),
     });
+    provider.token_revision = provider.token_revision.wrapping_add(1);
     provider.volatile_refresh_token = Some(refresh.clone());
     match secure_keyring::set(&credential_target(CLINE_PASS_SUBSCRIPTION_PROVIDER), &refresh) {
         Ok(()) => {
@@ -3415,6 +3558,7 @@ fn persist_tokens(
             token: tokens.access_token,
             expires_at_ms: now_ms() + ttl_ms,
         });
+        provider.token_revision = provider.token_revision.wrapping_add(1);
         if let Some(refresh_token) = tokens.refresh_token.clone() {
             provider.volatile_refresh_token = Some(refresh_token);
         }
@@ -3501,12 +3645,11 @@ fn persist_claude_tokens_for_active_flow(
 
 /// Whether a re-auth requirement is worth telling the user about again.
 ///
-/// Only the transition into the state is news. Staying in it is not, so a
-/// provider already flagged stays quiet. A provider with no stored credential
-/// is never "flagged" in the first place -- `needs_reauth` tracks credentials
-/// that exist but no longer work -- so it always announces.
+/// Only the transition into the state with a stored rejected credential is
+/// news. Disconnected providers with no credential must not raise reauth
+/// notifications just because another UI surface queried their catalog.
 fn should_announce_reauth(already_flagged: bool, has_credentials: bool) -> bool {
-    !already_flagged || !has_credentials
+    has_credentials && !already_flagged
 }
 
 fn mark_reauth_required(
@@ -4169,6 +4312,30 @@ fn ms_to_rfc3339(ms: u64) -> String {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn rotating_chatgpt_refresh_is_exclusive_and_reuses_newer_generation() {
+        let mut provider = ProviderSubscriptionInner::default();
+        let refresh_lock = provider.token_refresh.clone();
+        let observed_revision = provider.token_revision;
+        let first = refresh_lock.lock().await;
+        assert!(refresh_lock.try_lock().is_err(),
+            "second refresh cannot reuse the same rotating credential in parallel");
+        assert!(usable_coalesced_access_token(&provider, true, observed_revision).is_none());
+        provider.access_token = Some(CachedAccessToken {
+            token: "new-access-token".into(),
+            expires_at_ms: now_ms() + 60_000,
+        });
+        provider.token_revision += 1;
+        drop(first);
+        let _second = refresh_lock.lock().await;
+        assert_eq!(usable_coalesced_access_token(&provider, true, observed_revision),
+            Some("new-access-token"));
+        assert!(usable_coalesced_access_token(&provider, true, provider.token_revision).is_none(),
+            "a true 401 against the current token still forces a refresh");
+        assert_eq!(usable_coalesced_access_token(&provider, false, provider.token_revision),
+            Some("new-access-token"));
+    }
+
     #[test]
     fn cline_pass_keyring_targets_are_valid_and_shared_with_pending_auth() {
         assert_eq!(credential_target("cline-pass"), "CodeDweller_Subscription_ClinePass");
@@ -4220,16 +4387,38 @@ mod tests {
             {"id": "cline-pass/disabled", "reasoning": {"mandatory": false, "default_enabled": false}},
             {"id": "cline-pass/gateway", "reasoning": {"mandatory": true, "supported_efforts": null}}
         ]}));
-        let choices = |index: usize| models[index].supported_reasoning_efforts.clone().unwrap();
-        assert_eq!(choices(0), ["none", "low", "medium", "high", "xhigh"]);
-        assert_eq!(models[0].default_reasoning_effort.as_deref(), Some("medium"));
-        assert_eq!(choices(1), ["max", "high", "low"]);
+        let choices = |index: usize| models[index].supported_reasoning_efforts.clone();
+        // Cline Pass has a documented provider-wide thinking vocabulary,
+        // independent of Xiaomi's direct API. Sparse route metadata must not
+        // erase all effort controls from MiMo V2.6 Flash.
+        let cline_pass_options = Some(vec!["none", "low", "medium", "high", "xhigh"]
+            .into_iter().map(str::to_string).collect::<Vec<_>>());
+        assert_eq!(choices(0), cline_pass_options);
+        assert_eq!(models[0].default_reasoning_effort, None);
+        assert_eq!(models[0].reasoning_capability.as_ref().unwrap().source,
+            crate::frontier::ReasoningSource::Doc);
+        // mandatory=true: the provider's own list minus the rejected `none`.
+        assert_eq!(
+            choices(1),
+            Some(vec!["max".to_string(), "high".to_string(), "low".to_string()])
+        );
         assert_eq!(models[1].default_reasoning_effort.as_deref(), Some("max"));
-        assert_eq!(choices(2), ["none", "max", "high", "low"]);
+        // mandatory=false: the exact list as given — `none` is NOT appended.
+        assert_eq!(
+            choices(2),
+            Some(vec!["max".to_string(), "high".to_string(), "low".to_string()])
+        );
         assert_eq!(models[2].default_reasoning_effort.as_deref(), Some("high"));
-        assert_eq!(choices(3), ["low", "medium", "high", "xhigh"]);
-        assert_eq!(models[4].default_reasoning_effort.as_deref(), Some("none"));
-        assert_eq!(choices(5), ["minimal", "low", "medium", "high", "xhigh", "max"]);
+        // Mandatory reasoning removes only the provider's Off choice.
+        assert_eq!(choices(3), Some(vec!["low", "medium", "high", "xhigh"]
+            .into_iter().map(str::to_string).collect()));
+        // Off-by-default remains selectable; no fabricated default level.
+        assert_eq!(models[4].default_reasoning_effort.as_deref(), None);
+        assert_eq!(choices(4), cline_pass_options);
+        // Null does not borrow OpenRouter's distinct vocabulary; it uses
+        // Cline Pass's own explicitly published options (no max/minimal).
+        assert_eq!(choices(5), Some(vec!["low", "medium", "high", "xhigh"]
+            .into_iter().map(str::to_string).collect()));
     }
 
     #[test]
@@ -4252,6 +4441,85 @@ mod tests {
 
     fn bundled_value() -> Value {
         serde_json::from_str::<Value>(BUNDLED_OAUTH_PROVIDERS).unwrap()
+    }
+
+    /// Golden case (primary-evidence appendix): xAI's official nested
+    /// `capabilities.reasoning_effort` / `capabilities.default_reasoning_effort`
+    /// shape is read from the nested path, and one example row is never
+    /// treated as a universal Grok set — rows without metadata stay unknown.
+    #[test]
+    fn xai_nested_capabilities_are_read_from_the_official_path() {
+        let models = normalize_subscription_model_catalog(
+            XAI_SUBSCRIPTION_PROVIDER,
+            &serde_json::json!({
+                "models": [
+                    {
+                        "id": "grok-4.5",
+                        "context_length": 131072,
+                        "capabilities": {
+                            "reasoning_effort": ["low", "medium", "high", "xhigh"],
+                            "default_reasoning_effort": "high"
+                        }
+                    },
+                    { "id": "grok-plain", "context_length": 131072 }
+                ]
+            }),
+        );
+        assert_eq!(
+            models[0].supported_reasoning_efforts,
+            Some(vec![
+                "low".to_string(),
+                "medium".to_string(),
+                "high".to_string(),
+                "xhigh".to_string()
+            ])
+        );
+        assert_eq!(models[0].default_reasoning_effort.as_deref(), Some("high"));
+        // A row without capability metadata stays `unknown`.
+        assert!(models[1].supported_reasoning_efforts.is_none());
+        assert!(models[1].default_reasoning_effort.is_none());
+    }
+
+    /// Golden case: Claude subscription rows without a live catalog set fall
+    /// back to the exact documented Effort-guide rows; ChatGPT rows do not.
+    #[test]
+    fn claude_subscription_rows_fall_back_to_documented_effort_rows() {
+        let claude = normalize_subscription_model_catalog(
+            CLAUDE_SUBSCRIPTION_PROVIDER,
+            &serde_json::json!({
+                "data": [{ "id": "claude-opus-5-5", "max_input_tokens": 200000 }]
+            }),
+        );
+        assert_eq!(
+            claude[0].supported_reasoning_efforts,
+            Some(vec![
+                "low".to_string(),
+                "medium".to_string(),
+                "high".to_string(),
+                "xhigh".to_string(),
+                "max".to_string()
+            ])
+        );
+        assert_eq!(claude[0].default_reasoning_effort.as_deref(), Some("medium"));
+
+        let unlisted = normalize_subscription_model_catalog(
+            CLAUDE_SUBSCRIPTION_PROVIDER,
+            &serde_json::json!({
+                "data": [{ "id": "claude-unlisted-5", "max_input_tokens": 200000 }]
+            }),
+        );
+        assert!(unlisted[0].supported_reasoning_efforts.is_none());
+
+        let chatgpt = normalize_subscription_model_catalog(
+            DEFAULT_SUBSCRIPTION_PROVIDER,
+            &serde_json::json!({
+                "models": [{ "id": "gpt-6.1-sol", "context_window": 272000 }]
+            }),
+        );
+        assert!(
+            chatgpt[0].supported_reasoning_efforts.is_none(),
+            "the unverified ChatGPT route must never borrow an API-key model-page set"
+        );
     }
 
     #[test]
@@ -4376,8 +4644,8 @@ mod tests {
         assert!(!should_announce_reauth(true, true));
         // Clearing the credential clears the flag, so the next failure with a
         // freshly stored credential announces normally again.
-        assert!(should_announce_reauth(true, false));
-        assert!(should_announce_reauth(false, false));
+        assert!(!should_announce_reauth(true, false));
+        assert!(!should_announce_reauth(false, false));
     }
 
     #[test]
@@ -4565,6 +4833,7 @@ mod tests {
                 max_output_tokens: Some(45),
                 supported_reasoning_efforts: None,
                 default_reasoning_effort: None,
+                reasoning_capability: None,
                 declared_release_at: None,
                 supports_fast: false,
                 is_free: false,
@@ -4622,11 +4891,31 @@ mod tests {
         assert_eq!(models[0].max_context_window, Some(1_000_000));
         assert_eq!(models[0].effective_context_limit(), 1_000_000);
         assert_eq!(models[0].max_output_tokens, None);
+        // Codex's orchestration-only Ultra is not a model reasoning effort.
+        // Other exact provider levels remain unchanged.
         assert_eq!(
             models[0].supported_reasoning_efforts.as_deref(),
             Some(&["low".to_string(), "medium".to_string(), "high".to_string(), "xhigh".to_string(), "max".to_string()][..])
         );
         assert_eq!(models[0].default_reasoning_effort.as_deref(), Some("low"));
+    }
+
+    #[test]
+    fn harness_orchestration_modes_do_not_leak_into_model_reasoning_capabilities() {
+        let raw = serde_json::json!({
+            "supported_reasoning_levels": ["ultra", "max", "low"],
+            "default_reasoning_level": "ultra"
+        });
+        let codex = subscription_reasoning_from_row(DEFAULT_SUBSCRIPTION_PROVIDER, &raw, "gpt-live-test");
+        assert_eq!(codex.efforts.as_deref(), Some(&["max".to_string(), "low".to_string()][..]));
+        assert_eq!(codex.default_effort, None);
+        let other = subscription_reasoning_from_row("other-subscription", &raw, "custom-model");
+        assert_eq!(other.efforts.as_deref(), Some(&["ultra".to_string(), "max".to_string(), "low".to_string()][..]));
+        assert_eq!(other.default_effort.as_deref(), Some("ultra"));
+
+        let claude = subscription_reasoning_from_row(CLAUDE_SUBSCRIPTION_PROVIDER,
+            &serde_json::json!({"supported_reasoning_levels": ["high", "ultracode"]}), "custom-claude");
+        assert_eq!(claude.efforts.as_deref(), Some(&["high".to_string()][..]));
     }
 
     #[test]
@@ -4697,7 +4986,7 @@ mod tests {
     }
 
     #[test]
-    fn xai_live_catalog_keeps_language_models_and_grok_4_6_reasoning_capability() {
+    fn xai_live_catalog_keeps_language_models_and_leaves_missing_capability_unknown() {
         let models = normalize_subscription_model_catalog(
             XAI_SUBSCRIPTION_PROVIDER,
             &serde_json::json!({
@@ -4710,8 +4999,12 @@ mod tests {
         assert_eq!(models.len(), 1);
         assert_eq!(models[0].id, "grok-4.6");
         assert_eq!(models[0].effective_context_limit(), 500_000);
-        assert_eq!(models[0].supported_reasoning_efforts.as_deref(), Some(&["low".to_string(), "medium".to_string(), "high".to_string(), "xhigh".to_string()][..]));
-        assert_eq!(models[0].default_reasoning_effort.as_deref(), Some("high"));
+        // No nested capabilities on this row: honest `unknown`. The old
+        // family fallback (`low|medium|high|xhigh` for any grok-4.6) was an
+        // invention and is gone; the nested-shape parse is covered by
+        // xai_nested_capabilities_are_read_from_the_official_path.
+        assert!(models[0].supported_reasoning_efforts.is_none());
+        assert!(models[0].default_reasoning_effort.is_none());
     }
 
     #[test]
@@ -4770,6 +5063,7 @@ mod tests {
         provider_id: &str,
         access_token: &str,
         etag: Option<&str>,
+        version: &str,
     ) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -4803,6 +5097,7 @@ mod tests {
             &endpoint,
             access_token,
             etag,
+            Some(version),
         )
         .await
         .unwrap();
@@ -4821,6 +5116,7 @@ mod tests {
             DEFAULT_SUBSCRIPTION_PROVIDER,
             &chatgpt_token,
             Some("\"catalog-v1\""),
+            "0.164.0",
         )
         .await
         .to_ascii_lowercase();
@@ -4828,12 +5124,13 @@ mod tests {
         assert!(chatgpt.contains("originator: codex_cli_rs"));
         assert!(chatgpt.contains("chatgpt-account-id: acct-test"));
         assert!(chatgpt.contains("if-none-match: \"catalog-v1\""));
-        assert!(chatgpt.contains("client_version=0.155.1"));
+        assert!(chatgpt.contains("client_version=0.164.0"));
 
         let claude = capture_catalog_request(
             CLAUDE_SUBSCRIPTION_PROVIDER,
             "test-claude-token",
             None,
+            "2.1.310",
         )
         .await
         .to_ascii_lowercase();
@@ -4841,6 +5138,7 @@ mod tests {
         assert!(claude.contains("anthropic-version: 2023-06-01"));
         assert!(claude.contains("anthropic-beta: claude-code-20250219,oauth-2025-04-20"));
         assert!(claude.contains("x-app: cli"));
+        assert!(claude.contains("user-agent: claude-cli/2.1.310"));
     }
 
     #[test]
@@ -4865,6 +5163,50 @@ mod tests {
             assert_eq!(parsed.code, expected_code);
             assert_eq!(parsed.state.as_deref(), expected_state);
         }
+    }
+
+    #[tokio::test]
+    async fn claude_callback_uses_os_assigned_port_when_preferred_port_is_occupied() {
+        // An occupied port exercises the same bind-failure path as a Windows
+        // excluded port (WSAEACCES/10013), without changing OS reservations.
+        let occupied = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let preferred_port = occupied.local_addr().unwrap().port();
+        let listener = bind_claude_callback_listener(preferred_port).await.unwrap();
+        let actual_port = listener.local_addr().unwrap().port();
+        assert_ne!(actual_port, preferred_port);
+        assert_ne!(actual_port, 0);
+
+        let redirect_uri = claude_callback_redirect_uri(&listener).unwrap();
+        assert_eq!(redirect_uri, format!("http://localhost:{actual_port}/callback"));
+        let token_body = claude_authorization_code_body(
+            "client-id", "authorization-code", "oauth-state", &redirect_uri, "verifier",
+        );
+        assert_eq!(token_body["redirect_uri"], redirect_uri);
+        let parsed = resolve_claude_manual_input(
+            &format!("{redirect_uri}?code=authorization-code&state=oauth-state"),
+            "oauth-state",
+            &redirect_uri,
+        ).unwrap();
+        assert_eq!(parsed.code, "authorization-code");
+    }
+
+    #[tokio::test]
+    async fn claude_callback_server_advertises_its_actual_bound_port() {
+        let (cancel_sender, cancellation) = watch::channel(false);
+        let callback = start_claude_callback_server(
+            "expected-state".to_string(), cancellation, now_ms() + 10_000,
+        ).await.unwrap();
+        let uri: reqwest::Url = callback.redirect_uri.parse().unwrap();
+        let port = uri.port().expect("redirect must include bound callback port");
+        assert_ne!(port, 0);
+        assert_eq!(uri.host_str(), Some("localhost"));
+        assert_eq!(uri.path(), "/callback");
+        cancel_sender.send(true).unwrap();
+        let ended = tokio::time::timeout(Duration::from_secs(2), callback.waiter.receiver)
+            .await
+            .expect("listener must stop on cancellation")
+            .expect("callback channel must resolve");
+        assert!(ended.unwrap_err().contains("cancelled"));
     }
 
     #[test]

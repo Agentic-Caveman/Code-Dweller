@@ -134,6 +134,42 @@ describe("composer model picker view model", () => {
     expect(anthropic?.models.map((entry) => entry.label)).toEqual(["Zulu", "Alpha"]);
   });
 
+  test("ChatGPT list puts newly dated GPT-6.2 and 6.1 Terra above older releases", () => {
+    // The actual incorrect order from fresh-install testing: the final three
+    // models had no declared dates, so they landed below the GPT-5.6 family.
+    // Each release date here is also covered by model_releases.rs tests.
+    const date = (value: string) => Date.parse(value + "T00:00:00Z") / 1000;
+    const rows = [
+      ["gpt-6.1-sol", "2026-09-29", 0],
+      ["gpt-6-sol", "2026-09-22", 2],
+      ["gpt-6-luna", "2026-09-22", 1],
+      ["gpt-6-astra", "2026-09-03", 0],
+      ["gpt-5.6-sol", "2026-07-09", 3],
+      ["gpt-5.6-terra", "2026-07-09", 2],
+      ["gpt-5.6-luna", "2026-07-09", 1],
+      ["gpt-6.1-terra", "2026-10-26", 0],
+      ["gpt-6.2-astra", "2026-11-17", 2],
+      ["gpt-6.2-sol", "2026-11-17", 1],
+    ] as const;
+    const group = groupFrontierProviders(
+      rows.map(([id, released, rank]) => model({
+        key: "subscription:chatgpt:" + id,
+        kind: "subscription",
+        modelId: id,
+        label: id.toUpperCase(),
+        providerId: "chatgpt",
+        providerLabel: "ChatGPT Subscription",
+        declaredReleaseAt: date(released) + rank,
+      })),
+      "alphabetical", // Only OpenRouter should obey this override.
+    )[0];
+    expect(group.models.map((entry) => entry.modelId)).toEqual([
+      "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6.1-sol",
+      "gpt-6-sol", "gpt-6-luna", "gpt-6-astra",
+      "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna",
+    ]);
+  });
+
   test("groups frontier models by provider before revealing provider models", () => {
     const groups = groupFrontierProviders([
       model({ key: "frontier:openai:a", kind: "frontier", providerId: "openai", providerLabel: "OpenAI", label: "A" }),

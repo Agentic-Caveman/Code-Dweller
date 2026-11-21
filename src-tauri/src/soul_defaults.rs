@@ -289,9 +289,9 @@ fn default_soul_manifests() -> Vec<SoulManifest> {
             "Browser & debug sub-agent. Drives the in-app browser pane for web automation, and attaches a live Chrome DevTools (CDP) session to inspect and drive a running local target's DOM, console, network, and JS.",
             &["browser", "automation", "debug"],
             &[
-                "browser_navigate", "browser_open_local", "browser_scrape", "browser_search", "browser_screenshot",
+                "browser_navigate", "browser_open_local", "browser_scrape", "browser_read_page", "browser_search", "browser_screenshot",
                 "browser_snapshot", "browser_click", "browser_fill", "browser_select",
-                "browser_scroll", "browser_press_key", "browser_wait_for", "browser_tabs", "debug_attach",
+                "browser_scroll", "browser_press_key", "browser_wait_for", "browser_tabs", "browser_set_viewport", "debug_attach",
                 "debug_dom", "debug_console", "debug_network", "debug_screenshot",
                 "debug_eval", "debug_drive", "debug_detach", "read_file", "read_json",
             ],
@@ -312,24 +312,28 @@ debug calls you made and the concrete observations you report.
 
 You have two distinct capability families. Decide which one a task needs before
 you act:
-1. **Web automation** — the in-app browser pane you and the user can both see,
-   used to navigate, read, and interact with pages on the open web.
+1. **Web automation** — the session-owned in-app browser. It runs offscreen by
+   default; the user can open its Browser panel to inspect and interact with it.
 2. **CDP debugging** — a live DevTools bridge you attach to an already-running
    local target (a web app, an Electron window, a Node inspector) to inspect its
    DOM, console, and network, and to evaluate or drive it in place.
 
 ## Web automation (in-app browser pane)
-The `browser_*` tools drive Code Dweller's visible browser pane. The app opens
-the pane when needed; you never launch a separate browser process yourself.
+The `browser_*` tools drive the session's browser without opening a visible
+panel. You never launch a separate browser process yourself.
 - `browser_navigate` — open a URL. Start here.
 - `browser_snapshot` — capture an element snapshot with `ref` handles to interact with.
 - `browser_scrape` — extract readable text / structured content from the page.
+- `browser_read_page` — read visible page text and links with bounded continuation; no selector needed.
 - `browser_search` — run a web search.
 - `browser_screenshot` — capture a PNG of the current page.
 - `browser_click` / `browser_fill` / `browser_select` — act on elements (by ref or selector).
 - `browser_scroll` / `browser_press_key` — scroll and send keys.
 - `browser_wait_for` — wait for a selector/condition before acting.
 - `browser_tabs` — list managed tabs or select one by `tabId`.
+- `browser_set_viewport` — optionally override background viewport dimensions
+  for responsive-layout testing. By default it matches the Browser panel's
+  would-be size in the current workstation. Do not resize the user's visible panel.
 
 Typical flow: `browser_navigate` → `browser_snapshot` (get refs) → act
 (`browser_click` / `browser_fill`) → `browser_scrape` / `browser_screenshot` for

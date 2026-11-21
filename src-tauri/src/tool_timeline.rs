@@ -124,6 +124,10 @@ pub struct ToolTimelineHost {
 pub struct ToolTargetView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub affected_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change_summary: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -134,10 +138,37 @@ pub struct ToolTargetView {
     pub query: Option<String>,
     /// Always present: a one-line human label for the call.
     pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activity_title: Option<String>,
     /// Model-stated intent for the call (redacted/capped), when it supplied
     /// one. Rendered as a detail row, never in the summary line.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_intent: Option<String>,
+    /// Backend-owned presentation for a verified host-managed process launch.
+    /// It changes only the permission card's display; it carries no authority.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub presentation: Option<PermissionPromptPresentation>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PermissionPromptTechnicalDetail {
+    pub label: String,
+    pub value: String,
+    #[serde(default)]
+    pub pre: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PermissionPromptPresentation {
+    pub language_server: String,
+    pub purpose: String,
+    pub project: String,
+    pub operation: String,
+    pub permission_scope: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub technical_details: Vec<PermissionPromptTechnicalDetail>,
 }
 
 // ---------------------------------------------------------------------------
@@ -341,6 +372,23 @@ pub enum ToolTimelineItem {
         /// undoable. Legacy cards omit it and remain readable.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         coverage: Option<String>,
+    },
+    /// A browser screenshot retained by the native session asset store. The
+    /// saved timeline carries a reference, never inline PNG bytes. Replay is
+    /// possible after a scheduled run, even with no mounted chat frontend.
+    #[serde(rename_all = "camelCase")]
+    BrowserCapture {
+        id: String,
+        session_id: String,
+        asset_id: String,
+        sha256: String,
+        width: u32,
+        height: u32,
+        captured_at: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool_name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        url: Option<String>,
     },
     /// A generated image, from placeholder to result. The card carries
     /// identity and a pointer to the durable file — never image bytes:
@@ -694,6 +742,15 @@ pub fn validate_timeline(timeline: &ToolTimeline) -> Result<(), ToolTimelineErro
                     )));
                 }
             }
+            ToolTimelineItem::BrowserCapture { id, session_id, asset_id, sha256, .. } => {
+                if id.trim().is_empty() || session_id.trim().is_empty()
+                    || asset_id.trim().is_empty() || sha256.trim().is_empty()
+                {
+                    return Err(ToolTimelineError::Malformed(format!(
+                        "items[{index}] browserCapture requires id, sessionId, assetId, sha256"
+                    )));
+                }
+            }
             ToolTimelineItem::ImageCard(card) => {
                 if card.id.trim().is_empty() {
                     return Err(ToolTimelineError::Malformed(format!(
@@ -820,7 +877,13 @@ pub fn build_target_view(tool_name: &str, args: &BTreeMap<String, Value>) -> Too
     // The model's stated intent is detail-row material, never headline
     // material: it belongs with the other expanded details, not
     // crammed into the one-line summary.
-    view.agent_intent = first_str_arg(args, &["agentIntent", "agent_intent"])
+    let mcp_agent_intent = tool_name
+        .starts_with(crate::mcp::MCP_TOOL_PREFIX)
+        .then(|| crate::mcp::agent_intent_field_name(tool_name))
+        .flatten()
+        .and_then(|key| str_arg(args, &key));
+    view.agent_intent = mcp_agent_intent
+        .or_else(|| first_str_arg(args, &["agentIntent", "agent_intent", "__agentIntent"]))
         .map(|value| redact_and_cap(&value, MAX_GENERIC_VALUE_CHARS, true))
         .filter(|value| !value.trim().is_empty());
     view
@@ -1075,6 +1138,7 @@ fn build_target_view_inner(tool_name: &str, args: &BTreeMap<String, Value>) -> T
         }
         "browser_wait_for" => simple_target("Wait for page"),
         "browser_tabs" => simple_target("List or select browser tabs"),
+        "browser_set_viewport" => simple_target("Resize background browser viewport"),
         "debug_attach" => simple_target("Attach browser debugger"),
         "debug_dom" => simple_target("Inspect browser DOM"),
         "debug_console" => simple_target("Read browser console"),
@@ -1087,7 +1151,7 @@ fn build_target_view_inner(tool_name: &str, args: &BTreeMap<String, Value>) -> T
             // Unknown tool: never forward raw args. Surface a redacted, capped,
             // compact key=value preview of string args so the user can still see
             // roughly what was asked, with secrets stripped.
-            let preview = compact_arg_preview(args);
+            let preview = compact_arg_preview(tool_name, args);
             let summary = if preview.is_empty() {
                 format!("Used {tool_name}")
             } else {
@@ -1099,6 +1163,11 @@ fn build_target_view_inner(tool_name: &str, args: &BTreeMap<String, Value>) -> T
             }
         }
     }
+}
+
+pub(crate) fn sanitize_activity_title(raw: &str) -> Option<String> {
+    let title = redact_and_cap(raw.trim(), 100, true);
+    (!title.trim().is_empty()).then_some(title)
 }
 
 fn simple_target(summary: &str) -> ToolTargetView {
@@ -1129,10 +1198,18 @@ pub fn permission_action_label(target: &ToolTargetView) -> String {
 
 /// Redacted, capped `key=value` preview of an unknown tool's string args.
 /// `agentIntent` is excluded — it has its own structured field and detail row.
-fn compact_arg_preview(args: &BTreeMap<String, Value>) -> String {
+fn compact_arg_preview(tool_name: &str, args: &BTreeMap<String, Value>) -> String {
     let mut parts: Vec<String> = Vec::new();
+    let mcp_agent_intent = tool_name
+        .starts_with(crate::mcp::MCP_TOOL_PREFIX)
+        .then(|| crate::mcp::agent_intent_field_name(tool_name))
+        .flatten();
     for (key, value) in args {
-        if key == "agentIntent" || key == "agent_intent" {
+        if key == "agentIntent"
+            || key == "agent_intent"
+            || key == "__agentIntent"
+            || mcp_agent_intent.as_deref() == Some(key.as_str())
+        {
             continue;
         }
         if let Some(text) = value.as_str() {

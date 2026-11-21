@@ -99,4 +99,38 @@ describe("ComposerModelPicker", () => {
     expect(html).toContain('data-model-access-path="api-key"');
     expect(html).toContain('data-model-access-path="subscription"');
   });
+
+  test("Pulse-only model disabled reasons keep favorite local rows visible and aria-disabled", () => {
+    const local = {
+      key: "local:local:models/unverified.gguf", modelId: "models/unverified.gguf",
+      label: "Unverified GGUF", kind: "local" as const,
+      providerId: "local", providerLabel: "Local", logoKey: "local",
+      favorite: true, availability: "available" as const,
+      loadedServerIds: [], activeSessionCount: 0,
+      capabilities: {}, contextMax: 262144, // GGUF number must not imply eligibility
+    };
+    const onClose = () => undefined;
+    const onToggle = () => undefined;
+    const onSelect = () => undefined;
+    const onToggleFavorite = () => undefined;
+    const reason = "Load this model successfully once in Model Control Center before adding it to Pulse.";
+    const pulse = renderToStaticMarkup(createElement(ComposerModelPicker, {
+      models: [local], open: true, onClose, onToggle, onSelect, onToggleFavorite,
+      modelDisabledReason: (model) => model.kind === "local" ? reason : null,
+    }));
+    expect(pulse).toContain('data-model-picker-row="local:local:models/unverified.gguf"');
+    expect(pulse).toContain('data-model-prepick-disabled="true"');
+    expect(pulse).toContain('aria-disabled="true"');
+    expect(pulse).toContain(reason);
+    expect(pulse).toContain("cursor-not-allowed");
+
+    // The ordinary composer passes no Pulse-specific gate and retains its
+    // existing manual local load/selection behavior.
+    const normal = renderToStaticMarkup(createElement(ComposerModelPicker, {
+      models: [local], open: true, onClose, onToggle, onSelect, onToggleFavorite,
+    }));
+    expect(normal).not.toContain('data-model-prepick-disabled="true"');
+    expect(normal).not.toContain('aria-disabled="true"');
+    expect(normal).not.toContain(reason);
+  });
 });

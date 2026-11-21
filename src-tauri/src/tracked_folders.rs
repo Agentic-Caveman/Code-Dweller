@@ -34,8 +34,52 @@ static COMPOSITION_LOCKS: OnceLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> = Onc
 #[derive(Clone)]
 struct ContentAccessTestPause {
     session_id: String,
-    admitted: Arc<std::sync::Barrier>,
-    resume: Arc<std::sync::Barrier>,
+    admitted: std::sync::mpsc::Sender<()>,
+    resume: Arc<Mutex<std::sync::mpsc::Receiver<()>>>,
+}
+
+#[cfg(test)]
+impl ContentAccessTestPause {
+    fn wait(&self) {
+        self.admitted
+            .send(())
+            .expect("test admission receiver dropped");
+        self.resume
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("timed out waiting to resume admitted tracked-folder operation");
+    }
+}
+
+#[cfg(test)]
+struct TestPauseGuard(&'static OnceLock<Mutex<Option<ContentAccessTestPause>>>);
+
+#[cfg(test)]
+impl TestPauseGuard {
+    fn install(
+        slot: &'static OnceLock<Mutex<Option<ContentAccessTestPause>>>,
+        pause: ContentAccessTestPause,
+    ) -> Self {
+        let mut installed = slot
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert!(installed.is_none(), "test pause already installed");
+        *installed = Some(pause);
+        Self(slot)
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestPauseGuard {
+    fn drop(&mut self) {
+        *self
+            .0
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+    }
 }
 
 #[cfg(test)]
@@ -97,8 +141,7 @@ fn maybe_pause_after_content_admission(session_id: &str) {
         .filter(|pause| pause.session_id == session_id)
         .cloned();
     if let Some(pause) = pause {
-        pause.admitted.wait();
-        pause.resume.wait();
+        pause.wait();
     }
 }
 
@@ -112,8 +155,7 @@ fn maybe_pause_after_add_root_bind(session_id: &str) {
         .filter(|pause| pause.session_id == session_id)
         .cloned();
     if let Some(pause) = pause {
-        pause.admitted.wait();
-        pause.resume.wait();
+        pause.wait();
     }
 }
 
@@ -836,6 +878,32 @@ pub(crate) fn list_for_main(
     })?;
     let composition = read_composition(paths, main_session_id)?;
     Ok(project_composition(main_session_id, &composition))
+}
+
+/// Validated, session-bound Read-only folder capabilities for consumers that
+/// need actual filesystem-read scopes (not Git checkout or write authority).
+/// Resolve each folder through the same identity-checked access seam as the
+/// dedicated tracked read/search tools; a revoked or replaced folder fails
+/// closed instead of handing a stale path to a process broker.
+pub(crate) fn read_roots_for_main(
+    paths: &CodeDwellerPaths,
+    main_session_id: &str,
+) -> CommandResult<Vec<PathBuf>> {
+    let listing = list_for_main(paths, main_session_id)?;
+    let mut roots = Vec::new();
+    for folder in &listing.folders {
+        if folder.availability != TrackedFolderAvailability::Available {
+            // A revoked/missing/replaced capability must never become a
+            // broker read root, but must not block an unrelated command.
+            eprintln!(
+                "[flint/read-scopes] tracked folder {} unavailable ({:?}); read scope omitted",
+                folder.id, folder.availability
+            );
+            continue;
+        }
+        roots.push(permission_target_for_main(paths, main_session_id, &folder.id, ".")?);
+    }
+    Ok(roots)
 }
 
 pub(crate) fn add_for_main(
@@ -1564,7 +1632,7 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::{
-        sync::{mpsc, Arc, Barrier},
+        sync::mpsc,
         time::Duration,
     };
 
@@ -1635,6 +1703,7 @@ mod tests {
     fn create_dir_link(target: &Path, link: &Path) {
         let mut command = std::process::Command::new("cmd");
         command.args([
+            "/D", // Never execute the user's cmd.exe AutoRun hooks inside tests.
             "/C",
             "mklink",
             "/J",
@@ -1762,6 +1831,18 @@ mod tests {
 
         let added = add_for_main(&paths, session_id, &tracked.to_string_lossy()).unwrap();
         let folder_id = added.folders[0].id.clone();
+        assert_eq!(
+            read_roots_for_main(&paths, session_id).unwrap(),
+            vec![permission_target_for_main(&paths, session_id, &folder_id, ".").unwrap()],
+            "Main's read-only folder must be available to the read-side host scope"
+        );
+        let broker = crate::native_broker::BrokerAuthority::new(
+            read_roots_for_main(&paths, session_id).unwrap(),
+            Vec::new(),
+        ).unwrap();
+        assert!(broker.authorize_path(&tracked.join("readable.txt"), false).is_ok());
+        assert!(broker.authorize_path(&tracked.join("readable.txt"), true).is_err(),
+            "a tracked Read folder must never become a broker write capability");
         assert!(add_for_main(&paths, session_id, &child.to_string_lossy()).is_err());
         assert!(
             crate::sessions::apply_session_root_command(
@@ -1795,31 +1876,28 @@ mod tests {
         fs::write(tracked.join("tracked-only.txt"), "tracked-original").unwrap();
         let parked = tracked.parent().unwrap().join("tracked-original-parked");
 
-        let admitted = Arc::new(Barrier::new(2));
-        let resume = Arc::new(Barrier::new(2));
-        *ADD_ADMISSION_TEST_PAUSE
-            .get_or_init(Default::default)
-            .lock()
-            .unwrap() = Some(ContentAccessTestPause {
-            session_id: session_id.to_string(),
-            admitted: admitted.clone(),
-            resume: resume.clone(),
-        });
+        let (admitted_sender, admitted) = mpsc::channel();
+        let (resume, resume_receiver) = mpsc::channel();
+        let _pause_guard = TestPauseGuard::install(
+            &ADD_ADMISSION_TEST_PAUSE,
+            ContentAccessTestPause {
+                session_id: session_id.to_string(),
+                admitted: admitted_sender,
+                resume: Arc::new(Mutex::new(resume_receiver)),
+            },
+        );
 
         let added = std::thread::scope(|scope| {
             let add = scope.spawn(|| add_for_main(&paths, session_id, &tracked.to_string_lossy()));
-            admitted.wait();
+            admitted
+                .recv_timeout(Duration::from_secs(10))
+                .expect("tracked-folder add never reached admission");
 
             fs::rename(&tracked, &parked).unwrap();
             create_dir_link(&project, &tracked);
-            resume.wait();
+            resume.send(()).unwrap();
             add.join().unwrap().unwrap()
         });
-
-        *ADD_ADMISSION_TEST_PAUSE
-            .get_or_init(Default::default)
-            .lock()
-            .unwrap() = None;
 
         assert_eq!(added.folders.len(), 1);
         let folder = &added.folders[0];
@@ -1925,22 +2003,24 @@ mod tests {
             .id
             .clone();
 
-        let admitted = Arc::new(Barrier::new(2));
-        let resume = Arc::new(Barrier::new(2));
-        *CONTENT_ACCESS_TEST_PAUSE
-            .get_or_init(Default::default)
-            .lock()
-            .unwrap() = Some(ContentAccessTestPause {
-            session_id: session_id.to_string(),
-            admitted: admitted.clone(),
-            resume: resume.clone(),
-        });
+        let (admitted_sender, admitted) = mpsc::channel();
+        let (resume, resume_receiver) = mpsc::channel();
+        let _pause_guard = TestPauseGuard::install(
+            &CONTENT_ACCESS_TEST_PAUSE,
+            ContentAccessTestPause {
+                session_id: session_id.to_string(),
+                admitted: admitted_sender,
+                resume: Arc::new(Mutex::new(resume_receiver)),
+            },
+        );
 
         std::thread::scope(|scope| {
             let read = scope.spawn(|| {
                 read_file_for_main(&paths, session_id, &folder_id, "notes.txt", None)
             });
-            admitted.wait();
+            admitted
+                .recv_timeout(Duration::from_secs(10))
+                .expect("tracked-folder read never reached admission");
 
             let (tx, rx) = mpsc::channel();
             let remove_paths = &paths;
@@ -1953,15 +2033,11 @@ mod tests {
                 rx.recv_timeout(Duration::from_millis(100)).is_err(),
                 "remove returned while an admitted tracked read still held composition authority"
             );
-            resume.wait();
+            resume.send(()).unwrap();
             assert_eq!(read.join().unwrap().unwrap().content, "still here");
             assert!(rx.recv_timeout(Duration::from_secs(2)).unwrap().is_ok());
         });
 
-        *CONTENT_ACCESS_TEST_PAUSE
-            .get_or_init(Default::default)
-            .lock()
-            .unwrap() = None;
         assert!(
             read_file_for_main(&paths, session_id, &folder_id, "notes.txt", None).is_err(),
             "successful removal must revoke identical subsequent tracked reads"
@@ -2010,6 +2086,7 @@ mod tests {
 
     #[test]
     fn tracked_composition_and_additional_writable_locations_are_independent() {
+        let _additional_roots_test = crate::path_authority::additional_roots_test_guard();
         let (_temp, paths, project, tracked) = fixture("tracked-write-independence");
         let session_id = "sess-f75-write-independent";
         ordinary_main(&paths, session_id, &project);
@@ -2039,6 +2116,8 @@ mod tests {
         assert_eq!(composition.folders[0].id, folder_id);
 
         remove_for_main(&paths, session_id, &folder_id).unwrap();
+        assert!(read_roots_for_main(&paths, session_id).unwrap().is_empty(),
+            "revoked Read authority must not survive in the host scope");
         assert_eq!(
             crate::path_authority::list_additional_roots(&workspace_root_id).len(),
             1,

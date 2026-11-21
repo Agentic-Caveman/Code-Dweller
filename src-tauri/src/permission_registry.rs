@@ -41,6 +41,10 @@ pub const PERMISSION_CONTROL_MUTATION: &str = "permission_control_mutation";
 /// [`crate::protected_boundary::is_hard_boundary_action_class`] for why it is
 /// deliberately excluded from the never-pre-approvable hard boundaries.
 pub const UNCONTAINED_EXECUTION: &str = "uncontained_execution";
+/// FAFO-only executable gates. Neither grants permission to alter Code
+/// Dweller's policy nor overrides the ordinary protected-path hard denies.
+pub const FAFO_PROGRAM_APPROVAL: &str = "fafo_program_approval";
+pub const FAFO_APPROVED_PROGRAM_RUN: &str = "fafo_approved_program_run";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -81,6 +85,8 @@ pub const PROTECTED_ACTION_KEYS: &[&str] = &[
     EXTERNAL_IRREVERSIBLE,
     ARBITRARY_CODE_EVALUATION,
     UNCONTAINED_EXECUTION,
+    FAFO_PROGRAM_APPROVAL,
+    FAFO_APPROVED_PROGRAM_RUN,
 ];
 
 pub const PROTECTED_LOCATIONS: &[PermissionDefinition] = &[
@@ -97,6 +103,8 @@ pub const PROTECTED_ACTIONS: &[PermissionDefinition] = &[
     PermissionDefinition { key: EXTERNAL_IRREVERSIBLE, label: "External irreversible actions", description: "Submissions, messages, purchases, transfers, and other external commitments.", kind: PermissionKind::ProtectedAction, valid_policies: ACTION_POLICIES },
     PermissionDefinition { key: ARBITRARY_CODE_EVALUATION, label: "Arbitrary code evaluation", description: "Evaluate arbitrary code in a browser or debug target.", kind: PermissionKind::ProtectedAction, valid_policies: ACTION_POLICIES },
     PermissionDefinition { key: UNCONTAINED_EXECUTION, label: "Uncontained host execution", description: "Run a command under the normal signed-in Windows account when restricted execution (containment) is unavailable or off.", kind: PermissionKind::ProtectedAction, valid_policies: ACTION_POLICIES },
+    PermissionDefinition { key: FAFO_PROGRAM_APPROVAL, label: "FAFO · Approve new programs", description: "In FAFO, approve a newly discovered executable or an on-demand verified Code Dweller language-server installation automatically, ask, or deny. This does not authorize unrelated software installs or bypass network permissions.", kind: PermissionKind::ProtectedAction, valid_policies: ACTION_POLICIES },
+    PermissionDefinition { key: FAFO_APPROVED_PROGRAM_RUN, label: "FAFO · Run approved programs", description: "When an already approved executable was rebuilt or changed in FAFO: run the current verified bytes without a second approval, request reapproval, or deny. Launch still verifies exact bytes and all independent permission boundaries.", kind: PermissionKind::ProtectedAction, valid_policies: ACTION_POLICIES },
 ];
 
 pub fn capability(key: &str) -> Option<&'static PermissionDefinition> {

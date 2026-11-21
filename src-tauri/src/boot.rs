@@ -14,7 +14,8 @@ use tauri::State;
 
 const DEFAULT_AGENT_NAME: &str = "CAVEMAN";
 const DEFAULT_USER_NAME: &str = "User";
-const DEFAULT_REASONING_EFFORT: &str = "medium";
+// Empty is an explicit absence of selection, not a request for a preferred tier.
+const DEFAULT_REASONING_EFFORT: &str = "";
 #[allow(dead_code)]
 const DEFAULT_AUTO_COMPACT_AT_75: bool = false;
 const DEFAULT_AUTO_COMPACT_THRESHOLD: &str = "off";
@@ -25,7 +26,6 @@ const DEFAULT_DENSITY: &str = "balanced";
 const DEFAULT_COLOR_THEME: &str = "codedweller";
 const DEFAULT_PERMISSION_MODE: &str = "ask";
 const PERMISSION_MODES: [&str; 3] = ["ask", "autonomous", "fafo"];
-const REASONING_EFFORTS: [&str; 7] = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
 const THEMES: [&str; 2] = ["dark", "light"];
 const ACCENT_COLORS: [&str; 5] = ["orange", "blue", "purple", "green", "gold"];
 // Both directions from balanced. The list used to stop at "compact", so the
@@ -69,6 +69,16 @@ const RUN_COMMAND_DIGEST: &str = "- **run_command** — Run commands in Flint, t
 ///
 /// What belongs here is what a schema cannot say: which tool to prefer,
 /// what the common mistake is, and what a result does NOT mean.
+/// Main already seeds these rules via TOOL_STRATEGY_SECTION. Delegated runs
+/// use independent soul prompts, so their launch context must carry the same
+/// citation destination contract without rewriting user-managed soul files.
+pub(crate) const COMPLETE_FILE_CITATION_GUIDANCE: &str = r#"Citations — when supporting a claim with a file, use a markdown link whose
+destination contains the COMPLETE project-relative path and exact line/range:
+[`executor.rs:2702`](src/flint/executor.rs:2702). Shortening the visible label is
+fine; shortening the destination to `executor.rs:2702` is not. For a file in
+an explicitly added folder outside the project, cite its full absolute path.
+Do not invent paths or expect the interface to search by filename."#;
+
 const TOOL_STRATEGY_SECTION: &str = r#"## Tools available
 Every tool carries its own schema: what it takes, what it returns, what each
 argument means. None of that is repeated here. This section is only which tool
@@ -86,6 +96,13 @@ means "not finished", never "not there".
 Editing — prefer a targeted `edit_file` over read-modify-`write_file`.
 `write_file` is for new files and full rewrites, `write_file_chunked` when a
 single write would be too large.
+
+Citations — when supporting a claim with a file, use a markdown link whose
+destination contains the COMPLETE project-relative path and exact line/range:
+[`executor.rs:2702`](src/flint/executor.rs:2702). Shortening the visible label is
+fine; shortening the destination to `executor.rs:2702` is not. For a file in
+an explicitly added folder outside the project, cite its full absolute path.
+Do not invent paths or expect the interface to search by filename.
 
 <<FLINT_POLICY>>
 
@@ -112,13 +129,15 @@ Any tool in `skills/generated/` marked stable is available.
 "#;
 
 const LEGACY_FLINT_POLICY: &str = "- **run_command** — Prefer native structured tools when they directly and cleanly express the operation (especially plain reads, searches, and listings). Use `run_command` in Flint, the deterministic batch shell, when composition or Flint-specific semantics are better; this preference is not a prohibition. Flint uses the Bash/POSIX-shaped subset only — never PowerShell or CMD syntax. Use background mode for long-lived commands; pipelines do not stream.\n\nIf a tool result reports a rejected or repaired input, fix the arguments and retry once — never resubmit an identical failing call.";
-const FLINT_POLICY: &str = "- **run_command** — Prefer native structured tools when they directly and cleanly express the operation (especially plain reads, searches, and listings). Use `run_command` in Flint, the deterministic batch shell, when composition or Flint-specific semantics are better; this preference is not a prohibition. Flint uses the Bash/POSIX-shaped subset only — never PowerShell or CMD syntax. Finite commands (tests, checks, builds, lint, git inspection) normally run foreground. After the foreground blocking budget, Code Dweller may move the same execution into a managed background task without restarting it. Explicit `disposition=background` is for genuinely asynchronous work such as servers, watchers or follow processes. Background completion is reported automatically with retained output; repeated polling is unnecessary. `read_command_job` / `read_command_output` inspect interim output on demand, and `stop_command_job` requests cancellation. A successful launch or output inspection is not job success. Before starting later work, reason about dependencies and conflicts with active background commands. Parallelize independent work. Serialize dependent or conflicting work. Pipelines do not stream.\n\nIf a tool result reports a rejected or repaired input, fix the arguments and retry once — never resubmit an identical failing call.";
+const FLINT_POLICY_V1: &str = "- **run_command** — Prefer native structured tools when they directly and cleanly express the operation (especially plain reads, searches, and listings). Use `run_command` in Flint, the deterministic batch shell, when composition or Flint-specific semantics are better; this preference is not a prohibition. Flint uses the Bash/POSIX-shaped subset only — never PowerShell or CMD syntax. Finite commands (tests, checks, builds, lint, git inspection) normally run foreground. After the foreground blocking budget, Code Dweller may move the same execution into a managed background task without restarting it. Explicit `disposition=background` is for genuinely asynchronous work such as servers, watchers or follow processes. Background completion is reported automatically with retained output; repeated polling is unnecessary. `read_command_job` / `read_command_output` inspect interim output on demand, and `stop_command_job` requests cancellation. A successful launch or output inspection is not job success. Before starting later work, reason about dependencies and conflicts with active background commands. Parallelize independent work. Serialize dependent or conflicting work. Pipelines do not stream.\n\nIf a tool result reports a rejected or repaired input, fix the arguments and retry once — never resubmit an identical failing call.";
+const FLINT_POLICY: &str = "- **run_command** — Prefer native structured tools when they directly and cleanly express the operation (especially plain reads, searches, and listings). Use `run_command` in Flint, the deterministic batch shell, when composition or Flint-specific semantics are better; this preference is not a prohibition. Flint uses the Bash/POSIX-shaped subset only — never PowerShell or CMD syntax. Finite commands (tests, checks, builds, lint, git inspection) normally run foreground. After the foreground blocking budget, Code Dweller may move the same execution into a managed background task without restarting it. Explicit `disposition=background` is for genuinely asynchronous work such as servers, watchers or follow processes. Background completion is reported automatically with retained output; repeated polling is unnecessary. If independent work remains, continue it. If the only remaining dependency is completion of a managed job, choose `wait_command_job` once to await its terminal status without model polling; it is always optional and can be interrupted without stopping the process. `read_command_job` / `read_command_output` inspect interim output on demand, and `stop_command_job` requests cancellation. A successful launch or output inspection is not job success. Before starting later work, reason about dependencies and conflicts with active background commands. Parallelize independent work. Serialize dependent or conflicting work. Pipelines do not stream.\n\nIf a tool result reports a rejected or repaired input, fix the arguments and retry once — never resubmit an identical failing call.";
 const RUN_COMMAND_DIGEST_V4: &str = "- **run_command** — Run commands in Flint, the deterministic batch shell. Use native tools first for repository inspection. The shell is not refused for them. Use `disposition=background` for long-lived commands; it returns a session/request-owned job handle. Poll `read_command_job` with `nextStdoutCursor` and `nextStderrCursor`, and use `stop_command_job` to request cancellation. Foreground commands have a 30-second backstop. Pipelines do not stream, so `| head` cannot stop a long-running process.";
 /// Digest lines older installs seeded to disk: the pre-Flint PowerShell/CMD
 /// wording (2026-07-13 wrong-runtime incident), the flint-digest-v1 wording,
 /// and the previous heavyweight digest without background guidance.
 const LEGACY_RUN_COMMAND_DIGESTS: &[&str] = &[
     LEGACY_FLINT_POLICY,
+    FLINT_POLICY_V1,
     // The former current digest is retained only as a migration anchor.
     RUN_COMMAND_DIGEST_V4,
     RUN_COMMAND_DIGEST,
@@ -138,6 +157,30 @@ const LEGACY_TOOL_SELECTION_PREFACES: &[&str] = &[
     " Prefer the native tools for these: they return structured results with line numbers and coverage rather than text you must parse. The shell is not refused for them — Flint has recursive `grep -r`, `find | xargs`, and streaming reads — but a native result is cheaper to act on.",
 ];
 const RUN_COMMAND_DIGEST_MIGRATION: &str = "updated run_command policy to native/Flint selection (flint-policy-v1)";
+const LEGACY_SKILL_GUIDANCE_PREFIX: &str =
+    "**How to write a skill:**\nCreate a markdown file in `";
+const LEGACY_SKILL_GUIDANCE_SUFFIX: &str = "`:\n```\n# Skill: [name]\n## Trigger conditions\n## Procedure\n## Tool sequence\n## Known edge cases\n## Confidence score\n## Version history\n```\n";
+const SKILL_GUIDANCE_TEMPLATE: &str = "**How to write a skill:**\nCreate a complete skill directory at `<<SKILL_TEMPLATE>>` using a SKILL.md with YAML frontmatter and instructions:\n```\n---\nname: skill-name\ndescription: When this skill should be used\n---\n\n## Instructions\nDescribe the actual procedure and expected results here.\n```\n";
+
+/// Upgrade only the known flat-file skill template. Leave the surrounding Soul
+/// text, including the reusable-skill policy, exactly as the user wrote it.
+fn migrate_legacy_skill_guidance(content: &str, paths: &BootPromptPaths) -> Option<String> {
+    let start = content.find(LEGACY_SKILL_GUIDANCE_PREFIX)?;
+    let path_start = start + LEGACY_SKILL_GUIDANCE_PREFIX.len();
+    let path_end = path_start + content[path_start..].find(LEGACY_SKILL_GUIDANCE_SUFFIX)?;
+    let legacy_path = &content[path_start..path_end];
+    if !legacy_path.ends_with(r"\skills\[skill-name].md")
+        && !legacy_path.ends_with("/skills/[skill-name].md")
+    {
+        return None;
+    }
+    let end = path_end + LEGACY_SKILL_GUIDANCE_SUFFIX.len();
+    let replacement = SKILL_GUIDANCE_TEMPLATE.replace(
+        "<<SKILL_TEMPLATE>>",
+        &display_path(&paths.skill_template),
+    );
+    Some(format!("{}{}{}", &content[..start], replacement, &content[end..]))
+}
 
 pub(crate) fn normalize_permission_mode(value: &str) -> String {
     let trimmed = value.trim().to_ascii_lowercase();
@@ -163,12 +206,9 @@ pub(crate) fn agent_name(paths: &CodeDwellerPaths) -> String {
 }
 
 fn normalize_reasoning_effort(value: &str) -> String {
-    let trimmed = value.trim().to_ascii_lowercase();
-    if REASONING_EFFORTS.contains(&trimmed.as_str()) {
-        trimmed
-    } else {
-        DEFAULT_REASONING_EFFORT.to_string()
-    }
+    // Provider values are opaque. Validate against the active capability at
+    // send time; persistence must never lowercase, clamp, or pick a default.
+    value.to_string()
 }
 
 fn normalize_color_theme(value: &str) -> String {
@@ -234,9 +274,10 @@ pub(crate) fn auto_compact_threshold_percent(paths: &CodeDwellerPaths) -> Option
 
 /// The reasoning effort the user selected for one agent role (main agent vs
 /// sub-agents). Effort preferences are keyed per role, not per provider: each
-/// role's active route resolves its own model, and the request path clamps the
-/// stored value to whatever that model actually supports (see
-/// `inference::wire_reasoning_effort`).
+/// role's active route resolves its own model, and the request path validates
+/// the stored value against that model's exact capability — an unsupported
+/// value surfaces as an error instead of a coercion (see
+/// `inference::wire_route_reasoning_effort`).
 pub(crate) fn role_reasoning_effort(paths: &CodeDwellerPaths, is_subagent: bool) -> String {
     read_preference_document(paths)
         .ok()
@@ -259,6 +300,7 @@ pub struct AppPreferences {
     pub first_run: bool,
     pub auto_compact_at75: bool,
     pub auto_compact_threshold: String,
+    pub prompt_suggestions_enabled: bool,
     pub caveman_reasoning_effort: String,
     pub subagent_reasoning_effort: String,
     pub theme: String,
@@ -276,6 +318,7 @@ pub struct PreferencePatch {
     pub first_run: Option<bool>,
     pub auto_compact_at75: Option<bool>,
     pub auto_compact_threshold: Option<String>,
+    pub prompt_suggestions_enabled: Option<bool>,
     pub caveman_reasoning_effort: Option<String>,
     pub subagent_reasoning_effort: Option<String>,
     pub theme: Option<String>,
@@ -353,7 +396,7 @@ impl BootPromptPaths {
             souls: paths.config.join("souls"),
             cavemen: paths.cavemen.clone(),
             boot: paths.boot.clone(),
-            skill_template: paths.skills.join("[skill-name].md"),
+            skill_template: paths.skills.join("<skill-name>").join("SKILL.md"),
         }
     }
 }
@@ -401,6 +444,7 @@ pub(crate) fn boot_context_for_paths(
         first_run: preferences.first_run,
         auto_compact_at75: preferences.auto_compact_at75,
         auto_compact_threshold: preferences.auto_compact_threshold.clone(),
+        prompt_suggestions_enabled: preferences.prompt_suggestions_enabled,
         caveman_reasoning_effort: preferences.caveman_reasoning_effort.clone(),
         subagent_reasoning_effort: preferences.subagent_reasoning_effort.clone(),
         theme: preferences.theme.clone(),
@@ -483,6 +527,7 @@ pub(crate) fn caveman_prompt_for_paths(paths: &CodeDwellerPaths) -> CommandResul
         first_run: preferences.first_run,
         auto_compact_at75: preferences.auto_compact_at75,
         auto_compact_threshold: preferences.auto_compact_threshold.clone(),
+        prompt_suggestions_enabled: preferences.prompt_suggestions_enabled,
         caveman_reasoning_effort: preferences.caveman_reasoning_effort.clone(),
         subagent_reasoning_effort: preferences.subagent_reasoning_effort.clone(),
         theme: preferences.theme.clone(),
@@ -513,6 +558,7 @@ fn prompt_file_for_paths(paths: &CodeDwellerPaths, file_name: &str) -> CommandRe
         first_run: preferences.first_run,
         auto_compact_at75: preferences.auto_compact_at75,
         auto_compact_threshold: preferences.auto_compact_threshold.clone(),
+        prompt_suggestions_enabled: preferences.prompt_suggestions_enabled,
         caveman_reasoning_effort: preferences.caveman_reasoning_effort.clone(),
         subagent_reasoning_effort: preferences.subagent_reasoning_effort.clone(),
         theme: preferences.theme.clone(),
@@ -546,7 +592,6 @@ fn ensure_boot_files(paths: &CodeDwellerPaths) -> CommandResult<BootSeedResult> 
             .map_err(|error| CommandError::BootFailed(format!("seed BOOT.md: {error}")))?;
         result.seeded_boot = true;
     }
-
     let caveman_path = paths.boot.join("CAVEMAN.md");
     if !caveman_path.exists() {
         fs::write(&caveman_path, build_caveman_md(&prompt_paths))
@@ -576,6 +621,21 @@ fn ensure_boot_files(paths: &CodeDwellerPaths) -> CommandResult<BootSeedResult> 
             CommandError::BootFailed(format!("read {}: {error}", soul_path.display()))
         })?;
         let mut current = existing.clone();
+        if let Some(migrated) = migrate_legacy_skill_guidance(&current, &prompt_paths) {
+            backup_prompt_before_migration(soul_path, &current)?;
+            fs::write(soul_path, &migrated).map_err(|error| {
+                CommandError::BootFailed(format!(
+                    "migrate {} skill writing guidance: {error}",
+                    soul_path.display()
+                ))
+            })?;
+            append_prompt_migration_log(
+                &paths.boot,
+                soul_path,
+                "replaced obsolete flat .md skill instructions with SKILL.md package format",
+            )?;
+            current = migrated;
+        }
         if let Some(repaired) = repair_generated_soul_paths(&current, &prompt_paths) {
             fs::write(soul_path, repaired).map_err(|error| {
                 CommandError::BootFailed(format!("repair {} paths: {error}", soul_path.display()))
@@ -630,6 +690,15 @@ fn ensure_boot_files(paths: &CodeDwellerPaths) -> CommandResult<BootSeedResult> 
                 soul_path,
                 "replaced the per-tool enumeration with strategy guidance (schemas carry the mechanics)",
             )?;
+            current = migrated;
+        }
+        if let Some(migrated) = migrate_complete_citation_guidance(&current) {
+            backup_prompt_before_migration(soul_path, &current)?;
+            fs::write(soul_path, &migrated).map_err(|error| {
+                CommandError::BootFailed(format!("migrate {} citation guidance: {error}", soul_path.display()))
+            })?;
+            append_prompt_migration_log(&paths.boot, soul_path,
+                "require full file paths in model-authored citation destinations")?;
             current = migrated;
         }
         if let Some(migrated) = migrate_tool_guidance(&current) {
@@ -722,6 +791,9 @@ fn preferences_set_inner(
     }
     if let Some(first_run) = patch.first_run {
         document.insert("firstRun".to_string(), Value::Bool(first_run));
+    }
+    if let Some(enabled) = patch.prompt_suggestions_enabled {
+        document.insert("promptSuggestionsEnabled".to_string(), Value::Bool(enabled));
     }
     if let Some(threshold) = patch.auto_compact_threshold {
         let normalized = normalize_auto_compact_threshold(&threshold);
@@ -827,6 +899,9 @@ fn ensure_preference_defaults(document: &mut Map<String, Value>) {
     }
     if !document.get("firstRun").is_some_and(Value::is_boolean) {
         document.insert("firstRun".to_string(), Value::Bool(true));
+    }
+    if !document.get("promptSuggestionsEnabled").is_some_and(Value::is_boolean) {
+        document.insert("promptSuggestionsEnabled".to_string(), Value::Bool(true));
     }
     // Retired with the old Agent Viewport. Do not keep dead preferences in
     // app.json simply because an older build wrote them.
@@ -942,6 +1017,10 @@ fn preferences_from_document(document: &Map<String, Value>) -> AppPreferences {
             .unwrap_or(true),
         auto_compact_at75,
         auto_compact_threshold,
+        prompt_suggestions_enabled: document
+            .get("promptSuggestionsEnabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(true),
         caveman_reasoning_effort: normalize_reasoning_effort(
             document
                 .get("cavemanReasoningEffort")
@@ -1044,6 +1123,7 @@ const DELEGATION_STEP5_WAITING: &str = "5. Silence is not a stall \u{2014} a run
 const DELEGATION_STEP5_SUPERSEDED: &str = "5. Silence is not a stall \u{2014} a run I have not heard from is working. When I need a result before replying, I call `wait_agent` once and let the host wake me: it blocks this turn without burning model rounds and returns on a meaningful change (ready for review, failed, needs my input, needs a permission approval, run ended) or on timeout. Silence never wakes it. `takeover_agent` is exceptional recovery \u{2014} after a FAILED run that a correction cannot fix, or when the user explicitly asks \u{2014} never a response to silence. A taken-over run is frozen history: its transcript stays readable, and further delegated work means a new run.";
 const DELEGATION_STEP5_LEGACY: &str = "5. If it stalls or goes wrong, I take the work back with `takeover_agent` and finish it myself.";
 const DELEGATION_STEP6_TAKEOVER_CUSTODY: &str = "6. Private `takeover_agent` is temporary custody, NOT acceptance or integration. Main works in the worker's isolated checkout until its unfinished changes are fixed and verified; Main's original project workspace is preserved but is NOT the active command/Git root. Do not try to escape the checkout with `git -C` or treat an empty `tracked_folders_list` as lost workspace authority. Finishing the code in custody does not transfer it to Main's original project. The user must select **Complete takeover** in the Workspace UI to integrate the final result into Main's original workspace and restore that workspace. If integration conflicts, custody stays active for correction and retry. **Discard takeover** restores Main without integrating the changes. Never claim the original project was updated until completion succeeds.";
+const DELEGATION_STEP7_RESOLUTION_OWNERSHIP: &str = "7. I OWN the review and resolution of every run I delegate. Before declaring the delegated objective complete, I use `list_agents` to account for my runs and `read_agent` to inspect each finished run's actual source changes, artifacts, failures, and verification evidence. For private-worker source, `read_agent` view=patch yields the exact paginated Git diff (follow nextOffset); view=evidence alone is a bounded preview. A completion report is not acceptance. I explicitly `accept_agent` only after checking the work; if corrections are needed I send `message_agent` to the SAME run and review its next result; if useful unfinished private work requires my intervention I use `takeover_agent` and finish the custody/integration workflow, not merely take over and walk away. For a ReadyForReview, stopped or failed run whose inspected work is unwanted or demonstrably superseded, I use `discard_agent` rather than leaving a retained workspace indefinitely or asking the user to dismiss a review manually. I never discard an active run or unreviewed work, and I do not discard on age alone. A run still ReadyForReview, WaitingForParent, Stopped, or Failed is an OPEN obligation, not a completed task. I return to it, resolve it, or report the specific decision/blocker to {{userName}}; I do not silently leave old isolated checkouts or local-agent resources occupied. Only the authorized lifecycle operations release retained workspaces and resources: never manually delete checkout directories or pretend that stopping a worker accepted its work.";
 
 /// Rewrite managed delegation guidance inside an already-seeded prompt. Both
 /// orchestrator prompts (AGENTIC_CAVEMAN, CODE_DWELLER) carry these exact
@@ -1081,6 +1161,14 @@ fn migrate_delegation_guidance(content: &str) -> Option<String> {
         next = next.replace(
             DELEGATION_STEP5_WAITING,
             &format!("{DELEGATION_STEP5_WAITING}\n{DELEGATION_STEP6_TAKEOVER_CUSTODY}"),
+        );
+    }
+    if !next.contains(DELEGATION_STEP7_RESOLUTION_OWNERSHIP)
+        && next.contains(DELEGATION_STEP6_TAKEOVER_CUSTODY)
+    {
+        next = next.replace(
+            DELEGATION_STEP6_TAKEOVER_CUSTODY,
+            &format!("{DELEGATION_STEP6_TAKEOVER_CUSTODY}\n{DELEGATION_STEP7_RESOLUTION_OWNERSHIP}"),
         );
     }
     (next != content).then_some(next)
@@ -1203,6 +1291,19 @@ fn migrate_tool_strategy_section(content: &str) -> Option<String> {
         .to_string();
     let next = format!("{}{}{}", &content[..start], replacement, &content[end..]);
     (next != content).then_some(next)
+}
+
+/// Idempotent migration for already-seeded strategy prompts. Do not rewrite
+/// customized sections: the managed anchor must match exactly.
+fn migrate_complete_citation_guidance(content: &str) -> Option<String> {
+    const ANCHOR: &str = "single write would be too large.\n";
+    const GUIDANCE: &str = "\nCitations — when supporting a claim with a file, use a markdown link whose\ndestination contains the COMPLETE project-relative path and exact line/range:\n[`executor.rs:2702`](src/flint/executor.rs:2702). Shortening the visible label is\nfine; shortening the destination to `executor.rs:2702` is not. For a file in\nan explicitly added folder outside the project, cite its full absolute path.\nDo not invent paths or expect the interface to search by filename.\n";
+    if !content.contains("Finding and reading — search before reading")
+        || content.contains("destination contains the COMPLETE project-relative path")
+        || !content.contains(ANCHOR) {
+        return None;
+    }
+    Some(content.replacen(ANCHOR, &format!("{ANCHOR}{GUIDANCE}"), 1))
 }
 
 /// Apply [`TOOL_GUIDANCE_MIGRATIONS`] to an already-seeded prompt body.
@@ -1476,15 +1577,15 @@ handles snapshot before write, structure validation, atomic node write, and the 
 you. Run `knowledge_search` first: a write is rejected unless a related search ran first.
 
 ## How to write a skill
-Create a markdown file in `<<SKILL_TEMPLATE>>`:
+Create a complete skill directory at `<<SKILL_TEMPLATE>>` using a SKILL.md with YAML frontmatter and instructions:
 ```
-# Skill: [name]
-## Trigger conditions
-## Procedure
-## Tool sequence
-## Known edge cases
-## Confidence score
-## Version history
+---
+name: skill-name
+description: When this skill should be used
+---
+
+## Instructions
+Describe the actual procedure and expected results here.
 ```
 "#;
     template
@@ -1528,15 +1629,15 @@ Write: `knowledge_write(nodeId, type, title, summary, content)` — read the reg
 Search before write: `knowledge_search(query)` — a new node is only valid when search returns nothing relevant. If search returns a relevant existing node: add to it (reuse its nodeId), create an edge, or split it. A write is rejected unless a related search ran first.
 
 **How to write a skill:**
-Create a markdown file in `<<SKILL_TEMPLATE>>`:
+Create a complete skill directory at `<<SKILL_TEMPLATE>>` using a SKILL.md with YAML frontmatter and instructions:
 ```
-# Skill: [name]
-## Trigger conditions
-## Procedure
-## Tool sequence
-## Known edge cases
-## Confidence score
-## Version history
+---
+name: skill-name
+description: When this skill should be used
+---
+
+## Instructions
+Describe the actual procedure and expected results here.
 ```
 If a skill does not exist for a task you are performing, complete the task first, then write the skill if the approach was reusable.
 
@@ -1592,8 +1693,11 @@ Ambiguous case — "fix this bug": if I can locate the fix quickly and it is sma
 1. `delegate_agent` starts a run in its own session with its own objective. It does not block me — I keep talking to {{userName}} while it works. Every call explicitly supplies `soul`, `objective`, `profile`, and `requires`. I choose the narrowest `profile` that can complete the objective: `inspect`, `artifact`, `edit`, `execute`, or `full`. `full` is never implicit or a default; I use it only when the objective truly requires that authority. `requires` is an explicit array of semantic requirements chosen from `project_read`, `project_search`, `artifact_write_cave`, `source_write`, `command_execute`, `validation_execute`, `web_search`, `browser_control`, and `debug_control`; I use `[]` only when the task truly requires none. Workspace isolation settings express the user's default intent. Per-delegation isolation is an exception, not a safer default: I omit `isolation` unless this specific task genuinely needs filesystem separation from the parent. I do not request isolation merely as a precaution for read-only research, inspection, browsing, search, or analysis, and when subagent isolation is disabled I honor that preference unless the task itself requires a private workspace. When that exceptional separation is required, I pass `isolation` with exactly `"required"`; requesting isolation grants no extra authority, and no other value is accepted.
 2. The run works on the objective I gave it. It sees that objective and its own conversation, never mine.
 3. When it stops, it reports back and I am told. I read what it actually did with `read_agent` rather than trusting the summary.
-4. I accept it, or I send a correction into that same run with `message_agent` — it continues from everything it already knows. The round number is stamped by the system, not claimed by me.
+4. I accept it, or I send a correction into that same run with `message_agent` — it continues from everything it already knows. The round number is stamped by the system, not claimed by me. `message_agent` is durable but does not interrupt ongoing inference: an active worker reads it at an eligible pass boundary. When an urgent correction must stop the worker before it continues, I use `interrupt_agent` with its exact `run_id` and `message` instead. That cancels the current inference through the same guarded pause path as Stop, queues my message durably in the worker inbox, and automatically resumes the SAME run once the cancelled turn retires. I do not use it for ordinary updates or for runs outside my parentage.
 5. Silence is not a stall — a run I have not heard from is working. When I need a result before replying, I call `wait_agent` once and let the host wake me: it blocks this turn without burning model rounds and returns on a meaningful change (ready for review, failed, needs my input, needs a permission approval, run ended) or on timeout. Silence never wakes it. `takeover_agent` is last-resort recovery, never the default response to failure: first I call `read_agent` and confirm the run left useful private source or artifact state to recover; when the run is still correctable I try `message_agent` first; and I never take over an empty failed run merely to redo the work myself. A taken-over run is frozen history: its transcript stays readable, and further delegated work means a new run.
+
+Review and stopped/failed cleanup: For a ReadyForReview, stopped or failed worker, I inspect its report and retained evidence with `read_agent` before deciding. For private-worker text diffs I use view=patch and follow nextOffset, not just the truncated view=evidence preview. If useful work remains and the worker can continue, I use `message_agent`; if Main must recover useful unfinished work, I consider `takeover_agent` only after that inspection. If the inspected result is unwanted or superseded, I use `discard_agent` to resolve its review or stopped/failed state directly, without takeover or asking the user to dismiss it manually. I never discard an active or unreviewed run. Discarding preserves transcript/history, does not accept or integrate changes, and remains subject to the existing cleanup safeguards. I report cleanup refusals instead of bypassing them.
+
 
 Because I am the one who reviews, every objective I delegate needs to be checkable: something I can look at afterwards and tell whether it was actually done.
 
@@ -1622,15 +1726,15 @@ Search before write: `knowledge_search(query)` — a new node is only valid when
 **Before starting any multi-step task:** run `knowledge_query` first. Memory may contain {{userName}}'s preferences, prior decisions about this project, or context that directly improves the plan — output style preferences, chosen libraries, known constraints. A plan written without checking memory may contradict established preferences. This check is mandatory, not conditional.
 
 **How to write a skill:**
-Create a markdown file in `<<SKILL_TEMPLATE>>`:
+Create a complete skill directory at `<<SKILL_TEMPLATE>>` using a SKILL.md with YAML frontmatter and instructions:
 ```
-# Skill: [name]
-## Trigger conditions
-## Procedure
-## Tool sequence
-## Known edge cases
-## Confidence score
-## Version history
+---
+name: skill-name
+description: When this skill should be used
+---
+
+## Instructions
+Describe the actual procedure and expected results here.
 ```
 If a skill does not exist for a task you are performing, complete the task first, then write the skill if the approach was reusable.
 
@@ -1679,8 +1783,11 @@ Ambiguous case — "fix this bug": if I can locate the fix quickly and it is sma
 1. `delegate_agent` starts a run in its own session with its own objective. It does not block me — I keep talking to {{userName}} while it works. Every call explicitly supplies `soul`, `objective`, `profile`, and `requires`. I choose the narrowest `profile` that can complete the objective: `inspect`, `artifact`, `edit`, `execute`, or `full`. `full` is never implicit or a default; I use it only when the objective truly requires that authority. `requires` is an explicit array of semantic requirements chosen from `project_read`, `project_search`, `artifact_write_cave`, `source_write`, `command_execute`, `validation_execute`, `web_search`, `browser_control`, and `debug_control`; I use `[]` only when the task truly requires none. Workspace isolation settings express the user's default intent. Per-delegation isolation is an exception, not a safer default: I omit `isolation` unless this specific task genuinely needs filesystem separation from the parent. I do not request isolation merely as a precaution for read-only research, inspection, browsing, search, or analysis, and when subagent isolation is disabled I honor that preference unless the task itself requires a private workspace. When that exceptional separation is required, I pass `isolation` with exactly `"required"`; requesting isolation grants no extra authority, and no other value is accepted.
 2. The run works on the objective I gave it. It sees that objective and its own conversation, never mine.
 3. When it stops, it reports back and I am told. I read what it actually did with `read_agent` rather than trusting the summary.
-4. I accept it, or I send a correction into that same run with `message_agent` — it continues from everything it already knows. The round number is stamped by the system, not claimed by me.
+4. I accept it, or I send a correction into that same run with `message_agent` — it continues from everything it already knows. The round number is stamped by the system, not claimed by me. `message_agent` is durable but does not interrupt ongoing inference: an active worker reads it at an eligible pass boundary. When an urgent correction must stop the worker before it continues, I use `interrupt_agent` with its exact `run_id` and `message` instead. That cancels the current inference through the same guarded pause path as Stop, queues my message durably in the worker inbox, and automatically resumes the SAME run once the cancelled turn retires. I do not use it for ordinary updates or for runs outside my parentage.
 5. Silence is not a stall — a run I have not heard from is working. When I need a result before replying, I call `wait_agent` once and let the host wake me: it blocks this turn without burning model rounds and returns on a meaningful change (ready for review, failed, needs my input, needs a permission approval, run ended) or on timeout. Silence never wakes it. `takeover_agent` is last-resort recovery, never the default response to failure: first I call `read_agent` and confirm the run left useful private source or artifact state to recover; when the run is still correctable I try `message_agent` first; and I never take over an empty failed run merely to redo the work myself. A taken-over run is frozen history: its transcript stays readable, and further delegated work means a new run.
+
+Review and stopped/failed cleanup: For a ReadyForReview, stopped or failed worker, I inspect its report and retained evidence with `read_agent` before deciding. For private-worker text diffs I use view=patch and follow nextOffset, not just the truncated view=evidence preview. If useful work remains and the worker can continue, I use `message_agent`; if Main must recover useful unfinished work, I consider `takeover_agent` only after that inspection. If the inspected result is unwanted or superseded, I use `discard_agent` to resolve its review or stopped/failed state directly, without takeover or asking the user to dismiss it manually. I never discard an active or unreviewed run. Discarding preserves transcript/history, does not accept or integrate changes, and remains subject to the existing cleanup safeguards. I report cleanup refusals instead of bypassing them.
+
 
 Because I am the one who reviews, every objective I delegate needs to be checkable: something I can look at afterwards and tell whether it was actually done.
 
@@ -1709,15 +1816,15 @@ Search before write: `knowledge_search(query)` — a new node is only valid when
 **Before starting any multi-step task:** run `knowledge_query` first. Memory may contain {{userName}}'s preferences, prior decisions about this codebase, or architectural constraints that directly improve the plan. This check is mandatory, not conditional.
 
 **How to write a skill:**
-Create a markdown file in `<<SKILL_TEMPLATE>>`:
+Create a complete skill directory at `<<SKILL_TEMPLATE>>` using a SKILL.md with YAML frontmatter and instructions:
 ```
-# Skill: [name]
-## Trigger conditions
-## Procedure
-## Tool sequence
-## Known edge cases
-## Confidence score
-## Version history
+---
+name: skill-name
+description: When this skill should be used
+---
+
+## Instructions
+Describe the actual procedure and expected results here.
 ```
 If a skill does not exist for a task you are performing, complete the task first, then write the skill if the approach was reusable.
 
@@ -1809,6 +1916,43 @@ fn trail(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replaces_only_legacy_flat_skill_guidance_in_all_existing_main_souls() {
+        let data_root = temp_dir("skill-guidance-data");
+        let source_root = temp_dir("skill-guidance-source");
+        let paths = CodeDwellerPaths::from_roots(data_root, "test".to_string(), source_root);
+        fs::create_dir_all(&paths.boot).unwrap();
+        const LEGACY: &str = "**How to write a skill:**\nCreate a markdown file in `C:\\Users\\test\\.codedweller\\skills\\[skill-name].md`:\n```\n# Skill: [name]\n## Trigger conditions\n## Procedure\n## Tool sequence\n## Known edge cases\n## Confidence score\n## Version history\n```\nIf a skill does not exist for a task you are performing, complete the task first, then write the skill if the approach was reusable.";
+        for file in ["CAVEMAN.md", "AGENTIC_CAVEMAN.md", "CODE_DWELLER.md"] {
+            fs::write(
+                paths.boot.join(file),
+                format!("# Custom Soul\n\n{LEGACY}\n\nUser-owned instructions remain.\n"),
+            ).unwrap();
+        }
+        ensure_boot_files(&paths).unwrap();
+        let mut once = Vec::new();
+        for file in ["CAVEMAN.md", "AGENTIC_CAVEMAN.md", "CODE_DWELLER.md"] {
+            let content = fs::read_to_string(paths.boot.join(file)).unwrap();
+            assert!(content.contains("SKILL.md with YAML frontmatter"), "{file}");
+            assert!(content.contains("name: skill-name"), "{file}");
+            assert!(content.contains("description: When this skill should be used"), "{file}");
+            assert!(!content.contains("[skill-name].md"), "{file}");
+            assert!(content.contains("User-owned instructions remain."), "{file}");
+            assert!(content.contains("complete the task first, then write the skill if the approach was reusable."), "{file}");
+            assert!(paths.boot.join(format!("{file}.bak")).exists(), "{file}");
+            once.push((file, content));
+        }
+        ensure_boot_files(&paths).unwrap();
+        for (file, expected) in once {
+            assert_eq!(fs::read_to_string(paths.boot.join(file)).unwrap(), expected);
+        }
+        let prompt_paths = BootPromptPaths::from_paths(&paths);
+        assert!(migrate_legacy_skill_guidance("**How to write a skill:**\nUser-specific skill instructions.", &prompt_paths).is_none());
+        assert!(migrate_legacy_skill_guidance("No skill section", &prompt_paths).is_none());
+        let _ = fs::remove_dir_all(paths.data_root);
+        let _ = fs::remove_dir_all(paths.source_root);
+    }
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn temp_dir(label: &str) -> PathBuf {
@@ -1819,6 +1963,65 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("code-dweller-boot-{label}-{unique}"));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn prompt_suggestions_default_on_and_explicit_off_persists() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = CodeDwellerPaths::from_roots(
+            root.path().join("data"), "test".to_string(), root.path().join("source"),
+        );
+        assert!(read_preferences(&paths).unwrap().0.prompt_suggestions_enabled);
+        let off: PreferencePatch = serde_json::from_value(serde_json::json!({
+            "promptSuggestionsEnabled": false
+        })).unwrap();
+        assert!(!preferences_set_inner(&paths, off).unwrap().prompt_suggestions_enabled);
+        assert!(!read_preferences(&paths).unwrap().0.prompt_suggestions_enabled);
+        let on: PreferencePatch = serde_json::from_value(serde_json::json!({
+            "promptSuggestionsEnabled": true
+        })).unwrap();
+        assert!(preferences_set_inner(&paths, on).unwrap().prompt_suggestions_enabled);
+    }
+
+    #[test]
+    fn reasoning_preferences_round_trip_exact_values_and_explicit_clear() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = CodeDwellerPaths::from_roots(
+            root.path().join("data"), "test".to_string(), root.path().join("source"),
+        );
+        let initial = read_preferences(&paths).unwrap().0;
+        assert_eq!(initial.caveman_reasoning_effort, "");
+        assert_eq!(initial.subagent_reasoning_effort, "");
+        for value in ["max", "xhigh", "medium", "Vendor-Exact", "off", "0", "-1", ""] {
+            let patch: PreferencePatch = serde_json::from_value(serde_json::json!({
+                "cavemanReasoningEffort": value,
+                "subagentReasoningEffort": value,
+            })).unwrap();
+            let updated = preferences_set_inner(&paths, patch).unwrap();
+            assert_eq!(updated.caveman_reasoning_effort, value);
+            assert_eq!(updated.subagent_reasoning_effort, value);
+            let restored = read_preferences(&paths).unwrap().0;
+            assert_eq!(restored.caveman_reasoning_effort, value);
+            assert_eq!(restored.subagent_reasoning_effort, value);
+            assert_eq!(role_reasoning_effort(&paths, false), value);
+            assert_eq!(role_reasoning_effort(&paths, true), value);
+        }
+    }
+
+    #[test]
+    fn reasoning_preference_migration_preserves_legacy_choice_without_inventing_one() {
+        let mut document = Map::new();
+        set_string(&mut document, "chatgptSubscriptionReasoningEffort", "Vendor-Exact");
+        ensure_preference_defaults(&mut document);
+        let preferences = preferences_from_document(&document);
+        assert_eq!(preferences.caveman_reasoning_effort, "Vendor-Exact");
+        assert_eq!(preferences.subagent_reasoning_effort, "Vendor-Exact");
+        set_string(&mut document, "cavemanReasoningEffort", "");
+        set_string(&mut document, "subagentReasoningEffort", "");
+        ensure_preference_defaults(&mut document);
+        let preferences = preferences_from_document(&document);
+        assert_eq!(preferences.caveman_reasoning_effort, "");
+        assert_eq!(preferences.subagent_reasoning_effort, "");
     }
 
     // The density setting was reported as doing nothing. It persisted correctly
@@ -1849,10 +2052,12 @@ mod tests {
         for prompt in [build_caveman_md(&paths), build_agentic_caveman_md(&paths), build_code_dweller_md(&paths)] {
             assert!(prompt.contains("Parallelize independent work. Serialize dependent or conflicting work."));
             assert!(prompt.contains("completion is reported automatically"));
+            assert!(prompt.contains("choose `wait_command_job` once"));
             assert!(!prompt.contains("Poll it, confirm"));
         }
         let migrated = migrate_run_command_digest(LEGACY_FLINT_POLICY).unwrap();
         assert!(migrated.contains(FLINT_POLICY));
+        assert!(migrate_run_command_digest(FLINT_POLICY_V1).unwrap().contains(FLINT_POLICY));
         assert!(migrate_run_command_digest(&migrated).is_none());
     }
 
@@ -1976,6 +2181,11 @@ Locate:
                 "orchestrator seed must explain the temporary custody/integration lifecycle"
             );
             assert_eq!(
+                built.contains(DELEGATION_STEP7_RESOLUTION_OWNERSHIP),
+                built.contains("## Delegation"),
+                "orchestrator seed must hold Main accountable for finalizing every delegated run"
+            );
+            assert_eq!(
                 built.contains(DELEGATION_STEP1_LEAST_AUTHORITY),
                 built.contains("## Delegation"),
                 "fresh orchestrator prompts must render the managed P6.5 authority contract verbatim"
@@ -1997,6 +2207,11 @@ Locate:
         assert!(DELEGATION_STEP5_WAITING.contains("never take over an empty failed run"));
         assert!(DELEGATION_STEP6_TAKEOVER_CUSTODY.contains("Complete takeover"));
         assert!(DELEGATION_STEP6_TAKEOVER_CUSTODY.contains("Discard takeover"));
+        assert!(DELEGATION_STEP7_RESOLUTION_OWNERSHIP.contains("`list_agents`"));
+        assert!(DELEGATION_STEP7_RESOLUTION_OWNERSHIP.contains("`accept_agent`"));
+        assert!(DELEGATION_STEP7_RESOLUTION_OWNERSHIP.contains("`message_agent`"));
+        assert!(DELEGATION_STEP7_RESOLUTION_OWNERSHIP.contains("`takeover_agent`"));
+        assert!(DELEGATION_STEP7_RESOLUTION_OWNERSHIP.contains("`discard_agent`"));
     }
 
     /// Three-mode contract: each soul carries its own framing. Caveman does
@@ -2103,8 +2318,17 @@ Locate:
         assert!(!migrated.contains(DELEGATION_STEP1_LEGACY));
         assert!(migrated.contains(DELEGATION_STEP5_WAITING));
         assert!(migrated.contains(DELEGATION_STEP6_TAKEOVER_CUSTODY));
+        assert!(migrated.contains(DELEGATION_STEP7_RESOLUTION_OWNERSHIP));
         assert!(!migrated.contains(DELEGATION_STEP5_LEGACY));
         assert!(migrate_delegation_guidance(&migrated).is_none(), "idempotent");
+        let pre_resolution = format!(
+            "## Delegation (what happens when I hand work to an agent)\n{DELEGATION_STEP5_WAITING}\n{DELEGATION_STEP6_TAKEOVER_CUSTODY}\n"
+        );
+        let resolution_migrated = migrate_delegation_guidance(&pre_resolution)
+            .expect("existing managed prompts gain the ownership obligation");
+        assert!(resolution_migrated.contains(DELEGATION_STEP7_RESOLUTION_OWNERSHIP));
+        assert_eq!(resolution_migrated.matches(DELEGATION_STEP7_RESOLUTION_OWNERSHIP).count(), 1);
+        assert!(migrate_delegation_guidance(&resolution_migrated).is_none());
         let previous_managed = format!(
             "## Delegation (what happens when I hand work to an agent)\n{DELEGATION_STEP1_PRE_ISOLATION_PREFERENCE}2. Existing managed continuation.\n"
         );
@@ -2333,6 +2557,27 @@ Locate:
     }
 
     #[test]
+    fn complete_citation_paths_reach_existing_managed_prompts_once() {
+        assert!(
+            TOOL_STRATEGY_SECTION.contains(COMPLETE_FILE_CITATION_GUIDANCE),
+            "the worker citation contract must match Main's seeded guidance"
+        );
+        let prior = TOOL_STRATEGY_SECTION.replace(
+            "\nCitations — when supporting a claim with a file, use a markdown link whose\ndestination contains the COMPLETE project-relative path and exact line/range:\n[`executor.rs:2702`](src/flint/executor.rs:2702). Shortening the visible label is\nfine; shortening the destination to `executor.rs:2702` is not. For a file in\nan explicitly added folder outside the project, cite its full absolute path.\nDo not invent paths or expect the interface to search by filename.\n",
+            "",
+        ).replace("<<FLINT_POLICY>>", FLINT_POLICY);
+        let migrated = migrate_complete_citation_guidance(&prior).expect("managed prompt should migrate");
+        assert!(migrated.contains("](src/flint/executor.rs:2702)"));
+        assert!(migrated.contains("full absolute path"));
+        assert!(migrate_complete_citation_guidance(&migrated).is_none());
+        let custom = prior.replace(
+            "Finding and reading — search before reading",
+            "Finding and reading — I choose my own process",
+        );
+        assert!(migrate_complete_citation_guidance(&custom).is_none());
+    }
+
+    #[test]
     fn caveman_path_repair_replaces_only_generated_where_section() {
         let data_root = temp_dir("repair-data");
         let source_root = temp_dir("repair-source");
@@ -2458,6 +2703,7 @@ Keep this user-authored text.
                 first_run: None,
                 auto_compact_at75: None,
                 auto_compact_threshold: None,
+                prompt_suggestions_enabled: None,
                 caveman_reasoning_effort: None,
                 subagent_reasoning_effort: None,
                 theme: None,
@@ -2486,6 +2732,7 @@ Keep this user-authored text.
                 user_name: None,
                 auto_compact_at75: None,
                 auto_compact_threshold: None,
+                prompt_suggestions_enabled: None,
                 caveman_reasoning_effort: None,
                 subagent_reasoning_effort: None,
                 theme: None,
@@ -2522,6 +2769,7 @@ Keep this user-authored text.
                 user_name: None,
                 auto_compact_at75: None,
                 auto_compact_threshold: None,
+                prompt_suggestions_enabled: None,
                 caveman_reasoning_effort: None,
                 subagent_reasoning_effort: None,
                 theme: None,

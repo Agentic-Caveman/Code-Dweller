@@ -98,4 +98,28 @@ describe("concurrent Code Mode git diffs stay independent", () => {
 
     expect(a.getState().gitDiff?.files).toEqual(["gd-super.ts"]);
   });
+
+  test("switching the selected diff view rejects a late response from the previous view", async () => {
+    const a = createCodeModeStore("gd-views");
+    a.setState({ workspaceRoot: "E:/views" });
+    const first = a.getState().loadGitDiffPage({ kind: "all" });
+    const finishFirst = resolvers.get("gd-views")!;
+    a.getState().setDiffView("staged");
+    expect(a.getState().diffView).toBe("staged");
+    expect(a.getState().gitDiff).toBeNull();
+    const finishStaged = resolvers.get("gd-views")!;
+    finishStaged({
+      scopeKind: "all", view: "staged", path: null, files: ["staged.ts"],
+      diff: "", fileIndex: [], complete: true,
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    finishFirst({
+      scopeKind: "all", view: "uncommitted", path: null, files: ["old.ts"],
+      diff: "", fileIndex: [], complete: true,
+    });
+    await first;
+    expect(a.getState().gitDiff?.view).toBe("staged");
+    expect(a.getState().gitDiff?.files).toEqual(["staged.ts"]);
+  });
 });

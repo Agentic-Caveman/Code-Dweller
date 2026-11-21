@@ -21,7 +21,49 @@ const BUNDLED_OAUTH_PROVIDERS: &str = include_str!("../../config/oauth-providers
 /// OpenRouter actually publishes it under. Every existing row cached a null
 /// rate — the old key matched nothing — and a null is indistinguishable from
 /// "this model has no cache pricing", so nothing would ever refetch it.
-const FRONTIER_CACHE_VERSION: u32 = 3;
+// v8 refetches OpenRouter rows because older caches dropped the provider's
+// architecture.input_modalities; absence cannot be interpreted as text-only.
+pub(crate) const FRONTIER_CACHE_VERSION: u32 = 8;
+// v2 corrects provider-advertised toggle/effort distinction; old subscription
+// caches must not retain v1's incorrect "no control" results.
+const REASONING_CAPABILITY_SCHEMA_VERSION: u32 = 2;
+
+/// NVIDIA Build's hosted API-key connection is internal-only for now.
+/// It is hidden by default even in Dev; release builds cannot enable it.
+///
+/// To opt in for a debug run:
+///   $env:CODE_DWELLER_DEV_NVIDIA_PROVIDER = "1"
+///   bun run tauri dev
+const NVIDIA_DEV_PROVIDER_FLAG: &str = "CODE_DWELLER_DEV_NVIDIA_PROVIDER";
+
+fn nvidia_provider_allowed_for_build(debug_build: bool, flag: Option<&str>) -> bool {
+    debug_build && flag == Some("1")
+}
+
+pub(crate) fn nvidia_provider_available() -> bool {
+    nvidia_provider_allowed_for_build(
+        cfg!(debug_assertions),
+        std::env::var(NVIDIA_DEV_PROVIDER_FLAG).ok().as_deref(),
+    )
+}
+
+pub(crate) fn provider_ref_available(provider_ref: &str) -> bool {
+    provider_ref != "nvidia" || nvidia_provider_available()
+}
+
+fn ensure_builtin_provider_available(provider: FrontierProviderId) -> CommandResult<()> {
+    if provider == FrontierProviderId::Nvidia && !nvidia_provider_available() {
+        return Err(CommandError::FrontierProviderFailed(
+            "NVIDIA Build is only available in development with CODE_DWELLER_DEV_NVIDIA_PROVIDER=1."
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn builtin_provider_visible(provider: FrontierProviderId) -> bool {
+    provider != FrontierProviderId::Nvidia || nvidia_provider_available()
+}
 
 const CARD_ORDER: [FrontierProviderId; 9] = [
     FrontierProviderId::Openai,
@@ -184,6 +226,12 @@ pub struct FrontierModel {
     /// existing name/catalog-driven reasoning inference for built-ins.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reasoning: Option<FrontierModelReasoning>,
+    /// The serialized contract §2 capability object: discovery + exact sets or
+    /// budget bounds + provenance (`source`/`fetchedAt`/`cacheVersion`) + wire
+    /// descriptor. Stamped wherever rows are produced; `None` only on rows
+    /// that predate the stamping pass (they re-stamp on their next fetch).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reasoning_capability: Option<ReasoningCapability>,
 }
 
 /// One upstream host serving a model, from OpenRouter's per-model endpoint
@@ -373,12 +421,22 @@ pub enum FrontierModelReasoning {
     /// Offer/send no reasoning control.
     None,
     /// Off omits the field; On sends `on_value` verbatim.
-    Toggle { on_value: String },
+    Toggle { on_value: String, #[serde(default)] off_value: Option<String> },
     /// Explicit boolean `chat_template_kwargs.enable_thinking`, including Off.
     ThinkingToggle,
-    /// Ordered levels are displayed and sent exactly; `default` must be one of
-    /// them and is what a stale/unknown selection resolves to.
-    Levels { values: Vec<String>, default: String },
+    /// Ordered levels are displayed and sent exactly. The default is display-only;
+    /// stale selections are never replaced by it.
+    Levels { values: Vec<String>, #[serde(default)] default: Option<String> },
+    /// OpenRouter `supported_efforts: null`: the gateway accepts every value
+    /// in its published vocabulary (`max|xhigh|high|medium|low|minimal|none`).
+    /// This is not an unknown set — the provider stated there is no allowlist
+    /// — and not an omitted field, which means no effort selection at all.
+    GatewayVocab,
+    /// Gemini 2.5 `thinkingBudget`: a numeric token count, not effort levels.
+    /// `disable` is the documented "thinking off" value (`0`) when the model
+    /// has one; `dynamic` is the documented dynamic value (`-1`). A level
+    /// string is never mapped onto a token count here.
+    NativeBudget { min: i64, max: i64, #[serde(default)] dynamic: Option<i64>, #[serde(default)] disable: Option<i64> },
 }
 
 impl Default for FrontierModelReasoning {
@@ -393,83 +451,527 @@ impl FrontierModelReasoning {
     pub(crate) fn offered_levels(&self) -> Option<Vec<String>> {
         match self {
             Self::None => None,
-            Self::Toggle { .. } | Self::ThinkingToggle => Some(vec!["off".to_string(), "on".to_string()]),
+            Self::Toggle { off_value: Some(_), .. } | Self::ThinkingToggle => Some(vec!["off".to_string(), "on".to_string()]),
+            Self::Toggle { off_value: None, .. } => Some(vec!["on".to_string()]),
             Self::Levels { values, .. } => Some(values.clone()),
+            // The gateway vocabulary itself, provider order preserved — never
+            // an inferred subset of it.
+            Self::GatewayVocab => Some(openrouter_gateway_efforts()),
+            // A numeric budget offers no level picker; the numeric control is
+            // described by the capability object's `budget`.
+            Self::NativeBudget { .. } => None,
         }
     }
 
     pub(crate) fn default_level(&self) -> Option<String> {
         match self {
             Self::None => None,
-            Self::Toggle { .. } | Self::ThinkingToggle => Some("on".to_string()),
-            Self::Levels { default, .. } => Some(default.clone()),
+            Self::Toggle { .. } | Self::ThinkingToggle => None,
+            Self::Levels { default, .. } => default.clone(),
+            // Display-only defaults are never invented for gateway rows, and a
+            // budget has no default *level*.
+            Self::GatewayVocab | Self::NativeBudget { .. } => None,
         }
     }
 
-    /// The exact value to put on the wire for a requested selection, or `None`
-    /// to omit the reasoning field entirely.
-    pub(crate) fn wire_value(&self, requested: Option<&str>) -> Option<String> {
+    /// Resolve an explicit selection exactly; no selection omits provider fields.
+    /// Unsupported values fail rather than being replaced by a default or nearby level.
+    pub(crate) fn wire_value(&self, requested: Option<&str>) -> Result<Option<String>, String> {
+        let Some(requested) = requested.filter(|value| !value.is_empty()) else { return Ok(None); };
         match self {
-            Self::None | Self::ThinkingToggle => None,
-            Self::Toggle { on_value } => {
-                let requested = requested.unwrap_or("on");
-                if matches!(requested, "off" | "none" | "") {
-                    None
+            // Contract §3: `no_control` transmits no reasoning field at all;
+            // the UI shows no selector for this state.
+            Self::None => Ok(None),
+            Self::ThinkingToggle => match requested {
+                "on" | "off" => Ok(None),
+                _ => Err(format!("Reasoning value '{requested}' is not supported; choose on/off or clear the selection.")),
+            },
+            Self::Toggle { on_value, off_value } => match requested {
+                "on" => Ok(Some(on_value.clone())),
+                "off" => off_value.clone().map(Some).ok_or_else(|| "This provider cannot encode Off without enabling its default; choose On or clear the selection.".to_string()),
+                _ => Err(format!("Reasoning value '{requested}' is not supported; choose on/off or clear the selection.")),
+            },
+            Self::Levels { values, .. } => {
+                if values.iter().any(|value| value == requested) { Ok(Some(requested.to_string())) }
+                else { Err(format!("Reasoning value '{requested}' is not supported; select an exact listed value or clear the selection.")) }
+            }
+            Self::GatewayVocab => {
+                if openrouter_gateway_efforts().iter().any(|value| value == requested) {
+                    Ok(Some(requested.to_string()))
                 } else {
-                    Some(on_value.clone())
+                    Err(format!("Reasoning value '{requested}' is not in the OpenRouter gateway vocabulary (max|xhigh|high|medium|low|minimal|none)."))
                 }
             }
-            Self::Levels { values, default } => {
-                let requested = requested.unwrap_or_default();
-                if values.iter().any(|value| value == requested) {
-                    Some(requested.to_string())
+            Self::NativeBudget { min, max, dynamic, disable } => {
+                let tokens = requested.parse::<i64>().map_err(|_| {
+                    format!("Reasoning value '{requested}' is not a numeric thinkingBudget; this model takes a token count, not an effort level.")
+                })?;
+                let documented = (tokens >= *min && tokens <= *max)
+                    || dynamic == &Some(tokens)
+                    || disable == &Some(tokens);
+                if documented {
+                    Ok(Some(tokens.to_string()))
                 } else {
-                    Some(default.clone())
+                    Err(format!("thinkingBudget {tokens} is outside the documented range {min}-{max} for this model."))
                 }
             }
         }
     }
 }
 
-/// Verified NVIDIA API controls; unknown models receive no guessed control.
-/// https://docs.api.nvidia.com/nim/reference/diffusiongemma-26b-a4b-it-infer
-/// https://docs.api.nvidia.com/nim/re/reference/nvidia-nemotron-3-super-120b-a12b-infer
-fn documented_nvidia_reasoning(model_id: &str) -> Option<FrontierModelReasoning> {
-    match model_id {
-        "google/diffusiongemma-26b-a4b-it" | "google/gemma-4-31b-it"
-        | "nvidia/nemotron-3-ultra-550b-a55b"
-        | "nvidia/nemotron-3-nano-30b-a3b" | "nvidia/nemotron-nano-3-30b-a3b"
-        | "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning"
-        | "nvidia/nemotron-nano-9b-v2" => Some(FrontierModelReasoning::ThinkingToggle),
-        "nvidia/nemotron-3-super-120b-a12b" => Some(FrontierModelReasoning::Levels {
-            values: vec!["none".to_string(), "low".to_string(), "high".to_string()],
-            default: "high".to_string(),
-        }),
+
+// ---------------------------------------------------------------------------
+// Contract §2 — the serialized capability object (discovery + provenance +
+// wire descriptor). One object per (provider, model, route) crosses the IPC
+// boundary verbatim.
+// ---------------------------------------------------------------------------
+
+/// The gateway effort vocabulary OpenRouter documents for
+/// `supported_efforts: null` rows, in the provider's documented order.
+pub(crate) const OPENROUTER_GATEWAY_EFFORTS: [&str; 7] =
+    ["max", "xhigh", "high", "medium", "low", "minimal", "none"];
+
+fn openrouter_gateway_efforts() -> Vec<String> {
+    OPENROUTER_GATEWAY_EFFORTS.iter().map(|value| (*value).to_string()).collect()
+}
+
+fn documented_reasoning_verified_at() -> u64 {
+    chrono::DateTime::parse_from_rfc3339("2026-10-14T00:00:00Z").expect("verified date").timestamp_millis() as u64
+}
+
+fn now_epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Discovery state, serialized to the frontend verbatim (contract §1/§2).
+#[derive(Debug, Clone, Copy, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReasoningDiscovery {
+    Exact,
+    GatewayVocab,
+    NativeBudget,
+    NoControl,
+    Unknown,
+}
+
+/// Where a capability fact came from (contract §2 `source`).
+#[derive(Debug, Clone, Copy, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReasoningSource {
+    ModelPage,
+    Catalog,
+    Props,
+    Doc,
+    Cache,
+    Unverified,
+}
+
+/// Numeric budget bounds for `native_budget` discovery (contract §2).
+#[derive(Debug, Clone, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReasoningBudget {
+    pub min: i64,
+    pub max: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dynamic: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub disable: Option<i64>,
+}
+
+/// The request field an effort selection rides on (contract §2).
+#[derive(Debug, Clone, Copy, Deserialize, Eq, PartialEq, Serialize)]
+pub enum EffortWireField {
+    #[serde(rename = "reasoning_effort")]
+    ReasoningEffort,
+    #[serde(rename = "reasoning.effort")]
+    ReasoningDotEffort,
+    #[serde(rename = "effort")]
+    Effort,
+}
+
+/// Anthropic thinking mode paired with its effort field (contract §2).
+#[derive(Debug, Clone, Copy, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AnthropicThinkingMode {
+    Adaptive,
+    Enabled,
+    BetweenTools,
+}
+
+/// OpenRouter effort form (contract §2); Code Dweller only ever sends `effort`.
+#[derive(Debug, Clone, Copy, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OpenrouterEffortForm {
+    Effort,
+    MaxTokens,
+}
+
+/// Wire descriptor for one capability (contract §2 `ReasoningWire`).
+#[derive(Debug, Clone, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ReasoningWire {
+    #[serde(rename_all = "camelCase")]
+    EffortField { field: EffortWireField },
+    ThinkingLevel,
+    ThinkingBudget,
+    #[serde(rename_all = "camelCase")]
+    AnthropicEffort { thinking_mode: AnthropicThinkingMode },
+    #[serde(rename_all = "camelCase")]
+    Openrouter { effort_form: OpenrouterEffortForm, enabled_toggle: bool },
+    XaiNested,
+    #[serde(rename_all = "camelCase")]
+    LocalProps { kwarg: String },
+}
+
+/// One serialized capability object per (provider, model, route) — the IPC
+/// coordination shape fixed by contract §2.
+#[derive(Debug, Clone, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReasoningCapability {
+    pub discovery: ReasoningDiscovery,
+    /// `exact` | `gateway_vocab`: allowed effort strings, provider order kept.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub efforts: Option<Vec<String>>,
+    /// `native_budget` only: the numeric control's documented bounds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub budget: Option<ReasoningBudget>,
+    /// Provider default — DISPLAY ONLY. Never applied to a selection.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_effort: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub can_disable: Option<bool>,
+    /// The wire value that turns reasoning off: `"none"` | `"off"` | 0.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub off_value: Option<Value>,
+    /// OpenRouter `mandatory=true`: cannot disable, `none` is rejected.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mandatory: Option<bool>,
+    pub source: ReasoningSource,
+    /// Epoch ms when this capability fact was fetched.
+    pub fetched_at: u64,
+    pub cache_version: u32,
+    pub wire: ReasoningWire,
+}
+
+impl ReasoningCapability {
+    /// The same object drives UI options and send validation. Defaults are
+    /// informational; neither unknown nor stale choices authorize substitution.
+    pub(crate) fn wire_value(&self, requested: Option<&str>) -> Result<Option<String>, String> {
+        let Some(value) = requested.filter(|v| !v.is_empty()) else { return Ok(None); };
+        if self.mandatory == Some(true) && matches!(value, "none" | "off") {
+            return Err("This model requires reasoning and cannot encode the selected Off value. Clear or explicitly change the selection.".to_string());
+        }
+        match self.discovery {
+            ReasoningDiscovery::NoControl => Ok(None),
+            ReasoningDiscovery::Unknown => Ok(Some(value.to_string())),
+            ReasoningDiscovery::NativeBudget => {
+                let budget = self.budget.as_ref().ok_or_else(|| "Thinking budget discovery is incomplete; refresh capabilities.".to_string())?;
+                FrontierModelReasoning::NativeBudget {
+                    min: budget.min, max: budget.max, dynamic: budget.dynamic, disable: budget.disable,
+                }.wire_value(Some(value))
+            }
+            ReasoningDiscovery::Exact | ReasoningDiscovery::GatewayVocab => {
+                let efforts = self.efforts.as_ref().ok_or_else(|| "Reasoning options are missing; refresh capabilities.".to_string())?;
+                if efforts.iter().any(|effort| effort == value) { Ok(Some(value.to_string())) }
+                else { Err(format!("Reasoning value '{value}' is unavailable. Supported exact values: {}. Clear or explicitly change the selection.", efforts.join(", "))) }
+            }
+        }
+    }
+}
+
+/// Which request field carries reasoning for this provider/reasoning kind.
+fn reasoning_wire(provider: &str, reasoning: Option<&FrontierModelReasoning>) -> ReasoningWire {
+    match reasoning {
+        Some(FrontierModelReasoning::ThinkingToggle) => ReasoningWire::LocalProps {
+            kwarg: "enable_thinking".to_string(),
+        },
+        Some(FrontierModelReasoning::NativeBudget { .. }) => ReasoningWire::ThinkingBudget,
+        Some(FrontierModelReasoning::GatewayVocab) => ReasoningWire::Openrouter {
+            effort_form: OpenrouterEffortForm::Effort,
+            enabled_toggle: true,
+        },
+        _ => match provider {
+            "google" => ReasoningWire::ThinkingLevel,
+            "anthropic" | "claude-subscription" => ReasoningWire::AnthropicEffort {
+                thinking_mode: AnthropicThinkingMode::Enabled,
+            },
+            "openrouter" => ReasoningWire::Openrouter {
+                effort_form: OpenrouterEffortForm::Effort,
+                enabled_toggle: true,
+            },
+            "cline-pass" => ReasoningWire::Openrouter { effort_form: OpenrouterEffortForm::Effort, enabled_toggle: true },
+            "xai" => ReasoningWire::XaiNested,
+            "chatgpt" => ReasoningWire::EffortField { field: EffortWireField::ReasoningDotEffort },
+            _ => ReasoningWire::EffortField { field: EffortWireField::ReasoningEffort },
+        },
+    }
+}
+
+impl FrontierModel {
+    /// The §2 capability object for this row, derived only from metadata the
+    /// row actually carries. `mandatory` is the provider-stated OpenRouter
+    /// flag (`None` when the provider did not state one).
+    pub(crate) fn build_reasoning_capability(
+        &self,
+        source: ReasoningSource,
+        fetched_at: u64,
+        mandatory: Option<bool>,
+    ) -> ReasoningCapability {
+        let supported = self.supported_reasoning_efforts.as_deref();
+        let mut discovery = ReasoningDiscovery::Unknown;
+        let mut efforts: Option<Vec<String>> = None;
+        let mut budget: Option<ReasoningBudget> = None;
+        let mut can_disable: Option<bool> = None;
+        let mut off_value: Option<Value> = None;
+        match &self.reasoning {
+            Some(FrontierModelReasoning::GatewayVocab) => {
+                discovery = ReasoningDiscovery::GatewayVocab;
+                efforts = Some(
+                    supported
+                        .map(|values| values.to_vec())
+                        .unwrap_or_else(openrouter_gateway_efforts),
+                );
+            }
+            Some(FrontierModelReasoning::NativeBudget { min, max, dynamic, disable }) => {
+                discovery = ReasoningDiscovery::NativeBudget;
+                budget = Some(ReasoningBudget {
+                    min: *min,
+                    max: *max,
+                    dynamic: *dynamic,
+                    disable: *disable,
+                });
+                can_disable = Some(disable.is_some());
+                off_value = disable.map(Value::from);
+            }
+            Some(FrontierModelReasoning::None) => {
+                discovery = ReasoningDiscovery::NoControl;
+                can_disable = Some(false);
+            }
+            Some(FrontierModelReasoning::Levels { values, .. }) => {
+                discovery = ReasoningDiscovery::Exact;
+                efforts = Some(
+                    supported
+                        .filter(|values| !values.is_empty())
+                        .map(|values| values.to_vec())
+                        .unwrap_or_else(|| values.clone()),
+                );
+            }
+            Some(FrontierModelReasoning::Toggle { .. })
+            | Some(FrontierModelReasoning::ThinkingToggle)
+            | None => {
+                if supported.is_some_and(|values| values.is_empty()) {
+                    discovery = ReasoningDiscovery::NoControl;
+                    can_disable = Some(false);
+                } else if let Some(values) = supported.map(|v| v.to_vec()).or_else(|| self.reasoning.as_ref().and_then(|r| r.offered_levels())) {
+                    discovery = ReasoningDiscovery::Exact;
+                    efforts = Some(values);
+                }
+            }
+        }
+        match &self.reasoning {
+            Some(FrontierModelReasoning::ThinkingToggle) => {
+                can_disable = Some(true); off_value = Some(Value::Bool(false));
+            }
+            Some(FrontierModelReasoning::Toggle { off_value: off, .. }) => {
+                can_disable = Some(off.is_some()); off_value = off.clone().map(Value::String);
+            }
+            _ => {}
+        }
+        if let Some(mandatory) = mandatory {
+            can_disable = Some(!mandatory);
+            off_value = if mandatory { None } else { Some(Value::from("none")) };
+        }
+        ReasoningCapability {
+            discovery,
+            efforts,
+            budget,
+            default_effort: self.default_reasoning_effort.clone(),
+            can_disable,
+            off_value,
+            mandatory,
+            source,
+            fetched_at,
+            cache_version: REASONING_CAPABILITY_SCHEMA_VERSION,
+            wire: reasoning_wire(&self.provider, self.reasoning.as_ref()),
+        }
+    }
+
+    /// Stamp this row's serialized capability. Called wherever rows are
+    /// produced, so every row crossing the IPC boundary carries provenance.
+    pub(crate) fn stamp_reasoning_capability(
+        &mut self,
+        source: ReasoningSource,
+        fetched_at: u64,
+        mandatory: Option<bool>,
+    ) {
+        let capability = self.build_reasoning_capability(source, fetched_at, mandatory);
+        self.reasoning_capability = Some(capability);
+    }
+}
+
+/// Exact per-model reasoning capability from official provider documentation
+/// (access date 2026-10-14; the_cave/reasoning-capability-contract.md §4).
+/// ONLY exact model ids appear here — never a family prefix. A model absent
+/// from these tables stays `unknown` and its selection passes through.
+pub(crate) fn documented_reasoning(
+    provider: &str,
+    model_id: &str,
+) -> Option<FrontierModelReasoning> {
+    fn levels(values: &[&str], default: Option<&str>) -> FrontierModelReasoning {
+        FrontierModelReasoning::Levels {
+            values: values.iter().map(|value| (*value).to_string()).collect(),
+            default: default.map(str::to_string),
+        }
+    }
+    match provider {
+        // Exact API model pages, verified 2026-10-14. Not subscription capabilities.
+        // https://developers.openai.com/api/docs/models/gpt-6-astra
+        // https://developers.openai.com/api/docs/models/gpt-6.1-sol
+        "openai" => match model_id {
+            "gpt-6-astra" => Some(levels(&["low", "medium", "high", "xhigh", "max"], None)),
+            "gpt-6.1-sol" => Some(levels(&["low", "medium", "high", "xhigh", "max"], Some("medium"))),
+            _ => None,
+        },
+        "google" => match model_id {
+            // GenerateContent `thinkingLevel` rows (Gemini 3 guide; 3.8
+            // latest-model page).
+            "gemini-3.8-flash" => Some(levels(&["low", "medium", "high"], Some("medium"))),
+            "gemini-3.1-pro-preview" => Some(levels(&["low", "medium", "high"], Some("high"))),
+            "gemini-3-pro-preview" => Some(levels(&["low", "high"], None)),
+            "gemini-3-flash" => Some(levels(&["minimal", "low", "medium", "high"], None)),
+            // Gemini 2.5 numeric `thinkingBudget` rows (official thinking
+            // page): levels are never offered or sent for these.
+            "gemini-2.5-pro" => Some(FrontierModelReasoning::NativeBudget {
+                min: 128,
+                max: 32_768,
+                dynamic: Some(-1),
+                disable: None,
+            }),
+            "gemini-2.5-flash" => Some(FrontierModelReasoning::NativeBudget {
+                min: 0,
+                max: 24_576,
+                dynamic: Some(-1),
+                disable: Some(0),
+            }),
+            "gemini-2.5-flash-lite" => Some(FrontierModelReasoning::NativeBudget {
+                min: 512,
+                max: 24_576,
+                dynamic: Some(-1),
+                disable: Some(0),
+            }),
+            _ => None,
+        },
+        "anthropic" | "claude-subscription" => match model_id {
+            // Effort guide: each of these models supports all five levels;
+            // the listed value is the documented default (display only).
+            "claude-opus-5-5" => {
+                Some(levels(&["low", "medium", "high", "xhigh", "max"], Some("medium")))
+            }
+            "claude-sonnet-5-5" => {
+                Some(levels(&["low", "medium", "high", "xhigh", "max"], Some("high")))
+            }
+            "claude-opus-5" => {
+                Some(levels(&["low", "medium", "high", "xhigh", "max"], Some("high")))
+            }
+            "claude-haiku-5-5" => {
+                Some(levels(&["low", "medium", "high", "xhigh", "max"], Some("medium")))
+            }
+            _ => None,
+        },
         _ => None,
     }
 }
 
-fn apply_nvidia_reasoning_metadata(model: &mut FrontierModel) {
-    let reasoning = model.reasoning.clone()
-        .or_else(|| {
-            if model.supported_reasoning_efforts.as_ref().is_some_and(Vec::is_empty) {
-                Some(FrontierModelReasoning::None)
-            } else {
-                documented_nvidia_reasoning(&model.id)
-            }
-        }).or_else(|| {
-        if let Some(values) = model.supported_reasoning_efforts.as_ref() {
-            if values.is_empty() { return Some(FrontierModelReasoning::None); }
-            let default = model.default_reasoning_effort.as_ref()
-                .filter(|value| values.contains(value)).cloned()
-                .or_else(|| values.iter().find(|value| value.as_str() == "medium" || value.as_str() == "high").cloned())
-                .unwrap_or_else(|| values[0].clone());
-            Some(FrontierModelReasoning::Levels { values: values.clone(), default })
-        } else {
-            None
+/// Values a model's own guide documents as REJECTED (HTTP 400) even though a
+/// complete accepted set is not proven. The accepted set itself stays
+/// `unknown`; only these proven rejections are enforced.
+pub(crate) fn documented_effort_rejections(model_id: &str) -> Option<&'static [&'static str]> {
+    match model_id {
+        "gpt-6-astra" => Some(&["none"]),
+        "gpt-6.1-sol" => Some(&["none", "minimal"]),
+        _ => None,
+    }
+}
+
+/// Anthropic's model list carries `capabilities.effort` and
+/// `capabilities.thinking.types` as SEPARATE facts; only the effort object
+/// may fill the effort set. Thinking modes never become effort levels.
+pub(crate) fn anthropic_catalog_efforts(raw: &Value) -> Option<Vec<String>> {
+    let effort = raw.get("capabilities")?.get("effort")?;
+    if let Some(values) = effort.as_array() { return exact_effort_array(values); }
+    let entry = effort.as_object()?;
+    for key in ["supported", "levels", "values", "efforts"] {
+        if let Some(value) = entry.get(key) {
+            if let Some(values) = value.as_array() { return exact_effort_array(values); }
         }
-    });
-    if let Some(reasoning) = reasoning {
+    }
+    // Official per-level supported objects. A reasoning/thinking boolean alone
+    // cannot establish an effort list. An explicit false object is no control.
+    let mut values = Vec::new();
+    let mut declared = false;
+    for (level, capability) in entry {
+        if let Some(supported) = capability.get("supported").and_then(Value::as_bool) {
+            declared = true;
+            if supported { values.push(level.clone()); }
+        }
+    }
+    declared.then_some(values)
+}
+
+/// Reject the whole malformed enumeration rather than shrinking it into a
+/// different set (including a false empty/no-control declaration).
+pub(crate) fn exact_effort_array(values: &[Value]) -> Option<Vec<String>> {
+    values.iter().map(|value| value.as_str().filter(|value| !value.is_empty()).map(str::to_string)).collect()
+}
+
+pub(crate) fn provider_reasoning_wire(provider: &str) -> ReasoningWire {
+    reasoning_wire(provider, None)
+}
+
+pub(crate) fn capability_from_parts(
+    provider: &str, model_id: &str, efforts: Option<Vec<String>>, default: Option<String>,
+    reasoning: Option<FrontierModelReasoning>, source: ReasoningSource, fetched_at: u64,
+    mandatory: Option<bool>,
+) -> ReasoningCapability {
+    let row = FrontierModel {
+        id: model_id.to_string(), name: model_id.to_string(), provider: provider.to_string(),
+        context_window: 0, max_output_tokens: None, pricing: None,
+        supported_reasoning_efforts: efforts, default_reasoning_effort: default,
+        declared_release_at: None, hosted_at: None, capabilities: None,
+        reasoning, reasoning_capability: None,
+    };
+    row.build_reasoning_capability(source, fetched_at, mandatory)
+}
+
+pub(crate) fn lookup_model_reasoning_capability(
+    paths: &CodeDwellerPaths, provider_id: &str, model_id: &str,
+) -> Option<ReasoningCapability> {
+    if let Some(resolution) = resolve_frontier_route(paths, provider_id, model_id) {
+        return Some(capability_from_parts(provider_id, model_id,
+            resolution.supported_reasoning_efforts, resolution.default_reasoning_effort,
+            resolution.spec.reasoning, ReasoningSource::Props, now_epoch_ms(), None));
+    }
+    read_frontier_config(paths).model_cache.get(provider_id)?
+        .iter().find(|row| row.id == model_id)?.reasoning_capability.clone()
+}
+
+/// Create a reasoning control only from metadata actually present on the row.
+/// Missing metadata remains unknown; an explicit empty list is unsupported.
+fn reasoning_from_model_metadata(model: &FrontierModel) -> Option<FrontierModelReasoning> {
+    if let Some(reasoning) = model.reasoning.clone() { return Some(reasoning); }
+    let values = model.supported_reasoning_efforts.as_ref()?;
+    if values.is_empty() { return Some(FrontierModelReasoning::None); }
+    Some(FrontierModelReasoning::Levels {
+        values: values.clone(),
+        default: model.default_reasoning_effort.clone().filter(|default| values.contains(default)),
+    })
+}
+
+fn apply_nvidia_reasoning_metadata(model: &mut FrontierModel) {
+    if let Some(reasoning) = reasoning_from_model_metadata(model) {
         model.supported_reasoning_efforts = Some(reasoning.offered_levels().unwrap_or_default());
         model.default_reasoning_effort = reasoning.default_level();
         model.reasoning = Some(reasoning);
@@ -694,38 +1196,37 @@ pub(crate) fn validate_custom_model(model: &CustomFrontierModel) -> Result<(), S
 
 fn validate_reasoning(reasoning: &FrontierModelReasoning) -> Result<(), String> {
     match reasoning {
-        FrontierModelReasoning::None | FrontierModelReasoning::ThinkingToggle => Ok(()),
-        FrontierModelReasoning::Toggle { on_value } => {
-            if on_value.trim().is_empty() {
-                return Err("Toggle reasoning needs a wire value.".to_string());
+        FrontierModelReasoning::None
+        | FrontierModelReasoning::ThinkingToggle
+        | FrontierModelReasoning::GatewayVocab => Ok(()),
+        FrontierModelReasoning::NativeBudget { min, max, .. } => {
+            if min > max {
+                return Err(format!("thinkingBudget minimum {min} exceeds maximum {max}."));
             }
-            if on_value.trim() != on_value {
-                return Err(
-                    "Toggle reasoning wire value must not have surrounding whitespace."
-                        .to_string(),
-                );
+            Ok(())
+        }
+        FrontierModelReasoning::Toggle { on_value, off_value } => {
+            if on_value.trim().is_empty() || on_value.trim() != on_value {
+                return Err("Toggle On wire value must be non-empty and have no surrounding whitespace.".to_string());
+            }
+            if off_value.as_ref().is_some_and(|value| value.trim().is_empty() || value.trim() != value) {
+                return Err("Toggle Off wire value must be non-empty and have no surrounding whitespace.".to_string());
             }
             Ok(())
         }
         FrontierModelReasoning::Levels { values, default } => {
-            if values.is_empty() {
-                return Err("Reasoning levels must not be empty.".to_string());
-            }
+            if values.is_empty() { return Err("Reasoning levels must not be empty.".to_string()); }
             let mut seen = std::collections::BTreeSet::new();
             for value in values {
                 if value.trim().is_empty() || value.trim() != value {
-                    return Err(format!(
-                        "Reasoning level '{value}' must be non-empty without surrounding whitespace."
-                    ));
+                    return Err(format!("Reasoning level '{value}' must be non-empty without surrounding whitespace."));
                 }
-                if !seen.insert(value.as_str()) {
-                    return Err(format!("Reasoning level '{value}' is listed twice."));
-                }
+                if !seen.insert(value.as_str()) { return Err(format!("Reasoning level '{value}' is listed twice.")); }
             }
-            if !values.iter().any(|value| value == default) {
-                return Err(format!(
-                    "Default reasoning level '{default}' must be one of the configured levels."
-                ));
+            if let Some(default) = default {
+                if !values.iter().any(|value| value == default) {
+                    return Err(format!("Default reasoning level '{default}' must be one of the configured levels."));
+                }
             }
             Ok(())
         }
@@ -907,6 +1408,7 @@ pub async fn frontier_connect_provider(
 ) -> CommandResult<FrontierProviderCard> {
     let paths = paths.inner().clone();
     let provider = request.provider;
+    ensure_builtin_provider_available(provider)?;
     let target = provider.production_keyring_target().ok_or_else(|| {
         CommandError::FrontierProviderFailed(format!(
             "{} subscription uses OAuth, not API-key connect.",
@@ -974,6 +1476,7 @@ pub async fn frontier_refresh_provider_models(
     paths: State<'_, CodeDwellerPaths>,
     provider: FrontierProviderId,
 ) -> CommandResult<FrontierProviderCard> {
+    ensure_builtin_provider_available(provider)?;
     let paths = paths.inner().clone();
     let target = provider.production_keyring_target().ok_or_else(|| {
         CommandError::FrontierProviderFailed(format!(
@@ -1029,6 +1532,9 @@ pub(crate) fn resolve_frontier_route(
     provider_ref: &str,
     model_id: &str,
 ) -> Option<FrontierRouteResolution> {
+    if !provider_ref_available(provider_ref) {
+        return None;
+    }
     let config = read_frontier_config(paths);
     if is_custom_provider_ref(provider_ref) {
         let profile = find_custom_provider(&config, provider_ref)?;
@@ -1064,8 +1570,7 @@ pub(crate) fn resolve_frontier_route(
             .get(FrontierProviderId::Nvidia.as_str())
             .and_then(|rows| rows.iter().find(|model| model.id == model_id));
         let reasoning = manual.map(|model| model.reasoning.clone())
-            .or_else(|| cached.and_then(|model| model.reasoning.clone()))
-            .or_else(|| documented_nvidia_reasoning(model_id));
+            .or_else(|| cached.and_then(reasoning_from_model_metadata));
         return Some(FrontierRouteResolution {
             endpoint: NVIDIA_CHAT_ENDPOINT.to_string(),
             spec: FrontierRouteSpec {
@@ -1096,6 +1601,11 @@ pub fn frontier_save_manual_models(
     provider: String,
     models: Vec<CustomFrontierModel>,
 ) -> CommandResult<FrontierProviderList> {
+    if !provider_ref_available(&provider) {
+        return Err(CommandError::FrontierProviderFailed(
+            "NVIDIA Build is not available in this build.".to_string(),
+        ));
+    }
     if provider != FrontierProviderId::Nvidia.as_str() {
         return Err(CommandError::FrontierProviderFailed(format!(
             "Manual models are not editable for '{provider}'."
@@ -1145,6 +1655,7 @@ pub async fn frontier_list_model_endpoints(
     provider: FrontierProviderId,
     model_id: String,
 ) -> CommandResult<FrontierModelRouting> {
+    ensure_builtin_provider_available(provider)?;
     let saved = read_frontier_config(paths.inner())
         .model_routing
         .get(&model_routing_key(provider.as_str(), &model_id))
@@ -1230,6 +1741,7 @@ pub fn frontier_set_model_routing(
     order: Vec<String>,
     allow_fallbacks: bool,
 ) -> CommandResult<FrontierModelRouting> {
+    ensure_builtin_provider_available(provider)?;
     let paths = paths.inner();
     let mut config = read_frontier_config(paths);
     let key = model_routing_key(provider.as_str(), &model_id);
@@ -1312,6 +1824,7 @@ pub fn frontier_disconnect_provider(
     paths: State<'_, CodeDwellerPaths>,
     provider: FrontierProviderId,
 ) -> CommandResult<FrontierProviderCard> {
+    ensure_builtin_provider_available(provider)?;
     let target = provider.production_keyring_target().ok_or_else(|| {
         CommandError::FrontierProviderFailed(format!(
             "{} subscription disconnect is handled by subscription OAuth.",
@@ -1464,13 +1977,15 @@ pub fn frontier_delete_custom_provider(
 }
 
 fn parse_builtin_provider(provider_ref: &str) -> CommandResult<FrontierProviderId> {
-    serde_json::from_value::<FrontierProviderId>(Value::String(provider_ref.to_string())).map_err(
-        |_| {
+    let provider =
+        serde_json::from_value::<FrontierProviderId>(Value::String(provider_ref.to_string()))
+            .map_err(|_| {
             CommandError::FrontierProviderFailed(format!(
                 "Unknown frontier provider '{provider_ref}'."
             ))
-        },
-    )
+        })?;
+    ensure_builtin_provider_available(provider)?;
+    Ok(provider)
 }
 
 fn upsert_custom_provider(config: &mut PersistedFrontierConfig, profile: CustomFrontierProvider) {
@@ -1492,6 +2007,7 @@ fn build_provider_list(paths: &CodeDwellerPaths) -> CommandResult<FrontierProvid
     let oauth = load_oauth_config(paths)?;
     let mut providers = CARD_ORDER
         .iter()
+        .filter(|provider| builtin_provider_visible(**provider))
         .map(|provider| provider_card_with_oauth(paths, &config, Some(&oauth), *provider))
         .collect::<CommandResult<Vec<_>>>()?;
     // Custom profiles ride the same list as built-ins: one catalog source for
@@ -1566,19 +2082,30 @@ fn provider_card_with_oauth(
         let models = provider_config
             .available_models
             .iter()
-            .map(|model| FrontierModel {
-                id: model.id.clone(),
-                name: model.label.clone(),
-                provider: provider.as_str().to_string(),
-                context_window: model.context_window,
-                max_output_tokens: model.max_output_tokens,
-                pricing: None,
-                supported_reasoning_efforts: None,
-                default_reasoning_effort: None,
-                declared_release_at: crate::model_releases::declared_release_date(&model.id),
-                hosted_at: None,
-                capabilities: None,
-                reasoning: None,
+            .map(|model| {
+                let mut row = FrontierModel {
+                    id: model.id.clone(),
+                    name: model.label.clone(),
+                    provider: provider.as_str().to_string(),
+                    context_window: model.context_window,
+                    max_output_tokens: model.max_output_tokens,
+                    pricing: None,
+                    supported_reasoning_efforts: None,
+                    default_reasoning_effort: None,
+                    declared_release_at: crate::model_releases::declared_release_date(&model.id),
+                    hosted_at: None,
+                    capabilities: None,
+                    reasoning: None,
+                    reasoning_capability: None,
+                };
+                // Static OAuth config publishes no reasoning metadata; the
+                // honest discovery state is `unknown`, never a name guess.
+                row.stamp_reasoning_capability(
+                    ReasoningSource::Unverified,
+                    now_epoch_ms(),
+                    None,
+                );
+                row
             })
             .collect::<Vec<_>>();
         return Ok(FrontierProviderCard {
@@ -1651,6 +2178,9 @@ fn provider_card_with_oauth(
 }
 
 fn provider_enabled(config: &PersistedFrontierConfig, provider: FrontierProviderId) -> bool {
+    if provider == FrontierProviderId::Nvidia && !nvidia_provider_available() {
+        return false;
+    }
     config
         .feature_flags
         .get(provider.as_str())
@@ -1679,8 +2209,11 @@ fn merge_manual_models(models: &mut Vec<FrontierModel>, manual: Option<&Vec<Cust
             existing.reasoning = override_row.reasoning.clone();
             existing.declared_release_at =
                 crate::model_releases::declared_release_date(&existing.id);
+            existing.stamp_reasoning_capability(ReasoningSource::Props, now_epoch_ms(), None);
         } else {
-            models.push(override_row);
+            let mut row = override_row;
+            row.stamp_reasoning_capability(ReasoningSource::Props, now_epoch_ms(), None);
+            models.push(row);
         }
     }
 }
@@ -1701,6 +2234,7 @@ fn custom_frontier_model_for_builtin(model: &CustomFrontierModel) -> FrontierMod
         hosted_at: None,
         capabilities: Some(model.capabilities),
         reasoning: Some(model.reasoning.clone()),
+        reasoning_capability: None,
     }
 }
 
@@ -1716,6 +2250,8 @@ fn reasoning_levels(model: &CustomFrontierModel) -> Vec<String> {
 fn custom_frontier_model(provider_ref: &str, model: &CustomFrontierModel) -> FrontierModel {
     let mut row = custom_frontier_model_for_builtin(model);
     row.provider = provider_ref.to_string();
+    // Local configuration: provenance `props`, whatever the profile declares.
+    row.stamp_reasoning_capability(ReasoningSource::Props, now_epoch_ms(), None);
     row
 }
 
@@ -1884,6 +2420,9 @@ async fn validate_frontier_provider(
     if provider == FrontierProviderId::Nvidia {
         enrich_nvidia_models(&client, &mut models).await;
     }
+    if provider == FrontierProviderId::Openai {
+        enrich_openai_reasoning_from_model_pages(&client, &mut models).await;
+    }
     Ok(models)
 }
 
@@ -1944,9 +2483,13 @@ async fn enrich_nvidia_models(client: &Client, models: &mut [FrontierModel]) {
         if let Some((efforts, default)) = reasoning {
             models[index].supported_reasoning_efforts = Some(efforts);
             models[index].default_reasoning_effort = default;
-            models[index].reasoning = documented_nvidia_reasoning(&models[index].id);
         }
         apply_nvidia_reasoning_metadata(&mut models[index]);
+        models[index].stamp_reasoning_capability(
+            ReasoningSource::ModelPage,
+            now_epoch_ms(),
+            None,
+        );
     }
     if enriched > 0 {
         eprintln!(
@@ -2076,46 +2619,19 @@ fn parse_nvidia_doc_context_window(markdown: &str) -> Option<u32> {
 }
 
 fn parse_nvidia_doc_reasoning_efforts(markdown: &str) -> Option<(Vec<String>, Option<String>)> {
-    const LEVELS: [&str; 7] = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
-
-    let normalized = markdown
-        .to_ascii_lowercase()
-        .replace(['\r', '\n'], " ");
-    for sentence in normalized.split('.') {
-        if !(sentence.contains("reasoning_effort") || sentence.contains("reasoning effort")) {
-            continue;
-        }
-        if !(sentence.contains("accepts")
-            || sentence.contains("configurable")
-            || sentence.contains("can be set")
-            || sentence.contains("values")
-            || sentence.contains("levels"))
-        {
-            continue;
-        }
-
-        let mut values = Vec::new();
-        for token in sentence.split(|character: char| !character.is_ascii_alphanumeric()) {
-            if LEVELS.contains(&token) && !values.iter().any(|value| value == token) {
-                values.push(token.to_string());
-            }
-        }
-        if values.len() < 2 {
-            continue;
-        }
-
-        let default = ["defaults to", "defaulting to", "default is"]
-            .into_iter()
-            .find_map(|marker| {
-                let start = sentence.find(marker)? + marker.len();
-                sentence[start..]
-                    .split(|character: char| !character.is_ascii_alphanumeric())
-                    .find(|token| values.iter().any(|value| value == token))
-                    .map(str::to_string)
-            });
-        return Some((values, default));
-    }
-    None
+    // Read a complete explicit enum, preserving opaque provider values/order.
+    // No vocabulary whitelist and no boolean reasoning flag may synthesize one.
+    let values = parse_model_page_effort_enumeration(markdown).or_else(|| {
+        let enumeration = regex::Regex::new(r"(?i)configurable\s+([A-Za-z0-9_, -]+?)\s+reasoning effort").ok()?;
+        let split = regex::Regex::new(r"\s*,\s*(?:(?:or|and)\s+)?|\s+(?:or|and)\s+").ok()?;
+        let value = regex::Regex::new(r"^[A-Za-z0-9_-]+$").ok()?;
+        let capture = enumeration.captures(markdown)?;
+        let values: Vec<String> = split.split(&capture[1]).map(str::trim).map(str::to_string).collect();
+        (!values.is_empty() && values.iter().all(|v| value.is_match(v))).then_some(values)
+    })?;
+    let default = regex::Regex::new(r#"(?i)(?:defaults to|defaulting to|default is)\s*[`"']?([A-Za-z0-9_-]+)"#).ok()?
+        .captures(markdown).map(|c| c[1].to_string()).filter(|v| values.contains(v));
+    Some((values, default))
 }
 
 fn parse_context_length_value(text: &str) -> Option<u32> {
@@ -2244,19 +2760,88 @@ fn normalize_openrouter_model(raw: &Value) -> Option<FrontierModel> {
             pricing_verified: true,
             pricing_provider: "openrouter-api".to_string(),
         });
-    let supported_reasoning_efforts = raw
-        .get("reasoning")
-        .and_then(|reasoning| reasoning.get("supported_efforts"))
-        .and_then(Value::as_array)
-        .map(|efforts| {
-            efforts
+    let reasoning_meta = raw.get("reasoning");
+    let stated_mandatory = reasoning_meta
+        .and_then(|metadata| metadata.get("mandatory"))
+        .and_then(Value::as_bool);
+    let is_mandatory = stated_mandatory == Some(true);
+    let default_reasoning_effort = reasoning_meta
+        .and_then(|metadata| metadata.get("default_effort"))
+        .and_then(Value::as_str).map(str::to_string);
+    // Three states survive parsing exactly (contract §3 / primary evidence):
+    // an array is the model's exact allowed set, an explicit `null` means the
+    // gateway accepts every documented value, and an omitted field means the
+    // model exposes no effort selection at all. An array that yields no
+    // strings is malformed — `unknown`, never a fabricated empty set.
+    let mut supported_reasoning_efforts: Option<Vec<String>> = None;
+    let mut reasoning: Option<FrontierModelReasoning> = None;
+    match reasoning_meta.and_then(|metadata| metadata.get("supported_efforts")) {
+        Some(Value::Null) => {
+            let mut gateway = openrouter_gateway_efforts();
+            if is_mandatory {
+                gateway.retain(|value| value != "none");
+            }
+            supported_reasoning_efforts = Some(gateway);
+            reasoning = Some(FrontierModelReasoning::GatewayVocab);
+        }
+        Some(Value::Array(values)) => {
+            let efforts: Vec<String> = values
                 .iter()
                 .filter_map(Value::as_str)
                 .map(str::to_string)
-                .collect::<Vec<_>>()
-        })
-        .filter(|efforts| !efforts.is_empty());
-    Some(FrontierModel {
+                .collect();
+            if values.iter().any(|value| value.as_str().is_none_or(|v| v.is_empty())) {
+                // All-non-string payload: malformed, so the state is unknown.
+            } else {
+                let mut efforts = efforts;
+                if is_mandatory { efforts.retain(|value| value != "none"); }
+                supported_reasoning_efforts = Some(efforts.clone());
+                reasoning = Some(if efforts.is_empty() {
+                    FrontierModelReasoning::None
+                } else {
+                    FrontierModelReasoning::Levels {
+                        values: efforts,
+                        default: default_reasoning_effort
+                            .clone()
+                            .filter(|default| supported_reasoning_efforts
+                                .as_ref()
+                                .is_some_and(|values| values.contains(default))),
+                    }
+                });
+            }
+        }
+        Some(_) => {
+            // Malformed non-array, non-null payload: unknown, not invented.
+        }
+        None if reasoning_meta.is_some_and(|metadata| !metadata.is_object()) => {
+            // A malformed reasoning object is not a declaration of no control.
+        }
+        None if reasoning_meta.is_none() => {
+            // An older feed with no reasoning object is incomplete discovery.
+        }
+        None => {
+            // An omitted effort list says there is no *effort scale*. It does
+            // not say reasoning cannot be switched on/off. OpenRouter states
+            // mandatory=false for models whose reasoning can be disabled,
+            // including MiMo V2.6 Flash. Represent that separate provider
+            // control as a toggle, not a fabricated low/high effort list.
+            if stated_mandatory.is_some() {
+                let off_value = (!is_mandatory).then(|| "off".to_string());
+                reasoning = Some(FrontierModelReasoning::Toggle {
+                    on_value: "on".to_string(),
+                    off_value,
+                });
+                supported_reasoning_efforts = reasoning.as_ref().and_then(
+                    FrontierModelReasoning::offered_levels
+                );
+            } else {
+                // No provider evidence of even a toggle.
+                supported_reasoning_efforts = Some(Vec::new());
+                reasoning = Some(FrontierModelReasoning::None);
+            }
+        }
+    }
+    let mut model = FrontierModel {
         id: id.clone(),
         name: raw
             .get("name")
@@ -2275,15 +2860,35 @@ fn normalize_openrouter_model(raw: &Value) -> Option<FrontierModel> {
             .and_then(|value| u32::try_from(value).ok()),
         pricing,
         supported_reasoning_efforts,
-        default_reasoning_effort: None,
+        default_reasoning_effort,
         declared_release_at: crate::model_releases::declared_release_date(&id),
         // OpenRouter timestamps its own listings; this is what orders its list.
         hosted_at: raw
             .get("created")
             .and_then(Value::as_i64)
             .map(|seconds| if seconds > 100_000_000_000 { seconds / 1000 } else { seconds }),
-        capabilities: None,
-        reasoning: None,
+        // An explicit, valid input modality array is direct evidence of image
+        // support or its absence. Missing/malformed data stays unknown (None).
+        capabilities: openrouter_input_capabilities(raw),
+        reasoning,
+        reasoning_capability: None,
+    };
+    model.stamp_reasoning_capability(ReasoningSource::Catalog, now_epoch_ms(), stated_mandatory);
+    Some(model)
+}
+
+fn openrouter_input_capabilities(raw: &Value) -> Option<FrontierModelCapabilities> {
+    let modalities = raw.get("architecture")?.get("input_modalities")?.as_array()?;
+    if modalities.is_empty() || modalities.iter().any(|value| {
+        value.as_str().is_none_or(|modality| modality.trim().is_empty())
+    }) {
+        return None;
+    }
+    Some(FrontierModelCapabilities {
+        vision: modalities.iter().any(|value| {
+            value.as_str().is_some_and(|modality| modality.eq_ignore_ascii_case("image"))
+        }),
+        tools: true,
     })
 }
 
@@ -2305,7 +2910,7 @@ fn normalize_openai_model(raw: &Value) -> Option<FrontierModel> {
             .and_then(Value::as_i64)
             .filter(|created| *created > 0)
     });
-    Some(FrontierModel {
+    let mut model = FrontierModel {
         name: format_model_name(&id),
         max_output_tokens: crate::model_windows::declared_max_output_tokens("openai", &id),
         id,
@@ -2319,7 +2924,21 @@ fn normalize_openai_model(raw: &Value) -> Option<FrontierModel> {
         hosted_at: None,
         capabilities: None,
         reasoning: None,
-    })
+        reasoning_capability: None,
+    };
+    // Catalog-first, exact-model documentation fallback; never family inference.
+    if let Some(values) = raw.get("supported_reasoning_efforts").and_then(Value::as_array).and_then(|v| exact_effort_array(v)) {
+        model.supported_reasoning_efforts = Some(values);
+        model.stamp_reasoning_capability(ReasoningSource::Catalog, now_epoch_ms(), None);
+    } else if let Some(reasoning) = documented_reasoning("openai", &model.id) {
+        model.supported_reasoning_efforts = reasoning.offered_levels();
+        model.default_reasoning_effort = reasoning.default_level();
+        model.reasoning = Some(reasoning);
+        model.stamp_reasoning_capability(ReasoningSource::Doc, documented_reasoning_verified_at(), None);
+    } else {
+        model.stamp_reasoning_capability(ReasoningSource::Unverified, now_epoch_ms(), None);
+    }
+    Some(model)
 }
 
 /// NVIDIA Build rows are OpenAI-shaped: id, object, owned_by. Limits fall
@@ -2354,8 +2973,10 @@ fn normalize_nvidia_model(raw: &Value) -> Option<FrontierModel> {
         // the user's manual row when one exists.
         capabilities: None,
         reasoning: None,
+        reasoning_capability: None,
     };
     apply_nvidia_reasoning_metadata(&mut model);
+    model.stamp_reasoning_capability(ReasoningSource::Catalog, now_epoch_ms(), None);
     Some(model)
 }
 
@@ -2368,7 +2989,7 @@ fn normalize_anthropic_model(raw: &Value) -> Option<FrontierModel> {
             .map(|created| created.timestamp())
             .filter(|created| *created > 0)
     });
-    Some(FrontierModel {
+    let mut model = FrontierModel {
         name: raw
             .get("display_name")
             .and_then(Value::as_str)
@@ -2393,7 +3014,33 @@ fn normalize_anthropic_model(raw: &Value) -> Option<FrontierModel> {
         hosted_at: None,
         capabilities: None,
         reasoning: None,
-    })
+        reasoning_capability: None,
+    };
+    // `capabilities.effort` and `capabilities.thinking.types` are separate
+    // facts: only the effort object may become the effort set, and thinking
+    // modes never become levels. With no catalog effort, the exact documented
+    // rows apply; with neither, the state stays `unknown`.
+    if let Some(efforts) = anthropic_catalog_efforts(raw) {
+        model.supported_reasoning_efforts = Some(efforts);
+        model.stamp_reasoning_capability(ReasoningSource::Catalog, now_epoch_ms(), None);
+    } else if let Some(reasoning) =
+        documented_reasoning(FrontierProviderId::Anthropic.as_str(), &model.id)
+    {
+        if let FrontierModelReasoning::Levels { values, .. } = &reasoning {
+            model.supported_reasoning_efforts = Some(values.clone());
+        }
+        model.default_reasoning_effort = reasoning.default_level();
+        model.reasoning = Some(reasoning);
+        model.stamp_reasoning_capability(ReasoningSource::Doc, documented_reasoning_verified_at(), None);
+    } else {
+        model.stamp_reasoning_capability(ReasoningSource::Unverified, now_epoch_ms(), None);
+    }
+    if raw.pointer("/capabilities/thinking/types/adaptive/supported").and_then(Value::as_bool) == Some(true) {
+        if let Some(capability) = &mut model.reasoning_capability {
+            capability.wire = ReasoningWire::AnthropicEffort { thinking_mode: AnthropicThinkingMode::Adaptive };
+        }
+    }
+    Some(model)
 }
 
 fn normalize_google_model(raw: &Value) -> Option<FrontierModel> {
@@ -2415,7 +3062,7 @@ fn normalize_google_model(raw: &Value) -> Option<FrontierModel> {
         return None;
     }
     let declared_release_at = crate::model_releases::declared_release_date(&id);
-    Some(FrontierModel {
+    let mut model = FrontierModel {
         name: raw
             .get("displayName")
             .and_then(Value::as_str)
@@ -2439,7 +3086,23 @@ fn normalize_google_model(raw: &Value) -> Option<FrontierModel> {
         hosted_at: None,
         capabilities: None,
         reasoning: None,
-    })
+        reasoning_capability: None,
+    };
+    // Documented per-model thinking capability: 3.x rows are exact
+    // `thinkingLevel` sets, 2.5 rows are a numeric `thinkingBudget` — the two
+    // are never crossed, and models outside both stay `unknown`.
+    if let Some(reasoning) = documented_reasoning(FrontierProviderId::Google.as_str(), &model.id)
+    {
+        if let FrontierModelReasoning::Levels { values, .. } = &reasoning {
+            model.supported_reasoning_efforts = Some(values.clone());
+        }
+        model.default_reasoning_effort = reasoning.default_level();
+        model.reasoning = Some(reasoning);
+        model.stamp_reasoning_capability(ReasoningSource::Doc, documented_reasoning_verified_at(), None);
+    } else {
+        model.stamp_reasoning_capability(ReasoningSource::Unverified, now_epoch_ms(), None);
+    }
+    Some(model)
 }
 
 fn format_model_name(model_id: &str) -> String {
@@ -2562,13 +3225,25 @@ fn read_frontier_config(paths: &CodeDwellerPaths) -> PersistedFrontierConfig {
     // can answer -- OpenRouter's `created`, which is what its list sorts by --
     // cannot, and the rows stay silently unsorted until something forces a
     // fetch. Dropping a cache older than the current shape is that force.
-    if config.cache_version < FRONTIER_CACHE_VERSION {
+    if config.cache_version < 6 {
         config.model_cache.clear();
         config.models_fetched_at.clear();
         config.cache_version = FRONTIER_CACHE_VERSION;
+    } else if config.cache_version < FRONTIER_CACHE_VERSION {
+        // Refetch only the affected provider. Existing v6 cached rows did not
+        // retain whether the upstream supported_efforts key was absent or an
+        // explicit empty array, so they cannot be safely reconstructed.
+        config.model_cache.remove("openrouter");
+        config.models_fetched_at.remove("openrouter");
+        config.cache_version = FRONTIER_CACHE_VERSION;
     }
     if let Some(models) = config.model_cache.get_mut("nvidia") {
-        for model in models { apply_nvidia_reasoning_metadata(model); }
+        for model in models {
+            apply_nvidia_reasoning_metadata(model);
+            if model.reasoning_capability.is_none() {
+                model.stamp_reasoning_capability(ReasoningSource::Cache, now_epoch_ms(), None);
+            }
+        }
     }
     config
 }
@@ -2588,10 +3263,26 @@ pub(crate) fn lookup_model_pricing(
     Some((pricing.input_per_million, pricing.output_per_million))
 }
 
+/// Exact model-level image capability from local provider metadata. `None`
+/// means the catalog provided no trustworthy modality declaration; a caller
+/// must not convert unknown into a provider-wide claim of image support.
+pub(crate) fn lookup_model_vision(
+    paths: &CodeDwellerPaths,
+    provider_id: &str,
+    model_id: &str,
+) -> Option<bool> {
+    if let Some(resolution) = resolve_frontier_route(paths, provider_id, model_id) {
+        return Some(resolution.spec.vision);
+    }
+    let config = read_frontier_config(paths);
+    config.model_cache.get(provider_id)?.iter()
+        .find(|model| model.id == model_id)?
+        .capabilities.map(|capabilities| capabilities.vision)
+}
+
 /// The reasoning-effort levels a cached frontier model explicitly declares.
-/// Used by the inference layer to clamp `reasoning.effort` onto something the
-/// routed provider actually honors instead of shipping a value it rejects
-/// with an opaque HTTP 400.
+/// Used by inference to validate exact selections without ever substituting a
+/// different value. Missing information is not evidence of missing capability.
 pub(crate) fn lookup_model_reasoning_efforts(
     paths: &CodeDwellerPaths,
     provider_id: &str,
@@ -2680,6 +3371,47 @@ fn now() -> String {
 mod capability_tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn openrouter_model_input_modalities_are_not_provider_wide() {
+        let vision = normalize_openrouter_model(&json!({
+            "id":"vendor/vision","architecture":{"input_modalities":["text","image"]}
+        })).unwrap();
+        let text_only = normalize_openrouter_model(&json!({
+            "id":"baidu/ernie-5.5-flash","architecture":{"input_modalities":["text"]}
+        })).unwrap();
+        let unknown = normalize_openrouter_model(&json!({ "id":"vendor/unknown" })).unwrap();
+        let malformed = normalize_openrouter_model(&json!({
+            "id":"vendor/malformed","architecture":{"input_modalities":["text",42]}
+        })).unwrap();
+        assert_eq!(vision.capabilities.map(|value| value.vision), Some(true));
+        assert_eq!(text_only.capabilities.map(|value| value.vision), Some(false));
+        assert_eq!(unknown.capabilities.map(|value| value.vision), None);
+        assert_eq!(malformed.capabilities.map(|value| value.vision), None);
+    }
+
+    #[test]
+    fn model_vision_lookup_reads_exact_cached_row_and_invalidates_v7() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = CodeDwellerPaths::for_data_root(temp.path().to_path_buf());
+        paths.ensure_directories().unwrap();
+        let mut config = PersistedFrontierConfig::default();
+        config.cache_version = FRONTIER_CACHE_VERSION;
+        config.model_cache.insert("openrouter".into(), vec![
+            normalize_openrouter_model(&json!({"id":"image","architecture":{"input_modalities":["text","image"]}})).unwrap(),
+            normalize_openrouter_model(&json!({"id":"text","architecture":{"input_modalities":["text"]}})).unwrap(),
+            normalize_openrouter_model(&json!({"id":"unknown"})).unwrap(),
+        ]);
+        write_frontier_config(&paths, &config).unwrap();
+        assert_eq!(lookup_model_vision(&paths, "openrouter", "image"), Some(true));
+        assert_eq!(lookup_model_vision(&paths, "openrouter", "text"), Some(false));
+        assert_eq!(lookup_model_vision(&paths, "openrouter", "unknown"), None);
+        assert_eq!(lookup_model_vision(&paths, "openrouter", "missing"), None);
+        config.cache_version = 7;
+        write_frontier_config(&paths, &config).unwrap();
+        assert_eq!(lookup_model_vision(&paths, "openrouter", "image"), None);
+        assert!(!read_frontier_config(&paths).model_cache.contains_key("openrouter"));
+    }
 
     #[test]
     fn release_dates_come_from_the_lab_not_from_the_catalog_row() {
@@ -3028,70 +3760,145 @@ mod custom_provider_tests {
 
         row.reasoning = FrontierModelReasoning::Toggle {
             on_value: "thinking-on".to_string(),
+            off_value: None,
         };
         assert!(validate_custom_model(&row).is_ok());
 
         row.reasoning = FrontierModelReasoning::Toggle {
             on_value: " ".to_string(),
+            off_value: None,
         };
         assert!(validate_custom_model(&row).is_err());
 
         row.reasoning = FrontierModelReasoning::Levels {
             values: vec!["tiny".to_string(), "o3-mini-low".to_string()],
-            default: "o3-mini-low".to_string(),
+            default: Some("o3-mini-low".to_string()),
         };
         assert!(validate_custom_model(&row).is_ok());
 
         let mut wrong_default = row.clone();
         wrong_default.reasoning = FrontierModelReasoning::Levels {
             values: vec!["tiny".to_string()],
-            default: "huge".to_string(),
+            default: Some("huge".to_string()),
         };
         assert!(validate_custom_model(&wrong_default).is_err());
 
         let mut duplicate = row.clone();
         duplicate.reasoning = FrontierModelReasoning::Levels {
             values: vec!["tiny".to_string(), "tiny".to_string()],
-            default: "tiny".to_string(),
+            default: Some("tiny".to_string()),
         };
         assert!(validate_custom_model(&duplicate).is_err());
 
         let mut empty = row;
         empty.reasoning = FrontierModelReasoning::Levels {
             values: Vec::new(),
-            default: "tiny".to_string(),
+            default: Some("tiny".to_string()),
         };
         assert!(validate_custom_model(&empty).is_err());
+
+        let mut budget_row = model("m");
+        budget_row.reasoning = FrontierModelReasoning::NativeBudget {
+            min: 24_576,
+            max: 128,
+            dynamic: None,
+            disable: None,
+        };
+        assert!(validate_custom_model(&budget_row).is_err());
     }
 
     #[test]
     fn reasoning_wire_values_are_sent_exactly() {
         let levels = FrontierModelReasoning::Levels {
             values: vec!["o3-mini-low".to_string(), "o3-mini-high".to_string()],
-            default: "o3-mini-low".to_string(),
+            default: Some("o3-mini-low".to_string()),
         };
         assert_eq!(
             levels.wire_value(Some("o3-mini-high")),
-            Some("o3-mini-high".to_string())
+            Ok(Some("o3-mini-high".to_string()))
         );
-        // A stale/unknown selection resolves to the configured default rather
-        // than a normalized synonym.
-        assert_eq!(
-            levels.wire_value(Some("medium")),
-            Some("o3-mini-low".to_string())
-        );
+        // Exact-selection contract: a value outside the configured set is a
+        // visible reject — never a snap to the default or a nearby level.
+        assert!(levels.wire_value(Some("medium")).is_err());
 
         let toggle = FrontierModelReasoning::Toggle {
             on_value: "thinking-on".to_string(),
+            off_value: None,
         };
         assert_eq!(
             toggle.wire_value(Some("on")),
-            Some("thinking-on".to_string())
+            Ok(Some("thinking-on".to_string()))
         );
-        assert_eq!(toggle.wire_value(Some("off")), None);
-        assert_eq!(toggle.wire_value(None), Some("thinking-on".to_string()));
+        // This toggle cannot encode Off: a visible reject, never a silent On.
+        assert!(toggle.wire_value(Some("off")).is_err());
+        // No selection transmits no reasoning field.
+        assert_eq!(toggle.wire_value(None), Ok(None));
 
-        assert_eq!(FrontierModelReasoning::None.wire_value(Some("high")), None);
+        // `no_control` also transmits no reasoning field (contract §3).
+        assert_eq!(
+            FrontierModelReasoning::None.wire_value(Some("high")),
+            Ok(None)
+        );
+
+        // Gateway vocabulary: any documented gateway value passes verbatim,
+        // anything outside it is rejected.
+        let gateway = FrontierModelReasoning::GatewayVocab;
+        assert_eq!(
+            gateway.wire_value(Some("medium")),
+            Ok(Some("medium".to_string()))
+        );
+        assert_eq!(gateway.wire_value(Some("turbo")).is_err(), true);
+
+        // Numeric budget: a documented in-range token count passes as a
+        // number; a level string is never mapped onto tokens.
+        let budget = FrontierModelReasoning::NativeBudget {
+            min: 0,
+            max: 24_576,
+            dynamic: Some(-1),
+            disable: Some(0),
+        };
+        assert_eq!(budget.wire_value(Some("8192")), Ok(Some("8192".to_string())));
+        assert_eq!(budget.wire_value(Some("-1")), Ok(Some("-1".to_string())));
+        assert_eq!(budget.wire_value(Some("0")), Ok(Some("0".to_string())));
+        assert!(budget.wire_value(Some("medium")).is_err());
+        assert!(budget.wire_value(Some("99999")).is_err());
+    }
+
+    #[test]
+    fn nvidia_build_provider_requires_explicit_debug_only_opt_in() {
+        // A release binary must not unlock NVIDIA even when the environment
+        // variable is set. Neither an unset nor a loosely truthy value enables
+        // the provider in a development binary.
+        for flag in [None, Some(""), Some("0"), Some("true"), Some("yes")] {
+            assert!(!nvidia_provider_allowed_for_build(true, flag));
+        }
+        assert!(nvidia_provider_allowed_for_build(true, Some("1")));
+        assert!(!nvidia_provider_allowed_for_build(false, Some("1")));
+        assert!(!nvidia_provider_allowed_for_build(false, None));
+    }
+
+    #[test]
+    fn nvidia_provider_gate_covers_routing_and_card_visibility() {
+        assert!(CARD_ORDER.contains(&FrontierProviderId::Nvidia));
+        assert_eq!(
+            builtin_provider_visible(FrontierProviderId::Nvidia),
+            nvidia_provider_available(),
+        );
+        assert!(builtin_provider_visible(FrontierProviderId::Openrouter));
+        assert!(provider_ref_available("openrouter"));
+        assert!(provider_ref_available("openai"));
+        assert_eq!(provider_ref_available("nvidia"), nvidia_provider_available());
+        assert_eq!(
+            ensure_builtin_provider_available(FrontierProviderId::Nvidia).is_ok(),
+            nvidia_provider_available(),
+        );
+        // Stored feature flags may not override the development-only gate.
+        let mut config = PersistedFrontierConfig::default();
+        config.feature_flags.insert("nvidia".to_string(), true);
+        assert_eq!(
+            provider_enabled(&config, FrontierProviderId::Nvidia),
+            nvidia_provider_available(),
+        );
     }
 
     #[test]
@@ -3198,7 +4005,12 @@ mod custom_provider_tests {
         )
         .unwrap();
 
-        let route = resolve_frontier_route(&paths, "nvidia", "z-ai/glm-5.3").unwrap();
+        let route = resolve_frontier_route(&paths, "nvidia", "z-ai/glm-5.3");
+        if !nvidia_provider_available() {
+            assert!(route.is_none(), "hidden NVIDIA routes must not resolve");
+            return;
+        }
+        let route = route.unwrap();
         assert_eq!(
             route.supported_reasoning_efforts,
             Some(vec!["low".to_string(), "high".to_string(), "max".to_string()])
@@ -3207,7 +4019,37 @@ mod custom_provider_tests {
     }
 
     #[test]
-    fn nvidia_reasoning_controls_backfill_older_catalog_rows_and_resolve_routes() {
+    fn cache_v6_refetches_only_openrouter_to_correct_reasoning_classification() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = CodeDwellerPaths::for_data_root(temp.path().to_path_buf());
+        paths.ensure_directories().unwrap();
+        let mut config = PersistedFrontierConfig::default();
+        config.cache_version = 6;
+        let mut old = normalize_openrouter_model(&json!({
+            "id": "xiaomi/mimo-v2.6-flash", "context_length": 1_048_576,
+            "reasoning": {"mandatory": false},
+        })).unwrap();
+        old.reasoning = Some(FrontierModelReasoning::None);
+        old.supported_reasoning_efforts = Some(Vec::new());
+        old.stamp_reasoning_capability(ReasoningSource::Catalog, 1, Some(false));
+        config.model_cache.insert("openrouter".into(), vec![old]);
+        config.model_cache.insert("nvidia".into(), vec![
+            normalize_nvidia_model(&json!({"id":"z-ai/glm-5.3"})).unwrap()
+        ]);
+        config.models_fetched_at.insert("openrouter".into(), "old-openrouter".into());
+        config.models_fetched_at.insert("nvidia".into(), "preserved-nvidia".into());
+        write_frontier_config(&paths, &config).unwrap();
+
+        let upgraded = read_frontier_config(&paths);
+        assert_eq!(upgraded.cache_version, FRONTIER_CACHE_VERSION);
+        assert!(!upgraded.model_cache.contains_key("openrouter"));
+        assert!(!upgraded.models_fetched_at.contains_key("openrouter"));
+        assert_eq!(upgraded.model_cache["nvidia"].len(), 1);
+        assert_eq!(upgraded.models_fetched_at.get("nvidia").map(String::as_str), Some("preserved-nvidia"));
+    }
+
+    #[test]
+    fn nvidia_rows_without_metadata_stay_unknown_and_manual_rows_still_govern() {
         let temp = tempfile::tempdir().unwrap();
         let paths = CodeDwellerPaths::for_data_root(temp.path().to_path_buf());
         paths.ensure_directories().unwrap();
@@ -3222,32 +4064,50 @@ mod custom_provider_tests {
             row.reasoning = None;
             row.supported_reasoning_efforts = None;
             row.default_reasoning_effort = None;
+            row.stamp_reasoning_capability(ReasoningSource::Cache, now_epoch_ms(), None);
         }
         write_frontier_config(&paths, &config).unwrap();
         let loaded = read_frontier_config(&paths);
         let rows = &loaded.model_cache["nvidia"];
-        assert_eq!(rows[0].supported_reasoning_efforts, Some(vec!["off".to_string(),"on".to_string()]));
-        assert_eq!(rows[1].supported_reasoning_efforts, Some(vec!["none".to_string(),"low".to_string(),"high".to_string()]));
-        assert_eq!(rows[2].supported_reasoning_efforts, None);
-        for row in &rows[..2] {
-            let route = resolve_frontier_route(&paths, "nvidia", &row.id).unwrap();
-            assert!(route.spec.reasoning.is_some());
-            assert_eq!(route.supported_reasoning_efforts, row.supported_reasoning_efforts);
-            assert_eq!(route.default_reasoning_effort, row.default_reasoning_effort);
+        // Cleared metadata stays honestly unknown: no static id table
+        // backfills a guessed control onto a row that states nothing. The
+        // real toggle/level metadata still arrives from the model card (see
+        // enrich_nvidia_models) or a manual row.
+        for row in rows {
+            assert!(row.supported_reasoning_efforts.is_none());
+            assert!(row.reasoning.is_none());
         }
+        let route = resolve_frontier_route(&paths, "nvidia", "meta/llama2-70b");
+        if !nvidia_provider_available() {
+            assert!(route.is_none(), "hidden NVIDIA routes must not resolve");
+        } else {
+            let route = route.unwrap();
+            assert!(route.spec.reasoning.is_none());
+            assert!(route.supported_reasoning_efforts.is_none());
+            assert!(route.default_reasoning_effort.is_none());
+        }
+        // A manual row remains the user's explicit control surface.
         config.manual_models.insert("nvidia".to_string(), vec![model("google/diffusiongemma-26b-a4b-it")]);
         write_frontier_config(&paths, &config).unwrap();
-        let disabled = resolve_frontier_route(&paths, "nvidia", "google/diffusiongemma-26b-a4b-it").unwrap();
-        assert_eq!(disabled.spec.reasoning, Some(FrontierModelReasoning::None));
-        assert_eq!(disabled.supported_reasoning_efforts, Some(vec![]));
-        assert_eq!(disabled.default_reasoning_effort, None);
+        let disabled = resolve_frontier_route(&paths, "nvidia", "google/diffusiongemma-26b-a4b-it");
+        if !nvidia_provider_available() {
+            assert!(disabled.is_none(), "manual rows must not bypass the NVIDIA gate");
+        } else {
+            let disabled = disabled.unwrap();
+            assert_eq!(disabled.spec.reasoning, Some(FrontierModelReasoning::None));
+            assert_eq!(disabled.supported_reasoning_efforts, Some(vec![]));
+            assert_eq!(disabled.default_reasoning_effort, None);
+        }
     }
 
     #[test]
-    fn nvidia_reasoning_is_available_without_an_optional_document_fetch() {
+    fn nvidia_rows_without_card_metadata_are_unknown_not_invented() {
         let model = normalize_nvidia_model(&json!({"id":"google/diffusiongemma-26b-a4b-it"})).unwrap();
-        assert_eq!(model.supported_reasoning_efforts, Some(vec!["off".to_string(), "on".to_string()]));
-        assert_eq!(model.reasoning, Some(FrontierModelReasoning::ThinkingToggle));
+        // The raw /v1/models listing states no reasoning and no card was
+        // fetched: the honest discovery state is `unknown`, never a control
+        // invented from the model id.
+        assert!(model.supported_reasoning_efforts.is_none());
+        assert!(model.reasoning.is_none());
     }
 
     #[test]
@@ -3309,5 +4169,404 @@ mod custom_provider_tests {
         assert!(secure_keyring::validate_target(&target).is_ok());
         assert!(custom_keyring_target("openai").is_err());
         assert!(custom_keyring_target("custom:nope").is_err());
+    }
+}
+
+
+#[cfg(test)]
+mod reasoning_capability_contract_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn openrouter_row(reasoning: Value) -> FrontierModel {
+        normalize_openrouter_model(&json!({
+            "id": "vendor/model",
+            "name": "Model",
+            "context_length": 128000,
+            "reasoning": reasoning,
+        }))
+        .expect("OpenRouter row parses")
+    }
+
+    /// Golden case (primary-evidence appendix): an array is the exact set, a
+    /// `null` means every gateway value is accepted, and an omitted field
+    /// means the model exposes no effort selection — three distinct states.
+    #[test]
+    fn openrouter_three_states_survive_parsing_exactly() {
+        let exact = openrouter_row(json!({ "supported_efforts": ["max", "low"] }));
+        assert_eq!(
+            exact.supported_reasoning_efforts,
+            Some(vec!["max".to_string(), "low".to_string()])
+        );
+        assert_eq!(
+            exact.reasoning,
+            Some(FrontierModelReasoning::Levels {
+                values: vec!["max".to_string(), "low".to_string()],
+                default: None,
+            })
+        );
+        let capability = exact.reasoning_capability.expect("row is stamped");
+        assert_eq!(capability.discovery, ReasoningDiscovery::Exact);
+        assert_eq!(
+            capability.efforts,
+            Some(vec!["max".to_string(), "low".to_string()])
+        );
+
+        let gateway = openrouter_row(json!({ "supported_efforts": Value::Null }));
+        assert_eq!(gateway.reasoning, Some(FrontierModelReasoning::GatewayVocab));
+        let capability = gateway.reasoning_capability.expect("row is stamped");
+        assert_eq!(capability.discovery, ReasoningDiscovery::GatewayVocab);
+        assert_eq!(capability.efforts, Some(openrouter_gateway_efforts()));
+        assert_eq!(capability.source, ReasoningSource::Catalog);
+
+        let omitted = openrouter_row(json!({}));
+        assert_eq!(omitted.supported_reasoning_efforts, Some(Vec::new()));
+        assert_eq!(omitted.reasoning, Some(FrontierModelReasoning::None));
+        let capability = omitted.reasoning_capability.expect("row is stamped");
+        assert_eq!(capability.discovery, ReasoningDiscovery::NoControl);
+    }
+
+    #[test]
+    fn openrouter_mimo_reasoning_without_effort_scale_exposes_the_provider_toggle() {
+        let row = openrouter_row(json!({ "mandatory": false }));
+        let capability = row.reasoning_capability.expect("reasoning object is a provider fact");
+        assert_eq!(capability.discovery, ReasoningDiscovery::Exact);
+        assert_eq!(capability.efforts, Some(vec!["off".into(), "on".into()]));
+        assert_eq!(capability.can_disable, Some(true));
+        assert_eq!(capability.wire_value(Some("on")), Ok(Some("on".into())));
+        assert_eq!(capability.wire_value(Some("off")), Ok(Some("off".into())));
+        assert!(capability.wire_value(Some("high")).is_err(),
+            "no level list was advertised, so do not invent one");
+
+        let mandatory = openrouter_row(json!({ "mandatory": true }));
+        let capability = mandatory.reasoning_capability.unwrap();
+        assert_eq!(capability.efforts, Some(vec!["on".into()]));
+        assert_eq!(capability.can_disable, Some(false));
+        assert!(capability.wire_value(Some("off")).is_err());
+    }
+
+    /// `mandatory=true` forbids disabling: `none` leaves the wire set and the
+    /// capability reports the flag.
+    #[test]
+    fn openrouter_mandatory_removes_none_from_the_wire_set() {
+        let row = openrouter_row(json!({
+            "mandatory": true,
+            "supported_efforts": Value::Null,
+            "default_effort": "high",
+        }));
+        let capability = row.reasoning_capability.expect("row is stamped");
+        assert_eq!(capability.discovery, ReasoningDiscovery::GatewayVocab);
+        assert_eq!(capability.mandatory, Some(true));
+        assert_eq!(capability.can_disable, Some(false));
+        let efforts = capability.efforts.expect("gateway efforts");
+        assert!(!efforts.iter().any(|value| value == "none"));
+        assert_eq!(capability.default_effort.as_deref(), Some("high"));
+        // And `none` has left the route's wire set: membership rejects it.
+        let wire_set = row.supported_reasoning_efforts.expect("wire set");
+        assert!(!wire_set.iter().any(|value| value == "none"));
+    }
+
+    /// An all-non-string `supported_efforts` array is malformed: the honest
+    /// state is `unknown`, never a fabricated empty/unsupported set.
+    #[test]
+    fn openrouter_all_non_string_array_is_unknown_not_empty() {
+        let row = openrouter_row(json!({ "supported_efforts": [1, 2] }));
+        assert!(row.supported_reasoning_efforts.is_none());
+        assert!(row.reasoning.is_none());
+        let capability = row.reasoning_capability.expect("row is stamped");
+        assert_eq!(capability.discovery, ReasoningDiscovery::Unknown);
+        assert!(capability.efforts.is_none());
+    }
+
+    /// Golden cases (primary-evidence appendix): Gemini 3.x rows are exact
+    /// `thinkingLevel` sets; Gemini 2.5 rows are numeric `thinkingBudget`
+    /// bounds; never crossed, and unknown ids stay unknown.
+    #[test]
+    fn documented_gemini_rows_split_levels_from_numeric_budget() {
+        let levels = |values: &[&str], default: Option<&str>| {
+            Some(FrontierModelReasoning::Levels {
+                values: values.iter().map(|value| (*value).to_string()).collect(),
+                default: default.map(str::to_string),
+            })
+        };
+        assert_eq!(
+            documented_reasoning("google", "gemini-3.8-flash"),
+            levels(&["low", "medium", "high"], Some("medium"))
+        );
+        assert_eq!(
+            documented_reasoning("google", "gemini-3.1-pro-preview"),
+            levels(&["low", "medium", "high"], Some("high"))
+        );
+        assert_eq!(
+            documented_reasoning("google", "gemini-3-pro-preview"),
+            levels(&["low", "high"], None)
+        );
+        assert_eq!(
+            documented_reasoning("google", "gemini-3-flash"),
+            levels(&["minimal", "low", "medium", "high"], None)
+        );
+        assert_eq!(
+            documented_reasoning("google", "gemini-2.5-pro"),
+            Some(FrontierModelReasoning::NativeBudget {
+                min: 128,
+                max: 32_768,
+                dynamic: Some(-1),
+                disable: None,
+            })
+        );
+        assert_eq!(
+            documented_reasoning("google", "gemini-2.5-flash"),
+            Some(FrontierModelReasoning::NativeBudget {
+                min: 0,
+                max: 24_576,
+                dynamic: Some(-1),
+                disable: Some(0),
+            })
+        );
+        assert_eq!(
+            documented_reasoning("google", "gemini-2.5-flash-lite"),
+            Some(FrontierModelReasoning::NativeBudget {
+                min: 512,
+                max: 24_576,
+                dynamic: Some(-1),
+                disable: Some(0),
+            })
+        );
+        // No family-prefix guesses: unlisted ids and other providers stay unknown.
+        assert_eq!(documented_reasoning("google", "gemini-4.0-flash"), None);
+        assert_eq!(documented_reasoning("chatgpt", "gpt-6-astra"), None);
+        assert_eq!(documented_reasoning("anthropic", "claude-unlisted-5"), None);
+    }
+
+    /// Golden case: Anthropic `capabilities.effort` fills the effort set;
+    /// `capabilities.thinking.types` is a separate fact and never becomes
+    /// effort levels. Models without either state stay unknown.
+    #[test]
+    fn anthropic_catalog_effort_is_separate_from_thinking_types() {
+        let row = normalize_anthropic_model(&json!({
+            "id": "claude-catalog-row",
+            "capabilities": {
+                "effort": { "supported": ["low", "high"] },
+                "thinking": {
+                    "supported": true,
+                    "types": {
+                        "adaptive": { "supported": true },
+                        "disabled": { "supported": false },
+                        "enabled": { "supported": true }
+                    }
+                }
+            }
+        }))
+        .expect("anthropic row parses");
+        assert_eq!(
+            row.supported_reasoning_efforts,
+            Some(vec!["low".to_string(), "high".to_string()])
+        );
+        let capability = row.reasoning_capability.expect("row is stamped");
+        assert_eq!(capability.discovery, ReasoningDiscovery::Exact);
+        assert_eq!(capability.source, ReasoningSource::Catalog);
+        assert!(
+            !capability
+                .efforts
+                .expect("efforts")
+                .iter()
+                .any(|value| ["adaptive", "disabled", "enabled"].contains(&value.as_str())),
+            "thinking modes must never leak into the effort set"
+        );
+
+        // No catalog effort: the exact documented rows apply, source `doc`.
+        let documented = normalize_anthropic_model(&json!({ "id": "claude-opus-5-5" }))
+            .expect("anthropic row parses");
+        assert_eq!(
+            documented.supported_reasoning_efforts,
+            Some(vec![
+                "low".to_string(),
+                "medium".to_string(),
+                "high".to_string(),
+                "xhigh".to_string(),
+                "max".to_string()
+            ])
+        );
+        assert_eq!(
+            documented.default_reasoning_effort.as_deref(),
+            Some("medium")
+        );
+
+        // Neither: honest `unknown`, never a family-prefix set.
+        let unknown = normalize_anthropic_model(&json!({ "id": "claude-unlisted-5" }))
+            .expect("anthropic row parses");
+        assert!(unknown.supported_reasoning_efforts.is_none());
+        let capability = unknown.reasoning_capability.expect("row is stamped");
+        assert_eq!(capability.discovery, ReasoningDiscovery::Unknown);
+        assert_eq!(capability.source, ReasoningSource::Unverified);
+    }
+
+    /// The serialized capability carries the contract §2 provenance and wire
+    /// descriptor: source, fetchedAt, cacheVersion, wire.
+    #[test]
+    fn capability_serialization_carries_provenance_and_wire() {
+        let exact = openrouter_row(json!({ "supported_efforts": ["high"] }));
+        let value =
+            serde_json::to_value(exact.reasoning_capability.expect("stamped")).expect("serializes");
+        assert_eq!(value["discovery"], json!("exact"));
+        assert_eq!(value["source"], json!("catalog"));
+        assert_eq!(value["cacheVersion"], json!(REASONING_CAPABILITY_SCHEMA_VERSION));
+        assert!(value["fetchedAt"].as_u64().expect("epoch ms") > 0);
+        assert_eq!(value["wire"]["kind"], json!("openrouter"));
+        assert_eq!(value["wire"]["effortForm"], json!("effort"));
+        assert_eq!(value["wire"]["enabledToggle"], json!(true));
+
+        let flash =
+            normalize_google_model(&json!({
+                "name": "models/gemini-2.5-flash",
+                "supportedGenerationMethods": ["generateContent"]
+            }))
+            .expect("google row parses");
+        let value =
+            serde_json::to_value(flash.reasoning_capability.expect("stamped")).expect("serializes");
+        assert_eq!(value["discovery"], json!("native_budget"));
+        assert_eq!(value["source"], json!("doc"));
+        assert_eq!(value["wire"]["kind"], json!("thinking_budget"));
+        assert_eq!(
+            value["budget"],
+            json!({ "min": 0, "max": 24576, "dynamic": -1, "disable": 0 })
+        );
+
+        let gemini38 =
+            normalize_google_model(&json!({
+                "name": "models/gemini-3.8-flash",
+                "supportedGenerationMethods": ["generateContent"]
+            }))
+            .expect("google row parses");
+        assert_eq!(
+            gemini38.supported_reasoning_efforts,
+            Some(vec!["low".to_string(), "medium".to_string(), "high".to_string()])
+        );
+        let value = serde_json::to_value(gemini38.reasoning_capability.expect("stamped"))
+            .expect("serializes");
+        assert_eq!(value["discovery"], json!("exact"));
+        assert_eq!(value["wire"]["kind"], json!("thinking_level"));
+
+        let unlisted =
+            normalize_google_model(&json!({
+                "name": "models/gemini-9.9-experimental",
+                "supportedGenerationMethods": ["generateContent"]
+            }))
+            .expect("google row parses");
+        assert!(unlisted.supported_reasoning_efforts.is_none());
+        let value = serde_json::to_value(unlisted.reasoning_capability.expect("stamped"))
+            .expect("serializes");
+        assert_eq!(value["discovery"], json!("unknown"));
+        assert_eq!(value["source"], json!("unverified"));
+    }
+}
+
+#[cfg(test)]
+mod reasoning_contract_regressions {
+    use super::*;
+
+    #[test]
+    fn reasoning_capability_validates_without_defaults_or_translation() {
+        let cap = capability_from_parts("openai", "catalog-model",
+            Some(vec!["max".into(), "xhigh".into(), "high".into()]), Some("high".into()),
+            None, ReasoningSource::Catalog, 10, None);
+        assert_eq!(cap.wire_value(Some("max")).unwrap().as_deref(), Some("max"));
+        assert!(cap.wire_value(Some("medium")).is_err());
+        assert_eq!(cap.wire_value(None).unwrap(), None);
+        assert_eq!(cap.wire_value(Some("")).unwrap(), None);
+        let empty = capability_from_parts("openai", "no-control", Some(vec![]), None, None, ReasoningSource::Catalog, 10, None);
+        assert_eq!(empty.discovery, ReasoningDiscovery::NoControl);
+        assert_eq!(empty.wire_value(Some("max")).unwrap(), None);
+        let unknown = capability_from_parts("chatgpt", "same-name", None, None, None, ReasoningSource::Unverified, 0, None);
+        assert_eq!(unknown.wire_value(Some("ProviderSpecific")).unwrap().as_deref(), Some("ProviderSpecific"));
+    }
+
+    #[test]
+    fn reasoning_gateway_mandatory_and_numeric_contracts_are_distinct() {
+        let mut cap = capability_from_parts("openrouter", "model", None, None, Some(FrontierModelReasoning::GatewayVocab), ReasoningSource::Catalog, 10, Some(true));
+        assert!(cap.wire_value(Some("none")).is_err());
+        cap.mandatory = Some(false);
+        assert_eq!(cap.wire_value(Some("none")).unwrap().as_deref(), Some("none"));
+        let numeric = capability_from_parts("google", "gemini-2.5-pro", None, None, documented_reasoning("google", "gemini-2.5-pro"), ReasoningSource::Doc, 10, None);
+        assert!(numeric.wire_value(Some("high")).is_err());
+        assert!(numeric.wire_value(Some("0")).is_err());
+        assert_eq!(numeric.wire_value(Some("-1")).unwrap().as_deref(), Some("-1"));
+        assert_eq!(numeric.wire_value(Some("16384")).unwrap().as_deref(), Some("16384"));
+    }
+}
+
+
+/// OpenAI's list-models API often omits effort metadata. Follow up on the
+/// exact model's official documentation instead of inventing a route-wide scale.
+/// Requests carry no API credentials. Bound concurrency, bytes and total time;
+/// any unresolved row remains honestly unknown (or dated documented evidence).
+async fn enrich_openai_reasoning_from_model_pages(client: &Client, models: &mut [FrontierModel]) {
+    use futures_util::{stream, StreamExt};
+    let pending: Vec<(usize, String)> = models.iter().enumerate()
+        .filter(|(_, model)| model.reasoning_capability.as_ref().is_none_or(|c| c.source != ReasoningSource::Catalog))
+        .filter(|(_, model)| !model.id.is_empty() && model.id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_')))
+        .map(|(index, model)| (index, model.id.clone())).collect();
+    let requests = stream::iter(pending.into_iter().map(|(index, id)| async move {
+        let url = format!("https://developers.openai.com/api/docs/models/{id}");
+        let mut response = client.get(url).timeout(Duration::from_secs(5)).send().await.ok()?;
+        if !response.status().is_success() || response.url().host_str() != Some("developers.openai.com") { return None; }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await.ok()? {
+            if bytes.len() + chunk.len() > 2 * 1024 * 1024 { return None; }
+            bytes.extend_from_slice(&chunk);
+        }
+        let text = String::from_utf8(bytes).ok()?;
+        let values = parse_model_page_effort_enumeration(&text)?;
+        Some((index, values))
+    })).buffer_unordered(6);
+    tokio::pin!(requests);
+    let _ = tokio::time::timeout(Duration::from_secs(20), async {
+        while let Some(result) = requests.next().await {
+            if let Some((index, values)) = result {
+                models[index].supported_reasoning_efforts = Some(values.clone());
+                models[index].reasoning = Some(FrontierModelReasoning::Levels { values, default: None });
+                models[index].stamp_reasoning_capability(ReasoningSource::ModelPage, now_epoch_ms(), None);
+            }
+        }
+    }).await;
+}
+
+fn parse_model_page_effort_enumeration(document: &str) -> Option<Vec<String>> {
+    // Ignore scripts/styles and navigation: a different model's link label is
+    // not capability evidence for this model.
+    let scripts = regex::Regex::new(r"(?is)<(?:script|style)\b[^>]*>.*?</(?:script|style)>").ok()?;
+    let clean = scripts.replace_all(document, " ");
+    let main = regex::Regex::new(r"(?is)<main\b[^>]*>(.*?)</main>").ok()?;
+    let scope = main.captures(&clean).and_then(|c| c.get(1)).map(|m| m.as_str()).unwrap_or(&clean);
+    let codes = regex::Regex::new(r"(?is)</?code\b[^>]*>").ok()?;
+    let scope = codes.replace_all(scope, "`");
+    let tags = regex::Regex::new(r"(?s)<[^>]*>").ok()?;
+    let text = tags.replace_all(&scope, " ").replace("&quot;", "\"").replace("&#x27;", "'").replace("&nbsp;", " ");
+    let enumeration = regex::Regex::new(r"(?is)reasoning(?:\.|_|\s+)effort`?(?:\s*,\s*which)?\s+(?:supports|accepts)\s+([^.;]+)").ok()?;
+    let quoted = regex::Regex::new(r#"[`"']([A-Za-z0-9_-]+)[`"']"#).ok()?;
+    let residue = regex::Regex::new(r"(?i)\(default\)|\band\b|\bor\b|[\s,]").ok()?;
+    for capture in enumeration.captures_iter(&text) {
+        let declared = &capture[1];
+        let list = declared.split(" and defaults to ").next().unwrap_or(declared);
+        let values: Vec<String> = quoted.captures_iter(list).map(|c| c[1].to_string()).collect();
+        let leftover = quoted.replace_all(list, "");
+        if !values.is_empty() && residue.replace_all(&leftover, "").is_empty() { return Some(values); }
+    }
+    None
+}
+
+#[cfg(test)]
+mod model_page_reasoning_tests {
+    use super::*;
+    #[test]
+    fn reasoning_model_page_parser_requires_a_complete_model_scoped_enum() {
+        assert_eq!(parse_nvidia_doc_reasoning_efforts("`reasoning_effort`, which accepts `Turbo_v2`, `Economy`, or `MAX_NATIVE` and defaults to `Economy`."), Some((vec!["Turbo_v2".into(), "Economy".into(), "MAX_NATIVE".into()], Some("Economy".into()))));
+
+        assert_eq!(parse_model_page_effort_enumeration("<main><code>reasoning.effort</code> supports <code>low</code>, <code>turbo-v2</code> (default), and <code>max</code>.</main>"), Some(vec!["low".into(), "turbo-v2".into(), "max".into()]));
+        assert_eq!(parse_model_page_effort_enumeration("Reasoning supported; example: high."), None);
+        assert_eq!(parse_model_page_effort_enumeration("reasoning.effort supports `high` for some models and not others."), None);
+        assert_eq!(parse_model_page_effort_enumeration("<script>reasoning.effort supports `low`, `high`.</script><main>No effort metadata</main>"), None);
+        let unknown = normalize_openrouter_model(&serde_json::json!({"id":"legacy-feed"})).unwrap();
+        assert_eq!(unknown.reasoning_capability.unwrap().discovery, ReasoningDiscovery::Unknown);
     }
 }

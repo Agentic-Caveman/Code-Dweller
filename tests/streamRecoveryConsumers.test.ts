@@ -28,6 +28,11 @@ const capturedGenerateArgs: Record<string, unknown> = {};
 // (and vice versa) without reshuffling module registration.
 let generateImpl: () => Promise<unknown> = () =>
   new Promise((resolve) => setTimeout(() => resolve(null), 250));
+const detachedGenerations = new Map<string,
+  | { state: "running" }
+  | { state: "completed"; result: unknown }
+  | { state: "failed"; error: unknown }
+>();
 
 mock.module("@tauri-apps/api/core", () => ({
   invoke: async (command: string, args?: Record<string, unknown>) => {
@@ -36,15 +41,21 @@ mock.module("@tauri-apps/api/core", () => ({
       return { loaded: true, route: "subscription", contextMax: 200000 };
     }
     if (command === "segment_anchors_for_session") return [];
-    // inference_generate: the caller drives tokens/errors through the event
-    // listeners. Resolve shortly after registration so speechRewrite-style
-    // callers can return their accumulated content; generate-heavy tests
-    // never await this promise.
-    if (command === "inference_generate") {
-      // Surface the backend-generated request id so tests can emit tokens
-      // targeted at the internally-created pass.
+    // Current production inference uses a detached start + status protocol.
+    // The mock must model both calls; returning null for a new status command
+    // otherwise creates a TypeError unrelated to stream recovery behavior.
+    if (command === "inference_generate_detached_start" || command === "inference_generate") {
       capturedGenerateRequestId = capturedGenerateArgs.requestId as string;
-      return generateImpl();
+      const requestId = capturedGenerateRequestId;
+      detachedGenerations.set(requestId, { state: "running" });
+      void generateImpl().then(
+        (result) => detachedGenerations.set(requestId, { state: "completed", result }),
+        (error) => detachedGenerations.set(requestId, { state: "failed", error }),
+      );
+      return requestId;
+    }
+    if (command === "inference_generate_detached_status") {
+      return detachedGenerations.get(args?.requestId as string) ?? { state: "unknown" };
     }
     return null;
   },

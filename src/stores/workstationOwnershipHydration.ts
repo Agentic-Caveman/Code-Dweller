@@ -38,6 +38,7 @@ export async function resolveWorkstationSurfaceRunOwners(
   sessionBySurface: Readonly<Record<string, string | null | undefined>>,
   mainDisplayNames: Map<string, string>,
   knownRunIdentities: ReadonlyMap<string, WorkstationRunIdentity>,
+  knownPulseSessionIds: ReadonlySet<string> = new Set(),
 ): Promise<Map<string, AgentRunSession>> {
   const provenMainParentIds = new Set(mainDisplayNames.keys());
   for (const surface of surfaces) {
@@ -55,6 +56,9 @@ export async function resolveWorkstationSurfaceRunOwners(
       continue;
     }
     if (surface.kind === "main" || !surface.ownerSessionId) continue;
+    // Automation sessions are first-class owners, not missing Subagent runs.
+    // The prefix prevents a startup race before the Pulse snapshot arrives.
+    if (knownPulseSessionIds.has(surface.ownerSessionId) || surface.ownerSessionId.startsWith("sess-pulse-")) continue;
     if (!provenMainParentIds.has(surface.ownerSessionId)
       && !knownRunIdentities.has(surface.ownerSessionId)) {
       unresolvedRunOwnerIds.add(surface.ownerSessionId);

@@ -17,8 +17,9 @@ import { parseSourceReference } from "./sourceReference";
  * - a simplified mode never simplifies away a decision boundary: "ready to
  *   review", "applied to workspace", "ready to apply to project" and "project
  *   files changed" are different states and keep different words;
- * - unresolved decisions, failures, conflicts, fallout and blockers show in
- *   every mode;
+ * - unresolved decisions, failures with work still to review, conflicts,
+ *   fallout and blockers show in every mode; failures without pending work
+ *   decay to history;
  * - a failed read is "unavailable", a retained old read is "stale", and
  *   neither is ever rendered as zero.
  *
@@ -161,7 +162,8 @@ export interface WorkspaceProjectionInput {
   /** This session's edit ledger, as distinct files. */
   edits: { pendingFiles: number; appliedFiles: number; added: number; removed: number };
   /** Files git reports changed in the effective working tree. */
-  git: Loadable<{ changedFiles: number }>;
+  /** null when the selected project is not a Git repository. */
+  git: Loadable<{ changedFiles: number }> | null;
   /** The live diff's current line totals, independent of the session edit ledger. */
   liveDiff?: Loadable<{ added: number; removed: number }>;
   inputs: WorkspaceInputInput[];
@@ -257,9 +259,10 @@ export function classifyRun(run: WorkspaceRunInput): RunClassification {
       return { lifecycle: "actionable", attention: "action_required", human: "has a question", operational: "waiting for Main" };
     case "failed": {
       const resolved = RESOLVED_RESULTS.has(run.resultState ?? "") || run.integrationState === "released";
-      return resolved
-        ? { lifecycle: "historical", attention: "normal", human: "failed", operational: "failed" }
-        : { lifecycle: "actionable", attention: "error", human: "failed", operational: "failed" };
+      if (resolved || run.sourceDisposition !== "pending_private_integration") {
+        return { lifecycle: "historical", attention: "normal", human: "failed", operational: "failed" };
+      }
+      return { lifecycle: "actionable", attention: "error", human: "failed", operational: "failed" };
     }
     case "stopped": {
       const unreviewed = run.sourceDisposition === "pending_private_integration"
@@ -293,6 +296,33 @@ export function toWorkspaceRunInput(session: AgentRunSession): WorkspaceRunInput
     truthUnavailable: Boolean(run.workerTruthUnavailable) || workspaceKind === "workspace_unavailable",
     privateWorkspace: workspaceKind === "private_worker" || workspaceKind === "private_worker_taken_over",
   };
+}
+
+/**
+ * The Workspace toggle's dot is an attention indicator, not a content
+ * indicator. Finished runs and plans remain discoverable without lighting it.
+ */
+export function workspaceToggleAttention(input: {
+  runs: WorkspaceRunInput[];
+  tasks: PlanTask[];
+  pendingFiles: number;
+}): WorkspaceAttention {
+  let worst: WorkspaceAttention = "normal";
+  for (const run of input.runs) {
+    const status = classifyRun(run);
+    if (status.lifecycle !== "historical" && ATTENTION_RANK[status.attention] > ATTENTION_RANK[worst]) {
+      worst = status.attention;
+    }
+  }
+  for (const task of input.tasks) {
+    const attention: WorkspaceAttention =
+      task.status === "error" ? "error" : task.status === "blocked" ? "action_required" : "normal";
+    if (ATTENTION_RANK[attention] > ATTENTION_RANK[worst]) worst = attention;
+  }
+  if (input.pendingFiles > 0 && ATTENTION_RANK[worst] < ATTENTION_RANK.action_required) {
+    worst = "action_required";
+  }
+  return worst;
 }
 
 /**
@@ -407,10 +437,10 @@ function mainChangeFacts(input: WorkspaceProjectionInput, policy: ModeExperience
   if (!truth) return facts;
 
   const inProject = truth.placement === "direct" || (truth.placement === "unassigned" && coding);
-  const gitRead = git.state === "ready" || git.state === "stale";
-  const gitChanged = gitRead ? git.value?.changedFiles ?? 0 : 0;
-  const gitMatters = Boolean(input.project.label) && (truth.placement !== "unassigned" || inProject);
-  if (gitMatters) {
+  const gitRead = git?.state === "ready" || git?.state === "stale";
+  const gitChanged = gitRead ? git?.value?.changedFiles ?? 0 : 0;
+  const gitMatters = git !== null && Boolean(input.project.label) && (truth.placement !== "unassigned" || inProject);
+  if (gitMatters && git) {
     if (git.state === "unavailable") facts.push(unavailableRow("main:git-unavailable", "Git status unavailable"));
     if (git.state === "stale") facts.push(staleRow("main:git-stale", "Git status may be out of date"));
   }
@@ -667,7 +697,7 @@ export function projectWorkspacePanel(
     ));
   }
 
-  if (policy.promoteGit && input.project.label) {
+  if (policy.promoteGit && input.project.label && input.git) {
     const diff = input.liveDiff ?? { state: "loading" as const, value: null };
     const changesRow: WorkspacePanelRow = diff.state === "loading"
       ? { id: "git:changes", label: "Loading changes…", attention: "normal", action: { kind: "open_diff" } }
@@ -684,9 +714,7 @@ export function projectWorkspacePanel(
           ? { id: "git:changes", label: "Changes may be out of date", tone: "muted", attention: "normal", action: { kind: "open_diff" } }
           : { ...unavailableRow("git:changes", "Changes unavailable"), action: { kind: "open_diff" } };
     const gitRows: WorkspacePanelRow[] = [changesRow];
-    if (input.project.branch) {
-      gitRows.push({ id: "git:branch", label: input.project.branch, attention: "normal", action: { kind: "open_branch" } });
-    }
+    gitRows.push({ id: "git:branch", label: input.project.branch ?? "(detached HEAD)", attention: "normal", action: { kind: "open_branch" } });
     gitRows.push({ id: "git:action", label: "Commit / Push / PR", attention: "normal", action: { kind: "open_git" } });
     sections.set("git", section("git", "Git tools", gitRows, true));
   }
@@ -910,7 +938,7 @@ export interface WorkspaceMenuAction {
 
 const MENU_LABELS: Record<WorkspaceMenuActionId, string> = {
   files: "Code",
-  projectRoot: "Project Root",
+  projectRoot: "Project Folder",
   diff: "Live Diff",
   console: "Terminal",
   browser: "Browser",

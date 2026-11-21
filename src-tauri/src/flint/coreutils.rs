@@ -2755,8 +2755,8 @@ mod tests {
             &[".", "-newermt", "2026-08-04 13:20", "-not", "-path", "./node_modules/*", "-not", "-path", "./.git/*", "-type", "f"],
             &["~/.codex", "-name", "*.jsonl", "-newermt", "2026-08-04 12:00"],
             &["~/.t3", "-maxdepth", "3", "(", "-name", "*.sqlite*", "-o", "-name", "*.db*", ")", "-exec", "ls", "-la", "{}", ";"],
-            &["/e/code_dweller_tauri_dev/.superpowers", "-type", "f", "-newermt", "2026-08-04 12:00"],
-            &["/e/code_dweller_tauri_dev", "-name", "*.md", "-newermt", "2026-08-04 15:00", "-not", "-path", "*/node_modules/*", "-not", "-path", "*/target/*"],
+            &["/e/sample_project/.superpowers", "-type", "f", "-newermt", "2026-08-04 12:00"],
+            &["/e/sample_project", "-name", "*.md", "-newermt", "2026-08-04 15:00", "-not", "-path", "*/node_modules/*", "-not", "-path", "*/target/*"],
             &["/e/.codedweller/sessions/anchors", "-name", "*.jsonl", "-newermt", "2026-08-04"],
             &[".", "-iname", "*parity*", "-not", "-path", "./target/*"],
             &[".", "-maxdepth", "2", "-type", "f", "-newermt", "2026-08-01"],
@@ -2768,7 +2768,7 @@ mod tests {
             &[".", "-type", "d", "-iname", "*corpus*", "-not", "-path", "./node_modules/*", "-not", "-path", "./.git/*"],
             &[".", "-name", "*session-owned*", "-not", "-path", "./node_modules/*", "-not", "-path", "./.git/*"],
             &[".", "-path", "*spec*", "-name", "*.md", "-not", "-path", "./node_modules/*", "-not", "-path", "./.git/*"],
-            &["/e/code_dweller_tauri_dev", "-maxdepth", "1", "-name", "scratch_snapshot_script.js", "-exec", "wc", "-c", "{}", ";"],
+            &["/e/sample_project", "-maxdepth", "1", "-name", "scratch_snapshot_script.js", "-exec", "wc", "-c", "{}", ";"],
             &["~/.codedweller/models", "-name", "*.gguf", "-printf", "%f\\n"],
             &["$USERPROFILE/.codedweller", "-maxdepth", "2", "-iname", "*ledger*", "-o", "-maxdepth", "2", "-iname", "*account*"],
             &[".", "-maxdepth", "3", "-iname", "*token*", "-o", "-maxdepth", "3", "-iname", "*.jsonl"],
@@ -2777,20 +2777,20 @@ mod tests {
             &[".", "-path", "./node_modules", "-prune", "-o", "(", "-iname", "*oracle*", "-o", "-iname", "*corpus*", ")", "-print"],
             &["E:/.codedweller", "-maxdepth", "2", "-iname", "*usage*", "-o", "-maxdepth", "2", "-iname", "*ledger*"],
             &["E:/.codedweller", "-maxdepth", "2", "-mmin", "-20", "-type", "f"],
-            &["E:/code_dweller_tauri_dev/the_cave", "E:/.codedweller", "-iname", "*history-audit*", "-o", "-iname", "*continuity-implementation*"],
-            &["E:/code_dweller_tauri_dev/the_cave", "-mmin", "-90"],
-            &["/e/code_dweller_tauri_dev", "-iname", "*.patch", "-o", "-iname", "*llama*patch*"],
+            &["E:/sample_project/the_cave", "E:/.codedweller", "-iname", "*history-audit*", "-o", "-iname", "*continuity-implementation*"],
+            &["E:/sample_project/the_cave", "-mmin", "-90"],
+            &["/e/sample_project", "-iname", "*.patch", "-o", "-iname", "*llama*patch*"],
             &["/e/code_dweller_dev", "-maxdepth", "2", "-iname", "LICENSE*", "-o", "-maxdepth", "2", "-iname", "*EULA*", "-o", "-maxdepth", "2", "-iname", "NOTICE*"],
             &["/e/code_dweller_dev/src/assets", "-iname", "*.txt", "-o", "-iname", "*.md", "-o", "-iname", "*license*"],
             &["/e/code_dweller_stable", "-iname", "*.TTF", "-o", "-iname", "*.otf", "-o", "-iname", "*.woff*"],
-            &["/e/code_dweller_tauri_dev/src", "/e/code_dweller_tauri_dev/public", "-iname", "*.ttf", "-o", "-iname", "*.woff*", "-o", "-iname", "*.otf"],
+            &["/e/sample_project/src", "/e/sample_project/public", "-iname", "*.ttf", "-o", "-iname", "*.woff*", "-o", "-iname", "*.otf"],
             &["/e/.codedweller/deps/llama-runtime", "-maxdepth", "3", "-iname", "*.json", "-o", "-maxdepth", "3", "-iname", "*version*"],
             &["src", "-name", "*chatHistory*test*", "-o", "-name", "*.test.ts", "-path", "*store*"],
             &[".", "-path", "./node_modules", "-prune", "-o", "-name", "*.test.ts", "-print"],
             &[".", "-maxdepth", "3", "-iname", "*fix*list*", "-o", "-maxdepth", "3", "-iname", "*fixes*.md"],
             &["/c/Users/alice/.claude/projects", "-name", "*.jsonl", "-newermt", "2026-07-29", "!", "-newermt", "2026-07-30"],
             &["/e/.codedweller", "-name", "*ledger*", "-o", "-name", "*frontier*"],
-            &["/e/code_dweller_tauri_dev", "-maxdepth", "3", "-iname", "*caveman*", "-o", "-maxdepth", "3", "-iname", "*.prompt*"],
+            &["/e/sample_project", "-maxdepth", "3", "-iname", "*caveman*", "-o", "-maxdepth", "3", "-iname", "*.prompt*"],
             &[".", "-path", "./.git", "-prune", "-o", "-type", "f", "-print"],
             &[".", "-path", "./.git", "-prune", "-o", "(", "-name", "*.rs", "-o", "-name", "*.ts", "-o", "-name", "*.tsx", "-o", "-name", "*.md", ")", "-type", "f", "-print"],
             &[".", "-path", "./node_modules", "-prune", "-o", "-type", "f", "(", "-name", "*.ts", "-o", "-name", "*.tsx", ")", "-print"],
@@ -3016,8 +3016,10 @@ pub fn env_policy() -> CommandResult {
         out.push('\n');
     }
     out.push_str(
-        "\nPATH is replaced with the capability shim directory, so it lists brokered\n\
-         commands rather than everything on the host.\n\
+        "\nPATH contains Flint command aliases, healthy approved program directories,\n\
+         and Windows system directories for native child-tool discovery. Flint\n\
+         command heads still require their own manifest grants. The host PATH is\n\
+         not inherited; native descendants retain the root process restrictions.\n\
          FLINT_ENV_FILTERED=1 marks any environment Flint has filtered.\n",
     );
     CommandResult::success(out.into_bytes())

@@ -345,10 +345,10 @@ export const useModelControlStore = create<ModelControlStore>((set, get) => ({
     }
     try {
       const launchProfile = profileForLaunch(get().profile, gpuCount);
-      // "Load" means make these weights resident and bind this session to
-      // them. The backend reuses an already-resident server or allocates a new
-      // local-N server; it never ejects another resident model. Restarting an
-      // existing server is reserved for the explicit Reload action below.
+      // The MCC supplies null for residency only. Session pickers supply the
+      // owner id to select that same model for one chat. In either case the
+      // backend reuses an already-resident server or allocates a new one;
+      // restarting an existing server requires the explicit Reload action.
       const status = await loadModel(
         selected,
         launchProfile,

@@ -3,11 +3,14 @@ import { listen } from "@tauri-apps/api/event";
 import {
   checkDependencyUpdate,
   dependencyState,
+  installDependency,
+  uninstallDependency,
   DEPS_INSTALL_PROGRESS_EVENT,
   type DepInstallProgress,
   type DependencyState,
   type DependencyUpdate,
 } from "../ipc/deps";
+import { describeError } from "../lib/describeError";
 
 /**
  * Tracks opt-in install state for a single dependency component
@@ -53,12 +56,20 @@ export function useDependencyInstall(componentId: string) {
       const next = await checkDependencyUpdate(componentId);
       setUpdate(next);
       return next;
-    } catch {
-      // A failed check must not read as "current" -- leave the last known answer
-      // rather than inventing a reassuring one.
-      return null;
+    } catch (error) {
+      const unknown: DependencyUpdate = {
+        id: componentId,
+        status: "unknown",
+        installedVersion: state?.version ?? null,
+        availableVersion: null,
+        installedLane: null,
+        resolvedLane: null,
+        detail: describeError(error),
+      };
+      setUpdate(unknown);
+      return unknown;
     }
-  }, [componentId]);
+  }, [componentId, state?.version]);
 
   useEffect(() => {
     let disposed = false;
@@ -105,6 +116,32 @@ export function useDependencyInstall(componentId: string) {
     });
   }, [componentId]);
 
+  /** The same lifecycle action for every registered managed component.
+   * Installer-specific steps stay in Rust; no card chooses a package manager.
+   * A rejected command has to terminate the optimistic spinner immediately. */
+  const install = useCallback(async () => {
+    beginInstall();
+    try {
+      await installDependency(componentId);
+    } catch (error) {
+      setProgress({
+        component: componentId,
+        phase: "failed",
+        downloadedBytes: 0,
+        totalBytes: null,
+        file: null,
+        message: describeError(error),
+      });
+      throw error;
+    }
+  }, [beginInstall, componentId]);
+
+  const uninstall = useCallback(async () => {
+    await uninstallDependency(componentId);
+    setUpdate(null);
+    await refresh();
+  }, [componentId, refresh]);
+
   return {
     installed,
     stateLoading,
@@ -116,6 +153,8 @@ export function useDependencyInstall(componentId: string) {
     refresh,
     checkUpdate,
     beginInstall,
+    install,
+    uninstall,
   };
 }
 

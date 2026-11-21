@@ -37,9 +37,9 @@ describe("workspace primary identity labels", () => {
     expect(identity.physicalPath).toBe("C:\\projects\\demo");
   });
 
-  test("no project root stays explicit and pathless", () => {
+  test("no project folder stays explicit and pathless", () => {
     expect(workspacePrimaryLabel(null, null)).toEqual({
-      label: "No project root",
+      label: "No project folder",
       physicalPath: null,
     });
   });

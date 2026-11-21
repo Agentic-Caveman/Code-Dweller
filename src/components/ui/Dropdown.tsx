@@ -41,6 +41,7 @@ export function Dropdown<T extends string = string>({
   menuClassName,
   disabled,
   placeholder,
+  ariaLabel,
 }: {
   value: T;
   options: DropdownOption<T>[];
@@ -50,6 +51,7 @@ export function Dropdown<T extends string = string>({
   menuClassName?: string;
   disabled?: boolean;
   placeholder?: string;
+  ariaLabel?: string;
 }) {
   const [open, setOpen] = useState(false);
   const rootRef = useRef<HTMLDivElement>(null);
@@ -125,6 +127,7 @@ export function Dropdown<T extends string = string>({
       <button
         ref={triggerRef}
         type="button"
+        aria-label={ariaLabel}
         disabled={disabled}
         onClick={() => setOpen((v) => !v)}
         onKeyDown={handleTriggerKeyDown}

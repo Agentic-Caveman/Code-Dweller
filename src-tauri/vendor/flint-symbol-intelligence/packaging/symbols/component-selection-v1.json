@@ -1,0 +1,496 @@
+{
+  "schemaVersion": 1,
+  "targets": [
+    "windows-x86_64",
+    "linux-glibc-x86_64",
+    "linux-glibc-aarch64"
+  ],
+  "components": [
+    {
+      "id": "node-runtime",
+      "version": "v24.19.0",
+      "license": "MIT",
+      "dependencies": [],
+      "notices": [
+        "LICENSE"
+      ],
+      "artifacts": [
+        {
+          "target": "windows-x86_64",
+          "url": "https://nodejs.org/dist/v24.19.0/node-v24.19.0-win-x64.zip",
+          "format": "zip",
+          "archiveRoot": "node-v24.19.0-win-x64",
+          "entrypoints": [
+            "node.exe"
+          ],
+          "verification": {
+            "kind": "sha256",
+            "value": "57f71ab3652e797d84acddc79c81cc9ff1c6ddb2a1974cdb83f00fee9bff4c73",
+            "metadataUrl": "https://nodejs.org/dist/v24.19.0/SHASUMS256.txt"
+          },
+          "layout": "strip_root"
+        },
+        {
+          "target": "linux-glibc-x86_64",
+          "url": "https://nodejs.org/dist/v24.19.0/node-v24.19.0-linux-x64.tar.xz",
+          "format": "tar_xz",
+          "archiveRoot": "node-v24.19.0-linux-x64",
+          "entrypoints": [
+            "bin/node"
+          ],
+          "verification": {
+            "kind": "sha256",
+            "value": "14b342e71204f811bde6153be8e04b62aef63c236fef92b55f9c83154b409647",
+            "metadataUrl": "https://nodejs.org/dist/v24.19.0/SHASUMS256.txt"
+          },
+          "layout": "strip_root"
+        },
+        {
+          "target": "linux-glibc-aarch64",
+          "url": "https://nodejs.org/dist/v24.19.0/node-v24.19.0-linux-arm64.tar.xz",
+          "format": "tar_xz",
+          "archiveRoot": "node-v24.19.0-linux-arm64",
+          "entrypoints": [
+            "bin/node"
+          ],
+          "verification": {
+            "kind": "sha256",
+            "value": "01443c1e1a29e531ccad5a46fefa6df490d2189c49f7955904aecdbb0fe86fdc",
+            "metadataUrl": "https://nodejs.org/dist/v24.19.0/SHASUMS256.txt"
+          },
+          "layout": "strip_root"
+        }
+      ]
+    },
+    {
+      "id": "typescript-language-server",
+      "version": "5.3.0",
+      "license": "Apache-2.0",
+      "dependencies": [
+        "node-runtime",
+        "typescript"
+      ],
+      "notices": [
+        "package/LICENSE"
+      ],
+      "artifacts": [
+        {
+          "target": "windows-x86_64",
+          "url": "https://registry.npmjs.org/typescript-language-server/-/typescript-language-server-5.3.0.tgz",
+          "format": "tar_gzip",
+          "archiveRoot": "package",
+          "entrypoints": [
+            "package/lib/cli.mjs"
+          ],
+          "verification": {
+            "kind": "sri_sha512",
+            "value": "sha512-5puofxZHgFdAYtfNpmwCAvgtaYgg8wrUnH30m7Ze3QuguId5RNRadKASpOpyDxTyUdAF51FjhTdjntLw/EuWcQ==",
+            "metadataUrl": "https://registry.npmjs.org/typescript-language-server/5.3.0"
+          },
+          "layout": "preserve"
+        },
+        {
+          "target": "linux-glibc-x86_64",
+          "url": "https://registry.npmjs.org/typescript-language-server/-/typescript-language-server-5.3.0.tgz",
+          "format": "tar_gzip",
+          "archiveRoot": "package",
+          "entrypoints": [
+            "package/lib/cli.mjs"
+          ],
+          "verification": {
+            "kind": "sri_sha512",
+            "value": "sha512-5puofxZHgFdAYtfNpmwCAvgtaYgg8wrUnH30m7Ze3QuguId5RNRadKASpOpyDxTyUdAF51FjhTdjntLw/EuWcQ==",
+            "metadataUrl": "https://registry.npmjs.org/typescript-language-server/5.3.0"
+          },
+          "layout": "preserve"
+        },
+        {
+          "target": "linux-glibc-aarch64",
+          "url": "https://registry.npmjs.org/typescript-language-server/-/typescript-language-server-5.3.0.tgz",
+          "format": "tar_gzip",
+          "archiveRoot": "package",
+          "entrypoints": [
+            "package/lib/cli.mjs"
+          ],
+          "verification": {
+            "kind": "sri_sha512",
+            "value": "sha512-5puofxZHgFdAYtfNpmwCAvgtaYgg8wrUnH30m7Ze3QuguId5RNRadKASpOpyDxTyUdAF51FjhTdjntLw/EuWcQ==",
+            "metadataUrl": "https://registry.npmjs.org/typescript-language-server/5.3.0"
+          },
+          "layout": "preserve"
+        }
+      ]
+    },
+    {
+      "id": "typescript",
+      "version": "5.9.3",
+      "license": "Apache-2.0",
+      "dependencies": [
+        "node-runtime"
+      ],
+      "notices": [
+        "package/LICENSE.txt",
+        "package/ThirdPartyNoticeText.txt"
+      ],
+      "artifacts": [
+        {
+          "target": "windows-x86_64",
+          "url": "https://registry.npmjs.org/typescript/-/typescript-5.9.3.tgz",
+          "format": "tar_gzip",
+          "archiveRoot": "package",
+          "entrypoints": [
+            "package/lib/tsserver.js"
+          ],
+          "verification": {
+            "kind": "sri_sha512",
+            "value": "sha512-jl1vZzPDinLr9eUt3J/t7V6FgNEw9QjvBPdysz9KfQDD41fQrC2Y4vKQdiaUpFT4bXlb1RHhLpp8wtm6M5TgSw==",
+            "metadataUrl": "https://registry.npmjs.org/typescript/5.9.3"
+          },
+          "layout": "preserve"
+        },
+        {
+          "target": "linux-glibc-x86_64",
+          "url": "https://registry.npmjs.org/typescript/-/typescript-5.9.3.tgz",
+          "format": "tar_gzip",
+          "archiveRoot": "package",
+          "entrypoints": [
+            "package/lib/tsserver.js"
+          ],
+          "verification": {
+            "kind": "sri_sha512",
+            "value": "sha512-jl1vZzPDinLr9eUt3J/t7V6FgNEw9QjvBPdysz9KfQDD41fQrC2Y4vKQdiaUpFT4bXlb1RHhLpp8wtm6M5TgSw==",
+            "metadataUrl": "https://registry.npmjs.org/typescript/5.9.3"
+          },
+          "layout": "preserve"
+        },
+        {
+          "target": "linux-glibc-aarch64",
+          "url": "https://registry.npmjs.org/typescript/-/typescript-5.9.3.tgz",
+          "format": "tar_gzip",
+          "archiveRoot": "package",
+          "entrypoints": [
+            "package/lib/tsserver.js"
+          ],
+          "verification": {
+            "kind": "sri_sha512",
+            "value": "sha512-jl1vZzPDinLr9eUt3J/t7V6FgNEw9QjvBPdysz9KfQDD41fQrC2Y4vKQdiaUpFT4bXlb1RHhLpp8wtm6M5TgSw==",
+            "metadataUrl": "https://registry.npmjs.org/typescript/5.9.3"
+          },
+          "layout": "preserve"
+        }
+      ]
+    },
+    {
+      "id": "pyright",
+      "version": "1.1.411",
+      "license": "MIT",
+      "dependencies": [
+        "node-runtime"
+      ],
+      "notices": [
+        "package/LICENSE.txt"
+      ],
+      "artifacts": [
+        {
+          "target": "windows-x86_64",
+          "url": "https://registry.npmjs.org/pyright/-/pyright-1.1.411.tgz",
+          "format": "tar_gzip",
+          "archiveRoot": "package",
+          "entrypoints": [
+            "package/langserver.index.js"
+          ],
+          "verification": {
+            "kind": "sri_sha512",
+            "value": "sha512-03S/vmS5lF1S/tVbKc2WNXCMq8JWCwta/qIYjj1jvqbQhoy+N3NgBzHTSmUlbYD6DJwqQ5XHf108QujoqeURvw==",
+            "metadataUrl": "https://registry.npmjs.org/pyright/1.1.411"
+          },
+          "layout": "preserve"
+        },
+        {
+          "target": "linux-glibc-x86_64",
+          "url": "https://registry.npmjs.org/pyright/-/pyright-1.1.411.tgz",
+          "format": "tar_gzip",
+          "archiveRoot": "package",
+          "entrypoints": [
+            "package/langserver.index.js"
+          ],
+          "verification": {
+            "kind": "sri_sha512",
+            "value": "sha512-03S/vmS5lF1S/tVbKc2WNXCMq8JWCwta/qIYjj1jvqbQhoy+N3NgBzHTSmUlbYD6DJwqQ5XHf108QujoqeURvw==",
+            "metadataUrl": "https://registry.npmjs.org/pyright/1.1.411"
+          },
+          "layout": "preserve"
+        },
+        {
+          "target": "linux-glibc-aarch64",
+          "url": "https://registry.npmjs.org/pyright/-/pyright-1.1.411.tgz",
+          "format": "tar_gzip",
+          "archiveRoot": "package",
+          "entrypoints": [
+            "package/langserver.index.js"
+          ],
+          "verification": {
+            "kind": "sri_sha512",
+            "value": "sha512-03S/vmS5lF1S/tVbKc2WNXCMq8JWCwta/qIYjj1jvqbQhoy+N3NgBzHTSmUlbYD6DJwqQ5XHf108QujoqeURvw==",
+            "metadataUrl": "https://registry.npmjs.org/pyright/1.1.411"
+          },
+          "layout": "preserve"
+        }
+      ]
+    },
+    {
+      "id": "rust-analyzer",
+      "version": "2026-08-10.1",
+      "license": "Apache-2.0 OR MIT",
+      "dependencies": [],
+      "notices": [
+        "LICENSE-APACHE",
+        "LICENSE-MIT",
+        "THIRD_PARTY_NOTICES.txt"
+      ],
+      "artifacts": [
+        {
+          "target": "windows-x86_64",
+          "url": "https://github.com/rust-lang/rust-analyzer/releases/download/2026-08-10.1/rust-analyzer-x86_64-pc-windows-msvc.zip",
+          "format": "zip",
+          "archiveRoot": ".",
+          "entrypoints": [
+            "rust-analyzer.exe"
+          ],
+          "verification": {
+            "kind": "sha256",
+            "value": "f667620d3af202f480faf9e407374509ebddef3b8611922e463aeaa7e6985fc8",
+            "metadataUrl": "https://api.github.com/repos/rust-lang/rust-analyzer/releases/tags/2026-08-10.1"
+          },
+          "layout": "preserve"
+        },
+        {
+          "target": "linux-glibc-x86_64",
+          "url": "https://github.com/rust-lang/rust-analyzer/releases/download/2026-08-10.1/rust-analyzer-x86_64-unknown-linux-gnu.gz",
+          "format": "gzip",
+          "archiveRoot": ".",
+          "entrypoints": [
+            "rust-analyzer"
+          ],
+          "verification": {
+            "kind": "sha256",
+            "value": "d42908a7dc7b89250ae881a0919e477296843665c98574ecc8fe16ba60cecefb",
+            "metadataUrl": "https://api.github.com/repos/rust-lang/rust-analyzer/releases/tags/2026-08-10.1"
+          },
+          "layout": "preserve"
+        },
+        {
+          "target": "linux-glibc-aarch64",
+          "url": "https://github.com/rust-lang/rust-analyzer/releases/download/2026-08-10.1/rust-analyzer-aarch64-unknown-linux-gnu.gz",
+          "format": "gzip",
+          "archiveRoot": ".",
+          "entrypoints": [
+            "rust-analyzer"
+          ],
+          "verification": {
+            "kind": "sha256",
+            "value": "a7eb3a97865dd189ad4fff526fbe73559bece876fdbd641e0f50f39271043542",
+            "metadataUrl": "https://api.github.com/repos/rust-lang/rust-analyzer/releases/tags/2026-08-10.1"
+          },
+          "layout": "preserve"
+        }
+      ]
+    },
+    {
+      "id": "rust-toolchain",
+      "version": "1.97.1",
+      "license": "Apache-2.0 OR MIT",
+      "dependencies": [],
+      "notices": [
+        "LICENSE-APACHE",
+        "LICENSE-MIT",
+        "COPYRIGHT",
+        "THIRD_PARTY_NOTICES.txt"
+      ],
+      "artifacts": [
+        {
+          "target": "windows-x86_64",
+          "url": "https://static.rust-lang.org/dist/2026-07-16/rust-1.97.1-x86_64-pc-windows-msvc.tar.xz",
+          "format": "rust_distribution",
+          "archiveRoot": "rust-1.97.1-x86_64-pc-windows-msvc",
+          "entrypoints": [
+            "bin/cargo.exe",
+            "bin/rustc.exe"
+          ],
+          "verification": {
+            "kind": "sha256",
+            "value": "a1cdfcfd1e351ba21823d6bd454a297fa95190abca2f432a372e3c47bef8b863",
+            "metadataUrl": "https://static.rust-lang.org/dist/channel-rust-1.97.1.toml"
+          },
+          "layout": "rust_payloads"
+        },
+        {
+          "target": "linux-glibc-x86_64",
+          "url": "https://static.rust-lang.org/dist/2026-07-16/rust-1.97.1-x86_64-unknown-linux-gnu.tar.xz",
+          "format": "rust_distribution",
+          "archiveRoot": "rust-1.97.1-x86_64-unknown-linux-gnu",
+          "entrypoints": [
+            "bin/cargo",
+            "bin/rustc"
+          ],
+          "verification": {
+            "kind": "sha256",
+            "value": "88f28fa9af20594179f85d6df67078dfd6fa93e2f6da5e1e9b0ac4997988ca4f",
+            "metadataUrl": "https://static.rust-lang.org/dist/channel-rust-1.97.1.toml"
+          },
+          "layout": "rust_payloads"
+        },
+        {
+          "target": "linux-glibc-aarch64",
+          "url": "https://static.rust-lang.org/dist/2026-07-16/rust-1.97.1-aarch64-unknown-linux-gnu.tar.xz",
+          "format": "rust_distribution",
+          "archiveRoot": "rust-1.97.1-aarch64-unknown-linux-gnu",
+          "entrypoints": [
+            "bin/cargo",
+            "bin/rustc"
+          ],
+          "verification": {
+            "kind": "sha256",
+            "value": "9a7a2c336b4787f1b72f6bab7c35d5b7af2fd03cbd39b4fc721466a70d402a7d",
+            "metadataUrl": "https://static.rust-lang.org/dist/channel-rust-1.97.1.toml"
+          },
+          "layout": "rust_payloads"
+        }
+      ]
+    },
+    {
+      "id": "go-toolchain",
+      "version": "1.26.5",
+      "license": "BSD-3-Clause",
+      "dependencies": [],
+      "notices": [
+        "go/LICENSE",
+        "go/PATENTS"
+      ],
+      "artifacts": [
+        {
+          "target": "windows-x86_64",
+          "url": "https://go.dev/dl/go1.26.5.windows-amd64.zip",
+          "format": "zip",
+          "archiveRoot": "go",
+          "entrypoints": [
+            "go/bin/go.exe"
+          ],
+          "verification": {
+            "kind": "sha256",
+            "value": "97e6b2a833b6d89f9ff17d25419ac0a7e3b482a044e9ab18cdef834bd834fd38",
+            "metadataUrl": "https://go.dev/dl/?mode=json&include=all"
+          },
+          "layout": "preserve"
+        },
+        {
+          "target": "linux-glibc-x86_64",
+          "url": "https://go.dev/dl/go1.26.5.linux-amd64.tar.gz",
+          "format": "tar_gzip",
+          "archiveRoot": "go",
+          "entrypoints": [
+            "go/bin/go"
+          ],
+          "verification": {
+            "kind": "sha256",
+            "value": "5c2c3b16caefa1d968a94c1daca04a7ca301a496d9b086e17ad77bb81393f053",
+            "metadataUrl": "https://go.dev/dl/?mode=json&include=all"
+          },
+          "layout": "preserve"
+        },
+        {
+          "target": "linux-glibc-aarch64",
+          "url": "https://go.dev/dl/go1.26.5.linux-arm64.tar.gz",
+          "format": "tar_gzip",
+          "archiveRoot": "go",
+          "entrypoints": [
+            "go/bin/go"
+          ],
+          "verification": {
+            "kind": "sha256",
+            "value": "fe4789e92b1f33358680864bbe8704289e7bb5fc207d80623c308935bd696d49",
+            "metadataUrl": "https://go.dev/dl/?mode=json&include=all"
+          },
+          "layout": "preserve"
+        }
+      ]
+    },
+    {
+      "id": "gopls",
+      "version": "v0.23.0",
+      "license": "BSD-3-Clause",
+      "dependencies": [
+        "go-toolchain"
+      ],
+      "notices": [
+        "LICENSE",
+        "THIRD_PARTY_NOTICES.txt"
+      ],
+      "artifacts": [
+        {
+          "target": "windows-x86_64",
+          "url": "https://proxy.golang.org/golang.org/x/tools/gopls/@v/v0.23.0.zip",
+          "format": "go_module",
+          "archiveRoot": "golang.org/x/tools/gopls@v0.23.0",
+          "entrypoints": [
+            "gopls.exe"
+          ],
+          "verification": {
+            "kind": "go_module",
+            "value": "h1:Dn6mf9WXu9iLnTftDDMb9wV0c6Se7PjzEMqP0LEe08Y=",
+            "metadataUrl": "https://sum.golang.org/lookup/golang.org/x/tools/gopls@v0.23.0"
+          },
+          "layout": "build_go_module"
+        },
+        {
+          "target": "linux-glibc-x86_64",
+          "url": "https://proxy.golang.org/golang.org/x/tools/gopls/@v/v0.23.0.zip",
+          "format": "go_module",
+          "archiveRoot": "golang.org/x/tools/gopls@v0.23.0",
+          "entrypoints": [
+            "gopls"
+          ],
+          "verification": {
+            "kind": "go_module",
+            "value": "h1:Dn6mf9WXu9iLnTftDDMb9wV0c6Se7PjzEMqP0LEe08Y=",
+            "metadataUrl": "https://sum.golang.org/lookup/golang.org/x/tools/gopls@v0.23.0"
+          },
+          "layout": "build_go_module"
+        },
+        {
+          "target": "linux-glibc-aarch64",
+          "url": "https://proxy.golang.org/golang.org/x/tools/gopls/@v/v0.23.0.zip",
+          "format": "go_module",
+          "archiveRoot": "golang.org/x/tools/gopls@v0.23.0",
+          "entrypoints": [
+            "gopls"
+          ],
+          "verification": {
+            "kind": "go_module",
+            "value": "h1:Dn6mf9WXu9iLnTftDDMb9wV0c6Se7PjzEMqP0LEe08Y=",
+            "metadataUrl": "https://sum.golang.org/lookup/golang.org/x/tools/gopls@v0.23.0"
+          },
+          "layout": "build_go_module"
+        }
+      ]
+    }
+  ],
+  "goplsBuild": {
+    "module": "golang.org/x/tools/gopls",
+    "version": "v0.23.0",
+    "goVersion": "1.26.5",
+    "goModChecksum": "h1:Ijg67bAdTicg9IINxII7MV+dQpHEXM4646WpNWVYBP0=",
+    "flags": [
+      "-trimpath",
+      "-buildvcs=false",
+      "-ldflags=-buildid= -X golang.org/x/tools/gopls/internal/version.VersionOverride=v0.23.0"
+    ],
+    "environment": {
+      "GOTOOLCHAIN": "local",
+      "GOSUMDB": "sum.golang.org",
+      "CGO_ENABLED": "0"
+    },
+    "requireSecondCleanBuild": true,
+    "sourceDateEpoch": 1783464814
+  }
+}

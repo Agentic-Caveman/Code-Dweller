@@ -4,7 +4,6 @@ import {
   createLiveRequestPressureCoordinator,
   createLiveRequestPressureTracker,
   mergeTokenCountPayload,
-  shouldAutoCompactFromLiveRequest,
   tokenCountPayloadBelongsToRun,
 } from "./liveRequestPressure";
 
@@ -31,6 +30,35 @@ const liveBoundary = (
 });
 
 describe("live request pressure tracking", () => {
+  test("a frontier boundary clears stale local unified-pool metadata from the same session", () => {
+    const previous: TokenCountPayload = {
+      ...liveBoundary("lisa-110", "old-local-request", 89_000),
+      max: 262_144,
+      kvMode: "unified",
+      contextScope: "unified_pool",
+      activeUnifiedContextUsage: 89_000,
+      totalUnifiedContextCapacity: 262_144,
+      unifiedConsumers: [],
+    };
+    const next: TokenCountPayload = {
+      ...liveBoundary("lisa-110", "gpt-6.2-sol-request", 98_096),
+      max: 872_000,
+      context_size: 98_096,
+      contextScope: "agent",
+      kvMode: null,
+      activeUnifiedContextUsage: null,
+      totalUnifiedContextCapacity: null,
+      unifiedConsumers: null,
+    };
+    const merged = mergeTokenCountPayload(previous, next);
+    expect(merged.contextScope).toBe("agent");
+    expect(merged.max).toBe(872_000);
+    expect(merged.context_size).toBe(98_096);
+    expect(merged.kvMode).toBeNull();
+    expect(merged.activeUnifiedContextUsage).toBeNull();
+    expect(merged.totalUnifiedContextCapacity).toBeNull();
+    expect(merged.unifiedConsumers).toBeNull();
+  });
   test("retains the measured live peak through omitted and inactive payloads", () => {
     const tracker = createLiveRequestPressureTracker();
 
@@ -189,33 +217,6 @@ describe("live request pressure tracking", () => {
     expect(tracker.snapshot()).toEqual({ peakTokens: 70_793, maxTokens: 200_000, liveRequestTokens: 70_793 });
   });
 
-  test("requires the backend adaptive trigger instead of inventing 75 percent", () => {
-    expect(shouldAutoCompactFromLiveRequest({ peakTokens: 200_000, maxTokens: 200_000 })).toBe(false);
-    expect(shouldAutoCompactFromLiveRequest({ peakTokens: 150_000, maxTokens: 200_000, triggerThreshold: 150_000 })).toBe(true);
-    expect(shouldAutoCompactFromLiveRequest({ peakTokens: 149_999, maxTokens: 200_000, triggerThreshold: 150_000 })).toBe(false);
-    expect(shouldAutoCompactFromLiveRequest({ peakTokens: 70_793, maxTokens: 80_000, triggerThreshold: 70_793 })).toBe(true);
-    expect(shouldAutoCompactFromLiveRequest({ peakTokens: 0, maxTokens: 200_000 })).toBe(false);
-  });
-
-  test("uses the backend adaptive trigger instead of raw-window 75 percent", () => {
-    expect(
-      shouldAutoCompactFromLiveRequest({
-        peakTokens: 150_000,
-        maxTokens: 200_000,
-        inputLimit: 180_000,
-        triggerThreshold: 162_000,
-      }),
-    ).toBe(false);
-    expect(
-      shouldAutoCompactFromLiveRequest({
-        peakTokens: 162_000,
-        maxTokens: 200_000,
-        inputLimit: 180_000,
-        triggerThreshold: 162_000,
-      }),
-    ).toBe(true);
-  });
-
   test("retains omitted adaptive pressure fields across token boundaries", () => {
     const previous = {
       ...liveBoundary("session-a", "request-a", 120_000),
@@ -239,200 +240,25 @@ describe("live request pressure tracking", () => {
     expect(merged.liveRequestTokens).toBe(120_000);
   });
 
-  test("preference-disabled coordinator ignores threshold pressure", async () => {
-    let emit: ((payload: ReturnType<typeof liveBoundary>) => void) | null = null;
+  test("a frontend meter handles the exact 765473-token worker pressure without owning compaction", async () => {
+    let publish: ((payload: TokenCountPayload) => void) | null = null;
     let disposed = 0;
-    let compactions = 0;
     const coordinator = createLiveRequestPressureCoordinator({
-      ownerSessionId: "session-a",
-      foregroundRequestIds: new Set(["request-a"]),
+      ownerSessionId: "worker-session",
+      foregroundRequestIds: new Set(["worker-request"]),
       listenTokenCount: async (handler) => {
-        emit = handler;
-        return () => {
-          disposed += 1;
-        };
+        publish = handler;
+        return () => { disposed += 1; };
       },
-      autoCompactEnabled: () => false,
     });
-
     await coordinator.start();
-    emit?.(liveBoundary("session-a", "request-a", 180_000));
-    await coordinator.maybeRunAutoCompact(async () => {
-      compactions += 1;
+    publish?.(liveBoundary("worker-session", "worker-request", 765_473, 741_200));
+    expect(coordinator.snapshot()).toMatchObject({
+      peakTokens: 765_473,
+      liveRequestTokens: 765_473,
+      triggerThreshold: 741_200,
     });
     coordinator.dispose();
-
-    expect(compactions).toBe(0);
     expect(disposed).toBe(1);
-  });
-
-  test("coordinator accepts only the exact foreground session and request", async () => {
-    let emit: ((payload: ReturnType<typeof liveBoundary>) => void) | null = null;
-    const coordinator = createLiveRequestPressureCoordinator({
-      ownerSessionId: "session-a",
-      foregroundRequestIds: new Set(["request-a"]),
-      listenTokenCount: async (handler) => {
-        emit = handler;
-        return () => undefined;
-      },
-      autoCompactEnabled: () => true,
-    });
-
-    await coordinator.start();
-    emit?.(liveBoundary("session-a", "request-a", 70_000));
-    emit?.(liveBoundary("session-a", "background-request", 190_000));
-    emit?.(liveBoundary("session-b", "request-b", 190_000));
-
-    expect(coordinator.snapshot()).toEqual({ peakTokens: 70_000, maxTokens: 200_000, liveRequestTokens: 70_000 });
-    coordinator.dispose();
-  });
-
-  test("coordinator invokes exactly one compact after the threshold crossing", async () => {
-    let emit: ((payload: ReturnType<typeof liveBoundary>) => void) | null = null;
-    let compactions = 0;
-    const coordinator = createLiveRequestPressureCoordinator({
-      ownerSessionId: "session-a",
-      foregroundRequestIds: new Set(["request-a"]),
-      listenTokenCount: async (handler) => {
-        emit = handler;
-        return () => undefined;
-      },
-      autoCompactEnabled: () => true,
-    });
-
-    await coordinator.start();
-    emit?.(liveBoundary("session-a", "request-a", 160_000, 150_000));
-    await Promise.all([
-      coordinator.maybeRunAutoCompact(async () => {
-        compactions += 1;
-      }),
-      coordinator.maybeRunAutoCompact(async () => {
-        compactions += 1;
-      }),
-    ]);
-
-    expect(compactions).toBe(1);
-    coordinator.dispose();
-  });
-
-  test("disposed coordinator ignores terminal-late events after success, cancellation, or error", async () => {
-    for (const outcome of ["success", "cancel", "error"] as const) {
-      let emit: ((payload: ReturnType<typeof liveBoundary>) => void) | null = null;
-      let disposed = 0;
-      const coordinator = createLiveRequestPressureCoordinator({
-        ownerSessionId: "session-a",
-        foregroundRequestIds: new Set(["request-a"]),
-        listenTokenCount: async (handler) => {
-          emit = handler;
-          return () => {
-            disposed += 1;
-          };
-        },
-        autoCompactEnabled: () => true,
-      });
-
-      await coordinator.start();
-      coordinator.dispose();
-      emit?.(liveBoundary("session-a", "request-a", 190_000));
-
-      expect(outcome).toMatch(/success|cancel|error/);
-      expect(coordinator.snapshot()).toEqual({ peakTokens: 0, maxTokens: 0 });
-      expect(disposed).toBe(1);
-    }
-  });
-
-  test("settles one exact pressure cycle and ignores duplicates or wrong owners", async () => {
-    let emitBoundary: ((event: Record<string, unknown>) => void) | null = null;
-    const resolutions: Array<Record<string, unknown>> = [];
-    let compactCalls = 0;
-    const coordinator = createLiveRequestPressureCoordinator({
-      ownerSessionId: "session-a",
-      foregroundRequestIds: new Set(["request-a"]),
-      listenTokenCount: async () => () => undefined,
-      listenPressureBoundaries: async (handler) => {
-        emitBoundary = handler as (event: Record<string, unknown>) => void;
-        return () => undefined;
-      },
-      resolvePressureBoundary: async (input) => {
-        resolutions.push(input);
-        return true;
-      },
-      autoCompactEnabled: () => true,
-      onPressureBoundary: async () => {
-        compactCalls += 1;
-        return { decision: "compact", continuationPayload: "[compact-state]\ncontinue" };
-      },
-    });
-
-    await coordinator.start();
-    const boundary = {
-      type: "contextPressureBoundary",
-      sessionId: "session-a",
-      requestId: "request-a",
-      pressureCycleId: "request-a:pressure-1",
-      retainedTokens: 3_390,
-      projectedTokens: 160_000,
-      effectiveMax: 200_000,
-      triggerThreshold: 150_000,
-      hardLimit: 180_000,
-      continuityMode: "replaceTools",
-      suggestedAction: "Use /compact or start a new session.",
-    };
-    emitBoundary?.(boundary);
-    emitBoundary?.(boundary);
-    emitBoundary?.({ ...boundary, sessionId: "session-b", pressureCycleId: "request-b:pressure-1" });
-    await new Promise((resolve) => setTimeout(resolve, 0));
-
-    expect(compactCalls).toBe(1);
-    expect(resolutions).toHaveLength(1);
-    expect(resolutions[0]).toMatchObject({
-      sessionId: "session-a",
-      requestId: "request-a",
-      pressureCycleId: "request-a:pressure-1",
-      decision: "compact",
-    });
-    coordinator.dispose();
-  });
-
-  test("preference-disabled boundary stops without invoking compaction", async () => {
-    let emitBoundary: ((event: Record<string, unknown>) => void) | null = null;
-    let compactCalls = 0;
-    const decisions: string[] = [];
-    const coordinator = createLiveRequestPressureCoordinator({
-      ownerSessionId: "session-a",
-      foregroundRequestIds: new Set(["request-a"]),
-      listenTokenCount: async () => () => undefined,
-      listenPressureBoundaries: async (handler) => {
-        emitBoundary = handler as (event: Record<string, unknown>) => void;
-        return () => undefined;
-      },
-      resolvePressureBoundary: async ({ decision }) => {
-        decisions.push(decision);
-        return true;
-      },
-      autoCompactEnabled: () => false,
-      onPressureBoundary: async () => {
-        compactCalls += 1;
-        return { decision: "compact", continuationPayload: "unexpected" };
-      },
-    });
-    await coordinator.start();
-    emitBoundary?.({
-      type: "contextPressureBoundary",
-      sessionId: "session-a",
-      requestId: "request-a",
-      pressureCycleId: "request-a:pressure-2",
-      retainedTokens: 10,
-      projectedTokens: 150,
-      effectiveMax: 200,
-      triggerThreshold: 100,
-      hardLimit: 180,
-      continuityMode: "replaceTools",
-    });
-    await new Promise((resolve) => setTimeout(resolve, 0));
-
-    expect(compactCalls).toBe(0);
-    expect(decisions).toEqual(["stop"]);
-    coordinator.dispose();
   });
 });

@@ -39,6 +39,7 @@ import {
 import { useSessionUiStore } from "../../stores/sessionUiStore";
 import { focusedChatHistoryStore } from "../../stores/surfaceFocusStore";
 import { describeError } from "../../lib/describeError";
+import { containedFrameRect } from "./containedFrameGeometry";
 
 /**
  * Paint the Cave: freeze the current app frame, annotate it with Excalidraw-
@@ -57,7 +58,7 @@ type OverlayState =
   | { step: "closed" }
   | { step: "detachedWarning" }
   | { step: "capturing" }
-  | { step: "ready"; frame: CapturedFrame; anchors: EntityAnchor[] }
+  | { step: "ready"; frame: CapturedFrame; anchors: EntityAnchor[]; fitToViewport?: boolean }
   | { step: "error"; message: string };
 
 /** Where a supplied frame came from, when it was not a freeze of the app. */
@@ -182,14 +183,14 @@ export function PaintOverlay() {
   }, [beginCapture]);
 
   const activate = useCallback(
-    (supplied?: { frame: CapturedFrame; provenance?: PaintProvenance | null }) => {
+    (supplied?: { frame: CapturedFrame; provenance?: PaintProvenance | null; fitToViewport?: boolean }) => {
       canvas.setObjects([]);
       setNotice(null);
       // A supplied frame is already a freeze of something specific (the browser
       // child), so skip the app capture and its detached-panel caveat entirely.
       if (supplied?.frame) {
         setProvenance(supplied.provenance ?? null);
-        setState({ step: "ready", frame: supplied.frame, anchors: [] });
+        setState({ step: "ready", frame: supplied.frame, anchors: [], fitToViewport: supplied.fitToViewport });
         return;
       }
       setProvenance(null);
@@ -261,8 +262,9 @@ export function PaintOverlay() {
       const detail = (event as CustomEvent<{
         frame?: CapturedFrame;
         provenance?: PaintProvenance | null;
+        fitToViewport?: boolean;
       }>).detail;
-      activate(detail?.frame ? { frame: detail.frame, provenance: detail.provenance } : undefined);
+      activate(detail?.frame ? { frame: detail.frame, provenance: detail.provenance, fitToViewport: detail.fitToViewport } : undefined);
     };
     window.addEventListener("cave-paintings:open", onOpen);
     return () => window.removeEventListener("cave-paintings:open", onOpen);
@@ -414,7 +416,7 @@ export function PaintOverlay() {
     );
   }
 
-  const { frame, anchors } = state;
+  const { frame, anchors, fitToViewport = false } = state;
   // Captured-frame css size, derived from the capture itself (not the live
   // window, which may have been resized since the freeze).
   const frameCssWidth = frame.physicalWidth / frame.devicePixelRatio;
@@ -429,20 +431,31 @@ export function PaintOverlay() {
   // image if the window is resized after capture).
   const framePoint = (event: React.PointerEvent | React.MouseEvent) => {
     const rect = svgRef.current?.getBoundingClientRect();
-    const sx = rect && rect.width > 0 ? frameCssWidth / rect.width : 1;
-    const sy = rect && rect.height > 0 ? frameCssHeight / rect.height : 1;
+    const image = fitToViewport && rect
+      ? containedFrameRect(rect.width, rect.height, frameCssWidth, frameCssHeight)
+      : { left: 0, top: 0, width: rect?.width ?? frameCssWidth, height: rect?.height ?? frameCssHeight };
+    const sx = image.width > 0 ? frameCssWidth / image.width : 1;
+    const sy = image.height > 0 ? frameCssHeight / image.height : 1;
     return {
-      x: ((event.clientX - (rect?.left ?? 0)) * sx) / paintZoom,
-      y: ((event.clientY - (rect?.top ?? 0)) * sy) / paintZoom,
+      x: ((event.clientX - (rect?.left ?? 0) - image.left) * sx) / paintZoom,
+      y: ((event.clientY - (rect?.top ?? 0) - image.top) * sy) / paintZoom,
     };
   };
   // Frame px → overlay-local css px (the coordinate space of HTML siblings
   // like the text editor). Inverse of the rendered↔logical UI-zoom factor.
   const frameToLocalScale = () => {
     const svg = svgRef.current;
+    const rect = svg?.getBoundingClientRect();
+    const image = fitToViewport && rect
+      ? containedFrameRect(rect.width, rect.height, frameCssWidth, frameCssHeight)
+      : { left: 0, top: 0, width: rect?.width ?? frameCssWidth, height: rect?.height ?? frameCssHeight };
+    const renderToLocalX = svg && rect && rect.width > 0 ? svg.clientWidth / rect.width : 1;
+    const renderToLocalY = svg && rect && rect.height > 0 ? svg.clientHeight / rect.height : 1;
     return {
-      x: svg && svg.clientWidth > 0 ? svg.clientWidth / frameCssWidth : 1,
-      y: svg && svg.clientHeight > 0 ? svg.clientHeight / frameCssHeight : 1,
+      x: image.width * renderToLocalX / frameCssWidth,
+      y: image.height * renderToLocalY / frameCssHeight,
+      left: image.left * renderToLocalX,
+      top: image.top * renderToLocalY,
     };
   };
   const modifiers = (event: React.PointerEvent) => ({ ctrlKey: event.ctrlKey, altKey: event.altKey });
@@ -453,14 +466,14 @@ export function PaintOverlay() {
       <img
         src={`data:image/png;base64,${frame.pngBase64}`}
         alt="Frozen app frame"
-        className="absolute inset-0 h-full w-full"
+        className={`absolute inset-0 h-full w-full ${fitToViewport ? "object-contain" : ""}`}
         draggable={false}
       />
       <div className="pointer-events-none absolute inset-0 border-2 border-[rgba(255,92,56,0.55)]" />
       <svg
         ref={svgRef}
         viewBox={`0 0 ${frameCssWidth} ${frameCssHeight}`}
-        preserveAspectRatio="none"
+        preserveAspectRatio={fitToViewport ? "xMidYMid meet" : "none"}
         className={`absolute inset-0 h-full w-full ${tool === "select" ? "cursor-default" : "cursor-crosshair"}`}
         onPointerDown={(event) => {
           event.currentTarget.setPointerCapture(event.pointerId);
@@ -523,7 +536,7 @@ export function PaintOverlay() {
         const s = frameToLocalScale();
         return (
           <PaintingTextEditor
-            editing={{ ...editingText, x: editingText.x * paintZoom * s.x, y: editingText.y * paintZoom * s.y }}
+            editing={{ ...editingText, x: s.left + editingText.x * paintZoom * s.x, y: s.top + editingText.y * paintZoom * s.y }}
             fontSize={canvas.style.fontSize * paintZoom * s.x}
             color={canvas.style.strokeColor}
             onChange={(value) => canvas.setEditingText({ ...editingText, value })}
@@ -664,10 +677,11 @@ export function PaintOverlay() {
         </div>
       )}
 
-      <div className="mono absolute bottom-4 left-1/2 -translate-x-1/2 rounded-surface border border-[var(--glass-border)] bg-[rgba(22,22,25,0.92)] px-3 py-1.5 text-meta text-[var(--text-muted)]">
-        {notice ??
-          `dpr ${frame.devicePixelRatio} · paint zoom ${(paintZoom * 100).toFixed(0)}% · ${canvas.objects.length} mark(s) · arrow/line: click-click places bends · drag midpoint to bend · double-click to label · Esc never deletes`}
-      </div>
+      {notice && (
+        <div role="status" className="mono absolute right-4 top-16 max-w-[380px] rounded-surface border border-[var(--glass-border)] bg-[rgba(22,22,25,0.92)] px-3 py-1.5 text-meta text-[var(--text-muted)]">
+          {notice}
+        </div>
+      )}
     </div>
   );
 }

@@ -179,6 +179,10 @@ async fn refresh_brave_state(paths: &CodeDwellerPaths) -> CommandResult<BraveInt
     get_brave_state(paths)
 }
 
+pub(crate) fn brave_search_available() -> bool {
+    matches!(get_brave_api_key(), Ok(Some(key)) if !key.trim().is_empty())
+}
+
 fn get_brave_api_key() -> Result<Option<String>, String> {
     secure_keyring::get(BRAVE_CREDENTIAL_TARGET)
 }

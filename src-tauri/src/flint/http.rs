@@ -929,7 +929,32 @@ mod tests {
     use crate::flint::host::StandaloneHost;
     use std::collections::HashMap;
     use std::io::{Read as _, Write as _};
-    use std::net::TcpListener;
+    use std::net::{TcpListener, TcpStream};
+
+    // A failed or denied fetch must fail its fixture, not leave the entire
+    // cargo test process waiting forever in accept() / JoinHandle::join().
+    fn accept_fixture_connection(listener: &TcpListener) -> TcpStream {
+        listener.set_nonblocking(true).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    stream.set_nonblocking(false).unwrap();
+                    stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+                    stream.set_write_timeout(Some(Duration::from_secs(10))).unwrap();
+                    return stream;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "test HTTP fixture did not receive its expected connection within 10 seconds"
+                    );
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("test HTTP listener failed: {error}"),
+            }
+        }
+    }
 
     /// Minimal loopback fixture server: serves one canned response per
     /// accepted connection, then exits.
@@ -937,11 +962,10 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let handle = std::thread::spawn(move || {
-            if let Ok((mut stream, _)) = listener.accept() {
-                let mut buffer = [0u8; 2048];
-                let _ = stream.read(&mut buffer);
-                let _ = stream.write_all(response);
-            }
+            let mut stream = accept_fixture_connection(&listener);
+            let mut buffer = [0u8; 2048];
+            let _ = stream.read(&mut buffer);
+            let _ = stream.write_all(response);
         });
         (format!("http://127.0.0.1:{port}/page.html"), handle)
     }
@@ -950,11 +974,10 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let handle = std::thread::spawn(move || {
-            if let Ok((mut stream, _)) = listener.accept() {
-                let mut buffer = [0u8; 2048];
-                let _ = stream.read(&mut buffer);
-                let _ = stream.write_all(&response);
-            }
+            let mut stream = accept_fixture_connection(&listener);
+            let mut buffer = [0u8; 2048];
+            let _ = stream.read(&mut buffer);
+            let _ = stream.write_all(&response);
         });
         (format!("http://127.0.0.1:{port}/page.html"), handle)
     }
@@ -1133,9 +1156,6 @@ mod tests {
         }
         fn disk_space(&self, path: &std::path::Path) -> Result<(u64, u64), String> {
             self.inner.disk_space(path)
-        }
-        fn project_executable(&self, source: &std::path::Path, destination: &std::path::Path) -> Result<(), String> {
-            self.inner.project_executable(source, destination)
         }
     }
 
@@ -1477,9 +1497,6 @@ mod tests {
         fn disk_space(&self, path: &std::path::Path) -> Result<(u64, u64), String> {
             self.inner.disk_space(path)
         }
-        fn project_executable(&self, source: &std::path::Path, destination: &std::path::Path) -> Result<(), String> {
-            self.inner.project_executable(source, destination)
-        }
     }
 
     #[test]
@@ -1663,13 +1680,6 @@ mod tests {
         fn capability_request(&self, _request: &crate::flint::host::CapabilityRequest) {}
         fn disk_space(&self, _path: &std::path::Path) -> Result<(u64, u64), String> {
             Ok((0, 0))
-        }
-        fn project_executable(
-            &self,
-            _source: &std::path::Path,
-            _destination: &std::path::Path,
-        ) -> Result<(), String> {
-            Ok(())
         }
     }
 
@@ -1896,11 +1906,10 @@ mod tests {
             "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
         );
         let handle = std::thread::spawn(move || {
-            if let Ok((mut stream, _)) = listener.accept() {
-                let mut buffer = [0u8; 2048];
-                let _ = stream.read(&mut buffer);
-                let _ = stream.write_all(response.as_bytes());
-            }
+            let mut stream = accept_fixture_connection(&listener);
+            let mut buffer = [0u8; 2048];
+            let _ = stream.read(&mut buffer);
+            let _ = stream.write_all(response.as_bytes());
         });
         (format!("http://127.0.0.1:{port}/start"), handle)
     }
@@ -2113,7 +2122,7 @@ mod tests {
         let handle = std::thread::spawn(move || {
             let mut paths = Vec::new();
             for (expected_path, response) in routes {
-                let (mut stream, _) = listener.accept().unwrap();
+                let mut stream = accept_fixture_connection(&listener);
                 let mut request = Vec::new();
                 loop {
                     let mut chunk = [0u8; 1024];
@@ -2603,7 +2612,7 @@ mod tests {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let address = listener.local_addr().unwrap();
             let server = std::thread::spawn(move || {
-                let (mut first, _) = listener.accept().unwrap();
+                let mut first = accept_fixture_connection(&listener);
                 let _ = read_request(&mut first);
                 write!(
                     first,
@@ -2612,7 +2621,7 @@ mod tests {
                 .unwrap();
                 drop(first);
 
-                let (mut second, _) = listener.accept().unwrap();
+                let mut second = accept_fixture_connection(&listener);
                 let request = String::from_utf8(read_request(&mut second)).unwrap();
                 second
                     .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")

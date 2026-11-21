@@ -16,6 +16,15 @@ import {
  *  exists to prevent. */
 const UNSCOPED_KEY = "\u0000unscoped";
 
+// A status poll issued before Unbind must not reinstall its stale model after
+// Unbind has completed. The backend response is authoritative, but only for
+// the binding version against which it was requested.
+const unbindingSessions = new Set<string>();
+const bindingVersions = new Map<string, number>();
+function advanceBindingVersion(key: string): void {
+  bindingVersions.set(key, (bindingVersions.get(key) ?? 0) + 1);
+}
+
 function keyFor(sessionId: string | null | undefined): string {
   return sessionId && sessionId.length > 0 ? sessionId : UNSCOPED_KEY;
 }
@@ -42,8 +51,11 @@ export const useActiveModelStore = create<ActiveModelStore>((set) => ({
 
   refresh: async (sessionId) => {
     const owner = sessionId;
+    const key = keyFor(owner);
+    const observedVersion = bindingVersions.get(key) ?? 0;
     try {
       const status = await inferenceGetStatus(owner ?? undefined);
+      if (unbindingSessions.has(key) || observedVersion !== (bindingVersions.get(key) ?? 0)) return null;
       set((state) => ({ bySession: { ...state.bySession, [keyFor(owner)]: status } }));
       return status;
     } catch {
@@ -70,9 +82,17 @@ export const useActiveModelStore = create<ActiveModelStore>((set) => ({
   },
 
   unbind: async (sessionId) => {
-    const status = await inferenceUnbindSessionModel(sessionId);
-    set((state) => ({ bySession: { ...state.bySession, [keyFor(sessionId)]: status } }));
-    return status;
+    const key = keyFor(sessionId);
+    unbindingSessions.add(key);
+    advanceBindingVersion(key);
+    try {
+      const status = await inferenceUnbindSessionModel(sessionId);
+      set((state) => ({ bySession: { ...state.bySession, [key]: status } }));
+      return status;
+    } finally {
+      unbindingSessions.delete(key);
+      advanceBindingVersion(key);
+    }
   },
 
   forgetSession: (sessionId) => {
