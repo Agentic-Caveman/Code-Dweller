@@ -656,6 +656,7 @@ mod tests {
     #[tokio::test]
     async fn api_reports_errors_inside_successful_http_responses() {
         use std::io::{Read, Write};
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
         for (http_status, code, expected) in [
             ("200 OK", "badvalue", "badvalue"),
             ("200 OK", "ratelimited", RATE_LIMIT_MARKER),
@@ -667,17 +668,26 @@ mod tests {
             let endpoint = format!("http://{}", listener.local_addr().unwrap());
             let server = std::thread::spawn(move || {
                 let (mut stream, _) = listener.accept().unwrap();
-                let mut request = [0; 4096];
-                stream.read(&mut request).unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+                let mut request = Vec::new();
+                loop {
+                    let mut chunk = [0; 4096];
+                    let count = stream.read(&mut chunk).unwrap();
+                    assert!(count > 0, "HTTP fixture closed before request headers completed");
+                    request.extend_from_slice(&chunk[..count]);
+                    assert!(request.len() <= 16 * 1024, "HTTP fixture request headers too large");
+                    if request.windows(4).any(|window| window == b"\r\n\r\n") { break; }
+                }
                 let body = format!(r#"{{"error":{{"code":"{code}","info":"Request rejected"}}}}"#);
                 write!(stream, "HTTP/1.1 {http_status}\r\nContent-Type: application/json\r\nRetry-After: 30\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+                stream.flush().unwrap();
             });
-            let result = api(&reqwest::Client::new(), &endpoint, &[]).await;
+            let result = api(&client, &endpoint, &[]).await;
             server.join().unwrap();
-            assert!(result.unwrap_err().contains(expected));
+            assert!(result.unwrap_err().contains(expected), "unexpected fixture result for {code}");
             if expected == RATE_LIMIT_MARKER {
                 // The fixture has closed its listener: a queued request must stop before connecting.
-                assert_eq!(api(&reqwest::Client::new(), &endpoint, &[]).await.unwrap_err(), RATE_LIMIT_MARKER);
+                assert_eq!(api(&client, &endpoint, &[]).await.unwrap_err(), RATE_LIMIT_MARKER);
             }
         }
         *request_gate().lock().await = RequestGate::default();
