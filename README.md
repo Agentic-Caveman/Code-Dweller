@@ -98,7 +98,7 @@ The transcript is only one surface. Sessions, agent runs, workspace state, permi
 | **An agent you can let run** | Layered permissions, protected boundaries the agent cannot talk its way past, and a secret vault that keeps credentials out of model reach. |
 | **Edits you can reverse** | Review changes per file, or undo an entire assistant turn exactly. Undo refuses rather than guessing if you have edited the files since. |
 | **Delegation with isolation** | Subagents run with least-authority profiles, optionally in their own Git worktrees, and their work is reviewed before it lands. |
-| **Any model, your hardware** | Local llama.cpp on CUDA, ROCm, SYCL, Vulkan, or CPU, plus OpenAI, Anthropic, Google, xAI, OpenRouter, NVIDIA, and subscription logins, in one loop. |
+| **Any model, your hardware** | Local llama.cpp on CUDA, ROCm, SYCL, Vulkan, or CPU, plus OpenAI, Anthropic, Google, xAI, OpenRouter, and subscription logins, in one loop. |
 | **Evidence you can query** | Every tool call lands in a durable, searchable log. Exact output stays addressable by tool-call ID even after the UI prunes it. |
 | **Flint** | A first-party agent shell that parses every command before it runs and routes every effect through the app's policy. |
 | **No built-in telemetry** | Code Dweller does not collect or report application usage analytics. Sessions and runtime records are stored locally; using hosted models or optional integrations makes the network requests those services require. |
@@ -149,7 +149,7 @@ An agent run is a real child session, not a checklist row or a detached terminal
 
 - **Local inference.** Managed llama.cpp servers with capacity-aware admission (context, parallel slots, estimated VRAM), so a busy model returns a typed capacity error rather than falling over. Runtime lanes cover CUDA, ROCm, SYCL, Vulkan, and CPU-only.
 - **Model Control Center.** Local library, a Hugging Face explorer, frontier providers, integrations, and parser settings in one place, with controls such as context length, GPU offload, batch size, and cache settings.
-- **Hosted providers.** OpenAI, ChatGPT, Cline Pass, xAI, Claude subscription, Anthropic, Google, OpenRouter, and NVIDIA, including subscription logins via OAuth kept separate from API keys.
+- **Hosted providers.** OpenAI, ChatGPT, Cline Pass, xAI, Claude subscription, Anthropic, Google, and OpenRouter, including subscription logins via OAuth kept separate from API keys.
 - **One tool loop.** Provider streams are normalized into the same text, reasoning, tool-call, and usage signals, so the workbench does not care where intelligence came from.
 - **Context that survives long sessions.** Automatic compaction keeps assistant tool calls paired with their results, and a context meter warns before you hit the wall.
 
