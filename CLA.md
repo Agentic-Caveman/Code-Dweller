@@ -52,7 +52,7 @@ The Project Owner may assign or transfer this agreement and the licenses granted
 
 ## 7. No trademark license
 
-This agreement grants no rights in the names, logos, or trademarks of the Project Owner or the Project, including **Code Dweller**, **Agentic Caveman**, and **ContentMachineShop**. Contributing does not permit you to use them except to accurately describe the origin of your Contribution.
+This agreement grants no rights in the names, logos, or trademarks of the Project Owner or the Project, including **Code Dweller** and **Agentic Caveman**. Contributing does not permit you to use them except to accurately describe the origin of your Contribution.
 
 ## 8. Disclaimer
 
