@@ -1,9 +1,21 @@
 # Contributing to Code Dweller
 
-Bug reports, feature suggestions, and design discussions are welcome. Please do not include third-party code, secrets, or other material you do not have permission to share.
+Bug reports, feature suggestions, design discussions, and code pull requests are welcome. Code Dweller's specialized PR skill can help prepare an organized contribution, but it is not required.
 
-## External code contributions are on hold
+## Submitting a code contribution
 
-Do not submit patches or code pull requests until the project publishes its Contributor License Agreement (CLA) and acceptance process. Maintainers must not merge or cherry-pick external code until the applicable agreement has been finalized and the project has recorded its acceptance by every relevant contributor or rights holder. Employer-owned contributions may require authorization from the employer.
+1. Open a pull request explaining what changed, why, and how it was tested. Keep unrelated changes out of the PR.
+2. Read the [Individual Contributor License Agreement](CLA.md). It is non-exclusive: you retain copyright in your work, while granting the Project Owner permission to use and commercially relicense eligible contributions.
+3. If the CLA bot requests your acceptance, comment on the pull request with **exactly**:
 
-The CLA is intended to preserve the option to distribute eligible contributions under both open-source and separate commercial terms. Acceptance of a pull request, a sign-off, or this policy is not a substitute for a CLA. This policy does not grant any additional rights to code or change the license terms of any release.
+   `I have read the CLA Document and I hereby sign the CLA`
+
+4. The bot records the acceptance for your GitHub account, and the CLA check passes once the contributors it recognizes have signed. You should not need to sign again for later PRs under the same CLA version. Maintainers still review and test contributions before merging.
+
+You **can open a PR before signing**. The CLA requirement is a merge check, not a prohibition on proposing changes. Bug reports, suggestions, and discussion do not require a signature.
+
+Only submit material you have the right to license. If your employer or another party owns the work, obtain authorization before signing; contact the maintainer if a separate agreement is needed. Do not include secrets, confidential code, or unlicensed third-party material.
+
+If a PR includes co-authors, identify them to the maintainer. The automated check does not verify every possible copyright holder or independently establish that a Git commit author has rights to the work.
+
+Community releases remain licensed under [AGPLv3](LICENSE). The CLA does not transfer your copyright or make your contribution proprietary by default. See [CLA.md](CLA.md) for the rights granted to the Project Owner.
