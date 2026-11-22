@@ -8,9 +8,11 @@ installation, a live receiving bot, or successful hosted end-to-end tests.
 ## Scope and principle
 
 This protocol is for issues and pull requests **to Code Dweller itself**.
-Ordinary GitHub issue submissions remain welcome. External code submissions
-are on hold; see [CONTRIBUTING.md](../CONTRIBUTING.md). There is no requirement to use
-Code Dweller or to include machine-readable metadata.
+Ordinary GitHub issues and external code pull requests are welcome; see
+[CONTRIBUTING.md](../CONTRIBUTING.md). Code contributors must accept the
+[Contributor License Agreement](../CLA.md) before their PRs can be merged,
+but they may open PRs before signing. There is no requirement to use Code
+Dweller or to include machine-readable metadata.
 
 The sending model, regardless of size or provider, reports claims in a
 predictable structure; the receiving maintainer determines what is true and
@@ -140,7 +142,10 @@ README/website marketing must describe only the gates actually passed.
    human and machine-readable description. The description must be pasted
    into that dialog, explicitly reviewed, and published with the verified
    branch. A separate native publication confirmation cannot be bypassed
-   by standing permission grants. It is not imported automatically.
+   by standing permission grants. It is not imported automatically. GitHub's
+   CLA bot checks the published PR and requests a one-time acceptance comment
+   from any unsigned contributor. `/pr` does not sign agreements or post
+   acceptance comments for contributors; signing is separate from publication.
 3. The maintainer's `.github/contribution-policy.json` is the only source
    of explicit fast-rejection rules. It initially contains **no** rules.
    A rule needs `id`, `type` (`issue` / `pull_request` / `both`),
