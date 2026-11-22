@@ -12062,7 +12062,13 @@ async fn run_allowed_tool_parts(
         .map(|(args, metadata)| (args, metadata))
         .unwrap_or((args, metadata));
     let metadata_root = metadata_working_root(paths, metadata);
-    if tool_name == "run_command" && args.get("runtime").and_then(Value::as_str).unwrap_or("flint") == "flint" {
+    if tool_name == "run_command" {
+        // Only Flint needs the agent-subprocess redirect/containment policy.
+        // PowerShell and WSL2 still need the run_command executor: allowing
+        // them to fall through to run_tool reports "No executor implemented".
+        if args.get("runtime").and_then(Value::as_str).unwrap_or("flint") != "flint" {
+            return run_command_tool_result_parts(app, paths, args, metadata, vault, flint_preflight).await;
+        }
         if let Some(command) = args.get("command").and_then(Value::as_str) {
             match crate::agent_subprocess::evaluate_agent_command(
                 metadata_origin(metadata),
@@ -22589,6 +22595,31 @@ mod tool_evidence_contract_tests {
         assert!(
             missing.is_empty(),
             "reachable tools with no executor arm: {missing:?}",
+        );
+    }
+
+    #[test]
+    fn run_command_reaches_executor_for_every_integrated_shell() {
+        // The general run_tool dispatcher has no run_command arm. The old
+        // `if tool_name == "run_command" && runtime == "flint"` guard routed
+        // PowerShell and WSL2 into its "No executor implemented" fallback.
+        // Check the actual dispatch region, not merely the tool's presence in
+        // a source file or capability list.
+        let source = include_str!("tools.rs");
+        let region = source
+            .split_once("async fn run_allowed_tool_parts(")
+            .expect("allowed-tool dispatcher exists")
+            .1
+            .split_once("// Gate reads before native handlers")
+            .expect("command dispatch precedes native tools")
+            .0;
+        assert!(
+            region.contains("if tool_name == \"run_command\" {"),
+            "run_command must enter the command executor for Flint, PowerShell and WSL2"
+        );
+        assert!(
+            region.contains("return run_command_tool_result_parts("),
+            "all selected shells must reach run_command_tool_result_parts"
         );
     }
 
