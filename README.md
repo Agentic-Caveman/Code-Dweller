@@ -322,6 +322,34 @@ cd src-tauri
 cargo test
 ```
 
+## Licensing, Contributing, and the Code Dweller Ecosystem
+
+### License
+
+Code Dweller is licensed under the **GNU Affero General Public License v3.0 (AGPLv3)**. You can use, modify, and self-host it freely under those terms.
+
+### Commercial licensing
+
+If your organization can't use AGPLv3 software, a separate commercial license is available. Contact ghost@agenticcaveman.com to discuss terms.
+
+### Contributing
+
+Contributors sign the [Individual Contributor License Agreement](./CLA.md) before a pull request can be merged. The CLA is a **license grant, not a copyright assignment**: you keep ownership of your work and can use it elsewhere. It lets the Project Owner distribute Contributions under AGPLv3 and under commercial terms, which is what makes commercial licensing possible. Contributors are not compensated for such use. See the CLA for the full terms.
+
+To sign, post this comment on your pull request:
+
+> I have read the CLA Document and I hereby sign the CLA
+
+### Code Dweller Ecosystem (planned, post-v1)
+
+A paid, curated Ecosystem catalog (Skills, Plugins, MCP integrations, and free-model configurations) is planned after v1. Code Dweller itself will always be open source and fully functional without it. You never need the subscription, or the maintainer's permission, to install any MCP server, Skill, or Plugin yourself.
+
+**What a subscription provides:** access to a hand-picked, maintained collection of Code Dweller-compatible Skills, Plugins, MCP integrations, and free-model configurations, with simplified installation, compatibility testing, and catalog updates when upstream models or services change.
+
+**Why it costs money:** maintaining the catalog means testing against provider APIs and frontier-model subscriptions, plus the ongoing development, hardware, and infrastructure behind Code Dweller. The subscription is what makes that sustainable for a solo developer.
+
+**What it funds:** subscription revenue supports the continued development of Code Dweller as a whole, not only the catalog. Improvements to the core application remain open source and available to every user, subscriber or not.
+
 ## Repository map
 
 ```text
