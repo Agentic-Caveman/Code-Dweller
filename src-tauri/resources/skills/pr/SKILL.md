@@ -45,6 +45,14 @@ an arbitrary-repository PR protocol.
    title, body, destination and branches for exact review before enabling
    publication. Do not use generic session permission to bypass a human's
    explicit publishing approval.
+7. Explain the Code Dweller Contributor License Agreement (CLA) process when
+   preparing a PR: GitHub checks contributors **after** the PR is published.
+   An unsigned contributor may open a PR; the GitHub CLA bot requests a
+   one-time acceptance comment, and the CLA check must pass before merge.
+   Contributors who already signed the current CLA version do not sign again.
+   Refer contributors to `CLA.md` and `CONTRIBUTING.md` in the destination
+   repository. Do **not** sign on a contributor's behalf, automatically post
+   the legally binding acceptance comment, or treat `/pr` as a signing flow.
 
 Ordinary GitHub PRs from any tool remain accepted into the same maintainer
 review process; the format is a fast path, not an admission requirement.
