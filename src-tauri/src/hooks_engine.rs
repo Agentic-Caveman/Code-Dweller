@@ -1354,15 +1354,15 @@ mod tests {
     #[tokio::test]
     async fn process_hook_output_limit_terminates_the_process_tree() {
         let command = shell_command(if cfg!(windows) {
-            // Keep producing until the cap wins; a finite loop can race the
-            // hook timeout when the full test bank saturates the host.
+            // Keep producing until the cap wins; increase the deadline so
+            // an oversubscribed full-suite host does not cause a false timeout.
             "for /L %i in (1,1,1000000000) do @echo xx"
         } else {
             "yes x"
         });
         let hook = process_hook(std::env::temp_dir(), command.clone());
-        let result = run_process_hook(&hook, &command, 5_000, &[], &json!({}), None, None).await;
-        assert!(matches!(result, Err(ProcessHookError::Output(_))));
+        let result = run_process_hook(&hook, &command, 20_000, &[], &json!({}), None, None).await;
+        assert!(matches!(&result, Err(ProcessHookError::Output(_))), "{result:?}");
     }
 
     #[cfg(any(windows, unix))]
