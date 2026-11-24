@@ -2,7 +2,7 @@
 // the release build pins into src-tauri/resources/msys-shim.
 //
 // The shim source and its Detours dependency are pinned by
-// docs/diagnostics/pipe-compatibility-poc/build.ts. This script only adds the
+// src-tauri/msys-shim/build.ts. This script only adds the
 // release-resource step so `tauri build` can bundle the same artifact.
 import { createHash } from "node:crypto";
 import { copyFileSync, mkdirSync, readFileSync, statSync } from "node:fs";
@@ -18,7 +18,7 @@ const built = join(root, "src-tauri/target/pipe-compatibility-poc/cdw-msys-shim.
 const resourceDir = join(root, "src-tauri/resources/msys-shim");
 const resource = join(resourceDir, "cdw-msys-shim.dll");
 
-const build = Bun.spawnSync(["bun", "run", join(root, "docs/diagnostics/pipe-compatibility-poc/build.ts")], {
+const build = Bun.spawnSync(["bun", "run", join(root, "src-tauri/msys-shim/build.ts")], {
   cwd: root,
   stdout: "pipe",
   stderr: "pipe",

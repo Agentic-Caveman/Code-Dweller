@@ -2290,6 +2290,7 @@ mod tests {
     /// The same file drives the Standalone implementation, so the two are held
     /// to one set of expectations rather than each restating them.
     #[derive(serde::Deserialize)]
+    #[cfg(code_dweller_internal_flint_oracle)]
     struct C44Fixture {
         files: std::collections::BTreeMap<String, String>,
         cases: Vec<C44Case>,
@@ -2301,6 +2302,7 @@ mod tests {
     /// same way, so the expectation is the shared contract rather than a
     /// capture from the reference.
     #[derive(serde::Deserialize)]
+    #[cfg(code_dweller_internal_flint_oracle)]
     struct C44Refusal {
         id: String,
         builtin: String,
@@ -2310,6 +2312,7 @@ mod tests {
     }
 
     #[derive(serde::Deserialize)]
+    #[cfg(code_dweller_internal_flint_oracle)]
     struct C44Case {
         id: String,
         builtin: String,
@@ -2318,18 +2321,21 @@ mod tests {
     }
 
     #[derive(serde::Deserialize)]
+    #[cfg(code_dweller_internal_flint_oracle)]
     struct C44Expected {
         status: i32,
         stdout: String,
         stderr: String,
     }
 
+    #[cfg(code_dweller_internal_flint_oracle)]
     fn c44_fixture() -> C44Fixture {
         serde_json::from_str(include_str!("../../flint-oracle/c44-cases-v1.json"))
             .expect("C44 fixture parses")
     }
 
     #[test]
+    #[cfg(code_dweller_internal_flint_oracle)]
     fn comm_and_nl_match_the_pinned_gnu_fixture() {
         let fixture = c44_fixture();
         assert!(fixture.cases.len() >= 9, "fixture lost cases");

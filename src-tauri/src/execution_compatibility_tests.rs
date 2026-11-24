@@ -37,7 +37,7 @@ fn contained_pipe_creation_shim_experiment() {
         )
         .expect("build the diagnostic DLL first");
         std::fs::copy(
-            source.join("docs/diagnostics/pipe-compatibility-poc/stdio-poc.mjs"),
+            source.join("src-tauri/msys-shim/stdio-poc.mjs"),
             fixture.repo.join("stdio-poc.mjs"),
         )
         .unwrap();

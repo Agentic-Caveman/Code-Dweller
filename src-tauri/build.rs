@@ -142,6 +142,8 @@ fn main() {
         );
         const REQUIRED_ORACLE_FILES: &[&str] = &[
             "cases-v1.json",
+            "c44-cases-v1.json",
+            "convergence-cases-v1.json",
             "corpus-v1.json",
             "observed-argv-v1.json",
             "fixture-argv-v1.json",

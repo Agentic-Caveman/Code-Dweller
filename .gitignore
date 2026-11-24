@@ -50,3 +50,18 @@ ds-bundle/
 # Exclude transient test workspaces and local-only llama installers.
 /src-tauri/.tmp*/
 /scripts/*-dev.mjs
+
+# Local research and transient release worktrees are not distribution source.
+/.v*_release_worktree/
+/.llama-*/
+/src-tauri/patches/
+/src-tauri/flint-oracle/
+/src-tauri/resources/voice-runtime/*.exe
+/scripts/benchmark-llama-async-cpu.mjs
+/scripts/flint-mine-corpus.mjs
+/scripts/flint-mine-gaps.mjs
+/scripts/bench-execution-event-fanout.mjs
+/scripts/compare-ui-lag-captures.mjs
+/scripts/promote-tested-llama-v060.mjs
+/src-tauri/resources/llama-runtime-v060-lock.json
+/src-tauri/tests/fixtures/observations/

@@ -13,7 +13,7 @@ an arbitrary-repository PR protocol.
    and recorded tool evidence available in the workspace. Explain what
    changed, why, its limits, and what actually passed or failed. Never
    fabricate tests, references or reproducibility.
-2. Use `docs/contribution-protocol.md` if available: prepare human Markdown
+2. Prepare human Markdown
    followed by optional `code-dweller.contribution/v1` JSON with
    `type: "pull_request"`. Explicitly mark unknown values and distinguish
    sender claims from independently verified evidence.

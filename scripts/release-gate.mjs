@@ -436,7 +436,7 @@ async function certifyCuratedInference() {
     "Incomplete optional inference configuration. To request the full 15-model check, " +
     "Set CDW_CURATED_INFERENCE_MANIFEST, CDW_CURATED_INFERENCE_RUNTIME_ROOT, " +
     "CDW_CURATED_INFERENCE_MAX_MODEL_GIB, CDW_CURATED_INFERENCE_MAX_TOTAL_HASH_GIB, " +
-    "CDW_CURATED_INFERENCE_WALL_MINUTES. See docs/MCC_GGUF_RUNTIME_COMPATIBILITY.md");
+    "CDW_CURATED_INFERENCE_WALL_MINUTES. See scripts/certify-curated-inference.mjs");
   for (const [key, value, limit] of [
     ["MAX_MODEL_GIB", maxModelGiB, 8192],
     ["MAX_TOTAL_HASH_GIB", maxTotalHashGiB, 65536],

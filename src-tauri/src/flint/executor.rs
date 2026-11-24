@@ -3000,17 +3000,30 @@ mod tests {
     /// tests below grade against the same vocabulary and must reach the same
     /// code, or a divergence could be named one way by the projection run and
     /// another way by the surrogate proof.
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::collections::BTreeMap;
+    #[cfg(code_dweller_internal_flint_oracle)]
+    use std::collections::BTreeSet;
+    #[cfg(code_dweller_internal_flint_oracle)]
     use std::path::Component;
+    #[cfg(code_dweller_internal_flint_oracle)]
     const TAXONOMY_VERSION: u64 = 1;
+    #[cfg(code_dweller_internal_flint_oracle)]
     const AXIS_FIXTURE_CONTRACT: &str = "fixture_contract";
+    #[cfg(code_dweller_internal_flint_oracle)]
     const AXIS_INVOCATION_IDENTITY: &str = "invocation_identity";
+    #[cfg(code_dweller_internal_flint_oracle)]
     const AXIS_RESULT_CLASS: &str = "result_class";
+    #[cfg(code_dweller_internal_flint_oracle)]
     const AXIS_SHELL_STATUS: &str = "shell_status";
+    #[cfg(code_dweller_internal_flint_oracle)]
     const AXIS_STDOUT_BYTES: &str = "stdout_bytes";
+    #[cfg(code_dweller_internal_flint_oracle)]
     const AXIS_STDERR_BYTES: &str = "stderr_bytes";
+    #[cfg(code_dweller_internal_flint_oracle)]
     const AXIS_FILE_BYTES: &str = "file_bytes";
+    #[cfg(code_dweller_internal_flint_oracle)]
     const AXIS_ARCHIVE_BYTES: &str = "archive_bytes";
+    #[cfg(code_dweller_internal_flint_oracle)]
     const REQUIRED_AXES: [&str; 8] = [
         AXIS_FIXTURE_CONTRACT,
         AXIS_INVOCATION_IDENTITY,
@@ -3022,10 +3035,12 @@ mod tests {
         AXIS_ARCHIVE_BYTES,
     ];
 
+    #[cfg(code_dweller_internal_flint_oracle)]
     struct Taxonomy {
         codes: std::collections::BTreeSet<String>,
     }
 
+    #[cfg(code_dweller_internal_flint_oracle)]
     impl Taxonomy {
         fn load(bank: &serde_json::Value) -> Self {
             let block = &bank["mismatchTaxonomy"];
@@ -3058,12 +3073,14 @@ mod tests {
 
     /// One classified divergence. `code` is always drawn from the fixture
     /// taxonomy via `Taxonomy::axis`, never written literally at a call site.
+    #[cfg(code_dweller_internal_flint_oracle)]
     struct Mismatch {
         case_id: String,
         code: &'static str,
         detail: String,
     }
 
+    #[cfg(code_dweller_internal_flint_oracle)]
     impl Mismatch {
         fn new(case_id: &str, code: &'static str, detail: impl Into<String>) -> Self {
             Mismatch { case_id: case_id.to_string(), code, detail: detail.into() }
@@ -3072,6 +3089,7 @@ mod tests {
 
     /// One report shape for both repositories, so the same divergence reads the
     /// same way whichever side observed it.
+    #[cfg(code_dweller_internal_flint_oracle)]
     fn report(mismatches: &[Mismatch]) -> String {
         let lines = mismatches.iter()
             .map(|mismatch| format!("  {} [{}] {}", mismatch.case_id, mismatch.code, mismatch.detail))
@@ -3080,10 +3098,12 @@ mod tests {
             mismatches.len())
     }
 
+    #[cfg(code_dweller_internal_flint_oracle)]
     fn is_safe_relative(raw: &str) -> bool {
         let path = Path::new(raw);
         !path.as_os_str().is_empty() && path.components().all(|part| matches!(part, Component::Normal(_)))
     }
+    #[cfg(code_dweller_internal_flint_oracle)]
     fn safe_relative(raw: &str) -> &Path {
         let path = Path::new(raw);
         assert!(is_safe_relative(raw), "fixture_contract: unsafe fixture path: {raw}");
@@ -3094,12 +3114,15 @@ mod tests {
     /// meaningful pinned values -- a refusal pins no steer kind and no shell
     /// status -- so treating null as absent would make the pre-flight reject
     /// every refusal case in the fixture.
+    #[cfg(code_dweller_internal_flint_oracle)]
     fn present(value: &serde_json::Value, key: &str) -> bool {
         value.get(key).is_some()
     }
+    #[cfg(code_dweller_internal_flint_oracle)]
     fn text<'a>(value: &'a serde_json::Value, key: &str) -> &'a str {
         value[key].as_str().unwrap_or_else(|| panic!("fixture_contract: missing {key}: {value}"))
     }
+    #[cfg(code_dweller_internal_flint_oracle)]
     fn fixture_bytes(file: &serde_json::Value) -> Vec<u8> {
         if let Some(bytes) = file["contentBytes"].as_array() {
             bytes.iter().map(|byte| u8::try_from(byte.as_u64().unwrap()).unwrap()).collect()
@@ -3107,18 +3130,21 @@ mod tests {
             file["contentUtf8"].as_str().unwrap().as_bytes().to_vec()
         }
     }
+    #[cfg(code_dweller_internal_flint_oracle)]
     fn tar_octal(field: &[u8]) -> u64 {
         let value = std::str::from_utf8(field).unwrap().trim_matches('\0').trim();
         if value.is_empty() { 0 } else { u64::from_str_radix(value, 8).unwrap() }
     }
     /// Rendered lossily but always with a length, so a divergence caused by
     /// invalid UTF-8 cannot hide behind a replacement character.
+    #[cfg(code_dweller_internal_flint_oracle)]
     fn render_bytes(bytes: &[u8]) -> String {
         format!("{} byte(s) {:?}", bytes.len(), String::from_utf8_lossy(bytes))
     }
     /// Grade the deterministic-archive profile. Returns every divergence
     /// rather than asserting on the first, so a re-encoded archive reports
     /// all of its metadata drift in one classified line set.
+    #[cfg(code_dweller_internal_flint_oracle)]
     fn grade_archive(workspace: &Path, profile: &serde_json::Value, id: &str, axis: &'static str) -> Vec<Mismatch> {
         let mut out = Vec::new();
         let archive = match std::fs::read(workspace.join(safe_relative(text(profile, "output")))) {
@@ -3169,6 +3195,7 @@ mod tests {
     /// What one adapter observed for a literal invocation, normalized so the
     /// grading rules below read identically on both sides even though the two
     /// runtimes return unrelated result types.
+    #[cfg(code_dweller_internal_flint_oracle)]
     struct Observation {
         completed: bool,
         result_class: String,
@@ -3182,6 +3209,7 @@ mod tests {
     /// diverged is returned and classified, instead of panicking on the first
     /// -- so a single run reports the whole divergence under the shared
     /// vocabulary rather than one bespoke assertion message.
+    #[cfg(code_dweller_internal_flint_oracle)]
     fn grade(case: &serde_json::Value, observed: &Observation, taxonomy: &Taxonomy) -> Vec<Mismatch> {
         let id = text(case, "id");
         let script = text(&case["invocation"], "script");
@@ -3227,6 +3255,7 @@ mod tests {
 
     /// Expected final-file bytes, graded independently of the outcome axes so
     /// a missing or rewritten file is named even when the run also refused.
+    #[cfg(code_dweller_internal_flint_oracle)]
     fn grade_files(workspace: &Path, case: &serde_json::Value, taxonomy: &Taxonomy) -> Vec<Mismatch> {
         let id = text(case, "id");
         let script = text(&case["invocation"], "script");
@@ -3245,6 +3274,7 @@ mod tests {
         out
     }
 
+    #[cfg(code_dweller_internal_flint_oracle)]
     fn preflight_fixture(bank: &serde_json::Value, taxonomy: &Taxonomy) -> (Vec<Mismatch>, BTreeSet<String>, BTreeSet<String>) {
         let contract = taxonomy.axis(AXIS_FIXTURE_CONTRACT);
         let identity = taxonomy.axis(AXIS_INVOCATION_IDENTITY);
@@ -3353,6 +3383,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(code_dweller_internal_flint_oracle)]
     fn t01_exact_safe_cases_run_through_embedded_flint() {
         let bank: serde_json::Value = serde_json::from_str(
             include_str!("../../flint-oracle/convergence-cases-v1.json"),
@@ -3499,6 +3530,7 @@ mod tests {
     ///    indistinguishable and report no mismatch at all, so the second half
     ///    goes green exactly when grading has collapsed onto the label.
     #[test]
+    #[cfg(code_dweller_internal_flint_oracle)]
     fn t02_same_inventory_key_never_collapses_two_distinct_scripts() {
         use std::collections::BTreeMap;
         let bank: serde_json::Value = serde_json::from_str(
@@ -3579,6 +3611,7 @@ mod tests {
     /// the fixture and this adapter disagree; this test states the vocabulary in
     /// full so a rename shows up as a named diff rather than a version bump.
     #[test]
+    #[cfg(code_dweller_internal_flint_oracle)]
     fn t02_mismatch_taxonomy_is_the_shared_vocabulary() {
         let bank: serde_json::Value = serde_json::from_str(
             include_str!("../../flint-oracle/convergence-cases-v1.json"),

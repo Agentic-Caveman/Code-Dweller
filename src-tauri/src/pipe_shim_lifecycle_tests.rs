@@ -503,11 +503,11 @@ fn pipe_shim_stage_artifacts(
     let dll = fixture.repo.join("pipe-compat.dll");
     let script = fixture.repo.join("stdio-poc.mjs");
     std::fs::copy(artifact_root.join("pipe-compat-probe.exe"), &driver)
-        .expect("build the diagnostic pipe driver first with bun run docs/diagnostics/pipe-compatibility-poc/build.ts");
+        .expect("build the diagnostic pipe driver first with bun run src-tauri/msys-shim/build.ts");
     std::fs::copy(artifact_root.join("pipe-compat.dll"), &dll)
         .expect("copy diagnostic pipe DLL into the fixture workspace");
     std::fs::copy(
-        source.join("docs/diagnostics/pipe-compatibility-poc/stdio-poc.mjs"),
+        source.join("src-tauri/msys-shim/stdio-poc.mjs"),
         &script,
     )
     .expect("copy pipe-shim Bun probe script");

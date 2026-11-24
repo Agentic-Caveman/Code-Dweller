@@ -121,7 +121,7 @@ fn pipe_shim_stage_artifacts_without_reconciliation(
     std::fs::copy(artifact.join("pipe-compat-probe.exe"), &driver).unwrap();
     std::fs::copy(artifact.join("pipe-compat.dll"), &dll).unwrap();
     std::fs::copy(
-        source.join("docs/diagnostics/pipe-compatibility-poc/stdio-poc.mjs"),
+        source.join("src-tauri/msys-shim/stdio-poc.mjs"),
         &script,
     )
     .unwrap();

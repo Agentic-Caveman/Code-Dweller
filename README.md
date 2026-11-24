@@ -1,9 +1,9 @@
 <p align="center">
-  <img src="docs/assets/readme/code-dweller-logo.png" alt="Code Dweller" width="420" />
+  <img src="assets/readme/code-dweller-logo.png" alt="Code Dweller" width="420" />
 </p>
 
 <p align="center">
-  <img src="docs/assets/readme/code-dweller-wordmark.png" alt="Code Dweller" width="420" />
+  <img src="assets/readme/code-dweller-wordmark.png" alt="Code Dweller" width="420" />
 </p>
 
 <p align="center">
@@ -41,7 +41,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/assets/readme/code-dweller-tauri.png" alt="Code Dweller desktop workbench showing repository state, agent tool execution, run review, and a Git diff" width="100%" />
+  <img src="assets/readme/code-dweller-tauri.png" alt="Code Dweller desktop workbench showing repository state, agent tool execution, run review, and a Git diff" width="100%" />
 </p>
 
 <p align="center">
@@ -51,13 +51,13 @@
 ### See Code Dweller in action
 
 <p align="center">
-  <a href="docs/assets/readme/code-dweller-showcase-v3.mp4">
-    <img src="docs/assets/readme/code-dweller-showcase-poster.jpg" alt="Play the one-minute Code Dweller product showcase" width="100%" />
+  <a href="assets/readme/code-dweller-showcase-v3.mp4">
+    <img src="assets/readme/code-dweller-showcase-poster.jpg" alt="Play the one-minute Code Dweller product showcase" width="100%" />
   </a>
 </p>
 
 <p align="center">
-  <a href="docs/assets/readme/code-dweller-showcase-v3.mp4"><strong>Watch the 60-second product showcase (MP4)</strong></a>
+  <a href="assets/readme/code-dweller-showcase-v3.mp4"><strong>Watch the 60-second product showcase (MP4)</strong></a>
 </p>
 
 <p align="center">
@@ -360,8 +360,8 @@ A paid, curated Ecosystem catalog (Skills, Plugins, MCP integrations, and free-m
 ├── tests/                       Bun contract and regression tests
 ├── the_cave/                    Agent artifact workspace, created in the
 │                                project root the first time the app runs
-├── docs/assets/readme/          Existing brand assets, screenshot, and video tour
-└── scripts/                     Repository maintenance and corpus tooling
+├── assets/readme/          Existing brand assets, screenshot, and video tour
+└── scripts/                     Application build, test, and release tooling
 ```
 
 ## Design principles
@@ -375,7 +375,7 @@ A paid, curated Ecosystem catalog (Skills, Plugins, MCP integrations, and free-m
 ---
 
 <p align="center">
-  <img src="docs/assets/readme/code-dweller-wordmark.png" alt="Code Dweller" width="560" /><br />
+  <img src="assets/readme/code-dweller-wordmark.png" alt="Code Dweller" width="560" /><br />
   <strong>Your models can already talk.</strong><br />
   Code Dweller gives them somewhere to live.
 </p>

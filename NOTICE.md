@@ -24,20 +24,19 @@ attribution is shown to users in-app as curated dependency cards
 
 ## llama.cpp (patched build, self-hosted)
 
-Code Dweller's local model runtime is a patched build of
+Code Dweller distributes patched builds of
 [llama.cpp](https://github.com/ggml-org/llama.cpp) by ggml-org and
-contributors (build base: upstream `master` at `9d57ce4`, 2026-08-14),
-distributed from Code Dweller's own
-download server because the patch has no canonical registry. The patch
-(KV-cache reuse) is published in this repository at
-`src-tauri/patches/llama-kv-cache-reuse.patch`.
+contributors through its [runtime download service](https://dl.agenticcaveman.com).
+Each supported backend's runtime manifest identifies its upstream version and
+commit and includes the corresponding MIT license as `LICENSE.llama.cpp.txt`.
+Code Dweller downloads and verifies the notice alongside the runtime binaries.
 
 llama.cpp is used under the MIT License:
 
 ```
 MIT License
 
-Copyright (c) 2023-2024 The ggml authors
+Copyright (c) 2023-2026 The ggml authors
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal

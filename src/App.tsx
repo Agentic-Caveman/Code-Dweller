@@ -286,7 +286,7 @@ import { LogsWorkspace } from "./components/LogsWorkspace";
 import { ActiveModelIndicator, shortModelId } from "./components/ActiveModelIndicator";
 import { ProviderLogo } from "./components/model/ProviderLogo";
 import newSessionCaveLogo from "./assets/new-session-cave-feathered.png";
-import emptyChatWordmark from "../docs/assets/readme/code-dweller-wordmark.png";
+import emptyChatWordmark from "../assets/readme/code-dweller-wordmark.png";
 import { useModelPresentation, activeModelLogo } from "./models/modelPresentation";
 import { ModelControlCenter, MODEL_CONTROL_TAB_EVENT, type ModelControlIntegrationSectionId } from "./components/ModelControlCenter";
 import { ComposerModelPicker, type ComposerModelRole } from "./components/chat/ComposerModelPicker";

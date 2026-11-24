@@ -3,7 +3,7 @@ import { join, resolve } from 'node:path';
 import { mkdirSync, writeFileSync } from 'node:fs';
 
 if (process.platform !== 'win32') throw new Error('This diagnostic requires Windows and MSVC x64 build tools');
-const repo = resolve(import.meta.dir, '../../..');
+const repo = resolve(import.meta.dir, '../..');
 const output = join(repo, 'src-tauri/target/pipe-compatibility-poc');
 const detours = join(output, 'detours');
 const revision = 'e4bfd6b03e50de46b47abfbd1e46b384f0c5f833';

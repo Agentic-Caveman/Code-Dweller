@@ -987,11 +987,9 @@ fn install_manifest_inner(
         }
     }
 
-    // New patched runtimes carry their exact source and MIT notice AS A
-    // VERIFIED manifest file. Never overwrite that file with the old static
-    // b10868-era notice: doing so changed the composite artifact hash after
-    // installation and mislabeled the running binary's source provenance.
-    // Old manifests that did not supply a notice still get the legacy one.
+    // Published runtime manifests carry a verified MIT license file.
+    // Preserve its exact bytes and use a fallback only for legacy manifests
+    // that lack the license. The manifest supplies the runtime's provenance.
     if matches!(component, ManifestComponent::LlamaRuntime) {
         ensure_llama_license_notice(&dir)?;
     }
@@ -1158,13 +1156,12 @@ fn io_error(error: std::io::Error) -> CommandError {
     CommandError::ModelControlFailed(format!("deps io: {error}"))
 }
 
-/// Written next to the installed llama runtime DLLs. These binaries are a
-/// patched llama.cpp build (see `src-tauri/patches/`), distributed under MIT.
+/// Fallback MIT notice for legacy llama.cpp runtime manifests without a license.
+/// Current published manifests provide their own verified license file.
 const LLAMA_CPP_LICENSE_NOTICE: &str = "\
-This directory contains a patched build of llama.cpp
-(https://github.com/ggml-org/llama.cpp), base commit 9d57ce4, modified with the
-Code Dweller KV-cache-reuse patch (published in the Code Dweller repository
-at src-tauri/patches/llama-kv-cache-reuse.patch).
+This directory contains llama.cpp (https://github.com/ggml-org/llama.cpp),
+distributed by Code Dweller under the MIT License. Runtime source identity is
+recorded separately by the distribution manifest when available.
 
 MIT License
 
@@ -1281,7 +1278,7 @@ pub const ATTRIBUTIONS: &[DepAttribution] = &[
     DepAttribution {
         component: "llama-runtime",
         name: "llama.cpp (Code Dweller patched build)",
-        author: "ggml-org + Code Dweller KV-cache patch",
+        author: "ggml-org and contributors; Code Dweller modifications",
         repo_url: "https://github.com/ggml-org/llama.cpp",
         sponsor_url: None,
         source_kind: "self-hosted",
@@ -1996,15 +1993,15 @@ mod tests {
     fn a_manifest_provided_llama_source_license_is_never_overwritten() {
         let root = tempfile::tempdir().unwrap();
         let license = root.path().join("LICENSE.llama.cpp.txt");
-        fs::write(&license, "Pinned v0.6.0 Oct 7 build and exact source attribution").unwrap();
+        fs::write(&license, "Manifest-provided license and attribution").unwrap();
         super::ensure_llama_license_notice(root.path()).unwrap();
         assert_eq!(
             fs::read_to_string(&license).unwrap(),
-            "Pinned v0.6.0 Oct 7 build and exact source attribution"
+            "Manifest-provided license and attribution"
         );
 
         // Legacy manifests without a licence still meet the MIT notice
-        // requirement; they must not retroactively claim v0.6.0 provenance.
+        // requirement; the fallback must not assert a specific upstream version.
         fs::remove_file(&license).unwrap();
         super::ensure_llama_license_notice(root.path()).unwrap();
         assert_eq!(fs::read_to_string(&license).unwrap(), super::LLAMA_CPP_LICENSE_NOTICE);

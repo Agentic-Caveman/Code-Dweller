@@ -13,8 +13,7 @@ issue generator. The user may be reporting a bug or proposing a feature.
    command outcomes and reproduction steps only if accessible. Never invent
    tests, environment, commits, outcomes or evidence. Differentiate observed
    facts, model inference and requests.
-2. Follow `docs/contribution-protocol.md` when available. Create a short
-   human-readable Markdown report and the optional versioned JSON companion
+2. Create a short human-readable Markdown report and the optional versioned JSON companion
    described by `code-dweller.contribution/v1`. Explicitly mark unknown
    fields null / not run. Do not put source code or raw logs in the report just
    to make the metadata look complete.
