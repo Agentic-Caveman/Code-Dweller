@@ -25,7 +25,7 @@ import {
 } from "../ipc/modelControl";
 import type { ExplorerSort } from "../components/mcc/explorerViews";
 
-export type ModelControlTab = "Local" | "Explorer" | "Frontier" | "Integrations" | "Parser";
+export type ModelControlTab = "Local" | "Explorer" | "Frontier" | "Integrations" | "Optimization";
 import { loadModelProfile, saveModelProfile } from "../ipc/modelProfiles";
 import {
   getSidecarStatus,
@@ -73,8 +73,8 @@ interface ModelControlStore {
   updateProfile: (patch: Partial<ModelProfile>) => void;
   setOffloadLayers: (layers: number) => void;
   setTensorSplitText: (value: string) => void;
-  loadSelectedModel: (sessionId: string | null) => Promise<SidecarStatus>;
-  reloadSelectedModel: (sessionId: string | null, policy?: ReloadPolicy) => Promise<ReloadDisposition>;
+  loadSelectedModel: (sessionId: string | null, profileSnapshot?: ModelProfile, loadOperationId?: string) => Promise<SidecarStatus>;
+  reloadSelectedModel: (sessionId: string | null, policy?: ReloadPolicy, profileSnapshot?: ModelProfile, loadOperationId?: string) => Promise<ReloadDisposition>;
   /** Runs currently blocking a graceful eject, surfaced by the last attempt. */
   activeRuns: ActiveInferenceRun[];
   ejectBlocked: boolean;
@@ -95,6 +95,7 @@ interface ModelControlStore {
   searchExplorer: (query?: string, fitVramOnly?: boolean, append?: boolean) => Promise<HuggingFaceExplorerResult[]>;
   loadGgufFiles: (modelId: string, hfRepo: string) => Promise<void>;
   loadModelCard: (hfRepo: string) => Promise<void>;
+  invalidateExplorerAccess: () => void;
   selectExplorerModel: (modelId: string | null) => void;
   setExplorerSort: (sort: ExplorerSort) => void;
   loadLogo: (key: string, org: string, provider?: string, family?: string) => Promise<void>;
@@ -171,6 +172,7 @@ function profileForLaunch(profile: ModelProfile, gpuCount: number): ModelProfile
   const kv = resolveKvContext(profile);
   const launchProfile: ModelProfile = {
     ...profile,
+    fitTarget: profile.gpuLayersMode === "adaptive" ? 0 : profile.fitTarget ?? 0,
     kvMode: kv.mode,
     parallel: kv.parallel,
     parallelSlots: undefined,
@@ -187,34 +189,49 @@ function profileForLaunch(profile: ModelProfile, gpuCount: number): ModelProfile
 // Auto-persist: every profile mutation is written to disk immediately.
 // A short debounce (300 ms) batches rapid slider drags into a single write.
 // ---------------------------------------------------------------------------
-let autoPersistTimer: ReturnType<typeof setTimeout> | null = null;
+// A delayed write owns the model/profile that scheduled it, not whatever
+// happens to be selected when the timer expires. Serialize writes per model.
+let selectionEpoch = 0;
+const pendingProfiles = new Map<string, { profile: ModelProfile; timer: ReturnType<typeof setTimeout> }>();
+const profileWrites = new Map<string, Promise<void>>();
 
 function scheduleAutoPersist(): void {
-  if (autoPersistTimer !== null) clearTimeout(autoPersistTimer);
-  autoPersistTimer = setTimeout(() => {
-    autoPersistTimer = null;
-    const s = useModelControlStore.getState();
-    const { selectedModelId } = s;
-    if (!selectedModelId) return;
-    const profileSnapshot = s.profile;
-    const cleanProfile = profileForDetectedHardware(profileSnapshot, detectedGpus(s.state));
-    saveModelProfile(selectedModelId, cleanProfile)
-      .then((result) => {
-        // Only apply Rust-normalized values if neither the model nor the
-        // profile object has changed since this timer fired.
-        useModelControlStore.setState((cur) => {
-          if (cur.selectedModelId !== selectedModelId || cur.profile !== profileSnapshot) return {};
-          return { profile: result.profile };
-        });
-      })
-      .catch(() => undefined);
+  const s = useModelControlStore.getState();
+  const modelId = s.selectedModelId;
+  if (!modelId) return;
+  const profileSnapshot = s.profile;
+  const pending = pendingProfiles.get(modelId);
+  if (pending) clearTimeout(pending.timer);
+  const timer = setTimeout(() => {
+    const previous = profileWrites.get(modelId) ?? Promise.resolve();
+    const write = previous.catch(() => undefined).then(async () => {
+      const cleanProfile = profileForDetectedHardware(profileSnapshot, detectedGpus(useModelControlStore.getState().state));
+      const result = await saveModelProfile(modelId, cleanProfile);
+      useModelControlStore.setState(cur => {
+        if (cur.selectedModelId !== modelId || cur.profile !== profileSnapshot) return {};
+        return { profile: result.profile };
+      });
+    }).catch(() => undefined).finally(() => {
+      if (pendingProfiles.get(modelId)?.profile === profileSnapshot) pendingProfiles.delete(modelId);
+      if (profileWrites.get(modelId) === write) profileWrites.delete(modelId);
+    });
+    profileWrites.set(modelId, write);
   }, 300);
+  pendingProfiles.set(modelId, { profile: profileSnapshot, timer });
+}
+
+async function readSelectedProfile(modelId: string): Promise<ModelProfile> {
+  const pending = pendingProfiles.get(modelId);
+  if (pending) return pending.profile;
+  const raw = await loadModelProfile(modelId).catch(() => null);
+  return pendingProfiles.get(modelId)?.profile ?? profileOrDefault(raw);
 }
 
 // Guards a single app-lifetime subscription to the download-progress event so
 // re-mounting the Explorer tab does not stack duplicate listeners.
 let downloadListenerStarted = false;
 let explorerSearchRequestId = 0;
+let explorerAccessEpoch = 0;
 
 const LAST_SELECTED_MODEL_KEY = "cd.mcc.lastSelectedModel";
 
@@ -289,26 +306,34 @@ export const useModelControlStore = create<ModelControlStore>((set, get) => ({
     const selected = existingSelected && nextState.models.some((model) => model.id === existingSelected)
       ? existingSelected
       : pickDefaultModel(nextState);
-    let profile = get().profile;
+    const epoch = selectionEpoch;
+    const snapshot = get().profile;
+    let profile = snapshot;
     if (selected && selected !== existingSelected) {
-      const raw = await loadModelProfile(selected).catch(() => null);
-      profile = profileForDetectedHardware(profileOrDefault(raw), nextState.hardware.gpus);
-    } else {
-      profile = profileForDetectedHardware(profile, nextState.hardware.gpus);
+      profile = await readSelectedProfile(selected);
     }
+    // A polling refresh must never overwrite a newer selection or editor
+    // revision with a profile loaded before that change.
+    const current = get();
+    const canApplySelection = epoch === selectionEpoch && current.selectedModelId === existingSelected
+      && current.profile === snapshot;
     set({
       state: nextState,
-      selectedModelId: selected,
-      profile,
-      explorerResults: get().explorerResults.length > 0 ? get().explorerResults : nextState.explorerResults,
+      ...(canApplySelection ? { selectedModelId: selected,
+        profile: profileForDetectedHardware(profile, nextState.hardware.gpus) } : {}),
+      explorerResults: current.explorerResults.length > 0 ? current.explorerResults : nextState.explorerResults,
       error: null });
     return nextState;
   },
 
   selectModel: async (modelId) => {
-    const gpus = detectedGpus(get().state);
-    const raw = await loadModelProfile(modelId).catch(() => null);
-    const profile = profileForDetectedHardware(profileOrDefault(raw), gpus);
+    const epoch = ++selectionEpoch;
+    // Re-clicking the current model must not re-read a stale disk snapshot
+    // and replace unsaved edits while the user is preparing a load.
+    if (get().selectedModelId === modelId) return;
+    const raw = await readSelectedProfile(modelId);
+    if (epoch !== selectionEpoch) return;
+    const profile = profileForDetectedHardware(raw, detectedGpus(get().state));
     rememberSelectedModel(modelId);
     set({ selectedModelId: modelId, profile, error: null, statusMessage: "Profile loaded" });
   },
@@ -334,17 +359,17 @@ export const useModelControlStore = create<ModelControlStore>((set, get) => ({
     scheduleAutoPersist();
   },
 
-  loadSelectedModel: async (sessionId) => {
+  loadSelectedModel: async (sessionId, profileSnapshot = get().profile, loadOperationId) => {
     const selected = get().selectedModelId;
     if (!selected) throw new Error("No model selected.");
     const gpuCount = detectedGpuCount(get().state);
-    const error = tensorSplitLaunchError(get().profile, gpuCount);
+    const error = tensorSplitLaunchError(profileSnapshot, gpuCount);
     if (error) {
       set({ error });
       throw new Error(error);
     }
     try {
-      const launchProfile = profileForLaunch(get().profile, gpuCount);
+      const launchProfile = profileForLaunch(profileSnapshot, gpuCount);
       // The MCC supplies null for residency only. Session pickers supply the
       // owner id to select that same model for one chat. In either case the
       // backend reuses an already-resident server or allocates a new one;
@@ -353,6 +378,7 @@ export const useModelControlStore = create<ModelControlStore>((set, get) => ({
         selected,
         launchProfile,
         sessionId ?? null,
+        loadOperationId,
       );
       set({ statusMessage: "Model loaded", error: null });
       return status;
@@ -418,7 +444,7 @@ export const useModelControlStore = create<ModelControlStore>((set, get) => ({
     await get().refresh(true);
   },
 
-  reloadSelectedModel: async (sessionId, policy = "afterCompletion") => {
+  reloadSelectedModel: async (sessionId, policy = "afterCompletion", profileSnapshot = get().profile, loadOperationId) => {
     const selected = get().selectedModelId;
     if (!selected) throw new Error("No model selected.");
     try {
@@ -431,10 +457,11 @@ export const useModelControlStore = create<ModelControlStore>((set, get) => ({
       );
       const disposition = await reloadModel(
         selected,
-        profileForLaunch(get().profile, gpuCount),
+        profileForLaunch(profileSnapshot, gpuCount),
         policy,
         resident?.serverId ?? "primary",
         sessionId,
+        loadOperationId,
       );
       if (!disposition.reloaded || !disposition.status) {
         const affected = disposition.affectedRuns.map((run) => run.requestId).join(", ");
@@ -446,7 +473,11 @@ export const useModelControlStore = create<ModelControlStore>((set, get) => ({
       return disposition;
     } catch (reloadError) {
       const message = describeError(reloadError);
-      set({ error: message });
+      if (message.includes("Model load cancelled")) {
+        set({ statusMessage: "Model load cancelled", error: null });
+      } else {
+        set({ error: message });
+      }
       throw reloadError;
     } finally {
       await get().refresh(true);
@@ -563,17 +594,26 @@ export const useModelControlStore = create<ModelControlStore>((set, get) => ({
     }
   },
 
+  invalidateExplorerAccess: () => {
+    // Never reuse content or pending results authorized under a prior account.
+    explorerAccessEpoch++;
+    set({ explorerFiles: {}, explorerFileLoading: {}, explorerFileErrors: {}, explorerCards: {}, explorerCardLoading: {} });
+  },
+
   loadGgufFiles: async (modelId, hfRepo) => {
     if (get().explorerFiles[modelId] || get().explorerFileLoading[modelId]) return;
+    const epoch = explorerAccessEpoch;
     set((state) => ({
       explorerFileLoading: { ...state.explorerFileLoading, [modelId]: true },
       explorerFileErrors: { ...state.explorerFileErrors, [modelId]: null } }));
     try {
       const files = await listGgufFiles(hfRepo);
+      if (epoch !== explorerAccessEpoch) return;
       set((state) => ({
         explorerFiles: { ...state.explorerFiles, [modelId]: files },
         explorerFileLoading: { ...state.explorerFileLoading, [modelId]: false } }));
     } catch (error) {
+      if (epoch !== explorerAccessEpoch) return;
       set((state) => ({
         explorerFileLoading: { ...state.explorerFileLoading, [modelId]: false },
         explorerFileErrors: {
@@ -585,13 +625,16 @@ export const useModelControlStore = create<ModelControlStore>((set, get) => ({
   loadModelCard: async (hfRepo) => {
     const store = get();
     if (store.explorerCards[hfRepo] || store.explorerCardLoading[hfRepo]) return;
+    const epoch = explorerAccessEpoch;
     set((state) => ({ explorerCardLoading: { ...state.explorerCardLoading, [hfRepo]: true } }));
     try {
       const card = await getModelCard(hfRepo);
+      if (epoch !== explorerAccessEpoch) return;
       set((state) => ({
         explorerCards: { ...state.explorerCards, [hfRepo]: card },
         explorerCardLoading: { ...state.explorerCardLoading, [hfRepo]: false } }));
     } catch {
+      if (epoch !== explorerAccessEpoch) return;
       // The card is extra detail, never the thing itself — a repo with no
       // reachable card still lists, selects and downloads.
       set((state) => ({ explorerCardLoading: { ...state.explorerCardLoading, [hfRepo]: false } }));

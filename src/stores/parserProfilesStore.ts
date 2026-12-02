@@ -3,6 +3,7 @@ import {
   parserProfilesGet,
   parserProfilesList,
   parserProfilesReset,
+  parserProfilesQualifyReplay,
   parserProfilesSetEnabled,
   type ParserProfile,
 } from "../ipc/parserProfiles";
@@ -23,6 +24,7 @@ interface ParserProfilesStore {
   select: (profileKey: string | null) => Promise<void>;
   setEnabled: (profileKey: string, enabled: boolean) => Promise<void>;
   reset: (profileKey: string) => Promise<void>;
+  qualifyReplay: (profileKey: string) => Promise<void>;
 }
 
 export const useParserProfilesStore = create<ParserProfilesStore>((set, get) => ({
@@ -36,7 +38,10 @@ export const useParserProfilesStore = create<ParserProfilesStore>((set, get) => 
     set({ loading: true, error: null });
     try {
       const result = await parserProfilesList();
-      const selectedProfileKey = get().selectedProfileKey ?? result.profiles[0]?.profileKey ?? null;
+      const currentKey = get().selectedProfileKey;
+      const selectedProfileKey = result.profiles.some((profile) => profile.profileKey === currentKey)
+        ? currentKey
+        : result.profiles[0]?.profileKey ?? null;
       set({
         profiles: result.profiles,
         storePath: result.storePath,
@@ -50,13 +55,14 @@ export const useParserProfilesStore = create<ParserProfilesStore>((set, get) => 
     }
   },
   select: async (profileKey) => {
-    set({ selectedProfileKey: profileKey });
+    set((state) => ({ selectedProfileKey: profileKey, detail: state.detail?.profileKey === profileKey ? state.detail : null }));
     if (!profileKey) {
       set({ detail: null });
       return;
     }
     try {
-      set({ detail: await parserProfilesGet(profileKey), error: null });
+      const detail = await parserProfilesGet(profileKey);
+      if (get().selectedProfileKey === profileKey) set({ detail, error: null });
     } catch (error) {
       set({ error: errorText(error) });
     }
@@ -64,7 +70,7 @@ export const useParserProfilesStore = create<ParserProfilesStore>((set, get) => 
   setEnabled: async (profileKey, enabled) => {
     try {
       const profile = await parserProfilesSetEnabled(profileKey, enabled);
-      set({ detail: profile, error: null });
+      if (get().selectedProfileKey === profileKey) set({ detail: profile, error: null });
       await get().load();
     } catch (error) {
       set({ error: errorText(error) });
@@ -73,10 +79,24 @@ export const useParserProfilesStore = create<ParserProfilesStore>((set, get) => 
   reset: async (profileKey) => {
     try {
       await parserProfilesReset(profileKey);
-      set({ selectedProfileKey: null, detail: null, error: null });
+      if (get().selectedProfileKey === profileKey) {
+        set({ selectedProfileKey: null, detail: null, error: null });
+      }
       await get().load();
     } catch (error) {
       set({ error: errorText(error) });
+    }
+  },
+  qualifyReplay: async (profileKey) => {
+    set({ loading: true, error: null });
+    try {
+      const profile = await parserProfilesQualifyReplay(profileKey);
+      if (get().selectedProfileKey === profileKey) set({ detail: profile });
+      await get().load();
+    } catch (error) {
+      if (get().selectedProfileKey === profileKey) set({ error: errorText(error) });
+    } finally {
+      set({ loading: false });
     }
   },
 }));

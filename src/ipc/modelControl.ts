@@ -350,10 +350,22 @@ export interface LocalServerStatus {
   loaded: boolean;
   healthReady: boolean;
   pid?: number | null;
+  loadedProfile?: ModelProfile | null;
+  runtimePlacement?: RuntimePlacementReport | null;
+  effectiveContext?: number | null;
   activeOwners: LocalServerOwner[];
   availableVramMiB?: number | null;
   orphanPid?: number | null;
   unloadFailed: boolean;
+}
+
+export interface RuntimePlacementReport {
+  layerSplit: { total: number; devices: Record<string, number> } | null;
+  layerSplitNotApplicable: boolean;
+  pipelineParallelism: boolean | null;
+  effectiveMmap?: boolean | null;
+  modelBuffersMib?: Record<string, number>;
+  partialRamOffload?: boolean | null;
 }
 
 export interface ServerEjectResult {
@@ -511,6 +523,7 @@ export function defaultModelProfile(): ModelProfile {
   return {
     nGpuLayers: 0,
     gpuLayersMode: "manual",
+    pipelineParallelism: null,
     tensorSplit: null,
     splitMode: "layer",
     mainGpu: 0,
@@ -525,7 +538,7 @@ export function defaultModelProfile(): ModelProfile {
     parallel: 4,
     kvMode: "unified",
     fit: true,
-    fitTarget: 1024,
+    fitTarget: 0,
     cachePrompt: true,
     cacheReuse: 0,
     cacheRam: 8192,

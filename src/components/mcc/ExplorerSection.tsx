@@ -14,6 +14,7 @@ import {
   X,
 } from "lucide-react";
 import { openUrl } from "@tauri-apps/plugin-opener";
+import { checkHuggingFaceRepoAccess, getHuggingFaceState, openHuggingFaceIntegration, type HuggingFaceAccountState, type HuggingFaceRepoAccess } from "../../ipc/huggingface";
 import { Dropdown } from "../ui/Dropdown";
 import { MarkdownView } from "../ui/MarkdownView";
 import {
@@ -29,6 +30,8 @@ import {
 } from "./primitives";
 import {
   downloadJobsFor,
+  downloadChoices,
+  companionLabel,
   EXPLORER_SORT_LABELS,
   groupRepoFiles,
   FIT_LABEL,
@@ -37,7 +40,6 @@ import {
   formatContext,
   formatParams,
   projectorFor,
-  quantChoices,
   relativeTime,
   sortResults,
   type ExplorerGgufFile,
@@ -82,11 +84,19 @@ export function ExplorerSection() {
     Array.isArray(store.profile.tensorSplit) ? store.profile.tensorSplit : null,
   );
   const runtimeReserveMiB = useModelControlStore((store) =>
-    Math.max(2048, Number.isFinite(Number(store.profile.fitTarget))
-      ? Number(store.profile.fitTarget)
-      : 1024),
+    store.profile.gpuLayersMode === "adaptive" ? 0 :
+      Math.max(2048, Number.isFinite(Number(store.profile.fitTarget))
+        ? Number(store.profile.fitTarget)
+        : 1024),
   );
   const [draft, setDraft] = useState(query);
+  const [account, setAccount] = useState<HuggingFaceAccountState | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    void getHuggingFaceState().then(value => { if (active) setAccount(value); }).catch(() => undefined);
+    return () => { active = false; };
+  }, []);
 
   useEffect(() => {
     initDownloadProgress();
@@ -148,6 +158,9 @@ export function ExplorerSection() {
         >
           Estimate ≤ {formatMb(totalVramMb)}
         </button>
+        <SmallButton tone={account?.connected ? "green" : "muted"} onClick={openHuggingFaceIntegration} title="Manage Hugging Face account in Integrations">
+          {account?.connected ? `Hugging Face · @${account.username}` : account?.stored ? "Hugging Face · Check token" : "Connect Hugging Face"}
+        </SmallButton>
       </div>
 
       <div className="grid min-h-0 grid-cols-[minmax(280px,360px)_minmax(0,1fr)] gap-4">
@@ -229,7 +242,7 @@ export function ExplorerSection() {
  * GGUF. This is repository identity, not model brand — `unsloth/Qwen3.8-GGUF`
  * shows Unsloth here, next to the repository metadata where that belongs.
  */
-function RepoLogo({ model, size = 28 }: { model: HuggingFaceExplorerResult; size?: number }) {
+function RepoLogo({ model, size = 28, showFallback = true }: { model: HuggingFaceExplorerResult; size?: number; showFallback?: boolean }) {
   // This icon belongs to the repository uploader. Passing model family or
   // provider would override ggml-org's avatar with Xiaomi's MiMo brand,
   // making the repository attribution visually misleading.
@@ -251,14 +264,14 @@ function RepoLogo({ model, size = 28 }: { model: HuggingFaceExplorerResult; size
       onError={() => setFailed(true)}
       className="shrink-0 rounded-control border border-[var(--border)] bg-[rgba(16,16,18,0.4)] object-contain p-0.5"
     />
-  ) : (
+  ) : showFallback ? (
     <span
       style={style}
       className="flex shrink-0 items-center justify-center rounded-control border border-[rgba(var(--mode-accent-rgb),0.26)] bg-[rgba(var(--mode-accent-rgb),0.1)] text-label font-bold text-[var(--mode-accent)]"
     >
       {(model.hfOrg || model.provider || model.family).slice(0, 1).toUpperCase()}
     </span>
-  );
+  ) : null;
 }
 
 /**
@@ -385,16 +398,35 @@ function ModelDetail({
   const [selectedPath, setSelectedPath] = useState("");
   const [copied, setCopied] = useState(false);
   const [readmeOpen, setReadmeOpen] = useState(false);
+  const [access, setAccess] = useState<HuggingFaceRepoAccess | null>(null);
+  const [accessError, setAccessError] = useState<string | null>(null);
+  const [accessRefresh, setAccessRefresh] = useState(0);
+  const invalidateExplorerAccess = useModelControlStore(store => store.invalidateExplorerAccess);
+
+  const recheckAccess = () => {
+    setAccess(null);
+    setAccessError(null);
+    invalidateExplorerAccess();
+    setAccessRefresh(value => value + 1);
+  };
 
   useEffect(() => {
-    void loadGgufFiles(model.id, model.hfRepo);
+    let active = true;
     void loadModelCard(model.hfRepo);
-  }, [loadGgufFiles, loadModelCard, model.id, model.hfRepo]);
+    void checkHuggingFaceRepoAccess(model.hfRepo).then(result => {
+      if (!active) return;
+      setAccess(result);
+      if (result === "public" || result === "authorized") void loadGgufFiles(model.id, model.hfRepo);
+    }).catch(() => {
+      if (active) setAccessError("Could not verify repository access. Check your connection and try again.");
+    });
+    return () => { active = false; };
+  }, [loadGgufFiles, loadModelCard, model.id, model.hfRepo, accessRefresh]);
 
   const files = useMemo(() => groupRepoFiles(rawFiles ?? []), [rawFiles]);
   const projector = useMemo(() => projectorFor(files), [files]);
   const choices = useMemo(
-    () => quantChoices(
+    () => downloadChoices(
       files,
       gpus,
       tensorSplit,
@@ -406,17 +438,19 @@ function ModelDetail({
 
   // Default to the best quant this machine can hold, not the first file listed.
   useEffect(() => {
-    if (choices.length === 0 || selectedPath) return;
+    if (choices.length === 0 || choices.some((entry) => entry.file.path === selectedPath)) return;
     const recommended = choices.find((choice) => choice.recommended)
-      ?? choices.find((choice) => choice.file.quantization !== "GGUF" && choice.verdict === "partial")
-      ?? choices.find((choice) => choice.file.quantization !== "GGUF")
+      ?? choices.find((choice) => choice.file.role === "weights" && choice.file.quantization !== "GGUF" && choice.verdict === "partial")
+      ?? choices.find((choice) => choice.file.role === "weights" && choice.file.quantization !== "GGUF")
+      ?? choices.find((choice) => choice.file.role === "weights")
       ?? choices[0];
     setSelectedPath(recommended.file.path);
   }, [choices, selectedPath]);
 
   const choice = choices.find((entry) => entry.file.path === selectedPath) ?? null;
-  const bundleBytes = (choice?.file.sizeBytes ?? 0) + (model.vision && projector ? projector.sizeBytes : 0);
-  const jobs = choice ? downloadJobsFor(model, choice.file, model.vision ? projector : null) : [];
+  const bundledProjector = choice?.file.role === "weights" && model.vision ? projector : null;
+  const bundleBytes = (choice?.file.sizeBytes ?? 0) + (bundledProjector?.sizeBytes ?? 0);
+  const jobs = choice ? downloadJobsFor(model, choice.file, bundledProjector) : [];
   const inFlight = jobs.some((job) => {
     const status = downloads[job.downloadId]?.status;
     return status === "downloading" || status === "resolving" || status === "paused";
@@ -435,7 +469,7 @@ function ModelDetail({
           {/* Repository identity lives beside the repository id, separate from
               the model brand above it. */}
           <div className="mt-1 flex min-w-0 items-center gap-1.5">
-            <RepoLogo model={model} size={16} />
+            <RepoLogo model={model} size={16} showFallback={!/^(?:Ternary[-_ ]+Bonsai|Cyber[-_ ]?Tiel[-_ ]?Coder)\b/i.test(model.name)} />
             <span className="mono min-w-0 truncate text-meta text-[var(--text-muted)]">{model.hfRepo}</span>
             <IconButton
               title={copied ? "Copied" : "Copy repository id"}
@@ -467,7 +501,7 @@ function ModelDetail({
         {params && <Badge tone="blue">{params}</Badge>}
         {card?.architecture && <Badge tone="muted">{card.architecture}</Badge>}
         {context && <Badge tone="muted">{context} ctx</Badge>}
-        <Badge tone="gold">{files.some((file) => file.role === "weights") ? "GGUF" : "Repository"}</Badge>
+        <Badge tone="gold">{files.length > 0 ? "GGUF" : "Repository"}</Badge>
         {card?.license && !UNSAID_LICENSES.has(card.license.toLowerCase()) && (
           <Badge tone="muted">{card.license}</Badge>
         )}
@@ -493,13 +527,31 @@ function ModelDetail({
         data-download-panel
       >
         <SectionLabel tone="gold">Download options</SectionLabel>
-        {filesLoading && !rawFiles ? (
+        {accessError ? (
+          <div className="mt-3 flex flex-wrap items-center gap-2" role="alert">
+            <p className="m-0 text-body text-[var(--status-amber)]">{accessError}</p>
+            <SmallButton tone="amber" onClick={recheckAccess}>Recheck access</SmallButton>
+          </div>
+        ) : access === null ? (
+          <p className="mono m-0 mt-3 text-meta text-[var(--text-muted)]">Checking repository access…</p>
+        ) : access === "connect_required" || access === "approval_required" ? (
+          <div className="mt-3 flex flex-col gap-2" data-hf-access={access}>
+            <p className="m-0 text-body font-semibold text-[var(--status-amber)]">Repository access required</p>
+            <p className="m-0 text-body text-[var(--text-secondary)]">Hugging Face requires authorization for this repository. Review and accept its conditions on Hugging Face; the author may require approval or additional information. Your connected token must have permission to read this repository.</p>
+            <div className="flex flex-wrap items-center gap-2">
+              <SmallButton tone="amber" onClick={openHuggingFaceIntegration}>{access === "connect_required" ? "Connect Hugging Face" : "Manage connection"}</SmallButton>
+              <SmallButton tone="blue" onClick={() => void openUrl(`https://huggingface.co/${model.hfRepo}`).catch(() => setAccessError("Could not open the repository agreement page."))}><span className="inline-flex items-center gap-1"><ExternalLink size={11}/> Review and agree on Hugging Face</span></SmallButton>
+              <SmallButton tone="gold" onClick={recheckAccess}>Recheck access</SmallButton>
+            </div>
+            <p className="m-0 text-meta text-[var(--text-muted)]">After accepting, return here and recheck access. Access is confirmed by Hugging Face, not by the button click.</p>
+          </div>
+        ) : filesLoading && !rawFiles ? (
           <p className="mono m-0 mt-3 text-meta text-[var(--text-muted)]">Reading the repository…</p>
         ) : filesError ? (
           <p className="mono m-0 mt-3 text-meta text-[var(--status-red)]">{filesError}</p>
         ) : choices.length === 0 ? (
           <p className="mono m-0 mt-3 text-meta text-[var(--text-muted)]">
-            No GGUF weights in this repository.
+            No GGUF files in this repository.
           </p>
         ) : (
           <>
@@ -519,7 +571,7 @@ function ModelDetail({
               <SmallButton
                 tone="gold"
                 filled
-                disabled={!choice || inFlight}
+                disabled={!choice || inFlight || (access !== "public" && access !== "authorized")}
                 onClick={() => void startDownloads(jobs)}
                 data-download-start
               >
@@ -531,7 +583,7 @@ function ModelDetail({
             </div>
             {choice && (
               <div className="mt-2.5 flex flex-wrap items-center gap-2">
-                <span
+                {choice.file.role === "weights" ? <span
                   data-fit-verdict={choice.verdict}
                   className="mono inline-flex h-5 items-center rounded-control border px-2 text-label font-semibold uppercase tracking-[0.8px]"
                   style={{
@@ -541,21 +593,25 @@ function ModelDetail({
                   }}
                 >
                   {FIT_LABEL[choice.verdict]}
-                </span>
+                </span> : <span className="mono text-label text-[var(--text-muted)]" data-gguf-companion={choice.file.role}>
+                  {companionLabel(choice.file)} — not a standalone chat model. Compatibility and combined runtime fit are unverified.
+                </span>}
                 {choice.file.parts.length > 1 && (
                   <span className="mono text-label text-[var(--text-muted)]">
                     {choice.file.parts.length} parts
                   </span>
                 )}
-                {model.vision && projector && (
+                {bundledProjector && (
                   <span className="mono text-label text-[var(--text-muted)]">
-                    + {projector.name} ({formatBytes(projector.sizeBytes)}) — the vision encoder,
+                    + {bundledProjector.name} ({formatBytes(bundledProjector.sizeBytes)}) — the vision encoder,
                     without which the model cannot see
                   </span>
                 )}
-                {choice.verdict !== "over" && choice.verdict !== "unverified" && (
+                {choice.file.role === "weights" && choice.verdict !== "over" && choice.verdict !== "unverified" && (
                   <span className="mono text-label text-[var(--text-muted)]">
-                    Estimate reserves {formatMb(runtimeReserveMiB)} per GPU; context and runtime allocations can still change fit.
+                    {runtimeReserveMiB === 0
+                      ? "Adaptive estimate adds no reserve; context and runtime allocations remain unverified."
+                      : `Estimate reserves ${formatMb(runtimeReserveMiB)} per GPU; context and runtime allocations can still change fit.`}
                   </span>
                 )}
               </div>
@@ -574,7 +630,7 @@ function ModelDetail({
               data-hf-readme
               className={`min-w-0 overflow-hidden ${readmeOpen ? "" : "max-h-[320px]"}`}
             >
-              <MarkdownView markdown={card.readme} />
+              <MarkdownView markdown={card.readme} huggingFaceRepo={model.hfRepo} />
             </div>
             {!readmeOpen && (
               <div className="pointer-events-none absolute inset-x-0 bottom-0 h-16 bg-gradient-to-t from-[rgba(22,22,25,0.95)] to-transparent" />
@@ -602,6 +658,7 @@ const UNSAID_LICENSES = new Set(["other", "unknown", "unlicense-unknown"]);
 
 /** `UD-IQ2_M` and `IQ2_M` sit side by side in the same repo at the same size. */
 function quantLabel(file: ExplorerGgufFile, repo: string): string {
+  if (file.role !== "weights") return `${companionLabel(file)} · ${file.name}`;
   const quant = file.quantization === "GGUF" ? `Unclassified GGUF · ${file.name}` : file.quantization;
   const dynamic = file.dynamic ? `${quant} (dynamic)` : quant;
   return /(?:^|[-_.])mtp(?:[-_.]|$)/i.test(`${repo}/${file.name}`)

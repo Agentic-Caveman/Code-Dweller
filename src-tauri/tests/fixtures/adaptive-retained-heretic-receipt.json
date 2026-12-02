@@ -1,0 +1,987 @@
+{
+  "request": {
+    "schema": 5,
+    "args": [
+      "--model",
+      "fixture.gguf",
+      "--parallel",
+      "4",
+      "--no-warmup",
+      "--split-mode",
+      "layer",
+      "--mmproj",
+      "fixture.gguf",
+      "--flash-attn",
+      "on",
+      "--batch-size",
+      "2048",
+      "--ubatch-size",
+      "512",
+      "--no-perf",
+      "--load-mode",
+      "none",
+      "--pipeline-parallelism",
+      "auto",
+      "--fit",
+      "off",
+      "--n-gpu-layers",
+      "25",
+      "--tensor-split",
+      "15,10",
+      "--device",
+      "CUDA0,CUDA1"
+    ],
+    "candidates": [
+      {
+        "context": 143360,
+        "cacheK": "q8_0",
+        "cacheV": "q8_0",
+        "unified": true,
+        "hostExtraBytes": 0
+      },
+      {
+        "context": 1048576,
+        "cacheK": "q8_0",
+        "cacheV": "q8_0",
+        "unified": true,
+        "hostExtraBytes": 0
+      },
+      {
+        "context": 524288,
+        "cacheK": "q8_0",
+        "cacheV": "q8_0",
+        "unified": true,
+        "hostExtraBytes": 0
+      },
+      {
+        "context": 262144,
+        "cacheK": "q8_0",
+        "cacheV": "q8_0",
+        "unified": true,
+        "hostExtraBytes": 0
+      },
+      {
+        "context": 131072,
+        "cacheK": "q8_0",
+        "cacheV": "q8_0",
+        "unified": true,
+        "hostExtraBytes": 0
+      },
+      {
+        "context": 65536,
+        "cacheK": "q8_0",
+        "cacheV": "q8_0",
+        "unified": true,
+        "hostExtraBytes": 0
+      },
+      {
+        "context": 32768,
+        "cacheK": "q8_0",
+        "cacheV": "q8_0",
+        "unified": true,
+        "hostExtraBytes": 0
+      },
+      {
+        "context": 16384,
+        "cacheK": "q8_0",
+        "cacheV": "q8_0",
+        "unified": true,
+        "hostExtraBytes": 0
+      },
+      {
+        "context": 8192,
+        "cacheK": "q8_0",
+        "cacheV": "q8_0",
+        "unified": true,
+        "hostExtraBytes": 0
+      },
+      {
+        "context": 4096,
+        "cacheK": "q8_0",
+        "cacheV": "q8_0",
+        "unified": true,
+        "hostExtraBytes": 0
+      },
+      {
+        "context": 2048,
+        "cacheK": "q8_0",
+        "cacheV": "q8_0",
+        "unified": true,
+        "hostExtraBytes": 0
+      },
+      {
+        "context": 143360,
+        "cacheK": "q8_0",
+        "cacheV": "q8_0",
+        "unified": true,
+        "hostExtraBytes": 0,
+        "pipeline": false
+      },
+      {
+        "context": 143360,
+        "cacheK": "q8_0",
+        "cacheV": "q8_0",
+        "unified": true,
+        "hostExtraBytes": 0,
+        "pipeline": true
+      },
+      {
+        "context": 1048576,
+        "cacheK": "q8_0",
+        "cacheV": "q8_0",
+        "unified": true,
+        "hostExtraBytes": 0,
+        "pipeline": false
+      },
+      {
+        "context": 1048576,
+        "cacheK": "q8_0",
+        "cacheV": "q8_0",
+        "unified": true,
+        "hostExtraBytes": 0,
+        "pipeline": true
+      }
+    ],
+    "promptTokens": 1024,
+    "probe": {
+      "devices": [
+        {
+          "name": "CUDA0",
+          "pci": "0000:01:00.0",
+          "dedicatedFree": 15630073856
+        },
+        {
+          "name": "CUDA1",
+          "pci": "0000:11:00.0",
+          "dedicatedFree": 10104078336
+        }
+      ],
+      "refineAlignment": 256
+    }
+  },
+  "receipt": {
+    "architecture": "inkling2_loop",
+    "generatedTokens": 16,
+    "nativeContext": 1048576,
+    "promptTokens": 1024,
+    "rows": [
+      {
+        "allocation": [
+          {
+            "computeBytes": 885999872,
+            "contextBytes": 1551835136,
+            "modelBytes": 11213115136,
+            "name": "CUDA0",
+            "pci": "0000:01:00.0"
+          },
+          {
+            "computeBytes": 885664000,
+            "contextBytes": 1364123648,
+            "modelBytes": 7085196416,
+            "name": "CUDA1",
+            "pci": "0000:11:00.0"
+          }
+        ],
+        "cacheK": "q8_0",
+        "cacheV": "q8_0",
+        "context": 143360,
+        "decodeSeconds": 0.2876643,
+        "effectiveBatch": 2048,
+        "effectiveUbatch": 512,
+        "freeAfter": [
+          3081900032,
+          2419064832
+        ],
+        "freeAllocated": [
+          622989312,
+          198180864
+        ],
+        "freeBefore": [
+          4553965568,
+          2391175168
+        ],
+        "freeExecuted": [
+          524423168,
+          112197632
+        ],
+        "freeSeconds": 0.0583018,
+        "hostAllocation": 479999008,
+        "initSeconds": 0.3371413,
+        "pipeline": false,
+        "prefillSeconds": 0.9132567,
+        "projectorGeometry": {
+          "effectiveUbatch": 512,
+          "maxImageTokens": -1,
+          "minImageTokens": -1,
+          "mixed": false,
+          "noncausal": false
+        },
+        "projectorRetained": false,
+        "requestedPipeline": null,
+        "slotContext": 143360,
+        "status": "screened",
+        "tokens": [
+          1719,
+          159490,
+          62,
+          97534,
+          7,
+          97534,
+          8,
+          25,
+          198,
+          336,
+          149935,
+          164999,
+          25,
+          198,
+          65108,
+          197044
+        ],
+        "unified": true
+      },
+      {
+        "cacheK": "q8_0",
+        "cacheV": "q8_0",
+        "context": 1048576,
+        "freeAfter": [
+          3038908416,
+          2419064832
+        ],
+        "freeBefore": [
+          3081900032,
+          2419064832
+        ],
+        "initSeconds": 0.1776257,
+        "requestedPipeline": null,
+        "status": "allocation_oom",
+        "unified": true
+      },
+      {
+        "cacheK": "q8_0",
+        "cacheV": "q8_0",
+        "context": 524288,
+        "freeAfter": [
+          3149008896,
+          2419064832
+        ],
+        "freeBefore": [
+          3038908416,
+          2419064832
+        ],
+        "initSeconds": 0.114529,
+        "requestedPipeline": null,
+        "status": "allocation_oom",
+        "unified": true
+      },
+      {
+        "cacheK": "q8_0",
+        "cacheV": "q8_0",
+        "context": 262144,
+        "freeAfter": [
+          3164737532,
+          2425356288
+        ],
+        "freeBefore": [
+          3149008896,
+          2419064832
+        ],
+        "initSeconds": 0.6256688,
+        "requestedPipeline": null,
+        "status": "allocation_oom",
+        "unified": true
+      },
+      {
+        "allocation": [
+          {
+            "computeBytes": 823036160,
+            "contextBytes": 1444880384,
+            "modelBytes": 11213115136,
+            "name": "CUDA0",
+            "pci": "0000:01:00.0"
+          },
+          {
+            "computeBytes": 826134528,
+            "contextBytes": 1257168896,
+            "modelBytes": 7085196416,
+            "name": "CUDA1",
+            "pci": "0000:11:00.0"
+          }
+        ],
+        "cacheK": "q8_0",
+        "cacheV": "q8_0",
+        "context": 131072,
+        "decodeSeconds": 0.3571528,
+        "effectiveBatch": 2048,
+        "effectiveUbatch": 512,
+        "freeAfter": [
+          3034714112,
+          2419064832
+        ],
+        "freeAllocated": [
+          727191552,
+          338690048
+        ],
+        "freeBefore": [
+          3164737532,
+          2425356288
+        ],
+        "freeExecuted": [
+          694292480,
+          279969792
+        ],
+        "freeSeconds": 0.0524513,
+        "hostAllocation": 467366944,
+        "initSeconds": 0.2325596,
+        "pipeline": false,
+        "prefillSeconds": 0.5077336,
+        "projectorGeometry": {
+          "effectiveUbatch": 512,
+          "maxImageTokens": -1,
+          "minImageTokens": -1,
+          "mixed": false,
+          "noncausal": false
+        },
+        "projectorRetained": true,
+        "requestedPipeline": null,
+        "slotContext": 131072,
+        "status": "screened",
+        "tokens": [
+          1719,
+          159490,
+          62,
+          97534,
+          7,
+          97534,
+          8,
+          25,
+          198,
+          336,
+          149935,
+          164999,
+          25,
+          198,
+          65108,
+          197044
+        ],
+        "unified": true
+      },
+      {
+        "allocation": [
+          {
+            "computeBytes": 769680000,
+            "contextBytes": 874455040,
+            "modelBytes": 11213115136,
+            "name": "CUDA0",
+            "pci": "0000:01:00.0"
+          },
+          {
+            "computeBytes": 1473278976,
+            "contextBytes": 686743552,
+            "modelBytes": 7085196416,
+            "name": "CUDA1",
+            "pci": "0000:11:00.0"
+          }
+        ],
+        "cacheK": "q8_0",
+        "cacheV": "q8_0",
+        "context": 65536,
+        "decodeSeconds": 0.3123074,
+        "effectiveBatch": 2048,
+        "effectiveUbatch": 512,
+        "freeAfter": [
+          3034714112,
+          2419064832
+        ],
+        "freeAllocated": [
+          1382158336,
+          254803968
+        ],
+        "freeBefore": [
+          3034714112,
+          2419064832
+        ],
+        "freeExecuted": [
+          1254232064,
+          202375168
+        ],
+        "freeSeconds": 0.0554331,
+        "hostAllocation": 630555776,
+        "initSeconds": 0.1005677,
+        "pipeline": true,
+        "prefillSeconds": 0.5448776,
+        "projectorGeometry": {
+          "effectiveUbatch": 512,
+          "maxImageTokens": -1,
+          "minImageTokens": -1,
+          "mixed": false,
+          "noncausal": false
+        },
+        "projectorRetained": true,
+        "requestedPipeline": null,
+        "slotContext": 65536,
+        "status": "screened",
+        "tokens": [
+          1719,
+          159490,
+          62,
+          97534,
+          7,
+          97534,
+          8,
+          25,
+          198,
+          336,
+          149935,
+          164999,
+          25,
+          198,
+          65108,
+          197044
+        ],
+        "unified": true
+      },
+      {
+        "allocation": [
+          {
+            "computeBytes": 500720256,
+            "contextBytes": 589242368,
+            "modelBytes": 11213115136,
+            "name": "CUDA0",
+            "pci": "0000:01:00.0"
+          },
+          {
+            "computeBytes": 1338536960,
+            "contextBytes": 401530880,
+            "modelBytes": 7085196416,
+            "name": "CUDA1",
+            "pci": "0000:11:00.0"
+          }
+        ],
+        "cacheK": "q8_0",
+        "cacheV": "q8_0",
+        "context": 32768,
+        "decodeSeconds": 0.2801817,
+        "effectiveBatch": 2048,
+        "effectiveUbatch": 512,
+        "freeAfter": [
+          3034714112,
+          2419064832
+        ],
+        "freeAllocated": [
+          1937903616,
+          674234368
+        ],
+        "freeBefore": [
+          3034714112,
+          2419064832
+        ],
+        "freeExecuted": [
+          1809977344,
+          621805568
+        ],
+        "freeSeconds": 0.0400418,
+        "hostAllocation": 495813760,
+        "initSeconds": 0.0757702,
+        "pipeline": true,
+        "prefillSeconds": 0.5153092,
+        "projectorGeometry": {
+          "effectiveUbatch": 512,
+          "maxImageTokens": -1,
+          "minImageTokens": -1,
+          "mixed": false,
+          "noncausal": false
+        },
+        "projectorRetained": true,
+        "requestedPipeline": null,
+        "slotContext": 32768,
+        "status": "screened",
+        "tokens": [
+          1719,
+          159490,
+          62,
+          97534,
+          7,
+          97534,
+          8,
+          25,
+          198,
+          336,
+          149935,
+          164999,
+          25,
+          198,
+          65108,
+          197044
+        ],
+        "unified": true
+      },
+      {
+        "allocation": [
+          {
+            "computeBytes": 366240384,
+            "contextBytes": 446636032,
+            "modelBytes": 11213115136,
+            "name": "CUDA0",
+            "pci": "0000:01:00.0"
+          },
+          {
+            "computeBytes": 1271165952,
+            "contextBytes": 258924544,
+            "modelBytes": 7085196416,
+            "name": "CUDA1",
+            "pci": "0000:11:00.0"
+          }
+        ],
+        "cacheK": "q8_0",
+        "cacheV": "q8_0",
+        "context": 16384,
+        "decodeSeconds": 0.2994135,
+        "effectiveBatch": 2048,
+        "effectiveUbatch": 512,
+        "freeAfter": [
+          3034714112,
+          2419064832
+        ],
+        "freeAllocated": [
+          2214727680,
+          883949568
+        ],
+        "freeBefore": [
+          3034714112,
+          2419064832
+        ],
+        "freeExecuted": [
+          2086801408,
+          831520768
+        ],
+        "freeSeconds": 0.0323283,
+        "hostAllocation": 428442752,
+        "initSeconds": 0.0656913,
+        "pipeline": true,
+        "prefillSeconds": 0.5132038,
+        "projectorGeometry": {
+          "effectiveUbatch": 512,
+          "maxImageTokens": -1,
+          "minImageTokens": -1,
+          "mixed": false,
+          "noncausal": false
+        },
+        "projectorRetained": true,
+        "requestedPipeline": null,
+        "slotContext": 16384,
+        "status": "screened",
+        "tokens": [
+          1719,
+          159490,
+          62,
+          97534,
+          7,
+          97534,
+          8,
+          25,
+          198,
+          336,
+          149935,
+          164999,
+          25,
+          198,
+          65108,
+          197044
+        ],
+        "unified": true
+      },
+      {
+        "allocation": [
+          {
+            "computeBytes": 299000448,
+            "contextBytes": 375332864,
+            "modelBytes": 11213115136,
+            "name": "CUDA0",
+            "pci": "0000:01:00.0"
+          },
+          {
+            "computeBytes": 1237480448,
+            "contextBytes": 187621376,
+            "modelBytes": 7085196416,
+            "name": "CUDA1",
+            "pci": "0000:11:00.0"
+          }
+        ],
+        "cacheK": "q8_0",
+        "cacheV": "q8_0",
+        "context": 8192,
+        "decodeSeconds": 0.3364122,
+        "effectiveBatch": 2048,
+        "effectiveUbatch": 512,
+        "freeAfter": [
+          2951024640,
+          2419064832
+        ],
+        "freeAllocated": [
+          2353139712,
+          988807168
+        ],
+        "freeBefore": [
+          3034714112,
+          2419064832
+        ],
+        "freeExecuted": [
+          2225213440,
+          936378368
+        ],
+        "freeSeconds": 0.0291917,
+        "hostAllocation": 394757248,
+        "initSeconds": 0.06493,
+        "pipeline": true,
+        "prefillSeconds": 0.4951197,
+        "projectorGeometry": {
+          "effectiveUbatch": 512,
+          "maxImageTokens": -1,
+          "minImageTokens": -1,
+          "mixed": false,
+          "noncausal": false
+        },
+        "projectorRetained": true,
+        "requestedPipeline": null,
+        "slotContext": 8192,
+        "status": "screened",
+        "tokens": [
+          1719,
+          159490,
+          62,
+          97534,
+          7,
+          97534,
+          8,
+          25,
+          198,
+          336,
+          149935,
+          164999,
+          25,
+          198,
+          65108,
+          197044
+        ],
+        "unified": true
+      },
+      {
+        "allocation": [
+          {
+            "computeBytes": 272712320,
+            "contextBytes": 307372032,
+            "modelBytes": 11213115136,
+            "name": "CUDA0",
+            "pci": "0000:01:00.0"
+          },
+          {
+            "computeBytes": 1218532352,
+            "contextBytes": 139714560,
+            "modelBytes": 7085196416,
+            "name": "CUDA1",
+            "pci": "0000:11:00.0"
+          }
+        ],
+        "cacheK": "q8_0",
+        "cacheV": "q8_0",
+        "context": 4096,
+        "decodeSeconds": 0.288917,
+        "effectiveBatch": 2048,
+        "effectiveUbatch": 512,
+        "freeAfter": [
+          3034714112,
+          2419064832
+        ],
+        "freeAllocated": [
+          2445414400,
+          1055916032
+        ],
+        "freeBefore": [
+          2951024640,
+          2419064832
+        ],
+        "freeExecuted": [
+          2317488128,
+          1003487232
+        ],
+        "freeSeconds": 0.0273974,
+        "hostAllocation": 375809152,
+        "initSeconds": 0.0639129,
+        "pipeline": true,
+        "prefillSeconds": 0.5066966,
+        "projectorGeometry": {
+          "effectiveUbatch": 512,
+          "maxImageTokens": -1,
+          "minImageTokens": -1,
+          "mixed": false,
+          "noncausal": false
+        },
+        "projectorRetained": true,
+        "requestedPipeline": null,
+        "slotContext": 4096,
+        "status": "screened",
+        "tokens": [
+          1719,
+          159490,
+          62,
+          97534,
+          7,
+          97534,
+          8,
+          25,
+          198,
+          336,
+          149935,
+          164999,
+          25,
+          198,
+          65108,
+          197044
+        ],
+        "unified": true
+      },
+      {
+        "allocation": [
+          {
+            "computeBytes": 247480960,
+            "contextBytes": 160309248,
+            "modelBytes": 11213115136,
+            "name": "CUDA0",
+            "pci": "0000:01:00.0"
+          },
+          {
+            "computeBytes": 1201689600,
+            "contextBytes": 72867840,
+            "modelBytes": 7085196416,
+            "name": "CUDA1",
+            "pci": "0000:11:00.0"
+          }
+        ],
+        "cacheK": "q8_0",
+        "cacheV": "q8_0",
+        "context": 2048,
+        "decodeSeconds": 0.2723369,
+        "effectiveBatch": 2048,
+        "effectiveUbatch": 512,
+        "freeAfter": [
+          3034714112,
+          2419064832
+        ],
+        "freeAllocated": [
+          2617380864,
+          1137704960
+        ],
+        "freeBefore": [
+          3034714112,
+          2419064832
+        ],
+        "freeExecuted": [
+          2489454592,
+          1085276160
+        ],
+        "freeSeconds": 0.0226526,
+        "hostAllocation": 358966400,
+        "initSeconds": 0.0552913,
+        "pipeline": true,
+        "prefillSeconds": 0.4713239,
+        "projectorGeometry": {
+          "effectiveUbatch": 512,
+          "maxImageTokens": -1,
+          "minImageTokens": -1,
+          "mixed": false,
+          "noncausal": false
+        },
+        "projectorRetained": true,
+        "requestedPipeline": null,
+        "slotContext": 2048,
+        "status": "screened",
+        "tokens": [
+          1719,
+          159490,
+          62,
+          97534,
+          7,
+          97534,
+          8,
+          25,
+          198,
+          336,
+          149935,
+          164999,
+          25,
+          198,
+          65108,
+          197044
+        ],
+        "unified": true
+      },
+      {
+        "allocation": [
+          {
+            "computeBytes": 885999872,
+            "contextBytes": 1551835136,
+            "modelBytes": 11213115136,
+            "name": "CUDA0",
+            "pci": "0000:01:00.0"
+          },
+          {
+            "computeBytes": 885664000,
+            "contextBytes": 1364123648,
+            "modelBytes": 7085196416,
+            "name": "CUDA1",
+            "pci": "0000:11:00.0"
+          }
+        ],
+        "cacheK": "q8_0",
+        "cacheV": "q8_0",
+        "context": 143360,
+        "effectiveBatch": 2048,
+        "effectiveUbatch": 512,
+        "hostAllocation": 479999008,
+        "pipeline": false,
+        "projectorGeometry": {
+          "effectiveUbatch": 512,
+          "maxImageTokens": -1,
+          "minImageTokens": -1,
+          "mixed": false,
+          "noncausal": false
+        },
+        "projectorRetained": true,
+        "requestedPipeline": false,
+        "status": "equivalent",
+        "unified": true
+      },
+      {
+        "cacheK": "q8_0",
+        "cacheV": "q8_0",
+        "context": 143360,
+        "freeAfter": [
+          3066171392,
+          2425356288
+        ],
+        "freeBefore": [
+          3034714112,
+          2419064832
+        ],
+        "initSeconds": 0.2499992,
+        "requestedPipeline": true,
+        "status": "allocation_oom",
+        "unified": true
+      },
+      {
+        "cacheK": "q8_0",
+        "cacheV": "q8_0",
+        "context": 1048576,
+        "freeAfter": [
+          3086094336,
+          2425356288
+        ],
+        "freeBefore": [
+          3066171392,
+          2425356288
+        ],
+        "initSeconds": 0.1456466,
+        "requestedPipeline": false,
+        "status": "allocation_oom",
+        "unified": true
+      },
+      {
+        "cacheK": "q8_0",
+        "cacheV": "q8_0",
+        "context": 1048576,
+        "freeAfter": [
+          3101822976,
+          2425356288
+        ],
+        "freeBefore": [
+          3086094336,
+          2425356288
+        ],
+        "initSeconds": 0.1476993,
+        "requestedPipeline": true,
+        "status": "allocation_oom",
+        "unified": true
+      },
+      {
+        "allocation": [
+          {
+            "computeBytes": 1089069696,
+            "contextBytes": 1213145088,
+            "modelBytes": 11213115136,
+            "name": "CUDA0",
+            "pci": "0000:01:00.0"
+          },
+          {
+            "computeBytes": 1633285120,
+            "contextBytes": 1025433600,
+            "modelBytes": 7085196416,
+            "name": "CUDA1",
+            "pci": "0000:11:00.0"
+          }
+        ],
+        "cacheK": "q8_0",
+        "cacheV": "q8_0",
+        "context": 104448,
+        "decodeSeconds": 0.2802288,
+        "effectiveBatch": 2048,
+        "effectiveUbatch": 512,
+        "freeAfter": [
+          3034714112,
+          2419064832
+        ],
+        "freeAllocated": [
+          822218752,
+          0
+        ],
+        "freeBefore": [
+          3101822976,
+          2425356288
+        ],
+        "freeExecuted": [
+          658640896,
+          0
+        ],
+        "freeSeconds": 0.0810856,
+        "hostAllocation": 790561920,
+        "initSeconds": 0.1449468,
+        "pipeline": true,
+        "prefillSeconds": 0.5446621,
+        "projectorGeometry": {
+          "effectiveUbatch": 512,
+          "maxImageTokens": -1,
+          "minImageTokens": -1,
+          "mixed": false,
+          "noncausal": false
+        },
+        "projectorRetained": true,
+        "requestedPipeline": true,
+        "slotContext": 104448,
+        "status": "screened",
+        "tokens": [
+          1719,
+          159490,
+          62,
+          97534,
+          7,
+          97534,
+          8,
+          25,
+          198,
+          336,
+          149935,
+          164999,
+          25,
+          198,
+          65108,
+          197044
+        ],
+        "unified": true
+      }
+    ],
+    "schema": 5,
+    "weightLoads": 1,
+    "weightSeconds": 10.2900989,
+    "interrupted": "fatal_cuda_oom"
+  }
+}

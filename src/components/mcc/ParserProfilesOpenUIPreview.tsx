@@ -1,11 +1,62 @@
-import { useMemo, useState } from "react";
+import { createContext, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { Renderer, createLibrary, defineComponent } from "@openuidev/react-lang";
 import { z } from "zod/v4";
-import { CheckCircle2, ChevronDown, ChevronUp, Eye, FlaskConical, Info, LockKeyhole, SlidersHorizontal } from "lucide-react";
+import { CheckCircle2, ChevronDown, ChevronUp, Eye, FlaskConical, Info, RotateCcw } from "lucide-react";
 import type { ParserNamedHint, ParserProfile, ParserReasoningTagHint } from "../../ipc/parserProfiles";
 
-// A deliberately small OpenUI library. No actions, queries, mutations, tool provider,
-// or agent dispatch are registered: this proof of concept is read-only.
+// Controls are trusted application callbacks, not actions in the rendered
+// OpenUI program. Profile data cannot supply an action or a target profile.
+type ProfileActions = {
+  onToggleEnabled: () => Promise<void>;
+  onReset: () => Promise<void>;
+};
+const ProfileActionsContext = createContext<ProfileActions | null>(null);
+
+function ProfileControls({ enabled, appliedCount }: { enabled: boolean; appliedCount: number }) {
+  const actions = useContext(ProfileActionsContext);
+  const [confirmingReset, setConfirmingReset] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const running = useRef(false);
+  useEffect(() => {
+    if (!confirmingReset) return;
+    const timer = setTimeout(() => setConfirmingReset(false), 4000);
+    return () => clearTimeout(timer);
+  }, [confirmingReset]);
+  const perform = async (action: () => Promise<void>) => {
+    if (running.current) return;
+    running.current = true;
+    setConfirmingReset(false);
+    setBusy(true);
+    try { await action(); }
+    finally { running.current = false; setBusy(false); }
+  };
+  return (
+    <div className="flex flex-col gap-3 rounded-panel border border-[var(--glass-border)] p-4">
+      <div className="font-semibold">Profile settings</div>
+      <p className="text-body text-[var(--text-secondary)]">
+        The backend profile is {enabled ? "enabled" : "disabled"}. {appliedCount} promoted reasoning-tag
+        {appliedCount === 1 ? " hint is" : " hints are"} eligible to influence parsing.
+        Recorded tool-call source hints are observational only.
+      </p>
+      {actions && (
+        <div className="flex flex-wrap gap-2">
+          <button type="button" disabled={busy} onClick={() => void perform(actions.onToggleEnabled)}
+            className="rounded-panel border border-[var(--border)] bg-[var(--glass-bg-faint)] px-3 py-1.5 text-ui font-semibold text-[var(--mode-accent)] disabled:opacity-50">
+            {enabled ? "Disable" : "Enable"}
+          </button>
+          <button type="button" disabled={busy}
+            onClick={() => confirmingReset ? void perform(actions.onReset) : setConfirmingReset(true)}
+            onBlur={() => setConfirmingReset(false)}
+            className="inline-flex items-center gap-1.5 rounded-panel border px-3 py-1.5 text-ui font-semibold disabled:opacity-50"
+            style={{ borderColor: confirmingReset ? "var(--status-red)" : "var(--border)", color: confirmingReset ? "var(--status-red)" : "var(--text-secondary)" }}>
+            <RotateCcw size={11} /> {confirmingReset ? "Confirm Reset" : "Reset"}
+          </button>
+        </div>
+      )}
+      <p className="text-ui text-[var(--text-muted)]">Reset removes this model's saved parser profile and observations.</p>
+    </div>
+  );
+}
 const Metric = defineComponent({
   name: "ProfileMetric",
   description: "One observed parser metric with a plain-language explanation.",
@@ -84,7 +135,7 @@ const Count = defineComponent({
 
 const Dashboard = defineComponent({
   name: "ProfileDashboard",
-  description: "A read-only interactive explanation of a model's actual parser profile.",
+  description: "An interactive explanation of a model's actual parser profile.",
   props: z.object({
     model: z.string(),
     identity: z.string(),
@@ -179,17 +230,7 @@ const Dashboard = defineComponent({
             </div>
           )}
           {tab === "controls" && (
-            <div className="flex flex-col gap-3 rounded-panel border border-[var(--glass-border)] p-4">
-              <div className="flex items-center gap-2 font-semibold"><LockKeyhole size={16} /> Read-only proof of concept</div>
-              <p className="text-body text-[var(--text-secondary)]">
-                The backend profile is {props.enabled ? "enabled" : "disabled"}. {props.appliedCount} promoted reasoning-tag
-                {props.appliedCount === 1 ? " hint is" : " hints are"} eligible to influence parsing in the current implementation.
-                Recorded tool-call source hints are observational only.
-              </p>
-              <p className="text-ui text-[var(--text-muted)]">
-                This OpenUI preview cannot enable, disable, reset, execute tools, or modify data. The existing MCC panel remains unchanged.
-              </p>
-            </div>
+            <ProfileControls enabled={props.enabled} appliedCount={props.appliedCount} />
           )}
         </div>
       </div>
@@ -203,6 +244,17 @@ const profileLibrary = createLibrary({
 });
 
 const OBS_LABELS: Record<string, string> = {
+  tool_call_shape_seen: "Tool-call format seen",
+  reasoning_tag_seen: "Reasoning tag seen",
+  qualified_reasoning_applied: "Qualified reasoning adjustment applied",
+  provider_reasoning_field_seen: "Provider reasoning field seen",
+  tool_call_repair_applied: "Tool call repaired",
+  malformed_tool_call_seen: "Malformed tool call",
+  structured_correction_requested: "Correction requested",
+  structured_correction_succeeded: "Correction succeeded",
+  structured_correction_exhausted: "Correction exhausted",
+  runtime_normalized: "Runtime normalized",
+  unterminated_reasoning_tag: "Unterminated reasoning tag",
   ToolCallShapeSeen: "Tool-call format seen",
   ReasoningTagSeen: "Reasoning tag seen",
   ProviderReasoningFieldSeen: "Provider reasoning field seen",
@@ -266,7 +318,7 @@ export function buildParserProfileOpenUI(profile: ParserProfile): string {
     ...profile.providerReasoningFields.map((h) => hintRow(h, "provider", profile.enabled)),
   ];
   const requestLowerBound = Math.max(0, ...hints.map((h) => h.requests));
-  const appliedCount = profile.enabled ? profile.preferredReasoningTags.filter((hint) => hint.state === "promoted").length : 0;
+  const appliedCount = profile.enabled && profile.replay?.active ? profile.preferredReasoningTags.filter((hint) => hint.state === "promoted").length : 0;
   const add = (prefix: string, expr: string) => {
     const name = `${prefix}${lines.length}`;
     lines.push(`${name} = ${expr}`);
@@ -275,7 +327,9 @@ export function buildParserProfileOpenUI(profile: ParserProfile): string {
   const metrics = [
     add("metric", `ProfileMetric("Observations", ${q(String(total))}, ${q(requestLowerBound > 0 ? `At least ${requestLowerBound} requests` : "Recorded events")})`),
     add("metric", `ProfileMetric("Eligible adjustments", ${q(String(appliedCount))}, "Promoted reasoning hints")`),
-    add("metric", 'ProfileMetric("Measured benefit", "Unknown", "Not tested")'),
+    add("metric", profile.replay
+      ? `ProfileMetric("Reviewed replay", ${q(`${profile.replay.baselinePassed}/${profile.replay.caseCount} → ${profile.replay.candidatePassed}/${profile.replay.caseCount}`)}, ${q(`${profile.replay.improvements} improvements; ${profile.replay.regressions} regressions; ${profile.replay.toolChanges} tool changes`)})`
+      : 'ProfileMetric("Measured benefit", "Unknown", "Not tested")'),
   ];
   const patterns = hints.map((h) => add("pattern", `ProfilePattern(${q(h.title)}, ${q(h.description)}, ${q(h.rawValue)}, ${q(h.state)}, ${h.observations}, ${h.requests}, ${h.conflicts}, ${q(h.effect)})`));
   const countLines = (entries: Array<[string, number]>, prefix: string) => entries.map(([name, n]) => add(prefix, `ProfileObservationCount(${q(name)}, ${n})`));
@@ -287,16 +341,21 @@ export function buildParserProfileOpenUI(profile: ParserProfile): string {
   return lines.join("\n");
 }
 
-export function ParserProfilesOpenUIPreview({ profile }: { profile: ParserProfile }) {
+export function ParserProfilesOpenUIPreview({ profile, onToggleEnabled, onReset }: { profile: ParserProfile } & Partial<ProfileActions>) {
   const response = useMemo(() => buildParserProfileOpenUI(profile), [profile]);
   return (
     <div className="rounded-[var(--r-md)] border border-[var(--glass-border)] bg-[var(--bg-base)] p-4 text-[var(--text-primary)]">
-      <div className="mb-1 flex items-center gap-2 text-title font-semibold">
-        <SlidersHorizontal size={16} className="text-[var(--mode-accent)]" /> Parser Profiles
-        <span className="ml-auto rounded-panel border border-[var(--glass-border)] px-2 py-1 text-meta font-normal text-[var(--text-muted)]">OpenUI POC</span>
-      </div>
       <p className="mb-4 text-body text-[var(--text-secondary)]">Understand how this model formats responses and what Code Dweller has actually learned.</p>
-      <Renderer key={profile.profileKey} library={profileLibrary} response={response} isStreaming={false} />
+      {profile.replay && <div className="mb-4 rounded-panel border border-[var(--glass-border)] p-3 text-body">
+        <div className="font-semibold">{profile.replay.active && profile.enabled ? "Qualified and eligible" : profile.replay.qualified ? "Qualified previously; not active" : "Rejected"}</div>
+        <p>{profile.replay.reason}</p>
+        <p>Reviewed cases: {profile.replay.baselinePassed}/{profile.replay.caseCount} baseline, {profile.replay.candidatePassed}/{profile.replay.caseCount} candidate. Live applications: {profile.replay.liveApplications ?? 0} (not a live accuracy measurement).</p>
+        {profile.replay.failedCases.length > 0 && <p>Failed case IDs: {profile.replay.failedCases.join(", ")}</p>}
+        <p className="break-all text-meta text-[var(--text-muted)]">Corpus SHA-256: {profile.replay.corpusSha256}</p>
+      </div>}
+      <ProfileActionsContext.Provider value={onToggleEnabled && onReset ? { onToggleEnabled, onReset } : null}>
+        <Renderer key={profile.profileKey} library={profileLibrary} response={response} isStreaming={false} />
+      </ProfileActionsContext.Provider>
     </div>
   );
 }

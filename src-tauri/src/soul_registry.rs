@@ -1181,7 +1181,7 @@ mod tests {
         assert!(set_model_preference_inner(&paths, "CODING", Some(selected.clone())).is_err());
         assert!(!model_preferences_path(&paths).exists());
 
-        crate::model_profiles::record_healthy_inference_load(&paths, "local/test.gguf", &launch_profile, 65536).unwrap();
+        crate::model_profiles::record_healthy_inference_load(&paths, "local/test.gguf", &launch_profile, 65536, None).unwrap();
         let mut wrong_context = selected.clone();
         wrong_context.model_binding.context_max = 4096;
         assert!(set_model_preference_inner(&paths, "CODING", Some(wrong_context)).is_err());
@@ -1298,7 +1298,7 @@ mod tests {
         fs::write(paths.config.join("model-profiles.json"), serde_json::to_vec(&serde_json::json!({
             "local/test.gguf": launch,
         })).unwrap()).unwrap();
-        crate::model_profiles::record_healthy_inference_load(&paths, "local/test.gguf", &launch, 65536).unwrap();
+        crate::model_profiles::record_healthy_inference_load(&paths, "local/test.gguf", &launch, 65536, None).unwrap();
 
         let main = preference("frontier", "openai", "gpt-6", 131072, Some("high"));
         let fallback = preference("local", "", "local/test.gguf", 65536, None);

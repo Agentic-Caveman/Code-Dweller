@@ -19,6 +19,7 @@ mod automation_turn;
 mod boot;
 mod bootstrap;
 mod brave_search;
+mod huggingface;
 mod browser_controller;
 #[cfg(windows)]
 mod cdp_launch_guard;
@@ -70,6 +71,7 @@ mod viewer_image_save;
 mod image_tokens;
 mod local_probes;
 mod local_server_pool;
+mod placement_management;
 mod logs_index;
 mod reasoning_template;
 mod reasoning_loop_guard;
@@ -98,6 +100,7 @@ mod paintings;
 mod paintings_capture;
 mod place_media;
 mod parser_profiles;
+mod parser_replay;
 mod path_safety;
 mod paths;
 mod project_lsp;
@@ -479,6 +482,9 @@ pub fn run() {
             parser_profiles::parser_profiles_get,
             parser_profiles::parser_profiles_set_enabled,
             parser_profiles::parser_profiles_reset,
+            parser_profiles::parser_profiles_qualify_replay,
+            sidecar::placement_optimization_evidence,
+            sidecar::placement_optimization_recalibrate,
             sidecar::load_model,
             sidecar::reload_model,
             sidecar::cancel_model_load,
@@ -542,6 +548,10 @@ pub fn run() {
             model_storage::model_storage_remove_directory,
             model_control::model_control_search_huggingface,
             model_control::model_control_list_gguf_files,
+            huggingface::huggingface_get_state,
+            huggingface::huggingface_connect,
+            huggingface::huggingface_disconnect,
+            huggingface::huggingface_repo_access,
             model_control::model_control_model_card,
             model_control::model_control_get_logo,
             model_control::model_control_delete_model,

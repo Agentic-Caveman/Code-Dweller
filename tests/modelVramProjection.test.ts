@@ -130,6 +130,22 @@ describe("buildVramMeterRows", () => {
     expect(buildVramMeterRows(model, { nGpuLayers: 48, ctxSize: 4096 }, state, placement, false, true)[0].overCapacity).toBe(true);
   });
 
+  test("adaptive placement ignores a legacy fit target in the VRAM reserve indicator", () => {
+    const state = stateFor({ loaded: false });
+    state.hardware.gpus = [{ ...gpu, vramTotalMb: 8192, vramUsedMb: 0, vramFreeMb: 8192 }];
+    const placement = { source: "measured-load", devices: [{ name: "CUDA0", measuredDeltaMiB: 7500 }] };
+    const adaptive = buildVramMeterRows(model, {
+      nGpuLayers: 48, gpuLayersMode: "adaptive", fitTarget: 1024,
+    }, state, placement)[0];
+    const standard = buildVramMeterRows(model, {
+      nGpuLayers: 48, gpuLayersMode: "auto", fitTarget: 1024,
+    }, state, placement)[0];
+
+    expect(adaptive.overCapacity).toBe(false);
+    expect(adaptive.reserveInsufficient).toBe(false);
+    expect(standard.reserveInsufficient).toBe(true);
+  });
+
   test("reserved KV projection uses the multiplied total context", () => {
     const resolved = resolveKvContext({ kvMode: "reserved", contextPerSlot: 4096, parallel: 3 });
     expect(resolved.totalContext).toBe(12_288);
@@ -368,6 +384,10 @@ describe("buildVramMeterRows", () => {
     const rows4 = buildVramMeterRows(model, profile, state, null);
     const copy4 = vramPanelCopy(rows4, false, null, true);
     expect(copy4.title).toContain("(analytic estimate)");
+    const adaptiveCopy = vramPanelCopy(rows4, false, null, true, true);
+    expect(adaptiveCopy.note).toContain("no artificial per-GPU reserve");
+    expect(adaptiveCopy.note).not.toContain("2 GiB");
+    expect(adaptiveCopy.note).not.toContain("Amber means");
   });
 
   test("Fit verdict withheld appears only when no factual source exists", () => {

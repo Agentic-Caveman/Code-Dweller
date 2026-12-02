@@ -5,6 +5,7 @@ export const PARSER_PROFILE_COMMANDS = {
   get: "parser_profiles_get",
   setEnabled: "parser_profiles_set_enabled",
   reset: "parser_profiles_reset",
+  qualifyReplay: "parser_profiles_qualify_replay",
 } as const;
 
 export type ParserHintState = "observed" | "candidate" | "promoted" | "disabled";
@@ -45,6 +46,23 @@ export interface ParserProfile {
   malformedPatternCounts: Record<string, number>;
   confidenceByHint: Record<string, number>;
   lastPromotedAt?: string | null;
+  replay?: {
+    version: number;
+    profileKey: string;
+    corpusSha256: string;
+    pairs: [string, string][];
+    caseCount: number;
+    baselinePassed: number;
+    candidatePassed: number;
+    improvements: number;
+    regressions: number;
+    toolChanges: number;
+    failedCases: string[];
+    qualified: boolean;
+    active: boolean;
+    reason: string;
+    liveApplications: number;
+  } | null;
 }
 
 export interface ParserProfilesList {
@@ -68,4 +86,8 @@ export function parserProfilesSetEnabled(profileKey: string, enabled: boolean): 
 
 export function parserProfilesReset(profileKey: string): Promise<boolean> {
   return invoke<boolean>(PARSER_PROFILE_COMMANDS.reset, { profileKey });
+}
+
+export function parserProfilesQualifyReplay(profileKey: string): Promise<ParserProfile> {
+  return invoke<ParserProfile>(PARSER_PROFILE_COMMANDS.qualifyReplay, { profileKey });
 }

@@ -21,9 +21,17 @@ const fakeServer = join(temp, "pinned", "llama-server.exe");
 const size = 1024 * 1024;
 const payload = Buffer.alloc(size);
 payload.write("GGUF", 0, "ascii");
+payload.writeUInt32LE(3, 4);
+payload.writeBigUInt64LE(1n, 8);
+payload.writeBigUInt64LE(1n, 16);
+payload.writeBigUInt64LE(20n, 24);
+payload.write("general.architecture", 32);
+payload.writeUInt32LE(8, 52);
+payload.writeBigUInt64LE(6n, 56);
+payload.write("qwen35", 64);
 const digest = createHash("sha256").update(payload).digest("hex");
 const oid = digest;
-const picks = Array.from({ length: 15 }, (_, i) => ({
+const picks = Array.from({ length: 20 }, (_, i) => ({
   id: `pick-${i}`, hf_repo: `example/Model-${i}-GGUF`,
 }));
 for (let i = 0; i < picks.length; i++) {
@@ -70,6 +78,11 @@ function testDependencies(overrides: {
   badAlias?: boolean;
   failedCompletion?: boolean;
   gated?: boolean;
+  redacted?: boolean;
+  privateRepo?: boolean;
+  architecture?: string;
+  pipeline?: string;
+  sourceArchitectures?: string[];
   mismatchOid?: boolean;
   runServerExit?: boolean;
   noHealth?: boolean;
@@ -96,14 +109,18 @@ function testDependencies(overrides: {
       if (revisionMatch) {
         return Response.json({
           id: revisionMatch[1], sha: revisionMatch[2],
-          gated: overrides.gated ? "auto" : false, private: false,
-          gguf: { architecture: "qwen35" },
+          gated: overrides.gated ? "auto" : false, private: overrides.privateRepo ?? false,
+          gguf: { architecture: overrides.architecture ?? "qwen35" },
+          pipeline_tag: overrides.pipeline,
         });
       }
       const index = Number(treeMatch?.[1]?.match(/Model-(\d+)-GGUF/)?.[1]);
+      const hash = overrides.mismatchOid ? "b".repeat(64) : oid;
+      const pointer = Buffer.from(`version https://git-lfs.github.com/spec/v1\noid sha256:${hash}\nsize ${size}\n`);
       return Response.json([{
         type: "file", path: `model-${index}.gguf`, size,
-        lfs: { size, oid: overrides.mismatchOid ? "b".repeat(64) : oid },
+        oid: createHash("sha1").update(`blob ${pointer.length}\0`).update(pointer).digest("hex"),
+        lfs: { size, oid: overrides.redacted ? "*".repeat(64) : hash, pointerSize: pointer.length },
       }]);
     }
     expect(options?.headers?.Authorization).toMatch(/^Bearer [a-f0-9]+$/);
@@ -128,15 +145,19 @@ function testDependencies(overrides: {
   return {
     calls, fetchImpl, spawnImpl, portImpl: async () => 25001,
     sleepImpl: noSleep, verifyRuntimeImpl: mockVerifyRuntime,
+    loadArchitecturesImpl: async (_fetch: unknown, _lock: unknown, lanes: string[]) => {
+      expect(lanes).toEqual(["cuda"]);
+      return new Set(overrides.sourceArchitectures ?? ["qwen35", "deepseek41", "lfm3", "llama", "clip", "bert"]);
+    },
   };
 }
 
-describe("15-model manifest and receipt validation", () => {
-  test("demands all 15 unique catalog entries with matching exact id and repo", () => {
-    expect(validateManifest(manifest, picks)).toHaveLength(15);
+describe("20-model manifest and receipt validation", () => {
+  test("demands all 20 unique catalog entries with matching exact id and repo", () => {
+    expect(validateManifest(manifest, picks)).toHaveLength(20);
     expect(() => validateManifest({ ...manifest, models: manifest.models.slice(1) }, picks))
-      .toThrow(/all 15/);
-    expect(() => validateManifest(manifest, picks.slice(1))).toThrow(/exactly 15/);
+      .toThrow(/all 20/);
+    expect(() => validateManifest(manifest, picks.slice(1))).toThrow(/exactly 20/);
     expect(() => validateManifest({ ...manifest, models: [
       { ...manifest.models[0], repo: "example/Another-GGUF" }, ...manifest.models.slice(1),
     ] }, picks)).toThrow(/mismatch/);
@@ -167,6 +188,10 @@ describe("15-model manifest and receipt validation", () => {
     expect(() => validateModelReceipts({
       ...manifest.models[0],
       files: [{ ...manifest.models[0].files[0], hfPath: "MTP/model-0.gguf" }],
+    }, picks[0])).toThrow(/auxiliary/);
+    expect(() => validateModelReceipts({
+      ...manifest.models[0],
+      files: [{ ...manifest.models[0].files[0], hfPath: "Model.imatrix.gguf" }],
     }, picks[0])).toThrow(/auxiliary/);
   });
   test("rejects malformed or missing local file receipts before execution", () => {
@@ -241,7 +266,7 @@ describe("real server response contract", () => {
 });
 
 describe("bounded fail-closed execution report", () => {
-  test("all 15 passes require 15 individually spawned and completed server responses", async () => {
+  test("all 20 passes require 20 individually spawned and completed server responses", async () => {
     const mock = testDependencies();
     const report = await runCertification({
       manifest, catalog: picks, lock: {}, runtimeRoot: temp,
@@ -249,21 +274,54 @@ describe("bounded fail-closed execution report", () => {
       ...mock,
     });
     expect(report.status).toBe("PASS");
-    expect(report.models).toHaveLength(15);
+    expect(report.models).toHaveLength(20);
     expect(report.models.every((entry: any) => entry.status === "PASS")).toBe(true);
     expect(report.models[0].evidence.files[0].sha256).toBe(digest);
     expect(report.models[0].evidence.architecture).toBe("qwen35");
     expect(report.runtime?.identitySha256).toBe(RUNTIME_IDENTITY);
     expect(report.runtime?.binarySha256).toBe(digest);
     expect(report.models.map((entry: any) => entry.revision)).toEqual(
-      Array.from({ length: 15 }, () => "a".repeat(40)),
+      Array.from({ length: 20 }, () => "a".repeat(40)),
     );
     expect(report.models[0].declaredReceipts[0].sha256).toBe(digest);
-    expect(mock.calls.spawn).toBe(15);
-    expect(mock.calls.kills).toBe(15);
+    expect(mock.calls.spawn).toBe(20);
+    expect(mock.calls.kills).toBe(20);
     expect(report.caveats.join(" ")).toContain("not prove");
   });
 
+  test("certification admits source-supported architectures without a curated allowlist", async () => {
+    for (const architecture of ["deepseek41", "lfm3", "llama", "future-chat"]) {
+      const mock = testDependencies({ architecture, sourceArchitectures: [architecture] });
+      const report = await runCertification({ manifest, catalog: picks, lock: {}, runtimeRoot: temp,
+        limits: { maxModelGiB: 1, maxTotalHashGiB: 1 }, ...mock });
+      expect(report.status).toBe("PASS");
+      expect(report.models[0].evidence.architecture).toBe(architecture);
+      expect(mock.calls.spawn).toBe(20);
+    }
+  });
+  test("certification resolves projector repository metadata using the exact local primary shard", async () => {
+    const mock = testDependencies({ architecture: "clip" });
+    const report = await runCertification({ manifest, catalog: picks, lock: {}, runtimeRoot: temp, ...mock });
+    expect(report.status).toBe("PASS");
+    expect(report.models[0].evidence.architecture).toBe("qwen35");
+    expect(mock.calls.spawn).toBe(20);
+  });
+  test("certification rejects unsupported architectures, projectors, and embedding models before execution", async () => {
+    for (const options of [{ architecture: "gigachat4", sourceArchitectures: ["lfm3"] }, { architecture: "clip", sourceArchitectures: ["clip"] }, { architecture: "bert", sourceArchitectures: ["bert"] }, { architecture: "llama", pipeline: "feature-extraction" }]) {
+      const mock = testDependencies(options);
+      const report = await runCertification({ manifest, catalog: picks, lock: {}, runtimeRoot: temp, ...mock });
+      expect(report.status).toBe("FAIL");
+      expect(mock.calls.spawn).toBe(0);
+    }
+  });
+  test("certification refuses a missing or unverified architecture source", async () => {
+    const mock = testDependencies();
+    const report = await runCertification({ manifest, catalog: picks, lock: {}, runtimeRoot: temp, ...mock,
+      loadArchitecturesImpl: async () => { throw new Error("architecture source hash mismatch"); } });
+    expect(report.status).toBe("FAIL");
+    expect(report.failures.join(" ")).toContain("architecture source hash mismatch");
+    expect(mock.calls.spawn).toBe(0);
+  });
   test("missing actual model bytes fails before any process or HTTP call", async () => {
     const mock = testDependencies();
     const altered = structuredClone(manifest);
@@ -292,11 +350,21 @@ describe("bounded fail-closed execution report", () => {
       schemaVersion: 1, component: "llama-runtime", lane: "cuda",
       upstreamCommit: "old-llama-build", componentSha256: "f".repeat(64),
       identityScheme: "artifact-v2", files: [],
-    })).rejects.toThrow(/not the published v0.8.0/);
+    })).rejects.toThrow(/not the pinned published CUDA artifact/);
   });
 
-  test("gated HF revision, wrong LFS oid, or changed local bytes fail without a success", async () => {
-    for (const mutation of [{ gated: true }, { mismatchOid: true }]) {
+  test("gated HF revisions require the same verified local bytes and inference as open repos", async () => {
+    for (const redacted of [false, true]) {
+      const mock = testDependencies({ gated: true, redacted });
+      const report = await runCertification({ manifest, catalog: picks, lock: {}, runtimeRoot: temp, ...mock });
+      expect(report.status).toBe("PASS");
+      expect(report.models.every((m) => m.evidence.access === "authorization-required")).toBe(true);
+      expect(mock.calls.spawn).toBe(20);
+    }
+  });
+
+  test("private HF revision, wrong LFS oid, or changed local bytes fail without a success", async () => {
+    for (const mutation of [{ privateRepo: true }, { gated: true, mismatchOid: true }, { gated: true, redacted: true, mismatchOid: true }, { redacted: true }, { mismatchOid: true }]) {
       const mock = testDependencies(mutation);
       const report = await runCertification({
         manifest, catalog: picks, lock: {}, runtimeRoot: temp, ...mock,
@@ -384,7 +452,7 @@ describe("CLI misuse is rejected rather than silently downgrading", () => {
     expect(outcome.status).toBe(1);
     const result = JSON.parse(readFileSync(reportPath, "utf8"));
     expect(result.status).toBe("FAIL");
-    expect(result.models).toHaveLength(15);
+    expect(result.models).toHaveLength(20);
     expect(result.models.every((entry: any) => entry.status === "NOT_RUN")).toBe(true);
     expect(result.failures.join(" ")).toContain("file does not exist");
     expect(result.models[0].revision).toBe("a".repeat(40));

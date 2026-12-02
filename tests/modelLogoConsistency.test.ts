@@ -167,7 +167,7 @@ describe("model-logo call-site contracts", () => {
     // the repository-metadata line…
     const detailHeader = explorer.slice(explorer.indexOf("function ModelDetail"));
     expect(detailHeader).toContain('<ModelBrandLogo model={model} large />');
-    expect(detailHeader).toContain('<RepoLogo model={model} size={16} />');
+    expect(detailHeader).toMatch(/<RepoLogo model=\{model\} size=\{16\}(?:\s|\/>)/);
     // …and no other direct repo-logo uses exist outside the two components.
     const outside = explorer.replace(/function RepoLogo[\s\S]*?\n}\n/, "").replace(/function ModelBrandLogo[\s\S]*?\n}\n/, "");
     expect(outside.match(/<RepoLogo /g)?.length ?? 0).toBe(1);

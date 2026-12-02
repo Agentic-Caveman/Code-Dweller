@@ -254,6 +254,7 @@ const ChatMessageMarkdownRenderer = memo(function ChatMessageMarkdownRenderer({
       event.clipboardData.setData("text/plain", markdown);
     }}>
     <Streamdown
+      tableMaxHeight={0}
       plugins={PLUGINS}
       remarkPlugins={REMARK_PLUGINS}
       rehypePlugins={REHYPE_PLUGINS}

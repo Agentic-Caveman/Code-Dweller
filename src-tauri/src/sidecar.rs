@@ -18,7 +18,7 @@ use std::{
     net::{TcpStream, ToSocketAddrs},
     path::{Path, PathBuf},
     process::Command as StdCommand,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, atomic::{AtomicU8, Ordering}},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tauri::{AppHandle, Manager, State};
@@ -49,7 +49,6 @@ const DEFAULT_GPU_LAYERS_MODE: &str = "manual";
 const DEFAULT_SPLIT_MODE: &str = "layer";
 const DEFAULT_MAIN_GPU: u32 = 0;
 const DEFAULT_FIT: bool = true;
-const DEFAULT_FIT_TARGET: u32 = 1024;
 const DEFAULT_CACHE_PROMPT: bool = true;
 const DEFAULT_CACHE_REUSE: u32 = 0;
 const DEFAULT_CACHE_RAM: i32 = 8192;
@@ -78,6 +77,26 @@ pub enum KvCacheMode {
 impl Default for KvCacheMode {
     fn default() -> Self {
         Self::Unified
+    }
+}
+
+impl ModelProfile {
+    pub(crate) fn effective_adaptive_ram_mode(&self) -> &str {
+        if self.gpu_layers_mode.as_deref() != Some("adaptive") || self.adaptive_ram_offload != Some(true) {
+            return "off";
+        }
+        match self.adaptive_ram_mode.as_deref() {
+            Some(mode @ ("off" | "light" | "balanced" | "aggressive")) => mode,
+            _ => "balanced",
+        }
+    }
+
+    pub(crate) fn effective_fit_target(&self) -> u32 {
+        if self.gpu_layers_mode.as_deref() == Some("adaptive") {
+            0
+        } else {
+            self.fit_target.unwrap_or(0)
+        }
     }
 }
 
@@ -163,13 +182,14 @@ fn kv_launch_args_for_context(settings: &KvSettings, context: u32) -> Vec<String
     args
 }
 
-fn kv_fit_print_args_for_context(settings: &KvSettings, context: u32) -> Vec<String> {
-    vec![
-        "--ctx-size".to_string(),
-        context.to_string(),
-        "--parallel".to_string(),
-        settings.parallel.to_string(),
-    ]
+fn fit_print_rejects_kv_mode(output: &std::process::Output, flag: &str) -> bool {
+    !output.status.success() && String::from_utf8_lossy(&output.stderr)
+        .lines().any(|line| {
+            let lower = line.to_ascii_lowercase();
+            (lower.contains("invalid argument") || lower.contains("unknown argument")
+                || lower.contains("unrecognized option"))
+                && line.split_whitespace().any(|word| word.trim_matches(['\'', '"', ':', '.']) == flag)
+        })
 }
 
 fn kv_launch_args(settings: &KvSettings) -> Vec<String> {
@@ -185,6 +205,97 @@ pub struct LlamaSidecarState {
     >,
     server_id: String,
     pulse_runtimes: Arc<Mutex<PulseRuntimeRegistry>>,
+    load_operations: Arc<LoadOperations>,
+}
+
+// A command owns its cancellation token before admission, through reservation
+// and final readiness. It is independent of whichever server is selected.
+#[derive(Default)]
+struct LoadOperations(Mutex<HashMap<String, Arc<LoadOperation>>>);
+
+#[derive(Default)]
+struct LoadOperation(AtomicU8);
+
+impl LoadOperation {
+    fn cancel(&self) -> bool {
+        match self.0.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) | Err(1) => true,
+            Err(_) => false,
+        }
+    }
+
+    fn cancelled(&self) -> bool {
+        self.0.load(Ordering::Acquire) == 1
+    }
+
+    fn ready(&self) -> bool {
+        self.0.compare_exchange(0, 2, Ordering::AcqRel, Ordering::Acquire).is_ok()
+    }
+}
+
+struct RegisteredLoad<'a> {
+    registry: &'a LoadOperations,
+    id: String,
+    operation: Arc<LoadOperation>,
+}
+
+impl Drop for RegisteredLoad<'_> {
+    fn drop(&mut self) {
+        self.registry.0.lock().unwrap().remove(&self.id);
+    }
+}
+
+impl LoadOperations {
+    fn register(&self, id: Option<String>) -> CommandResult<Option<RegisteredLoad<'_>>> {
+        let Some(id) = id else { return Ok(None); };
+        let mut active = self.0.lock().unwrap();
+        if active.contains_key(&id) {
+            return Err(CommandError::ModelLoadFailed("Model load operation already exists.".into()));
+        }
+        let operation = Arc::new(LoadOperation::default());
+        active.insert(id.clone(), operation.clone());
+        Ok(Some(RegisteredLoad { registry: self, id, operation }))
+    }
+
+    fn cancel(&self, id: &str) -> bool {
+        self.0.lock().unwrap().get(id).is_some_and(|operation| operation.cancel())
+    }
+}
+
+fn check_load_cancelled(operation: Option<&LoadOperation>) -> CommandResult<()> {
+    if operation.is_some_and(LoadOperation::cancelled) {
+        Err(CommandError::ModelLoadFailed(LOAD_CANCELLED_MESSAGE.into()))
+    } else {
+        Ok(())
+    }
+}
+
+fn commit_load_ready(operation: Option<&LoadOperation>) -> CommandResult<()> {
+    if operation.is_none_or(LoadOperation::ready) {
+        Ok(())
+    } else {
+        Err(CommandError::ModelLoadFailed(LOAD_CANCELLED_MESSAGE.into()))
+    }
+}
+
+async fn await_load_operation<T>(
+    operation: Option<&LoadOperation>,
+    future: impl std::future::Future<Output = T>,
+) -> CommandResult<T> {
+    if operation.is_none() {
+        return Ok(future.await);
+    }
+    check_load_cancelled(operation)?;
+    tokio::pin!(future);
+    loop {
+        tokio::select! {
+            output = &mut future => {
+                check_load_cancelled(operation)?;
+                return Ok(output);
+            }
+            _ = tokio::time::sleep(Duration::from_millis(50)) => check_load_cancelled(operation)?,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -226,6 +337,7 @@ impl Default for LlamaSidecarState {
             servers,
             server_id: "primary".to_string(),
             pulse_runtimes: Arc::new(Mutex::new(PulseRuntimeRegistry::default())),
+            load_operations: Arc::new(LoadOperations::default()),
         }
     }
 }
@@ -253,6 +365,7 @@ impl LlamaSidecarState {
                 servers: self.servers.clone(),
                 server_id,
                 pulse_runtimes: self.pulse_runtimes.clone(),
+                load_operations: self.load_operations.clone(),
             })
         })
     }
@@ -348,7 +461,39 @@ impl LlamaSidecarState {
             servers: self.servers.clone(),
             server_id: server_id.to_string(),
             pulse_runtimes: self.pulse_runtimes.clone(),
+            load_operations: self.load_operations.clone(),
         })
+    }
+
+    fn contention_snapshot(&self) -> crate::placement_management::ContentionSnapshot {
+        let residents=self.pool.resident_activity().into_iter().map(|(server_id,load_generation,active_slots)| {
+            // Pool lock is already released. The matching generation prevents
+            // attributing a replacement's PCI allocation to a previous model.
+            let gpu_devices=self.server_for_id(&server_id).and_then(|server| {
+                let inner=server.inner.lock().unwrap();
+                if !inner.loaded || !inner.health_ready || inner.load_generation!=load_generation {return None;}
+                let report=&inner.runtime_placement.report;
+                if report.allocation_identity_conflict || report.allocated_gpu_mib_lower_bound.is_empty() {return None;}
+                let mut devices=Vec::new();
+                for (&ordinal,&mib) in &report.allocated_gpu_mib_lower_bound {
+                    if !mib.is_finite() || mib<0.0 {return None;}
+                    if mib>0.0 {devices.push(*report.cuda_device_pci.get(&ordinal)?);}
+                }
+                if devices.is_empty(){return None;}
+                // Ensure every reported assigned GPU has allocation evidence.
+                let split=report.layer_split.as_ref()?;
+                for (name,&layers) in &split.devices {
+                    if let Some(ordinal)=name.strip_prefix("CUDA").and_then(|s|s.parse::<usize>().ok()) {
+                        if (layers>0 || report.model_buffers_mib.get(name).is_some_and(|&m|m>0.0))
+                            && !report.allocated_gpu_mib_lower_bound.get(&ordinal).is_some_and(|&m|m>0.0) {return None;}
+                    }
+                }
+                devices.sort_unstable();devices.dedup();
+                Some(devices)
+            });
+            crate::placement_management::ResidentWorkload{server_id,load_generation,active_slots,gpu_devices}
+        }).collect();
+        crate::placement_management::ContentionSnapshot{residents}
     }
 
     fn create_server(&self, server_id: &str) -> Self {
@@ -365,6 +510,7 @@ impl LlamaSidecarState {
             servers: self.servers.clone(),
             server_id: server_id.to_string(),
             pulse_runtimes: self.pulse_runtimes.clone(),
+            load_operations: self.load_operations.clone(),
         }
     }
 
@@ -413,7 +559,7 @@ impl LlamaSidecarState {
             model_id: inner.model_id.clone(),
             context_max: inner.context_max,
             parallel_slots: inner.last_recommended_parallel.max(1),
-            estimated_vram_mib: measured.max(file_estimate).round() as u64,
+            estimated_vram_mib: if measured > 0.0 { measured } else { file_estimate }.round() as u64,
             kv_unified: inner
                 .last_profile
                 .as_ref()
@@ -473,7 +619,32 @@ impl LlamaSidecarState {
             .filter_map(|server_id| {
                 let entry = self.pool.server(&server_id)?;
                 let server = self.server_for_id(&server_id)?;
-                let status = sidecar_status(&server);
+                // Read the residency and its launch profile under the same
+                // lock. A recycled pool slot must never expose the previous
+                // process's settings as those of the new resident.
+                let (loaded, health_ready, pid, orphan_pid, unload_failed, loaded_profile, runtime_placement, effective_context) = {
+                    let inner = server.inner.lock().unwrap();
+                    let loaded_profile = if inner.loaded && inner.health_ready
+                        && inner.model_id == entry.config.model_id
+                    {
+                        inner.last_profile.clone().map(|mut profile| {
+                            let parallel = inner.last_recommended_parallel.max(1);
+                            if let Ok(kv) = resolve_kv_settings(&profile, DEFAULT_CONTEXT_SIZE, parallel) {
+                                profile.ctx_size = Some(kv.total_context);
+                                profile.context_per_slot = kv.context_per_slot;
+                                profile.parallel = Some(kv.parallel);
+                                profile.parallel_slots = None;
+                            }
+                            profile
+                        })
+                    } else {
+                        None
+                    };
+                    let runtime_placement = loaded_profile.as_ref().map(|_| inner.runtime_placement.report.clone());
+                    let effective_context = loaded_profile.as_ref().and_then(|_| inner.last_args.windows(2)
+                        .find(|a| a[0]=="--ctx-size").and_then(|a|a[1].parse::<u32>().ok()));
+                    (inner.loaded, inner.health_ready, inner.pid, inner.orphan_pid, inner.unload_failed, loaded_profile, runtime_placement, effective_context)
+                };
                 let mut active_owners = self.pool.active_claims_for(&server_id);
                 active_owners.sort_by(|left, right| left.request_id.cmp(&right.request_id));
                 Some(LocalServerStatus {
@@ -481,13 +652,16 @@ impl LlamaSidecarState {
                     model_id: entry.config.model_id,
                     endpoint: entry.endpoint,
                     healthy: entry.healthy,
-                    loaded: status.loaded,
-                    health_ready: status.health_ready,
-                    pid: status.pid,
+                    loaded,
+                    health_ready,
+                    pid,
+                    loaded_profile,
+                    runtime_placement,
+                    effective_context,
                     active_owners,
                     available_vram_mib,
-                    orphan_pid: status.orphan_pid,
-                    unload_failed: status.unload_failed,
+                    orphan_pid,
+                    unload_failed,
                 })
             })
             .collect()
@@ -498,6 +672,66 @@ impl LlamaSidecarState {
 #[cfg(test)]
 mod single_slot_resident_reconciliation_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn cancelling_a_secondary_load_does_not_cancel_primary_or_another_dispatch() {
+        let sidecar = LlamaSidecarState::default();
+        sidecar.set_test_status(true, "resident.gguf", 8192, "unified");
+        sidecar.set_test_port(62001);
+        sidecar.register_pool_entry();
+        let first = sidecar.load_operations.register(Some("secondary-load".into())).unwrap().unwrap();
+        let unrelated = sidecar.load_operations.register(Some("unrelated-load".into())).unwrap().unwrap();
+        assert!(sidecar.load_operations.register(Some("secondary-load".into())).is_err());
+        // The command is registered even before it obtains a reservation.
+        let (cancelled, ()) = tokio::join!(
+            await_load_operation(Some(&first.operation), std::future::pending::<()>()),
+            async {
+                assert!(sidecar.load_operations.cancel("secondary-load"));
+            }
+        );
+        assert_eq!(error_message(&cancelled.unwrap_err()), LOAD_CANCELLED_MESSAGE);
+        assert!(!unrelated.operation.cancelled());
+        assert!(sidecar_status(&sidecar).loaded);
+        assert!(!sidecar.inner.lock().unwrap().load_cancel_requested);
+        drop(first);
+        let next = sidecar.load_operations.register(Some("next-load".into())).unwrap().unwrap();
+        assert!(!sidecar.load_operations.cancel("secondary-load"));
+        assert!(!next.operation.cancelled());
+    }
+
+    #[test]
+    fn load_operation_cancellation_and_readiness_are_mutually_exclusive() {
+        let sidecar = LlamaSidecarState::default();
+        let cancelled = sidecar.load_operations.register(Some("cancelled".into())).unwrap().unwrap();
+        let ready = sidecar.load_operations.register(Some("ready".into())).unwrap().unwrap();
+        assert!(sidecar.load_operations.cancel("cancelled"));
+        assert!(commit_load_ready(Some(&cancelled.operation)).is_err());
+        assert!(commit_load_ready(Some(&ready.operation)).is_ok());
+        assert!(!sidecar.load_operations.cancel("ready"));
+        assert!(!ready.operation.cancelled());
+    }
+
+    #[tokio::test]
+    async fn cancelled_secondary_reservation_is_rejected_at_actual_readiness_poll() {
+        let sidecar = LlamaSidecarState::default();
+        sidecar.set_test_status(true, "resident.gguf", 8192, "unified");
+        sidecar.set_test_port(62001);
+        sidecar.register_pool_entry();
+        let load = sidecar.load_operations.register(Some("second".into())).unwrap().unwrap();
+        let reservation = sidecar.pool.reserve_adaptive_server(LocalServerConfig {
+            model_id: "second.gguf".into(), context_max: 8192, parallel_slots: 1,
+            estimated_vram_mib: 4096, kv_unified: true,
+        }, 8192).unwrap();
+        let target = sidecar.create_server(&reservation.server_id);
+        assert!(sidecar.load_operations.cancel("second"));
+        let error = wait_for_ready(&target, 0, 0, 1000, None, None, None, Some(load.operation.as_ref())).await.unwrap_err();
+        assert_eq!(error_message(&error), LOAD_CANCELLED_MESSAGE);
+        sidecar.pool.cancel_new_server(&reservation);
+        target.remove_server(&reservation.server_id);
+        assert!(sidecar.pool.has_active_compatible_server("resident.gguf"));
+        assert!(!sidecar.pool.model_load_in_progress("second.gguf"));
+        assert!(sidecar_status(&sidecar).loaded);
+    }
 
     #[test]
     fn recovers_missing_additional_resident_pool_entry_without_a_duplicate_load() {
@@ -522,6 +756,40 @@ mod single_slot_resident_reconciliation_tests {
         sidecar.set_test_status(false, "minicpm.gguf", 64_000, "unified");
         sidecar.register_resident_pool_entries();
         assert!(!sidecar.pool.has_active_compatible_server("minicpm.gguf"));
+    }
+
+    #[test]
+    fn resident_status_reports_each_servers_own_launch_profile() {
+        let sidecar = LlamaSidecarState::default();
+        sidecar.set_test_status(true, "primary.gguf", 4096, "unified");
+        sidecar.set_test_port(62004);
+        {
+            let mut inner = sidecar.inner.lock().unwrap();
+            let p = inner.last_profile.as_mut().unwrap();
+            p.ctx_size = Some(4096);
+            p.gpu_layers_mode = Some("adaptive".into());
+            p.parallel = Some(1);
+        }
+        sidecar.add_test_resident_server("resident-2", "other.gguf", 62005, 32768);
+        let extra = sidecar.server_for_id("resident-2").unwrap();
+        {
+            let mut inner = extra.inner.lock().unwrap();
+            let p = inner.last_profile.as_mut().unwrap();
+            p.ctx_size = Some(32768);
+            p.parallel = Some(4);
+        }
+        sidecar.register_resident_pool_entries();
+        let statuses = sidecar.local_server_statuses();
+        let primary = statuses.iter().find(|s| s.server_id == "primary").unwrap();
+        let other = statuses.iter().find(|s| s.server_id == "resident-2").unwrap();
+        assert_eq!(primary.loaded_profile.as_ref().unwrap().ctx_size, Some(4096));
+        assert_eq!(primary.loaded_profile.as_ref().unwrap().gpu_layers_mode.as_deref(), Some("adaptive"));
+        assert_eq!(other.loaded_profile.as_ref().unwrap().ctx_size, Some(32768));
+        assert_eq!(other.loaded_profile.as_ref().unwrap().parallel, Some(4));
+        // A failed/unloaded instance must not advertise a historical profile.
+        extra.set_test_status(false, "other.gguf", 32768, "unified");
+        let statuses = sidecar.local_server_statuses();
+        assert!(statuses.iter().find(|s| s.server_id == "resident-2").unwrap().loaded_profile.is_none());
     }
 }
 
@@ -565,23 +833,26 @@ impl Drop for LocalServerLease {
 /// an estimate and can be wrong; a spawn that then hits a real allocation
 /// failure is already converted into a typed capacity error by
 /// `map_local_start_failure`, so a bad guess fails cleanly instead of hanging.
-fn local_server_config_for_unloaded(
+async fn local_server_config_for_unloaded(
     app: &AppHandle,
     paths: &CodeDwellerPaths,
     model_id: &str,
     profile: &ModelProfile,
-) -> CommandResult<LocalServerConfig> {
-    let resolved = resolve_launch(app, paths, model_id, profile)?;
+) -> CommandResult<(LocalServerConfig, bool)> {
+    let gate = crate::placement_management::LAUNCH_GATE.lock().await;
+    let resolved = resolve_launch(app, paths, model_id, profile, &gate)?;
+    let adaptive = profile.gpu_layers_mode.as_deref() == Some("adaptive")
+        && profile.repair_load != Some(true);
     let weights_mib = fs::metadata(&resolved.display_model_path)
         .map(|metadata| metadata.len() as f64 / 1_048_576.0)
         .unwrap_or(4096.0);
-    Ok(LocalServerConfig {
+    Ok((LocalServerConfig {
         model_id: model_id.to_string(),
         context_max: resolved.ctx_size,
         parallel_slots: resolved.recommended_parallel.max(1),
         estimated_vram_mib: (weights_mib + 512.0).round() as u64,
         kv_unified: matches!(profile.kv_mode, KvCacheMode::Unified),
-    })
+    }, adaptive))
 }
 
 fn local_capacity_error(error: LocalCapacityError) -> CommandError {
@@ -657,7 +928,7 @@ pub(crate) async fn claim_local_server_for_request(
         // Different model: it cannot share the first server's slots at all — they
         // belong to other weights — so refusing was refusing outright, however much
         // VRAM was free. Its config is built from its own profile and file instead.
-        let (config, profile) = if same_model_as_loaded {
+        let (config, profile, adaptive_admission) = if same_model_as_loaded {
             let config = loaded_config.ok_or_else(|| {
                 CommandError::InferenceFailed("No model loaded. Call load_model() first.".to_string())
             })?;
@@ -669,13 +940,19 @@ pub(crate) async fn claim_local_server_for_request(
                     )
                 })?
             };
-            (config, profile)
+            let adaptive = profile.gpu_layers_mode.as_deref() == Some("adaptive") && profile.repair_load != Some(true);
+            (config, profile, adaptive)
         } else {
-            let profile = crate::model_profiles::load_model_profile_sync(paths, model_id)?;
-            (local_server_config_for_unloaded(app, paths, model_id, &profile)?, profile)
+            let profile = crate::model_profiles::profile_for_launch(app, paths, model_id)?;
+            let (config, adaptive) = local_server_config_for_unloaded(app, paths, model_id, &profile).await?;
+            (config, profile, adaptive)
         };
 
-        match sidecar.pool.reserve_new_server(config.clone(), required_context) {
+        sidecar.refresh_pool_vram();
+        let reservation = if adaptive_admission {
+            sidecar.pool.reserve_adaptive_server(config.clone(), required_context)
+        } else { sidecar.pool.reserve_new_server(config.clone(), required_context) };
+        match reservation {
             Ok(reservation) => {
                 let extra = sidecar.create_server(&reservation.server_id);
                 let mut profile = profile;
@@ -689,6 +966,7 @@ pub(crate) async fn claim_local_server_for_request(
                     profile,
                     SidecarKind::Inference,
                     session_id,
+                    None,
                 )
                 .await;
                 let status = match load_result {
@@ -696,32 +974,30 @@ pub(crate) async fn claim_local_server_for_request(
                     Err(error) => {
                         sidecar.pool.cancel_new_server(&reservation);
                         extra.remove_server(&reservation.server_id);
+                        sidecar.refresh_pool_vram();
                         return Err(map_local_start_failure(error));
                     }
                 };
                 let mut entry = LocalServerEntry::new_with_generation(
                     reservation.server_id.clone(),
                     format!("http://127.0.0.1:{}/v1/chat/completions", status.port),
-                    config.clone(),
+                    extra.local_server_config().unwrap_or_else(|| LocalServerConfig { context_max: status.context_max, ..config.clone() }),
                     status.load_generation,
                 );
                 entry.healthy = status.loaded && status.health_ready;
-                sidecar.pool.commit_new_server(reservation.clone(), entry);
-                let Some(claim) = sidecar.pool.claim_reserved_server(
-                    &reservation,
-                    request_id,
-                    session_id,
-                    required_context,
-                    is_subagent,
+                let Some(claim) = entry.claim_before_registration(
+                    request_id, session_id, required_context, is_subagent,
                 ) else {
-                    sidecar.pool.mark_unhealthy(&reservation.server_id);
                     let _ = unload_model_inner(app, paths, &extra, SidecarKind::Inference).await;
-                    let _ = sidecar.pool.remove_server(&reservation.server_id);
+                    sidecar.pool.cancel_new_server(&reservation);
                     extra.remove_server(&reservation.server_id);
+                    sidecar.refresh_pool_vram();
                     return Err(CommandError::LocalModelCapacityExhausted(
                         format!("{LOCAL_MODEL_CAPACITY_EXHAUSTED}: newly started server was not claimable"),
                     ));
                 };
+                sidecar.pool.commit_new_server(reservation, entry);
+                sidecar.refresh_pool_vram();
                 sidecar.note_pulse_runtime_claim(
                     LocalRuntimeIdentity {
                         server_id: status.server_id.clone(),
@@ -739,6 +1015,11 @@ pub(crate) async fn claim_local_server_for_request(
             Err(capacity_err) => {
                 if sidecar.pool.model_load_in_progress(model_id) {
                     notified.await;
+                    continue;
+                }
+                // A competing load may have committed between the earlier
+                // reuse check and this reservation attempt.
+                if sidecar.pool.has_active_compatible_server(model_id) {
                     continue;
                 }
                 // No healthy compatible server is registered, and a new
@@ -884,9 +1165,8 @@ struct SidecarInner {
     /// replacement process into the same slot while the old PID is being
     /// verified.
     eject_in_progress: bool,
-    // Set by cancel_model_load (which deliberately does NOT take the lifecycle
-    // lock — an in-flight load holds it). The load path polls this flag and
-    // aborts promptly, killing the launching llama-server process.
+    // Forced eject may interrupt a startup without acquiring its lifecycle
+    // lock. Explicit MCC cancellation instead belongs to its load operation.
     load_cancel_requested: bool,
     // A process that survived a force eject. Kept separate from `pid`/`model_id`,
     // which are cleared the moment unload begins: the loaded model is gone as far
@@ -917,6 +1197,8 @@ struct SidecarInner {
     last_role: Option<String>,
     last_placement: Option<MeasuredPlacement>,
     pending_devices: Vec<PlacementDevice>,
+    // Actual native target-model observations, scoped to the spawned PID.
+    runtime_placement: RuntimePlacementObserver,
     // Ring buffer of recent llama-server error/failure stderr lines, used to
     // surface the real load failure (e.g. "unknown model architecture: ...")
     // in the UI instead of a bare exit code.
@@ -930,6 +1212,13 @@ pub struct ModelProfile {
     pub n_gpu_layers: Option<i32>,
     #[serde(alias = "gpu_layers_mode")]
     pub gpu_layers_mode: Option<String>,
+    /// Explicit opt-in to measured partial residency after full-GPU trials fail.
+    #[serde(alias = "adaptive_ram_offload")]
+    pub adaptive_ram_offload: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adaptive_ram_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "pipeline_parallelism")]
+    pub pipeline_parallelism: Option<bool>,
     #[serde(alias = "tensor_split")]
     pub tensor_split: Option<Vec<f32>>,
     #[serde(alias = "split_mode")]
@@ -938,6 +1227,9 @@ pub struct ModelProfile {
     pub main_gpu: Option<u32>,
     #[serde(alias = "ctx_size")]
     pub ctx_size: Option<u32>,
+    /// Absent on legacy profiles: preserve their explicit Custom context.
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "context_mode")]
+    pub context_mode: Option<String>,
     pub threads: Option<u32>,
     pub mmproj: Option<String>,
     /// Explicit vision capability of the model itself (native multimodal
@@ -1124,12 +1416,396 @@ pub struct LocalServerStatus {
     pub loaded: bool,
     pub health_ready: bool,
     pub pid: Option<u32>,
+    /// Launch settings of this ready resident, not the currently edited or
+    /// persisted model profile. Absent while starting or after unload.
+    pub loaded_profile: Option<ModelProfile>,
+    pub runtime_placement: Option<RuntimePlacementReport>,
+    /// Total context passed to the successfully started server. Separate from
+    /// the saved profile's Custom value, which Recommended must not overwrite.
+    pub effective_context: Option<u32>,
     pub active_owners: Vec<CapacityClaim>,
     /// This is a fresh allocator sample when available. It is deliberately
     /// not phrased as an exact amount freed by an eject until the next poll.
     pub available_vram_mib: Option<u64>,
     pub orphan_pid: Option<u32>,
     pub unload_failed: bool,
+}
+
+/// Reports real whole-layer assignment, not a promise that all weights in
+/// those layers are GPU-resident. Row/tensor modes have no whole-layer ratio.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuntimeLayerSplit {
+    pub total: u32,
+    pub devices: BTreeMap<String, u32>,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuntimePlacementReport {
+    pub layer_split: Option<RuntimeLayerSplit>,
+    pub layer_split_not_applicable: bool,
+    pub pipeline_parallelism: Option<bool>,
+    pub model_buffers_mib: BTreeMap<String, f64>,
+    pub effective_mmap: Option<bool>,
+    pub partial_ram_offload: Option<bool>,
+    pub total_context: Option<u32>,
+    pub context_per_sequence: Option<u32>,
+    pub parallel_slots: Option<u32>,
+    pub kv_unified: Option<bool>,
+    pub cache_precisions: Vec<(String, String)>,
+    pub mtp: Option<RuntimeMtpContextReport>,
+    pub cuda_device_pci: BTreeMap<usize, PciId>,
+    allocated_gpu_mib_lower_bound: BTreeMap<usize, f64>,
+    #[serde(skip)]
+    allocation_identity_conflict: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuntimeMtpContextReport {
+    pub total_context: Option<u32>,
+    pub context_per_sequence: Option<u32>,
+    pub parallel_slots: Option<u32>,
+    pub kv_unified: Option<bool>,
+    pub cache_precisions: Vec<(String,String)>,
+    pub pipeline_parallelism: Option<bool>,
+    pub initialized: bool,
+}
+
+pub(crate) type PciId = (u32, u32, u32, u32);
+
+pub(crate) fn parse_pci_id(s: &str) -> Option<PciId> {
+    let mut fields = s.trim().split(':');
+    let domain = u32::from_str_radix(fields.next()?, 16).ok()?;
+    let bus = u32::from_str_radix(fields.next()?, 16).ok()?;
+    let (device, function) = fields.next()?.split_once('.')?;
+    if fields.next().is_some() { return None; }
+    Some((domain, bus, u32::from_str_radix(device, 16).ok()?,
+        u32::from_str_radix(function, 16).ok()?))
+}
+
+// nvidia-smi reports whole MiB. One unit covers display truncation or
+// rounding, not a reserve or an estimate of missing allocation.
+pub(crate) fn dedicated_allocation_fits(required_mib: f64, free_bytes: u64) -> bool {
+    required_mib.is_finite() && required_mib >= 0.0
+        && required_mib <= free_bytes as f64 / 1048576.0 + 1.0
+}
+
+impl RuntimePlacementReport {
+    pub(crate) fn ordered_gpu_allocation_lower_bound(
+        &self, devices: &[PciId], split: &[u32],
+    ) -> Result<Vec<f64>, String> {
+        if self.allocation_identity_conflict || devices.len() != split.len()
+            || self.cuda_device_pci.iter().any(|(&i, pci)| devices.get(i) != Some(pci))
+            || self.allocated_gpu_mib_lower_bound.keys().any(|&i| i >= devices.len()) {
+            return Err("Native allocation PCI order differs from calibration device identities".into());
+        }
+        devices.iter().enumerate().map(|(i, pci)| {
+            let assigned = split[i] > 0 || self.model_buffers_mib.get(&format!("CUDA{i}")).is_some_and(|&m| m > 0.0);
+            let mib = self.allocated_gpu_mib_lower_bound.get(&i).copied().unwrap_or(0.0);
+            if (assigned && mib <= 0.0) || !mib.is_finite() || mib < 0.0 {
+                return Err(format!("Missing actual allocated GPU buffer proof for assigned CUDA{i}"));
+            }
+            if mib > 0.0 && self.cuda_device_pci.get(&i) != Some(pci) {
+                return Err(format!("Missing native PCI identity for allocated CUDA{i}"));
+            }
+            Ok(mib)
+        }).collect()
+    }
+
+    pub(crate) fn allocated_gpu_mib_lower_bound(&self) -> BTreeMap<usize, f64> {
+        self.allocated_gpu_mib_lower_bound.clone()
+    }
+
+    // A logged allocation is a lower bound, not proof that a fitting
+    // allocation is physically resident. Compare to an upper bound on
+    // the reported integer-MiB free telemetry, allowing only its precision.
+    pub(crate) fn validate_dedicated_gpu_allocation(
+        &self, free_bytes: &BTreeMap<PciId, u64>,
+    ) -> Result<(), String> {
+        if self.allocation_identity_conflict {
+            return Err("Conflicting native CUDA PCI identities; cannot verify dedicated GPU allocation".into());
+        }
+        if let Some(split) = &self.layer_split {
+            for (name, &layers) in &split.devices {
+                let Some(ordinal) = name.strip_prefix("CUDA").and_then(|s| s.parse::<usize>().ok()) else { continue; };
+                let assigned = layers > 0 || self.model_buffers_mib.get(name).is_some_and(|&m| m > 0.0);
+                if assigned && !self.allocated_gpu_mib_lower_bound.get(&ordinal).is_some_and(|&m| m.is_finite() && m > 0.0) {
+                    return Err(format!("Missing actual allocated GPU buffer proof for assigned CUDA{ordinal}"));
+                }
+            }
+        }
+        for (ordinal, required) in self.allocated_gpu_mib_lower_bound() {
+            if required <= 0.0 { continue; }
+            let pci = self.cuda_device_pci.get(&ordinal)
+                .ok_or_else(|| format!("Missing native PCI identity for CUDA{ordinal}; cannot verify dedicated GPU allocation"))?;
+            let free_bytes = *free_bytes.get(pci)
+                .ok_or_else(|| format!("Missing dedicated VRAM telemetry for CUDA{ordinal} PCI {pci:?}"))?;
+            let free = free_bytes as f64 / 1048576.0;
+            // nvidia-smi reports whole MiB. One unit covers truncation or
+            // rounding; this is telemetry precision, not a VRAM reserve.
+            if !dedicated_allocation_fits(required, free_bytes) {
+                return Err(format!(
+                    "Actual GPU allocation exceeds pre-load dedicated VRAM: CUDA{ordinal} PCI {:04x}:{:02x}:{:02x}.{}; allocated lower bound {required:.3} MiB, dedicated free {free:.0} MiB (reported whole-MiB precision)",
+                    pci.0, pci.1, pci.2, pci.3
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn verified_mtp(&self,args:&[String])->bool {
+        let arg=|flag:&str|args.windows(2).rev().find(|p|p[0]==flag).map(|p|p[1].as_str());
+        if !arg("--spec-type").is_some_and(|v|v.split(',').any(|t|t=="draft-mtp")) {return true;}
+        self.mtp.as_ref().is_some_and(|m|m.initialized && m.total_context.is_some()
+            && m.total_context==self.total_context && m.context_per_sequence==self.context_per_sequence
+            && m.parallel_slots==self.parallel_slots && m.kv_unified==self.kv_unified
+            && m.pipeline_parallelism.is_some() && !m.cache_precisions.is_empty()
+            && m.cache_precisions.iter().all(|(k,v)| k==arg("--spec-draft-type-k").unwrap_or("f16")
+                && v==arg("--spec-draft-type-v").unwrap_or("f16")))
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct RuntimePlacementObserver {
+    pub(crate) report: RuntimePlacementReport,
+    target_model_seen: bool,
+    target_context: Option<String>,
+    mtp_context: Option<String>,
+    persistent_gpu_mib: BTreeMap<usize, f64>,
+    h_nextn_gpu_mib: BTreeMap<usize, f64>,
+    projector_compute_mib: BTreeMap<usize, f64>,
+    pending_compute_mib: BTreeMap<usize, f64>,
+    compute_by_context: BTreeMap<String, BTreeMap<usize, f64>>,
+}
+
+// Strict native allocation rows only; do not parse estimates, aggregate
+// memory summaries, CPU buffers or CUDA_Host as dedicated GPU allocations.
+fn native_gpu_buffer_lower_bound(line: &str, logger: &str, kind: &str) -> Option<(usize, f64)> {
+    let (_, tail) = line.split_once(logger)?;
+    let (device, amount) = tail.trim().split_once(kind)?;
+    let ordinal = device.trim().strip_prefix("CUDA")?.parse::<usize>().ok()?;
+    let mut tokens = amount.trim().strip_prefix('=')?.split_whitespace();
+    let number = tokens.next()?;
+    if tokens.next()? != "MiB" || tokens.next().is_some() { return None; }
+    let (whole, fraction) = number.split_once('.').unwrap_or((number, ""));
+    if whole.is_empty() || !whole.bytes().all(|b| b.is_ascii_digit())
+        || !fraction.bytes().all(|b| b.is_ascii_digit()) { return None; }
+    let value = number.parse::<f64>().ok()?;
+    if !value.is_finite() { return None; }
+    // Native printf rounds to the last displayed decimal digit. Subtract
+    // half that unit per distinct allocation, not an arbitrary allowance.
+    let half_unit = 0.5 * 10f64.powi(-(fraction.len() as i32));
+    Some((ordinal, (value - half_unit).max(0.0)))
+}
+
+fn native_gpu_pci(line: &str) -> Option<(usize, PciId)> {
+    let (_, tail) = line.split_once("llama_prepare_model_devices: using device CUDA")?;
+    let (ordinal, _) = tail.split_once(' ')?;
+    let (description, _) = tail.rsplit_once(") - ")?;
+    let (_, pci) = description.rsplit_once(" (")?;
+    Some((ordinal.parse().ok()?, parse_pci_id(pci)?))
+}
+
+impl RuntimePlacementObserver {
+    fn update_allocated_gpu_peak(&mut self) {
+        let mut current = self.persistent_gpu_mib.clone();
+        for (&ordinal, &mib) in &self.h_nextn_gpu_mib {
+            *current.entry(ordinal).or_default() += mib;
+        }
+        for (&ordinal, &mib) in &self.projector_compute_mib {
+            *current.entry(ordinal).or_default() += mib;
+        }
+        for buffers in self.compute_by_context.values() {
+            for (&ordinal, &mib) in buffers {
+                *current.entry(ordinal).or_default() += mib;
+            }
+        }
+        for (ordinal, mib) in current {
+            let peak = self.report.allocated_gpu_mib_lower_bound.entry(ordinal).or_default();
+            *peak = peak.max(mib);
+        }
+    }
+
+    fn observe_gpu_allocation(&mut self, line: &str) {
+        if let Some((ordinal, pci)) = native_gpu_pci(line) {
+            if self.report.cuda_device_pci.iter().any(|(&other, &id)|
+                (other == ordinal && id != pci) || (other != ordinal && id == pci)) {
+                self.report.allocation_identity_conflict = true;
+            } else {
+                self.report.cuda_device_pci.insert(ordinal, pci);
+            }
+        }
+        if line.contains("load_tensors: loading model tensors") && !self.target_model_seen {
+            self.persistent_gpu_mib.clear();
+            self.h_nextn_gpu_mib.clear();
+            self.projector_compute_mib.clear();
+            self.pending_compute_mib.clear();
+            self.compute_by_context.clear();
+            self.report.allocated_gpu_mib_lower_bound.clear();
+        }
+        if line.contains("sched_reserve: reserving ...") {
+            self.pending_compute_mib.clear();
+        }
+        if let Some((ordinal, mib)) = native_gpu_buffer_lower_bound(line, "sched_reserve:", "compute buffer size") {
+            // One scheduler buffer per native device. Repeated reports do
+            // not imply additional simultaneously live allocations.
+            let pending = self.pending_compute_mib.entry(ordinal).or_default();
+            *pending = pending.max(mib);
+        }
+        // b12815 mtmd_context reports the real shared projector scheduler
+        // after warmup. Repeated reports are not independent buffers.
+        // Its aggregate model-size line has no device-attributed allocation.
+        if self.target_model_seen {
+            if let Some((ordinal, mib)) = native_gpu_buffer_lower_bound(line, "mtmd_context:", "compute buffer size") {
+                self.projector_compute_mib.insert(ordinal, mib);
+                self.update_allocated_gpu_peak();
+            }
+        }
+        // The embedded MTP target owns a replaceable hidden-state buffer:
+        // h_nextn_dev_alloc resets its previous allocation before creating it.
+        if line.contains("h_nextn_dev_alloc:") && line.contains("extracting the h_nextn rows to host memory") {
+            self.h_nextn_gpu_mib.clear();
+        }
+        if let Some((ordinal, mib)) = native_gpu_buffer_lower_bound(line, "h_nextn_dev_alloc:", "h_nextn buffer size") {
+            self.h_nextn_gpu_mib.clear();
+            self.h_nextn_gpu_mib.insert(ordinal, mib);
+            self.update_allocated_gpu_peak();
+        }
+        for (logger, kind) in [
+            ("load_tensors:", "model buffer size"),
+            ("llama_kv_cache:", "KV buffer size"),
+            ("llama_memory_recurrent:", "RS buffer size"),
+            ("init_rotation:", "rotation buffer size"),
+            ("llama_context:", "output buffer size"),
+        ] {
+            if let Some((ordinal, mib)) = native_gpu_buffer_lower_bound(line, logger, kind) {
+                *self.persistent_gpu_mib.entry(ordinal).or_default() += mib;
+                self.update_allocated_gpu_peak();
+                break;
+            }
+        }
+    }
+
+    pub(crate) fn line(&mut self, line: &str) {
+        // A sleeping server may reload its target using the same PID.
+        if line.contains("server is entering sleeping state") || line.contains("server is exiting sleeping state") {
+            *self = Self::default();
+            return;
+        }
+        self.observe_gpu_allocation(line);
+        if !self.target_model_seen {
+            if line.contains("load_tensors: loading model tensors") {
+                self.report.model_buffers_mib.clear();
+                self.report.effective_mmap = if line.contains("(load_mode = none)") {
+                    Some(false)
+                } else if line.contains("(load_mode = mmap)") {
+                    Some(true)
+                } else { None };
+            }
+            if let Some((device, mib)) = parse_load_tensors_line(line) {
+                *self.report.model_buffers_mib.entry(device).or_default() += mib;
+            }
+        }
+        if let Some(value) = line.split_once("load_tensors: actual layer split: ").map(|(_, v)| v.trim()) {
+            // Metadata-only fitting does not emit the native report. The
+            // first real model is the target; a subsequent draft is not.
+            if self.target_model_seen { return; }
+            if value == "not_applicable" {
+                self.report.layer_split_not_applicable = true;
+                self.target_model_seen = true;
+            } else if let Some(split) = parse_runtime_layer_split(value) {
+                if split.devices.get("CPU").is_some_and(|&layers| layers > 0) {
+                    self.report.partial_ram_offload = Some(true);
+                }
+                self.report.layer_split = Some(split);
+                self.target_model_seen = true;
+            }
+            return;
+        }
+        if !self.target_model_seen { return; }
+        if line.contains("creating MTP draft context against the target model") {
+            self.report.mtp=Some(RuntimeMtpContextReport::default());
+            self.mtp_context=None;
+        }
+        if let Some(mtp)=self.report.mtp.as_mut() {
+            if self.mtp_context.is_none() {
+                if let Some((field,value))=line.split_once("llama_context: ").and_then(|(_,text)|text.split_once('=')) {
+                    match field.trim() {
+                        "n_ctx"=>mtp.total_context=value.trim().parse().ok(),
+                        "n_ctx_seq"=>mtp.context_per_sequence=value.trim().parse().ok(),
+                        "n_seq_max"=>mtp.parallel_slots=value.trim().parse().ok(),
+                        "kv_unified"=>mtp.kv_unified=value.trim().parse().ok(),
+                        _=>{}
+                    }
+                }
+                if line.contains("llama_kv_cache: size =") {
+                    let precision=|tag:&str|line.split_once(tag)?.1.split_once("):").map(|(name,_)|name.to_owned());
+                    if let Some(pair)=precision(" K (").zip(precision(" V (")) {
+                        if !mtp.cache_precisions.contains(&pair) {mtp.cache_precisions.push(pair);}
+                    }
+                }
+            }
+            if line.contains("speculative decoding context initialized") {mtp.initialized=true;}
+        }
+        // The target context reports its geometry before its scheduler report.
+        // Subsequent contexts (including a speculative draft) have their own KV.
+        if self.target_context.is_none() {
+            if let Some((field, value)) = line.split_once("llama_context: ").and_then(|(_, text)| text.split_once('=')) {
+                match field.trim() {
+                    "n_ctx" => self.report.total_context = value.trim().parse().ok(),
+                    "n_ctx_seq" => self.report.context_per_sequence = value.trim().parse().ok(),
+                    "n_seq_max" => self.report.parallel_slots = value.trim().parse().ok(),
+                    "kv_unified" => self.report.kv_unified = value.trim().parse().ok(),
+                    _ => {}
+                }
+            }
+            if line.contains("llama_kv_cache: size =") {
+                let precision = |tag: &str| line.split_once(tag)?.1.split_once("):").map(|(name, _)| name.to_owned());
+                if let Some(pair) = precision(" K (").zip(precision(" V (")) {
+                    if !self.report.cache_precisions.contains(&pair) { self.report.cache_precisions.push(pair); }
+                }
+            }
+        }
+        if let Some(value) = line.split_once("sched_reserve: actual pipeline parallelism: ").map(|(_, v)| v.trim()) {
+            let Some((state, context)) = value.split_once(" context=") else { return; };
+            let token = context.strip_prefix("0x").unwrap_or(context);
+            if token.is_empty() || !token.bytes().all(|b| b.is_ascii_hexdigit()) { return; }
+            let enabled = match state { "enabled" => true, "disabled" => false, _ => return };
+            let context_key = token.trim_start_matches('0').to_ascii_lowercase();
+            self.compute_by_context.insert(context_key, std::mem::take(&mut self.pending_compute_mib));
+            self.update_allocated_gpu_peak();
+            // First real context belongs to the target. Later reservations
+            // of that context may change its state; draft contexts cannot.
+            if self.target_context.as_deref().is_none_or(|target| target == context) {
+                self.target_context = Some(context.to_owned());
+                self.report.pipeline_parallelism = Some(enabled);
+            } else if let Some(mtp)=self.report.mtp.as_mut() {
+                if self.mtp_context.as_deref().is_none_or(|draft|draft==context) {
+                    self.mtp_context=Some(context.to_owned());
+                    mtp.pipeline_parallelism=Some(enabled);
+                }
+            }
+        }
+    }
+}
+
+fn parse_runtime_layer_split(value: &str) -> Option<RuntimeLayerSplit> {
+    let mut fields = value.split_ascii_whitespace();
+    let total: u32 = fields.next()?.strip_prefix("total=")?.parse().ok()?;
+    if total == 0 { return None; }
+    let mut devices = BTreeMap::new();
+    let mut sum = 0u32;
+    for field in fields {
+        let (name, count) = field.split_once('=')?;
+        if name.is_empty() || name == "total" { return None; }
+        let count: u32 = count.parse().ok()?;
+        sum = sum.checked_add(count)?;
+        if devices.insert(name.to_owned(), count).is_some() { return None; }
+    }
+    if devices.is_empty() || sum != total { return None; }
+    Some(RuntimeLayerSplit { total, devices })
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -1265,24 +1941,12 @@ struct SidecarModalities {
     vision: Option<bool>,
 }
 
-/// Abort an in-flight model load. Deliberately takes no lifecycle lock (the
-/// load holds it): sets a cancel flag the load path polls, and kills the
-/// launching llama-server process directly if it has already spawned.
+/// Cancel only the command that owns this operation ID. The command may still
+/// be awaiting admission, or may already own a primary/secondary server.
+/// A stale or unknown ID never targets a resident or another load.
 #[tauri::command]
-pub fn cancel_model_load(sidecar: State<'_, LlamaSidecarState>) {
-    let child = {
-        let mut inner = sidecar.inner.lock().unwrap();
-        if inner.loaded {
-            // Nothing in flight — never yank a fully loaded model from here.
-            return;
-        }
-        inner.load_cancel_requested = true;
-        inner.unload_requested = true;
-        inner.child.take()
-    };
-    if let Some(child) = child {
-        let _ = child.kill();
-    }
+pub fn cancel_model_load(sidecar: State<'_, LlamaSidecarState>, load_operation_id: String) -> bool {
+    sidecar.load_operations.cancel(&load_operation_id)
 }
 
 #[tauri::command]
@@ -1295,7 +1959,10 @@ pub async fn load_model(
     // Explicit session picker owner, if any. MCC omits this: loading residency
     // must never select the model for a session or process default.
     session_id: Option<String>,
+    load_operation_id: Option<String>,
 ) -> CommandResult<SidecarStatus> {
+    let registered = sidecar.load_operations.register(load_operation_id)?;
+    let operation = registered.as_ref().map(|load| load.operation.as_ref());
     load_inference_model_preserving_residents(
         &app,
         paths.inner(),
@@ -1303,6 +1970,7 @@ pub async fn load_model(
         model_id,
         profile,
         session_id.as_deref(),
+        operation,
     )
     .await
 }
@@ -1314,13 +1982,28 @@ async fn load_inference_model_preserving_residents(
     model_id: String,
     profile: ModelProfile,
     session_id: Option<&str>,
+    operation: Option<&LoadOperation>,
 ) -> CommandResult<SidecarStatus> {
+    check_load_cancelled(operation)?;
     sidecar.refresh_pool_vram();
     sidecar.register_pool_entry();
 
     // Reuse resident weights without restarting or disturbing other models.
     // Only a session picker with a concrete owner may bind that owner.
-    if let Some(existing) = sidecar.server_for_model(&model_id) {
+    // Decide whether primary can be used under its lifecycle lock. Two loads
+    // can otherwise see an empty primary before either one starts a child.
+    let primary_available = || {
+        let inner = sidecar.inner.lock().unwrap();
+        inner.child.is_none() && !inner.loaded && inner.orphan_pid.is_none()
+            && !sidecar.pool.server_load_in_progress(&sidecar.server_id)
+    };
+    let primary_guard = if primary_available() {
+        Some(await_load_operation(operation, acquire_lifecycle_lock(sidecar)).await?)
+    } else {
+        None
+    };
+    if let Some(existing) = sidecar.server_for_model(&model_id).filter(|_| !sidecar.pool.model_load_in_progress(&model_id)) {
+        commit_load_ready(operation)?;
         let status = sidecar_status(&existing);
         crate::inference::note_local_model_loaded(
             app,
@@ -1337,58 +2020,46 @@ async fn load_inference_model_preserving_residents(
     // Preserve the primary server as the first-resident compatibility lane.
     // It is used only while empty; once occupied, a different model gets its
     // own server from the pool instead of evicting primary.
-    let primary_empty = {
-        let inner = sidecar.inner.lock().unwrap();
-        inner.child.is_none() && !inner.loaded && inner.orphan_pid.is_none()
-    };
-    if primary_empty {
-        let _guard = acquire_lifecycle_lock(sidecar).await;
-        return load_inference_model(
-            app,
-            paths,
-            sidecar,
-            model_id,
-            profile,
-            session_id,
-        )
-        .await;
-    }
-
+    let use_primary = primary_guard.is_some() && primary_available();
     let mut launch_profile = profile;
     launch_profile.embedding_mode = Some(false);
     launch_profile.embedding_model_id = None;
-    let config = local_server_config_for_unloaded(app, paths, &model_id, &launch_profile)?;
-    let reservation = sidecar
-        .pool
-        .reserve_new_server(config.clone(), config.context_max)
-        .map_err(local_capacity_error)?;
-    let extra = sidecar.create_server(&reservation.server_id);
-    let _guard = acquire_lifecycle_lock(&extra).await;
-    let status = match load_inference_model(
-        app,
-        paths,
-        &extra,
-        model_id,
-        launch_profile,
-        session_id,
-    )
-    .await
-    {
+    let (config, adaptive_admission) = await_load_operation(operation,
+        local_server_config_for_unloaded(app, paths, &model_id, &launch_profile)).await??;
+    sidecar.refresh_pool_vram();
+    check_load_cancelled(operation)?;
+    let reservation = if use_primary {
+        sidecar.pool.reserve_primary(config.clone())
+    } else if adaptive_admission {
+        sidecar.pool.reserve_adaptive_server(config.clone(), config.context_max)
+    } else {
+        sidecar.pool.reserve_new_server(config.clone(), config.context_max)
+    }.map_err(local_capacity_error)?;
+    let server = if use_primary { sidecar.clone() } else { sidecar.create_server(&reservation.server_id) };
+    let _guard = if use_primary {
+        primary_guard
+    } else {
+        drop(primary_guard);
+        Some(acquire_lifecycle_lock(&server).await)
+    };
+    let status = match load_inference_model(app, paths, &server, model_id, launch_profile, session_id, operation).await {
         Ok(status) => status,
         Err(error) => {
             sidecar.pool.cancel_new_server(&reservation);
-            extra.remove_server(&reservation.server_id);
+            if !use_primary { server.remove_server(&reservation.server_id); }
+            sidecar.refresh_pool_vram();
             return Err(error);
         }
     };
     let mut entry = LocalServerEntry::new_with_generation(
         reservation.server_id.clone(),
         format!("http://127.0.0.1:{}/v1/chat/completions", status.port),
-        config,
+        server.local_server_config().unwrap_or(LocalServerConfig { context_max: status.context_max, ..config }),
         status.load_generation,
     );
     entry.healthy = status.loaded && status.health_ready;
     sidecar.pool.commit_new_server(reservation, entry);
+    sidecar.refresh_pool_vram();
     Ok(status)
 }
 
@@ -1399,6 +2070,7 @@ async fn load_inference_model(
     model_id: String,
     profile: ModelProfile,
     session_id: Option<&str>,
+    operation: Option<&LoadOperation>,
 ) -> CommandResult<SidecarStatus> {
     // load_model is always an inference load — strip embedding flags that
     // belong to load_embedding_model to prevent a stale UI profile state
@@ -1417,6 +2089,7 @@ async fn load_inference_model(
         profile,
         SidecarKind::Inference,
         session_id,
+        operation,
     )
     .await?;
     sidecar.register_pool_entry();
@@ -1468,7 +2141,11 @@ pub async fn reload_model(
     // §7.3 — a reload preserves session model bindings, so the reloading
     // session keeps its own binding rather than re-binding globally.
     session_id: Option<String>,
+    load_operation_id: Option<String>,
 ) -> CommandResult<ReloadDisposition> {
+    let registered = sidecar.load_operations.register(load_operation_id)?;
+    let operation = registered.as_ref().map(|load| load.operation.as_ref());
+    check_load_cancelled(operation)?;
     let server_id = server_id
         .as_deref()
         .map(str::trim)
@@ -1478,6 +2155,15 @@ pub async fn reload_model(
     let target = sidecar.server_for_id(&server_id).ok_or_else(|| {
         CommandError::ModelControlFailed(format!("local server is not registered: {server_id}"))
     })?;
+    let original = sidecar_status(&target);
+    if !original.loaded || original.model_id.replace('\\', "/") != model_id.replace('\\', "/") {
+        return Err(CommandError::ModelControlFailed(format!("local server {server_id} no longer hosts {model_id}")));
+    }
+    target.register_pool_entry();
+    let reservation = sidecar.pool.reserve_reload(&server_id, &original.model_id, original.load_generation)
+        .ok_or_else(|| CommandError::ModelControlFailed(format!("local server {server_id} changed or is already loading")))?;
+    let result = async {
+    check_load_cancelled(operation)?;
     let owners = sidecar.pool.active_claims_for(&server_id);
     let affected_runs = active_runs_for_owner_claims(
         crate::inference::active_inference_runs(inference.inner()),
@@ -1487,8 +2173,8 @@ pub async fn reload_model(
     let has_active_inference = !affected_runs.is_empty();
     if has_active_inference && matches!(policy, ReloadPolicy::AfterCompletion) {
         return Ok(ReloadDisposition {
-            server_id,
-            model_id,
+            server_id: server_id.clone(),
+            model_id: model_id.clone(),
             reloaded: false,
             pending: true,
             affected_runs,
@@ -1497,6 +2183,7 @@ pub async fn reload_model(
     }
 
     if has_active_inference && matches!(policy, ReloadPolicy::CancelAffectedAndReload) {
+        check_load_cancelled(operation)?;
         let result = eject_server_inner(
             &app,
             paths.inner(),
@@ -1517,12 +2204,21 @@ pub async fn reload_model(
         }
     }
 
+    check_load_cancelled(operation)?;
     // A non-primary server is removed from the registry when it is ejected;
     // recreate its empty state under the same stable id before loading it.
     let target = sidecar
         .server_for_id(&server_id)
         .unwrap_or_else(|| sidecar.create_server(&server_id));
-    let _guard = acquire_lifecycle_lock(&target).await;
+    let _guard = await_load_operation(operation, acquire_lifecycle_lock(&target)).await?;
+    // A queued reload must never replace a later generation or a different
+    // model that acquired this server while the command waited.
+    if !has_active_inference {
+        let current = sidecar_status(&target);
+        if current.load_generation != original.load_generation || current.model_id != original.model_id || !current.loaded {
+            return Err(CommandError::ModelControlFailed(format!("local server {server_id} changed before reload")));
+        }
+    }
     let status = load_inference_model(
         &app,
         paths.inner(),
@@ -1530,16 +2226,31 @@ pub async fn reload_model(
         model_id.clone(),
         profile,
         session_id.as_deref(),
+        operation,
     )
     .await?;
+    let config = target.local_server_config()
+        .unwrap_or_else(|| LocalServerConfig { context_max: status.context_max, ..reservation.config.clone() });
+    let mut entry = LocalServerEntry::new_with_generation(
+        server_id.clone(), format!("http://127.0.0.1:{}/v1/chat/completions", status.port),
+        config, status.load_generation,
+    );
+    entry.healthy = status.loaded && status.health_ready;
+    sidecar.pool.commit_new_server(reservation.clone(), entry);
     Ok(ReloadDisposition {
-        server_id,
-        model_id,
+        server_id: server_id.clone(),
+        model_id: model_id.clone(),
         reloaded: true,
         pending: false,
         affected_runs,
         status: Some(status),
     })
+    }.await;
+    if !result.as_ref().is_ok_and(|disposition| disposition.reloaded) {
+        sidecar.pool.cancel_new_server(&reservation);
+    }
+    sidecar.refresh_pool_vram();
+    result
 }
 
 /// Eject the inference model.
@@ -1842,6 +2553,11 @@ pub async fn plan_fit_print(
     }
 
     let model_path = resolve_model_file(paths.inner(), &model_id)?;
+    // A preview also initializes a runtime backend and runs fit-print.
+    // Do not launch either helper during a real calibration.
+    let gate = crate::placement_management::LAUNCH_GATE.try_lock().map_err(|_| {
+        CommandError::ModelLoadFailed("Pre-load planning deferred while a model launch is active.".into())
+    })?;
     let model_estimate_mb = model_path
         .metadata()
         .map(|metadata| (metadata.len() / 1_048_576).saturating_add(512))
@@ -1853,6 +2569,7 @@ pub async fn plan_fit_print(
         paths.inner(),
         model_estimate_mb,
         profile.parallel.or(profile.parallel_slots),
+        &gate,
     )?;
     let plan = resolve_fit_print_command_plan(&app, runtime.lane).ok_or_else(|| {
         CommandError::ModelLoadFailed(format!(
@@ -1924,9 +2641,10 @@ pub async fn plan_fit_print(
         if let Some(gpu_layers) = gpu_layers_arg(&profile) {
             args.extend(["--n-gpu-layers".to_string(), gpu_layers]);
         }
-        // The bundled fit-params CLI rejects --kv-unified. Preserve context
-        // and slot count, and mark the resulting placement unverified below.
-        args.splice(0..0, kv_fit_print_args_for_context(&kv_settings, ctx));
+        // The custom runtime supports the exact server KV geometry. Older
+        // helpers are handled below only on an explicit unknown-flag error.
+        args.splice(0..0, kv_launch_args_for_context(&kv_settings, ctx));
+        append_pipeline_arg(&mut args, profile.pipeline_parallelism);
         if matches!(split_mode_arg(&profile), "none" | "row") {
             args.extend([
                 "--main-gpu".to_string(),
@@ -1935,10 +2653,7 @@ pub async fn plan_fit_print(
         }
         args.extend([
             "--fit-target".to_string(),
-            profile
-                .fit_target
-                .unwrap_or(DEFAULT_FIT_TARGET)
-            .to_string(),
+            profile.effective_fit_target().to_string(),
         ]);
         if let Some(tensor_split) = tensor_split.as_ref() {
             args.push("--tensor-split".to_string());
@@ -1974,10 +2689,17 @@ pub async fn plan_fit_print(
         command.output()
     };
 
-    let (output, output_lo) = tauri::async_runtime::spawn_blocking(move || {
-        let hi = run_fit_print(args_hi);
-        let lo = run_fit_print(args_lo);
-        (hi, lo)
+    let (output, output_lo, kv_mode_verified) = tauri::async_runtime::spawn_blocking(move || {
+        let flag = if args_hi.iter().any(|arg| arg == "--kv-unified") {
+            "--kv-unified"
+        } else { "--no-kv-unified" };
+        let hi = run_fit_print(args_hi.clone());
+        if hi.as_ref().is_ok_and(|out| fit_print_rejects_kv_mode(out, flag)) {
+            let legacy = |mut args: Vec<String>| { args.retain(|arg| arg != flag); args };
+            (run_fit_print(legacy(args_hi)), run_fit_print(legacy(args_lo)), false)
+        } else {
+            (hi, run_fit_print(args_lo), true)
+        }
     })
     .await
     .map_err(|error| {
@@ -2031,7 +2753,7 @@ pub async fn plan_fit_print(
 
     Ok(MeasuredPlacement {
         model_id,
-        source: "fit-print-preload-kv-mode-unverified".to_string(),
+        source: if kv_mode_verified { "fit-print-preload" } else { "fit-print-preload-kv-mode-unverified" }.to_string(),
         profile,
         runtime_signature,
         devices,
@@ -2068,6 +2790,7 @@ pub async fn load_embedding_model(
         profile,
         SidecarKind::Embedding,
         // An embedding load is infrastructure, not a session's chat model.
+        None,
         None,
     )
     .await
@@ -2108,7 +2831,9 @@ async fn load_model_inner(
     // The session binding this model, threaded through so the completed load
     // binds the session that asked rather than every session at once.
     session_id: Option<&str>,
+    operation: Option<&LoadOperation>,
 ) -> CommandResult<SidecarStatus> {
+    check_load_cancelled(operation)?;
     // Every load begins by settling the orphan question. A previous force eject
     // that did not take leaves a server holding VRAM and a port; starting a
     // second one on top of it produces two processes competing for the same GPU
@@ -2141,10 +2866,31 @@ async fn load_model_inner(
         inner.load_cancel_requested = false;
     }
     if sidecar.inner.lock().unwrap().child.is_some() {
-        let _ = unload_model_inner(app, paths, sidecar, kind).await?;
+        check_load_cancelled(operation)?;
+        let unload = unload_model_inner(app, paths, sidecar, kind).await?;
+        if unload.orphan_process_running {
+            return Err(CommandError::ModelLoadFailed("Cannot reload while the previous server process is still running.".into()));
+        }
     }
 
-    let resolved = match resolve_launch(app, paths, &model_id, &profile) {
+    // Admission begins before resolving the runtime: resolution itself
+    // launches backend probes. Hold the same gate through calibration and
+    // registration of the real server.
+    let cancelled = || {
+        let inner = sidecar.inner.lock().unwrap();
+        inner.load_cancel_requested || inner.eject_in_progress
+            || operation.is_some_and(LoadOperation::cancelled)
+    };
+    let launch_gate = loop {
+        if cancelled() {
+            return Err(CommandError::ModelLoadFailed(LOAD_CANCELLED_MESSAGE.to_string()));
+        }
+        if let Ok(guard) = crate::placement_management::LAUNCH_GATE.try_lock() {
+            break guard;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    let mut resolved = match resolve_launch(app, paths, &model_id, &profile, &launch_gate) {
         Ok(value) => value,
         Err(error) => {
             emit_inference_error(
@@ -2161,8 +2907,58 @@ async fn load_model_inner(
         }
     };
     let runtime_signature = resolved.runtime_signature.clone();
+    let path_value = sidecar_process_path(
+        app,
+        resolved.command_plan.as_ref().map(|plan| plan.path_prepend.as_path()),
+    )?;
+    let recommended_context = profile.context_mode.as_deref() == Some("recommended")
+        && matches!(kind, SidecarKind::Inference) && profile.repair_load != Some(true);
+    if recommended_context && (profile.gpu_layers_mode.as_deref()!=Some("adaptive")
+        || !resolved.runtime_lane.starts_with("cuda") || resolved.command_plan.is_none()) {
+        return Err(CommandError::ModelLoadFailed("Recommended context requires compatible CUDA adaptive placement. Select Custom to retain explicit placement.".into()));
+    }
+    let placement_report = (matches!(kind, SidecarKind::Inference)
+        && profile.gpu_layers_mode.as_deref() == Some("adaptive")
+        && profile.repair_load != Some(true))
+        .then(|| crate::placement_management::AttemptHandle::try_start(&paths.cache.join("placement-management-v1"), &model_id))
+        .transpose().map_err(|error| CommandError::ModelLoadFailed(format!("Cannot record placement attempt: {error}")))?;
+    let mut rejected_placements=Vec::new();
+    let original_context=resolved.ctx_size;
+    let original_per_slot=resolved.context_per_slot;
+    let (pre_load_vram,port,args,pid)=loop {
+    resolved.ctx_size=original_context;
+    resolved.context_per_slot=original_per_slot;
+    let placement = if let Some(report) = &placement_report {
+        let Some(plan) = resolved.command_plan.as_ref().filter(|_| resolved.runtime_lane.starts_with("cuda")) else {
+            let message = "Adaptive placement requires a CUDA runtime with placement capabilities.";
+            report.reason("unsupported_runtime", message);
+            return Err(CommandError::ModelLoadFailed(message.into()));
+        };
+        let launch = crate::placement_management::Launch {
+            executable: plan.executable_path.clone(),
+            cwd: plan.current_dir.clone(),
+            path_env: path_value.clone(),
+            cuda_visible_devices: resolved.cuda_visible_devices.clone(),
+            args: resolved.args.clone(),
+            state: paths.cache.join("placement-management-v1"),
+        };
+        let seeds = crate::model_profiles::placement_seeds(paths, &model_id, &profile)
+            .map_err(|error| {
+                report.reason("calibration_failed", &error_message(&error));
+                error
+            })?;
+        let ram_policy = profile.effective_adaptive_ram_mode();
+        Some(crate::placement_management::prepare_adaptive(
+            &launch, report, recommended_context, ram_policy, &seeds, &rejected_placements, cancelled,
+            || sidecar.contention_snapshot(),
+        ).await.map_err(|reason| CommandError::ModelLoadFailed(
+            if cancelled() { LOAD_CANCELLED_MESSAGE.to_string() } else { reason }
+        ))?)
+    } else { None };
+    // Calibration has exited; capture the actual inference load's baseline.
     let pre_load_vram = query_vram_snapshots();
-    if sidecar.inner.lock().unwrap().load_cancel_requested {
+    if cancelled() {
+        if let Some(report) = &placement_report { report.status("cancelled"); }
         return Err(CommandError::ModelLoadFailed(
             LOAD_CANCELLED_MESSAGE.to_string(),
         ));
@@ -2171,6 +2967,27 @@ async fn load_model_inner(
     let port = choose_random_port(sidecar.inner.lock().unwrap().last_selected_port)?;
     let mut args = resolved.args.clone();
     replace_port_arg(&mut args, port);
+    if let Some(prepared) = &placement {
+        if let Err(reason) = prepared.apply_ram_args(&mut args) {
+            if let (Some(report),Some(candidate))=(&placement_report,prepared.selected_candidate(&resolved.args)) {
+                if !rejected_placements.contains(&candidate) {
+                    report.reject_final_allocation(&candidate,&reason).map_err(CommandError::ModelLoadFailed)?;
+                    rejected_placements.push(candidate);
+                    continue;
+                }
+            }
+            if let Some(report) = &placement_report { report.reason("live_fit_rejected", &reason); }
+            return Err(CommandError::ModelLoadFailed(reason));
+        }
+        if let Some(total)=prepared.recommended_context(){
+            let parallel=args.windows(2).find(|a|a[0]=="--parallel").and_then(|a|a[1].parse::<u32>().ok()).filter(|n|*n>0).ok_or_else(||CommandError::ModelLoadFailed("Missing verified parallel setting".into()))?;
+            if matches!(profile.kv_mode,KvCacheMode::Reserved){
+                if total%parallel!=0{return Err(CommandError::ModelLoadFailed("Verified context is not divisible by slot count".into()));}
+                resolved.ctx_size=total/parallel;
+                resolved.context_per_slot=Some(resolved.ctx_size);
+            } else {resolved.ctx_size=total;resolved.context_per_slot=None;}
+        }
+    }
 
     let mut command = if let Some(plan) = &resolved.command_plan {
         app.shell()
@@ -2187,14 +3004,13 @@ async fn load_model_inner(
     if let Some(cuda_visible_devices) = &resolved.cuda_visible_devices {
         command = command.env("CUDA_VISIBLE_DEVICES", cuda_visible_devices);
     }
-    if let Some(path_value) = sidecar_process_path(
-        app,
-        resolved
-            .command_plan
-            .as_ref()
-            .map(|plan| plan.path_prepend.as_path()),
-    )? {
-        command = command.env("PATH", path_value);
+    if let Some(path_value) = &path_value {
+        command = command.env("PATH", path_value.clone());
+    }
+    if let Some(placement) = &placement {
+        for (name, value) in placement.environment() {
+            command = command.env(name, value);
+        }
     }
     if resolved.command_plan.is_none() {
         if let Some(backend_path) = sidecar_backend_path(app) {
@@ -2202,10 +3018,26 @@ async fn load_model_inner(
         }
     }
 
+    // The launch gate is still held. Capture actual dedicated free memory
+    // immediately before this owned final process starts allocating.
+    let dedicated_free = if placement.is_some() {
+        match query_dedicated_free_by_pci().await {
+            Ok(free) => Some(free),
+            Err(reason) => {
+                if let Some(report) = &placement_report { report.reason("calibration_failed", &reason); }
+                return Err(CommandError::ModelLoadFailed(reason));
+            }
+        }
+    } else { None };
+    if cancelled() {
+        if let Some(report) = &placement_report { report.status("cancelled"); }
+        return Err(CommandError::ModelLoadFailed(LOAD_CANCELLED_MESSAGE.to_string()));
+    }
     let (rx, child) = match command.spawn() {
         Ok(value) => value,
         Err(error) => {
             let message = format!("Failed to spawn llama-server sidecar: {error}");
+            if let Some(report) = &placement_report { report.reason("load_failed", &message); }
             emit_inference_error(
                 app,
                 paths,
@@ -2217,6 +3049,7 @@ async fn load_model_inner(
         }
     };
     let pid = child.pid();
+    if let Some(report) = &placement_report { report.spawned(pid); }
 
     {
         let mut inner = sidecar.inner.lock().unwrap();
@@ -2241,23 +3074,47 @@ async fn load_model_inner(
         inner.last_local_reasoning = None;
         inner.last_vision = profile.vision;
         inner.pending_devices = Vec::new();
+        inner.runtime_placement = RuntimePlacementObserver::default();
         inner.recent_error_lines = Vec::new();
     }
 
-    spawn_sidecar_watcher(app.clone(), paths.clone(), pid, rx, sidecar.clone(), kind);
-
-    if let Err(error) = wait_for_ready(sidecar, pid, port, HEALTH_TIMEOUT_MS).await {
-        let (child, cancelled) = {
+    let placement_observer = placement.as_ref().and_then(|p|p.ram_key()).map(|key|crate::placement_management::Observer::new(paths.cache.join("placement-management-v1"),key.to_owned()));
+    spawn_sidecar_watcher(app.clone(), paths.clone(), pid, rx, sidecar.clone(), kind, placement_observer);
+    // A spawned process may still be allocating its model and KV buffers.
+    // Keep admission serialized until the actual allocation is observable.
+    let readiness = wait_for_ready(sidecar, pid, port, HEALTH_TIMEOUT_MS, placement.as_ref(), dedicated_free.as_ref(), placement_report.as_ref(), operation).await
+        .and_then(|_| commit_load_ready(operation));
+    if let Err(error) = readiness {
+        let (child, cancelled, owned_pid) = {
             let mut inner = sidecar.inner.lock().unwrap();
-            inner.unload_requested = true;
-            let cancelled = inner.load_cancel_requested;
+            let owned_pid=inner.pid==Some(pid);
+            if owned_pid {inner.unload_requested = true;}
+            let cancelled = inner.load_cancel_requested || operation.is_some_and(LoadOperation::cancelled);
             inner.load_cancel_requested = false;
-            (inner.child.take(), cancelled)
+            (if owned_pid{inner.child.take()}else{None}, cancelled, owned_pid)
         };
         if let Some(child) = child {
             let _ = child.kill();
         }
-        if cancelled {
+        if owned_pid {
+            delay(Duration::from_millis(700)).await;
+            if process_is_running(pid) && sidecar.inner.lock().unwrap().pid==Some(pid) {
+                force_kill_pid(pid);
+                delay(Duration::from_millis(700)).await;
+            }
+        }
+        if process_is_running(pid) {
+            let mut inner=sidecar.inner.lock().unwrap();
+            inner.orphan_pid=Some(pid);
+            inner.orphan_model_id=Some(model_id.clone());
+            inner.unload_failed=true;
+            let reason=format!("Owned failed startup process {pid} did not exit; allocation recovery is blocked.");
+            if let Some(report)=&placement_report {report.reason("load_failed",&reason);}
+            return Err(CommandError::ModelLoadFailed(reason));
+        }
+        let _=mark_sidecar_exited(sidecar,pid,error_message(&error));
+        if cancelled || operation.is_some_and(LoadOperation::cancelled) {
+            if let Some(report) = &placement_report { report.status("cancelled"); }
             // User-initiated cancel: kill the launching process quietly instead
             // of surfacing a load-failure notification.
             return Err(CommandError::ModelLoadFailed(
@@ -2274,6 +3131,22 @@ async fn load_model_inner(
         } else {
             format!("{message}\n{}", recent_error_lines.join("\n"))
         };
+        if let (Some(report),Some(prepared))=(&placement_report,&placement) {
+            if let Some(candidate)=prepared.selected_candidate(&args) {
+                if !rejected_placements.contains(&candidate) {
+                    report.reject_final_allocation(&candidate,&diagnostics).map_err(CommandError::ModelLoadFailed)?;
+                    rejected_placements.push(candidate);
+                    continue;
+                }
+            }
+        }
+        if let Some(report) = &placement_report {
+            if diagnostics.contains("adaptive placement rejected before model allocation") {
+                report.reason("live_fit_rejected", "No saved measured placement fits the current configuration and available VRAM. Model not launched; retry to recheck or recalibrate.");
+            } else {
+                report.reason("load_failed", &diagnostics);
+            }
+        }
         if let Some((failed_gpu_index, requested_allocation_mi_b)) =
             parse_oom_failure(&diagnostics)
         {
@@ -2308,6 +3181,8 @@ async fn load_model_inner(
         )?;
         return Err(CommandError::ModelLoadFailed(message));
     }
+    break (pre_load_vram,port,args,pid);
+    };
 
     {
         let mut inner = sidecar.inner.lock().unwrap();
@@ -2316,6 +3191,7 @@ async fn load_model_inner(
         inner.context_max = resolved.ctx_size;
         inner.last_role = profile.role.clone();
     }
+    if let Some(report) = &placement_report { report.ready(); }
 
     // This is the FIRST proven healthy inference boundary. A profile exists
     // in the UI before any load, so merely reading model-profiles.json must
@@ -2323,12 +3199,27 @@ async fn load_model_inner(
     // successful health proof here, including CPU-only loads (which produce
     // no GPU measured-placement evidence). Embedding and repair loads are not
     // evidence of ordinary inference compatibility.
+    let argument = |flag: &str| args.windows(2).rev().find(|pair| pair[0] == flag).map(|pair| pair[1].as_str());
+    let proven_total_context = argument("--ctx-size").and_then(|size| size.parse::<u32>().ok())
+        .unwrap_or(resolved.ctx_size);
     if matches!(kind, SidecarKind::Inference) {
-        let proven_total_context = resolve_kv_settings(
-            &profile, resolved.ctx_size, resolved.recommended_parallel,
-        ).map(|kv| kv.total_context).unwrap_or(resolved.ctx_size);
+        let observed = sidecar.inner.lock().unwrap().runtime_placement.report.clone();
+        let weights = observed.layer_split.as_ref().and_then(|split| {
+            let count = split.devices.keys().filter(|name| name.starts_with("CUDA")).count();
+            (0..count).map(|i| split.devices.get(&format!("CUDA{i}")).map(|v| *v as f32)).collect::<Option<Vec<_>>>()
+        }).filter(|weights| weights.iter().any(|&n| n > 0.0)).or_else(|| {
+            argument("--tensor-split")?.split(',').map(str::parse::<f32>).collect::<Result<Vec<_>, _>>().ok()
+        });
+        let mmap = observed.effective_mmap.or_else(|| match argument("--load-mode") {
+            Some("mmap") => Some(true),
+            Some("none") => Some(false),
+            _ => None,
+        });
+        let effective_placement = weights.zip(mmap).map(|(tensor_split, mmap)| crate::model_profiles::PlacementSeed {
+            context: proven_total_context, tensor_split, mmap,
+        });
         if let Err(error) = crate::model_profiles::record_healthy_inference_load(
-            paths, &model_id, &profile, proven_total_context,
+            paths, &model_id, &profile, proven_total_context, effective_placement,
         ) {
             // The model IS healthy; a readonly/full config folder must not
             // turn it into an apparent failed load or leave pool ownership
@@ -2373,6 +3264,8 @@ async fn load_model_inner(
     }
 
     let post_load_vram = query_vram_snapshots();
+    sidecar.refresh_pool_vram();
+    drop(launch_gate);
     let pending_devices = {
         let inner = sidecar.inner.lock().unwrap();
         inner.pending_devices.clone()
@@ -2384,6 +3277,7 @@ async fn load_model_inner(
         &resolved.model_id,
         &profile,
         &runtime_signature,
+        proven_total_context,
         &pre_load_vram,
         &post_load_vram,
         &pending_devices,
@@ -2685,6 +3579,11 @@ fn tensor_split_for_launch(
     detected_gpu_count: usize,
     auto_fit: bool,
 ) -> CommandResult<Option<Vec<f32>>> {
+    // Automatic fitting owns the split. A saved manual split may describe
+    // different hardware and is retained for manual mode only.
+    if auto_fit {
+        return Ok(None);
+    }
     let Some(values) = tensor_split else {
         return Ok(None);
     };
@@ -2717,9 +3616,6 @@ fn tensor_split_for_launch(
             values.len(),
             detected_gpu_count
         )));
-    }
-    if auto_fit {
-        return Ok(None);
     }
     Ok(Some(values.to_vec()))
 }
@@ -2869,14 +3765,14 @@ fn auto_locate_mmproj(model_path: &Path) -> Option<PathBuf> {
 /// be emitted at all — not even as `auto`, which still counts as the user
 /// having spoken. Every other mode is an explicit placement by definition.
 fn gpu_layers_is_auto_fit(profile: &ModelProfile) -> bool {
-    profile.gpu_layers_mode.as_deref() == Some("auto")
+    matches!(profile.gpu_layers_mode.as_deref(), Some("auto" | "adaptive"))
 }
 
 /// The `--n-gpu-layers` value, or `None` when placement belongs to the fitter
 /// and the flag must be left off the command line entirely.
 fn gpu_layers_arg(profile: &ModelProfile) -> Option<String> {
     match profile.gpu_layers_mode.as_deref() {
-        Some("auto") => None,
+        Some("auto" | "adaptive") => None,
         Some("all") => Some("all".to_string()),
         _ => Some(profile.n_gpu_layers.unwrap_or(0).max(0).to_string()),
     }
@@ -2965,11 +3861,18 @@ fn append_expert_cache_and_cpu_args(
     }
 }
 
+fn append_pipeline_arg(args: &mut Vec<String>, setting: Option<bool>) {
+    if let Some(enabled) = setting {
+        args.extend(["--pipeline-parallelism".into(), if enabled { "enabled" } else { "disabled" }.into()]);
+    }
+}
+
 fn resolve_launch(
     app: &AppHandle,
     paths: &CodeDwellerPaths,
     model_id: &str,
     profile: &ModelProfile,
+    gate: &AsyncMutexGuard<'_, ()>,
 ) -> CommandResult<ResolvedLaunch> {
     let model_path = resolve_model_file(paths, model_id)?;
     let embedding_mode = profile.embedding_mode.unwrap_or(false);
@@ -3017,6 +3920,7 @@ fn resolve_launch(
         paths,
         model_estimate_mb,
         profile.parallel.or(profile.parallel_slots),
+        gate,
     )?;
     let command_plan = resolve_runtime_command_plan(app, runtime.lane, RuntimeBinary::Server);
     let tensor_split = tensor_split_for_launch(
@@ -3050,6 +3954,7 @@ fn resolve_launch(
         "4".to_string(),
     ];
     args.splice(6..6, kv_launch_args(&kv_settings));
+    append_pipeline_arg(&mut args, profile.pipeline_parallelism);
 
     args.extend([
         "--fit".to_string(),
@@ -3059,10 +3964,7 @@ fn resolve_launch(
             "off".to_string()
         },
         "--fit-target".to_string(),
-        profile
-            .fit_target
-            .unwrap_or(DEFAULT_FIT_TARGET)
-            .to_string(),
+        profile.effective_fit_target().to_string(),
         "--split-mode".to_string(),
         split_mode_arg(profile).to_string(),
     ]);
@@ -3247,6 +4149,18 @@ pub(crate) fn resolve_model_file(paths: &CodeDwellerPaths, model_id: &str) -> Co
             other => CommandError::ModelLoadFailed(format!("model {model_id}: {other:?}")),
         })
 }
+
+#[tauri::command]
+pub fn placement_optimization_evidence(paths: State<'_, CodeDwellerPaths>, model_id: String) -> CommandResult<serde_json::Value> {
+    Ok(crate::placement_management::model_evidence(&paths.cache.join("placement-management-v1"), &model_id))
+}
+
+#[tauri::command]
+pub fn placement_optimization_recalibrate(paths: State<'_, CodeDwellerPaths>, model_id: String) -> CommandResult<()> {
+    resolve_model_file(&paths, &model_id)?;
+    crate::placement_management::request_recalibration(&paths.cache.join("placement-management-v1"), &model_id)
+        .map_err(CommandError::ModelControlFailed)
+}
 fn spawn_sidecar_watcher(
     app: AppHandle,
     paths: CodeDwellerPaths,
@@ -3254,12 +4168,17 @@ fn spawn_sidecar_watcher(
     mut rx: tauri::async_runtime::Receiver<CommandEvent>,
     sidecar: LlamaSidecarState,
     kind: SidecarKind,
+    mut placement_observer: Option<crate::placement_management::Observer>,
 ) {
     tauri::async_runtime::spawn(async move {
         while let Some(event) = rx.recv().await {
+            if sidecar.inner.lock().unwrap().pid!=Some(pid) {break;}
             match event {
                 CommandEvent::Stdout(bytes) => {
                     let line = String::from_utf8_lossy(&bytes);
+                    if let Some(observer) = &mut placement_observer {
+                        for line in line.lines() { observer.line(line); }
+                    }
                     if !line.trim().is_empty() {
                         println!("[llama-server stdout] {}", line.trim());
                     }
@@ -3269,14 +4188,19 @@ fn spawn_sidecar_watcher(
                     for line in text.lines() {
                         let trimmed = line.trim();
                         if !trimmed.is_empty() {
+                            if let Some(observer) = &mut placement_observer {
+                                observer.line(trimmed);
+                            }
                             println!("[llama-server stderr] {}", trimmed);
                             match kind {
                                 SidecarKind::Inference => {
+                                    capture_runtime_placement_line(&sidecar, pid, trimmed);
                                     capture_placement_line(&sidecar, trimmed);
                                     capture_error_line(&sidecar, trimmed);
                                 }
                                 SidecarKind::Embedding => {
                                     if let Some(s) = app.try_state::<EmbeddingSidecarState>() {
+                                        capture_runtime_placement_line(s.inner().inner(), pid, trimmed);
                                         capture_placement_line(s.inner().inner(), trimmed);
                                         capture_error_line(s.inner().inner(), trimmed);
                                     }
@@ -3390,6 +4314,14 @@ fn resolve_runtime_command_plan(
         .find_map(|(binaries_dir, kind)| {
             runtime_command_plan_for_binaries(lane, binary, &binaries_dir, kind)
         })
+}
+
+pub(crate) fn recommended_profile_supported(app:&AppHandle,paths:&CodeDwellerPaths,model_id:&str)->bool {
+    if resolve_model_file(paths, model_id).is_err() { return false; }
+    let Ok(runtime)=runtime_lanes::detection_hardware_summary(app,paths) else{return false;};
+    if !runtime.resolved.lane.as_str().starts_with("cuda") || !runtime.resolved.usable {return false;}
+    resolve_runtime_command_plan(app,runtime.resolved.lane,RuntimeBinary::Server)
+        .is_some_and(|p|crate::placement_management::recommended_runtime_available(&p.executable_path,&p.current_dir))
 }
 
 /// Probe the *actual* executable selected by the sidecar resolver, with the
@@ -3764,11 +4696,6 @@ fn handle_sidecar_exit(
     kind: SidecarKind,
 ) {
     let exit_message = sidecar_exit_message(pid, error.as_deref(), terminated.as_ref());
-    if matches!(kind, SidecarKind::Inference) {
-        sidecar.pool.mark_unhealthy(&sidecar.server_id);
-    }
-
-    let _ = sidecar.pool.remove_server(&sidecar.server_id);
     let Some((was_loaded, expected, model_id)) = (match kind {
         SidecarKind::Inference => {
             mark_sidecar_exited(sidecar, pid, exit_message.clone())
@@ -3781,6 +4708,10 @@ fn handle_sidecar_exit(
     }) else {
         return;
     };
+    if was_loaded {
+        if matches!(kind, SidecarKind::Inference) {sidecar.pool.mark_unhealthy(&sidecar.server_id);}
+        let _=sidecar.pool.remove_server(&sidecar.server_id);
+    }
     if was_loaded && !expected {
         let _ = emit_inference_error(
             app,
@@ -3877,10 +4808,14 @@ async fn wait_for_ready(
     pid: u32,
     port: u16,
     timeout_ms: u64,
+    placement: Option<&crate::placement_management::Prepared>,
+    dedicated_free: Option<&BTreeMap<PciId, u64>>,
+    attempt_report: Option<&crate::placement_management::AttemptHandle>,
+    operation: Option<&LoadOperation>,
 ) -> CommandResult<()> {
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
     while Instant::now() < deadline {
-        if sidecar.inner.lock().unwrap().load_cancel_requested {
+        if sidecar.inner.lock().unwrap().load_cancel_requested || operation.is_some_and(LoadOperation::cancelled) {
             return Err(CommandError::ModelLoadFailed(
                 LOAD_CANCELLED_MESSAGE.to_string(),
             ));
@@ -3891,12 +4826,75 @@ async fn wait_for_ready(
             )));
         }
         if health_is_ready(port) {
-            return Ok(());
+            if let Some(placement) = placement {
+                let mut inner = sidecar.inner.lock().unwrap();
+                let arg = |flag: &str| inner.last_args.windows(2).rev().find(|pair| pair[0] == flag).map(|pair| pair[1].as_str());
+                let total: Option<u32> = arg("--ctx-size").and_then(|s| s.parse().ok());
+                let slots: Option<u32> = arg("--parallel").and_then(|s| s.parse().ok());
+                let unified = inner.last_args.iter().any(|arg| arg == "--kv-unified");
+                let context_per_sequence = if unified { total } else {
+                    total.zip(slots).and_then(|(n, slots)| n.checked_div(slots))
+                };
+                let observed = &inner.runtime_placement.report;
+                let cache_matches = !observed.cache_precisions.is_empty() && observed.cache_precisions.iter().all(|(k,v)|
+                    Some(k.as_str()) == arg("--cache-type-k") && Some(v.as_str()) == arg("--cache-type-v"));
+                let mmap_matches = match arg("--load-mode") {
+                    Some("none") => observed.effective_mmap == Some(false),
+                    Some("mmap") => observed.effective_mmap == Some(true),
+                    _ => true,
+                };
+                let mtp_matches=observed.verified_mtp(&inner.last_args);
+                let candidate = placement.selected_candidate(&inner.last_args);
+                let report = &mut inner.runtime_placement.report;
+                if report.layer_split_not_applicable {
+                    return Err(CommandError::ModelLoadFailed("Runtime did not apply the calibrated layer split.".into()));
+                }
+                if let (Some(split), Some(pipeline)) = (&report.layer_split, report.pipeline_parallelism) {
+                    if total != report.total_context || slots != report.parallel_slots || Some(unified) != report.kv_unified
+                        || context_per_sequence != report.context_per_sequence || !cache_matches || !mmap_matches || !mtp_matches {
+                        return Err(CommandError::ModelLoadFailed(format!("Runtime context or KV allocation differs from the verified launch: {report:?}")));
+                    }
+                    let expected = placement.selected_split();
+                    let host_mib: f64 = report.model_buffers_mib.iter()
+                        .filter(|(name, _)| name.starts_with("CPU") || name.as_str() == "CUDA_Host" || name.as_str() == "Host")
+                        .map(|(_, mib)| mib).sum();
+                    // Compare at the precision used by native buffer reports.
+                    let same_mib = |a: f64, b: f64| (a * 100.0).round() == (b * 100.0).round();
+                    let host_matches = placement.host_model_mib().is_some_and(|mib| same_mib(mib, host_mib));
+                    let gpu_buffers = placement.expected_gpu_model_mib();
+                    let gpu_matches = gpu_buffers.len() == expected.len() && gpu_buffers.iter().enumerate().all(|(i, &mib)| {
+                        let actual = report.model_buffers_mib.get(&format!("CUDA{i}")).copied().unwrap_or(0.0);
+                        same_mib(mib, actual) && (expected[i] == 0 || actual > 0.0)
+                    });
+                    if split.devices.keys().filter(|name| name.starts_with("CUDA")).count() != expected.len()
+                        || expected.iter().enumerate().any(|(i, n)| split.devices.get(&format!("CUDA{i}")) != Some(n))
+                        || split.devices.get("CPU") != Some(&placement.expected_cpu_layers())
+                        || !gpu_matches || !host_matches || placement.expected_pipeline() != Some(pipeline) {
+                        return Err(CommandError::ModelLoadFailed(format!(
+                            "Runtime allocation differs from calibration. Expected GPU layers {expected:?}, CPU layers {}, pipeline {:?}, host model {:?} MiB. Observed layers {:?}, pipeline {pipeline}, model buffers {:?} MiB.",
+                            placement.expected_cpu_layers(), placement.expected_pipeline(), placement.host_model_mib(),
+                            split.devices, report.model_buffers_mib
+                        )));
+                    }
+                    let free = dedicated_free.ok_or_else(|| CommandError::ModelLoadFailed(
+                        "Missing pre-load dedicated VRAM telemetry".into()))?;
+                    let candidate = candidate.as_ref().ok_or_else(|| CommandError::ModelLoadFailed(
+                        "Missing selected adaptive candidate for allocation validation".into()))?;
+                    let attempt = attempt_report.ok_or_else(|| CommandError::ModelLoadFailed(
+                        "Missing adaptive allocation attempt".into()))?;
+                    attempt.verify_actual_gpu_allocation(report, placement.allocation_pci(), candidate, free, "final_readiness")
+                        .map_err(CommandError::ModelLoadFailed)?;
+                    report.partial_ram_offload = Some(placement.expected_cpu_layers() > 0);
+                    return Ok(());
+                }
+            } else {
+                return Ok(());
+            }
         }
         delay(Duration::from_millis(HEALTH_INTERVAL_MS)).await;
     }
     Err(CommandError::ModelLoadFailed(format!(
-        "llama-server did not become ready within {timeout_ms}ms"
+        "llama-server did not confirm readiness and requested allocation within {timeout_ms}ms"
     )))
 }
 
@@ -4063,6 +5061,56 @@ pub(crate) fn current_vram_usage() -> Vec<(u32, f64, f64)> {
         .collect()
 }
 
+pub(crate) async fn query_dedicated_free_by_pci() -> Result<BTreeMap<PciId, u64>, String> {
+    let path = NVIDIA_SMI_PATHS.iter().map(PathBuf::from).find(|p| p.is_file())
+        .ok_or("Dedicated VRAM telemetry unavailable")?;
+    let mut command = StdCommand::new(path);
+    crate::windows_spawn::mark_no_window(&mut command);
+    command.args(["--query-gpu=pci.bus_id,memory.free", "--format=csv,noheader,nounits"]);
+    let mut command = tokio::process::Command::from(command);
+    command.kill_on_drop(true);
+    let output = tokio::time::timeout(Duration::from_secs(5), command.output()).await
+        .map_err(|_| "Dedicated VRAM telemetry timeout")?.map_err(|e| e.to_string())?;
+    if !output.status.success() { return Err("Dedicated VRAM telemetry unavailable".into()); }
+    let mut free = BTreeMap::new();
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        let (pci, mib) = line.split_once(',').ok_or("Malformed dedicated VRAM telemetry")?;
+        let pci = parse_pci_id(pci).ok_or("Invalid dedicated VRAM PCI identity")?;
+        let bytes = mib.trim().parse::<u64>().ok().and_then(|v| v.checked_mul(1048576))
+            .ok_or("Invalid dedicated VRAM free memory")?;
+        if free.insert(pci, bytes).is_some() { return Err("Duplicate dedicated VRAM PCI identity".into()); }
+    }
+    if free.is_empty() { return Err("Missing dedicated VRAM telemetry".into()); }
+    Ok(free)
+}
+
+pub(crate) async fn query_gpu_utilization_by_pci() -> Result<BTreeMap<PciId, u32>, String> {
+    let path = NVIDIA_SMI_PATHS.iter().map(PathBuf::from).find(|p| p.is_file())
+        .ok_or("GPU utilization telemetry unavailable")?;
+    let mut command = StdCommand::new(path);
+    crate::windows_spawn::mark_no_window(&mut command);
+    command.args(["--query-gpu=pci.bus_id,utilization.gpu", "--format=csv,noheader,nounits"]);
+    let mut command = tokio::process::Command::from(command);
+    command.kill_on_drop(true);
+    let output = tokio::time::timeout(Duration::from_secs(5), command.output()).await
+        .map_err(|_| "GPU utilization telemetry timeout")?.map_err(|e| e.to_string())?;
+    if !output.status.success() { return Err("GPU utilization telemetry unavailable".into()); }
+    parse_gpu_utilization_by_pci(&String::from_utf8_lossy(&output.stdout))
+}
+
+fn parse_gpu_utilization_by_pci(output: &str) -> Result<BTreeMap<PciId, u32>, String> {
+    let mut utilization = BTreeMap::new();
+    for line in output.lines() {
+        let (pci, value) = line.split_once(',').ok_or("Malformed GPU utilization telemetry")?;
+        let pci = parse_pci_id(pci).ok_or("Invalid GPU utilization PCI identity")?;
+        let percent = value.trim().parse::<u32>().ok().filter(|&v| v <= 100)
+            .ok_or("Invalid or unavailable GPU utilization")?;
+        if utilization.insert(pci, percent).is_some() { return Err("Duplicate GPU utilization PCI identity".into()); }
+    }
+    if utilization.is_empty() { return Err("Missing GPU utilization telemetry".into()); }
+    Ok(utilization)
+}
+
 fn query_vram_snapshots() -> Vec<VramSnapshot> {
     let Some(path) = NVIDIA_SMI_PATHS
         .iter()
@@ -4106,6 +5154,7 @@ fn build_measured_placement(
     model_id: &str,
     profile: &ModelProfile,
     runtime_signature: &str,
+    context_size: u32,
     pre_load: &[VramSnapshot],
     post_load: &[VramSnapshot],
     pending_devices: &[PlacementDevice],
@@ -4168,7 +5217,6 @@ fn build_measured_placement(
         return None;
     }
 
-    let context_size = profile.ctx_size.unwrap_or(DEFAULT_CONTEXT_SIZE);
     let mut kv_per_token_mi_b = None;
     if has_parsed_logs {
         let all_placements = read_measured_placements(paths);
@@ -4181,7 +5229,7 @@ fn build_measured_placement(
             })
         });
 
-        if let Some(plan) = fit_print_plan {
+        if let Some(plan) = fit_print_plan.filter(|_| profile.gpu_layers_mode.as_deref() != Some("adaptive")) {
             kv_per_token_mi_b = plan.kv_per_token_mi_b;
             for device in devices.iter_mut() {
                 if let (Some(plan_dev), Some(plan_ctx_size)) = (
@@ -4525,6 +5573,13 @@ fn capture_error_line(sidecar: &LlamaSidecarState, line: &str) {
     }
 }
 
+fn capture_runtime_placement_line(sidecar: &LlamaSidecarState, pid: u32, line: &str) {
+    let mut inner = sidecar.inner.lock().unwrap();
+    if inner.pid == Some(pid) {
+        inner.runtime_placement.line(line);
+    }
+}
+
 fn capture_placement_line(sidecar: &LlamaSidecarState, line: &str) {
     if let Some((name, model, context, compute, used, total, free)) = parse_breakdown_line(line) {
         let mut inner = sidecar.inner.lock().unwrap();
@@ -4808,6 +5863,12 @@ fn placement_profile_value(profile: &ModelProfile) -> Value {
             .as_deref()
             .unwrap_or(DEFAULT_GPU_LAYERS_MODE)),
     );
+    value.insert("adaptiveRamOffload".to_string(), json!(profile.effective_adaptive_ram_mode() != "off"));
+    value.insert("adaptiveRamMode".to_string(), json!(profile.effective_adaptive_ram_mode()));
+    if let Some(enabled) = profile.pipeline_parallelism {
+        value.insert("pipelineParallelism".into(), json!(enabled));
+    }
+    value.insert("contextMode".to_string(), json!(profile.context_mode.as_deref().unwrap_or("custom")));
     value.insert("tensorSplit".to_string(), json!(profile.tensor_split));
     value.insert(
         "splitMode".to_string(),
@@ -4866,7 +5927,7 @@ fn placement_profile_value(profile: &ModelProfile) -> Value {
     );
     value.insert(
         "fitTarget".to_string(),
-        json!(profile.fit_target.unwrap_or(DEFAULT_FIT_TARGET)),
+        json!(profile.effective_fit_target()),
     );
     value.insert("mmproj".to_string(), json!(profile.mmproj));
     value.insert(
@@ -4966,8 +6027,10 @@ fn sidecar_status(sidecar: &LlamaSidecarState) -> SidecarStatus {
         KvCacheMode::Reserved => "reserved".to_string(),
     };
     let parallel = inner.last_recommended_parallel.max(1);
-    let total_context = inner.context_max;
+    let total_context = inner.last_args.windows(2).find(|a|a[0]=="--ctx-size")
+        .and_then(|a|a[1].parse::<u32>().ok()).unwrap_or(inner.context_max);
     let context_per_slot = match kv_mode_enum {
+        KvCacheMode::Reserved if inner.last_args.iter().any(|a|a=="--ctx-size") => Some(total_context / parallel),
         KvCacheMode::Reserved => inner
             .last_profile
             .as_ref()
@@ -5225,6 +6288,194 @@ fn error_message(error: &CommandError) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn gpu_utilization_parser_distinguishes_idle_from_unavailable() {
+        assert_eq!(parse_gpu_utilization_by_pci("00000000:01:00.0, 0\r\n00000000:11:00.0, 100\r\n").unwrap(),
+            BTreeMap::from([((0,1,0,0),0),((0,17,0,0),100)]));
+        for malformed in ["", "0000:01:00.0, [N/A]", "0000:01:00.0, 101", "0000:01:00.0, -1",
+            "bad, 10", "0000:01:00.0, 20, 30", "0000:01:00.0, 0\n00000000:01:00.0, 10"] {
+            assert!(parse_gpu_utilization_by_pci(malformed).is_err(), "{malformed}");
+        }
+    }
+
+    #[test]
+    fn contention_snapshot_binds_active_slots_to_actual_pci_and_generation() {
+        let sidecar=LlamaSidecarState::default();
+        sidecar.pool.upsert_server(LocalServerEntry::new_with_generation(
+            "primary", "http://127.0.0.1:1", LocalServerConfig {
+                model_id:"resident.gguf".into(),context_max:8192,parallel_slots:2,
+                estimated_vram_mib:4096,kv_unified:true,
+            },7));
+        assert!(sidecar.pool.claim_server_slot("primary","request",Some("owner"),8192,false).unwrap().is_some());
+        let pci=(0,1,0,0);
+        {
+            let mut inner=sidecar.inner.lock().unwrap();
+            inner.loaded=true;inner.health_ready=true;inner.load_generation=7;
+            let report=&mut inner.runtime_placement.report;
+            report.cuda_device_pci.insert(0,pci);
+            report.cuda_device_pci.insert(1,(0,2,0,0));
+            report.allocated_gpu_mib_lower_bound.insert(0,4096.0);
+            report.layer_split=Some(RuntimeLayerSplit{total:4,devices:BTreeMap::from([
+                ("CPU".into(),0),("CUDA0".into(),4),("CUDA1".into(),0)])});
+        }
+        let snapshot=sidecar.contention_snapshot();
+        assert_eq!(snapshot.residents.len(),1);
+        assert_eq!(snapshot.residents[0].active_slots,1);
+        assert_eq!(snapshot.residents[0].load_generation,7);
+        assert_eq!(snapshot.residents[0].gpu_devices,Some(vec![pci]));
+        sidecar.inner.lock().unwrap().load_generation=8;
+        assert_eq!(sidecar.contention_snapshot().residents[0].gpu_devices,None);
+        sidecar.inner.lock().unwrap().load_generation=7;
+        sidecar.inner.lock().unwrap().runtime_placement.report.cuda_device_pci.clear();
+        assert_eq!(sidecar.contention_snapshot().residents[0].gpu_devices,None);
+    }
+
+    #[test]
+    fn native_gpu_allocation_proves_mtp_spill_and_deduplicates_scheduler_reservations() {
+        let mut o = RuntimePlacementObserver::default();
+        for line in [
+            "llama_prepare_model_devices: using device CUDA0 (NVIDIA GeForce RTX 5070 Ti) (0000:01:00.0) - 15037 MiB free",
+            "llama_prepare_model_devices: using device CUDA1 (NVIDIA GeForce RTX 3080) (0000:11:00.0) - 9061 MiB free",
+            "load_tensors: loading model tensors, this can take a while... (load_mode = mmap)",
+            "load_tensors: CPU_Mapped model buffer size = 388.38 MiB",
+            "load_tensors: CUDA0 model buffer size = 8583.71 MiB",
+            "load_tensors: CUDA1 model buffer size = 976.49 MiB",
+            "load_tensors: actual layer split: total=66 CPU=0 CUDA0=64 CUDA1=2",
+            "llama_context: CUDA_Host output buffer size = 0.95 MiB",
+            "llama_kv_cache: CUDA0 KV buffer size = 272.00 MiB",
+            "init_rotation: CUDA0 rotation buffer size = 4.25 MiB",
+            "llama_memory_recurrent: CUDA0 RS buffer size = 159.80 MiB",
+            "sched_reserve: reserving ...",
+            "sched_reserve: CUDA0 compute buffer size = 150.05 MiB",
+            "sched_reserve: CUDA1 compute buffer size = 2.90 MiB",
+            "sched_reserve: CUDA_Host compute buffer size = 48.05 MiB",
+            "sched_reserve: actual pipeline parallelism: disabled context=0000022C16AE6DA0",
+            "creating MTP draft context against the target model",
+            "llama_kv_cache: CUDA1 KV buffer size = 32.00 MiB",
+            "sched_reserve: reserving ...",
+            "sched_reserve: CUDA1 compute buffer size = 130.05 MiB",
+            "sched_reserve: actual pipeline parallelism: disabled context=0000022C16AE33E0",
+            "h_nextn_dev_alloc: CUDA1 h_nextn buffer size = 40.02 MiB",
+        ] { o.line(line); }
+        let startup = o.report.allocated_gpu_mib_lower_bound();
+        assert!((startup[&1] - (1181.46 - 5.0 * 0.005)).abs() < 1e-9);
+        assert!((startup[&0] - (9169.81 - 5.0 * 0.005)).abs() < 1e-9);
+        // Native free-memory strings are not authoritative under WDDM.
+        // Physical PCI identities, not telemetry row order, select budgets.
+        let mut free = BTreeMap::from([
+            (parse_pci_id("00000000:11:00.0").unwrap(), 1062 * 1048576),
+            (parse_pci_id("00000000:01:00.0").unwrap(), 15037 * 1048576),
+        ]);
+        let error = o.report.validate_dedicated_gpu_allocation(&free).unwrap_err();
+        assert!(error.contains("CUDA1 PCI 0000:11:00.0") && error.contains("1181.435") && error.contains("1062"));
+        for line in [
+            "sched_reserve: reserving ...",
+            "sched_reserve: CUDA1 compute buffer size = 130.05 MiB",
+            "sched_reserve: actual pipeline parallelism: disabled context=0000022C16AE33E0",
+        ] { o.line(line); }
+        assert_eq!(startup, o.report.allocated_gpu_mib_lower_bound());
+        o.line("h_nextn_dev_alloc: CUDA1 h_nextn buffer size = 40.02 MiB");
+        assert_eq!(startup, o.report.allocated_gpu_mib_lower_bound());
+        free.insert(parse_pci_id("0000:11:00.0").unwrap(), 1181 * 1048576);
+        assert!(o.report.validate_dedicated_gpu_allocation(&free).is_ok());
+        for line in [
+            "sched_reserve: reserving ...",
+            "sched_reserve: CUDA0 compute buffer size = 150.05 MiB",
+            "sched_reserve: CUDA1 compute buffer size = 12.90 MiB",
+            "sched_reserve: actual pipeline parallelism: disabled context=0000022C16AE6DA0",
+        ] { o.line(line); }
+        assert!((o.report.allocated_gpu_mib_lower_bound()[&1] - (1191.46 - 5.0 * 0.005)).abs() < 1e-9);
+        assert!(o.report.validate_dedicated_gpu_allocation(&free).is_err());
+        // The projector scheduler is independent of both llama contexts.
+        // The aggregate projector model summary has no GPU attribution.
+        o.line("load_hparams: model size: 500.00 MiB");
+        o.line("mtmd_context: CUDA1 compute buffer size = 20.00 MiB");
+        o.line("mtmd_context: CUDA_Host compute buffer size = 20.00 MiB");
+        o.line("mtmd_context: CUDA1 compute buffer size = 20.00 MiB");
+        assert!((o.report.allocated_gpu_mib_lower_bound()[&1] - (1211.46 - 6.0 * 0.005)).abs() < 1e-9);
+        o.line("server is entering sleeping state");
+        assert!(o.report.allocated_gpu_mib_lower_bound().is_empty());
+    }
+
+    #[test]
+    fn actual_allocation_proof_requires_assigned_gpu_but_not_unused_device() {
+        let mut o = RuntimePlacementObserver::default();
+        let devices = [parse_pci_id("0000:01:00.0").unwrap(), parse_pci_id("0000:11:00.0").unwrap()];
+        o.line("llama_prepare_model_devices: using device CUDA0 (GPU) (0000:01:00.0) - 10000 MiB free");
+        o.line("load_tensors: CUDA0 model buffer size = 1000.00 MiB");
+        o.line("load_tensors: actual layer split: total=25 CPU=0 CUDA0=25 CUDA1=0");
+        let lower = o.report.ordered_gpu_allocation_lower_bound(&devices, &[25,0]).unwrap();
+        assert!((lower[0] - 999.995).abs() < 1e-9);
+        assert_eq!(lower[1], 0.0);
+        assert!(o.report.ordered_gpu_allocation_lower_bound(&devices, &[24,1]).is_err());
+        assert!(o.report.ordered_gpu_allocation_lower_bound(&[devices[1], devices[0]], &[25,0]).is_err());
+    }
+
+    #[test]
+    fn runtime_placement_reports_actual_target_and_final_scheduler_not_fit_estimates_or_draft() {
+        let mut observer = RuntimePlacementObserver::default();
+        observer.line("common_fit_graph_placement: graph placement baseline 16:9");
+        observer.line("llama_context: pipeline parallelism enabled");
+        assert!(observer.report.layer_split.is_none());
+        assert!(observer.report.pipeline_parallelism.is_none());
+        observer.line("load_tensors: actual layer split: total=25 CPU=0 CUDA0=15 CUDA1=10");
+        observer.line("llama_context: pipeline parallelism enabled");
+        observer.line("sched_reserve: compute buffer allocation failed, retrying without pipeline parallelism");
+        observer.line("sched_reserve: actual pipeline parallelism: disabled context=00000000000000AA");
+        assert_eq!(observer.report.layer_split.as_ref().unwrap().devices["CUDA0"], 15);
+        assert_eq!(observer.report.pipeline_parallelism, Some(false));
+        observer.line("load_tensors: actual layer split: total=6 CPU=0 CUDA0=6 CUDA1=0");
+        observer.line("sched_reserve: actual pipeline parallelism: enabled context=00000000000000BB");
+        assert_eq!(observer.report.layer_split.as_ref().unwrap().total, 25);
+        assert_eq!(observer.report.pipeline_parallelism, Some(false));
+        observer.line("sched_reserve: actual pipeline parallelism: enabled context=00000000000000AA");
+        assert_eq!(observer.report.pipeline_parallelism, Some(true));
+        observer.line("srv load_model: server is entering sleeping state");
+        assert!(observer.report.layer_split.is_none());
+        assert!(observer.report.pipeline_parallelism.is_none());
+        observer.line("srv load_model: server is exiting sleeping state");
+        observer.line("load_tensors: actual layer split: total=25 CPU=2 CUDA0=15 CUDA1=8");
+        observer.line("sched_reserve: actual pipeline parallelism: disabled context=00000000000000CC");
+        assert_eq!(observer.report.layer_split.as_ref().unwrap().devices["CPU"], 2);
+        assert_eq!(observer.report.pipeline_parallelism, Some(false));
+    }
+
+    #[test]
+    fn runtime_placement_verifies_embedded_mtp_independently_of_target_cache() {
+        let mut o=RuntimePlacementObserver::default();
+        let args=["--spec-type","draft-mtp"].map(str::to_owned);
+        o.line("load_tensors: actual layer split: total=66 CPU=0 CUDA0=41 CUDA1=25");
+        for line in ["llama_context: n_ctx = 8192","llama_context: n_ctx_seq = 8192",
+            "llama_context: n_seq_max = 1","llama_context: kv_unified = true",
+            "llama_kv_cache: size = 272 MiB, K (q8_0): 136 MiB, V (q8_0): 136 MiB",
+            "sched_reserve: actual pipeline parallelism: disabled context=AA"] {o.line(line);}
+        assert!(!o.report.verified_mtp(&args));
+        for line in ["creating MTP draft context against the target model",
+            "llama_context: n_ctx = 8192","llama_context: n_ctx_seq = 8192",
+            "llama_context: n_seq_max = 1","llama_context: kv_unified = true",
+            "llama_kv_cache: size = 32 MiB, K (f16): 16 MiB, V (f16): 16 MiB",
+            "sched_reserve: actual pipeline parallelism: disabled context=BB"] {o.line(line);}
+        assert!(!o.report.verified_mtp(&args));
+        o.line("srv load_model: speculative decoding context initialized");
+        assert!(o.report.verified_mtp(&args));
+        assert_eq!(o.report.cache_precisions,vec![("q8_0".into(),"q8_0".into())]);
+        assert_eq!(o.report.layer_split.as_ref().unwrap().total,66);
+        o.report.mtp.as_mut().unwrap().total_context=Some(4096);
+        assert!(!o.report.verified_mtp(&args));
+    }
+
+    #[test]
+    fn runtime_placement_rejects_malformed_ratios_and_does_not_invent_non_layer_split() {
+        for invalid in ["total=25 CUDA0=15 CUDA1=9", "total=25 CUDA0=15 CUDA0=10", "total=0 CPU=0", "total=25 CUDA0=25 broken"] {
+            assert!(parse_runtime_layer_split(invalid).is_none(), "{invalid}");
+        }
+        let mut observer = RuntimePlacementObserver::default();
+        observer.line("load_tensors: actual layer split: not_applicable");
+        observer.line("sched_reserve: actual pipeline parallelism: disabled context=00000000000000AA");
+        assert!(observer.report.layer_split_not_applicable);
+        assert!(observer.report.layer_split.is_none());
+        assert_eq!(observer.report.pipeline_parallelism, Some(false));
+    }
     use crate::inference::ActiveInferenceRun;
     use crate::runtime_lanes::RuntimeLane;
 
@@ -5998,6 +7249,21 @@ mod tests {
         assert!(!args.contains(&"--kv-unified".to_string()));
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn fit_print_only_falls_back_for_the_explicit_unsupported_kv_flag() {
+        use std::os::windows::process::ExitStatusExt;
+        let output = |error: &str| std::process::Output {
+            status: std::process::ExitStatus::from_raw(1),
+            stdout: vec![],
+            stderr: error.as_bytes().to_vec(),
+        };
+        assert!(fit_print_rejects_kv_mode(&output("error: invalid argument: --kv-unified"), "--kv-unified"));
+        assert!(fit_print_rejects_kv_mode(&output("error: invalid argument: --no-kv-unified"), "--no-kv-unified"));
+        assert!(!fit_print_rejects_kv_mode(&output("error: invalid argument: --parallel"), "--kv-unified"));
+        assert!(!fit_print_rejects_kv_mode(&output("out of memory while handling --kv-unified"), "--kv-unified"));
+    }
+
     #[test]
     fn reserved_kv_rejects_zero_and_overflow_context_products() {
         for (parallel, context_per_slot) in [(0, 4096), (2, 0), (u32::MAX, 2)] {
@@ -6039,6 +7305,10 @@ mod tests {
         assert_eq!(split_mode_arg(&auto), "layer");
         assert_eq!(cache_reuse_arg(&auto, false), "0");
 
+        let adaptive = ModelProfile { gpu_layers_mode: Some("adaptive".into()), ..auto.clone() };
+        assert_eq!(gpu_layers_arg(&adaptive), None);
+        assert!(gpu_layers_is_auto_fit(&adaptive));
+
         let all = ModelProfile {
             gpu_layers_mode: Some("all".to_string()),
             split_mode: Some("tensor".to_string()),
@@ -6050,23 +7320,16 @@ mod tests {
     }
 
     #[test]
-    fn auto_fit_drops_a_valid_tensor_split_but_still_rejects_an_invalid_one() {
+    fn auto_fit_ignores_inactive_manual_tensor_split() {
         // A split that is valid for this hardware is dropped rather than
         // passed: under auto-fit, placement is the fitter's to decide.
         let dropped = tensor_split_for_launch(Some(&[0.55, 0.45]), RuntimeLane::CudaModern, 2, true)
             .expect("auto-fit should drop a valid split, not fail");
         assert_eq!(dropped, None);
 
-        // Dropping is not the same as skipping validation: a split that could
-        // never be right for this machine is still reported.
-        assert_model_load_failed(
-            tensor_split_for_launch(Some(&[0.34, 0.33, 0.33]), RuntimeLane::CudaModern, 2, true),
-            "2 detected GPUs",
-        );
-        assert_model_load_failed(
-            tensor_split_for_launch(Some(&[1.0, f32::NAN]), RuntimeLane::CudaModern, 2, true),
-            "finite non-negative",
-        );
+        // Inactive manual values must not prevent adaptive placement.
+        assert_eq!(tensor_split_for_launch(Some(&[0.34, 0.33, 0.33]), RuntimeLane::CudaModern, 2, true).unwrap(), None);
+        assert_eq!(tensor_split_for_launch(Some(&[1.0, f32::NAN]), RuntimeLane::CudaModern, 2, true).unwrap(), None);
     }
 
     #[test]

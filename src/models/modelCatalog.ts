@@ -153,6 +153,7 @@ const LOCAL_BRANDS: Array<[RegExp, string]> = [
   [/\bkimi|\bmoonshot/i, "moonshot"],
   [/\blfm\d|\bliquid/i, "liquid"],
   [/\bhermes|\bnous/i, "nousresearch"],
+  [/\bthinking[-_ ]?machines/i, "thinkingmachines"],
 ];
 
 /**
@@ -174,7 +175,11 @@ const LOCAL_BRANDS: Array<[RegExp, string]> = [
 const MODEL_CREATOR_BRANDS: Array<[RegExp, string]> = [
   [/\bmimo\b/i, "xiaomimimo"],
   [/\bmuse[-_ ]?(glimmer|spark)/i, "meta"],
+  [/\bternary[-_ ]+bonsai\b/i, "prism-ml"],
+  // Cyber-Tiel has a banner but no standalone mark; its declared base is Ornith.
+  [/\bcyber[-_ ]?tiel[-_ ]?coder\b/i, "ornith-ai"],
   [/\bornith\b/i, "ornith-ai"],
+  [/(?:^|[^a-z0-9])inkling(?=$|[^a-z0-9]|\d)/i, "thinkingmachines"],
   [/\bnex[-_ ]?(n\d|pro|mini|agi)\b/i, "nex-agi"],
 ];
 
@@ -200,6 +205,7 @@ const ARCH_BRANDS: Array<[RegExp, string]> = [
   [/^nemotron/i, "nvidia"],
   [/^lfm/i, "liquid"],
   [/^bert|^nomic/i, "nomic"],
+  [/^inkling(?:2)?(?:_loop)?$/i, "thinkingmachines"],
 ];
 
 /**

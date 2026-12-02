@@ -12150,11 +12150,7 @@ async fn stream_chat_completion(
                     correction.message.clone(),
                 );
                 let correction = attempt.correction;
-                emit_ws3_pipeline_trace(
-                    app,
-                    paths,
-                    &request_id,
-                    &ToolCallPipelineTrace {
+                let trace = ToolCallPipelineTrace {
                         candidate: Some(tool_call_pipeline::ToolCallCandidatePayload {
                             candidate_id: malformed.candidate_id.clone(),
                             request_id: request_id.clone(),
@@ -12168,9 +12164,21 @@ async fn stream_chat_completion(
                         malformed: Some(malformed),
                         correction: Some(correction.clone()),
                         ..ToolCallPipelineTrace::default()
-                    },
+                    };
+                emit_ws3_pipeline_trace(
+                    app,
+                    paths,
+                    &request_id,
+                    &trace,
                     Some(&arbitration_content),
                 )?;
+                record_parser_profile_observations_for_trace(
+                    paths,
+                    &route.parser_profile_identity(),
+                    &request_id,
+                    &trace,
+                    attempt.blocks_run,
+                );
                 update_tool_loop_safety_state(&mut tool_loop_safety, "", &[], &[], false);
                 if attempt.blocks_run {
                     emit_runtime_status(
@@ -12726,7 +12734,7 @@ async fn stream_chat_completion(
             &route.parser_profile_identity(),
             &request_id,
             &trace,
-            &arbitration_content,
+            false,
         );
         let repeated_failed_reads =
             repeated_failed_read_calls(&arbitration.tool_calls, &failed_read_call_signatures);
@@ -17167,6 +17175,38 @@ async fn stream_chat_completion_once(
             terminal,
         )?;
     }
+    // Capture metadata only; replay qualification requires a separately
+    // reviewed held-out corpus, not this model's own labels.
+    if completed && !cancel.is_cancelled() {
+        let mut outcomes: Vec<_> = assistant_output_markup.profile_outcomes().into_iter()
+            .map(|(pair, closed)| (pair, closed, true)).collect();
+        if let Some(pair) = assistant_output_markup.discovered_prefix_pair() {
+            if !outcomes.iter().any(|(p, _, _)| p == &pair) {
+                outcomes.push((pair, true, false));
+            }
+        }
+        for ((open, close), closed, applied) in outcomes {
+            if let Err(error) = parser_profiles::record_parser_observation_for_paths(paths, ParserObservationInput {
+                identity: profile_identity.clone(),
+                request_id: request_id.clone(),
+                run_id: request_id.clone(),
+                event_id: None,
+                provenance_id: None,
+                observation_type: if !closed { ParserObservationType::UnterminatedReasoningTag } else if applied {
+                    ParserObservationType::QualifiedReasoningApplied
+                } else { ParserObservationType::ReasoningTagSeen },
+                hint: ParserHintKind::ReasoningTag { open, close },
+                evidence_preview: "Reasoning delimiter observation (response omitted)".into(),
+                evidence_ref: Some("live_markup_parser".into()),
+                confidence_delta: 0.0,
+                source_component: "assistant_output_markup".into(),
+                redaction_state: "redacted".into(),
+            }) {
+                eprintln!("[parser-profiles] observation persistence failed: {error:?}");
+            }
+        }
+    }
+    let markup_unterminated = assistant_output_markup.unterminated_reasoning();
     let finish = stream_normalizer.finish();
     emit_normalized_stream_events(
         app,
@@ -17181,7 +17221,7 @@ async fn stream_chat_completion_once(
         &cancel,
     )?;
     emit_runtime_status(app, paths, &request_id, "finalizing_assistant", None)?;
-    let block_reason = if finish.unterminated_reasoning {
+    let block_reason = if finish.unterminated_reasoning || markup_unterminated {
         Some("unterminated_reasoning_block".to_string())
     } else {
         finish.block_reason
@@ -25515,10 +25555,9 @@ fn record_parser_profile_observations_for_trace(
     identity: &ParserProfileIdentity,
     request_id: &str,
     trace: &ToolCallPipelineTrace,
-    raw_input: &str,
+    correction_exhausted: bool,
 ) {
     let run_id = request_id.to_string();
-    let preview = truncate_inline(raw_input, 240);
     let mut observations = Vec::new();
     if let Some(final_call) = trace.final_call.as_ref() {
         observations.push((
@@ -25547,9 +25586,16 @@ fn record_parser_profile_observations_for_trace(
             ParserHintKind::MalformedPattern(correction.reason_code.clone()),
             -0.2,
         ));
+        if correction_exhausted {
+            observations.push((
+                ParserObservationType::StructuredCorrectionExhausted,
+                ParserHintKind::MalformedPattern(correction.reason_code.clone()),
+                -0.25,
+            ));
+        }
     }
     for (observation_type, hint, confidence_delta) in observations {
-        let _ = parser_profiles::record_parser_observation_for_paths(
+        if let Err(error) = parser_profiles::record_parser_observation_for_paths(
             paths,
             ParserObservationInput {
                 identity: identity.clone(),
@@ -25559,13 +25605,15 @@ fn record_parser_profile_observations_for_trace(
                 provenance_id: None,
                 observation_type,
                 hint,
-                evidence_preview: preview.clone(),
+                evidence_preview: "Tool pipeline event (payload omitted)".into(),
                 evidence_ref: Some("live_tool_call_pipeline".to_string()),
                 confidence_delta,
                 source_component: "tool_call_pipeline".to_string(),
                 redaction_state: "redacted".to_string(),
             },
-        );
+        ) {
+            eprintln!("[parser-profiles] observation persistence failed: {error:?}");
+        }
     }
 }
 

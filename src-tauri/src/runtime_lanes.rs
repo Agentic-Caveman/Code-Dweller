@@ -284,22 +284,41 @@ pub(crate) fn runtime_lane_state(
     model_estimate_mb: u64,
 ) -> CommandResult<RuntimeLaneState> {
     let previous = read_store_state(&app, paths)?;
+    if previous.as_ref().is_some_and(runtime_detection_fresh) {
+        return Ok(previous.unwrap());
+    }
+    // MCC's live VRAM polling is allowed during calibration, but refreshing
+    // backend capabilities spawns llama-server --list-devices. That probe
+    // must not compete with an application-owned calibration.
+    let Ok(gate) = crate::placement_management::LAUNCH_GATE.try_lock() else {
+        return previous.ok_or_else(|| CommandError::ModelControlFailed(
+            "Runtime capability detection is deferred while a model launch is active.".into()
+        ));
+    };
+    runtime_lane_state_locked(&app, paths, model_estimate_mb, &gate)
+}
+
+fn runtime_detection_fresh(state: &RuntimeLaneState) -> bool {
+    chrono::DateTime::parse_from_rfc3339(&state.detection.detected_at)
+        .is_ok_and(|at| chrono::Local::now().signed_duration_since(at).num_seconds() < 60)
+}
+
+fn runtime_lane_state_locked(
+    app: &AppHandle,
+    paths: &CodeDwellerPaths,
+    model_estimate_mb: u64,
+    _gate: &tokio::sync::MutexGuard<'_, ()>,
+) -> CommandResult<RuntimeLaneState> {
+    let previous = read_store_state(app, paths)?;
     // Re-running nvidia-smi on every getModelControlState call adds ~200-500ms
     // of latency to every tab switch. If we have a cached detection that is
     // less than 60 seconds old and the hardware signature hasn't changed,
     // return the cached state directly without re-detecting.
-    if let Some(ref prev) = previous {
-        if let Ok(age) = chrono::DateTime::parse_from_rfc3339(&prev.detection.detected_at) {
-            let age_secs = chrono::Local::now()
-                .signed_duration_since(age)
-                .num_seconds();
-            if age_secs < 60 {
-                return Ok(prev.clone());
-            }
-        }
+    if previous.as_ref().is_some_and(runtime_detection_fresh) {
+        return Ok(previous.unwrap());
     }
     let detection = detect_runtime(paths, model_estimate_mb);
-    state_from_detection(&app, paths, detection, model_estimate_mb, previous, None)
+    state_from_detection(app, paths, detection, model_estimate_mb, previous, None)
 }
 
 pub(crate) fn resolve_launch_runtime(
@@ -307,8 +326,9 @@ pub(crate) fn resolve_launch_runtime(
     paths: &CodeDwellerPaths,
     model_estimate_mb: u64,
     profile_parallel: Option<u32>,
+    gate: &tokio::sync::MutexGuard<'_, ()>,
 ) -> CommandResult<RuntimeLaunchResolution> {
-    let mut state = runtime_lane_state(app.clone(), paths, model_estimate_mb)?;
+    let mut state = runtime_lane_state_locked(app, paths, model_estimate_mb, gate)?;
     // The 60-second hardware cache must never turn a previously successful
     // backend probe into a promise about a currently installed executable.
     // Reprobe at the launch boundary, including immediately after an install.
