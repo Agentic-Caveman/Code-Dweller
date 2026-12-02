@@ -21,7 +21,12 @@
 
 Use `cave_tools_search` to inspect `browser` (in-app browser), `debug`
 (development-only page tools), `web_search` (available search providers),
-`verification` (project validation), or `mcp_tools` (connected MCP servers).
+`verification` (project validation), `administration` (extension and MCP setup,
+runtime diagnostics), `background_jobs` (inspect, wait for, or stop managed
+commands), `worker_management` (inspect, message, review, or recover delegated
+runs), `tracked_folders` (list directory contents, read files, or search tracked
+read-only folders), or `mcp_tools` (connected MCP servers). These families expose
+existing tools subject to the current run's authorization.
 For `mcp_tools`, first discover tool names, then request specific `toolNames`
 to expose their schemas to the current inference run. The available tools
 depend on platform, provider configuration, and connection state.

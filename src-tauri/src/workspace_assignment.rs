@@ -8773,9 +8773,15 @@ mod tests {
             updated_at: None,
         };
         let value = serde_json::to_value(&assignment).unwrap();
-        edit_session_json(paths, run_session_id, |session| {
-            session.insert("workspaceAssignment".to_string(), value);
-        });
+        // Publish this synthetic assignment through the normal workspace state
+        // writer so the session write generation invalidates a cached snapshot.
+        // Raw same-length JSON overwrites can share a file modification time.
+        sessions::update_session_workspace_state::<_, CommandError>(paths, run_session_id, |state| {
+            state.workspace_assignment = Some(value);
+            Ok(())
+        })
+        .unwrap()
+        .expect("delegated fixture session exists");
     }
 
     /// A nested delegated run inherits the nearest Main session's capability

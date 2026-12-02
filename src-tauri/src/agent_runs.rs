@@ -8802,6 +8802,13 @@ mod tests {
                 "git {args:?} failed: {}",
                 String::from_utf8_lossy(&output.stderr)
             );
+            // Every fixture repository has its own identity, including for
+            // application Git subprocesses and linked worktrees used by these tests.
+            // Never depend on or change the developer's global Git configuration.
+            if args.first() == Some(&"init") {
+                git(root, &["config", "--local", "user.name", "T"]);
+                git(root, &["config", "--local", "user.email", "t@t"]);
+            }
             String::from_utf8_lossy(&output.stdout).to_string()
         }
 
