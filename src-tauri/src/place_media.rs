@@ -32,18 +32,28 @@ fn cooldown_seconds(raw: Option<&str>) -> u64 {
     }).unwrap_or(60).clamp(10, 600)
 }
 
-async fn rate_limit_retry_seconds() -> u64 {
-    request_gate().lock().await.blocked_until
-        .map(|until| until.saturating_duration_since(Instant::now()).as_secs().saturating_add(1))
+fn rate_limit_retry_seconds_at(gate: &RequestGate, now: Instant) -> u64 {
+    gate.blocked_until
+        .map(|until| until.saturating_duration_since(now).as_secs().saturating_add(1))
         .filter(|seconds| *seconds > 0)
         .unwrap_or(60)
 }
 
-async fn rate_limited_response(message: &str) -> Value {
+async fn rate_limit_retry_seconds() -> u64 {
+    let gate = request_gate().lock().await;
+    rate_limit_retry_seconds_at(&gate, Instant::now())
+}
+
+fn rate_limited_response_at(message: &str, gate: &RequestGate, now: Instant) -> Value {
     json!({
         "status": "rate_limited", "message": message,
-        "retryAfterSeconds": rate_limit_retry_seconds().await,
+        "retryAfterSeconds": rate_limit_retry_seconds_at(gate, now),
     })
+}
+
+async fn rate_limited_response(message: &str) -> Value {
+    let gate = request_gate().lock().await;
+    rate_limited_response_at(message, &gate, Instant::now())
 }
 
 fn normalized(value: &str) -> String {
@@ -81,9 +91,13 @@ fn clean_credit(value: &str) -> String {
 }
 
 async fn api(client: &reqwest::Client, base: &str, params: &[(&str, &str)]) -> Result<Value, String> {
+    api_with_gate(client, base, params, request_gate()).await
+}
+
+async fn api_with_gate(client: &reqwest::Client, base: &str, params: &[(&str, &str)], request_gate: &tokio::sync::Mutex<RequestGate>) -> Result<Value, String> {
     // Wikimedia's free endpoints are shared public resources. Pace across
     // map lookups and agent requests rather than retrying a 429 aggressively.
-    let mut gate = request_gate().lock().await;
+    let mut gate = request_gate.lock().await;
     if gate.blocked_until.is_some_and(|until| until > Instant::now()) {
         return Err(RATE_LIMIT_MARKER.to_string());
     }
@@ -616,17 +630,15 @@ mod tests {
         assert!((115..=120).contains(&cooldown_seconds(Some(&future))),
             "HTTP-date Retry-After should be respected");
     }
-    #[tokio::test]
-    async fn native_rate_limited_result_includes_remaining_provider_cooldown() {
-        {
-            let mut gate = request_gate().lock().await;
-            gate.blocked_until = Some(Instant::now() + Duration::from_secs(95));
-        }
-        let response = rate_limited_response("Provider busy").await;
+    #[test]
+    fn native_rate_limited_result_includes_remaining_provider_cooldown() {
+        let now = Instant::now();
+        let gate = RequestGate { last: None, blocked_until: Some(now + Duration::from_millis(94_500)) };
+        let response = rate_limited_response_at("Provider busy", &gate, now);
         assert_eq!(response["status"], "rate_limited");
         assert_eq!(response["message"], "Provider busy");
-        assert!((94..=96).contains(&response["retryAfterSeconds"].as_u64().unwrap()));
-        *request_gate().lock().await = RequestGate::default();
+        assert_eq!(response["retryAfterSeconds"], 95);
+        assert_eq!(rate_limited_response_at("Provider busy", &gate, now + Duration::from_secs(30))["retryAfterSeconds"], 65);
     }
     #[test]
     fn commons_search_includes_subcategories_of_only_the_verified_place() {
@@ -663,7 +675,7 @@ mod tests {
             ("200 OK", "cirrussearch-too-busy-error", RATE_LIMIT_MARKER),
             ("429 Too Many Requests", "ratelimited", RATE_LIMIT_MARKER),
         ] {
-            *request_gate().lock().await = RequestGate::default();
+            let gate = tokio::sync::Mutex::new(RequestGate::default());
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let endpoint = format!("http://{}", listener.local_addr().unwrap());
             let server = std::thread::spawn(move || {
@@ -682,15 +694,20 @@ mod tests {
                 write!(stream, "HTTP/1.1 {http_status}\r\nContent-Type: application/json\r\nRetry-After: 30\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
                 stream.flush().unwrap();
             });
-            let result = api(&client, &endpoint, &[]).await;
+            let started = Instant::now();
+            let result = api_with_gate(&client, &endpoint, &[], &gate).await;
+            let completed = Instant::now();
             server.join().unwrap();
             assert!(result.unwrap_err().contains(expected), "unexpected fixture result for {code}");
             if expected == RATE_LIMIT_MARKER {
                 // The fixture has closed its listener: a queued request must stop before connecting.
-                assert_eq!(api(&client, &endpoint, &[]).await.unwrap_err(), RATE_LIMIT_MARKER);
+                assert_eq!(api_with_gate(&client, &endpoint, &[], &gate).await.unwrap_err(), RATE_LIMIT_MARKER);
+                let gate = gate.lock().await;
+                let deadline = gate.blocked_until.expect("throttled response must set the shared cooldown");
+                assert!(deadline >= started + Duration::from_secs(30));
+                assert!(deadline <= completed + Duration::from_secs(30));
             }
         }
-        *request_gate().lock().await = RequestGate::default();
     }
     #[tokio::test]
     #[ignore = "Uses public Wikimedia APIs; run explicitly when network access is available"]

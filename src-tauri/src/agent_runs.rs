@@ -21001,8 +21001,10 @@ mod boot_recovery_tests {
         sessions::ensure_session(&paths, &prefix, "Parent").unwrap();
         let run = sessions::create_legacy_run_session_fixture(&paths, &prefix, "CODING", "objective").unwrap();
         let run_id = run.session_id().to_string();
-        let request_id = "req-partial";
-        let message_id = "run-turn:req-partial";
+        let request_id = format!("req-partial-{prefix}");
+        let request_id = request_id.as_str();
+        let message_id = format!("run-turn:{request_id}");
+        let message_id = message_id.as_str();
         sessions::mark_run_working(&paths, &run_id, request_id, message_id).unwrap();
         sessions::register_live_run_turn(&run_id, request_id, message_id);
         sessions::checkpoint_run_token(&paths, request_id, "content", "partial model bytes")
@@ -21029,7 +21031,16 @@ mod boot_recovery_tests {
         );
         assert!(shell.is_stopped());
         let serialized = serde_json::to_value(&shell).unwrap();
-        assert_eq!(serialized["toolTimeline"]["items"][0]["tools"][0]["status"], "lost");
+        let items = serialized["toolTimeline"]["items"].as_array().expect("checkpointed timeline survives");
+        let progress = items.iter().position(|item| item["kind"] == "progress" && item["content"] == "partial model bytes")
+            .expect("checkpointed narration survives in the timeline");
+        let (group_index, row) = items.iter().enumerate().find_map(|(index, item)| {
+            item["tools"].as_array()?.iter().find(|row| row["toolCallId"] == "write-interrupted")
+                .map(|row| (index, row))
+        }).expect("checkpointed write tool survives");
+        assert!(progress < group_index, "original timeline order must survive restart");
+        assert_eq!(row["status"], "lost");
+        assert_eq!(row["correlation"]["requestId"], request_id);
     }
 
     /// Running the same recovery twice must converge: the second pass finds no

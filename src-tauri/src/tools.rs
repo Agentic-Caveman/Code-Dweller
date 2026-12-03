@@ -24996,15 +24996,17 @@ mod tests {
 
     #[test]
     fn ranged_read_base_tokens_round_trip_and_cache_hits_reissue_for_the_reader() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().to_path_buf();
-        let paths = CodeDwellerPaths::from_roots(root.clone(), "test".to_string(), root.clone());
-        paths.ensure_directories().unwrap();
-        let file = root.join("range.txt");
+        let (dir, paths, main_id, worker_id) = shared_authority_fixture("ranged-read-base-tokens");
+        let file = dir.path().join("repo").join("range.txt");
         fs::write(&file, "first\nbefore\nlast\n").unwrap();
-        let reader = |name: &str| ToolExecutionMetadata { session_id: Some(name.to_string()), ..Default::default() };
-        let main = reader("range-main");
-        let worker = reader("range-worker");
+        let reader = |name: &str| ToolExecutionMetadata {
+            session_id: Some(name.to_string()),
+            trusted_execution: Some(TrustedToolExecutionContext::new(Some(name.to_string()), "ranged-read-base-tokens")),
+            containment: Some(crate::execution_containment::ContainmentMode::Host),
+            ..Default::default()
+        };
+        let main = reader(&main_id);
+        let worker = reader(&worker_id);
         let args = BTreeMap::from([
             ("path".to_string(), json!(file)),
             ("startLine".to_string(), json!(2)),
@@ -25015,6 +25017,7 @@ mod tests {
         assert_eq!(cached["cache"]["hit"], true);
         assert_ne!(initial["baseToken"], cached["baseToken"]);
         let other = read_file_range_result(&paths, &args, &worker).unwrap();
+        assert_eq!(other["cache"]["hit"], true, "authorized worker reuses cached read data");
         let token = other["baseToken"].as_str().unwrap();
         assert!(crate::tool_loop::resolve_file_base_token(&tool_loop_session_key(&main), &file, token).is_err());
         assert_eq!(crate::tool_loop::resolve_file_base_token(&tool_loop_session_key(&worker), &file, token).unwrap(), crate::tool_loop::file_identity(&file).unwrap());
