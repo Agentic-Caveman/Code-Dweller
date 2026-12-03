@@ -5,8 +5,10 @@ const MarkdownViewRenderer = lazy(() => import("./MarkdownViewRenderer"));
 export const MarkdownView = memo(function MarkdownView({
   markdown,
   onSourceLink,
+  huggingFaceRepo,
 }: {
   markdown: string;
+  huggingFaceRepo?: string;
   /** Optional host-owned link routing (e.g. Artifacts local file citations). */
   onSourceLink?: (href: string) => boolean;
 }) {
@@ -18,7 +20,7 @@ export const MarkdownView = memo(function MarkdownView({
         </div>
       }
     >
-      <MarkdownViewRenderer markdown={markdown} onSourceLink={onSourceLink} />
+      <MarkdownViewRenderer markdown={markdown} onSourceLink={onSourceLink} huggingFaceRepo={huggingFaceRepo} />
     </Suspense>
   );
 });

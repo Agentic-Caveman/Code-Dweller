@@ -86,10 +86,16 @@ export async function listenExecutionEvents(handler: (event: ExecutionEvent) => 
       if ((normalized.type === "subscriptionStreamRecovery"
         || normalized.type === "providerPassRecovery")
         && typeof normalized.requestId === "string"
-        && (normalized.result === "waiting" || normalized.result === "resuming")) {
+        && (normalized.result === "retrying" || normalized.result === "waiting" || normalized.result === "resuming"
+          || normalized.result === "recovered" || normalized.result === "exhausted" || normalized.result === "cancelled")) {
         useSessionRuntimeStore.getState().recordProviderRecovery(
           normalized.requestId,
-          normalized.result === "waiting",
+          normalized.result === "waiting" || normalized.result === "retrying",
+          {
+            result: normalized.result,
+            attempt: typeof normalized.attempt === "number" ? normalized.attempt : undefined,
+            limit: typeof normalized.recoveryLimit === "number" ? normalized.recoveryLimit : undefined,
+          },
         );
       }
       // One faulty panel must not prevent permissions, execution history, or

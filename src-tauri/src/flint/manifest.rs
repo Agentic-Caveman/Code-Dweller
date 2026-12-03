@@ -517,6 +517,7 @@ impl CapabilityManifest {
                 partial_mutations: Vec::new(),
                 execution_result: None,
                 partial_output: None,
+                read_authority_unavailable: false,
             });
         }
         // C15 ordering, from strongest claim to weakest:
@@ -652,6 +653,7 @@ impl CapabilityManifest {
                 partial_mutations: Vec::new(),
                 execution_result: None,
                 partial_output: None,
+                read_authority_unavailable: false,
             });
         }
         // (C15 note: the unconditional `alias_steer` and the `preference_steer`

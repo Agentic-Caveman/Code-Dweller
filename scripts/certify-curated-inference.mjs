@@ -1,5 +1,5 @@
 #!/usr/bin/env bun
-// Real llama-server execution certification for ALL 15 MCC Explorer picks.
+// Real llama-server execution certification for ALL 20 MCC Explorer picks.
 //
 // No model downloads, speculative model substitution, old-runtime fallback,
 // synthetic success, partial catalog passes, or unbounded server lifetimes.
@@ -42,19 +42,19 @@ import { createServer } from "node:net";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
-import { CURATED_LLM_ARCHITECTURES } from "./verify-curated-gguf.mjs";
+import { matchesLfsReceipt, assertRepoIdentity, assertPrimaryArchitecture, loadPinnedArchitectures, needsPrimaryHeader, readGGUFArchitecture, GGUF_HEADER_LIMIT } from "./verify-curated-gguf.mjs";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const CATALOG_PATH = join(ROOT, "src-tauri/resources/recommended-models.json");
-const LOCK_PATH = join(ROOT, "src-tauri/resources/llama-runtime-v080-lock.json");
+const LOCK_PATH = join(ROOT, "src-tauri/resources/llama-runtime-lock.json");
 const PUBLISHED_LOCK = JSON.parse(readFileSync(LOCK_PATH, "utf8"));
-export const RUNTIME_COMMIT = PUBLISHED_LOCK.upstreamCommit;
+export const RUNTIME_COMMIT = PUBLISHED_LOCK.lanes.cuda.upstreamCommit;
 export const RUNTIME_IDENTITY = PUBLISHED_LOCK.lanes.cuda.componentSha256;
 const HEX_SHA = /^[a-f0-9]{64}$/i;
 const REVISION = /^[a-f0-9]{40}$/i;
 const REPO = /^[\w.-]+\/[\w.-]+$/;
 const AUXILIARY =
-  /(?:^|\/)(?:mmproj|mm-proj|mtp|dflash|draft|dspark|imatrix|tokenizer)(?:[-_.\/]|$)|(?:^|[-_.])(?:draft|tokenizer)(?:[-_.]|$)/i;
+  /(?:^|\/)(?:mmproj|mm-proj|mtp|dflash|draft|dspark|imatrix|tokenizer)(?:[-_.\/]|$)|(?:^|[-_.])(?:draft|tokenizer|imatrix)(?:[-_.]|$)/i;
 const SHARD = /^(.*)-(\d+)-of-(\d+)\.gguf$/i;
 const GIB = 1024 ** 3;
 const MIN_WEIGHT_BYTES = 1024 * 1024;
@@ -167,11 +167,11 @@ export function validateModelReceipts(entry, pick) {
 }
 
 export function validateManifest(manifest, picks) {
-  requireThat(Array.isArray(picks) && picks.length === 15 && new Set(picks.map((p) => p.hf_repo)).size === 15,
-    "catalog must contain exactly 15 distinct curated picks");
+  requireThat(Array.isArray(picks) && picks.length === 20 && new Set(picks.map((p) => p.hf_repo)).size === 20,
+    "catalog must contain exactly 20 distinct curated picks");
   requireThat(manifest && manifest.schemaVersion === 1 && Array.isArray(manifest.models)
     && manifest.models.length === picks.length,
-  "certification manifest must provide exact receipts for all 15 curated models");
+  "certification manifest must provide exact receipts for all 20 curated models");
   const models = manifest.models.map((entry, index) => validateModelReceipts(entry, picks[index]));
   requireThat(new Set(models.flatMap((m) => m.files.map((file) => file.path.toLowerCase()))).size
     === models.reduce((sum, model) => sum + model.files.length, 0),
@@ -202,12 +202,12 @@ function ggufMagic(path) {
 export async function verifyRuntime(runtimeRoot, lock, hashing = hashFile) {
   requireThat(typeof runtimeRoot === "string" && isAbsolute(runtimeRoot)
     && runtimeRoot === resolve(runtimeRoot), "runtime root must be canonical and absolute");
-  requireThat(lock?.schemaVersion === 2 && lock.component === "llama-runtime"
-    && lock.upstreamCommit === RUNTIME_COMMIT
+  requireThat(lock?.schemaVersion === 3 && lock.component === "llama-runtime"
+    && lock.lanes?.cuda?.upstreamCommit === RUNTIME_COMMIT
     && lock.lanes?.cuda?.componentSha256 === RUNTIME_IDENTITY
     && lock.identityScheme === "artifact-v2"
     && Array.isArray(lock.lanes.cuda.files) && lock.lanes.cuda.files.length >= 8,
-  "runtime lock is not the published v0.8.0 CUDA artifact");
+  "runtime lock is not the pinned published CUDA artifact");
   const listed = new Set();
   const rows = [];
   const runtimeFiles = [];
@@ -232,7 +232,7 @@ export async function verifyRuntime(runtimeRoot, lock, hashing = hashFile) {
   const composite = createHash("sha256");
   for (const [path, sha] of rows) composite.update(`${path}\n${sha}\n`);
   requireThat(composite.digest("hex") === RUNTIME_IDENTITY,
-    "installed runtime composite identity differs from pinned published v0.8.0 artifact");
+    "installed runtime composite identity differs from pinned published CUDA artifact");
   const binary = join(runtimeRoot, "llama", "cuda", "llama-server.exe");
   requireThat(listed.has("llama/cuda/llama-server.exe"),
     "locked runtime missing llama-server.exe");
@@ -403,16 +403,24 @@ export async function executeModel(binary, model, limits, {
   }
 }
 
-async function hfModelEvidence(model, { fetchImpl = fetch, timeoutMs = 30_000, deadlineMs = Infinity } = {}) {
+async function hfModelEvidence(model, architectures, { fetchImpl = fetch, timeoutMs = 30_000, deadlineMs = Infinity } = {}) {
   const endpoint = `https://huggingface.co/api/models/${model.repo}`;
   const details = await requestJson(`${endpoint}/revision/${model.revision}`,
     {}, Math.min(timeoutMs, Math.max(1, deadlineMs - Date.now())), fetchImpl);
-  requireThat(details.id === model.repo && details.sha === model.revision
-    && details.gated === false && details.private === false,
-  `${model.repo}: HF revision is unavailable, mismatched, gated, or private`);
-  const architecture = details.gguf?.architecture;
-  requireThat(typeof architecture === "string" && CURATED_LLM_ARCHITECTURES.has(architecture),
-    `${model.repo}: revision lacks a reviewed GGUF language-model architecture`);
+  assertRepoIdentity({ hf_repo: model.repo, hf_org: model.repo.split("/")[0] }, details);
+  requireThat(details.sha === model.revision, `${model.repo}: HF revision is unavailable or mismatched`);
+  // For projector/missing repository metadata, the exact local primary shard
+  // is the source of architecture evidence; its full hash is verified below.
+  let architectureModel = details;
+  if (needsPrimaryHeader(details) || !architectures.has(details.gguf?.architecture)) {
+    const fd = openSync(model.firstShard, "r");
+    try {
+      const bytes = Buffer.alloc(Math.min(model.files[0].bytes, GGUF_HEADER_LIMIT));
+      const count = readSync(fd, bytes, 0, bytes.length, 0);
+      architectureModel = { ...details, gguf: { architecture: readGGUFArchitecture(bytes.subarray(0, count)) } };
+    } finally { closeSync(fd); }
+  }
+  const architecture = assertPrimaryArchitecture(architectureModel, architectures, model.repo);
   requireThat(Date.now() < deadlineMs, "whole-run deadline exceeded before HF tree");
   const tree = await requestJson(`${endpoint}/tree/${model.revision}?recursive=true&expand=false`,
     {}, Math.min(timeoutMs, Math.max(1, deadlineMs - Date.now())), fetchImpl);
@@ -420,17 +428,17 @@ async function hfModelEvidence(model, { fetchImpl = fetch, timeoutMs = 30_000, d
   const nodes = new Map(tree.map((file) => [file.path, file]));
   for (const part of model.files) {
     const hf = nodes.get(part.hfPath);
-    requireThat(hf?.type === "file" && hf.size === part.bytes
-      && hf.lfs?.size === part.bytes && hf.lfs?.oid?.toLowerCase() === part.sha256.toLowerCase(),
+    requireThat(matchesLfsReceipt(hf, part.bytes, part.sha256, details.gated !== false),
     `${model.repo}: revision LFS evidence mismatch for ${part.hfPath}`);
   }
-  return architecture;
+  return { architecture, access: details.gated === false ? "public" : "authorization-required" };
 }
 
 export async function runCertification({
   manifest, catalog, runtimeRoot, lock, limits: requestedLimits = {},
   fetchImpl = fetch, spawnImpl = spawn, portImpl = unusedPort,
   hashing = hashFile, verifyRuntimeImpl = verifyRuntime, sleepImpl = delay,
+  loadArchitecturesImpl = loadPinnedArchitectures,
   onProgress = () => {}, signal,
 } = {}) {
   const started = new Date().toISOString();
@@ -483,14 +491,17 @@ export async function runCertification({
       && report.runtime?.identitySha256 === RUNTIME_IDENTITY
       && isAbsolute(report.runtime?.binary ?? "")
       && HEX_SHA.test(report.runtime?.binarySha256 ?? ""),
-    "installed llama-server runtime does not match tested v0.6.0 identity");
+    "installed llama-server runtime does not match pinned CUDA identity");
+    // Certification executes the exact CUDA artifact, not the other four lanes.
+    const architectures = await loadArchitecturesImpl(fetchImpl, lock, ["cuda"]);
+    requireThat(architectures instanceof Set && architectures.size > 0, "pinned CUDA architecture source is empty");
     onProgress(report);
     for (const [i, model] of models.entries()) {
       const result = report.models[i];
       result.status = "FAIL";
       try {
         requireThat(!signal?.aborted && Date.now() < wallDeadline, "whole-run deadline exceeded/interrupted");
-        const arch = await hfModelEvidence(model, { fetchImpl, deadlineMs: wallDeadline });
+        const metadata = await hfModelEvidence(model, architectures, { fetchImpl, deadlineMs: wallDeadline });
         const files = [];
         const before = model.files.map((part) => {
           const stat = absoluteFile(part.path, "pre-hash model shard");
@@ -527,7 +538,7 @@ export async function runCertification({
           fetchImpl, spawnImpl, portImpl, sleepImpl, signal, deadlineMs: wallDeadline,
         });
         result.status = "PASS";
-        result.evidence = { architecture: arch, files, inference };
+        result.evidence = { ...metadata, files, inference };
         onProgress(report);
       } catch (error) {
         result.error = error instanceof Error ? error.message : String(error);
@@ -548,7 +559,7 @@ function usage() {
     "bun scripts/certify-curated-inference.mjs --manifest <absolute JSON> --runtime-root <absolute installed component> --report <absolute NEW JSON>",
     "Options: --max-model-gib 16 --max-total-hash-gib 64 --max-wall-minutes 30",
     "         --startup-seconds 120 --generation-seconds 90 --threads 2 --gpu-layers 0 --ctx-size 2048 --max-tokens 128",
-    "All 15 models required. No downloads. Missing files/unverified runtime/timeout = FAIL; no partial PASS.",
+    "All 20 models required. No downloads. Missing files/unverified runtime/timeout = FAIL; no partial PASS.",
   ].join("\n");
 }
 

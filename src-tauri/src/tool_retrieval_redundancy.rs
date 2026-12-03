@@ -25,17 +25,24 @@ pub const NUDGE_MESSAGE: &str = "These results seem redundant, is there somethin
 pub const EVIDENCE_NUDGE_MESSAGE: &str = NUDGE_MESSAGE;
 pub const REPEATED_TOOL_NUDGE_MESSAGE: &str = NUDGE_MESSAGE;
 
-#[derive(Debug, Clone)]
-struct Interval {
-    file: String,
-    start_line: i64,
-    end_line: i64,
+#[derive(Debug, Clone, serde::Serialize)]
+struct FileRead {
+    path: String,
+    revision: Option<String>,
+    selection: FileSelection,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+enum FileSelection {
+    Lines { start: u64, lines: Vec<String> },
+    Bytes { start: u64, end: u64, text: String },
+    Json { query: String, offset: Option<u64>, value: Value },
 }
 
 #[derive(Debug, Clone)]
 enum ReducedKind {
     Tokens(HashSet<String>),
-    Intervals(Vec<Interval>),
+    Files(Vec<FileRead>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,7 +65,6 @@ struct EvidenceCoverageState {
 
 #[derive(Debug, Clone)]
 struct Reduced {
-    tool_name: String,
     kind: ReducedKind,
 }
 
@@ -68,19 +74,44 @@ pub struct RetrievalNudge {
     pub overlap: f64,
     pub tool_names: Vec<String>,
     pub message: &'static str,
+    pub reason: &'static str,
+    pub triggers: Vec<RetrievalTrigger>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RetrievalTrigger {
+    tool_call_id: String,
+    tool_name: String,
+    ranges: Vec<RetrievalRange>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RetrievalRange {
+    path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    start_line: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    end_line: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    start_byte: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    end_byte: Option<u64>,
 }
 
 #[derive(Default)]
 pub struct RetrievalRedundancyDetector {
     window: Vec<Reduced>,
     streak: u32,
-    streak_tool_names: Vec<String>,
+    streak_triggers: Vec<RetrievalTrigger>,
     cooldown_remaining: u32,
     evidence_sources: HashMap<String, String>,
     evidence_coverage: HashMap<String, EvidenceCoverageState>,
     last_evidence_source: Option<String>,
     evidence_streak: u32,
-    tool_history: VecDeque<String>,
+    evidence_triggers: Vec<RetrievalTrigger>,
+    tool_history: VecDeque<(String, RetrievalTrigger)>,
 }
 
 impl RetrievalRedundancyDetector {
@@ -89,33 +120,60 @@ impl RetrievalRedundancyDetector {
     }
 
     /// Observe one executed tool call + its (already model-facing) result value.
-    /// Returns a nudge when STREAK_LIMIT consecutive results each overlap a prior
-    /// window by >= OVERLAP_THRESHOLD. Failed/effectful/non-retrieval results are
-    /// neutral (no window/streak mutation).
+    /// Returns a nudge for consecutive low-novelty results. File reads require
+    /// unchanged delivered evidence; search similarity uses the overlap threshold.
+    #[cfg(test)]
     pub fn observe(
         &mut self,
         tool_name: &str,
         arguments: &Value,
         result: &Value,
     ) -> Option<RetrievalNudge> {
+        self.observe_call(result.get("toolCallId").and_then(Value::as_str).unwrap_or_default(), tool_name, arguments, result)
+    }
+
+    pub fn observe_call(
+        &mut self,
+        call_id: &str,
+        tool_name: &str,
+        arguments: &Value,
+        result: &Value,
+    ) -> Option<RetrievalNudge> {
+        let reduced = reduce_retrieval_tool_result(tool_name, arguments, result);
+        let trigger = retrieval_trigger(call_id, tool_name, arguments, reduced.as_ref());
+        let failed = result.get("ok") == Some(&Value::Bool(false));
+        // A revised file breaks both detectors, even if a later read returns
+        // a revision previously observed earlier in this same turn.
+        if let Some(Reduced { kind: ReducedKind::Files(reads) }) = &reduced {
+            let revised = |prior: &Reduced| matches!(&prior.kind, ReducedKind::Files(old)
+                if reads.iter().any(|new| old.iter().any(|previous| file_read_changed(new, previous))));
+            if self.window.iter().any(revised) {
+                self.window.retain(|prior| !revised(prior));
+                self.reset_retrieval_streak();
+                self.tool_history.clear();
+            }
+        }
         // Mutations and non-GET HTTP calls can legitimately repeat and must
         // not be treated as retrieval loops based on their output alone.
-        let repeat_eligible = matches!(tool_name,
+        // Successful file reads require actual delivered evidence, not a
+        // repeated index/preview or transient edit-token/cache metadata.
+        let repeat_eligible = (failed || !is_file_read(tool_name) || reduced.is_some()) && (matches!(tool_name,
             "read_file" | "read_file_range" | "read_json" | "list_directory"
-            | "search_files" | "read_around_match" | "context_search" | "grep"
+            | "search_files" | "read_around_match" | "multi_range_read" | "read_large_file_range" | "context_search" | "grep"
             | "knowledge_search" | "knowledge_query" | "tavily_search"
             | "mcp_server_list" | "cave_tools_search"
             | "brave_search" | "tracked_folder_read_file"
             | "tracked_folder_search" | "tracked_folder_list_directory")
             || (tool_name == "http_request" && arguments.get("method")
-                .and_then(Value::as_str).is_some_and(|m| m.eq_ignore_ascii_case("GET")));
+                .and_then(Value::as_str).is_some_and(|m| m.eq_ignore_ascii_case("GET"))));
         let repeated_sequence = if repeat_eligible {
-            self.observe_repeated_sequence(tool_name, arguments, result)
+            self.observe_repeated_sequence(tool_name, arguments, result, reduced.as_ref(), trigger.clone())
         } else {
             self.tool_history.clear();
-            false
+            None
         };
         if tool_name == "read_tool_output" {
+            self.reset_retrieval_streak();
             let target = arguments.get("toolCallId")
                 .or_else(|| arguments.get("tool_call_id"))
                 .and_then(Value::as_str)?;
@@ -123,6 +181,9 @@ impl RetrievalRedundancyDetector {
                 .unwrap_or_else(|| target.to_string());
             if let Some(id) = result.get("toolCallId").and_then(Value::as_str) {
                 self.evidence_sources.insert(id.to_string(), source.clone());
+            }
+            if !call_id.is_empty() {
+                self.evidence_sources.insert(call_id.to_string(), source.clone());
             }
             // A repeated source can mean legitimate pagination, a larger
             // retrieval of previously truncated output, or an actual reread.
@@ -132,6 +193,7 @@ impl RetrievalRedundancyDetector {
             let Some(range) = evidence_read_coverage(result) else {
                 self.last_evidence_source = None;
                 self.evidence_streak = 0;
+                self.evidence_triggers.clear();
                 return None;
             };
             let new_evidence = match self.evidence_coverage.get_mut(&source) {
@@ -151,10 +213,13 @@ impl RetrievalRedundancyDetector {
             };
             if new_evidence {
                 self.evidence_streak = 0;
+                self.evidence_triggers.clear();
             } else {
                 self.evidence_streak = if self.last_evidence_source.as_deref() == Some(&source) {
                     self.evidence_streak.saturating_add(1)
                 } else { 1 };
+                if self.evidence_streak == 1 { self.evidence_triggers.clear(); }
+                self.evidence_triggers.push(trigger);
             }
             self.last_evidence_source = Some(source);
             if self.evidence_streak >= STREAK_LIMIT {
@@ -163,8 +228,10 @@ impl RetrievalRedundancyDetector {
                 return Some(RetrievalNudge {
                     streak_length: streak,
                     overlap: 1.0,
-                    tool_names: vec![tool_name.to_string()],
+                    tool_names: self.evidence_triggers.iter().map(|call| call.tool_name.clone()).collect(),
                     message: EVIDENCE_NUDGE_MESSAGE,
+                    reason: "repeated_evidence_coverage",
+                    triggers: std::mem::take(&mut self.evidence_triggers),
                 });
             }
             return None;
@@ -172,17 +239,26 @@ impl RetrievalRedundancyDetector {
         // A different operation breaks the consecutive evidence-read streak.
         self.last_evidence_source = None;
         self.evidence_streak = 0;
-        let generic_nudge = repeated_sequence.then(|| RetrievalNudge {
-            streak_length: 3,
+        self.evidence_triggers.clear();
+        let generic_nudge = repeated_sequence.map(|triggers| RetrievalNudge {
+            streak_length: triggers.len() as u32,
             overlap: 1.0,
-            tool_names: vec![tool_name.to_string()],
+            tool_names: triggers.iter().map(|call| call.tool_name.clone()).collect(),
             message: REPEATED_TOOL_NUDGE_MESSAGE,
+            reason: "repeated_tool_sequence",
+            triggers,
         });
-        let Some(reduced) = reduce_retrieval_tool_result(tool_name, arguments, result) else {
+        let Some(reduced) = reduced else {
+            // A command, edit, agent operation or other work can change the
+            // world, even if its result contains no retrieval evidence.
+            // Failed retrievals retain the existing repeated-failure detector.
+            if !failed || !repeat_eligible {
+                self.window.clear();
+                self.reset_retrieval_streak();
+            }
             return generic_nudge;
         };
         let overlap = overlap_against_window(&reduced, &self.window);
-        let reduced_tool = reduced.tool_name.clone();
         self.window.push(reduced);
         if self.window.len() > WINDOW_SIZE {
             self.window.remove(0);
@@ -190,19 +266,17 @@ impl RetrievalRedundancyDetector {
 
         if self.cooldown_remaining > 0 {
             self.cooldown_remaining -= 1;
-            self.streak = 0;
-            self.streak_tool_names.clear();
+            self.reset_retrieval_streak();
             return generic_nudge;
         }
 
         if overlap < OVERLAP_THRESHOLD {
-            self.streak = 0;
-            self.streak_tool_names.clear();
+            self.reset_retrieval_streak();
             return generic_nudge;
         }
 
         self.streak += 1;
-        self.streak_tool_names.push(reduced_tool);
+        self.streak_triggers.push(trigger);
         if self.streak < STREAK_LIMIT {
             return generic_nudge;
         }
@@ -210,39 +284,50 @@ impl RetrievalRedundancyDetector {
         let nudge = RetrievalNudge {
             streak_length: self.streak,
             overlap,
-            tool_names: self.streak_tool_names.clone(),
+            tool_names: self.streak_triggers.iter().map(|call| call.tool_name.clone()).collect(),
             message: NUDGE_MESSAGE,
+            reason: "overlapping_retrieval",
+            triggers: std::mem::take(&mut self.streak_triggers),
         };
-        self.streak = 0;
-        self.streak_tool_names.clear();
+        self.reset_retrieval_streak();
         self.cooldown_remaining = COOLDOWN_RESULTS;
         Some(nudge)
     }
 
-    fn observe_repeated_sequence(&mut self, tool: &str, arguments: &Value, result: &Value) -> bool {
+    fn reset_retrieval_streak(&mut self) {
+        self.streak = 0;
+        self.streak_triggers.clear();
+    }
+
+    fn observe_repeated_sequence(&mut self, tool: &str, arguments: &Value, result: &Value, reduced: Option<&Reduced>, trigger: RetrievalTrigger) -> Option<Vec<RetrievalTrigger>> {
         // Only model-visible outcome, not changing attempt IDs, durations or
         // timestamps. Distinct methods or arguments remain distinct actions.
-        let outcome = serde_json::json!({
+        let outcome = if let Some(Reduced { kind: ReducedKind::Files(reads) }) = reduced {
+            serde_json::json!({"files": reads})
+        } else { serde_json::json!({
             "ok":result.get("ok"), "error":result.get("error"),
             "output":result.get("output"), "executionStatus":result.get("executionStatus"),
-        });
+        }) };
         let mut semantic_arguments = arguments.clone();
         if let Value::Object(object) = &mut semantic_arguments {
             object.remove("agentIntent");
         }
         let key = serde_json::to_string(&(tool, semantic_arguments, outcome)).unwrap_or_default();
-        self.tool_history.push_back(key);
+        self.tool_history.push_back((key, trigger));
         if self.tool_history.len() > 24 { self.tool_history.pop_front(); }
-        let entries: Vec<&String> = self.tool_history.iter().collect();
+        let entries: Vec<&String> = self.tool_history.iter().map(|(key, _)| key).collect();
         let n = entries.len();
         // Three identical calls; or two adjacent repetitions of a sequence of
         // 2..8 calls (A-B-A-B, A-B-C-A-B-C, ...). Compare outcomes as well as
         // the requested action so changed state is not mistaken for a loop.
-        let repeated = (n >= 3 && entries[n-1] == entries[n-2] && entries[n-2] == entries[n-3])
-            || (2..=8).any(|size| n >= size * 2
-                && entries[n-size*2..n-size] == entries[n-size..n]);
-        if repeated { self.tool_history.clear(); }
-        repeated
+        let length = if n >= 3 && entries[n-1] == entries[n-2] && entries[n-2] == entries[n-3] {
+            3
+        } else {
+            (2..=8).find(|&size| n >= size * 2 && entries[n-size*2..n-size] == entries[n-size..n]).map(|size| size * 2)?
+        };
+        let triggers = self.tool_history.iter().skip(n - length).map(|(_, trigger)| trigger.clone()).collect();
+        self.tool_history.clear();
+        Some(triggers)
     }
 }
 
@@ -318,10 +403,8 @@ fn reduce_retrieval_tool_result(
     let kind = match tool_name {
         "search_files" => ReducedKind::Tokens(search_file_hit_tokens(result)),
         "tavily_search" => ReducedKind::Tokens(tavily_result_tokens(result)),
-        "read_around_match" | "read_file_range" => {
-            ReducedKind::Intervals(ranged_read_intervals(result))
-        }
-        "read_file" | "read_json" | "list_directory" => ReducedKind::Tokens(line_hash_tokens(
+        name if is_file_read(name) => ReducedKind::Files(file_reads(name, arguments, result)?),
+        "list_directory" => ReducedKind::Tokens(line_hash_tokens(
             &model_facing_output_text(result, tool_name),
         )),
         "http_request" => {
@@ -340,16 +423,13 @@ fn reduce_retrieval_tool_result(
         }
         _ => return None,
     };
-    Some(Reduced {
-        tool_name: tool_name.to_string(),
-        kind,
-    })
+    Some(Reduced { kind })
 }
 
 fn overlap_against_window(reduced: &Reduced, window: &[Reduced]) -> f64 {
     match &reduced.kind {
         ReducedKind::Tokens(tokens) => token_set_overlap(tokens, window),
-        ReducedKind::Intervals(intervals) => interval_overlap(intervals, window),
+        ReducedKind::Files(reads) => file_read_overlap(reads, window),
     }
 }
 
@@ -375,46 +455,60 @@ fn token_set_overlap(new_tokens: &HashSet<String>, window: &[Reduced]) -> f64 {
     overlap as f64 / new_tokens.len() as f64
 }
 
-fn interval_overlap(new_intervals: &[Interval], window: &[Reduced]) -> f64 {
-    let normalized_new: Vec<Interval> = new_intervals
-        .iter()
-        .filter_map(normalize_interval)
-        .collect();
-    if normalized_new.is_empty() {
-        return 0.0;
-    }
-    let mut by_file: HashMap<String, Vec<Interval>> = HashMap::new();
-    for entry in window {
-        if let ReducedKind::Intervals(intervals) = &entry.kind {
-            for interval in intervals {
-                if let Some(normalized) = normalize_interval(interval) {
-                    by_file
-                        .entry(normalized.file.clone())
-                        .or_default()
-                        .push(normalized);
-                }
-            }
-        }
-    }
+fn same_file(left: &FileRead, right: &FileRead) -> bool {
+    normalize_file(&left.path) == normalize_file(&right.path)
+}
 
-    let mut overlapped_lines: i64 = 0;
-    let mut total_lines: i64 = 0;
-    for interval in &normalized_new {
-        total_lines += interval_line_count(interval);
-        let merged = merge_intervals(by_file.get(&interval.file).cloned().unwrap_or_default());
-        for candidate in &merged {
-            let start = interval.start_line.max(candidate.start_line);
-            let end = interval.end_line.min(candidate.end_line);
-            if end >= start {
-                overlapped_lines += end - start + 1;
-            }
+fn line_at(start: u64, lines: &[String], number: u64) -> Option<&String> {
+    let index = usize::try_from(number.checked_sub(start)?).ok()?;
+    lines.get(index)
+}
+
+fn file_read_changed(new: &FileRead, old: &FileRead) -> bool {
+    if !same_file(new, old) {
+        return false;
+    }
+    if new.revision != old.revision {
+        return true;
+    }
+    match (&new.selection, &old.selection) {
+        (FileSelection::Lines { start, lines }, FileSelection::Lines { start: old_start, lines: old_lines }) =>
+            lines.iter().enumerate().any(|(i, line)| {
+                line_at(*old_start, old_lines, start.saturating_add(i as u64))
+                    .is_some_and(|previous| previous != line)
+            }),
+        (FileSelection::Bytes { start, end, text }, FileSelection::Bytes { start: old_start, end: old_end, text: old_text }) =>
+            start == old_start && end == old_end && text != old_text,
+        (FileSelection::Json { query, offset, value }, FileSelection::Json { query: old_query, offset: old_offset, value: old_value }) =>
+            query == old_query && offset == old_offset && value != old_value,
+        _ => false,
+    }
+}
+
+/// Unlike approximate search-result overlap, a file read is redundant only
+/// when *all* delivered evidence is already known. A single changed or newly
+/// delivered line may be the precise thing a coding agent is waiting for.
+fn file_read_overlap(reads: &[FileRead], window: &[Reduced]) -> f64 {
+    let previous: Vec<&FileRead> = window.iter().flat_map(|entry| match &entry.kind {
+        ReducedKind::Files(files) => files.as_slice(),
+        ReducedKind::Tokens(_) => &[],
+    }).collect();
+    let covered = !reads.is_empty() && reads.iter().all(|read| {
+        let compatible = |old: &&FileRead| same_file(read, old) && read.revision == old.revision;
+        match &read.selection {
+            FileSelection::Lines { start, lines } => !lines.is_empty() && lines.iter().enumerate().all(|(i, line)| {
+                let number = start.saturating_add(i as u64);
+                previous.iter().filter(|old| compatible(old)).any(|old| match &old.selection {
+                    FileSelection::Lines { start, lines } => line_at(*start, lines, number) == Some(line),
+                    _ => false,
+                })
+            }),
+            // Byte and JSON selections can involve lossy decoding, query
+            // projection or pagination. Only compare exact delivered slices.
+            _ => previous.iter().filter(|old| compatible(old)).any(|old| old.selection == read.selection),
         }
-    }
-    if total_lines > 0 {
-        overlapped_lines as f64 / total_lines as f64
-    } else {
-        0.0
-    }
+    });
+    if covered { 1.0 } else { 0.0 }
 }
 
 fn search_file_hit_tokens(result: &Value) -> HashSet<String> {
@@ -438,7 +532,11 @@ fn search_file_hit_tokens(result: &Value) -> HashSet<String> {
             .map(|n| n.trunc() as i64);
         if !file.is_empty() {
             if let Some(line) = line {
-                tokens.insert(format!("{file}:{line}"));
+                // A hit at the same path/line may contain newly edited text.
+                // Include the delivered match, not only its coordinates.
+                let text = entry.get("text").or_else(|| entry.get("content")).or_else(|| entry.get("preview"))
+                    .and_then(Value::as_str).unwrap_or_default();
+                tokens.insert(serde_json::json!([file, line, text]).to_string());
             }
         }
     }
@@ -473,38 +571,106 @@ fn tavily_result_tokens(result: &Value) -> HashSet<String> {
     tokens
 }
 
-fn ranged_read_intervals(result: &Value) -> Vec<Interval> {
-    let Some(output) = model_facing_output(result) else {
-        return vec![];
+fn is_file_read(tool: &str) -> bool {
+    matches!(tool, "read_file" | "read_file_range" | "read_around_match"
+        | "multi_range_read" | "read_large_file_range" | "read_json" | "tracked_folder_read_file")
+}
+
+fn file_reads(tool: &str, arguments: &Value, result: &Value) -> Option<Vec<FileRead>> {
+    let output = model_facing_output(result)?;
+    if tool == "multi_range_read" {
+        // A partly failed or omitted batch is not proof that every requested
+        // slice was redundant. Compare only when all delivered rows are known.
+        let rows = output.get("results")?.as_array()?;
+        let reads = rows.iter().map(|row| {
+            if row.get("ok").and_then(Value::as_bool) != Some(true) { return None; }
+            single_file_read("read_file_range", row, row.get("result")?)
+        }).collect::<Option<Vec<_>>>()?;
+        return (!reads.is_empty()).then_some(reads);
+    }
+    Some(vec![single_file_read(tool, arguments, output)?])
+}
+
+fn single_file_read(tool: &str, arguments: &Value, output: &Value) -> Option<FileRead> {
+    if !output.is_object() || output.get("found").and_then(Value::as_bool) == Some(false) {
+        return None;
+    }
+    let path = if tool == "tracked_folder_read_file" {
+        // canonicalPath is the *tracked root*, not the file.
+        let root = output.get("canonicalPath")?.as_str()?;
+        let relative = output.get("relativePath")?.as_str()?;
+        format!("{}/{}", root.trim_end_matches(['/', '\\']), relative)
+    } else {
+        output.get("path").and_then(Value::as_str)
+            .or_else(|| output.pointer("/evidenceView/reference/sourcePath").and_then(Value::as_str))
+            .or_else(|| arguments.get("path").and_then(Value::as_str))?.to_string()
     };
-    if !output.is_object() {
-        return vec![];
+    if path.trim().is_empty() { return None; }
+    let revision = output.pointer("/identity/sha256").and_then(Value::as_str)
+        .or_else(|| output.pointer("/evidenceView/sourceIdentity/sha256").and_then(Value::as_str))
+        .filter(|hash| !hash.is_empty()).map(str::to_owned);
+    let selection = if tool == "read_json" {
+        let query = output.get("pathQuery").and_then(Value::as_str)
+            .or_else(|| arguments.get("pathQuery").or_else(|| arguments.get("path_query")).or_else(|| arguments.get("query")).and_then(Value::as_str))
+            .unwrap_or_default().to_string();
+        let offset = output.get("offset").and_then(Value::as_u64);
+        let value = if offset.is_some() {
+            Value::String(output.get("content")?.as_str()?.to_string())
+        } else {
+            output.get("value").or_else(|| output.get("data"))?.clone()
+        };
+        FileSelection::Json { query, offset, value }
+    } else {
+        let content = output.get("content")?.as_str()?;
+        if content.is_empty() { return None; }
+        if let (Some(start), Some(end)) = (output.get("startByte").and_then(Value::as_u64), output.get("endByte").and_then(Value::as_u64)) {
+            if end <= start { return None; }
+            FileSelection::Bytes { start, end, text: content.to_string() }
+        } else {
+            // Use actual returned bounds, never requested bounds. When an
+            // output has been replaced by an index/preview, it is not evidence.
+            let (start, end) = if tool == "read_file" {
+                (1, None)
+            } else {
+                (output.get("startLine")?.as_u64()?, Some(output.get("endLine")?.as_u64()?))
+            };
+            if start == 0 { return None; }
+            let mut lines: Vec<String> = content.split('\n')
+                .map(|line| line.strip_suffix('\r').unwrap_or(line).to_string()).collect();
+            if let Some(end) = end {
+                let count = usize::try_from(end.checked_sub(start)?.checked_add(1)?).ok()?;
+                if lines.len() == count.saturating_add(1) && lines.last().is_some_and(String::is_empty) { lines.pop(); }
+                if lines.len() != count { return None; }
+            } else if content.ends_with('\n') { lines.pop(); }
+            if lines.is_empty() { return None; }
+            FileSelection::Lines { start, lines }
+        }
+    };
+    Some(FileRead { path, revision, selection })
+}
+
+fn retrieval_trigger(call_id: &str, tool: &str, arguments: &Value, reduced: Option<&Reduced>) -> RetrievalTrigger {
+    let mut ranges = Vec::new();
+    if let Some(Reduced { kind: ReducedKind::Files(reads), .. }) = reduced {
+        for read in reads {
+            let mut range = RetrievalRange { path: read.path.clone(), start_line: None, end_line: None, start_byte: None, end_byte: None };
+            match &read.selection {
+                FileSelection::Lines { start, lines } => {
+                    range.start_line = Some(*start);
+                    range.end_line = Some(start.saturating_add(lines.len().saturating_sub(1) as u64));
+                }
+                FileSelection::Bytes { start, end, .. } => {
+                    range.start_byte = Some(*start);
+                    range.end_byte = Some(*end);
+                }
+                FileSelection::Json { .. } => {}
+            }
+            ranges.push(range);
+        }
+    } else if let Some(path) = arguments.get("path").and_then(Value::as_str) {
+        ranges.push(RetrievalRange { path: path.to_string(), start_line: None, end_line: None, start_byte: None, end_byte: None });
     }
-    let file = output
-        .get("path")
-        .and_then(Value::as_str)
-        .map(normalize_file)
-        .unwrap_or_default();
-    let start = output
-        .get("startLine")
-        .and_then(Value::as_f64)
-        .filter(|n| n.is_finite())
-        .map(|n| n.trunc() as i64);
-    let end = output
-        .get("endLine")
-        .and_then(Value::as_f64)
-        .filter(|n| n.is_finite())
-        .map(|n| n.trunc() as i64);
-    match (file.is_empty(), start, end) {
-        (false, Some(start_line), Some(end_line)) => normalize_interval(&Interval {
-            file,
-            start_line,
-            end_line,
-        })
-        .into_iter()
-        .collect(),
-        _ => vec![],
-    }
+    RetrievalTrigger { tool_call_id: call_id.to_string(), tool_name: tool.to_string(), ranges }
 }
 
 /// Right-trim each line and drop blank lines; the line text is the token.
@@ -564,42 +730,9 @@ fn model_facing_output_text(result: &Value, tool_name: &str) -> String {
     serde_json::to_string(output).unwrap_or_default()
 }
 
-fn normalize_interval(interval: &Interval) -> Option<Interval> {
-    if interval.file.is_empty() || interval.end_line < interval.start_line {
-        return None;
-    }
-    Some(Interval {
-        file: normalize_file(&interval.file),
-        start_line: interval.start_line,
-        end_line: interval.end_line,
-    })
-}
-
 fn normalize_file(path: &str) -> String {
-    path.trim().replace('\\', "/").to_ascii_lowercase()
-}
-
-fn interval_line_count(interval: &Interval) -> i64 {
-    interval.end_line - interval.start_line + 1
-}
-
-fn merge_intervals(intervals: Vec<Interval>) -> Vec<Interval> {
-    let mut sorted: Vec<Interval> = intervals.iter().filter_map(normalize_interval).collect();
-    sorted.sort_by(|left, right| {
-        left.start_line
-            .cmp(&right.start_line)
-            .then(left.end_line.cmp(&right.end_line))
-    });
-    let mut merged: Vec<Interval> = Vec::new();
-    for interval in sorted {
-        match merged.last_mut() {
-            Some(last) if interval.start_line <= last.end_line + 1 => {
-                last.end_line = last.end_line.max(interval.end_line);
-            }
-            _ => merged.push(interval),
-        }
-    }
-    merged
+    let normalized = path.trim().replace('\\', "/");
+    if cfg!(windows) { normalized.to_ascii_lowercase() } else { normalized }
 }
 
 #[cfg(test)]
@@ -810,60 +943,169 @@ mod tests {
 
     // Ported from electron/test/retrievalRedundancyDetectorTest.ts.
 
+    fn ranged(path: &str, revision: &str, start: u64, content: &str) -> Value {
+        json!({
+            "ok": true,
+            "output": {
+                "path": path, "identity": {"sha256": revision},
+                "startLine": start, "endLine": start + content.split('\n').count() as u64 - 1,
+                "content": content
+            }
+        })
+    }
+
+    fn observe_range(d: &mut RetrievalRedundancyDetector, id: &str, result: &Value) -> Option<RetrievalNudge> {
+        let output = &result["output"];
+        d.observe_call(id, "read_file_range", &json!({
+            "path": output["path"], "startLine": output["startLine"], "endLine": output["endLine"]
+        }), result)
+    }
+
     #[test]
     fn fires_one_nudge_after_three_consecutive_redundant_tracked_results() {
         let mut d = RetrievalRedundancyDetector::new();
-        assert!(tracked(
-            &mut d,
-            "read_file",
-            json!({ "path": "a.txt" }),
-            json!({ "content": "alpha\nbeta\ngamma\ndelta" })
-        )
-        .is_none());
-        assert!(tracked(
-            &mut d,
-            "read_file",
-            json!({ "path": "b.txt" }),
-            json!({ "content": "alpha\nbeta\nepsilon\nzeta" })
-        )
-        .is_none());
-        assert!(tracked(
-            &mut d,
-            "read_file",
-            json!({ "path": "c.txt" }),
-            json!({ "content": "alpha\ngamma\neta\ntheta" })
-        )
-        .is_none());
-        let nudge = tracked(
-            &mut d,
-            "read_file",
-            json!({ "path": "d.txt" }),
-            json!({ "content": "beta\ngamma\niota\nkappa" }),
-        )
-        .expect("third consecutive >=50% overlap fires");
+        assert!(observe_range(&mut d, "seed", &ranged("a.txt", "v1", 1, "alpha\nbeta\ngamma\ndelta")).is_none());
+        assert!(observe_range(&mut d, "r1", &ranged("a.txt", "v1", 1, "alpha\nbeta")).is_none());
+        assert!(observe_range(&mut d, "r2", &ranged("a.txt", "v1", 2, "beta\ngamma")).is_none());
+        let nudge = observe_range(&mut d, "r3", &ranged("a.txt", "v1", 3, "gamma\ndelta"))
+            .expect("third consecutive fully covered read fires");
         assert_eq!(nudge.streak_length, 3);
-        assert!((nudge.overlap - 0.5).abs() < 1e-9);
-        assert_eq!(
-            nudge.tool_names,
-            vec!["read_file", "read_file", "read_file"]
-        );
+        assert_eq!(nudge.overlap, 1.0);
+        assert_eq!(nudge.tool_names, vec!["read_file_range", "read_file_range", "read_file_range"]);
         assert_eq!(nudge.message, NUDGE_MESSAGE);
+        assert_eq!(nudge.triggers.iter().map(|t| t.tool_call_id.as_str()).collect::<Vec<_>>(), vec!["r1", "r2", "r3"]);
+        let diagnostic = serde_json::to_value(&nudge.triggers[2]).unwrap();
+        assert_eq!(diagnostic["ranges"], json!([{"path":"a.txt","startLine":3,"endLine":4}]));
+        assert!(observe_range(&mut d, "r4", &ranged("a.txt", "v1", 2, "beta")).is_none());
+        assert!(observe_range(&mut d, "r5", &ranged("a.txt", "v1", 3, "gamma")).is_none());
+    }
 
-        // Cooldown suppresses immediate re-fire.
-        assert!(tracked(
-            &mut d,
-            "read_file",
-            json!({ "path": "e.txt" }),
-            json!({ "content": "alpha\nbeta\nlambda\nmu" })
-        )
-        .is_none());
-        assert!(tracked(
-            &mut d,
-            "read_file",
-            json!({ "path": "f.txt" }),
-            json!({ "content": "alpha\ngamma\nnu\nxi" })
-        )
-        .is_none());
+    #[test]
+    fn coding_three_recheck_of_concurrently_updated_builder_is_new_evidence() {
+        let builder = "scripts/build-adaptive-runtime.py";
+        let controller = "src-tauri/src/placement_management.rs";
+        let wide = (115..=149).map(|line| format!("builder line {line}")).collect::<Vec<_>>();
+        let narrow = wide[5..23].join("\n");
+        let mut updated = wide[5..23].to_vec();
+        updated[10] = "marker[\"retainedPipelineBatch\"] = True".into();
+        let updated = updated.join("\n");
+        let source = (680..=710).map(|line| format!("controller line {line}")).collect::<Vec<_>>().join("\n");
+        // The exact ranges and intervening operations from Coding 3.
+        for intervening in [false, true] {
+            let mut d = RetrievalRedundancyDetector::new();
+            assert!(observe_range(&mut d, "builder-wide", &ranged(builder, "before", 115, &wide.join("\n"))).is_none());
+            assert!(observe_range(&mut d, "controller-first", &ranged(controller, "same", 680, &source)).is_none());
+            if intervening {
+                assert!(tracked(&mut d, "edit_file", json!({"path":"generate-patch.py"}), json!({"success":true})).is_none());
+            }
+            assert!(observe_range(&mut d, "builder-first", &ranged(builder, "before", 120, &narrow)).is_none());
+            assert!(observe_range(&mut d, "controller-second", &ranged(controller, "same", 680, &source)).is_none());
+            if intervening {
+                assert!(tracked(&mut d, "run_command", json!({"command":"python generate-patch.py"}), json!({"exitCode":0})).is_none());
+            }
+            assert!(observe_range(&mut d, "builder-updated", &ranged(builder, "after", 120, &updated)).is_none());
+            assert_eq!(d.streak, 0, "changed builder is not redundant");
+        }
+    }
+
+    #[test]
+    fn even_one_changed_or_new_line_and_revision_change_reset_file_streak() {
+        for revision in ["v1", "v2"] {
+            let mut d = RetrievalRedundancyDetector::new();
+            assert!(observe_range(&mut d, "seed", &ranged("a.rs", "v1", 1, "one\ntwo\nthree\nfour")).is_none());
+            assert!(observe_range(&mut d, "first", &ranged("a.rs", "v1", 1, "one\ntwo")).is_none());
+            assert!(observe_range(&mut d, "second", &ranged("a.rs", "v1", 2, "two\nthree")).is_none());
+            assert!(observe_range(&mut d, "changed", &ranged("a.rs", revision, 1, "one\ntwo\nthree\nchanged")).is_none());
+            assert_eq!(d.streak, 0);
+        }
+        let mut d = RetrievalRedundancyDetector::new();
+        assert!(observe_range(&mut d, "seed", &ranged("a.rs", "v1", 1, "one\ntwo\nthree\nfour")).is_none());
+        assert!(observe_range(&mut d, "subset", &ranged("a.rs", "v1", 1, "one\ntwo\nthree")).is_none());
+        assert!(observe_range(&mut d, "expanded", &ranged("a.rs", "v1", 1, "one\ntwo\nthree\nfour\nfive")).is_none());
+        assert_eq!(d.streak, 0);
+        assert!(observe_range(&mut d, "revision-only", &ranged("a.rs", "v2", 1, "one\ntwo\nthree")).is_none());
+        assert_eq!(d.streak, 0, "change outside the selected range also invalidates old proof");
+    }
+
+    #[test]
+    fn effectful_work_resets_both_redundancy_detectors() {
+        for tool in ["edit_file", "apply_patch", "run_command", "read_agent", "accept_agent"] {
+            let mut d = RetrievalRedundancyDetector::new();
+            for (id, text) in [("seed","a\nb\nc"),("r1","a\nb"),("r2","b\nc")] {
+                let start = if id == "r2" { 2 } else { 1 };
+                assert!(observe_range(&mut d, id, &ranged("file.rs", "v1", start, text)).is_none());
+            }
+            assert_eq!(d.streak, 2);
+            assert!(tracked(&mut d, tool, json!({}), json!({"success":true})).is_none());
+            assert_eq!(d.streak, 0);
+            assert!(observe_range(&mut d, "after-work", &ranged("file.rs", "v1", 1, "a\nb\nc")).is_none());
+            assert_eq!(d.streak, 0);
+        }
+    }
+
+    #[test]
+    fn different_files_with_identical_contents_are_not_redundant() {
+        let mut d = RetrievalRedundancyDetector::new();
+        for path in ["a.rs", "b.rs", "c.rs", "d.rs", "e.rs"] {
+            assert!(tracked(&mut d, "read_file", json!({"path":path}), json!({"path":path,"content":"same\nboilerplate","identity":{"sha256":"identical"}})).is_none());
+        }
+        assert_eq!(d.streak, 0);
+    }
+
+    #[test]
+    fn exact_file_sequence_ignores_volatile_read_metadata_but_detects_real_repetition() {
+        let mut d = RetrievalRedundancyDetector::new();
+        for i in 0..3 {
+            let mut result = ranged("file.rs", "v1", 1, "one\ntwo");
+            result["output"]["baseToken"] = json!(format!("token-{i}"));
+            result["output"]["cache"] = json!({"hit":i>0,"createdAt":i});
+            let nudge = observe_range(&mut d, &format!("call-{i}"), &result);
+            if i == 2 {
+                let hit = nudge.expect("third identical read must be detected");
+                assert_eq!(hit.reason, "repeated_tool_sequence");
+                assert_eq!(hit.triggers.len(), 3);
+                assert_eq!(hit.triggers[0].tool_call_id, "call-0");
+            } else { assert!(nudge.is_none()); }
+        }
+    }
+
+    #[test]
+    fn mixed_file_read_forms_require_delivered_content_and_matching_identity() {
+        let mut d = RetrievalRedundancyDetector::new();
+        let seed = ranged("a.rs", "v1", 1, "a\nb\nc");
+        assert!(observe_range(&mut d, "seed", &seed).is_none());
+        assert!(tracked(&mut d, "read_around_match", json!({"path":"a.rs","line":2}), seed["output"].clone()).is_none());
+        assert!(tracked(&mut d, "multi_range_read", json!({"ranges":[{"path":"a.rs","startLine":1,"endLine":3}]}),
+            json!({"results":[{"ok":true,"result":seed["output"]}]})).is_none());
+        assert_eq!(d.streak, 2);
+        let changed = ranged("a.rs", "v2", 1, "a\nb\nchanged");
+        assert!(tracked(&mut d, "read_large_file_range", json!({"path":"a.rs"}), changed["output"].clone()).is_none());
+        assert_eq!(d.streak, 0);
+        for _ in 0..4 {
+            assert!(tracked(&mut d, "read_file_range", json!({"path":"a.rs"}), json!({"path":"a.rs","startLine":1,"endLine":3})).is_none());
+        }
+    }
+
+    #[test]
+    fn byte_json_and_tracked_folder_reads_use_actual_delivered_evidence() {
+        let mut d = RetrievalRedundancyDetector::new();
+        for (tool, args, output, changed) in [
+            ("read_large_file_range", json!({"path":"a.bin","startByte":0,"endByte":3}),
+                json!({"path":"a.bin","startByte":0,"endByte":3,"content":"abc","identity":{"sha256":"v1"}}),
+                json!({"path":"a.bin","startByte":0,"endByte":3,"content":"abd","identity":{"sha256":"v2"}})),
+            ("read_json", json!({"path":"a.json","pathQuery":"marker"}),
+                json!({"pathQuery":"marker","value":false,"identity":{"sha256":"v1"}}),
+                json!({"pathQuery":"marker","value":true,"identity":{"sha256":"v2"}})),
+            ("tracked_folder_read_file", json!({"folderId":"f","relativePath":"a.rs","startLine":1,"endLine":2}),
+                json!({"canonicalPath":"E:/tracked","relativePath":"a.rs","startLine":1,"endLine":2,"content":"one\ntwo"}),
+                json!({"canonicalPath":"E:/tracked","relativePath":"a.rs","startLine":1,"endLine":2,"content":"one\nchanged"})),
+        ] {
+            assert!(tracked(&mut d, tool, args.clone(), output.clone()).is_none());
+            assert!(tracked(&mut d, tool, args.clone(), output).is_none());
+            assert_eq!(d.streak, 1);
+            assert!(tracked(&mut d, tool, args, changed).is_none());
+            assert_eq!(d.streak, 0);
+        }
     }
 
     #[test]
@@ -995,45 +1237,15 @@ mod tests {
     #[test]
     fn success_failure_success_preserves_the_redundancy_streak() {
         let mut d = RetrievalRedundancyDetector::new();
-        assert!(tracked(
-            &mut d,
-            "read_file",
-            json!({ "path": "seed.txt" }),
-            json!({ "content": "alpha\nbeta\ngamma\ndelta" })
-        )
-        .is_none());
-        assert!(tracked(
-            &mut d,
-            "read_file",
-            json!({ "path": "second.txt" }),
-            json!({ "content": "alpha\nbeta\nepsilon\nzeta" })
-        )
-        .is_none());
-        // Failure in the middle is neutral.
-        assert!(failed(
-            &mut d,
-            "read_file_range",
-            json!({ "path": "missing.txt", "startLine": 1, "endLine": 5 })
-        )
-        .is_none());
-        assert!(tracked(
-            &mut d,
-            "read_file",
-            json!({ "path": "third.txt" }),
-            json!({ "content": "alpha\ngamma\neta\ntheta" })
-        )
-        .is_none());
-        let nudge = tracked(
-            &mut d,
-            "read_file",
-            json!({ "path": "fourth.txt" }),
-            json!({ "content": "beta\ngamma\niota\nkappa" }),
-        )
-        .expect("streak survives an intervening failure");
+        assert!(observe_range(&mut d, "seed", &ranged("file.rs", "v1", 1, "a\nb\nc\nd")).is_none());
+        assert!(observe_range(&mut d, "first", &ranged("file.rs", "v1", 1, "a\nb")).is_none());
+        // A failed retrieval adds no evidence and keeps the existing failure-loop behavior.
+        assert!(failed(&mut d, "read_file_range", json!({"path":"missing.txt","startLine":1,"endLine":5})).is_none());
+        assert!(observe_range(&mut d, "second", &ranged("file.rs", "v1", 2, "b\nc")).is_none());
+        let nudge = observe_range(&mut d, "third", &ranged("file.rs", "v1", 3, "c\nd"))
+            .expect("streak survives an intervening failed retrieval");
         assert_eq!(nudge.streak_length, 3);
-        assert_eq!(
-            nudge.tool_names,
-            vec!["read_file", "read_file", "read_file"]
-        );
+        assert_eq!(nudge.tool_names, vec!["read_file_range","read_file_range","read_file_range"]);
     }
+
 }

@@ -21,12 +21,11 @@ const DEFAULT_FLASH_ATTENTION: bool = true;
 const DEFAULT_CACHE_TYPE: &str = "f16";
 const DEFAULT_BATCH_SIZE: u32 = 2048;
 const DEFAULT_UBATCH_SIZE: u32 = 512;
-const DEFAULT_MMAP: bool = true;
+const DEFAULT_MMAP: bool = false;
 const DEFAULT_GPU_LAYERS_MODE: &str = "manual";
 const DEFAULT_SPLIT_MODE: &str = "layer";
 const DEFAULT_MAIN_GPU: u32 = 0;
 const DEFAULT_FIT: bool = true;
-const DEFAULT_FIT_TARGET: u32 = 1024;
 const DEFAULT_CACHE_PROMPT: bool = true;
 const DEFAULT_CACHE_REUSE: u32 = 0;
 const DEFAULT_CACHE_RAM: i32 = 8192;
@@ -52,6 +51,81 @@ struct HealthyInferenceLoadReceipt {
     profile: ModelProfile,
     context_max: u32,
     recorded_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    effective_placement: Option<PlacementSeed>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    previous_placements: Vec<HistoricalPlacement>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PlacementSeed {
+    pub context: u32,
+    pub tensor_split: Vec<f32>,
+    pub mmap: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct HistoricalPlacement {
+    seed: PlacementSeed,
+    kv_mode: crate::sidecar::KvCacheMode,
+    cache_type_k: String,
+    cache_type_v: String,
+    parallel: u32,
+}
+
+impl HistoricalPlacement {
+    fn from_load(profile: &ModelProfile, context: u32) -> Self {
+        Self {
+            seed: PlacementSeed {
+                context,
+                tensor_split: profile.tensor_split.clone().unwrap_or_default(),
+                mmap: profile.mmap.unwrap_or(DEFAULT_MMAP),
+            },
+            kv_mode: profile.kv_mode,
+            cache_type_k: profile.cache_type_k.clone().unwrap_or_else(|| DEFAULT_CACHE_TYPE.into()),
+            cache_type_v: profile.cache_type_v.clone().unwrap_or_else(|| DEFAULT_CACHE_TYPE.into()),
+            parallel: profile.parallel.or(profile.parallel_slots).unwrap_or(DEFAULT_PARALLEL),
+        }
+    }
+}
+
+impl HealthyInferenceLoadReceipt {
+    fn placement(&self) -> HistoricalPlacement {
+        let mut row = HistoricalPlacement::from_load(&self.profile, self.context_max);
+        if let Some(effective) = &self.effective_placement { row.seed = effective.clone(); }
+        row
+    }
+}
+
+pub(crate) fn placement_seeds(
+    paths: &CodeDwellerPaths, model_id: &str, current: &ModelProfile,
+) -> CommandResult<Vec<PlacementSeed>> {
+    let settings = HistoricalPlacement::from_load(current, 0);
+    let mut seeds = Vec::new();
+    let mut add = |row: HistoricalPlacement| {
+        if row.kv_mode == settings.kv_mode && row.parallel == settings.parallel
+            && row.cache_type_k.eq_ignore_ascii_case(&settings.cache_type_k)
+            && row.cache_type_v.eq_ignore_ascii_case(&settings.cache_type_v)
+            && row.seed.context > 0 && !seeds.contains(&row.seed) {
+            seeds.push(row.seed);
+        }
+    };
+    if let Some(receipt) = read_healthy_load_receipts(paths)?.remove(model_id) {
+        add(receipt.placement());
+        for row in receipt.previous_placements { add(row); }
+    }
+    if let Some(rows) = crate::sidecar::read_measured_placements(paths).remove(model_id) {
+        for row in rows {
+            if row.source == "measured-load" && row.model_id == model_id {
+                if let Ok(context) = effective_inference_context_max(&row.profile) {
+                    add(HistoricalPlacement::from_load(&row.profile, context));
+                }
+            }
+        }
+    }
+    Ok(seeds)
 }
 
 fn healthy_load_receipts_path(paths: &CodeDwellerPaths) -> PathBuf {
@@ -77,6 +151,7 @@ fn read_healthy_load_receipts(
 fn inference_launch_profile_value(profile: &ModelProfile) -> CommandResult<Value> {
     let normalized = normalize_profile(profile.clone());
     let context_max = effective_inference_context_max(&normalized)?;
+    let fit_target = normalized.effective_fit_target();
     let mut value = serde_json::to_value(normalized).map_err(|error|
         CommandError::ModelProfileFailed(format!("serialize launch profile: {error}")))?;
     if let Value::Object(map) = &mut value {
@@ -84,6 +159,12 @@ fn inference_launch_profile_value(profile: &ModelProfile) -> CommandResult<Value
         // profile may carry the expanded `--ctx-size` (slots × per-slot).
         // Compare the effective server allocation, not the raw slider value.
         map.insert("ctxSize".to_string(), json!(context_max));
+        map.insert("fitTarget".to_string(), json!(fit_target));
+        if map.get("gpuLayersMode").and_then(Value::as_str) == Some("adaptive") {
+            // Match the actual launch geometry, not inactive manual settings.
+            map.insert("splitMode".into(), json!("layer"));
+            map.insert("mainGpu".into(), json!(DEFAULT_MAIN_GPU));
+        }
         for field in [
             "toolTransport", "toolTransportPolicy", "lastToolProbeAt",
             "lastToolProbeModelId", "lastToolProbeRuntimeBuild",
@@ -182,7 +263,10 @@ fn local_model_prepick_status_from_sources(
         Ok(None) => return Ok(unavailable("profile_missing", None)),
         Err(_) => return Ok(unavailable("invalid_profile", None)),
     };
-    let context_max = effective_inference_context_max(&profile).ok();
+    let context_max = if profile.context_mode.as_deref()==Some("recommended") {
+        receipts.get(model_id).filter(|r| matches_proven_load(&profile,&r.profile).unwrap_or(false)).map(|r|r.context_max)
+            .or_else(||effective_inference_context_max(&profile).ok())
+    } else {effective_inference_context_max(&profile).ok()};
     if context_max.is_none() { return Ok(unavailable("invalid_profile", None)); }
 
     // New receipts are written only after llama-server reports healthy.
@@ -271,6 +355,7 @@ pub(crate) fn record_healthy_inference_load(
     model_id: &str,
     launched_profile: &ModelProfile,
     actual_context_max: u32,
+    effective_placement: Option<PlacementSeed>,
 ) -> CommandResult<()> {
     validate_model_id(model_id)?;
     if actual_context_max == 0 || launched_profile.ctx_size == Some(0) {
@@ -310,10 +395,21 @@ pub(crate) fn record_healthy_inference_load(
         }
     }
     let mut receipts = read_healthy_load_receipts(paths)?;
+    let mut previous_placements = Vec::new();
+    if let Some(previous) = receipts.remove(model_id) {
+        let old = previous.placement();
+        previous_placements = previous.previous_placements;
+        if !previous_placements.contains(&old) { previous_placements.push(old); }
+        let mut current = HistoricalPlacement::from_load(&profile, actual_context_max);
+        if let Some(seed) = &effective_placement { current.seed = seed.clone(); }
+        previous_placements.retain(|row| row != &current);
+    }
     receipts.insert(model_id.to_string(), HealthyInferenceLoadReceipt {
         profile,
         context_max: actual_context_max,
         recorded_at: Local::now().to_rfc3339(),
+        effective_placement,
+        previous_placements,
     });
     fs::create_dir_all(&paths.config).map_err(|error|
         CommandError::ModelProfileFailed(format!("create successful-load config: {error}")))?;
@@ -346,10 +442,27 @@ pub struct ModelProfileSaveResult {
 
 #[tauri::command]
 pub fn load_model_profile(
+    app: AppHandle,
     paths: State<'_, CodeDwellerPaths>,
     model_id: String,
 ) -> CommandResult<ModelProfile> {
-    load_model_profile_sync(paths.inner(), &model_id)
+    profile_for_launch(&app, paths.inner(), &model_id)
+}
+
+pub(crate) fn profile_for_launch(
+    app: &AppHandle, paths: &CodeDwellerPaths, model_id: &str,
+) -> CommandResult<ModelProfile> {
+    validate_model_id(model_id)?;
+    let profiles = read_profiles(paths)?;
+    if let Some(profile) = read_explicit_profile(&profiles, model_id)? { return Ok(profile); }
+    let mut profile = profile_from_map(&profiles, model_id)?;
+    // Default only for new compatible profiles. Never replace an existing
+    // explicit Custom context or manual placement on upgrade.
+    if crate::sidecar::recommended_profile_supported(app, paths, model_id) {
+        profile.gpu_layers_mode=Some("adaptive".into());
+        profile.context_mode=Some("recommended".into());
+    }
+    Ok(profile)
 }
 
 #[tauri::command]
@@ -368,7 +481,10 @@ pub(crate) fn load_model_profile_sync(
     model_id: &str,
 ) -> CommandResult<ModelProfile> {
     validate_model_id(model_id)?;
-    let profiles = read_profiles(paths)?;
+    profile_from_map(&read_profiles(paths)?, model_id)
+}
+
+fn profile_from_map(profiles: &Map<String, Value>, model_id: &str) -> CommandResult<ModelProfile> {
     let profile = profiles
         .get(model_id)
         .cloned()
@@ -468,9 +584,12 @@ fn normalize_profile(profile: ModelProfile) -> ModelProfile {
         n_gpu_layers: Some(profile.n_gpu_layers.unwrap_or(0)),
         gpu_layers_mode: Some(
             non_empty(profile.gpu_layers_mode)
-                .filter(|value| matches!(value.as_str(), "manual" | "auto" | "all"))
+                .filter(|value| matches!(value.as_str(), "manual" | "auto" | "adaptive" | "all"))
                 .unwrap_or_else(|| DEFAULT_GPU_LAYERS_MODE.to_string()),
         ),
+        adaptive_ram_offload: profile.adaptive_ram_offload,
+        adaptive_ram_mode: non_empty(profile.adaptive_ram_mode).filter(|s|matches!(s.as_str(),"light"|"balanced"|"aggressive"|"off")),
+        pipeline_parallelism: profile.pipeline_parallelism,
         tensor_split: profile
             .tensor_split
             .map(|values| {
@@ -487,6 +606,7 @@ fn normalize_profile(profile: ModelProfile) -> ModelProfile {
         ),
         main_gpu: Some(profile.main_gpu.unwrap_or(DEFAULT_MAIN_GPU)),
         ctx_size: Some(profile.ctx_size.unwrap_or(DEFAULT_CONTEXT_SIZE)),
+        context_mode: non_empty(profile.context_mode).filter(|v|v=="recommended"),
         threads: profile.threads,
         mmproj: non_empty(profile.mmproj),
         vision: profile.vision,
@@ -515,7 +635,7 @@ fn normalize_profile(profile: ModelProfile) -> ModelProfile {
         kv_mode: profile.kv_mode,
         context_per_slot: profile.context_per_slot,
         fit: Some(profile.fit.unwrap_or(DEFAULT_FIT)),
-        fit_target: Some(profile.fit_target.unwrap_or(DEFAULT_FIT_TARGET)),
+        fit_target: Some(profile.fit_target.unwrap_or(0)),
         cache_prompt: Some(profile.cache_prompt.unwrap_or(DEFAULT_CACHE_PROMPT)),
         cache_reuse: Some(profile.cache_reuse.unwrap_or(DEFAULT_CACHE_REUSE)),
         cache_ram: Some(profile.cache_ram.unwrap_or(DEFAULT_CACHE_RAM).max(-1)),
@@ -594,6 +714,12 @@ fn normalize_tool_transport_policy_string(value: Option<String>) -> Option<Strin
             "native" | "text-envelope" | "native-or-envelope" | "unsupported" | "unknown"
         )
     })
+}
+
+/// Catalog discovery uses these IDs only to preserve an already configured
+/// alias when a storage redirect exposes the same file under multiple roots.
+pub(crate) fn configured_model_ids(paths: &CodeDwellerPaths) -> std::collections::HashSet<String> {
+    read_profiles(paths).map(|profiles| profiles.into_iter().map(|(id, _)| id).collect()).unwrap_or_default()
 }
 
 fn read_profiles(paths: &CodeDwellerPaths) -> CommandResult<Map<String, Value>> {
@@ -764,7 +890,7 @@ mod tests {
         assert_eq!(unified.context_per_slot, None);
         assert_eq!(unified.gpu_layers_mode.as_deref(), Some("manual"));
         assert_eq!(unified.split_mode.as_deref(), Some("layer"));
-        assert_eq!(unified.fit_target, Some(1024));
+        assert_eq!(unified.fit_target, Some(0));
         assert_eq!(unified.cache_ram, Some(8192));
         assert_eq!(unified.warmup, Some(false));
 
@@ -790,6 +916,11 @@ mod tests {
         assert_eq!(profile.gpu_layers_mode.as_deref(), Some("manual"));
         assert_eq!(profile.split_mode.as_deref(), Some("layer"));
         assert_eq!(profile.cache_ram, Some(-1));
+        let adaptive = normalize_profile(ModelProfile {
+            gpu_layers_mode: Some("adaptive".into()),
+            ..ModelProfile::default()
+        });
+        assert_eq!(adaptive.gpu_layers_mode.as_deref(), Some("adaptive"));
     }
 
     #[test]
@@ -998,10 +1129,69 @@ mod tests {
         }
     }
 
+    #[test]
+    fn historical_manual_fit_targets_do_not_change_adaptive_execution_identity() {
+        let mut legacy = test_launch_profile(4096);
+        legacy.gpu_layers_mode = Some("adaptive".into());
+        legacy.fit_target = Some(1024);
+        let normalized = normalize_profile(legacy.clone());
+        assert_eq!(normalized.fit_target, Some(1024));
+        assert_eq!(normalized.effective_fit_target(), 0);
+        let mut no_reserve = legacy.clone();
+        no_reserve.fit_target = None;
+        assert!(matches_proven_load(&legacy, &no_reserve).unwrap());
+        legacy.gpu_layers_mode = Some("manual".into());
+        assert_eq!(legacy.effective_fit_target(), 1024);
+    }
+
+    #[test]
+    fn inactive_manual_split_modes_do_not_invalidate_adaptive_proven_loads() {
+        let mut layer = test_launch_profile(143360);
+        layer.gpu_layers_mode = Some("adaptive".into());
+        layer.split_mode = Some("layer".into());
+        for mode in ["none", "row", "tensor"] {
+            let mut saved = layer.clone();
+            saved.split_mode = Some(mode.into());
+            saved.main_gpu = Some(1);
+            assert!(matches_proven_load(&layer, &saved).unwrap());
+            assert_eq!(normalize_profile(saved.clone()).split_mode.as_deref(), Some(mode));
+            saved.gpu_layers_mode = Some("manual".into());
+            assert!(!matches_proven_load(&layer, &saved).unwrap());
+        }
+    }
+
     fn save_raw_profile(paths: &CodeDwellerPaths, model_id: &str, raw: Value) {
         let mut profiles = read_profiles(paths).unwrap();
         profiles.insert(model_id.to_string(), raw);
         write_profiles_atomic(paths, &profiles).unwrap();
+    }
+
+    #[test]
+    fn adaptive_seeds_preserve_older_healthy_context_across_new_loads() {
+        let (paths, root) = setup_prepick_model("adaptive-seeds");
+        let id = "local/test.gguf";
+        let mut profile = test_launch_profile(143360);
+        profile.tensor_split = Some(vec![0.6, 0.4]);
+        profile.mmap = Some(false);
+        profile.cache_type_k = Some("q8_0".into());
+        profile.cache_type_v = Some("q8_0".into());
+        profile.parallel = Some(4);
+        // Files written before historical seeds existed have this shape.
+        fs::write(healthy_load_receipts_path(&paths), serde_json::to_vec(&json!({
+            (id): {"profile": &profile, "contextMax": 143360, "recordedAt": "2026-11-29"}
+        })).unwrap()).unwrap();
+        profile.ctx_size = Some(65536);
+        record_healthy_inference_load(&paths, id, &profile, 65536, None).unwrap();
+        record_healthy_inference_load(&paths, id, &profile, 65536, None).unwrap();
+        let seeds = placement_seeds(&paths, id, &profile).unwrap();
+        assert_eq!(seeds.len(), 2);
+        assert_eq!(seeds[0].context, 65536);
+        assert_eq!(seeds[1], PlacementSeed {
+            context: 143360, tensor_split: vec![0.6, 0.4], mmap: false,
+        });
+        profile.parallel = Some(2);
+        assert!(placement_seeds(&paths, id, &profile).unwrap().is_empty());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1037,7 +1227,7 @@ mod tests {
             Some("profile_missing"));
         // This is invoked exclusively at a successful /health boundary;
         // no measured GPU placement record is needed for CPU-only loads.
-        record_healthy_inference_load(&paths, "local/test.gguf", &launch, 131072).unwrap();
+        record_healthy_inference_load(&paths, "local/test.gguf", &launch, 131072, None).unwrap();
         let stored = load_model_profile_sync(&paths, "local/test.gguf").unwrap();
         assert_eq!(stored.ctx_size, Some(131072));
         assert_eq!(stored.n_gpu_layers, Some(0));
@@ -1054,14 +1244,14 @@ mod tests {
     fn prepick_profile_change_revokes_readiness_until_new_healthy_load() {
         let (paths, root) = setup_prepick_model("profile-change");
         let loaded = test_launch_profile(32768);
-        record_healthy_inference_load(&paths, "local/test.gguf", &loaded, 32768).unwrap();
+        record_healthy_inference_load(&paths, "local/test.gguf", &loaded, 32768, None).unwrap();
         let changed = test_launch_profile(65536);
         save_raw_profile(&paths, "local/test.gguf", serde_json::to_value(&changed).unwrap());
         let unavailable = local_model_prepick_status(&paths, "local/test.gguf").unwrap();
         assert!(!unavailable.ready);
         assert_eq!(unavailable.reason.as_deref(), Some("profile_changed"));
         assert_eq!(unavailable.context_max, Some(65536));
-        record_healthy_inference_load(&paths, "local/test.gguf", &changed, 65536).unwrap();
+        record_healthy_inference_load(&paths, "local/test.gguf", &changed, 65536, None).unwrap();
         assert!(local_model_prepick_status(&paths, "local/test.gguf").unwrap().ready);
 
         // Probe metadata and role edits are not process/VRAM changes.
@@ -1086,7 +1276,7 @@ mod tests {
         // while the stored UI profile may retain its old slider ctxSize.
         let mut launched = ui_saved.clone();
         launched.ctx_size = Some(32768);
-        record_healthy_inference_load(&paths, "local/test.gguf", &launched, 32768).unwrap();
+        record_healthy_inference_load(&paths, "local/test.gguf", &launched, 32768, None).unwrap();
         let status = local_model_prepick_status(&paths, "local/test.gguf").unwrap();
         assert_eq!(status, LocalModelPrepickStatus {
             ready: true, reason: None, context_max: Some(32768),
@@ -1109,7 +1299,7 @@ mod tests {
         save_raw_profile(&paths, "local/test.gguf", json!({"toolTransport":"native"}));
         assert_eq!(local_model_prepick_status(&paths, "local/test.gguf").unwrap().reason.as_deref(),
             Some("profile_missing"));
-        record_healthy_inference_load(&paths, "local/test.gguf", &test_launch_profile(32768), 32768).unwrap();
+        record_healthy_inference_load(&paths, "local/test.gguf", &test_launch_profile(32768), 32768, None).unwrap();
         assert!(local_model_prepick_status(&paths, "local/test.gguf").unwrap().ready);
         assert_eq!(load_model_profile_sync(&paths, "local/test.gguf").unwrap().tool_transport.as_deref(), Some("native"));
 
@@ -1118,7 +1308,7 @@ mod tests {
         assert_eq!(invalid.reason.as_deref(), Some("invalid_profile"));
         assert!(!invalid.ready);
         assert_eq!(invalid.context_max, None);
-        assert!(record_healthy_inference_load(&paths, "local/test.gguf", &test_launch_profile(0), 0).is_err());
+        assert!(record_healthy_inference_load(&paths, "local/test.gguf", &test_launch_profile(0), 0, None).is_err());
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -1128,7 +1318,7 @@ mod tests {
         let edited = test_launch_profile(262144);
         save_raw_profile(&paths, "local/test.gguf", serde_json::to_value(&edited).unwrap());
         // A slower prior load just reached healthy after the user's save.
-        record_healthy_inference_load(&paths, "local/test.gguf", &test_launch_profile(32768), 32768).unwrap();
+        record_healthy_inference_load(&paths, "local/test.gguf", &test_launch_profile(32768), 32768, None).unwrap();
         let stored = load_model_profile_sync(&paths, "local/test.gguf").unwrap();
         assert_eq!(stored.ctx_size, Some(262144));
         assert_eq!(local_model_prepick_status(&paths, "local/test.gguf").unwrap().reason.as_deref(),
@@ -1165,7 +1355,7 @@ mod tests {
     #[test]
     fn prepick_deleted_model_file_is_not_selectable_even_with_a_healthy_receipt() {
         let (paths, root) = setup_prepick_model("missing-weights");
-        record_healthy_inference_load(&paths, "local/test.gguf", &test_launch_profile(32768), 32768).unwrap();
+        record_healthy_inference_load(&paths, "local/test.gguf", &test_launch_profile(32768), 32768, None).unwrap();
         fs::remove_file(paths.models.join("local/test.gguf")).unwrap();
         let status = local_model_prepick_status(&paths, "local/test.gguf").unwrap();
         assert!(!status.ready);

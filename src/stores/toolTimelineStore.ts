@@ -622,6 +622,22 @@ function applyRuntimeIntervention(event: ExecutionEvent): boolean {
     category === "stop" ? "Code Dweller stopped this turn" : "Reasoning loop detected";
   const toolNames = Array.isArray(payload.toolNames)
     ? payload.toolNames.filter((name): name is string => typeof name === "string") : undefined;
+  const triggers = Array.isArray(payload.triggers) ? payload.triggers.flatMap((value: unknown) => {
+    if (!value || typeof value !== "object") return [];
+    const entry = value as Record<string, unknown>;
+    const toolCallId = str(entry.toolCallId);
+    const toolName = str(entry.toolName);
+    if (!toolCallId || !toolName) return [];
+    const ranges = Array.isArray(entry.ranges) ? entry.ranges.flatMap((value: unknown) => {
+      if (!value || typeof value !== "object") return [];
+      const range = value as Record<string, unknown>;
+      const path = str(range.path);
+      if (!path) return [];
+      const number = (value: unknown) => typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+      return [{ path, startLine: number(range.startLine), endLine: number(range.endLine), startByte: number(range.startByte), endByte: number(range.endByte) }];
+    }) : [];
+    return [{ toolCallId, toolName, ranges }];
+  }) : undefined;
   const owner = ownerSessionForMessage(store, hostMessageId, sessionId);
   store.setState((current) => updateAssistantMessageForSession(current, owner, hostMessageId, (entry) => {
     const timeline = ensureTimeline(entry.toolTimeline, {
@@ -631,7 +647,7 @@ function applyRuntimeIntervention(event: ExecutionEvent): boolean {
     });
     if (timeline.items.some((item) => item.id === rowId)) return entry;
     return { ...entry, toolTimeline: pruneTimelineForRetention({ ...timeline, items: [
-      ...timeline.items, { kind: "runtimeIntervention", id: rowId, category, title, message, reason, toolNames },
+      ...timeline.items, { kind: "runtimeIntervention", id: rowId, category, title, message, reason, toolNames, triggers },
     ] }) };
   }));
   return true;

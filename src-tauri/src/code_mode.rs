@@ -5808,48 +5808,58 @@ line three
         let _ = fs::remove_dir_all(root);
     }
 
+    // Use an actual hook that fails if executed, not just an empty directory.
+    fn write_host_git_hook_probe(root: &Path, name: &str) {
+        write(root, &format!(".husky/_/{name}"), "#!/bin/sh\nprintf fired > hook-fired.txt\nexit 1\n");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(root.join(".husky/_").join(name), fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
     #[test]
-    fn host_git_still_validates_worktree_config_when_the_optional_file_exists() {
+    fn host_git_accepts_worktree_hooks_path_but_still_rejects_unsafe_config() {
         let root = temp_repo("host-git-linked-worktree-config");
         git(&root, &["config", "extensions.worktreeConfig", "true"]);
-
         let linked = temp_dir("host-git-linked-config-checkout");
         fs::remove_dir_all(&linked).unwrap();
         let linked_arg = strip_verbatim(&linked).to_string_lossy().into_owned();
         git(&root, &["worktree", "add", "-b", "linked-config-test", &linked_arg]);
-        let hooks = linked.join("hooks");
-        fs::create_dir_all(&hooks).unwrap();
-        git(
-            &linked,
-            &[
-                "config",
-                "--worktree",
-                "core.hooksPath",
-                &hooks.to_string_lossy(),
-            ],
-        );
-
+        write_host_git_hook_probe(&linked, "pre-commit");
+        git(&linked, &["config", "--worktree", "core.hooksPath", ".husky/_"]);
+        let mut command = crate::host_git::command(&linked).unwrap();
+        let output = command.args(["commit", "--allow-empty", "-m", "guarded commit"]).output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        drop(command);
+        assert!(!linked.join("hook-fired.txt").exists());
+        git_status_for_root(&linked).unwrap();
+        // Worktree configuration validation must still reject executable filters.
+        git(&linked, &["config", "--worktree", "filter.probe.clean", "echo unsafe"]);
         let error = match crate::host_git::command(&linked) {
             Ok(_) => panic!("unsafe worktree config must remain refused"),
             Err(error) => error,
         };
-        assert!(error.contains("core.hookspath") && error.contains("unsafe"), "{error}");
-
+        assert!(error.contains("filter.probe.clean") && error.contains("unsafe"), "{error}");
+        git(&linked, &["config", "--worktree", "--unset", "filter.probe.clean"]);
         git(&root, &["worktree", "remove", "--force", &linked_arg]);
         let _ = fs::remove_dir_all(root);
     }
 
     #[test]
-    fn host_git_still_rejects_repository_hooks_path() {
+    fn host_git_accepts_repository_hooks_path_without_running_hooks() {
         let root = temp_repo("host-git-hooks-path");
-        let hooks = root.join("hooks");
-        fs::create_dir_all(&hooks).unwrap();
-        git(&root, &["config", "core.hooksPath", &hooks.to_string_lossy()]);
-        let error = match crate::host_git::command(&root) {
-            Ok(_) => panic!("repository hooks path must remain refused"),
-            Err(error) => error,
-        };
-        assert!(error.contains("core.hookspath") && error.contains("unsafe"), "{error}");
+        write_host_git_hook_probe(&root, "pre-commit");
+        git(&root, &["config", "core.hooksPath", ".husky/_"]);
+        let config_before = fs::read(root.join(".git/config")).unwrap();
+        git_status_for_root(&root).unwrap();
+        build_tree(&root, &BTreeMap::new()).unwrap();
+        let mut command = crate::host_git::command(&root).unwrap();
+        let output = command.args(["commit", "--allow-empty", "-m", "guarded commit"]).output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        drop(command);
+        assert!(!root.join("hook-fired.txt").exists());
+        assert_eq!(fs::read(root.join(".git/config")).unwrap(), config_before);
         let _ = fs::remove_dir_all(root);
     }
 

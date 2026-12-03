@@ -1352,10 +1352,30 @@ fn upstream_release_triplet(tag: &str) -> Option<(u32, u32, u32)> {
     Some((values[0].parse().ok()?, values[1].parse().ok()?, values[2].parse().ok()?))
 }
 
+/// Compare build tags numerically, bridging only upstream aliases verified to
+/// resolve to exactly the same Git commit. Unknown cross-format tags have no
+/// established order and must not be guessed from their spelling.
+fn upstream_build_number(tag: &str) -> Option<u32> {
+    match tag {
+        "v0.8.0" => Some(11960), // 8642541b255bfb5dc39cd351a178be09013a55d6
+        "v1.0.0" => Some(12359), // b1b770d90d94cad9e9ea5b993bdbc383a522fb28
+        _ => {
+            let number = tag.strip_prefix('b')?;
+            if number.is_empty() || !number.bytes().all(|c| c.is_ascii_digit()) {
+                return None;
+            }
+            number.parse().ok()
+        }
+    }
+}
+
 fn local_source_newer_than_published(local: Option<&str>, published: Option<&str>) -> bool {
     match (local.and_then(upstream_release_triplet), published.and_then(upstream_release_triplet)) {
         (Some(local), Some(published)) => local > published,
-        _ => false,
+        _ => match (local.and_then(upstream_build_number), published.and_then(upstream_build_number)) {
+            (Some(local), Some(published)) => local > published,
+            _ => false,
+        },
     }
 }
 
@@ -1752,6 +1772,13 @@ mod tests {
         assert!(!local_source_newer_than_published(None, Some("v0.8.0")));
         assert!(!local_source_newer_than_published(Some("v1.0.0"), None));
         assert!(!local_source_newer_than_published(Some("v1.0.0-rc1"), Some("v0.8.0")));
+        assert!(local_source_newer_than_published(Some("b12815"), Some("v0.8.0")));
+        assert!(local_source_newer_than_published(Some("b12815"), Some("b12686")));
+        assert!(!local_source_newer_than_published(Some("b12686"), Some("b12815")));
+        assert!(!local_source_newer_than_published(Some("b11960"), Some("v0.8.0")));
+        assert!(local_source_newer_than_published(Some("v0.8.0"), Some("b11959")));
+        assert!(local_source_newer_than_published(Some("b12815"), Some("v1.0.0")));
+        assert!(!local_source_newer_than_published(Some("b12815"), Some("v2.0.0")));
 
         let old: InstalledMarker = serde_json::from_str(r#"{"version":"cuda-old"}"#).unwrap();
         assert!(old.upstream_tag.is_none(), "older marker formats must still load");

@@ -168,6 +168,7 @@ export type RunWorkspaceKind =
   | "shared_takeover_workspace_read_write"
   | "private_worker"
   | "private_worker_taken_over"
+  | "initialization_discarded"
   | "workspace_unavailable";
 
 export interface RunWorkspaceFacet {

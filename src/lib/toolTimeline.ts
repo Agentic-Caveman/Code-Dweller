@@ -330,6 +330,12 @@ export function artifactTarget(descriptor: ArtifactLinkDescriptor): ArtifactTarg
   return { kind: "implementation_plan", planId: descriptor.planId };
 }
 
+export interface RetrievalNudgeTrigger {
+  toolCallId: string;
+  toolName: string;
+  ranges: { path: string; startLine?: number; endLine?: number; startByte?: number; endByte?: number }[];
+}
+
 export type ToolTimelineItem =
   | { kind: "progress"; id: string; content: string }
   /** Captured browser pixels are a durable session asset, not generated prose.
@@ -337,7 +343,7 @@ export type ToolTimelineItem =
   | { kind: "browserCapture"; id: string; sessionId: string; assetId: string; sha256: string; width: number; height: number; capturedAt: string; toolName?: string; url?: string }
   /** Runtime-authored interventions are not assistant prose and must survive
    * session persistence/reopen independently of the tool result they describe. */
-  | { kind: "runtimeIntervention"; id: string; category: "nudge" | "reasoning" | "stop"; title: string; message: string; reason?: string; toolNames?: string[] }
+  | { kind: "runtimeIntervention"; id: string; category: "nudge" | "reasoning" | "stop"; title: string; message: string; reason?: string; toolNames?: string[]; triggers?: RetrievalNudgeTrigger[] }
   /** Reasoning emitted between tool rounds. Structurally identical to
    *  `progress` and deliberately a separate kind: both used to be `progress`,
    *  so the renderer could not tell the model's narration from its thinking and

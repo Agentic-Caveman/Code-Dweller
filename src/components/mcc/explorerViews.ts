@@ -19,8 +19,8 @@ import type {
  *
  * Not one file: a repo lists its files, and a file is not a choice. A quant
  * split across five shards is one choice worth 200 GB, and the projector next
- * to it is not a quant at all — it is the vision encoder, useless alone and
- * required alongside. Listing the raw file names put `BF16 · 1.5 GB` in the
+ * to it is not a main-model quant at all — it is the vision encoder, useless
+ * alone and required alongside. Listing the raw file names put `BF16 · 1.5 GB` in the
  * quant list of a 30B model, which is a projector wearing a quant's clothes.
  */
 export interface ExplorerGgufFile {
@@ -55,6 +55,27 @@ function quantOf(stem: string): string {
   return tokens.length > 0 ? tokens[tokens.length - 1].toUpperCase() : "GGUF";
 }
 
+// Only explicit draft markers qualify. A full model with MTP in the middle
+// of its name may include MTP internally and must remain a weights choice.
+function isDraftFile(path: string, stem: string): boolean {
+  return /(?:^|\/)(?:mtp|dflash2?|draft|dspark|eagle|medusa)(?:\/|$)/i.test(path)
+    || /^(?:mtp|dflash2?|draft|dspark|eagle|medusa)(?:[-_.]|$)/i.test(stem)
+    || /[-_.]draft(?:[-_.]|$)/i.test(stem);
+}
+
+function isOtherAuxiliary(path: string, stem: string): boolean {
+  return /(?:^|\/)(?:imatrix|tokenizer)(?:\/|$)/i.test(path)
+    || /^(?:imatrix|tokenizer)(?:[-_.]|$)/i.test(stem)
+    || /[-_.](?:imatrix|tokenizer)(?:[-_.]|$)/i.test(stem);
+}
+
+export function companionLabel(file: ExplorerGgufFile): string {
+  if (file.role === "projector") return "Vision projector";
+  if (isOtherAuxiliary(file.path, stemOf(file.name))) return "Auxiliary GGUF";
+  if (isDraftFile(file.path, stemOf(file.name))) return "Speculative draft";
+  return "Auxiliary GGUF";
+}
+
 /**
  * Collapse a repo's raw file list into the choices a person actually has.
  *
@@ -85,9 +106,7 @@ export function groupRepoFiles(files: ExplorerRepoFile[]): ExplorerGgufFile[] {
       // weight choices. But '-MTP-' inside a *full model* filename is not
       // proof of an auxiliary file: DavidAU and others publish genuine
       // multimillion-parameter model quants with that part of their name.
-      const auxiliary = /(?:^|\/)(?:mtp|dflash|draft|dspark|imatrix|tokenizer)(?:\/|$)/i.test(parts[0])
-        || /^(?:mtp|dflash|draft|dspark|imatrix|tokenizer)[-_.]/i.test(group.stem)
-        || /[-_.](?:draft|tokenizer)(?:[-_.]|$)/i.test(group.stem);
+      const auxiliary = isDraftFile(parts[0], group.stem) || isOtherAuxiliary(parts[0], group.stem);
       return {
         path: parts[0],
         name: parts[0].split("/").pop() ?? parts[0],
@@ -163,7 +182,7 @@ export function fitVerdict(
   const splitTotal = split.reduce((sum, weight) => sum + weight, 0);
   const projectedBytes = sizeBytes + additionalBytes;
   const reserveMiB = Number.isFinite(configuredReserveMiB) ? configuredReserveMiB : 1024;
-  const reserveBytes = Math.max(2048, reserveMiB) * 1024 * 1024;
+  const reserveBytes = configuredReserveMiB === 0 ? 0 : Math.max(2048, reserveMiB) * 1024 * 1024;
   const freeBytes = gpus.map((gpu) => {
     const freeMb = gpu.vramFreeMb || Math.max(0, gpu.vramTotalMb - gpu.vramUsedMb);
     return freeMb * 1024 * 1024;
@@ -203,6 +222,23 @@ export function quantChoices(
   return choices;
 }
 
+/** Every GGUF group is downloadable, but only main weights are eligible for
+ * standalone fit estimates and recommendations. */
+export function downloadChoices(
+  files: ExplorerGgufFile[],
+  gpusOrTotalMb: ModelGpuInfo[] | number,
+  tensorSplit?: number[] | null,
+  additionalBytes = 0,
+  configuredReserveMiB = 2048,
+): QuantChoice[] {
+  return [
+    ...quantChoices(files, gpusOrTotalMb, tensorSplit, additionalBytes, configuredReserveMiB),
+    ...files.filter((file) => file.role !== "weights").map((file): QuantChoice => ({
+      file, verdict: "unverified", recommended: false,
+    })),
+  ];
+}
+
 /**
  * The projector to bring along.
  *
@@ -235,7 +271,7 @@ export function downloadJobsFor(
   choice: ExplorerGgufFile,
   projector: ExplorerGgufFile | null,
 ): ModelDownloadRequest[] {
-  const files = [choice, ...(projector ? [projector] : [])];
+  const files = [choice, ...(choice.role === "weights" && projector ? [projector] : [])];
   return files.flatMap((file) =>
     (file.parts.length > 0 ? file.parts : [file.path]).map((path, _index, all) => ({
       downloadId: `${model.id}:${path}`,

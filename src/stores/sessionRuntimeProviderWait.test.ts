@@ -29,3 +29,14 @@ test("provider wait preserves the original request and never changes another cha
   expect(resumed.bySession["chat-A"].status).toBe("streaming");
   expect(resumed.bySession["chat-A"].foregroundRequestId).toBe("request-A");
 });
+
+test("recovery progress survives completion but never leaks into the next request", () => {
+  let state = applySessionRuntimeEvent(emptySessionRuntimeState(), { sessionId: "chat", requestId: "first", status: "streaming" });
+  state = applyProviderRecoveryEvent(state, "first", true, { result: "retrying", attempt: 1, limit: 4 });
+  state = applyProviderRecoveryEvent(state, "first", false, { result: "recovered", attempt: 1, limit: 4 });
+  state = applySessionRuntimeEvent(state, { sessionId: "chat", requestId: "first", status: "idle" });
+  expect(state.bySession.chat.providerRecovery?.result).toBe("recovered");
+  state = applySessionRuntimeEvent(state, { sessionId: "chat", requestId: "next", status: "streaming" });
+  expect(state.bySession.chat.providerRecovery).toBeUndefined();
+  expect(applyProviderRecoveryEvent(state, "first", true, { result: "retrying", attempt: 2, limit: 4 })).toBe(state);
+});

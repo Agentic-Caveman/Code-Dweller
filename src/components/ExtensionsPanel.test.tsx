@@ -299,6 +299,47 @@ test("install requires inspection and passes its exact revision and digest", asy
   await act(async () => renderer.unmount());
 });
 
+test("local folder integration is default, bound to inspection, and removable without file deletion", async () => {
+  const source = String.raw`C:\fixtures\rea`;
+  const record = pluginRecord({ sourceUri: source, sourceRevision: null, integrated: true });
+  inspected = inspection({ sourceUri: source, sourceRevision: null, requiresAuthorization: true, mcpServers: [mcpInspection()] });
+  returnedSnapshot = registrySnapshot({ "demo-plugin": record });
+  const renderer = await mountPanel();
+  expect(renderer.root.findAllByProps({ "aria-label": "Integrate existing installation" })).toHaveLength(0);
+  await act(async () => renderer.root.findByProps({ "aria-label": "Extension source type" }).props.onChange({ target: { value: "directory" } }));
+  expect(renderer.root.findByProps({ "aria-label": "Integrate existing installation" }).props.checked).toBe(true);
+  await act(async () => renderer.root.findByProps({ "aria-label": "Extension source" }).props.onChange({ target: { value: source } }));
+  await act(async () => button(renderer, "Inspect source").props.onClick());
+  expect(visibleText(renderer)).toContain("Integrate only (keep off)");
+  await act(async () => button(renderer, "Copy inspected plugin AI setup request").props.onClick());
+  expect(copiedPrompts[0]).toContain("integrated=true");
+  await act(async () => renderer.root.findByProps({ "aria-label": "Install a managed copy" }).props.onChange());
+  expect(renderer.root.findAllByProps({ "aria-label": "Install inspected extension" })).toHaveLength(0);
+  await act(async () => button(renderer, "Inspect source").props.onClick());
+  expect(visibleText(renderer)).toContain("Install only (keep off)");
+  await act(async () => renderer.root.findByProps({ "aria-label": "Integrate existing installation" }).props.onChange());
+  await act(async () => button(renderer, "Inspect source").props.onClick());
+  await act(async () => button(renderer, "Install inspected extension").props.onClick());
+  expect(calls.find((call) => call.command === "extensions_install")?.args).toEqual({ source, revision: null, expectedDigest: "a".repeat(64), integrated: true });
+  expect(visibleText(renderer)).toContain("Integrated local folder:");
+  expect(visibleText(renderer)).toContain("Remove integration");
+  await act(async () => useExtensionsStore.setState({ snapshot: { ...registrySnapshot({ "demo-plugin": { ...record, enabled: true } }), integrationIssues: { "demo-plugin": "Local plugin files changed. Review local changes before using this plugin again." } } }));
+  expect(visibleText(renderer)).toContain("Needs review");
+  expect(visibleText(renderer)).toContain("Review local changes");
+  inspected = inspection({ sourceUri: source, sourceRevision: null, digest: "c".repeat(64), requiresAuthorization: true, mcpServers: [mcpInspection()] });
+  returnedSnapshot = registrySnapshot({ "demo-plugin": { ...record, digest: "c".repeat(64) } });
+  await act(async () => button(renderer, "Inspect update for demo-plugin").props.onClick());
+  await act(async () => button(renderer, "Update demo-plugin to inspected revision").props.onClick());
+  expect(calls.find((call) => call.command === "extensions_update")?.args).toEqual({ source, revision: null, expectedDigest: "c".repeat(64) });
+  expect(visibleText(renderer)).toContain("Registered the reviewed local files");
+  returnedSnapshot = registrySnapshot();
+  await act(async () => button(renderer, "Uninstall demo-plugin").props.onClick());
+  expect(visibleText(renderer)).toContain("Confirm removal (keep files)");
+  await act(async () => button(renderer, "Confirm uninstall demo-plugin").props.onClick());
+  expect(visibleText(renderer)).toContain("Original files were left unchanged.");
+  await act(async () => renderer.unmount());
+});
+
 test("skills-only plugins can be explicitly installed and enabled in one reviewed action", async () => {
   installResponse = registrySnapshot({ "demo-plugin": pluginRecord({ enabled: false }) });
   enableResponse = registrySnapshot({ "demo-plugin": pluginRecord({ enabled: true }) });
@@ -419,6 +460,31 @@ function visibleTextContent(children: unknown): string {
     return visibleTextContent((children as { props: { children: unknown } }).props.children);
   return "";
 }
+
+test("local plugin review displays ordinary paths while update retains the canonical source", async () => {
+  const source = String.raw`\\?\C:\fixtures\rea`;
+  const launcher = String.raw`\\?\C:\fixtures\installed plugins\rea\scripts\plugin-mcp-launcher.mjs`;
+  const unc = String.raw`\\?\UNC\server\share\hook.js`;
+  const record = pluginRecord({ sourceUri: source, sourceRevision: null });
+  useExtensionsStore.setState({ snapshot: registrySnapshot({ "demo-plugin": record }) });
+  inspected = inspection({ sourceUri: source, sourceRevision: null, hooks: [{ ...processHook(), command: ["node", unc] }], mcpServers: [{ ...mcpInspection(), args: [launcher, "7.0.0"] }], requiresAuthorization: true });
+  const renderer = await mountPanel();
+  expect(visibleText(renderer)).toContain(String.raw`C:\fixtures\rea`);
+  await act(async () => button(renderer, "Review demo-plugin before enabling").props.onClick());
+  expect(renderer.root.findByProps({ "aria-label": "Extension source" }).props.value).toBe(String.raw`C:\fixtures\rea`);
+  expect(visibleText(renderer)).toContain(String.raw`node C:\fixtures\installed plugins\rea\scripts\plugin-mcp-launcher.mjs 7.0.0`);
+  expect(visibleText(renderer)).toContain(String.raw`node \\server\share\hook.js`);
+  expect(visibleText(renderer)).not.toContain(String.raw`\\?\E:`);
+  expect(visibleText(renderer)).not.toContain(String.raw`\\?\UNC`);
+  expect(useExtensionsStore.getState().snapshot?.plugins["demo-plugin"]).toEqual(record);
+  await act(async () => button(renderer, "Select demo-plugin").props.onClick());
+  await act(async () => button(renderer, "Inspect update for demo-plugin").props.onClick());
+  expect(calls.find((call) => call.command === "extensions_inspect")?.args).toEqual({ source });
+  returnedSnapshot = registrySnapshot({ "demo-plugin": record });
+  await act(async () => button(renderer, "Update demo-plugin to inspected revision").props.onClick());
+  expect(calls.find((call) => call.command === "extensions_update")?.args).toEqual({ source, revision: null, expectedDigest: record.digest });
+  await act(async () => renderer.unmount());
+});
 
 test("update is bound to the digest and revision shown by inspection", async () => {
   useExtensionsStore.setState({ snapshot: registrySnapshot({ "demo-plugin": pluginRecord({ enabled: true }) }) });

@@ -123,6 +123,8 @@ describe("F7.5 tracked folder frontend contract", () => {
     const composer = app.slice(app.indexOf("const MemoizedChatComposerControlRow"), app.indexOf("function BubbleIcon"));
     const handlerStart = composer.indexOf("const addWorkspaceFolderFromComposer = async");
     const handlerEnd = composer.indexOf("const handleFileInputChange", handlerStart);
+    expect(handlerStart).toBeGreaterThanOrEqual(0);
+    expect(handlerEnd).toBeGreaterThan(handlerStart);
     const handler = composer.slice(handlerStart, handlerEnd);
     expect(composer).toContain('"Add read only folder/context"');
     expect(composer).toContain('"Add read/write folder/context"');

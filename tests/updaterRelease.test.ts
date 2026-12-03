@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { stageWindowsUpdate } from "../scripts/lib/updater-release.mjs";
+import { stageWindowsUpdate, releaseNotesForVersion } from "../scripts/lib/updater-release.mjs";
 
 const roots: string[] = [];
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
@@ -31,9 +31,12 @@ function fixture() {
 describe("Windows updater release staging", () => {
   test("stages immutable installer and signature with a platform-specific HTTPS update manifest", () => {
     const { bundleDir, outputDir } = fixture();
-    const result = stageWindowsUpdate({ bundleDir, outputDir, version: "0.2.0", now: new Date("2026-10-30T18:00:00Z") });
+    const notes = releaseNotesForVersion("# Changelog\n## 0.2.0\nUpdate llama.cpp separately if available.\n## 0.1.0\nPrevious release.", "0.2.0");
+    expect(releaseNotesForVersion("## 0.2.0\nRuntime update", "0.3.0")).toBeUndefined();
+    const result = stageWindowsUpdate({ bundleDir, outputDir, version: "0.2.0", notes, now: new Date("2026-10-30T18:00:00Z") });
     const manifest = JSON.parse(readFileSync(join(outputDir, "latest.json"), "utf8"));
     expect(manifest.version).toBe("0.2.0");
+    expect(manifest.notes).toBe("Update llama.cpp separately if available.");
     expect(manifest.platforms["windows-x86_64"].url).toContain("/releases/0.2.0/code-dweller_0.2.0_x64-setup.exe");
     expect(manifest.platforms["windows-x86_64"].signature).toBeTruthy();
     expect(result.digest).toHaveLength(64);

@@ -38,6 +38,16 @@ fn hf_client() -> reqwest::Client {
         .unwrap_or_else(|_| reqwest::Client::new())
 }
 
+// Auth-capable repository operations must never fall back to an unrestricted client.
+fn hf_repository_client() -> CommandResult<reqwest::Client> {
+    reqwest::Client::builder()
+        .user_agent(HF_USER_AGENT)
+        .https_only(true)
+        .referer(false)
+        .build()
+        .map_err(|_| CommandError::ModelControlFailed("Could not initialize Hugging Face HTTPS client".into()))
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelLibraryEntry {
@@ -328,7 +338,7 @@ pub async fn model_control_search_huggingface(
 pub async fn model_control_list_gguf_files(
     hf_repo: String,
 ) -> CommandResult<Vec<ExplorerRepoFile>> {
-    let client = hf_client();
+    let client = hf_repository_client()?;
     let files = get_huggingface_gguf_files(&client, &hf_repo).await?;
     Ok(files
         .into_iter()
@@ -371,15 +381,10 @@ const MAX_README_BYTES: usize = 48 * 1024;
 #[tauri::command]
 pub async fn model_control_model_card(hf_repo: String) -> CommandResult<ModelCardInfo> {
     let repo = safe_hf_repo(&hf_repo)?;
-    let client = hf_client();
-    let info = client
+    let client = hf_repository_client()?;
+    let info = crate::huggingface::send(client
         .get(format!("https://huggingface.co/api/models/{repo}"))
-        .timeout(Duration::from_secs(10))
-        .send()
-        .await
-        .map_err(|error| {
-            CommandError::ModelControlFailed(format!("read HuggingFace model info: {error}"))
-        })?;
+        .timeout(Duration::from_secs(10))).await?;
     if !info.status().is_success() {
         return Err(CommandError::ModelControlFailed(format!(
             "read HuggingFace model info: HTTP {}",
@@ -395,12 +400,9 @@ pub async fn model_control_model_card(hf_repo: String) -> CommandResult<ModelCar
 }
 
 async fn fetch_model_readme(client: &reqwest::Client, repo: &str) -> Option<String> {
-    let response = client
+    let response = crate::huggingface::send(client
         .get(format!("https://huggingface.co/{repo}/resolve/main/README.md"))
-        .timeout(Duration::from_secs(10))
-        .send()
-        .await
-        .ok()?;
+        .timeout(Duration::from_secs(10))).await.ok()?;
     if !response.status().is_success() {
         return None;
     }
@@ -526,8 +528,28 @@ pub fn model_control_delete_model(
         }
         targets.push((id.clone(), path));
     }
+    let mut loaded_paths = HashSet::new();
+    let mut record_loaded = |id: &str| {
+        if let Ok((path, _)) = crate::model_storage::resolve_registered_model(paths, id) {
+            loaded_paths.insert(crate::model_storage::canonical_path_key(&path));
+        }
+    };
+    if status.loaded { record_loaded(&status.model_id); }
+    for server in sidecar.local_server_statuses() {
+        if server.loaded { record_loaded(&server.model_id); }
+    }
+    if targets.iter().any(|(_, path)| loaded_paths.contains(&crate::model_storage::canonical_path_key(path))) {
+        return Err(CommandError::ModelControlFailed(
+            "Model is currently loaded ? unload it before deleting.".into(),
+        ));
+    }
     let mut deleted = Vec::new();
+    let mut removed_paths = HashSet::new();
     for (id, path) in targets {
+        if !removed_paths.insert(crate::model_storage::canonical_path_key(&path)) {
+            deleted.push(id);
+            continue;
+        }
         fs::remove_file(&path)
             .map_err(|error| CommandError::ModelControlFailed(format!("delete {id}: {error}")))?;
         deleted.push(id);
@@ -543,10 +565,11 @@ pub fn model_control_reveal_model(
     model_id: String,
 ) -> CommandResult<()> {
     let paths = paths.inner();
-    if !list_models(paths)?.iter().any(|model| model.id == model_id) {
+    let (file, _) = crate::model_storage::resolve_registered_model(paths, &model_id)?;
+    let key = crate::model_storage::canonical_path_key(&file);
+    if !discover_model_files(paths)?.iter().any(|model| model.key == key) {
         return Err(CommandError::ModelControlFailed("Model is not in the local library.".into()));
     }
-    let (file, _) = crate::model_storage::resolve_registered_model(paths, &model_id)?;
     #[cfg(all(unix, not(target_os = "macos")))]
     let parent = file.parent().ok_or_else(|| CommandError::ModelControlFailed("Model has no parent directory.".into()))?;
     #[cfg(target_os = "windows")]
@@ -783,25 +806,15 @@ fn modified_ms(metadata: &fs::Metadata) -> u64 {
 
 pub(crate) fn list_models(paths: &CodeDwellerPaths) -> CommandResult<Vec<ModelLibraryEntry>> {
     let mut entries = Vec::new();
-    let mut cache = read_header_cache(paths);
+    let cache = read_header_cache(paths);
     let mut fresh = HeaderCache {
         version: HEADER_CACHE_VERSION,
         ..HeaderCache::default()
     };
-    for root in crate::model_storage::model_roots(paths)? {
-        // Missing removable drives must not disable the rest of the library.
-        // Never scan a root that has become a symlink to another location.
-        let Ok(metadata) = fs::symlink_metadata(&root.path) else { continue; };
-        if !metadata.is_dir() || metadata.file_type().is_symlink() { continue; }
-        let Ok(canonical) = root.path.canonicalize() else { continue; };
-        if root.id.is_some()
-            && crate::path_safety::normalize(&canonical.to_string_lossy())
-                != crate::path_safety::normalize(&root.path.to_string_lossy())
-        { continue; }
-        collect_models(&root, &root.path, &mut entries, &mut cache, &mut fresh)?;
+    let candidates = discover_model_files(paths)?;
+    for candidate in candidates {
+        entries.push(model_entry(candidate, &cache, &mut fresh)?);
     }
-    // Dropping whatever is no longer on disk keeps the file from growing
-    // forever, and a write only happens when the scan differed from the cache.
     if fresh.entries != cache.entries {
         write_header_cache(paths, &fresh);
     }
@@ -809,12 +822,34 @@ pub(crate) fn list_models(paths: &CodeDwellerPaths) -> CommandResult<Vec<ModelLi
     Ok(entries)
 }
 
+fn discover_model_files(paths: &CodeDwellerPaths) -> CommandResult<Vec<ModelFile>> {
+    let preferred = crate::model_profiles::configured_model_ids(paths);
+    let mut candidates = Vec::new();
+    let mut by_path = HashMap::new();
+    for root in crate::model_storage::model_roots(paths)? {
+        // Missing removable drives must not disable the rest of the library.
+        let Ok(canonical) = crate::model_storage::canonical_model_root(&root) else { continue; };
+        collect_models(&root, &root.path, &canonical, &preferred, &mut candidates, &mut by_path)?;
+    }
+    Ok(candidates)
+}
+
+struct ModelFile {
+    root: crate::model_storage::ModelRoot,
+    path: PathBuf,
+    relative: PathBuf,
+    id: String,
+    metadata: fs::Metadata,
+    key: String,
+}
+
 fn collect_models(
     root: &crate::model_storage::ModelRoot,
     dir: &Path,
-    entries: &mut Vec<ModelLibraryEntry>,
-    cache: &mut HeaderCache,
-    fresh: &mut HeaderCache,
+    canonical_root: &Path,
+    preferred: &HashSet<String>,
+    candidates: &mut Vec<ModelFile>,
+    by_path: &mut HashMap<String, usize>,
 ) -> CommandResult<()> {
     for entry in fs::read_dir(dir)
         .map_err(|error| CommandError::ModelControlFailed(format!("read models dir: {error}")))?
@@ -830,14 +865,11 @@ fn collect_models(
         // other reparse points while scanning. The loader applies the same
         // canonical containment check before opening a model.
         let Ok(canonical) = path.canonicalize() else { continue; };
-        if !crate::path_safety::is_within(
-            &crate::path_safety::normalize(&canonical.to_string_lossy()),
-            &crate::path_safety::normalize(&root.path.to_string_lossy()),
-        ) {
+        if !crate::model_storage::within_model_root(&canonical, canonical_root) {
             continue;
         }
         if file_type.is_dir() {
-            collect_models(root, &path, entries, cache, fresh)?;
+            collect_models(root, &path, canonical_root, preferred, candidates, by_path)?;
             continue;
         }
         if !file_type.is_file()
@@ -854,223 +886,259 @@ fn collect_models(
         let relative = path.strip_prefix(&root.path)
             .map_err(|error| CommandError::ModelControlFailed(format!("strip model directory prefix: {error}")))?;
         let id = crate::model_storage::id_for_model(root, relative)?;
-        // Stable root identity belongs in the model ID, but should never
-        // influence branding, quantization or publisher inference.
-        let local_id = relative.to_string_lossy().replace('\\', "/");
-        let name = path
-            .file_stem()
-            .and_then(|value| value.to_str())
-            .unwrap_or(id.as_str())
-            .to_string();
-        let size_bytes = metadata.len();
-        // Prefer real GGUF header metadata over filename guesses; fall back to
-        // inference only when the header can't be read (mmproj files and the
-        // occasional non-standard GGUF).
-        // Only read the header when the file is new to us or has changed on
-        // disk. Everything derived from it comes back off the cached entry.
-        let stamp = modified_ms(&metadata);
-        let cached = cache
-            .entries
-            .get(&id)
-            .filter(|entry| entry.size_bytes == size_bytes && entry.modified_ms == stamp)
-            .cloned();
-        let gguf = if cached.is_some() {
-            None
-        } else {
-            crate::gguf::read_model_info(&path)
+        let key = crate::model_storage::canonical_path_key(&canonical);
+        // Roots are ordered legacy, managed, additional. Prefer an existing
+        // configured ID over an unconfigured alias; ties retain root order.
+        // Never merge or rewrite independently saved profiles or permissions.
+        let existing = by_path.get(&key).copied();
+        if existing.is_some_and(|i| !preferred.contains(&id) || preferred.contains(&candidates[i].id)) {
+            continue;
+        }
+        let file = ModelFile {
+            root: root.clone(), path: path.clone(), relative: relative.to_path_buf(), id, metadata, key: key.clone(),
         };
-        let context_length = cached
-            .as_ref()
-            .map(|entry| entry.context_length)
-            .or_else(|| gguf.as_ref().and_then(|info| info.context_length))
-            .unwrap_or_else(|| infer_context_length(&local_id));
-        let layer_count = cached
-            .as_ref()
-            .map(|entry| entry.layer_count)
-            .or_else(|| gguf.as_ref().and_then(|info| info.block_count))
-            .unwrap_or_else(|| infer_layer_count(&local_id));
-
-        let metadata_available = cached
-            .as_ref()
-            .map(|entry| entry.metadata_available)
-            .unwrap_or_else(|| gguf.is_some());
-        let role = cached.as_ref().map(|entry| entry.role).unwrap_or_else(|| {
-            classify_model(
-                &local_id,
-                gguf.as_ref().and_then(|info| info.architecture.as_deref()),
-                gguf.as_ref().and_then(|info| info.general.model_type.as_deref()),
-                gguf.as_ref().and_then(|info| info.block_count),
-            )
-        });
-        let general_now = cached
-            .as_ref()
-            .map(|entry| entry.general.clone())
-            .or_else(|| gguf.as_ref().map(|info| info.general.clone()))
-            .unwrap_or_default();
-        let quant = cached
-            .as_ref()
-            .map(|entry| entry.quant.clone())
-            .unwrap_or_else(|| {
-                let named = infer_quant(&local_id);
-                if named == "GGUF" {
-                    // Nothing in the name — the converter may have recorded it,
-                    // and failing that the file size measures it.
-                    general_now
-                        .file_type
-                        .and_then(quant_from_file_type)
-                        .map(str::to_string)
-                        // Last resort before giving up: the tensors carry their
-                        // own type, and the type most of the weights use is the
-                        // quantisation.
-                        .or_else(|| crate::gguf::read_dominant_tensor_type(&path))
-                        .or_else(|| {
-                            measured_bits_per_weight(
-                                size_bytes,
-                                params_label_for(&local_id, &general_now).as_deref(),
-                            )
-                        })
-                        .unwrap_or(named)
-                } else {
-                    named
-                }
-            });
-        let general = cached
-            .as_ref()
-            .map(|entry| entry.general.clone())
-            .or_else(|| gguf.as_ref().map(|info| info.general.clone()))
-            .unwrap_or_default();
-        let display_name = cached
-            .as_ref()
-            .map(|entry| entry.display_name.clone())
-            .filter(|value| !value.is_empty())
-            .unwrap_or_else(|| display_name_for(&local_id, &general));
-        let params_label = cached
-            .as_ref()
-            .and_then(|entry| entry.params_label.clone())
-            .or_else(|| params_label_for(&local_id, &general));
-        let organization = cached
-            .as_ref()
-            .and_then(|entry| entry.organization.clone())
-            .or_else(|| organization_for(&local_id, &general));
-        let architecture = cached
-            .as_ref()
-            .and_then(|entry| entry.architecture.clone())
-            .or_else(|| gguf.as_ref().and_then(|info| info.architecture.clone()));
-        // Derived from the general block the cache already stores, so a new
-        // field here needs no header-cache version bump.
-        let general_name = general
-            .name
-            .as_deref()
-            .filter(|value| is_readable_name(value))
-            .map(str::to_string);
-        let general_basename = general
-            .basename
-            .as_deref()
-            .filter(|value| is_readable_name(value))
-            .map(str::to_string);
-        let family = cached
-            .as_ref()
-            .map(|entry| entry.family.clone())
-            .unwrap_or_else(|| infer_family(&local_id));
-        fresh.entries.insert(
-            id.clone(),
-            HeaderCacheEntry {
-                size_bytes,
-                modified_ms: stamp,
-                role,
-                quant: quant.clone(),
-                family: family.clone(),
-                layer_count,
-                context_length,
-                metadata_available,
-                general: general.clone(),
-                display_name: display_name.clone(),
-                params_label: params_label.clone(),
-                organization: organization.clone(),
-                architecture: architecture.clone(),
-            },
-        );
-
-
-        let metadata_unavailable_reason = if !metadata_available {
-            Some("Metadata Unavailable: GGUF header parse failed or file is corrupted.".to_string())
+        if let Some(i) = existing {
+            candidates[i] = file;
         } else {
-            None
-        };
-
-        let (
-            embedding_length,
-            head_count,
-            head_count_kv,
-            n_kv_heads,
-            n_attention_layers,
-            key_length,
-            value_length,
-            key_length_swa,
-            value_length_swa,
-            sliding_window_pattern,
-        ) = if let Some(ref info) = gguf {
-            (
-                info.embedding_length,
-                info.head_count,
-                info.head_count_kv.clone(),
-                info.n_kv_heads,
-                info.n_attention_layers,
-                info.key_length,
-                info.value_length,
-                info.key_length_swa,
-                info.value_length_swa,
-                info.sliding_window_pattern.clone(),
-            )
-        } else {
-            (None, None, None, None, None, None, None, None, None, None)
-        };
-
-        entries.push(ModelLibraryEntry {
-            id: id.clone(),
-            name,
-            path: path.to_string_lossy().to_string(),
-            size_bytes,
-            size_mb: (size_bytes as f64) / 1_048_576.0,
-            last_modified: metadata
-                .modified()
-                .ok()
-                .map(format_system_time)
-                .unwrap_or_else(now),
-            quant,
-            family,
-            role,
-            display_name,
-            params_label,
-            organization,
-            architecture,
-            general_name,
-            general_basename,
-            is_mmproj: role == ModelRole::Mmproj,
-            is_embedding_candidate: role == ModelRole::Embedding,
-            layer_count,
-            context_length,
-            metadata_available,
-            read_only: root.kind == crate::model_storage::ModelRootKind::Additional,
-            embedding_length,
-            head_count,
-            head_count_kv,
-            n_kv_heads,
-            n_attention_layers,
-            key_length,
-            value_length,
-            key_length_swa,
-            value_length_swa,
-            sliding_window_pattern,
-            metadata_unavailable_reason,
-        });
+            by_path.insert(key, candidates.len());
+            candidates.push(file);
+        }
     }
     Ok(())
 }
 
+fn model_entry(
+    candidate: ModelFile,
+    cache: &HeaderCache,
+    fresh: &mut HeaderCache,
+) -> CommandResult<ModelLibraryEntry> {
+    let ModelFile { root, path, relative, id, metadata, .. } = candidate;
+    // Stable root identity belongs in the model ID, but should never
+    // influence branding, quantization or publisher inference.
+    let local_id = relative.to_string_lossy().replace('\\', "/");
+    let name = path
+        .file_stem()
+        .and_then(|value| value.to_str())
+        .unwrap_or(id.as_str())
+        .to_string();
+    let size_bytes = metadata.len();
+    // Prefer real GGUF header metadata over filename guesses; fall back to
+    // inference only when the header can't be read (mmproj files and the
+    // occasional non-standard GGUF).
+    // Only read the header when the file is new to us or has changed on
+    // disk. Everything derived from it comes back off the cached entry.
+    let stamp = modified_ms(&metadata);
+    let cached = cache
+        .entries
+        .get(&id)
+        .filter(|entry| entry.size_bytes == size_bytes && entry.modified_ms == stamp)
+        .cloned();
+    let gguf = if cached.is_some() {
+        None
+    } else {
+        crate::gguf::read_model_info(&path)
+    };
+    let context_length = cached
+        .as_ref()
+        .map(|entry| entry.context_length)
+        .or_else(|| gguf.as_ref().and_then(|info| info.context_length))
+        .unwrap_or_else(|| infer_context_length(&local_id));
+    let layer_count = cached
+        .as_ref()
+        .map(|entry| entry.layer_count)
+        .or_else(|| gguf.as_ref().and_then(|info| info.block_count))
+        .unwrap_or_else(|| infer_layer_count(&local_id));
+
+    let metadata_available = cached
+        .as_ref()
+        .map(|entry| entry.metadata_available)
+        .unwrap_or_else(|| gguf.is_some());
+    let role = cached.as_ref().map(|entry| entry.role).unwrap_or_else(|| {
+        classify_model(
+            &local_id,
+            gguf.as_ref().and_then(|info| info.architecture.as_deref()),
+            gguf.as_ref().and_then(|info| info.general.model_type.as_deref()),
+            gguf.as_ref().and_then(|info| info.block_count),
+        )
+    });
+    let general_now = cached
+        .as_ref()
+        .map(|entry| entry.general.clone())
+        .or_else(|| gguf.as_ref().map(|info| info.general.clone()))
+        .unwrap_or_default();
+    let quant = cached
+        .as_ref()
+        .map(|entry| entry.quant.clone())
+        .unwrap_or_else(|| {
+            let named = infer_quant(&local_id);
+            if named == "GGUF" {
+                // Nothing in the name — the converter may have recorded it,
+                // and failing that the file size measures it.
+                general_now
+                    .file_type
+                    .and_then(quant_from_file_type)
+                    .map(str::to_string)
+                    // Last resort before giving up: the tensors carry their
+                    // own type, and the type most of the weights use is the
+                    // quantisation.
+                    .or_else(|| crate::gguf::read_dominant_tensor_type(&path))
+                    .or_else(|| {
+                        measured_bits_per_weight(
+                            size_bytes,
+                            params_label_for(&local_id, &general_now).as_deref(),
+                        )
+                    })
+                    .unwrap_or(named)
+            } else {
+                named
+            }
+        });
+    let general = cached
+        .as_ref()
+        .map(|entry| entry.general.clone())
+        .or_else(|| gguf.as_ref().map(|info| info.general.clone()))
+        .unwrap_or_default();
+    let display_name = cached
+        .as_ref()
+        .map(|entry| entry.display_name.clone())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| display_name_for(&local_id, &general));
+    let params_label = cached
+        .as_ref()
+        .and_then(|entry| entry.params_label.clone())
+        .or_else(|| params_label_for(&local_id, &general));
+    let organization = cached
+        .as_ref()
+        .and_then(|entry| entry.organization.clone())
+        .or_else(|| organization_for(&local_id, &general));
+    let architecture = cached
+        .as_ref()
+        .and_then(|entry| entry.architecture.clone())
+        .or_else(|| gguf.as_ref().and_then(|info| info.architecture.clone()));
+    // Derived from the general block the cache already stores, so a new
+    // field here needs no header-cache version bump.
+    let general_name = general
+        .name
+        .as_deref()
+        .filter(|value| is_readable_name(value))
+        .map(str::to_string);
+    let general_basename = general
+        .basename
+        .as_deref()
+        .filter(|value| is_readable_name(value))
+        .map(str::to_string);
+    let family = cached
+        .as_ref()
+        .map(|entry| entry.family.clone())
+        .unwrap_or_else(|| infer_family(&local_id));
+    fresh.entries.insert(
+        id.clone(),
+        HeaderCacheEntry {
+            size_bytes,
+            modified_ms: stamp,
+            role,
+            quant: quant.clone(),
+            family: family.clone(),
+            layer_count,
+            context_length,
+            metadata_available,
+            general: general.clone(),
+            display_name: display_name.clone(),
+            params_label: params_label.clone(),
+            organization: organization.clone(),
+            architecture: architecture.clone(),
+        },
+    );
+
+
+    let metadata_unavailable_reason = if !metadata_available {
+        Some("Metadata Unavailable: GGUF header parse failed or file is corrupted.".to_string())
+    } else {
+        None
+    };
+
+    let (
+        embedding_length,
+        head_count,
+        head_count_kv,
+        n_kv_heads,
+        n_attention_layers,
+        key_length,
+        value_length,
+        key_length_swa,
+        value_length_swa,
+        sliding_window_pattern,
+    ) = if let Some(ref info) = gguf {
+        (
+            info.embedding_length,
+            info.head_count,
+            info.head_count_kv.clone(),
+            info.n_kv_heads,
+            info.n_attention_layers,
+            info.key_length,
+            info.value_length,
+            info.key_length_swa,
+            info.value_length_swa,
+            info.sliding_window_pattern.clone(),
+        )
+    } else {
+        (None, None, None, None, None, None, None, None, None, None)
+    };
+
+    Ok(ModelLibraryEntry {
+        id: id.clone(),
+        name,
+        path: path.to_string_lossy().to_string(),
+        size_bytes,
+        size_mb: (size_bytes as f64) / 1_048_576.0,
+        last_modified: metadata
+            .modified()
+            .ok()
+            .map(format_system_time)
+            .unwrap_or_else(now),
+        quant,
+        family,
+        role,
+        display_name,
+        params_label,
+        organization,
+        architecture,
+        general_name,
+        general_basename,
+        is_mmproj: role == ModelRole::Mmproj,
+        is_embedding_candidate: role == ModelRole::Embedding,
+        layer_count,
+        context_length,
+        metadata_available,
+        read_only: root.kind == crate::model_storage::ModelRootKind::Additional,
+        embedding_length,
+        head_count,
+        head_count_kv,
+        n_kv_heads,
+        n_attention_layers,
+        key_length,
+        value_length,
+        key_length_swa,
+        value_length_swa,
+        sliding_window_pattern,
+        metadata_unavailable_reason,
+    })
+}
+
+#[cfg(test)]
 fn relative_model_id(paths: &CodeDwellerPaths, path: &Path) -> CommandResult<String> {
     crate::model_storage::model_id_for_file(paths, path).ok_or_else(|| {
         CommandError::ModelControlFailed(format!("model file is outside configured roots: {}", path.display()))
+    })
+}
+
+fn catalog_model_id_for_file(paths: &CodeDwellerPaths, path: &Path) -> CommandResult<String> {
+    let canonical = path.canonicalize()
+        .map_err(|error| CommandError::ModelControlFailed(format!("resolve downloaded model: {error}")))?;
+    let key = crate::model_storage::canonical_path_key(&canonical);
+    discover_model_files(paths)?.into_iter().find(|model| model.key == key)
+        .map(|model| model.id).ok_or_else(|| {
+        CommandError::ModelControlFailed("Downloaded model is not in the local library.".into())
     })
 }
 
@@ -1682,14 +1750,9 @@ async fn get_huggingface_gguf_files(
     repo: &str,
 ) -> CommandResult<Vec<HuggingFaceGgufFile>> {
     let repo = safe_hf_repo(repo)?;
-    let info_response = client
+    let info_response = crate::huggingface::send(client
         .get(format!("https://huggingface.co/api/models/{repo}"))
-        .timeout(Duration::from_secs(10))
-        .send()
-        .await
-        .map_err(|error| {
-            CommandError::ModelControlFailed(format!("read HuggingFace model info: {error}"))
-        })?;
+        .timeout(Duration::from_secs(10))).await?;
     if !info_response.status().is_success() {
         return Err(CommandError::ModelControlFailed(format!(
             "read HuggingFace model info: HTTP {}",
@@ -1737,17 +1800,12 @@ async fn get_huggingface_tree_gguf_files(
     client: &reqwest::Client,
     repo: &str,
 ) -> CommandResult<Vec<HuggingFaceGgufFile>> {
-    let response = client
+    let response = crate::huggingface::send(client
         .get(format!(
             "https://huggingface.co/api/models/{repo}/tree/main"
         ))
         .query(&[("recursive", "true")])
-        .timeout(Duration::from_secs(10))
-        .send()
-        .await
-        .map_err(|error| {
-            CommandError::ModelControlFailed(format!("read HuggingFace model tree: {error}"))
-        })?;
+        .timeout(Duration::from_secs(10))).await?;
     if !response.status().is_success() {
         return Ok(Vec::new());
     }
@@ -2240,18 +2298,30 @@ fn part_path_for(paths: &CodeDwellerPaths, request: &ModelDownloadRequest) -> Op
         return crate::model_storage::model_roots(paths).ok()?
             .into_iter()
             .filter(|root| root.kind != crate::model_storage::ModelRootKind::Additional)
-            .flat_map(|root| collect_part_files(&root.path).into_iter().map(|(path, _)| path))
+            .flat_map(|root| collect_root_part_files(&root).into_iter().map(|(path, _)| path))
             .find(|path| {
                 orphan_download_id(paths, path).as_deref() == Some(request.download_id.as_str())
             });
     }
     let repo = safe_hf_repo(&request.hf_repo).ok()?;
     let filename = safe_filename(request.filename.as_deref()?).ok()?;
-    Some(model_download_dir(paths, &repo).ok()?.join(format!("{filename}.part")))
+    let root = crate::model_storage::download_directory(paths).ok()?;
+    let part = model_download_dir(paths, &repo).ok()?.join(format!("{filename}.part"));
+    // A manifest may name a missing partial; callers already handle that.
+    // Existing files must not resolve outside the selected managed root.
+    if fs::symlink_metadata(&part).is_ok() {
+        crate::model_storage::validate_download_file(&part, &root).ok()?;
+    }
+    Some(part)
 }
 
 /// Every `.part` under the models tree, with the bytes already on disk.
-fn collect_part_files(dir: &Path) -> Vec<(PathBuf, u64)> {
+fn collect_root_part_files(root: &crate::model_storage::ModelRoot) -> Vec<(PathBuf, u64)> {
+    let Ok(canonical) = crate::model_storage::canonical_model_root(root) else { return Vec::new(); };
+    collect_part_files(&root.path, &canonical)
+}
+
+fn collect_part_files(dir: &Path, canonical_root: &Path) -> Vec<(PathBuf, u64)> {
     let mut found = Vec::new();
     let Ok(entries) = fs::read_dir(dir) else {
         return found;
@@ -2261,15 +2331,19 @@ fn collect_part_files(dir: &Path) -> Vec<(PathBuf, u64)> {
         let Ok(file_type) = entry.file_type() else {
             continue;
         };
+        let Ok(canonical) = path.canonicalize() else { continue; };
+        if !crate::model_storage::within_model_root(&canonical, canonical_root) {
+            continue;
+        }
         if file_type.is_dir() {
-            found.extend(collect_part_files(&path));
+            found.extend(collect_part_files(&path, canonical_root));
             continue;
         }
         let is_part = path
             .extension()
             .and_then(|ext| ext.to_str())
             .is_some_and(|ext| ext.eq_ignore_ascii_case("part"));
-        if !is_part {
+        if !is_part || !file_type.is_file() {
             continue;
         }
         if let Ok(metadata) = entry.metadata() {
@@ -2331,7 +2405,9 @@ pub(crate) fn rehydrate_downloads(
     let mut snapshots = Vec::new();
     let mut claimed = HashSet::new();
 
-    for record in read_downloads(paths) {
+    let mut records = read_downloads(paths);
+    records.sort_by_key(|record| record.download_id.starts_with(ORPHAN_DOWNLOAD_PREFIX));
+    for record in records {
         let request = request_from_progress(&record);
         let Some(part) = part_path_for(paths, &request) else {
             continue;
@@ -2339,7 +2415,12 @@ pub(crate) fn rehydrate_downloads(
         let Ok(metadata) = fs::metadata(&part) else {
             continue;
         };
-        claimed.insert(part);
+        let Ok(canonical) = part.canonicalize() else { continue; };
+        let first = claimed.insert(crate::model_storage::canonical_path_key(&canonical));
+        if !first && request.download_id.starts_with(ORPHAN_DOWNLOAD_PREFIX) {
+            manager.remove(&request.download_id);
+            continue;
+        }
         // A job streaming right now owns its own row. Rebuilding is for what
         // the last process left behind, and must never demote a live download
         // to paused or overwrite its progress with a manifest snapshot.
@@ -2359,10 +2440,11 @@ pub(crate) fn rehydrate_downloads(
     let part_files = crate::model_storage::model_roots(paths).unwrap_or_default()
         .into_iter()
         .filter(|root| root.kind != crate::model_storage::ModelRootKind::Additional)
-        .flat_map(|root| collect_part_files(&root.path))
+        .flat_map(|root| collect_root_part_files(&root))
         .collect::<Vec<_>>();
     for (part, downloaded) in part_files {
-        if claimed.contains(&part) {
+        let Ok(canonical) = part.canonicalize() else { continue; };
+        if !claimed.insert(crate::model_storage::canonical_path_key(&canonical)) {
             continue;
         }
         let Some(download_id) = orphan_download_id(paths, &part) else {
@@ -2418,17 +2500,18 @@ async fn stream_download(
 
     emit_download_progress(app, paths, &ModelDownloadProgress::resolving(request));
 
-    let client = hf_client();
+    let client = hf_repository_client()?;
     let file = resolve_download_file(&client, &repo, request).await?;
     let filename = safe_filename(&file.path)?;
     let quant_fallback = infer_quant(&file.name);
     let dir = crate::model_storage::prepare_download_directory(paths, &repo)?;
     let target = dir.join(&filename);
     let part = dir.join(format!("{filename}.part"));
-    adopt_legacy_part(paths, &filename, &part);
     let managed_root = crate::model_storage::download_directory(paths)?;
     crate::model_storage::validate_download_file(&part, &managed_root)?;
     crate::model_storage::validate_download_file(&target, &managed_root)?;
+    adopt_legacy_part(paths, &filename, &part);
+    crate::model_storage::validate_download_file(&part, &managed_root)?;
 
     let mut downloaded = fs::metadata(&part).map(|meta| meta.len()).unwrap_or(0);
     let url = hf_resolve_url(&repo, &file.path)?;
@@ -2436,10 +2519,7 @@ async fn stream_download(
     if downloaded > 0 {
         builder = builder.header("Range", format!("bytes={downloaded}-"));
     }
-    let mut response = builder
-        .send()
-        .await
-        .map_err(|error| CommandError::ModelControlFailed(format!("download {url}: {error}")))?;
+    let mut response = crate::huggingface::send(builder).await?;
     let status = response.status();
     if !status.is_success() && status.as_u16() != 206 {
         return Err(CommandError::ModelControlFailed(format!(
@@ -2478,7 +2558,7 @@ async fn stream_download(
     while let Some(chunk) = response
         .chunk()
         .await
-        .map_err(|error| CommandError::ModelControlFailed(format!("read download body: {error}")))?
+        .map_err(|error| CommandError::ModelControlFailed(format!("read download body: {}", error.without_url())))?
     {
         if job.cancel.load(Ordering::SeqCst) {
             drop(out);
@@ -2544,7 +2624,7 @@ async fn stream_download(
     progress.eta_seconds = Some(0);
     // The id the library will know this file by, which is its path under the
     // models folder — not its bare name.
-    progress.model_id = Some(relative_model_id(paths, &target)?);
+    progress.model_id = Some(catalog_model_id_for_file(paths, &target)?);
     progress.file_path = Some(target.to_string_lossy().to_string());
     emit_download_progress(app, paths, &progress);
     Ok(DownloadOutcome::Completed)
@@ -3222,7 +3302,7 @@ mod logo_tests {
     /// HuggingFace org avatar instead — a stable, legitimate source. The key
     /// must survive sanitising unchanged so the avatar URL it builds is
     /// exactly the creator's organisation.
-    const AVATAR_RESOLVED_CREATOR_KEYS: &[&str] = &["ornith-ai", "nex-agi"];
+    const AVATAR_RESOLVED_CREATOR_KEYS: &[&str] = &["ornith-ai", "nex-agi", "thinkingmachines"];
 
     #[test]
     fn avatar_resolved_creator_keys_reach_the_right_organisation() {
@@ -3299,7 +3379,7 @@ mod logo_tests {
         let runtime = tokio::runtime::Runtime::new().expect("runtime");
         runtime.block_on(async {
             let client = hf_client();
-            for org in ["ornith-ai", "nex-agi", "meta-models"] {
+            for org in ["ornith-ai", "nex-agi", "meta-models", "thinkingmachines"] {
                 // The page must advertise the square avatar.
                 let page_url = format!("https://huggingface.co/{org}");
                 let html = client
@@ -3464,7 +3544,7 @@ fn write_downloads(
     write_json(&paths.cache.join("model-control-downloads.json"), downloads)
 }
 
-fn safe_hf_repo(repo: &str) -> CommandResult<String> {
+pub(crate) fn safe_hf_repo(repo: &str) -> CommandResult<String> {
     let repo = repo.trim();
     let parts = repo.split('/').collect::<Vec<_>>();
     let valid = parts.len() == 2
@@ -3546,7 +3626,7 @@ fn adopt_legacy_part(paths: &CodeDwellerPaths, filename: &str, part: &Path) {
     // Switching download directories must never migrate someone else's part.
     if !part.starts_with(&paths.models) { return; }
     let legacy = paths.models.join(format!("{filename}.part"));
-    if legacy.exists() {
+    if legacy.exists() && crate::model_storage::validate_download_file(&legacy, &paths.models).is_ok() {
         let _ = fs::rename(&legacy, part);
     }
 }
@@ -3853,9 +3933,9 @@ mod recommended_catalog_tests {
     #[test]
     fn bundled_explorer_picks_deserialize_without_fabricated_quantization() {
         let models = super::load_recommended_models_raw();
-        assert_eq!(models.len(), 15);
-        assert_eq!(models.first().unwrap().hf_repo, "ggml-org/MiMo-V2.6-Pro-RL-GGUF");
-        assert_eq!(models.last().unwrap().hf_repo, "ornith-ai/Ornith-1.5-9B-GGUF");
+        assert_eq!(models.len(), 20);
+        assert_eq!(models.first().unwrap().hf_repo, "BoldingBuilds/orcarouter_GLM-5.3-Flash-Uncensored-GGUF");
+        assert_eq!(models.last().unwrap().hf_repo, "orcarouter/Hy4-flash-abliterated-GGUF");
         assert!(models.iter().all(|model| model.quantizations.is_empty()));
         assert!(models.iter().all(|model| model.context_window == 0));
         assert!(models.iter().all(|model| model.hf_repo.starts_with(&format!("{}/", model.hf_org))));

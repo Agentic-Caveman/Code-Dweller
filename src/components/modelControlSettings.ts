@@ -1,6 +1,19 @@
 import type { ModelProfile } from "../ipc/sidecar";
 export { resolveKvContext, type KvMode, type ResolvedKvContext } from "./vramModel";
 
+export function effectiveAdaptiveRamMode(profile: ModelProfile): NonNullable<ModelProfile["adaptiveRamMode"]> {
+  if (profile.gpuLayersMode !== "adaptive" || profile.adaptiveRamOffload !== true) return "off";
+  return profile.adaptiveRamMode ?? "balanced";
+}
+
+export function effectiveSplitMode(profile: ModelProfile): NonNullable<ModelProfile["splitMode"]> {
+  return profile.gpuLayersMode === "adaptive" ? "layer" : profile.splitMode ?? "layer";
+}
+
+export function disabledSplitModes(profile: ModelProfile): readonly string[] {
+  return profile.gpuLayersMode === "adaptive" ? ["row", "tensor", "none"] : [];
+}
+
 export const localMccLayoutSections = [
   "vram",
   "gpu-offload",

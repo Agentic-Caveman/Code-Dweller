@@ -13,7 +13,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::Output,
-    sync::{MutexGuard, OnceLock},
+    sync::{Arc, Mutex, MutexGuard, OnceLock, atomic::{AtomicBool, Ordering}},
 };
 use tauri::{AppHandle, State};
 
@@ -211,7 +211,7 @@ fn safe_package_file(root: &Path, pointer: &str, fallback: &str) -> Option<PathB
     canonical.starts_with(&root).then_some(canonical)
 }
 
-fn sensitive_argument_name(argument: &str) -> bool {
+pub(crate) fn sensitive_argument_name(argument: &str) -> bool {
     let name = argument.split('=').next().unwrap_or(argument).trim_start_matches('-').to_ascii_lowercase();
     ["token", "secret", "password", "api-key", "apikey", "credential", "authorization", "access-key"]
         .iter().any(|needle| name.contains(needle))
@@ -310,12 +310,13 @@ fn package_inspection(source: &AcquiredSource, package: &ValidatedPackage) -> Co
         files.iter().filter(|file| file.path.starts_with(&prefix) && file.path.ends_with("/SKILL.md"))
             .filter_map(|file| {
                 let relative = file.path.strip_prefix(&prefix)?.strip_suffix("/SKILL.md")?;
-                (!relative.contains('/')).then(|| crate::secret_sanitizer::redact_detected(relative))
+                (!relative.contains('/') && !matches!(relative, ".git" | "node_modules" | ".code-dweller-data"))
+                    .then(|| crate::secret_sanitizer::redact_detected(relative))
             }).collect()
     }).unwrap_or_default() };
     let commands = manifest.commands.as_ref().map(|pointer| {
         let prefix = format!("{}/", pointer.trim_end_matches('/'));
-        files.iter().filter(|file| file.path.starts_with(&prefix) && Path::new(&file.path).extension().is_some_and(|ext| ext == "md"))
+        files.iter().filter(|file| file.path.strip_prefix(&prefix).is_some_and(|relative| !relative.split('/').any(|part| matches!(part, ".git" | "node_modules" | ".code-dweller-data"))) && Path::new(&file.path).extension().is_some_and(|ext| ext == "md"))
             .map(|file| crate::secret_sanitizer::redact_detected(&file.path)).collect()
     }).unwrap_or_default();
     let hooks: Vec<_> = manifest.hooks.as_ref().and_then(|pointer| safe_package_file(root, pointer, "hooks.json"))
@@ -340,7 +341,7 @@ fn package_inspection(source: &AcquiredSource, package: &ValidatedPackage) -> Co
     };
     let agents = manifest.agents.as_ref().map(|pointer| {
         let prefix = format!("{}/", pointer.trim_end_matches('/'));
-        files.iter().filter(|file| file.path.starts_with(&prefix) && Path::new(&file.path).extension().is_some_and(|ext| ext == "md"))
+        files.iter().filter(|file| file.path.strip_prefix(&prefix).is_some_and(|relative| !relative.split('/').any(|part| matches!(part, ".git" | "node_modules" | ".code-dweller-data"))) && Path::new(&file.path).extension().is_some_and(|ext| ext == "md"))
             .map(|file| crate::secret_sanitizer::redact_detected(&file.path)).collect()
     }).unwrap_or_default();
     let executable_hooks = hooks.iter().filter(|hook| hook.is_executable()).count();
@@ -423,8 +424,8 @@ pub(crate) fn inspect_installed(paths: &CodeDwellerPaths, id: &str) -> CommandRe
     let package = plugin_packages::validate_package(&root)
         .map_err(|error| extension_error("validation", error))?;
     require_valid(&package)?;
-    if package.digest != record.digest || !plugin_packages::manifest_matches_record(&package, &record.manifest) {
-        return Err(extension_error("verification", "installed plugin differs from its recorded version; repair or reinstall before enabling"));
+    if !extension_registry::package_matches_record(&package, &root, record) {
+        return Err(extension_error("verification", "plugin differs from its reviewed version; check for update and review again before enabling"));
     }
     let source = AcquiredSource {
         root,
@@ -666,12 +667,46 @@ fn plugin_mcp_id(plugin_id: &str, local_id: &str) -> String {
     format!("{}-{}-{}", owner, slug.chars().take(name_len).collect::<String>().trim_end_matches('-'), &hash[..8])
 }
 
+/// Resolve vendor package-root placeholders against verified package files,
+/// using the eventual installed generation for the registered argv. Never
+/// bind a server to a temporary checkout or permit traversal through a token.
+fn resolve_mcp_package_value(package: &ValidatedPackage, launch_root: &Path, value: &str) -> CommandResult<String> {
+    for token in ["${CLAUDE_PLUGIN_ROOT}", "${CODEX_PLUGIN_ROOT}"] {
+        if let Some(rest) = value.strip_prefix(token) {
+            if rest.is_empty() {
+                return Ok(launch_root.to_string_lossy().into_owned());
+            }
+            let relative = rest.strip_prefix('/').or_else(|| rest.strip_prefix('\\'))
+                .ok_or_else(|| extension_error("validation", "plugin-root placeholder must be followed by a package-relative path"))?;
+            let relative = relative.replace('\\', "/");
+            let path = plugin_packages::safe_package_path(&package.root, &relative, false)
+                .map_err(|e| extension_error("validation", e))?
+                .ok_or_else(|| extension_error("validation", "MCP package path is missing"))?;
+            // Only files included in the approved inventory can back a local
+            // launcher. Ignored source-only folders must not become targets.
+            if !package.files.iter().any(|file| file.path == relative
+                || (path.is_dir() && file.path.starts_with(&format!("{relative}/")))) {
+                return Err(extension_error("validation", "MCP package path is not part of the approved inventory"));
+            }
+            return Ok(launch_root.join(relative).to_string_lossy().into_owned());
+        }
+        if value.contains(token) {
+            return Err(extension_error("validation", "embedded plugin-root placeholder is unsupported; use a separate path argument"));
+        }
+    }
+    Ok(value.to_string())
+}
+
 fn mcp_configurations(package: &ValidatedPackage, enabled: bool) -> CommandResult<Vec<McpServerConfig>> {
+    mcp_configurations_at(package, &package.root, enabled)
+}
+
+fn mcp_configurations_at(package: &ValidatedPackage, launch_root: &Path, enabled: bool) -> CommandResult<Vec<McpServerConfig>> {
     let Some(pointer) = &package.manifest.mcp_servers else { return Ok(Vec::new()) };
     let Some(file) = safe_package_file(&package.root, pointer, ".mcp.json") else {
         return Err(extension_error("validation", "MCP declaration file is missing or unsafe"));
     };
-    let values = plugin_packages::read_mcp_server_values(&file)
+    let values = plugin_packages::read_mcp_server_values(&file, pointer == &package.manifest_kind)
         .map_err(|e| extension_error("validation", e))?;
     let mut configs = Vec::new();
     let mut ids = BTreeSet::new();
@@ -707,10 +742,14 @@ fn mcp_configurations(package: &ValidatedPackage, enabled: bool) -> CommandResul
                 return Err(extension_error("validation", "MCP URLs must use HTTP(S) and contain no credentials, query, or fragment"));
             }
         }
-        let args = value.get("args").map(|v| serde_json::from_value(v.clone()))
+        let args: Vec<String> = value.get("args").map(|v| serde_json::from_value(v.clone()))
             .transpose().map_err(|e| extension_error("validation", e))?.unwrap_or_default();
-        let env = value.get("env").map(|v| serde_json::from_value(v.clone()))
+        let env: BTreeMap<String, String> = value.get("env").map(|v| serde_json::from_value(v.clone()))
             .transpose().map_err(|e| extension_error("validation", e))?.unwrap_or_default();
+        let command = resolve_mcp_package_value(package, launch_root, &command)?;
+        let args = args.iter().map(|arg| resolve_mcp_package_value(package, launch_root, arg)).collect::<CommandResult<Vec<_>>>()?;
+        let env = env.into_iter().map(|(key, value)| Ok((key, resolve_mcp_package_value(package, launch_root, &value)?)))
+            .collect::<CommandResult<BTreeMap<_, _>>>()?;
         configs.push(McpServerConfig {
             id,
             name: name.to_string(),
@@ -724,6 +763,88 @@ fn mcp_configurations(package: &ValidatedPackage, enabled: bool) -> CommandResul
         });
     }
     Ok(configs)
+}
+
+/// A resident connection's reviewed source identity. A filesystem notification
+/// invalidates this proof; an unavailable watcher never permits cached trust.
+/// External folders remain mutable, unlike managed immutable generations.
+pub(crate) struct IntegratedMcpProof {
+    pub root: PathBuf,
+    digest: String,
+    manifest: PluginManifest,
+    config: McpServerConfig,
+    dirty: Arc<AtomicBool>,
+    watcher: Option<Mutex<notify_debouncer_mini::notify::RecommendedWatcher>>,
+}
+
+impl IntegratedMcpProof {
+    pub(crate) fn invalidated(&self) -> bool { self.dirty.load(Ordering::Acquire) }
+}
+
+fn watch_integrated_source(root: &Path, dirty: Arc<AtomicBool>) -> Option<Mutex<notify_debouncer_mini::notify::RecommendedWatcher>> {
+    use notify_debouncer_mini::notify::{self, EventKind, RecursiveMode, Watcher, event::{MetadataKind, ModifyKind}};
+    let watched_root = root.to_path_buf();
+    let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+        let relevant = match event {
+            Err(_) => true,
+            Ok(event) if event.need_rescan() => true,
+            Ok(event) if matches!(event.kind, EventKind::Access(_) | EventKind::Modify(ModifyKind::Metadata(MetadataKind::AccessTime))) => false,
+            Ok(event) => event.paths.is_empty() || event.paths.iter().any(|path| {
+                // The parent watch also detects replacement of the source root.
+                // Ignore unrelated siblings, but not ambiguous paths or events
+                // inside the package (including changes to ignored directories).
+                path.starts_with(&watched_root) || watched_root.starts_with(path)
+                    || path.parent() != watched_root.parent()
+            }),
+        };
+        if relevant { dirty.store(true, Ordering::Release); }
+    }).ok()?;
+    watcher.watch(root, RecursiveMode::Recursive).ok()?;
+    if let Some(parent) = root.parent() { watcher.watch(parent, RecursiveMode::NonRecursive).ok()?; }
+    Some(Mutex::new(watcher))
+}
+
+/// Verify mutable local integrations before launch and after observed changes.
+/// A clean resident proof avoids reading every dependency on every MCP call.
+/// On watcher failure, verify all bytes instead of trusting an old proof.
+pub(crate) fn verify_integrated_mcp_proof(paths: &CodeDwellerPaths, config: &McpServerConfig, activating: bool, prior: Option<Arc<IntegratedMcpProof>>) -> Result<Option<Arc<IntegratedMcpProof>>, String> {
+    let Some(owner) = &config.owner_plugin_id else { return Ok(None) };
+    let state = extension_registry::load_state(paths).map_err(|e| format!("{e:?}"))?;
+    let record = state.plugins.get(owner).ok_or_else(|| format!("owning plugin {owner} is no longer registered"))?;
+    if !record.integrated { return Ok(None); }
+    if !record.enabled && !activating { return Err(format!("integrated plugin {owner} is disabled; enable it first")); }
+    let root = extension_registry::package_root(paths, &state, owner, record).map_err(|e| format!("{e:?}"))?;
+    if let Some(proof) = prior {
+        if proof.watcher.is_some() && !proof.invalidated() && proof.root == root
+            && proof.digest == record.digest && proof.manifest == record.manifest
+            && proof.config == *config
+            && fs::symlink_metadata(&root).is_ok_and(|meta| meta.is_dir() && !meta.file_type().is_symlink())
+            && root.canonicalize().is_ok_and(|canonical| canonical == root)
+            && !proof.invalidated() {
+            return Ok(Some(proof));
+        }
+    }
+    // Start observing before hashing, so changes during verification also
+    // invalidate the resulting proof. Never reuse an unobserved source.
+    let dirty = Arc::new(AtomicBool::new(false));
+    let watcher = watch_integrated_source(&root, dirty.clone());
+    let package = plugin_packages::validate_package(&root).map_err(|e| format!("integrated plugin {owner} is unavailable: {e}"))?;
+    if !extension_registry::package_matches_record(&package, &root, record) {
+        return Err(format!("integrated plugin {owner} changed; check for update, review and enable it again"));
+    }
+    let declared = mcp_configurations(&package, false).map_err(|e| format!("{e:?}"))?;
+    if !declared.iter().any(|server| same_mcp_security_config(server, config)) {
+        return Err(format!("integrated plugin {owner} MCP registration differs from the reviewed declaration"));
+    }
+    if dirty.load(Ordering::Acquire) {
+        return Err(format!("integrated plugin {owner} changed while verifying; retry after the source is stable"));
+    }
+    Ok(Some(Arc::new(IntegratedMcpProof { root, digest: record.digest.clone(), manifest: record.manifest.clone(), config: config.clone(), dirty, watcher })))
+}
+
+#[cfg(test)]
+fn verify_integrated_mcp(paths: &CodeDwellerPaths, config: &McpServerConfig, activating: bool) -> Result<Option<PathBuf>, String> {
+    verify_integrated_mcp_proof(paths, config, activating, None).map(|proof| proof.map(|proof| proof.root.clone()))
 }
 
 fn same_mcp_security_config(left: &McpServerConfig, right: &McpServerConfig) -> bool {
@@ -749,6 +870,15 @@ fn preserve_mcp_settings(new: &mut [McpServerConfig], old: &[McpServerConfig], e
         config.enabled = enabled && old.iter().find(|previous| same_mcp_security_config(config, previous))
             .is_some_and(|previous| previous.enabled);
     }
+}
+
+/// A reviewed external revision must receive a new activation when its
+/// executable content changes, even if its MCP declaration is unchanged.
+fn registration_activation(previous: Option<&PluginRecord>, digest: &str, integrated: bool, desired_mcp: &mut [McpServerConfig], previous_mcp: &[McpServerConfig]) -> (bool, bool) {
+    let changed = integrated && previous.is_some_and(|record| record.digest != digest);
+    let enabled = !changed && previous.is_some_and(|record| record.enabled);
+    preserve_mcp_settings(desired_mcp, previous_mcp, enabled);
+    (enabled, changed)
 }
 
 fn check_mcp_id_ownership(configs: &[McpServerConfig], existing: &[McpServerConfig], plugin_id: &str) -> CommandResult<()> {
@@ -883,7 +1013,8 @@ fn commit_staged_package(
         state.excluded_skill_entries.retain(|entry| !entry.starts_with(&prefix));
         state.excluded_skill_entries.extend(exclusions.iter().cloned());
     }
-    state.package_generations.insert(plugin_id.to_string(), next.digest.clone());
+    if next.integrated { state.package_generations.remove(plugin_id); }
+    else { state.package_generations.insert(plugin_id.to_string(), next.digest.clone()); }
     revoke_hook_approvals_on_digest_change(
         &mut state,
         plugin_id,
@@ -961,6 +1092,18 @@ async fn rollback_package_transaction(
     failures
 }
 
+/// Integration never calls staging or writes into the source directory.
+fn prepare_package(package: &ValidatedPackage, paths: &CodeDwellerPaths, plugin_id: &str, integrated: bool) -> CommandResult<Option<PreparedPackage>> {
+    if !integrated { return stage_package_pair(package, paths, plugin_id).map(Some); }
+    // A managed folder cannot be registered as a user-owned external source.
+    // Disallow an ancestor of the data root too: registry writes would change it.
+    let data = paths.data_root.canonicalize().unwrap_or_else(|_| paths.data_root.clone());
+    if package.root.starts_with(&data) || data.starts_with(&package.root) {
+        return Err(extension_error("validation", "choose an existing plugin folder outside Code Dweller's managed data directory"));
+    }
+    Ok(None)
+}
+
 async fn install_or_update(
     app: &AppHandle,
     paths: &CodeDwellerPaths,
@@ -970,25 +1113,38 @@ async fn install_or_update(
     expected_digest: &str,
     update: bool,
     selected_skills: Option<Vec<String>>,
+    requested_integration: bool,
 ) -> CommandResult<RegistrySnapshot> {
     let _lifecycle = lifecycle_guard().await;
     let source = source.to_string();
     let revision = revision.map(str::to_string);
     let expected_digest = expected_digest.to_string();
     let package_paths = paths.clone();
-    let (acquired, prepared) = tauri::async_runtime::spawn_blocking(move || {
+    let (acquired, source_package, prepared, integrated) = tauri::async_runtime::spawn_blocking(move || {
+        if requested_integration && (source.trim().starts_with("https://") || source.trim().starts_with("git+https://") || revision.is_some()) {
+            return Err(extension_error("validation", "integration requires an existing local folder"));
+        }
         let acquired = acquire_source(&source, revision.as_deref())?;
         let source_package = plugin_packages::validate_package(&acquired.root)
             .map_err(|e| extension_error("validation", e))?;
         require_valid(&source_package)?;
         validate_expected_digest(&expected_digest, &source_package.digest)?;
         let plugin_id = package_identity(&source_package)?;
-        let prepared = stage_package_pair(&source_package, &package_paths, &plugin_id)?;
-        Ok::<_, CommandError>((acquired, prepared))
+        let state = extension_registry::load_state(&package_paths)?;
+        let previous = state.plugins.get(&plugin_id);
+        if update != previous.is_some() {
+            return Err(extension_error("validation", if update { "plugin is not installed; use install" } else { "plugin is already installed; use update" }));
+        }
+        let integrated = previous.map_or(requested_integration, |record| record.integrated);
+        if integrated && (acquired.source_revision.is_some() || previous.is_some_and(|record| record.source_uri != acquired.source_uri)) {
+            return Err(extension_error("validation", "integrated plugins can only be refreshed from their registered local folder"));
+        }
+        let prepared = prepare_package(&source_package, &package_paths, &plugin_id, integrated)?;
+        Ok::<_, CommandError>((acquired, source_package, prepared, integrated))
     })
     .await
     .map_err(|e| extension_error("download", format!("source acquisition task failed: {e}")))??;
-    let package = &prepared.package;
+    let package = prepared.as_ref().map(|prepared| &prepared.package).unwrap_or(&source_package);
     let plugin_id = package.manifest.id.clone();
     let selected_skill_exclusions = if !update {
         selected_skills.map(|selected| {
@@ -1001,19 +1157,22 @@ async fn install_or_update(
     if update != previous_record.is_some() {
         return Err(extension_error("validation", if update { "plugin is not installed; use install" } else { "plugin is already installed; use update" }));
     }
-    if update {
+    if previous_record.as_ref().is_some_and(|record| record.integrated != integrated || (integrated && record.source_uri != acquired.source_uri)) {
+        return Err(extension_error("verification", "plugin source or setup method changed during inspection"));
+    }
+    if update && !integrated {
         let previous = previous_record.as_ref().unwrap();
         let immutable = extension_registry::package_root(paths, &before, &plugin_id, previous)?;
         let current = plugin_packages::validate_package(&immutable).map_err(|e| extension_error("verification", e))?;
         if !current.errors.is_empty() || current.digest != previous.digest || !plugin_packages::manifest_matches_record(&current, &previous.manifest) {
             return Err(extension_error("verification", "installed package changed; verify or repair before updating"));
         }
-        if let Some(active) = installed_package(&prepared.active_root)? {
+        if let Some(active) = installed_package(&prepared.as_ref().unwrap().active_root)? {
             if !active.errors.is_empty() || active.digest != previous.digest || !plugin_packages::manifest_matches_record(&active, &previous.manifest) {
                 return Err(extension_error("validation", "update refused because the active package was locally modified"));
             }
         }
-    } else if installed_package(&prepared.active_root)?.is_some() {
+    } else if !update && !integrated && installed_package(&prepared.as_ref().unwrap().active_root)?.is_some() {
         return Err(extension_error("validation", "an unmanaged package already exists at this plugin id"));
     }
 
@@ -1021,20 +1180,27 @@ async fn install_or_update(
     if !update && !previous_mcp.is_empty() {
         return Err(extension_error("validation", "orphaned MCP ownership exists for this plugin id"));
     }
-    let mut desired_mcp = mcp_configurations(package, false)?;
+    // The staged directory will be renamed during publication. Resolve the
+    // canonical parent (already created by staging) and final generation name
+    // so activation and later verification agree on the exact installed path.
+    let launch_root = if let Some(prepared) = &prepared {
+        let generation_parent = prepared.version_root.parent().ok_or_else(|| extension_error("validation", "missing MCP generation parent"))?;
+        generation_parent.canonicalize().map_err(|e| io_error("validation", e))?.join(&plugin_id)
+    } else { package.root.clone() };
+    let mut desired_mcp = mcp_configurations_at(package, &launch_root, false)?;
     check_mcp_id_ownership(&desired_mcp, &mcp::all_server_configs(paths), &plugin_id)?;
-    if let Some(previous) = &previous_record {
-        preserve_mcp_settings(&mut desired_mcp, &previous_mcp, previous.enabled);
-    }
-    if !update { desired_mcp.iter_mut().for_each(|server| server.enabled = false); }
-    let mcp_changed = update && mcp_definitions_changed(&desired_mcp, &previous_mcp);
+    let (enabled, integration_changed) = registration_activation(previous_record.as_ref(), &package.digest, integrated, &mut desired_mcp, &previous_mcp);
+    let mcp_changed = update && (integration_changed || mcp_definitions_changed(&desired_mcp, &previous_mcp));
+    let mut diagnostics = plugin_diagnostics(package, update, mcp_changed, !desired_mcp.is_empty());
+    if integrated { diagnostics.push("Integrated from the existing local folder. Code Dweller does not copy or uninstall its files. Review external changes before enabling.".into()); }
     let next_record = PluginRecord {
         manifest: package.manifest.clone(),
         source_uri: acquired.source_uri.clone(),
         source_revision: acquired.source_revision.clone(),
+        integrated,
         digest: package.digest.clone(),
-        enabled: previous_record.as_ref().is_some_and(|record| record.enabled),
-        diagnostics: plugin_diagnostics(package, update, mcp_changed, !desired_mcp.is_empty()),
+        enabled,
+        diagnostics,
     };
 
     if let Err(primary) = sync_owned_mcp(app, &plugin_id, &previous_mcp, &desired_mcp).await {
@@ -1042,7 +1208,9 @@ async fn install_or_update(
         return Err(rollback_error(primary, failures));
     }
 
-    let swaps = match swap_package_generations(&prepared, previous_record.as_ref()) {
+    let swaps_result = if let Some(prepared) = &prepared { swap_package_generations(prepared, previous_record.as_ref()) }
+        else { Ok(PackageSwaps::default()) };
+    let swaps = match swaps_result {
         Ok(swaps) => swaps,
         Err(primary) => {
             let failures = restore_owned_mcp(app, &plugin_id, &previous_mcp, &desired_mcp).await;
@@ -1082,8 +1250,9 @@ pub(crate) async fn install(
     source: &str,
     revision: Option<&str>,
     expected_digest: &str,
+    integrated: bool,
 ) -> CommandResult<RegistrySnapshot> {
-    install_or_update(app, paths, manager, source, revision, expected_digest, false, None).await
+    install_or_update(app, paths, manager, source, revision, expected_digest, false, None, integrated).await
 }
 
 pub(crate) async fn update(
@@ -1094,7 +1263,7 @@ pub(crate) async fn update(
     revision: Option<&str>,
     expected_digest: &str,
 ) -> CommandResult<RegistrySnapshot> {
-    install_or_update(app, paths, manager, source, revision, expected_digest, true, None).await
+    install_or_update(app, paths, manager, source, revision, expected_digest, true, None, false).await
 }
 
 #[tauri::command]
@@ -1106,8 +1275,9 @@ pub(crate) async fn extensions_install(
     revision: Option<String>,
     expected_digest: String,
     selected_skills: Option<Vec<String>>,
+    integrated: Option<bool>,
 ) -> CommandResult<RegistrySnapshot> {
-    install_or_update(&app, &paths, &manager, &source, revision.as_deref(), &expected_digest, false, selected_skills).await
+    install_or_update(&app, &paths, &manager, &source, revision.as_deref(), &expected_digest, false, selected_skills, integrated.unwrap_or(false)).await
 }
 
 #[tauri::command]
@@ -1144,13 +1314,15 @@ pub(crate) async fn set_enabled(
         let package = plugin_packages::validate_package(&package_root)
             .map_err(|e| extension_error("validation", e))?;
         require_valid(&package)?;
-        if package.digest != expected.digest || !plugin_packages::manifest_matches_record(&package, &expected.manifest) {
-            return Err(extension_error("verification", "installed package changed; verify or reinstall before enabling"));
+        if !extension_registry::package_matches_record(&package, &package_root, &expected) {
+            return Err(extension_error("verification", "plugin changed; review the current files before enabling"));
         }
-        let active = installed_package(&paths.plugins.join(id))?
-            .ok_or_else(|| extension_error("verification", "active plugin package is missing"))?;
-        if !active.errors.is_empty() || active.digest != expected.digest || !plugin_packages::manifest_matches_record(&active, &expected.manifest) {
-            return Err(extension_error("verification", "active package mirror was locally modified"));
+        if !expected.integrated {
+            let active = installed_package(&paths.plugins.join(id))?
+                .ok_or_else(|| extension_error("verification", "active plugin package is missing"))?;
+            if !active.errors.is_empty() || active.digest != expected.digest || !plugin_packages::manifest_matches_record(&active, &expected.manifest) {
+                return Err(extension_error("verification", "active package mirror was locally modified"));
+            }
         }
         let declared_mcp = mcp_configurations(&package, false)?;
         check_mcp_id_ownership(&declared_mcp, &mcp::all_server_configs(paths), id)?;
@@ -1210,6 +1382,21 @@ pub(crate) async fn extensions_plugin_set_enabled(
     set_enabled(&app, &paths, &manager, &id, enabled).await
 }
 
+fn remove_managed_mirror(paths: &CodeDwellerPaths, id: &str, record: &PluginRecord) -> Result<Option<PackageSwap>, String> {
+    if record.integrated { Ok(None) }
+    else { PackageSwap::remove(&paths.plugins.join(id)) }
+}
+
+fn remove_plugin_registration(state: &mut ExtensionState, id: &str) {
+    state.plugins.remove(id);
+    state.package_generations.remove(id);
+    let prefix = format!("{id}:");
+    state.disabled_entries.retain(|entry| !entry.starts_with(&prefix));
+    state.excluded_skill_entries.retain(|entry| !entry.starts_with(&prefix));
+    state.hook_approvals.retain(|key, _| !key.starts_with(&prefix));
+    state.always_on.retain(|key, _| !key.starts_with(&prefix));
+}
+
 pub(crate) async fn uninstall(
     app: &AppHandle,
     paths: &CodeDwellerPaths,
@@ -1227,7 +1414,7 @@ pub(crate) async fn uninstall(
         return Err(rollback_error(primary, failures));
     }
     let mut swaps = PackageSwaps::default();
-    swaps.active = match PackageSwap::remove(&paths.plugins.join(id)) {
+    swaps.active = match remove_managed_mirror(paths, id, &expected) {
         Ok(swap) => swap,
         Err(error) => {
             let failures = restore_owned_mcp(app, id, &previous_mcp, &[]).await;
@@ -1241,13 +1428,7 @@ pub(crate) async fn uninstall(
             return Err(extension_error("rollback", "plugin changed during uninstall"));
         }
         let mut next = before.clone();
-        next.plugins.remove(id);
-        next.package_generations.remove(id);
-        let prefix = format!("{id}:");
-        next.disabled_entries.retain(|entry| !entry.starts_with(&prefix));
-        next.excluded_skill_entries.retain(|entry| !entry.starts_with(&prefix));
-        next.hook_approvals.retain(|key, _| !key.starts_with(&prefix));
-        next.always_on.retain(|key, _| !key.starts_with(&prefix));
+        remove_plugin_registration(&mut next, id);
         crate::extension_registry::save_state(paths, &next)?;
         Ok((before, swaps))
     })();
@@ -1304,10 +1485,14 @@ pub(crate) fn verify(
     let mut diagnostics: Vec<String> = package.errors.iter().map(|e| e.message.clone()).collect();
     if package.digest != record.digest { diagnostics.push("installed package digest does not match its pinned record".into()); }
     if !plugin_packages::manifest_matches_record(&package, &record.manifest) { diagnostics.push("installed manifest differs from the registry record".into()); }
-    match installed_package(&paths.plugins.join(id)) {
-        Ok(Some(active)) if active.errors.is_empty() && active.digest == record.digest && plugin_packages::manifest_matches_record(&active, &record.manifest) => {}
-        Ok(_) => diagnostics.push("active package mirror is missing or locally modified".into()),
-        Err(error) => diagnostics.push(format!("active package mirror could not be verified: {error:?}")),
+    if record.integrated {
+        if package.root != package_root { diagnostics.push("integrated source resolves to a different directory".into()); }
+    } else {
+        match installed_package(&paths.plugins.join(id)) {
+            Ok(Some(active)) if active.errors.is_empty() && active.digest == record.digest && plugin_packages::manifest_matches_record(&active, &record.manifest) => {}
+            Ok(_) => diagnostics.push("active package mirror is missing or locally modified".into()),
+            Err(error) => diagnostics.push(format!("active package mirror could not be verified: {error:?}")),
+        }
     }
     match mcp_configurations(&package, false) {
         Ok(declared) => {
@@ -1388,11 +1573,59 @@ mod tests {
         let mut state = ExtensionState::default();
         state.plugins.insert("codex-helper".into(), PluginRecord {
             manifest: package.manifest.clone(), source_uri: source.source_uri,
-            source_revision: None, digest: package.digest, enabled: true, diagnostics: Vec::new(),
+            integrated: false, source_revision: None, digest: package.digest, enabled: true, diagnostics: Vec::new(),
         });
         extension_registry::save_state(&paths, &state).unwrap();
         let snapshot = ExtensionRegistry::default().snapshot(&paths).unwrap();
         assert!(snapshot.entries.iter().any(|entry| entry.id == "codex-helper:codex-help" && entry.enabled));
+    }
+
+    #[test]
+    fn claude_inline_mcp_uses_installed_generation_and_preserves_approval() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("source with spaces");
+        fs::create_dir_all(root.join(".claude-plugin")).unwrap();
+        fs::create_dir_all(root.join("skills/reverse-engineer-anything")).unwrap();
+        fs::create_dir_all(root.join("scripts")).unwrap();
+        fs::write(root.join(".claude-plugin/plugin.json"), r#"{"name":"rea","version":"7.0.0","skills":"./skills","mcpServers":{"rea":{"command":"node","args":["${CLAUDE_PLUGIN_ROOT}/scripts/plugin-mcp-launcher.mjs","7.0.0"]}}}"#).unwrap();
+        fs::write(root.join("skills/reverse-engineer-anything/SKILL.md"), "---\nname: reverse-engineer-anything\ndescription: Example skill\n---\nInstructions.").unwrap();
+        fs::create_dir_all(root.join("node_modules/runtime-dependency")).unwrap();
+        fs::write(root.join("node_modules/runtime-dependency/package.json"), r#"{"name":"runtime-dependency","type":"module","exports":"./index.js"}"#).unwrap();
+        fs::write(root.join("node_modules/runtime-dependency/index.js"), "export const runtime = true;").unwrap();
+        fs::write(root.join("scripts/plugin-mcp-launcher.mjs"), "import { runtime } from 'runtime-dependency';").unwrap();
+        let package = plugin_packages::validate_package(&root).unwrap();
+        assert!(package.errors.is_empty(), "{:?}", package.errors);
+        assert_eq!(package.manifest.skills.as_deref(), Some("skills"));
+        assert_eq!(package.manifest.mcp_servers.as_deref(), Some(".claude-plugin/plugin.json"));
+        let source = AcquiredSource { source_uri: root.to_string_lossy().into_owned(), source_revision: None, root: root.clone(), _temporary_checkout: None };
+        let inspection = package_inspection(&source, &package).unwrap();
+        assert!(inspection.errors.is_empty(), "{:?}", inspection.errors);
+        assert_eq!(inspection.skills, ["reverse-engineer-anything"]);
+        assert_eq!(inspection.mcp_servers.len(), 1);
+        assert!(!inspection.mcp_servers[0].enabled_by_default);
+        assert!(inspection.requires_authorization);
+        let paths = CodeDwellerPaths::for_data_root(temp.path().join("data with spaces"));
+        let prepared = stage_package_pair(&package, &paths, "rea").unwrap();
+        let launch_root = prepared.version_root.parent().unwrap().canonicalize().unwrap().join("rea");
+        let declared = mcp_configurations_at(&prepared.package, &launch_root, false).unwrap();
+        assert_eq!(declared[0].args[0], launch_root.join("scripts/plugin-mcp-launcher.mjs").to_string_lossy());
+        assert_eq!(declared[0].args[1], "7.0.0");
+        assert_eq!(declared[0].owner_plugin_id.as_deref(), Some("rea"));
+        assert!(!declared[0].enabled);
+        let mut swaps = swap_package_generations(&prepared, None).unwrap();
+        let installed = plugin_packages::validate_package(&prepared.version_root).unwrap();
+        let registered = mcp_configurations(&installed, false).unwrap();
+        assert!(!mcp_definitions_changed(&registered, &declared));
+        assert!(Path::new(&declared[0].args[0]).is_file());
+        for target in [&prepared.version_root, &prepared.active_root] {
+            assert_eq!(fs::read_to_string(target.join("node_modules/runtime-dependency/index.js")).unwrap(), "export const runtime = true;");
+        }
+        assert!(installed.files.iter().any(|file| file.path == "node_modules/runtime-dependency/index.js"));
+        fs::write(prepared.version_root.join("node_modules/runtime-dependency/index.js"), "export const runtime = false;").unwrap();
+        assert_ne!(plugin_packages::validate_package(&prepared.version_root).unwrap().digest, installed.digest);
+        assert!(resolve_mcp_package_value(&installed, &launch_root, "${CLAUDE_PLUGIN_ROOT}/../escape").is_err());
+        assert!(resolve_mcp_package_value(&installed, &launch_root, "${CLAUDE_PLUGIN_ROOT}/missing.mjs").is_err());
+        swaps.commit();
     }
 
     #[test]
@@ -1415,7 +1648,7 @@ mod tests {
         let prepared = stage_package_pair(&package, &paths, "example-plugin").unwrap();
         let record = PluginRecord {
             manifest: prepared.package.manifest.clone(),
-            source_uri: "local".into(), source_revision: None,
+            source_uri: "local".into(), integrated: false, source_revision: None,
             digest: prepared.package.digest.clone(), enabled: true, diagnostics: vec![],
         };
         let mut exclusions = std::collections::BTreeSet::new();
@@ -1444,7 +1677,7 @@ mod tests {
         state.plugins.insert("example-plugin".into(), PluginRecord {
             manifest: package.manifest.clone(),
             source_uri: "https://github.com/example/plugin".into(),
-            source_revision: Some("f".repeat(40)),
+            integrated: false, source_revision: Some("f".repeat(40)),
             digest: package.digest.clone(),
             enabled: false,
             diagnostics: vec![],
@@ -1474,9 +1707,61 @@ mod tests {
         assert!(package.errors.is_empty(), "{:?}", package.errors);
         let inspection = package_inspection(&source, &package).unwrap();
         assert!(inspection.errors.is_empty(), "{:?}", inspection.errors);
-        assert_eq!(inspection.skills.len(), package.manifest.skill_paths.len());
+        if !package.manifest.skill_paths.is_empty() {
+            assert_eq!(inspection.skills.len(), package.manifest.skill_paths.len());
+        }
         let temp = tempfile::tempdir().unwrap();
         let paths = CodeDwellerPaths::for_data_root(temp.path().join("data"));
+        if std::env::var_os("CODE_DWELLER_EXTERNAL_PLUGIN_INTEGRATION").is_some() {
+            let id = package.manifest.id.as_str();
+            let manager = ExtensionRegistry::default();
+            assert!(prepare_package(&package, &paths, id, true).unwrap().is_none());
+            let record = PluginRecord { manifest: package.manifest.clone(), source_uri: package.root.to_string_lossy().into_owned(),
+                source_revision: None, integrated: true, digest: package.digest.clone(), enabled: false, diagnostics: vec![] };
+            let (_, mut swaps) = commit_staged_package(&paths, &manager, id, None, &record, PackageSwaps::default(), None).unwrap();
+            assert!(swaps.commit().is_empty());
+            let configs = mcp_configurations(&package, false).unwrap();
+            assert!(configs.iter().any(|config| config.transport == "stdio"));
+            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            for config in configs.iter().filter(|config| config.transport == "stdio") {
+                let started = std::time::Instant::now();
+                let proof = verify_integrated_mcp_proof(&paths, config, true, None).unwrap().unwrap();
+                let root = proof.root.clone();
+                assert_eq!(root, package.root);
+                let verification_time = started.elapsed();
+                let (info, count) = runtime.block_on(crate::mcp::probe_stdio_at(config, Some(&root))).unwrap();
+                assert!(count > 0, "integrated MCP returned no tools");
+                let warm_started = std::time::Instant::now();
+                let warm = verify_integrated_mcp_proof(&paths, config, true, Some(proof.clone())).unwrap().unwrap();
+                assert!(Arc::ptr_eq(&proof, &warm), "unchanged resident source must reuse its proof");
+                eprintln!("Warm verified source lookup: {:?}", warm_started.elapsed());
+                eprintln!("Verified integrated MCP: {info}; {count} tools; path {}; verification {:?}; digest {}", root.display(), verification_time, package.digest);
+            }
+            let mut state = extension_registry::load_state(&paths).unwrap();
+            assert!(state.package_generations.is_empty());
+            assert!(!paths.plugins.exists(), "integration must not copy a package");
+            assert!(remove_managed_mirror(&paths, id, &record).unwrap().is_none());
+            remove_plugin_registration(&mut state, id);
+            extension_registry::save_state(&paths, &state).unwrap();
+            assert!(state.plugins.is_empty());
+            assert_eq!(plugin_packages::validate_package(&package.root).unwrap().digest, package.digest, "original package changed");
+            return;
+        }
+        // Explicit opt-in for a real, trusted fixture's stdio handshake. Use
+        // the production verified staging copy, not the original checkout.
+        if std::env::var_os("CODE_DWELLER_EXTERNAL_PLUGIN_MCP_STARTUP").is_some() {
+            let (_staging, _staged, installed) = stage_package_copy(&package, &paths.plugins, &package.manifest.id).unwrap();
+            assert_eq!(installed.digest, package.digest);
+            let configs = mcp_configurations(&installed, false).unwrap();
+            assert!(!configs.is_empty());
+            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            for config in configs.iter().filter(|config| config.transport == "stdio") {
+                let (info, count) = runtime.block_on(crate::mcp::probe_installed_stdio(config)).unwrap();
+                assert!(count > 0, "installed MCP returned no tools");
+                eprintln!("Verified installed MCP: {info}; {count} tools; digest {}", installed.digest);
+            }
+            return;
+        }
         let prepared = stage_package_pair(&package, &paths, &package.manifest.id).unwrap();
         assert_eq!(prepared.package.digest, package.digest);
         assert_eq!(prepared.package.manifest.skill_paths, package.manifest.skill_paths);
@@ -1485,7 +1770,7 @@ mod tests {
         let mut state = ExtensionState::default();
         state.plugins.insert(package.manifest.id.clone(), PluginRecord {
             manifest: package.manifest.clone(), source_uri: source.source_uri,
-            source_revision: None, digest: package.digest,
+            integrated: false, source_revision: None, digest: package.digest,
             enabled: true, diagnostics: Vec::new(),
         });
         extension_registry::save_state(&paths, &state).unwrap();
@@ -1494,7 +1779,7 @@ mod tests {
         let installed_skills: Vec<_> = snapshot.entries.iter()
             .filter(|entry| entry.owner_plugin_id.as_deref() == Some(package.manifest.id.as_str()) && entry.kind == "skill")
             .collect();
-        assert_eq!(installed_skills.len(), package.manifest.skill_paths.len(), "all explicitly selected skills should be registered");
+        assert_eq!(installed_skills.len(), inspection.skills.len(), "all inspected skills should be registered");
         assert!(installed_skills.iter().all(|entry| entry.valid && entry.enabled));
     }
 
@@ -1510,6 +1795,78 @@ mod tests {
         let package = plugin_packages::validate_package(root).unwrap();
         assert!(package.errors.is_empty(), "{:?}", package.errors);
         package
+    }
+
+    #[test]
+    fn integration_registers_original_files_rejects_changes_and_unlinks_without_copying() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("existing installation");
+        let paths = CodeDwellerPaths::for_data_root(temp.path().join("data"));
+        fs::create_dir_all(&paths.data_root).unwrap();
+        write_plugin_package(&source, "1", "original guide");
+        fs::write(source.join(".code-dweller/plugin.json"), r#"{"schemaVersion":1,"id":"example-plugin","version":"1","skills":"skills","mcpServers":".mcp.json"}"#).unwrap();
+        fs::write(source.join(".mcp.json"), r#"{"mcpServers":{"example":{"command":"node","args":["${CLAUDE_PLUGIN_ROOT}/server.mjs"]}}}"#).unwrap();
+        fs::write(source.join("server.mjs"), "import './node_modules/example/index.js';").unwrap();
+        fs::create_dir_all(source.join("node_modules/example")).unwrap();
+        fs::write(source.join("node_modules/example/index.js"), "export const version = 1;").unwrap();
+        let package = plugin_packages::validate_package(&source).unwrap();
+        require_valid(&package).unwrap();
+        let id = package.manifest.id.as_str();
+        assert!(prepare_package(&package, &paths, id, true).unwrap().is_none());
+        let manager = ExtensionRegistry::default();
+        let mut record = PluginRecord { manifest: package.manifest.clone(), source_uri: package.root.to_string_lossy().into_owned(),
+            source_revision: None, integrated: true, digest: package.digest.clone(), enabled: false, diagnostics: vec![] };
+        let mut configs = mcp_configurations(&package, false).unwrap();
+        assert_eq!(configs[0].args[0], package.root.join("server.mjs").to_string_lossy());
+        assert_eq!(registration_activation(None, &record.digest, true, &mut configs, &[]), (false, false));
+        let (_, mut swaps) = commit_staged_package(&paths, &manager, id, None, &record, PackageSwaps::default(), None).unwrap();
+        assert!(swaps.commit().is_empty());
+        let state = extension_registry::load_state(&paths).unwrap();
+        assert!(state.package_generations.is_empty());
+        assert_eq!(extension_registry::package_root(&paths, &state, id, &record).unwrap(), package.root);
+        assert!(!paths.plugins.exists());
+        assert_eq!(inspect_installed(&paths, id).unwrap().digest, record.digest);
+        assert!(verify_integrated_mcp(&paths, &configs[0], false).is_err());
+        assert_eq!(verify_integrated_mcp(&paths, &configs[0], true).unwrap(), Some(package.root.clone()));
+        // Explicit activation of the reviewed revision, then an external update.
+        record.enabled = true;
+        let mut state = state;
+        state.plugins.insert(id.into(), record.clone());
+        state.hook_approvals.insert(format!("{id}:example"), "approval".into());
+        extension_registry::save_state(&paths, &state).unwrap();
+        configs[0].enabled = true;
+        let proof = verify_integrated_mcp_proof(&paths, &configs[0], false, None).unwrap().unwrap();
+        let warm = verify_integrated_mcp_proof(&paths, &configs[0], false, Some(proof.clone())).unwrap().unwrap();
+        assert!(Arc::ptr_eq(&proof, &warm), "unchanged source must reuse its proof");
+        let snapshot = manager.snapshot(&paths).unwrap();
+        assert!(snapshot.entries.iter().any(|entry| entry.owner_plugin_id.as_deref() == Some(id) && entry.valid && entry.enabled && Path::new(&entry.package_path).starts_with(&package.root)));
+        fs::write(source.join("node_modules/example/index.js"), "export const version = 2;").unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !proof.invalidated() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(proof.invalidated(), "dependency edit must invalidate resident verification");
+        assert!(inspect_installed(&paths, id).is_err());
+        assert!(verify_integrated_mcp_proof(&paths, &configs[0], false, Some(proof)).is_err());
+        let changed = manager.snapshot(&paths).unwrap();
+        assert!(changed.integration_issues.contains_key(id));
+        assert!(!changed.entries.iter().any(|entry| entry.owner_plugin_id.as_deref() == Some(id)));
+        let updated = plugin_packages::validate_package(&source).unwrap();
+        let mut desired = mcp_configurations(&updated, false).unwrap();
+        assert_eq!(registration_activation(Some(&record), &updated.digest, true, &mut desired, &configs), (false, true));
+        assert!(!desired[0].enabled);
+        let next = PluginRecord { digest: updated.digest.clone(), enabled: false, ..record.clone() };
+        let (_, mut swaps) = commit_staged_package(&paths, &manager, id, Some(&record), &next, PackageSwaps::default(), None).unwrap();
+        assert!(swaps.commit().is_empty());
+        let mut state = extension_registry::load_state(&paths).unwrap();
+        assert!(state.hook_approvals.is_empty());
+        assert!(manager.snapshot(&paths).unwrap().integration_issues.is_empty());
+        assert!(remove_managed_mirror(&paths, id, &next).unwrap().is_none());
+        remove_plugin_registration(&mut state, id);
+        extension_registry::save_state(&paths, &state).unwrap();
+        assert!(!manager.snapshot(&paths).unwrap().plugins.contains_key(id));
+        assert_eq!(plugin_packages::validate_package(&source).unwrap().digest, updated.digest);
+        assert!(!paths.plugins.exists());
     }
 
     #[test]
@@ -1607,7 +1964,7 @@ mod tests {
         let old_record = PluginRecord {
             manifest: old_prepared.package.manifest.clone(),
             source_uri: old_source.to_string_lossy().into_owned(),
-            source_revision: None,
+            integrated: false, source_revision: None,
             digest: old_prepared.package.digest.clone(),
             enabled: true,
             diagnostics: Vec::new(),
@@ -1639,7 +1996,7 @@ mod tests {
         let new_record = PluginRecord {
             manifest: new_prepared.package.manifest.clone(),
             source_uri: new_source.to_string_lossy().into_owned(),
-            source_revision: None,
+            integrated: false, source_revision: None,
             digest: new_prepared.package.digest.clone(),
             enabled: true,
             diagnostics: Vec::new(),
@@ -1672,7 +2029,7 @@ mod tests {
         let record = PluginRecord {
             manifest: prepared.package.manifest.clone(),
             source_uri: source.to_string_lossy().into_owned(),
-            source_revision: None,
+            integrated: false, source_revision: None,
             digest: prepared.package.digest.clone(),
             enabled: true,
             diagnostics: Vec::new(),
@@ -1708,7 +2065,7 @@ mod tests {
         old_manifest.skills = None;
         let old_record = PluginRecord {
             manifest: old_manifest.clone(), source_uri: "foreign".into(),
-            source_revision: None, digest: package.digest.clone(), enabled: false,
+            integrated: false, source_revision: None, digest: package.digest.clone(), enabled: false,
             diagnostics: vec![],
         };
         let swaps = swap_package_generations(&prepared, None).unwrap();

@@ -3,6 +3,7 @@ import React from "react";
 import ReactDOM from "react-dom/client";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import App from "./App";
+import { LlamaServerMonitor } from "./components/mcc/LlamaServerMonitor";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { ContextMenuProvider } from "./components/contextMenu/ContextMenuProvider";
 import { NativeOverlaySuppressionRuntime } from "./components/NativeOverlaySuppressionRuntime";
@@ -21,6 +22,11 @@ import { executionEventBridgeStats } from "./ipc/executionStream";
 import { findCodeModeStore } from "./stores/codeModeStore";
 import { recordFrontendError } from "./diagnostics/frontendErrorDiagnostics";
 
+const monitorParams = new URLSearchParams(window.location.search);
+const monitorMode = monitorParams.get("llamaMonitor") === "1";
+
+// A read-only monitor is not a second chat workstation.
+if (!monitorMode) {
 if (import.meta.env.DEV) installPerformanceMeasureCloneGuard();
 if (import.meta.env.DEV && "__TAURI_INTERNALS__" in globalThis) installUiLagFlightRecorder();
 // The benchmark toolbar is opt-in even in normal development. Leave the
@@ -81,6 +87,7 @@ void ensureToolTimelineSubscription();
 // Boot only opens the event subscription; there is no session yet, so there is
 // nothing to recover for. A surface recovers its own parked plan when it mounts.
 usePlanArtifactStore.getState().ensureSubscribed(null);
+}
 
 // Global capture for errors that escape React's render path (event handlers,
 // timers, and unhandled promise rejections). Without these, such failures are
@@ -144,12 +151,14 @@ const root = ReactDOM.createRoot(document.getElementById("root") as HTMLElement,
 root.render(
   <React.StrictMode>
     <ErrorBoundary>
-      <ContextMenuProvider>
-        <NativeOverlaySuppressionRuntime />
-        <TitleTooltipLayer />
-        <HelpTooltipLayer />
-        <App />
-      </ContextMenuProvider>
+      {monitorMode ? <LlamaServerMonitor initialServerId={monitorParams.get("serverId") ?? undefined} /> : (
+        <ContextMenuProvider>
+          <NativeOverlaySuppressionRuntime />
+          <TitleTooltipLayer />
+          <HelpTooltipLayer />
+          <App />
+        </ContextMenuProvider>
+      )}
     </ErrorBoundary>
   </React.StrictMode>,
 );

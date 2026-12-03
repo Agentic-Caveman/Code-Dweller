@@ -73,9 +73,9 @@ const MSYS_PRODUCTION_REQUIRED = [
 ];
 const phases = [
   ["preflight", "native Windows x64, clean Git revision, Bun/Rust prerequisites, release UI harness"],
-  ["gguf", "Hugging Face live verification: 15 curated Explorer picks each have complete GGUF weight files"],
-  ["llama", "match all five published v0.8.0 manifests against the verified release lock"],
-  ["inference", "OPTIONAL full 15-model execution certification on a provisioned test host (not a release requirement)"],
+  ["gguf", "Hugging Face live verification: 20 curated Explorer picks each have complete GGUF weight files"],
+  ["llama", "match all five published runtime manifests against the verified release lock"],
+  ["inference", "OPTIONAL full 20-model execution certification on a provisioned test host (not a release requirement)"],
   ["frontend", "bun run test (all bun:test and Vitest files)"],
   ["rust", "build pinned x64 MSYS shim and debug app runner; cargo test --locked --all-targets"],
   ["host", "discover then RUN Windows release smoke tests, reject zero/ignored/skipped"],
@@ -224,7 +224,7 @@ async function preflight() {
   assert(existsSync(MSYS_SHIM_BUILD), `mandatory pinned MSYS shim build missing: ${MSYS_SHIM_BUILD}`);
   assert(existsSync(CURATED_GGUF_VERIFY), `mandatory curated GGUF check missing: ${CURATED_GGUF_VERIFY}`);
   assert(existsSync(PUBLISHED_LLAMA_VERIFY), `mandatory published llama.cpp check missing: ${PUBLISHED_LLAMA_VERIFY}`);
-  assert(existsSync(CURATED_INFERENCE_CERTIFY), `real 15-model GGUF inference certification harness missing: ${CURATED_INFERENCE_CERTIFY}`);
+  assert(existsSync(CURATED_INFERENCE_CERTIFY), `real 20-model GGUF inference certification harness missing: ${CURATED_INFERENCE_CERTIFY}`);
   assert(existsSync(join(ROOT, "scripts", "run-tests.mjs")), "complete frontend test runner is missing");
   assert(!process.env.RUSTFLAGS && !process.env.CARGO_BUILD_RUSTFLAGS,
     "RUSTFLAGS/CARGO_BUILD_RUSTFLAGS must be unset for the public installer");
@@ -419,12 +419,12 @@ async function verifyHeavyCases() {
 
 async function certifyCuratedInference() {
   // Users can recommend models far beyond the developer's hardware.
-  // A full 15-model execution certificate is a valuable OPTIONAL deep test,
+  // A full 20-model execution certificate is a valuable OPTIONAL deep test,
   // not a condition for shipping a legitimate curated GGUF repository.
   // When requested, the certificate itself remains all-or-nothing and never
   // passes through metadata inspection or a smaller substitute model.
   if (!Object.keys(process.env).some((key) => key.startsWith("CDW_CURATED_INFERENCE_"))) {
-    console.log("[release-gate] 15-model deep inference: NOT RUN (optional; requires provisioned model weights)");
+    console.log("[release-gate] 20-model deep inference: NOT RUN (optional; requires provisioned model weights)");
     return { status: "not-run", reason: "optional full-catalog inference certification was not requested" };
   }
   const manifest = process.env.CDW_CURATED_INFERENCE_MANIFEST;
@@ -433,7 +433,7 @@ async function certifyCuratedInference() {
   const maxTotalHashGiB = process.env.CDW_CURATED_INFERENCE_MAX_TOTAL_HASH_GIB;
   const wallMinutes = process.env.CDW_CURATED_INFERENCE_WALL_MINUTES;
   assert(manifest && runtimeRoot && maxModelGiB && maxTotalHashGiB && wallMinutes,
-    "Incomplete optional inference configuration. To request the full 15-model check, " +
+    "Incomplete optional inference configuration. To request the full 20-model check, " +
     "Set CDW_CURATED_INFERENCE_MANIFEST, CDW_CURATED_INFERENCE_RUNTIME_ROOT, " +
     "CDW_CURATED_INFERENCE_MAX_MODEL_GIB, CDW_CURATED_INFERENCE_MAX_TOTAL_HASH_GIB, " +
     "CDW_CURATED_INFERENCE_WALL_MINUTES. See scripts/certify-curated-inference.mjs");
@@ -448,7 +448,7 @@ async function certifyCuratedInference() {
   const candidate = mkdtempSync(join(tmpdir(), "cdw-gguf-cert-"));
   const reportPath = join(candidate, "inference-report.json");
   try {
-    await run("actual llama.cpp inference across all 15 curated models", "bun",
+    await run("actual llama.cpp inference across all 20 curated models", "bun",
       [CURATED_INFERENCE_CERTIFY, "--manifest", manifest, "--runtime-root", runtimeRoot,
         "--report", reportPath, "--max-model-gib", maxModelGiB,
         "--max-total-hash-gib", maxTotalHashGiB, "--max-wall-minutes", wallMinutes],
@@ -456,14 +456,14 @@ async function certifyCuratedInference() {
     assert(existsSync(reportPath), "inference certifier exited without writing a result");
     const cert = JSON.parse(readFileSync(reportPath, "utf8"));
     const picks = JSON.parse(readFileSync(join(TAURI, "resources", "recommended-models.json"), "utf8"));
-    const lock = JSON.parse(readFileSync(join(TAURI, "resources", "llama-runtime-v080-lock.json"), "utf8"));
+    const lock = JSON.parse(readFileSync(join(TAURI, "resources", "llama-runtime-lock.json"), "utf8"));
     assert(cert.schemaVersion === 1 && cert.status === "PASS"
       && cert.runtime?.identitySha256 === lock.lanes?.cuda?.componentSha256
-      && cert.runtime?.upstreamCommit === lock.upstreamCommit
+      && cert.runtime?.upstreamCommit === lock.lanes?.cuda?.upstreamCommit
       && Array.isArray(cert.failures) && cert.failures.length === 0
-      && Array.isArray(cert.models) && cert.models.length === 15
-      && picks.length === 15,
-    "inference report lacks a verified complete 15-model success on the pinned runtime");
+      && Array.isArray(cert.models) && cert.models.length === 20
+      && picks.length === 20,
+    "inference report lacks a verified complete 20-model success on the pinned runtime");
     for (const [i, model] of cert.models.entries()) {
       assert(model.id === picks[i].id && model.repo === picks[i].hf_repo
         && model.status === "PASS" && /^[a-f0-9]{40}$/i.test(model.revision)

@@ -26,7 +26,9 @@ type InboxState =
 type FakeInboxItem = {
   itemId: string;
   kind: "human" | "agent" | "workflow";
-  priority: "normal" | "now";
+  priority: "normal" | "now" | "agent_interrupt";
+  pausedResume?: { correction: boolean };
+  reportIds?: string[];
   content: string;
   messageId: string | null;
   createdAtMs: number;
@@ -68,6 +70,8 @@ class FakeSessionBackend {
   readonly inbox = new Map<string, FakeInboxItem[]>();
   readonly assets = new Map<string, AssetRecord>();
   readonly executionHolds = new Map<string, FakeExecutionHold>();
+  readonly workerSessions = new Set<string>();
+  interruptError: unknown = null;
   readonly commands: string[] = [];
   readonly interrupts: Array<{ sessionId: string; itemId: string }> = [];
   failAssetSave = false;
@@ -144,7 +148,7 @@ class FakeSessionBackend {
       }
       case "session_auto_resume_allowed":
         // Background delivery and queued successors cannot bypass either hold.
-        return !this.executionHolds.has(args.sessionId);
+        return !this.executionHolds.has(args.sessionId) && !this.workerSessions.has(args.sessionId);
       case "session_execution_resume": {
         const sessionId = args.sessionId as string;
         const hold = this.executionHolds.get(sessionId);
@@ -306,11 +310,20 @@ class FakeSessionBackend {
         return released;
       }
       case "session_interrupt_with_input": {
+        if (this.interruptError) throw this.interruptError;
         const item = (this.inbox.get(args.sessionId) ?? []).find(
           (candidate) => candidate.itemId === args.itemId,
         );
-        if (!item || item.kind !== "human" || item.state.state === "consumed") return false;
-        item.priority = "now";
+        if (!item || item.state.state === "consumed") return false;
+        if (this.workerSessions.has(args.sessionId)) {
+          if (item.kind === "workflow" || item.reportIds?.length || item.state.state !== "pending") return false;
+          item.priority = "agent_interrupt";
+          item.pausedResume = { correction: false };
+        } else {
+          if (item.kind !== "human") return false;
+          item.priority = "now";
+        }
+        if (this.executionHolds.get(args.sessionId) === "user_stopped") this.executionHolds.delete(args.sessionId);
         this.interrupts.push({ sessionId: args.sessionId, itemId: args.itemId });
         return true;
       }
@@ -705,6 +718,31 @@ describe("queued Human production lifecycle", () => {
 
     finishStream(1, "Assistant B");
     await waitFor(() => !store.getState().isStreaming, "interrupt successor retirement");
+  });
+
+  test("worker queued guidance exposes only valid actions and uses the backend-owned interrupt", async () => {
+    const sessionId = "paused-worker-queue";
+    const store = makeStore(sessionId);
+    backend.workerSessions.add(sessionId);
+    const item = (id: string, overrides: Partial<FakeInboxItem> = {}): FakeInboxItem => ({
+      itemId: id, messageId: id, kind: "agent", content: id, priority: "normal", createdAtMs: 1,
+      state: { state: "pending" }, ...overrides,
+    });
+    backend.inbox.set(sessionId, [item("guidance"), item("report", { reportIds: ["report-1"] }),
+      item("workflow", { kind: "workflow" }), item("claimed", { state: { state: "queued_to_request", requestId: "old" } }),
+      item("staged", { priority: "agent_interrupt", pausedResume: { correction: false } })]);
+    await store.getState().refreshUnreadInput();
+    expect(store.getState().interruptibleInputByMessageId).toEqual({ guidance: "guidance" });
+    expect(store.getState().pendingInputByMessageId).toEqual({ guidance: "guidance" });
+    backend.interruptError = { code: "SUB_AGENT_FAILED", message: "Worker recovery is still in progress." };
+    expect(await store.getState().interruptQueuedInput("guidance")).toBe(false);
+    expect(store.getState().lastError).toContain("Worker recovery is still in progress.");
+    backend.interruptError = null;
+    expect(await store.getState().interruptQueuedInput("guidance")).toBe(true);
+    expect(store.getState().interruptibleInputByMessageId).toEqual({});
+    expect(backend.interrupts).toEqual([{ sessionId, itemId: "guidance" }]);
+    expect(pendingStreams).toHaveLength(0);
+    expect(backend.commands.filter((command) => command === "session_execution_resume")).toHaveLength(0);
   });
 
   test("I: normal queued and Interrupt successors both send the real image part without raw base64 persistence", async () => {

@@ -5,6 +5,14 @@ const reloadCalls: unknown[][] = [];
 
 const actualSidecar = await import("../ipc/sidecar");
 const actualModelControl = await import("../ipc/modelControl");
+const actualModelProfiles = await import("../ipc/modelProfiles");
+const profileReads = new Map<string, (profile: ReturnType<typeof actualModelControl.defaultModelProfile>) => void>();
+mock.module("../ipc/modelProfiles", () => ({
+  ...actualModelProfiles,
+  loadModelProfile: (id: string) => ["older.gguf", "newer.gguf"].includes(id)
+    ? new Promise(resolve => profileReads.set(id, resolve))
+    : Promise.resolve(actualModelControl.defaultModelProfile()),
+}));
 
 const residentStatus = {
   loaded: true,
@@ -77,6 +85,7 @@ const { useModelControlStore } = await import("./modelControlStore");
 
 describe("local model residency actions", () => {
   beforeEach(() => {
+    profileReads.clear();
     loadCalls.length = 0;
     reloadCalls.length = 0;
     useModelControlStore.setState({
@@ -105,6 +114,33 @@ describe("local model residency actions", () => {
     expect(reloadCalls).toHaveLength(0);
   });
 
+  test("a delayed profile response cannot replace a newer selection", async () => {
+    const store = useModelControlStore.getState();
+    const older = store.selectModel("older.gguf");
+    const newer = store.selectModel("newer.gguf");
+    profileReads.get("newer.gguf")!({ ...actualModelControl.defaultModelProfile(), ctxSize: 8192, gpuLayersMode: "adaptive" });
+    await newer;
+    profileReads.get("older.gguf")!({ ...actualModelControl.defaultModelProfile(), ctxSize: 4096 });
+    await older;
+    expect(useModelControlStore.getState().selectedModelId).toBe("newer.gguf");
+    expect(useModelControlStore.getState().profile.ctxSize).toBe(8192);
+    await store.selectModel("newer.gguf");
+    expect(useModelControlStore.getState().profile.ctxSize).toBe(8192);
+  });
+
+  test("MCC dispatch uses the captured Custom profile despite later editor changes", async () => {
+    const snapshot = { ...actualModelControl.defaultModelProfile(), gpuLayersMode: "adaptive" as const,
+      ctxSize: 8192, contextMode: "custom" as const, parallel: 1, cacheTypeK: "q8_0", cacheTypeV: "q8_0",
+      pipelineParallelism: false };
+    useModelControlStore.setState({ profile: { ...snapshot, contextMode: "recommended", ctxSize: 4096 } });
+    // Keep refresh deterministic; it is unrelated to the dispatch assertion.
+    const result = useModelControlStore.getState().loadSelectedModel(null, snapshot);
+    expect(loadCalls[0]?.[1]).toMatchObject(snapshot);
+    // The refresh after load may pick the resident default if the fixture has
+    // no models; the captured IPC call is already established.
+    await result;
+  });
+
   test("Reload explicitly targets the resident server for the selected model", async () => {
     await useModelControlStore.getState().reloadSelectedModel("session-a");
 
@@ -120,5 +156,21 @@ describe("local model residency actions", () => {
     expect(reloadCalls).toHaveLength(1);
     expect(reloadCalls[0]?.[3]).toBe("primary");
     expect(reloadCalls[0]?.[4]).toBeNull();
+  });
+
+  test("MCC load and secondary-server reload forward distinct operation identities", async () => {
+    const store = useModelControlStore.getState();
+    const profile = actualModelControl.defaultModelProfile();
+    await store.loadSelectedModel(null, profile, "load-operation");
+    expect(loadCalls[0]?.[3]).toBe("load-operation");
+    useModelControlStore.setState({
+      selectedModelId: "model-a.gguf",
+      state: { ...controlState as object, localServers: [{
+        serverId: "local-7", modelId: "model-a.gguf", loaded: true,
+      }] } as never,
+    });
+    await store.reloadSelectedModel(null, "afterCompletion", profile, "reload-operation");
+    expect(reloadCalls[0]?.[3]).toBe("local-7");
+    expect(reloadCalls[0]?.[5]).toBe("reload-operation");
   });
 });

@@ -1656,7 +1656,8 @@ fn resume_paused_run_state(
     if current.status != RunStatus::Stopped {
         return Ok(None);
     }
-    if !paused_resume_obligation_pending(paths, run_session_id, message_id)? {
+    if sessions::session_execution_hold(paths, run_session_id)?.is_some()
+        || !paused_resume_obligation_pending(paths, run_session_id, message_id)? {
         return Ok(None);
     }
     if let Some(prepared_root) = failed_transition_lingering_prepared_workspace(
@@ -1668,10 +1669,8 @@ fn resume_paused_run_state(
             "run {run_session_id} cannot resume while failed capability-transition preparation {prepared_root} still owns the worker workspace record; complete or recover that rollback first"
         )));
     }
-    // The prior request is fully retired before this path runs. Release the
-    // staged interrupt from successor-only quarantine now, preserving its
-    // paused-resume authorization for the durable state transition below.
-    release_staged_interrupt(paths, run_session_id, message_id, true)?;
+    // The prior request is fully retired. Release staged guidance in the
+    // same durable write that admits the successor, never before it.
     crate::worker_workspace::resume_worker_workspace(paths, run_session_id)?;
     let transition = sessions::transition_paused_resume(paths, run_session_id, message_id);
     let resumed = match transition {
@@ -2699,13 +2698,75 @@ fn release_staged_interrupt(
                 && item.priority == crate::session_inbox::InputPriority::AgentInterrupt
                 && item.state.is_unread()
         }) {
-            item.priority = crate::session_inbox::InputPriority::Normal;
+            item.priority = if keep_resume_authorization && item.kind == crate::session_inbox::InputKind::Human {
+                crate::session_inbox::InputPriority::Now
+            } else {
+                crate::session_inbox::InputPriority::Normal
+            };
             if !keep_resume_authorization {
                 item.paused_resume = None;
             }
         }
         Ok(())
     })
+}
+
+/// Finish the same durable interruption transaction for Main's interrupt_agent
+/// tool and an operator click on an already queued worker message.
+async fn finish_staged_worker_interrupt(
+    app: &AppHandle,
+    paths: &CodeDwellerPaths,
+    run_id: &str,
+    message_id: &str,
+) -> CommandResult<()> {
+    let paused = sessions::read_agent_run(paths, run_id)?
+        .is_some_and(|run| run.status == RunStatus::Stopped);
+    if !paused {
+        let paused_result = pause_run(app, run_id, false).await;
+        if !matches!(paused_result, Ok(true))
+            && !sessions::read_agent_run(paths, run_id)?
+                .is_some_and(|run| run.status == RunStatus::Stopped)
+        {
+            release_staged_interrupt(paths, run_id, message_id, false)?;
+            // A worker may have finished its turn before the pause acquired
+            // ownership. Its guidance is still deliverable, never stranded.
+            wake_for_unread_input(app, run_id);
+            return Err(CommandError::SubAgentFailed(format!(
+                "Worker could not be interrupted: {paused_result:?}. The message remains queued as ordinary guidance."
+            )));
+        }
+    }
+    schedule_paused_resume(app, run_id, message_id);
+    Ok(())
+}
+
+pub(crate) async fn interrupt_queued_worker_input(
+    app: &AppHandle,
+    paths: &CodeDwellerPaths,
+    run_id: &str,
+    item_id: &str,
+) -> CommandResult<bool> {
+    if boot_run_reconciliation_pending() {
+        return Err(CommandError::SubAgentFailed("Worker restart recovery is still in progress; retry after it finishes.".into()));
+    }
+    let staged = {
+        let run = sessions::read_agent_run(paths, run_id)?.ok_or_else(||
+            CommandError::SubAgentFailed("Not a delegated worker.".to_string()))?;
+        let parent_lock = sessions::session_write_lock(&run.parent_session_id)?;
+        let _parent_guard = parent_lock.lock().map_err(|error|
+            CommandError::SessionFailed(format!("lock worker interrupt: {error}")))?;
+        sessions::stage_queued_worker_interrupt(paths, run_id, item_id)?
+    };
+    let Some((message_id, status, already_staged)) = staged else {
+        return Ok(false);
+    };
+    crate::session_inbox::emit_inbox_changed_with_transcript(app, run_id, true);
+    if already_staged && status != RunStatus::Stopped {
+        // A previous click or parent interrupt already owns the cancellation.
+        return Ok(true);
+    }
+    finish_staged_worker_interrupt(app, paths, run_id, &message_id).await?;
+    Ok(true)
 }
 
 fn message_session_run_request(
@@ -3540,14 +3601,11 @@ fn recover_run_capability_transition_after_restart(
 /// behind.
 #[derive(Debug, Default)]
 pub(crate) struct InterruptedTurnRecovery {
-    /// Run sessions whose in-flight turn was durably failed with recovered
-    /// evidence. Their parents need a roster refresh.
-    pub failed: Vec<String>,
+    /// Run sessions whose interrupted turn was retired and safely paused.
+    pub paused_interrupted: Vec<String>,
     /// A provider-wait interrupted by process death: evidence is retained and
     /// the run is safely Stopped, awaiting an explicit resume decision.
     pub paused_provider_wait: Vec<String>,
-    /// Parent session ids of `failed` runs.
-    pub failed_parents: Vec<String>,
     /// Runs whose immutable Worker Result was already durably published by the
     /// interrupted request, but whose session-file ReadyForReview transaction
     /// had not committed yet. Restart repaired these forward to review instead
@@ -3569,10 +3627,10 @@ pub(crate) struct InterruptedTurnRecovery {
 /// the old process. Boot reconciliation converges both to a truthful durable
 /// outcome:
 ///
-/// - `Working`/`Correcting` runs are failed with the same durable evidence the
-///   live cancellation path commits — host-recovered tool evidence when any
-///   survives, a typed failure message when none does. The run becomes
-///   actionable for takeover/correction; its workspace, results, and custody
+/// - `Working`/`Correcting` runs are paused with durable tool evidence and a
+///   host-authored interruption notice. The request is retired, not the
+///   delegated objective. The same run can receive a new message and resume;
+///   its workspace, results, and custody
 ///   are untouched.
 /// - Journal-free `WaitingCapacity` runs are returned for redrive.
 ///
@@ -3587,7 +3645,7 @@ pub(crate) fn recover_interrupted_run_turns_after_restart(
     for (run_session_id, run) in sessions::interrupted_turn_recovery_candidates(paths) {
         // Capture classification BEFORE the recovery transaction retires its
         // durable marker. Re-reading after commit would mislabel a safely
-        // paused run as Failed in the boot roster notification.
+        // provider-wait pause in the boot roster notification.
         let was_waiting_on_provider = run.active_request_id.as_deref().is_some_and(|request_id| {
             sessions::provider_wait_marker_exists(paths, &run_session_id, request_id)
         });
@@ -3595,13 +3653,12 @@ pub(crate) fn recover_interrupted_run_turns_after_restart(
             RunStatus::Working | RunStatus::Correcting => {
                 if recover_published_result_after_restart(paths, &run_session_id, &run) {
                     recovery.review_ready.push(run_session_id);
-                } else if fail_interrupted_run_turn(paths, &run_session_id, &run) {
+                } else if pause_interrupted_run_turn(paths, &run_session_id, &run) {
                     if was_waiting_on_provider {
                         recovery.paused_provider_wait.push(run_session_id);
                     } else {
-                        recovery.failed.push(run_session_id);
+                        recovery.paused_interrupted.push(run_session_id);
                     }
-                    recovery.failed_parents.push(run.parent_session_id);
                 }
             }
             RunStatus::WaitingCapacity => recovery.redrive.push(run_session_id),
@@ -3766,9 +3823,9 @@ fn recover_incomplete_takeovers_after_restart(
     recovered
 }
 
-/// Durably fail one interrupted turn. Returns false when the CAS lost a race or
+/// Durably pause one interrupted turn. Returns false when the CAS lost a race or
 /// the record vanished — the winner owns the outcome, never this recovery.
-fn fail_interrupted_run_turn(
+fn pause_interrupted_run_turn(
     paths: &CodeDwellerPaths,
     run_session_id: &str,
     run: &AgentRun,
@@ -3791,20 +3848,20 @@ fn fail_interrupted_run_turn(
                         sessions::AbandonReason::InterruptedByRestart.label()
                     ),
                 }),
-                "Run failed: the application restarted while this turn was in flight.",
+                "The application restarted while this turn was in flight. Review the retained execution evidence before continuing; do not blindly replay interrupted tools.",
             ),
             Ok(_) => (
                 None,
-                "Run failed: the application restarted while this turn was in flight; no durable tool evidence survived for this request.",
+                "The application restarted while this turn was in flight; no durable tool evidence survived for this request. Inspect the current workspace before continuing.",
             ),
             Err(_) => (
                 None,
-                "Run failed: the application restarted while this turn was in flight; durable tool evidence for this request could not be read, so its availability is unknown.",
+                "The application restarted while this turn was in flight; durable tool evidence for this request could not be read, so its availability is unknown. Inspect the current workspace before continuing.",
             ),
         },
         None => (
             None,
-            "Run failed: the application restarted while this turn was in flight; the interrupted request identity was unavailable, so no tool evidence could be bound to it.",
+            "The application restarted while this turn was in flight; the interrupted request identity was unavailable, so no tool evidence could be bound to it. Inspect the current workspace before continuing.",
         ),
     };
 
@@ -3879,7 +3936,7 @@ pub(crate) fn redrive_pending_deliveries(app: &AppHandle) {
             emit_agent_runs_changed(app, &run.parent_session_id);
         }
     }
-    for run_session_id in &interrupted.failed {
+    for run_session_id in &interrupted.paused_interrupted {
         if let Ok(Some(run)) = sessions::read_agent_run(paths, run_session_id) {
             notify_parent_changed(app, &run.parent_session_id);
             emit_agent_runs_changed(app, &run.parent_session_id);
@@ -5824,6 +5881,25 @@ fn agent_exact_text_page(original: &str, offset: usize, limit: usize) -> Value {
     })
 }
 
+/// Prove the initialization failure is an empty lifecycle record rather
+/// than a damaged assignment hiding a real workspace or result.
+fn empty_unstarted_delegation(paths: &CodeDwellerPaths, run_id: &str, run: &AgentRun) -> CommandResult<bool> {
+    if !sessions::is_unstarted_delegation_failure(paths, run_id)? { return Ok(false); }
+    let target = run.target_binding.as_ref().ok_or_else(|| CommandError::SubAgentFailed("missing initialization target".into()))?;
+    let lease = run.capability_lease.as_ref().ok_or_else(|| CommandError::SubAgentFailed("missing initialization lease".into()))?;
+    if crate::worker_workspace::unstarted_run_has_workspace_residue(paths, run_id, target).map_err(CommandError::SubAgentFailed)?
+        || crate::workspace_assignment::has_active_managed_subagent_record(paths, run_id).map_err(CommandError::from)?
+        || crate::worker_execution::has_run_execution_owner(paths, run_id).map_err(CommandError::SubAgentFailed)?
+        || crate::worker_results::WorkerResultStore::latest_published_revision(paths, run_id).map_err(|error| CommandError::SubAgentFailed(error.to_string()))?.is_some()
+    {
+        return Ok(false);
+    }
+    let pending = crate::worker_results::PendingArtifactStore::open(paths, run_id)
+        .map_err(|error| CommandError::SubAgentFailed(error.to_string()))?;
+    Ok(pending.reference() == lease.pending_artifact_ref
+        && pending.retained_inputs().map_err(|error| CommandError::SubAgentFailed(error.to_string()))?.is_empty())
+}
+
 /// Exact, continuable private-worker source diff for model review. The
 /// evidence overview remains bounded; unlike that overview this view never
 /// silently truncates the candidate patch. Caller must check run ownership.
@@ -5833,6 +5909,21 @@ fn agent_worker_patch_page(
     offset: usize,
     limit: usize,
 ) -> Result<Value, String> {
+    if let Some(run) = sessions::read_agent_run(paths, run_id).map_err(|error| format!("{error:?}"))? {
+        if run.status == RunStatus::Completed
+            && sessions::is_discarded_initialization_failure(paths, run_id).map_err(|error| format!("{error:?}"))?
+            && crate::worker_workspace::load_meta(paths, run_id)?.is_none()
+        {
+            return Ok(json!({"view":"patch", "runId":run_id, "available":false,
+                "complete":true, "nextOffset":null,
+                "reason":"Initialization failure was discarded before workspace assignment or inference. No private patch or retained result exists."}));
+        }
+        if empty_unstarted_delegation(paths, run_id, &run).map_err(|error| format!("{error:?}"))? {
+            return Ok(json!({"view":"patch", "runId":run_id, "available":false,
+                "complete":true, "nextOffset":null,
+                "reason":"Delegation failed before workspace assignment or inference. No private patch or retained result exists. Use discard_agent to settle this empty failed run."}));
+        }
+    }
     let context = crate::workspace_assignment::result_source_context(paths, run_id)
         .map_err(|error| format!("resolve worker source context: {error}"))?;
     if context.placement != crate::workspace_assignment::WorkspacePlacement::PrivateChild {
@@ -6123,6 +6214,16 @@ pub(crate) fn disposition_run_fallout_core(
         | crate::worker_results::WorkerResultReviewDisposition::RetainedForRecovery => None,
     };
     if let Some(reason) = cleanup_reason {
+        // A retired private checkout can still own historical fallout. The
+        // acknowledgement is a result-only operation in this case; resolving
+        // an active workspace assignment would incorrectly reject retirement.
+        if crate::worker_workspace::load_meta(paths, run_id)
+            .map_err(CommandError::SessionFailed)?
+            .is_some_and(|meta| meta.state == crate::worker_workspace::WorkspaceState::Released
+                && meta.cleanup.as_ref().is_some_and(|cleanup| cleanup.status == crate::worker_workspace::CleanupStatus::Removed))
+        {
+            return Ok(updated);
+        }
         let source_context = crate::workspace_assignment::result_source_context(paths, run_id)
             .map_err(CommandError::from)?;
         if source_context.placement
@@ -7071,16 +7172,8 @@ pub(crate) async fn execute_agent_tool(
             crate::session_inbox::emit_inbox_changed_with_transcript(app, &run_id, true);
             // Same guarded pause and exact-request cancellation as stop_agent,
             // without an intermediate "worker stopped" report to Main.
-            let paused_result = pause_run(app, &run_id, false).await;
-            if !matches!(paused_result, Ok(true)) {
-                let downgrade = release_staged_interrupt(paths, &run_id, &logical_message_id, false);
-                return Err(format!(
-                    "run '{run_id}' could not be interrupted: {paused_result:?}. +                     The message was durably queued; downgrade to normal guidance: {downgrade:?}. +                     Check the run status before retrying."
-                ));
-            }
-            // The staged inbox item already carries paused-resume authority,
-            // including across a crash between pause and scheduling.
-            schedule_paused_resume(app, &run_id, &logical_message_id);
+            finish_staged_worker_interrupt(app, paths, &run_id, &logical_message_id)
+                .await.map_err(|error| format!("{error:?}"))?;
             Ok(json!({
                 "runId": run_id,
                 "interrupted": true,
@@ -7378,7 +7471,15 @@ pub(crate) fn perform_accept(
     // lifecycle finalization), the integration helper returns the recorded
     // outcome instead of failing or applying the delta twice, and this retry
     // simply finishes the lifecycle.
-    let has_workspace = crate::worker_workspace::workspace_summary(paths, run_id).is_some();
+    let has_workspace = crate::worker_workspace::load_meta(paths, run_id)
+        .map_err(CommandError::SubAgentFailed)?.is_some();
+    if !has_workspace && worker_result.as_ref().is_some_and(|(_, _, _, _, _, placement)| {
+        *placement == crate::workspace_assignment::WorkspacePlacement::PrivateChild
+    }) {
+        return Err(CommandError::SubAgentFailed(format!(
+            "private workspace metadata for {run_id} is missing; recover or explicitly archive it before acceptance"
+        )));
+    }
     let integration = match worker_result.as_ref() {
         Some((_revision, result, _disposition, integration_target, source_disposition, _placement)) => {
             match source_disposition {
@@ -7553,10 +7654,6 @@ pub(crate) fn perform_accept(
             "run {run_id} changed state before acceptance could complete"
         ))
     })?;
-    let fallout_unresolved = worker_result.as_ref().is_some_and(|(_, result, _, _, _, _)| {
-        result.fallout_disposition
-            == crate::worker_results::WorkerResultFalloutDisposition::Unresolved
-    });
     let shared_result = worker_result.as_ref().is_some_and(
         |(_, _, _, _, _, placement)| {
             *placement == crate::workspace_assignment::WorkspacePlacement::SharedParent
@@ -7590,7 +7687,7 @@ pub(crate) fn perform_accept(
                 );
             }
         }
-    } else if has_workspace && !fallout_unresolved {
+    } else if has_workspace {
         // Evidence is durable (transcript + integrate commit); the workspace
         // is cleanup-eligible now. Cleanup failure is surfaced SEPARATELY:
         // acceptance stays complete and must never be repeated by the caller
@@ -7631,16 +7728,6 @@ pub(crate) fn perform_accept(
                 );
             }
         }
-    } else if fallout_unresolved {
-        let _ = sessions::append_run_message(
-            paths,
-            run_id,
-            PersistedMessage::agent_turn(
-                format!("run-retention:{run_id}:{}", current.correction_round),
-                "assistant",
-                "Accepted known Worker Result portions, but arbitrary command fallout remains unresolved. The private worker workspace is retained and cleanup is blocked until that fallout receives an explicit disposition.",
-            ),
-        );
     }
     Ok(completed)
 }
@@ -7854,6 +7941,14 @@ pub(crate) fn discard_run_result_core(
             (damaged.source_context.clone(), Some(damaged))
         }
     };
+    if source_context.placement == crate::workspace_assignment::WorkspacePlacement::PrivateChild
+        && damaged_checkout.is_none()
+        && crate::worker_workspace::load_meta(paths, run_id).map_err(CommandError::SubAgentFailed)?.is_none()
+    {
+        return Err(CommandError::SubAgentFailed(format!(
+            "private workspace metadata for {run_id} is missing; recover or explicitly archive it before discard"
+        )));
+    }
     let settled_disposition = settle_worker_result_discard(
         paths,
         run_id,
@@ -7902,18 +7997,13 @@ pub(crate) fn discard_run_result_core(
             crate::worker_workspace::release_verified_damaged_worker_after_discard(
                 paths, run_id, damaged, revision,
             )
-        } else if crate::worker_workspace::workspace_summary(paths, run_id).is_some() {
+        } else {
             crate::worker_workspace::release_worker_workspace_with_result(
                 paths,
                 run_id,
                 crate::worker_workspace::DisposalReason::ExplicitDiscard,
                 Some(revision),
             )
-        } else {
-            Ok(crate::worker_workspace::CleanupOutcome {
-                removed: true,
-                failure: None,
-            })
         };
         match cleanup {
             Ok(outcome) if outcome.removed => {}
@@ -8057,8 +8147,20 @@ fn discard_stopped_or_failed_run_with_takeover_guard(
             ));
         }
     }
+    // A proven pre-inference failure has no workspace to release. Do not
+    // manufacture authority or synthesize a result from Main's source.
+    if takeover_run_id.is_none() && empty_unstarted_delegation(paths, run_id, &current)? {
+        return sessions::discard_unstarted_delegation(paths, parent_session_id, run_id);
+    }
     let source_context = crate::workspace_assignment::result_source_context(paths, run_id)
         .map_err(CommandError::from)?;
+    if source_context.placement == crate::workspace_assignment::WorkspacePlacement::PrivateChild
+        && crate::worker_workspace::load_meta(paths, run_id).map_err(CommandError::SubAgentFailed)?.is_none()
+    {
+        return Err(CommandError::SubAgentFailed(format!(
+            "private workspace metadata for {run_id} is missing; recover or explicitly archive it before discard"
+        )));
+    }
     crate::worker_workspace::stop_worker_workspace(paths, run_id)?;
     let revision = if let Some(bound_revision) = current.review_result_revision {
         settle_worker_result_discard(
@@ -8091,7 +8193,7 @@ fn discard_stopped_or_failed_run_with_takeover_guard(
         crate::worker_workspace::release_shared_run_ownership(paths, run_id, revision)?;
         crate::workspace_assignment::detach_shared_membership(paths, run_id)
             .map_err(CommandError::from)?;
-    } else if crate::worker_workspace::workspace_summary(paths, run_id).is_some() {
+    } else {
         let outcome = crate::worker_workspace::release_worker_workspace_with_result(
             paths,
             run_id,
@@ -8109,7 +8211,7 @@ fn discard_stopped_or_failed_run_with_takeover_guard(
         }
     }
 
-    sessions::transition_run_status(
+    let completed = sessions::transition_run_status(
         paths,
         run_id,
         &[RunStatus::Stopped, RunStatus::Failed],
@@ -8119,7 +8221,9 @@ fn discard_stopped_or_failed_run_with_takeover_guard(
         CommandError::SubAgentFailed(format!(
             "run {run_id} changed state before stopped/failed discard could complete"
         ))
-    })
+    })?;
+    crate::worker_workspace::archive_released_workspace_best_effort(paths, run_id);
+    Ok(completed)
 }
 
 #[tauri::command]
@@ -8488,10 +8592,6 @@ fn complete_takeover_core(
         )?;
     }
 
-    let fallout_unresolved = worker_result.as_ref().is_some_and(|(_, result, _)| {
-        result.fallout_disposition
-            == crate::worker_results::WorkerResultFalloutDisposition::Unresolved
-    });
     // Evidence is durable (transcript + integrate commit); cleanup eligible.
     // A failed cleanup is recorded durably on the workspace meta and does not
     // undo the completed takeover.
@@ -8514,11 +8614,6 @@ fn complete_takeover_core(
                 "shared member cleanup could not finish: {error:?}; source is already in the effective workspace and membership remains attached for retry"
             )),
         }
-    } else if fallout_unresolved {
-        Some(
-            "accepted known takeover result portions, but arbitrary command fallout remains unresolved; the private workspace is retained until that fallout receives an explicit disposition"
-                .to_string(),
-        )
     } else {
         match crate::worker_workspace::release_worker_workspace_with_result(
             paths,
@@ -8802,6 +8897,13 @@ mod tests {
                 "git {args:?} failed: {}",
                 String::from_utf8_lossy(&output.stderr)
             );
+            // Every fixture repository has its own identity, including for
+            // application Git subprocesses and linked worktrees used by these tests.
+            // Never depend on or change the developer's global Git configuration.
+            if args.first() == Some(&"init") {
+                git(root, &["config", "--local", "user.name", "T"]);
+                git(root, &["config", "--local", "user.email", "t@t"]);
+            }
             String::from_utf8_lossy(&output.stdout).to_string()
         }
 
@@ -13653,8 +13755,24 @@ mod tests {
         assert!(!assignment_of(&paths, &run_id).membership_attached);
     }
 
-    #[test]
-    fn f6_private_writer_with_zero_source_delta_publishes_no_source_changes() {
+    fn f6_private_no_source_fixture() -> (TempDir, CodeDwellerPaths, std::path::PathBuf, &'static str, String, u32) {
+        f6_private_no_source_fixture_with_effect(None)
+    }
+
+    fn record_private_cleanup_test_effect(paths: &CodeDwellerPaths, run_id: &str, request_id: &str, background: bool) {
+        use crate::run_evidence::{CommandEffectClass, CommandEffectLifetime, CommandEffectPolicy};
+        crate::run_evidence::initialize_run_command_effect_state(paths, run_id).unwrap();
+        let value = serde_json::json!({
+            "type": "toolExecuted", "toolName": "run_command", "toolCallId": "cleanup-test-command",
+            "sessionId": run_id, "requestId": request_id,
+            "status": if background { "running" } else { "success" },
+            "commandEffectPolicy": CommandEffectPolicy::new(CommandEffectClass::UnknownOrConsequential,
+                if background { CommandEffectLifetime::Background } else { CommandEffectLifetime::Foreground }),
+        });
+        assert!(crate::run_evidence::record_command_effect_event(paths, &value).unwrap());
+    }
+
+    fn f6_private_no_source_fixture_with_effect(effect: Option<bool>) -> (TempDir, CodeDwellerPaths, std::path::PathBuf, &'static str, String, u32) {
         let temp = TempDir::new().unwrap();
         let paths = paths_for(&temp);
         std::fs::create_dir_all(&paths.source_root).unwrap();
@@ -13695,6 +13813,9 @@ mod tests {
             crate::worker_results::WorkerResultSourceDisposition::PendingPrivateIntegration,
             "placement starts private; publication must decide whether a real source candidate exists"
         );
+        if let Some(background) = effect {
+            record_private_cleanup_test_effect(&paths, &run_id, "req-f6-private-zero", background);
+        }
         let revision = f6_publish_ready_result(
             &paths,
             &run_id,
@@ -13708,10 +13829,81 @@ mod tests {
             crate::worker_results::WorkerResultSourceDisposition::NoSourceChanges
         );
         assert!(result.git_source_delta.is_none());
+        crate::worker_workspace::on_run_turn_committed(&paths, &run_id, RunStatus::ReadyForReview);
+        (temp, paths, repo, parent, run_id, revision)
+    }
 
+    #[test]
+    fn private_cleanup_releases_terminal_unknown_effect_and_preserves_history() {
+        use crate::worker_results::{WorkerResultStore, WorkerResultFalloutDisposition};
+        use crate::worker_workspace::{load_meta, WorkspaceState};
+        let (_temp, paths, repo, parent, run_id, revision) = f6_private_no_source_fixture_with_effect(Some(false));
+        let before = WorkerResultStore::load(&paths, &run_id, revision).unwrap();
+        assert_eq!(before.fallout_disposition, WorkerResultFalloutDisposition::Unresolved);
+        let checkout = std::path::PathBuf::from(load_meta(&paths, &run_id).unwrap().unwrap().worktree_path);
+        perform_accept(&paths, parent, &run_id, Some(repo.to_string_lossy().to_string())).unwrap();
+        assert!(!checkout.exists());
+        assert_eq!(load_meta(&paths, &run_id).unwrap().unwrap().state, WorkspaceState::Released);
+        assert_eq!(WorkerResultStore::load_disposition(&paths, &run_id, revision).unwrap().fallout, WorkerResultFalloutDisposition::Unresolved);
+        assert_eq!(WorkerResultStore::load(&paths, &run_id, revision).unwrap(), before);
+        assert!(crate::run_evidence::assess_run_command_effects(&paths, &run_id).unwrap().unresolved);
+        assert!(sessions::permanently_delete_delegated_run_family_for_test(&paths, parent).is_err());
+        assert!(sessions::session_exists(&paths, &run_id));
+        disposition_run_fallout_core(&paths, parent, &run_id).unwrap();
+        assert_eq!(WorkerResultStore::load_disposition(&paths, &run_id, revision).unwrap().fallout, WorkerResultFalloutDisposition::Resolved);
+        sessions::permanently_delete_delegated_run_family_for_test(&paths, parent).unwrap();
+        assert!(!sessions::session_exists(&paths, &run_id));
+    }
+
+    #[test]
+    fn missing_private_metadata_never_completes_acceptance_or_discard() {
+        use crate::worker_results::{WorkerResultStore, WorkerResultReviewDisposition};
+        let (_temp, paths, repo, parent, run_id, revision) = f6_private_no_source_fixture();
+        let meta = crate::worker_workspace::load_meta(&paths, &run_id).unwrap().unwrap();
+        let dir = crate::worker_workspace::meta_dir(&paths, &run_id);
+        std::fs::rename(dir.join("workspace.json"), dir.join("workspace.json.unavailable")).unwrap();
+        assert!(perform_accept(&paths, parent, &run_id, Some(repo.to_string_lossy().to_string())).is_err());
+        assert!(discard_run_result_core(&paths, parent, &run_id).is_err());
+        assert!(crate::worker_workspace::release_worker_workspace_with_result(
+            &paths, &run_id, crate::worker_workspace::DisposalReason::AcceptedResult, Some(revision)).is_err());
+        assert!(std::path::Path::new(&meta.worktree_path).exists());
+        assert_eq!(WorkerResultStore::load_disposition(&paths, &run_id, revision).unwrap().review,
+            WorkerResultReviewDisposition::PendingReview);
+        assert_eq!(sessions::read_agent_run(&paths, &run_id).unwrap().unwrap().status, RunStatus::ReadyForReview);
+        sessions::set_run_status(&paths, &run_id, RunStatus::Stopped).unwrap();
+        assert!(discard_stopped_or_failed_run_core(&paths, parent, &run_id).is_err());
+        assert_eq!(sessions::read_agent_run(&paths, &run_id).unwrap().unwrap().status, RunStatus::Stopped);
+    }
+
+    #[test]
+    fn private_cleanup_waits_for_live_background_then_retries_without_acknowledgement() {
+        use crate::worker_results::{WorkerResultStore, WorkerResultFalloutDisposition};
+        use crate::worker_workspace::{load_meta, WorkspaceState, CleanupStatus, CleanupFailureCategory};
+        let (_temp, paths, repo, parent, run_id, revision) = f6_private_no_source_fixture_with_effect(Some(true));
+        let checkout = std::path::PathBuf::from(load_meta(&paths, &run_id).unwrap().unwrap().worktree_path);
+        perform_accept(&paths, parent, &run_id, Some(repo.to_string_lossy().to_string())).unwrap();
+        let failed = load_meta(&paths, &run_id).unwrap().unwrap().cleanup.unwrap();
+        assert_eq!(failed.status, CleanupStatus::Failed);
+        assert_eq!(failed.failure.unwrap().category, CleanupFailureCategory::OwnedExecutionActive);
+        assert!(checkout.exists());
+        crate::worker_workspace::recover_all(&paths);
+        assert!(checkout.exists());
+        let terminal = serde_json::json!({"type":"toolExecuted","toolName":"run_command","toolCallId":"cleanup-test-command","sessionId":run_id,"requestId":"req-f6-private-zero","status":"success","background":true});
+        assert!(crate::run_evidence::record_command_effect_event(&paths, &terminal).unwrap());
+        crate::worker_workspace::recover_all(&paths);
+        assert!(!checkout.exists());
+        assert_eq!(load_meta(&paths, &run_id).unwrap().unwrap().state, WorkspaceState::Released);
+        assert_eq!(WorkerResultStore::load_disposition(&paths, &run_id, revision).unwrap().fallout, WorkerResultFalloutDisposition::Unresolved);
+    }
+
+    #[test]
+    fn f6_private_writer_with_zero_source_delta_publishes_no_source_changes() {
+        let (_temp, paths, repo, parent, run_id, revision) = f6_private_no_source_fixture();
+        let assignment = assignment_of(&paths, &run_id);
+        let checkout = crate::worker_workspace::load_meta(&paths, &run_id).unwrap().unwrap().worktree_path;
         let head_before = git_support::git(&repo, &["rev-parse", "HEAD"]);
         let status_before = git_support::git(&repo, &["status", "--porcelain=v1"]);
-        perform_accept(&paths, parent, &run_id, Some(repo_text)).unwrap();
+        perform_accept(&paths, parent, &run_id, Some(repo.to_string_lossy().to_string())).unwrap();
         assert_eq!(git_support::git(&repo, &["rev-parse", "HEAD"]), head_before);
         assert_eq!(git_support::git(&repo, &["status", "--porcelain=v1"]), status_before);
         let disposition = crate::worker_results::WorkerResultStore::load_disposition(
@@ -13725,6 +13917,106 @@ mod tests {
             crate::worker_results::WorkerResultPortionDisposition::NotApplicable,
             "acknowledging an empty private result must not manufacture Git integration"
         );
+        let meta = crate::worker_workspace::load_meta(&paths, &run_id).unwrap().unwrap();
+        assert_eq!(meta.state, crate::worker_workspace::WorkspaceState::Released);
+        assert_eq!(meta.cleanup.unwrap().status, crate::worker_workspace::CleanupStatus::Removed);
+        assert!(!std::path::Path::new(&checkout).exists());
+        assert_eq!(crate::workspace_assignment::load_workspace_record(&paths, &assignment.workspace.workspace_id).unwrap().unwrap().lifecycle, crate::workspace_assignment::WorkspaceLifecycle::Retired);
+        // The historical record remains addressable but is no longer in the
+        // startup or resource-accounting namespaces.
+        let live_meta = paths.data_root.join("worker-workspaces").join(&run_id);
+        let history = paths.data_root.join("worker-workspace-history").join(&run_id);
+        let live_record = paths.data_root.join("workspace-records").join(format!("{}.json", assignment.workspace.workspace_id));
+        let history_record = paths.data_root.join("workspace-record-history").join(format!("{}.json", assignment.workspace.workspace_id));
+        assert!(!live_meta.exists());
+        assert!(history.join("workspace.json").is_file());
+        assert!(!live_record.exists());
+        assert!(history_record.is_file());
+        let before = std::fs::read(history.join("workspace.json")).unwrap();
+        let record_before = std::fs::read(&history_record).unwrap();
+        crate::worker_workspace::recover_all_workers(&paths);
+        assert_eq!(std::fs::read(history.join("workspace.json")).unwrap(), before);
+        assert_eq!(std::fs::read(&history_record).unwrap(), record_before);
+        assert!(!live_meta.exists());
+        assert!(!live_record.exists());
+        assert!(crate::worker_workspace::save_meta(&paths, &crate::worker_workspace::load_meta(&paths, &run_id).unwrap().unwrap()).is_err());
+        sessions::permanently_delete_delegated_run_family_for_test(&paths, parent).unwrap();
+        assert!(!history.exists());
+        assert!(!sessions::session_exists(&paths, &run_id));
+    }
+
+    #[test]
+    fn f6_private_no_source_restart_releases_only_accepted_unchanged_work() {
+        use crate::worker_results::{WorkerResultStore, WorkerResultDispositionUpdate, WorkerResultReviewDisposition, WorkerResultPortionDisposition};
+        use crate::worker_workspace::{load_meta, WorkspaceState};
+        for (accepted, completed, drift) in [(true, true, false), (true, false, false), (false, false, false), (true, true, true)] {
+            let (_temp, paths, _repo, _parent, run_id, revision) = f6_private_no_source_fixture();
+            let assignment = assignment_of(&paths, &run_id);
+            let checkout = std::path::PathBuf::from(load_meta(&paths, &run_id).unwrap().unwrap().worktree_path);
+            if accepted {
+                let disposition = WorkerResultStore::load_disposition(&paths, &run_id, revision).unwrap();
+                WorkerResultStore::update_disposition(&paths, &run_id, revision, disposition.disposition_revision, WorkerResultDispositionUpdate {
+                    review: WorkerResultReviewDisposition::Accepted,
+                    git: WorkerResultPortionDisposition::NotApplicable,
+                    retained: WorkerResultPortionDisposition::NotApplicable,
+                    fallout: disposition.fallout,
+                }).unwrap();
+            }
+            if completed { sessions::set_run_status(&paths, &run_id, RunStatus::Completed).unwrap(); }
+            if drift { git_support::write(&checkout, "new-after-review.txt", "unaccepted new work\n"); }
+            crate::worker_workspace::recover_all(&paths);
+            let meta = load_meta(&paths, &run_id).unwrap().unwrap();
+            if accepted && !drift {
+                assert_eq!(meta.state, WorkspaceState::Released);
+                assert!(!checkout.exists());
+                assert_eq!(sessions::read_agent_run(&paths, &run_id).unwrap().unwrap().status, RunStatus::Completed);
+                assert_eq!(crate::workspace_assignment::load_workspace_record(&paths, &assignment.workspace.workspace_id).unwrap().unwrap().lifecycle, crate::workspace_assignment::WorkspaceLifecycle::Retired);
+            } else {
+                assert_eq!(meta.state, WorkspaceState::ReadyForReview);
+                assert!(checkout.exists());
+                if drift { assert_eq!(std::fs::read_to_string(checkout.join("new-after-review.txt")).unwrap(), "unaccepted new work\n"); }
+            }
+            crate::worker_workspace::recover_all(&paths);
+            assert_eq!(checkout.exists(), !accepted || drift, "restart recovery is idempotent");
+        }
+    }
+
+    #[test]
+    fn f6_private_no_source_takeover_completion_restores_parent_and_releases() {
+        for restart in [false, true] {
+        let (_temp, paths, repo, parent, run_id, _) = f6_private_no_source_fixture();
+        let original_parent = assignment_of(&paths, parent).workspace;
+        let assignment = assignment_of(&paths, &run_id);
+        let checkout = crate::worker_workspace::load_meta(&paths, &run_id).unwrap().unwrap().worktree_path;
+        // Takeover requires genuine recoverable work. The parent can then
+        // resolve that work back to the baseline before completing custody.
+        let change = std::path::Path::new(&checkout).join("takeover-change.txt");
+        std::fs::write(&change, "recoverable worker change\n").unwrap();
+        take_over_core(&paths, parent, &run_id);
+        std::fs::remove_file(&change).unwrap();
+        if restart {
+            use crate::worker_results::{WorkerResultStore, WorkerResultDispositionUpdate, WorkerResultReviewDisposition, WorkerResultPortionDisposition};
+            let revision = publish_worker_result_for_takeover_completion(&paths, &run_id, parent).unwrap().unwrap();
+            let disposition = WorkerResultStore::load_disposition(&paths, &run_id, revision).unwrap();
+            WorkerResultStore::update_disposition(&paths, &run_id, revision, disposition.disposition_revision, WorkerResultDispositionUpdate {
+                review: WorkerResultReviewDisposition::Accepted,
+                git: WorkerResultPortionDisposition::NotApplicable,
+                retained: WorkerResultPortionDisposition::NotApplicable,
+                fallout: disposition.fallout,
+            }).unwrap();
+            crate::worker_workspace::recover_all(&paths);
+        } else {
+            let result = complete_takeover_core(&paths, parent, &run_id, Some(repo.to_string_lossy().to_string())).unwrap();
+            assert_eq!(result["completed"], run_id);
+        }
+        let after = assignment_of(&paths, parent);
+        assert_eq!(after.workspace, original_parent);
+        assert!(after.custody.is_none());
+        assert_eq!(sessions::session_active_takeover_run_id(&paths, parent).unwrap(), None);
+        assert_eq!(crate::worker_workspace::load_meta(&paths, &run_id).unwrap().unwrap().state, crate::worker_workspace::WorkspaceState::Released);
+        assert!(!std::path::Path::new(&checkout).exists());
+        assert_eq!(crate::workspace_assignment::load_workspace_record(&paths, &assignment.workspace.workspace_id).unwrap().unwrap().lifecycle, crate::workspace_assignment::WorkspaceLifecycle::Retired);
+        }
     }
 
     #[test]
@@ -13769,6 +14061,7 @@ mod tests {
             "selective.txt",
             "private then accepted\n",
         );
+        record_private_cleanup_test_effect(&paths, &run_id, "req-f6-selective", false);
         let revision = f6_publish_ready_result(
             &paths,
             &run_id,
@@ -13803,6 +14096,9 @@ mod tests {
             std::fs::read_to_string(repo.join("selective.txt")).unwrap(),
             "private then accepted\n"
         );
+        assert_eq!(crate::worker_results::WorkerResultStore::load_disposition(&paths, &run_id, revision).unwrap().fallout, crate::worker_results::WorkerResultFalloutDisposition::Unresolved);
+        assert!(!std::path::Path::new(&meta.worktree_path).exists());
+        assert_eq!(crate::worker_workspace::load_meta(&paths, &run_id).unwrap().unwrap().state, crate::worker_workspace::WorkspaceState::Released);
     }
 
     #[test]
@@ -15130,6 +15426,74 @@ mod tests {
         sessions::set_run_status(&paths, &stopped, RunStatus::Stopped).unwrap();
         let stopped_settled = discard_agent_run_core(&paths, parent, &stopped).unwrap();
         assert_eq!(stopped_settled.status, RunStatus::Completed);
+    }
+
+    #[test]
+    fn discard_agent_settles_empty_initialization_failure_without_workspace_assignment() {
+        let temp = TempDir::new().unwrap();
+        let paths = paths_for(&temp);
+        std::fs::create_dir_all(&paths.source_root).unwrap();
+        std::fs::create_dir_all(&paths.logs).unwrap();
+        seed_default_soul_manifests(&paths);
+        let parent = "sess-empty-init-parent";
+        let repo = temp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git_support::git(&repo, &["init", "--initial-branch", "main"]);
+        git_support::write(&repo, "base.txt", "base\n");
+        git_support::commit(&repo, "initial");
+        let root = repo.to_string_lossy().to_string();
+        sessions::ensure_session(&paths, parent, "Parent").unwrap();
+        sessions::set_session_workspace_root_raw(&paths, parent, Some(root.clone())).unwrap();
+        let binding = crate::workspace_assignment::bind_session_for_project_operation(&paths, parent, None, crate::workspace_assignment::ProjectOperation::Delegation).unwrap().unwrap();
+        let create_failed = || {
+            let authority = build_run_creation_authority(&paths, parent, &root, "CODING", "edit", &[], binding.captured_policy, crate::workspace_assignment::DelegationIsolationRequest::Required).unwrap();
+            let created = sessions::create_run_session_with_authority(&paths, parent, "CODING", "work", Some(authority)).unwrap();
+            let id = created.session_id().to_string();
+            let mut target = sessions::read_agent_run(&paths, &id).unwrap().unwrap().target_binding.unwrap();
+            // Production preparation fails before any workspace mutation.
+            target.selected_relative_scope = None;
+            let error = prepare_child_workspace(&paths, parent, &id, "CODING", "CODING", "work", &target, sessions::RunWorkspaceRequirement::Isolated, crate::workspace_assignment::DelegationIsolationRequest::Required).unwrap_err();
+            assert!(matches!(error, CommandError::RequiredIsolationUnavailable(_)));
+            id
+        };
+        let id = create_failed();
+        assert!(crate::workspace_assignment::result_source_context(&paths, &id).is_err());
+        let patch = agent_worker_patch_page(&paths, &id, 0, 100).unwrap();
+        assert_eq!(patch["available"], false);
+        assert_eq!(patch["complete"], true);
+        assert!(discard_agent_run_core(&paths, "sess-foreign-parent", &id).is_err());
+        let completed = discard_agent_run_core(&paths, parent, &id).unwrap();
+        assert_eq!(completed.status, RunStatus::Completed);
+        assert!(completed.review_result_revision.is_none());
+        assert!(sessions::run_last_assistant_message(&paths, &id).unwrap().unwrap().contains("Initialization failure discarded"));
+        assert!(crate::worker_results::WorkerResultStore::latest_published_revision(&paths, &id).unwrap().is_none());
+        assert!(sessions::is_discarded_initialization_failure(&paths, &id).unwrap());
+        let view = run_view(&paths, &completed, &id);
+        assert_eq!(view["status"], "completed");
+        assert_eq!(view["detail"]["workspace"]["kind"], "initialization_discarded");
+        assert_eq!(view["detail"]["result"]["state"], "no_result_yet");
+        assert!(view.get("workerTruthUnavailable").is_none());
+        let rows = serde_json::to_value(sessions::list_all_session_metadata(&paths).unwrap()).unwrap();
+        let row = rows.as_array().unwrap().iter().find(|row| row["sessionId"] == json!(id)).unwrap();
+        assert_eq!(row["run"]["detail"]["workspace"]["kind"], "initialization_discarded");
+        assert_eq!(agent_worker_patch_page(&paths, &id, 0, 100).unwrap()["available"], false);
+        // Completion alone is not a discard receipt. A damaged unassigned
+        // completed worker still surfaces its missing workspace authority.
+        let damaged = create_failed();
+        sessions::set_run_status(&paths, &damaged, RunStatus::Completed).unwrap();
+        let damaged_run = sessions::read_agent_run(&paths, &damaged).unwrap().unwrap();
+        assert!(!sessions::is_discarded_initialization_failure(&paths, &damaged).unwrap());
+        assert_eq!(run_view(&paths, &damaged_run, &damaged)["detail"]["workspace"]["kind"], "workspace_unavailable");
+        assert_eq!(std::fs::read_to_string(repo.join("base.txt")).unwrap(), "base\n");
+        let retained = create_failed();
+        let meta = crate::worker_workspace::test_workspace_meta(&retained, parent, crate::worker_workspace::WorkspaceState::Active);
+        crate::worker_workspace::save_meta(&paths, &meta).unwrap();
+        assert!(discard_agent_run_core(&paths, parent, &retained).is_err());
+        assert_eq!(sessions::read_agent_run(&paths, &retained).unwrap().unwrap().status, RunStatus::Failed);
+        assert!(crate::worker_workspace::load_meta(&paths, &retained).unwrap().is_some());
+        let nonempty = create_failed();
+        sessions::append_run_message(&paths, &nonempty, PersistedMessage::agent_turn("worker-output", "assistant", "retained work")).unwrap();
+        assert!(discard_agent_run_core(&paths, parent, &nonempty).is_err());
     }
 
     #[test]
@@ -20179,10 +20543,10 @@ mod boot_recovery_tests {
     /// P10: a run whose hosting process died mid-turn must converge to a
     /// truthful durable outcome on the next boot. `Working` is a live-claiming
     /// status; after restart nothing owns the request, so boot reconciliation
-    /// fails the turn with the same host-recovered evidence the live
+    /// pauses the turn with the same host-recovered evidence the live
     /// cancellation path commits, and retires the still-empty shell.
     #[test]
-    fn restart_interrupted_working_turn_converges_to_failed_with_recovered_evidence() {
+    fn restart_interrupted_working_turn_converges_to_stopped_with_recovered_evidence() {
         let (_root, paths, prefix) = boot_paths("interrupted-evidence");
         sessions::ensure_session(&paths, &prefix, "Parent").unwrap();
         let run = sessions::create_legacy_run_session_fixture(&paths, &prefix, "CODING", "objective").unwrap();
@@ -20212,12 +20576,12 @@ mod boot_recovery_tests {
         let recovery = recover_interrupted_run_turns_after_restart(&paths);
 
         assert!(
-            recovery.failed.contains(&run_id),
-            "the interrupted turn is durably failed"
+            recovery.paused_interrupted.contains(&run_id),
+            "the interrupted turn is durably paused"
         );
-        let failed = sessions::read_agent_run(&paths, &run_id).unwrap().unwrap();
-        assert_eq!(failed.status, RunStatus::Failed);
-        assert_eq!(failed.active_request_id, None, "no request stays live");
+        let paused = sessions::read_agent_run(&paths, &run_id).unwrap().unwrap();
+        assert_eq!(paused.status, RunStatus::Stopped);
+        assert_eq!(paused.active_request_id, None, "no request stays live");
         // Host-recovered evidence is committed with the interrupted request's
         // identity, never rewritten into worker prose.
         let host_records = sessions::run_host_recovered_records(&paths, &run_id).unwrap();
@@ -20230,9 +20594,12 @@ mod boot_recovery_tests {
             }),
             "the recovered summary counts the durable tool evidence: {host_records:?}"
         );
+        assert!(sessions::run_last_recovered_summary(&paths, &run_id).unwrap().unwrap()
+            .contains("Recovered 1 durable tool execution record(s)"),
+            "the pause notice must not replace recovered tool evidence in the handoff");
         assert!(
             !recovery.redrive.contains(&run_id),
-            "a failed run is never also scheduled"
+            "a paused run is never also scheduled"
         );
     }
 
@@ -20254,7 +20621,7 @@ mod boot_recovery_tests {
 
         let recovered = recover_interrupted_run_turns_after_restart(&paths);
         assert!(recovered.paused_provider_wait.contains(&run_id));
-        assert!(!recovered.failed.contains(&run_id));
+        assert!(!recovered.paused_interrupted.contains(&run_id));
         assert!(!recovered.redrive.contains(&run_id));
         let current = sessions::read_agent_run(&paths, &run_id).unwrap().unwrap();
         assert_eq!(current.status, RunStatus::Stopped);
@@ -20272,11 +20639,11 @@ mod boot_recovery_tests {
         }), "a paused run must explain its state without fabricated worker output");
         let second = recover_interrupted_run_turns_after_restart(&paths);
         assert!(second.paused_provider_wait.is_empty());
-        assert!(second.failed.is_empty());
+        assert!(second.paused_interrupted.is_empty());
     }
 
     #[test]
-    fn provider_resumed_marker_cannot_exempt_an_interrupted_run_from_fail_closed_recovery() {
+    fn provider_resumed_marker_recovers_as_ordinary_interruption() {
         let (_root, paths, parent) = boot_paths("provider-resumed-no-marker");
         sessions::ensure_session(&paths, &parent, "Parent").unwrap();
         let run = sessions::create_legacy_run_session_fixture(
@@ -20291,7 +20658,7 @@ mod boot_recovery_tests {
         assert!(!sessions::provider_wait_marker_exists(&paths, &run_id, request_id));
         sessions::flush_live_run_turn(&paths, request_id, true).unwrap();
         let recovered = recover_interrupted_run_turns_after_restart(&paths);
-        assert!(recovered.failed.contains(&run_id));
+        assert!(recovered.paused_interrupted.contains(&run_id));
         assert!(recovered.paused_provider_wait.is_empty());
     }
 
@@ -20313,11 +20680,11 @@ mod boot_recovery_tests {
         sessions::flush_live_run_turn(&paths, request_id, true).unwrap();
 
         let recovery = recover_interrupted_run_turns_after_restart(&paths);
-        assert!(recovery.failed.contains(&run_id));
+        assert!(recovery.paused_interrupted.contains(&run_id));
         assert!(recovery.paused_provider_wait.is_empty());
         assert_eq!(
             sessions::read_agent_run(&paths, &run_id).unwrap().unwrap().status,
-            RunStatus::Failed,
+            RunStatus::Stopped,
         );
     }
 
@@ -20367,7 +20734,7 @@ mod boot_recovery_tests {
 
         let first = recover_interrupted_run_turns_after_restart(&paths);
         assert_eq!(first.review_ready, vec![run_id.clone()]);
-        assert!(!first.failed.contains(&run_id));
+        assert!(!first.paused_interrupted.contains(&run_id));
         let repaired = sessions::read_agent_run(&paths, &run_id).unwrap().unwrap();
         assert_eq!(repaired.status, RunStatus::ReadyForReview);
         assert_eq!(repaired.review_result_revision, Some(1));
@@ -20385,7 +20752,7 @@ mod boot_recovery_tests {
         );
 
         let second = recover_interrupted_run_turns_after_restart(&paths);
-        assert!(second.review_ready.is_empty() && second.failed.is_empty());
+        assert!(second.review_ready.is_empty() && second.paused_interrupted.is_empty());
     }
 
     #[test]
@@ -20426,10 +20793,10 @@ mod boot_recovery_tests {
         sessions::mark_run_working(&paths, &run_id, "req-different", "ans-different").unwrap();
         let recovery = recover_interrupted_run_turns_after_restart(&paths);
         assert!(!recovery.review_ready.contains(&run_id));
-        assert!(recovery.failed.contains(&run_id));
-        let failed = sessions::read_agent_run(&paths, &run_id).unwrap().unwrap();
-        assert_eq!(failed.status, RunStatus::Failed);
-        assert_eq!(failed.review_result_revision, None);
+        assert!(recovery.paused_interrupted.contains(&run_id));
+        let paused = sessions::read_agent_run(&paths, &run_id).unwrap().unwrap();
+        assert_eq!(paused.status, RunStatus::Stopped);
+        assert_eq!(paused.review_result_revision, None);
         crate::worker_results::WorkerResultStore::load(&paths, &run_id, 1)
             .expect("the mismatched result remains durable evidence, never rebound");
     }
@@ -20519,7 +20886,7 @@ mod boot_recovery_tests {
         // evidence, not by the stale correction_round + 1.
         let recovered = recover_interrupted_run_turns_after_restart(&paths);
         assert_eq!(recovered.review_ready, vec![run_id.clone()]);
-        assert!(!recovered.failed.contains(&run_id));
+        assert!(!recovered.paused_interrupted.contains(&run_id));
         let state = sessions::read_agent_run(&paths, &run_id).unwrap().unwrap();
         assert_eq!(state.status, RunStatus::ReadyForReview);
         assert_eq!(state.review_result_revision, Some(4));
@@ -20529,11 +20896,10 @@ mod boot_recovery_tests {
     }
 
     /// With no durable tool evidence the turn still converges truthfully: a
-    /// host-authored failure note (same record convention as the live error
-    /// path) plus a retired empty shell. An empty shell left streaming would
+    /// host-authored pause notice plus a retired empty shell. An empty shell left streaming would
     /// claim a model answer that no longer exists.
     #[test]
-    fn restart_interrupted_turn_without_evidence_records_a_failure_note() {
+    fn restart_interrupted_turn_without_evidence_records_a_pause_notice() {
         let (_root, paths, prefix) = boot_paths("interrupted-no-evidence");
         sessions::ensure_session(&paths, &prefix, "Parent").unwrap();
         let run = sessions::create_legacy_run_session_fixture(&paths, &prefix, "CODING", "objective").unwrap();
@@ -20542,24 +20908,24 @@ mod boot_recovery_tests {
 
         let recovery = recover_interrupted_run_turns_after_restart(&paths);
 
-        assert!(recovery.failed.contains(&run_id));
-        let failed = sessions::read_agent_run(&paths, &run_id).unwrap().unwrap();
-        assert_eq!(failed.status, RunStatus::Failed);
+        assert!(recovery.paused_interrupted.contains(&run_id));
+        let paused = sessions::read_agent_run(&paths, &run_id).unwrap().unwrap();
+        assert_eq!(paused.status, RunStatus::Stopped);
         let host_records = sessions::run_host_recovered_records(&paths, &run_id).unwrap();
         assert!(
-            host_records.is_empty(),
-            "no evidence survived, so none is synthesized"
+            host_records.len() == 1,
+            "only the host pause notice survives; no tool evidence is invented"
         );
         let failure_note = sessions::session_messages_for_test(&paths, &run_id)
             .into_iter()
             .find(|message| {
-                message.id() == format!("run-failure:{run_id}:0")
+                message.id() == "run-restart-interrupted:req-2"
             })
-            .expect("a typed failure note exists");
+            .expect("a host pause notice exists");
         assert!(
             failure_note
                 .content()
-                .contains("restarted while this turn was in flight"),
+                .contains("restart interrupted the current turn"),
             "the note names the restart, not a fabricated cause: {}",
             failure_note.content()
         );
@@ -20612,25 +20978,23 @@ mod boot_recovery_tests {
         .unwrap();
 
         let recovery = recover_interrupted_run_turns_after_restart(&paths);
-        assert!(recovery.failed.contains(&run_id));
+        assert!(recovery.paused_interrupted.contains(&run_id));
         assert!(
             sessions::run_host_recovered_records(&paths, &run_id)
                 .unwrap()
-                .is_empty(),
+                .len() == 1,
             "older-request tool evidence must not become host-recovered evidence for req-current"
         );
         let failure_note = sessions::session_messages_for_test(&paths, &run_id)
             .into_iter()
-            .find(|message| message.id() == format!("run-failure:{run_id}:0"))
-            .expect("the current request falls back to the no-evidence failure note");
-        assert!(failure_note
-            .content()
-            .contains("no durable tool evidence survived"));
+            .find(|message| message.id() == "run-restart-interrupted:req-current")
+            .expect("the current request falls back to the no-evidence pause notice");
+        assert!(sessions::run_host_recovered_records(&paths, &run_id).unwrap().iter().any(|record| record["messageId"] == failure_note.id() && record["note"].as_str().unwrap_or_default().contains("no durable tool evidence survived")));
     }
 
     /// P10 adversarial: a checkpointed partial model answer is genuine output
     /// and must survive restart, but it must no longer claim to be streaming.
-    /// The lifecycle failure and shell retirement must converge together.
+    /// The lifecycle pause and shell retirement must converge together.
     #[test]
     fn restart_interrupted_partial_shell_is_preserved_and_marked_stopped() {
         let (_root, paths, prefix) = boot_paths("interrupted-partial-shell");
@@ -20643,10 +21007,16 @@ mod boot_recovery_tests {
         sessions::register_live_run_turn(&run_id, request_id, message_id);
         sessions::checkpoint_run_token(&paths, request_id, "content", "partial model bytes")
             .unwrap();
+        sessions::checkpoint_run_tool_event(&paths, &json!({
+            "type": "toolCallStarted", "hostRequestId": request_id,
+            "toolCallId": "write-interrupted", "toolName": "write_file", "status": "running",
+            "targetView": { "summary": "Write frontier_tests.rs", "path": "frontier_tests.rs" },
+            "timestamp": "2026-09-04T12:00:00Z"
+        })).unwrap();
         sessions::flush_live_run_turn(&paths, request_id, true).unwrap();
 
         let recovery = recover_interrupted_run_turns_after_restart(&paths);
-        assert!(recovery.failed.contains(&run_id));
+        assert!(recovery.paused_interrupted.contains(&run_id));
         let shell = sessions::session_messages_for_test(&paths, &run_id)
             .into_iter()
             .find(|message| message.id() == message_id)
@@ -20658,6 +21028,8 @@ mod boot_recovery_tests {
             "partial output cannot remain labelled streaming after restart"
         );
         assert!(shell.is_stopped());
+        let serialized = serde_json::to_value(&shell).unwrap();
+        assert_eq!(serialized["toolTimeline"]["items"][0]["tools"][0]["status"], "lost");
     }
 
     /// Running the same recovery twice must converge: the second pass finds no
@@ -20673,18 +21045,139 @@ mod boot_recovery_tests {
         let first = recover_interrupted_run_turns_after_restart(&paths);
         let second = recover_interrupted_run_turns_after_restart(&paths);
 
-        assert!(first.failed.contains(&run_id));
+        assert!(first.paused_interrupted.contains(&run_id));
         assert!(
-            second.failed.is_empty() && second.redrive.is_empty(),
+            second.paused_interrupted.is_empty() && second.redrive.is_empty(),
             "the second pass has nothing left to converge: {second:?}"
         );
         let session = sessions::session_messages_for_test(&paths, &run_id);
         let failure_notes = session
             .iter()
-            .filter(|message| message.content().contains("restarted while this turn was in flight"))
+            .filter(|message| message.content().contains("restart interrupted the current turn"))
             .count();
-        assert_eq!(failure_notes, 1, "exactly one failure note survives");
-        assert_eq!(second.failed_parents.len(), 0);
+        assert_eq!(failure_notes, 1, "exactly one pause notice survives");
+        assert_eq!(second.paused_provider_wait.len(), 0);
+    }
+
+    #[test]
+    fn restart_interrupted_worker_preserves_unread_guidance_and_resumes_same_run() {
+        let (_root, paths, parent) = boot_paths("restart-resume-worker-inbox");
+        sessions::ensure_session(&paths, &parent, "Parent").unwrap();
+        let run = sessions::create_legacy_run_session_fixture(&paths, &parent, "CODING", "objective").unwrap();
+        let run_id = run.session_id().to_string();
+        let old_request = "req-interrupted";
+        sessions::mark_run_working(&paths, &run_id, old_request, "run-turn:req-interrupted").unwrap();
+        let old = sessions::read_agent_run(&paths, &run_id).unwrap().unwrap();
+        let kind = crate::session_inbox::InputKind::Agent;
+        commit_run_message_input(&paths, &old, &run_id, "old guidance", "old guidance", kind,
+            None, "message-agent:before-restart", None, None, false).unwrap();
+        let recovery = recover_interrupted_run_turns_after_restart(&paths);
+        assert_eq!(recovery.paused_interrupted, vec![run_id.clone()]);
+        let paused = sessions::read_agent_run(&paths, &run_id).unwrap().unwrap();
+        assert_eq!(paused.status, RunStatus::Stopped);
+        assert!(paused.finished_at.is_none());
+        assert!(paused.active_request_id.is_none());
+        assert!(!sessions::renderer_successor_allowed(&paths, &run_id).unwrap());
+        assert!(!session_owes_a_turn(&paths, &run_id));
+        assert!(paused_resume_obligation_from_unread(&paths, &run_id).is_none());
+        assert_eq!(crate::session_inbox::unread_items(&paths, &run_id).unwrap().len(), 1);
+        ensure_run_messageable(&run_id, &paused).unwrap();
+        let resume_id = "message-agent:after-restart";
+        commit_run_message_input(&paths, &paused, &run_id, "continue", "continue", kind,
+            None, resume_id, None, None, false).unwrap();
+        assert_eq!(paused_resume_obligation_from_unread(&paths, &run_id).as_deref(), Some(resume_id));
+        let resumed = resume_paused_run_state(&paths, &run_id, resume_id).unwrap().unwrap();
+        assert_eq!(resumed.status, RunStatus::WaitingCapacity);
+        assert_eq!(resumed.parent_session_id, parent);
+        assert_eq!(resumed.objective, old.objective);
+        assert!(resume_paused_run_state(&paths, &run_id, resume_id).unwrap().is_none());
+        let unread = crate::session_inbox::unread_items(&paths, &run_id).unwrap();
+        assert_eq!(unread.len(), 2);
+        assert!(unread.iter().all(|item| item.paused_resume.is_none()));
+        let (_, ids) = sessions::run_model_messages_through(&paths, &run_id, Some(resume_id)).unwrap();
+        assert!(ids.contains("message-agent:before-restart") && ids.contains(resume_id));
+    }
+
+    #[test]
+    fn queued_worker_guidance_interrupt_after_restart_preserves_identity() {
+        use crate::session_inbox::{InputKind, InputPriority};
+        let (_root, paths, parent) = boot_paths("queued-worker-interrupt");
+        sessions::ensure_session(&paths, &parent, "Parent").unwrap();
+        let run = sessions::create_legacy_run_session_fixture(&paths, &parent, "CODING", "objective").unwrap();
+        let id = run.session_id().to_string();
+        sessions::mark_run_working(&paths, &id, "old-request", "run-turn:old-request").unwrap();
+        let active = sessions::read_agent_run(&paths, &id).unwrap().unwrap();
+        for msg in ["message-agent:old-guidance", "message-agent:second-guidance"] {
+            commit_run_message_input(&paths, &active, &id, msg, msg, InputKind::Agent,
+                None, msg, None, None, false).unwrap();
+        }
+        recover_interrupted_run_turns_after_restart(&paths);
+        let original = crate::session_inbox::unread_items(&paths, &id).unwrap();
+        assert_eq!(original.len(), 2);
+        for item in &original {
+            let (_, status, repeated) = sessions::stage_queued_worker_interrupt(&paths, &id, &item.item_id).unwrap().unwrap();
+            assert_eq!(status, RunStatus::Stopped);
+            assert!(!repeated);
+        }
+        assert!(sessions::stage_queued_worker_interrupt(&paths, &id, &original[0].item_id).unwrap().unwrap().2);
+        assert!(crate::session_inbox::lease_non_human_for_request(&paths, &id, "old-request").unwrap().is_empty());
+        let msg = original[0].message_id.as_deref().unwrap();
+        let resumed = resume_paused_run_state(&paths, &id, msg).unwrap().unwrap();
+        assert_eq!(resumed.status, RunStatus::WaitingCapacity);
+        assert!(resume_paused_run_state(&paths, &id, msg).unwrap().is_none());
+        let delivered = crate::session_inbox::unread_items(&paths, &id).unwrap();
+        assert_eq!(delivered.len(), original.len());
+        for old in &original {
+            let new = delivered.iter().find(|item| item.item_id == old.item_id).unwrap();
+            assert_eq!(new.kind, InputKind::Agent);
+            assert_eq!(new.sender, old.sender);
+            assert_eq!(new.content, old.content);
+            assert_eq!(new.priority, InputPriority::Normal);
+            assert!(new.paused_resume.is_none());
+        }
+        assert!(!sessions::renderer_successor_allowed(&paths, &id).unwrap());
+    }
+
+    #[test]
+    fn queued_worker_guidance_retraction_does_not_rewrite_agent_authorship() {
+        let (_root, paths, parent) = boot_paths("queued-worker-retraction");
+        sessions::ensure_session(&paths, &parent, "Parent").unwrap();
+        let run = sessions::create_legacy_run_session_fixture(&paths, &parent, "CODING", "objective").unwrap();
+        let id = run.session_id().to_string();
+        sessions::mark_run_working(&paths, &id, "old-request", "run-turn:old-request").unwrap();
+        let active = sessions::read_agent_run(&paths, &id).unwrap().unwrap();
+        let msg = "message-agent:retract";
+        commit_run_message_input(&paths, &active, &id, "guidance", "guidance", crate::session_inbox::InputKind::Agent,
+            None, msg, None, None, false).unwrap();
+        recover_interrupted_run_turns_after_restart(&paths);
+        let item = crate::session_inbox::unread_items(&paths, &id).unwrap().remove(0);
+        assert!(sessions::mutate_pending_human_input(&paths, &id, &item.item_id, msg, "guidance", Some("rewrite"), None).is_err());
+        sessions::mutate_pending_human_input(&paths, &id, &item.item_id, msg, "guidance", None, None).unwrap();
+        assert!(crate::session_inbox::unread_items(&paths, &id).unwrap().is_empty());
+        assert!(sessions::session_messages_for_test(&paths, &id).iter().all(|entry| entry.id() != msg));
+    }
+
+    #[test]
+    fn renderer_never_claims_worker_successors_even_with_pending_input() {
+        let (_root, paths, parent) = boot_paths("renderer-worker-inbox-fence");
+        sessions::ensure_session(&paths, &parent, "Parent").unwrap();
+        assert!(sessions::renderer_successor_allowed(&paths, &parent).unwrap());
+        for status in [RunStatus::Working, RunStatus::Correcting, RunStatus::WaitingCapacity,
+            RunStatus::WaitingForParent, RunStatus::ReadyForReview, RunStatus::Stopped,
+            RunStatus::Failed, RunStatus::Completed, RunStatus::TakenOver] {
+            let run = sessions::create_legacy_run_session_fixture(&paths, &parent, "CODING", "objective").unwrap();
+            let run_id = run.session_id().to_string();
+            crate::session_inbox::enqueue(&paths, &run_id, crate::session_inbox::new_item(
+                crate::session_inbox::InputKind::Agent, &run_id, "unread guidance",
+            )).unwrap();
+            sessions::set_run_status(&paths, &run_id, status).unwrap();
+            assert_eq!(sessions::read_agent_run(&paths, &run_id).unwrap().unwrap().status, status);
+            assert!(!sessions::renderer_successor_allowed(&paths, &run_id).unwrap(), "{status:?}");
+            if !status.can_schedule() {
+                assert!(!session_owes_a_turn(&paths, &run_id), "{status:?}");
+            }
+            assert_eq!(crate::session_inbox::unread_items(&paths, &run_id).unwrap().len(), 1);
+        }
     }
 
     #[test]
@@ -20850,7 +21343,7 @@ mod boot_recovery_tests {
         let recovery = recover_interrupted_run_turns_after_restart(&paths);
 
         assert!(
-            !recovery.failed.contains(&run_id) && !recovery.redrive.contains(&run_id),
+            !recovery.paused_interrupted.contains(&run_id) && !recovery.redrive.contains(&run_id),
             "a journal-carrying run is the transition reconciler's to converge"
         );
         assert_eq!(
@@ -21750,6 +22243,7 @@ mod run_detail_p93_tests {
         let disposition_path = paths
             .data_root
             .join("worker-results")
+            .join(".history")
             .join(&run_id)
             .join("results")
             .join("1")

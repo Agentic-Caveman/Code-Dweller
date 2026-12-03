@@ -16,7 +16,7 @@ function fixture(lane: string) {
   }));
   const manifest = {
     component: "llama-runtime", lane, identityScheme: "artifact-v2",
-    upstreamTag: "v0.8.0", upstreamCommit: pin.upstreamCommit,
+    upstreamTag: published.upstreamTag, upstreamCommit: published.upstreamCommit,
     version: published.version, files,
   };
   const serialize = () => Buffer.from(JSON.stringify(manifest), "utf8");
@@ -24,9 +24,9 @@ function fixture(lane: string) {
   return { pin, manifest, serialize };
 }
 
-describe("published v0.8.0 runtime verifier (offline)", () => {
+describe("published runtime verifier (offline)", () => {
   test("all five release locks have complete, distinct published identities", () => {
-    expect(LOCK.upstreamCommit).toBe("8642541b255bfb5dc39cd351a178be09013a55d6");
+    expect(LANES.every((lane) => /^[a-f0-9]{40}$/.test(LOCK.lanes[lane].upstreamCommit))).toBe(true);
     expect(Object.keys(LOCK.lanes).sort()).toEqual([...LANES].sort());
     expect(LANES.every((lane) => /^[a-f0-9]{64}$/.test(LOCK.lanes[lane].manifestSha256))).toBe(true);
     expect(new Set(LANES.map((lane) => LOCK.lanes[lane].manifestSha256)).size).toBe(5);
@@ -46,6 +46,24 @@ describe("published v0.8.0 runtime verifier (offline)", () => {
     pin.lanes.vulkan.manifestSha256 = createHash("sha256").update(serialize()).digest("hex");
     expect(() => verifyPinnedManifest(serialize(), "vulkan", pin))
       .toThrow(/unpinned file URL/);
+  });
+
+  test("accepts independently pinned source revisions but rejects cross-lane source substitution", () => {
+    const { pin, manifest, serialize } = fixture("cuda");
+    pin.lanes.cuda.upstreamTag = manifest.upstreamTag = "b12815";
+    pin.lanes.cuda.upstreamCommit = manifest.upstreamCommit = "2a8bf0f593472159d8805e9c2a6efb482634db05";
+    pin.lanes.cuda.manifestSha256 = createHash("sha256").update(serialize()).digest("hex");
+    expect(verifyPinnedManifest(serialize(), "cuda", pin)).toHaveLength(pin.lanes.cuda.files.length);
+    manifest.upstreamTag = pin.lanes.cpu.upstreamTag;
+    manifest.upstreamCommit = pin.lanes.cpu.upstreamCommit;
+    pin.lanes.cuda.manifestSha256 = createHash("sha256").update(serialize()).digest("hex");
+    expect(() => verifyPinnedManifest(serialize(), "cuda", pin)).toThrow(/wrong source/);
+  });
+
+  test("rejects a missing lane source pin even when verifying a different lane", () => {
+    const { pin, serialize } = fixture("cuda");
+    delete pin.lanes.cpu.upstreamCommit;
+    expect(() => verifyPinnedManifest(serialize(), "cuda", pin)).toThrow(/incomplete five-lane release lock/);
   });
 
   test("release gate reads five manifests only: never HEADs or GETs binaries", async () => {

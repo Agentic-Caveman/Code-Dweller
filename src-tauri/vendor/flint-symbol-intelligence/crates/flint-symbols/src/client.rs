@@ -90,7 +90,7 @@ struct Shared {
     generation: u64,
     pending: HashMap<u64, PendingEntry>,
     diagnostics: VecDeque<String>,
-    progress_tokens: usize,
+    progress_tokens: Vec<Value>,
     closed_reason: Option<String>,
 }
 
@@ -159,8 +159,18 @@ where
 {
     shared: Arc<Mutex<Shared>>,
     writer: Arc<Mutex<W>>,
-    abort: tokio::task::AbortHandle,
+    reader_owner: Arc<ReaderOwner>,
     _read_type: std::marker::PhantomData<fn() -> R>,
+}
+
+// The reader owns shared protocol state itself, so its Arc reference count
+// cannot identify the final client handle. Keep a separate lifetime guard.
+struct ReaderOwner(tokio::task::AbortHandle);
+
+impl Drop for ReaderOwner {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 impl<R, W> Clone for LspClient<R, W>
@@ -172,7 +182,7 @@ where
         Self {
             shared: Arc::clone(&self.shared),
             writer: Arc::clone(&self.writer),
-            abort: self.abort.clone(),
+            reader_owner: Arc::clone(&self.reader_owner),
             _read_type: std::marker::PhantomData,
         }
     }
@@ -197,7 +207,7 @@ where
         Self {
             shared,
             writer,
-            abort: reader.abort_handle(),
+            reader_owner: Arc::new(ReaderOwner(reader.abort_handle())),
             _read_type: std::marker::PhantomData,
         }
     }
@@ -347,19 +357,6 @@ where
     }
 }
 
-impl<R, W> Drop for LspClient<R, W>
-where
-    R: AsyncRead + Unpin + Send + 'static,
-    W: AsyncWrite + Unpin + Send + 'static,
-{
-    fn drop(&mut self) {
-        // Clones share the session; only the final handle stops the reader.
-        if Arc::strong_count(&self.shared) == 1 {
-            self.abort.abort();
-        }
-    }
-}
-
 async fn reader_loop<R, W>(
     read: R,
     shared: Arc<Mutex<Shared>>,
@@ -393,6 +390,10 @@ async fn reader_loop<R, W>(
             }
         };
         if dispatch(message, &shared, &writer, &hooks).await.is_err() {
+            let mut shared = shared.lock().await;
+            let reason = "language server transport write failed";
+            shared.closed_reason = Some(reason.into());
+            shared.fail_all(SymbolError::new(SymbolErrorCode::ServerCrashed, reason));
             return;
         }
     }
@@ -441,14 +442,18 @@ where
             "workspace/workspaceFolders" => ((hooks.workspace_folders)(), true),
             "window/workDoneProgress/create" => {
                 let mut shared = shared.lock().await;
-                if shared.progress_tokens < crate::limits::MAX_PROGRESS_TOKENS {
-                    shared.progress_tokens += 1;
-                    (Value::Null, true)
+                let token = object.get("params").and_then(|params| params.get("token"));
+                if let Some(token) = token.filter(|token| token.is_string() || token.is_i64()) {
+                    if shared.progress_tokens.contains(token) {
+                        (Value::Null, true)
+                    } else if shared.progress_tokens.len() < crate::limits::MAX_PROGRESS_TOKENS {
+                        shared.progress_tokens.push(token.clone());
+                        (Value::Null, true)
+                    } else {
+                        (json!({"code": -32603, "message": "progress token registry full"}), false)
+                    }
                 } else {
-                    (
-                        json!({"code": -32603, "message": "progress token registry full"}),
-                        false,
-                    )
+                    (json!({"code": -32602, "message": "invalid progress token"}), false)
                 }
             }
             "workspace/applyEdit" => {
@@ -505,9 +510,13 @@ where
 
     // Notification from the server: bounded bookkeeping only.
     (hooks.notification)(method, object.get("params").unwrap_or(&Value::Null));
-    if method == "$/progress" {
+    if method == "$/progress"
+        && object.get("params").and_then(|params| params.pointer("/value/kind")).and_then(Value::as_str) == Some("end")
+    {
         let mut shared = shared.lock().await;
-        shared.progress_tokens = shared.progress_tokens.min(crate::limits::MAX_PROGRESS_TOKENS);
+        if let Some(token) = object.get("params").and_then(|params| params.get("token")) {
+            shared.progress_tokens.retain(|registered| registered != token);
+        }
     }
     Ok(())
 }

@@ -26,6 +26,7 @@ export interface ExtensionRegistrySnapshot {
   registryRevision: number;
   entries: ExtensionEntry[];
   plugins: Record<string, unknown>;
+  integrationIssues?: Record<string, string>;
   excludedSkillEntries?: string[];
 }
 

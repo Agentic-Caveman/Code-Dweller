@@ -18,6 +18,10 @@ pub(crate) struct PluginRecord {
     pub manifest: PluginManifest,
     pub source_uri: String,
     pub source_revision: Option<String>,
+    /// Local integration references an external, user-owned directory.
+    /// Older records are managed copies.
+    #[serde(default)]
+    pub integrated: bool,
     pub digest: String,
     pub enabled: bool,
     #[serde(default)]
@@ -61,11 +65,26 @@ pub(crate) fn package_root(paths: &CodeDwellerPaths, state: &ExtensionState, id:
     if !crate::plugin_packages::valid_plugin_id(id) {
         return Err(error("invalid plugin id in registry"));
     }
+    if record.integrated {
+        let root = PathBuf::from(&record.source_uri);
+        if !root.is_absolute() || record.source_revision.is_some() || state.package_generations.contains_key(id) {
+            return Err(error(format!("invalid local integration record for {id}")));
+        }
+        return Ok(root);
+    }
     match state.package_generations.get(id) {
         None => Ok(paths.plugins.join(id)),
         Some(generation) if generation == &record.digest => versioned_package_root(paths, id, generation),
         Some(_) => Err(error(format!("plugin {id} has an inconsistent package generation"))),
     }
+}
+
+/// Check the exact reviewed location as well as the content. A moved or
+/// retargeted external directory is not implicitly approved.
+pub(crate) fn package_matches_record(package: &crate::plugin_packages::ValidatedPackage, root: &Path, record: &PluginRecord) -> bool {
+    (!record.integrated || package.root == root)
+        && package.errors.is_empty() && package.digest == record.digest
+        && crate::plugin_packages::manifest_matches_record(package, &record.manifest)
 }
 
 pub(crate) fn load_state(paths: &CodeDwellerPaths) -> CommandResult<ExtensionState> {
@@ -117,6 +136,7 @@ pub(crate) struct RegistrySnapshot {
     pub registry_revision: u64,
     pub entries: Vec<RegistryEntry>,
     pub plugins: BTreeMap<String, PluginRecord>,
+    pub integration_issues: BTreeMap<String, String>,
     pub excluded_skill_entries: BTreeSet<String>,
     pub always_on: BTreeMap<String, bool>,
 }
@@ -158,7 +178,7 @@ pub(crate) fn start(app: &AppHandle) -> CommandResult<()> {
 fn migrate_legacy_package_roots(paths: &CodeDwellerPaths) -> CommandResult<()> {
     let mut state = load_state(paths)?;
     let legacy: Vec<_> = state.plugins.iter()
-        .filter(|(id, _)| !state.package_generations.contains_key(*id))
+        .filter(|(id, record)| !record.integrated && !state.package_generations.contains_key(*id))
         .map(|(id, record)| (id.clone(), record.clone()))
         .collect();
     let mut changed = false;
@@ -212,8 +232,8 @@ fn safe_file(root: &Path, file: &Path) -> Result<String, String> {
         }
     }
     let meta = fs::metadata(file).map_err(|e| e.to_string())?;
-    if !meta.is_file() || meta.len() > 256 * 1024 { return Err("entry must be a regular file of at most 256 KiB".into()); }
-    fs::read_to_string(file).map_err(|e| e.to_string())
+    if !meta.is_file() { return Err("entry must be a regular file".into()); }
+    String::from_utf8(crate::plugin_packages::read_package_file(file)?).map_err(|e| e.to_string())
 }
 
 fn support_files(root: &Path) -> Vec<String> {
@@ -268,7 +288,7 @@ fn skill_entry(root: &Path, local_id: &str, origin: &str, plugin: Option<(&str, 
     }
 }
 
-fn collect_entries(paths: &CodeDwellerPaths, state: &ExtensionState) -> CommandResult<Vec<RegistryEntry>> {
+fn collect_entries(paths: &CodeDwellerPaths, state: &ExtensionState, integration_issues: &mut BTreeMap<String, String>) -> CommandResult<Vec<RegistryEntry>> {
     let mut entries = Vec::new();
     for summary in crate::skills::list_inner(paths)? {
         let origin = match summary.origin {
@@ -284,9 +304,25 @@ fn collect_entries(paths: &CodeDwellerPaths, state: &ExtensionState) -> CommandR
     }
     let mut command_roots = vec![(paths.commands.clone(), None)];
     for (id, plugin) in &state.plugins {
-        let root = package_root(paths, state, id, plugin)?;
-        let verified = crate::plugin_packages::validate_package(&root)
-            .map(|p| p.errors.is_empty() && p.digest == plugin.digest).unwrap_or(false);
+        let root = match package_root(paths, state, id, plugin) {
+            Ok(root) => root,
+            Err(error) if plugin.integrated => {
+                integration_issues.insert(id.clone(), format!("Local integration is unavailable: {error:?}"));
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        let verification = crate::plugin_packages::validate_package(&root);
+        let verified = verification.as_ref().is_ok_and(|p| package_matches_record(p, &root, plugin));
+        // Do not traverse, read or expose unreviewed external contributions.
+        if plugin.integrated && !verified {
+            let detail = match verification {
+                Ok(_) => "Local plugin files changed. Review local changes before using this plugin again.".to_string(),
+                Err(error) => format!("Local plugin folder is unavailable or invalid: {error}"),
+            };
+            integration_issues.insert(id.clone(), crate::secret_sanitizer::redact_detected(&detail));
+            continue;
+        }
         let start = entries.len();
         if let Some(pointer) = &plugin.manifest.skills {
             if !plugin.manifest.skill_paths.is_empty() {
@@ -306,6 +342,7 @@ fn collect_entries(paths: &CodeDwellerPaths, state: &ExtensionState) -> CommandR
                     dirs.sort();
                     for dir in dirs {
                         let Some(local) = dir.file_name().and_then(|s| s.to_str()) else { continue };
+                        if matches!(local, ".git" | "node_modules" | ".code-dweller-data") { continue; }
                         if dir.join("SKILL.md").is_file() {
                             entries.push(skill_entry(&dir, local, "plugin", Some((id, plugin)), plugin.enabled));
                         }
@@ -363,8 +400,9 @@ impl ExtensionRegistry {
 
     fn snapshot_locked(&self, paths: &CodeDwellerPaths) -> CommandResult<RegistrySnapshot> {
         let mut state = load_state(paths)?;
-        let mut entries = collect_entries(paths, &state)?;
-        let serialized = serde_json::to_vec(&(&entries, &state.plugins, &state.excluded_skill_entries, &state.always_on, &state.hook_approvals, &state.package_generations))
+        let mut integration_issues = BTreeMap::new();
+        let mut entries = collect_entries(paths, &state, &mut integration_issues)?;
+        let serialized = serde_json::to_vec(&(&entries, &state.plugins, &integration_issues, &state.excluded_skill_entries, &state.always_on, &state.hook_approvals, &state.package_generations))
             .map_err(|e| error(e.to_string()))?;
         let fingerprint = digest(&serialized);
         if state.fingerprint != fingerprint {
@@ -373,7 +411,7 @@ impl ExtensionRegistry {
             save_state(paths, &state)?;
         }
         for entry in &mut entries { entry.registry_revision = state.registry_revision; }
-        Ok(RegistrySnapshot { registry_revision: state.registry_revision, entries, plugins: state.plugins, excluded_skill_entries: state.excluded_skill_entries, always_on: state.always_on })
+        Ok(RegistrySnapshot { registry_revision: state.registry_revision, entries, plugins: state.plugins, integration_issues, excluded_skill_entries: state.excluded_skill_entries, always_on: state.always_on })
     }
 
     pub(crate) fn publish(&self, app: &AppHandle, paths: &CodeDwellerPaths) -> CommandResult<RegistrySnapshot> {
@@ -404,15 +442,14 @@ impl ExtensionRegistry {
         let package_path = package_root(paths, &state, plugin_id, plugin)?;
         let validated = crate::plugin_packages::validate_package(&package_path)
             .map_err(error)?;
-        if !validated.errors.is_empty() || validated.digest != plugin.digest
-            || !crate::plugin_packages::manifest_matches_record(&validated, &plugin.manifest) {
+        if !package_matches_record(&validated, &package_path, plugin) {
             return Err(error("installed plugin content differs from its pinned revision"));
         }
         // Compare against a registry snapshot with the exclusion temporarily
         // absent to prove the exact id belongs to this plugin and is a skill.
         let mut probe = state.clone();
         probe.excluded_skill_entries.remove(id);
-        if !collect_entries(paths, &probe)?.iter().any(|entry|
+        if !collect_entries(paths, &probe, &mut BTreeMap::new())?.iter().any(|entry|
             entry.id == id && entry.kind == "skill" && entry.owner_plugin_id.as_deref() == Some(plugin_id) && entry.valid) {
             return Err(error("skill is not a valid contribution of this installed plugin"));
         }
@@ -609,7 +646,7 @@ pub(crate) fn always_on_hooks(paths: &CodeDwellerPaths, session: Option<&str>) -
         if !crate::plugin_packages::valid_plugin_id(&declaration.skill) { return Err(error("always-on skill ID is invalid")); }
         let root = package_root(paths, &state, id, record)?;
         let package = crate::plugin_packages::validate_package(&root).map_err(error)?;
-        if package.digest != record.digest || !package.errors.is_empty() {
+        if !package_matches_record(&package, &root, record) {
             return Err(error(format!("always-on package {id} changed; inspect it before enabling")));
         }
         let pointer = record.manifest.skills.as_deref().ok_or_else(|| error("always-on skill root is missing"))?;
@@ -697,7 +734,7 @@ mod tests {
         let mut state = ExtensionState::default();
         state.plugins.insert("selectable".into(), PluginRecord {
             manifest: package.manifest, source_uri: "local".into(),
-            source_revision: None, digest: original_digest.clone(),
+            integrated: false, source_revision: None, digest: original_digest.clone(),
             enabled: true, diagnostics: vec![],
         });
         save_state(&paths, &state).unwrap();
@@ -734,7 +771,7 @@ mod tests {
         assert!(validated.errors.is_empty(), "{:?}", validated.errors);
         let mut state = ExtensionState::default();
         state.plugins.insert("nested-import".into(), PluginRecord {
-            manifest: validated.manifest, source_uri: "local".into(), source_revision: None,
+            manifest: validated.manifest, source_uri: "local".into(), integrated: false, source_revision: None,
             digest: validated.digest, enabled: true, diagnostics: vec![],
         });
         save_state(&paths, &state).unwrap();
@@ -767,7 +804,7 @@ mod tests {
         state.plugins.insert("hook-plugin".into(), PluginRecord {
             manifest: validated.manifest, digest: validated.digest,
             enabled: true, source_uri: root.to_string_lossy().to_string(),
-            source_revision: None, diagnostics: Vec::new(),
+            integrated: false, source_revision: None, diagnostics: Vec::new(),
         });
         let review = installed_hook_reviews(&paths, &state, "hook-plugin").unwrap();
         assert_eq!(review.len(), 1);
@@ -805,14 +842,14 @@ mod tests {
     }
 
     #[test]
-    fn supporting_file_read_refuses_traversal_and_caps_entry_size() {
+    fn supporting_file_read_refuses_traversal_but_accepts_large_entries() {
         let root = tempfile::tempdir().unwrap();
         fs::create_dir(root.path().join("package")).unwrap();
         fs::write(root.path().join("secret.md"), "secret").unwrap();
         let package = root.path().join("package");
         assert!(safe_file(&package, &package.join("../secret.md")).is_err());
         fs::write(package.join("large.md"), vec![b'x'; 256 * 1024 + 1]).unwrap();
-        assert!(safe_file(&package, &package.join("large.md")).is_err());
+        assert_eq!(safe_file(&package, &package.join("large.md")).unwrap().len(), 256 * 1024 + 1);
     }
 
     #[test]
@@ -844,7 +881,7 @@ mod tests {
         fs::write(&file, "---\nname: example\ndescription: Plugin example\n---\nOriginal instructions").unwrap();
         let validated = crate::plugin_packages::validate_package(&package).unwrap();
         let mut state = ExtensionState::default();
-        state.plugins.insert("example-plugin".into(), PluginRecord { manifest: validated.manifest, source_uri: "local".into(), source_revision: None, digest: validated.digest, enabled: true, diagnostics: vec![] });
+        state.plugins.insert("example-plugin".into(), PluginRecord { manifest: validated.manifest, source_uri: "local".into(), integrated: false, source_revision: None, digest: validated.digest, enabled: true, diagnostics: vec![] });
         save_state(&paths, &state).unwrap();
         let registry = ExtensionRegistry::default();
         let input = SkillInvokeInput { id: "example-plugin:example".into(), args: None, session_id: "session".into(), invocation_id: None, explicit: false };

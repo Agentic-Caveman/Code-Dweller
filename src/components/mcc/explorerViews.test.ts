@@ -1,5 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import {
+  companionLabel,
+  downloadChoices,
   downloadJobsFor,
   groupRepoFiles,
   fitVerdict,
@@ -157,6 +159,13 @@ describe("what happens if you download this", () => {
     expect(fitVerdict(200 * GB, VRAM_32GB)).toBe("over");
   });
 
+  test("adaptive estimates can use actual free VRAM without an artificial reserve", () => {
+    const gpu = [{ index: 0, name: "GPU", vramTotalMb: 8192, vramUsedMb: 0, vramFreeMb: 8192 }];
+    const weights = 7 * 1024 ** 3;
+    expect(fitVerdict(weights, gpu)).toBe("partial");
+    expect(fitVerdict(weights, gpu, null, 0, 0)).toBe("full");
+  });
+
   test("with no detected GPU nothing is promised", () => {
     expect(fitVerdict(4 * GB, 0)).toBe("partial");
   });
@@ -193,6 +202,65 @@ describe("what happens if you download this", () => {
 });
 
 describe("one choice, every file it implies", () => {
+  test("the actual Inkling DFlash2 draft repository exposes its BF16 download", () => {
+    const filename = "Inkling-2-Mini-DFlash2-Draft-BF16.gguf";
+    const size = 1_002_166_976;
+    const files = groupRepoFiles([repoFile(filename, size)]);
+    expect(quantChoices(files, VRAM_32GB)).toEqual([]);
+    const choices = downloadChoices(files, VRAM_32GB);
+    expect(choices).toHaveLength(1);
+    expect(choices[0]).toMatchObject({ file: { path: filename, quantization: "BF16", sizeBytes: size, role: "auxiliary" }, verdict: "unverified", recommended: false });
+    expect(companionLabel(choices[0].file)).toBe("Speculative draft");
+    const repo = result({ hfRepo: "ufrik/Inkling-2-Mini-Dflash2-GGUF" });
+    expect(downloadJobsFor(repo, choices[0].file, null)).toEqual([{
+      downloadId: `${repo.id}:${filename}`, hfRepo: repo.hfRepo, modelName: repo.name,
+      quantization: "BF16", filename, sizeBytes: size,
+    }]);
+  });
+
+  test("mixed repositories expose every companion without changing main-weight recommendations", () => {
+    const files = groupRepoFiles([
+      repoFile("Model-MTP-Q4_K_M.gguf", 20 * GB),
+      repoFile("mtp/Model-Q8_0.gguf", GB),
+      repoFile("DFlash2-Model-BF16.gguf", GB),
+      repoFile("dspark-Model-Q4_0.gguf", GB),
+      repoFile("mmproj-F16.gguf", 2 * GB),
+      repoFile("Model-tokenizer.gguf", 5000),
+      repoFile("imatrix.gguf", 10000),
+    ]);
+    const choices = downloadChoices(files, VRAM_32GB, null, 2 * GB);
+    expect(choices).toHaveLength(7);
+    expect(choices[0].file.name).toBe("Model-MTP-Q4_K_M.gguf");
+    expect(choices.filter((choice) => choice.recommended).map((choice) => choice.file.name)).toEqual(["Model-MTP-Q4_K_M.gguf"]);
+    expect(choices.slice(1).every((choice) => choice.verdict === "unverified" && !choice.recommended)).toBe(true);
+    expect(choices.slice(1).map((choice) => companionLabel(choice.file)).sort()).toEqual([
+      "Auxiliary GGUF", "Auxiliary GGUF", "Speculative draft", "Speculative draft", "Speculative draft", "Vision projector",
+    ]);
+    const projector = projectorFor(files);
+    for (const choice of choices.slice(1)) {
+      expect(downloadJobsFor(result({ vision: true }), choice.file, projector).map((job) => job.filename)).toEqual(choice.file.parts);
+    }
+    expect(downloadJobsFor(result({ vision: true }), choices[0].file, projector).map((job) => job.filename)).toEqual([
+      "Model-MTP-Q4_K_M.gguf", "mmproj-F16.gguf",
+    ]);
+  });
+
+  test("projector-only and split draft repositories remain downloadable", () => {
+    const projector = downloadChoices(groupRepoFiles([repoFile("mmproj-F16.gguf", GB)]), VRAM_32GB);
+    expect(projector).toHaveLength(1);
+    expect(companionLabel(projector[0].file)).toBe("Vision projector");
+    const choices = downloadChoices(groupRepoFiles([
+      repoFile("draft/Model-BF16-00002-of-00002.gguf", GB),
+      repoFile("draft/Model-BF16-00001-of-00002.gguf", GB),
+    ]), VRAM_32GB);
+    expect(choices).toHaveLength(1);
+    expect(companionLabel(choices[0].file)).toBe("Speculative draft");
+    expect(downloadJobsFor(result(), choices[0].file, null).map((job) => job.filename)).toEqual([
+      "draft/Model-BF16-00001-of-00002.gguf", "draft/Model-BF16-00002-of-00002.gguf",
+    ]);
+    expect(downloadChoices([], VRAM_32GB)).toEqual([]);
+  });
+
   test("a split quant downloads every part, in order", () => {
     const jobs = downloadJobsFor(
       result(),

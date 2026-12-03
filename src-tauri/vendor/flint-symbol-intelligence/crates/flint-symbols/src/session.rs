@@ -8,7 +8,7 @@ use crate::host::{
     SymbolProcessSupervisor, SymbolWorkspaceReader,
 };
 use crate::limits::{
-    INITIALIZE_TIMEOUT, MAX_CONCURRENT_READS, MAX_QUEUED_REQUESTS, SPAWN_TIMEOUT,
+    INDEXING_WAIT_TIMEOUT, INITIALIZE_TIMEOUT, MAX_CONCURRENT_READS, MAX_QUEUED_REQUESTS, SPAWN_TIMEOUT,
     STDERR_RING_BYTES,
 };
 use crate::{LanguageKey, SymbolError, SymbolErrorCode, SymbolSteerKind};
@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 use tokio::sync::Semaphore;
-use tokio::sync::mpsc;
+use tokio::sync::watch;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -73,8 +73,8 @@ impl SessionStateMachine {
                 | (S::Starting, S::Initializing | S::Crashed | S::Stopping)
                 | (S::Initializing, S::Indexing | S::Degraded | S::Crashed | S::Stopping)
                 | (S::Indexing, S::Ready | S::Degraded | S::Crashed | S::Stopping)
-                | (S::Ready, S::Degraded | S::Crashed | S::Stopping)
-                | (S::Degraded, S::Ready | S::Crashed | S::Stopping)
+                | (S::Ready, S::Indexing | S::Degraded | S::Crashed | S::Stopping)
+                | (S::Degraded, S::Indexing | S::Ready | S::Crashed | S::Stopping)
                 | (S::Crashed, S::Starting | S::Stopping)
                 | (S::Stopping, S::Stopped)
                 | (S::Stopped, S::Disabled | S::Starting)
@@ -180,6 +180,7 @@ pub struct SessionServices {
 pub struct SessionTimeouts {
     pub spawn: Duration,
     pub initialize: Duration,
+    pub indexing_wait: Duration,
     pub shutdown_request: Duration,
     pub exit_wait: Duration,
 }
@@ -189,6 +190,7 @@ impl Default for SessionTimeouts {
         Self {
             spawn: SPAWN_TIMEOUT,
             initialize: INITIALIZE_TIMEOUT,
+            indexing_wait: INDEXING_WAIT_TIMEOUT,
             shutdown_request: Duration::from_secs(5),
             exit_wait: Duration::from_secs(2),
         }
@@ -200,6 +202,7 @@ impl SessionTimeouts {
         Self {
             spawn: Duration::from_secs(2),
             initialize: Duration::from_secs(2),
+            indexing_wait: Duration::from_secs(2),
             shutdown_request: Duration::from_secs(2),
             exit_wait: Duration::from_secs(2),
         }
@@ -214,6 +217,48 @@ struct OpenDocument {
     version: i32,
 }
 
+// Reduce readiness notifications on the reader task, before any waiter can
+// miss them. Keep only adapter-owned state, not an unbounded queue of logs.
+#[derive(Clone, Default)]
+struct Readiness {
+    workspace_ready: bool,
+    rust_health_error: bool,
+    typescript_loading_token: Option<Value>,
+    typescript_project_loaded: bool,
+    identities: Vec<Option<bool>>,
+    progress_events: u64,
+}
+
+impl Readiness {
+    fn observe(&mut self, language: LanguageKey, component: &str, expectations: &[ExpectedNotification], method: &str, params: &Value) -> bool {
+        let mut changed = false;
+        for (expectation, observed) in expectations.iter().zip(self.identities.iter_mut()) {
+            if observed.is_none() && method == expectation.method {
+                *observed = Some(expectation.matches(method, params));
+                changed = true;
+            }
+        }
+        if language == LanguageKey::Rust && method == "experimental/serverStatus" {
+            self.rust_health_error = params.get("health").and_then(Value::as_str) == Some("error");
+            self.workspace_ready = rust_analyzer_indexed(method, params) && !self.rust_health_error;
+            changed = true;
+        } else if component == "pyright" && pyright_workspace_loaded(method, params) {
+            self.workspace_ready = true;
+            changed = true;
+        }
+        if language == LanguageKey::TypeScript {
+            let before = (self.typescript_loading_token.clone(), self.typescript_project_loaded);
+            advance_typescript_loading(&mut self.typescript_loading_token, &mut self.typescript_project_loaded, method, params);
+            changed |= before != (self.typescript_loading_token.clone(), self.typescript_project_loaded);
+        }
+        if method == "$/progress" {
+            self.progress_events = self.progress_events.saturating_add(1);
+            changed = true;
+        }
+        changed
+    }
+}
+
 pub struct LanguageSession {
     config: LanguageSessionConfig,
     services: SessionServices,
@@ -224,9 +269,8 @@ pub struct LanguageSession {
     epoch: u64,
     position_encoding: PositionEncoding,
     client: Option<LspClient<BoxRead, BoxWrite>>,
-    notifications: mpsc::Receiver<(String, Value)>,
-    typescript_loading_token: Option<Value>,
-    typescript_project_loaded: bool,
+    readiness: watch::Receiver<Readiness>,
+    readiness_gaps: Vec<String>,
     control: Arc<dyn SymbolProcessControl>,
     stderr_task: tokio::task::JoinHandle<Vec<u8>>,
     documents: BTreeMap<PathBuf, OpenDocument>,
@@ -298,7 +342,14 @@ impl LanguageSession {
             control,
         } = spawned;
         let stderr_task = tokio::spawn(read_stderr_ring(stderr));
-        let (notification_tx, notification_rx) = mpsc::channel::<(String, Value)>(32);
+        let component = config.server_identity.component_id.clone();
+        let language = config.language;
+        let expectations = config.expected_notifications.clone();
+        let (readiness_tx, readiness_rx) = watch::channel(Readiness {
+            workspace_ready: language != LanguageKey::Rust && component != "pyright",
+            identities: vec![None; expectations.len()],
+            ..Readiness::default()
+        });
         let configuration = config.server_configuration.clone();
         let workspace_folders = config.workspace_folders.clone();
         let hooks = ClientHooks::new(
@@ -306,7 +357,7 @@ impl LanguageSession {
             Arc::new(move || workspace_folders.clone()),
         )
         .with_notification_handler(Arc::new(move |method, params| {
-            let _ = notification_tx.try_send((method.to_string(), params.clone()));
+            readiness_tx.send_if_modified(|state| state.observe(language, &component, &expectations, method, params));
         }));
         let client = LspClient::start(stdout, stdin, hooks);
         let mut session = Self {
@@ -319,9 +370,8 @@ impl LanguageSession {
             epoch: 0,
             position_encoding: PositionEncoding::Utf16,
             client: Some(client),
-            notifications: notification_rx,
-            typescript_loading_token: None,
-            typescript_project_loaded: false,
+            readiness: readiness_rx,
+            readiness_gaps: Vec::new(),
             control,
             stderr_task,
             documents: BTreeMap::new(),
@@ -332,7 +382,6 @@ impl LanguageSession {
         };
         session.transition(LanguageSessionState::Initializing, "process spawned").await?;
 
-        let initialize_deadline = tokio::time::Instant::now() + session.timeouts.initialize;
         let response = session
             .client()
             .request_with_cancellation(
@@ -387,55 +436,20 @@ impl LanguageSession {
         if let Err(error) = session.client().notify("initialized", json!({})).await {
             return Err(session.initialization_failure(error).await);
         }
-        if session.config.language == LanguageKey::Rust {
-            // rust-analyzer acknowledges initialize before its Cargo graph is indexed.
-            let indexed = tokio::time::timeout_at(initialize_deadline, async {
-                while let Some((method, params)) = session.notifications.recv().await {
-                    if rust_analyzer_indexed(&method, &params) {
-                        return true;
-                    }
+        // Identity checks remain mandatory and bounded. Observe them together
+        // so out-of-order notifications cannot be consumed by another check.
+        let mut identities = session.readiness.clone();
+        let _ = tokio::time::timeout(session.timeouts.initialize, async {
+            loop {
+                if identities.borrow_and_update().identities.iter().all(Option::is_some) {
+                    break;
                 }
-                false
-            }).await.unwrap_or(false);
-            if !indexed {
-                let error = SymbolError::new(SymbolErrorCode::ServerInitializationFailed,
-                    "Rust Analyzer did not report completed project indexing");
-                return Err(session.initialization_failure(error).await);
+                if identities.changed().await.is_err() { break; }
             }
-        }
-        if session.config.server_identity.component_id == "pyright" {
-            // Pyright's workspace/symbol does not await workspace initialization:
-            // it silently skips uninitialized workspaces. Its pinned source-scan
-            // completion notification is the readiness barrier, not an empty
-            // symbol response, a sleep, or a retry. Preserve the startup deadline.
-            let loaded = tokio::time::timeout_at(initialize_deadline, async {
-                while let Some((method, params)) = session.notifications.recv().await {
-                    if pyright_workspace_loaded(&method, &params) {
-                        return true;
-                    }
-                }
-                false
-            }).await.unwrap_or(false);
-            if !loaded {
-                let error = SymbolError::new(
-                    SymbolErrorCode::ServerInitializationFailed,
-                    "Pyright did not report workspace source-scan completion",
-                );
-                return Err(session.initialization_failure(error).await);
-            }
-        }
-        for expectation in session.config.expected_notifications.clone() {
-            let matched = tokio::time::timeout(session.timeouts.initialize, async {
-                while let Some((method, params)) = session.notifications.recv().await {
-                    session.record_typescript_loading(&method, &params);
-                    if method == expectation.method {
-                        return expectation.matches(&method, &params);
-                    }
-                }
-                false
-            })
-            .await
-            .unwrap_or(false);
+        }).await;
+        let observed = identities.borrow().identities.clone();
+        for (expectation, matched) in session.config.expected_notifications.clone().into_iter().zip(observed) {
+            let matched = matched == Some(true);
             if !matched && expectation.required {
                 let error = SymbolError::new(
                     SymbolErrorCode::ServerInitializationFailed,
@@ -449,14 +463,18 @@ impl LanguageSession {
         }
         gaps.sort();
         gaps.dedup();
+        session.readiness_gaps = gaps;
         session.transition(LanguageSessionState::Indexing, "initialized accepted").await?;
-        let ready_state = if gaps.is_empty() {
-            LanguageSessionState::Ready
-        } else {
-            LanguageSessionState::Degraded
-        };
-        session.transition(ready_state, if gaps.is_empty() { "ready" } else { "optional capability missing" }).await?;
-        session.record_evidence(if gaps.is_empty() { "ready" } else { "degraded" }, None, gaps, vec!["initialize".into()]).await;
+        // Indexing is not the initialize handshake. A bounded initial wait may
+        // expire while a healthy server is still working; retain ownership and
+        // gate semantic operations until the adapter confirms readiness.
+        match session.wait_for_readiness(false, session.timeouts.indexing_wait, &SymbolCancellation::new()).await {
+            Ok(()) => session.refresh_readiness().await?,
+            Err(error) if error.code == SymbolErrorCode::ServerBusy => {
+                session.record_evidence("indexing_pending", None, vec!["workspace_not_ready".into()], Vec::new()).await;
+            }
+            Err(error) => return Err(session.initialization_failure(error).await),
+        }
         Ok(session)
     }
 
@@ -465,7 +483,7 @@ impl LanguageSession {
         now_millis: u64,
         reason: &str,
     ) -> Result<Self, SymbolError> {
-        if matches!(self.state(), LanguageSessionState::Ready | LanguageSessionState::Degraded) {
+        if matches!(self.state(), LanguageSessionState::Ready | LanguageSessionState::Degraded | LanguageSessionState::Indexing) {
             self.transition(LanguageSessionState::Crashed, reason).await?;
         }
         if self.state() != LanguageSessionState::Crashed {
@@ -551,7 +569,7 @@ impl LanguageSession {
         params: Value,
         cancellation: SymbolCancellation,
     ) -> Result<Value, SymbolError> {
-        if !matches!(self.state(), LanguageSessionState::Ready | LanguageSessionState::Degraded) {
+        if !matches!(self.state(), LanguageSessionState::Ready | LanguageSessionState::Degraded | LanguageSessionState::Indexing) {
             return Err(SymbolError::new(SymbolErrorCode::ServerUnhealthy, "language session is not readable"));
         }
         let queue = match Arc::clone(&self.queue).try_acquire_owned() {
@@ -579,7 +597,12 @@ impl LanguageSession {
             self.record_evidence("request_cancelled", Some(error.code), Vec::new(), vec![method.into()]).await;
             return Err(error);
         }
-        let result = match self.client()
+        if let Err(error) = self.wait_for_readiness(false, self.timeouts.indexing_wait, &cancellation).await {
+            self.record_evidence("request_failed", Some(error.code), vec!["workspace_not_ready".into()], Vec::new()).await;
+            return Err(error);
+        }
+        let result = match self
+            .client()
             .request_with_cancellation(kind.default_timeout(), method, params, &cancellation)
             .await
         {
@@ -639,38 +662,79 @@ impl LanguageSession {
         Ok(())
     }
 
-    /// The TypeScript server can accept rename/references before tsserver has
-    /// loaded the importing files. Require its actual project-load completion.
-    pub(crate) async fn ensure_typescript_project_loaded(
-        &mut self, cancellation: &SymbolCancellation,
-    ) -> Result<(), SymbolError> {
-        if self.config.language != LanguageKey::TypeScript || self.typescript_project_loaded {
+    pub async fn refresh_readiness(&mut self) -> Result<(), SymbolError> {
+        if !matches!(self.state(), LanguageSessionState::Indexing | LanguageSessionState::Ready | LanguageSessionState::Degraded) {
             return Ok(());
         }
-        let deadline = tokio::time::Instant::now() + self.timeouts.initialize;
-        while !self.typescript_project_loaded {
-            tokio::select! {
-                _ = cancellation.cancelled() => return Err(SymbolError::new(
-                    SymbolErrorCode::RequestCancelled, "TypeScript project indexing cancelled")),
-                _ = tokio::time::sleep_until(deadline) => return Err(SymbolError::new(
-                    SymbolErrorCode::RequestTimedOut, "TypeScript project indexing did not finish; cross-file results cannot be trusted")),
-                notification = self.notifications.recv() => match notification {
-                    Some((method, params)) => self.record_typescript_loading(&method, &params),
-                    None => return Err(SymbolError::new(SymbolErrorCode::ServerUnhealthy,
-                        "TypeScript project loading notification stream closed")),
-                },
-            }
+        let workspace_ready = self.readiness.borrow().workspace_ready;
+        if self.readiness.has_changed().is_err() {
+            self.transition(LanguageSessionState::Crashed, "language server transport closed").await?;
+        } else if self.state() == LanguageSessionState::Indexing && workspace_ready {
+            let ready = self.readiness_gaps.is_empty();
+            self.transition(if ready { LanguageSessionState::Ready } else { LanguageSessionState::Degraded },
+                if ready { "ready" } else { "optional capability missing" }).await?;
+            self.record_evidence(if ready { "ready" } else { "degraded" }, None, self.readiness_gaps.clone(), vec!["initialize".into()]).await;
+        } else if self.state() != LanguageSessionState::Indexing && !workspace_ready {
+            self.transition(LanguageSessionState::Indexing, "server reports project indexing").await?;
         }
         Ok(())
     }
 
-    fn record_typescript_loading(&mut self, method: &str, params: &Value) {
-        if self.config.language == LanguageKey::TypeScript {
-            advance_typescript_loading(
-                &mut self.typescript_loading_token, &mut self.typescript_project_loaded,
-                method, params,
-            );
+    async fn wait_for_readiness(
+        &self,
+        typescript: bool,
+        budget: Duration,
+        cancellation: &SymbolCancellation,
+    ) -> Result<(), SymbolError> {
+        let mut readiness = self.readiness.clone();
+        let deadline = tokio::time::Instant::now() + budget;
+        loop {
+            if cancellation.is_cancelled() {
+                return Err(SymbolError::new(SymbolErrorCode::RequestCancelled, "project indexing wait cancelled"));
+            }
+            if readiness.has_changed().is_err() {
+                return Err(SymbolError::new(SymbolErrorCode::ServerCrashed, "language server transport closed while waiting for project readiness"));
+            }
+            {
+                let state = readiness.borrow_and_update();
+                if state.workspace_ready && (!typescript || state.typescript_project_loaded) {
+                    return Ok(());
+                }
+            }
+            tokio::select! {
+                _ = cancellation.cancelled() => return Err(SymbolError::new(SymbolErrorCode::RequestCancelled, "project indexing wait cancelled")),
+                _ = tokio::time::sleep_until(deadline) => {
+                    let state = readiness.borrow();
+                    return Err(SymbolError::new(SymbolErrorCode::ServerBusy, format!(
+                        "{} has not confirmed project readiness ({} progress notifications{}); session retained, retry when indexing completes",
+                        self.config.server_identity.component_id, state.progress_events,
+                        if state.rust_health_error { ", Rust Analyzer reports health=error" } else { "" }
+                    )).with_steer(SymbolSteerKind::RetrySymbolOperation));
+                }
+                changed = readiness.changed() => {
+                    if changed.is_err() {
+                        return Err(SymbolError::new(SymbolErrorCode::ServerCrashed, "language server transport closed while waiting for project readiness"));
+                    }
+                }
+            }
         }
+    }
+
+    pub(crate) async fn ensure_workspace_ready(&mut self, cancellation: &SymbolCancellation) -> Result<(), SymbolError> {
+        self.refresh_readiness().await?;
+        let result = self.wait_for_readiness(false, self.timeouts.indexing_wait, cancellation).await;
+        self.refresh_readiness().await?;
+        result
+    }
+
+    pub(crate) async fn ensure_typescript_project_loaded(
+        &mut self,
+        cancellation: &SymbolCancellation,
+    ) -> Result<(), SymbolError> {
+        if self.config.language != LanguageKey::TypeScript {
+            return Ok(());
+        }
+        self.wait_for_readiness(true, self.timeouts.indexing_wait, cancellation).await
     }
 
     pub async fn synchronize(&mut self, event: &WorkspaceMutationEventV2) -> Result<(), SymbolError> {
@@ -817,6 +881,8 @@ impl LanguageSession {
     async fn initialization_failure(&mut self, error: SymbolError) -> SymbolError {
         let _ = self.transition(LanguageSessionState::Crashed, "initialization failed").await;
         let _ = self.control.terminate().await;
+        self.client = None;
+        self.stderr_task.abort();
         self.record_evidence(
             "initialization_failed",
             Some(SymbolErrorCode::ServerInitializationFailed),

@@ -98,11 +98,13 @@ export interface InboxItem {
   itemId: string;
   kind: InputKind;
   sender: InboxItemSender;
-  priority: "normal" | "now";
+  priority: "normal" | "now" | "agent_interrupt";
   content: string;
   /** The transcript message this item corresponds to. Human input is already
    * rendered at the tail, so the UI must not draw a second bubble for it. */
   messageId?: string | null;
+  pausedResume?: { correction: boolean } | null;
+  reportIds?: string[];
   createdAtMs: number;
   state: {
     state: "pending" | "queued_to_request" | "consumed" | "undeliverable";
@@ -192,10 +194,11 @@ export function listenSessionInboxChanged(
   });
 }
 
-export async function fetchUnreadInput(sessionId: string): Promise<InboxItem[]> {
+export async function fetchUnreadInput(sessionId: string, strict = false): Promise<InboxItem[]> {
   try {
     return await invoke<InboxItem[]>(SESSION_COMMANDS.unreadInput, { sessionId });
-  } catch {
+  } catch (error) {
+    if (strict) throw error;
     return [];
   }
 }

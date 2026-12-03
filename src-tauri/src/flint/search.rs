@@ -15,7 +15,7 @@
 //!   so repeated searches return identical results and a bounded result set is
 //!   a stable prefix rather than an accident of filesystem layout.
 
-use std::path::{Path, PathBuf};
+use std::{ffi::OsString, fs::File, path::{Path, PathBuf}, sync::Arc};
 
 use super::error::FlintError;
 use super::io::FlintIo;
@@ -354,8 +354,10 @@ pub(crate) fn collect_targets(
     for entry in entries {
         let child = absolute.join(&entry);
         let child_display = join_display_path(&display, &entry);
-        let Ok(metadata) = io.metadata(&child) else {
-            continue;
+        let metadata = match io.metadata(&child) {
+            Ok(metadata) => metadata,
+            Err(error) if error.read_authority_unavailable => return Err(error),
+            Err(_) => continue,
         };
         if metadata.is_dir() {
             if !excluded.iter().any(|name| *name == entry) {
@@ -366,6 +368,253 @@ pub(crate) fn collect_targets(
         out.push(SearchTarget { path: child, display: child_display });
     }
     Ok(())
+}
+
+/// Native search discovers the next candidate only when the scanner needs it.
+/// The directory enumeration supplies ordinary entry types; reparse entries
+/// still require verified metadata, and every file read is independently
+/// authorized against its opened handle. No authority is cached here.
+struct SearchWalk<'a, 'h> {
+    io: &'a FlintIo<'h>,
+    excluded: &'a [String],
+    resume: Option<&'a SearchCursor>,
+    stack: Vec<(String, Arc<File>, std::vec::IntoIter<super::io::FlintDirEntry>)>,
+    single: Option<SearchTarget>,
+    skips: Vec<SearchSkip>,
+}
+
+// The walk sorts names at each level, not complete path strings. In
+// particular, a/child is visited before a.txt. Compare components so a
+// continuation cannot silently skip that sibling (or re-read the subtree).
+fn walk_order(left: &str, right: &str) -> std::cmp::Ordering {
+    left.split('/').cmp(right.split('/'))
+}
+
+impl<'a, 'h> SearchWalk<'a, 'h> {
+    fn new(io: &'a FlintIo<'h>, root: &Path, display: &str, excluded: &'a [String], resume: Option<&'a SearchCursor>) -> Result<Self, FlintError> {
+        let mut walk = Self { io, excluded, resume, stack: Vec::new(), single: None, skips: Vec::new() };
+        let is_file = match io.metadata(root) {
+            Ok(meta) => meta.is_file(),
+            Err(error) if error.read_authority_unavailable => return Err(error),
+            Err(_) => false,
+        };
+        if is_file {
+            walk.single = Some(SearchTarget { path: root.to_path_buf(), display: display.to_string() });
+        } else {
+            walk.push_directory(root, display.to_string(), None)?;
+        }
+        Ok(walk)
+    }
+
+    fn push_directory(&mut self, path: &Path, display: String, parent: Option<(&File, &std::ffi::OsStr)>) -> Result<(), FlintError> {
+        let (directory, mut entries) = self.io.open_search_directory(path, parent)?;
+        entries.retain(|entry| entry.followable());
+        entries.sort_by_cached_key(|entry| entry.file_name().to_string_lossy().into_owned());
+        self.stack.push((display, directory, entries.into_iter()));
+        Ok(())
+    }
+
+    fn eligible(&self, display: &str) -> bool {
+        self.resume.is_none_or(|cursor| walk_order(display, &cursor.path).is_gt()
+            || (display == cursor.path && cursor.line != usize::MAX))
+    }
+
+    fn next_target(&mut self) -> Result<Option<(SearchTarget, Option<(Arc<File>, OsString)>)>, FlintError> {
+        if let Some(target) = self.single.take() {
+            return Ok(self.eligible(&target.display).then_some((target, None)));
+        }
+        while let Some((parent, directory, entries)) = self.stack.last_mut() {
+            self.io.assert_within_deadline_public()?;
+            let Some(entry) = entries.next() else { self.stack.pop(); continue };
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let display = join_display_path(parent, &name);
+            let path = entry.path();
+            let parent_handle = (!entry.is_reparse()).then(|| (Arc::clone(directory), entry.file_name()));
+            let is_dir = if entry.is_reparse() {
+                match self.io.metadata(&path) {
+                    Ok(meta) => meta.is_dir(),
+                    Err(error) if error.read_authority_unavailable => return Err(error),
+                    Err(error) => {
+                        self.skips.push(SearchSkip { path: display, reason: error.message, class: SkipClass::MightMatch, size_bytes: None });
+                        continue;
+                    }
+                }
+            } else {
+                entry.is_dir()
+            };
+            if is_dir {
+                if self.excluded.iter().any(|excluded| excluded == &name) {
+                    continue;
+                }
+                // All descendants of this prefix sort before the resume file.
+                // Avoid opening a directory whose entire subtree is behind it.
+                let prefix = format!("{display}/");
+                if self.resume.is_some_and(|cursor| walk_order(&display, &cursor.path).is_lt() && !cursor.path.starts_with(&prefix)) {
+                    continue;
+                }
+                if let Err(error) = self.push_directory(&path, display.clone(), parent_handle.as_ref().map(|(handle, name)| (handle.as_ref(), name.as_os_str()))) {
+                    if error.read_authority_unavailable || error.code == super::error::FlintErrorCode::TimedOut { return Err(error); }
+                    self.skips.push(SearchSkip { path: display, reason: error.message, class: SkipClass::MightMatch, size_bytes: None });
+                }
+            } else if self.eligible(&display) {
+                return Ok(Some((SearchTarget { path, display }, parent_handle)));
+            }
+        }
+        Ok(None)
+    }
+}
+
+type SearchParent = Option<(Arc<File>, OsString)>;
+
+enum SearchInput {
+    Unopened(SearchParent),
+    Scanned(u64, FileOutcome),
+    Skipped(String),
+}
+
+enum CandidateFailure {
+    Fatal(FlintError),
+    Skip(String),
+}
+
+fn prepare_search_file(io: &FlintIo<'_>, target: &SearchTarget, parent: &SearchParent) -> Result<(File, u64), CandidateFailure> {
+    let file = io.open_search_file(&target.path, parent.as_ref().map(|(handle, name)| (handle.as_ref(), name.as_os_str())))
+        .map_err(|error| if error.read_authority_unavailable { CandidateFailure::Fatal(error) } else { CandidateFailure::Skip(error.message) })?;
+    match file.metadata() {
+        Ok(meta) if meta.is_file() => Ok((file, meta.len())),
+        Ok(_) => Err(CandidateFailure::Skip("Search target is no longer a regular file".to_string())),
+        Err(error) => Err(CandidateFailure::Skip(error.to_string())),
+    }
+}
+
+// The coordinator alone admits files and reserves the existing file/byte
+// budget. Workers only match an already-authorized handle. Results are
+// consumed in traversal order, regardless of worker completion order.
+struct ScanJob {
+    target: SearchTarget,
+    file: Arc<File>,
+    reply: std::sync::mpsc::SyncSender<Option<FileOutcome>>,
+}
+
+enum PendingScanInput {
+    Ready(SearchInput),
+    Worker { size: u64, parent: SearchParent, file: Arc<File>, reply: std::sync::mpsc::Receiver<Option<FileOutcome>> },
+}
+
+struct PendingScan {
+    target: SearchTarget,
+    reserved_size: Option<u64>,
+    input: PendingScanInput,
+}
+
+struct OrderedScanPool {
+    sender: std::sync::mpsc::SyncSender<ScanJob>,
+    pending: std::collections::VecDeque<PendingScan>,
+    workers: usize,
+    reserved_files: u32,
+    reserved_bytes: u64,
+    done: bool,
+    fatal: Option<FlintError>,
+}
+
+impl OrderedScanPool {
+    fn new<'scope, 'env>(scope: &'scope std::thread::Scope<'scope, 'env>, io: &'scope FlintIo<'_>, pattern: &'scope regex::Regex, max_hits: usize) -> Option<Self> {
+        let count = (std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1) / 4).clamp(1, 4);
+        if count < 2 { return None; }
+        // Rendezvous: no queue of authorized-but-not-started file reads.
+        let (sender, receiver) = std::sync::mpsc::sync_channel::<ScanJob>(0);
+        let receiver = Arc::new(std::sync::Mutex::new(receiver));
+        let mut workers = 0;
+        for index in 0..count {
+            let receiver = Arc::clone(&receiver);
+            let spawned = std::thread::Builder::new().name(format!("search-match-{index}")).spawn_scoped(scope, move || {
+                loop {
+                    let job = {
+                        let receiver = receiver.lock().unwrap_or_else(|error| error.into_inner());
+                        receiver.recv()
+                    };
+                    let Ok(job) = job else { break; };
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        match_open_file(io, &job.target, job.file.as_ref(), pattern, false, Some(max_hits), 0, 0, 0, ContextSpec::NONE, BinaryPolicy::Skip)
+                    })).ok();
+                    let _ = job.reply.send(result);
+                }
+            });
+            if spawned.is_err() { break; }
+            workers += 1;
+        }
+        drop(receiver);
+        if workers < 2 { return None; }
+        Some(Self { sender, pending: Default::default(), workers, reserved_files: 0, reserved_bytes: 0, done: false, fatal: None })
+    }
+
+    fn next(&mut self, walk: &mut SearchWalk<'_, '_>, caps: &SearchCaps, report: &SearchReport, pattern: &regex::Regex) -> Result<Option<(SearchTarget, SearchInput)>, FlintError> {
+        while !self.done && self.pending.len() < self.workers
+            && report.scanned_files.saturating_add(self.reserved_files) < caps.max_files
+            && report.walked_bytes.saturating_add(self.reserved_bytes) < caps.max_bytes
+            // Limit speculative result memory as well as the thread count.
+            && self.reserved_bytes < 4 * 1024 * 1024
+        {
+            let (target, parent) = match walk.next_target() {
+                Ok(Some(candidate)) => candidate,
+                Ok(None) => { self.done = true; break; }
+                Err(error) => { self.fatal = Some(error); self.done = true; break; }
+            };
+            let (file, size) = match prepare_search_file(walk.io, &target, &parent) {
+                Ok(prepared) => prepared,
+                Err(CandidateFailure::Fatal(error)) => { self.fatal = Some(error); self.done = true; break; }
+                Err(CandidateFailure::Skip(reason)) => {
+                    self.pending.push_back(PendingScan { target, reserved_size: None, input: PendingScanInput::Ready(SearchInput::Skipped(reason)) });
+                    continue;
+                }
+            };
+            self.reserved_files += 1;
+            self.reserved_bytes = self.reserved_bytes.saturating_add(size);
+            let (reply, response) = std::sync::mpsc::sync_channel(1);
+            let file = Arc::new(file);
+            let job = ScanJob { target: SearchTarget { path: target.path.clone(), display: target.display.clone() }, file: Arc::clone(&file), reply };
+            let input = match self.sender.send(job) {
+                Ok(()) => PendingScanInput::Worker { size, parent, file, reply: response },
+                Err(error) => {
+                    // Accelerator failed before reading: use the same already
+                    // verified handle and the original matcher synchronously.
+                    let outcome = match_open_file(walk.io, &target, error.0.file.as_ref(), pattern, false, Some(caps.max_matches.saturating_add(1)), 0, 0, 0, ContextSpec::NONE, BinaryPolicy::Skip);
+                    PendingScanInput::Ready(SearchInput::Scanned(size, outcome))
+                }
+            };
+            self.pending.push_back(PendingScan { target, reserved_size: Some(size), input });
+        }
+        if let Some(pending) = self.pending.pop_front() {
+            if let Some(size) = pending.reserved_size {
+                self.reserved_files -= 1;
+                self.reserved_bytes = self.reserved_bytes.saturating_sub(size);
+            }
+            let input = match pending.input {
+                PendingScanInput::Ready(input) => input,
+                PendingScanInput::Worker { size, parent, file, reply } => match reply.recv().ok().flatten() {
+                    Some(outcome) => SearchInput::Scanned(size, outcome),
+                    // Retain the verified object and its original budget
+                    // reservation when an accelerator fails. A retry must
+                    // not accidentally scan a replacement of a different size.
+                    None => {
+                        use std::io::{Seek, SeekFrom};
+                        let mut reader = file.as_ref();
+                        if reader.seek(SeekFrom::Start(0)).is_ok() {
+                            SearchInput::Scanned(size, match_open_file(walk.io, &pending.target, reader, pattern, false, Some(caps.max_matches.saturating_add(1)), 0, 0, 0, ContextSpec::NONE, BinaryPolicy::Skip))
+                        } else {
+                            SearchInput::Unopened(parent)
+                        }
+                    },
+                },
+            };
+            return Ok(Some((pending.target, input)));
+        }
+        if let Some(error) = self.fatal.take() { return Err(error); }
+        if self.done { return Ok(None); }
+        // The report loop still needs to know whether an eligible next file
+        // exists after reaching a cap, but must not authorize/open that file.
+        Ok(walk.next_target()?.map(|(target, parent)| (target, SearchInput::Unopened(parent))))
+    }
 }
 
 /// Match one file, streaming. A bounded caller stops accumulating hit bodies
@@ -383,30 +632,38 @@ pub(crate) fn match_file(
     spec: ContextSpec,
     binary: BinaryPolicy,
 ) -> FileOutcome {
-    use std::io::{BufReader, Read};
-
-    // The head probe is the CHEAP answer, and it is only cheap because it is
-    // also incomplete: a NUL past the first kilobyte is invisible to it. That
-    // is fine for a caller that only wants to skip binaries and wrong for one
-    // that has to report them, which is why `Report` does not use it.
-    if binary == BinaryPolicy::Skip {
-        let probe_file = match io.open_read(&target.path) {
-            Ok(file) => file,
-            Err(error) => return FileOutcome::Unreadable(error.message),
-        };
-        let mut probe_reader = BufReader::new(probe_file);
-        let mut probe = [0u8; 1024];
-        let read = probe_reader.read(&mut probe).unwrap_or(0);
-        if probe[..read].contains(&0) {
-            return FileOutcome::Binary { count: 0 };
-        }
-    }
-
     let file = match io.open_read(&target.path) {
         Ok(file) => file,
+        Err(error) if error.read_authority_unavailable => return FileOutcome::Interrupted(error),
         Err(error) => return FileOutcome::Unreadable(error.message),
     };
+    match_open_file(io, target, file, pattern, invert, max_hits, context_lines, start_after_line, skip_selected_hits, spec, binary)
+}
+
+fn match_open_file(
+    io: &FlintIo<'_>,
+    target: &SearchTarget,
+    file: impl std::io::Read,
+    pattern: &regex::Regex,
+    invert: bool,
+    max_hits: Option<usize>,
+    context_lines: usize,
+    start_after_line: usize,
+    skip_selected_hits: usize,
+    spec: ContextSpec,
+    binary: BinaryPolicy,
+) -> FileOutcome {
+    use std::io::{BufRead, BufReader};
     let mut reader = BufReader::new(file);
+    // Probe the same authorized handle and leave the buffer unconsumed, so
+    // classification and matching cannot refer to different file instances.
+    if binary == BinaryPolicy::Skip {
+        match reader.fill_buf() {
+            Ok(head) if head[..head.len().min(1024)].contains(&0) => return FileOutcome::Binary { count: 0 },
+            Ok(_) => {},
+            Err(error) => return FileOutcome::Unreadable(error.to_string()),
+        }
+    }
     let mut hits: Vec<SearchHit> = Vec::new();
     let mut count = 0usize;
     let mut match_lines: Vec<usize> = Vec::new();
@@ -427,9 +684,12 @@ pub(crate) fn match_file(
     let detect_binary = matches!(binary, BinaryPolicy::Report { .. });
     let exact_count = matches!(binary, BinaryPolicy::Report { exact_count: true });
     let mut is_binary = false;
+    let interruptible = io.has_active_interrupt_checks();
     loop {
-        if let Err(error) = io.assert_within_deadline_public() {
-            return FileOutcome::Interrupted(error);
+        if interruptible {
+            if let Err(error) = io.assert_within_deadline_public() {
+                return FileOutcome::Interrupted(error);
+            }
         }
         buffer.clear();
         match read_bounded_search_line(&mut reader, &mut buffer) {
@@ -443,8 +703,10 @@ pub(crate) fn match_file(
             }
             Err(error) => return FileOutcome::Unreadable(error.to_string()),
         }
-        if let Err(error) = io.assert_within_deadline_public() {
-            return FileOutcome::Interrupted(error);
+        if interruptible {
+            if let Err(error) = io.assert_within_deadline_public() {
+                return FileOutcome::Interrupted(error);
+            }
         }
         while matches!(buffer.last(), Some(b'\n') | Some(b'\r')) {
             buffer.pop();
@@ -461,19 +723,23 @@ pub(crate) fn match_file(
             context_out.clear();
             awaiting.clear();
         }
-        let line = String::from_utf8_lossy(&buffer).into_owned();
+        // Most lines are valid UTF-8 and do not match. Borrow them for the
+        // regex; allocate only for retained evidence, context or lossy text.
+        let line = String::from_utf8_lossy(&buffer);
         index += 1;
         // Feed any hit still collecting trailing context.
         awaiting.retain(|hit_index| {
             let hit = &mut hits[*hit_index];
             if hit.after.len() < context_lines {
-                hit.after.push(line.clone());
+                hit.after.push(line.to_string());
             }
             hit.after.len() < context_lines
         });
         let selected = index > start_after_line && (pattern.is_match(&line) != invert);
-        if let Err(error) = io.assert_within_deadline_public() {
-            return FileOutcome::Interrupted(error);
+        if interruptible {
+            if let Err(error) = io.assert_within_deadline_public() {
+                return FileOutcome::Interrupted(error);
+            }
         }
         if spec.wanted() {
             if selected {
@@ -491,7 +757,7 @@ pub(crate) fn match_file(
                 }
                 context_out.push(ContextLine {
                     line: index,
-                    text: line.clone(),
+                    text: line.to_string(),
                     is_match: true,
                 });
                 emitted_through = index;
@@ -499,13 +765,13 @@ pub(crate) fn match_file(
             } else if after_remaining > 0 {
                 context_out.push(ContextLine {
                     line: index,
-                    text: line.clone(),
+                    text: line.to_string(),
                     is_match: false,
                 });
                 emitted_through = index;
                 after_remaining -= 1;
             }
-            before_window.push_back((index, line.clone()));
+            before_window.push_back((index, line.to_string()));
             while before_window.len() > spec.before {
                 before_window.pop_front();
             }
@@ -536,7 +802,7 @@ pub(crate) fn match_file(
                 hits.push(SearchHit {
                     display: target.display.clone(),
                     line: index,
-                    text: line.clone(),
+                    text: line.to_string(),
                     before: window.iter().cloned().collect(),
                     after: Vec::new(),
                 });
@@ -546,7 +812,7 @@ pub(crate) fn match_file(
             }
         }
         if context_lines > 0 {
-            window.push_back(line);
+            window.push_back(line.into_owned());
             while window.len() > context_lines {
                 window.pop_front();
             }
@@ -638,29 +904,31 @@ pub(crate) fn search_tree(
     mode: SearchMode,
     presentation: SearchPresentation<'_>,
 ) -> Result<SearchReport, FlintError> {
+    search_tree_with_parallelism(host, root, display, pattern, excluded, caps, resume, context_lines, mode, presentation, true)
+}
+
+fn search_tree_with_parallelism(
+    host: &dyn super::host::FlintHost,
+    root: &Path,
+    display: &str,
+    pattern: &regex::Regex,
+    excluded: &[String],
+    caps: &SearchCaps,
+    resume: Option<&SearchCursor>,
+    context_lines: usize,
+    mode: SearchMode,
+    presentation: SearchPresentation<'_>,
+    parallel: bool,
+) -> Result<SearchReport, FlintError> {
     use super::io::EffectKind;
     let root = filesystem_path(root);
     let display = reusable_display_path(display);
     let io = FlintIo::with_execution_budget(host, None, None);
     io.authorize_tree(EffectKind::Read, &root);
 
-    let mut targets = Vec::new();
-    let single_file = io.metadata(&root).map(|meta| meta.is_file()).unwrap_or(false);
-    if single_file {
-        targets.push(SearchTarget { path: root.to_path_buf(), display: display.clone() });
-    } else {
-        collect_targets(&io, &root, &display, excluded, &mut targets)?;
-    }
+    let mut walk = SearchWalk::new(&io, &root, &display, excluded, resume)?;
 
-    // Resume: the walk order is sorted, so everything before the cursor's file
-    // was already returned on an earlier page.
-    if let Some(cursor) = resume {
-        targets.retain(|target| {
-            target.display.as_str() > cursor.path.as_str()
-                || (target.display == cursor.path && cursor.line != usize::MAX)
-        });
-    }
-
+    std::thread::scope(|scope| {
     let mut report = SearchReport {
         hits: Vec::new(),
         total_matches: 0,
@@ -684,7 +952,21 @@ pub(crate) fn search_tree(
     let mut matching_file_ordinal = 0usize;
     let mut position: Option<SearchCursor> = None;
     let mut page_cursor: Option<SearchCursor> = None;
-    for target in &targets {
+    // Only first-page representative matching has a per-file hit allowance
+    // independent of earlier file results. All other modes/continuations
+    // keep their established serial acquisition and pagination semantics.
+    let mut scan_pool = if parallel && representative && representative_after.is_none()
+        && resume.is_none() && context_lines == 0 && mode == SearchMode::Matches
+        && caps.match_cap_is_presentation_only && caps.max_files > 1 && walk.single.is_none() {
+        OrderedScanPool::new(scope, &io, pattern, caps.max_matches.saturating_add(1))
+    } else { None };
+    loop {
+        let candidate = if let Some(pool) = scan_pool.as_mut() {
+            pool.next(&mut walk, caps, &report, pattern)?
+        } else {
+            walk.next_target()?.map(|(target, parent)| (target, SearchInput::Unopened(parent)))
+        };
+        let Some((target, input)) = candidate else { break; };
         // Count mode reads everything: a total that stopped early is not a
         // total. Only the file and byte budgets still apply.
         if (!caps.match_cap_is_presentation_only
@@ -718,7 +1000,6 @@ pub(crate) fn search_tree(
         // therefore exhaust the entire 64MB allowance without a byte being
         // searched, ending the walk before it reached any real source — which
         // surfaced as `matchCount: 0`, indistinguishable from "no matches".
-        let size = io.metadata(&target.path).map(|meta| meta.len()).unwrap_or(0);
         let skip_selected_hits = if representative && mode == SearchMode::Matches {
             representative_after
                 .map(|cursor| first_hit_at_or_after_rank(file_ordinal, cursor.rank))
@@ -738,8 +1019,22 @@ pub(crate) fn search_tree(
                 }
             }
         };
-        match match_file(&io, target, pattern, false, remaining, context_lines, start_after, skip_selected_hits, ContextSpec::NONE, BinaryPolicy::Skip)
-        {
+        let (size, outcome) = match input {
+            SearchInput::Scanned(size, outcome) => (size, outcome),
+            SearchInput::Skipped(reason) => {
+                report.skips.push(SearchSkip { path: target.display.clone(), reason, class: SkipClass::MightMatch, size_bytes: None });
+                continue;
+            }
+            SearchInput::Unopened(parent) => match prepare_search_file(&io, &target, &parent) {
+                Ok((file, size)) => (size, match_open_file(&io, &target, file, pattern, false, remaining, context_lines, start_after, skip_selected_hits, ContextSpec::NONE, BinaryPolicy::Skip)),
+                Err(CandidateFailure::Fatal(error)) => return Err(error),
+                Err(CandidateFailure::Skip(reason)) => {
+                    report.skips.push(SearchSkip { path: target.display.clone(), reason, class: SkipClass::MightMatch, size_bytes: None });
+                    continue;
+                }
+            },
+        };
+        match outcome {
             FileOutcome::Text { hits, count, match_lines, context: _ } => {
                 // Paths mode returns one hit per file, so without this the only
                 // position a caller learns is where the scan happened to stop
@@ -860,20 +1155,11 @@ pub(crate) fn search_tree(
             }
         }
     }
-    // An acquisition cursor is only meaningful if there is more to read.
-    // Truncating on the very last file with nothing left behind it is complete.
+    report.skips.append(&mut walk.skips);
+    // The lazy walk only sets truncation when it finds another candidate after
+    // reaching the budget, or when a file itself has unreturned matches.
     if report.truncated {
-        let exhausted = position
-            .as_ref()
-            .is_some_and(|cursor| cursor.line == usize::MAX)
-            && targets
-                .last()
-                .is_some_and(|last| position.as_ref().is_some_and(|c| c.path == last.display));
-        if exhausted {
-            report.truncated = false;
-        } else {
-            report.next_cursor = position;
-        }
+        report.next_cursor = position;
     }
     if !representative
         && caps.match_cap_is_presentation_only
@@ -883,6 +1169,7 @@ pub(crate) fn search_tree(
         report.next_cursor = page_cursor;
     }
     Ok(report)
+    })
 }
 
 /// Compile a caller-supplied pattern. `literal` escapes it so a caller that
@@ -1134,6 +1421,134 @@ pub(crate) fn interpret_cursor(raw: Option<&str>) -> CursorArgument {
 mod tests {
     use super::*;
     use std::fs;
+
+    struct CountingReadHost {
+        inner: super::super::host::StandaloneHost,
+        checks: std::sync::Mutex<Vec<String>>,
+        denied: Option<String>,
+        authority_lost: Option<String>,
+    }
+
+    impl super::super::host::FlintHost for CountingReadHost {
+        fn path_identity(&self, path: &Path) -> String { self.inner.path_identity(path) }
+        fn normalize_path(&self, raw: &str) -> String { self.inner.normalize_path(raw) }
+        fn identity_within(&self, target: &str, root: &str) -> bool { self.inner.identity_within(target, root) }
+        fn authorize_egress(&self, _: &str, _: &str) -> Result<(), String> { Err("test host".into()) }
+        fn capability_request(&self, _: &super::super::host::CapabilityRequest) {}
+        fn disk_space(&self, path: &Path) -> Result<(u64, u64), String> { self.inner.disk_space(path) }
+        fn authorize_runtime_read(&self, _: &str, logical: &Path) -> std::io::Result<()> {
+            let path = reusable_display_path(&logical.to_string_lossy());
+            self.checks.lock().unwrap().push(path.clone());
+            if self.authority_lost.as_ref().is_some_and(|name| path.ends_with(name)) {
+                return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied,
+                    super::super::host::ReadAuthorityUnavailable("test owner authority lost".into())));
+            }
+            if self.denied.as_ref().is_some_and(|name| path.ends_with(name)) {
+                return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "test denied"));
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn native_search_opens_each_file_once_and_stops_before_later_tree() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        fs::create_dir_all(root.join("z-later/subtree")).unwrap();
+        fs::write(root.join("a.txt"), "needle first\n").unwrap();
+        fs::write(root.join("b.txt"), "needle second\n").unwrap();
+        fs::write(root.join("z-later/subtree/c.txt"), "needle later\n").unwrap();
+        let host = CountingReadHost { inner: super::super::host::StandaloneHost::new(), checks: Default::default(), denied: None, authority_lost: None };
+        let caps = SearchCaps { max_matches: 100, match_cap_is_presentation_only: true, max_files: 1, max_bytes: u64::MAX };
+        let result = search_tree(&host, &root, &root.to_string_lossy(), &compile("needle", true, false).unwrap(), &[], &caps, None, 0, SearchMode::Matches, SearchPresentation::Canonical).unwrap();
+        assert!(result.truncated && result.next_cursor.is_some());
+        assert_eq!(result.total_matches, 1);
+        let checks = host.checks.lock().unwrap();
+        assert_eq!(checks.iter().filter(|p| p.ends_with("/a.txt")).count(), 2, "pre-open and bound-handle checks remain; no repeated metadata/probe opens");
+        assert!(!checks.iter().any(|p| p.ends_with("/b.txt") || p.contains("/z-later")), "no authorization of unscanned later files");
+    }
+
+    #[test]
+    fn native_search_keeps_ignored_cave_visible_and_denials_explicit_across_pages() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        fs::create_dir_all(root.join("a")).unwrap();
+        fs::create_dir_all(root.join("the_cave")).unwrap();
+        fs::write(root.join(".gitignore"), "the_cave/\n").unwrap();
+        fs::write(root.join("a/child.txt"), "needle\n").unwrap();
+        fs::write(root.join("a.txt"), "needle\n").unwrap();
+        fs::write(root.join("the_cave/answer.txt"), "needle\n").unwrap();
+        fs::write(root.join("the_cave/denied.txt"), "needle\n").unwrap();
+        let host = CountingReadHost { inner: super::super::host::StandaloneHost::new(), checks: Default::default(), denied: Some("/denied.txt".into()), authority_lost: None };
+        let caps = SearchCaps { max_matches: 100, match_cap_is_presentation_only: true, max_files: 1, max_bytes: u64::MAX };
+        let pattern = compile("needle", true, false).unwrap();
+        let mut cursor = None;
+        let mut hits = Vec::new();
+        let mut denied = false;
+        for _ in 0..8 {
+            let result = search_tree(&host, &root, &root.to_string_lossy(), &pattern, &[], &caps, cursor.as_ref(), 0, SearchMode::Matches, SearchPresentation::Canonical).unwrap();
+            hits.extend(result.hits.iter().map(|hit| hit.display.clone()));
+            denied |= result.skips.iter().any(|skip| skip.path.ends_with("/denied.txt") && skip.class == SkipClass::MightMatch);
+            cursor = result.next_cursor;
+            if cursor.is_none() { break; }
+        }
+        assert!(cursor.is_none(), "continuation terminates");
+        assert_eq!(hits.len(), 3);
+        assert!(hits[0].ends_with("/a/child.txt"));
+        assert!(hits[1].ends_with("/a.txt"));
+        assert!(hits[2].ends_with("/the_cave/answer.txt"));
+        assert!(denied, "denied content must never become a match or a complete absence");
+    }
+
+    #[test]
+    fn native_search_stops_on_owner_wide_authority_loss() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        fs::write(root.join("a.txt"), "needle first\n").unwrap();
+        fs::write(root.join("b.txt"), "needle denied\n").unwrap();
+        for index in 0..512 {
+            fs::write(root.join(format!("z-{index:04}.txt")), "needle later\n").unwrap();
+        }
+        let host = CountingReadHost { inner: super::super::host::StandaloneHost::new(), checks: Default::default(), denied: None, authority_lost: Some("/b.txt".into()) };
+        let caps = SearchCaps { max_matches: 100, match_cap_is_presentation_only: true, max_files: 20_000, max_bytes: u64::MAX };
+        let result = search_tree(&host, &root, &root.to_string_lossy(), &compile("needle", true, false).unwrap(), &[], &caps, None, 0, SearchMode::Matches, SearchPresentation::Canonical);
+        let error = match result { Err(error) => error, Ok(_) => panic!("owner-wide loss must terminate search") };
+        assert!(error.read_authority_unavailable);
+        assert_eq!(error.code, super::super::error::FlintErrorCode::IoDenied);
+        let checks = host.checks.lock().unwrap();
+        assert_eq!(checks.iter().filter(|p| p.ends_with("/b.txt")).count(), 1);
+        assert!(!checks.iter().any(|p| p.contains("/z-")), "no remaining files attempted after loss of authority");
+    }
+
+    #[test]
+    fn parallel_search_matches_serial_results_and_budget_boundaries() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::create_dir_all(root.join("the_cave")).unwrap();
+        fs::write(root.join("a.bin"), b"\0needle\0").unwrap();
+        fs::write(root.join("b.txt"), "needle first\nneedle second\n").unwrap();
+        fs::write(root.join("c-denied.txt"), "needle denied\n").unwrap();
+        fs::write(root.join("d.txt"), "needle third\n").unwrap();
+        fs::write(root.join("sub/e.txt"), "needle fourth\n").unwrap();
+        fs::write(root.join("the_cave/f.txt"), "needle cave\n").unwrap();
+        let pattern = compile("needle", true, false).unwrap();
+        for (max_files, max_bytes) in [(20, u64::MAX), (2, u64::MAX), (20, 30), (20, 1)] {
+            let caps = SearchCaps { max_matches: 2, match_cap_is_presentation_only: true, max_files, max_bytes };
+            let run = |parallel| {
+                let host = CountingReadHost { inner: super::super::host::StandaloneHost::new(), checks: Default::default(), denied: Some("/c-denied.txt".into()), authority_lost: None };
+                let report = search_tree_with_parallelism(&host, &root, &root.to_string_lossy(), &pattern, &[], &caps, None, 0, SearchMode::Matches, SearchPresentation::Representative { after: None }, parallel).unwrap();
+                let hits = report.hits.iter().map(|hit| (hit.display.clone(), hit.line, hit.text.clone())).collect::<Vec<_>>();
+                let skips = report.skips.iter().map(|skip| (skip.path.clone(), skip.class, skip.size_bytes)).collect::<Vec<_>>();
+                let summary = (report.total_matches, report.scanned_files, report.walked_bytes, report.complete(), report.truncated, report.presentation_truncated, report.next_cursor, report.next_fair_cursor, hits, skips);
+                (summary, host.checks.into_inner().unwrap())
+            };
+            let (serial, serial_checks) = run(false);
+            let (parallel, parallel_checks) = run(true);
+            assert_eq!(serial, parallel, "file cap={max_files}, byte cap={max_bytes}");
+            assert_eq!(serial_checks, parallel_checks, "parallel scanning must not open extra files beyond the serial budget");
+        }
+    }
 
     #[test]
     fn canonical_search_result_is_reusable_for_read_and_search() {

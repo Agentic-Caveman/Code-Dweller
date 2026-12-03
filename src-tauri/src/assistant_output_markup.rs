@@ -22,6 +22,7 @@ pub(crate) struct AssistantOutputMarkupParser {
     in_think: bool,
     open_delimiter: String,
     close_delimiter: String,
+    profile_reasoning_tags: Vec<(String, String)>,
     active_reasoning_close_delimiter: String,
     assumed_reasoning_prefix: bool,
     in_fence: bool,
@@ -38,6 +39,9 @@ pub(crate) struct AssistantOutputMarkupParser {
     /// Accumulated tool-call markup across all chunks, for the caller to lift into
     /// the native transport once the pass completes.
     captured_tool_markup: String,
+    active_profile_pair: Option<(String, String)>,
+    observed_profile_pairs: Vec<((String, String), bool)>,
+    discovery_prefix: String,
 }
 
 impl Default for AssistantOutputMarkupParser {
@@ -55,11 +59,11 @@ impl AssistantOutputMarkupParser {
     ) -> Self {
         let mut parser =
             Self::with_reasoning_delimiters(open_delimiter, close_delimiter, starts_in_reasoning);
-        if let Some((open, close)) = profile_reasoning_tags.first() {
-            parser.open_delimiter = open.clone();
-            parser.close_delimiter = close.clone();
-            parser.active_reasoning_close_delimiter = close.clone();
-        }
+        // Learned delimiters are additive; never replace the template's
+        // authoritative pair, especially when generation begins in reasoning.
+        parser.profile_reasoning_tags = profile_reasoning_tags.iter()
+            .filter(|(open, close)| !open.is_empty() && !close.is_empty())
+            .cloned().collect();
         parser
     }
 
@@ -74,6 +78,7 @@ impl AssistantOutputMarkupParser {
             open_delimiter,
             active_reasoning_close_delimiter: close_delimiter.clone(),
             close_delimiter,
+            profile_reasoning_tags: Vec::new(),
             assumed_reasoning_prefix: starts_in_reasoning,
             in_fence: false,
             fence_marker: None,
@@ -86,6 +91,9 @@ impl AssistantOutputMarkupParser {
             tool_in_string: false,
             tool_escaped: false,
             captured_tool_markup: String::new(),
+            active_profile_pair: None,
+            observed_profile_pairs: Vec::new(),
+            discovery_prefix: String::new(),
         }
     }
 
@@ -99,6 +107,37 @@ impl AssistantOutputMarkupParser {
         !self.captured_tool_markup.trim().is_empty()
     }
 
+    pub(crate) fn unterminated_reasoning(&self) -> bool {
+        self.in_think
+    }
+
+    pub(crate) fn profile_outcomes(&self) -> Vec<((String, String), bool)> {
+        let mut outcomes = self.observed_profile_pairs.clone();
+        if let Some(pair) = &self.active_profile_pair {
+            outcomes.push((pair.clone(), false));
+        }
+        outcomes
+    }
+
+    /// Lexical discovery only. Matching tags are candidates, not ground truth.
+    /// Keep a bounded transient prefix; never persist the response itself.
+    pub(crate) fn discovered_prefix_pair(&self) -> Option<(String, String)> {
+        let prefix = self.discovery_prefix.trim_start();
+        let end = prefix.find('>')?;
+        let open = prefix.get(..=end)?;
+        let name = open.strip_prefix('<')?.strip_suffix('>')?;
+        let close = format!("</{name}>");
+        if !crate::parser_replay::valid_pair(open, &close) {
+            return None;
+        }
+        let rest = &prefix[end + 1..];
+        let close_at = rest.find(&close)?;
+        if rest[..close_at].trim().is_empty() || rest[close_at + close.len()..].trim().is_empty() {
+            return None;
+        }
+        Some((open.into(), close))
+    }
+
     pub(crate) fn observe_structured_reasoning(&mut self) {
         if self.assumed_reasoning_prefix && self.pending.is_empty() {
             self.in_think = false;
@@ -109,6 +148,12 @@ impl AssistantOutputMarkupParser {
     pub(crate) fn consume(&mut self, chunk: &str) -> AssistantOutputMarkupChunk {
         if chunk.is_empty() {
             return AssistantOutputMarkupChunk::default();
+        }
+        let room = 8192usize.saturating_sub(self.discovery_prefix.len());
+        if room > 0 {
+            let mut n = room.min(chunk.len());
+            while !chunk.is_char_boundary(n) { n -= 1; }
+            self.discovery_prefix.push_str(&chunk[..n]);
         }
         self.pending.push_str(chunk);
         self.drain(false)
@@ -123,8 +168,7 @@ impl AssistantOutputMarkupParser {
         let mut visible = String::new();
         let mut reasoning = String::new();
         let mut tool_markup = String::new();
-        let open_delimiter = self.open_delimiter.clone();
-        let close_delimiter = self.close_delimiter.clone();
+        let delimiters = reasoning_delimiters(&self.open_delimiter, &self.close_delimiter);
         while !self.pending.is_empty() {
             if self.in_think {
                 let active_close = self.active_reasoning_close_delimiter.clone();
@@ -134,6 +178,11 @@ impl AssistantOutputMarkupParser {
                     reasoning.push_str(&self.pending[..close_index]);
                     self.pending = self.pending[close_index + active_close.len()..].to_string();
                     self.in_think = false;
+                    if let Some(pair) = self.active_profile_pair.take() {
+                        if !self.observed_profile_pairs.contains(&(pair.clone(), true)) {
+                            self.observed_profile_pairs.push((pair, true));
+                        }
+                    }
                     self.assumed_reasoning_prefix = false;
                     self.suppress_leading_whitespace = !self.visible_non_whitespace;
                     continue;
@@ -208,9 +257,19 @@ impl AssistantOutputMarkupParser {
             // Earliest complete marker among think-open, stray think-close, and a
             // tag-wrapped tool-call open/close.
             let lower = self.pending.to_ascii_lowercase();
-            let reasoning_open =
-                find_reasoning_open_marker(&lower, &open_delimiter, &close_delimiter);
-            let reasoning_close = find_reasoning_close_marker(&lower, &close_delimiter);
+            // Learned tags are only eligible before visible prose. Never
+            // reinterpret tags in an answer, code fence, or tool payload.
+            let mut opens = delimiters.clone();
+            if !self.visible_non_whitespace {
+                for pair in &self.profile_reasoning_tags {
+                    if !opens.iter().any(|(open, _)| open.eq_ignore_ascii_case(&pair.0))
+                        && lower.trim_start().starts_with(&pair.0.to_ascii_lowercase()) {
+                        opens.push(pair.clone());
+                    }
+                }
+            }
+            let reasoning_open = find_reasoning_open_marker(&lower, &opens);
+            let reasoning_close = find_reasoning_close_marker(&lower, &delimiters);
             let tool = scan_tool_marker(&self.pending, final_chunk);
             let tool_idx = match tool {
                 ToolScan::OpenJson { start, .. } | ToolScan::Close { start, .. } => Some(start),
@@ -238,6 +297,10 @@ impl AssistantOutputMarkupParser {
                     let marker = reasoning_open.expect("reasoning open marker present");
                     self.pending = self.pending[pos + marker.open.len()..].to_string();
                     self.in_think = true;
+                    self.active_profile_pair = self.profile_reasoning_tags.iter().find(|pair|
+                        pair.0.eq_ignore_ascii_case(&marker.open) && pair.1.eq_ignore_ascii_case(&marker.close)
+                        && !delimiters.iter().any(|p| p.0.eq_ignore_ascii_case(&marker.open))
+                    ).cloned();
                     self.active_reasoning_close_delimiter = marker.close.to_string();
                     continue;
                 }
@@ -272,9 +335,17 @@ impl AssistantOutputMarkupParser {
             // think delimiter or a tool tag, then emit the safe prefix.
             let mut keep = 0usize;
             if !final_chunk {
-                for (open, close) in reasoning_delimiters(&open_delimiter, &close_delimiter) {
-                    keep = keep.max(longest_suffix_prefix_len(&self.pending, &open));
-                    keep = keep.max(longest_suffix_prefix_len(&self.pending, &close));
+                for (open, close) in &delimiters {
+                    keep = keep.max(longest_suffix_prefix_len(&self.pending, open));
+                    keep = keep.max(longest_suffix_prefix_len(&self.pending, close));
+                }
+                if !self.visible_non_whitespace {
+                    for (open, _) in &self.profile_reasoning_tags {
+                        if !self.pending.trim_start().is_empty() && self.pending.trim_start().len() <= open.len()
+                            && open.to_ascii_lowercase().starts_with(&self.pending.trim_start().to_ascii_lowercase()) {
+                            keep = keep.max(self.pending.len());
+                        }
+                    }
                 }
                 if let ToolScan::NeedMore { start } = tool {
                     keep = keep.max(self.pending.len() - start);
@@ -403,11 +474,9 @@ fn reasoning_delimiters(open: &str, close: &str) -> Vec<(String, String)> {
 
 fn find_reasoning_open_marker(
     lower_pending: &str,
-    open: &str,
-    close: &str,
+    delimiters: &[(String, String)],
 ) -> Option<ReasoningMarker> {
-    reasoning_delimiters(open, close)
-        .into_iter()
+    delimiters.iter().cloned()
         .filter_map(|(open, close)| {
             lower_pending
                 .find(&open.to_ascii_lowercase())
@@ -418,10 +487,9 @@ fn find_reasoning_open_marker(
 
 fn find_reasoning_close_marker(
     lower_pending: &str,
-    primary_close: &str,
+    delimiters: &[(String, String)],
 ) -> Option<ReasoningMarker> {
-    reasoning_delimiters("<think>", primary_close)
-        .into_iter()
+    delimiters.iter().cloned()
         .filter_map(|(open, close)| {
             lower_pending
                 .find(&close.to_ascii_lowercase())
@@ -809,6 +877,25 @@ mod tests {
         let parsed = parser.consume("Visible answer");
         assert_eq!(parsed.visible, "Visible answer");
         assert!(parsed.reasoning.is_empty());
+    }
+
+    #[test]
+    fn learned_delimiters_preserve_prefilled_template_and_all_qualified_pairs() {
+        let mut parser = AssistantOutputMarkupParser::with_profile_reasoning_tags(
+            "<template>".into(),
+            "</template>".into(),
+            true,
+            &[
+                ("<analysis>".into(), "</analysis>".into()),
+                ("<reflection>".into(), "</reflection>".into()),
+            ],
+        );
+        let prefix = parser.consume("template thought</template>");
+        assert_eq!(prefix.reasoning, "template thought");
+        assert_eq!(prefix.visible, "");
+        let second = parser.consume("<analysis>first</analysis><reflection>second</reflection>done");
+        assert_eq!(second.reasoning, "firstsecond");
+        assert_eq!(second.visible, "done");
     }
 
     #[test]

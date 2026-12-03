@@ -53,3 +53,74 @@ export const REHYPE_PLUGINS: RehypePlugin[] = [preserveFileCitations, ...Object.
     ] as RehypePlugin;
   },
 )];
+
+/** Model-card media is resolved before the existing sanitizer and URL hardener.
+ * Only the Explorer supplies a repository; chat and other Markdown stay unchanged.
+ */
+interface RepositoryMediaNode {
+  tagName?: string;
+  properties?: { src?: unknown; srcSet?: unknown; href?: unknown };
+  children?: RepositoryMediaNode[];
+}
+
+export function resolveHuggingFaceImageUrl(value: string, repo: string): string | undefined {
+  if (!/^[\w.-]+\/[\w.-]+$/.test(repo) || repo.split("/").some((part) => part === "." || part === "..")) return;
+  const input = value.trim();
+  if (!input || /[\\\u0000-\u001f\u007f]/.test(input)) return;
+  const base = `https://huggingface.co/${repo}/resolve/main/`;
+  try {
+    const url = new URL(input, base);
+    if (url.protocol !== "https:" || url.username || url.password) return;
+    // A repo-relative asset must remain within that repository's resolve path.
+    // Explicit HTTPS and hub-root links retain their normal web semantics.
+    if (!/^(?:https:|\/)/i.test(input) && !url.href.startsWith(base)) return;
+    return url.href;
+  } catch { return undefined; }
+}
+
+/** Resolve links as Hub pages, not as application-local file citations. */
+export function resolveHuggingFaceLinkUrl(value: string, repo: string): string | undefined {
+  if (!/^[\w.-]+\/[\w.-]+$/.test(repo) || repo.split("/").some((part) => part === "." || part === "..")) return;
+  const input = value.trim();
+  if (!input || /[\\\u0000-\u001f\u007f]/.test(input)) return;
+  const page = `https://huggingface.co/${repo}`;
+  try {
+    const url = new URL(input, input.startsWith("#") || input.startsWith("?") ? page : `${page}/blob/main/`);
+    if ((url.protocol !== "https:" && url.protocol !== "http:") || url.username || url.password || url.origin === CITATION_BASE_ORIGIN) return;
+    return url.href;
+  } catch { return undefined; }
+}
+
+function repositoryMediaPlugin({ repo }: { repo: string }) {
+  return (tree: RepositoryMediaNode) => {
+    const visit = (node: RepositoryMediaNode) => {
+      const props = node.properties;
+      if (props && node.tagName === "a" && typeof props.href === "string") {
+        props.href = resolveHuggingFaceLinkUrl(props.href, repo);
+      }
+      if (props && node.tagName === "img" && typeof props.src === "string") {
+        props.src = resolveHuggingFaceImageUrl(props.src, repo);
+      }
+      if (props && (node.tagName === "source" || node.tagName === "img") && typeof props.srcSet === "string") {
+        // Preserve normal width/density candidates; reject malformed or unsafe URLs.
+        const candidates = props.srcSet.split(",").map((item) => {
+          const match = /^(\S+)(?:\s+(\d+w|\d+(?:\.\d+)?x))?$/.exec(item.trim());
+          const src = match && resolveHuggingFaceImageUrl(match[1], repo);
+          return src ? `${src}${match?.[2] ? ` ${match[2]}` : ""}` : null;
+        }).filter(Boolean);
+        props.srcSet = candidates.length ? candidates.join(", ") : undefined;
+      }
+      node.children?.forEach(visit);
+    };
+    visit(tree);
+  };
+}
+
+export function huggingFaceRehypePlugins(repo: string): RehypePlugin[] {
+  // Hub cards are never local file citations. Resolve both HTML and Markdown
+  // after raw parsing and before the unchanged sanitizer and URL hardener.
+  // Streamdown caches processors by plugin name and serialized options; the
+  // repo must be an explicit option, not hidden in a closure.
+  return Object.entries(defaultRehypePlugins).flatMap(([name, plugin]) =>
+    name === "raw" ? [plugin, [repositoryMediaPlugin, { repo }] as RehypePlugin] : [plugin]);
+}

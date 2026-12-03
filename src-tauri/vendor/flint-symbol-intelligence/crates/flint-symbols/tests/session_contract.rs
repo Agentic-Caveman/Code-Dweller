@@ -10,7 +10,7 @@ use flint_symbols::{
     SpawnedSymbolProcess, SymbolCancellation, SymbolError, SymbolErrorCode,
     SymbolEvidenceSink, SymbolEventSink, SymbolOperationEvidence, SymbolProcessControl,
     SymbolProcessSpec, SymbolProcessSupervisor, SymbolRuntimeEvent, SymbolWorkspaceReader,
-    VersionedFile,
+    VersionedFile, SymbolSteerKind,
 };
 use flint_symbols::adapters::{
     adapter_for, AdapterInputs, ResolvedChildCapability, ResolvedComponent,
@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::DuplexStream;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, oneshot};
 
 #[test]
 fn state_machine_accepts_only_normative_lifecycle_edges() {
@@ -631,4 +631,369 @@ async fn initialized_session_is_degraded_honestly_and_synchronizes_open_document
         .await
         .iter()
         .any(|entry| entry.outcome == "stopped"));
+}
+
+async fn delayed_workspace_readiness(language: LanguageKey, early_ready: bool) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct CountTerminations(Arc<AtomicUsize>);
+    #[async_trait]
+    impl SymbolProcessControl for CountTerminations {
+        async fn wait(&self) -> Result<i32, SymbolError> { Ok(0) }
+        async fn terminate(&self) -> Result<(), SymbolError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+    let host = Arc::new(RecordingHost::default());
+    let inputs = adapter_inputs();
+    let config = adapter_for(language, &inputs).unwrap().into_session_config(
+        CanonicalProjectIdentity {
+            schema_version: 1,
+            project_id: "workspace-readiness".into(),
+            canonical_root: inputs.project_root.clone(),
+        },
+        "workspace-readiness",
+    );
+    let (mut process, server_io) = fixture_process();
+    let terminations = Arc::new(AtomicUsize::new(0));
+    process.control = Arc::new(CountTerminations(terminations.clone()));
+    host.processes.lock().await.push_back(process);
+    let (release_tx, release_rx) = oneshot::channel::<()>();
+    let server = tokio::spawn(async move {
+        let (read, mut write) = tokio::io::split(server_io);
+        let mut reader = flint_symbols::framing::FramedReader::new(read);
+        let initialize = read_message(&mut reader).await;
+        assert_eq!(initialize["method"], "initialize");
+        let ready = if language == LanguageKey::Rust {
+            json!({"jsonrpc":"2.0","method":"experimental/serverStatus","params":{"health":"ok","quiescent":true}})
+        } else {
+            json!({"jsonrpc":"2.0","method":"window/logMessage","params":{"type":3,"message":"Found 2 source files"}})
+        };
+        // Before the initialize response is received, the old 32-entry
+        // notification queue is already full. The readiness event must survive.
+        for index in 0..96 {
+            flint_symbols::framing::write_message(&mut write, &json!({
+                "jsonrpc":"2.0","method":"$/progress","params":{"token":index,"value":{"kind":"report"}}
+            })).await.unwrap();
+        }
+        if early_ready {
+            flint_symbols::framing::write_message(&mut write, &ready).await.unwrap();
+        }
+        flint_symbols::framing::write_message(&mut write, &json!({
+            "jsonrpc":"2.0","id":initialize["id"],"result":{"capabilities":{
+                "documentSymbolProvider":true,"workspaceSymbolProvider":true,
+                "referencesProvider":true,"renameProvider":{"prepareProvider":true}
+            }}
+        })).await.unwrap();
+        assert_eq!(read_message(&mut reader).await["method"], "initialized");
+        if !early_ready {
+            // No semantic request may cross the wire until the readiness
+            // barrier opens, even after a caller times out or cancels.
+            tokio::select! {
+                _ = release_rx => {}
+                message = read_message(&mut reader) => panic!("premature semantic request: {message}"),
+            }
+            flint_symbols::framing::write_message(&mut write, &ready).await.unwrap();
+        }
+        let request = read_message(&mut reader).await;
+        assert_eq!(request["method"], "textDocument/references");
+        flint_symbols::framing::write_message(&mut write, &json!({
+            "jsonrpc":"2.0","id":request["id"],"result":[{"uri":"file:///C:/fixture/main.rs"}]
+        })).await.unwrap();
+        let request = read_message(&mut reader).await;
+        assert_eq!(request["method"], "shutdown");
+        flint_symbols::framing::write_message(&mut write, &json!({
+            "jsonrpc":"2.0","id":request["id"],"result":null
+        })).await.unwrap();
+        assert_eq!(read_message(&mut reader).await["method"], "exit");
+    });
+    let mut session = LanguageSession::start(config, SessionServices {
+        process: host.clone(), workspace: host.clone(), events: host.clone(), evidence: host.clone(),
+    }, SessionTimeouts {
+        indexing_wait: Duration::from_millis(100),
+        ..SessionTimeouts::test_defaults()
+    }).await.unwrap();
+    if early_ready {
+        assert!(matches!(session.state(), LanguageSessionState::Ready | LanguageSessionState::Degraded));
+    } else {
+        assert_eq!(session.state(), LanguageSessionState::Indexing);
+        assert_eq!(terminations.load(Ordering::SeqCst), 0);
+        let error = session.request_read(OperationKind::References, "textDocument/references", json!({}), SymbolCancellation::new()).await.unwrap_err();
+        assert_eq!(error.code, SymbolErrorCode::ServerBusy);
+        assert_eq!(error.steer.unwrap().kind, SymbolSteerKind::RetrySymbolOperation);
+        assert!(error.message.contains("96 progress notifications"));
+        let cancellation = SymbolCancellation::new();
+        let (result, _) = tokio::join!(
+            session.request_read(OperationKind::References, "textDocument/references", json!({}), cancellation.clone()),
+            async { tokio::task::yield_now().await; cancellation.cancel(); },
+        );
+        assert_eq!(result.unwrap_err().code, SymbolErrorCode::RequestCancelled);
+        assert_eq!(terminations.load(Ordering::SeqCst), 0);
+        release_tx.send(()).unwrap();
+    }
+    let result = session.request_read(OperationKind::References, "textDocument/references", json!({}), SymbolCancellation::new()).await.unwrap();
+    assert_eq!(result.as_array().unwrap().len(), 1);
+    session.refresh_readiness().await.unwrap();
+    assert!(matches!(session.state(), LanguageSessionState::Ready | LanguageSessionState::Degraded));
+    assert_eq!(session.generation(), 1);
+    assert_eq!(terminations.load(Ordering::SeqCst), 0);
+    assert_eq!(host.events.lock().await.iter().filter(|event| event.state == LanguageSessionState::Starting).count(), 1);
+    session.shutdown().await.unwrap();
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn rust_retains_indexing_session_after_timeout_and_cancellation() {
+    delayed_workspace_readiness(LanguageKey::Rust, false).await;
+}
+
+#[tokio::test]
+async fn pyright_retains_indexing_session_after_timeout_and_cancellation() {
+    delayed_workspace_readiness(LanguageKey::Python, false).await;
+}
+
+#[tokio::test]
+async fn rust_readiness_survives_notification_flood() {
+    delayed_workspace_readiness(LanguageKey::Rust, true).await;
+}
+
+#[tokio::test]
+async fn pyright_readiness_survives_notification_flood() {
+    delayed_workspace_readiness(LanguageKey::Python, true).await;
+}
+
+#[tokio::test]
+async fn typescript_references_wait_for_project_loading_to_finish() {
+    let host = Arc::new(RecordingHost::default());
+    host.files.lock().await.insert(
+        PathBuf::from("src/main.ts"),
+        VersionedFile::from_bytes(
+            b"import { ping } from './shared';\nping();\n".to_vec(),
+            Some("main-v1".into()),
+        ),
+    );
+    host.files.lock().await.insert(
+        PathBuf::from("src/shared.ts"),
+        VersionedFile::from_bytes(
+            b"export function ping() {}\n".to_vec(),
+            Some("shared-v1".into()),
+        ),
+    );
+    let inputs = adapter_inputs();
+    let profile = adapter_for(LanguageKey::TypeScript, &inputs).unwrap();
+    let project = CanonicalProjectIdentity {
+        schema_version: 1,
+        project_id: "typescript-readiness".into(),
+        canonical_root: inputs.project_root.clone(),
+    };
+    let config = profile.into_session_config(project, "typescript-readiness");
+
+    let (process, server_io) = fixture_process();
+    host.processes.lock().await.push_back(process);
+    let (read, write) = tokio::io::split(server_io);
+    let writer = Arc::new(Mutex::new(write));
+    let (load_started_tx, load_started_rx) = oneshot::channel();
+    let (release_tx, release_rx) = oneshot::channel();
+    let (early_reference_tx, early_reference_rx) = oneshot::channel();
+    let server = tokio::spawn(async move {
+        let mut reader = flint_symbols::framing::FramedReader::new(read);
+        let loaded = Arc::new(Mutex::new(false));
+        let mut release_rx = Some(release_rx);
+        let mut load_started_tx = Some(load_started_tx);
+        let mut early_reference_tx = Some(early_reference_tx);
+        loop {
+            let message = read_message(&mut reader).await;
+            match message.get("method").and_then(Value::as_str).unwrap_or("") {
+                "initialize" => {
+                    let mut write = writer.lock().await;
+                    flint_symbols::framing::write_message(
+                        &mut *write,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": message["id"],
+                            "result": {"capabilities": {
+                                "documentSymbolProvider": true,
+                                "referencesProvider": true,
+                                "renameProvider": {"prepareProvider": true},
+                                "positionEncoding": "utf-16"
+                            }}
+                        }),
+                    )
+                    .await
+                    .unwrap();
+                }
+                "initialized" => {
+                    let mut write = writer.lock().await;
+                    for index in 0..96 {
+                        flint_symbols::framing::write_message(&mut *write, &json!({
+                            "jsonrpc":"2.0","method":"$/progress","params":{"token":index,"value":{"kind":"report"}}
+                        })).await.unwrap();
+                    }
+                    flint_symbols::framing::write_message(
+                        &mut *write,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "method": "$/typescriptVersion",
+                            "params": {"version": "5.9.3", "source": "user-setting"}
+                        }),
+                    )
+                    .await
+                    .unwrap();
+                }
+                "textDocument/didOpen" => {
+                    {
+                        let mut write = writer.lock().await;
+                        flint_symbols::framing::write_message(
+                            &mut *write,
+                            &json!({
+                                "jsonrpc": "2.0",
+                                "method": "$/progress",
+                                "params": {"token": "other-work", "value": {
+                                    "kind": "begin",
+                                    "title": "Compiling unrelated task"
+                                }}
+                            }),
+                        )
+                        .await
+                        .unwrap();
+                        flint_symbols::framing::write_message(
+                            &mut *write,
+                            &json!({
+                                "jsonrpc": "2.0",
+                                "method": "$/progress",
+                                "params": {"token": "other-work", "value": {"kind": "end"}}
+                            }),
+                        )
+                        .await
+                        .unwrap();
+                        flint_symbols::framing::write_message(
+                            &mut *write,
+                            &json!({
+                                "jsonrpc": "2.0",
+                                "method": "$/progress",
+                                "params": {"token": "project-load", "value": {
+                                    "kind": "begin",
+                                    "title": "Initializing JS/TS language features…"
+                                }}
+                            }),
+                        )
+                        .await
+                        .unwrap();
+                    }
+                    if let Some(send) = load_started_tx.take() {
+                        let _ = send.send(());
+                    }
+                    if let Some(release) = release_rx.take() {
+                        let writer = Arc::clone(&writer);
+                        let loaded = Arc::clone(&loaded);
+                        tokio::spawn(async move {
+                            let _ = release.await;
+                            *loaded.lock().await = true;
+                            let mut write = writer.lock().await;
+                            flint_symbols::framing::write_message(
+                                &mut *write,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "$/progress",
+                                    "params": {"token": "project-load", "value": {"kind": "end"}}
+                                }),
+                            )
+                            .await
+                            .unwrap();
+                        });
+                    }
+                }
+                "textDocument/references" => {
+                    let ready = *loaded.lock().await;
+                    if !ready {
+                        if let Some(send) = early_reference_tx.take() {
+                            let _ = send.send(());
+                        }
+                    }
+                    let root = inputs.project_root.to_string_lossy().replace('\\', "/");
+                    let result = if ready {
+                        json!([
+                            {"uri": format!("file:///{root}/src/shared.ts"), "range": {
+                                "start": {"line": 0, "character": 16}, "end": {"line": 0, "character": 20}
+                            }},
+                            {"uri": format!("file:///{root}/src/main.ts"), "range": {
+                                "start": {"line": 1, "character": 0}, "end": {"line": 1, "character": 4}
+                            }}
+                        ])
+                    } else {
+                        json!([])
+                    };
+                    let mut write = writer.lock().await;
+                    flint_symbols::framing::write_message(
+                        &mut *write,
+                        &json!({"jsonrpc": "2.0", "id": message["id"], "result": result}),
+                    )
+                    .await
+                    .unwrap();
+                }
+                "shutdown" => {
+                    let mut write = writer.lock().await;
+                    flint_symbols::framing::write_message(
+                        &mut *write,
+                        &json!({"jsonrpc": "2.0", "id": message["id"], "result": null}),
+                    )
+                    .await
+                    .unwrap();
+                }
+                "exit" => break,
+                _ => {}
+            }
+        }
+    });
+
+    let session = LanguageSession::start(
+        config,
+        SessionServices {
+            process: host.clone(),
+            workspace: host.clone(),
+            events: host.clone(),
+            evidence: host,
+        },
+        SessionTimeouts::test_defaults(),
+    )
+    .await
+    .unwrap();
+    let operation = tokio::spawn(async move {
+        let mut session = session;
+        let response = flint_symbols::SymbolToolEngine::new()
+            .references(
+                &mut session,
+                flint_symbols::FindReferencesRequest {
+                    queries: vec![flint_symbols::FindReferencesQuery {
+                        target: flint_symbols::SymbolTarget::Position {
+                            path: PathBuf::from("src/main.ts"),
+                            line: 2,
+                            column: 1,
+                        },
+                        include_declaration: true,
+                        scope_path: None,
+                        context_lines: 0,
+                        limit: 100,
+                        cursor: None,
+                    }],
+                },
+                SymbolCancellation::new(),
+            )
+            .await;
+        (session, response)
+    });
+
+    load_started_rx.await.unwrap();
+    let early = tokio::time::timeout(Duration::from_millis(100), early_reference_rx).await;
+    let _ = release_tx.send(());
+    let (mut session, response) = tokio::time::timeout(Duration::from_secs(2), operation)
+        .await
+        .unwrap()
+        .unwrap();
+    session.shutdown().await.unwrap();
+    server.await.unwrap();
+
+    assert!(early.is_err(), "references must wait for TypeScript project loading");
+    assert_eq!(response.status, flint_symbols::BatchStatus::Success);
+    assert_eq!(response.results[0].items.len(), 2);
 }

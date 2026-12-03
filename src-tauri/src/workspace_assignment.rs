@@ -60,6 +60,20 @@ const INCARNATION_ID_PREFIX: &str = "workspace-incarnation-";
 /// Serializes find-or-create and every other write to the shared record
 /// store, so two owners binding the same root cannot mint two identities.
 static WORKSPACE_RECORD_STORE_LOCK: Mutex<()> = Mutex::new(());
+
+// Reuse only the deterministic decoding of identical bytes. Each lookup
+// still reads the current file, validates its identity, and resolves live
+// filesystem and permission state. No authorization decision is cached.
+const MAX_DECODE_CACHE_RECORDS: usize = 128;
+const MAX_DECODE_CACHE_BODY: usize = 16 * 1024;
+std::thread_local! {
+    static WORKSPACE_RECORD_DECODE_CACHE: std::cell::RefCell<BTreeMap<PathBuf, (String, std::sync::Arc<WorkspaceRecord>)>> = Default::default();
+    static WORKSPACE_INDEX_DECODE_CACHE: std::cell::RefCell<Option<(PathBuf, String, std::sync::Arc<RegistryIndexVersion>)>> = Default::default();
+    // This is a decoded policy snapshot, not a cached authorization. The
+    // current session envelope is always obtained first, and the complete
+    // assignment value (not just its declared revision) must still match.
+    static READ_ASSIGNMENT_DECODE_CACHE: std::cell::RefCell<Option<(String, Value, WorkspaceAssignment)>> = Default::default();
+}
 #[cfg(test)]
 static MAIN_FINALIZATION_TEST_INTERRUPT_AFTER_SOURCE_APPLIED: Mutex<Option<String>> =
     Mutex::new(None);
@@ -1825,8 +1839,35 @@ pub(crate) fn decode_assignment(state: &SessionWorkspaceState) -> WAResult<Optio
     };
     let label = format!("workspace assignment of {}", state.session_id);
     let assignment: WorkspaceAssignment = decode_record(value, &label)?;
+    validate_assignment_owner(state, &assignment, &label)?;
+    Ok(Some(assignment))
+}
+
+fn decode_read_assignment(state: &SessionWorkspaceState) -> WAResult<Option<WorkspaceAssignment>> {
+    let Some(value) = state.workspace_assignment.as_ref() else { return Ok(None); };
+    let cached = READ_ASSIGNMENT_DECODE_CACHE.with(|cache| {
+        cache.borrow().as_ref().and_then(|(owner, previous, assignment)| {
+            (owner == &state.session_id && previous == value).then(|| assignment.clone())
+        })
+    });
+    if let Some(assignment) = cached {
+        // Owner and parent are live envelope facts, not part of the cached
+        // assignment value. Do not skip their validation on a cache hit.
+        validate_assignment_owner(state, &assignment, &format!("workspace assignment of {}", state.session_id))?;
+        return Ok(Some(assignment));
+    }
+    let assignment = decode_assignment(state)?;
+    if let Some(assignment) = assignment.as_ref() {
+        READ_ASSIGNMENT_DECODE_CACHE.with(|cache| {
+            *cache.borrow_mut() = Some((state.session_id.clone(), value.clone(), assignment.clone()));
+        });
+    }
+    Ok(assignment)
+}
+
+fn validate_assignment_owner(state: &SessionWorkspaceState, assignment: &WorkspaceAssignment, label: &str) -> WAResult<()> {
     let corrupt = |detail: &str| WorkspaceAssignmentError::CorruptRecord {
-        record: label.clone(),
+        record: label.to_string(),
         detail: detail.to_string(),
     };
     if assignment.owner_session_id != state.session_id {
@@ -1841,7 +1882,7 @@ pub(crate) fn decode_assignment(state: &SessionWorkspaceState) -> WAResult<Optio
         (None, AssignmentOwnerKind::MainSession) => {}
         _ => return Err(corrupt("the assignment owner kind does not match the session")),
     }
-    Ok(Some(assignment))
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1881,6 +1922,69 @@ fn record_path(paths: &CodeDwellerPaths, workspace_id: &str) -> WAResult<PathBuf
     Ok(records_dir(paths).join(format!("{workspace_id}.json")))
 }
 
+fn retired_records_dir(paths: &CodeDwellerPaths) -> PathBuf {
+    paths.data_root.join("workspace-record-history")
+}
+
+fn retired_record_path(paths: &CodeDwellerPaths, workspace_id: &str) -> WAResult<PathBuf> {
+    validate_generated_id(workspace_id, WORKSPACE_ID_PREFIX)?;
+    Ok(retired_records_dir(paths).join(format!("{workspace_id}.json")))
+}
+
+fn retired_owner_directory(paths: &CodeDwellerPaths, owner: &str) -> WAResult<PathBuf> {
+    if owner.is_empty() || owner.len() > 100 || !owner.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+        return Err(storage_error("retired workspace owner", "invalid owner identity"));
+    }
+    Ok(retired_records_dir(paths).join("by-owner").join(owner))
+}
+
+// Called with the registry store lock held. Archive only absent managed
+// checkouts, after their cache and grants have been retired. Publish both
+// exact-byte links before removing the active-store name. An interruption
+// leaves the original readable and a retry can verify the identical links.
+fn archive_retired_record(paths: &CodeDwellerPaths, record: &WorkspaceRecord) -> WAResult<()> {
+    if record.lifecycle != WorkspaceLifecycle::Retired || record.storage_ownership == WorkspaceStorageOwnership::ExternalUserCheckout {
+        return Ok(());
+    }
+    match fs::symlink_metadata(&record.root) {
+        Ok(_) => return Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
+        Err(error) => return Err(storage_error("verify retired source absence", error)),
+    }
+    if read_index(paths).entries.values().any(|id| id == &record.workspace_id) {
+        return Err(storage_error("archive retired workspace", "record is still indexed"));
+    }
+    let source = record_path(paths, &record.workspace_id)?;
+    let destination = retired_record_path(paths, &record.workspace_id)?;
+    let bytes = match fs::read(&source) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(storage_error("read retired workspace for archive", error)),
+    };
+    let owner = record.managed_owner_session_id.as_deref().ok_or_else(|| storage_error("archive retired workspace", "managed owner missing"))?;
+    let owner_dir = retired_owner_directory(paths, owner)?;
+    for dir in [retired_records_dir(paths), retired_records_dir(paths).join("by-owner"), owner_dir.clone()] {
+        match fs::create_dir(&dir) {
+            Ok(()) => {},
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {},
+            Err(error) => return Err(storage_error("create workspace history", error)),
+        }
+        crate::worker_filesystem::directory_instance_identity(&dir).map_err(|error| storage_error("verify workspace history directory", error.detail()))?;
+    }
+    for target in [destination, owner_dir.join(format!("{}.json", record.workspace_id))] {
+        match fs::hard_link(&source, &target) {
+            Ok(()) => {},
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                if fs::read(&target).map_err(|error| storage_error("read existing workspace history", error))? != bytes {
+                    return Err(storage_error("archive retired workspace", "history collision; live evidence retained"));
+                }
+            }
+            Err(error) => return Err(storage_error("archive retired workspace", error)),
+        }
+    }
+    fs::remove_file(source).map_err(|error| storage_error("unlink archived workspace record", error))
+}
+
 fn storage_error(action: &str, error: impl fmt::Display) -> WorkspaceAssignmentError {
     WorkspaceAssignmentError::Storage {
         detail: format!("{action}: {error}"),
@@ -1905,7 +2009,7 @@ fn write_json_atomic(path: &Path, value: &Value) -> WAResult<()> {
     writer.write_all(&body).map_err(|error| storage_error("write workspace record", error))?;
     writer.sync_all().map_err(|error| storage_error("sync workspace record", error))?;
     drop(writer);
-    fs::rename(&temp, path).map_err(|error| {
+    crate::worker_filesystem::publish_synced_metadata(&temp, path).map_err(|error| {
         let _ = fs::remove_file(&temp);
         storage_error("commit workspace record", error)
     })
@@ -1977,11 +2081,30 @@ pub(crate) fn load_workspace_record(
     workspace_id: &str,
 ) -> WAResult<Option<WorkspaceRecord>> {
     let path = record_path(paths, workspace_id)?;
-    let body = match fs::read_to_string(&path) {
+    if let Some(record) = load_workspace_record_shared(&path, workspace_id)? {
+        return Ok(Some((*record).clone()));
+    }
+    let archived = load_workspace_record_shared(&retired_record_path(paths, workspace_id)?, workspace_id)?;
+    if archived.as_ref().is_some_and(|record| record.lifecycle != WorkspaceLifecycle::Retired) {
+        return Err(storage_error("load workspace history", "non-retired authority in history"));
+    }
+    Ok(archived.map(|record| (*record).clone()))
+}
+
+// The registry's immutable typed view can be shared without cloning all of
+// its fields on every lookup. The underlying file is still reopened and
+// compared byte-for-byte before the view is reused.
+fn load_workspace_record_shared(path: &Path, workspace_id: &str) -> WAResult<Option<std::sync::Arc<WorkspaceRecord>>> {
+    let body = match fs::read_to_string(path) {
         Ok(body) => body,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(storage_error("read workspace record", error)),
     };
+    if let Some(record) = WORKSPACE_RECORD_DECODE_CACHE.with(|cache| {
+        cache.borrow().get(path).and_then(|(previous, record)| (previous == &body).then(|| record.clone()))
+    }) {
+        return Ok(Some(record));
+    }
     let label = format!("workspace record {workspace_id}");
     let value: Value = serde_json::from_str(&body).map_err(|error| WorkspaceAssignmentError::CorruptRecord {
         record: label.clone(),
@@ -1992,6 +2115,14 @@ pub(crate) fn load_workspace_record(
         return Err(WorkspaceAssignmentError::CorruptRecord {
             record: label,
             detail: "the record names a different workspace identity".to_string(),
+        });
+    }
+    let record = std::sync::Arc::new(record);
+    if body.len() <= MAX_DECODE_CACHE_BODY {
+        WORKSPACE_RECORD_DECODE_CACHE.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            if cache.len() >= MAX_DECODE_CACHE_RECORDS && !cache.contains_key(path) { cache.clear(); }
+            cache.insert(path.to_path_buf(), (body, record.clone()));
         });
     }
     Ok(Some(record))
@@ -2457,7 +2588,7 @@ fn managed_main_index_key(session_id: &str) -> String {
 }
 
 /// Rebuildable lookup cache from index key to the active record for it.
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RecordIndex {
     #[serde(default)]
@@ -2512,11 +2643,55 @@ fn rebuild_index(paths: &CodeDwellerPaths) -> RecordIndex {
     index
 }
 
+struct RegistryIndexEntry {
+    key: String,
+    workspace_id: String,
+    path: WAResult<PathBuf>,
+}
+
+/// One exact-byte index version. Contains only deterministic parsing and
+/// generated-ID/path preparation, never live permission or physical facts.
+struct RegistryIndexVersion {
+    index: RecordIndex,
+    entries: Vec<RegistryIndexEntry>,
+}
+
+impl RegistryIndexVersion {
+    fn new(paths: &CodeDwellerPaths, index: RecordIndex) -> Self {
+        let entries = index.entries.iter().map(|(key, workspace_id)| RegistryIndexEntry {
+            key: key.clone(),
+            workspace_id: workspace_id.clone(),
+            // Retain invalid-ID errors in index order, just as the original
+            // record walk did; never silently omit a malformed entry.
+            path: record_path(paths, workspace_id),
+        }).collect();
+        Self { index, entries }
+    }
+}
+
+fn read_index_version(paths: &CodeDwellerPaths) -> std::sync::Arc<RegistryIndexVersion> {
+    let path = index_path(paths);
+    if let Ok(body) = fs::read_to_string(&path) {
+        if let Some(index) = WORKSPACE_INDEX_DECODE_CACHE.with(|cache| {
+            cache.borrow().as_ref().and_then(|(previous_path, previous, index)|
+                (previous_path == &path && previous == &body).then(|| index.clone()))
+        }) { return index; }
+        if let Ok(index) = serde_json::from_str::<RecordIndex>(&body) {
+            let index = std::sync::Arc::new(RegistryIndexVersion::new(paths, index));
+            if body.len() <= MAX_DECODE_CACHE_BODY {
+                WORKSPACE_INDEX_DECODE_CACHE.with(|cache| *cache.borrow_mut() = Some((path, body, index.clone())));
+            }
+            return index;
+        }
+    }
+    // Missing, unreadable or malformed index: preserve the existing rebuild
+    // behavior. Never substitute a previous cached index or deny because the
+    // optimization could not establish freshness.
+    std::sync::Arc::new(RegistryIndexVersion::new(paths, rebuild_index(paths)))
+}
+
 fn read_index(paths: &CodeDwellerPaths) -> RecordIndex {
-    fs::read_to_string(index_path(paths))
-        .ok()
-        .and_then(|body| serde_json::from_str::<RecordIndex>(&body).ok())
-        .unwrap_or_else(|| rebuild_index(paths))
+    read_index_version(paths).index.clone()
 }
 
 fn write_index(paths: &CodeDwellerPaths, index: &RecordIndex) -> WAResult<()> {
@@ -2527,8 +2702,8 @@ fn write_index(paths: &CodeDwellerPaths, index: &RecordIndex) -> WAResult<()> {
 /// The newest retired managed record owned by one run. Caller holds the
 /// store lock.
 fn retired_managed_record(paths: &CodeDwellerPaths, run_session_id: &str) -> Option<WorkspaceRecord> {
-    let entries = fs::read_dir(records_dir(paths)).ok()?;
-    entries
+    let history = retired_owner_directory(paths, run_session_id).ok()?;
+    [records_dir(paths), history].into_iter().filter_map(|dir| fs::read_dir(dir).ok()).flatten()
         .flatten()
         .filter_map(|entry| {
             let path = entry.path();
@@ -2578,6 +2753,13 @@ fn lookup_active_record(
         }
     }
     Ok(None)
+}
+
+/// Unassigned initialization failures cannot hide a published managed record.
+pub(crate) fn has_active_managed_subagent_record(paths: &CodeDwellerPaths, run_id: &str) -> WAResult<bool> {
+    let _guard = store_guard()?;
+    let mut index = read_index(paths);
+    Ok(lookup_active_record(paths, &mut index, &managed_subagent_index_key(run_id))?.is_some())
 }
 
 fn external_physical_identity(root: &str) -> WAResult<String> {
@@ -3042,15 +3224,11 @@ pub(crate) fn retire_workspace_record(paths: &CodeDwellerPaths, workspace_id: &s
             workspace_id: workspace_id.to_string(),
         });
     };
-    if record.lifecycle == WorkspaceLifecycle::Retired {
-        let workspace = record.reference();
-        drop(guard);
-        return crate::runtime_facade::remove_workspace_cache(&paths.data_root, &workspace)
-            .map_err(|error| storage_error("remove retired workspace runtime cache", error));
+    if record.lifecycle != WorkspaceLifecycle::Retired {
+        record.lifecycle = WorkspaceLifecycle::Retired;
+        record.updated_at = now_stamp();
+        write_workspace_record(paths, &record)?;
     }
-    record.lifecycle = WorkspaceLifecycle::Retired;
-    record.updated_at = now_stamp();
-    write_workspace_record(paths, &record)?;
     let mut index = read_index(paths);
     if index
         .entries
@@ -3062,8 +3240,37 @@ pub(crate) fn retire_workspace_record(paths: &CodeDwellerPaths, workspace_id: &s
     }
     let workspace = record.reference();
     drop(guard);
+    // The workspace-incarnation SID is distinct from the worker's execution
+    // SID. Contract it before deleting its cache, including after source loss.
+    if record.storage_ownership != WorkspaceStorageOwnership::ExternalUserCheckout {
+        let root = PathBuf::from(&record.root);
+        let mut absent = Vec::new();
+        match fs::symlink_metadata(&root) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                absent.push(root.clone());
+                if let Some(scope) = record.selected_relative_scope.as_deref() {
+                    let selected = root.join(scope);
+                    if selected.starts_with(&root) && !selected.components().any(|part| matches!(part, std::path::Component::ParentDir)) {
+                        absent.push(selected);
+                    }
+                }
+            }
+            Ok(_) => {},
+            Err(error) => return Err(storage_error("verify retired workspace source", error)),
+        }
+        crate::worker_execution::revoke_workspace_source_capability_after_verified_source_loss(paths, &workspace, &absent)
+            .map_err(|error| storage_error("revoke retired workspace capability", error))?;
+    }
     crate::runtime_facade::remove_workspace_cache(&paths.data_root, &workspace)
-        .map_err(|error| storage_error("remove retired workspace runtime cache", error))
+        .map_err(|error| storage_error("remove retired workspace runtime cache", error))?;
+    let _guard = store_guard()?;
+    let current = load_workspace_record(paths, workspace_id)?.ok_or_else(|| storage_error("archive retired workspace", "record disappeared"))?;
+    if current.reference() == workspace && current.lifecycle == WorkspaceLifecycle::Retired {
+        if let Err(error) = archive_retired_record(paths, &current) {
+            eprintln!("[workspace-records] retirement archive deferred for {workspace_id}: {error:?}");
+        }
+    }
+    Ok(())
 }
 
 /// Retry workspace/environment-cache deletion for workspace identities already
@@ -3073,7 +3280,7 @@ pub(crate) fn retire_workspace_record(paths: &CodeDwellerPaths, workspace_id: &s
 pub(crate) fn reconcile_retired_workspace_runtime_state(
     paths: &CodeDwellerPaths,
 ) -> WAResult<()> {
-    let retired = {
+    let (retired, first_error) = {
         let _guard = store_guard()?;
         let entries = match fs::read_dir(records_dir(paths)) {
             Ok(entries) => entries,
@@ -3081,6 +3288,7 @@ pub(crate) fn reconcile_retired_workspace_runtime_state(
             Err(error) => return Err(storage_error("scan retired workspace runtime state", error)),
         };
         let mut retired = Vec::new();
+        let mut first_error = None;
         for entry in entries.flatten() {
             let path = entry.path();
             let Some(workspace_id) = path.file_stem().and_then(|stem| stem.to_str()) else {
@@ -3095,23 +3303,30 @@ pub(crate) fn reconcile_retired_workspace_runtime_state(
                 Ok(Some(record)) => record,
                 Ok(None) => continue,
                 Err(error @ WorkspaceAssignmentError::CorruptRecord { .. }) => {
-                    if verified_archived_workspace_recovery(paths, workspace_id)? {
-                        continue; // replaced authority: original bytes retained for audit
+                    match verified_archived_workspace_recovery(paths, workspace_id) {
+                        Ok(true) => continue, // replaced authority: original bytes retained for audit
+                        Ok(false) => {},
+                        Err(check_error) => {
+                            eprintln!("[workspace-records] recovery checkpoint verification failed for {workspace_id}: {check_error:?}");
+                        }
                     }
-                    return Err(error); // unresolved corruption must remain visible
+                    if first_error.is_none() { first_error = Some(error); }
+                    continue; // unresolved corruption remains visible, unrelated retirement proceeds
                 }
-                Err(error) => return Err(error),
+                Err(error) => {
+                    if first_error.is_none() { first_error = Some(error); }
+                    continue;
+                }
             };
             if record.lifecycle == WorkspaceLifecycle::Retired {
                 retired.push(record.reference());
             }
         }
-        retired
+        (retired, first_error)
     };
     let mut failures = Vec::new();
     for workspace in retired {
-        if let Err(error) =
-            crate::runtime_facade::remove_workspace_cache(&paths.data_root, &workspace)
+        if let Err(error) = retire_workspace_record(paths, &workspace.workspace_id)
         {
             failures.push(format!(
                 "{}:{}: {error}",
@@ -3120,7 +3335,7 @@ pub(crate) fn reconcile_retired_workspace_runtime_state(
         }
     }
     if failures.is_empty() {
-        Ok(())
+        first_error.map_or(Ok(()), Err)
     } else {
         Err(WorkspaceAssignmentError::Storage {
             detail: format!(
@@ -3129,6 +3344,59 @@ pub(crate) fn reconcile_retired_workspace_runtime_state(
             ),
         })
     }
+}
+
+/// Report missing managed source after the actual restart recovery pass.
+/// A missing directory is NOT proof of accepted/discarded work. Preserve the
+/// registry identity, refs and custody while surfacing the recovery obligation
+/// once per exact incarnation (rather than printing the same warning per boot).
+pub(crate) fn report_missing_managed_workspaces_after_restart(paths: &CodeDwellerPaths) -> WAResult<usize> {
+    let _guard = store_guard()?;
+    let mut missing = 0;
+    let entries = match fs::read_dir(records_dir(paths)) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(storage_error("scan missing managed workspace evidence", error)),
+    };
+    for entry in entries {
+        let entry = entry.map_err(|error| storage_error("enumerate missing managed workspace evidence", error))?;
+        let path = entry.path();
+        let Some(id) = path.file_stem().and_then(|name| name.to_str()) else { continue; };
+        if path.extension().and_then(|ext| ext.to_str()) != Some("json") || validate_generated_id(id, WORKSPACE_ID_PREFIX).is_err() { continue; }
+        let record = match load_workspace_record(paths, id) {
+            Ok(Some(record)) => record,
+            _ => continue, // corruption remains independently surfaced by the retirement pass
+        };
+        if record.lifecycle != WorkspaceLifecycle::Active || record.storage_ownership == WorkspaceStorageOwnership::ExternalUserCheckout { continue; }
+        match fs::symlink_metadata(&record.root) {
+            Ok(_) => continue,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
+            Err(error) => {
+                eprintln!("[workspace-records] cannot verify source for {id}: {error}");
+                continue;
+            }
+        }
+        missing += 1;
+        validate_generated_id(&record.incarnation, INCARNATION_ID_PREFIX)?;
+        let incident_root = paths.data_root.join("workspace-recovery-incidents");
+        fs::create_dir_all(&incident_root).map_err(|error| storage_error("create workspace recovery incident store", error))?;
+        crate::worker_filesystem::directory_instance_identity(&incident_root).map_err(|error| storage_error("verify workspace recovery incident store", error.detail()))?;
+        let marker = incident_root.join(format!("{}-{}.json", record.workspace_id, record.incarnation));
+        if marker.try_exists().map_err(|error| storage_error("check workspace recovery incident", error))? { continue; }
+        let event = serde_json::json!({
+            "type": "workspaceRecoveryDeferred",
+            "eventId": format!("workspace-recovery-{}-{}", record.workspace_id, record.incarnation),
+            "source": "worker-workspace",
+            "status": "unresolved",
+            "cause": "managed_workspace_source_missing",
+            "summary": "A managed workspace checkout is missing. Recovery evidence was retained; the workspace was not retired or rebuilt from guessed metadata.",
+            "sessionId": record.managed_owner_session_id,
+            "payload": {"workspaceId": record.workspace_id, "incarnation": record.incarnation, "checkoutPath": record.root},
+        });
+        crate::execution_stream::append_daily_log_line(paths, &event).map_err(|error| storage_error("record missing workspace incident", format!("{error:?}")))?;
+        write_json_atomic(&marker, &event)?;
+    }
+    Ok(missing)
 }
 
 /// A zero-filled workspace record intentionally remains at its original path
@@ -6392,7 +6660,7 @@ fn resolve_assignment(
     paths: &CodeDwellerPaths,
     state: &SessionWorkspaceState,
     assignment: &WorkspaceAssignment,
-) -> WAResult<ResolvedWorkspace> {
+) -> WAResult<(ResolvedWorkspace, WorkspaceRecord)> {
     let base = validated_record(paths, &assignment.workspace)?;
     check_placement_ownership(assignment, &base)?;
     let effective = match &assignment.custody {
@@ -6408,7 +6676,7 @@ fn resolve_assignment(
     } else {
         base_root.clone()
     };
-    Ok(ResolvedWorkspace {
+    Ok((ResolvedWorkspace {
         owner_session_id: assignment.owner_session_id.clone(),
         project_id: state.project_id.clone().or_else(|| base.project_id.clone()),
         workspace: base.reference(),
@@ -6428,7 +6696,7 @@ fn resolve_assignment(
             .custody
             .as_ref()
             .map(|custody| custody.run_session_id.clone()),
-    })
+    }, effective))
 }
 
 fn resolve_state(
@@ -6441,7 +6709,7 @@ fn resolve_state(
         if state.active_takeover_run_id.is_some() && assignment.custody.is_none() {
             return Ok(EffectiveWorkspace::Unassigned(UnassignedReason::CustodyOverlayPending));
         }
-        return Ok(EffectiveWorkspace::Assigned(resolve_assignment(paths, state, &assignment)?));
+        return Ok(EffectiveWorkspace::Assigned(resolve_assignment(paths, state, &assignment)?.0));
     }
     if state.run.is_some() {
         return Ok(EffectiveWorkspace::Unassigned(UnassignedReason::RunNotRecorded));
@@ -6910,119 +7178,179 @@ pub(crate) fn resolve_execution_assignment(
     paths: &CodeDwellerPaths,
     owner_session_id: &str,
 ) -> WAResult<ResolvedExecutionAssignment> {
-    let EffectiveWorkspace::Assigned(resolved) = resolve_effective_workspace(paths, owner_session_id, None)? else {
-        return Err(WorkspaceAssignmentError::UnassignedOwner {
-            session_id: owner_session_id.to_string(),
-        });
-    };
-    let state = sessions::read_session_workspace_state(paths, owner_session_id)?
-        .ok_or_else(|| WorkspaceAssignmentError::UnassignedOwner {
-            session_id: owner_session_id.to_string(),
-        })?;
-    let assignment = decode_assignment(&state)?.ok_or_else(|| {
-        WorkspaceAssignmentError::UnassignedOwner {
-            session_id: owner_session_id.to_string(),
-        }
-    })?;
-    if assignment.placement == WorkspacePlacement::SharedParent
-        && !assignment.membership_attached
-    {
-        return Err(WorkspaceAssignmentError::UnassignedOwner {
-            session_id: owner_session_id.to_string(),
-        });
+    resolve_execution_assignment_with_registry_pool(paths, owner_session_id, None)
+}
+
+// The registry is read on every authorization, even when an individual
+// record's decoding can be reused. Native recursive search can distribute
+// these independent proofs across a small, operation-owned worker pool.
+// Workers never retain an authorization result or a filesystem identity.
+struct RegistryProofQuery {
+    paths: CodeDwellerPaths,
+    effective_workspace: WorkspaceRef,
+    active_root: String,
+    active_checkout_key: String,
+    capability_roots: Vec<String>,
+    writable_scope: Option<(String, String)>,
+}
+
+struct ProtectedRootProof {
+    root: String,
+    overlaps_writable: bool,
+}
+
+impl RegistryProofQuery {
+    fn prove_root(&self, root: String) -> ProtectedRootProof {
+        let overlaps_writable = self.writable_scope.as_ref().is_some_and(|(identity, lexical)|
+            protected_root_overlaps_writable(&root, identity, lexical));
+        ProtectedRootProof { root, overlaps_writable }
     }
-    let workspace_record = validated_record(paths, &resolved.effective_workspace)?;
-    let authorized_source_scope = resolved.effective_root.clone();
-    let writable_scopes = match resolved.source_access {
-        SourceAccess::ReadWrite => vec![authorized_source_scope.clone()],
-        SourceAccess::ReadOnly => Vec::new(),
-    };
-    let mut protected_roots = Vec::new();
-    // A user-owned project's durable record is not an exclusive ownership
-    // claim. Explicit folder grants must survive project history. Resolve
-    // them here, before any consumer builds read/write authority. The source
-    // is the effective workspace-capability source, resolved through the
-    // delegation chain: a Main session's own saved locations, or — for a
-    // delegated run sharing its parent's workspace — the nearest Main
-    // session's currently authorized locations. Without this, an inherited
-    // grant would collide with a recorded external workspace and be silently
-    // downgraded to read-only for the delegated owner while staying writable
-    // for Main.
-    let capability_source = resolve_additional_capability_source(
-        paths,
-        assignment.owner_kind,
-        owner_session_id,
-        assignment.parent_session_id.as_deref(),
-        resolved.placement,
-    );
-    let capability_source_roots = capability_source
-        .as_deref()
-        .map(crate::path_authority::additional_root_identities_for_session)
-        .unwrap_or_default();
-    let current_checkout_key =
-        crate::worker_workspace::workspace_mutation_domain_key_from_checkout_root(&workspace_record.root);
-    for (index_key, workspace_id) in read_index(paths).entries {
-        let record = match load_workspace_record(paths, &workspace_id) {
-            Ok(record) => record,
-            Err(error @ WorkspaceAssignmentError::CorruptRecord { .. }) => {
-                // An unrelated zero-filled worker record must not make EVERY
-                // execution owner unusable. Never restore the corrupt record's
-                // authority here. Independently prove only its protected
-                // physical checkout from its index key, owner session and
-                // Git worktree owner marker. An unprovable root still fails
-                // closed: it might overlap the current writable scope.
-                let protected = protected_root_for_corrupt_indexed_worker(
-                    paths, &index_key, &workspace_id,
-                )?.ok_or(error)?;
-                protected_roots.push(protected);
+
+    fn prove_resolved_root(&self, root: String, canonical: Option<&Path>) -> ProtectedRootProof {
+        let overlaps_writable = self.writable_scope.as_ref().is_some_and(|(identity, lexical)| {
+            protected_root_overlaps_writable_with_resolution(&root, canonical, identity, lexical)
+        });
+        ProtectedRootProof { root, overlaps_writable }
+    }
+
+    fn collect(&self, entries: &[RegistryIndexEntry]) -> WAResult<Vec<ProtectedRootProof>> {
+        let mut protected = Vec::new();
+        for entry in entries {
+            let loaded = match &entry.path {
+                Ok(path) => load_workspace_record_shared(path, &entry.workspace_id),
+                Err(error) => Err(error.clone()),
+            };
+            let record = match loaded {
+                Ok(record) => record,
+                Err(error @ WorkspaceAssignmentError::CorruptRecord { .. }) => {
+                    // Never recover authority from an unrelated corrupt record.
+                    // Only independent physical ownership proof may protect it.
+                    let root = protected_root_for_corrupt_indexed_worker(
+                        &self.paths, &entry.key, &entry.workspace_id,
+                    )?.ok_or(error)?;
+                    protected.push(self.prove_root(root));
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            let Some(record) = record else { continue };
+            if record.storage_ownership == WorkspaceStorageOwnership::ExternalUserCheckout
+                && self.capability_roots.iter().any(|root| {
+                    crate::path_safety::contains(Path::new(root), Path::new(&record.root))
+                        || crate::path_safety::contains(Path::new(&record.root), Path::new(root))
+                })
+            {
+                // Explicit external folder grants survive historical records;
+                // the consumer must still enforce their exact scopes.
                 continue;
             }
-            Err(error) => return Err(error),
-        };
-        let Some(record) = record else { continue };
-        if record.storage_ownership == WorkspaceStorageOwnership::ExternalUserCheckout
-            && capability_source_roots.iter().any(|root| {
-                crate::path_safety::contains(Path::new(root), Path::new(&record.root))
-                    || crate::path_safety::contains(Path::new(&record.root), Path::new(root))
-            })
-        {
-            // Removing a historical veto does not grant the entire recorded
-            // project: consumers still enforce the exact added folder scope.
-            // Managed isolated checkouts retain their separate protection.
-            continue;
+            if record.lifecycle != WorkspaceLifecycle::Active
+                || record.reference() == self.effective_workspace {
+                continue;
+            }
+            // Domain comparison and protected-root overlap require the same
+            // physical resolution. Observe it once per record per check, not
+            // once per predicate. Preserve the legacy whitespace handling for
+            // unusual roots (a path containing trailing spaces may be real).
+            let canonical = Path::new(record.root.trim()).canonicalize().ok();
+            let key_root = canonical.as_ref().map(|path| {
+                crate::paths::strip_windows_verbatim_prefix(path.clone()).to_string_lossy().into_owned()
+            }).unwrap_or_else(|| record.root.trim().to_string());
+            let candidate_key = crate::worker_workspace::workspace_mutation_domain_key_from_resolved_root(&key_root);
+            if workspace_records_share_mutation_domain_with_key(
+                &record.root, &candidate_key, &self.active_root, &self.active_checkout_key,
+            ) { continue; }
+            if record.root.trim() == record.root {
+                protected.push(self.prove_resolved_root(record.root.clone(), canonical.as_deref()));
+            } else {
+                protected.push(self.prove_root(record.root.clone()));
+            }
         }
-        if record.lifecycle != WorkspaceLifecycle::Active
-            || record.reference() == resolved.effective_workspace
-            || workspace_records_share_mutation_domain(
-                &record.root,
-                &workspace_record.root,
-                &current_checkout_key,
-            )
-        {
-            continue;
-        }
-        protected_roots.push(record.root);
+        Ok(protected)
     }
-    protected_roots.sort();
-    protected_roots.dedup();
-    // Never grant a writable root INSIDE a protected workspace. A protected
-    // descendant does not restrict its parent: the Windows ACL grant path
-    // must verify the descendant's inheritance barrier before granting an
-    // inheritable capability ACE on this ancestor.
-    validate_writable_protected_disjoint(&writable_scopes, &protected_roots)?;
-    let (environment_identity, environment_generation) =
-        crate::worker_environment::resolve_workspace_environment_identity(
-            paths,
-            &resolved.effective_workspace,
-            workspace_record
-                .managed_owner_session_id
-                .as_deref()
-                .unwrap_or(owner_session_id),
-        )
-        .map_err(|detail| WorkspaceAssignmentError::CorruptRecord {
-            record: format!("workspace environment of {owner_session_id}"),
-            detail,
-        })?;
+}
+
+struct RegistryProofJob {
+    query: std::sync::Arc<RegistryProofQuery>,
+    version: std::sync::Arc<RegistryIndexVersion>,
+    range: std::ops::Range<usize>,
+    reply: std::sync::mpsc::SyncSender<WAResult<Vec<ProtectedRootProof>>>,
+}
+
+/// Bounded, operation-local parallelism, not an authority cache. No global
+/// background workers, unbounded queue, or dependency on stale grants.
+pub(crate) struct WorkspaceRegistryReadPool {
+    senders: Vec<std::sync::mpsc::SyncSender<RegistryProofJob>>,
+    workers: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl WorkspaceRegistryReadPool {
+    pub(crate) fn new() -> Option<Self> {
+        // Eight workers capture most of the measured benefit without the
+        // marginal extra thread pressure of a twelve-worker pool. Smaller
+        // machines remain bounded by their available logical CPUs.
+        let count = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(8);
+        if count < 2 { return None; }
+        let mut pool = Self { senders: Vec::new(), workers: Vec::new() };
+        for index in 0..count {
+            let (sender, receiver) = std::sync::mpsc::sync_channel::<RegistryProofJob>(1);
+            let Ok(worker) = std::thread::Builder::new().name(format!("search-registry-{index}")).spawn(move || {
+                while let Ok(job) = receiver.recv() {
+                    let result = job.query.collect(&job.version.entries[job.range]);
+                    let _ = job.reply.send(result);
+                }
+            }) else { break };
+            pool.senders.push(sender);
+            pool.workers.push(worker);
+        }
+        (pool.senders.len() >= 2).then_some(pool)
+    }
+
+    fn collect(&self, query: RegistryProofQuery, version: std::sync::Arc<RegistryIndexVersion>) -> WAResult<Vec<ProtectedRootProof>> {
+        let len = version.entries.len();
+        if len < 8 {
+            return query.collect(&version.entries);
+        }
+        let count = self.senders.len().min(len);
+        let chunk_size = len.div_ceil(count);
+        let query = std::sync::Arc::new(query);
+        let mut replies = Vec::with_capacity(count);
+        for (sender, start) in self.senders.iter().zip((0..len).step_by(chunk_size)) {
+            let (reply, receiver) = std::sync::mpsc::sync_channel(1);
+            sender.send(RegistryProofJob { query: query.clone(), version: version.clone(), range: start..(start + chunk_size).min(len), reply })
+                .map_err(|_| storage_error("resolve search registry", "proof worker stopped"))?;
+            replies.push(receiver);
+        }
+        // Merge in index order, so parallel evaluation does not alter the
+        // deterministic error precedence of the original resolver.
+        let mut protected = Vec::new();
+        let mut failure = None;
+        for receiver in replies {
+            match receiver.recv().map_err(|_| storage_error("resolve search registry", "proof worker stopped")).and_then(|result| result) {
+                Ok(mut roots) => protected.append(&mut roots),
+                Err(error) if failure.is_none() => failure = Some(error),
+                Err(_) => {}
+            }
+        }
+        match failure { Some(error) => Err(error), None => Ok(protected) }
+    }
+}
+
+impl Drop for WorkspaceRegistryReadPool {
+    fn drop(&mut self) {
+        self.senders.clear();
+        for worker in self.workers.drain(..) { let _ = worker.join(); }
+    }
+}
+
+pub(crate) fn resolve_execution_assignment_with_registry_pool(
+    paths: &CodeDwellerPaths,
+    owner_session_id: &str,
+    pool: Option<&WorkspaceRegistryReadPool>,
+) -> WAResult<ResolvedExecutionAssignment> {
+    let core = resolve_authority_core(paths, owner_session_id, pool, false)?;
+    let AuthorityCore { resolved, workspace_record, assignment, capability_source, writable_scopes, protected_roots, environment_identity, environment_generation } = core;
+    let authorized_source_scope = resolved.effective_root.clone();
     Ok(ResolvedExecutionAssignment {
         process_owner: resolved.owner_session_id.clone(),
         owner_session_id: resolved.owner_session_id,
@@ -7051,6 +7379,191 @@ pub(crate) fn resolve_execution_assignment(
     })
 }
 
+/// Shared validation, not shared permission decisions. Read authorization
+/// still performs every fallible assignment/registry/environment check.
+/// Only the command-admission evidence construction is execution-specific.
+struct AuthorityCore {
+    resolved: ResolvedWorkspace,
+    workspace_record: WorkspaceRecord,
+    assignment: WorkspaceAssignment,
+    capability_source: Option<String>,
+    writable_scopes: Vec<String>,
+    protected_roots: Vec<String>,
+    environment_identity: String,
+    environment_generation: Option<String>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct ResolvedReadAuthority {
+    pub(crate) owner_kind: AssignmentOwnerKind,
+    pub(crate) placement: WorkspacePlacement,
+    pub(crate) effective_root: String,
+    capability_source: Option<String>,
+    protected_roots: Vec<String>,
+}
+
+impl ResolvedReadAuthority {
+    fn from_execution(assignment: ResolvedExecutionAssignment) -> Self {
+        Self {
+            owner_kind: assignment.owner_kind,
+            placement: assignment.placement,
+            effective_root: assignment.effective_root,
+            capability_source: assignment.additional_capability_source_session,
+            protected_roots: assignment.protected_roots,
+        }
+    }
+
+    pub(crate) fn additional_readable_scopes(&self) -> Vec<String> {
+        let additional = self.capability_source.as_deref()
+            .map(crate::path_authority::additional_root_identities_for_session)
+            .unwrap_or_default();
+        if self.owner_kind == AssignmentOwnerKind::MainSession { additional }
+        else { exclude_protected_additional_scopes(&additional, &self.protected_roots) }
+    }
+}
+
+pub(crate) fn resolve_read_authority(
+    paths: &CodeDwellerPaths,
+    owner_session_id: &str,
+    pool: Option<&WorkspaceRegistryReadPool>,
+) -> WAResult<ResolvedReadAuthority> {
+    // Any fast-path failure falls back to the original serial authority
+    // resolver. An unavailable accelerator is never a new denial condition.
+    match resolve_authority_core(paths, owner_session_id, pool, true) {
+        Ok(core) => Ok(ResolvedReadAuthority {
+            owner_kind: core.assignment.owner_kind,
+            placement: core.resolved.placement,
+            effective_root: core.resolved.effective_root,
+            capability_source: core.capability_source,
+            protected_roots: core.protected_roots,
+        }),
+        Err(_) => resolve_execution_assignment(paths, owner_session_id).map(ResolvedReadAuthority::from_execution),
+    }
+}
+
+fn resolve_authority_core(
+    paths: &CodeDwellerPaths,
+    owner_session_id: &str,
+    pool: Option<&WorkspaceRegistryReadPool>,
+    read_projection: bool,
+) -> WAResult<AuthorityCore> {
+    let unassigned = || WorkspaceAssignmentError::UnassignedOwner { session_id: owner_session_id.to_string() };
+    if crate::code_mode::is_incognito_session_id(owner_session_id) {
+        return Err(unassigned());
+    }
+    let state = sessions::read_session_workspace_state(paths, owner_session_id)?.ok_or_else(unassigned)?;
+    let decoded = if read_projection { decode_read_assignment(&state) } else { decode_assignment(&state) }?;
+    let Some(assignment) = decoded else {
+        // Preserve the original fail-closed diagnostics for legacy and
+        // unassigned state, including malformed or missing policy records.
+        resolve_state(paths, &state, None)?;
+        return Err(unassigned());
+    };
+    check_custody_consistency(&state, &assignment)?;
+    if state.active_takeover_run_id.is_some() && assignment.custody.is_none() {
+        return Err(WorkspaceAssignmentError::UnassignedOwner {
+            session_id: owner_session_id.to_string(),
+        });
+    }
+    // Resolve and validate the effective record once from a coherent session
+    // snapshot; previously it was reopened and physically verified twice.
+    let (resolved, workspace_record) = resolve_assignment(paths, &state, &assignment)?;
+    if assignment.placement == WorkspacePlacement::SharedParent
+        && !assignment.membership_attached
+    {
+        return Err(WorkspaceAssignmentError::UnassignedOwner {
+            session_id: owner_session_id.to_string(),
+        });
+    }
+    let authorized_source_scope = resolved.effective_root.clone();
+    let writable_scopes = match resolved.source_access {
+        SourceAccess::ReadWrite => vec![authorized_source_scope.clone()],
+        SourceAccess::ReadOnly => Vec::new(),
+    };
+    // A user-owned project's durable record is not an exclusive ownership
+    // claim. Explicit folder grants must survive project history. Resolve
+    // them here, before any consumer builds read/write authority. The source
+    // is the effective workspace-capability source, resolved through the
+    // delegation chain: a Main session's own saved locations, or — for a
+    // delegated run sharing its parent's workspace — the nearest Main
+    // session's currently authorized locations. Without this, an inherited
+    // grant would collide with a recorded external workspace and be silently
+    // downgraded to read-only for the delegated owner while staying writable
+    // for Main.
+    let capability_source = resolve_additional_capability_source(
+        paths,
+        assignment.owner_kind,
+        owner_session_id,
+        assignment.parent_session_id.as_deref(),
+        resolved.placement,
+    );
+    let capability_source_roots = capability_source
+        .as_deref()
+        .map(crate::path_authority::additional_root_identities_for_session)
+        .unwrap_or_default();
+    let current_checkout_key =
+        crate::worker_workspace::workspace_mutation_domain_key_from_checkout_root(&workspace_record.root);
+    let query = RegistryProofQuery {
+        paths: paths.clone(),
+        effective_workspace: resolved.effective_workspace.clone(),
+        active_root: workspace_record.root.clone(),
+        active_checkout_key: current_checkout_key,
+        capability_roots: capability_source_roots,
+        writable_scope: pool.and_then(|_| writable_scopes.first()).map(|scope| (
+            crate::path_safety::resolve_for_containment(Path::new(scope)),
+            crate::path_safety::normalize(scope),
+        )),
+    };
+    let version = read_index_version(paths);
+    let mut proofs = match pool {
+        Some(pool) => pool.collect(query, version)?,
+        None => query.collect(&version.entries)?,
+    };
+    proofs.sort_by(|a, b| a.root.cmp(&b.root));
+    // Check all record errors before considering an overlap, exactly as the
+    // serial resolver did. The worker's fresh canonical and lexical checks
+    // are used only within this invocation, never across authorizations.
+    if let Some(proof) = proofs.iter().find(|proof| proof.overlaps_writable) {
+        let writable = &writable_scopes[0];
+        return Err(WorkspaceAssignmentError::Storage {
+            detail: format!("writable scope {writable} overlaps protected root {}; refusing ambiguous authority boundary", proof.root),
+        });
+    }
+    let mut protected_roots: Vec<_> = proofs.into_iter().map(|proof| proof.root).collect();
+    protected_roots.sort();
+    protected_roots.dedup();
+    // Never grant a writable root INSIDE a protected workspace. A protected
+    // descendant does not restrict its parent: the Windows ACL grant path
+    // must verify the descendant's inheritance barrier before granting an
+    // inheritable capability ACE on this ancestor.
+    if pool.is_none() {
+        validate_writable_protected_disjoint(&writable_scopes, &protected_roots)?;
+    }
+    let (environment_identity, environment_generation) =
+        crate::worker_environment::resolve_workspace_environment_identity(
+            paths,
+            &resolved.effective_workspace,
+            workspace_record
+                .managed_owner_session_id
+                .as_deref()
+                .unwrap_or(owner_session_id),
+        )
+        .map_err(|detail| WorkspaceAssignmentError::CorruptRecord {
+            record: format!("workspace environment of {owner_session_id}"),
+            detail,
+        })?;
+    Ok(AuthorityCore {
+        resolved,
+        workspace_record,
+        assignment,
+        capability_source,
+        writable_scopes,
+        protected_roots,
+        environment_identity,
+        environment_generation,
+    })
+}
+
 fn workspace_mutation_domain_key_for_execution(root: &str) -> String {
     crate::worker_workspace::workspace_mutation_domain_key(root)
 }
@@ -7060,6 +7573,7 @@ fn workspace_mutation_domain_key_for_execution(root: &str) -> String {
 /// each permit revalidation spawned Git for every indexed workspace record.
 /// Retain full Git resolution for overlapping/nested checkout candidates.
 /// Disjoint legacy subdirectory records remain conservatively protected.
+#[cfg(test)]
 fn workspace_records_share_mutation_domain(
     candidate_root: &str,
     active_root: &str,
@@ -7067,11 +7581,20 @@ fn workspace_records_share_mutation_domain(
 ) -> bool {
     let candidate_key =
         crate::worker_workspace::workspace_mutation_domain_key_from_checkout_root(candidate_root);
+    workspace_records_share_mutation_domain_with_key(candidate_root, &candidate_key, active_root, active_checkout_key)
+}
+
+fn workspace_records_share_mutation_domain_with_key(
+    candidate_root: &str,
+    candidate_key: &str,
+    active_root: &str,
+    active_checkout_key: &str,
+) -> bool {
     if candidate_key == active_checkout_key {
         return true;
     }
-    if crate::path_safety::is_within(&candidate_key, active_checkout_key)
-        || crate::path_safety::is_within(active_checkout_key, &candidate_key)
+    if crate::path_safety::is_within(candidate_key, active_checkout_key)
+        || crate::path_safety::is_within(active_checkout_key, candidate_key)
     {
         return workspace_mutation_domain_key_for_execution(candidate_root)
             == workspace_mutation_domain_key_for_execution(active_root);
@@ -7093,20 +7616,10 @@ fn validate_writable_protected_disjoint(
     use std::path::Path;
     for writable in writable_scopes {
         let writable_path = Path::new(writable);
+        let writable_identity = crate::path_safety::resolve_for_containment(writable_path);
+        let writable_lexical = crate::path_safety::normalize(writable);
         for protected in protected_roots {
-            let protected_path = Path::new(protected);
-            // Filesystem-aware check first: resolves symlinks/junctions on
-            // the existing portions of both paths.
-            let canonical_overlap = crate::path_safety::contains(protected_path, writable_path);
-            // Lexical fallback for not-yet-existing roots (contains fails
-            // closed on an uncanonicalizable root, which would otherwise
-            // silently pass a never-created protected path).
-            let lexical_overlap = {
-                let a = crate::path_safety::normalize(writable);
-                let b = crate::path_safety::normalize(protected);
-                crate::path_safety::is_within(&a, &b)
-            };
-            if canonical_overlap || lexical_overlap {
+            if protected_root_overlaps_writable(protected, &writable_identity, &writable_lexical) {
                 return Err(WorkspaceAssignmentError::Storage {
                     detail: format!(
                         "writable scope {writable} overlaps protected root {protected}; refusing ambiguous authority boundary"
@@ -7116,6 +7629,19 @@ fn validate_writable_protected_disjoint(
         }
     }
     Ok(())
+}
+
+fn protected_root_overlaps_writable(protected: &str, writable_identity: &str, writable_lexical: &str) -> bool {
+    let canonical = Path::new(protected).canonicalize().ok();
+    protected_root_overlaps_writable_with_resolution(protected, canonical.as_deref(), writable_identity, writable_lexical)
+}
+
+fn protected_root_overlaps_writable_with_resolution(protected: &str, canonical: Option<&Path>, writable_identity: &str, writable_lexical: &str) -> bool {
+    let canonical_overlap = canonical.is_some_and(|canonical| {
+        crate::path_safety::is_within(writable_identity, &crate::path_safety::normalize(&canonical.to_string_lossy()))
+    });
+    // Retain the lexical fallback for roots that do not exist yet.
+    canonical_overlap || crate::path_safety::is_within(writable_lexical, &crate::path_safety::normalize(protected))
 }
 
 // ---------------------------------------------------------------------------
@@ -7508,6 +8034,160 @@ mod tests {
         let second = ensure_external_record(&paths, &text(&alias), None).unwrap();
         assert_eq!(first.workspace_id, second.workspace_id);
         assert_eq!(first.root, second.root);
+    }
+
+    #[test]
+    fn workspace_decode_reuse_requires_exact_current_bytes() {
+        let temp = TempDir::new().unwrap();
+        let paths = paths_for(&temp);
+        let root = plain_dir(&temp, "decode-reuse-root");
+        let record = ensure_external_record(&paths, &text(&root), None).unwrap();
+        let path = record_path(&paths, &record.workspace_id).unwrap();
+        let original = fs::read(&path).unwrap();
+        assert_eq!(load_workspace_record(&paths, &record.workspace_id).unwrap(), Some(record.clone()));
+        assert_eq!(load_workspace_record(&paths, &record.workspace_id).unwrap(), Some(record.clone()));
+        let mut changed = record.clone();
+        changed.source_mutation_revision += 1;
+        let bytes = serde_json::to_vec_pretty(&encode_record(&changed).unwrap()).unwrap();
+        assert_eq!(original.len(), bytes.len(), "fixture changes content without changing file size");
+        fs::write(&path, &bytes).unwrap();
+        assert_eq!(load_workspace_record(&paths, &record.workspace_id).unwrap(), Some(changed));
+        fs::write(&path, vec![0; bytes.len()]).unwrap();
+        assert!(matches!(load_workspace_record(&paths, &record.workspace_id), Err(WorkspaceAssignmentError::CorruptRecord { .. })));
+        fs::write(&path, &original).unwrap();
+        assert_eq!(load_workspace_record(&paths, &record.workspace_id).unwrap(), Some(record.clone()));
+        let mut index = read_index(&paths);
+        assert!(index.entries.values().any(|id| id == &record.workspace_id));
+        index.entries.clear();
+        write_index(&paths, &index).unwrap();
+        assert!(read_index(&paths).entries.is_empty());
+        fs::remove_file(path).unwrap();
+        assert_eq!(load_workspace_record(&paths, &record.workspace_id).unwrap(), None);
+    }
+
+    #[test]
+    fn registry_version_reuses_only_exact_current_index_and_record_bytes() {
+        use std::sync::Arc;
+        let temp = TempDir::new().unwrap();
+        let paths = paths_for(&temp);
+        let root = plain_dir(&temp, "registry-version-root");
+        let record = ensure_external_record(&paths, &text(&root), None).unwrap();
+        let version = read_index_version(&paths);
+        assert!(Arc::ptr_eq(&version, &read_index_version(&paths)));
+        let entry = version.entries.iter().find(|entry| entry.workspace_id == record.workspace_id).unwrap();
+        let record_path = entry.path.as_ref().unwrap();
+        let before = load_workspace_record_shared(record_path, &entry.workspace_id).unwrap().unwrap();
+        assert!(Arc::ptr_eq(&before, &load_workspace_record_shared(record_path, &entry.workspace_id).unwrap().unwrap()));
+        let original_record = fs::read(record_path).unwrap();
+        let mut changed = (*before).clone();
+        changed.source_mutation_revision += 1;
+        let bytes = serde_json::to_vec_pretty(&encode_record(&changed).unwrap()).unwrap();
+        assert_eq!(original_record.len(), bytes.len());
+        fs::write(record_path, bytes).unwrap();
+        let after = load_workspace_record_shared(record_path, &entry.workspace_id).unwrap().unwrap();
+        assert!(!Arc::ptr_eq(&before, &after));
+        assert_eq!(*after, changed);
+        fs::write(record_path, &original_record).unwrap();
+        // Corrupt or missing index: run the pre-existing rebuild and do not
+        // return the old version, even if it would happen to be equivalent.
+        let index_path = index_path(&paths);
+        let original_index = fs::read(&index_path).unwrap();
+        fs::write(&index_path, b"invalid index").unwrap();
+        let rebuilt = read_index_version(&paths);
+        assert!(!Arc::ptr_eq(&version, &rebuilt));
+        assert_eq!(version.index.entries, rebuilt.index.entries);
+        fs::remove_file(&index_path).unwrap();
+        let missing = read_index_version(&paths);
+        assert_eq!(rebuilt.index.entries, missing.index.entries);
+        fs::write(&index_path, original_index).unwrap();
+        let mut changed_index = read_index(&paths);
+        changed_index.entries.clear();
+        write_index(&paths, &changed_index).unwrap();
+        assert!(read_index_version(&paths).entries.is_empty());
+    }
+
+    #[test]
+    fn search_registry_parallel_proof_matches_serial_and_rechecks_changed_records() {
+        let temp = TempDir::new().unwrap();
+        let paths = paths_for(&temp);
+        let active = plain_dir(&temp, "registry-active");
+        let owner = "sess-registry-proof-main";
+        main_session(&paths, owner, Some(&active));
+        delegation_binding(&paths, owner);
+        let mut unrelated = Vec::new();
+        for index in 0..12 {
+            let root = plain_dir(&temp, &format!("registry-unrelated-{index}"));
+            unrelated.push(ensure_external_record(&paths, &text(&root), None).unwrap());
+        }
+        let Some(pool) = WorkspaceRegistryReadPool::new() else { return; };
+        let serial = resolve_execution_assignment(&paths, owner).unwrap();
+        let parallel = resolve_execution_assignment_with_registry_pool(&paths, owner, Some(&pool)).unwrap();
+        assert_eq!(serial.protected_roots, parallel.protected_roots);
+        assert_eq!(serial.effective_root, parallel.effective_root);
+        assert_eq!(serial.writable_scopes, parallel.writable_scopes);
+        let target = record_path(&paths, &unrelated[6].workspace_id).unwrap();
+        let original = fs::read(&target).unwrap();
+        fs::write(&target, vec![0; original.len()]).unwrap();
+        assert!(resolve_execution_assignment(&paths, owner).is_err());
+        assert!(resolve_execution_assignment_with_registry_pool(&paths, owner, Some(&pool)).is_err(),
+            "a warm worker must refuse current corrupt authority bytes");
+        fs::write(&target, original).unwrap();
+        let repaired = resolve_execution_assignment_with_registry_pool(&paths, owner, Some(&pool)).unwrap();
+        assert_eq!(serial.protected_roots, repaired.protected_roots);
+    }
+
+    #[test]
+    fn read_authority_projection_matches_full_resolver_and_falls_back_on_worker_failure() {
+        let temp = TempDir::new().unwrap();
+        let paths = paths_for(&temp);
+        let active = plain_dir(&temp, "read-authority-active");
+        let owner = "sess-read-authority-fallback";
+        main_session(&paths, owner, Some(&active));
+        delegation_binding(&paths, owner);
+        let mut unrelated = Vec::new();
+        for index in 0..10 {
+            let root = plain_dir(&temp, &format!("read-authority-unrelated-{index}"));
+            unrelated.push(ensure_external_record(&paths, &text(&root), None).unwrap());
+        }
+        let full = resolve_execution_assignment(&paths, owner).unwrap();
+        let readable = effective_additional_readable_scopes(&full);
+        let expected = ResolvedReadAuthority::from_execution(full);
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        drop(receiver);
+        let unavailable = WorkspaceRegistryReadPool { senders: vec![sender], workers: vec![] };
+        let actual = resolve_read_authority(&paths, owner, Some(&unavailable)).unwrap();
+        assert_eq!(actual, expected);
+        assert_eq!(actual.additional_readable_scopes(), readable);
+        let target = record_path(&paths, &unrelated[3].workspace_id).unwrap();
+        let original = fs::read(&target).unwrap();
+        fs::write(&target, vec![0; original.len()]).unwrap();
+        assert_eq!(resolve_read_authority(&paths, owner, Some(&unavailable)).unwrap_err(),
+            resolve_execution_assignment(&paths, owner).unwrap_err());
+        fs::write(&target, original).unwrap();
+        assert_eq!(resolve_read_authority(&paths, owner, Some(&unavailable)).unwrap(), expected);
+    }
+
+    #[test]
+    fn read_assignment_decode_reuses_only_exact_current_policy() {
+        let temp = TempDir::new().unwrap();
+        let paths = paths_for(&temp);
+        let active = plain_dir(&temp, "read-assignment-version");
+        let owner = "sess-read-assignment-version";
+        main_session(&paths, owner, Some(&active));
+        delegation_binding(&paths, owner);
+        let mut state = state(&paths, owner);
+        let original = decode_read_assignment(&state).unwrap().unwrap();
+        assert_eq!(decode_read_assignment(&state).unwrap(), Some(original.clone()));
+        // A writer that fails to bump the declared revision still cannot
+        // cause stale decoded policy to survive a changed envelope.
+        let mut changed = original.clone();
+        changed.membership_attached = !changed.membership_attached;
+        state.workspace_assignment = Some(encode_record(&changed).unwrap());
+        assert_eq!(decode_read_assignment(&state).unwrap(), Some(changed));
+        state.session_id = "different-owner".into();
+        assert_eq!(decode_read_assignment(&state).unwrap_err(), decode_assignment(&state).unwrap_err());
+        state.workspace_assignment = None;
+        assert!(decode_read_assignment(&state).unwrap().is_none());
     }
 
     #[test]
@@ -8773,9 +9453,15 @@ mod tests {
             updated_at: None,
         };
         let value = serde_json::to_value(&assignment).unwrap();
-        edit_session_json(paths, run_session_id, |session| {
-            session.insert("workspaceAssignment".to_string(), value);
-        });
+        // Publish this synthetic assignment through the normal workspace state
+        // writer so the session write generation invalidates a cached snapshot.
+        // Raw same-length JSON overwrites can share a file modification time.
+        sessions::update_session_workspace_state::<_, CommandError>(paths, run_session_id, |state| {
+            state.workspace_assignment = Some(value);
+            Ok(())
+        })
+        .unwrap()
+        .expect("delegated fixture session exists");
     }
 
     /// A nested delegated run inherits the nearest Main session's capability

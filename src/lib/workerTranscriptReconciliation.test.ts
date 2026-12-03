@@ -30,6 +30,17 @@ const TOOL_TIMELINE = {
 } as unknown as ChatTimelineMessage["toolTimeline"];
 
 describe("the worker transcript's ID-stable merge", () => {
+  test("restart terminal loss replaces a stale running row even without a newer timestamp", () => {
+    const timeline = (status: string) => ({ schemaVersion: 1, host: { messageId: "answer-1", source: "chat" },
+      items: [{ kind: "toolGroup", id: "group-1", tools: [{ toolCallId: "write-1", toolName: "write_file", status }] }],
+    }) as unknown as ChatTimelineMessage["toolTimeline"];
+    const held = [message({ toolTimeline: timeline("running") })];
+    const durable = [message({ status: "stopped", toolTimeline: timeline("lost") })];
+    const merged = mergeWorkerTranscriptIncrementally({ held, durable });
+    expect(merged[0].status).toBe("stopped");
+    const group = merged[0].toolTimeline?.items[0];
+    expect(group?.kind === "toolGroup" && group.tools[0].status).toBe("lost");
+  });
   test("an orphaned streaming shell yields to the durable record", () => {
     const held = [
       message({ id: "objective-1", role: "user", content: "do the thing" }),

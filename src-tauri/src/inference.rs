@@ -10837,12 +10837,9 @@ async fn stream_chat_completion(
     let mut chat_provider_recovery_attempts = 0_u32;
     let mut chat_provider_recovery_pending = false;
     let mut chat_provider_recovery_code = "unknown".to_string();
-    // Stream-read faults are not provider HTTP failures. Track them separately,
-    // with a hard per-turn ceiling so an unstable connection cannot keep a
-    // goal-bearing request alive indefinitely without making progress.
-    let mut chat_stream_recovery_attempts = 0_u32;
-    let mut chat_stream_recovery_pending = false;
-    let mut chat_stream_recovery_stage = "chat_completion_stream_read".to_string();
+    // Stream-read faults are not provider HTTP failures. Bound consecutive
+    // unsuccessful recoveries; a completed pass restores the retry budget.
+    let mut chat_stream_recovery = ChatStreamRecoveryState::default();
     let mut redirect_tracker = tools::RedirectLoopTracker::new(request_id.clone());
     let mut last_command_failure: Option<CommandFailureContext> = None;
     let mut pending_command_failure_final_answer: Option<CommandFailureContext> = None;
@@ -11493,16 +11490,15 @@ async fn stream_chat_completion(
             // lane shares one canonical step semantics and a failed pass can
             // never leave state that corrupts the next step.
             Ok(pass) => {
-                if chat_stream_recovery_pending {
+                if let Some((stage, attempts, result)) = chat_stream_recovery.complete_pass(
+                    pass.done.finish_reason.as_deref() == Some("abort"),
+                ) {
                     emit_chat_stream_recovery(
                         app, paths, &request_id, &route,
-                        "transport_disconnected", &chat_stream_recovery_stage,
-                        chat_stream_recovery_attempts,
-                        if pass.done.finish_reason.as_deref() == Some("abort") { "cancelled" } else { "recovered" },
+                        "transport_disconnected", &stage, attempts, result,
                         tool_workspace.tool_calls_executed,
                         session_goal.is_some(),
                     );
-                    chat_stream_recovery_pending = false;
                 }
                 if chat_provider_recovery_pending {
                     emit_provider_pass_recovery(
@@ -11573,18 +11569,13 @@ async fn stream_chat_completion(
                 return Err(error);
             }
             Err(error) => {
-                if let Some(action) = plan_chat_stream_recovery(
-                    &error, chat_stream_recovery_attempts, cancel.is_cancelled(),
-                ) {
+                if let Some(action) = chat_stream_recovery.on_failure(&error, cancel.is_cancelled()) {
                     let stage = error.provenance_stage().unwrap_or("chat_completion_stream_read");
-                    chat_stream_recovery_stage = stage.to_string();
                     let exhausted = action == SubscriptionMidStreamRecoveryAction::Exhausted;
-                    if !exhausted {
-                        chat_stream_recovery_attempts += 1;
-                    }
+                    let attempts = chat_stream_recovery.attempts;
                     emit_chat_stream_recovery(
                         app, paths, &request_id, &route,
-                        "transport_disconnected", stage, chat_stream_recovery_attempts,
+                        "transport_disconnected", stage, attempts,
                         if exhausted { "exhausted" } else { "retrying" },
                         tool_workspace.tool_calls_executed,
                         session_goal.is_some(),
@@ -11606,8 +11597,13 @@ async fn stream_chat_completion(
                     emit_subscription_stream_reset(app, &request_id);
                     if wait_recovery_backoff_for(
                         &cancel,
-                        subscription_recovery_delay(&error, chat_stream_recovery_attempts),
+                        subscription_recovery_delay(&error, attempts),
                     ).await {
+                        emit_chat_stream_recovery(
+                            app, paths, &request_id, &route,
+                            "transport_disconnected", stage, attempts,
+                            "cancelled", tool_workspace.tool_calls_executed, session_goal.is_some(),
+                        );
                         return Err(crate::commands::InferenceCallFailure::new(
                             crate::commands::InferenceFailureCode::UserCancelled,
                             None, None, "cancelled during chat stream recovery backoff",
@@ -12150,11 +12146,7 @@ async fn stream_chat_completion(
                     correction.message.clone(),
                 );
                 let correction = attempt.correction;
-                emit_ws3_pipeline_trace(
-                    app,
-                    paths,
-                    &request_id,
-                    &ToolCallPipelineTrace {
+                let trace = ToolCallPipelineTrace {
                         candidate: Some(tool_call_pipeline::ToolCallCandidatePayload {
                             candidate_id: malformed.candidate_id.clone(),
                             request_id: request_id.clone(),
@@ -12168,9 +12160,21 @@ async fn stream_chat_completion(
                         malformed: Some(malformed),
                         correction: Some(correction.clone()),
                         ..ToolCallPipelineTrace::default()
-                    },
+                    };
+                emit_ws3_pipeline_trace(
+                    app,
+                    paths,
+                    &request_id,
+                    &trace,
                     Some(&arbitration_content),
                 )?;
+                record_parser_profile_observations_for_trace(
+                    paths,
+                    &route.parser_profile_identity(),
+                    &request_id,
+                    &trace,
+                    attempt.blocks_run,
+                );
                 update_tool_loop_safety_state(&mut tool_loop_safety, "", &[], &[], false);
                 if attempt.blocks_run {
                     emit_runtime_status(
@@ -12726,7 +12730,7 @@ async fn stream_chat_completion(
             &route.parser_profile_identity(),
             &request_id,
             &trace,
-            &arbitration_content,
+            false,
         );
         let repeated_failed_reads =
             repeated_failed_read_calls(&arbitration.tool_calls, &failed_read_call_signatures);
@@ -17167,6 +17171,38 @@ async fn stream_chat_completion_once(
             terminal,
         )?;
     }
+    // Capture metadata only; replay qualification requires a separately
+    // reviewed held-out corpus, not this model's own labels.
+    if completed && !cancel.is_cancelled() {
+        let mut outcomes: Vec<_> = assistant_output_markup.profile_outcomes().into_iter()
+            .map(|(pair, closed)| (pair, closed, true)).collect();
+        if let Some(pair) = assistant_output_markup.discovered_prefix_pair() {
+            if !outcomes.iter().any(|(p, _, _)| p == &pair) {
+                outcomes.push((pair, true, false));
+            }
+        }
+        for ((open, close), closed, applied) in outcomes {
+            if let Err(error) = parser_profiles::record_parser_observation_for_paths(paths, ParserObservationInput {
+                identity: profile_identity.clone(),
+                request_id: request_id.clone(),
+                run_id: request_id.clone(),
+                event_id: None,
+                provenance_id: None,
+                observation_type: if !closed { ParserObservationType::UnterminatedReasoningTag } else if applied {
+                    ParserObservationType::QualifiedReasoningApplied
+                } else { ParserObservationType::ReasoningTagSeen },
+                hint: ParserHintKind::ReasoningTag { open, close },
+                evidence_preview: "Reasoning delimiter observation (response omitted)".into(),
+                evidence_ref: Some("live_markup_parser".into()),
+                confidence_delta: 0.0,
+                source_component: "assistant_output_markup".into(),
+                redaction_state: "redacted".into(),
+            }) {
+                eprintln!("[parser-profiles] observation persistence failed: {error:?}");
+            }
+        }
+    }
+    let markup_unterminated = assistant_output_markup.unterminated_reasoning();
     let finish = stream_normalizer.finish();
     emit_normalized_stream_events(
         app,
@@ -17181,7 +17217,7 @@ async fn stream_chat_completion_once(
         &cancel,
     )?;
     emit_runtime_status(app, paths, &request_id, "finalizing_assistant", None)?;
-    let block_reason = if finish.unterminated_reasoning {
+    let block_reason = if finish.unterminated_reasoning || markup_unterminated {
         Some("unterminated_reasoning_block".to_string())
     } else {
         finish.block_reason
@@ -18827,10 +18863,10 @@ async fn stream_subscription_responses(
     let mut native_retry_restore: Option<NativeRetryRestore> = None;
     let mut accumulated_tool_call_length = 0_usize;
     let mut accumulated_reasoning_length = 0_usize;
-    // Mid-stream transport recovery budget for this turn (see
-    // SUBSCRIPTION_MID_STREAM_RECOVERY_LIMIT). Turn-scoped, not pass-scoped: a
-    // long tool loop with several flaky passes stays bounded overall, so no
-    // cadence of stream failures can turn into an unbounded reconnect loop.
+    // Mid-stream transport recovery budget for consecutive unsuccessful
+    // recoveries (see SUBSCRIPTION_MID_STREAM_RECOVERY_LIMIT). A completed
+    // pass restores the budget. The existing subscription provider-wait
+    // policy still applies when a consecutive retry burst is exhausted.
     let mut mid_stream_recovery_attempts = 0_u32;
     // Set when a recovery resend is issued, so the pass that finally completes
     // after one or more interruptions can close the loop with a single
@@ -19296,6 +19332,7 @@ async fn stream_subscription_responses(
                     // the durable recovery record; reset for the next leg.
                     interrupted_pass = None;
                 }
+                mid_stream_recovery_attempts = 0;
                 pass
             }
             Err(error)
@@ -22093,7 +22130,7 @@ fn chat_stream_recovery_eligible(error: &CommandError) -> bool {
 }
 
 /// Unlike the subscription lane's long provider-wait policy, chat stream
-/// recovery stops at a fixed ceiling and returns the original typed failure.
+/// recovery stops at a fixed consecutive-failure ceiling and returns the original typed failure.
 /// An active session goal stays incomplete on that error path; it is never
 /// reported as met merely because the socket disconnected.
 fn plan_chat_stream_recovery(
@@ -22108,6 +22145,30 @@ fn plan_chat_stream_recovery(
         return Some(SubscriptionMidStreamRecoveryAction::Exhausted);
     }
     Some(SubscriptionMidStreamRecoveryAction::Retry)
+}
+
+/// One retry burst spans only consecutive failed passes. The pending stage
+/// also serves as the proof that a recovery was actually attempted.
+#[derive(Default)]
+struct ChatStreamRecoveryState {
+    attempts: u32,
+    pending_stage: Option<String>,
+}
+
+impl ChatStreamRecoveryState {
+    fn on_failure(&mut self, error: &CommandError, cancelled: bool) -> Option<SubscriptionMidStreamRecoveryAction> {
+        let action = plan_chat_stream_recovery(error, self.attempts, cancelled)?;
+        if action == SubscriptionMidStreamRecoveryAction::Retry {
+            self.attempts += 1;
+            self.pending_stage = Some(error.provenance_stage().unwrap_or("chat_completion_stream_read").to_string());
+        }
+        Some(action)
+    }
+
+    fn complete_pass(&mut self, aborted: bool) -> Option<(String, u32, &'static str)> {
+        let attempts = std::mem::take(&mut self.attempts);
+        self.pending_stage.take().map(|stage| (stage, attempts, if aborted { "cancelled" } else { "recovered" }))
+    }
 }
 
 /// The uncommitted-stream reset token payload: an empty token typed
@@ -24554,7 +24615,7 @@ fn collect_retrieval_redundancy_nudges(
         let content = message.get("content").and_then(Value::as_str).unwrap_or("");
         let result: Value = serde_json::from_str(content).unwrap_or(Value::Null);
         let arguments = serde_json::to_value(&call.arguments).unwrap_or(Value::Null);
-        if let Some(nudge) = detector.observe(&call.name, &arguments, &result) {
+        if let Some(nudge) = detector.observe_call(&call.id, &call.name, &arguments, &result) {
             emit_execution_event(
                 app,
                 paths,
@@ -24565,6 +24626,8 @@ fn collect_retrieval_redundancy_nudges(
                         "streakLength": nudge.streak_length,
                         "overlap": nudge.overlap,
                         "toolNames": nudge.tool_names,
+                        "reason": nudge.reason,
+                        "triggers": nudge.triggers,
                         "message": nudge.message,
                     }),
                 },
@@ -25515,10 +25578,9 @@ fn record_parser_profile_observations_for_trace(
     identity: &ParserProfileIdentity,
     request_id: &str,
     trace: &ToolCallPipelineTrace,
-    raw_input: &str,
+    correction_exhausted: bool,
 ) {
     let run_id = request_id.to_string();
-    let preview = truncate_inline(raw_input, 240);
     let mut observations = Vec::new();
     if let Some(final_call) = trace.final_call.as_ref() {
         observations.push((
@@ -25547,9 +25609,16 @@ fn record_parser_profile_observations_for_trace(
             ParserHintKind::MalformedPattern(correction.reason_code.clone()),
             -0.2,
         ));
+        if correction_exhausted {
+            observations.push((
+                ParserObservationType::StructuredCorrectionExhausted,
+                ParserHintKind::MalformedPattern(correction.reason_code.clone()),
+                -0.25,
+            ));
+        }
     }
     for (observation_type, hint, confidence_delta) in observations {
-        let _ = parser_profiles::record_parser_observation_for_paths(
+        if let Err(error) = parser_profiles::record_parser_observation_for_paths(
             paths,
             ParserObservationInput {
                 identity: identity.clone(),
@@ -25559,13 +25628,15 @@ fn record_parser_profile_observations_for_trace(
                 provenance_id: None,
                 observation_type,
                 hint,
-                evidence_preview: preview.clone(),
+                evidence_preview: "Tool pipeline event (payload omitted)".into(),
                 evidence_ref: Some("live_tool_call_pipeline".to_string()),
                 confidence_delta,
                 source_component: "tool_call_pipeline".to_string(),
                 redaction_state: "redacted".to_string(),
             },
-        );
+        ) {
+            eprintln!("[parser-profiles] observation persistence failed: {error:?}");
+        }
     }
 }
 
@@ -45964,6 +46035,32 @@ mod tests {
         assert!(!chat_stream_recovery_eligible(&CommandError::InferenceFailed(
             "unrelated processing failure".into(),
         )));
+    }
+
+    #[test]
+    fn chat_stream_recovery_budget_resets_after_each_completed_pass() {
+        let mut state = ChatStreamRecoveryState::default();
+        let idle = chat_completion_stream_transport_error("chat_completion_stream_idle", false, "idle");
+        assert!(state.complete_pass(false).is_none());
+        // More than four recovered interruptions across a productive turn
+        // must never exhaust a consecutive-failure budget.
+        for _ in 0..6 {
+            assert_eq!(state.on_failure(&idle, false), Some(SubscriptionMidStreamRecoveryAction::Retry));
+            assert_eq!(state.attempts, 1);
+            assert_eq!(state.complete_pass(false), Some(("chat_completion_stream_idle".to_string(), 1, "recovered")));
+            assert_eq!(state.attempts, 0);
+            assert!(state.complete_pass(false).is_none());
+        }
+        for attempt in 1..=SUBSCRIPTION_MID_STREAM_RECOVERY_LIMIT {
+            assert_eq!(state.on_failure(&idle, false), Some(SubscriptionMidStreamRecoveryAction::Retry));
+            assert_eq!(state.attempts, attempt);
+        }
+        assert_eq!(state.on_failure(&idle, false), Some(SubscriptionMidStreamRecoveryAction::Exhausted));
+        assert_eq!(state.attempts, SUBSCRIPTION_MID_STREAM_RECOVERY_LIMIT);
+        let mut cancelled = ChatStreamRecoveryState::default();
+        assert_eq!(cancelled.on_failure(&idle, false), Some(SubscriptionMidStreamRecoveryAction::Retry));
+        assert_eq!(cancelled.on_failure(&idle, true), None);
+        assert_eq!(cancelled.complete_pass(true), Some(("chat_completion_stream_idle".to_string(), 1, "cancelled")));
     }
 
     #[test]

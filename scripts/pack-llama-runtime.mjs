@@ -42,7 +42,7 @@ if (!VALID_LANES.includes(LANE)) {
   process.exit(1);
 }
 const SOURCE = argValue("--src") || join(REPO, "src-tauri", "binaries", "llama", "cuda13");
-const STAGE = join(REPO, "dist", "llama-runtime");
+const STAGE = argValue("--out") || join(REPO, "dist", "llama-runtime");
 const BUCKET = "codedweller-downloads";
 const BASE_URL = "https://dl.agenticcaveman.com";
 
@@ -73,7 +73,7 @@ function artifactIdentity(files) {
   return `${LANE}-${h.digest("hex").slice(0, 12)}`;
 }
 
-const versionArg = argv.filter((a) => !a.startsWith("--") && a !== LANE && a !== SOURCE)[0] || null;
+const versionArg = argv.filter((a) => !a.startsWith("--") && a !== LANE && a !== SOURCE && a !== argValue("--out"))[0] || null;
 
 function walk(dir) {
   const out = [];
@@ -107,6 +107,7 @@ const ALLOWED_PATTERNS = [
   /^ggml-cpu(-[a-z0-9]+)?\.dll$/,
   /^llama-server(-[a-z0-9-]+)?\.exe$/,
   /^llama-fit-params(-impl)?\.(dll|exe)$/,
+  /^llama-calibrate-context\.exe$/,
   // CUDA runtime.
   // libomp140.x86_64.dll is the MSVC OpenMP upstream shipped through b10472;
   // b10705 replaced it with LLVM's libomp.dll plus its licence file (upstream
@@ -115,11 +116,16 @@ const ALLOWED_PATTERNS = [
   // and this list is the reason the swap was noticed at all rather than shipped
   // unexamined.
   /^(cublas64_13|cublasLt64_13|cudart64_13|libomp140\.x86_64|libomp|vcomp140)\.dll$/,
+  // App-local Microsoft VC143 redistributables, not developer-system DLLs.
+  /^(msvcp140(?:_1|_2|_atomic_wait|_codecvt_ids)?|vcruntime140(?:_1|_threads)?|concrt140|vccorlib140)\.dll$/,
   // Licence files that ride along with a vendored runtime. Text, not code, but
   // they are a redistribution condition -- dropping them is the one packaging
   // "cleanup" that turns shipping into a licence violation.
   /^LICENSE\.llama\.cpp\.txt$/,
   /^LICENSE-LLVM-OpenMP$/,
+  /^LICENSE-NVIDIA-(CUDA|CCCL|NVTX)$/,
+  /^placement-management\.json$/,
+  /^context-calibration\.json$/,
   // Intel oneAPI runtime shipped in upstream's SYCL bundle. These are the
   // backend's dependencies, not optional extras -- dropping them was how an
   // earlier allow-list silently broke the SYCL lane.
@@ -166,7 +172,63 @@ try {
   }
 }
 
-const version = versionArg || artifactIdentity(files);
+// Source identity comes from the assembled lane, not a CLI version override.
+// Validate it before staging any objects.
+const assembledManifest = join(SOURCE, "..", `${LANE}.manifest.json`);
+let upstreamTag, upstreamCommit;
+try {
+  const src = JSON.parse(readFileSync(assembledManifest, "utf8"));
+  ({ upstreamTag, upstreamCommit } = src);
+  if (!upstreamTag || !upstreamCommit) throw new Error("no upstreamTag/upstreamCommit in it");
+} catch (err) {
+  console.error(`Refusing to package: cannot read upstream identity from ${assembledManifest}`);
+  console.error(`  ${err.message}`);
+  console.error("Pack from an assembled lane with its source manifest.");
+  process.exit(1);
+}
+
+const computedVersion = artifactIdentity(files);
+const version = versionArg || computedVersion;
+if (LANE === "cuda" && upstreamTag === "b12815") {
+  const required = [
+    "llama-server.exe", "llama-fit-params.exe", "llama-fit-params-impl.dll",
+    "ggml-cuda.dll", "cublas64_13.dll", "cublasLt64_13.dll", "cudart64_13.dll",
+    "msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll", "vcomp140.dll",
+    ...["x64", "sse42", "sandybridge", "haswell", "skylakex", "cannonlake", "cascadelake", "icelake", "alderlake"]
+      .map((variant) => `ggml-cpu-${variant}.dll`),
+    "LICENSE.llama.cpp.txt", "LICENSE-NVIDIA-CUDA", "LICENSE-NVIDIA-CCCL", "LICENSE-NVIDIA-NVTX",
+    "placement-management.json",
+    "llama-calibrate-context.exe", "context-calibration.json",
+  ];
+  try {
+    const names = new Set(files.map((f) => relative(SOURCE, f).split("\\").join("/")));
+    const missing = required.filter((name) => !names.has(name));
+    if (missing.length) throw new Error("missing production dependencies: " + missing.join(", "));
+    if (upstreamCommit !== "2a8bf0f593472159d8805e9c2a6efb482634db05") throw new Error("wrong b12815 source commit");
+    if (version !== computedVersion) throw new Error("version must equal the computed artifact-v2 identity");
+    if (names.has("libomp.dll") && !names.has("LICENSE-LLVM-OpenMP")) throw new Error("missing LLVM OpenMP license");
+    const marker = JSON.parse(readFileSync(join(SOURCE, "placement-management.json"), "utf8"));
+    if (marker.schema !== 1 || marker.protocol !== "graph-placement-observed-v4"
+      || !["llama-common.dll", "llama-server-impl.dll", "llama-server.exe"].every((name) =>
+        marker.files?.[name] === sha256(join(SOURCE, name)))) {
+      throw new Error("placement-management capability does not match the exact runtime binaries");
+    }
+    const calibration = JSON.parse(readFileSync(join(SOURCE, "context-calibration.json"), "utf8"));
+    if (calibration.schema !== 1 || calibration.protocol !== "context-calibration-v8"
+      || !["pipelineControl", "embeddedMtpMetadata", "embeddedMtpRetainedWeights",
+        "retainedAllocationProof", "retainedPipelineBatch", "retainedInteractiveComparison", "retainedVisionExecution"]
+        .every((name) => calibration[name] === true)
+      || !["llama-calibrate-context.exe", "llama.dll", "llama-common.dll", "ggml-cuda.dll",
+        "mtmd.dll", "llama-server-impl.dll"].every((name) => calibration.files?.[name])
+      || !Object.entries(calibration.files).every(([name, hash]) =>
+        names.has(name) && hash === sha256(join(SOURCE, name)))) {
+      throw new Error("retained calibration capability does not match the exact runtime binaries");
+    }
+  } catch (err) {
+    console.error(`Refusing to package b12815 CUDA: ${err.message}`);
+    process.exit(1);
+  }
+}
 // Keys are namespaced per lane so lanes are published and rolled back
 // independently: llama/<lane>/<artifact-id>/...
 const keyPrefix = `llama/${LANE}/${version}`;
@@ -229,19 +291,6 @@ for (const path of files) {
 // different DLLs. assemble-lanes writes <lane>.manifest.json next to the lane
 // directory it produces; that file is the authority, and packing refuses rather
 // than guessing when it is absent.
-const assembledManifest = join(SOURCE, "..", `${LANE}.manifest.json`);
-let upstreamTag, upstreamCommit;
-try {
-  const src = JSON.parse(readFileSync(assembledManifest, "utf8"));
-  ({ upstreamTag, upstreamCommit } = src);
-  if (!upstreamTag || !upstreamCommit) throw new Error("no upstreamTag/upstreamCommit in it");
-} catch (err) {
-  console.error(`Refusing to package: cannot read upstream identity from ${assembledManifest}`);
-  console.error(`  ${err.message}`);
-  console.error("Pack from a directory produced by assemble-lanes-<tag>.ps1, which writes it.");
-  process.exit(1);
-}
-
 const manifest = {
   component: "llama-runtime",
   lane: LANE,

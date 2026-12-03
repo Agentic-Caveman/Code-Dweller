@@ -6,7 +6,7 @@
 //! can be released by the same owner that acquired it.  Process startup and
 //! health checks happen in `sidecar.rs` after a reservation has been made.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, Mutex};
 use tokio::sync::Notify;
@@ -126,6 +126,41 @@ pub struct LocalServerEntry {
 }
 
 impl LocalServerEntry {
+    pub fn claim_before_registration(
+        &mut self,
+        request_id: &str,
+        session_id: Option<&str>,
+        required_context: u32,
+        is_subagent: bool,
+    ) -> Option<ServerCapacityClaim> {
+        if !self.healthy || required_context > self.config.context_max {
+            return None;
+        }
+        let free_idx = self.find_first_free_slot()?;
+        let owner = if is_subagent {
+            SlotOwner::Subagent {
+                run_session_id: session_id.unwrap_or_default().to_string(),
+                parent_session_id: String::new(),
+                active_request_id: Some(request_id.to_string()),
+                required_context,
+            }
+        } else {
+            SlotOwner::Caveman {
+                session_id: session_id.unwrap_or_default().to_string(),
+                active_request_id: Some(request_id.to_string()),
+                required_context,
+            }
+        };
+        self.slots[free_idx] = SlotState::Occupied(owner);
+        Some(ServerCapacityClaim {
+            server_id: self.server_id.clone(),
+            slot_idx: free_idx as u32,
+            request_id: request_id.to_string(),
+            session_id: session_id.map(str::to_string),
+            is_subagent,
+        })
+    }
+
     #[cfg(test)]
     pub fn new(server_id: impl Into<String>, endpoint: impl Into<String>, config: LocalServerConfig) -> Self {
         Self::new_with_generation(server_id, endpoint, config, 1)
@@ -201,6 +236,7 @@ pub struct ServerCapacityClaim {
 pub struct NewServerReservation {
     pub server_id: String,
     pub config: LocalServerConfig,
+    reserved_vram_mib: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -235,7 +271,7 @@ struct PoolState {
     next_server_id: u64,
     available_vram_mib: Option<u64>,
     reserved_vram_mib: u64,
-    loading_models: HashSet<String>,
+    loading_models: HashMap<String, String>,
 }
 
 /// Process-independent local server admission pool.
@@ -261,6 +297,11 @@ impl LocalServerPool {
 
     pub fn upsert_server(&self, mut entry: LocalServerEntry) {
         let mut state = self.inner.lock().unwrap();
+        // A startup callback can observe readiness before the reservation
+        // owner commits. Publishing now could expose slots that commit resets.
+        if state.loading_models.get(&entry.config.model_id) == Some(&entry.server_id) {
+            return;
+        }
         state.retire_when_idle.remove(&entry.server_id);
         if let Some(existing) = state.servers.get(&entry.server_id) {
             if existing.load_generation == entry.load_generation {
@@ -354,6 +395,18 @@ impl LocalServerPool {
         claims
     }
 
+    /// One atomic view of resident generations and currently active slots.
+    /// Persistent idle owners do not constitute active inference.
+    pub(crate) fn resident_activity(&self) -> Vec<(String, u64, usize)> {
+        let state=self.inner.lock().unwrap();
+        let mut residents:Vec<_>=state.servers.values().filter(|entry|entry.healthy)
+            .map(|entry|(entry.server_id.clone(),entry.load_generation,
+                entry.slots.iter().filter_map(|slot|slot.owner()).filter(|owner|owner.is_active_inferring()).count()))
+            .collect();
+        residents.sort_by(|a,b|a.0.cmp(&b.0));
+        residents
+    }
+
     pub fn available_vram_mib(&self) -> Option<u64> {
         let state = self.inner.lock().unwrap();
         state
@@ -420,6 +473,9 @@ impl LocalServerPool {
         is_subagent: bool,
     ) -> Result<Option<ServerCapacityClaim>, LocalCapacityError> {
         let mut state = self.inner.lock().unwrap();
+        if state.loading_models.contains_key(model_id) {
+            return Ok(None);
+        }
         let mut server_ids: Vec<String> = state.servers.keys().cloned().collect();
         server_ids.sort();
 
@@ -540,6 +596,9 @@ impl LocalServerPool {
         is_subagent: bool,
     ) -> Result<Option<ServerCapacityClaim>, LocalCapacityError> {
         let mut state = self.inner.lock().unwrap();
+        if state.loading_models.values().any(|id| id == server_id) {
+            return Ok(None);
+        }
         let Some(entry) = state.servers.get_mut(server_id) else {
             return Ok(None);
         };
@@ -641,8 +700,50 @@ impl LocalServerPool {
         config: LocalServerConfig,
         required_context: u32,
     ) -> Result<NewServerReservation, LocalCapacityError> {
+        self.reserve_server(config, required_context, false, None)
+    }
+
+    /// Adaptive launches use the same reservation/duplicate-load lifecycle,
+    /// but real per-device calibration and allocation under LAUNCH_GATE decide
+    /// memory fit. A weight-file estimate cannot predict RAM offload or context.
+    pub fn reserve_adaptive_server(
+        &self, config: LocalServerConfig, required_context: u32,
+    ) -> Result<NewServerReservation, LocalCapacityError> {
+        self.reserve_server(config, required_context, true, None)
+    }
+
+    pub fn reserve_primary(&self, config: LocalServerConfig) -> Result<NewServerReservation, LocalCapacityError> {
+        let context = config.context_max;
+        self.reserve_server(config, context, true, Some("primary"))
+    }
+
+    /// Reserve the exact resident generation before a reload can unload it.
+    /// Prevent new claims and competing loads until the replacement commits
+    /// or the owner releases the reservation.
+    pub fn reserve_reload(
+        &self, server_id: &str, model_id: &str, generation: u64,
+    ) -> Option<NewServerReservation> {
         let mut state = self.inner.lock().unwrap();
-        if state.loading_models.contains(&config.model_id) {
+        if state.loading_models.contains_key(model_id)
+            || state.loading_models.values().any(|id| id == server_id) {
+            return None;
+        }
+        let entry = state.servers.get(server_id)?;
+        if !entry.healthy || entry.config.model_id != model_id || entry.load_generation != generation {
+            return None;
+        }
+        let config = entry.config.clone();
+        state.loading_models.insert(model_id.to_owned(), server_id.to_owned());
+        Some(NewServerReservation { server_id: server_id.to_owned(), config, reserved_vram_mib: 0 })
+    }
+
+    fn reserve_server(
+        &self, config: LocalServerConfig, required_context: u32, measured_admission: bool, server_id: Option<&str>,
+    ) -> Result<NewServerReservation, LocalCapacityError> {
+        let mut state = self.inner.lock().unwrap();
+        if state.loading_models.contains_key(&config.model_id)
+            || state.servers.values().any(|entry| entry.healthy && entry.config.model_id == config.model_id)
+            || server_id.is_some_and(|id| state.loading_models.values().any(|reserved| reserved == id)) {
             return Err(LocalCapacityError {
                 model_id: config.model_id.clone(),
                 required_context,
@@ -654,7 +755,7 @@ impl LocalServerPool {
         let available = state
             .available_vram_mib
             .map(|value| value.saturating_sub(state.reserved_vram_mib));
-        if available.is_none_or(|value| value < config.estimated_vram_mib) {
+        if !measured_admission && available.is_none_or(|value| value < config.estimated_vram_mib) {
             return Err(LocalCapacityError {
                 model_id: config.model_id.clone(),
                 required_context,
@@ -668,14 +769,17 @@ impl LocalServerPool {
                 available_vram_mib: available,
             });
         }
-        state.next_server_id = state.next_server_id.saturating_add(1);
-        state.reserved_vram_mib = state
-            .reserved_vram_mib
-            .saturating_add(config.estimated_vram_mib);
-        state.loading_models.insert(config.model_id.clone());
+        let reserved_vram_mib = if measured_admission { 0 } else { config.estimated_vram_mib };
+        state.reserved_vram_mib = state.reserved_vram_mib.saturating_add(reserved_vram_mib);
+        let server_id = server_id.map(str::to_owned).unwrap_or_else(|| {
+            state.next_server_id += 1;
+            format!("local-{}", state.next_server_id)
+        });
+        state.loading_models.insert(config.model_id.clone(), server_id.clone());
         Ok(NewServerReservation {
-            server_id: format!("local-{}", state.next_server_id),
+            server_id,
             config,
+            reserved_vram_mib,
         })
     }
 
@@ -683,7 +787,7 @@ impl LocalServerPool {
         let mut state = self.inner.lock().unwrap();
         state.reserved_vram_mib = state
             .reserved_vram_mib
-            .saturating_sub(reservation.config.estimated_vram_mib);
+            .saturating_sub(reservation.reserved_vram_mib);
         state.loading_models.remove(&reservation.config.model_id);
         state.servers.insert(entry.server_id.clone(), entry);
         self.capacity_freed.notify_waiters();
@@ -693,72 +797,17 @@ impl LocalServerPool {
         let mut state = self.inner.lock().unwrap();
         state.reserved_vram_mib = state
             .reserved_vram_mib
-            .saturating_sub(reservation.config.estimated_vram_mib);
+            .saturating_sub(reservation.reserved_vram_mib);
         state.loading_models.remove(&reservation.config.model_id);
         self.capacity_freed.notify_waiters();
     }
 
     pub fn model_load_in_progress(&self, model_id: &str) -> bool {
-        self.inner.lock().unwrap().loading_models.contains(model_id)
+        self.inner.lock().unwrap().loading_models.contains_key(model_id)
     }
 
-    pub fn claim_reserved_server(
-        &self,
-        reservation: &NewServerReservation,
-        request_id: &str,
-        session_id: Option<&str>,
-        required_context: u32,
-        is_subagent: bool,
-    ) -> Option<ServerCapacityClaim> {
-        let mut state = self.inner.lock().unwrap();
-        let entry = state.servers.get_mut(&reservation.server_id)?;
-        if !entry.healthy {
-            return None;
-        }
-        if let Some(owned_idx) = entry.find_owned_slot(is_subagent, session_id) {
-            if let Some(owner) = entry.slots[owned_idx].owner_mut() {
-                match owner {
-                    SlotOwner::Caveman { active_request_id, required_context: req_ctx, .. } => {
-                        *active_request_id = Some(request_id.to_string());
-                        *req_ctx = required_context;
-                    }
-                    SlotOwner::Subagent { active_request_id, required_context: req_ctx, .. } => {
-                        *active_request_id = Some(request_id.to_string());
-                        *req_ctx = required_context;
-                    }
-                }
-            }
-            return Some(ServerCapacityClaim {
-                server_id: reservation.server_id.clone(),
-                slot_idx: owned_idx as u32,
-                request_id: request_id.to_string(),
-                session_id: session_id.map(str::to_string),
-                is_subagent,
-            });
-        }
-        let free_idx = entry.find_first_free_slot()?;
-        let owner = if is_subagent {
-            SlotOwner::Subagent {
-                run_session_id: session_id.unwrap_or_default().to_string(),
-                parent_session_id: String::new(),
-                active_request_id: Some(request_id.to_string()),
-                required_context,
-            }
-        } else {
-            SlotOwner::Caveman {
-                session_id: session_id.unwrap_or_default().to_string(),
-                active_request_id: Some(request_id.to_string()),
-                required_context,
-            }
-        };
-        entry.slots[free_idx] = SlotState::Occupied(owner);
-        Some(ServerCapacityClaim {
-            server_id: reservation.server_id.clone(),
-            slot_idx: free_idx as u32,
-            request_id: request_id.to_string(),
-            session_id: session_id.map(str::to_string),
-            is_subagent,
-        })
+    pub fn server_load_in_progress(&self, server_id: &str) -> bool {
+        self.inner.lock().unwrap().loading_models.values().any(|id| id == server_id)
     }
 
     /// End of active inference pass for a lease.
@@ -968,6 +1017,58 @@ mod tests {
     }
 
     #[test]
+    fn resident_activity_distinguishes_idle_owners_from_active_requests() {
+        let pool=LocalServerPool::default();
+        pool.upsert_server(LocalServerEntry::new_with_generation(
+            "primary", "http://127.0.0.1:1", config("resident", 2, 4_000), 7));
+        pool.upsert_server(LocalServerEntry::new_with_generation(
+            "local-2", "http://127.0.0.1:2", config("other", 1, 4_000), 9));
+        assert!(pool.claim_server_slot("primary","first",Some("owner"),8192,false).unwrap().is_some());
+        assert!(pool.claim_server_slot("primary","second",Some("other-owner"),8192,false).unwrap().is_some());
+        assert_eq!(pool.resident_activity(),vec![("local-2".into(),9,0),("primary".into(),7,2)]);
+        assert!(pool.release_claim("primary","first",Some("owner")));
+        assert_eq!(pool.active_claims_for("primary").len(),2);
+        assert_eq!(pool.resident_activity(),vec![("local-2".into(),9,0),("primary".into(),7,1)]);
+        pool.mark_unhealthy("local-2");
+        assert_eq!(pool.resident_activity(),vec![("primary".into(),7,1)]);
+    }
+
+    #[test]
+    fn reload_reservation_owns_only_the_exact_server_and_generation() {
+        let pool = LocalServerPool::default();
+        pool.set_available_vram(Some(12_000));
+        pool.upsert_server(LocalServerEntry::new_with_generation(
+            "primary", "http://127.0.0.1:1", config("resident", 1, 4_000), 1));
+        pool.upsert_server(LocalServerEntry::new_with_generation(
+            "local-2", "http://127.0.0.1:2", config("reload", 1, 4_000), 9));
+        assert!(pool.reserve_reload("primary", "reload", 1).is_none());
+        assert!(pool.reserve_reload("local-2", "reload", 8).is_none());
+        let reload = pool.reserve_reload("local-2", "reload", 9).unwrap();
+        assert_eq!(reload.server_id, "local-2");
+        assert!(pool.reserve_reload("local-2", "reload", 9).is_none());
+        assert!(pool.reserve_adaptive_server(config("reload", 1, 4_000), 8192).is_err());
+        assert!(pool.claim_compatible_server("reload", "blocked", Some("owner"), 8192, false).unwrap().is_none());
+        assert!(pool.claim_server_slot("local-2", "blocked", Some("owner"), 8192, false).unwrap().is_none());
+        assert!(pool.claim_compatible_server("resident", "live", Some("other"), 8192, false).unwrap().is_some());
+        pool.cancel_new_server(&reload);
+        assert!(pool.claim_compatible_server("reload", "resumed", Some("owner"), 8192, false).unwrap().is_some());
+        assert!(pool.server("primary").unwrap().healthy);
+        assert_eq!(pool.available_vram_mib(), Some(12_000));
+    }
+
+    #[test]
+    fn primary_reservation_cannot_be_reused_by_another_model() {
+        let pool = LocalServerPool::default();
+        let first = pool.reserve_primary(config("first", 1, 4_000)).unwrap();
+        assert!(pool.reserve_primary(config("second", 1, 4_000)).is_err());
+        let extra = pool.reserve_adaptive_server(config("second", 1, 4_000), 8192).unwrap();
+        assert_ne!(first.server_id, extra.server_id);
+        pool.cancel_new_server(&first);
+        assert!(pool.server_load_in_progress(&extra.server_id));
+        pool.cancel_new_server(&extra);
+    }
+
+    #[test]
     fn a_different_model_gets_its_own_server_when_vram_allows() {
         let pool = LocalServerPool::default();
         pool.set_available_vram(Some(12_000));
@@ -987,15 +1088,15 @@ mod tests {
             .expect("a second model fits in the remaining VRAM");
         assert_eq!(reservation.config.model_id, "model-b");
 
-        let entry = LocalServerEntry::new(
+        let mut entry = LocalServerEntry::new(
             reservation.server_id.clone(),
             "http://127.0.0.1:2",
             reservation.config.clone(),
         );
-        pool.commit_new_server(reservation.clone(), entry);
-        let claim = pool
-            .claim_reserved_server(&reservation, "request-b", Some("session-b"), 8_000, false)
+        let claim = entry
+            .claim_before_registration("request-b", Some("session-b"), 8_000, false)
             .expect("the new server is claimable");
+        pool.commit_new_server(reservation.clone(), entry);
         assert_eq!(claim.server_id, reservation.server_id);
         assert_eq!(claim.slot_idx, 0);
 
@@ -1025,6 +1126,35 @@ mod tests {
         assert_eq!(error.available_vram_mib, Some(6_000));
         assert!(error.to_string().contains("model=model-b"));
         assert!(error.to_string().contains(LOCAL_MODEL_CAPACITY_EXHAUSTED));
+    }
+
+    #[test]
+    fn adaptive_reservation_defers_coarse_estimate_but_keeps_pool_ownership() {
+        let pool = LocalServerPool::default();
+        pool.set_available_vram(Some(6_000));
+        pool.upsert_server(LocalServerEntry::new("primary", "http://127.0.0.1:1", config("model-a", 4, 4_000)));
+        let standard = pool.reserve_new_server(config("standard", 1, 2_000), 8_000).unwrap();
+        let adaptive = pool.reserve_adaptive_server(config("model-b", 4, 9_000), 8_000).unwrap();
+        assert_eq!(pool.available_vram_mib(), Some(4_000));
+        assert!(pool.reserve_adaptive_server(config("model-b", 4, 9_000), 8_000).is_err());
+        assert!(pool.model_load_in_progress("model-b"));
+        assert!(pool.claim_compatible_server("model-a", "existing", Some("owner"), 8_000, false).unwrap().is_some());
+        pool.cancel_new_server(&adaptive);
+        assert!(!pool.model_load_in_progress("model-b"));
+        assert_eq!(pool.available_vram_mib(), Some(4_000));
+        let adaptive = pool.reserve_adaptive_server(config("model-b", 4, 9_000), 8_000).unwrap();
+        let mut actual = config("model-b", 4, 3_000);
+        actual.context_max = 4_096;
+        let mut entry = LocalServerEntry::new(adaptive.server_id.clone(), "http://127.0.0.1:2", actual);
+        pool.upsert_server(entry.clone());
+        assert!(!pool.has_active_compatible_server("model-b"));
+        assert!(entry.claim_before_registration("too-large", Some("owner-b"), 8_000, false).is_none());
+        assert!(entry.claim_before_registration("fits", Some("owner-b"), 4_000, false).is_some());
+        pool.commit_new_server(adaptive, entry);
+        assert_eq!(pool.available_vram_mib(), Some(4_000));
+        assert!(pool.has_active_compatible_server("model-b"));
+        pool.cancel_new_server(&standard);
+        assert_eq!(pool.available_vram_mib(), Some(6_000));
     }
 
     #[test]

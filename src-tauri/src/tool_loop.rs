@@ -6393,6 +6393,7 @@ async fn run_validation_process(
             cleanup.map_err(|error| ToolLoopError::new("validation_worker_finalization_failed", Some(&error_cwd), true)
                 .detail("rawError", error).detail("failureCause", json!(ValidationFailureCause::ExecutionBackendUnavailable)))?;
         }
+        crate::worker_execution::retire_settled_execution_owner_best_effort(&task_paths, &task_owner);
         if panicked {
             return Err(ToolLoopError::new("validation_strict_join_failed", Some(&error_cwd), true)
                 .detail("failureCause", json!(ValidationFailureCause::Unknown)));

@@ -153,7 +153,7 @@ export function AgentRunRail({
             {session.run.fallout?.disposition === "unresolved" && (
               <span
                 data-run-fallout={session.sessionId}
-                title="Unresolved command fallout — destructive cleanup is blocked until the fallout is dispositioned"
+                title="Unresolved command effects remain in the result history; private workspace release is tracked separately"
                 className="shrink-0 rounded-[var(--r-sm)] border border-[rgba(201,76,76,0.55)] bg-[rgba(120,32,32,0.25)] px-1.5 py-0.5 text-micro font-semibold text-[var(--status-red)]"
               >
                 fallout

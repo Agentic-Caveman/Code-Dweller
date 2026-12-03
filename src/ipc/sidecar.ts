@@ -12,11 +12,15 @@ export const SIDECAR_COMMANDS = {
 
 export interface ModelProfile {
   nGpuLayers?: number;
-  gpuLayersMode?: "manual" | "auto" | "all";
+  gpuLayersMode?: "manual" | "auto" | "adaptive" | "all";
+  adaptiveRamOffload?: boolean;
+  adaptiveRamMode?: "off" | "light" | "balanced" | "aggressive";
+  pipelineParallelism?: boolean | null;
   tensorSplit?: number[] | null;
   splitMode?: "none" | "layer" | "row" | "tensor";
   mainGpu?: number;
   ctxSize?: number;
+  contextMode?: "recommended" | "custom";
   threads?: number;
   /** Projector GGUF id; null/undefined = auto-match a sibling mmproj file in the model's folder at load time. */
   mmproj?: string | null;
@@ -142,11 +146,13 @@ export async function loadModel(
   // A specific session ID binds the model to that session. Omitted/null means
   // residency only: no session selection or process-default route change.
   sessionId?: string | null,
+  loadOperationId?: string,
 ): Promise<SidecarStatus> {
   return invoke<SidecarStatus>(SIDECAR_COMMANDS.loadModel, {
     modelId,
     profile,
     sessionId: sessionId ?? undefined,
+    loadOperationId,
   });
 }
 
@@ -156,6 +162,7 @@ export async function reloadModel(
   policy: ReloadPolicy = "afterCompletion",
   serverId = "primary",
   sessionId?: string | null,
+  loadOperationId?: string,
 ): Promise<ReloadDisposition> {
   return invoke<ReloadDisposition>(SIDECAR_COMMANDS.reloadModel, {
     modelId,
@@ -163,13 +170,14 @@ export async function reloadModel(
     policy,
     serverId,
     sessionId: sessionId ?? undefined,
+    loadOperationId,
   });
 }
 
-// Abort an in-flight load: non-blocking (the load holds the lifecycle lock),
-// kills the launching llama-server process.
-export async function cancelModelLoad(): Promise<void> {
-  await invoke(SIDECAR_COMMANDS.cancelModelLoad);
+// The exact load/reload command owns this ID. False means it has not registered
+// yet or has already reached readiness/finished; it never cancels another load.
+export async function cancelModelLoad(loadOperationId: string): Promise<boolean> {
+  return invoke<boolean>(SIDECAR_COMMANDS.cancelModelLoad, { loadOperationId });
 }
 
 /**

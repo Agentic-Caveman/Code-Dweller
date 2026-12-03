@@ -140,15 +140,23 @@ fn approved_folder(path: &str) -> CommandResult<PathBuf> {
     if !candidate.is_absolute() {
         return Err(error("Choose an absolute model directory."));
     }
-    let metadata = fs::symlink_metadata(&candidate)
-        .map_err(|err| error(format!("model directory not accessible: {err}")))?;
-    if metadata.file_type().is_symlink() || !metadata.is_dir() {
-        return Err(error("Choose a real directory, not a symlink or file."));
-    }
-    candidate
+    // A user-selected root may be a junction or symlink. Store its resolved
+    // destination, not the redirect, so later retargeting cannot change the
+    // authorization granted to a registered directory.
+    let canonical = candidate
         .canonicalize()
         .map(crate::paths::strip_windows_verbatim_prefix)
-        .map_err(|err| error(format!("resolve model directory: {err}")))
+        .map_err(|err| error(format!("resolve model directory: {err}")))?;
+    if !canonical.is_dir() {
+        return Err(error("Choose a model directory, not a file."));
+    }
+    Ok(canonical)
+}
+
+/// Identity of an already resolved path. Use the same platform-aware spelling
+/// as containment checks; do not use file names, sizes or content hashes.
+pub(crate) fn canonical_path_key(path: &Path) -> String {
+    crate::path_safety::normalize(&path.to_string_lossy())
 }
 
 fn same_path(a: &Path, b: &Path) -> bool {
@@ -183,6 +191,29 @@ fn all_roots(paths: &CodeDwellerPaths, config: &StorageConfig) -> Vec<ModelRoot>
 
 pub fn model_roots(paths: &CodeDwellerPaths) -> CommandResult<Vec<ModelRoot>> {
     Ok(all_roots(paths, &read_config(paths)?))
+}
+
+/// Resolve the legacy root's user-owned storage redirect. Explicitly registered
+/// roots are already canonical and must not silently change their destination.
+pub(crate) fn canonical_model_root(root: &ModelRoot) -> CommandResult<PathBuf> {
+    let canonical = root.path.canonicalize()
+        .map_err(|err| error(format!("model directory is unavailable: {err}")))?;
+    if !canonical.is_dir() {
+        return Err(error("Model root is not a directory."));
+    }
+    if root.id.is_some() && !same_path(&canonical, &root.path) {
+        return Err(error("Registered model directory has changed location."));
+    }
+    Ok(canonical)
+}
+
+/// Compare resolved descendants to the resolved root, not to the lexical
+/// spelling of a legacy junction. A nested redirect cannot escape this root.
+pub(crate) fn within_model_root(path: &Path, canonical_root: &Path) -> bool {
+    crate::path_safety::is_within(
+        &crate::path_safety::normalize(&path.to_string_lossy()),
+        &crate::path_safety::normalize(&canonical_root.to_string_lossy()),
+    )
 }
 
 pub fn download_directory(paths: &CodeDwellerPaths) -> CommandResult<PathBuf> {
@@ -251,6 +282,14 @@ pub fn prepare_download_directory(paths: &CodeDwellerPaths, repo: &str) -> Comma
 }
 
 pub fn validate_download_file(path: &Path, root: &Path) -> CommandResult<()> {
+    let canonical_root = root.canonicalize()
+        .map_err(|err| error(format!("resolve download root: {err}")))?;
+    let parent = path.parent().ok_or_else(|| error("Missing model download parent."))?;
+    let canonical_parent = parent.canonicalize()
+        .map_err(|err| error(format!("resolve download parent: {err}")))?;
+    if !within_model_root(&canonical_parent, &canonical_root) {
+        return Err(error("Model download destination escaped the selected storage root."));
+    }
     let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(ref err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -264,15 +303,7 @@ pub fn validate_download_file(path: &Path, root: &Path) -> CommandResult<()> {
     let canonical = path
         .canonicalize()
         .map_err(|err| error(format!("resolve existing model download file: {err}")))?;
-    if !crate::path_safety::is_within(
-        &crate::path_safety::normalize(&canonical.to_string_lossy()),
-        &crate::path_safety::normalize(
-            &root
-                .canonicalize()
-                .map_err(|err| error(format!("resolve download root: {err}")))?
-                .to_string_lossy(),
-        ),
-    ) {
+    if !within_model_root(&canonical, &canonical_root) {
         return Err(error(
             "Model download destination escaped the selected storage root.",
         ));
@@ -357,22 +388,12 @@ pub fn resolve_registered_model(
     model_id: &str,
 ) -> CommandResult<(PathBuf, ModelRootKind)> {
     let (root, relative) = parse_model_root(paths, model_id)?;
-    let canonical_root = root
-        .path
-        .canonicalize()
-        .map_err(|err| error(format!("model directory is unavailable: {err}")))?;
-    // A configured folder cannot silently resolve to a different directory.
-    if root.id.is_some() && !same_path(&canonical_root, &root.path) {
-        return Err(error("Registered model directory has changed location."));
-    }
-    let model = root
-        .path
+    let canonical_root = canonical_model_root(&root)?;
+    let model = canonical_root
         .join(relative)
         .canonicalize()
         .map_err(|err| error(format!("model file is unavailable: {err}")))?;
-    let normalized_file = crate::path_safety::normalize(&model.to_string_lossy());
-    let normalized_root = crate::path_safety::normalize(&canonical_root.to_string_lossy());
-    if !crate::path_safety::is_within(&normalized_file, &normalized_root) || !model.is_file() {
+    if !within_model_root(&model, &canonical_root) || !model.is_file() {
         return Err(error("Model file is outside its registered directory."));
     }
     Ok((model, root.kind))
@@ -396,7 +417,11 @@ fn ensure_distinct(
 ) -> CommandResult<()> {
     if all_roots(paths, config)
         .iter()
-        .any(|existing| roots_overlap(chosen, &existing.path))
+        .any(|existing| {
+            roots_overlap(chosen, &existing.path)
+                || canonical_model_root(existing)
+                    .is_ok_and(|resolved| roots_overlap(chosen, &resolved))
+        })
     {
         return Err(error(
             "Model directories must not overlap with an already configured model directory.",
@@ -520,6 +545,180 @@ pub fn model_storage_remove_directory(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(any(windows, unix))]
+    fn directory_redirect(target: &Path, link: &Path) {
+        #[cfg(windows)]
+        {
+            let mut cmd = std::process::Command::new("cmd.exe");
+            crate::windows_spawn::mark_no_window(&mut cmd);
+            let output = cmd.args(["/d", "/c", "mklink", "/J"])
+                .arg(link).arg(target).output().unwrap();
+            assert!(output.status.success(), "{output:?}");
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, link).unwrap();
+    }
+
+    #[cfg(any(windows, unix))]
+    #[test]
+    fn redirected_legacy_root_preserves_ids_and_rejects_nested_escapes() {
+        let (fixture, paths) = fixture();
+        let target = fixture.path().join("actual-models");
+        let outside = fixture.path().join("outside");
+        fs::create_dir_all(target.join("Org/Repo")).unwrap();
+        fs::create_dir(&outside).unwrap();
+        fs::write(target.join("Org/Repo/keep.gguf"), b"GGUF").unwrap();
+        fs::write(target.join("Org/Repo/paused.gguf.part"), b"partial").unwrap();
+        fs::write(outside.join("outside.gguf"), b"GGUF").unwrap();
+        fs::write(outside.join("outside.gguf.part"), b"outside").unwrap();
+        fs::remove_dir(&paths.models).unwrap();
+        directory_redirect(&target, &paths.models);
+        directory_redirect(&outside, &target.join("escape"));
+
+        let models = crate::model_control::list_models(&paths).unwrap();
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].id, "Org/Repo/keep.gguf");
+        assert!(!models[0].read_only);
+        assert_eq!(resolve_registered_model(&paths, "Org/Repo/keep.gguf").unwrap().0,
+            target.join("Org/Repo/keep.gguf").canonicalize().unwrap());
+        assert!(resolve_registered_model(&paths, "escape/outside.gguf").is_err());
+        assert!(add_model_directory(&paths, &target.to_string_lossy()).is_err());
+        assert!(add_model_directory(&paths, &target.join("Org").to_string_lossy()).is_err());
+        let dir = prepare_download_directory(&paths, "Org/NewRepo").unwrap();
+        assert_eq!(dir.canonicalize().unwrap(), target.join("Org/NewRepo").canonicalize().unwrap());
+        assert!(prepare_download_directory(&paths, "escape/NewRepo").is_err());
+        assert!(validate_download_file(&paths.models.join("escape/new.gguf"), &paths.models).is_err());
+        assert!(!outside.join("NewRepo").exists());
+
+        let manager = crate::model_control::ModelDownloadManager::default();
+        let downloads = crate::model_control::rehydrate_downloads(&paths, &manager);
+        assert_eq!(downloads.len(), 1);
+        assert_eq!(downloads[0].download_id, "orphan:Org/Repo/paused.gguf.part");
+        assert_eq!(fs::read(outside.join("outside.gguf.part")).unwrap(), b"outside");
+    }
+
+    // Reproduce an existing registration that predates a legacy junction.
+    // Both physical locations must stay authorized; only discovery deduplicates.
+    #[cfg(any(windows, unix))]
+    #[test]
+    fn overlapping_legacy_and_additional_roots_list_each_file_once_and_keep_profiles() {
+        let (fixture, paths) = fixture();
+        let target = fixture.path().join("actual-models");
+        fs::create_dir_all(target.join("Org/Repo")).unwrap();
+        fs::write(target.join("Org/Repo/plain.gguf"), b"GGUF").unwrap();
+        fs::write(target.join("Org/Repo/configured.gguf"), b"GGUF").unwrap();
+        fs::write(target.join("Org/Repo/both.gguf"), b"GGUF").unwrap();
+        fs::write(target.join("Org/Repo/vision.gguf"), b"GGUF").unwrap();
+        let added = add_model_directory(&paths, &target.to_string_lossy()).unwrap();
+        let root_id = &added.additional_model_directories[0].id;
+        let alias = |name: &str| format!("@cdw-root/{root_id}/Org/Repo/{name}.gguf");
+        let profiles = serde_json::json!({
+            (alias("configured")): {"ctxSize": 32768},
+            (alias("both")): {"ctxSize": 8192},
+            "Org/Repo/both.gguf": {"ctxSize": 16384},
+        });
+        let profile_path = paths.config.join("model-profiles.json");
+        let profile_bytes = serde_json::to_vec(&profiles).unwrap();
+        fs::write(&profile_path, &profile_bytes).unwrap();
+        let config_bytes = fs::read(config_file(&paths)).unwrap();
+        fs::remove_dir(&paths.models).unwrap();
+        directory_redirect(&target, &paths.models);
+
+        for _ in 0..2 {
+            let listed = crate::model_control::list_models(&paths).unwrap();
+            assert_eq!(listed.len(), 4);
+            assert!(listed.iter().any(|m| m.id == "Org/Repo/plain.gguf" && !m.read_only));
+            assert!(listed.iter().any(|m| m.id == alias("configured") && m.read_only));
+            assert!(listed.iter().any(|m| m.id == "Org/Repo/both.gguf" && !m.read_only));
+            assert!(listed.iter().any(|m| m.id == "Org/Repo/vision.gguf"));
+        }
+        for name in ["plain", "configured", "both", "vision"] {
+            let legacy = format!("Org/Repo/{name}.gguf");
+            let original = resolve_registered_model(&paths, &legacy).unwrap();
+            let additional = resolve_registered_model(&paths, &alias(name)).unwrap();
+            assert_eq!(original.0, additional.0);
+            assert_eq!(original.1, ModelRootKind::Legacy);
+            assert_eq!(additional.1, ModelRootKind::Additional);
+            assert_eq!(fs::read(original.0).unwrap(), b"GGUF");
+        }
+        assert_eq!(fs::read(profile_path).unwrap(), profile_bytes);
+        assert_eq!(fs::read(config_file(&paths)).unwrap(), config_bytes);
+    }
+
+    #[cfg(any(windows, unix))]
+    #[test]
+    fn nested_overlapping_roots_keep_unique_files_and_distinct_same_named_models() {
+        let (fixture, paths) = fixture();
+        let target = fixture.path().join("actual-models");
+        let child = target.join("nested");
+        let separate = fixture.path().join("separate");
+        fs::create_dir_all(&child).unwrap();
+        fs::create_dir_all(&separate).unwrap();
+        fs::write(child.join("model.gguf"), b"GGUF").unwrap();
+        fs::write(target.join("parent.gguf"), b"GGUF").unwrap();
+        fs::write(separate.join("model.gguf"), b"GGUF").unwrap();
+        add_model_directory(&paths, &child.to_string_lossy()).unwrap();
+        add_model_directory(&paths, &separate.to_string_lossy()).unwrap();
+        fs::remove_dir(&paths.models).unwrap();
+        directory_redirect(&target, &paths.models);
+        let listed = crate::model_control::list_models(&paths).unwrap();
+        assert_eq!(listed.len(), 3);
+        assert_eq!(listed.iter().filter(|m| m.name == "model").count(), 2);
+        assert!(listed.iter().any(|m| m.id == "nested/model.gguf" && !m.read_only));
+        assert!(listed.iter().any(|m| m.id == "parent.gguf"));
+    }
+
+    #[cfg(any(windows, unix))]
+    #[test]
+    fn overlapping_managed_roots_do_not_duplicate_paused_downloads() {
+        let (fixture, paths) = fixture();
+        let target = fixture.path().join("managed");
+        fs::create_dir_all(target.join("Org/Repo")).unwrap();
+        set_download_directory(&paths, Some(target.to_string_lossy().into_owned()), false).unwrap();
+        fs::write(target.join("Org/Repo/model.gguf.part"), b"partial").unwrap();
+        fs::remove_dir(&paths.models).unwrap();
+        directory_redirect(&target, &paths.models);
+        let manager = crate::model_control::ModelDownloadManager::default();
+        for _ in 0..2 {
+            let rows = crate::model_control::rehydrate_downloads(&paths, &manager);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].download_id, "orphan:Org/Repo/model.gguf.part");
+            assert_eq!(rows[0].downloaded_bytes, 7);
+        }
+        assert_eq!(fs::read(target.join("Org/Repo/model.gguf.part")).unwrap(), b"partial");
+    }
+
+    #[cfg(any(windows, unix))]
+    #[test]
+    fn selected_redirects_are_registered_by_destination_not_alias() {
+        let (fixture, paths) = fixture();
+        let target = fixture.path().join("external");
+        let alias = fixture.path().join("alias");
+        let other = fixture.path().join("other");
+        fs::create_dir(&target).unwrap();
+        fs::create_dir(&other).unwrap();
+        fs::write(target.join("existing.gguf"), b"GGUF").unwrap();
+        directory_redirect(&target, &alias);
+        let state = add_model_directory(&paths, &alias.to_string_lossy()).unwrap();
+        let registered = &state.additional_model_directories[0];
+        assert!(same_path(Path::new(&registered.path), &target.canonicalize().unwrap()));
+        assert!(add_model_directory(&paths, &target.to_string_lossy()).is_err());
+        #[cfg(windows)]
+        fs::remove_dir(&alias).unwrap();
+        #[cfg(unix)]
+        fs::remove_file(&alias).unwrap();
+        directory_redirect(&other, &alias);
+        let id = format!("@cdw-root/{}/existing.gguf", registered.id);
+        assert_eq!(resolve_registered_model(&paths, &id).unwrap().0,
+            target.join("existing.gguf").canonicalize().unwrap());
+        let download = fixture.path().join("download");
+        let download_alias = fixture.path().join("download-alias");
+        fs::create_dir(&download).unwrap();
+        directory_redirect(&download, &download_alias);
+        set_download_directory(&paths, Some(download_alias.to_string_lossy().into_owned()), false).unwrap();
+        assert!(same_path(&download_directory(&paths).unwrap(), &download.canonicalize().unwrap()));
+    }
+
     fn fixture() -> (tempfile::TempDir, CodeDwellerPaths) {
         let dir = tempfile::tempdir().unwrap();
         let paths = CodeDwellerPaths::for_data_root(dir.path().join("data"));

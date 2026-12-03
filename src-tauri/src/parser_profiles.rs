@@ -4,6 +4,8 @@ use crate::{
 };
 use chrono::Local;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use crate::parser_replay::{self, ReplayCorpus, ReplayReport, REPLAY_VERSION};
 #[cfg(test)]
 use serde_json::Value;
 use std::{
@@ -23,6 +25,7 @@ pub const PARSER_PROFILE_SCHEMA_VERSION: u32 = 1;
 pub const PARSER_PROFILE_PREVIEW_CAP_CHARS: usize = 512;
 const PROMOTION_OBSERVATION_THRESHOLD: u32 = 3;
 const PROMOTION_REQUEST_THRESHOLD: usize = 2;
+static STORE_WRITE_GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -49,11 +52,18 @@ impl ParserProfileIdentity {
 
     pub fn profile_key(&self) -> String {
         let normalized = self.normalized();
+        let exact = serde_json::to_vec(&(
+            &normalized.provider,
+            &normalized.model_id,
+            &normalized.endpoint_family,
+            normalized.parser_version,
+        )).expect("serializable parser identity");
         format!(
-            "{}::{}::v{}",
+            "{}::{}::v{}::{:x}",
             profile_key_part(&normalized.provider),
             profile_key_part(&normalized.model_id),
-            normalized.parser_version
+            normalized.parser_version,
+            Sha256::digest(exact)
         )
     }
 }
@@ -62,6 +72,7 @@ impl ParserProfileIdentity {
 #[serde(rename_all = "snake_case")]
 pub enum ParserObservationType {
     ReasoningTagSeen,
+    QualifiedReasoningApplied,
     ProviderReasoningFieldSeen,
     UnterminatedReasoningTag,
     ToolCallShapeSeen,
@@ -77,6 +88,7 @@ impl ParserObservationType {
     fn as_key(&self) -> &'static str {
         match self {
             Self::ReasoningTagSeen => "reasoning_tag_seen",
+            Self::QualifiedReasoningApplied => "qualified_reasoning_applied",
             Self::ProviderReasoningFieldSeen => "provider_reasoning_field_seen",
             Self::UnterminatedReasoningTag => "unterminated_reasoning_tag",
             Self::ToolCallShapeSeen => "tool_call_shape_seen",
@@ -229,6 +241,8 @@ pub struct ParserProfile {
     pub confidence_by_hint: BTreeMap<String, f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_promoted_at: Option<String>,
+    #[serde(default)]
+    pub(crate) replay: Option<ReplayReport>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -319,6 +333,87 @@ pub fn parser_profiles_reset(
     reset_parser_profile_for_paths(&paths, profile_key)
 }
 
+/// Deliberate local review boundary: the renderer supplies only a profile ID,
+/// never labels, a filesystem path, a promotion decision, or arbitrary hints.
+#[tauri::command]
+pub fn parser_profiles_qualify_replay(
+    paths: State<'_, CodeDwellerPaths>,
+    profile_key: String,
+) -> CommandResult<ParserProfile> {
+    qualify_reviewed_replay(&paths, &profile_key)
+}
+
+fn replay_path(paths: &CodeDwellerPaths, profile_key: &str) -> PathBuf {
+    let name = format!("{:x}.json", Sha256::digest(profile_key.as_bytes()));
+    paths.config.join("parser-replays").join(name)
+}
+
+fn qualify_reviewed_replay(paths: &CodeDwellerPaths, profile_key: &str) -> CommandResult<ParserProfile> {
+    let _guard = STORE_WRITE_GATE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut store = read_store(paths)?;
+    let err = |s: String| CommandError::ParserProfileFailed(s);
+    let profile = store.profiles.get_mut(profile_key).ok_or_else(|| err("Unknown parser profile".into()))?;
+    if !profile.enabled {
+        return Err(err("Enable the selected parser profile before qualification.".into()));
+    }
+    let path = replay_path(paths, profile_key);
+    let metadata = fs::symlink_metadata(&path).map_err(|_| err(format!("No reviewed replay corpus at {}", path.display())))?;
+    if !metadata.is_file() || metadata.file_type().is_symlink() || metadata.len() > 4 * 1024 * 1024 {
+        return Err(err("Replay corpus must be a regular JSON file no larger than 4 MiB.".into()));
+    }
+    let corpus: ReplayCorpus = serde_json::from_slice(&fs::read(&path).map_err(|e| err(e.to_string()))?)
+        .map_err(|e| err(format!("Invalid replay corpus: {e}")))?;
+    if corpus.profile_key != profile_key {
+        return Err(err("Replay corpus identity does not match the selected profile.".into()));
+    }
+    // A historical sanitized key is not an exact endpoint/model identity.
+    if !profile_key.rsplit("::").next().is_some_and(|k| k.len() == 64 && k.bytes().all(|b| b.is_ascii_hexdigit())) {
+        return Err(err("Legacy profile identity cannot qualify; collect fresh observations first.".into()));
+    }
+    for pair in &corpus.pairs {
+        if !profile.preferred_reasoning_tags.iter().any(|h| h.open == pair.0 && h.close == pair.1
+            && h.count >= PROMOTION_OBSERVATION_THRESHOLD && h.distinct_request_count >= PROMOTION_REQUEST_THRESHOLD
+            && h.contradiction_count == 0) {
+            return Err(err("Every replay candidate must have repeated, uncontradicted observations for this exact profile.".into()));
+        }
+    }
+    let discovery_ids: BTreeSet<_> = store.observations.iter()
+        .filter(|o| o.profile_key == profile_key).map(|o| o.request_id.as_str()).collect();
+    if corpus.cases.iter().any(|c| discovery_ids.contains(c.request_id.as_str())) {
+        return Err(err("Replay requests overlap the discovery observations; use held-out reviewed requests.".into()));
+    }
+    let report = parser_replay::qualify(&corpus).map_err(err)?;
+    profile.replay = Some(report);
+    profile.updated_at = Local::now().to_rfc3339();
+    profile.last_promoted_at = profile.replay.as_ref().filter(|r| r.active).map(|_| profile.updated_at.clone());
+    apply_replay_authority(profile);
+    let result = profile.clone();
+    write_store(paths, &store)?;
+    Ok(result)
+}
+
+fn apply_replay_authority(profile: &mut ParserProfile) {
+    let receipt = profile.replay.as_ref().filter(|r| r.active && r.qualified
+        && r.version == REPLAY_VERSION && r.profile_key == profile.profile_key
+        && r.case_count >= 4 && r.candidate_passed == r.case_count
+        && r.improvements >= 2 && r.regressions == 0 && r.tool_changes == 0
+        && r.pairs.iter().all(|(o,c)| parser_replay::valid_pair(o,c)
+            && profile.preferred_reasoning_tags.iter().any(|h| &h.open == o && &h.close == c && h.contradiction_count == 0)));
+    for hint in &mut profile.preferred_reasoning_tags {
+        let qualified = receipt.is_some_and(|r| r.pairs.contains(&(hint.open.clone(), hint.close.clone())));
+        if qualified {
+            hint.state = ParserHintState::Promoted;
+        } else if hint.state == ParserHintState::Promoted {
+            hint.state = ParserHintState::Candidate;
+        }
+        hint.confidence = 0.0; // no claim of probabilistic certainty
+    }
+    if receipt.is_none() {
+        if let Some(r) = &mut profile.replay { r.active = false; }
+        profile.last_promoted_at = None;
+    }
+}
+
 pub fn parser_profile_store_path(paths: &CodeDwellerPaths) -> PathBuf {
     paths.config.join("parser-profiles.json")
 }
@@ -327,6 +422,7 @@ pub fn record_parser_observation_for_paths(
     paths: &CodeDwellerPaths,
     input: ParserObservationInput,
 ) -> CommandResult<ParserObservationRecordResult> {
+    let _guard = STORE_WRITE_GATE.lock().unwrap_or_else(|e| e.into_inner());
     let mut store = read_store(paths)?;
     let identity = input.identity.normalized();
     let profile_key = identity.profile_key();
@@ -379,6 +475,24 @@ pub fn record_parser_observation_for_paths(
         &observation,
         &mut store.diagnostics,
     );
+    if observation.observation_type.is_contradiction() {
+        if let Some(report) = &mut profile.replay {
+            if let ParserHintKind::ReasoningTag { open, close } = &observation.hint {
+                if report.pairs.contains(&(open.clone(), close.clone())) {
+                    report.active = false;
+                    report.reason = "Demoted after a contradictory live parser observation.".into();
+                }
+            }
+        }
+    }
+    if observation.observation_type == ParserObservationType::QualifiedReasoningApplied {
+        if let (Some(report), ParserHintKind::ReasoningTag { open, close }) = (&mut profile.replay, &observation.hint) {
+            if report.active && report.pairs.contains(&(open.clone(), close.clone())) {
+                report.live_applications = report.live_applications.saturating_add(1);
+            }
+        }
+    }
+    apply_replay_authority(profile);
     store.updated_at = now;
     let profile = store
         .profiles
@@ -422,6 +536,7 @@ pub fn reset_parser_profile_for_paths(
     paths: &CodeDwellerPaths,
     profile_key: String,
 ) -> CommandResult<bool> {
+    let _guard = STORE_WRITE_GATE.lock().unwrap_or_else(|e| e.into_inner());
     let mut store = read_store(paths)?;
     let removed = store.profiles.remove(&profile_key).is_some();
     store
@@ -443,6 +558,7 @@ pub fn set_parser_profile_enabled_for_paths(
     profile_key: String,
     enabled: bool,
 ) -> CommandResult<Option<ParserProfile>> {
+    let _guard = STORE_WRITE_GATE.lock().unwrap_or_else(|e| e.into_inner());
     let mut store = read_store(paths)?;
     let next = if let Some(profile) = store.profiles.get_mut(&profile_key) {
         profile.enabled = enabled;
@@ -548,6 +664,7 @@ impl ParserProfile {
             malformed_pattern_counts: BTreeMap::new(),
             confidence_by_hint: BTreeMap::new(),
             last_promoted_at: None,
+            replay: None,
         }
     }
 }
@@ -577,24 +694,12 @@ fn apply_hint_observation(
     let (count, request_count, contradiction_count) =
         hint_stats(observations, &profile.profile_key, &observation.hint);
     let state = hint_state(count, request_count, contradiction_count);
-    let confidence = if state == ParserHintState::Promoted {
-        1.0
-    } else {
-        (count as f64 / PROMOTION_OBSERVATION_THRESHOLD as f64).min(0.99)
-    };
+    // Repetition is evidence of a pattern, not of parsing correctness.
+    let confidence = 0.0;
     profile
         .confidence_by_hint
         .insert(hint_key.clone(), confidence);
-    if state == ParserHintState::Promoted {
-        profile.last_promoted_at = Some(Local::now().to_rfc3339());
-        diagnostics.push(diagnostic(
-            &profile.profile_key,
-            "profile_hint_promoted",
-            &hint_key,
-            &observation.source_component,
-            &observation.redaction_state,
-        ));
-    } else if state == ParserHintState::Candidate {
+    if state == ParserHintState::Candidate {
         diagnostics.push(diagnostic(
             &profile.profile_key,
             "profile_hint_candidate_created",
@@ -675,7 +780,7 @@ fn hint_state(count: u32, request_count: usize, contradiction_count: u32) -> Par
         return ParserHintState::Observed;
     }
     if count >= PROMOTION_OBSERVATION_THRESHOLD && request_count >= PROMOTION_REQUEST_THRESHOLD {
-        ParserHintState::Promoted
+        ParserHintState::Candidate
     } else if count >= 2 {
         ParserHintState::Candidate
     } else {
@@ -842,9 +947,22 @@ fn read_store(paths: &CodeDwellerPaths) -> CommandResult<ParserProfileStore> {
     let bytes = fs::read(&path).map_err(|error| {
         CommandError::ParserProfileFailed(format!("read parser profiles: {error}"))
     })?;
-    serde_json::from_slice(&bytes).map_err(|error| {
+    let mut store: ParserProfileStore = serde_json::from_slice(&bytes).map_err(|error| {
         CommandError::ParserProfileFailed(format!("parse parser profiles: {error}"))
-    })
+    })?;
+    // Historical promotions were frequency-only. Keep observations but do
+    // not let those promotions influence live parsing or claim verified gain.
+    for profile in store.profiles.values_mut() {
+        apply_replay_authority(profile);
+        for hint in profile.provider_reasoning_fields.iter_mut().chain(profile.tool_call_shape_hints.iter_mut()) {
+            if hint.state == ParserHintState::Promoted {
+                hint.state = ParserHintState::Candidate;
+            }
+            hint.confidence = 0.0;
+        }
+        profile.confidence_by_hint.values_mut().for_each(|v| *v = 0.0);
+    }
+    Ok(store)
 }
 
 fn write_store(paths: &CodeDwellerPaths, store: &ParserProfileStore) -> CommandResult<()> {
@@ -854,14 +972,15 @@ fn write_store(paths: &CodeDwellerPaths, store: &ParserProfileStore) -> CommandR
             CommandError::ParserProfileFailed(format!("create parser profile dir: {error}"))
         })?;
     }
-    fs::write(
-        path,
-        serde_json::to_vec_pretty(store)
-            .map_err(|error| CommandError::SerializationFailed(error.to_string()))?,
-    )
-    .map_err(|error| {
-        CommandError::ParserProfileFailed(format!("write parser profiles: {error}"))
-    })?;
+    let parent = path.parent().ok_or_else(|| CommandError::ParserProfileFailed("missing parser profile directory".into()))?;
+    let mut temp = tempfile::NamedTempFile::new_in(parent)
+        .map_err(|e| CommandError::ParserProfileFailed(format!("create temporary parser profiles: {e}")))?;
+    serde_json::to_writer_pretty(temp.as_file_mut(), store)
+        .map_err(|e| CommandError::SerializationFailed(e.to_string()))?;
+    temp.as_file().sync_all()
+        .map_err(|e| CommandError::ParserProfileFailed(format!("sync parser profiles: {e}")))?;
+    temp.persist(path)
+        .map_err(|e| CommandError::ParserProfileFailed(format!("publish parser profiles: {e}")))?;
     Ok(())
 }
 
@@ -946,6 +1065,10 @@ mod tests {
 
         assert!(key.contains("openrouter"));
         assert!(key.contains("qwen_qwen3-coder"));
+        assert_ne!(key, identity("qwen_qwen3-coder").profile_key());
+        let mut other_endpoint = identity("qwen/qwen3-coder");
+        other_endpoint.endpoint_family = Some("responses".into());
+        assert_ne!(key, other_endpoint.profile_key());
     }
 
     #[test]
@@ -1066,7 +1189,7 @@ mod tests {
     }
 
     #[test]
-    fn parser_profile_enable_restores_hint_application() {
+    fn parser_profile_enable_does_not_apply_unqualified_hints() {
         let paths = temp_paths("enable");
         promote_reasoning_hint(&paths, "model-a");
         let key = identity("model-a").profile_key();
@@ -1075,7 +1198,8 @@ mod tests {
         set_parser_profile_enabled_for_paths(&paths, key, true).unwrap();
         let hints = parser_hints_for_paths(&paths, &identity("model-a")).unwrap();
 
-        assert_eq!(hints.reasoning_tags.len(), 1);
+        assert!(hints.enabled);
+        assert!(hints.reasoning_tags.is_empty());
     }
 
     #[test]
@@ -1105,16 +1229,16 @@ mod tests {
     }
 
     #[test]
-    fn three_observations_across_two_requests_promote_hint() {
+    fn three_observations_across_two_requests_create_candidate_not_promotion() {
         let paths = temp_paths("promote");
 
         let profile = promote_reasoning_hint(&paths, "model-a");
 
         assert_eq!(
             profile.preferred_reasoning_tags[0].state,
-            ParserHintState::Promoted
+            ParserHintState::Candidate
         );
-        assert!(profile.last_promoted_at.is_some());
+        assert!(profile.last_promoted_at.is_none());
     }
 
     #[test]
@@ -1192,7 +1316,7 @@ mod tests {
     }
 
     #[test]
-    fn promoted_hint_records_provenance() {
+    fn candidate_hint_records_provenance() {
         let paths = temp_paths("provenance");
 
         let result = promote_reasoning_hint_with_result(&paths, "model-a");
@@ -1200,17 +1324,17 @@ mod tests {
         assert!(result
             .diagnostics
             .iter()
-            .any(|diagnostic| diagnostic.event == "profile_hint_promoted"));
+            .any(|diagnostic| diagnostic.event == "profile_hint_candidate_created"));
     }
 
     #[test]
-    fn promoted_reasoning_tag_hint_is_applied_for_matching_profile() {
+    fn candidate_reasoning_tag_hint_is_not_applied_even_for_matching_profile() {
         let paths = temp_paths("apply");
         promote_reasoning_hint(&paths, "model-a");
 
         let hints = parser_hints_for_paths(&paths, &identity("model-a")).unwrap();
 
-        assert_eq!(hints.reasoning_tags[0].open, "<analysis>");
+        assert!(hints.reasoning_tags.is_empty());
     }
 
     #[test]
@@ -1243,9 +1367,7 @@ mod tests {
 
         let hints = parser_hints_for_paths(&paths, &identity("model-a")).unwrap();
 
-        assert!(hints
-            .tool_call_shape_hints
-            .contains(&"tool_key".to_string()));
+        assert!(hints.tool_call_shape_hints.is_empty());
         assert!(!hints.executes_tool_calls);
     }
 

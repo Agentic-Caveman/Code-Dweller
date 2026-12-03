@@ -219,6 +219,26 @@ describe("canonical model catalog", () => {
  * of `~/.codedweller/model-header-cache.json`.
  */
 describe("local logo resolution", () => {
+  test("Ternary Bonsai and Cyber-Tiel use their verified base-model brands, not uploader initials", () => {
+    expect(localLogoKey({ name: "Ternary Bonsai 2.5 27B MTP", organization: "kelsey1337", architecture: "qwen35" })).toBe("prism-ml");
+    expect(localLogoKey({ name: "Ternary-Bonsai-2.5-27B-Uncensored-Q2_0.gguf", organization: "kelsey1337" })).toBe("prism-ml");
+    expect(localLogoKey({ name: "Cyber-Tiel-Coder 35B A3B MTP", organization: "peculiar-ragdoll", architecture: "qwen35moe" })).toBe("ornith-ai");
+    expect(localLogoKey({ name: "Cyber-Tiel-Coder-35B-A3B-MTP-UD-Q4_K_M.gguf", organization: "peculiar-ragdoll" })).toBe("ornith-ai");
+  });
+  test("Inkling resolves to Thinking Machines Lab rather than its GGUF distributor", () => {
+    expect(localLogoKey({
+      name: "Inkling-2-Mini-Uncensored-AD-Q4_K",
+      displayName: "Inkling-2-Mini",
+      organization: "AtomicChat",
+      architecture: "inkling2_loop",
+      headerName: "Inkling-2-Mini",
+    })).toBe("thinkingmachines");
+    expect(localLogoKey({ name: "Inkling_2_Mini", organization: "AtomicChat" })).toBe("thinkingmachines");
+    expect(localLogoKey({ name: "anonymous-model", architecture: "inkling2" })).toBe("thinkingmachines");
+    expect(localLogoKey({ name: "anonymous-model", architecture: "inkling2_loop" })).toBe("thinkingmachines");
+    expect(localLogoKey({ name: "TML-d24-varloop-research", organization: "thinkingmachines" })).toBe("thinkingmachines");
+    expect(localLogoKey({ name: "unrelated-model", organization: "AtomicChat" })).toBe("local");
+  });
   test("MiMo uses XiaomiMiMo branding even when ggml-org distributes the GGUF", () => {
     for (const name of ["MiMo V2.6 Pro RL", "MiMo V2.6 Flash RL"]) {
       expect(localLogoKey({

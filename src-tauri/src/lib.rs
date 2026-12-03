@@ -19,6 +19,7 @@ mod automation_turn;
 mod boot;
 mod bootstrap;
 mod brave_search;
+mod huggingface;
 mod browser_controller;
 #[cfg(windows)]
 mod cdp_launch_guard;
@@ -70,6 +71,7 @@ mod viewer_image_save;
 mod image_tokens;
 mod local_probes;
 mod local_server_pool;
+mod placement_management;
 mod logs_index;
 mod reasoning_template;
 mod reasoning_loop_guard;
@@ -98,6 +100,7 @@ mod paintings;
 mod paintings_capture;
 mod place_media;
 mod parser_profiles;
+mod parser_replay;
 mod path_safety;
 mod paths;
 mod project_lsp;
@@ -141,6 +144,7 @@ mod sessions;
 mod session_inbox;
 mod session_loops;
 mod sidecar;
+mod server_monitor;
 mod skills;
 mod command_templates;
 mod plugin_packages;
@@ -370,6 +374,7 @@ pub fn run() {
         .plugin(tauri_plugin_store::Builder::new().build())
         .plugin(tauri_plugin_opener::init())
         .manage(sidecar::LlamaSidecarState::default())
+        .manage(server_monitor::ServerMonitorState::default())
         .manage(sidecar::EmbeddingSidecarState::default())
         .manage(inference::InferenceState::default())
         .manage(background_commands::BackgroundCommandState::default())
@@ -479,12 +484,16 @@ pub fn run() {
             parser_profiles::parser_profiles_get,
             parser_profiles::parser_profiles_set_enabled,
             parser_profiles::parser_profiles_reset,
+            parser_profiles::parser_profiles_qualify_replay,
+            sidecar::placement_optimization_evidence,
+            sidecar::placement_optimization_recalibrate,
             sidecar::load_model,
             sidecar::reload_model,
             sidecar::cancel_model_load,
             sidecar::unload_model,
             sidecar::eject_server,
             sidecar::sidecar_get_status,
+            server_monitor::llama_monitor_snapshot,
             sidecar::plan_fit_print,
             sidecar::load_embedding_model,
             sidecar::unload_embedding_model,
@@ -542,6 +551,10 @@ pub fn run() {
             model_storage::model_storage_remove_directory,
             model_control::model_control_search_huggingface,
             model_control::model_control_list_gguf_files,
+            huggingface::huggingface_get_state,
+            huggingface::huggingface_connect,
+            huggingface::huggingface_disconnect,
+            huggingface::huggingface_repo_access,
             model_control::model_control_model_card,
             model_control::model_control_get_logo,
             model_control::model_control_delete_model,
@@ -958,6 +971,19 @@ pub fn run() {
             // for an orphan.
             if let Err(error) = turn_edits::reconcile_startup(&paths) {
                 eprintln!("[turn-edits] startup reconciliation deferred: {error}");
+            }
+            sessions::recover_delegated_run_deletions_after_restart(&paths);
+            // Do not relocate legacy stores while durable execution owners
+            // are unsettled. A failed migration leaves the original layout
+            // available for both accounting and recovery on the next boot.
+            match worker_execution::has_unresolved_quarantined_owner_evidence(&paths) {
+                Ok(false) => match worker_results::migrate_empty_legacy_result_storage(&paths) {
+                    Ok(count) if count > 0 => eprintln!("[worker-results] migrated {count} empty legacy result stores"),
+                    Ok(_) => {},
+                    Err(error) => eprintln!("[worker-results] legacy history migration deferred: {error}"),
+                },
+                Ok(true) => {},
+                Err(error) => eprintln!("[worker-results] legacy history migration ownership check deferred: {error}"),
             }
             // Keep durable Code Mode snapshots that are still referenced by the
             // applied-diff ledger, and sweep only unreachable snapshot dirs.

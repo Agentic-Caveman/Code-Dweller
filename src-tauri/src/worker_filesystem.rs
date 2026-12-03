@@ -13,6 +13,36 @@ use std::path::{Path, PathBuf};
 const WORKTREE_OWNER_MARKER: &str = "code-dweller-owner";
 const WORKTREE_OWNER_MARKER_VERSION: &str = "code-dweller-worktree-owner-v1";
 
+/// Publish a previously synced metadata file on the same filesystem.
+/// Flushing file data alone does not make the replacement directory entry
+/// durable across abrupt shutdown. Keep the old record until publication.
+#[cfg(windows)]
+pub(crate) fn publish_synced_metadata(source: &Path, destination: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+    };
+    let source: Vec<u16> = source.as_os_str().encode_wide().chain(Some(0)).collect();
+    let destination: Vec<u16> = destination.as_os_str().encode_wide().chain(Some(0)).collect();
+    if unsafe { MoveFileExW(source.as_ptr(), destination.as_ptr(),
+        MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub(crate) fn publish_synced_metadata(source: &Path, destination: &Path) -> std::io::Result<()> {
+    let parent = destination.parent().ok_or_else(|| std::io::Error::new(
+        std::io::ErrorKind::InvalidInput, "metadata destination has no parent"))?;
+    if source.parent() != Some(parent) {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput,
+            "metadata temporary file must be beside its destination"));
+    }
+    fs::rename(source, destination)?;
+    fs::File::open(parent)?.sync_all()
+}
+
 /// Why a disposal step did not complete. `retryable` is a durable fact:
 /// locked-file failures become eligible for recovery retries; ambiguous
 /// ownership never becomes eligible — it needs a human decision.
@@ -548,6 +578,24 @@ pub(crate) fn path_instance_identity(path: &Path) -> Result<String, RemovalFailu
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn synced_metadata_publication_replaces_complete_records_and_reports_failure() {
+        use std::io::Write;
+        let temp = TempDir::new().unwrap();
+        let target = temp.path().join("workspace.json");
+        let staged = temp.path().join(".workspace.json.tmp");
+        fs::write(&target, b"old complete metadata").unwrap();
+        let mut file = fs::File::create(&staged).unwrap();
+        file.write_all(b"new complete metadata").unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+        publish_synced_metadata(&staged, &target).unwrap();
+        assert!(!staged.exists());
+        assert_eq!(fs::read(&target).unwrap(), b"new complete metadata");
+        assert!(publish_synced_metadata(&staged, &target).is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"new complete metadata");
+    }
 
     #[cfg(windows)]
     fn create_junction(target: &Path, link: &Path) {

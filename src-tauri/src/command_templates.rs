@@ -18,8 +18,6 @@
 use serde::Serialize;
 use std::{fs, path::{Path, PathBuf}};
 
-const MAX_COMMAND_BYTES: usize = 256 * 1024;
-
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct CommandTemplate {
@@ -78,9 +76,6 @@ pub(crate) fn command_id_from_path(root: &Path, file: &Path) -> Option<String> {
 /// with no frontmatter is still a command whose description defaults to
 /// its first non-empty line.
 pub(crate) fn parse_command(raw: &str) -> Result<ParsedCommand, String> {
-    if raw.len() > MAX_COMMAND_BYTES {
-        return Err("command file exceeds 256 KiB".into());
-    }
     let mut lines = raw.split_inclusive('\n');
     let mut description = None;
     let mut argument_hint = None;
@@ -267,6 +262,10 @@ pub(crate) fn scan_root(root: &Path, entries: &mut Vec<CommandTemplate>) {
                 continue; // a symlinked command is refused, not followed
             }
             if file_type.is_dir() {
+                // Installed runtime dependencies are not command contributions.
+                if matches!(path.file_name().and_then(|name| name.to_str()), Some(".git" | "node_modules" | ".code-dweller-data")) {
+                    continue;
+                }
                 walk(&path, root, entries);
             } else if path.extension().and_then(|e| e.to_str()) == Some("md") {
                 let Some(id) = command_id_from_path(root, &path) else { continue };

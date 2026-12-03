@@ -1,140 +1,189 @@
 {
-  "schemaVersion": 2,
+  "schemaVersion": 3,
   "component": "llama-runtime",
   "identityScheme": "artifact-v2",
-  "upstreamTag": "v0.8.0",
-  "upstreamCommit": "8642541b255bfb5dc39cd351a178be09013a55d6",
-  "sourceArchitectureSha256": "28273673089c0da6fea4238fb09ceb07af813de6d7ffbb41cbd1bfb87c404d6d",
-  "sourceArchitectureCount": 165,
   "lanes": {
     "cuda": {
-      "version": "cuda-e338ea08e99c",
-      "manifestSha256": "d18604b047477103d4a58cdc264c3ed65c673ed2be930f343a871e085ecee49f",
-      "componentSha256": "952124ae0ed95870ba14a24776ecbde2ce02b98b93a1a0775316f71ad103277b",
+      "upstreamTag": "b12815",
+      "upstreamCommit": "2a8bf0f593472159d8805e9c2a6efb482634db05",
+      "sourceArchitectureSha256": "9eaadb350718021c1f60ad4a215d64693bc269d75e360feadd4f160eea6b8749",
+      "sourceArchitectureCount": 182,
+      "version": "cuda-324a43865163",
+      "manifestSha256": "3842897324d12fdfb3a61bd52525aae0676ad7ea7951763ee6d2449819d532e5",
+      "componentSha256": "e865e9a75094727b243f80992307cae34b52ae930ffe48a331271d659bcbaeb3",
       "files": [
         {
+          "path": "LICENSE.llama.cpp.txt",
+          "sha256": "94f29bbed6a22c35b992c5c6ebf0e7c92f13b836b90f36f461c9cf2f0f1d010d",
+          "bytes": 1078
+        },
+        {
+          "path": "llama/cuda/LICENSE-NVIDIA-CCCL",
+          "sha256": "f96f51edda77fb9897de29d924d615e6bd153f4969db85fc6b7a22d7a624631e",
+          "bytes": 22452
+        },
+        {
+          "path": "llama/cuda/LICENSE-NVIDIA-CUDA",
+          "sha256": "b305b6a8403837284106bed3b03aca0f7692ee321895a21aa9091757a5eebd64",
+          "bytes": 82497
+        },
+        {
+          "path": "llama/cuda/LICENSE-NVIDIA-NVTX",
+          "sha256": "088381bc2d891e719a2a9398645b00bb45f3b24231473a8283ac7e3e66b8a028",
+          "bytes": 68070
+        },
+        {
+          "path": "llama/cuda/context-calibration.json",
+          "sha256": "ac98ebd0c733159d4599130f1c2f5f68ce6fd30951975a1a50a49bbd5697eb29",
+          "bytes": 2686
+        },
+        {
           "path": "llama/cuda/cublas64_13.dll",
-          "bytes": 51870320,
-          "sha256": "f1d500d0cd892f5b8c6b6cdbffd82d0c55d5f5427215668e7ceb55aeeccc1b63"
+          "sha256": "db5a1d5a0ed0ef126e005fc7449d3584353aaeb8739a18d716fe74be1254a3da",
+          "bytes": 55212656
         },
         {
           "path": "llama/cuda/cublasLt64_13.dll",
-          "bytes": 460301424,
-          "sha256": "b592cd016d7673e9cb97716a22b27c4010ee635377a3ba28f37070a9bdb76a68"
+          "sha256": "ca478e1ea932f883ef4fc284f8f33d910079df4e77f9a2ec38d9b4387795f96f",
+          "bytes": 499102832
         },
         {
           "path": "llama/cuda/cudart64_13.dll",
-          "bytes": 551024,
-          "sha256": "b00ca6f53699120da815bf3e06e2e4285fae2f201235b883dcbb50eec51e2a2a"
+          "sha256": "16ab35d8150b6105b7e49da264d360db4ece090157ad48d226c1dc7254136008",
+          "bytes": 551024
         },
         {
           "path": "llama/cuda/ggml-base.dll",
-          "bytes": 681984,
-          "sha256": "822d675ef016bd29821dd36eb050da6aa4d28db85593ab43a07bf0760cc68860"
+          "sha256": "3f5fc566fac20da2af0eb9f44123ef589dc8ecdb7ebfc86e1addebbdc47def58",
+          "bytes": 717312
         },
         {
           "path": "llama/cuda/ggml-cpu-alderlake.dll",
-          "bytes": 1061376,
-          "sha256": "b744f3bf67c05f444584a73e284c7f9f40c10848c91060801fce932bbf9e018e"
+          "sha256": "748efbc2c399def26bacfda828f4438efc213fb3fb5c626d36a69a8879b5ce29",
+          "bytes": 1103872
         },
         {
           "path": "llama/cuda/ggml-cpu-cannonlake.dll",
-          "bytes": 1169408,
-          "sha256": "cc04a2415d035ba6d8c968f449dafcba9416e8d2da44b95a4884439e2a775e2f"
+          "sha256": "7dd4e4507d7b2381035d2ee2dbd92ccbee348fec17e4f89ae065ff5e80a2fff0",
+          "bytes": 1229824
         },
         {
           "path": "llama/cuda/ggml-cpu-cascadelake.dll",
-          "bytes": 1170944,
-          "sha256": "3ac27d3879da48854eb1a65dc9c677c8f2550f39a595fef86d062d97baa730d1"
+          "sha256": "db92c5094f534f6ad8829f58d65f24ade74bc10963e838759af83c157f96a64c",
+          "bytes": 1231360
         },
         {
           "path": "llama/cuda/ggml-cpu-haswell.dll",
-          "bytes": 1063424,
-          "sha256": "0f8ae091f134f4f07f8f3546eb5f81ddb9061e174bff27697b55dca74ac0366a"
+          "sha256": "8b6ab857c128343aa4651a685784ec15e13992e9386fc153140448a5eb50cb92",
+          "bytes": 1105408
         },
         {
           "path": "llama/cuda/ggml-cpu-icelake.dll",
-          "bytes": 1170944,
-          "sha256": "04d2feae253b8706435e603be5bfdaaffbaba3d218c8fd56304f7f4a1b041766"
+          "sha256": "62767ceaa7641dcaf33592c52b09e70e1f672a94ce1eb3892eba565e109911cf",
+          "bytes": 1230848
         },
         {
           "path": "llama/cuda/ggml-cpu-sandybridge.dll",
-          "bytes": 1067520,
-          "sha256": "25f29d645be6b229a865731ac42ae9f5e996afd8acfba22b2a03cbbc6c23926c"
+          "sha256": "309b3ab8fdd9dd6ba44c6686b968bd63f1ef4dd9178e887879eb20b40efb0f10",
+          "bytes": 1089024
         },
         {
           "path": "llama/cuda/ggml-cpu-skylakex.dll",
-          "bytes": 1169408,
-          "sha256": "6828b2fff4fbd8c03b5c8722ba8d9460c6ffb26622a5a545445e0ecb9319a97d"
+          "sha256": "24f2cb970dd01363fe01072fbc37f3fd318f0198b29084aa725f3d98c3fa4e62",
+          "bytes": 1229824
         },
         {
           "path": "llama/cuda/ggml-cpu-sse42.dll",
-          "bytes": 829440,
-          "sha256": "9ead8f090596624c9f71305bdbfac0e6ce725de2ab12927060b9a40f1314c749"
+          "sha256": "1be0441a1a0fdcc9df3c679b6510ffef94307116e7150e5d38c7a0caf58226f7",
+          "bytes": 850432
         },
         {
           "path": "llama/cuda/ggml-cpu-x64.dll",
-          "bytes": 830976,
-          "sha256": "d34507617b29d69f9d4d4e9d6eee13da1bbc9dc2840d34bab3b29e61b3be7b83"
+          "sha256": "65e93b2ac4547c5fdea6d5a21ff7d2bd7aeaacac790f9211f4d552d97e572d72",
+          "bytes": 852480
         },
         {
           "path": "llama/cuda/ggml-cuda.dll",
-          "bytes": 252545024,
-          "sha256": "c87454da98dfd470024f46eb289fc4af4defeb82859011d4ba6ac8935d2c5240"
+          "sha256": "b6ffc60b0620559abdabc02b9aa1fbac77f1ddecd1633c418840c33ffc0dbf6c",
+          "bytes": 317636608
         },
         {
           "path": "llama/cuda/ggml.dll",
-          "bytes": 61952,
-          "sha256": "a0e94b0de85eb3cf86f68d008f278fa8e73208afb05c6ed6269f575510f071e4"
+          "sha256": "2f1862f340eed792911170857ed031ccd13e3223e35fb8fed0291ae5eb24a569",
+          "bytes": 61952
         },
         {
-          "path": "LICENSE.llama.cpp.txt",
-          "bytes": 1099,
-          "sha256": "bcd8ec749126d45cb06737d0690295d73df4b6e7e194205bcf91190368f27285"
+          "path": "llama/cuda/llama-calibrate-context.exe",
+          "sha256": "c60dc539cc6243db380c78f990436be627d41d9dc0441924ed57a155572e01a3",
+          "bytes": 476672
         },
         {
           "path": "llama/cuda/llama-common.dll",
-          "bytes": 8821248,
-          "sha256": "ccf23a969bd88043bc7327722dcd155d992631267a712998858356b3315d7dae"
+          "sha256": "193da69b0e739946934210dff141847e5048e9f1dea78c5f5ef8759a54e66274",
+          "bytes": 9803776
         },
         {
           "path": "llama/cuda/llama-fit-params-impl.dll",
-          "bytes": 115200,
-          "sha256": "c3cc5d9398f03b0b0149200ac7bf322b794bff5929fffb54d8d473c4c4e08a63"
+          "sha256": "d8f84317bee3963426e42ecda2b05b3918053f4812017b98ba50791c75fabe63",
+          "bytes": 130048
         },
         {
           "path": "llama/cuda/llama-fit-params.exe",
-          "bytes": 10752,
-          "sha256": "d6b86bffde78b3e7609e4593d8467a0ccab888fe89c821bfaffd00430b16120f"
+          "sha256": "d1837878b551214acf30d5a26bd3202d45cec4f897f2792d7c1a37963baad44f",
+          "bytes": 11264
         },
         {
           "path": "llama/cuda/llama-server-impl.dll",
-          "bytes": 7371264,
-          "sha256": "b5f7afa14af30adc50262008dea1e570575a2f6c0798fbfbbd416f89814a529b"
+          "sha256": "ce257aaefdd284aacd15955e8102a8161acd5df32bf055c2850946fc69f1e822",
+          "bytes": 7157760
         },
         {
           "path": "llama/cuda/llama-server.exe",
-          "bytes": 10752,
-          "sha256": "08fa39ce2855db99ec6656728e41d26494173bceeaec9e5aef9042daed7194fe"
+          "sha256": "876196e472ee0951371bf7a75d44a296e57ef79d0fb12d625caf3796e9803e51",
+          "bytes": 11264
         },
         {
           "path": "llama/cuda/llama.dll",
-          "bytes": 3080704,
-          "sha256": "c8610d6d50124881033e01a85bb649441f6de849b9ff766d63a01729ab949b2f"
+          "sha256": "697594333925062fb757dcdf6a91ed4967c74d8bf56623452dde0cee4ab78c58",
+          "bytes": 3527680
+        },
+        {
+          "path": "llama/cuda/msvcp140.dll",
+          "sha256": "0f885b509a685d2bbfa652fed26b5fb31d88fbdab0a978c641d1c7b8aa460aa9",
+          "bytes": 557728
         },
         {
           "path": "llama/cuda/mtmd.dll",
-          "bytes": 2880000,
-          "sha256": "a6feade74c039af6473fdcea253b63555a50a5b8a09fa39427192182b4d45f41"
+          "sha256": "b1964d80c140583b3c4908dff36835f8aa9f13cfe63c675a5814682c74639de7",
+          "bytes": 3883520
+        },
+        {
+          "path": "llama/cuda/placement-management.json",
+          "sha256": "3be46ded892c0400385f47ce11bde63d693b073c5324ecf9f077662047be50f2",
+          "bytes": 483
         },
         {
           "path": "llama/cuda/vcomp140.dll",
-          "bytes": 212920,
-          "sha256": "95d4ce4a6802d1e18b5e0e1722cc30ea72ca7e033f83828f05c0b7b993fe7cbf"
+          "sha256": "55aba23cdcd6484fbb06f4155b8ca75adfce7a881f10afd0c49457165e677164",
+          "bytes": 193152
+        },
+        {
+          "path": "llama/cuda/vcruntime140.dll",
+          "sha256": "d5e4d9a3e835fa679450145d6a7d94e36573a509317111904d9b3712c30d9066",
+          "bytes": 124544
+        },
+        {
+          "path": "llama/cuda/vcruntime140_1.dll",
+          "sha256": "1f2d41c4aa5db0bc33ebf7b66d72943a817d7ce6cbe880502a9403823633093f",
+          "bytes": 49792
         }
       ]
     },
     "cpu": {
+      "upstreamTag": "v0.8.0",
+      "upstreamCommit": "8642541b255bfb5dc39cd351a178be09013a55d6",
+      "sourceArchitectureSha256": "28273673089c0da6fea4238fb09ceb07af813de6d7ffbb41cbd1bfb87c404d6d",
+      "sourceArchitectureCount": 165,
       "version": "cpu-d27095dcce90",
       "manifestSha256": "8d57bff000a3af2c531ff95c997f997a8715e87e9c9813a9e8c29e548caf2ad1",
       "componentSha256": "658122e5aabab6cfb157838930f78d4b45396a9df9a4ba66a6be91d83add1eb1",
@@ -242,6 +291,10 @@
       ]
     },
     "vulkan": {
+      "upstreamTag": "v0.8.0",
+      "upstreamCommit": "8642541b255bfb5dc39cd351a178be09013a55d6",
+      "sourceArchitectureSha256": "28273673089c0da6fea4238fb09ceb07af813de6d7ffbb41cbd1bfb87c404d6d",
+      "sourceArchitectureCount": 165,
       "version": "vulkan-0cecae86ee96",
       "manifestSha256": "14d68122ea277c75e41b5381cf4218eb9a10519621a51cd27786a50603b7b43f",
       "componentSha256": "5ab8bea956116c6b6197dcf874c92838eb4862ecb7372783f653aa06db1904e7",
@@ -354,6 +407,10 @@
       ]
     },
     "sycl": {
+      "upstreamTag": "v0.8.0",
+      "upstreamCommit": "8642541b255bfb5dc39cd351a178be09013a55d6",
+      "sourceArchitectureSha256": "28273673089c0da6fea4238fb09ceb07af813de6d7ffbb41cbd1bfb87c404d6d",
+      "sourceArchitectureCount": 165,
       "version": "sycl-5ad312e21678",
       "manifestSha256": "c4c299c9d535a68654daf814d29724ebe642a375cc52ac344022b77aebfe9ddc",
       "componentSha256": "4e9a79ac385a12bf0aa6a1f96b92abec84bb41a59cc12d844a5513d14fa929bf",
@@ -566,6 +623,10 @@
       ]
     },
     "rocm": {
+      "upstreamTag": "v0.8.0",
+      "upstreamCommit": "8642541b255bfb5dc39cd351a178be09013a55d6",
+      "sourceArchitectureSha256": "28273673089c0da6fea4238fb09ceb07af813de6d7ffbb41cbd1bfb87c404d6d",
+      "sourceArchitectureCount": 165,
       "version": "rocm-c32a9db9951b",
       "manifestSha256": "4654f365221e7ca43e2eea990b843c694f924382328f62ff37419cb812b135ec",
       "componentSha256": "cd0ed10dc094f329163ac8370be363af17c626caf08c4e4c6c129e39c4f2e6c4",

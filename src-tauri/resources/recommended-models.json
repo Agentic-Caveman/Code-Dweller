@@ -1,75 +1,57 @@
 [
   {
-    "id": "mimo-v2.6-pro-rl",
-    "name": "MiMo V2.6 Pro RL",
-    "family": "MiMo",
-    "provider": "Xiaomi",
-    "hf_org": "ggml-org",
-    "hf_repo": "ggml-org/MiMo-V2.6-Pro-RL-GGUF",
-    "description": "GGUF conversion of Xiaomi MiMo V2.6 Pro RL; large multi-shard weights."
-  },
-  {
-    "id": "swift-1.5-qwen3.8-27b-gsq-rco",
-    "name": "Swift 1.5 Qwen3.8 27B GSQ RCO",
-    "family": "Qwen3.8",
-    "provider": "ukisai",
-    "hf_org": "ukisai",
-    "hf_repo": "ukisai/Swift-1.5-Qwen3.8-27B-GSQ-RCO-GGUF",
-    "description": "Swift 1.5 Qwen3.8 27B community GGUF repository."
-  },
-  {
-    "id": "glm-5.3",
-    "name": "GLM-5.3",
+    "id": "glm-5.3-flash-uncensored",
+    "name": "GLM-5.3 Flash Uncensored",
     "family": "GLM",
     "provider": "Z.ai",
-    "hf_org": "unsloth",
-    "hf_repo": "unsloth/GLM-5.3-GGUF",
-    "description": "Unsloth GGUF conversions of Z.ai GLM-5.3, including split quantizations."
+    "hf_org": "BoldingBuilds",
+    "hf_repo": "BoldingBuilds/orcarouter_GLM-5.3-Flash-Uncensored-GGUF",
+    "description": "BoldingBuilds GGUF of OrcaRouter GLM-5.3 Flash Uncensored, corrected for mainline llama.cpp. Verified glm5-next GGUF header; actual model loading and generation remain unverified."
   },
   {
-    "id": "glm-5.3-flash",
-    "name": "GLM-5.3 Flash",
-    "family": "GLM",
-    "provider": "Z.ai",
-    "hf_org": "unsloth",
-    "hf_repo": "unsloth/GLM-5.3-Flash-GGUF",
-    "description": "Unsloth GGUF conversions of Z.ai GLM-5.3 Flash, with multiple split quantizations."
-  },
-  {
-    "id": "mimo-v2.6-flash-rl",
-    "name": "MiMo V2.6 Flash RL",
-    "family": "MiMo",
-    "provider": "Xiaomi",
-    "hf_org": "ggml-org",
-    "hf_repo": "ggml-org/MiMo-V2.6-Flash-RL-GGUF",
-    "description": "GGUF conversion of Xiaomi MiMo V2.6 Flash RL with split weights."
-  },
-  {
-    "id": "deepseek-v4-flash-0731",
-    "name": "DeepSeek V4 Flash 0731",
+    "id": "deepseek-v4.1-flash-1017-uncensored",
+    "name": "DeepSeek V4.1 Flash 1017 Uncensored",
     "family": "DeepSeek",
     "provider": "DeepSeek",
-    "hf_org": "ggml-org",
-    "hf_repo": "ggml-org/DeepSeek-V4-Flash-0731-GGUF",
-    "description": "GGUF of DeepSeek V4 Flash 0731. This is not V4.1 Flash: V4.1 uses an architecture unsupported by Code Dweller's llama.cpp v0.6.0 runtime."
+    "hf_org": "AtomicChat",
+    "hf_repo": "AtomicChat/DeepSeek-V4.1-Flash-1017-Uncensored-GSQ-RCO-GGUF",
+    "description": "AtomicChat DeepSeek V4.1 Flash 1017 Uncensored GSQ RCO. Large sharded model; b12815 recognizes its architecture, but loading is not verified."
   },
   {
-    "id": "kimi-k3-gguf",
-    "name": "Kimi K3 (GGUF)",
-    "family": "Kimi",
-    "provider": "Moonshot AI",
-    "hf_org": "unsloth",
-    "hf_repo": "unsloth/Kimi-K3-GGUF",
-    "description": "Unsloth GGUF of the base Kimi K3. Not the ISTA-DASLab P48NVFP4 MoESQ quantization; requires a compatible Kimi K3 llama.cpp build."
+    "id": "minimax-m3.1-flash-abliterated",
+    "name": "MiniMax M3.1 Flash Abliterated",
+    "family": "MiniMax",
+    "provider": "MiniMax",
+    "hf_org": "orcarouter",
+    "hf_repo": "orcarouter/MiniMax-M3.1-Flash-abliterated-GGUF",
+    "description": "Community GGUF of MiniMax M3.1 Flash Abliterated. Hugging Face access approval required; large sharded weights."
   },
   {
-    "id": "qwen3.8-flash-next-gsq-rco",
-    "name": "Qwen3.8 Flash Next GSQ RCO",
-    "family": "Qwen3.8",
+    "id": "inkling-2-mini-heretic-turbo",
+    "name": "Inkling 2 Mini Heretic Turbo",
+    "family": "Inkling",
+    "provider": "DavidAU",
+    "hf_org": "DavidAU",
+    "hf_repo": "DavidAU/Inkling-2-Mini-26B-Heretic-Uncensored-Turbo-Brilliance-50X-V2-AGI-NEO-GGUF",
+    "description": "DavidAU Inkling 2 Mini 26B Heretic Turbo Brilliance V2 AGI NEO GGUF."
+  },
+  {
+    "id": "inkling-2-mini-gsq-rco",
+    "name": "Inkling 2 Mini GSQ RCO",
+    "family": "Inkling",
     "provider": "ISTA-DASLab",
     "hf_org": "ISTA-DASLab",
-    "hf_repo": "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF",
-    "description": "ISTA-DASLab Qwen3.8 Flash Next community GGUF repository."
+    "hf_repo": "ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF",
+    "description": "ISTA-DASLab Inkling 2 Mini GSQ RCO GGUF."
+  },
+  {
+    "id": "qwen3.8-27b-fable-cold-fusion",
+    "name": "Qwen3.8 27B Fable Cold Fusion",
+    "family": "Qwen3.8",
+    "provider": "DavidAU",
+    "hf_org": "DavidAU",
+    "hf_repo": "DavidAU/Qwen3.8-27B-TURBO-Fable-Cold-Fusion-735-882-Heretic-Uncensored-NEO-CODER-MAX-MTP-GGUF",
+    "description": "DavidAU Qwen3.8 27B Turbo Fable Cold Fusion 735 882 Heretic NEO Coder Max GGUF."
   },
   {
     "id": "qwen3.6-27b-fable-fusion-711",
@@ -81,57 +63,120 @@
     "description": "DavidAU's Qwen3.6 27B Fable Fusion 711 Uncensored Heretic GGUF, including standard and MTP variants."
   },
   {
-    "id": "qwen3.8-9b-distill",
-    "name": "Qwen3.8 9B Distill",
+    "id": "swift-1.5-qwen3.8-27b-heretic",
+    "name": "Swift 1.5 Qwen3.8 27B Heretic",
     "family": "Qwen3.8",
-    "provider": "empero-ai",
-    "hf_org": "empero-ai",
-    "hf_repo": "empero-ai/Qwen3.8-9B-Distill-GGUF",
-    "description": "Qwen3.8 9B Distill community GGUF repository."
+    "provider": "jegreene",
+    "hf_org": "jegreene",
+    "hf_repo": "jegreene/Swift-1.5-Qwen3.8-27B-heretic-GSQ-RCO-GGUF",
+    "description": "jegreene Swift 1.5 Qwen3.8 27B Heretic GSQ RCO GGUF."
   },
   {
-    "id": "ornith-1.5-35b-a3b-gsq-rco",
-    "name": "Ornith 1.5 35B A3B GSQ RCO",
-    "family": "Ornith",
-    "provider": "pfeifferj",
-    "hf_org": "pfeifferj",
-    "hf_repo": "pfeifferj/Ornith-1.5-35B-A3B-GSQ-RCO-GGUF",
-    "description": "Ornith 1.5 35B A3B community GGUF repository."
+    "id": "ternary-bonsai-2.5-27b-mtp",
+    "name": "Ternary Bonsai 2.5 27B MTP",
+    "family": "Bonsai",
+    "provider": "kelsey1337",
+    "hf_org": "kelsey1337",
+    "hf_repo": "kelsey1337/Ternary-Bonsai-2.5-27B-Uncensored-MTP-GGUF",
+    "description": "Ternary Bonsai 2.5 27B Uncensored. Q2_0 is supported in b12815 source; PQ2_0 and PTQ1_0 require a different runtime."
   },
   {
-    "id": "gemma-4-12b-agentic-fable",
-    "name": "Gemma 4 12B Agentic Fable5 Composer2.5",
-    "family": "Gemma 4",
-    "provider": "yuxinlu1",
-    "hf_org": "yuxinlu1",
-    "hf_repo": "yuxinlu1/gemma-4-12B-agentic-fable5-composer2.5-v2-3.5x-tau2-GGUF",
-    "description": "Gemma 4 12B Agentic Fable5 Composer2.5 community GGUF repository."
-  },
-  {
-    "id": "gemma-4-e4b-deckard-heretic",
-    "name": "Gemma 4 E4B DECKARD Expresso HERETIC",
-    "family": "Gemma 4",
+    "id": "qwen3.8-flash-next-turbo-brilliance",
+    "name": "Qwen3.8 Flash Next Turbo Brilliance",
+    "family": "Qwen3.8",
     "provider": "DavidAU",
     "hf_org": "DavidAU",
-    "hf_repo": "DavidAU/gemma-4-E4B-it-The-DECKARD-Expresso-Universe-HERETIC-UNCENSORED-Thinking-GGUF",
-    "description": "Gemma 4 E4B DECKARD Expresso Universe HERETIC community GGUF repository."
+    "hf_repo": "DavidAU/Qwen3.8-Flash-Next-Turbo-Brilliance-50x-Reasoning-Instruct-GSQ-RCO-GGUF",
+    "description": "DavidAU Qwen3.8 Flash Next Turbo Brilliance Reasoning Instruct GSQ RCO GGUF."
   },
   {
-    "id": "nemotron-3.5-lightning-30b-a3b",
-    "name": "Nemotron 3.5 Lightning 30B A3B",
+    "id": "qwen3.6-35b-abliterated-mtp",
+    "name": "Qwen3.6 35B Abliterated MTP",
+    "family": "Qwen3.6",
+    "provider": "huihui-ai",
+    "hf_org": "huihui-ai",
+    "hf_repo": "huihui-ai/Huihui-Qwen3.6-35B-A3B-abliterated-MTP-GGUF",
+    "description": "Huihui Qwen3.6 35B A3B Abliterated MTP GGUF."
+  },
+  {
+    "id": "ornith-1.5-35b-heretic-mtp",
+    "name": "Ornith 1.5 35B Heretic MTP",
+    "family": "Ornith",
+    "provider": "lavendercomputing",
+    "hf_org": "lavendercomputing",
+    "hf_repo": "lavendercomputing/Ornith-1.5-35B-A3B-Heretic-MTP-APEX-GSQ-RCO-GGUF",
+    "description": "Ornith 1.5 35B A3B Heretic MTP APEX GSQ RCO GGUF; separate draft and vision projector files."
+  },
+  {
+    "id": "qwen3.5-9b-defiant-fable",
+    "name": "Qwen3.5 9B Defiant Fable",
+    "family": "Qwen3.5",
+    "provider": "DavidAU",
+    "hf_org": "DavidAU",
+    "hf_repo": "DavidAU/Qwen3.5-9B-The-Defiant-Fable-Uncensored-Heretic-NEO-IMATRIX-MAX-MTP-GGUF",
+    "description": "DavidAU Qwen3.5 9B Defiant Fable Uncensored Heretic MTP GGUF."
+  },
+  {
+    "id": "qwen3.8-40b-ultimate-heretic",
+    "name": "Qwen3.8 40B Ultimate Heretic",
+    "family": "Qwen3.8",
+    "provider": "DavidAU",
+    "hf_org": "DavidAU",
+    "hf_repo": "DavidAU/Qwen3.8-40B-Ultimate-Heretic-Uncensored-Turbo-Brilliance-50x-AGI-NEO-GGUF",
+    "description": "DavidAU Qwen3.8 40B Ultimate Heretic Turbo Brilliance AGI NEO GGUF."
+  },
+  {
+    "id": "lfm3-2b-omni-abliter8",
+    "name": "LFM3 2B Omni Abliter8",
+    "family": "LFM",
+    "provider": "abliter8-ai",
+    "hf_org": "abliter8-ai",
+    "hf_repo": "abliter8-ai/lfm3-2b-omni-abliter8-gguf",
+    "description": "LFM3 2B Omni Abliter8 GGUF; multimodal support requires a compatible runtime and projector."
+  },
+  {
+    "id": "nanbeige4.3-33b-uncensored",
+    "name": "Nanbeige4.3 33B Uncensored",
+    "family": "Nanbeige",
+    "provider": "dealignai",
+    "hf_org": "dealignai",
+    "hf_repo": "dealignai/Nanbeige4.3-33B-UNCENSORED-GGUF",
+    "description": "Nanbeige4.3 33B Uncensored GGUF."
+  },
+  {
+    "id": "nemotron-3.5-bolt-74b-uncensored",
+    "name": "Nemotron 3.5 Bolt 74B Uncensored",
     "family": "Nemotron",
     "provider": "NVIDIA",
-    "hf_org": "ggml-org",
-    "hf_repo": "ggml-org/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-GGUF",
-    "description": "NVIDIA Nemotron 3.5 Lightning 30B A3B GGUF repository published by ggml-org."
+    "hf_org": "AtomicChat",
+    "hf_repo": "AtomicChat/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-Uncensored-GGUF",
+    "description": "AtomicChat NVIDIA Nemotron 3.5 Bolt 74B A9B Uncensored GGUF."
   },
   {
-    "id": "ornith-1.5-9b",
-    "name": "Ornith 1.5 9B",
+    "id": "minicpm-v-4.7-35b-uncensored",
+    "name": "MiniCPM-V 4.7 35B Uncensored",
+    "family": "MiniCPM",
+    "provider": "AtomicChat",
+    "hf_org": "AtomicChat",
+    "hf_repo": "AtomicChat/MiniCPM-V-4.7-35B-A3B-Uncensored-GGUF",
+    "description": "AtomicChat MiniCPM-V 4.7 35B A3B Uncensored GGUF; vision support requires a compatible runtime and projector."
+  },
+  {
+    "id": "cyber-tiel-coder-35b-a3b-mtp",
+    "name": "Cyber-Tiel-Coder 35B A3B MTP",
     "family": "Ornith",
-    "provider": "ornith-ai",
-    "hf_org": "ornith-ai",
-    "hf_repo": "ornith-ai/Ornith-1.5-9B-GGUF",
-    "description": "Ornith 1.5 9B GGUF repository."
+    "provider": "peculiar-ragdoll",
+    "hf_org": "peculiar-ragdoll",
+    "hf_repo": "peculiar-ragdoll/Cyber-Tiel-Coder-35B-A3B-GGUF-MTP",
+    "description": "Coding-focused Ornith 1.5 35B A3B Abliterated GGUF with integrated MTP; vision requires a compatible projector and runtime."
+  },
+  {
+    "id": "hy4-flash-abliterated",
+    "name": "Hy4 Flash Abliterated",
+    "family": "Hy4",
+    "provider": "Tencent",
+    "hf_org": "orcarouter",
+    "hf_repo": "orcarouter/Hy4-flash-abliterated-GGUF",
+    "description": "Hy4 Flash Abliterated GGUF. Hugging Face access approval required; large sharded weights."
   }
 ]

@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "llama-monitor",
+  "description": "Read-only llama-server monitor windows",
+  "webviews": ["llama-monitor-*"],
+  "permissions": ["core:default", "core:window:allow-show"]
+}

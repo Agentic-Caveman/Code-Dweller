@@ -50,7 +50,7 @@ fn process_name_matches(candidate: &str, requested: &str) -> bool {
 }
 
 #[cfg(windows)]
-fn enumerate_processes() -> Result<Vec<(u32, String)>, String> {
+pub(crate) fn enumerate_processes() -> Result<Vec<(u32, String)>, String> {
     use std::os::windows::ffi::OsStringExt;
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{

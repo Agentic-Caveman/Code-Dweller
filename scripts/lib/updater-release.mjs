@@ -19,7 +19,16 @@ export function checkUpdaterSignatureEnvelope(signature, filename, version) {
   }
 }
 
-export function stageWindowsUpdate({ bundleDir, outputDir, version, baseUrl = DEFAULT_UPDATE_BASE, now = new Date() }) {
+// Release-specific changelog text; do not carry an earlier release's advice forward.
+export function releaseNotesForVersion(changelog, version) {
+  const lines = changelog.split(/\r?\n/);
+  const start = lines.findIndex((line) => line.trim() === `## ${version}`);
+  if (start < 0) return undefined;
+  const next = lines.findIndex((line, index) => index > start && /^##\s/.test(line));
+  return lines.slice(start + 1, next < 0 ? undefined : next).join("\n").trim() || undefined;
+}
+
+export function stageWindowsUpdate({ bundleDir, outputDir, version, notes, baseUrl = DEFAULT_UPDATE_BASE, now = new Date() }) {
   if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(version)) throw new Error("Release version must be SemVer");
   const origin = new URL(baseUrl);
   if (origin.protocol !== "https:" || origin.search || origin.hash) throw new Error("Update base URL must be HTTPS without query or fragment");
@@ -51,6 +60,7 @@ export function stageWindowsUpdate({ bundleDir, outputDir, version, baseUrl = DE
   const manifest = {
     version,
     pub_date: now.toISOString(),
+    ...(notes ? { notes } : {}),
     platforms: {
       "windows-x86_64": {
         url: `${base}/releases/${encodeURIComponent(version)}/${encodeURIComponent(filename)}`,

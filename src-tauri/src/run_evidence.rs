@@ -286,6 +286,34 @@ pub(crate) fn cached_run_command_effects(
         .map(|state| assessment_from_state(state, None)))
 }
 
+/// Historical uncertainty is not a live command. Check the durable lifetime
+/// projection independently before removing a private checkout; an unmatched
+/// terminal event is incomplete evidence, not a proof of quiescence. Legacy
+/// runs with unresolved fallout must use their original execution log.
+pub(crate) fn verify_private_workspace_command_quiescence(
+    paths: &CodeDwellerPaths,
+    run_session_id: &str,
+    unresolved_fallout: bool,
+) -> Result<(), String> {
+    {
+        let _guard = command_effect_state_lock()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(state) = load_command_effect_state(paths, run_session_id)? {
+            if !state.active_background.is_empty() || !state.pending_background_terminal.is_empty() {
+                return Err("background command lifetime evidence is not settled".to_string());
+            }
+            return Ok(());
+        }
+    }
+    if unresolved_fallout && assess_run_command_effects(paths, run_session_id)?.active_background {
+        return Err("background command is still active".to_string());
+    }
+    // Pre-index runs without unresolved fallout retain the existing durable
+    // execution-owner settlement gate. No historical state is rewritten.
+    Ok(())
+}
+
 /// Increment the compact projection from the same durable toolExecuted event
 /// that is appended to the execution log. Returns false for unrelated events
 /// and for legacy runs with no initialized state.

@@ -61,9 +61,6 @@ function estimateComputeBufferMiBForGpus(params: { ctxSize: number; batchSize?: 
   return Math.ceil(Math.max(640, 128 + attentionMiB + logitsMiB));
 }
 
-// ponytail: honor the configured reserve, with a 2 GiB floor for the observed 1.7 GiB late allocation; replace with runtime placement data when tensor mode supports it.
-const ANALYTIC_GPU_RESERVE_MIN_MIB = 2048;
-
 export function isComponentizedPlacement(placement: VramPlacement | null | undefined): boolean {
   if (!placement) return false;
   if (placement.contextSize === null || placement.contextSize === undefined) return false;
@@ -207,15 +204,13 @@ export function buildVramMeterRows(
     }
 
     const displayUsedMb = liveUsedMb + estimatedAdditionalMb;
-    const configuredReserveMiB = Number(profile.fitTarget ?? 1024);
-    const reserveMiB = !loaded
+    const configuredReserveMiB = Number(profile.fitTarget ?? 0);
+    const reserveMiB = profile.gpuLayersMode !== "adaptive"
+      && !loaded
       && !loadInProgress
       && offloadFraction > 0
       && splitWeights[index] > 0
-      ? Math.max(
-          ANALYTIC_GPU_RESERVE_MIN_MIB,
-          Number.isFinite(configuredReserveMiB) ? configuredReserveMiB : 1024,
-        )
+      ? Math.max(0, Number.isFinite(configuredReserveMiB) ? configuredReserveMiB : 0)
       : 0;
     return {
       gpu,
@@ -232,7 +227,7 @@ export function buildVramMeterRows(
   });
 }
 
-export function vramPanelCopy(rows: VramMeterRow[], loadedSelected: boolean, placementOrSource?: string | VramPlacement | null, metadataAvailable?: boolean): VramPanelCopy {
+export function vramPanelCopy(rows: VramMeterRow[], loadedSelected: boolean, placementOrSource?: string | VramPlacement | null, metadataAvailable?: boolean, adaptivePlacement = false): VramPanelCopy {
   if (rows.some((row) => row.estimateUpdating)) {
     return {
       title: "VRAM Usage + Load Estimate (updating)",
@@ -308,6 +303,9 @@ export function vramPanelCopy(rows: VramMeterRow[], loadedSelected: boolean, pla
         : "The estimate is added to live usage. Amber means the reserve is insufficient; red means the projected allocation exceeds physical VRAM.";
   return {
     title: `VRAM Usage + Load Estimate (${sourceLabel})`,
-    note,
+    note: adaptivePlacement
+      ? note.replace("the configured reserve (2 GiB minimum per GPU) is kept free, not added to the estimate.", "no artificial per-GPU reserve is applied.")
+        .replace(/Amber means the reserve is insufficient; red means (?:physical VRAM is exceeded|the projected allocation exceeds physical VRAM)\./, "Red indicates projected allocation exceeds physical VRAM; actual allocation determines feasibility.")
+      : note,
   };
 }

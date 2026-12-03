@@ -1110,6 +1110,16 @@ impl<'h> FlintIo<'h> {
         self.assert_within_deadline()
     }
 
+    /// A synchronous file matcher runs on one branch. Its command deadline
+    /// stack cannot change until that matcher returns; the outer deadline
+    /// can only be extended if one already exists. With no sink and neither
+    /// deadline, per-line interrupt checks have nothing to observe.
+    pub(super) fn has_active_interrupt_checks(&self) -> bool {
+        self.output_sink.is_some()
+            || self.command_deadline().is_some()
+            || self.outer_deadline().is_some()
+    }
+
     fn assert_within_deadline(&self) -> Result<(), FlintError> {
         if self.output_sink.as_ref().is_some_and(|sink| sink.cancelled()) {
             return Err(FlintError::runtime(FlintErrorCode::ExecutionFailed, "command cancelled"));
@@ -1132,6 +1142,10 @@ impl<'h> FlintIo<'h> {
     }
 
     fn check(&self, kind: EffectKind, path: &Path) -> Result<PathBuf, FlintError> {
+        self.check_resolved(kind, path).map(|(path, _)| path)
+    }
+
+    fn check_resolved(&self, kind: EffectKind, path: &Path) -> Result<(PathBuf, String), FlintError> {
         self.assert_within_deadline()?;
         // Two different things, deliberately kept apart: `target` is what will
         // be touched, `target_identity` is what the authorization check
@@ -1142,7 +1156,7 @@ impl<'h> FlintIo<'h> {
         }
         let target_identity = self.identity_of(&target);
         self.check_identity(kind, &target, &target_identity)?;
-        Ok(target)
+        Ok((target, target_identity))
     }
 
     /// Check an identity that came from an already-bound OS object. This must
@@ -1179,10 +1193,15 @@ impl<'h> FlintIo<'h> {
         if self.enforce_runtime_read_scope && matches!(kind, EffectKind::Read | EffectKind::Cwd) {
             self.host
                 .authorize_runtime_read(target_identity, target)
-                .map_err(|error| FlintError::runtime(
-                    FlintErrorCode::IoDenied,
-                    format!("Flint read scope denied {}: {error}", target.display()),
-                ))?;
+                .map_err(|error| {
+                    let mut denial = FlintError::runtime(
+                        FlintErrorCode::IoDenied,
+                        format!("Flint read scope denied {}: {error}", target.display()),
+                    );
+                    denial.read_authority_unavailable = error.get_ref().is_some_and(|cause|
+                        cause.is::<super::host::ReadAuthorityUnavailable>());
+                    denial
+                })?;
         }
         Ok(())
     }
@@ -1197,6 +1216,12 @@ impl<'h> FlintIo<'h> {
         write: bool,
     ) -> Result<(PathBuf, fs::File, PathBuf, String), FlintError> {
         let requested = self.check(kind, path)?;
+        self.open_verified_handle_after_check(kind, requested, write)
+    }
+
+    fn open_verified_handle_after_check(
+        &self, kind: EffectKind, requested: PathBuf, write: bool,
+    ) -> Result<(PathBuf, fs::File, PathBuf, String), FlintError> {
         let (file, bound_path) = self.open_bound_object(kind, &requested, write)?;
         let bound_identity = self.identity_of(&bound_path);
         self.check_identity(kind, &bound_path, &bound_identity)?;
@@ -1546,6 +1571,46 @@ impl<'h> FlintIo<'h> {
         Ok(file)
     }
 
+    /// Use the enumerated parent rather than reopening the full child path.
+    /// The original pre-open gate and the independent bound-object gate
+    /// both remain. If the parent/entry changed, relative access is not
+    /// supported, or a reparse point is encountered, use the legacy path.
+    fn open_search_entry(&self, path: &Path, parent: Option<(&fs::File, &OsStr)>) -> Result<(PathBuf, fs::File, PathBuf, String), FlintError> {
+        let Some((parent, name)) = parent else {
+            return self.open_verified_handle(EffectKind::Read, path, false);
+        };
+        let (requested, expected_identity) = self.check_resolved(EffectKind::Read, path)?;
+        let relative = (|| -> Option<(fs::File, PathBuf, String)> {
+            let file = open_search_bound_child_handle(parent, name).ok()?;
+            if bound_handle_is_reparse(&file).ok()? { return None; }
+            let bound = bound_path_for_handle(&file).ok()?;
+            if path_is_unsafe(&bound) { return None; }
+            // This is the OS-reported name of the actual opened handle.
+            // Normalize it without another pathname lookup. A differing
+            // name means the retained parent no longer describes the
+            // requested path; retry using the established absolute broker.
+            let identity = self.host.normalize_path(&bound.to_string_lossy());
+            if identity != expected_identity { return None; }
+            Some((file, bound, identity))
+        })();
+        let Some((file, bound, identity)) = relative else {
+            return self.open_verified_handle_after_check(EffectKind::Read, requested, false);
+        };
+        self.check_identity(EffectKind::Read, &bound, &identity)?;
+        self.host.after_filesystem_authorized();
+        Ok((requested, file, bound, identity))
+    }
+
+    pub(super) fn open_search_file(&self, path: &Path, parent: Option<(&fs::File, &OsStr)>) -> Result<fs::File, FlintError> {
+        self.open_search_entry(path, parent).map(|(_, file, _, _)| file)
+    }
+
+    pub(super) fn open_search_directory(&self, path: &Path, parent: Option<(&fs::File, &OsStr)>) -> Result<(Arc<fs::File>, Vec<FlintDirEntry>), FlintError> {
+        let (requested, file, _, identity) = self.open_search_entry(path, parent)?;
+        let entries = self.enumerate_verified_directory(&file, &requested, &identity)?;
+        Ok((Arc::new(file), entries))
+    }
+
     /// Bind one recursively-authorized read tree to the physical directory
     /// instance selected by the OS. Descendant access through the returned
     /// capability never reopens the root pathname and never follows reparse
@@ -1656,7 +1721,11 @@ impl<'h> FlintIo<'h> {
     pub fn read_dir(&self, path: &Path) -> Result<Vec<FlintDirEntry>, FlintError> {
         let (requested, file, _parent_bound, parent_identity) =
             self.open_verified_handle(EffectKind::Read, path, false)?;
-        let mut entries = read_directory_from_handle(&file, &requested)
+        self.enumerate_verified_directory(&file, &requested, &parent_identity)
+    }
+
+    fn enumerate_verified_directory(&self, file: &fs::File, requested: &Path, parent_identity: &str) -> Result<Vec<FlintDirEntry>, FlintError> {
+        let mut entries = read_directory_from_handle(file, requested)
             .map_err(|error| io_error("read directory", &requested, error))?;
         for entry in &mut entries {
             if !entry.is_reparse {
@@ -1672,14 +1741,14 @@ impl<'h> FlintIo<'h> {
             // on any of them: a dangling link that will not open, a target in a
             // device/pipe namespace, or a target outside the directory being
             // enumerated.
-            entry.followable = open_bound_child_following_reparse(&file, &entry.file_name)
+            entry.followable = open_bound_child_following_reparse(file, &entry.file_name)
                 .ok()
                 .and_then(|handle| bound_path_for_handle(&handle).ok())
                 .is_some_and(|bound_path| {
                     !path_is_unsafe(&bound_path)
                         && self
                             .host
-                            .identity_within(&self.identity_of(&bound_path), &parent_identity)
+                            .identity_within(&self.identity_of(&bound_path), parent_identity)
                 });
         }
         Ok(entries)
@@ -2777,6 +2846,21 @@ fn open_read_bound_child_handle(parent: &fs::File, name: &OsStr) -> io::Result<f
         FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
         0,
     )
+}
+
+#[cfg(windows)]
+fn open_search_bound_child_handle(parent: &fs::File, name: &OsStr) -> io::Result<fs::File> {
+    use windows_sys::Win32::Foundation::GENERIC_READ;
+    use windows_sys::Wdk::Storage::FileSystem::{FILE_OPEN, FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT};
+    // Match the absolute broker's GENERIC_READ access mask; a narrower
+    // child open must not make an OS-denied read newly available.
+    nt_open_child(parent, name, GENERIC_READ, FILE_OPEN,
+        FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT, 0)
+}
+
+#[cfg(not(windows))]
+fn open_search_bound_child_handle(parent: &fs::File, name: &OsStr) -> io::Result<fs::File> {
+    open_read_bound_child_handle(parent, name)
 }
 
 #[cfg(unix)]
@@ -5189,6 +5273,31 @@ two
         assert_eq!(bytes, b"inside");
         assert!(host.swapped.load(std::sync::atomic::Ordering::Acquire));
         assert_eq!(fs::read(&target).unwrap(), b"outside");
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn search_relative_open_rechecks_bound_target_and_falls_back_to_requested_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        let first = root.join("first");
+        let second = root.join("second");
+        let outside = temp.path().join("outside");
+        for directory in [&first, &second, &outside] { fs::create_dir_all(directory).unwrap(); }
+        fs::write(first.join("value.txt"), b"first").unwrap();
+        fs::write(second.join("value.txt"), b"second").unwrap();
+        fs::write(outside.join("value.txt"), b"outside").unwrap();
+        let host = StandaloneHost::new();
+        let io = FlintIo::new(&host);
+        io.authorize_tree(EffectKind::Read, &root);
+        let (parent, _) = io.open_search_directory(&first, None).unwrap();
+        let name = OsStr::new("value.txt");
+        let matching = io.open_search_file(&first.join(name), Some((&parent, name))).unwrap();
+        assert_eq!(std::io::read_to_string(matching).unwrap(), "first");
+        let replacement = io.open_search_file(&second.join(name), Some((&parent, name))).unwrap();
+        assert_eq!(std::io::read_to_string(replacement).unwrap(), "second", "a stale parent cannot redirect the requested read");
+        let denied = io.open_search_file(&outside.join(name), Some((&parent, name))).unwrap_err();
+        assert_eq!(denied.code, FlintErrorCode::IoDenied);
     }
 
     #[cfg(any(unix, windows))]

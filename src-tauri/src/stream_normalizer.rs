@@ -321,17 +321,21 @@ fn longest_suffix_prefix_len(value: &str, prefix: &str) -> usize {
 }
 
 pub(crate) fn provider_reasoning_from_delta(delta: &Value) -> Option<&str> {
-    delta
-        .get("reasoning_content")
-        .or_else(|| delta.get("reasoning"))
-        .or_else(|| delta.get("thinking"))
-        .or_else(|| delta.get("thinking_delta"))
-        .and_then(Value::as_str)
+    ["reasoning_content", "reasoning", "thinking", "thinking_delta"]
+        .iter()
+        .find_map(|key| delta.get(*key).and_then(Value::as_str).filter(|s| !s.is_empty()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn reasoning_aliases_skip_null_non_string_and_empty_values() {
+        let delta = serde_json::json!({"reasoning_content":null,"reasoning":42,"thinking":"","thinking_delta":"thought"});
+        assert_eq!(provider_reasoning_from_delta(&delta), Some("thought"));
+        let delta = serde_json::json!({"reasoning_content":"primary","thinking_delta":"secondary"});
+        assert_eq!(provider_reasoning_from_delta(&delta), Some("primary"));
+    }
     use crate::execution_stream::{
         NotAppInterventionReason, RuntimeEventProvenance, RuntimeEventType,
     };

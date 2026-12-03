@@ -301,6 +301,11 @@ export function isReasoningOnlyEmptyStop(run: Pick<InferenceStreamRun, "content"
   );
 }
 
+/** Only a non-cancelled provider completion may drive another inbox turn. */
+export function canRedriveInboxAfterStream(status: InferenceStreamRun["status"], finishReason?: string | null): boolean {
+  return status === "done" && finishReason !== "abort";
+}
+
 export const EMPTY_ASSISTANT_FALLBACK =
   "The model did not produce a visible final answer. Code Dweller stopped instead of saving an empty response.";
 
@@ -943,6 +948,9 @@ export interface ChatHistoryStore {
   unreadInputByMessageId: Record<string, string>;
   /** Unleased subset: only these may be edited or removed safely. */
   pendingInputByMessageId: Record<string, string>;
+  /** Only visible operator-actionable messages, never workflow/report input. */
+  interruptibleInputByMessageId: Record<string, string>;
+  queuedAgentInputByMessageId: Record<string, boolean>;
   refreshUnreadInput: () => Promise<void>;
   clearMessages: () => void;
   setIncognito: (active: boolean) => boolean;
@@ -4512,7 +4520,7 @@ export function createChatHistoryStore(): ChatHistoryStoreHook {
     let terminalWaiterRequestId: string | null = null;
     let claimedQueuedInputRequestId: string | null = null;
     // True only when this send actually reached terminal provider completion
-    // ("streamed" — including a user-stopped run). Gate exits (no model,
+    // ("streamed" without cancellation). Gate exits (no model,
     // vision warning, model-change gate) and provider failures leave durable
     // obligations untouched, and the teardown block must therefore neither
     // re-drive delivery nor schedule a successor: an automatic reschedule
@@ -5792,7 +5800,10 @@ export function createChatHistoryStore(): ChatHistoryStoreHook {
       // Terminal provider completion. Durable obligations this turn did not
       // consume may now be advanced automatically — but only from here, never
       // from a gate or failure exit.
-      reachedTerminalRun = true;
+      // A cancelled request may have released the same unread inbox lease.
+      // Retrying it here creates a cancellation/redelivery loop. Explicit
+      // resume and interrupt paths own their own successor scheduling.
+      reachedTerminalRun = canRedriveInboxAfterStream(run.status, run.done?.finishReason);
       // A stopped run with an EMPTY rolled segment (the user interrupted the
       // steer continuation before it streamed) must not persist a phantom
       // bubble: retract it BEFORE the save below writes the transcript.
@@ -6072,6 +6083,9 @@ export function createChatHistoryStore(): ChatHistoryStoreHook {
             [message.id]: itemId },
           pendingInputByMessageId: {
             ...current.pendingInputByMessageId,
+            [message.id]: itemId },
+          interruptibleInputByMessageId: {
+            ...current.interruptibleInputByMessageId,
             [message.id]: itemId } };
       });
       return itemId;
@@ -6121,15 +6135,21 @@ export function createChatHistoryStore(): ChatHistoryStoreHook {
             : entry);
         const unread = { ...current.unreadInputByMessageId };
         const pending = { ...current.pendingInputByMessageId };
+        const interruptible = { ...current.interruptibleInputByMessageId };
+        const agent = { ...current.queuedAgentInputByMessageId };
         if (trimmed === null) {
           delete unread[messageId];
           delete pending[messageId];
+          delete interruptible[messageId];
+          delete agent[messageId];
         }
         return {
           messages,
           sessionRevision: receipt.revision,
           unreadInputByMessageId: unread,
           pendingInputByMessageId: pending,
+          interruptibleInputByMessageId: interruptible,
+          queuedAgentInputByMessageId: agent,
           lastError: null,
         };
       });
@@ -6166,19 +6186,25 @@ export function createChatHistoryStore(): ChatHistoryStoreHook {
     const state = get();
     const sessionId = state.sessionId;
     if (!sessionId) return false;
-    // Clicking Interrupt on a parked Human message is an explicit user action.
-    await sessionExecutionResume(sessionId);
-    userStoppedSessions.delete(sessionId);
     const runtime = useSessionRuntimeStore.getState().bySession[sessionId];
     const requestId = runtime?.foregroundRequestId
       ?? state.liveRuns[sessionId]?.requestId
       ?? state.activeRequestId;
     try {
+      set({ lastError: null });
       // Promotion is persisted BEFORE cancellation (backend side), so a crash
       // in this window leaves committed interrupt intent that boot recovers.
       // A false return means the turn consumed the message between the click
       // and the call — the user's goal, reached without an interrupt.
       await interruptWithInputCommand(sessionId, itemId);
+      userStoppedSessions.delete(sessionId);
+
+      // The backend owns worker cancellation, retirement and resume. A
+      // mounted worker pane must never start or wait on a renderer successor.
+      if (!await sessionAutoResumeAllowed(sessionId)) {
+        if (get().sessionId === sessionId) await get().refreshUnreadInput();
+        return true;
+      }
 
       // OWNERSHIP TRANSFER, not a race. The replacement turn must not begin
       // while the cancelled request still owns the session's foreground lane:
@@ -6196,6 +6222,10 @@ export function createChatHistoryStore(): ChatHistoryStoreHook {
       return true;
     } catch (error) {
       console.error("[chat] interrupt failed", error);
+      if (get().sessionId === sessionId) {
+        set({ lastError: formatError(error) });
+        await get().refreshUnreadInput();
+      }
       return false;
     }
   },
@@ -6298,27 +6328,49 @@ export function createChatHistoryStore(): ChatHistoryStoreHook {
 
   unreadInputByMessageId: {},
   pendingInputByMessageId: {},
+  interruptibleInputByMessageId: {},
+  queuedAgentInputByMessageId: {},
 
   refreshUnreadInput: async () => {
     const sessionId = get().sessionId;
     if (!sessionId) {
-      set({ unreadInputByMessageId: {}, pendingInputByMessageId: {} });
+      set({ unreadInputByMessageId: {}, pendingInputByMessageId: {}, interruptibleInputByMessageId: {}, queuedAgentInputByMessageId: {} });
       return;
     }
-    const unread = (await fetchUnreadInputCommand(sessionId).catch(() => [])) ?? [];
+    let unread: InboxItem[];
+    try {
+      unread = (await fetchUnreadInputCommand(sessionId, true)) ?? [];
+    } catch (error) {
+      // An unavailable inbox is not proof of consumption.
+      console.error("[chat] failed to refresh unread input", error);
+      return;
+    }
+    if (get().sessionId !== sessionId) return;
     // Rebuilt wholesale from the backend, never merged: the backend is the
     // authority on what is still unread, and an item missing from this list
     // has been consumed. Keeping a stale entry would leave an Interrupt
     // affordance on a message the model has already read.
     const next: Record<string, string> = {};
     const pending: Record<string, string> = {};
+    const interruptible: Record<string, string> = {};
+    const agent: Record<string, boolean> = {};
     for (const item of unread) {
-      if (item?.messageId) next[item.messageId] = item.itemId;
-      if (item?.messageId && item.state?.state === "pending") {
+      if (!item?.messageId) continue;
+      next[item.messageId] = item.itemId;
+      if (item.kind === "agent") agent[item.messageId] = true;
+      const explicitGuidance = item.kind === "agent" && !item.reportIds?.length;
+      if (item.kind !== "human" && !explicitGuidance) continue;
+      if (item.priority === "agent_interrupt" || item.pausedResume) continue;
+      if (item.state?.state === "pending") {
         pending[item.messageId] = item.itemId;
+        interruptible[item.messageId] = item.itemId;
+      } else if (item.kind === "human") {
+        // Preserve the ordinary Main interrupt behavior for unread Human
+        // leases. A delegated worker rejects already claimed guidance.
+        interruptible[item.messageId] = item.itemId;
       }
     }
-    set({ unreadInputByMessageId: next, pendingInputByMessageId: pending });
+    set({ unreadInputByMessageId: next, pendingInputByMessageId: pending, interruptibleInputByMessageId: interruptible, queuedAgentInputByMessageId: agent });
   },
 
   stopActive: async () => {
